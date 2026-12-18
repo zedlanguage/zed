@@ -23,7 +23,7 @@ impl EvalSession<'_, '_> {
         recv: Value,
         key_fn: Option<Value>,
     ) -> Result<EvalOutcome, EvalBreak> {
-        if mode == IS_SORTED && matches!(recv, Value::Range(_)) {
+        if mode == IS_SORTED && self.as_range_val(&recv).is_some() {
             return Ok(EvalOutcome::Value(Value::Bool(true)));
         }
         let entries = self.extract_cpw_kv(self.detect_coll_kind(&recv), "isSorted", recv)?;

@@ -293,8 +293,13 @@ impl<'a, 'p> EvalSession<'a, 'p> {
                     });
                     return Ok(StepTarget::Eval(*idx_tid));
                 }
-                if args.is_empty() && *prim == Prim::SeqMake {
-                    return Ok(StepTarget::Apply(self.make_pvec(Vec::new())));
+                if args.is_empty() {
+                    if *prim == Prim::SeqMake {
+                        return Ok(StepTarget::Apply(self.make_pvec(Vec::new())));
+                    }
+                    if *prim == Prim::SetMake {
+                        return Ok(StepTarget::Apply(self.make_pset(BTreeMap::new())));
+                    }
                 }
                 start_seq_term(self.arena, tid, None, frames)
             }
@@ -345,7 +350,7 @@ impl<'a, 'p> EvalSession<'a, 'p> {
                     .remove(&field)
                     .map(|v| FrameResult::Next(StepTarget::Apply(v)))
                     .ok_or(KernelError::MissingField(field)),
-                _ => Err(KernelError::MissingField(field)),
+                other => self.eval_collection_field(other, field),
             },
             Frame::VarIndex { prim, var } => self.apply_var_index_fast(prim, var, val),
             Frame::RangeStart { end, inclusive } => apply_range_start(val, end, inclusive, frames),

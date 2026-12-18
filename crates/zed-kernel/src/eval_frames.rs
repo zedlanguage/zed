@@ -9,6 +9,7 @@ use crate::error::{BuiltinAtoms, KernelError};
 use crate::eval::{EvalOutcome, EvalSession, FoldOpEval, FrameResult, StepTarget};
 use crate::eval_fold_trampoline::{FoldFlatState, FoldNestedState};
 use crate::eval_trampoline::{CursorPredState, GroupStepState, LatticeFixState};
+use crate::family::LazyFamilyNode;
 use crate::term::{
     DiscardMode, FixKind, FoldOp, FoldPolicy, GuardPos, MatchArm, ParBoolOp, ParForkJoinMode,
     Pattern, Prim, ReindexWitness, Term, TermArena, TermId,
@@ -278,15 +279,12 @@ pub(crate) fn start_seq_term(
         Some(Term::KeyPath(_)) => Ok(StepTarget::Apply(Value::KeyPath(Vec::new()))),
         Some(Term::Atom { name, .. }) => Ok(StepTarget::Apply(Value::atom(*name))),
         Some(Term::Record(_)) => Ok(StepTarget::Apply(Value::Record(BTreeMap::new()))),
-        Some(Term::Prim {
-            prim: Prim::MapMake | Prim::SetMake,
-            ..
-        }) => Ok(StepTarget::Apply(Value::Family(BTreeMap::new()))),
-        Some(Term::Prim {
-            prim: Prim::BytesMake,
-            ..
-        }) => Ok(StepTarget::Apply(Value::Bytes(Vec::new()))),
-        Some(Term::Prim { prim, .. }) => Err(KernelError::TypeMismatch { prim: *prim }),
+        Some(Term::Prim { prim, .. }) => match prim {
+            Prim::MapMake | Prim::SetMake => Ok(StepTarget::Apply(Value::Family(BTreeMap::new()))),
+            Prim::BytesMake => Ok(StepTarget::Apply(Value::Bytes(Vec::new()))),
+            Prim::IntervalSetMake => Ok(StepTarget::Apply(Value::IntervalSet(Vec::new()))),
+            _ => Err(KernelError::TypeMismatch { prim: *prim }),
+        },
         _ => Err(KernelError::NotCallable),
     }
 }
@@ -398,6 +396,12 @@ fn match_pattern(
                     (Value::Bytes(_), Value::Lazy(fid)) => families
                         .pbytes_root(*fid)
                         .is_some_and(|r| surface_eq(lit, &Value::Bytes(families.pbytes.to_vec(r)))),
+                    (Value::Family(_), Value::Lazy(fid)) => match families.get(*fid) {
+                        Some(LazyFamilyNode::PMap { root }) => {
+                            surface_eq(lit, &Value::Family(families.pmaps.to_btree(*root)))
+                        }
+                        _ => false,
+                    },
                     _ => surface_eq(lit, val),
                 };
                 if !eq {

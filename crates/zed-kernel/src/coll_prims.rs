@@ -9,6 +9,7 @@ use crate::coll_seq_prims::{
 use crate::error::{BuiltinAtoms, KernelError};
 use crate::eval::{EvalBreak, EvalOutcome, EvalSession, break_to_outcome};
 use crate::family::LazyFamilyNode;
+use crate::family_ops::retain_sorted_set;
 use crate::term::Prim;
 use crate::value::{Value, merge_failure_atoms};
 use crate::value_ord::{canonical_sorted_entries, map_has_symbol_key};
@@ -68,9 +69,9 @@ impl EvalSession<'_, '_> {
         args: Vec<Value>,
     ) -> Result<Value, EvalBreak> {
         let res = match prim {
-            Prim::RangeGet => eval_range_get(args, self.atoms),
-            Prim::RangeContains => eval_range_contains(args, self.atoms),
-            Prim::RangeSlice => eval_range_slice(args, self.atoms),
+            Prim::RangeGet => eval_range_get(&self.families, args, self.atoms),
+            Prim::RangeContains => eval_range_contains(&self.families, args, self.atoms),
+            Prim::RangeSlice => eval_range_slice(&self.families, args, self.atoms),
             Prim::IntervalSetMake => {
                 crate::interval_set::eval_interval_set_make(&self.families, args, self.atoms)
             }
@@ -109,6 +110,7 @@ impl EvalSession<'_, '_> {
         };
         res.map_err(EvalBreak::from)
     }
+
     fn eval_codec_apply_prim(
         &mut self,
         args: Vec<Value>,
@@ -180,8 +182,7 @@ impl EvalSession<'_, '_> {
         if static_args.len() > clo.params.len() {
             return Ok(Value::atom(self.atoms.invalid));
         }
-        let bound_params: Vec<_> = clo.params.drain(..static_args.len()).collect();
-        for (param_sym, val) in bound_params.into_iter().zip(static_args) {
+        for (param_sym, val) in clo.params.drain(..static_args.len()).zip(static_args) {
             clo.captures.insert(param_sym, val);
         }
         Ok(target_v)
@@ -202,10 +203,7 @@ impl EvalSession<'_, '_> {
             return Ok(Value::atom(self.atoms.invalid));
         };
         let blob_val = self.materialize_value(blob_v)?;
-        let Value::Bytes(blob) = &blob_val else {
-            return Ok(Value::atom(self.atoms.invalid));
-        };
-        let Value::Int(rule_n) = &rule_v else {
+        let (Value::Bytes(blob), Value::Int(rule_n)) = (&blob_val, &rule_v) else {
             return Ok(Value::atom(self.atoms.invalid));
         };
         let Some(rule_idx) = rule_n.to_i64().and_then(|v| u32::try_from(v).ok()) else {
@@ -249,6 +247,7 @@ impl EvalSession<'_, '_> {
             self.interner,
         ))
     }
+
     fn materialize_checked(
         &mut self,
         prim: Prim,
@@ -308,7 +307,12 @@ impl EvalSession<'_, '_> {
                 let key = self.normalize_key_if_lazy(key)?;
                 let root = self.ensure_pmap_root(prim, "remove", base)?;
                 let next = self.families.pmaps.remove(root, &key);
-                Ok(Value::Lazy(self.families.alloc_pmap(next)))
+                let fid = if prim == Prim::SetRemove {
+                    self.families.alloc_pset(next)
+                } else {
+                    self.families.alloc_pmap(next)
+                };
+                Ok(Value::Lazy(fid))
             }
             Prim::MapKeys | Prim::MapValues => {
                 let [base] = take_n::<1>(args, prim)?;
@@ -321,8 +325,7 @@ impl EvalSession<'_, '_> {
                 let elems = if let Some(interner) = self.interner
                     && map_has_symbol_key(&map)
                 {
-                    let sorted = canonical_sorted_entries(&map, interner);
-                    sorted
+                    canonical_sorted_entries(&map, interner)
                         .into_iter()
                         .map(|(k, v)| if is_keys { k } else { v })
                         .collect()
@@ -341,7 +344,7 @@ impl EvalSession<'_, '_> {
                 let key = self.normalize_key_if_lazy(elem.clone())?;
                 let root = self.ensure_pmap_root(prim, "set.insert", base)?;
                 let next = self.families.pmaps.insert(root, key, elem);
-                Ok(Value::Lazy(self.families.alloc_pmap(next)))
+                Ok(Value::Lazy(self.families.alloc_pset(next)))
             }
             _ => self.eval_set_binary(prim, args),
         }
@@ -395,10 +398,17 @@ impl EvalSession<'_, '_> {
 
     fn eval_set_binary(&mut self, prim: Prim, args: Vec<Value>) -> Result<Value, EvalBreak> {
         let [lhs, rhs] = take_n::<2>(args, prim)?;
-        let is_interval = |v: &Value| matches!(v, Value::IntervalSet(_) | Value::Range(_));
-        if is_interval(&lhs) || is_interval(&rhs) {
-            return crate::interval_set::eval_interval_set_binary(prim, lhs, rhs, self.atoms)
-                .map_err(EvalBreak::Err);
+        let is_iv =
+            |v: &Value| matches!(v, Value::IntervalSet(_)) || self.as_range_val(v).is_some();
+        if is_iv(&lhs) || is_iv(&rhs) {
+            return crate::interval_set::eval_interval_set_binary(
+                &self.families,
+                prim,
+                lhs,
+                rhs,
+                self.atoms,
+            )
+            .map_err(EvalBreak::Err);
         }
         if lhs.is_atom() || rhs.is_atom() {
             let pair = [
@@ -419,7 +429,7 @@ impl EvalSession<'_, '_> {
         } else {
             retain_sorted_set(&mut lm, &rm, prim == Prim::SetInter);
         }
-        Ok(Value::Family(lm))
+        Ok(self.make_pset(lm))
     }
 
     fn eval_coll_make(
@@ -435,43 +445,17 @@ impl EvalSession<'_, '_> {
             }
             let mut it = args.into_iter();
             while let (Some(k), Some(v)) = (it.next(), it.next()) {
-                let k = self.normalize_key_if_lazy(k)?;
-                map.insert(k, v);
+                map.insert(self.normalize_key_if_lazy(k)?, v);
             }
+            Ok(Value::Family(map))
         } else {
             for elem in args {
                 let k = self.normalize_key_if_lazy(elem.clone())?;
                 map.insert(k, elem);
             }
+            Ok(self.make_pset(map))
         }
-        Ok(Value::Family(map))
     }
-}
-
-fn retain_sorted_set(
-    lm: &mut BTreeMap<Value, Value>,
-    rm: &BTreeMap<Value, Value>,
-    keep_matches: bool,
-) {
-    use std::cmp::Ordering;
-    let mut rit = rm.keys().peekable();
-    lm.retain(|k, _| {
-        let mut found = false;
-        while let Some(&rk) = rit.peek() {
-            match rk.cmp(k) {
-                Ordering::Less => {
-                    rit.next();
-                }
-                Ordering::Equal => {
-                    rit.next();
-                    found = true;
-                    break;
-                }
-                Ordering::Greater => break,
-            }
-        }
-        found == keep_matches
-    });
 }
 
 pub(crate) fn propagate_args(

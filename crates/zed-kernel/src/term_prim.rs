@@ -293,7 +293,8 @@ pub enum Prim {
     TestIntervalSet,
     /// Runtime keypath diagnostic formatting `(target_val, step_kind, step_val, ...) -> Utf8String`.
     KeypathShow,
-    /// Runtime opaque origin handle construction `(target_val, anchor, kind, step_kind, step_val, ...) -> Origin`.
+    /// Runtime opaque origin handle construction
+    /// `(target_val, anchor, kind, step_kind, step_val, ...) -> Origin`.
     KeypathOrigin,
     /// Runtime opaque origin diagnostic string projection `(origin) -> Utf8String`.
     KeypathOriginShow,

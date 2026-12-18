@@ -25,19 +25,21 @@ pub(crate) fn eval_test_or_interval_set(
     families: &FamilyArena,
     args: Vec<Value>,
 ) -> Result<Value, KernelError> {
-    if let Some(Value::Bytes(raw)) = args.first()
+    let spec_bytes = match args.first() {
+        Some(Value::Bytes(raw)) => Some(raw.clone()),
+        Some(Value::Lazy(fid)) => families
+            .pbytes_root(*fid)
+            .map(|r| families.pbytes.to_vec(r)),
+        _ => None,
+    };
+    if let Some(raw) = spec_bytes
         && raw.len() >= KERNEL_TYPE_TEST_MAGIC.len()
         && &raw[..8] == KERNEL_TYPE_TEST_MAGIC
     {
-        let [spec_v, target] = take_n::<2>(args, Prim::TestIntervalSet)?;
-        let Value::Bytes(bytes) = &spec_v else {
-            return Err(KernelError::TypeMismatch {
-                prim: Prim::TestIntervalSet,
-            });
-        };
-        return eval_type_test(families, bytes, &target);
+        let [_, target] = take_n::<2>(args, Prim::TestIntervalSet)?;
+        return eval_type_test(families, &raw, &target);
     }
-    crate::interval_set::eval_test_interval_set(args)
+    crate::interval_set::eval_test_interval_set(families, args)
 }
 
 /// Evaluates a `ZEDTY\x01\x00\x00` binary descriptor against `target`.

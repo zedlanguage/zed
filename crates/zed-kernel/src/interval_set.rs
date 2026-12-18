@@ -8,7 +8,7 @@ use zed_num::Int;
 
 use crate::coll_prims::{propagate_args, take_n};
 use crate::error::{BuiltinAtoms, KernelError};
-use crate::family::FamilyArena;
+use crate::family::{FamilyArena, LazyFamilyNode};
 use crate::term::Prim;
 use crate::value::{IntRange, Value};
 
@@ -156,12 +156,28 @@ pub fn kernel_intervals_diff(a: &[(i64, i64)], b: &[(i64, i64)]) -> Vec<(i64, i6
 
 /// Evaluates `Prim::TestIntervalSet(spec_bytes, scrut)` identically to native
 /// 5-tier codegen: non-`Int` or out-of-`i64` values safely return `negated`.
-pub(crate) fn eval_test_interval_set(args: Vec<Value>) -> Result<Value, KernelError> {
+pub(crate) fn eval_test_interval_set(
+    families: &FamilyArena,
+    args: Vec<Value>,
+) -> Result<Value, KernelError> {
     let [spec_val, scrut] = take_n::<2>(args, Prim::TestIntervalSet)?;
-    let Value::Bytes(ref raw) = spec_val else {
-        return Err(KernelError::TypeMismatch {
-            prim: Prim::TestIntervalSet,
-        });
+    let raw_buf: Vec<u8>;
+    let raw: &[u8] = match &spec_val {
+        Value::Bytes(bs) => bs,
+        Value::Lazy(fid) => {
+            let root = families
+                .pbytes_root(*fid)
+                .ok_or(KernelError::TypeMismatch {
+                    prim: Prim::TestIntervalSet,
+                })?;
+            raw_buf = families.pbytes.to_vec(root);
+            &raw_buf
+        }
+        _ => {
+            return Err(KernelError::TypeMismatch {
+                prim: Prim::TestIntervalSet,
+            });
+        }
     };
     let Some((negated, ivs)) = decode_spec_bytes(raw) else {
         return Err(KernelError::TypeMismatch {
@@ -229,18 +245,32 @@ pub(crate) fn eval_interval_set_make(
         }
         let items = match &only {
             Value::Tuple(xs) => xs.clone(),
-            Value::Lazy(fid) => match families.pvec_root(*fid) {
-                Some(root) => families.pvecs.to_vec(root),
-                None => return Err(KernelError::TypeMismatch { prim }),
-            },
+            Value::Lazy(fid) => {
+                if let Some(root) = families.pvec_root(*fid) {
+                    families.pvecs.to_vec(root)
+                } else if matches!(families.get(*fid), Some(LazyFamilyNode::Range(_))) {
+                    vec![only]
+                } else {
+                    return Err(KernelError::TypeMismatch { prim });
+                }
+            }
             _ => vec![only],
         };
-        return build_interval_set_from_items(&items, prim, atoms);
+        return build_interval_set_from_items(families, &items, prim, atoms);
     }
-    build_interval_set_from_items(&args, prim, atoms)
+    build_interval_set_from_items(families, &args, prim, atoms)
+}
+
+fn is_interval_item(families: &FamilyArena, val: &Value) -> bool {
+    match val {
+        Value::Int(_) | Value::Range(_) | Value::IntervalSet(_) => true,
+        Value::Lazy(fid) => matches!(families.get(*fid), Some(LazyFamilyNode::Range(_))),
+        _ => false,
+    }
 }
 
 fn build_interval_set_from_items(
+    families: &FamilyArena,
     items: &[Value],
     prim: Prim,
     atoms: BuiltinAtoms,
@@ -248,18 +278,13 @@ fn build_interval_set_from_items(
     if items.iter().any(Value::is_atom) {
         let checks: Vec<(&Value, bool)> = items
             .iter()
-            .map(|v| {
-                (
-                    v,
-                    matches!(v, Value::Int(_) | Value::Range(_) | Value::IntervalSet(_)),
-                )
-            })
+            .map(|v| (v, is_interval_item(families, v)))
             .collect();
         return propagate_args(prim, &checks, atoms);
     }
     let mut ivs = Vec::with_capacity(items.len());
     for item in items {
-        collect_interval_value(item, prim, &mut ivs)?;
+        collect_interval_value(families, item, prim, &mut ivs)?;
     }
     coalesce_kernel_intervals(&mut ivs);
     Ok(Value::IntervalSet(ivs))
@@ -281,6 +306,7 @@ pub(crate) fn eval_interval_set_count(args: Vec<Value>) -> Result<Value, KernelE
 
 /// Evaluates `union`/`intersect`/`diff` when either operand is `IntervalSet` or `Range`.
 pub(crate) fn eval_interval_set_binary(
+    families: &FamilyArena,
     prim: Prim,
     lhs: Value,
     rhs: Value,
@@ -290,22 +316,16 @@ pub(crate) fn eval_interval_set_binary(
         return propagate_args(
             prim,
             &[
-                (
-                    &lhs,
-                    matches!(lhs, Value::Int(_) | Value::Range(_) | Value::IntervalSet(_)),
-                ),
-                (
-                    &rhs,
-                    matches!(rhs, Value::Int(_) | Value::Range(_) | Value::IntervalSet(_)),
-                ),
+                (&lhs, is_interval_item(families, &lhs)),
+                (&rhs, is_interval_item(families, &rhs)),
             ],
             atoms,
         );
     }
     let mut a = Vec::new();
     let mut b = Vec::new();
-    collect_interval_value(&lhs, prim, &mut a)?;
-    collect_interval_value(&rhs, prim, &mut b)?;
+    collect_interval_value(families, &lhs, prim, &mut a)?;
+    collect_interval_value(families, &rhs, prim, &mut b)?;
     coalesce_kernel_intervals(&mut a);
     coalesce_kernel_intervals(&mut b);
     let out = match prim {
@@ -317,6 +337,7 @@ pub(crate) fn eval_interval_set_binary(
 }
 
 fn collect_interval_value(
+    families: &FamilyArena,
     val: &Value,
     prim: Prim,
     out: &mut Vec<(i64, i64)>,
@@ -337,6 +358,15 @@ fn collect_interval_value(
             }
             Ok(())
         }
+        Value::Lazy(fid) => match families.get(*fid) {
+            Some(LazyFamilyNode::Range(r)) => {
+                if let Some(iv) = range_to_closed_i64(r, prim)? {
+                    out.push(iv);
+                }
+                Ok(())
+            }
+            _ => Err(KernelError::TypeMismatch { prim }),
+        },
         _ => Err(KernelError::TypeMismatch { prim }),
     }
 }

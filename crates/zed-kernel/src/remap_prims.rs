@@ -4,15 +4,66 @@
 use std::collections::BTreeMap;
 
 use zed_hash::{FastHashMap, FastHashSet};
+use zed_intern::SymId;
 use zed_num::Int;
 
 use crate::coll_prims::take_n;
 use crate::error::KernelError;
-use crate::eval::{EvalBreak, EvalSession};
+use crate::eval::{EvalBreak, EvalOutcome, EvalSession, FrameResult, StepTarget};
 use crate::term::{ClassesMode, Prim};
 use crate::value::Value;
 
 impl EvalSession<'_, '_> {
+    /// Evaluates built-in collection/BiMap field projections (`m.inv`, `m.image`,
+    /// `m.keys`, `m.values`, `c.len`, `c.count`, `s.byte_len`, `c.is_empty`)
+    /// lowered as `Term::Field` (`PrimOp::RecordGet`).
+    pub(crate) fn eval_collection_field(
+        &mut self,
+        val: Value,
+        field: SymId,
+    ) -> Result<FrameResult, KernelError> {
+        let Some(name) = self.interner.and_then(|it| it.resolve(field)) else {
+            return Err(KernelError::MissingField(field));
+        };
+        let is_arr = matches!(val, Value::Tuple(_))
+            || matches!(val, Value::Lazy(fid) if self.families.pvec_root(fid).is_some());
+        let is_bs = self.extract_bytes_vec(&val).is_some();
+        let is_str = matches!(val, Value::Str(_));
+        let is_iset = matches!(val, Value::IntervalSet(_));
+        let is_fam = self.families.is_family_value(&val);
+        let is_empty_check = name == "is_empty";
+        let prim = match name {
+            "inv" | "inverse" if is_fam || is_arr => Prim::MapInverse,
+            "image" if is_fam || is_arr => Prim::MapImage,
+            "keys" if is_fam => Prim::MapKeys,
+            "values" if is_fam => Prim::MapValues,
+            "byte_len" if is_str => Prim::StrByteLen,
+            "interval_count" | "count" if is_iset => Prim::IntervalSetCount,
+            "count" if is_fam => Prim::Count,
+            "len" | "is_empty" => {
+                if is_arr {
+                    Prim::ArrayLen
+                } else if is_bs {
+                    Prim::BytesLen
+                } else if is_str {
+                    Prim::StrLen
+                } else if is_fam || is_iset {
+                    Prim::Count
+                } else {
+                    return Err(KernelError::MissingField(field));
+                }
+            }
+            _ => return Err(KernelError::MissingField(field)),
+        };
+        match self.eval_prim_dispatch(prim, vec![val])? {
+            EvalOutcome::Value(Value::Int(ref n)) if is_empty_check => Ok(FrameResult::Next(
+                StepTarget::Apply(Value::Bool(n.is_zero())),
+            )),
+            EvalOutcome::Value(v) => Ok(FrameResult::Next(StepTarget::Apply(v))),
+            dep @ EvalOutcome::UndefinedDep { .. } => Ok(FrameResult::Suspend(dep)),
+        }
+    }
+
     /// Evaluates `Prim::{MapInverse, MapImage, Classes, ArrayToFamily}`.
     pub(crate) fn eval_remap_prim(
         &mut self,
@@ -83,7 +134,7 @@ impl EvalSession<'_, '_> {
             let vk = self.normalize_key_if_lazy(v)?;
             img.insert(vk.clone(), vk);
         }
-        Ok(Value::Family(img))
+        Ok(self.make_pset(img))
     }
 
     fn eval_classes(&mut self, mode: ClassesMode, args: Vec<Value>) -> Result<Value, EvalBreak> {

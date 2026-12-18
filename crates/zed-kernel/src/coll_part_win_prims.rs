@@ -11,6 +11,7 @@ use zed_num::Int;
 
 use crate::error::KernelError;
 use crate::eval::{EvalBreak, EvalOutcome, EvalSession};
+use crate::family::LazyFamilyNode;
 use crate::term::Prim;
 use crate::value::{IntRange, Value};
 
@@ -58,6 +59,12 @@ pub(crate) enum CollKind {
     Bytes,
 }
 
+fn first_cpw_arg(rest: Vec<Value>) -> Result<Value, KernelError> {
+    rest.into_iter().next().ok_or(KernelError::TypeMismatch {
+        prim: Prim::CollPartWin,
+    })
+}
+
 impl EvalSession<'_, '_> {
     /// Evaluates [`Prim::CollPartWin`] (`[mode, recv, args...]`).
     pub(crate) fn eval_coll_part_win(
@@ -85,11 +92,7 @@ impl EvalSession<'_, '_> {
                 self.eval_cpw_where_map(mode == WHERE_MAP_2, recv, f, skip)
             }
             PARTITION_1 | PARTITION_2 => {
-                let p = rest
-                    .into_iter()
-                    .next()
-                    .ok_or(KernelError::TypeMismatch { prim })?;
-                self.eval_cpw_partition(mode == PARTITION_2, recv, p)
+                self.eval_cpw_partition(mode == PARTITION_2, recv, first_cpw_arg(rest)?)
             }
             PARTITION_MAP_1 | PARTITION_MAP_2 => {
                 let mut r = rest.into_iter();
@@ -97,32 +100,16 @@ impl EvalSession<'_, '_> {
                 self.eval_cpw_partition_map(mode == PARTITION_MAP_2, recv, f, r.collect())
             }
             TAKE_WHILE_1 | TAKE_WHILE_2 | DROP_WHILE_1 | DROP_WHILE_2 | SPAN_1 | SPAN_2 => {
-                let p = rest
-                    .into_iter()
-                    .next()
-                    .ok_or(KernelError::TypeMismatch { prim })?;
-                self.eval_cpw_while_span(mode, recv, p)
+                self.eval_cpw_while_span(mode, recv, first_cpw_arg(rest)?)
             }
             SPLIT_WHEN_1 | SPLIT_WHEN_2 => {
-                let p = rest
-                    .into_iter()
-                    .next()
-                    .ok_or(KernelError::TypeMismatch { prim })?;
-                self.eval_cpw_split_when(mode == SPLIT_WHEN_2, recv, p)
+                self.eval_cpw_split_when(mode == SPLIT_WHEN_2, recv, first_cpw_arg(rest)?)
             }
             SPLIT_BY_ELEM | SPLIT_BY_SUBSEQ => {
-                let sep = rest
-                    .into_iter()
-                    .next()
-                    .ok_or(KernelError::TypeMismatch { prim })?;
-                self.eval_cpw_split_by(mode == SPLIT_BY_SUBSEQ, recv, sep)
+                self.eval_cpw_split_by(mode == SPLIT_BY_SUBSEQ, recv, first_cpw_arg(rest)?)
             }
             STARTS_WITH | ENDS_WITH | CONTAINS_SUBSEQ | INDEX_OF_SUBSEQ => {
-                let sub = rest
-                    .into_iter()
-                    .next()
-                    .ok_or(KernelError::TypeMismatch { prim })?;
-                self.eval_cpw_subseq(mode, recv, sub)
+                self.eval_cpw_subseq(mode, recv, first_cpw_arg(rest)?)
             }
             IS_SORTED | IS_SORTED_BY_1 | IS_SORTED_BY_2 => {
                 self.eval_cpw_is_sorted(mode, recv, rest.into_iter().next())
@@ -144,7 +131,6 @@ impl EvalSession<'_, '_> {
     pub(crate) fn detect_coll_kind(&self, val: &Value) -> CollKind {
         match val {
             Value::Bytes(_) => CollKind::Bytes,
-            Value::Lazy(fid) if self.families.pbytes_root(*fid).is_some() => CollKind::Bytes,
             Value::Family(m) => {
                 if !m.is_empty() && m.values().all(|v| matches!(v, Value::Unit)) {
                     CollKind::Set
@@ -152,21 +138,31 @@ impl EvalSession<'_, '_> {
                     CollKind::Map
                 }
             }
-            Value::Lazy(fid)
-                if matches!(
-                    self.families.get(*fid),
-                    Some(crate::family::LazyFamilyNode::PMap { .. })
-                ) =>
-            {
-                let root = match self.families.get(*fid) {
-                    Some(crate::family::LazyFamilyNode::PMap { root }) => *root,
-                    _ => 0,
-                };
-                let entries = self.families.pmaps.to_entries(root);
-                if !entries.is_empty() && entries.iter().all(|(_, v)| matches!(v, Value::Unit)) {
-                    CollKind::Set
-                } else {
-                    CollKind::Map
+            Value::Lazy(fid) => {
+                if self.families.pbytes_root(*fid).is_some() {
+                    return CollKind::Bytes;
+                }
+                if self.families.is_pset(*fid) {
+                    return CollKind::Set;
+                }
+                match self.families.get(*fid) {
+                    Some(LazyFamilyNode::PMap { root }) => {
+                        let entries = self.families.pmaps.to_entries(*root);
+                        if !entries.is_empty()
+                            && entries.iter().all(|(_, v)| matches!(v, Value::Unit))
+                        {
+                            CollKind::Set
+                        } else {
+                            CollKind::Map
+                        }
+                    }
+                    Some(
+                        LazyFamilyNode::PVec { .. }
+                        | LazyFamilyNode::Range(_)
+                        | LazyFamilyNode::Gen { .. },
+                    )
+                    | None => CollKind::Array,
+                    _ => CollKind::Map,
                 }
             }
             _ => CollKind::Array,
@@ -175,20 +171,8 @@ impl EvalSession<'_, '_> {
 
     pub(crate) fn rebuild_coll(&mut self, kind: CollKind, kvs: Vec<(Value, Value)>) -> Value {
         match kind {
-            CollKind::Map => {
-                let mut m = BTreeMap::new();
-                for (k, v) in kvs {
-                    m.insert(k, v);
-                }
-                Value::Family(m)
-            }
-            CollKind::Set => {
-                let mut m = BTreeMap::new();
-                for (_, v) in kvs {
-                    m.insert(v, Value::Unit);
-                }
-                Value::Family(m)
-            }
+            CollKind::Map => Value::Family(kvs.into_iter().collect()),
+            CollKind::Set => self.make_pset(kvs.into_iter().map(|(_, v)| (v.clone(), v)).collect()),
             CollKind::Bytes => {
                 let bs: Vec<u8> = kvs
                     .into_iter()
@@ -214,10 +198,8 @@ impl EvalSession<'_, '_> {
                 .into_iter()
                 .enumerate()
                 .map(|(i, b)| {
-                    (
-                        Value::Int(Int::from(i64::try_from(i).unwrap_or(i64::MAX))),
-                        Value::Int(Int::from(i64::from(b))),
-                    )
+                    let k = Value::Int(Int::from(i64::try_from(i).unwrap_or(i64::MAX)));
+                    (k, Value::Int(Int::from(i64::from(b))))
                 })
                 .collect());
         }
@@ -364,10 +346,10 @@ impl EvalSession<'_, '_> {
         p: Value,
     ) -> Result<EvalOutcome, EvalBreak> {
         let two_arg = matches!(mode, TAKE_WHILE_2 | DROP_WHILE_2 | SPAN_2);
-        if let Value::Range(ref rng) = recv
+        if let Some(rng) = self.as_range_val(&recv)
             && rng.is_unbounded()
         {
-            return self.eval_open_range_while_span(mode, two_arg, rng.start.clone(), p);
+            return self.eval_open_range_while_span(mode, two_arg, rng.start, p);
         }
         let is_bytes = self.extract_bytes_vec(&recv).is_some();
         let entries = self.extract_cpw_kv(self.detect_coll_kind(&recv), "takeWhile", recv)?;

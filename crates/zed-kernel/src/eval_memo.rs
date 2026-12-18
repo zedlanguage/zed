@@ -8,7 +8,7 @@ use zed_hash::{Digest, Domain, FastHashMap, Hasher};
 use zed_intern::{Interner, SymId};
 
 use crate::eval::EvalSession;
-use crate::family::FamilyArena;
+use crate::family::{FamilyArena, LazyFamilyNode};
 use crate::fix_tx::value_contains_fix_pending;
 use crate::keypath_hash::try_value_digest;
 use crate::term::TermId;
@@ -17,6 +17,9 @@ use crate::value::Value;
 /// Distinct BLAKE3 tag for materialized `PVec` (`Array`/`Seq`) memo keys,
 /// preventing hash collisions with `Value::Tuple` (`tag = 8`).
 const MEMO_TAG_PVEC: u8 = 0x5F;
+/// Distinct BLAKE3 tag for persistent `Set` (`is_pset`) memo keys,
+/// preventing hash collisions with `Map` (`tag = 12`).
+const MEMO_TAG_PSET: u8 = 0x5A;
 
 /// Per-function `@memoized` registration table mapping each memoized function's
 /// closure body [`TermId`] to a unique dense function identifier.
@@ -77,7 +80,7 @@ enum MemoHashStep {
     FinishSeq { tag: u8, count: usize },
     FinishAtom { name: SymId, count: usize },
     FinishRecord { keys: Vec<SymId> },
-    FinishFamily { count: usize },
+    FinishFamily { tag: u8, count: usize },
 }
 
 fn is_memo_scalar(v: &Value) -> bool {
@@ -139,7 +142,27 @@ fn enter_memo_hash(
                 results.push(try_value_digest(&bytes, interner).ok()?);
                 return Some(());
             }
-            return None;
+            let tag = if families.is_pset(fid) {
+                MEMO_TAG_PSET
+            } else {
+                12
+            };
+            match families.get(fid)? {
+                LazyFamilyNode::PMap { root } => {
+                    push_family_pairs(tag, families.pmaps.to_entries(*root), work);
+                    return Some(());
+                }
+                LazyFamilyNode::Concrete { entries, .. } => {
+                    push_family_pairs(tag, entries.clone().into_iter().collect(), work);
+                    return Some(());
+                }
+                LazyFamilyNode::Range(r) => {
+                    let rng = Value::Range(r.clone());
+                    results.push(try_value_digest(&rng, interner).ok()?);
+                    return Some(());
+                }
+                _ => return None,
+            }
         }
         Value::Tuple(ref mut xs) => push_seq_hash(8, std::mem::take(xs), work),
         Value::KeyPath(ref mut xs) => push_seq_hash(10, std::mem::take(xs), work),
@@ -170,17 +193,22 @@ fn enter_memo_hash(
             }
         }
         Value::Family(ref mut m) => {
-            let map = std::mem::take(m);
-            work.push(MemoHashStep::FinishFamily { count: map.len() });
-            let pairs: Vec<(Value, Value)> = map.into_iter().collect();
-            for (k, v) in pairs.into_iter().rev() {
-                work.push(MemoHashStep::Enter(v));
-                work.push(MemoHashStep::Enter(k));
-            }
+            push_family_pairs(12, std::mem::take(m).into_iter().collect(), work);
         }
         leaf => results.push(try_value_digest(&leaf, interner).ok()?),
     }
     Some(())
+}
+
+fn push_family_pairs(tag: u8, pairs: Vec<(Value, Value)>, work: &mut Vec<MemoHashStep>) {
+    work.push(MemoHashStep::FinishFamily {
+        tag,
+        count: pairs.len(),
+    });
+    for (k, v) in pairs.into_iter().rev() {
+        work.push(MemoHashStep::Enter(v));
+        work.push(MemoHashStep::Enter(k));
+    }
 }
 
 fn push_seq_hash(tag: u8, elems: Vec<Value>, work: &mut Vec<MemoHashStep>) {
@@ -226,7 +254,7 @@ fn finish_memo_hash(
                 h.write_digest(d);
             }
         }
-        MemoHashStep::FinishFamily { count } => {
+        MemoHashStep::FinishFamily { tag, count } => {
             let start = results.len().checked_sub(count.checked_mul(2)?)?;
             let mut pairs: Vec<(Digest, Digest)> = Vec::with_capacity(count);
             let mut it = results.drain(start..);
@@ -235,7 +263,7 @@ fn finish_memo_hash(
             }
             drop(it);
             pairs.sort_unstable();
-            h.write_tag(12);
+            h.write_tag(tag);
             h.write_u64(pairs.len() as u64);
             for (kd, vd) in pairs {
                 h.write_digest(kd);
@@ -247,19 +275,29 @@ fn finish_memo_hash(
     Some(h.finish())
 }
 
+#[cfg(test)]
 fn value_contains_closure(root: &Value) -> bool {
-    let mut stack = vec![root];
+    value_contains_closure_in_arena(root, &FamilyArena::new())
+}
+
+fn value_contains_closure_in_arena(root: &Value, families: &FamilyArena) -> bool {
+    let mut stack: Vec<Value> = vec![root.clone()];
     while let Some(v) = stack.pop() {
-        match v {
+        match &v {
             Value::Closure(_) => return true,
             Value::Tuple(xs) | Value::KeyPath(xs) | Value::Atom { payload: xs, .. } => {
-                stack.extend(xs.iter());
+                stack.extend(xs.iter().cloned());
             }
-            Value::Record(fs) => stack.extend(fs.values()),
-            Value::Family(m) => {
-                for (k, val) in m {
-                    stack.push(k);
-                    stack.push(val);
+            Value::Record(fs) => stack.extend(fs.values().cloned()),
+            Value::Family(m) => stack.extend(m.keys().cloned().chain(m.values().cloned())),
+            Value::Lazy(fid) => {
+                if let Some(r) = families.pvec_root(*fid) {
+                    stack.extend(families.pvecs.to_vec(r));
+                } else if let Some(LazyFamilyNode::PMap { root: r }) = families.get(*fid) {
+                    for (k, val) in families.pmaps.to_entries(*r) {
+                        stack.push(k);
+                        stack.push(val);
+                    }
                 }
             }
             _ => {}
@@ -410,7 +448,7 @@ impl EvalSession<'_, '_> {
             || self.in_fix_discovery()
             || self.tx_journal_depth > 0
             || value_contains_fix_pending(val)
-            || value_contains_closure(val)
+            || value_contains_closure_in_arena(val, &self.families)
         {
             return;
         }

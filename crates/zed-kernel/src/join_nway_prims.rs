@@ -60,18 +60,24 @@ impl EvalSession<'_, '_> {
         if assert_equal {
             let first = &maps[0];
             for other in &maps[1..] {
-                if other.len() != first.len() || !first.keys().all(|k| other.contains_key(k)) {
+                if other.len() != first.len() || !first.keys().eq(other.keys()) {
                     return Ok(Value::atom(self.atoms.assert_empty));
                 }
             }
         }
+        let min_idx = maps
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, m)| m.len())
+            .map_or(0, |(idx, _)| idx);
         let mut out = BTreeMap::new();
-        for (k, v0) in &maps[0] {
+        for (k, v_min) in &maps[min_idx] {
             let mut row = Vec::with_capacity(maps.len());
-            row.push(v0.clone());
             let mut present_all = true;
-            for other in &maps[1..] {
-                if let Some(v) = other.get(k) {
+            for (idx, m) in maps.iter().enumerate() {
+                if idx == min_idx {
+                    row.push(v_min.clone());
+                } else if let Some(v) = m.get(k) {
                     row.push(v.clone());
                 } else {
                     present_all = false;

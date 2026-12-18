@@ -12,7 +12,7 @@ use crate::coll_seq_prims::{eval_array_prim, eval_bytes_prim, eval_range_slice};
 use crate::diff_eq::empty_range_summary_identity;
 use crate::error::KernelError;
 use crate::eval::{EvalBreak, EvalOutcome, EvalSession, break_to_outcome};
-use crate::family_discard::{check_slice_by_key_atoms, parse_key_slice_args};
+use crate::family_discard::{check_slice_by_key_atoms, expand_interval_set_elems, indexed_seq_kvs};
 use crate::reduce::fold_values_prim;
 use crate::term::{FoldPolicy, Prim};
 use crate::value::Value;
@@ -73,35 +73,20 @@ impl EvalSession<'_, '_> {
         op_name: &'static str,
         mut val: Value,
     ) -> Result<Vec<(Value, Value)>, EvalBreak> {
+        if let Some(bs) = self.extract_bytes_vec(&val) {
+            return Ok(indexed_seq_kvs(
+                bs.into_iter().map(|b| Value::Int(Int::from(b))).collect(),
+            ));
+        }
         match val {
-            Value::Tuple(ref mut elems) => Ok(std::mem::take(elems)
-                .into_iter()
-                .enumerate()
-                .map(|(i, v)| {
-                    (
-                        Value::Int(Int::from(i64::try_from(i).unwrap_or(i64::MAX))),
-                        v,
-                    )
-                })
-                .collect()),
+            Value::Tuple(ref mut elems) => Ok(indexed_seq_kvs(std::mem::take(elems))),
+            Value::IntervalSet(ref ivs) => Ok(indexed_seq_kvs(expand_interval_set_elems(ivs))),
             Value::Lazy(fid) if self.families.pvec_root(fid).is_some() => {
                 let root = self
                     .families
                     .pvec_root(fid)
                     .unwrap_or(crate::pseq::EMPTY_SEQ);
-                Ok(self
-                    .families
-                    .pvecs
-                    .to_vec(root)
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, v)| {
-                        (
-                            Value::Int(Int::from(i64::try_from(i).unwrap_or(i64::MAX))),
-                            v,
-                        )
-                    })
-                    .collect())
+                Ok(indexed_seq_kvs(self.families.pvecs.to_vec(root)))
             }
             other => {
                 let map = self.materialize_coll_entries(prim, op_name, other)?;
@@ -122,22 +107,12 @@ impl EvalSession<'_, '_> {
         op_name: &'static str,
         mut val: Value,
     ) -> Result<Vec<Value>, EvalBreak> {
+        if let Some(bs) = self.extract_bytes_vec(&val) {
+            return Ok(bs.into_iter().map(|b| Value::Int(Int::from(b))).collect());
+        }
         match val {
             Value::Tuple(ref mut elems) => Ok(std::mem::take(elems)),
-            Value::Bytes(ref bs) => Ok(bs.iter().map(|&b| Value::Int(Int::from(b))).collect()),
-            Value::Lazy(fid) if self.families.pbytes_root(fid).is_some() => {
-                let root = self
-                    .families
-                    .pbytes_root(fid)
-                    .unwrap_or(crate::pseq::EMPTY_SEQ);
-                Ok(self
-                    .families
-                    .pbytes
-                    .to_vec(root)
-                    .into_iter()
-                    .map(|b| Value::Int(Int::from(b)))
-                    .collect())
-            }
+            Value::IntervalSet(ref ivs) => Ok(expand_interval_set_elems(ivs)),
             Value::Lazy(fid) if self.families.pvec_root(fid).is_some() => {
                 let root = self
                     .families
@@ -175,41 +150,28 @@ impl EvalSession<'_, '_> {
         let [seq, a1, a2] = take_n::<3>(args, prim)?;
         if seq.is_atom() || a1.is_atom() || a2.is_atom() {
             let seq_ok = is_sliceable(&self.families, &seq);
-            let a1_ok = matches!(a1, Value::Int(_) | Value::Range(_));
+            let a1_ok = matches!(a1, Value::Int(_)) || self.as_range_val(&a1).is_some();
             let a2_ok = matches!(a2, Value::Int(_) | Value::Unit);
-            return propagate_args(
-                prim,
-                &[(&seq, seq_ok), (&a1, a1_ok), (&a2, a2_ok)],
-                self.atoms,
-            )
-            .map_err(EvalBreak::Err);
+            let checks = [(&seq, seq_ok), (&a1, a1_ok), (&a2, a2_ok)];
+            return propagate_args(prim, &checks, self.atoms).map_err(EvalBreak::Err);
         }
-        let (lo_val, hi_val) = resolve_positional_bounds(prim, a1, a2)?;
+        let a1_norm = self.as_range_val(&a1).map_or(a1, Value::Range);
+        let (lo_val, hi_val) = resolve_positional_bounds(prim, a1_norm, a2)?;
         if let Some(rng) = self.as_range_val(&seq) {
-            return eval_range_slice(vec![Value::Range(rng), lo_val, hi_val], self.atoms)
-                .map_err(EvalBreak::Err);
+            let r_args = vec![Value::Range(rng), lo_val, hi_val];
+            return eval_range_slice(&self.families, r_args, self.atoms).map_err(EvalBreak::Err);
         }
-        if matches!(seq, Value::Bytes(_))
-            || matches!(seq, Value::Lazy(fid) if self.families.pbytes_root(fid).is_some())
-        {
-            return eval_bytes_prim(
-                &mut self.families,
-                Prim::BytesSlice,
-                vec![seq, lo_val, hi_val],
-                self.atoms,
-            )
-            .map_err(EvalBreak::Err);
+        if self.extract_bytes_vec(&seq).is_some() {
+            let b_args = vec![seq, lo_val, hi_val];
+            return eval_bytes_prim(&mut self.families, Prim::BytesSlice, b_args, self.atoms)
+                .map_err(EvalBreak::Err);
         }
         if matches!(seq, Value::Tuple(_))
             || matches!(seq, Value::Lazy(fid) if self.families.pvec_root(fid).is_some())
         {
-            return eval_array_prim(
-                &mut self.families,
-                Prim::ArraySlice,
-                vec![seq, lo_val, hi_val],
-                self.atoms,
-            )
-            .map_err(EvalBreak::Err);
+            let a_args = vec![seq, lo_val, hi_val];
+            return eval_array_prim(&mut self.families, Prim::ArraySlice, a_args, self.atoms)
+                .map_err(EvalBreak::Err);
         }
         let elems = self.extract_ordered_elems(prim, "slice", seq)?;
         let (lo, hi) = clamp_range_bounds(&lo_val, &hi_val, elems.len(), prim)?;
@@ -230,16 +192,13 @@ impl EvalSession<'_, '_> {
         };
         if seq.is_atom() || a1.is_atom() || a2.is_atom() {
             let seq_ok = is_sliceable(&self.families, &seq);
-            let a1_ok = matches!(a1, Value::Int(_) | Value::Range(_));
+            let a1_ok = matches!(a1, Value::Int(_)) || self.as_range_val(&a1).is_some();
             let a2_ok = matches!(a2, Value::Int(_) | Value::Unit);
-            return propagate_args(
-                prim,
-                &[(&seq, seq_ok), (&a1, a1_ok), (&a2, a2_ok)],
-                self.atoms,
-            )
-            .map_err(EvalBreak::Err);
+            let checks = [(&seq, seq_ok), (&a1, a1_ok), (&a2, a2_ok)];
+            return propagate_args(prim, &checks, self.atoms).map_err(EvalBreak::Err);
         }
-        let (lo_val, hi_val) = resolve_positional_bounds(prim, a1, a2)?;
+        let a1_norm = self.as_range_val(&a1).map_or(a1, Value::Range);
+        let (lo_val, hi_val) = resolve_positional_bounds(prim, a1_norm, a2)?;
         let elems = self.extract_ordered_elems(prim, "rangeSummary", seq)?;
         let (lo, hi) = clamp_range_bounds(&lo_val, &hi_val, elems.len(), prim)?;
         let slice = elems[lo..hi].to_vec();
@@ -313,45 +272,30 @@ impl EvalSession<'_, '_> {
                 if key.is_atom() {
                     return Ok(EvalOutcome::Value(key));
                 }
-                let key = self.normalize_key_if_lazy(key)?;
-                keyed.push((key, elem));
+                keyed.push((self.normalize_key_if_lazy(key)?, elem));
             }
         } else {
             for (_, elem) in entries {
-                let key = self.normalize_key_if_lazy(elem.clone())?;
-                keyed.push((key, elem));
+                keyed.push((self.normalize_key_if_lazy(elem.clone())?, elem));
             }
         }
         keyed.sort_by(|(ka, _), (kb, _)| {
             let ord = self.cmp_keys(ka, kb);
             if desc { ord.reverse() } else { ord }
         });
-        let out = keyed.into_iter().map(|(_, e)| e).collect();
-        Ok(EvalOutcome::Value(self.make_pvec(out)))
+        Ok(EvalOutcome::Value(
+            self.make_pvec(keyed.into_iter().map(|(_, e)| e).collect()),
+        ))
     }
 
-    fn eval_seq_reverse_only(&mut self, prim: Prim, mut coll: Value) -> Result<Value, EvalBreak> {
-        match coll {
-            Value::Bytes(ref mut bs) => {
-                let mut out = std::mem::take(bs);
-                out.reverse();
-                Ok(Value::Bytes(out))
-            }
-            Value::Lazy(fid) if self.families.pbytes_root(fid).is_some() => {
-                let root = self
-                    .families
-                    .pbytes_root(fid)
-                    .unwrap_or(crate::pseq::EMPTY_SEQ);
-                let mut bs = self.families.pbytes.to_vec(root);
-                bs.reverse();
-                Ok(Value::Bytes(bs))
-            }
-            other => {
-                let mut elems = self.extract_ordered_elems(prim, "reverse", other)?;
-                elems.reverse();
-                Ok(self.make_pvec(elems))
-            }
+    fn eval_seq_reverse_only(&mut self, prim: Prim, coll: Value) -> Result<Value, EvalBreak> {
+        if let Some(mut bs) = self.extract_bytes_vec(&coll) {
+            bs.reverse();
+            return Ok(Value::Bytes(bs));
         }
+        let mut elems = self.extract_ordered_elems(prim, "reverse", coll)?;
+        elems.reverse();
+        Ok(self.make_pvec(elems))
     }
 
     fn eval_seq_chunk_by(&mut self, args: Vec<Value>) -> Result<EvalOutcome, EvalBreak> {
@@ -359,16 +303,13 @@ impl EvalSession<'_, '_> {
         let [coll, key_fn] = take_n::<2>(args, prim)?;
         if coll.is_atom() || key_fn.is_atom() {
             let coll_ok = is_ordered_coll(&self.families, &coll);
-            return propagate_args(
-                prim,
-                &[
-                    (&coll, coll_ok),
-                    (&key_fn, matches!(key_fn, Value::Closure(_))),
-                ],
-                self.atoms,
-            )
-            .map(EvalOutcome::Value)
-            .map_err(EvalBreak::Err);
+            let pairs = [
+                (&coll, coll_ok),
+                (&key_fn, matches!(key_fn, Value::Closure(_))),
+            ];
+            return propagate_args(prim, &pairs, self.atoms)
+                .map(EvalOutcome::Value)
+                .map_err(EvalBreak::Err);
         }
         let entries = self.extract_ordered_kv(prim, "chunkBy", coll)?;
         let two_arg = matches!(key_fn, Value::Closure(ref c) if c.params.len() == 2);
@@ -395,8 +336,7 @@ impl EvalSession<'_, '_> {
                 cur_run.push(elem);
             } else {
                 if !cur_run.is_empty() {
-                    let run = std::mem::take(&mut cur_run);
-                    chunks.push(self.make_pvec(run));
+                    chunks.push(self.make_pvec(std::mem::take(&mut cur_run)));
                 }
                 cur_key = Some(key);
                 cur_run.push(elem);
@@ -434,7 +374,7 @@ impl EvalSession<'_, '_> {
         let kf_id_proj = (flags & SLICE_KEY_FLAG_KEY_PROJ_IDENTITY) != 0;
         let desc = (flags & SLICE_KEY_FLAG_DESC) != 0;
         let (mut bounds, key_fn) =
-            parse_key_slice_args(rest, has_kf, is_range, inc_hi, desc, prim)?;
+            self.parse_key_slice_args(rest, has_kf, is_range, inc_hi, desc, prim)?;
         bounds.lo = self.normalize_key_if_lazy(bounds.lo)?;
         if let Some(hi) = bounds.hi.take() {
             bounds.hi = Some(self.normalize_key_if_lazy(hi)?);
@@ -478,14 +418,20 @@ use crate::scan_prims::{clamp_range_bounds, resolve_positional_bounds};
 fn is_sliceable(families: &crate::family::FamilyArena, val: &Value) -> bool {
     matches!(
         val,
-        Value::Tuple(_) | Value::Bytes(_) | Value::Range(_) | Value::Family(_)
+        Value::Tuple(_)
+            | Value::Bytes(_)
+            | Value::Range(_)
+            | Value::IntervalSet(_)
+            | Value::Family(_)
     ) || matches!(val, Value::Lazy(fid) if families.get(*fid).is_some())
 }
 
 fn is_ordered_coll(families: &crate::family::FamilyArena, val: &Value) -> bool {
-    matches!(val, Value::Tuple(_) | Value::Range(_) | Value::Family(_))
-        || matches!(
-            val,
-            Value::Lazy(fid) if families.get(*fid).is_some() && families.pbytes_root(*fid).is_none()
-        )
+    matches!(
+        val,
+        Value::Tuple(_) | Value::Range(_) | Value::IntervalSet(_) | Value::Family(_)
+    ) || matches!(
+        val,
+        Value::Lazy(fid) if families.get(*fid).is_some() && families.pbytes_root(*fid).is_none()
+    )
 }

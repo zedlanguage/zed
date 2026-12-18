@@ -5,7 +5,7 @@ use zed_num::Int;
 
 use crate::coll_prims::{propagate_args, take_n};
 use crate::error::{BuiltinAtoms, KernelError};
-use crate::family::FamilyArena;
+use crate::family::{FamilyArena, LazyFamilyNode};
 use crate::term::Prim;
 use crate::value::{IntRange, Value, merge_failure_atoms};
 
@@ -22,6 +22,17 @@ fn is_bytes_val(families: &FamilyArena, val: &Value) -> bool {
         Value::Bytes(_) => true,
         Value::Lazy(fid) => families.pbytes_root(*fid).is_some(),
         _ => false,
+    }
+}
+
+fn as_range_ref<'a>(families: &'a FamilyArena, val: &'a Value) -> Option<&'a IntRange> {
+    match val {
+        Value::Range(r) => Some(r),
+        Value::Lazy(fid) => match families.get(*fid) {
+            Some(LazyFamilyNode::Range(r)) => Some(r),
+            _ => None,
+        },
+        _ => None,
     }
 }
 
@@ -305,20 +316,24 @@ fn eval_bytes_slice(
     Ok(Value::Lazy(families.alloc_pbytes(sliced)))
 }
 
-pub(crate) fn eval_range_get(args: Vec<Value>, atoms: BuiltinAtoms) -> Result<Value, KernelError> {
+pub(crate) fn eval_range_get(
+    families: &FamilyArena,
+    args: Vec<Value>,
+    atoms: BuiltinAtoms,
+) -> Result<Value, KernelError> {
     let prim = Prim::RangeGet;
     let [rng, idx] = take_n::<2>(args, prim)?;
     if rng.is_atom() || idx.is_atom() {
         return propagate_args(
             prim,
             &[
-                (&rng, matches!(rng, Value::Range(_))),
+                (&rng, as_range_ref(families, &rng).is_some()),
                 (&idx, matches!(idx, Value::Int(_))),
             ],
             atoms,
         );
     }
-    let (Value::Range(r), Value::Int(i)) = (&rng, &idx) else {
+    let (Some(r), Value::Int(i)) = (as_range_ref(families, &rng), &idx) else {
         return Err(KernelError::TypeMismatch { prim });
     };
     if i.is_negative() {
@@ -333,6 +348,7 @@ pub(crate) fn eval_range_get(args: Vec<Value>, atoms: BuiltinAtoms) -> Result<Va
 }
 
 pub(crate) fn eval_range_contains(
+    families: &FamilyArena,
     args: Vec<Value>,
     atoms: BuiltinAtoms,
 ) -> Result<Value, KernelError> {
@@ -342,19 +358,20 @@ pub(crate) fn eval_range_contains(
         return propagate_args(
             prim,
             &[
-                (&rng, matches!(rng, Value::Range(_))),
+                (&rng, as_range_ref(families, &rng).is_some()),
                 (&key, matches!(key, Value::Int(_))),
             ],
             atoms,
         );
     }
-    let (Value::Range(r), Value::Int(k)) = (&rng, &key) else {
+    let (Some(r), Value::Int(k)) = (as_range_ref(families, &rng), &key) else {
         return Err(KernelError::TypeMismatch { prim });
     };
     Ok(Value::Bool(r.contains_int(k)))
 }
 
 pub(crate) fn eval_range_slice(
+    families: &FamilyArena,
     args: Vec<Value>,
     atoms: BuiltinAtoms,
 ) -> Result<Value, KernelError> {
@@ -364,13 +381,14 @@ pub(crate) fn eval_range_slice(
         return propagate_slice_atoms(
             prim,
             &rng,
-            matches!(rng, Value::Range(_)),
+            as_range_ref(families, &rng).is_some(),
             &start,
             &end,
             atoms,
         );
     }
-    let (Value::Range(r), Value::Int(s), Value::Int(e)) = (&rng, &start, &end) else {
+    let (Some(r), Value::Int(s), Value::Int(e)) = (as_range_ref(families, &rng), &start, &end)
+    else {
         return Err(KernelError::TypeMismatch { prim });
     };
     let zero = Int::zero();

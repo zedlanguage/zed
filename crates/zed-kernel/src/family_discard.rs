@@ -7,19 +7,23 @@ use std::collections::BTreeMap;
 use zed_intern::SymId;
 use zed_num::Int;
 
+use crate::analysis::free_vars_memoized;
 use crate::coll_prims::take_n;
 use crate::diff_eq::{KeySliceBounds, SliceStop};
 use crate::error::KernelError;
 use crate::eval::{EvalBreak, EvalOutcome, EvalSession};
 use crate::family::{DiscardDecision, LazyFamilyNode};
 use crate::family_demand::gen_key_to_frame_index;
+use crate::family_ops::term_observes_keypath;
+pub(crate) use crate::family_ops::{
+    check_slice_by_key_atoms, decision_to_value, expand_interval_set_elems, indexed_seq_kvs,
+};
 use crate::port::PureRegionKind;
 use crate::term::{DiscardMode, Prim, TermId};
-use crate::value::{FamilyId, IntRange, Value, merge_failure_atoms};
+use crate::value::{FamilyId, IntRange, Value};
 
 struct DiscardSubFrame {
     iter: std::collections::btree_map::IntoIter<Value, Value>,
-    prefix: Vec<Value>,
     out: BTreeMap<Value, Value>,
 }
 
@@ -51,6 +55,24 @@ impl RangeBoundPred<'_> {
 }
 
 impl EvalSession<'_, '_> {
+    fn pred_var_usage(&mut self, pred: TermId, key_var: SymId, val_var: SymId) -> (bool, bool) {
+        let fvs = free_vars_memoized(self.arena, pred, &mut self.intrinsic_fv_cache);
+        (fvs.contains(&key_var), fvs.contains(&val_var))
+    }
+
+    fn extract_discard_child(
+        &mut self,
+        val: Value,
+    ) -> Result<Result<BTreeMap<Value, Value>, Value>, EvalBreak> {
+        match val.into_family() {
+            Ok(map) => Ok(Ok(map)),
+            Err(other) => match self.families.ensure_family_id(other.clone()) {
+                Some(fid) => self.materialize_family_id(fid).map(Ok),
+                None => Ok(Err(other)),
+            },
+        }
+    }
+
     #[expect(
         clippy::too_many_arguments,
         reason = "explicit copyable fields avoid cloning the LazyFamilyNode captures or caches"
@@ -65,13 +87,15 @@ impl EvalSession<'_, '_> {
         pred: TermId,
         mode: DiscardMode,
     ) -> Result<DiscardDecision, EvalBreak> {
-        let res = self.eval_entry_body(
-            PureRegionKind::Discard,
-            cap_fid,
-            key,
-            &[(key_var, key.clone()), (val_var, src_val.clone())],
-            pred,
-        )?;
+        let (uses_key, uses_val) = self.pred_var_usage(pred, key_var, val_var);
+        let mut binds = Vec::with_capacity(2);
+        if uses_key {
+            binds.push((key_var, key.clone()));
+        }
+        if uses_val {
+            binds.push((val_var, src_val.clone()));
+        }
+        let res = self.eval_entry_body(PureRegionKind::Discard, cap_fid, key, &binds, pred)?;
         match res {
             Value::Bool(false) => Ok(DiscardDecision::Drop),
             Value::Atom { name, .. } if name == self.atoms.boundary => {
@@ -79,12 +103,12 @@ impl EvalSession<'_, '_> {
             }
             Value::Bool(true) => {
                 if mode == DiscardMode::TopDown
-                    && let Some(sub_id) = self.families.ensure_family_id(src_val.clone())
+                    && let Ok(entries) = self.extract_discard_child(src_val.clone())?
                 {
                     let filtered = self.discard_top_down_subtree(
                         cap_fid,
                         vec![key.clone()],
-                        sub_id,
+                        entries,
                         key_var,
                         val_var,
                         pred,
@@ -102,58 +126,69 @@ impl EvalSession<'_, '_> {
     fn discard_top_down_subtree(
         &mut self,
         cap_fid: FamilyId,
-        prefix: Vec<Value>,
-        sub_id: FamilyId,
+        mut path: Vec<Value>,
+        entries: BTreeMap<Value, Value>,
         key_var: SymId,
         val_var: SymId,
         pred: TermId,
     ) -> Result<BTreeMap<Value, Value>, EvalBreak> {
-        let entries = self.materialize_family_id(sub_id)?;
+        let (uses_key, uses_val) = self.pred_var_usage(pred, key_var, val_var);
+        let build_kp = uses_key || term_observes_keypath(self.arena, pred);
         let mut parents: Vec<(Value, DiscardSubFrame)> = Vec::new();
         let mut cur = DiscardSubFrame {
             iter: entries.into_iter(),
-            prefix,
             out: BTreeMap::new(),
         };
+        let mut binds = Vec::with_capacity(2);
         loop {
             let Some((k, v)) = cur.iter.next() else {
                 let done = cur.out;
                 let Some((pk, mut parent)) = parents.pop() else {
                     return Ok(done);
                 };
+                path.pop();
                 parent.out.insert(pk, Value::Family(done));
                 cur = parent;
                 continue;
             };
-            let mut full_path = cur.prefix.clone();
-            full_path.push(k.clone());
-            let kp_val = Value::Tuple(full_path.clone());
-            let res = self.eval_entry_body(
-                PureRegionKind::Discard,
-                cap_fid,
-                &kp_val,
-                &[(key_var, kp_val.clone()), (val_var, v.clone())],
-                pred,
-            )?;
+            path.push(k.clone());
+            let kp_val = if build_kp {
+                Value::Tuple(path.clone())
+            } else {
+                Value::Unit
+            };
+            binds.clear();
+            if uses_key {
+                binds.push((key_var, kp_val.clone()));
+            }
+            if uses_val {
+                binds.push((val_var, v.clone()));
+            }
+            let res =
+                self.eval_entry_body(PureRegionKind::Discard, cap_fid, &kp_val, &binds, pred)?;
             match res {
-                Value::Bool(false) => {}
+                Value::Bool(false) => {
+                    path.pop();
+                }
                 Value::Atom { name, .. } if name == self.atoms.boundary => {
+                    path.pop();
                     cur.out.insert(k.clone(), k);
                 }
-                Value::Bool(true) => {
-                    if let Some(child_id) = self.families.ensure_family_id(v.clone()) {
-                        let child_entries = self.materialize_family_id(child_id)?;
+                Value::Bool(true) => match self.extract_discard_child(v)? {
+                    Ok(child_entries) => {
                         parents.push((k, cur));
                         cur = DiscardSubFrame {
                             iter: child_entries.into_iter(),
-                            prefix: full_path,
                             out: BTreeMap::new(),
                         };
-                    } else {
-                        cur.out.insert(k, v);
                     }
-                }
+                    Err(leaf) => {
+                        path.pop();
+                        cur.out.insert(k, leaf);
+                    }
+                },
                 Value::Atom { .. } => {
+                    path.pop();
                     cur.out.insert(k, res);
                 }
                 _ => return Err(KernelError::InvalidSelector.into()),
@@ -194,10 +229,9 @@ impl EvalSession<'_, '_> {
         let Some(target_idx) = gen_key_to_frame_index(key) else {
             return Ok(Value::atom(self.atoms.out_of_bounds));
         };
-        match self.ensure_gen_frame(fid, target_idx)? {
-            Some(v) => Ok(v),
-            None => Ok(Value::atom(self.atoms.out_of_bounds)),
-        }
+        Ok(self
+            .ensure_gen_frame(fid, target_idx)?
+            .unwrap_or_else(|| Value::atom(self.atoms.out_of_bounds)))
     }
 
     /// Evaluates an entry body while borrowing `cap_fid`'s captured environment
@@ -235,69 +269,49 @@ impl EvalSession<'_, '_> {
             }
         }
     }
-}
 
-pub(crate) fn decision_to_value(dec: &DiscardDecision, not_found: SymId) -> Value {
-    match dec {
-        DiscardDecision::Drop => Value::atom(not_found),
-        DiscardDecision::Keep(v) | DiscardDecision::Boundary(v) => v.clone(),
-    }
-}
-
-pub(crate) fn check_slice_by_key_atoms(
-    coll: &Value,
-    rest: &[Value],
-    atoms: crate::error::BuiltinAtoms,
-) -> Option<Value> {
-    let mut found: Vec<Value> = rest.iter().filter(|v| v.is_atom()).cloned().collect();
-    if coll.is_atom() {
-        found.insert(0, coll.clone());
-    }
-    (!found.is_empty()).then(|| merge_failure_atoms(found, atoms))
-}
-
-pub(crate) fn parse_key_slice_args(
-    mut rest: Vec<Value>,
-    has_key_fn: bool,
-    is_range: bool,
-    inclusive_hi: bool,
-    desc: bool,
-    prim: Prim,
-) -> Result<(KeySliceBounds, Option<Value>), KernelError> {
-    let key_fn = if has_key_fn {
-        Some(rest.pop().ok_or(KernelError::TypeMismatch { prim })?)
-    } else {
-        None
-    };
-    if is_range {
-        let [rng] = take_n::<1>(rest, prim)?;
-        let Value::Range(ref r) = rng else {
-            return Err(KernelError::TypeMismatch { prim });
+    pub(crate) fn parse_key_slice_args(
+        &self,
+        mut rest: Vec<Value>,
+        has_key_fn: bool,
+        is_range: bool,
+        inclusive_hi: bool,
+        desc: bool,
+        prim: Prim,
+    ) -> Result<(KeySliceBounds, Option<Value>), KernelError> {
+        let key_fn = if has_key_fn {
+            Some(rest.pop().ok_or(KernelError::TypeMismatch { prim })?)
+        } else {
+            None
         };
-        Ok((
-            KeySliceBounds {
-                lo: Value::Int(r.start.clone()),
-                hi: r.end.clone().map(Value::Int),
-                inclusive_hi: r.inclusive,
-                desc,
-            },
-            key_fn,
-        ))
-    } else {
-        let [lo, hi] = take_n::<2>(rest, prim)?;
-        Ok((
-            KeySliceBounds {
-                lo,
-                hi: Some(hi),
-                inclusive_hi,
-                desc,
-            },
-            key_fn,
-        ))
+        if is_range {
+            let [rng] = take_n::<1>(rest, prim)?;
+            let Some(r) = self.as_range_val(&rng) else {
+                return Err(KernelError::TypeMismatch { prim });
+            };
+            Ok((
+                KeySliceBounds {
+                    lo: Value::Int(r.start),
+                    hi: r.end.map(Value::Int),
+                    inclusive_hi: r.inclusive,
+                    desc,
+                },
+                key_fn,
+            ))
+        } else {
+            let [lo, hi] = take_n::<2>(rest, prim)?;
+            Ok((
+                KeySliceBounds {
+                    lo,
+                    hi: Some(hi),
+                    inclusive_hi,
+                    desc,
+                },
+                key_fn,
+            ))
+        }
     }
-}
 
-impl EvalSession<'_, '_> {
     pub(crate) fn as_range_val(&self, coll: &Value) -> Option<IntRange> {
         match coll {
             Value::Range(r) => Some(r.clone()),
@@ -326,10 +340,8 @@ impl EvalSession<'_, '_> {
                 .get(root, idx)
                 .cloned()
                 .unwrap_or(Value::Unit);
-            (
-                Value::Int(Int::from(i64::try_from(idx).unwrap_or(i64::MAX))),
-                v,
-            )
+            let k = Value::Int(Int::from(i64::try_from(idx).unwrap_or(i64::MAX)));
+            (k, v)
         });
         match res {
             Ok((s, e)) => {
@@ -392,46 +404,29 @@ impl EvalSession<'_, '_> {
     ) -> Result<(Int, Int), SliceStop> {
         let two_arg = matches!(key_fn, Some(Value::Closure(c)) if c.params.len() == 2);
         let (s, e) = if !bounds.desc {
-            let s = self.bsearch_range_part(
-                start,
-                end_excl,
-                key_fn,
-                two_arg,
-                RangeBoundPred::AscLo(&bounds.lo),
-            )?;
+            let p_lo = RangeBoundPred::AscLo(&bounds.lo);
+            let s = self.bsearch_range_part(start, end_excl, key_fn, two_arg, p_lo)?;
             let e = match &bounds.hi {
                 None => end_excl.clone(),
-                Some(hi) => self.bsearch_range_part(
-                    start,
-                    end_excl,
-                    key_fn,
-                    two_arg,
-                    RangeBoundPred::AscHi(hi, bounds.inclusive_hi),
-                )?,
+                Some(hi) => {
+                    let p_hi = RangeBoundPred::AscHi(hi, bounds.inclusive_hi);
+                    self.bsearch_range_part(start, end_excl, key_fn, two_arg, p_hi)?
+                }
             };
             (s, e)
         } else {
             let s = match &bounds.hi {
                 None => start.clone(),
-                Some(hi) => self.bsearch_range_part(
-                    start,
-                    end_excl,
-                    key_fn,
-                    two_arg,
-                    RangeBoundPred::DescHi(hi, bounds.inclusive_hi),
-                )?,
+                Some(hi) => {
+                    let p_hi = RangeBoundPred::DescHi(hi, bounds.inclusive_hi);
+                    self.bsearch_range_part(start, end_excl, key_fn, two_arg, p_hi)?
+                }
             };
-            let e = self.bsearch_range_part(
-                start,
-                end_excl,
-                key_fn,
-                two_arg,
-                RangeBoundPred::DescLo(&bounds.lo),
-            )?;
+            let p_lo = RangeBoundPred::DescLo(&bounds.lo);
+            let e = self.bsearch_range_part(start, end_excl, key_fn, two_arg, p_lo)?;
             (s, e)
         };
-        let e = if e < s { s.clone() } else { e };
-        Ok((s, e))
+        Ok((s.clone(), if e < s { s } else { e }))
     }
 
     fn bsearch_range_part(
@@ -442,8 +437,7 @@ impl EvalSession<'_, '_> {
         two_arg: bool,
         pred: RangeBoundPred<'_>,
     ) -> Result<Int, SliceStop> {
-        let one = Int::one();
-        let two = Int::from(2i64);
+        let (one, two) = (Int::one(), Int::from(2i64));
         let (mut lo, mut hi) = (start.clone(), end_excl.clone());
         while lo < hi {
             let Ok(half) = hi.sub(&lo).div_floor(&two) else {

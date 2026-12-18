@@ -226,8 +226,7 @@ impl EvalSession<'_, '_> {
         if outputs.len() == 1 {
             let sym = outputs[0];
             let v = self
-                .env
-                .get(&sym)
+                .lookup_var_ref(sym)
                 .cloned()
                 .ok_or(KernelError::UnboundVar(sym))?;
             return Ok(StepTarget::Apply(v));
@@ -235,8 +234,7 @@ impl EvalSession<'_, '_> {
         let mut vals = Vec::with_capacity(outputs.len());
         for &sym in outputs {
             let v = self
-                .env
-                .get(&sym)
+                .lookup_var_ref(sym)
                 .cloned()
                 .ok_or(KernelError::UnboundVar(sym))?;
             vals.push(v);

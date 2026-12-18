@@ -154,6 +154,21 @@ impl EvalSession<'_, '_> {
         if coll.is_atom() {
             return Ok(coll);
         }
+        if let Some(r) = self.as_range_val(&coll) {
+            if r.is_unbounded() {
+                return Ok(Value::atom(self.atoms.invalid));
+            }
+            let Some(last) = r.last() else {
+                return Ok(Value::Tuple(Vec::new()));
+            };
+            let (Some(start), Some(stop)) = (r.start.to_i64(), last.to_i64()) else {
+                return Ok(Value::atom(self.atoms.invalid));
+            };
+            let paths = (start..=stop)
+                .map(|k| Value::Str(format!("[{k}]")))
+                .collect();
+            return Ok(Value::Tuple(paths));
+        }
         let paths = match &coll {
             Value::Tuple(elems) => (0..elems.len())
                 .map(|i| Value::Str(format!("[{i}]")))
@@ -165,20 +180,6 @@ impl EvalSession<'_, '_> {
                     .unwrap_or(crate::pseq::EMPTY_SEQ);
                 let len = self.families.pvecs.len(root);
                 (0..len).map(|i| Value::Str(format!("[{i}]"))).collect()
-            }
-            Value::Range(r) => {
-                if r.is_unbounded() {
-                    return Ok(Value::atom(self.atoms.invalid));
-                }
-                let Some(last) = r.last() else {
-                    return Ok(Value::Tuple(Vec::new()));
-                };
-                let (Some(start), Some(stop)) = (r.start.to_i64(), last.to_i64()) else {
-                    return Ok(Value::atom(self.atoms.invalid));
-                };
-                (start..=stop)
-                    .map(|k| Value::Str(format!("[{k}]")))
-                    .collect()
             }
             _ => {
                 let mut mat = self.materialize_value(coll)?;
@@ -200,30 +201,33 @@ impl EvalSession<'_, '_> {
         &self,
         root: std::collections::BTreeMap<Value, Value>,
     ) -> Vec<Value> {
+        if root.is_empty() {
+            return Vec::new();
+        }
         let fallback = Interner::new();
         let it = self.interner.unwrap_or(&fallback);
         let mut out = Vec::new();
-        type NestedEntry = (Vec<Value>, Option<std::collections::BTreeMap<Value, Value>>);
-        let mut stack: Vec<NestedEntry> = vec![(Vec::new(), Some(root))];
-        while let Some((prefix, maybe_map)) = stack.pop() {
-            let Some(map) = maybe_map else {
-                out.push(Value::Str(format_val_path(&prefix, it)));
+        let mut path: Vec<Value> = Vec::new();
+        let mut stack: Vec<std::vec::IntoIter<(Value, Value)>> =
+            vec![self.ordered_map_entries(root).into_iter()];
+        while let Some(iter) = stack.last_mut() {
+            let Some((k, v)) = iter.next() else {
+                stack.pop();
+                path.pop();
                 continue;
             };
-            if map.is_empty() {
-                if !prefix.is_empty() {
-                    out.push(Value::Str(format_val_path(&prefix, it)));
+            path.push(k);
+            match v.into_family() {
+                Ok(inner) if inner.is_empty() => {
+                    out.push(Value::Str(format_val_path(&path, it)));
+                    path.pop();
                 }
-                continue;
-            }
-            let ordered = self.ordered_map_entries(map);
-            for (k, mut v) in ordered.into_iter().rev() {
-                let mut next = Vec::with_capacity(prefix.len() + 1);
-                next.extend(prefix.iter().cloned());
-                next.push(k);
-                match &mut v {
-                    Value::Family(inner) => stack.push((next, Some(std::mem::take(inner)))),
-                    _ => stack.push((next, None)),
+                Ok(inner) => {
+                    stack.push(self.ordered_map_entries(inner).into_iter());
+                }
+                Err(_) => {
+                    out.push(Value::Str(format_val_path(&path, it)));
+                    path.pop();
                 }
             }
         }

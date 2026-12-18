@@ -32,6 +32,13 @@ impl EvalSession<'_, '_> {
         Value::Lazy(self.families.alloc_pvec(root))
     }
 
+    /// Wraps `map` (`{ e -> e }`) in an arena-backed persistent set (`alloc_pset`)
+    /// so `Set` remains distinct from `Map` during dynamic type tests and `whereMap`.
+    pub(crate) fn make_pset(&mut self, map: BTreeMap<Value, Value>) -> Value {
+        let root = self.families.pmaps.build_from_btree(&map);
+        Value::Lazy(self.families.alloc_pset(root))
+    }
+
     /// Materializes any nested lazy containers in a lookup/sort key in `O(1)`
     /// fast path for scalar keys so structurally equal keys compare identically.
     pub(crate) fn normalize_key_if_lazy(&mut self, key: Value) -> Result<Value, EvalBreak> {
@@ -75,11 +82,11 @@ impl EvalSession<'_, '_> {
                 | (
                     Some(LazyFamilyNode::PBytes { root: a }),
                     Some(LazyFamilyNode::PBytes { root: b }),
-                )
-                | (
+                ) => a == b,
+                (
                     Some(LazyFamilyNode::PMap { root: a }),
                     Some(LazyFamilyNode::PMap { root: b }),
-                ) => a == b,
+                ) => a == b && self.families.is_pset(fa) == self.families.is_pset(fb),
                 _ => false,
             }
     }

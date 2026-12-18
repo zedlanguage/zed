@@ -228,7 +228,7 @@ impl EvalSession<'_, '_> {
 
     /// Invokes a closure directly from collection/family/fold helpers (`order`,
     /// `chunkBy`, `scan`, `join`, `discard`) with full `@fuel(n)` scope entry,
-    /// re-entry accounting, and Option-Y `current_scc` isolation (`R4-R7-U5`).
+    /// re-entry accounting, `@memoized` lookup/store, and `current_scc` isolation.
     pub(crate) fn apply_closure_with_fuel(
         &mut self,
         callee: Value,
@@ -246,6 +246,12 @@ impl EvalSession<'_, '_> {
                 got: args.len(),
             });
         }
+        let memo_miss =
+            match self.lookup_memo_call_with_captures(closure.body, &closure.captures, &args) {
+                MemoLookup::Hit(cached) => return Ok(EvalOutcome::Value(cached)),
+                MemoLookup::Miss { fn_id, key_digest } => Some((fn_id, key_digest)),
+                MemoLookup::NotMemoized | MemoLookup::Skip => None,
+            };
         let prev_scc = self.swap_fuel_scc(None);
         let mut dummy_frames = Vec::new();
         let boundary = match self.check_func_fuel_on_call(closure.body, &mut dummy_frames) {
@@ -268,6 +274,9 @@ impl EvalSession<'_, '_> {
         let outcome = self.eval_term_internal(closure.body);
         self.active_cap_fids.pop();
         self.env = saved;
+        if let (Some((fn_id, key_digest)), Ok(EvalOutcome::Value(val))) = (memo_miss, &outcome) {
+            self.store_memo_result(fn_id, key_digest, val);
+        }
         if let Some(Frame::FuelBoundary(b)) = boundary {
             self.exit_fuel_boundary(b);
         }

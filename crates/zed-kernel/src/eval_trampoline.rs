@@ -5,16 +5,18 @@
 use std::collections::BTreeMap;
 
 use zed_intern::SymId;
+use zed_num::Int;
 
 use crate::error::KernelError;
 use crate::eval::{EvalBreak, EvalSession, FrameResult, StepTarget, break_to_frame_result};
 use crate::eval_frames::Frame;
+use crate::family::LazyFamilyNode;
 use crate::family_prims::propagate_two_atoms;
 use crate::family_stream::StreamCursor;
 use crate::fix_tx::{fix_pending_atom, value_contains_fix_pending};
 use crate::port::PureRegionKind;
 use crate::term::{Prim, TermId};
-use crate::value::Value;
+use crate::value::{FamilyId, IntRange, Value};
 
 #[derive(Clone, Copy)]
 pub(crate) enum CursorPredMode {
@@ -37,6 +39,7 @@ pub(crate) struct CursorPredState {
     pub(crate) mode: CursorPredMode,
     pub(crate) cursor: StreamCursor,
     pub(crate) pred: Value,
+    pub(crate) two_arg: bool,
     pub(crate) cur_val: Value,
 }
 
@@ -54,6 +57,20 @@ pub(crate) struct LatticeFixState {
     pub(crate) current: Value,
     pub(crate) step: TermId,
     pub(crate) join: Value,
+}
+
+fn check_unary_or_binary_closure(fn_val: &Value) -> Result<bool, KernelError> {
+    let Value::Closure(cl) = fn_val else {
+        return Err(KernelError::NotCallable);
+    };
+    match cl.params.len() {
+        1 => Ok(false),
+        2 => Ok(true),
+        n => Err(KernelError::ArityMismatch {
+            expected: n,
+            got: 1,
+        }),
+    }
 }
 
 impl EvalSession<'_, '_> {
@@ -149,6 +166,45 @@ impl EvalSession<'_, '_> {
         }
     }
 
+    fn is_cursor_pred_carrier(&self, val: &Value) -> bool {
+        self.families.is_family_value(val)
+            || matches!(
+                val,
+                Value::Tuple(_) | Value::Bytes(_) | Value::IntervalSet(_)
+            )
+            || matches!(
+                val,
+                Value::Lazy(fid)
+                    if self.families.pvec_root(*fid).is_some()
+                        || self.families.pbytes_root(*fid).is_some()
+            )
+    }
+
+    fn ensure_cursor_pred_fid(&mut self, val: Value, prim: Prim) -> Result<FamilyId, EvalBreak> {
+        if let Some(fid) = self.families.ensure_family_id(val.clone()) {
+            return Ok(fid);
+        }
+        if let Value::IntervalSet(ref ivs) = val
+            && let [(lo, hi)] = ivs.as_slice()
+        {
+            return Ok(self.families.alloc(LazyFamilyNode::Range(IntRange::closed(
+                Int::from(*lo),
+                Int::from(*hi),
+            ))));
+        }
+        if !self.is_cursor_pred_carrier(&val) {
+            return Err(KernelError::TypeMismatch { prim }.into());
+        }
+        let entries: BTreeMap<Value, Value> = self
+            .extract_ordered_kv(prim, "quant", val)?
+            .into_iter()
+            .collect();
+        Ok(self.families.alloc(LazyFamilyNode::Concrete {
+            entries,
+            is_interval: true,
+        }))
+    }
+
     fn start_cursor_pred(
         &mut self,
         mode: CursorPredMode,
@@ -164,17 +220,16 @@ impl EvalSession<'_, '_> {
                 prim,
                 fam_val,
                 pred_val,
-                self.families.is_family_value(fam_val),
-                matches!(pred_val, Value::Closure(_)),
+                self.is_cursor_pred_carrier(fam_val),
+                matches!(pred_val, Value::Closure(cl) if matches!(cl.params.len(), 1 | 2)),
                 self.atoms,
             )?;
             return Ok(FrameResult::Next(StepTarget::Apply(v)));
         }
-        let Some(fid) = self.families.ensure_family_id(fam_val.clone()) else {
-            return Err(KernelError::TypeMismatch { prim }.into());
-        };
+        let fid = self.ensure_cursor_pred_fid(fam_val.clone(), prim)?;
+        let two_arg = check_unary_or_binary_closure(pred_val)?;
         let cursor = self.open_cursor(fid)?;
-        self.advance_cursor_pred(mode, cursor, pred_val.clone(), frames)
+        self.advance_cursor_pred(mode, cursor, pred_val.clone(), two_arg, frames)
     }
 
     fn advance_cursor_pred(
@@ -182,9 +237,10 @@ impl EvalSession<'_, '_> {
         mode: CursorPredMode,
         mut cursor: StreamCursor,
         pred: Value,
+        two_arg: bool,
         frames: &mut Vec<Frame>,
     ) -> Result<FrameResult, EvalBreak> {
-        let Some((_, val)) = self.next_cursor_item(&mut cursor)? else {
+        let Some((key, val)) = self.next_cursor_item(&mut cursor)? else {
             let done = match mode {
                 CursorPredMode::Find => Value::atom(self.atoms.none),
                 CursorPredMode::Any => Value::Bool(false),
@@ -196,9 +252,11 @@ impl EvalSession<'_, '_> {
             mode,
             cursor,
             pred: pred.clone(),
+            two_arg,
             cur_val: val.clone(),
         })));
-        self.invoke_closure_frame(pred, vec![val], frames)
+        let call_args = if two_arg { vec![key, val] } else { vec![val] };
+        self.invoke_closure_frame(pred, call_args, frames)
             .map_err(EvalBreak::Err)
     }
 
@@ -218,7 +276,9 @@ impl EvalSession<'_, '_> {
             (CursorPredMode::All, Value::Bool(false)) => {
                 Ok(FrameResult::Next(StepTarget::Apply(Value::Bool(false))))
             }
-            (_, Value::Bool(_)) => self.advance_cursor_pred(st.mode, st.cursor, st.pred, frames),
+            (_, Value::Bool(_)) => {
+                self.advance_cursor_pred(st.mode, st.cursor, st.pred, st.two_arg, frames)
+            }
             (_, a) if a.is_atom() => Ok(FrameResult::Next(StepTarget::Apply(a))),
             (mode, _) => Err(KernelError::TypeMismatch { prim: mode.prim() }.into()),
         }
@@ -241,13 +301,13 @@ impl EvalSession<'_, '_> {
                 fam_val,
                 key_fn,
                 fam_ok,
-                matches!(key_fn, Value::Closure(_)),
+                matches!(key_fn, Value::Closure(cl) if matches!(cl.params.len(), 1 | 2)),
                 self.atoms,
             )?;
             return Ok(FrameResult::Next(StepTarget::Apply(v)));
         }
         let map = self.materialize_coll_entries(Prim::Group, "group", fam_val.clone())?;
-        let two_arg = matches!(key_fn, Value::Closure(cl) if cl.params.len() == 2);
+        let two_arg = check_unary_or_binary_closure(key_fn)?;
         let mut iter = map.into_iter();
         let Some((cur_k, cur_v)) = iter.next() else {
             return Ok(FrameResult::Next(StepTarget::Apply(Value::Family(

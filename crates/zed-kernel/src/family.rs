@@ -1,7 +1,7 @@
 //! Demand-driven lazy family arena, open-range support, and multi-level
 //! keypath algebra (`reindex`, disjoint union `⊎`, and empty-level handling).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use zed_hash::FastHashMap;
 use zed_intern::SymId;
@@ -205,6 +205,7 @@ pub struct FamilyArena {
     nodes: Vec<LazyFamilyNode>,
     unbounded_flags: Vec<bool>,
     pub(crate) pmaps: PMapArena,
+    pub(crate) psets: BTreeSet<FamilyId>,
     pub(crate) pvecs: PSeqArena<Value, 32>,
     pub(crate) pbytes: PSeqArena<u8, 256>,
     pub(crate) drop_first_kept: BTreeMap<FamilyId, Option<Value>>,
@@ -220,6 +221,7 @@ impl FamilyArena {
             nodes: Vec::new(),
             unbounded_flags: Vec::new(),
             pmaps: PMapArena::new(),
+            psets: BTreeSet::new(),
             pvecs: PSeqArena::new(),
             pbytes: PSeqArena::new(),
             drop_first_kept: BTreeMap::new(),
@@ -236,6 +238,39 @@ impl FamilyArena {
     /// Allocates a persistent byte sequence node wrapping `root`.
     pub(crate) fn alloc_pbytes(&mut self, root: u32) -> FamilyId {
         self.alloc(LazyFamilyNode::PBytes { root })
+    }
+
+    /// Allocates a persistent set node wrapping `root` (`{ e -> e }` marked in `psets`).
+    pub(crate) fn alloc_pset(&mut self, root: u32) -> FamilyId {
+        let id = self.alloc_pmap(root);
+        self.psets.insert(id);
+        id
+    }
+
+    /// Returns `true` when `id` is a persistent set (or rank/predicate sub-view of one).
+    #[must_use]
+    pub(crate) fn is_pset(&self, mut id: FamilyId) -> bool {
+        let mut steps = 0usize;
+        while steps <= self.nodes.len() {
+            if self.psets.contains(&id) {
+                return true;
+            }
+            steps += 1;
+            match self.get(id) {
+                Some(
+                    LazyFamilyNode::Discard {
+                        source,
+                        mode: DiscardMode::Shallow,
+                        ..
+                    }
+                    | LazyFamilyNode::Take { source, .. }
+                    | LazyFamilyNode::Drop { source, .. }
+                    | LazyFamilyNode::Slice { source, .. },
+                ) => id = *source,
+                _ => return false,
+            }
+        }
+        false
     }
 
     /// Returns `Some(root)` when `id` refers to a persistent array sequence.

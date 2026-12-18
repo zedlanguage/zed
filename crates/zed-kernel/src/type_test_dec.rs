@@ -276,10 +276,11 @@ pub(crate) fn matches_carrier(families: &FamilyArena, code: u8, val: &Value) -> 
         7 => matches!(val, Value::Lazy(fid) if families.pvec_root(*fid).is_some()),
         8 => is_set_like_value(families, val),
         9 => is_map_like_value(families, val),
-        10 => {
-            matches!(val, Value::Range(_))
-                || matches!(val, Value::Lazy(fid) if matches!(families.get(*fid), Some(LazyFamilyNode::Range(_))))
-        }
+        10 => match val {
+            Value::Range(_) => true,
+            Value::Lazy(fid) => matches!(families.get(*fid), Some(LazyFamilyNode::Range(_))),
+            _ => false,
+        },
         11 => matches!(val, Value::IntervalSet(_)),
         12 => matches!(val, Value::Record(_)),
         13 => matches!(val, Value::Tuple(_)),
@@ -293,6 +294,7 @@ pub(crate) fn matches_carrier(families: &FamilyArena, code: u8, val: &Value) -> 
 fn is_map_like_value(families: &FamilyArena, val: &Value) -> bool {
     match val {
         Value::Family(_) => true,
+        Value::Lazy(fid) if families.is_pset(*fid) => false,
         Value::Lazy(fid) => matches!(
             families.get(*fid),
             Some(
@@ -313,16 +315,13 @@ fn is_map_like_value(families: &FamilyArena, val: &Value) -> bool {
 
 fn is_set_like_value(families: &FamilyArena, val: &Value) -> bool {
     match val {
-        Value::Family(m) => m.iter().all(|(k, v)| k == v),
-        Value::Lazy(fid) => match families.get(*fid) {
-            Some(LazyFamilyNode::PMap { root }) => families
-                .pmaps
-                .to_entries(*root)
-                .into_iter()
-                .all(|(k, v)| k == v),
-            Some(LazyFamilyNode::Concrete { entries, .. }) => entries.iter().all(|(k, v)| k == v),
-            _ => false,
-        },
+        Value::Lazy(fid) if families.is_pset(*fid) => true,
+        Value::Lazy(fid) => matches!(
+            families.get(*fid),
+            Some(LazyFamilyNode::Concrete { entries, .. })
+                if !entries.is_empty() && entries.iter().all(|(k, v)| k == v)
+        ),
+        Value::Family(m) => !m.is_empty() && m.iter().all(|(k, v)| k == v),
         _ => false,
     }
 }

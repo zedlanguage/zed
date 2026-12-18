@@ -3,8 +3,14 @@
 
 use std::collections::BTreeMap;
 
-use crate::error::KernelError;
-use crate::value::Value;
+use zed_intern::SymId;
+use zed_num::Int;
+
+use crate::analysis::collect_term_children;
+use crate::error::{BuiltinAtoms, KernelError};
+use crate::family::DiscardDecision;
+use crate::term::{Term, TermArena, TermId};
+use crate::value::{Value, merge_failure_atoms};
 
 /// Returns `true` when `entries` is non-empty and its keys are a contiguous
 /// integer interval `[a..= b]` in `O(log n)` time.
@@ -19,7 +25,8 @@ pub fn is_contiguous_int_interval(entries: &BTreeMap<Value, Value>) -> bool {
     last.sub(first) == span
 }
 
-/// Flattens a nested extensional `BTreeMap` into `(keypath, leaf_value)` pairs.
+/// Flattens a nested extensional `BTreeMap` into `(keypath, leaf_value)` pairs
+/// in `O(total_keys + leaf_path_lengths)` using a single push/pop path buffer.
 ///
 /// An outer key pointing to an empty inner `Family({})` emits an early-ending
 /// keypath with `Value::UnboundKey` as its leaf value so `reindex` can decide
@@ -27,32 +34,29 @@ pub fn is_contiguous_int_interval(entries: &BTreeMap<Value, Value>) -> bool {
 #[must_use]
 pub fn flatten_keypaths(map: &BTreeMap<Value, Value>) -> Vec<(Vec<Value>, Value)> {
     let mut out = Vec::new();
-    let mut stack: Vec<(Vec<Value>, &BTreeMap<Value, Value>)> = vec![(Vec::new(), map)];
-    while let Some((prefix, cur)) = stack.pop() {
-        let mut children = Vec::new();
-        for (k, v) in cur {
-            let mut next_path = prefix.clone();
-            next_path.push(k.clone());
-            match v {
-                Value::Family(inner) if inner.is_empty() => {
-                    children.push((next_path, None));
-                }
-                Value::Family(inner) => {
-                    children.push((next_path, Some(inner)));
-                }
-                leaf => {
-                    out.push((next_path, leaf.clone()));
-                }
+    let mut path: Vec<Value> = Vec::new();
+    let mut stack: Vec<std::collections::btree_map::Iter<'_, Value, Value>> = vec![map.iter()];
+    while let Some(iter) = stack.last_mut() {
+        let Some((k, v)) = iter.next() else {
+            stack.pop();
+            path.pop();
+            continue;
+        };
+        path.push(k.clone());
+        match v {
+            Value::Family(inner) if inner.is_empty() => {
+                out.push((path.clone(), Value::UnboundKey));
+                path.pop();
             }
-        }
-        for (path, maybe_inner) in children.into_iter().rev() {
-            match maybe_inner {
-                None => out.push((path, Value::UnboundKey)),
-                Some(inner) => stack.push((path, inner)),
+            Value::Family(inner) => {
+                stack.push(inner.iter());
+            }
+            leaf => {
+                out.push((path.clone(), leaf.clone()));
+                path.pop();
             }
         }
     }
-    out.sort_by(|a, b| a.0.cmp(&b.0));
     out
 }
 
@@ -185,4 +189,96 @@ pub fn disjoint_union_maps(
             }
         }
     }
+}
+
+pub(crate) fn retain_sorted_set(
+    lm: &mut BTreeMap<Value, Value>,
+    rm: &BTreeMap<Value, Value>,
+    keep_matches: bool,
+) {
+    use std::cmp::Ordering;
+    let mut rit = rm.keys().peekable();
+    lm.retain(|k, _| {
+        let mut found = false;
+        while let Some(&rk) = rit.peek() {
+            match rk.cmp(k) {
+                Ordering::Less => {
+                    rit.next();
+                }
+                Ordering::Equal => {
+                    rit.next();
+                    found = true;
+                    break;
+                }
+                Ordering::Greater => break,
+            }
+        }
+        found == keep_matches
+    });
+}
+
+pub(crate) fn term_observes_keypath(arena: &TermArena, root: TermId) -> bool {
+    let mut stack = vec![root];
+    let mut children = Vec::new();
+    while let Some(id) = stack.pop() {
+        let Some(term) = arena.get(id) else {
+            continue;
+        };
+        if matches!(
+            term,
+            Term::Port(_)
+                | Term::Fam { .. }
+                | Term::Reindex { .. }
+                | Term::Discard { .. }
+                | Term::Fix { .. }
+                | Term::Lambda { .. }
+                | Term::App { .. }
+        ) {
+            return true;
+        }
+        children.clear();
+        collect_term_children(term, &mut children);
+        stack.extend_from_slice(&children);
+    }
+    false
+}
+
+pub(crate) fn decision_to_value(dec: &DiscardDecision, not_found: SymId) -> Value {
+    match dec {
+        DiscardDecision::Drop => Value::atom(not_found),
+        DiscardDecision::Keep(v) | DiscardDecision::Boundary(v) => v.clone(),
+    }
+}
+
+pub(crate) fn check_slice_by_key_atoms(
+    coll: &Value,
+    rest: &[Value],
+    atoms: BuiltinAtoms,
+) -> Option<Value> {
+    let mut found: Vec<Value> = rest.iter().filter(|v| v.is_atom()).cloned().collect();
+    if coll.is_atom() {
+        found.insert(0, coll.clone());
+    }
+    (!found.is_empty()).then(|| merge_failure_atoms(found, atoms))
+}
+
+pub(crate) fn indexed_seq_kvs(elems: Vec<Value>) -> Vec<(Value, Value)> {
+    elems
+        .into_iter()
+        .enumerate()
+        .map(|(i, v)| {
+            let k = Value::Int(Int::from(i64::try_from(i).unwrap_or(i64::MAX)));
+            (k, v)
+        })
+        .collect()
+}
+
+pub(crate) fn expand_interval_set_elems(ivs: &[(i64, i64)]) -> Vec<Value> {
+    let mut out = Vec::new();
+    for &(lo, hi) in ivs {
+        for x in lo..=hi {
+            out.push(Value::Int(Int::from(x)));
+        }
+    }
+    out
 }
