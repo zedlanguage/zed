@@ -19,11 +19,17 @@ pub(crate) fn apply(id: u64, encode: bool, param: i64, v: &V<'_>) -> Output {
     let mut text = String::new();
     match id {
         18..=20 if encode => {
-            let mut bytes = Vec::new();
+            let s = v.text()?;
+            let cap = match id {
+                18 => s.len(),
+                19 => s.len().saturating_mul(2),
+                _ => s.len().saturating_mul(4),
+            };
+            let mut bytes = Vec::with_capacity(cap);
             match id {
-                18 => encode_utf8(v.text()?, &mut bytes),
-                19 => encode_utf16(v.text()?, endian, &mut bytes),
-                _ => encode_utf32(v.text()?, endian, &mut bytes),
+                18 => encode_utf8(s, &mut bytes),
+                19 => encode_utf16(s, endian, &mut bytes),
+                _ => encode_utf32(s, endian, &mut bytes),
             }
             return Ok(V::Bytes(bytes.into()));
         }
@@ -107,13 +113,14 @@ fn table(id: u64, encode: bool, param: i64, value: &V<'_>) -> Output {
     };
     let csv = CsvConfig::rfc4180();
     if encode {
-        let mut text = String::new();
-        for row in value.items()? {
-            let fields = row
-                .items()?
-                .iter()
-                .map(V::text)
-                .collect::<Result<Vec<_>, _>>()?;
+        let rows = value.items()?;
+        let mut text = String::with_capacity(rows.len().saturating_mul(32));
+        let mut fields = Vec::new();
+        for row in rows {
+            fields.clear();
+            for item in row.items()? {
+                fields.push(item.text()?);
+            }
             if id == 26 {
                 encode_csv_row(&fields, &csv, &mut text)?;
             } else {
@@ -127,9 +134,11 @@ fn table(id: u64, encode: bool, param: i64, value: &V<'_>) -> Output {
         let wire = value.text()?;
         decode_csv(wire, &csv, 0, None, &mut rows)?;
         if param == 1 {
-            let mut canonical = String::new();
+            let mut canonical = String::with_capacity(wire.len());
+            let mut fields = Vec::new();
             for row in &rows {
-                let fields = row.fields.iter().map(String::as_str).collect::<Vec<_>>();
+                fields.clear();
+                fields.extend(row.fields.iter().map(String::as_str));
                 encode_csv_row(&fields, &csv, &mut canonical)?;
             }
             if wire != canonical {

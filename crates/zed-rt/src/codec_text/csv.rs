@@ -3,6 +3,10 @@
 
 #![forbid(unsafe_code)]
 
+pub use crate::codec_text::csv_encode::{
+    decode_csv_with_headers, encode_csv, encode_csv_row, encode_csv_with_header,
+};
+use crate::codec_text::swar::{ascii_span_excluding3, ascii_span_excluding4};
 use crate::codec_text::{NewlineMode, PosTracker, TextCodecError, TextPosition, check_text_budget};
 use crate::heap::RtHeap;
 
@@ -83,81 +87,6 @@ pub struct CsvRow {
     pub fields: Vec<String>,
 }
 
-fn field_needs_quoting(field: &str, cfg: &CsvConfig) -> bool {
-    field
-        .chars()
-        .any(|c| c == cfg.separator || c == cfg.quote || c == '\n' || c == '\r')
-}
-
-/// Encodes one RFC-4180 CSV record (`fields.len() >= 1`) into `out`.
-pub fn encode_csv_row(
-    fields: &[&str],
-    cfg: &CsvConfig,
-    out: &mut String,
-) -> Result<(), TextCodecError> {
-    cfg.validate()?;
-    if fields.is_empty() {
-        return Err(TextCodecError::InvalidConfig {
-            layer: "csv",
-            why: "CSV record must contain at least one field",
-        });
-    }
-    let single_empty = fields.len() == 1 && fields[0].is_empty();
-    for (idx, &field) in fields.iter().enumerate() {
-        if idx > 0 {
-            out.push(cfg.separator);
-        }
-        if single_empty || field_needs_quoting(field, cfg) {
-            out.push(cfg.quote);
-            for ch in field.chars() {
-                if ch == cfg.quote {
-                    out.push(cfg.quote);
-                }
-                out.push(ch);
-            }
-            out.push(cfg.quote);
-        } else {
-            out.push_str(field);
-        }
-    }
-    out.push_str(cfg.newline.as_str());
-    Ok(())
-}
-
-/// Encodes a slice of CSV records losslessly under `cfg`.
-pub fn encode_csv(
-    rows: &[&[&str]],
-    cfg: &CsvConfig,
-    out: &mut String,
-) -> Result<(), TextCodecError> {
-    cfg.validate()?;
-    for row in rows {
-        encode_csv_row(row, cfg, out)?;
-    }
-    Ok(())
-}
-
-/// Encodes a header row followed by data rows, validating every row matches header arity.
-pub fn encode_csv_with_header(
-    schema: &CsvHeaderSchema<'_>,
-    rows: &[&[&str]],
-    cfg: &CsvConfig,
-    out: &mut String,
-) -> Result<(), TextCodecError> {
-    cfg.validate()?;
-    encode_csv_row(schema.expected_names, cfg, out)?;
-    for row in rows {
-        if row.len() != schema.expected_names.len() {
-            return Err(TextCodecError::InvalidConfig {
-                layer: "csv",
-                why: "CSV data row field count does not match header schema",
-            });
-        }
-        encode_csv_row(row, cfg, out)?;
-    }
-    Ok(())
-}
-
 /// Decodes whole-buffer RFC-4180 CSV text via [`CsvStreamDecoder`].
 pub fn decode_csv(
     input: &str,
@@ -177,74 +106,6 @@ pub fn decode_csv(
         return Err(err);
     }
     Ok(out.len() - start)
-}
-
-/// Decodes RFC-4180 CSV with strict header schema validation (`T::names`), returning data rows.
-pub fn decode_csv_with_headers(
-    input: &str,
-    schema: &CsvHeaderSchema<'_>,
-    cfg: &CsvConfig,
-    base_offset: u64,
-    heap: Option<&RtHeap>,
-    out: &mut Vec<CsvRow>,
-) -> Result<usize, TextCodecError> {
-    if schema.expected_names.is_empty() {
-        return Err(TextCodecError::InvalidConfig {
-            layer: "csv",
-            why: "CSV header schema must declare at least one column",
-        });
-    }
-    let mut all = Vec::new();
-    decode_csv(input, cfg, base_offset, heap, &mut all)?;
-    let mut iter = all.into_iter();
-    let Some(header) = iter.next() else {
-        return Err(TextCodecError::MalformedCsv {
-            pos: TextPosition::start(base_offset),
-            layer: "csv",
-            why: "missing required CSV header row",
-        });
-    };
-    if header.fields.len() != schema.expected_names.len() {
-        return Err(TextCodecError::MalformedCsv {
-            pos: TextPosition {
-                byte_offset: header.base_offset,
-                line: header.line,
-                col: 1,
-            },
-            layer: "csv",
-            why: "CSV header column count does not match schema",
-        });
-    }
-    for (got, &want) in header.fields.iter().zip(schema.expected_names.iter()) {
-        if got != want {
-            return Err(TextCodecError::MalformedCsv {
-                pos: TextPosition {
-                    byte_offset: header.base_offset,
-                    line: header.line,
-                    col: 1,
-                },
-                layer: "csv",
-                why: "CSV header column name does not match schema",
-            });
-        }
-    }
-    let before = out.len();
-    for row in iter {
-        if row.fields.len() != schema.expected_names.len() {
-            out.truncate(before);
-            return Err(TextCodecError::MalformedCsv {
-                pos: TextPosition {
-                    byte_offset: row.base_offset,
-                    line: row.line,
-                    col: 1,
-                },
-                layer: "csv",
-                why: "CSV data row field count does not match header schema",
-            });
-        }
-        out.push(row);
-    }
-    Ok(out.len() - before)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -268,6 +129,7 @@ pub struct CsvStreamDecoder {
     cur_field: String,
     cur_fields: Vec<String>,
     record_bytes: usize,
+    last_cols: usize,
     failed: bool,
 }
 
@@ -284,6 +146,7 @@ impl CsvStreamDecoder {
             cur_field: String::new(),
             cur_fields: Vec::new(),
             record_bytes: 0,
+            last_cols: 0,
             failed: false,
         })
     }
@@ -303,8 +166,12 @@ impl CsvStreamDecoder {
             });
         }
         let before = out.len();
-        for ch in chunk.chars() {
-            self.step_char(ch, heap, out)?;
+        if self.cfg.separator.is_ascii() && self.cfg.quote.is_ascii() {
+            self.push_chunk_ascii_fast(chunk, heap, out)?;
+        } else {
+            for ch in chunk.chars() {
+                self.step_char(ch, heap, out)?;
+            }
         }
         Ok(out.len() - before)
     }
@@ -465,7 +332,103 @@ impl CsvStreamDecoder {
         Ok(())
     }
 
-    fn finish_field(&mut self) -> Result<(), TextCodecError> {
+    fn push_chunk_ascii_fast(
+        &mut self,
+        mut rest: &str,
+        heap: Option<&RtHeap>,
+        out: &mut Vec<CsvRow>,
+    ) -> Result<(), TextCodecError> {
+        let (sep, quote) = (self.cfg.separator as u8, self.cfg.quote as u8);
+        while !rest.is_empty() {
+            if self.state == CsvState::RecordStart && self.swallow_lf {
+                self.swallow_lf = false;
+                if rest.as_bytes()[0] == b'\n' {
+                    self.pos.advance_char('\n', 1);
+                    rest = &rest[1..];
+                    continue;
+                }
+            }
+            match self.state {
+                CsvState::RecordStart | CsvState::FieldStart | CsvState::InUnquoted => {
+                    let span = ascii_span_excluding4(rest.as_bytes(), sep, quote, b'\r', b'\n');
+                    if span > 0 && self.try_add_bytes(span, heap) {
+                        if self.state == CsvState::RecordStart {
+                            self.row_start = self.pos.current();
+                            if self.last_cols > 0 {
+                                self.cur_fields.reserve(self.last_cols);
+                            }
+                        }
+                        self.pos.advance_ascii_plain(span);
+                        if self.cur_field.is_empty() && span < rest.len() {
+                            let nb = rest.as_bytes()[span];
+                            if nb == sep {
+                                self.push_owned_field(rest[..span].to_owned())?;
+                                self.pos.advance_ascii_plain(1);
+                                self.state = CsvState::FieldStart;
+                                rest = &rest[span + 1..];
+                                continue;
+                            }
+                            if nb == b'\n' || nb == b'\r' {
+                                self.push_owned_field(rest[..span].to_owned())?;
+                                self.emit_row(out);
+                                rest = self.consume_newline(rest, span);
+                                continue;
+                            }
+                        }
+                        self.cur_field.push_str(&rest[..span]);
+                        self.state = CsvState::InUnquoted;
+                        rest = &rest[span..];
+                        continue;
+                    }
+                }
+                CsvState::InQuoted { .. } => {
+                    let span = ascii_span_excluding3(rest.as_bytes(), quote, b'\r', b'\n');
+                    if span > 0 && self.try_add_bytes(span, heap) {
+                        self.cur_field.push_str(&rest[..span]);
+                        self.pos.advance_ascii_plain(span);
+                        rest = &rest[span..];
+                        continue;
+                    }
+                }
+                CsvState::AfterQuote { .. } => {}
+            }
+            let mut chars = rest.chars();
+            if let Some(ch) = chars.next() {
+                self.step_char(ch, heap, out)?;
+                rest = chars.as_str();
+            }
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn try_add_bytes(&mut self, span: usize, heap: Option<&RtHeap>) -> bool {
+        let next = self.record_bytes.saturating_add(span);
+        if next > self.cfg.max_record_bytes || heap.is_some_and(|h| h.check_budget(next).is_err()) {
+            return false;
+        }
+        self.record_bytes = next;
+        true
+    }
+
+    #[inline]
+    fn consume_newline<'a>(&mut self, rest: &'a str, span: usize) -> &'a str {
+        if rest.as_bytes()[span] == b'\r' {
+            self.pos.advance_char('\r', 1);
+            if rest.as_bytes().get(span + 1) == Some(&b'\n') {
+                self.pos.advance_char('\n', 1);
+                &rest[span + 2..]
+            } else {
+                self.swallow_lf = true;
+                &rest[span + 1..]
+            }
+        } else {
+            self.pos.advance_char('\n', 1);
+            &rest[span + 1..]
+        }
+    }
+
+    fn push_owned_field(&mut self, field: String) -> Result<(), TextCodecError> {
         if self.cur_fields.len() >= self.cfg.max_fields {
             self.failed = true;
             return Err(TextCodecError::BudgetExceeded {
@@ -474,11 +437,17 @@ impl CsvStreamDecoder {
                 requested: self.cur_fields.len().saturating_add(1),
             });
         }
-        self.cur_fields.push(std::mem::take(&mut self.cur_field));
+        self.cur_fields.push(field);
         Ok(())
     }
 
+    fn finish_field(&mut self) -> Result<(), TextCodecError> {
+        let field = std::mem::take(&mut self.cur_field);
+        self.push_owned_field(field)
+    }
+
     fn emit_row(&mut self, out: &mut Vec<CsvRow>) {
+        self.last_cols = self.cur_fields.len();
         out.push(CsvRow {
             base_offset: self.row_start.byte_offset,
             line: self.row_start.line,

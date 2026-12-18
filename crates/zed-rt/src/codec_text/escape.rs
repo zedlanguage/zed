@@ -5,6 +5,7 @@
 
 use std::fmt::Write;
 
+use crate::codec_text::swar::printable_ascii_no_bs_span;
 use crate::codec_text::{PosTracker, TextCodecError, TextPosition, check_text_reserve};
 use crate::heap::RtHeap;
 
@@ -30,22 +31,36 @@ const fn has_shorthand_escape(ch: char) -> bool {
 
 /// Encodes `input` into its unique canonical escaped representation appended to `out`.
 pub fn encode_escaped(input: &str, out: &mut String) {
-    for ch in input.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\0' => out.push_str("\\0"),
-            c if needs_escape(c) => {
-                let u = c as u32;
-                if u <= 0xFFFF {
-                    let _ = write!(out, "\\u{{{u:04x}}}");
-                } else {
-                    let _ = write!(out, "\\u{{{u:x}}}");
-                }
+    out.reserve(input.len());
+    let mut rest = input;
+    while !rest.is_empty() {
+        let span = printable_ascii_no_bs_span(rest.as_bytes());
+        if span > 0 {
+            out.push_str(&rest[..span]);
+            rest = &rest[span..];
+            if rest.is_empty() {
+                break;
             }
-            c => out.push(c),
+        }
+        let mut chars = rest.chars();
+        if let Some(ch) = chars.next() {
+            match ch {
+                '\\' => out.push_str("\\\\"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                '\0' => out.push_str("\\0"),
+                c if needs_escape(c) => {
+                    let u = c as u32;
+                    if u <= 0xFFFF {
+                        let _ = write!(out, "\\u{{{u:04x}}}");
+                    } else {
+                        let _ = write!(out, "\\u{{{u:x}}}");
+                    }
+                }
+                c => out.push(c),
+            }
+            rest = chars.as_str();
         }
     }
 }
@@ -124,8 +139,22 @@ impl EscapedStreamDecoder {
         }
         check_text_reserve(heap, out, chunk.len(), self.pos.current(), "escaped")?;
         let start = out.len();
-        for ch in chunk.chars() {
-            self.step_char(ch, out)?;
+        let mut rest = chunk;
+        while !rest.is_empty() {
+            if self.state == EscState::Normal {
+                let span = printable_ascii_no_bs_span(rest.as_bytes());
+                if span > 0 {
+                    out.push_str(&rest[..span]);
+                    self.pos.advance_ascii_plain(span);
+                    rest = &rest[span..];
+                    continue;
+                }
+            }
+            let mut chars = rest.chars();
+            if let Some(ch) = chars.next() {
+                self.step_char(ch, out)?;
+                rest = chars.as_str();
+            }
         }
         Ok(out.len() - start)
     }

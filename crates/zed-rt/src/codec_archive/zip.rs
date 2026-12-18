@@ -3,6 +3,8 @@
 
 #![forbid(unsafe_code)]
 
+use std::borrow::Cow;
+
 use super::crc::crc32_ieee;
 use super::deflate::{deflate_raw, inflate_raw};
 use super::limits::{ArchiveError, ArchiveLimits, normalize_archive_path, u16_le, u32_le, u64_le};
@@ -328,17 +330,17 @@ pub fn zip_decode(data: &[u8], limits: &ArchiveLimits) -> Result<Vec<ArchiveEntr
     let cds = parse_central_directory(data, limits)?;
     let mut entries = Vec::with_capacity(cds.len());
     let mut total_uncomp = 0_u64;
-    for cd in &cds {
+    for cd in cds {
         let rem = ArchiveLimits {
             max_uncompressed_bytes: limits.max_uncompressed_bytes.saturating_sub(total_uncomp),
             max_entry_count: limits.max_entry_count,
             max_compression_ratio: limits.max_compression_ratio,
         };
-        let payload = extract_cd_entry(data, cd, &rem)?;
+        let payload = extract_cd_entry(data, &cd, &rem)?;
         total_uncomp = total_uncomp.saturating_add(payload.len() as u64);
         limits.check_output(LAYER, data.len() as u64, total_uncomp)?;
         entries.push(ArchiveEntry {
-            path: cd.path.clone(),
+            path: cd.path,
             kind: cd.kind,
             data: payload,
         });
@@ -370,8 +372,17 @@ pub fn zip_encode(entries: &[ArchiveEntry], method: ZipMethod) -> Result<Vec<u8>
         ));
     }
     let count = checked_zip_u16(entries.len(), "ZIP entry count exceeds u16::MAX")?;
-    let mut out = Vec::new();
-    let mut cd_buf = Vec::new();
+    let cd_est: usize = entries.iter().map(|e| 47 + e.path.len()).sum();
+    let stored = method == ZipMethod::Stored;
+    let data_est = |n: usize| if stored { n } else { n / 2 };
+    let out_est: usize = entries
+        .iter()
+        .map(|e| 31 + e.path.len() + data_est(e.data.len()))
+        .sum::<usize>()
+        + cd_est
+        + 22;
+    let mut out = Vec::with_capacity(out_est);
+    let mut cd_buf = Vec::with_capacity(cd_est);
     for entry in entries {
         let norm = normalize_archive_path(&entry.path)?;
         let wire_name = if entry.kind == EntryKind::Directory {
@@ -387,45 +398,27 @@ pub fn zip_encode(entries: &[ArchiveEntry], method: ZipMethod) -> Result<Vec<u8>
             &[]
         };
         let crc = crc32_ieee(raw);
-        let (eff_method, payload) =
+        let (eff_method, payload): (u16, Cow<'_, [u8]>) =
             if entry.kind == EntryKind::Directory || method == ZipMethod::Stored {
-                (0_u16, raw.to_vec())
+                (0_u16, Cow::Borrowed(raw))
             } else {
-                (8_u16, deflate_raw(raw))
+                (8_u16, Cow::Owned(deflate_raw(raw)))
             };
         let local_off = checked_zip_u32(out.len(), "ZIP local offset exceeds u32::MAX")?;
         let comp_len = checked_zip_u32(payload.len(), "ZIP compressed size exceeds u32::MAX")?;
         let raw_len = checked_zip_u32(raw.len(), "ZIP uncompressed size exceeds u32::MAX")?;
-        out.extend_from_slice(&SIG_LOCAL.to_le_bytes());
-        out.extend_from_slice(&20_u16.to_le_bytes()); // version needed
-        out.extend_from_slice(&0x0800_u16.to_le_bytes()); // UTF-8 bit 11
-        out.extend_from_slice(&eff_method.to_le_bytes());
-        out.extend_from_slice(&0_u32.to_le_bytes()); // mtime/mdate = 0
-        out.extend_from_slice(&crc.to_le_bytes());
-        out.extend_from_slice(&comp_len.to_le_bytes());
-        out.extend_from_slice(&raw_len.to_le_bytes());
-        out.extend_from_slice(&name_len.to_le_bytes());
-        out.extend_from_slice(&0_u16.to_le_bytes()); // extra len
-        out.extend_from_slice(name_bytes);
-        out.extend_from_slice(&payload);
-
-        cd_buf.extend_from_slice(&SIG_CD.to_le_bytes());
-        cd_buf.extend_from_slice(&20_u16.to_le_bytes()); // version made by
-        cd_buf.extend_from_slice(&20_u16.to_le_bytes()); // version needed
-        cd_buf.extend_from_slice(&0x0800_u16.to_le_bytes()); // UTF-8 bit 11
-        cd_buf.extend_from_slice(&eff_method.to_le_bytes());
-        cd_buf.extend_from_slice(&0_u32.to_le_bytes());
-        cd_buf.extend_from_slice(&crc.to_le_bytes());
-        cd_buf.extend_from_slice(&comp_len.to_le_bytes());
-        cd_buf.extend_from_slice(&raw_len.to_le_bytes());
-        cd_buf.extend_from_slice(&name_len.to_le_bytes());
-        cd_buf.extend_from_slice(&0_u16.to_le_bytes()); // extra len
-        cd_buf.extend_from_slice(&0_u16.to_le_bytes()); // comment len
-        cd_buf.extend_from_slice(&0_u16.to_le_bytes()); // disk start
-        cd_buf.extend_from_slice(&0_u16.to_le_bytes()); // internal attrs
-        cd_buf.extend_from_slice(&0_u32.to_le_bytes()); // external attrs
-        cd_buf.extend_from_slice(&local_off.to_le_bytes());
-        cd_buf.extend_from_slice(name_bytes);
+        write_zip_entry_headers(
+            &mut out,
+            &mut cd_buf,
+            eff_method,
+            crc,
+            comp_len,
+            raw_len,
+            name_len,
+            local_off,
+            name_bytes,
+            &payload,
+        );
     }
     let cd_offset = checked_zip_u32(out.len(), "ZIP central directory offset exceeds u32::MAX")?;
     let cd_size = checked_zip_u32(cd_buf.len(), "ZIP central directory size exceeds u32::MAX")?;
@@ -439,4 +432,52 @@ pub fn zip_encode(entries: &[ArchiveEntry], method: ZipMethod) -> Result<Vec<u8>
     out.extend_from_slice(&cd_offset.to_le_bytes());
     out.extend_from_slice(&0_u16.to_le_bytes());
     Ok(out)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal ZIP local + central header writer"
+)]
+fn write_zip_entry_headers(
+    out: &mut Vec<u8>,
+    cd_buf: &mut Vec<u8>,
+    eff_method: u16,
+    crc: u32,
+    comp_len: u32,
+    raw_len: u32,
+    name_len: u16,
+    local_off: u32,
+    name_bytes: &[u8],
+    payload: &[u8],
+) {
+    out.extend_from_slice(&SIG_LOCAL.to_le_bytes());
+    out.extend_from_slice(&20_u16.to_le_bytes()); // version needed
+    out.extend_from_slice(&0x0800_u16.to_le_bytes()); // UTF-8 bit 11
+    out.extend_from_slice(&eff_method.to_le_bytes());
+    out.extend_from_slice(&0_u32.to_le_bytes()); // mtime/mdate = 0
+    out.extend_from_slice(&crc.to_le_bytes());
+    out.extend_from_slice(&comp_len.to_le_bytes());
+    out.extend_from_slice(&raw_len.to_le_bytes());
+    out.extend_from_slice(&name_len.to_le_bytes());
+    out.extend_from_slice(&0_u16.to_le_bytes()); // extra len
+    out.extend_from_slice(name_bytes);
+    out.extend_from_slice(payload);
+
+    cd_buf.extend_from_slice(&SIG_CD.to_le_bytes());
+    cd_buf.extend_from_slice(&20_u16.to_le_bytes()); // version made by
+    cd_buf.extend_from_slice(&20_u16.to_le_bytes()); // version needed
+    cd_buf.extend_from_slice(&0x0800_u16.to_le_bytes()); // UTF-8 bit 11
+    cd_buf.extend_from_slice(&eff_method.to_le_bytes());
+    cd_buf.extend_from_slice(&0_u32.to_le_bytes());
+    cd_buf.extend_from_slice(&crc.to_le_bytes());
+    cd_buf.extend_from_slice(&comp_len.to_le_bytes());
+    cd_buf.extend_from_slice(&raw_len.to_le_bytes());
+    cd_buf.extend_from_slice(&name_len.to_le_bytes());
+    cd_buf.extend_from_slice(&0_u16.to_le_bytes()); // extra len
+    cd_buf.extend_from_slice(&0_u16.to_le_bytes()); // comment len
+    cd_buf.extend_from_slice(&0_u16.to_le_bytes()); // disk start
+    cd_buf.extend_from_slice(&0_u16.to_le_bytes()); // internal attrs
+    cd_buf.extend_from_slice(&0_u32.to_le_bytes()); // external attrs
+    cd_buf.extend_from_slice(&local_off.to_le_bytes());
+    cd_buf.extend_from_slice(name_bytes);
 }

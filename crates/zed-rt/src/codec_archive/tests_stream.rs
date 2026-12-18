@@ -11,11 +11,14 @@ use super::bzip2::{
 };
 use super::bzip2_enc::bzip2_encode;
 use super::crc::{
-    CRC32_BZIP2_TABLE, CRC32_IEEE_TABLE, CRC64_XZ_TABLE, crc32_bzip2, crc32_ieee, crc64_xz,
-    make_crc32_bzip2_table, make_crc32_ieee_table, make_crc64_xz_table, sha256,
+    CRC32_BZIP2_TABLE, CRC32_IEEE_T8, CRC32_IEEE_TABLE, CRC64_XZ_TABLE, crc32_bzip2, crc32_ieee,
+    crc64_xz, make_crc32_bzip2_table, make_crc32_ieee_slicing8, make_crc32_ieee_table,
+    make_crc64_xz_table, sha256,
 };
 use super::deflate::{BitReader, HuffTable, inflate_raw};
-use super::deflate_enc::deflate_raw;
+use super::deflate_enc::{
+    FIXED_LIT_LUT, LEN_CODE_LUT, deflate_raw, make_fixed_lit_lut, make_len_code_lut,
+};
 use super::limits::{ArchiveError, ArchiveLimits};
 use super::lzma::lzma2_decode_with_consumed;
 use super::lzma_enc::lzma2_encode;
@@ -27,6 +30,12 @@ fn crc_and_deflate_internal_and_truncation_paths() {
     assert_eq!(black_box(make_crc32_ieee_table())[1], CRC32_IEEE_TABLE[1]);
     assert_eq!(black_box(make_crc32_bzip2_table())[1], CRC32_BZIP2_TABLE[1]);
     assert_eq!(black_box(make_crc64_xz_table())[1], CRC64_XZ_TABLE[1]);
+    assert_eq!(
+        black_box(make_crc32_ieee_slicing8())[0][1],
+        CRC32_IEEE_T8[0][1]
+    );
+    assert_eq!(black_box(make_fixed_lit_lut())[0], FIXED_LIT_LUT[0]);
+    assert_eq!(black_box(make_len_code_lut())[3], LEN_CODE_LUT[3]);
     let lim = ArchiveLimits::default();
     let tiny = ArchiveLimits {
         max_uncompressed_bytes: 2,

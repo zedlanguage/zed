@@ -1,13 +1,10 @@
-//! Chunk-invariant, bounded-window streaming UTF-8, UTF-16, and UTF-32 decoders.
-//!
-//! Each decoder holds at most `3` unfinished bytes across chunk boundaries (`design/03-03 §485`),
-//! enforces exact WHATWG maximal-subpart `U+FFFD` replacement under [`InvalidMode::Replace`],
-//! enforces exact cumulative `RtHeap` byte budgets before appending any scalar,
-//! and reports exact base-byte/line/col positions on failure under [`InvalidMode::Strict`].
+//! Bounded-window (`<= 3` B) streaming UTF-8, UTF-16, and UTF-32 decoders with WHATWG
+//! maximal-subpart `U+FFFD` replacement and cumulative `RtHeap` byte budgets.
 
 #![forbid(unsafe_code)]
 
 use crate::codec_bin::Endian;
+use crate::codec_text::swar::ascii_span_excluding2;
 use crate::codec_text::{
     InvalidMode, PosTracker, TextCodecError, TextPosition, push_char_budgeted, reserve_text_bounded,
 };
@@ -38,8 +35,7 @@ fn run_atomic<S: Clone>(
     out: &mut String,
     f: impl FnOnce(&mut S, &mut String) -> Result<(), TextCodecError>,
 ) -> Result<usize, TextCodecError> {
-    let saved = state.clone();
-    let start = out.len();
+    let (saved, start) = (state.clone(), out.len());
     if let Err(err) = f(state, out) {
         out.truncate(start);
         if matches!(err, TextCodecError::BudgetExceeded { .. }) {
@@ -101,16 +97,38 @@ impl Utf8StreamDecoder {
         run_atomic(self, out, |dec, dst| {
             let mut idx = 0usize;
             while idx < chunk.len() {
-                let b = chunk[idx];
                 if dec.seen == 0 {
-                    dec.step_lead(b, limit, dst)?;
+                    let span = ascii_span_excluding2(&chunk[idx..], b'\r', b'\n');
+                    if span > 0 {
+                        if let Some(max_b) = limit
+                            && dst.len().saturating_add(span) > max_b
+                        {
+                            dec.pos.advance_ascii_plain(max_b.saturating_sub(dst.len()));
+                            return Err(TextCodecError::BudgetExceeded {
+                                pos: dec.pos.current(),
+                                layer: "utf8Text",
+                                requested: max_b + 1,
+                            });
+                        }
+                        if let Ok(s) = std::str::from_utf8(&chunk[idx..idx + span]) {
+                            dst.push_str(s);
+                            dec.pos.advance_ascii_plain(span);
+                            idx += span;
+                            continue;
+                        }
+                    }
+                    dec.step_lead(chunk[idx], limit, dst)?;
                     idx += 1;
-                } else if b >= dec.lower && b <= dec.upper {
-                    dec.pending_cp = (dec.pending_cp << 6) | u32::from(b & 0x3F);
-                    dec.seen += 1;
-                    dec.needed -= 1;
-                    dec.lower = 0x80;
-                    dec.upper = 0xBF;
+                    continue;
+                }
+                let b = chunk[idx];
+                if b >= dec.lower && b <= dec.upper {
+                    (dec.pending_cp, dec.seen, dec.needed) = (
+                        (dec.pending_cp << 6) | u32::from(b & 0x3F),
+                        dec.seen + 1,
+                        dec.needed - 1,
+                    );
+                    (dec.lower, dec.upper) = (0x80, 0xBF);
                     if dec.needed == 0 {
                         if let Some(ch) = char::from_u32(dec.pending_cp) {
                             push_char_budgeted(dst, ch, limit, dec.lead_pos, "utf8Text")?;
@@ -149,8 +167,7 @@ impl Utf8StreamDecoder {
         run_atomic(self, out, |dec, dst| {
             push_char_budgeted(dst, '\u{FFFD}', limit, dec.lead_pos, "utf8Text")?;
             dec.pos.advance_char('\u{FFFD}', u64::from(dec.seen));
-            dec.seen = 0;
-            dec.needed = 0;
+            (dec.seen, dec.needed) = (0, 0);
             Ok(())
         })
     }
@@ -197,8 +214,7 @@ impl Utf8StreamDecoder {
         self.pending_cp = cp;
         self.needed = needed;
         self.seen = 1;
-        self.lower = lower;
-        self.upper = upper;
+        (self.lower, self.upper) = (lower, upper);
         Ok(())
     }
 
@@ -215,10 +231,8 @@ impl Utf8StreamDecoder {
         }
         push_char_budgeted(out, '\u{FFFD}', limit, self.lead_pos, "utf8Text")?;
         self.pos.advance_char('\u{FFFD}', u64::from(self.seen));
-        self.seen = 0;
-        self.needed = 0;
-        self.lower = 0x80;
-        self.upper = 0xBF;
+        (self.seen, self.needed) = (0, 0);
+        (self.lower, self.upper) = (0x80, 0xBF);
         Ok(())
     }
 }
@@ -457,7 +471,7 @@ impl Utf32StreamDecoder {
         })
     }
 
-    /// Finalizes the stream, rejecting or replacing any truncated trailing `< 4` byte unit.
+    /// Finalizes the UTF-32 stream, handling any truncated `< 4` byte unit.
     pub fn finish(
         &mut self,
         heap: Option<&RtHeap>,
@@ -472,15 +486,14 @@ impl Utf32StreamDecoder {
             return Err(bad_enc(
                 self.pos.current(),
                 "utf32Text",
-                "the input ended inside an incomplete UTF-32 code unit",
+                "incomplete UTF-32 code unit",
             ));
         }
         let limit = reserve_text_bounded(heap, out, 3, self.pos.current(), "utf32Text")?;
         run_atomic(self, out, |dec, dst| {
             push_char_budgeted(dst, '\u{FFFD}', limit, dec.pos.current(), "utf32Text")?;
-            let rem = u64::from(dec.buf_len);
-            dec.buf_len = 0;
-            dec.pos.advance_char('\u{FFFD}', rem);
+            dec.pos
+                .advance_char('\u{FFFD}', u64::from(std::mem::take(&mut dec.buf_len)));
             Ok(())
         })
     }

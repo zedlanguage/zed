@@ -14,9 +14,11 @@ use crate::owned::OwnedWord;
 use crate::word::Word;
 
 pub mod csv;
+mod csv_encode;
 pub mod escape;
 pub mod lines;
 pub mod lines_stream;
+pub(crate) mod swar;
 pub mod tsv;
 pub mod unicode;
 pub mod unicode_stream;
@@ -25,6 +27,7 @@ pub use csv::{
     CsvConfig, CsvHeaderSchema, CsvRow, CsvStreamDecoder, decode_csv, decode_csv_with_headers,
     encode_csv, encode_csv_row, encode_csv_with_header,
 };
+pub use csv_encode::decode_csv_heap;
 pub use escape::{EscapedStreamDecoder, decode_escaped, encode_escaped, needs_escape};
 pub use lines::{
     DelimitedTextSliceIter, LinesSliceIter, OwnedLine, RawLinesSliceIter, TextSlice,
@@ -151,6 +154,14 @@ impl PosTracker {
             self.col = self.col.saturating_add(1);
             self.prev_cr = false;
         }
+    }
+
+    #[inline]
+    pub(crate) fn advance_ascii_plain(&mut self, len: usize) {
+        let n = len as u64;
+        self.byte_offset = self.byte_offset.saturating_add(n);
+        self.col = self.col.saturating_add(n);
+        self.prev_cr = false;
     }
 }
 
@@ -482,17 +493,4 @@ pub(crate) fn rows_to_heap(
         layer,
         requested: rows.len().saturating_mul(8),
     })
-}
-
-/// Decodes RFC-4180 CSV rows from `input` into a reference-counted [`RtHeap`] `Array` of
-/// `Array`s of `Rope` strings, releasing all intermediate allocations on any error.
-pub fn decode_csv_heap(
-    heap: &mut RtHeap,
-    input: &str,
-    cfg: &CsvConfig,
-    base_offset: u64,
-) -> Result<OwnedWord, TextCodecError> {
-    let mut rows = Vec::new();
-    decode_csv(input, cfg, base_offset, Some(heap), &mut rows)?;
-    rows_to_heap(heap, &rows, base_offset, "csv")
 }

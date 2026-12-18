@@ -80,10 +80,12 @@ fn apply_stream(id: u64, encode: bool, limits: &ArchiveLimits, value: V<'_>) -> 
 
 fn apply_container(id: u64, encode: bool, limits: &ArchiveLimits, value: V<'_>) -> Output {
     if encode {
-        let entries = value
-            .items()?
-            .iter()
-            .map(read_entry)
+        let V::List(items) = value else {
+            return Err(CodecFailure::invalid("codec", "expected array"));
+        };
+        let entries = items
+            .into_iter()
+            .map(read_entry_owned)
             .collect::<Result<Vec<_>, _>>()?;
         let bytes = match id {
             34 => tar_encode(&entries)?,
@@ -113,13 +115,13 @@ fn apply_container(id: u64, encode: bool, limits: &ArchiveLimits, value: V<'_>) 
     ))
 }
 
-fn read_entry(value: &V<'_>) -> Result<ArchiveEntry, CodecFailure> {
+fn read_entry_owned(value: V<'_>) -> Result<ArchiveEntry, CodecFailure> {
     if let V::Tuple(tuple) = value
-        && let [V::Text(path), V::Int(kind), V::Bytes(data)] = tuple.as_slice()
+        && let Ok([V::Text(path), V::Int(kind), V::Bytes(data)]) = <[V<'_>; 3]>::try_from(tuple)
     {
-        let norm = normalize_archive_path(path)?;
+        let norm = normalize_archive_path(&path)?;
         return match kind {
-            0 => Ok(ArchiveEntry::file(norm, data.to_vec())),
+            0 => Ok(ArchiveEntry::file(norm, data.into_owned())),
             1 if data.is_empty() => Ok(ArchiveEntry::dir(norm)),
             _ => Err(CodecFailure::invalid(
                 "archive",

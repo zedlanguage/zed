@@ -46,12 +46,11 @@ pub(super) fn parse_tar_number(field: &[u8], at: u64) -> Result<u64, ArchiveErro
 
 fn verify_tar_checksum(hdr: &[u8; BLOCK_SIZE], at: u64) -> Result<(), ArchiveError> {
     let expected = parse_tar_number(&hdr[148..156], at)?;
-    let mut unsigned_sum = 0_u64;
-    let mut signed_sum = 0_i64;
-    for (i, &b) in hdr.iter().enumerate() {
-        let eff = if (148..156).contains(&i) { b' ' } else { b };
-        unsigned_sum += u64::from(eff);
-        signed_sum += i64::from(eff as i8);
+    let mut unsigned_sum = 8_u64 * u64::from(b' ');
+    let mut signed_sum = 8_i64 * i64::from(b' ' as i8);
+    for &b in hdr[..148].iter().chain(&hdr[156..]) {
+        unsigned_sum += u64::from(b);
+        signed_sum += i64::from(b as i8);
     }
     if expected != unsigned_sum && expected != signed_sum as u64 {
         return Err(ArchiveError::CorruptChecksum {
@@ -261,15 +260,21 @@ pub fn tar_decode_raw(
     let (mut gnu_long, mut pax_path, mut pax_size) = (None, None, None);
     let mut saw_eof = false;
     while pos + BLOCK_SIZE <= data.len() {
-        let mut hdr = [0_u8; BLOCK_SIZE];
-        hdr.copy_from_slice(&data[pos..pos + BLOCK_SIZE]);
-        if hdr.iter().all(|&b| b == 0) {
+        let Ok(hdr) = <&[u8; BLOCK_SIZE]>::try_from(&data[pos..pos + BLOCK_SIZE]) else {
+            break;
+        };
+        if hdr
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .all(|&c| u64::from_ne_bytes(c) == 0)
+        {
             saw_eof = true;
             break;
         }
-        verify_tar_checksum(&hdr, pos as u64)?;
+        verify_tar_checksum(hdr, pos as u64)?;
         let typeflag = hdr[156];
-        let eff_size = resolve_tar_size(&hdr, pos as u64, typeflag, pax_size)?;
+        let eff_size = resolve_tar_size(hdr, pos as u64, typeflag, pax_size)?;
         let data_start = pos + BLOCK_SIZE;
         let (payload, next_pos) = slice_tar_payload(data, data_start, eff_size, limits)?;
         pos = next_pos;
@@ -294,7 +299,7 @@ pub fn tar_decode_raw(
             }
             _ => {}
         }
-        let raw_name = resolve_tar_name(&hdr, data_start as u64, &mut pax_path, &mut gnu_long)?;
+        let raw_name = resolve_tar_name(hdr, data_start as u64, &mut pax_path, &mut gnu_long)?;
         pax_size = None;
         push_tar_entry(
             &raw_name,
@@ -389,7 +394,19 @@ pub(super) fn encode_tar_entry_header(wire_name: &str, typeflag: u8, size: u64, 
 
 /// Encodes normalized archive entries into a deterministic canonical POSIX `ustar` TAR stream.
 pub fn tar_encode(entries: &[ArchiveEntry]) -> Result<Vec<u8>, ArchiveError> {
-    let mut out = Vec::new();
+    let est: usize = entries
+        .iter()
+        .map(|e| {
+            let pay = if e.kind == EntryKind::File {
+                e.data.len()
+            } else {
+                0
+            };
+            BLOCK_SIZE + pay.div_ceil(BLOCK_SIZE) * BLOCK_SIZE
+        })
+        .sum::<usize>()
+        + BLOCK_SIZE * 2;
+    let mut out = Vec::with_capacity(est);
     for entry in entries {
         let norm = normalize_archive_path(&entry.path)?;
         let wire_name = if entry.kind == EntryKind::Directory {

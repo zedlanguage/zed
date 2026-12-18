@@ -3,6 +3,8 @@
 
 #![forbid(unsafe_code)]
 
+use std::sync::LazyLock;
+
 use super::limits::{ArchiveError, ArchiveLimits};
 
 const LAYER: &str = "deflate";
@@ -43,7 +45,20 @@ impl<'a> BitReader<'a> {
         }
     }
 
+    #[inline]
     fn refill(&mut self) {
+        if self.bit_cnt <= 32 && self.byte_pos + 4 <= self.data.len() {
+            let p = self.byte_pos;
+            let word = u32::from_le_bytes([
+                self.data[p],
+                self.data[p + 1],
+                self.data[p + 2],
+                self.data[p + 3],
+            ]);
+            self.bit_buf |= u64::from(word) << self.bit_cnt;
+            self.byte_pos += 4;
+            self.bit_cnt += 32;
+        }
         while self.bit_cnt <= 56 && self.byte_pos < self.data.len() {
             self.bit_buf |= u64::from(self.data[self.byte_pos]) << self.bit_cnt;
             self.byte_pos += 1;
@@ -105,9 +120,14 @@ impl<'a> BitReader<'a> {
     }
 }
 
+const FAST_BITS: usize = 9;
+const FAST_SIZE: usize = 1 << FAST_BITS;
+const FAST_MASK: u64 = (FAST_SIZE - 1) as u64;
+
 pub(super) struct HuffTable {
     counts: [u16; MAX_BITS + 1],
     symbols: Vec<u16>,
+    fast: [u16; FAST_SIZE],
 }
 
 impl HuffTable {
@@ -148,10 +168,47 @@ impl HuffTable {
                 offsets[lu] += 1;
             }
         }
-        Self { counts, symbols }
+        let mut fast = [0_u16; FAST_SIZE];
+        let mut code = 0_u32;
+        let mut idx = 0_usize;
+        for (len, &cnt) in counts.iter().enumerate().take(FAST_BITS + 1).skip(1) {
+            let c = usize::from(cnt);
+            for _ in 0..c {
+                let sym = symbols[idx];
+                idx += 1;
+                let rev = (code.reverse_bits() >> (32 - len)) as usize;
+                let entry = ((len as u16) << 12) | sym;
+                let step = 1_usize << len;
+                let mut pos = rev;
+                while pos < FAST_SIZE {
+                    fast[pos] = entry;
+                    pos += step;
+                }
+                code += 1;
+            }
+            code <<= 1;
+        }
+        Self {
+            counts,
+            symbols,
+            fast,
+        }
     }
 
+    #[inline]
     pub(super) fn decode(&self, br: &mut BitReader<'_>) -> Result<u16, ArchiveError> {
+        if br.bit_cnt < FAST_BITS as u32 {
+            br.refill();
+        }
+        let entry = self.fast[(br.bit_buf & FAST_MASK) as usize];
+        if entry != 0 {
+            let len = u32::from(entry >> 12);
+            if br.bit_cnt >= len {
+                br.bit_buf >>= len;
+                br.bit_cnt -= len;
+                return Ok(entry & 0x0fff);
+            }
+        }
         let mut code: i32 = 0;
         let mut first: i32 = 0;
         let mut index: usize = 0;
@@ -181,7 +238,9 @@ impl HuffTable {
     }
 }
 
-fn fixed_tables() -> (HuffTable, HuffTable) {
+static FIXED_TABLES: LazyLock<(HuffTable, HuffTable)> = LazyLock::new(build_fixed_tables);
+
+fn build_fixed_tables() -> (HuffTable, HuffTable) {
     let mut ll = [0_u8; 288];
     ll[..144].fill(8);
     ll[144..256].fill(9);
@@ -305,9 +364,20 @@ fn inflate_huffman_block(
                 });
             }
             limits.check_output(LAYER, compressed_len, (out.len() + length) as u64)?;
-            for _ in 0..length {
-                let b = out[out.len() - dist];
-                out.push(b);
+            if dist == 1 {
+                let b = out[out.len() - 1];
+                out.resize(out.len() + length, b);
+            } else if dist >= length {
+                let start = out.len() - dist;
+                out.extend_from_within(start..start + length);
+            } else {
+                let mut rem = length;
+                while rem > 0 {
+                    let take = rem.min(dist);
+                    let start = out.len() - dist;
+                    out.extend_from_within(start..start + take);
+                    rem -= take;
+                }
             }
         }
     }
@@ -319,7 +389,12 @@ pub fn inflate_raw_with_consumed(
     limits: &ArchiveLimits,
 ) -> Result<(Vec<u8>, usize), ArchiveError> {
     let mut br = BitReader::new(data);
-    let mut out = Vec::new();
+    let init_cap = data
+        .len()
+        .saturating_mul(2)
+        .min(64 * 1024)
+        .min(limits.max_uncompressed_bytes as usize);
+    let mut out = Vec::with_capacity(init_cap);
     let clen = data.len() as u64;
     loop {
         let bfinal = br.read_bits(1)?;
@@ -341,8 +416,8 @@ pub fn inflate_raw_with_consumed(
                 out.extend_from_slice(&raw);
             }
             1 => {
-                let (ll, dt) = fixed_tables();
-                inflate_huffman_block(&mut br, &ll, &dt, &mut out, clen, limits)?;
+                let (ll, dt) = &*FIXED_TABLES;
+                inflate_huffman_block(&mut br, ll, dt, &mut out, clen, limits)?;
             }
             2 => {
                 let (ll, dt) = decode_dynamic_tables(&mut br)?;

@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+use crate::codec_text::swar::{find_byte, find_byte2};
 use crate::codec_text::{NewlineMode, PosTracker, TextCodecError};
 
 /// Zero-copy borrowed text slice view produced by whole-buffer line/delimited decoding.
@@ -45,10 +46,7 @@ impl<'a> Iterator for LinesSliceIter<'a> {
             return None;
         }
         let start = self.pos;
-        let mut i = start;
-        while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
-            i += 1;
-        }
+        let i = find_byte2(&bytes[start..], b'\n', b'\r').map_or(bytes.len(), |r| start + r);
         let end = i;
         if i < bytes.len() {
             if bytes[i] == b'\r' && bytes.get(i + 1) == Some(&b'\n') {
@@ -99,10 +97,7 @@ impl<'a> Iterator for RawLinesSliceIter<'a> {
             return None;
         }
         let start = self.pos;
-        let mut i = start;
-        while i < bytes.len() && bytes[i] != b'\n' {
-            i += 1;
-        }
+        let i = find_byte(&bytes[start..], b'\n').map_or(bytes.len(), |r| start + r);
         let end = i;
         self.pos = if i < bytes.len() { i + 1 } else { bytes.len() };
         let line_no = self.line;
@@ -189,45 +184,60 @@ pub fn encode_lines(
     mode: NewlineMode,
     out: &mut String,
 ) -> Result<(), TextCodecError> {
-    let mut pos = PosTracker::new(0);
     let term = mode.as_str();
-    for &line in lines {
-        for ch in line.chars() {
-            if ch == '\n' || ch == '\r' {
-                return Err(TextCodecError::BadEncoding {
-                    pos: pos.current(),
-                    layer: "lines",
-                    why: "strict Line value contains embedded line break",
-                });
+    let total: usize = lines.iter().map(|l| l.len() + term.len()).sum();
+    out.reserve(total);
+    for (idx, &line) in lines.iter().enumerate() {
+        if find_byte2(line.as_bytes(), b'\n', b'\r').is_some() {
+            let mut pos = PosTracker::new(0);
+            for &prev in &lines[..idx] {
+                for ch in prev.chars().chain(term.chars()) {
+                    pos.advance_char(ch, ch.len_utf8() as u64);
+                }
             }
-            pos.advance_char(ch, ch.len_utf8() as u64);
+            for ch in line.chars() {
+                if ch == '\n' || ch == '\r' {
+                    return Err(TextCodecError::BadEncoding {
+                        pos: pos.current(),
+                        layer: "lines",
+                        why: "strict Line value contains embedded line break",
+                    });
+                }
+                pos.advance_char(ch, ch.len_utf8() as u64);
+            }
         }
         out.push_str(line);
         out.push_str(term);
-        for ch in term.chars() {
-            pos.advance_char(ch, ch.len_utf8() as u64);
-        }
     }
     Ok(())
 }
 
 /// Encodes strict `RawLine` items (`!contains('\n')`, preserving `\r` verbatim) with `\n`.
 pub fn encode_raw_lines(lines: &[&str], out: &mut String) -> Result<(), TextCodecError> {
-    let mut pos = PosTracker::new(0);
-    for &line in lines {
-        for ch in line.chars() {
-            if ch == '\n' {
-                return Err(TextCodecError::BadEncoding {
-                    pos: pos.current(),
-                    layer: "rawLines",
-                    why: "strict RawLine value contains embedded LF",
-                });
+    let total: usize = lines.iter().map(|l| l.len() + 1).sum();
+    out.reserve(total);
+    for (idx, &line) in lines.iter().enumerate() {
+        if find_byte(line.as_bytes(), b'\n').is_some() {
+            let mut pos = PosTracker::new(0);
+            for &prev in &lines[..idx] {
+                for ch in prev.chars() {
+                    pos.advance_char(ch, ch.len_utf8() as u64);
+                }
+                pos.advance_char('\n', 1);
             }
-            pos.advance_char(ch, ch.len_utf8() as u64);
+            for ch in line.chars() {
+                if ch == '\n' {
+                    return Err(TextCodecError::BadEncoding {
+                        pos: pos.current(),
+                        layer: "rawLines",
+                        why: "strict RawLine value contains embedded LF",
+                    });
+                }
+                pos.advance_char(ch, ch.len_utf8() as u64);
+            }
         }
         out.push_str(line);
         out.push('\n');
-        pos.advance_char('\n', 1);
     }
     Ok(())
 }

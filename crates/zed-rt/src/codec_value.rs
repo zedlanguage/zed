@@ -116,7 +116,14 @@ fn binary(id: u64, encode: bool, param: i64, value: &CodecValue<'_>) -> Output {
         return scalar(id, encode, endian, value);
     }
     let data = value.bytes()?;
-    let mut out = Vec::new();
+    let init_cap = match (id, encode) {
+        (16, true) => data.len().saturating_mul(2),
+        (16, false) => data.len() / 2,
+        (17, true) => data.len().div_ceil(3).saturating_mul(4),
+        (17, false) => (data.len() / 4).saturating_mul(3),
+        _ => data.len().saturating_add(8),
+    };
+    let mut out = Vec::with_capacity(init_cap);
     let mut cur = bin::BinCursor::new(data);
     match id {
         13 => {
@@ -202,7 +209,7 @@ fn scalar(id: u64, encode: bool, endian: bin::Endian, value: &CodecValue<'_>) ->
         finish_item(&c)?;
         return Ok(v);
     }
-    let mut buf = Vec::new();
+    let mut buf = Vec::with_capacity(8);
     let range = |_| CodecFailure::invalid("scalar", "integer outside codec range");
     match (id, value) {
         (1, CodecValue::Int(n)) => bin::encode_u8((*n).try_into().map_err(range)?, &mut buf),

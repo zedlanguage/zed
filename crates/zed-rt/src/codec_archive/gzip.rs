@@ -131,7 +131,11 @@ pub fn gzip_decode(data: &[u8], limits: &ArchiveLimits) -> Result<Vec<u8>, Archi
         }
         let next_total = (out.len() + member.len()) as u64;
         limits.check_output(LAYER, total_in, next_total)?;
-        out.extend_from_slice(&member);
+        if out.is_empty() {
+            out = member;
+        } else {
+            out.extend_from_slice(&member);
+        }
         pos = trailer + 8;
     }
     Ok(out)

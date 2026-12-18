@@ -66,7 +66,25 @@ pub(super) const fn make_crc64_xz_table() -> [u64; 256] {
     table
 }
 
-pub(super) const CRC32_IEEE_TABLE: [u32; 256] = make_crc32_ieee_table();
+pub(super) const fn make_crc32_ieee_slicing8() -> [[u32; 256]; 8] {
+    let mut t = [[0_u32; 256]; 8];
+    t[0] = make_crc32_ieee_table();
+    let mut s = 1;
+    while s < 8 {
+        let mut i = 0;
+        while i < 256 {
+            let prev = t[s - 1][i];
+            t[s][i] = (prev >> 8) ^ t[0][(prev & 0xff) as usize];
+            i += 1;
+        }
+        s += 1;
+    }
+    t
+}
+
+pub(super) const CRC32_IEEE_T8: [[u32; 256]; 8] = make_crc32_ieee_slicing8();
+#[cfg(test)]
+pub(super) const CRC32_IEEE_TABLE: [u32; 256] = CRC32_IEEE_T8[0];
 pub(super) const CRC32_BZIP2_TABLE: [u32; 256] = make_crc32_bzip2_table();
 pub(super) const CRC64_XZ_TABLE: [u64; 256] = make_crc64_xz_table();
 
@@ -74,9 +92,22 @@ pub(super) const CRC64_XZ_TABLE: [u64; 256] = make_crc64_xz_table();
 #[must_use]
 pub fn crc32_ieee(data: &[u8]) -> u32 {
     let mut crc = !0_u32;
-    for &b in data {
+    let (chunks, rem) = data.as_chunks::<8>();
+    for &c in chunks {
+        let lo = u32::from_le_bytes([c[0], c[1], c[2], c[3]]) ^ crc;
+        let hi = u32::from_le_bytes([c[4], c[5], c[6], c[7]]);
+        crc = CRC32_IEEE_T8[7][(lo & 0xff) as usize]
+            ^ CRC32_IEEE_T8[6][((lo >> 8) & 0xff) as usize]
+            ^ CRC32_IEEE_T8[5][((lo >> 16) & 0xff) as usize]
+            ^ CRC32_IEEE_T8[4][(lo >> 24) as usize]
+            ^ CRC32_IEEE_T8[3][(hi & 0xff) as usize]
+            ^ CRC32_IEEE_T8[2][((hi >> 8) & 0xff) as usize]
+            ^ CRC32_IEEE_T8[1][((hi >> 16) & 0xff) as usize]
+            ^ CRC32_IEEE_T8[0][(hi >> 24) as usize];
+    }
+    for &b in rem {
         let idx = ((crc ^ u32::from(b)) & 0xff) as usize;
-        crc = CRC32_IEEE_TABLE[idx] ^ (crc >> 8);
+        crc = CRC32_IEEE_T8[0][idx] ^ (crc >> 8);
     }
     !crc
 }
