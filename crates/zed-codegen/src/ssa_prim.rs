@@ -28,6 +28,8 @@ use crate::ssa_niche_pair::emit_tuple_make_or_niched;
 use crate::ssa_o15b_fast as o15b;
 use crate::ssa_prim_boxed::try_emit_boxed_int_fast;
 use crate::ssa_prim_boxed_f64 as pf64;
+#[path = "ssa_prim_int_fast.rs"]
+mod ssa_prim_int_fast;
 use crate::ssa_prim_domain::{try_emit_domain_abs, try_emit_domain_shift};
 use crate::ssa_prim_euclid::{emit_i64_div_or_mod, try_emit_small_const, try_emit_small_word_eq};
 use crate::ssa_prim_f64 as sf64;
@@ -41,6 +43,9 @@ use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::{InstBuilder, Value, types};
 use cranelift_module::Module;
 use num_bigint::Sign;
+use ssa_prim_int_fast::{
+    domain_proves_binop_no_overflow, try_emit_domain_i64_shift, try_emit_domain_i64_unary,
+};
 use zed_zir::{ConstId, ConstVal, NodeId, PrimOp, ValueId, ZirType};
 
 /// Encodes a scalar/boxed [`PrimOp`] into its C-ABI `u32` opcode (`Backend` error otherwise).
@@ -355,10 +360,12 @@ fn try_emit_unboxed_fast_path<M: Module>(
             .then(|| try_emit_boxed_int_fast(fl, op, inputs, vals[0], vals[1], out_repr))
             .flatten()
     };
+    let no_ovf = opt.elide_overflow || domain_proves_binop_no_overflow(fl, op, inputs);
     match vals {
         [SsaVal::I64(a)] => match op {
-            PrimOp::Neg if opt.elide_overflow => Some(SsaVal::I64(fl.builder.ins().ineg(*a))),
-            PrimOp::Abs => try_emit_domain_abs(fl, inputs, *a, opt.elide_overflow),
+            PrimOp::Neg => try_emit_domain_i64_unary(fl, op, inputs, *a, opt.elide_overflow),
+            PrimOp::Abs => try_emit_domain_abs(fl, inputs, *a, opt.elide_overflow)
+                .or_else(|| try_emit_domain_i64_unary(fl, op, inputs, *a, opt.elide_overflow)),
             PrimOp::BitNot => Some(SsaVal::I64(fl.builder.ins().bnot(*a))),
             _ => None,
         },
@@ -396,18 +403,14 @@ fn try_emit_unboxed_fast_path<M: Module>(
                 pf64::try_emit_boxed_f64_fast(fl, op, inputs, vals[0], vals[1], out_repr)
             })
         }
-        [SsaVal::I64(a), SsaVal::Word(_, _)] => {
-            try_emit_i64_const_rhs(fl, op, inputs, *a, opt.elide_overflow)
-                .or_else(|| try_emit_word_const_fast(fl, op, inputs, vals, out_repr, f32_flag))
-                .or_else(|| boxed_int(fl))
-        }
-        [SsaVal::I64(a), _] => try_emit_i64_const_rhs(fl, op, inputs, *a, opt.elide_overflow),
-        [SsaVal::Word(_, _), SsaVal::I64(b)] => {
-            try_emit_i64_const_lhs(fl, op, inputs, *b, opt.elide_overflow)
-                .or_else(|| try_emit_word_const_fast(fl, op, inputs, vals, out_repr, f32_flag))
-                .or_else(|| boxed_int(fl))
-        }
-        [_, SsaVal::I64(b)] => try_emit_i64_const_lhs(fl, op, inputs, *b, opt.elide_overflow),
+        [SsaVal::I64(a), SsaVal::Word(_, _)] => try_emit_i64_const_rhs(fl, op, inputs, *a, no_ovf)
+            .or_else(|| try_emit_word_const_fast(fl, op, inputs, vals, out_repr, f32_flag))
+            .or_else(|| boxed_int(fl)),
+        [SsaVal::I64(a), _] => try_emit_i64_const_rhs(fl, op, inputs, *a, no_ovf),
+        [SsaVal::Word(_, _), SsaVal::I64(b)] => try_emit_i64_const_lhs(fl, op, inputs, *b, no_ovf)
+            .or_else(|| try_emit_word_const_fast(fl, op, inputs, vals, out_repr, f32_flag))
+            .or_else(|| boxed_int(fl)),
+        [_, SsaVal::I64(b)] => try_emit_i64_const_lhs(fl, op, inputs, *b, no_ovf),
         [SsaVal::F32(a), SsaVal::F32(b)] => try_fast_float_binop(fl, op, *a, *b, SsaVal::F32),
         [SsaVal::F64(a), SsaVal::F64(b)] => try_fast_float_binop(fl, op, *a, *b, SsaVal::F64),
         [SsaVal::Bool(a), SsaVal::Bool(b)] => pf64::try_fast_bool_binop(fl, op, inputs, *a, *b),
@@ -426,11 +429,12 @@ fn try_fast_i64_binop<M: Module>(
     if let Some(v) = crate::ssa_range_opt::try_emit_i64_superopt(fl, op, inputs, a, b, opt) {
         return Some(v);
     }
-    if let Some(v) = try_emit_bv_peephole_binop(fl, op, inputs, a, opt.elide_overflow) {
+    let no_ovf = opt.elide_overflow || domain_proves_binop_no_overflow(fl, op, inputs);
+    if let Some(v) = try_emit_bv_peephole_binop(fl, op, inputs, a, no_ovf) {
         return Some(v);
     }
     match op {
-        PrimOp::Add | PrimOp::Sub | PrimOp::Mul if opt.elide_overflow => {
+        PrimOp::Add | PrimOp::Sub | PrimOp::Mul if no_ovf => {
             emit_fast_i64_arith(fl, op, inputs, a, b).map(SsaVal::I64)
         }
         PrimOp::Div | PrimOp::Mod => {
@@ -438,7 +442,8 @@ fn try_fast_i64_binop<M: Module>(
             let a_nonneg = inputs.first().is_some_and(|&v| resolve_nonneg_i64(fl, v));
             emit_i64_div_or_mod(fl, op, inputs, (a, b), cb, a_nonneg, opt)
         }
-        PrimOp::Shl | PrimOp::Shr => try_emit_domain_shift(fl, op, inputs, (a, b), opt),
+        PrimOp::Shl | PrimOp::Shr => try_emit_domain_shift(fl, op, inputs, (a, b), opt)
+            .or_else(|| try_emit_domain_i64_shift(fl, op, inputs, (a, b), opt)),
         PrimOp::BitAnd => Some(SsaVal::I64(fl.builder.ins().band(a, b))),
         PrimOp::BitOr => Some(SsaVal::I64(fl.builder.ins().bor(a, b))),
         PrimOp::BitXor => Some(SsaVal::I64(fl.builder.ins().bxor(a, b))),
