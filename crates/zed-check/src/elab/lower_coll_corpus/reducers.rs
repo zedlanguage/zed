@@ -3,12 +3,62 @@
 #![forbid(unsafe_code)]
 
 use zed_span::Span;
-use zed_zir::{ApplyTarget, EdgeFact, NodeId, ParamSpec, PrimOp, RegionKind, ValueId};
+use zed_zir::{
+    ApplyTarget, EdgeFact, NodeId, ParamSpec, PrimOp, RegionId, RegionKind, ValueId, ZirType,
+};
 
 use crate::elab::lower_expr_step::ZirLowerer;
 
 use super::search::emit_atom;
 use super::{bool_f, emit_int, guard_non_atom, int_f};
+
+pub(super) fn is_direct_array_ty(ty: &ZirType) -> bool {
+    match ty {
+        ZirType::Array(_) => true,
+        ZirType::Union(members) => {
+            members.iter().any(|m| matches!(m, ZirType::Array(_)))
+                && members
+                    .iter()
+                    .all(|m| matches!(m, ZirType::Array(_) | ZirType::Atom(_)))
+        }
+        _ => false,
+    }
+}
+
+pub(super) fn fn_returns_direct_array(ty: &ZirType) -> bool {
+    matches!(
+        ty,
+        ZirType::Function { results, .. }
+            if results.len() == 1 && is_direct_array_ty(&results[0])
+    )
+}
+
+pub(super) fn fn_returns_non_atom_array(ty: &ZirType) -> bool {
+    matches!(
+        ty,
+        ZirType::Function { results, .. }
+            if results.len() == 1 && matches!(results[0], ZirType::Array(_))
+    )
+}
+
+pub(super) fn maybe_seq_ordered_values(
+    ctx: &mut ZirLowerer<'_>,
+    reg: RegionId,
+    coll: ValueId,
+    fallback_fact: EdgeFact,
+    span: Span,
+) -> ValueId {
+    if ctx
+        .builder
+        .module()
+        .edge_fact(coll)
+        .is_some_and(|f| is_direct_array_ty(&f.ty))
+    {
+        coll
+    } else {
+        ctx.emit_prim(reg, PrimOp::SeqOrderedValues, &[coll], fallback_fact, span)
+    }
+}
 
 pub(super) fn emit_zir_foldr(
     ctx: &mut ZirLowerer<'_>,
@@ -21,13 +71,7 @@ pub(super) fn emit_zir_foldr(
     let reg = ctx.cur_region;
     guard_non_atom(ctx, reg, coll, fact, span, |c, br0| {
         guard_non_atom(c, br0, step_fn, fact, span, |c1, br| {
-            let vals = c1.emit_prim(
-                br,
-                PrimOp::SeqOrderedValues,
-                &[coll],
-                EdgeFact::unknown(),
-                span,
-            );
+            let vals = maybe_seq_ordered_values(c1, br, coll, EdgeFact::unknown(), span);
             let len = c1.emit_prim(br, PrimOp::ArrayLen, &[vals], int_f(), span);
             let zero = emit_int(c1, br, 0, span);
             let has_any = c1.emit_prim(br, PrimOp::Lt, &[zero, len], bool_f(), span);
@@ -76,13 +120,7 @@ pub(super) fn emit_zir_reduce2(
     let reg = ctx.cur_region;
     guard_non_atom(ctx, reg, coll, fact, span, |c, br0| {
         guard_non_atom(c, br0, op_fn, fact, span, |c1, br| {
-            let vals = c1.emit_prim(
-                br,
-                PrimOp::SeqOrderedValues,
-                &[coll],
-                EdgeFact::unknown(),
-                span,
-            );
+            let vals = maybe_seq_ordered_values(c1, br, coll, EdgeFact::unknown(), span);
             let len = c1.emit_prim(br, PrimOp::ArrayLen, &[vals], int_f(), span);
             super::emit_counted_theta(c1, br, len, init, fact, span, |c2, th, idx, acc| {
                 let elem = c2.emit_prim(
@@ -108,13 +146,7 @@ pub(super) fn emit_zir_reduce1(
     let reg = ctx.cur_region;
     guard_non_atom(ctx, reg, coll, fact, span, |c, br0| {
         guard_non_atom(c, br0, op_fn, fact, span, |c1, br| {
-            let vals = c1.emit_prim(
-                br,
-                PrimOp::SeqOrderedValues,
-                &[coll],
-                EdgeFact::unknown(),
-                span,
-            );
+            let vals = maybe_seq_ordered_values(c1, br, coll, EdgeFact::unknown(), span);
             let len = c1.emit_prim(br, PrimOp::ArrayLen, &[vals], int_f(), span);
             let zero = emit_int(c1, br, 0, span);
             let has_any = c1.emit_prim(br, PrimOp::Lt, &[zero, len], bool_f(), span);

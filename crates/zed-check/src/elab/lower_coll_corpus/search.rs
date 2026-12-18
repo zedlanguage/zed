@@ -16,7 +16,7 @@ use crate::elab::lower_expr_step::ZirLowerer;
 use super::extrema::{emit_zir_extrema_by, emit_zir_min_max_pair, emit_zir_minmax_elem};
 use super::reducers::{emit_zir_foldr, emit_zir_reduce1, emit_zir_reduce2};
 use super::topk::emit_zir_top_bottom_k;
-use super::{bool_f, emit_int, guard_non_atom, int_f};
+use super::{bool_f, emit_int, guard_non_atom, int_f, maybe_seq_ordered_values};
 
 /// Emits canonical RVSDG ZIR for every Wave Q2 [`CollSearchOp`].
 pub(crate) fn emit_zir_search_op(
@@ -51,7 +51,7 @@ pub(crate) fn emit_zir_search_op(
         SearchKind::Reduce2 => emit_zir_reduce2(ctx, args[0], args[1], args[2], fact, span),
         SearchKind::Reduce1 => emit_zir_reduce1(ctx, args[0], args[1], fact, span),
         SearchKind::ToArray => guard_non_atom(ctx, ctx.cur_region, args[0], fact, span, |c, br| {
-            c.emit_prim(br, PrimOp::SeqOrderedValues, &[args[0]], fact.clone(), span)
+            maybe_seq_ordered_values(c, br, args[0], fact.clone(), span)
         }),
     }
 }
@@ -78,13 +78,7 @@ pub(super) fn extract_kv(
     key_kind: CollKeyKind,
     span: Span,
 ) -> (Option<ValueId>, ValueId, ValueId) {
-    let vals = ctx.emit_prim(
-        reg,
-        PrimOp::SeqOrderedValues,
-        &[coll],
-        EdgeFact::unknown(),
-        span,
-    );
+    let vals = maybe_seq_ordered_values(ctx, reg, coll, EdgeFact::unknown(), span);
     let keys = if key_kind == CollKeyKind::MapKeys {
         Some(ctx.emit_prim(reg, PrimOp::MapKeys, &[coll], EdgeFact::unknown(), span))
     } else {
@@ -319,13 +313,7 @@ fn emit_zir_only_zero(
 ) -> ValueId {
     let reg = ctx.cur_region;
     guard_non_atom(ctx, reg, coll, fact, span, |c, br| {
-        let vals = c.emit_prim(
-            br,
-            PrimOp::SeqOrderedValues,
-            &[coll],
-            EdgeFact::unknown(),
-            span,
-        );
+        let vals = maybe_seq_ordered_values(c, br, coll, EdgeFact::unknown(), span);
         let len = c.emit_prim(br, PrimOp::ArrayLen, &[vals], int_f(), span);
         let zero = emit_int(c, br, 0, span);
         let one = emit_int(c, br, 1, span);

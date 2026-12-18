@@ -421,12 +421,18 @@ fn str_join_direct_array_union_and_non_array_fallback() -> TestRes {
     let src = r#"
 join_arr(xs: [Utf8String], sep: Utf8String) -> Utf8String = xs.concat(sep);
 join_union(xs: [Utf8String] | #none, sep: Utf8String) -> Utf8String | #none = xs.concat(sep);
+fm_pure(xs: [int]) -> [int] = xs.flatMap((x: int) -> [x, x + 1]);
+fm_fallible(xs: [int]) -> [int] | #bad = xs.flatMap((x: int) -> if x > 0 { [x] } else { #bad });
+fm_set(xs: [int]) -> [int] = xs.flatMap((x: int) -> Set(x, x + 1));
 main() -> int {
   a = join_arr(["a", "b"], ",");
   u = join_union(["x", "y"], ",") else #none -> "";
   s = Set("a", "b").concat(",");
   m = { 1 -> "k", 2 -> "v" }.concat(",");
-  a.byte_len + u.byte_len + s.byte_len + m.byte_len
+  p = fm_pure([1, 2]);
+  f = fm_fallible([1, 2]) else #bad -> [];
+  q = fm_set([1, 2]);
+  a.byte_len + u.byte_len + s.byte_len + m.byte_len + p.len + f.len + q.len
 }
 "#;
     let _ = check_and_elab(src)?;

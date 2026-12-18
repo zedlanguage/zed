@@ -10,7 +10,7 @@ use crate::coll_search::{CollKeyKind, CollSearchOp, SearchKind};
 use crate::elab::lower_expr_step::ZirLowerer;
 
 use super::search::{call_cb, emit_atom, extract_kv, key_at};
-use super::{bool_f, emit_int, guard_non_atom, int_f};
+use super::{bool_f, emit_int, guard_non_atom, int_f, maybe_seq_ordered_values};
 
 pub(super) fn emit_zir_minmax_elem(
     ctx: &mut ZirLowerer<'_>,
@@ -22,13 +22,7 @@ pub(super) fn emit_zir_minmax_elem(
     let reg = ctx.cur_region;
     let cmp_op = if is_min { PrimOp::Lt } else { PrimOp::Gt };
     guard_non_atom(ctx, reg, coll, fact, span, |c, br| {
-        let vals = c.emit_prim(
-            br,
-            PrimOp::SeqOrderedValues,
-            &[coll],
-            EdgeFact::unknown(),
-            span,
-        );
+        let vals = maybe_seq_ordered_values(c, br, coll, EdgeFact::unknown(), span);
         let len = c.emit_prim(br, PrimOp::ArrayLen, &[vals], int_f(), span);
         let zero = emit_int(c, br, 0, span);
         let has_any = c.emit_prim(br, PrimOp::Lt, &[zero, len], bool_f(), span);
@@ -101,7 +95,7 @@ pub(super) fn emit_zir_min_max_pair(
     let reg = ctx.cur_region;
     let unk = EdgeFact::unknown();
     guard_non_atom(ctx, reg, coll, fact, span, |c, br| {
-        let vals = c.emit_prim(br, PrimOp::SeqOrderedValues, &[coll], unk.clone(), span);
+        let vals = maybe_seq_ordered_values(c, br, coll, unk.clone(), span);
         let len = c.emit_prim(br, PrimOp::ArrayLen, &[vals], int_f(), span);
         let zero = emit_int(c, br, 0, span);
         let has_any = c.emit_prim(br, PrimOp::Lt, &[zero, len], bool_f(), span);

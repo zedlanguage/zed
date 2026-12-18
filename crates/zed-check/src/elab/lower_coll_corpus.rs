@@ -17,6 +17,9 @@ mod reducers;
 mod search;
 mod topk;
 
+use self::reducers::{
+    fn_returns_direct_array, fn_returns_non_atom_array, maybe_seq_ordered_values,
+};
 pub(crate) use self::search::emit_zir_search_op;
 use crate::coll_ops::CollectionOp;
 use crate::coll_search::CollSearchOp;
@@ -250,7 +253,7 @@ fn emit_zir_sum(
     };
     guard_non_atom(ctx, reg, coll, fact, span, |c, br| {
         let arr_f = EdgeFact::typed(ZirType::Array(Box::new(sum_fact.ty.clone())));
-        let arr = c.emit_prim(br, PrimOp::SeqOrderedValues, &[coll], arr_f, span);
+        let arr = maybe_seq_ordered_values(c, br, coll, arr_f, span);
         let zero = emit_int(c, br, 0, span);
         let len = c.emit_prim(br, PrimOp::ArrayLen, &[arr], int_f(), span);
         c.emit_prim(
@@ -273,13 +276,7 @@ fn emit_zir_first_or_last(
     let reg = ctx.cur_region;
     let none_sym = ctx.interner.get("none").unwrap_or(SymId(0));
     guard_non_atom(ctx, reg, coll, fact, span, |c, br| {
-        let arr = c.emit_prim(
-            br,
-            PrimOp::SeqOrderedValues,
-            &[coll],
-            EdgeFact::unknown(),
-            span,
-        );
+        let arr = maybe_seq_ordered_values(c, br, coll, EdgeFact::unknown(), span);
         let zero = emit_int(c, br, 0, span);
         let len = c.emit_prim(br, PrimOp::ArrayLen, &[arr], int_f(), span);
         let has_any = c.emit_prim(br, PrimOp::Lt, &[zero, len], bool_f(), span);
@@ -305,19 +302,6 @@ fn emit_zir_first_or_last(
     })
 }
 
-fn is_direct_str_join_array(ty: &ZirType) -> bool {
-    match ty {
-        ZirType::Array(_) => true,
-        ZirType::Union(members) => {
-            members.iter().any(|m| matches!(m, ZirType::Array(_)))
-                && members
-                    .iter()
-                    .all(|m| matches!(m, ZirType::Array(_) | ZirType::Atom(_)))
-        }
-        _ => false,
-    }
-}
-
 fn emit_zir_str_join(
     ctx: &mut ZirLowerer<'_>,
     coll: ValueId,
@@ -326,24 +310,15 @@ fn emit_zir_str_join(
     span: Span,
 ) -> ValueId {
     let reg = ctx.cur_region;
-    let direct_array = ctx
-        .builder
-        .module()
-        .edge_fact(coll)
-        .is_some_and(|f| is_direct_str_join_array(&f.ty));
     guard_non_atom(ctx, reg, coll, fact, span, |c, br0| {
         guard_non_atom(c, br0, sep, fact, span, |c1, br| {
-            let seq = if direct_array {
-                coll
-            } else {
-                c1.emit_prim(
-                    br,
-                    PrimOp::SeqOrderedValues,
-                    &[coll],
-                    EdgeFact::typed(ZirType::Array(Box::new(ZirType::Str))),
-                    span,
-                )
-            };
+            let seq = maybe_seq_ordered_values(
+                c1,
+                br,
+                coll,
+                EdgeFact::typed(ZirType::Array(Box::new(ZirType::Str))),
+                span,
+            );
             c1.emit_prim(br, PrimOp::StrJoin, &[seq, sep], fact.clone(), span)
         })
     })
@@ -360,13 +335,7 @@ fn emit_zir_foldl(
     let reg = ctx.cur_region;
     guard_non_atom(ctx, reg, coll, fact, span, |c, br0| {
         guard_non_atom(c, br0, step_fn, fact, span, |c1, br| {
-            let arr = c1.emit_prim(
-                br,
-                PrimOp::SeqOrderedValues,
-                &[coll],
-                EdgeFact::unknown(),
-                span,
-            );
+            let arr = maybe_seq_ordered_values(c1, br, coll, EdgeFact::unknown(), span);
             let len = c1.emit_prim(br, PrimOp::ArrayLen, &[arr], int_f(), span);
             emit_counted_theta(c1, br, len, init, fact, span, |c2, th, idx, acc| {
                 let elem =
@@ -387,15 +356,54 @@ fn emit_zir_flat_map(
     let reg = ctx.cur_region;
     guard_non_atom(ctx, reg, coll, fact, span, |c, br0| {
         guard_non_atom(c, br0, map_fn, fact, span, |c1, br| {
-            let arr = c1.emit_prim(
-                br,
-                PrimOp::SeqOrderedValues,
-                &[coll],
-                EdgeFact::unknown(),
-                span,
-            );
+            let arr = maybe_seq_ordered_values(c1, br, coll, EdgeFact::unknown(), span);
             let len = c1.emit_prim(br, PrimOp::ArrayLen, &[arr], int_f(), span);
+            let fn_fact = c1.builder.module().edge_fact(map_fn).cloned();
+            if fn_fact
+                .as_ref()
+                .is_some_and(|f| fn_returns_non_atom_array(&f.ty))
+            {
+                let init_arr = c1.emit_prim(br, PrimOp::ArrayMake, &[], fact.clone(), span);
+                return emit_counted_theta(
+                    c1,
+                    br,
+                    len,
+                    init_arr,
+                    fact,
+                    span,
+                    |c2, th, idx, acc| {
+                        let elem = c2.emit_prim(
+                            th,
+                            PrimOp::ArrayGet,
+                            &[arr, idx],
+                            EdgeFact::unknown(),
+                            span,
+                        );
+                        let sub = c2.emit_apply(
+                            th,
+                            ApplyTarget::Indirect,
+                            &[map_fn, elem],
+                            &EdgeFact::unknown(),
+                            span,
+                        );
+                        let sub_len = c2.emit_prim(th, PrimOp::ArrayLen, &[sub], int_f(), span);
+                        emit_counted_theta(c2, th, sub_len, acc, fact, span, |c3, th2, j, acc2| {
+                            let item = c3.emit_prim(
+                                th2,
+                                PrimOp::ArrayGet,
+                                &[sub, j],
+                                EdgeFact::unknown(),
+                                span,
+                            );
+                            c3.emit_prim(th2, PrimOp::ArrayPush, &[acc2, item], fact.clone(), span)
+                        })
+                    },
+                );
+            }
             let init_seq = c1.emit_prim(br, PrimOp::SeqMake, &[], fact.clone(), span);
+            let sub_direct = fn_fact
+                .as_ref()
+                .is_some_and(|f| fn_returns_direct_array(&f.ty));
             emit_counted_theta(c1, br, len, init_seq, fact, span, |c2, th, idx, acc| {
                 let elem =
                     c2.emit_prim(th, PrimOp::ArrayGet, &[arr, idx], EdgeFact::unknown(), span);
@@ -406,13 +414,17 @@ fn emit_zir_flat_map(
                     &EdgeFact::unknown(),
                     span,
                 );
-                let sub = c2.emit_prim(
-                    th,
-                    PrimOp::SeqOrderedValues,
-                    &[sub_raw],
-                    EdgeFact::unknown(),
-                    span,
-                );
+                let sub = if sub_direct {
+                    sub_raw
+                } else {
+                    c2.emit_prim(
+                        th,
+                        PrimOp::SeqOrderedValues,
+                        &[sub_raw],
+                        EdgeFact::unknown(),
+                        span,
+                    )
+                };
                 c2.emit_prim(th, PrimOp::SeqConcat, &[acc, sub], fact.clone(), span)
             })
         })
