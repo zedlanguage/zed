@@ -35008,3 +35008,1852 @@ theorem neg_untyped_len_and_mapget_blocked :
 #print axioms ZedVerify.ThetaLicmFloatSound.neg_untyped_len_and_mapget_blocked
 
 end ZedVerify.ThetaLicmFloatSound
+
+/- === Wave 18 module: KeyedGraphBacklinksSound.lean === -/
+/-
+  KeyedGraph(K, V) Backlink Invariant Preservation & Total Lookup Soundness
+  Zero-trust Lean 4 proofs for ZedPL/zedc Wave 18A.
+-/
+namespace ZedVerify.KeyedGraphBacklinksSound
+
+/-- A node entry stored in a `KeyedGraph` with payload `val`, outgoing `targets`, and `backlinks`. -/
+structure NodeEntry where
+  val : Int
+  targets : List Nat
+  backlinks : List Nat
+
+/-- Pure collection-scoped `KeyedGraph(Nat, Int)` keyed by `Nat` node identifiers. -/
+structure KeyedGraph where
+  nodes : Nat → Option NodeEntry
+
+/-- Key `k` is live in `g`'s domain. -/
+def inDom (g : KeyedGraph) (k : Nat) : Prop := ∃ e, g.nodes k = some e
+
+/-- Directed edge `(u -> c)` exists in `g`. -/
+def hasEdge (g : KeyedGraph) (u c : Nat) : Prop := ∃ e, g.nodes u = some e ∧ c ∈ e.targets
+
+/-- Reverse backlink `u ∈ G[c].backlinks` exists in `g`. -/
+def hasBacklink (g : KeyedGraph) (c u : Nat) : Prop := ∃ e, g.nodes c = some e ∧ u ∈ e.backlinks
+
+/-- Structural invariant: outgoing edges target live nodes, and `u ∈ G[c].backlinks ↔ (u -> c) ∈ E(G)`. -/
+structure BacklinkInv (g : KeyedGraph) : Prop where
+  edge_closed : ∀ u c, hasEdge g u c → inDom g c
+  backlink_iff : ∀ c u, hasBacklink g c u ↔ hasEdge g u c
+
+/-- Removes all occurrences of `u` from a `Nat` list via structural recursion. -/
+def eraseAll (u : Nat) : List Nat → List Nat
+  | [] => []
+  | x :: xs => if x = u then eraseAll u xs else x :: eraseAll u xs
+
+private theorem mem_eraseAll_iff (u x : Nat) (xs : List Nat) :
+    x ∈ eraseAll u xs ↔ x ∈ xs ∧ x ≠ u := by
+  induction xs with
+  | nil => simp [eraseAll]
+  | cons y ys ih =>
+    unfold eraseAll
+    by_cases hy : y = u
+    · subst hy; simp [ih]; intro hne hEq; exact False.elim (hne hEq)
+    · simp [hy, ih]
+      exact ⟨fun h => h.elim (fun r => ⟨Or.inl r, r ▸ hy⟩) (fun ⟨a, b⟩ => ⟨Or.inr a, b⟩),
+        fun ⟨h, b⟩ => h.elim Or.inl (fun a => Or.inr ⟨a, b⟩)⟩
+
+/-- Constructive membership test on `List Nat`. -/
+def elemNat (u : Nat) : List Nat → Bool
+  | [] => false
+  | x :: xs => if x = u then true else elemNat u xs
+
+private theorem elemNat_eq_true_iff (u : Nat) (xs : List Nat) :
+    elemNat u xs = true ↔ u ∈ xs := by
+  induction xs with
+  | nil => simp [elemNat]
+  | cons y ys ih =>
+    unfold elemNat
+    by_cases hy : y = u
+    · subst hy; simp
+    · simp [hy, ih]; intro h; exact False.elim (hy h.symm)
+
+/-- Inserts `u` at the head of `xs` if not already present (idempotent set insert). -/
+def addUnique (u : Nat) (xs : List Nat) : List Nat :=
+  if elemNat u xs then xs else u :: xs
+
+private theorem mem_addUnique_iff (u x : Nat) (xs : List Nat) :
+    x ∈ addUnique u xs ↔ x = u ∨ x ∈ xs := by
+  unfold addUnique
+  cases hu : elemNat u xs
+  · simp
+  · simp only [ite_true]
+    have hMem : u ∈ xs := (elemNat_eq_true_iff u xs).mp hu
+    exact ⟨Or.inr, fun h => h.elim (fun r => r ▸ hMem) id⟩
+
+/-- Updates a backlink list for child `c` when node `u`'s target set becomes `newTargets`. -/
+def syncBacklink (u c : Nat) (newTargets : List Nat) (bls : List Nat) : List Nat :=
+  if elemNat c newTargets then addUnique u bls else eraseAll u bls
+
+private theorem mem_syncBacklink_iff (u c x : Nat) (newTargets bls : List Nat) :
+    x ∈ syncBacklink u c newTargets bls ↔
+      (x = u ∧ c ∈ newTargets) ∨ (x ≠ u ∧ x ∈ bls) := by
+  unfold syncBacklink
+  cases hc : elemNat c newTargets
+  · have hNot : c ∉ newTargets := fun hm => by
+      have := (elemNat_eq_true_iff c newTargets).mpr hm; rw [hc] at this; cases this
+    simp [hNot, mem_eraseAll_iff, and_comm]
+  · have hMem : c ∈ newTargets := (elemNat_eq_true_iff c newTargets).mp hc
+    simp only [ite_true, mem_addUnique_iff, hMem, and_true]
+    exact ⟨fun h => h.elim Or.inl (fun hbl => if hx : x = u then Or.inl hx else Or.inr ⟨hx, hbl⟩),
+      fun h => h.elim Or.inl (fun ⟨_, hbl⟩ => Or.inr hbl)⟩
+
+/-- Empty `KeyedGraph`. -/
+def emptyGraph : KeyedGraph := ⟨fun _ => none⟩
+
+/-- Inserts a fresh node `u` with payload `val` and outgoing `targets`, updating backlinks. -/
+def insertNode (g : KeyedGraph) (u : Nat) (val : Int) (targets : List Nat) : KeyedGraph :=
+  ⟨fun k => if k = u then some ⟨val, targets, []⟩ else match g.nodes k with
+    | none => none | some e => some ⟨e.val, e.targets, syncBacklink u k targets e.backlinks⟩⟩
+
+/-- Updates an existing node `u` with `newVal` and `newTargets`, preserving incoming backlinks. -/
+def updateNode (g : KeyedGraph) (u : Nat) (newVal : Int) (newTargets : List Nat) : KeyedGraph :=
+  ⟨fun k => match g.nodes k with
+    | none => none
+    | some e =>
+      if k = u then some ⟨newVal, newTargets, syncBacklink u u newTargets e.backlinks⟩
+      else some ⟨e.val, e.targets, syncBacklink u k newTargets e.backlinks⟩⟩
+
+/-- Removes node `u`, erasing `u` from every remaining node's `targets` and `backlinks`. -/
+def removeNode (g : KeyedGraph) (u : Nat) : KeyedGraph :=
+  ⟨fun k => if k = u then none else match g.nodes k with
+    | none => none | some e => some ⟨e.val, eraseAll u e.targets, eraseAll u e.backlinks⟩⟩
+
+/-- O(1) dense-slot `swapRemove`: overwrites slot `idx` with the tail element and pops the tail. -/
+def swapRemove (xs : List Nat) (idx : Nat) : List Nat :=
+  if h : idx < xs.length then
+    if idx + 1 = xs.length then xs.dropLast
+    else (xs.set idx (xs[xs.length - 1]'(by omega))).dropLast
+  else xs
+
+private theorem inDom_updateNode_of_inDom {g : KeyedGraph} {u c : Nat} {v : Int} {ts : List Nat}
+    (hc : inDom g c) : inDom (updateNode g u v ts) c := by
+  rcases hc with ⟨ec, hec⟩
+  by_cases hcu : c = u
+  · subst hcu
+    exact ⟨⟨v, ts, syncBacklink c c ts ec.backlinks⟩, by simp [updateNode, hec]⟩
+  · exact ⟨⟨ec.val, ec.targets, syncBacklink u c ts ec.backlinks⟩, by simp [updateNode, hec, hcu]⟩
+
+private theorem inDom_insertNode_of_inDom {g : KeyedGraph} {u c : Nat} {v : Int} {ts : List Nat}
+    (hFresh : ¬ inDom g u) (hc : inDom g c) : inDom (insertNode g u v ts) c := by
+  rcases hc with ⟨ec, hec⟩
+  have hcu : c ≠ u := fun hEq => hFresh (hEq ▸ ⟨ec, hec⟩)
+  exact ⟨⟨ec.val, ec.targets, syncBacklink u c ts ec.backlinks⟩, by simp [insertNode, hcu, hec]⟩
+
+private theorem nodup_getElem_inj {xs : List Nat} (hNd : xs.Nodup) {i j : Nat}
+    (hi : i < xs.length) (hj : j < xs.length) (hEq : xs[i] = xs[j]) : i = j := by
+  induction xs generalizing i j with
+  | nil => simp at hi
+  | cons y ys ih =>
+    rw [List.nodup_cons] at hNd
+    cases i <;> cases j
+    · rfl
+    · simp at hEq; exact False.elim (hNd.1 (hEq ▸ List.getElem_mem (by simp at hj; omega)))
+    · simp at hEq; exact False.elim (hNd.1 (hEq.symm ▸ List.getElem_mem (by simp at hi; omega)))
+    · simp at hEq; have := ih hNd.2 (by simp at hi; omega) (by simp at hj; omega) hEq; omega
+
+/-- Theorem 1: The empty `KeyedGraph` satisfies `BacklinkInv`. -/
+theorem empty_preserves_inv : BacklinkInv emptyGraph := by
+  constructor
+  · intro u c ⟨e, he, _⟩; simp [emptyGraph] at he
+  · intro c u; simp [hasBacklink, hasEdge, emptyGraph]
+/--
+info: 'ZedVerify.KeyedGraphBacklinksSound.empty_preserves_inv' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.KeyedGraphBacklinksSound.empty_preserves_inv
+
+/-- Theorem 2: Inserting a fresh node `u` with targets in `dom(g)` preserves `BacklinkInv`. -/
+theorem insert_preserves_inv (g : KeyedGraph) (u : Nat) (val : Int) (targets : List Nat)
+    (hInv : BacklinkInv g) (hFresh : ¬ inDom g u) (hTgt : ∀ c ∈ targets, inDom g c) :
+    BacklinkInv (insertNode g u val targets) := by
+  constructor
+  · intro w c ⟨ew, hew, hc⟩
+    unfold insertNode at hew
+    by_cases hwu : w = u
+    · subst hwu; simp at hew; subst hew
+      exact inDom_insertNode_of_inDom hFresh (hTgt c hc)
+    · simp [hwu] at hew
+      cases hgw : g.nodes w with
+      | none => simp [hgw] at hew
+      | some e0 =>
+        simp [hgw] at hew; subst hew
+        exact inDom_insertNode_of_inDom hFresh (hInv.edge_closed w c ⟨e0, hgw, hc⟩)
+  · intro c w
+    constructor
+    · rintro ⟨ec, hec, hw⟩
+      unfold insertNode at hec
+      by_cases hcu : c = u
+      · subst hcu; simp at hec; subst hec; simp at hw
+      · simp [hcu] at hec
+        cases hgc : g.nodes c with
+        | none => simp [hgc] at hec
+        | some e0 =>
+          simp [hgc] at hec; subst hec
+          rw [mem_syncBacklink_iff] at hw
+          rcases hw with ⟨rfl, hcTgt⟩ | ⟨hne, hbl0⟩
+          · exact ⟨⟨val, targets, []⟩, by simp [insertNode], hcTgt⟩
+          · rcases (hInv.backlink_iff c w).mp ⟨e0, hgc, hbl0⟩ with ⟨ew0, hew0, hcMem⟩
+            exact ⟨⟨ew0.val, ew0.targets, syncBacklink u w targets ew0.backlinks⟩,
+              by simp [insertNode, hne, hew0], hcMem⟩
+    · rintro ⟨ew, hew, hc⟩
+      unfold insertNode at hew
+      by_cases hwu : w = u
+      · subst hwu; simp at hew; subst hew
+        rcases hTgt c hc with ⟨ec, hec⟩
+        have hcu : c ≠ w := fun hEq => hFresh (hEq ▸ ⟨ec, hec⟩)
+        refine ⟨⟨ec.val, ec.targets, syncBacklink w c targets ec.backlinks⟩,
+          by simp [insertNode, hcu, hec], ?_⟩
+        rw [mem_syncBacklink_iff]; exact Or.inl ⟨rfl, hc⟩
+      · simp [hwu] at hew
+        cases hgw : g.nodes w with
+        | none => simp [hgw] at hew
+        | some e0 =>
+          simp [hgw] at hew; subst hew
+          rcases (hInv.backlink_iff c w).mpr ⟨e0, hgw, hc⟩ with ⟨ec, hec, hblMem⟩
+          have hcu : c ≠ u := fun hEq => hFresh (hEq ▸ hInv.edge_closed w c ⟨e0, hgw, hc⟩)
+          refine ⟨⟨ec.val, ec.targets, syncBacklink u c targets ec.backlinks⟩,
+            by simp [insertNode, hcu, hec], ?_⟩
+          rw [mem_syncBacklink_iff]; exact Or.inr ⟨hwu, hblMem⟩
+/--
+info: 'ZedVerify.KeyedGraphBacklinksSound.insert_preserves_inv' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.KeyedGraphBacklinksSound.insert_preserves_inv
+
+/-- Theorem 3: Updating a live node `u` with targets in `dom(g)` preserves `BacklinkInv`. -/
+theorem update_preserves_inv (g : KeyedGraph) (u : Nat) (newVal : Int) (newTargets : List Nat)
+    (hInv : BacklinkInv g) (hLiveU : inDom g u) (hTgt : ∀ c ∈ newTargets, inDom g c) :
+    BacklinkInv (updateNode g u newVal newTargets) := by
+  constructor
+  · intro w c ⟨ew, hew, hc⟩
+    unfold updateNode at hew
+    cases hgw : g.nodes w with
+    | none => simp [hgw] at hew
+    | some e0 =>
+      simp [hgw] at hew
+      by_cases hwu : w = u
+      · subst hwu; simp at hew; subst hew
+        exact inDom_updateNode_of_inDom (hTgt c hc)
+      · simp [hwu] at hew; subst hew
+        exact inDom_updateNode_of_inDom (hInv.edge_closed w c ⟨e0, hgw, hc⟩)
+  · intro c w
+    constructor
+    · rintro ⟨ec, hec, hw⟩
+      unfold updateNode at hec
+      cases hgc : g.nodes c with
+      | none => simp [hgc] at hec
+      | some ec0 =>
+        simp [hgc] at hec
+        have hBlEq : ec.backlinks = syncBacklink u c newTargets ec0.backlinks := by
+          by_cases hcu : c = u
+          · subst hcu; simp at hec; subst hec; rfl
+          · simp [hcu] at hec; subst hec; rfl
+        rw [hBlEq, mem_syncBacklink_iff] at hw
+        rcases hw with ⟨rfl, hcTgt⟩ | ⟨hne, hbl0⟩
+        · rcases hLiveU with ⟨eu0, heu0⟩
+          exact ⟨⟨newVal, newTargets, syncBacklink w w newTargets eu0.backlinks⟩,
+            by simp [updateNode, heu0], hcTgt⟩
+        · rcases (hInv.backlink_iff c w).mp ⟨ec0, hgc, hbl0⟩ with ⟨ew0, hew0, hcMem⟩
+          exact ⟨⟨ew0.val, ew0.targets, syncBacklink u w newTargets ew0.backlinks⟩,
+            by simp [updateNode, hew0, hne], hcMem⟩
+    · rintro ⟨ew, hew, hc⟩
+      unfold updateNode at hew
+      cases hgw : g.nodes w with
+      | none => simp [hgw] at hew
+      | some ew0 =>
+        simp [hgw] at hew
+        by_cases hwu : w = u
+        · subst hwu; simp at hew; subst hew
+          rcases hTgt c hc with ⟨ec0, hec0⟩
+          by_cases hcw : c = w
+          · subst hcw
+            refine ⟨⟨newVal, newTargets, syncBacklink c c newTargets ec0.backlinks⟩,
+              by simp [updateNode, hec0], ?_⟩
+            rw [mem_syncBacklink_iff]; exact Or.inl ⟨rfl, hc⟩
+          · refine ⟨⟨ec0.val, ec0.targets, syncBacklink w c newTargets ec0.backlinks⟩,
+              by simp [updateNode, hec0, hcw], ?_⟩
+            rw [mem_syncBacklink_iff]; exact Or.inl ⟨rfl, hc⟩
+        · simp [hwu] at hew; subst hew
+          rcases (hInv.backlink_iff c w).mpr ⟨ew0, hgw, hc⟩ with ⟨ec0, hec0, hblMem⟩
+          by_cases hcu : c = u
+          · subst hcu
+            refine ⟨⟨newVal, newTargets, syncBacklink c c newTargets ec0.backlinks⟩,
+              by simp [updateNode, hec0], ?_⟩
+            rw [mem_syncBacklink_iff]; exact Or.inr ⟨hwu, hblMem⟩
+          · refine ⟨⟨ec0.val, ec0.targets, syncBacklink u c newTargets ec0.backlinks⟩,
+              by simp [updateNode, hec0, hcu], ?_⟩
+            rw [mem_syncBacklink_iff]; exact Or.inr ⟨hwu, hblMem⟩
+/--
+info: 'ZedVerify.KeyedGraphBacklinksSound.update_preserves_inv' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.KeyedGraphBacklinksSound.update_preserves_inv
+
+/-- Theorem 4: Removing any node `u` preserves `BacklinkInv`. -/
+theorem remove_preserves_inv (g : KeyedGraph) (u : Nat) (hInv : BacklinkInv g) :
+    BacklinkInv (removeNode g u) := by
+  constructor
+  · intro w c ⟨ew, hew, hc⟩
+    unfold removeNode at hew
+    by_cases hwu : w = u
+    · simp [hwu] at hew
+    · simp [hwu] at hew
+      cases hgw : g.nodes w with
+      | none => simp [hgw] at hew
+      | some e0 =>
+        simp [hgw] at hew; subst hew
+        rw [mem_eraseAll_iff] at hc
+        rcases hInv.edge_closed w c ⟨e0, hgw, hc.1⟩ with ⟨ec, hec⟩
+        exact ⟨⟨ec.val, eraseAll u ec.targets, eraseAll u ec.backlinks⟩,
+          by simp [removeNode, hc.2, hec]⟩
+  · intro c w
+    constructor
+    · rintro ⟨ec, hec, hw⟩
+      unfold removeNode at hec
+      by_cases hcu : c = u
+      · simp [hcu] at hec
+      · simp [hcu] at hec
+        cases hgc : g.nodes c with
+        | none => simp [hgc] at hec
+        | some ec0 =>
+          simp [hgc] at hec; subst hec
+          rw [mem_eraseAll_iff] at hw
+          rcases (hInv.backlink_iff c w).mp ⟨ec0, hgc, hw.1⟩ with ⟨ew0, hew0, hcMem⟩
+          refine ⟨⟨ew0.val, eraseAll u ew0.targets, eraseAll u ew0.backlinks⟩,
+            by simp [removeNode, hw.2, hew0], ?_⟩
+          rw [mem_eraseAll_iff]; exact ⟨hcMem, hcu⟩
+    · rintro ⟨ew, hew, hc⟩
+      unfold removeNode at hew
+      by_cases hwu : w = u
+      · simp [hwu] at hew
+      · simp [hwu] at hew
+        cases hgw : g.nodes w with
+        | none => simp [hgw] at hew
+        | some ew0 =>
+          simp [hgw] at hew; subst hew
+          rw [mem_eraseAll_iff] at hc
+          rcases (hInv.backlink_iff c w).mpr ⟨ew0, hgw, hc.1⟩ with ⟨ec0, hec0, hwMem⟩
+          refine ⟨⟨ec0.val, eraseAll u ec0.targets, eraseAll u ec0.backlinks⟩,
+            by simp [removeNode, hc.2, hec0], ?_⟩
+          rw [mem_eraseAll_iff]; exact ⟨hwMem, hwu⟩
+/--
+info: 'ZedVerify.KeyedGraphBacklinksSound.remove_preserves_inv' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.KeyedGraphBacklinksSound.remove_preserves_inv
+
+/-- Theorem 5: Removing `u` completely erases `u` from the domain and every node's backlinks. -/
+theorem remove_erases_node_and_backlinks (g : KeyedGraph) (u : Nat) :
+    ¬ inDom (removeNode g u) u ∧ ∀ c, ¬ hasBacklink (removeNode g u) c u := by
+  constructor
+  · rintro ⟨e, he⟩; simp [removeNode] at he
+  · intro c ⟨ec, hec, hu⟩
+    unfold removeNode at hec
+    by_cases hcu : c = u
+    · simp [hcu] at hec
+    · simp [hcu] at hec
+      cases hgc : g.nodes c with
+      | none => simp [hgc] at hec
+      | some ec0 =>
+        simp [hgc] at hec; subst hec
+        rw [mem_eraseAll_iff] at hu; exact hu.2 rfl
+/--
+info: 'ZedVerify.KeyedGraphBacklinksSound.remove_erases_node_and_backlinks' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.KeyedGraphBacklinksSound.remove_erases_node_and_backlinks
+
+/-- Theorem 6: Totality of backlink lookup — every backlink key `u ∈ G[c].backlinks` is live. -/
+theorem backlink_lookup_total_in_dom (g : KeyedGraph) (hInv : BacklinkInv g) (c u : Nat)
+    (hBl : hasBacklink g c u) : inDom g u := by
+  rcases (hInv.backlink_iff c u).mp hBl with ⟨eu, heu, _⟩
+  exact ⟨eu, heu⟩
+/--
+info: 'ZedVerify.KeyedGraphBacklinksSound.backlink_lookup_total_in_dom' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.KeyedGraphBacklinksSound.backlink_lookup_total_in_dom
+
+/-- Theorem 7: Zero `#notFound` — following any backlink key `u` never yields `none`. -/
+theorem backlink_lookup_zero_not_found (g : KeyedGraph) (hInv : BacklinkInv g) (c u : Nat)
+    (hBl : hasBacklink g c u) : g.nodes u ≠ none := by
+  rcases backlink_lookup_total_in_dom g hInv c u hBl with ⟨eu, heu⟩
+  simp [heu]
+/--
+info: 'ZedVerify.KeyedGraphBacklinksSound.backlink_lookup_zero_not_found' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.KeyedGraphBacklinksSound.backlink_lookup_zero_not_found
+
+/-- Statically total backlink dereference returning `NodeEntry` directly (zero `#notFound`). -/
+def followBacklinkTotal (g : KeyedGraph) (hInv : BacklinkInv g) (c u : Nat)
+    (hBl : hasBacklink g c u) : NodeEntry :=
+  match h : g.nodes u with
+  | some e => e
+  | none => False.elim (backlink_lookup_zero_not_found g hInv c u hBl h)
+
+/-- Theorem 8: Total backlink dereference agrees identically with `g.nodes u`. -/
+theorem follow_backlink_total_sound (g : KeyedGraph) (hInv : BacklinkInv g) (c u : Nat)
+    (hBl : hasBacklink g c u) :
+    g.nodes u = some (followBacklinkTotal g hInv c u hBl) := by
+  unfold followBacklinkTotal
+  split
+  · rename_i e he; exact he
+  · rename_i hnone; exact False.elim (backlink_lookup_zero_not_found g hInv c u hBl hnone)
+/--
+info: 'ZedVerify.KeyedGraphBacklinksSound.follow_backlink_total_sound' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.KeyedGraphBacklinksSound.follow_backlink_total_sound
+
+/-- Theorem 9: Outgoing edge target lookup is also statically total (zero `#notFound`). -/
+theorem edge_target_lookup_zero_not_found (g : KeyedGraph) (hInv : BacklinkInv g) (u c : Nat)
+    (hEdge : hasEdge g u c) : g.nodes c ≠ none := by
+  rcases hInv.edge_closed u c hEdge with ⟨ec, hec⟩
+  simp [hec]
+/--
+info: 'ZedVerify.KeyedGraphBacklinksSound.edge_target_lookup_zero_not_found' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.KeyedGraphBacklinksSound.edge_target_lookup_zero_not_found
+
+/-- Theorem 10: Dense-slot `swapRemove` reduces length by exactly 1 for any valid slot `idx`. -/
+theorem swap_remove_length (xs : List Nat) (idx : Nat) (h : idx < xs.length) :
+    (swapRemove xs idx).length = xs.length - 1 := by
+  unfold swapRemove
+  simp only [dite_eq_left h]
+  by_cases hLast : idx + 1 = xs.length
+  · simp [hLast, List.length_dropLast]
+  · simp [hLast, List.length_dropLast, List.length_set]
+/--
+info: 'ZedVerify.KeyedGraphBacklinksSound.swap_remove_length' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.KeyedGraphBacklinksSound.swap_remove_length
+
+/-- Theorem 11: Dense-slot `swapRemove` places the tail element at slot `idx` (O(1) back-patch). -/
+theorem swap_remove_moved_elem (xs : List Nat) (idx : Nat) (h : idx + 1 < xs.length) :
+    (swapRemove xs idx)[idx]? = xs[xs.length - 1]? := by
+  have hLt : idx < xs.length := by omega
+  have hNe : idx + 1 ≠ xs.length := by omega
+  unfold swapRemove
+  simp only [dite_eq_left hLt, ite_eq_right hNe]
+  have hIdxDrop : idx < (xs.set idx (xs[xs.length - 1]'(by omega))).dropLast.length := by
+    simp [List.length_dropLast, List.length_set]; omega
+  rw [List.getElem?_eq_getElem hIdxDrop, List.getElem_dropLast]
+  rw [List.getElem_set_self (by rw [List.length_set]; omega), List.getElem?_eq_getElem (by omega)]
+/--
+info: 'ZedVerify.KeyedGraphBacklinksSound.swap_remove_moved_elem' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.KeyedGraphBacklinksSound.swap_remove_moved_elem
+
+/-- Theorem 12: Dense-slot `swapRemove` preserves exact membership on `Nodup` backlink arrays. -/
+theorem swap_remove_mem_iff (xs : List Nat) (idx : Nat) (hNd : xs.Nodup) (h : idx < xs.length)
+    (x : Nat) : x ∈ swapRemove xs idx ↔ x ∈ xs ∧ x ≠ xs[idx] := by
+  unfold swapRemove
+  simp only [dite_eq_left h]
+  by_cases hLast : idx + 1 = xs.length
+  · simp only [ite_eq_left hLast]
+    constructor
+    · intro hx; rw [List.mem_iff_getElem] at hx; rcases hx with ⟨i, hi, rfl⟩
+      rw [List.length_dropLast] at hi; rw [List.getElem_dropLast]
+      refine ⟨List.getElem_mem (by omega), fun hEq => ?_⟩
+      have := nodup_getElem_inj hNd (by omega) h hEq; omega
+    · rintro ⟨hx, hne⟩; rw [List.mem_iff_getElem] at hx; rcases hx with ⟨i, hi, rfl⟩
+      have hiLt : i < xs.length - 1 := by
+        have : i ≠ idx := fun hEq => hne (by subst hEq; rfl)
+        omega
+      rw [List.mem_iff_getElem]
+      exact ⟨i, by rw [List.length_dropLast]; exact hiLt, by rw [List.getElem_dropLast]⟩
+  · simp only [ite_eq_right hLast]
+    have hLastLt : xs.length - 1 < xs.length := by omega
+    constructor
+    · intro hx; rw [List.mem_iff_getElem] at hx; rcases hx with ⟨i, hi, rfl⟩
+      rw [List.length_dropLast, List.length_set] at hi; rw [List.getElem_dropLast]
+      by_cases hiIdx : i = idx
+      · subst hiIdx; rw [List.getElem_set_self (by rw [List.length_set]; exact h)]
+        refine ⟨List.getElem_mem hLastLt, fun hEq => ?_⟩
+        have := nodup_getElem_inj hNd hLastLt h hEq; omega
+      · rw [List.getElem_set_ne (Ne.symm hiIdx)]
+        refine ⟨List.getElem_mem (by omega), fun hEq => ?_⟩
+        exact hiIdx (nodup_getElem_inj hNd (by omega) h hEq)
+    · rintro ⟨hx, hne⟩; rw [List.mem_iff_getElem] at hx; rcases hx with ⟨i, hi, rfl⟩
+      have hiNeIdx : i ≠ idx := fun hEq => hne (by subst hEq; rfl)
+      by_cases hiLast : i = xs.length - 1
+      · subst hiLast; rw [List.mem_iff_getElem]
+        exact ⟨idx, by rw [List.length_dropLast, List.length_set]; omega,
+          by rw [List.getElem_dropLast, List.getElem_set_self (by rw [List.length_set]; exact h)]⟩
+      · rw [List.mem_iff_getElem]
+        exact ⟨i, by rw [List.length_dropLast, List.length_set]; omega,
+          by rw [List.getElem_dropLast, List.getElem_set_ne (Ne.symm hiNeIdx)]⟩
+/--
+info: 'ZedVerify.KeyedGraphBacklinksSound.swap_remove_mem_iff' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.KeyedGraphBacklinksSound.swap_remove_mem_iff
+
+end ZedVerify.KeyedGraphBacklinksSound
+
+/- === Wave 18 module: QsbrEpochGraceSound.lean === -/
+/-
+  Wave-Scoped QSBR Epoch Grace-Period Soundness & Parked INACTIVE Thread Non-Pinning
+  Zero-trust Lean 4 proofs for ZedPL/zedc Wave 18A.
+-/
+namespace ZedVerify.QsbrEpochGraceSound
+
+/-- Per-worker thread epoch state: `inactive` (parked/blocked on I/O) or `active epoch`. -/
+inductive ThreadState where
+  | inactive : ThreadState
+  | active (epoch : Nat) : ThreadState
+  deriving DecidableEq, Repr
+
+/-- A memory block retired at `retireEpoch` awaiting QSBR grace-period reclamation. -/
+structure RetiredBlock where
+  blockId : Nat
+  retireEpoch : Nat
+  deriving DecidableEq, Repr
+
+/-- Global wave-scoped QSBR state: monotonic wave counter, worker slots, and retirement bag. -/
+structure QsbrState where
+  globalEpoch : Nat
+  threads : List ThreadState
+  retired : List RetiredBlock
+
+/-- Well-formedness invariant: no active worker or retired block exceeds `globalEpoch`. -/
+structure QsbrWf (s : QsbrState) : Prop where
+  active_le_global : ∀ e, ThreadState.active e ∈ s.threads → e ≤ s.globalEpoch
+  retired_le_global : ∀ b, b ∈ s.retired → b.retireEpoch ≤ s.globalEpoch
+
+/-- Minimum epoch across all `active` worker slots, defaulting to `default` if all are `inactive`. -/
+def minActiveEpoch (default : Nat) : List ThreadState → Nat
+  | [] => default
+  | ThreadState.inactive :: ts => minActiveEpoch default ts
+  | ThreadState.active e :: ts => Nat.min e (minActiveEpoch default ts)
+
+/-- Safe reclamation frontier: strictly older epochs (`retireEpoch < graceFrontier s`) have 0 readers. -/
+def graceFrontier (s : QsbrState) : Nat :=
+  minActiveEpoch s.globalEpoch s.threads
+
+/-- Predicate deciding whether retired block `b` is safe to reclaim in state `s`. -/
+def canReclaim (s : QsbrState) (b : RetiredBlock) : Bool :=
+  decide (b.retireEpoch < graceFrontier s)
+
+/-- Advance the global wave epoch by 1 (asymmetric `membarrier` boundary). -/
+def advanceWave (s : QsbrState) : QsbrState :=
+  { s with globalEpoch := s.globalEpoch + 1 }
+
+/-- Retire a block at the current `globalEpoch`. -/
+def retireBlock (s : QsbrState) (bid : Nat) : QsbrState :=
+  { s with retired := ⟨bid, s.globalEpoch⟩ :: s.retired }
+
+/-- Worker `idx` reaches a quiescent boundary and publishes `tls_epoch = global_epoch`. -/
+def quiescentPublish (s : QsbrState) (idx : Nat) : QsbrState :=
+  { s with threads := s.threads.set idx (ThreadState.active s.globalEpoch) }
+
+/-- Worker `idx` parks/blocks on I/O and publishes `tls_epoch = INACTIVE`. -/
+def parkThread (s : QsbrState) (idx : Nat) : QsbrState :=
+  { s with threads := s.threads.set idx ThreadState.inactive }
+
+/-- Structurally recursive partition into `(reclaimable, retained)` retired blocks. -/
+def partitionReclaim (s : QsbrState) :
+    List RetiredBlock → List RetiredBlock × List RetiredBlock
+  | [] => ([], [])
+  | b :: bs =>
+    let res := partitionReclaim s bs
+    if canReclaim s b then (b :: res.1, res.2) else (res.1, b :: res.2)
+
+/-- Execute one QSBR reclamation sweep, returning `(reclaimedBlocks, updatedState)`. -/
+def reclaimStep (s : QsbrState) : List RetiredBlock × QsbrState :=
+  let res := partitionReclaim s s.retired
+  (res.1, { s with retired := res.2 })
+
+private theorem mem_partitionReclaim_fst (s : QsbrState) (bs : List RetiredBlock)
+    (b : RetiredBlock) :
+    b ∈ (partitionReclaim s bs).1 ↔ b ∈ bs ∧ canReclaim s b = true := by
+  induction bs with
+  | nil => simp [partitionReclaim]
+  | cons x xs ih =>
+    unfold partitionReclaim
+    cases hx : canReclaim s x
+    · simp only [Bool.false_eq_true, ite_false, List.mem_cons, ih]
+      constructor
+      · rintro ⟨hmem, hcan⟩; exact ⟨Or.inr hmem, hcan⟩
+      · rintro ⟨rfl | hmem, hcan⟩
+        · rw [hx] at hcan; cases hcan
+        · exact ⟨hmem, hcan⟩
+    · simp only [ite_true, List.mem_cons, ih]
+      constructor
+      · rintro (rfl | ⟨hmem, hcan⟩)
+        · exact ⟨Or.inl rfl, hx⟩
+        · exact ⟨Or.inr hmem, hcan⟩
+      · rintro ⟨rfl | hmem, hcan⟩
+        · exact Or.inl rfl
+        · exact Or.inr ⟨hmem, hcan⟩
+
+private theorem mem_partitionReclaim_snd (s : QsbrState) (bs : List RetiredBlock)
+    (b : RetiredBlock) :
+    b ∈ (partitionReclaim s bs).2 → b ∈ bs := by
+  induction bs with
+  | nil => simp [partitionReclaim]
+  | cons x xs ih =>
+    unfold partitionReclaim
+    cases hx : canReclaim s x
+    · simp only [Bool.false_eq_true, ite_false, List.mem_cons]
+      rintro (rfl | hb)
+      · exact Or.inl rfl
+      · exact Or.inr (ih hb)
+    · simp only [ite_true]
+      intro hb; exact List.mem_cons_of_mem x (ih hb)
+
+private theorem mem_set_cases {α : Type} {xs : List α} {idx : Nat} {v x : α}
+    (h : x ∈ xs.set idx v) : x ∈ xs ∨ x = v := by
+  induction xs generalizing idx with
+  | nil => simp at h
+  | cons y ys ih =>
+    cases idx with
+    | zero =>
+      simp only [List.set, List.mem_cons] at h
+      rcases h with rfl | hIn
+      · exact Or.inr rfl
+      · exact Or.inl (List.mem_cons_of_mem y hIn)
+    | succ k =>
+      simp only [List.set, List.mem_cons] at h
+      rcases h with rfl | hIn
+      · exact Or.inl List.mem_cons_self
+      · rcases ih hIn with hOld | hEq
+        · exact Or.inl (List.mem_cons_of_mem y hOld)
+        · exact Or.inr hEq
+
+/-- Theorem 1: `minActiveEpoch` never exceeds its `default` bound (`globalEpoch`). -/
+theorem min_active_le_default (d : Nat) (ts : List ThreadState) :
+    minActiveEpoch d ts ≤ d := by
+  induction ts with
+  | nil => exact Nat.le_refl d
+  | cons t rest ih =>
+    cases t with
+    | inactive => exact ih
+    | active e =>
+      unfold minActiveEpoch
+      exact Nat.le_trans (Nat.min_le_right e (minActiveEpoch d rest)) ih
+
+/--
+info: 'ZedVerify.QsbrEpochGraceSound.min_active_le_default' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.QsbrEpochGraceSound.min_active_le_default
+
+/-- Theorem 2: `minActiveEpoch` is a lower bound on every `active` worker's published epoch. -/
+theorem min_active_le_active (d e : Nat) (ts : List ThreadState)
+    (hMem : ThreadState.active e ∈ ts) :
+    minActiveEpoch d ts ≤ e := by
+  induction ts with
+  | nil => simp at hMem
+  | cons t rest ih =>
+    cases t with
+    | inactive =>
+      simp at hMem
+      exact ih hMem
+    | active e0 =>
+      unfold minActiveEpoch
+      simp only [List.mem_cons] at hMem
+      rcases hMem with hEq | hRest
+      · cases hEq; exact Nat.min_le_left e (minActiveEpoch d rest)
+      · exact Nat.le_trans (Nat.min_le_right e0 (minActiveEpoch d rest)) (ih hRest)
+
+/--
+info: 'ZedVerify.QsbrEpochGraceSound.min_active_le_active' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.QsbrEpochGraceSound.min_active_le_active
+
+/-- Theorem 3: Strict threshold characterization of `minActiveEpoch`. -/
+theorem min_active_gt_iff (d k : Nat) (ts : List ThreadState) :
+    k < minActiveEpoch d ts ↔ k < d ∧ ∀ e, ThreadState.active e ∈ ts → k < e := by
+  induction ts with
+  | nil => simp [minActiveEpoch]
+  | cons t rest ih =>
+    cases t with
+    | inactive =>
+      simp [minActiveEpoch, ih]
+    | active e0 =>
+      simp only [minActiveEpoch, Nat.lt_min, ih, List.mem_cons]
+      constructor
+      · rintro ⟨hk0, hkd, hrest⟩
+        refine ⟨hkd, fun e he => ?_⟩
+        rcases he with hEq | hIn
+        · cases hEq; exact hk0
+        · exact hrest e hIn
+      · rintro ⟨hkd, hall⟩
+        exact ⟨hall e0 (Or.inl rfl), hkd, fun e he => hall e (Or.inr he)⟩
+
+/--
+info: 'ZedVerify.QsbrEpochGraceSound.min_active_gt_iff' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.QsbrEpochGraceSound.min_active_gt_iff
+
+/-- Theorem 4: Grace-period safety — no retired block is reclaimed while an active reader
+    observes `e ≤ b.retireEpoch`. -/
+theorem no_reclaim_while_reader_active (s : QsbrState) (b : RetiredBlock)
+    (e : Nat) (hActive : ThreadState.active e ∈ s.threads) (hObs : e ≤ b.retireEpoch) :
+    canReclaim s b = false := by
+  unfold canReclaim graceFrontier
+  have hMin : minActiveEpoch s.globalEpoch s.threads ≤ e :=
+    min_active_le_active s.globalEpoch e s.threads hActive
+  have hNotLt : ¬ (b.retireEpoch < minActiveEpoch s.globalEpoch s.threads) := by omega
+  exact decide_eq_false hNotLt
+
+/--
+info: 'ZedVerify.QsbrEpochGraceSound.no_reclaim_while_reader_active' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.QsbrEpochGraceSound.no_reclaim_while_reader_active
+
+/-- Theorem 5: Off-by-one guard — an active reader at the exact `retireEpoch` blocks reclaim. -/
+theorem active_reader_blocks_reclaim (s : QsbrState) (b : RetiredBlock)
+    (hActive : ThreadState.active b.retireEpoch ∈ s.threads) :
+    canReclaim s b = false :=
+  no_reclaim_while_reader_active s b b.retireEpoch hActive (Nat.le_refl _)
+
+/--
+info: 'ZedVerify.QsbrEpochGraceSound.active_reader_blocks_reclaim' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.QsbrEpochGraceSound.active_reader_blocks_reclaim
+
+/-- Theorem 6: Every block freed by `reclaimStep` is strictly older than every active reader. -/
+theorem reclaim_step_sound (s : QsbrState) (b : RetiredBlock)
+    (hFreed : b ∈ (reclaimStep s).1) (e : Nat) (hActive : ThreadState.active e ∈ s.threads) :
+    b.retireEpoch < e := by
+  unfold reclaimStep at hFreed
+  have hCan : canReclaim s b = true := ((mem_partitionReclaim_fst s s.retired b).mp hFreed).2
+  unfold canReclaim graceFrontier at hCan
+  have hLt : b.retireEpoch < minActiveEpoch s.globalEpoch s.threads := of_decide_eq_true hCan
+  have hMin : minActiveEpoch s.globalEpoch s.threads ≤ e :=
+    min_active_le_active s.globalEpoch e s.threads hActive
+  omega
+
+/--
+info: 'ZedVerify.QsbrEpochGraceSound.reclaim_step_sound' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.QsbrEpochGraceSound.reclaim_step_sound
+
+/-- Theorem 7: `reclaimStep` preserves `QsbrWf`. -/
+theorem reclaim_step_preserves_wf (s : QsbrState) (hWf : QsbrWf s) :
+    QsbrWf (reclaimStep s).2 := by
+  constructor
+  · exact hWf.active_le_global
+  · intro b hb
+    exact hWf.retired_le_global b (mem_partitionReclaim_snd s s.retired b hb)
+
+/--
+info: 'ZedVerify.QsbrEpochGraceSound.reclaim_step_preserves_wf' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.QsbrEpochGraceSound.reclaim_step_preserves_wf
+
+/-- Theorem 8: Prepending an `INACTIVE` thread leaves `minActiveEpoch` invariant. -/
+theorem inactive_prepend_preserves_frontier (d : Nat) (ts : List ThreadState) :
+    minActiveEpoch d (ThreadState.inactive :: ts) = minActiveEpoch d ts :=
+  rfl
+
+/--
+info: 'ZedVerify.QsbrEpochGraceSound.inactive_prepend_preserves_frontier' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.QsbrEpochGraceSound.inactive_prepend_preserves_frontier
+
+private theorem minActiveEpoch_all_inactive (d : Nat) (ts : List ThreadState)
+    (hAll : ∀ t ∈ ts, t = ThreadState.inactive) :
+    minActiveEpoch d ts = d := by
+  induction ts with
+  | nil => rfl
+  | cons t rest ih =>
+    have ht : t = ThreadState.inactive := hAll t (List.mem_cons_self)
+    subst ht
+    exact ih (fun x hx => hAll x (List.mem_cons_of_mem _ hx))
+
+/-- Theorem 9: Parked `INACTIVE` threads never pin epochs — when all threads are `INACTIVE`,
+    `graceFrontier` advances cleanly to `globalEpoch`. -/
+theorem inactive_never_pins_epoch (s : QsbrState)
+    (hAll : ∀ t ∈ s.threads, t = ThreadState.inactive) :
+    graceFrontier s = s.globalEpoch :=
+  minActiveEpoch_all_inactive s.globalEpoch s.threads hAll
+
+/--
+info: 'ZedVerify.QsbrEpochGraceSound.inactive_never_pins_epoch' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.QsbrEpochGraceSound.inactive_never_pins_epoch
+
+/-- Theorem 10: When all threads are `INACTIVE`, every block from a prior epoch is reclaimable. -/
+theorem all_inactive_reclaims_prior_epochs (s : QsbrState) (b : RetiredBlock)
+    (hAll : ∀ t ∈ s.threads, t = ThreadState.inactive) (hOld : b.retireEpoch < s.globalEpoch) :
+    canReclaim s b = true := by
+  unfold canReclaim
+  rw [inactive_never_pins_epoch s hAll]
+  exact decide_eq_true hOld
+
+/--
+info: 'ZedVerify.QsbrEpochGraceSound.all_inactive_reclaims_prior_epochs' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.QsbrEpochGraceSound.all_inactive_reclaims_prior_epochs
+
+private theorem minActiveEpoch_set_inactive_ge (d : Nat) (ts : List ThreadState) (idx : Nat) :
+    minActiveEpoch d ts ≤ minActiveEpoch d (ts.set idx ThreadState.inactive) := by
+  induction ts generalizing idx with
+  | nil => simp [minActiveEpoch]
+  | cons t rest ih =>
+    cases idx with
+    | zero =>
+      cases t with
+      | inactive => simp [minActiveEpoch]
+      | active e =>
+        simp only [List.set, minActiveEpoch]
+        exact Nat.min_le_right e (minActiveEpoch d rest)
+    | succ k =>
+      cases t with
+      | inactive =>
+        simp only [List.set, minActiveEpoch]
+        exact ih k
+      | active e =>
+        simp only [List.set, minActiveEpoch]
+        exact Nat.le_min.mpr ⟨Nat.min_le_left _ _, Nat.le_trans (Nat.min_le_right _ _) (ih k)⟩
+
+/-- Theorem 11: Parking any worker to `INACTIVE` monotonically advances (never lowers)
+    the `graceFrontier`. -/
+theorem park_thread_monotonic_frontier (s : QsbrState) (idx : Nat) :
+    graceFrontier s ≤ graceFrontier (parkThread s idx) :=
+  minActiveEpoch_set_inactive_ge s.globalEpoch s.threads idx
+
+/--
+info: 'ZedVerify.QsbrEpochGraceSound.park_thread_monotonic_frontier' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.QsbrEpochGraceSound.park_thread_monotonic_frontier
+
+/-- Theorem 12: Advancing the global wave epoch preserves `QsbrWf`. -/
+theorem advance_wave_preserves_wf (s : QsbrState) (hWf : QsbrWf s) :
+    QsbrWf (advanceWave s) := by
+  constructor
+  · intro e he
+    exact Nat.le_succ_of_le (hWf.active_le_global e he)
+  · intro b hb
+    exact Nat.le_succ_of_le (hWf.retired_le_global b hb)
+
+/--
+info: 'ZedVerify.QsbrEpochGraceSound.advance_wave_preserves_wf' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.QsbrEpochGraceSound.advance_wave_preserves_wf
+
+/-- Theorem 13: Retiring a new block at `globalEpoch` preserves `QsbrWf`. -/
+theorem retire_block_preserves_wf (s : QsbrState) (bid : Nat) (hWf : QsbrWf s) :
+    QsbrWf (retireBlock s bid) := by
+  constructor
+  · exact hWf.active_le_global
+  · intro b hb
+    simp only [retireBlock, List.mem_cons] at hb
+    rcases hb with rfl | hOld
+    · exact Nat.le_refl s.globalEpoch
+    · exact hWf.retired_le_global b hOld
+
+/--
+info: 'ZedVerify.QsbrEpochGraceSound.retire_block_preserves_wf' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.QsbrEpochGraceSound.retire_block_preserves_wf
+
+/-- Theorem 14: Publishing `tls_epoch = global_epoch` at a quiescent state preserves `QsbrWf`. -/
+theorem quiescent_publish_preserves_wf (s : QsbrState) (idx : Nat) (hWf : QsbrWf s) :
+    QsbrWf (quiescentPublish s idx) := by
+  constructor
+  · intro e he
+    simp only [quiescentPublish] at he
+    rcases mem_set_cases he with hOld | hNew
+    · exact hWf.active_le_global e hOld
+    · cases hNew; exact Nat.le_refl s.globalEpoch
+  · exact hWf.retired_le_global
+
+/--
+info: 'ZedVerify.QsbrEpochGraceSound.quiescent_publish_preserves_wf' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.QsbrEpochGraceSound.quiescent_publish_preserves_wf
+
+/-- Theorem 15: After all active workers publish `e ≥ globalEpoch` (with any number of parked
+    `INACTIVE` workers), every block retired in an earlier wave is reclaimable. -/
+theorem wave_quiescence_reclaims (s : QsbrState) (b : RetiredBlock)
+    (hOld : b.retireEpoch < s.globalEpoch)
+    (hQuiescent : ∀ e, ThreadState.active e ∈ s.threads → s.globalEpoch ≤ e) :
+    canReclaim s b = true := by
+  unfold canReclaim graceFrontier
+  have hLt : b.retireEpoch < minActiveEpoch s.globalEpoch s.threads := by
+    rw [min_active_gt_iff]
+    refine ⟨hOld, fun e he => ?_⟩
+    have := hQuiescent e he
+    omega
+  exact decide_eq_true hLt
+
+/--
+info: 'ZedVerify.QsbrEpochGraceSound.wave_quiescence_reclaims' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.QsbrEpochGraceSound.wave_quiescence_reclaims
+
+end ZedVerify.QsbrEpochGraceSound
+
+/- === Wave 18 module: GammaTupleAndConstMapSound.lean === -/
+/-
+  Wave 2A-1 (#182): Unified Tuple+Record Gamma Scalarization, Trivial Gamma Collapse,
+  Collision-Free BiMap.inv Inversion, Contiguous-Range MapContains & Affine MapGet Soundness
+  Zero-trust Lean 4 proofs for ZedPL/zedc Wave 18B.
+-/
+namespace ZedVerify.W18Gamma
+
+inductive AggKind | tuple | record deriving DecidableEq, Repr
+
+structure AggShape where
+  kind : AggKind
+  arity : Nat
+deriving DecidableEq, Repr
+
+inductive GammaTree where
+  | leaf (shape : AggShape) (elems : List Int)
+  | branch (cond : Bool) (thenArm elseArm : GammaTree)
+deriving DecidableEq, Repr
+
+structure AggVal where
+  shape : AggShape
+  elems : List Int
+deriving DecidableEq, Repr
+
+def evalAgg : GammaTree → AggVal
+  | .leaf s es => ⟨s, es⟩
+  | .branch c t f => if c then evalAgg t else evalAgg f
+
+def projAgg (slot : Nat) (agg : AggVal) : Option Int := agg.elems[slot]?
+
+def evalScalarSlot (slot : Nat) : GammaTree → Option Int
+  | .leaf _ es => es[slot]?
+  | .branch c t f => if c then evalScalarSlot slot t else evalScalarSlot slot f
+
+def evalGammaN (sel : Nat) (arms : List GammaTree) : Option AggVal :=
+  match arms[sel]? with
+  | some arm => some (evalAgg arm)
+  | none => none
+
+def uniformShape (s : AggShape) : GammaTree → Prop
+  | .leaf sh es => sh = s ∧ es.length = s.arity
+  | .branch _ t f => uniformShape s t ∧ uniformShape s f
+
+def slotInBounds (slot : Nat) (lo hi : Int) : GammaTree → Prop
+  | .leaf _ es => ∀ v, es[slot]? = some v → lo ≤ v ∧ v ≤ hi
+  | .branch _ t f => slotInBounds slot lo hi t ∧ slotInBounds slot lo hi f
+
+/-- Theorem 1: Unified tuple+record `Gamma` scalarization preserves every slot projection
+    across arbitrarily nested `if / else if / else` `Gamma` trees. -/
+theorem gamma_tuple_record_scalarize_sound (slot : Nat) (t : GammaTree) :
+    projAgg slot (evalAgg t) = evalScalarSlot slot t := by
+  induction t with
+  | leaf _ _ => rfl
+  | branch c l r ihl ihr =>
+    cases c <;> simp [evalAgg, evalScalarSlot, projAgg] at ihl ihr ⊢ <;> assumption
+/--
+info: 'ZedVerify.W18Gamma.gamma_tuple_record_scalarize_sound' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.W18Gamma.gamma_tuple_record_scalarize_sound
+
+/-- Theorem 2: Under `uniformShape s t`, every evaluated aggregate has shape `s` and length `s.arity`. -/
+theorem gamma_uniform_shape_preserved (s : AggShape) (t : GammaTree)
+    (hu : uniformShape s t) :
+    (evalAgg t).shape = s ∧ (evalAgg t).elems.length = s.arity := by
+  induction t with
+  | leaf _ _ => exact hu
+  | branch c l r ihl ihr =>
+    cases c
+    · exact ihr hu.2
+    · exact ihl hu.1
+/--
+info: 'ZedVerify.W18Gamma.gamma_uniform_shape_preserved' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.W18Gamma.gamma_uniform_shape_preserved
+
+/-- Theorem 3: Constant-selector `Gamma` collapse (`sel = c < arms.length`) is exact. -/
+theorem gamma_const_selector_collapse_sound (c : Nat) (arms : List GammaTree)
+    (arm : GammaTree) (h : arms[c]? = some arm) :
+    evalGammaN c arms = some (evalAgg arm) := by
+  simp [evalGammaN, h]
+/--
+info: 'ZedVerify.W18Gamma.gamma_const_selector_collapse_sound' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.W18Gamma.gamma_const_selector_collapse_sound
+
+/-- Theorem 4: Identical-arm `Gamma` collapse is exact for every in-bounds selector. -/
+theorem gamma_identical_arms_collapse_sound (sel : Nat) (arms : List GammaTree)
+    (common : GammaTree) (hsel : sel < arms.length)
+    (hall : ∀ a, a ∈ arms → a = common) :
+    evalGammaN sel arms = some (evalAgg common) := by
+  have hget : arms[sel]? = some arms[sel] := List.getElem?_eq_getElem hsel
+  have heq : arms[sel] = common := hall arms[sel] (List.getElem_mem hsel)
+  simp [evalGammaN, hget, heq]
+/--
+info: 'ZedVerify.W18Gamma.gamma_identical_arms_collapse_sound' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.W18Gamma.gamma_identical_arms_collapse_sound
+
+/-- Theorem 5: Bottom-up per-slot interval hull propagation across scalarized `Gamma` trees is sound. -/
+theorem gamma_scalarize_interval_hull_sound (slot : Nat) (lo hi : Int) (t : GammaTree)
+    (hb : slotInBounds slot lo hi t) (v : Int) (hv : evalScalarSlot slot t = some v) :
+    lo ≤ v ∧ v ≤ hi := by
+  induction t with
+  | leaf _ _ => exact hb v hv
+  | branch c l r ihl ihr =>
+    cases c
+    · exact ihr hb.2 hv
+    · exact ihl hb.1 hv
+/--
+info: 'ZedVerify.W18Gamma.gamma_scalarize_interval_hull_sound' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.W18Gamma.gamma_scalarize_interval_hull_sound
+
+abbrev IntMap := List (Int × Int)
+
+def mapGet : IntMap → Int → Option Int
+  | [], _ => none
+  | (k, v) :: rest, q => if k == q then some v else mapGet rest q
+
+def mapContains (m : IntMap) (q : Int) : Bool := (mapGet m q).isSome
+
+def keysNodup (m : IntMap) : Prop := (m.map Prod.fst).Nodup
+
+def valsNodup (m : IntMap) : Prop := (m.map Prod.snd).Nodup
+
+def invertLoop : IntMap → List Int → IntMap → Option IntMap
+  | [], _, acc => some acc.reverse
+  | (k, v) :: rest, seen, acc =>
+    if seen.contains v then none
+    else invertLoop rest (v :: seen) ((v, k) :: acc)
+
+def invertConstEntries (m : IntMap) : Option IntMap := invertLoop m [] []
+
+private theorem invertLoop_some_iff (m : IntMap) (seen : List Int) (acc : IntMap) :
+    invertLoop m seen acc = some (acc.reverse ++ m.map (fun p => (p.2, p.1))) ↔
+      (valsNodup m ∧ ∀ v, v ∈ m.map Prod.snd → v ∉ seen) := by
+  induction m generalizing seen acc with
+  | nil => simp [invertLoop, valsNodup]
+  | cons p rest ih =>
+    rcases p with ⟨k, v⟩
+    simp only [invertLoop, List.map_cons, valsNodup, List.nodup_cons]
+    by_cases hmem : v ∈ seen
+    · have hc : seen.contains v = true := List.contains_iff_mem.mpr hmem
+      simp only [hc, ↓reduceIte, reduceCtorEq, false_iff]
+      intro ⟨_, hdisj⟩
+      exact hdisj v (List.mem_cons_self ..) hmem
+    · have hc : seen.contains v = false := by
+        cases h : seen.contains v
+        · rfl
+        · exact absurd (List.contains_iff_mem.mp h) hmem
+      simp only [hc, Bool.false_eq_true, ↓reduceIte]
+      have hrew : ((v, k) :: acc).reverse ++ rest.map (fun p => (p.2, p.1)) =
+          acc.reverse ++ (v, k) :: rest.map (fun p => (p.2, p.1)) := by
+        simp [List.reverse_cons, List.append_assoc]
+      rw [← hrew, ih (v :: seen) ((v, k) :: acc)]
+      constructor
+      · intro ⟨hnodup, hdisj⟩
+        refine ⟨⟨fun hvin => hdisj v hvin (List.mem_cons_self ..), hnodup⟩, ?_⟩
+        intro w hw
+        rcases List.mem_cons.mp hw with rfl | hwr
+        · exact hmem
+        · intro hws
+          exact hdisj w hwr (List.mem_cons_of_mem v hws)
+      · intro ⟨⟨hvnot, hnodup⟩, hdisj⟩
+        refine ⟨hnodup, ?_⟩
+        intro w hw hws
+        rcases List.mem_cons.mp hws with rfl | hws'
+        · exact hvnot hw
+        · exact hdisj w (List.mem_cons_of_mem v hw) hws'
+
+private theorem invertLoop_valsNodup_of_some (m : IntMap) (seen : List Int) (acc res : IntMap)
+    (h : invertLoop m seen acc = some res) :
+    valsNodup m ∧ ∀ w, w ∈ m.map Prod.snd → w ∉ seen := by
+  induction m generalizing seen acc with
+  | nil => exact ⟨List.nodup_nil, by simp⟩
+  | cons p rest ih =>
+    rcases p with ⟨k, v⟩
+    simp only [invertLoop] at h
+    cases hc : seen.contains v with
+    | true => rw [hc] at h; simp at h
+    | false =>
+      rw [hc] at h
+      simp only [Bool.false_eq_true, ↓reduceIte] at h
+      have ⟨hnd, hdis⟩ := ih (v :: seen) ((v, k) :: acc) h
+      refine ⟨?_, ?_⟩
+      · simp only [valsNodup, List.map_cons, List.nodup_cons]
+        exact ⟨fun hin => hdis v hin (List.mem_cons_self ..), hnd⟩
+      · intro w hw hws
+        rcases List.mem_cons.mp hw with rfl | hwr
+        · exact Bool.false_ne_true (hc.symm.trans (List.contains_iff_mem.mpr hws))
+        · exact hdis w hwr (List.mem_cons_of_mem v hws)
+
+/-- Theorem 6: Collision-free `invertConstEntries` succeeds with exact swapped pairs
+    if and only if all map values are pairwise distinct (`valsNodup m`). -/
+theorem invert_iff_vals_nodup (m : IntMap) :
+    invertConstEntries m = some (m.map (fun p => (p.2, p.1))) ↔ valsNodup m := by
+  unfold invertConstEntries; have h := invertLoop_some_iff m [] []; simpa using h
+/--
+info: 'ZedVerify.W18Gamma.invert_iff_vals_nodup' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.W18Gamma.invert_iff_vals_nodup
+
+private theorem mapGet_some_mem (m : IntMap) (k v : Int) (h : mapGet m k = some v) :
+    (k, v) ∈ m := by
+  induction m with
+  | nil => simp [mapGet] at h
+  | cons p rest ih =>
+    rcases p with ⟨k', v'⟩
+    simp only [mapGet] at h
+    by_cases hk : (k' == k) = true
+    · simp only [hk, ↓reduceIte, Option.some.injEq] at h
+      have hkeq : k' = k := beq_iff_eq.mp hk
+      subst hkeq; subst h
+      exact List.mem_cons_self ..
+    · simp only [hk, Bool.false_eq_true, ↓reduceIte] at h
+      exact List.mem_cons_of_mem (k', v') (ih h)
+
+private theorem mapGet_mem_of_keysNodup (m : IntMap) (k v : Int)
+    (hn : keysNodup m) (hmem : (k, v) ∈ m) :
+    mapGet m k = some v := by
+  induction m with
+  | nil => simp at hmem
+  | cons p rest ih =>
+    rcases p with ⟨k', v'⟩
+    simp only [keysNodup, List.map_cons, List.nodup_cons] at hn
+    rcases List.mem_cons.mp hmem with hhead | htail
+    · cases hhead
+      simp [mapGet]
+    · have hne : k' ≠ k := by
+        intro heq; subst heq
+        exact hn.1 (List.mem_map.mpr ⟨(k', v), htail, rfl⟩)
+      have hbeq : (k' == k) = false := beq_false_of_ne hne
+      simp only [mapGet, hbeq, Bool.false_eq_true, ↓reduceIte]
+      exact ih hn.2 htail
+
+/-- Theorem 7: When `invertConstEntries m = some inv`, every lookup `mapGet m k = some v`
+    inverts cleanly (`mapGet inv v = some k`). -/
+theorem invert_roundtrip_sound (m inv : IntMap) (k v : Int)
+    (hinv : invertConstEntries m = some inv) (hget : mapGet m k = some v) :
+    mapGet inv v = some k := by
+  have hval : valsNodup m := (invertLoop_valsNodup_of_some m [] [] inv hinv).1
+  have hok := (invert_iff_vals_nodup m).mpr hval
+  rw [hok] at hinv; cases hinv
+  have hkn : keysNodup (m.map (fun p => (p.2, p.1))) := by
+    have hmap : (m.map (fun p => (p.2, p.1))).map Prod.fst = m.map Prod.snd := by
+      induction m with | nil => rfl | cons _ _ _ => simp
+    unfold keysNodup; rw [hmap]; exact hval
+  have hmem : (v, k) ∈ m.map (fun p => (p.2, p.1)) :=
+    List.mem_map.mpr ⟨(k, v), mapGet_some_mem m k v hget, rfl⟩
+  exact mapGet_mem_of_keysNodup _ v k hkn hmem
+/--
+info: 'ZedVerify.W18Gamma.invert_roundtrip_sound' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.W18Gamma.invert_roundtrip_sound
+
+private theorem mapContains_iff_mem_keys (m : IntMap) (q : Int) :
+    mapContains m q = true ↔ q ∈ m.map Prod.fst := by
+  induction m with
+  | nil => simp [mapContains, mapGet]
+  | cons p rest ih =>
+    rcases p with ⟨k, v⟩
+    simp only [mapContains, mapGet, List.map_cons, List.mem_cons]
+    by_cases hk : (k == q) = true
+    · have hkeq : k = q := beq_iff_eq.mp hk
+      subst hkeq; simp
+    · have hne : k ≠ q := fun heq => hk (beq_iff_eq.mpr heq)
+      simp only [hk, Bool.false_eq_true, ↓reduceIte]
+      constructor
+      · intro h; exact Or.inr (ih.mp h)
+      · intro h; rcases h with rfl | hr
+        · exact absurd rfl hne
+        · exact ih.mpr hr
+
+private theorem ne_of_mem_erase_nodup (xs : List Nat) (a b : Nat)
+    (hnd : xs.Nodup) (hm : a ∈ xs.erase b) : a ≠ b := by
+  induction xs with
+  | nil => simp at hm
+  | cons x rest ih =>
+    rw [List.nodup_cons] at hnd
+    simp only [List.erase_cons] at hm
+    by_cases hxb : (x == b) = true
+    · simp only [hxb, ↓reduceIte] at hm
+      have heq : x = b := beq_iff_eq.mp hxb
+      subst heq
+      intro hab; subst hab
+      exact hnd.1 hm
+    · simp only [hxb, Bool.false_eq_true, ↓reduceIte, List.mem_cons] at hm
+      rcases hm with rfl | hrest
+      · intro hab; subst hab
+        exact hxb (beq_iff_eq.mpr rfl)
+      · exact ih hnd.2 hrest
+
+private theorem nat_nodup_len_le (n : Nat) (ys : List Nat)
+    (hnd : ys.Nodup) (hlt : ∀ z, z ∈ ys → z < n) : ys.length ≤ n := by
+  induction n generalizing ys with
+  | zero =>
+    cases ys with
+    | nil => simp
+    | cons a _ => exact absurd (hlt a (List.mem_cons_self ..)) (by omega)
+  | succ j ih =>
+    by_cases hjm : j ∈ ys
+    · have hlen_er := List.length_erase_of_mem hjm
+      have hnd_er := hnd.erase j
+      have hlt_er : ∀ z, z ∈ ys.erase j → z < j := by
+        intro z hz
+        have hnez := ne_of_mem_erase_nodup ys z j hnd hz
+        have := hlt z (List.mem_of_mem_erase hz)
+        omega
+      have := ih (ys.erase j) hnd_er hlt_er
+      omega
+    · have hlt_j : ∀ z, z ∈ ys → z < j := by
+        intro z hz
+        have := hlt z hz
+        have hne : z ≠ j := fun heq => hjm (heq ▸ hz)
+        omega
+      have := ih ys hnd hlt_j
+      omega
+
+private theorem nat_nodup_subset_len_eq (n : Nat) (xs : List Nat)
+    (hnd : xs.Nodup) (hb : ∀ x, x ∈ xs → x < n) (hlen : xs.length = n) :
+    ∀ y, y < n → y ∈ xs := by
+  induction n generalizing xs with
+  | zero => intro y hy; omega
+  | succ m ih =>
+    intro y hy
+    by_cases hm_in : m ∈ xs
+    · by_cases hym : y = m
+      · exact hym ▸ hm_in
+      · have hlen_er : (xs.erase m).length = m := by
+          have := List.length_erase_of_mem hm_in; omega
+        have hb_er : ∀ x, x ∈ xs.erase m → x < m := by
+          intro x hx
+          have hnex := ne_of_mem_erase_nodup xs x m hnd hx
+          have := hb x (List.mem_of_mem_erase hx)
+          omega
+        exact List.mem_of_mem_erase (ih (xs.erase m) (hnd.erase m) hb_er hlen_er y (by omega))
+    · exfalso
+      have hb' : ∀ x, x ∈ xs → x < m := by
+        intro x hx
+        have := hb x hx
+        have hne : x ≠ m := fun heq => hm_in (heq ▸ hx)
+        omega
+      have := nat_nodup_len_le m xs hnd hb'
+      omega
+
+private theorem nodup_map_inj_on {α β : Type} (f : α → β) (xs : List α)
+    (hnd : xs.Nodup) (hinj : ∀ a b, a ∈ xs → b ∈ xs → f a = f b → a = b) :
+    (xs.map f).Nodup := by
+  induction xs with
+  | nil => simp
+  | cons a rest ih =>
+    rw [List.nodup_cons] at hnd
+    rw [List.map_cons, List.nodup_cons]
+    refine ⟨?_, ih hnd.2 (fun x y hx hy => hinj x y (List.mem_cons_of_mem a hx)
+      (List.mem_cons_of_mem a hy))⟩
+    intro hmem
+    rcases List.mem_map.mp hmem with ⟨b, hb, hfab⟩
+    have heq := hinj b a (List.mem_cons_of_mem a hb) (List.mem_cons_self ..) hfab
+    subst heq
+    exact hnd.1 hb
+
+/-- Theorem 8: Contiguous-range `MapContains` lowering (`lo <= q && q <= hi`) is exact
+    whenever `keysNodup m`, all keys lie in `[lo, hi]`, and `m.length = hi - lo + 1`. -/
+theorem range_contains_sound (m : IntMap) (lo hi : Int)
+    (hnd : keysNodup m)
+    (hb : ∀ p, p ∈ m → lo ≤ p.1 ∧ p.1 ≤ hi)
+    (hlen : (m.length : Int) = hi - lo + 1) (q : Int) :
+    mapContains m q = decide (lo ≤ q ∧ q ≤ hi) := by
+  apply Bool.eq_iff_iff.mpr
+  rw [mapContains_iff_mem_keys, decide_eq_true_iff]
+  constructor
+  · intro hmem
+    rcases List.mem_map.mp hmem with ⟨p, hpm, rfl⟩
+    exact hb p hpm
+  · intro ⟨hlo, hhi⟩
+    let keys := m.map Prod.fst
+    let f : Int → Nat := fun k => (k - lo).toNat
+    let shifted : List Nat := keys.map f
+    have hkeys_ge : ∀ k, k ∈ keys → lo ≤ k ∧ k ≤ hi := fun k hk => by
+      rcases List.mem_map.mp hk with ⟨p, hpm, rfl⟩; exact hb p hpm
+    have hsh_nd : shifted.Nodup := nodup_map_inj_on f keys hnd fun a b ha hb' hfab => by
+      have := (hkeys_ge a ha).1; have := (hkeys_ge b hb').1
+      have : (a - lo).toNat = (b - lo).toNat := hfab; omega
+    let n : Nat := (hi - lo + 1).toNat
+    have hsh_lt : ∀ x, x ∈ shifted → x < n := fun x hx => by
+      rcases List.mem_map.mp hx with ⟨k, hk, rfl⟩
+      have := hkeys_ge k hk; dsimp only [f, n]; omega
+    have hsh_len : shifted.length = n := by
+      have hl : shifted.length = m.length := by simp [shifted, keys]
+      dsimp only [n]; omega
+    have hq_lt : (q - lo).toNat < n := by dsimp only [n]; omega
+    have hq_in := nat_nodup_subset_len_eq n shifted hsh_nd hsh_lt hsh_len (q - lo).toNat hq_lt
+    rcases List.mem_map.mp hq_in with ⟨k, hk, hkeq⟩
+    have := (hkeys_ge k hk).1; have : k = q := by dsimp only [f] at hkeq; omega
+    exact this ▸ hk
+/--
+info: 'ZedVerify.W18Gamma.range_contains_sound' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.W18Gamma.range_contains_sound
+
+/-- Theorem 9: Affine `MapGet` lowering (`k + delta`) is exact on every matching key. -/
+theorem affine_map_get_sound (m : IntMap) (delta q v : Int)
+    (haff : ∀ p, p ∈ m → p.2 = p.1 + delta) (hget : mapGet m q = some v) :
+    v = q + delta :=
+  haff (q, v) (mapGet_some_mem m q v hget)
+/--
+info: 'ZedVerify.W18Gamma.affine_map_get_sound' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.W18Gamma.affine_map_get_sound
+
+/-- Theorem 10: Contiguous-range + affine `MapGet` lowers to `some (q + delta)` on `[lo, hi]`. -/
+theorem range_affine_get_sound (m : IntMap) (lo hi delta : Int)
+    (hnd : keysNodup m)
+    (hb : ∀ p, p ∈ m → lo ≤ p.1 ∧ p.1 ≤ hi)
+    (hlen : (m.length : Int) = hi - lo + 1)
+    (haff : ∀ p, p ∈ m → p.2 = p.1 + delta) (q : Int) :
+    mapGet m q = if lo ≤ q ∧ q ≤ hi then some (q + delta) else none := by
+  have hc := range_contains_sound m lo hi hnd hb hlen q
+  by_cases hq : lo ≤ q ∧ q ≤ hi
+  · simp only [hq, and_self, ↓reduceIte]
+    have hsome : (mapGet m q).isSome = true := by simpa [mapContains, hq] using hc
+    cases hg : mapGet m q with
+    | none => simp [hg] at hsome
+    | some v => rw [affine_map_get_sound m delta q v haff hg]
+  · rw [ite_eq_right_iff.mpr (fun h => absurd h hq)]
+    have hnone : (mapGet m q).isSome = false := by simpa [mapContains, hq] using hc
+    cases hg : mapGet m q with
+    | none => rfl
+    | some v => simp [hg] at hnone
+/--
+info: 'ZedVerify.W18Gamma.range_affine_get_sound' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.W18Gamma.range_affine_get_sound
+
+/-- Theorem 11 (Negative Control 1): Mixing tuple and record arms fails `uniformShape`. -/
+theorem neg_mismatched_agg_kind_rejected :
+    ¬ uniformShape ⟨.tuple, 2⟩
+        (.branch true (.leaf ⟨.tuple, 2⟩ [1, 2]) (.leaf ⟨.record, 2⟩ [3, 4])) := by
+  intro hu
+  cases hu.2.1
+/--
+info: 'ZedVerify.W18Gamma.neg_mismatched_agg_kind_rejected' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.W18Gamma.neg_mismatched_agg_kind_rejected
+
+/-- Theorem 12 (Negative Control 2): Duplicate values cause `invertConstEntries` to fail closed (`none`). -/
+theorem neg_dup_val_fails : invertConstEntries [(1, 42), (2, 42)] = none := by decide
+/--
+info: 'ZedVerify.W18Gamma.neg_dup_val_fails' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.W18Gamma.neg_dup_val_fails
+
+/-- Theorem 13 (Negative Control 3): A gapped key set breaks contiguous-range `MapContains` at the gap. -/
+theorem neg_gap_breaks_range :
+    mapContains [(0, 10), (2, 12)] 1 ≠ decide ((0 : Int) ≤ 1 ∧ (1 : Int) ≤ 2) := by decide
+/--
+info: 'ZedVerify.W18Gamma.neg_gap_breaks_range' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.W18Gamma.neg_gap_breaks_range
+
+/-- Theorem 14 (Negative Control 4): Non-affine entries disagree with any single constant `delta`. -/
+theorem neg_non_affine_map_rejected :
+    ¬ ∃ delta : Int, ∀ p, p ∈ ([(0, 5), (1, 7)] : IntMap) → p.2 = p.1 + delta := by
+  rintro ⟨delta, h⟩
+  have h0 := h (0, 5) (by simp)
+  have h1 := h (1, 7) (by simp)
+  omega
+/--
+info: 'ZedVerify.W18Gamma.neg_non_affine_map_rejected' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.W18Gamma.neg_non_affine_map_rejected
+
+end ZedVerify.W18Gamma
+
+/- === Wave 18 module: HoistCertAndAffineIvSound.lean === -/
+/-!
+# Wave 18B: `hoist_cert` & `iv_mod_sr::affine` Soundness
+
+Standalone zero-trust Lean 4 formalization of Wave 2A-1 (`#182`) invariants:
+- Part A: `hoist_cert` pure loop-invariant hoisting soundness, depth decrease,
+  multi-step composition, and fallible zero-trip guard safety.
+- Part B: `iv_mod_sr::affine` induction-variable strength reduction exactness,
+  closed `i64` interval addition `[lo, hi] + [slo, shi]`, and 4-corner product
+  hull `i64` overflow prevention.
+- Part C: Fail-closed negative controls (`@cryptosafe`, unguarded fallible
+  zero-trip hoisting, and `i64` interval addition/multiplication overflow).
+-/
+
+namespace ZedVerify.W18Hoist
+
+/-! ## Part A: `hoist_cert` Pure Loop-Invariant Hoisting -/
+
+inductive Purity where
+  | pure
+  | impure
+  deriving DecidableEq, Repr
+
+inductive HoistStepKind where
+  | initOnce
+  | loopInvariant (targetDepth : Nat) (lazyGuarded : Bool)
+  deriving DecidableEq, Repr
+
+structure HoistNode where
+  purity : Purity
+  fallible : Bool
+  cryptoSafe : Bool
+  deriving DecidableEq, Repr
+
+structure HoistCert where
+  node : HoistNode
+  fromDepth : Nat
+  toDepth : Nat
+  kind : HoistStepKind
+  inputsInvariant : Bool
+  nonZeroTrip : Bool
+  deriving DecidableEq, Repr
+
+def HoistStepKind.isLazyGuarded : HoistStepKind -> Bool
+  | .initOnce => false
+  | .loopInvariant _ lg => lg
+
+def HoistStepKind.targetDepthMatch (toDepth : Nat) : HoistStepKind -> Prop
+  | .initOnce => toDepth = 0
+  | .loopInvariant td _ => toDepth = td
+
+/-- Admissibility certificate predicate mirroring `hoist_check.rs`. -/
+def hoistCertValid (c : HoistCert) : Prop :=
+  c.node.purity = .pure ∧
+  c.node.cryptoSafe = false ∧
+  c.fromDepth ≥ 1 ∧
+  c.toDepth < c.fromDepth ∧
+  c.inputsInvariant = true ∧
+  c.kind.targetDepthMatch c.toDepth ∧
+  (c.node.fallible = true ->
+    c.nonZeroTrip = true ∨ c.kind.isLazyGuarded = true)
+
+/-- Original `Theta` loop evaluating `expr inv` on every iteration. -/
+def runLoopOrig {Env State Val : Type}
+    (n : Nat) (st : State) (step : State -> Val -> State)
+    (expr : Env -> Option Val) (inv : Env) : Option State :=
+  match n with
+  | 0 => some st
+  | k + 1 =>
+    match expr inv with
+    | none => none
+    | some v => runLoopOrig k (step st v) step expr inv
+
+/-- Pure iteration kernel once `v` is hoisted out of the loop. -/
+def iterState {State Val : Type}
+    (n : Nat) (st : State) (step : State -> Val -> State) (v : Val) : State :=
+  match n with
+  | 0 => st
+  | k + 1 => iterState k (step st v) step v
+
+/-- Eagerly hoisted loop: evaluates `expr inv` once before iteration 0. -/
+def runLoopHoisted {Env State Val : Type}
+    (n : Nat) (st : State) (step : State -> Val -> State)
+    (expr : Env -> Option Val) (inv : Env) : Option State :=
+  match expr inv with
+  | none => none
+  | some v => some (iterState n st step v)
+
+/-- Lazy-guarded hoisted loop (`lazy_guarded = true`): skips `expr` on 0 trips. -/
+def runLoopLazyHoisted {Env State Val : Type}
+    (n : Nat) (st : State) (step : State -> Val -> State)
+    (expr : Env -> Option Val) (inv : Env) : Option State :=
+  match n with
+  | 0 => some st
+  | k + 1 => runLoopHoisted (k + 1) st step expr inv
+
+private theorem runLoopOrig_some {Env State Val : Type}
+    (n : Nat) (st : State) (step : State -> Val -> State)
+    (expr : Env -> Option Val) (inv : Env) (v : Val)
+    (he : expr inv = some v) :
+    runLoopOrig n st step expr inv = some (iterState n st step v) := by
+  induction n generalizing st with
+  | zero => rfl
+  | succ k ih =>
+    simp only [runLoopOrig, iterState, he]
+    exact ih (step st v)
+
+/-- Theorem 1: Infallible pure invariant expression hoisting is exact for all
+trip counts `n` (including `n = 0`). -/
+theorem hoist_pure_infallible_equiv {Env State Val : Type}
+    (n : Nat) (st : State) (step : State -> Val -> State)
+    (expr : Env -> Option Val) (inv : Env) (v : Val)
+    (he : expr inv = some v) :
+    runLoopOrig n st step expr inv = runLoopHoisted n st step expr inv := by
+  rw [runLoopOrig_some n st step expr inv v he]
+  simp only [runLoopHoisted, he]
+
+/-- info: 'ZedVerify.W18Hoist.hoist_pure_infallible_equiv' depends on axioms: [propext] -/
+#guard_msgs in #print axioms hoist_pure_infallible_equiv
+
+/-- Theorem 2: On guaranteed non-zero-trip loops (`n ≥ 1`), eager hoisting is
+exact even when `expr` is fallible (preserves traps). -/
+theorem hoist_nonzero_trip_equiv {Env State Val : Type}
+    (n : Nat) (hn : n ≥ 1) (st : State) (step : State -> Val -> State)
+    (expr : Env -> Option Val) (inv : Env) :
+    runLoopOrig n st step expr inv = runLoopHoisted n st step expr inv := by
+  cases n with
+  | zero => cases hn
+  | succ k =>
+    cases he : expr inv with
+    | none =>
+      simp only [runLoopOrig, runLoopHoisted, he]
+    | some v =>
+      exact hoist_pure_infallible_equiv (k + 1) st step expr inv v he
+
+/-- info: 'ZedVerify.W18Hoist.hoist_nonzero_trip_equiv' depends on axioms: [propext] -/
+#guard_msgs in #print axioms hoist_nonzero_trip_equiv
+
+/-- Theorem 3: Lazy-guarded hoisting (`lazy_guarded = true`) is exact for ALL
+trip counts `n` (including `n = 0`) and ALL expressions (even fallible). -/
+theorem hoist_lazy_guarded_equiv {Env State Val : Type}
+    (n : Nat) (st : State) (step : State -> Val -> State)
+    (expr : Env -> Option Val) (inv : Env) :
+    runLoopOrig n st step expr inv = runLoopLazyHoisted n st step expr inv := by
+  cases n with
+  | zero => rfl
+  | succ k =>
+    simp only [runLoopLazyHoisted]
+    exact hoist_nonzero_trip_equiv (k + 1) (Nat.succ_pos k) st step expr inv
+
+/-- info: 'ZedVerify.W18Hoist.hoist_lazy_guarded_equiv' depends on axioms: [propext] -/
+#guard_msgs in #print axioms hoist_lazy_guarded_equiv
+
+/-- Theorem 4: Every valid `HoistCert` strictly decreases nesting depth,
+guaranteeing termination of iterative hoisting. -/
+theorem hoist_depth_strictly_dec (c : HoistCert) (h : hoistCertValid c) :
+    c.toDepth < c.fromDepth :=
+  h.2.2.2.1
+
+/-- info: 'ZedVerify.W18Hoist.hoist_depth_strictly_dec' does not depend on any axioms -/
+#guard_msgs in #print axioms hoist_depth_strictly_dec
+
+/-- Theorem 5: Composing two valid hoist certificates across nested loops
+yields a strictly decreasing depth and preserves purity and non-`@cryptosafe`. -/
+theorem hoist_chain_comp_sound (c1 c2 : HoistCert)
+    (h1 : hoistCertValid c1) (h2 : hoistCertValid c2)
+    (hlink : c1.toDepth = c2.fromDepth) :
+    c2.toDepth < c1.fromDepth ∧
+    c1.node.purity = .pure ∧ c2.node.purity = .pure ∧
+    c1.node.cryptoSafe = false ∧ c2.node.cryptoSafe = false := by
+  refine ⟨?_, h1.1, h2.1, h1.2.1, h2.2.1⟩
+  have hd1 : c1.toDepth < c1.fromDepth := h1.2.2.2.1
+  have hd2 : c2.toDepth < c2.fromDepth := h2.2.2.2.1
+  rw [← hlink] at hd2
+  exact Nat.lt_trans hd2 hd1
+
+/-- info: 'ZedVerify.W18Hoist.hoist_chain_comp_sound' does not depend on any axioms -/
+#guard_msgs in #print axioms hoist_chain_comp_sound
+
+/-! ## Part B: `iv_mod_sr::affine` Strength Reduction & Closed `i64` Intervals -/
+
+def I64_MIN : Int := -9223372036854775808
+def I64_MAX : Int := 9223372036854775807
+
+def fitsI64 (x : Int) : Prop :=
+  I64_MIN ≤ x ∧ x ≤ I64_MAX
+
+instance (x : Int) : Decidable (fitsI64 x) := by
+  unfold fitsI64
+  infer_instance
+
+/-- Closed `i64` interval `[lo, hi]` with `lo ≤ hi` and both endpoints in `i64`. -/
+structure I64Interval where
+  lo : Int
+  hi : Int
+  valid : lo ≤ hi
+  lo_ok : fitsI64 lo
+  hi_ok : fitsI64 hi
+
+def inInterval (x : Int) (iv : I64Interval) : Prop :=
+  iv.lo ≤ x ∧ x ≤ iv.hi
+
+/-- Loop-carried affine strength-reduction recurrence `aff' = aff + stride`. -/
+def affineStep (stride : Int) (n : Nat) (acc : Int) : Int :=
+  match n with
+  | 0 => acc
+  | m + 1 => affineStep stride m (acc + stride)
+
+/-- Theorem 6: Affine IV strength reduction (`aff_0 = k0 * stride + base`,
+`aff' = aff + stride`) computes `(k0 + n) * stride + base` exactly at step `n`. -/
+theorem affine_iv_sr_exact (k0 stride base : Int) (n : Nat) :
+    affineStep stride n (k0 * stride + base) =
+      (k0 + (n : Int)) * stride + base := by
+  induction n generalizing k0 with
+  | zero =>
+    simp only [affineStep, Int.ofNat_zero, Int.add_zero]
+  | succ m ih =>
+    simp only [affineStep]
+    have hstep : k0 * stride + base + stride = (k0 + 1) * stride + base := by
+      rw [Int.add_mul, Int.one_mul]
+      omega
+    rw [hstep, ih (k0 + 1)]
+    have hnat : (↑(m + 1) : Int) = (m : Int) + 1 := by omega
+    rw [hnat]
+    have hring : k0 + 1 + (m : Int) = k0 + ((m : Int) + 1) := by omega
+    rw [hring]
+
+/-- info: 'ZedVerify.W18Hoist.affine_iv_sr_exact' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms affine_iv_sr_exact
+
+/-- Theorem 7: Zero-start fast path (`k0 = 0`, `aff_0 = base`) computes
+`n * stride + base` exactly. -/
+theorem affine_zero_init_sound (stride base : Int) (n : Nat) :
+    affineStep stride n base = (n : Int) * stride + base := by
+  have h := affine_iv_sr_exact 0 stride base n
+  simp only [Int.zero_mul, Int.zero_add] at h
+  exact h
+
+/-- info: 'ZedVerify.W18Hoist.affine_zero_init_sound' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms affine_zero_init_sound
+
+/-- Mirrors `affine_slot_facts` in `iv_mod_sr/affine.rs`: adds closed intervals
+`[lo, hi] + [slo, shi]` and returns `some` iff both endpoints fit in `i64`. -/
+def affineNextBounds (target stride : I64Interval) : Option I64Interval :=
+  let nl := target.lo + stride.lo
+  let nh := target.hi + stride.hi
+  if h : fitsI64 nl ∧ fitsI64 nh then
+    some {
+      lo := nl
+      hi := nh
+      valid := Int.add_le_add target.valid stride.valid
+      lo_ok := h.1
+      hi_ok := h.2
+    }
+  else
+    none
+
+/-- Theorem 8: Closed interval addition preservation (`[lo, hi] + [slo, shi]`):
+when `affineNextBounds` succeeds, `x + s` lies inside the returned interval. -/
+theorem affine_next_interval_sound (target stride nextIv : I64Interval)
+    (x s : Int)
+    (hres : affineNextBounds target stride = some nextIv)
+    (hx : inInterval x target) (hs : inInterval s stride) :
+    inInterval (x + s) nextIv := by
+  dsimp only [affineNextBounds] at hres
+  split at hres
+  · injection hres with heq
+    rw [← heq]
+    exact ⟨Int.add_le_add hx.1 hs.1, Int.add_le_add hx.2 hs.2⟩
+  · cases hres
+
+/-- info: 'ZedVerify.W18Hoist.affine_next_interval_sound' depends on axioms: [propext] -/
+#guard_msgs in #print axioms affine_next_interval_sound
+
+/-- Theorem 9: Every value inside a closed `I64Interval` (in particular
+`x + s` from `affineNextBounds`) fits strictly within `[I64_MIN, I64_MAX]`. -/
+theorem affine_next_i64_no_overflow (target stride nextIv : I64Interval)
+    (x s : Int)
+    (hres : affineNextBounds target stride = some nextIv)
+    (hx : inInterval x target) (hs : inInterval s stride) :
+    fitsI64 (x + s) := by
+  have hin := affine_next_interval_sound target stride nextIv x s hres hx hs
+  exact ⟨Int.le_trans nextIv.lo_ok.1 hin.1, Int.le_trans hin.2 nextIv.hi_ok.2⟩
+
+/-- info: 'ZedVerify.W18Hoist.affine_next_i64_no_overflow' depends on axioms: [propext] -/
+#guard_msgs in #print axioms affine_next_i64_no_overflow
+
+def min4 (a b c d : Int) : Int := min (min a b) (min c d)
+def max4 (a b c d : Int) : Int := max (max a b) (max c d)
+
+private theorem min4_le_max4 (a b c d : Int) : min4 a b c d ≤ max4 a b c d := by
+  unfold min4 max4
+  omega
+
+private theorem mul_le_of_nonpos_left {a b c : Int} (ha : a ≤ 0) (hbc : b ≤ c) :
+    a * c ≤ a * b := by
+  have h := Int.mul_le_mul_of_nonneg_left hbc (by omega : 0 ≤ -a)
+  rw [Int.neg_mul, Int.neg_mul] at h
+  omega
+
+private theorem mul_in_corners (al ah bl bh x y : Int)
+    (hx1 : al ≤ x) (hx2 : x ≤ ah) (hy1 : bl ≤ y) (hy2 : y ≤ bh) :
+    min4 (al * bl) (al * bh) (ah * bl) (ah * bh) ≤ x * y ∧
+    x * y ≤ max4 (al * bl) (al * bh) (ah * bl) (ah * bh) := by
+  have hx_bound : al * y ≤ x * y ∧ x * y ≤ ah * y ∨
+                  ah * y ≤ x * y ∧ x * y ≤ al * y := by
+    rcases Int.le_total 0 y with hy | hy'
+    · left
+      exact ⟨Int.mul_le_mul_of_nonneg_right hx1 hy,
+             Int.mul_le_mul_of_nonneg_right hx2 hy⟩
+    · right
+      exact ⟨Int.mul_le_mul_of_nonpos_right hx2 hy',
+             Int.mul_le_mul_of_nonpos_right hx1 hy'⟩
+  have hal_bound : min (al * bl) (al * bh) ≤ al * y ∧
+                   al * y ≤ max (al * bl) (al * bh) := by
+    rcases Int.le_total 0 al with ha | ha'
+    · have p1 := Int.mul_le_mul_of_nonneg_left hy1 ha
+      have p2 := Int.mul_le_mul_of_nonneg_left hy2 ha
+      omega
+    · have ha' : al ≤ 0 := by omega
+      have p1 := mul_le_of_nonpos_left ha' hy2
+      have p2 := mul_le_of_nonpos_left ha' hy1
+      omega
+  have hah_bound : min (ah * bl) (ah * bh) ≤ ah * y ∧
+                   ah * y ≤ max (ah * bl) (ah * bh) := by
+    rcases Int.le_total 0 ah with ha | ha'
+    · have p1 := Int.mul_le_mul_of_nonneg_left hy1 ha
+      have p2 := Int.mul_le_mul_of_nonneg_left hy2 ha
+      omega
+    · have ha' : ah ≤ 0 := by omega
+      have p1 := mul_le_of_nonpos_left ha' hy2
+      have p2 := mul_le_of_nonpos_left ha' hy1
+      omega
+  unfold min4 max4
+  rcases hx_bound with ⟨l, r⟩ | ⟨l, r⟩ <;> omega
+
+/-- Mirrors `emit_affine_init` 4-corner product hull checked for `i64` fit. -/
+def mulHullBounds (a b : I64Interval) : Option I64Interval :=
+  let c1 := a.lo * b.lo
+  let c2 := a.lo * b.hi
+  let c3 := a.hi * b.lo
+  let c4 := a.hi * b.hi
+  let lo := min4 c1 c2 c3 c4
+  let hi := max4 c1 c2 c3 c4
+  if h : fitsI64 lo ∧ fitsI64 hi then
+    some {
+      lo := lo
+      hi := hi
+      valid := min4_le_max4 c1 c2 c3 c4
+      lo_ok := h.1
+      hi_ok := h.2
+    }
+  else
+    none
+
+/-- Theorem 10: 4-corner product hull soundness (`emit_affine_init`): when
+`mulHullBounds a b = some prodIv`, `x * y` is in `prodIv` and fits in `i64`. -/
+theorem affine_mul_hull (a b prodIv : I64Interval) (x y : Int)
+    (hres : mulHullBounds a b = some prodIv)
+    (hx : inInterval x a) (hy : inInterval y b) :
+    inInterval (x * y) prodIv ∧ fitsI64 (x * y) := by
+  dsimp only [mulHullBounds] at hres
+  split at hres
+  · rename_i hfits
+    injection hres with heq
+    rw [← heq]
+    have hmul := mul_in_corners a.lo a.hi b.lo b.hi x y hx.1 hx.2 hy.1 hy.2
+    exact ⟨hmul, ⟨Int.le_trans hfits.1.1 hmul.1, Int.le_trans hmul.2 hfits.2.2⟩⟩
+  · cases hres
+
+/-- info: 'ZedVerify.W18Hoist.affine_mul_hull' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms affine_mul_hull
+
+/-! ## Part C: Fail-Closed Negative Controls -/
+
+/-- Theorem 11 (Negative Control): A `@cryptosafe` node is unconditionally
+rejected by `hoistCertValid`. -/
+theorem neg_hoist_cryptosafe_rej (c : HoistCert)
+    (hcs : c.node.cryptoSafe = true) :
+    ¬ hoistCertValid c := by
+  intro h
+  have hf := h.2.1
+  rw [hcs] at hf
+  cases hf
+
+/-- info: 'ZedVerify.W18Hoist.neg_hoist_cryptosafe_rej' does not depend on any axioms -/
+#guard_msgs in #print axioms neg_hoist_cryptosafe_rej
+
+/-- Theorem 12 (Negative Control): A fallible node in a potentially zero-trip
+loop without `lazyGuarded = true` is rejected by `hoistCertValid`, and eager
+hoisting is unsound on `n = 0`. -/
+theorem neg_hoist_unguarded_fallible_rej (c : HoistCert)
+    (hfall : c.node.fallible = true)
+    (hzero : c.nonZeroTrip = false)
+    (hnolazy : c.kind.isLazyGuarded = false) :
+    ¬ hoistCertValid c ∧
+    runLoopOrig 0 (0 : Nat) (fun s (v : Nat) => s + v) (fun (_ : Unit) => none) () ≠
+    runLoopHoisted 0 (0 : Nat) (fun s (v : Nat) => s + v) (fun (_ : Unit) => none) () := by
+  refine ⟨?_, ?_⟩
+  · intro h
+    have hdisj := h.2.2.2.2.2.2 hfall
+    rcases hdisj with hnz | hlg
+    · rw [hzero] at hnz; cases hnz
+    · rw [hnolazy] at hlg; cases hlg
+  · intro heq
+    cases heq
+
+/-- info: 'ZedVerify.W18Hoist.neg_hoist_unguarded_fallible_rej' does not depend on any axioms -/
+#guard_msgs in #print axioms neg_hoist_unguarded_fallible_rej
+
+/-- Theorem 13 (Negative Control): When `lo + slo` or `hi + shi` overflows
+`i64`, `affineNextBounds` fails closed and returns `none`. -/
+theorem neg_affine_i64_overflow_rej :
+    let maxIv : I64Interval := {
+      lo := 0
+      hi := I64_MAX
+      valid := by decide
+      lo_ok := by decide
+      hi_ok := by decide
+    }
+    let oneIv : I64Interval := {
+      lo := 1
+      hi := 1
+      valid := by decide
+      lo_ok := by decide
+      hi_ok := by decide
+    }
+    affineNextBounds maxIv oneIv = none := by
+  decide
+
+/-- info: 'ZedVerify.W18Hoist.neg_affine_i64_overflow_rej' depends on axioms: [propext] -/
+#guard_msgs in #print axioms neg_affine_i64_overflow_rej
+
+/-- Theorem 14 (Negative Control): When the 4-corner product hull overflows
+`i64`, `mulHullBounds` fails closed and returns `none`. -/
+theorem neg_affine_mul_overflow_rej :
+    let bigIv : I64Interval := {
+      lo := 0
+      hi := I64_MAX
+      valid := by decide
+      lo_ok := by decide
+      hi_ok := by decide
+    }
+    let twoIv : I64Interval := {
+      lo := 0
+      hi := 2
+      valid := by decide
+      lo_ok := by decide
+      hi_ok := by decide
+    }
+    mulHullBounds bigIv twoIv = none := by
+  decide
+
+/-- info: 'ZedVerify.W18Hoist.neg_affine_mul_overflow_rej' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms neg_affine_mul_overflow_rej
+
+end ZedVerify.W18Hoist
