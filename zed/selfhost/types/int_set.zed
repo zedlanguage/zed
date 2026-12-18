@@ -408,3 +408,53 @@ spans_contain(spans: [IntSpan], x: int) -> bool {
     int_span_contains(sp, x)
   } else { false }
 }
+
+/// Appends or coalesces [nxt] onto canonical sorted [out] in $O(1)$ (`RC=1` in-place update).
+local push_or_coalesce_int_span(out: [IntSpan], nxt: IntSpan) -> [IntSpan] {
+  if out.len == 0 { out.push(nxt) } else {
+    def_s = IntSpan(lo: #negInf, hi: #negInf);
+    last_idx = out.len - 1;
+    last = out[last_idx] else #outOfBounds -> def_s;
+    if bounds_adjacent_or_overlap(last.hi, nxt.lo) {
+      if bound_gt(nxt.hi, last.hi) {
+        es: [IntSpan] = [];
+        out.set(last_idx, IntSpan(lo: last.lo, hi: nxt.hi)) else #outOfBounds -> es
+      } else { out }
+    } else { out.push(nxt) }
+  }
+}
+
+/// Merges two already-sorted disjoint non-adjacent [IntSpan] arrays in $O(|a| + |b|)$.
+///
+/// ## Params
+/// - [a]: Left canonical sorted spans.
+/// - [b]: Right canonical sorted spans.
+///
+/// ## Returns
+/// Canonical merged `[IntSpan]`.
+merge_sorted_int_spans(a: [IntSpan], b: [IntSpan]) -> [IntSpan] {
+  if a.len == 0 { b } else if b.len == 0 { a } else {
+    es: [IntSpan] = [];
+    def_s = IntSpan(lo: #negInf, hi: #negInf);
+    loop {
+      initial i = 0;
+      initial j = 0;
+      initial .out = es;
+      while i < a.len || j < b.len;
+      take_a = if i < a.len && j < b.len {
+        sa0 = a[i] else #outOfBounds -> def_s;
+        sb0 = b[j] else #outOfBounds -> def_s;
+        bound_le(sa0.lo, sb0.lo)
+      } else { i < a.len };
+      if take_a {
+        nxt = a[i] else #outOfBounds -> def_s;
+        i' = i + 1;
+        out' = push_or_coalesce_int_span(out, nxt);
+      } else {
+        nxt = b[j] else #outOfBounds -> def_s;
+        j' = j + 1;
+        out' = push_or_coalesce_int_span(out, nxt);
+      };
+    }.out
+  }
+}

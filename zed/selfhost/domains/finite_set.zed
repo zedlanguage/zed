@@ -154,6 +154,15 @@ local sort_ints(xs: [int]) -> [int] = if xs.len <= 1 { xs } else {
   }.cur
 };
 
+/// Constructs a canonical [FiniteSet] from a strictly ascending unique `[int]` array in $O(1)$.
+///
+/// ## Params
+/// - [elems]: Pre-sorted strictly ascending unique integer array.
+///
+/// ## Returns
+/// Canonical [FiniteSet].
+fs_from_sorted_unique(elems: [int]) -> FiniteSet = FiniteSet(elems:);
+
 /// Constructs a canonical [FiniteSet] by sorting and deduplicating [raw] in $O(n \log n)$.
 ///
 /// ## Params

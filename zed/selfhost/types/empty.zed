@@ -31,7 +31,7 @@ import types.empty.goal.{
 };
 import types.empty.states.{MemoKey, OptionalBound, OptMemo};
 import types.empty_coll.{step_array_partition};
-import types.empty_fast.{int_sub_bound_dnf, step_payload_goal};
+import types.empty_fast.{int_sub_bound_dnf, step_payload_goal, try_zero_alloc_empty, try_zero_alloc_subtype};
 import types.empty_fn.{step_fn_disj};
 import types.empty_fn_multi.{step_fn_work};
 import types.empty_mu.{coind_pop, coind_record_non_coind};
@@ -113,7 +113,13 @@ empty_engine_new(arena: TypeArena) -> EmptyEngine = EmptyEngine(
 ///
 /// ## Fails
 /// - Arena capacity overflow or any rule refusal.
-engine_is_empty(eng: EmptyEngine, ty: int) -> EngineRes = engine_run_goal(eng, #emptyType(ty));
+engine_is_empty(eng: EmptyEngine, ty: int) -> EngineRes = match solver_capacity(eng.arena) {
+  #refusal(r) -> #refusal(r),
+  _ -> {
+    fast = try_zero_alloc_empty(eng.arena, ty);
+    if fast.has then #ok(EngineOut(engine: eng, ans: fast.val)) else engine_run_goal(eng, #emptyType(ty))
+  },
+};
 
 /// Decides `sub <: sup`.
 ///
@@ -127,10 +133,15 @@ engine_is_empty(eng: EmptyEngine, ty: int) -> EngineRes = engine_run_goal(eng, #
 ///
 /// ## Fails
 /// - Arena capacity overflow or any rule refusal.
-engine_is_subtype(eng: EmptyEngine, sub: int, sup: int) -> EngineRes = engine_run_goal(
-  eng,
-  #subtype((sub, sup)),
-);
+engine_is_subtype(eng: EmptyEngine, sub: int, sup: int) -> EngineRes = match solver_capacity(eng.arena) {
+  #refusal(r) -> #refusal(r),
+  _ -> {
+    fast = try_zero_alloc_subtype(eng.arena, sub, sup);
+    if fast.has { #ok(EngineOut(engine: eng, ans: fast.val)) } else {
+      engine_run_goal(eng, #subtype((sub, sup)))
+    }
+  },
+};
 
 /// Decides `⋂ pos ∖ ⋃ neg = never`.
 ///
@@ -178,9 +189,14 @@ engine_is_dnf_empty(eng: EmptyEngine, dnf: Dnf) -> EngineRes = engine_run_goal(e
 /// ```zed pseudo
 /// import types.empty.{is_empty};
 /// ```
-is_empty(arena: TypeArena, ty: int) -> BoolRes = match engine_is_empty(empty_engine_new(arena), ty) {
-  #ok(o) -> #ok(o.ans),
+is_empty(arena: TypeArena, ty: int) -> BoolRes = match solver_capacity(arena) {
   #refusal(r) -> #refusal(r),
+  _ -> {
+    fast = try_zero_alloc_empty(arena, ty);
+    if fast.has { #ok(fast.val) } else {
+      match engine_is_empty(empty_engine_new(arena), ty) { #ok(o) -> #ok(o.ans), #refusal(r) -> #refusal(r) }
+    }
+  },
 };
 
 /// Runs [root] to completion on a fresh goal stack.

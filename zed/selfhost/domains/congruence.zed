@@ -8,6 +8,7 @@ import domains.core_num.{
   crt,
   default_crt_max_bits,
   default_pow_max_bits,
+  int_bit_len,
   int_gcd,
   int_to_str,
   pow_checked,
@@ -104,7 +105,7 @@ cong_eq(a: Congruence, b: Congruence) -> bool = a.modulus == b.modulus && a.resi
 /// ## Returns
 /// `true` iff $\text{value} \in c$.
 cong_contains(c: Congruence, value: int) -> bool = if c.modulus == 0 then value
-  == c.residue else match rem_positive(value, c.modulus) {
+  == c.residue else if cong_is_top(c) then true else match rem_positive(value, c.modulus) {
   #nonPositiveModulus -> false,
   r -> r == c.residue,
 };
@@ -117,9 +118,8 @@ cong_contains(c: Congruence, value: int) -> bool = if c.modulus == 0 then value
 ///
 /// ## Returns
 /// `true` iff $a \subseteq b$.
-cong_is_subset_of(a: Congruence, b: Congruence) -> bool = if cong_is_top(
-  b,
-) then true else if cong_is_singleton(b) then cong_is_singleton(a)
+cong_is_subset_of(a: Congruence, b: Congruence) -> bool = if cong_is_top(b)
+  || cong_eq(a, b) then true else if cong_is_singleton(b) then cong_is_singleton(a)
   && a.residue == b.residue else if cong_is_singleton(a) then cong_contains(
   b,
   a.residue,
@@ -138,11 +138,13 @@ cong_is_subset_of(a: Congruence, b: Congruence) -> bool = if cong_is_top(
 /// ## Returns
 /// Exact join [Congruence].
 cong_join(a: Congruence, b: Congruence) -> Congruence {
-  // Lattice join modulus is gcd(m1, m2, |r1 - r2|) per Granger's congruence lattice.
-  g12 = int_gcd(a.modulus, b.modulus);
-  diff = abs(a.residue - b.residue);
-  m = int_gcd(g12, diff);
-  cong_new(m, a.residue)
+  if cong_is_top(a) || cong_is_top(b) { cong_top() } else if cong_eq(a, b) { a } else {
+    // Lattice join modulus is gcd(m1, m2, |r1 - r2|) per Granger's congruence lattice.
+    g12 = int_gcd(a.modulus, b.modulus);
+    diff = abs(a.residue - b.residue);
+    m = int_gcd(g12, diff);
+    cong_new(m, a.residue)
+  }
 }
 
 /// Exact greatest lower bound (meet) $a \sqcap b$ using refusal-safe CRT.
@@ -158,7 +160,11 @@ cong_meet(a: Congruence, b: Congruence, max_bits: int) -> CongMeetOutcome = if c
   a,
 ) then if cong_contains(b, a.residue) then #some(cong: a) else #none else if cong_is_singleton(
   b,
-) then if cong_contains(a, b.residue) then #some(cong: b) else #none else match crt(
+) then if cong_contains(a, b.residue) then #some(cong: b) else #none else if cong_is_top(a)
+  && max_bits >= 1
+  && int_bit_len(b.modulus) <= max_bits then #some(cong: b) else if (cong_is_top(b) && max_bits >= 1
+  || cong_eq(a, b))
+  && int_bit_len(a.modulus) <= max_bits then #some(cong: a) else match crt(
   a.residue,
   a.modulus,
   b.residue,
@@ -198,10 +204,8 @@ cong_neg(c: Congruence) -> Congruence = cong_new(c.modulus, -c.residue);
 ///
 /// ## Returns
 /// Sum [Congruence].
-cong_add(a: Congruence, b: Congruence) -> Congruence = cong_new(
-  int_gcd(a.modulus, b.modulus),
-  a.residue + b.residue,
-);
+cong_add(a: Congruence, b: Congruence) -> Congruence = if cong_is_top(a)
+  || cong_is_top(b) then cong_top() else cong_new(int_gcd(a.modulus, b.modulus), a.residue + b.residue);
 
 /// Exact forward subtraction $a - b$.
 ///

@@ -28,12 +28,9 @@ import domains.finite_set.{
   FiniteSet,
   fs_contains,
   fs_eq,
-  fs_filter,
-  fs_from_vec,
+  fs_from_sorted_unique,
   fs_intersect,
   fs_is_subset_of,
-  fs_max,
-  fs_min,
   fs_singleton,
   fs_union,
 };
@@ -63,6 +60,7 @@ import domains.product_ops.{
   congruences_disjoint,
   div_euclid_congruence,
   lattice_subset_of_finite,
+  reduce_finite_hull,
   rem_euclid_congruence,
 };
 import domains.refusal.{DomainRefusal};
@@ -87,6 +85,9 @@ dp_reduce(interval: Interval, congruence: Congruence) -> DomainProduct = match i
   #range(lo, hi) -> if congruence.modulus == 0 {
     single = iv_singleton(congruence.residue);
     DomainProduct(interval: iv_meet(interval, single), congruence:)
+  } else if cong_is_top(congruence) {
+    tight_cong = match iv_as_singleton(interval) { #none -> congruence, v -> cong_singleton(v) };
+    DomainProduct(interval:, congruence: tight_cong)
   } else {
     m = congruence.modulus;
     r = congruence.residue;
@@ -178,29 +179,13 @@ idom_reduce(interval: Interval, congruence: Congruence, finite: OptFinite) -> In
         };
         IntDomain(interval: reduced_ic.interval, congruence: reduced_ic.congruence, finite: fin)
       },
-      #some(set) -> {
-        filtered = fs_filter(
-          set,
-          x -> iv_contains(reduced_ic.interval, x) && cong_contains(reduced_ic.congruence, x),
-        );
-        match fs_min(filtered) {
-          #none -> #none,
-          lo_v -> match fs_max(filtered) {
-            #none -> #none,
-            hi_v -> {
-              tight_iv = iv_closed(#finite(v: lo_v), #finite(v: hi_v));
-              // Join singleton congruences of every surviving finite element.
-              tight_cong = loop {
-                initial i = 1;
-                initial .cg = cong_singleton(lo_v);
-                while i < filtered.elems.len;
-                cg' = cong_join(cg, cong_singleton(get_int(filtered.elems, i, 0)));
-                i' = i + 1;
-              }.cg;
-              IntDomain(interval: tight_iv, congruence: tight_cong, finite: #some(set: filtered))
-            },
-          },
-        }
+      #some(set) -> match reduce_finite_hull(reduced_ic.interval, reduced_ic.congruence, set) {
+        #none -> #none,
+        hull -> IntDomain(
+          interval: hull.interval,
+          congruence: hull.congruence,
+          finite: #some(set: hull.finite),
+        ),
       },
     }
   }
@@ -245,16 +230,7 @@ idom_eq(a: IntDomain, b: IntDomain) -> bool = iv_eq(a.interval, b.interval)
 idom_is_subset_of(a: IntDomain, b: IntDomain) -> bool = match a.finite {
   #some(s1) -> match b.finite {
     #some(s2) -> fs_is_subset_of(s1, s2),
-    #none -> iv_is_subset_of(a.interval, b.interval)
-      && cong_is_subset_of(a.congruence, b.congruence)
-      && loop i {
-        initial .ok = true;
-        while i < s1.elems.len && ok;
-        x = get_int(s1.elems, i, 0);
-        if !iv_contains(b.interval, x) || !cong_contains(b.congruence, x) {
-          ok' = false;
-        };
-      }.ok,
+    #none -> iv_is_subset_of(a.interval, b.interval) && cong_is_subset_of(a.congruence, b.congruence),
   },
   #none -> match b.finite {
     #some(s2) -> lattice_subset_of_finite(a.interval, a.congruence, s2),
@@ -354,12 +330,13 @@ idom_neg(d: IntDomain) -> IntDomain {
   fin: OptFinite = match d.finite {
     #none -> #none,
     #some(s) -> {
+      n = s.elems.len;
       negated = loop i {
         initial .out: [int] = [];
-        while i < s.elems.len;
-        out' = out.push(-get_int(s.elems, i, 0));
+        while i < n;
+        out' = out.push(-get_int(s.elems, n - 1 - i, 0));
       }.out;
-      #some(set: fs_from_vec(negated))
+      #some(set: fs_from_sorted_unique(negated))
     },
   };
   IntDomain(

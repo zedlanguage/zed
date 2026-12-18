@@ -73,15 +73,59 @@ float_set_finish_merge(fs: FloatSet) -> FloatSet = FloatSet(
   may_nan: fs.may_nan,
 );
 
-/// Exact union `a | b` in `$O((n + m) \log(n + m))$`.
+/// Appends or coalesces [nxt] onto canonical sorted [out] in $O(1)$ (`RC=1` in-place update).
+local push_or_coalesce_key_range(out: [KeyRange], nxt: KeyRange) -> [KeyRange] {
+  if out.len == 0 { out.push(nxt) } else {
+    dummy = KeyRange(lo: 0, hi: 0);
+    last_idx = out.len - 1;
+    last = out[last_idx] else #outOfBounds -> dummy;
+    if nxt.lo <= last.hi + 1 {
+      if nxt.hi > last.hi {
+        er: [KeyRange] = [];
+        out.set(last_idx, KeyRange(lo: last.lo, hi: nxt.hi)) else #outOfBounds -> er
+      } else { out }
+    } else { out.push(nxt) }
+  }
+}
+
+/// Exact union `a | b` in `$O(n + m)$` via sorted two-pointer merge.
 ///
 /// ## Params
-/// - [a]: Left float set.
-/// - [b]: Right float set.
+/// - [a]: Left canonical float set.
+/// - [b]: Right canonical float set.
 ///
 /// ## Returns
 /// Canonical union [FloatSet].
-float_set_union(a: FloatSet, b: FloatSet) -> FloatSet = float_set_finish_merge(float_set_push_unmerged(a, b));
+float_set_union(a: FloatSet, b: FloatSet) -> FloatSet {
+  may_nan = a.may_nan || b.may_nan;
+  if a.ranges.len == 0 { FloatSet(ranges: b.ranges, may_nan:) } else if b.ranges.len == 0 {
+    FloatSet(ranges: a.ranges, may_nan:)
+  } else {
+    er: [KeyRange] = [];
+    dummy = KeyRange(lo: 0, hi: 0);
+    ranges = loop {
+      initial i = 0;
+      initial j = 0;
+      initial .out = er;
+      while i < a.ranges.len || j < b.ranges.len;
+      take_a = if i < a.ranges.len && j < b.ranges.len {
+        ra0 = a.ranges[i] else #outOfBounds -> dummy;
+        rb0 = b.ranges[j] else #outOfBounds -> dummy;
+        ra0.lo <= rb0.lo
+      } else { i < a.ranges.len };
+      if take_a {
+        nxt = a.ranges[i] else #outOfBounds -> dummy;
+        i' = i + 1;
+        out' = push_or_coalesce_key_range(out, nxt);
+      } else {
+        nxt = b.ranges[j] else #outOfBounds -> dummy;
+        j' = j + 1;
+        out' = push_or_coalesce_key_range(out, nxt);
+      };
+    }.out;
+    FloatSet(ranges:, may_nan:)
+  }
+}
 
 /// Exact intersection `a & b` in `$O(n + m)$` via two-pointer merge.
 ///

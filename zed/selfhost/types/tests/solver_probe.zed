@@ -149,19 +149,19 @@ rel_at(t: Table, op: int, x: int, y: int) -> BoolRes = if op == 0 { is_subtype(t
 /// Encodes one relation matrix row.
 rel_row(t: Table, op: int, x: int) -> Utf8String = loop j {
   while j < t.ids.len;
-  initial .out = "";
-  out' = out ++ rel_char(rel_at(t, op, x, at(t, j)));
-}.out;
+  initial .parts: [Utf8String] = [];
+  parts' = parts.push(rel_char(rel_at(t, op, x, at(t, j))));
+}.parts.concat("");
 
 /// Renders the selected relation for the full table.
 run_rel(op: int) -> Utf8String {
   t = build_table();
   loop i {
     while i < t.ids.len;
-    initial .out = "";
+    initial .parts: [Utf8String] = [];
     cell = if op == 3 then rel_char(is_inhabited(t.arena, at(t, i))) else rel_row(t, op, at(t, i));
-    out' = out ++ cell;
-  }.out
+    parts' = parts.push(cell);
+  }.parts.concat("")
 }
 
 /// Renders the hash-consed type handles.
@@ -169,9 +169,9 @@ run_ids() -> Utf8String {
   t = build_table();
   loop i {
     while i < t.ids.len;
-    initial .out = "";
-    out' = out ++ int_to_str(at(t, i)) ++ ",";
-  }.out
+    initial .parts: [Utf8String] = [];
+    parts' = parts.push(int_to_str(at(t, i)) ++ ",");
+  }.parts.concat("")
 }
 
 /// Formats each table entry.
@@ -179,9 +179,9 @@ run_fmt() -> Utf8String {
   t = build_table();
   loop i {
     while i < t.ids.len;
-    initial .out = "";
-    out' = out ++ format_type(t.arena, t.it, at(t, i)) ++ "\n";
-  }.out
+    initial .parts: [Utf8String] = [];
+    parts' = parts.push(format_type(t.arena, t.it, at(t, i)) ++ "\n");
+  }.parts.concat("")
 }
 
 /// Interns the same mutual recursion group twice.
@@ -194,25 +194,26 @@ group_ids() -> Utf8String {
   loop i {
     while i < 2;
     initial .ar = b.arena;
-    initial .out = "";
+    initial .parts: [Utf8String] = [];
     match arena_mu_group(ar, eqs) {
       #err(e) -> {
-        out' = out ++ mu_error_display(e);
+        parts' = parts.push(mu_error_display(e));
       },
       #ok(g) -> {
         ar' = g.arena;
-        out' = out
-          ++ int_to_str(g.ids[0] else #outOfBounds -> -1)
-          ++ ","
-          ++ int_to_str(g.ids[1] else #outOfBounds -> -1)
-          ++ ":"
-          ++ group_len(g.arena, 0)
-          ++ ":"
-          ++ group_len(g.arena, 1)
-          ++ ";";
+        parts' = parts.push(
+          int_to_str(g.ids[0] else #outOfBounds -> -1)
+            ++ ","
+            ++ int_to_str(g.ids[1] else #outOfBounds -> -1)
+            ++ ":"
+            ++ group_len(g.arena, 0)
+            ++ ":"
+            ++ group_len(g.arena, 1)
+            ++ ";",
+        );
       },
     };
-  }.out
+  }.parts.concat("")
 }
 
 /// Encodes the lookup outcome, miss kind and value type.
@@ -232,7 +233,7 @@ run_components() -> Utf8String {
   t = build_table();
   loop i {
     while i < t.ids.len;
-    initial .text = "";
+    initial .parts: [Utf8String] = [];
     id = at(t, i);
     tup = project_tuple_elem(t.arena, id, 2, 1);
     atom = project_atom_payload(t.arena, id, 2);
@@ -241,17 +242,17 @@ run_components() -> Utf8String {
       #refusal(_) -> "refused",
       n -> format_type(n.arena, t.it, n.id),
     };
-    text' = text
-      ++ format_type(tup.arena, t.it, tup.id)
-      ++ "|"
-      ++ format_type(atom.arena, t.it, atom.id)
-      ++ "|"
-      ++ format_type(field.arena, t.it, field.id)
-      ++ "|"
-      ++ narrowed
-      ++ "|"
-      ++ "\n";
-  }.text
+    parts' = parts.push(
+      format_type(tup.arena, t.it, tup.id)
+        ++ "|"
+        ++ format_type(atom.arena, t.it, atom.id)
+        ++ "|"
+        ++ format_type(field.arena, t.it, field.id)
+        ++ "|"
+        ++ narrowed
+        ++ "|\n",
+    );
+  }.parts.concat("")
 }
 
 /// Encodes the complete collection lookup matrix.
@@ -259,15 +260,15 @@ run_lookup() -> Utf8String {
   t = build_table();
   loop i {
     while i < t.ids.len;
-    initial .text = "";
+    initial .parts: [Utf8String] = [];
     id = at(t, i);
     lookups = loop j {
       while j < t.ids.len;
-      initial .row = "";
-      row' = row ++ "|" ++ lookup_row(t, id, at(t, j));
-    }.row;
-    text' = text ++ lookups ++ "\n";
-  }.text
+      initial .row: [Utf8String] = [];
+      row' = row.push("|" ++ lookup_row(t, id, at(t, j)));
+    }.row.concat("");
+    parts' = parts.push(lookups ++ "\n");
+  }.parts.concat("")
 }
 
 /// Tracks guarded, repeated and wildcard arms, rendering diagnostics and missing witnesses.
@@ -295,42 +296,43 @@ run_tracker(k: int, pk: int) -> Utf8String {
       while i < 4;
       initial .tr = tracker;
       initial .ar = t.arena;
-      initial .text = "";
+      initial .parts: [Utf8String] = [];
       pat = if i == 3 then 4 else root;
       match tracker_check_arm(tr, ar, pats, i, pat, i == 0) {
         #refusal(_) -> {
-          text' = text ++ "refused";
+          parts' = parts.push("refused");
         },
         #ok(r) -> {
           covers = loop j {
             while j < r.outcome.covering_arms.len;
-            initial .csv = "";
-            csv' = csv ++ int_to_str(r.outcome.covering_arms[j] else #outOfBounds -> -1) ++ ",";
-          }.csv;
+            initial .csv: [Utf8String] = [];
+            csv' = csv.push(int_to_str(r.outcome.covering_arms[j] else #outOfBounds -> -1) ++ ",");
+          }.csv.concat("");
           witness = match tracker_missing_witnesses(r.tracker, r.arena, t.it, 3) {
             #refusal(_) -> "refused",
             #ok(w) -> loop j {
               while j < w.witnesses.len;
-              initial .list = "";
+              initial .list: [Utf8String] = [];
               item = w.witnesses[j] else #outOfBounds -> witness_leaf(#unit);
-              list' = list ++ format_witness(w.arena, t.it, item) ++ ";";
-            }.list,
+              list' = list.push(format_witness(w.arena, t.it, item) ++ ";");
+            }.list.concat(""),
           };
-          text' = text
-            ++ (if r.outcome.reachable then "+" else "-")
-            ++ covers
-            ++ "|"
-            ++ format_type(r.arena, t.it, r.outcome.matched_ty)
-            ++ "|"
-            ++ rel_char(tracker_is_exhaustive(r.tracker, r.arena))
-            ++ "|"
-            ++ witness
-            ++ "\n";
+          parts' = parts.push(
+            (if r.outcome.reachable then "+" else "-")
+              ++ covers
+              ++ "|"
+              ++ format_type(r.arena, t.it, r.outcome.matched_ty)
+              ++ "|"
+              ++ rel_char(tracker_is_exhaustive(r.tracker, r.arena))
+              ++ "|"
+              ++ witness
+              ++ "\n",
+          );
           tr' = r.tracker;
           ar' = r.arena;
         },
       };
-    }.text,
+    }.parts.concat(""),
   }
 }
 
@@ -346,11 +348,11 @@ run_alts(nested: bool) -> Utf8String {
       while i < 2;
       initial .ar = t.arena;
       initial .tr = tracker;
-      initial .out = "";
+      initial .parts: [Utf8String] = [];
       snap = tracker_snapshot(tr, ar);
       row = loop j {
         while j < 4;
-        initial .bits = "";
+        initial .bits: [Utf8String] = [];
         reach = tracker_check_or_alt_reachable(
           snap.arena,
           pats,
@@ -360,19 +362,19 @@ run_alts(nested: bool) -> Utf8String {
           j,
           t.arena.int_ty.raw,
         );
-        bits' = bits ++ match reach { #ok(r) -> if r.reachable then "1" else "0", #refusal(_) -> "R" };
-      }.bits;
+        bits' = bits.push(match reach { #ok(r) -> if r.reachable then "1" else "0", #refusal(_) -> "R" });
+      }.bits.concat("");
       match tracker_check_arm(tr, snap.arena, pats, i, root, false) {
         #refusal(_) -> {
-          out' = out ++ "refused";
+          parts' = parts.push("refused");
         },
         #ok(r) -> {
           tr' = r.tracker;
           ar' = r.arena;
-          out' = out ++ row;
+          parts' = parts.push(row);
         },
       };
-    }.out,
+    }.parts.concat(""),
   }
 }
 
@@ -404,9 +406,9 @@ run_collections() -> Utf8String {
   t = build_table();
   rows = loop i {
     while i < t.ids.len;
-    initial .out = "";
-    out' = out ++ collection_row(t.arena, at(t, i)) ++ "\n";
-  }.out;
+    initial .parts: [Utf8String] = [];
+    parts' = parts.push(collection_row(t.arena, at(t, i)) ++ "\n");
+  }.parts.concat("");
   open_items = arena_array(t.arena, TypeId(raw: at(t, 19)));
   rows ++ collection_row(open_items.arena, open_items.id.raw) ++ "\n"
 }
@@ -416,9 +418,9 @@ run_witnesses() -> Utf8String {
   t = build_table();
   loop i {
     while i < t.ids.len;
-    initial .out = "";
-    out' = out ++ witness_row(t.arena, t.it, at(t, i)) ++ "\n";
-  }.out
+    initial .parts: [Utf8String] = [];
+    parts' = parts.push(witness_row(t.arena, t.it, at(t, i)) ++ "\n");
+  }.parts.concat("")
 }
 
 /// Compares arena and checker relation wrappers across the table.
@@ -426,9 +428,9 @@ run_subtype_facade() -> Utf8String {
   t = build_table();
   loop i {
     while i < t.ids.len;
-    initial .out = "";
-    out' = out ++ subtype_row(t.arena, at(t, i), t.arena.int_ty.raw) ++ "\n";
-  }.out
+    initial .parts: [Utf8String] = [];
+    parts' = parts.push(subtype_row(t.arena, at(t, i), t.arena.int_ty.raw) ++ "\n");
+  }.parts.concat("")
 }
 
 /// Compares document construction and diff summaries across the table.
@@ -436,9 +438,9 @@ run_print_facade() -> Utf8String {
   t = build_table();
   loop i {
     while i < t.ids.len;
-    initial .out = "";
-    out' = out ++ print_row(t.arena, t.it, at(t, i), t.arena.int_ty.raw) ++ "\n";
-  }.out
+    initial .parts: [Utf8String] = [];
+    parts' = parts.push(print_row(t.arena, t.it, at(t, i), t.arena.int_ty.raw) ++ "\n");
+  }.parts.concat("")
 }
 
 /// Checks both regularity policies and recursive rewrites.

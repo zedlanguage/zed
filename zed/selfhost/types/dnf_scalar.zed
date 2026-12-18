@@ -20,7 +20,13 @@ import types.dnf.domain_parts.{
 };
 import types.dnf.scalar_float.{intersect_int_spans, negate_int_spans};
 import types.error.{TypeRefusal, refusal_compound_dnf_cross_product};
-import types.int_set.{IntSpan, int_span_from_interval, int_span_to_interval, merge_int_spans};
+import types.int_set.{
+  IntSpan,
+  int_span_from_interval,
+  int_span_to_interval,
+  merge_int_spans,
+  merge_sorted_int_spans,
+};
 
 /// A single factored integer clause `$(\bigcup \text{pos}) \setminus (\bigcup \text{neg})$`.
 ///
@@ -200,7 +206,7 @@ int_set_union_many(items: [IntSet]) -> IntSet {
   if res.has_gen then #general(res.gen) else #pure(merge_int_spans(res.pure_spans))
 }
 
-/// Exact union `a | b`.
+/// Exact union `a | b` ($O(|a| + |b|)$ two-pointer merge on pure spans).
 ///
 /// ## Params
 /// - [a]: Left integer set.
@@ -208,7 +214,13 @@ int_set_union_many(items: [IntSet]) -> IntSet {
 ///
 /// ## Returns
 /// Canonical union [IntSet].
-int_set_union(a: IntSet, b: IntSet) -> IntSet = int_set_union_many([a, b]);
+int_set_union(a: IntSet, b: IntSet) -> IntSet = match a {
+  #pure(sa) -> match b {
+    #pure(sb) -> #pure(merge_sorted_int_spans(sa, sb)),
+    _ -> int_set_union_many([a, b]),
+  },
+  _ -> int_set_union_many([a, b]),
+};
 
 /// Merges two sorted runs of `IntDomain`s by ascending interval lower bound.
 ///

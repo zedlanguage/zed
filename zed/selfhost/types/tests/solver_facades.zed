@@ -131,10 +131,10 @@ witness_row(a: TypeArena, it: StringInterner, id: int) -> Utf8String {
     #refusal(e) -> format_type_refusal(e),
     #ok(w) -> loop i {
       while i < w.witnesses.len;
-      initial .s = "";
+      initial .parts: [Utf8String] = [];
       v = w.witnesses[i] else #outOfBounds -> witness_leaf(#unit);
-      s' = s ++ format_witness(w.arena, it, v) ++ ";";
-    }.s,
+      parts' = parts.push(format_witness(w.arena, it, v) ++ ";");
+    }.parts.concat(""),
   };
   first ++ "|" ++ witnesses
 }
@@ -219,10 +219,10 @@ mu_details(a: TypeArena, list: int) -> Utf8String {
   children = mu_push_all_children(#tuple(vs), 2, []);
   order = loop i {
     while i < children.len;
-    initial .s = "";
+    initial .parts: [Utf8String] = [];
     (id, depth) = children[i] else #outOfBounds -> (-1, -1);
-    s' = s ++ int_to_str(id) ++ "@" ++ int_to_str(depth) ++ ",";
-  }.s;
+    parts' = parts.push(int_to_str(id) ++ "@" ++ int_to_str(depth) ++ ",");
+  }.parts.concat("");
   (c, f) = mu_compute_carriers_and_full(a, list);
   masks = [ResolvedVarMasks(has: true, carriers: c, full: f)];
   (vc, vf) = mu_compute_carriers_with_vars(p.arena, v.id, masks);

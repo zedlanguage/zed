@@ -25,6 +25,7 @@ import types.empty.{
   engine_is_subtype,
   is_empty,
 };
+import types.empty_fast.{try_zero_alloc_subtype};
 import types.error.{TypeRefusal};
 
 /// Reusable memoized subtyping checker over one arena.
@@ -194,9 +195,13 @@ checker_is_disjoint(ck: SubtypeChecker, a: int, b: int) -> CheckRes {
 /// ```zed pseudo
 /// import types.subtype.{is_subtype};
 /// ```
-is_subtype(arena: TypeArena, sub: int, sup: int) -> BoolRes = answer(
-  checker_is_subtype(checker_new(arena), sub, sup),
-);
+is_subtype(arena: TypeArena, sub: int, sup: int) -> BoolRes = match solver_capacity(arena) {
+  #refusal(r) -> #refusal(r),
+  _ -> {
+    fast = try_zero_alloc_subtype(arena, sub, sup);
+    if fast.has then #ok(fast.val) else answer(checker_is_subtype(checker_new(arena), sub, sup))
+  },
+};
 
 /// One-shot `a ≡ b`.
 ///

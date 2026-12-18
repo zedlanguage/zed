@@ -3,11 +3,11 @@
 //! Mirrors `crates/zed-domains/src/product_ops.rs` line-by-line, keeping `domains.product` strictly acyclic
 //! (`product.zed` imports `product_ops.zed`).
 
-import domains.congruence.{Congruence, cong_contains, cong_new, cong_singleton, cong_top};
+import domains.congruence.{Congruence, cong_contains, cong_is_top, cong_new, cong_singleton, cong_top};
 import domains.core_ds.{get_int};
 import domains.core_num.{floor_div, int_gcd, rem_positive};
-import domains.finite_set.{FiniteSet, fs_contains};
-import domains.interval.{Interval, iv_hi, iv_lo};
+import domains.finite_set.{FiniteSet, fs_contains, fs_from_sorted_unique};
+import domains.interval.{Interval, iv_closed, iv_hi, iv_is_top, iv_lo};
 
 /// Exact $O(|s_2|)$ subset check for a reduced `(interval, congruence)` pair (whose `finite` is absent, so
 /// `modulus >= 1`) against a finite set [s2].
@@ -107,3 +107,84 @@ congruences_disjoint(a: Congruence, b: Congruence) -> bool = if a.modulus == 0 {
   g = int_gcd(a.modulus, b.modulus);
   (rem_positive(a.residue - b.residue, g) else #nonPositiveModulus -> 0) != 0
 };
+
+/// Reduced `(interval, congruence, finite)` hull returned by [reduce_finite_hull].
+///
+/// ## Fields
+/// - [interval]: Tightened closed interval spanning the surviving finite elements.
+/// - [congruence]: Exact congruence hull of the surviving finite elements.
+/// - [finite]: Filtered canonical [FiniteSet].
+struct FiniteHull { interval: Interval, congruence: Congruence, finite: FiniteSet }
+
+/// Binary searches the first index in ascending [xs] with `xs[i] >= target` ($O(\log n)$).
+local partition_point_lt(xs: [int], target: int) -> int = loop {
+  initial .lo = 0;
+  initial hi = xs.len;
+  while lo < hi;
+  mid = lo + (hi - lo) div 2;
+  if get_int(xs, mid, 0) < target {
+    lo' = mid + 1;
+  } else {
+    hi' = mid;
+  };
+}.lo;
+
+/// Binary searches the first index in ascending [xs] with `xs[i] > target` ($O(\log n)$).
+local partition_point_le(xs: [int], target: int) -> int = loop {
+  initial .lo = 0;
+  initial hi = xs.len;
+  while lo < hi;
+  mid = lo + (hi - lo) div 2;
+  if get_int(xs, mid, 0) <= target {
+    lo' = mid + 1;
+  } else {
+    hi' = mid;
+  };
+}.lo;
+
+/// Filters [set] against `(interval, congruence)` in $O(\log |\text{set}| + |\text{window}|)$ and computes
+/// its exact `(interval, congruence)` hull with early-exit GCD (`g == 1`).
+///
+/// ## Params
+/// - [interval]: Tightened integer interval.
+/// - [congruence]: Tightened linear congruence.
+/// - [set]: Canonical sorted finite set.
+///
+/// ## Returns
+/// [FiniteHull] when at least one element survives, or `#none` when empty.
+reduce_finite_hull(interval: Interval, congruence: Congruence, set: FiniteSet) -> FiniteHull | #none {
+  filtered = if iv_is_top(interval) && cong_is_top(congruence) { set } else {
+    start = match iv_lo(interval) { #finite(a) -> partition_point_lt(set.elems, a), _ -> 0 };
+    end_raw = match iv_hi(interval) { #finite(b) -> partition_point_le(set.elems, b), _ -> set.elems.len };
+    end = if end_raw < start then start else end_raw;
+    if cong_is_top(congruence) { fs_from_sorted_unique(set.elems.slice(start, end)) } else {
+      out = loop {
+        initial i = start;
+        initial .acc: [int] = [];
+        while i < end;
+        v = get_int(set.elems, i, 0);
+        if cong_contains(congruence, v) {
+          acc' = acc.push(v);
+        };
+        i' = i + 1;
+      }.acc;
+      fs_from_sorted_unique(out)
+    }
+  };
+  if filtered.elems.len == 0 { #none } else {
+    min_v = get_int(filtered.elems, 0, 0);
+    max_v = get_int(filtered.elems, filtered.elems.len - 1, 0);
+    tight_iv = iv_closed(#finite(v: min_v), #finite(v: max_v));
+    g = loop {
+      initial i = 1;
+      initial .acc = 0;
+      while i < filtered.elems.len && acc != 1;
+      acc' = int_gcd(acc, get_int(filtered.elems, i, 0) - min_v);
+      i' = i + 1;
+    }.acc;
+    tight_cong = if g == 0 { cong_singleton(min_v) } else if g == 1 { cong_top() } else {
+      cong_new(g, min_v)
+    };
+    FiniteHull(interval: tight_iv, congruence: tight_cong, finite: filtered)
+  }
+}

@@ -8,11 +8,12 @@ import domains.bound.{bound_eq};
 import domains.congruence.{cong_top};
 import domains.interval.{iv_closed, iv_hi, iv_is_empty, iv_lo};
 import domains.product.{IntDomain, idom_is_subset_of};
-import types.arena_node.{TypeArena};
+import types.arena_node.{TypeArena, TypeId, arena_carriers, arena_full_carriers};
 import types.arena_repr.{clip_int_domain_ge, nonneg_int_domain};
+import types.carrier.{carrier_mask_diff, carrier_mask_intersects, carrier_mask_is_empty};
 import types.dnf.{Dnf};
 import types.dnf.domain_parts.{diff_empty, int_domain_empty_fallback, int_domain_reduce};
-import types.dnf.indices.{push_all_ints};
+import types.dnf.indices.{arena_has_invalid_mu, push_all_ints};
 import types.dnf.payload_expr.{PayloadExpr, payload_root_node};
 import types.dnf_eval.{normalize_dnf, normalize_payload_dnf};
 import types.dnf_scalar.{IntSet, int_clause_empty, int_set_complement, int_set_from_domain, int_set_inter};
@@ -158,6 +159,67 @@ quick_subtype_pair(arena: TypeArena, sub: int, sup: int) -> OptBool = match aren
     _ -> OptBool(has: false, val: false),
   },
   _ -> OptBool(has: false, val: false),
+};
+
+/// Binary searches sorted canonical [members] for `TypeId(raw: target)` in $O(\log k)$.
+local type_id_bsearch(members: [TypeId], target: int) -> bool = loop {
+  initial lo = 0;
+  initial hi = members.len;
+  initial .found = false;
+  while lo < hi && !found;
+  mid = lo + (hi - lo) div 2;
+  cur = (members[mid] else #outOfBounds -> TypeId(raw: -1)).raw;
+  if cur == target {
+    found' = true;
+  } else if cur < target {
+    lo' = mid + 1;
+  } else {
+    hi' = mid;
+  };
+}.found;
+
+/// Zero-allocation emptiness fast-path mirroring `crate::subtype::try_zero_alloc_empty`.
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [ty]: Target `TypeId`.
+///
+/// ## Returns
+/// [OptBool] with `has: true` when emptiness is immediately decided without allocating solver state.
+try_zero_alloc_empty(arena: TypeArena, ty: int) -> OptBool = if arena_has_invalid_mu(arena, ty) {
+  OptBool(has: false, val: false)
+} else { quick_empty_check(arena, ty) };
+
+/// Zero-allocation subtyping fast-path mirroring `crate::subtype::try_zero_alloc_subtype`, including
+/// $O(\log k)$ sorted binary-search membership on `#union` supertypes and `#inter` subtypes.
+///
+/// ## Params
+/// - [arena]: Type arena.
+/// - [sub]: Candidate subtype `TypeId`.
+/// - [sup]: Candidate supertype `TypeId`.
+///
+/// ## Returns
+/// [OptBool] with `has: true` when subtyping is immediately decided without allocating solver state.
+try_zero_alloc_subtype(arena: TypeArena, sub: int, sup: int) -> OptBool = if arena_has_invalid_mu(arena, sub)
+  || arena_has_invalid_mu(arena, sup) { OptBool(has: false, val: false) } else if sub == sup
+  || sub == arena.never.raw
+  || sup == arena.any.raw { OptBool(has: true, val: true) } else if sub < 0
+  || sub >= arena.nodes.len
+  || sup < 0
+  || sup >= arena.nodes.len { OptBool(has: true, val: false) } else {
+  sub_c = arena_carriers(arena, TypeId(raw: sub));
+  sup_full = arena_full_carriers(arena, TypeId(raw: sup));
+  if carrier_mask_is_empty(carrier_mask_diff(sub_c, sup_full)) { OptBool(has: true, val: true) } else {
+    sup_c = arena_carriers(arena, TypeId(raw: sup));
+    qe = quick_empty_check(arena, sub);
+    if !carrier_mask_intersects(sub_c, sup_c) && qe.has && !qe.val { OptBool(has: true, val: false) } else {
+      in_union = match arena.nodes[sup] { #union(members) -> type_id_bsearch(members, sub), _ -> false };
+      if in_union { OptBool(has: true, val: true) } else {
+        in_inter = match arena.nodes[sub] { #inter(members) -> type_id_bsearch(members, sup), _ -> false };
+        if in_inter then OptBool(has: true, val: true) else quick_subtype_pair(arena, sub, sup)
+      }
+    }
+  }
 };
 
 /// Scans finite interval endpoints of [doms] to find the maximum finite bound above [cutoff0].
