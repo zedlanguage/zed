@@ -54,7 +54,7 @@ where
     T: Clone + Send + Sync,
     C: Fn(T, T) -> T + Sync,
 {
-    sched.scope(|ctx| par_fold_map_ctx(ctx, slice, identity, &Clone::clone, combine))
+    par_fold_map(sched, slice, identity, &Clone::clone, combine)
 }
 
 /// Reduces `slice` on Zed's exact canonical binary-decomposition tree strictly
@@ -91,7 +91,13 @@ where
     M: Fn(&T) -> R + Sync,
     C: Fn(R, R) -> R + Sync,
 {
-    sched.scope(|ctx| par_fold_map_ctx(ctx, slice, identity, map, combine))
+    if slice.is_empty() {
+        return identity;
+    }
+    if slice.len() <= sched.config().min_grain || sched.worker_count() <= 1 {
+        return reduce_canonical_leaf(slice, map, combine);
+    }
+    sched.scope(|ctx| par_fold_map_nonempty(ctx, slice, map, combine))
 }
 
 /// Fallible canonical-tree reduction over `slice` with **strictly left-most
@@ -109,7 +115,7 @@ where
     E: Send,
     C: Fn(T, T) -> Result<T, E> + Sync,
 {
-    sched.scope(|ctx| try_par_fold_map_ctx(ctx, slice, identity, &|x: &T| Ok(x.clone()), combine))
+    try_par_fold_map(sched, slice, identity, &|x: &T| Ok(x.clone()), combine)
 }
 
 /// Fallible fused parallel map-reduce on Zed's canonical tree with **strictly
@@ -131,7 +137,13 @@ where
     M: Fn(&T) -> Result<R, E> + Sync,
     C: Fn(R, R) -> Result<R, E> + Sync,
 {
-    sched.scope(|ctx| try_par_fold_map_ctx(ctx, slice, identity, map, combine))
+    if slice.is_empty() {
+        return Ok(identity);
+    }
+    if slice.len() <= sched.config().min_grain || sched.worker_count() <= 1 {
+        return try_reduce_canonical_leaf(slice, map, combine);
+    }
+    sched.scope(|ctx| try_par_fold_map_nonempty(ctx, slice, map, combine))
 }
 
 /// Scoped fused parallel map-reduce executing inside an existing [`WorkerCtx`].

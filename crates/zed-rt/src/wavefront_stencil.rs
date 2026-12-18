@@ -72,9 +72,11 @@ where
     let regions = tile_middle_unswitch_boundaries(out.len(), halo.left_halo, halo.right_halo);
     let mut first_fail: Option<(usize, u32)> = None;
 
-    for i in regions.left.clone() {
+    let left_start = regions.left.start;
+    for (off, slot) in out[regions.left.clone()].iter_mut().enumerate() {
+        let i = left_start + off;
         match boundary_fn(i) {
-            CellOutcome::Ok(v) => out[i] = v,
+            CellOutcome::Ok(v) => *slot = v,
             CellOutcome::FailAtom(a) => first_fail = merge_first_fail(first_fail, Some((i, a))),
         }
     }
@@ -94,9 +96,11 @@ where
     );
     first_fail = merge_first_fail(first_fail, mid_fail);
 
-    for i in regions.right.clone() {
+    let right_start = regions.right.start;
+    for (off, slot) in out[regions.right.clone()].iter_mut().enumerate() {
+        let i = right_start + off;
         match boundary_fn(i) {
-            CellOutcome::Ok(v) => out[i] = v,
+            CellOutcome::Ok(v) => *slot = v,
             CellOutcome::FailAtom(a) => first_fail = merge_first_fail(first_fail, Some((i, a))),
         }
     }

@@ -161,7 +161,12 @@ pub fn par_fold_f64_canonical_with_init(
     if values.is_empty() {
         return init.map(canon_f64).or_else(|| op.empty_identity());
     }
-    let reduced = sched.scope(|ctx| par_fold_f64_canonical_ctx(ctx, values, op));
+    let grain = sched.config().min_grain.max(F64_LEAF_GRAIN);
+    let reduced = if values.len() <= grain || sched.worker_count() <= 1 {
+        reduce_f64_canonical_leaf(values, op)
+    } else {
+        sched.scope(|ctx| par_fold_f64_canonical_ctx(ctx, values, op))
+    };
     Some(match init {
         Some(i) => op.apply(canon_f64(i), reduced),
         None => reduced,
@@ -188,7 +193,12 @@ pub fn par_fold_f64_compensated_with_init(
     if values.is_empty() {
         return init.map_or(-0.0, canon_f64);
     }
-    let pair = sched.scope(|ctx| par_fold_f64_neumaier_ctx(ctx, values));
+    let grain = sched.config().min_grain.max(F64_LEAF_GRAIN);
+    let pair = if values.len() <= grain || sched.worker_count() <= 1 {
+        reduce_f64_neumaier_leaf(values)
+    } else {
+        sched.scope(|ctx| par_fold_f64_neumaier_ctx(ctx, values))
+    };
     let combined = match init {
         Some(i) => NeumaierPair::from_f64(canon_f64(i)).combine(pair),
         None => pair,
@@ -212,6 +222,14 @@ pub fn par_fold_f64_exact(sched: &HeartbeatScheduler, values: &[f64]) -> f64 {
 pub fn par_fold_f64_exact_acc(sched: &HeartbeatScheduler, values: &[f64]) -> ExactF64Acc {
     if values.is_empty() {
         return ExactF64Acc::identity();
+    }
+    let grain = sched.config().min_grain.max(F64_LEAF_GRAIN);
+    if values.len() <= grain || sched.worker_count() <= 1 {
+        let mut acc = ExactF64Acc::identity();
+        for &v in values {
+            acc = acc.combine(&ExactF64Acc::from_f64(v));
+        }
+        return acc;
     }
     sched.scope(|ctx| par_fold_f64_exact_ctx(ctx, values))
 }

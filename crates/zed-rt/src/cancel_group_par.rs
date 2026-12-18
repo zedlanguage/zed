@@ -103,10 +103,19 @@ impl CancelGroup {
         T: Send,
         F: Fn(usize, &CancelToken, &WorkerCtx<'_>) -> T + Sync,
     {
+        self.run_parallel_dyn(sched, &lane_fn)
+    }
+
+    fn run_parallel_dyn<T: Send>(
+        &self,
+        sched: &HeartbeatScheduler,
+        lane_fn: &(dyn Fn(usize, &CancelToken, &WorkerCtx<'_>) -> T + Sync),
+    ) -> Vec<Option<T>> {
         let n = self.lanes.len();
         if n == 0 {
             return Vec::new();
         }
+
         let dispatch = Arc::new(LaneDispatchState::new(&self.lanes));
         *lock_unpoison(&self.active_dispatch) = Some(Arc::clone(&dispatch));
         let results: Vec<Mutex<Option<T>>> = (0..n).map(|_| Mutex::new(None)).collect();
@@ -142,10 +151,18 @@ impl CancelGroup {
     /// Executes all uncancelled lanes cooperatively on a single thread under
     /// [`SerialScheduler`], strictly draining [`TaskPriority::Mandatory`] lanes
     /// before [`TaskPriority::Speculative`] lanes and skipping cancelled lanes.
-    pub fn run_serial<T, F>(&self, _sched: &SerialScheduler, mut lane_fn: F) -> Vec<Option<T>>
+    pub fn run_serial<T, F>(&self, sched: &SerialScheduler, mut lane_fn: F) -> Vec<Option<T>>
     where
         F: FnMut(usize, &CancelToken) -> T,
     {
+        self.run_serial_dyn(sched, &mut lane_fn)
+    }
+
+    fn run_serial_dyn<T>(
+        &self,
+        _sched: &SerialScheduler,
+        lane_fn: &mut dyn FnMut(usize, &CancelToken) -> T,
+    ) -> Vec<Option<T>> {
         let n = self.lanes.len();
         if n == 0 {
             return Vec::new();
@@ -221,17 +238,36 @@ pub fn eval_par_bool_serial<E, F>(
 where
     F: FnMut(usize, &CancelToken) -> ParBoolLaneResult<E>,
 {
+    eval_par_bool_serial_dyn(op, full_scan, sched, lane_count, &mut lane_fn)
+}
+
+fn eval_par_bool_serial_dyn<E>(
+    op: RtParBoolOp,
+    full_scan: bool,
+    sched: &SerialScheduler,
+    lane_count: usize,
+    lane_fn: &mut dyn FnMut(usize, &CancelToken) -> ParBoolLaneResult<E>,
+) -> ParBoolOutcome<E> {
     if lane_count == 0 {
         return ParBoolOutcome::Bool(op.identity());
     }
+    if !full_scan {
+        let tok = CancelToken::new();
+        let absorbing = op.absorbing();
+        for idx in 0..lane_count {
+            match lane_fn(idx, &tok) {
+                ParBoolLaneResult::Bool(b) if b == absorbing => {
+                    return ParBoolOutcome::Bool(absorbing);
+                }
+                ParBoolLaneResult::Bool(_) | ParBoolLaneResult::Cancelled => {}
+                ParBoolLaneResult::Failure(e) => return ParBoolOutcome::Failure(e),
+            }
+        }
+        return ParBoolOutcome::Bool(op.identity());
+    }
     let group = CancelGroup::new(lane_count);
-    let earliest_term = AtomicUsize::new(lane_count);
-    let raw = group.run_serial(sched, |idx, tok| {
-        let res = lane_fn(idx, tok);
-        maybe_claim_or_cancel_tail(op, full_scan, &group, &earliest_term, idx, &res);
-        res
-    });
-    reduce_par_bool_results(op, full_scan, &group, raw)
+    let raw = group.run_serial_dyn(sched, lane_fn);
+    reduce_par_bool_results(op, true, &group, raw)
 }
 
 fn maybe_claim_or_cancel_tail<E>(

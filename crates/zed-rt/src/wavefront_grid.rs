@@ -67,11 +67,8 @@ where
                 atom_id,
             });
         }
-        for &(start, end) in &tile_spans {
-            for pos in start..end {
-                let (r, c) = coords[pos];
-                grid[r * cols + c] = wave_vals[pos];
-            }
+        for (&(r, c), &val) in coords.iter().zip(wave_vals.iter()) {
+            grid[r * cols + c] = val;
         }
         w_prime = occ_prime + 1;
     }
@@ -187,12 +184,15 @@ where
     }
     let mut first_fail: Option<(usize, u32)> = None;
     for &(start, end) in tile_spans {
-        for pos in start..end {
-            let (r, c) = coords[pos];
+        for (off, (&(r, c), slot)) in coords[start..end]
+            .iter()
+            .zip(wave_vals[start..end].iter_mut())
+            .enumerate()
+        {
             match eval_cell(r, c, grid) {
-                CellOutcome::Ok(v) => wave_vals[pos] = v,
+                CellOutcome::Ok(v) => *slot = v,
                 CellOutcome::FailAtom(atom) => {
-                    first_fail = merge_first_fail(first_fail, Some((pos, atom)));
+                    first_fail = merge_first_fail(first_fail, Some((start + off, atom)));
                 }
             }
         }

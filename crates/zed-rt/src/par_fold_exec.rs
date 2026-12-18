@@ -104,6 +104,16 @@ impl FoldExec for HeartbeatScheduler {
         M: Fn(&Word) -> Result<R, E> + Sync,
         C: Fn(R, R) -> Result<R, E> + Sync,
     {
+        let min_grain = self.config().min_grain;
+        let is_small = match src {
+            WordSliceSource::Flat(items) => items.len() <= min_grain,
+            WordSliceSource::Chunks(leaves) => {
+                leaves.len() <= min_grain.div_ceil(PVEC_BRANCH).max(1)
+            }
+        };
+        if is_small || self.worker_count() <= 1 {
+            return SerialFold.try_fold(src, map, combine);
+        }
         self.scope(|ctx| match src {
             WordSliceSource::Flat(items) => {
                 try_par_fold_map_scaled(ctx, items, ctx.min_grain(), 1, map, combine)
@@ -135,6 +145,9 @@ impl FoldExec for HeartbeatScheduler {
         L: Fn(i128) -> R + Sync,
         C: Fn(R, R) -> Result<R, ()> + Sync,
     {
+        if len <= self.config().min_grain || self.worker_count() <= 1 {
+            return reduce_range_leaf(start, step, len, leaf, combine);
+        }
         self.scope(|ctx| par_fold_range_ctx(ctx, start, step, len, leaf, combine))
     }
 }

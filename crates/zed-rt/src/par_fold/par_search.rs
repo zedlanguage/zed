@@ -1,20 +1,20 @@
-//! Parallel witness search with deterministic ordered prefix/suffix
-//! cancellation (`find`, `findLast`), full cancellation (`findAny`), immediate
-//! second-match cancellation (`only(p)`), and `@cryptosafe` `full_scan` over
-//! [`CancelGroup`] and [`HeartbeatScheduler`] (`design/03-03 §3.4.1`).
+//! Parallel witness search (`find`, `findLast`, `findAny`, `only`, `full_scan`) over `CancelGroup`.
 
 #![forbid(unsafe_code)]
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::cancel_group::CancelGroup;
-use crate::heartbeat::{HeartbeatConfig, HeartbeatScheduler};
+use crate::heartbeat::HeartbeatScheduler;
 
 /// Default chunk count upper bound when splitting work across workers.
 pub const DEFAULT_PAR_SEARCH_CHUNKS: usize = 8;
 
 /// Minimum chunk size per worker lane to avoid tiny-task overhead.
 pub const MIN_PAR_SEARCH_CHUNK: usize = 64;
+
+/// Batched cancellation poll stride inside parallel search lanes (`< 1%` atomic overhead).
+const PAR_SEARCH_CANCEL_STRIDE: usize = 64;
 
 /// Witness search cancellation mode (`design/03-03 §3.4.1`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,8 +32,7 @@ pub enum ParSearchMode {
 /// Outcome of a witness search across `0..len`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ParSearchOutcome<T> {
-    /// Exactly one winning witness (earliest for `First`, latest for `Last`,
-    /// first observed for `Any`, or sole match for `Only`).
+    /// Winning witness index and payload.
     Found {
         /// Zero-based canonical index of the winning element.
         index: usize,
@@ -46,10 +45,7 @@ pub enum ParSearchOutcome<T> {
     Multiple,
 }
 
-/// Executes a witness search over `0..len` using zero-allocation inline loops
-/// below `tau_fork`, full non-short-circuiting scans under `full_scan`
-/// (`@cryptosafe`), and [`CancelGroup`] work-stealing cancellation above
-/// `tau_fork`.
+/// Witness search over `0..len`: inline below `tau_fork`, `CancelGroup` parallel above.
 pub fn par_search_chunks<T, F>(
     len: usize,
     tau_fork: usize,
@@ -175,31 +171,34 @@ fn run_parallel_chunks<T: Send + 'static>(
         return run_inline_short_circuit(len, mode, eval);
     }
     let workers = num_chunks.min(4);
-    let Ok(sched) = HeartbeatScheduler::new(HeartbeatConfig::with_workers(workers)) else {
-        return run_inline_short_circuit(len, mode, eval);
+    let run_with = |sched: &HeartbeatScheduler| {
+        let group = CancelGroup::new(num_chunks);
+        let tokens: Vec<_> = (0..num_chunks)
+            .filter_map(|i| group.lane_token(i).cloned())
+            .collect();
+        let best_rank = AtomicUsize::new(usize::MAX);
+        let match_count = AtomicUsize::new(0);
+        let raw = group.run_parallel(sched, |lane, tok, _| {
+            let (start, end) = chunk_bounds(len, num_chunks, lane);
+            eval_parallel_lane(
+                lane,
+                num_chunks,
+                start,
+                end,
+                mode,
+                tok,
+                &tokens,
+                &best_rank,
+                &match_count,
+                eval,
+            )
+        });
+        merge_parallel_results(mode, raw)
     };
-    let group = CancelGroup::new(num_chunks);
-    let tokens: Vec<_> = (0..num_chunks)
-        .filter_map(|i| group.lane_token(i).cloned())
-        .collect();
-    let best_rank = AtomicUsize::new(usize::MAX);
-    let match_count = AtomicUsize::new(0);
-    let raw = group.run_parallel(&sched, |lane, tok, _wctx| {
-        let (start, end) = chunk_bounds(len, num_chunks, lane);
-        eval_parallel_lane(
-            lane,
-            num_chunks,
-            start,
-            end,
-            mode,
-            tok,
-            &tokens,
-            &best_rank,
-            &match_count,
-            eval,
-        )
-    });
-    merge_parallel_results(mode, raw)
+    crate::shared_pool::with_shared_pool(workers, |opt| {
+        opt.map_or_else(|| run_inline_short_circuit(len, mode, eval), run_with)
+    })
+    .unwrap_or_else(|_| run_inline_short_circuit(len, mode, eval))
 }
 
 #[expect(
@@ -220,15 +219,18 @@ fn eval_parallel_lane<T>(
 ) -> ParSearchOutcome<T> {
     match mode {
         ParSearchMode::First => {
-            for idx in start..end {
-                if tok.is_cancelled() || best_rank.load(Ordering::Acquire) < lane {
+            for (step, idx) in (start..end).enumerate() {
+                if (step & (PAR_SEARCH_CANCEL_STRIDE - 1)) == 0
+                    && (tok.is_cancelled() || best_rank.load(Ordering::Acquire) < lane)
+                {
                     return ParSearchOutcome::None;
                 }
                 if let Some(value) = eval(idx) {
                     best_rank.fetch_min(lane, Ordering::AcqRel);
-                    for later in tokens.iter().skip(lane + 1) {
-                        later.cancel();
-                    }
+                    tokens
+                        .iter()
+                        .skip(lane + 1)
+                        .for_each(crate::cancel_group::CancelToken::cancel);
                     return ParSearchOutcome::Found { index: idx, value };
                 }
             }
@@ -236,59 +238,67 @@ fn eval_parallel_lane<T>(
         }
         ParSearchMode::Last => {
             let rev_rank = num_chunks - 1 - lane;
-            let mut idx = end;
-            while idx > start {
-                idx -= 1;
-                if tok.is_cancelled() || best_rank.load(Ordering::Acquire) < rev_rank {
+            for (step, idx) in (start..end).rev().enumerate() {
+                if (step & (PAR_SEARCH_CANCEL_STRIDE - 1)) == 0
+                    && (tok.is_cancelled() || best_rank.load(Ordering::Acquire) < rev_rank)
+                {
                     return ParSearchOutcome::None;
                 }
                 if let Some(value) = eval(idx) {
                     best_rank.fetch_min(rev_rank, Ordering::AcqRel);
-                    for earlier in tokens.iter().take(lane) {
-                        earlier.cancel();
-                    }
+                    tokens
+                        .iter()
+                        .take(lane)
+                        .for_each(crate::cancel_group::CancelToken::cancel);
                     return ParSearchOutcome::Found { index: idx, value };
                 }
             }
             ParSearchOutcome::None
         }
         ParSearchMode::Any => {
-            for idx in start..end {
-                if tok.is_cancelled() {
+            for (step, idx) in (start..end).enumerate() {
+                if (step & (PAR_SEARCH_CANCEL_STRIDE - 1)) == 0 && tok.is_cancelled() {
                     return ParSearchOutcome::None;
                 }
                 if let Some(value) = eval(idx) {
-                    for sibling in tokens {
-                        sibling.cancel();
-                    }
+                    tokens
+                        .iter()
+                        .for_each(crate::cancel_group::CancelToken::cancel);
                     return ParSearchOutcome::Found { index: idx, value };
                 }
             }
             ParSearchOutcome::None
         }
-        ParSearchMode::Only => {
-            let mut local: Option<(usize, T)> = None;
-            for idx in start..end {
-                if tok.is_cancelled() {
-                    return ParSearchOutcome::None;
-                }
-                if let Some(value) = eval(idx) {
-                    let prev = match_count.fetch_add(1, Ordering::AcqRel);
-                    if prev >= 1 || local.is_some() {
-                        for sibling in tokens {
-                            sibling.cancel();
-                        }
-                        return ParSearchOutcome::Multiple;
-                    }
-                    local = Some((idx, value));
-                }
+        ParSearchMode::Only => eval_parallel_lane_only(start, end, tok, tokens, match_count, eval),
+    }
+}
+
+fn eval_parallel_lane_only<T>(
+    start: usize,
+    end: usize,
+    tok: &crate::cancel_group::CancelToken,
+    tokens: &[crate::cancel_group::CancelToken],
+    match_count: &AtomicUsize,
+    eval: &(dyn Fn(usize) -> Option<T> + Sync),
+) -> ParSearchOutcome<T> {
+    let mut local: Option<(usize, T)> = None;
+    for (step, idx) in (start..end).enumerate() {
+        if (step & (PAR_SEARCH_CANCEL_STRIDE - 1)) == 0 && tok.is_cancelled() {
+            return ParSearchOutcome::None;
+        }
+        if let Some(value) = eval(idx) {
+            if match_count.fetch_add(1, Ordering::AcqRel) >= 1 || local.is_some() {
+                tokens
+                    .iter()
+                    .for_each(crate::cancel_group::CancelToken::cancel);
+                return ParSearchOutcome::Multiple;
             }
-            match local {
-                Some((index, value)) => ParSearchOutcome::Found { index, value },
-                None => ParSearchOutcome::None,
-            }
+            local = Some((idx, value));
         }
     }
+    local.map_or(ParSearchOutcome::None, |(index, value)| {
+        ParSearchOutcome::Found { index, value }
+    })
 }
 
 fn merge_parallel_results<T>(

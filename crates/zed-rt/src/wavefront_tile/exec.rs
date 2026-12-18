@@ -107,6 +107,7 @@ fn run_serial_strip_tiled<F>(
     row_buf: &mut [i64],
     left_slice: &[i64],
     mut last_col_strip: Option<&mut [i64]>,
+    bufs: &mut ([i64; STACK_ROW_CAP], [i64; STACK_ROW_CAP]),
     eval_tile: &F,
 ) -> Result<(), (usize, u32)>
 where
@@ -114,8 +115,7 @@ where
 {
     let (r0, r1, ti) = strip;
     let (h, n, col_step) = (r1 - r0, layout.n, layout.tile_c.max(1));
-    let (mut left_buf, mut right_buf) = ([0i64; STACK_ROW_CAP], [0i64; STACK_ROW_CAP]);
-    let (mut c0, mut tj, mut saved_top) = (0usize, 0usize, row_buf[0]);
+    let (mut c0, mut tj, mut saved_top, mut use_a_as_left) = (0usize, 0usize, row_buf[0], true);
     while c0 < n {
         let c1 = (c0 + col_step).min(n);
         let next_saved = row_buf[c1];
@@ -128,16 +128,19 @@ where
             ti,
             tj,
         };
-        let left_in = if tj == 0 { left_slice } else { &left_buf[..h] };
-        let right_out: &mut [i64] = if c1 == n {
-            last_col_strip.as_deref_mut().unwrap_or(&mut right_buf[..h])
+        let (prev_buf, next_buf): (&[i64], &mut [i64]) = if use_a_as_left {
+            (&bufs.0[..h], &mut bufs.1[..h])
         } else {
-            &mut right_buf[..h]
+            (&bufs.1[..h], &mut bufs.0[..h])
+        };
+        let left_in = if tj == 0 { left_slice } else { prev_buf };
+        let right_out: &mut [i64] = if c1 == n {
+            last_col_strip.as_deref_mut().unwrap_or(next_buf)
+        } else {
+            next_buf
         };
         eval_tile(bounds, &mut row_buf[c0..=c1], left_in, right_out)?;
-        if c1 < n {
-            core::mem::swap(&mut left_buf, &mut right_buf);
-        }
+        use_a_as_left = !use_a_as_left;
         (saved_top, c0, tj) = (next_saved, c1, tj + 1);
     }
     Ok(())
@@ -176,23 +179,25 @@ where
     } else {
         STACK_ROW_CAP
     };
-    let mut stack_right = [0i64; STACK_ROW_CAP];
+    let mut bufs = ([0i64; STACK_ROW_CAP], [0i64; STACK_ROW_CAP]);
     let (mut r0, mut strip) = (0usize, 0usize);
     while r0 < m {
         let r1 = (r0 + strip_h).min(m);
         let h = r1 - r0;
+        let lc_strip = last_col_out.as_deref_mut().map(|lc| &mut lc[r0 + 1..=r1]);
+        let left_s = &left_col[r0 + 1..=r1];
         let res = if use_col_tiling {
-            let lc_strip = last_col_out.as_deref_mut().map(|lc| &mut lc[r0 + 1..=r1]);
             run_serial_strip_tiled(
                 layout,
                 (r0, r1, strip),
                 row_buf,
-                &left_col[r0 + 1..=r1],
+                left_s,
                 lc_strip,
+                &mut bufs,
                 eval_tile,
             )
         } else {
-            let bounds = TileBounds {
+            let b = TileBounds {
                 r0,
                 r1,
                 c0: 0,
@@ -200,11 +205,7 @@ where
                 ti: strip,
                 tj: 0,
             };
-            let right_slice: &mut [i64] = match last_col_out.as_deref_mut() {
-                Some(lc) => &mut lc[r0 + 1..=r1],
-                None => &mut stack_right[..h],
-            };
-            eval_tile(bounds, row_buf, &left_col[r0 + 1..=r1], right_slice)
+            eval_tile(b, row_buf, left_s, lc_strip.unwrap_or(&mut bufs.0[..h]))
         };
         if let Err(err) = res {
             return Err(if layout.ti_count > 1 || layout.tj_count > 1 {
@@ -217,8 +218,7 @@ where
                 }
             });
         }
-        r0 = r1;
-        strip += 1;
+        (r0, strip) = (r1, strip + 1);
     }
     Ok(row_buf[n])
 }
