@@ -11,7 +11,7 @@ use zed_hash::FastHashMap;
 /// Parsed RFC-8259 JSON value for LSP JSON-RPC 2.0 requests and notifications.
 pub(crate) enum JsonVal {
     Null,
-    Bool,
+    Bool(bool),
     Num(String),
     Str(String),
     Arr(Vec<JsonVal>),
@@ -29,6 +29,13 @@ impl JsonVal {
     pub(crate) fn as_arr(&self) -> Option<&[JsonVal]> {
         if let Self::Arr(v) = self {
             Some(v)
+        } else {
+            None
+        }
+    }
+    pub(crate) fn as_bool(&self) -> Option<bool> {
+        if let Self::Bool(b) = self {
+            Some(*b)
         } else {
             None
         }
@@ -63,7 +70,7 @@ impl JsonVal {
             Self::Obj(m) => {
                 stack.extend(std::mem::take(m).into_values().filter(Self::has_children))
             }
-            Self::Null | Self::Bool | Self::Num(_) | Self::Str(_) => {}
+            Self::Null | Self::Bool(_) | Self::Num(_) | Self::Str(_) => {}
         }
     }
 }
@@ -291,8 +298,8 @@ impl<'a> JsonReader<'a> {
                     }
                 }
                 b'"' => JsonVal::Str(self.parse_string()?),
-                b't' => self.parse_keyword(b"true", JsonVal::Bool)?,
-                b'f' => self.parse_keyword(b"false", JsonVal::Bool)?,
+                b't' => self.parse_keyword(b"true", JsonVal::Bool(true))?,
+                b'f' => self.parse_keyword(b"false", JsonVal::Bool(false))?,
                 b'n' => self.parse_keyword(b"null", JsonVal::Null)?,
                 b'-' | b'0'..=b'9' => JsonVal::Num(self.parse_number()?),
                 _ => return Err("unexpected json token".to_owned()),

@@ -1,7 +1,7 @@
-//! MCP 2024-11-05 JSON-RPC schema builders for `zedc mcp` (`initialize`, `tools/list`, and `tools/call`
-//! `CallToolResult` envelopes).
+//! MCP 2024-11-05 JSON-RPC schema builders for `zedc mcp` (`initialize`, `tools/list`, `tools/call`,
+//! `resources/list`, `resources/read`, `prompts/list`, and `prompts/get`).
 //!
-//! Mirrors: crates/zedc/src/mcp_schemas.rs
+//! Mirrors: crates/zedc/src/mcp_schemas.rs & crates/zedc/src/mcp_resources_prompts.rs
 
 import zedc.commands.{zedc_version};
 import zedc.core.json_writer.{
@@ -22,32 +22,37 @@ MCP_PROTOCOL_VERSION = "2024-11-05";
 /// Server name advertised in MCP `serverInfo`.
 MCP_SERVER_NAME = "zedc-mcp";
 
+/// Canonical MCP resource URI for the embedded Zed authoring prompt.
+URI_AUTHORING_PROMPT = "zed://prompt/authoring";
+
+/// Canonical MCP resource URI for the JSON index of embedded skill topics.
+URI_SKILLS_INDEX = "zed://skills/index";
+
 /// JSON Schema property descriptor for a single MCP tool input parameter.
-///
-/// ## Fields
-/// - [name]: Parameter key name in `inputSchema.properties`.
-/// - [kind]: JSON Schema type label (e.g. `"string"`, `"array"`).
-/// - [description]: Human- and agent-readable parameter description.
 struct McpToolProp { name: Utf8String, kind: Utf8String, description: Utf8String }
 
+/// Prompt argument descriptor for `prompts/list`.
+struct McpPromptArg { name: Utf8String, description: Utf8String, required: bool }
+
 /// Writes the MCP 2024-11-05 `initialize` `result` object into [w].
-///
-/// Mirrors `write_mcp_initialize_result`.
-///
-/// ## Params
-/// - [w]: Open JSON-RPC response `JsonWriter`.
-///
-/// ## Returns
-/// Updated `JsonWriter` after closing `"result"`.
 write_mcp_initialize_result(w: JsonWriter) -> JsonWriter {
   w1 = jw_field_str(jw_begin_field_obj(w, "result"), "protocolVersion", MCP_PROTOCOL_VERSION);
-  w2 = jw_end_obj(jw_end_obj(jw_begin_field_obj(jw_begin_field_obj(w1, "capabilities"), "tools")));
+  c0 = jw_begin_field_obj(w1, "capabilities");
+  c1 = jw_end_obj(jw_begin_field_obj(c0, "tools"));
+  c2 = jw_end_obj(
+    jw_field_bool(
+      jw_field_bool(jw_begin_field_obj(c1, "resources"), "subscribe", false),
+      "listChanged",
+      false,
+    ),
+  );
+  c3 = jw_end_obj(jw_field_bool(jw_begin_field_obj(c2, "prompts"), "listChanged", false));
+  w2 = jw_end_obj(c3);
   w3 = jw_begin_field_obj(w2, "serverInfo");
   w4 = jw_field_str(jw_field_str(w3, "name", MCP_SERVER_NAME), "version", zedc_version());
   jw_end_obj(jw_end_obj(w4))
 }
 
-/// Emits all [props] entries inside an open `"properties"` JSON object.
 local write_tool_props(w: JsonWriter, props: [McpToolProp]) -> JsonWriter {
   n = props.len;
   loop {
@@ -62,7 +67,6 @@ local write_tool_props(w: JsonWriter, props: [McpToolProp]) -> JsonWriter {
   }.acc
 }
 
-/// Emits all [required] property names inside an open `"required"` JSON array.
 local write_tool_required(w: JsonWriter, required: [Utf8String]) -> JsonWriter {
   n = required.len;
   loop {
@@ -75,7 +79,6 @@ local write_tool_required(w: JsonWriter, required: [Utf8String]) -> JsonWriter {
   }.acc
 }
 
-/// Writes a single MCP `Tool` descriptor inside an open `"tools"` JSON array.
 local write_tool_schema(
   w: JsonWriter,
   name: Utf8String,
@@ -90,94 +93,284 @@ local write_tool_schema(
   jw_end_obj(jw_end_obj(w4))
 }
 
-/// Writes the MCP 2024-11-05 `tools/list` `result` object with full `Tool` schemas.
-///
-/// Mirrors `write_mcp_tools_list_result`.
-///
-/// ## Params
-/// - [w]: Open JSON-RPC response `JsonWriter`.
-///
-/// ## Returns
-/// Updated `JsonWriter` after closing `"result"`.
-write_mcp_tools_list_result(w: JsonWriter) -> JsonWriter {
-  w0 = jw_begin_field_arr(jw_begin_field_obj(w, "result"), "tools");
+local file_opt_props() -> [McpToolProp] = [
+  McpToolProp(name: "file", kind: "string", description: "Path or file:// URI to the target .zed file."),
+  McpToolProp(name: "content", kind: "string", description: "Optional in-memory source text override."),
+];
+
+local file_pos_props() -> [McpToolProp] = [
+  McpToolProp(name: "file", kind: "string", description: "Path or file:// URI to the target .zed file."),
+  McpToolProp(name: "line", kind: "integer", description: "0-based LSP line number."),
+  McpToolProp(name: "character", kind: "integer", description: "0-based UTF-16 column offset."),
+  McpToolProp(name: "content", kind: "string", description: "Optional in-memory source text override."),
+];
+
+local write_core_tools(w0: JsonWriter) -> JsonWriter {
   w1 = write_tool_schema(
     w0,
     "dev",
-    "Inspect diagnostics, outline, exports, and interface fingerprint for a .zed file.",
+    "Inspect diagnostics, outline, exports, and interface fingerprint.",
     [McpToolProp(name: "file", kind: "string", description: "Path to the target .zed source file.")],
     ["file"],
   );
   w2 = write_tool_schema(
     w1,
     "explain",
-    "Explain a diagnostic rule code (or list all diagnostic rules when omitted).",
+    "Explain a diagnostic rule code (or list all rules).",
     [
-      McpToolProp(name: "code", kind: "string", description: "Diagnostic code (e.g. E_TYPE_MISMATCH)."),
-      McpToolProp(
-        name: "rule_id",
-        kind: "string",
-        description: "Alias for `code`; diagnostic rule identifier.",
-      ),
+      McpToolProp(name: "code", kind: "string", description: "Diagnostic code."),
+      McpToolProp(name: "rule_id", kind: "string", description: "Alias for code."),
     ],
     [],
   );
-  w3 = write_tool_schema(
-    w2,
-    "skills",
-    "List version-pinned Zed authoring skills and prelude digest.",
-    [],
-    [],
-  );
+  w3 = write_tool_schema(w2, "skills", "List version-pinned Zed authoring skills.", [], []);
   w4 = write_tool_schema(
     w3,
     "ports",
-    "Run O(|V|+|E|) call-graph capability and port reachability audit on a .zed file.",
+    "Run call-graph capability and port reachability audit.",
     [McpToolProp(name: "file", kind: "string", description: "Path to the entry .zed source file.")],
     ["file"],
   );
   w5 = write_tool_schema(
     w4,
     "cover",
-    "Run branch/function coverage probes and failure-atom exit audit on a .zed file.",
+    "Run branch/function coverage probes.",
     [McpToolProp(name: "file", kind: "string", description: "Path to the entry .zed source file.")],
     ["file"],
   );
   w6 = write_tool_schema(
     w5,
     "patch_apply",
-    "Apply hash-guarded byte-span edits to a .zed file fail-closed against type errors.",
+    "Apply hash-guarded byte-span edits fail-closed.",
     [
       McpToolProp(name: "file", kind: "string", description: "Path to the target .zed source file."),
-      McpToolProp(
-        name: "expect_hash",
-        kind: "string",
-        description: "Expected BLAKE3 hex digest of the existing file.",
-      ),
-      McpToolProp(
-        name: "edits",
-        kind: "array",
-        description: "List of {start, end, replacement} byte-span edits.",
-      ),
+      McpToolProp(name: "expect_hash", kind: "string", description: "Expected BLAKE3 hex digest."),
+      McpToolProp(name: "edits", kind: "array", description: "List of byte-span edits."),
     ],
     ["file", "expect_hash", "edits"],
   );
-  jw_end_obj(jw_end_arr(w6))
+  write_tool_schema(
+    w6,
+    "skill_prompt",
+    "Return version-pinned Zed authoring prompt or skill topic.",
+    [
+      McpToolProp(name: "topic", kind: "string", description: "Optional embedded skill topic id."),
+      McpToolProp(name: "section", kind: "string", description: "Optional section heading filter."),
+      McpToolProp(name: "full", kind: "boolean", description: "When true, return full prompt text."),
+    ],
+    [],
+  )
+}
+
+local write_lsp_nav_tools(w0: JsonWriter) -> JsonWriter {
+  w1 = write_tool_schema(
+    w0,
+    "lsp_diagnostics",
+    "Return live diagnostics for a .zed file.",
+    file_opt_props(),
+    ["file"],
+  );
+  w2 = write_tool_schema(
+    w1,
+    "lsp_hover",
+    "Return resolved symbol type and doc info at a position.",
+    file_pos_props(),
+    ["file", "line", "character"],
+  );
+  w3 = write_tool_schema(
+    w2,
+    "lsp_definition",
+    "Return go-to-definition location(s) confined to root.",
+    file_pos_props(),
+    ["file", "line", "character"],
+  );
+  w4 = write_tool_schema(
+    w3,
+    "lsp_references",
+    "Find workspace/file references for symbol at position.",
+    file_pos_props(),
+    ["file", "line", "character"],
+  );
+  w5 = write_tool_schema(
+    w4,
+    "lsp_document_symbols",
+    "Return hierarchical symbol outline.",
+    file_opt_props(),
+    ["file"],
+  );
+  write_tool_schema(
+    w5,
+    "lsp_workspace_symbols",
+    "Search symbols across indexed .zed files.",
+    [McpToolProp(name: "query", kind: "string", description: "Case-insensitive symbol substring query.")],
+    ["query"],
+  )
+}
+
+local write_lsp_edit_tools(w0: JsonWriter) -> JsonWriter {
+  w1 = write_tool_schema(
+    w0,
+    "lsp_completions",
+    "Return semantic completions at a position.",
+    file_pos_props(),
+    ["file", "line", "character"],
+  );
+  w2 = write_tool_schema(
+    w1,
+    "lsp_inlay_hints",
+    "Return inferred type and parameter inlay hints.",
+    file_opt_props(),
+    ["file"],
+  );
+  w3 = write_tool_schema(
+    w2,
+    "lsp_code_actions",
+    "Return quick-fixes overlapping a position/range.",
+    file_pos_props(),
+    ["file", "line", "character"],
+  );
+  w4 = write_tool_schema(
+    w3,
+    "lsp_rename_preview",
+    "Compute read-only dry-run rename preview.",
+    [
+      McpToolProp(name: "file", kind: "string", description: "Path or file:// URI to the target .zed file."),
+      McpToolProp(name: "line", kind: "integer", description: "0-based LSP line number."),
+      McpToolProp(name: "character", kind: "integer", description: "0-based UTF-16 column offset."),
+      McpToolProp(name: "new_name", kind: "string", description: "Replacement Zed identifier."),
+    ],
+    ["file", "line", "character", "new_name"],
+  );
+  w5 = write_tool_schema(
+    w4,
+    "lsp_format",
+    "Return canonical CanonFmt(DotAssign) formatted source.",
+    file_opt_props(),
+    ["file"],
+  );
+  write_tool_schema(
+    w5,
+    "lsp_semantic_tokens",
+    "Return LSP semantic token classification.",
+    file_opt_props(),
+    ["file"],
+  )
+}
+
+/// Writes the MCP 2024-11-05 `tools/list` `result` object with all 19 `Tool` schemas.
+write_mcp_tools_list_result(w: JsonWriter) -> JsonWriter {
+  w0 = jw_begin_field_arr(jw_begin_field_obj(w, "result"), "tools");
+  w1 = write_lsp_edit_tools(write_lsp_nav_tools(write_core_tools(w0)));
+  jw_end_obj(jw_end_arr(w1))
 }
 
 /// Writes an MCP 2024-11-05 `tools/call` `CallToolResult` `result` object into [w].
-///
-/// Mirrors `write_mcp_tool_call_result`.
-///
-/// ## Params
-/// - [w]: Open JSON-RPC response `JsonWriter`.
-/// - [text]: Rendered UTF-8 text payload for the tool result.
-/// - [is_error]: `true` when the tool call failed and should set `"isError":true`.
-///
-/// ## Returns
-/// Updated `JsonWriter` after closing `"result"`.
 write_mcp_tool_call_result(w: JsonWriter, text: Utf8String, is_error: bool) -> JsonWriter {
   w1 = jw_begin_obj(jw_begin_field_arr(jw_begin_field_obj(w, "result"), "content"));
   w2 = jw_end_arr(jw_end_obj(jw_field_str(jw_field_str(w1, "type", "text"), "text", text)));
   jw_end_obj(jw_field_bool(w2, "isError", is_error))
+}
+
+local write_resource_entry(
+  w: JsonWriter,
+  uri: Utf8String,
+  name: Utf8String,
+  description: Utf8String,
+  mime_type: Utf8String,
+) -> JsonWriter {
+  w1 = jw_field_str(jw_field_str(jw_begin_obj(w), "uri", uri), "name", name);
+  jw_end_obj(jw_field_str(jw_field_str(w1, "description", description), "mimeType", mime_type))
+}
+
+/// Writes the MCP 2024-11-05 `resources/list` `result` object.
+write_mcp_resources_list_result(w: JsonWriter) -> JsonWriter {
+  w0 = jw_begin_field_arr(jw_begin_field_obj(w, "result"), "resources");
+  w1 = write_resource_entry(
+    w0,
+    URI_AUTHORING_PROMPT,
+    "Zed Authoring Prompt",
+    "Version-pinned Zed language authoring prompt.",
+    "text/markdown",
+  );
+  w2 = write_resource_entry(
+    w1,
+    URI_SKILLS_INDEX,
+    "Zed Skills Index",
+    "Deterministic JSON index of embedded Zed compiler skill topics.",
+    "application/json",
+  );
+  jw_end_obj(jw_end_arr(w2))
+}
+
+/// Writes the MCP 2024-11-05 `resources/read` `result` object.
+write_mcp_resource_read_result(
+  w: JsonWriter,
+  uri: Utf8String,
+  mime_type: Utf8String,
+  text: Utf8String,
+) -> JsonWriter {
+  w1 = jw_begin_obj(jw_begin_field_arr(jw_begin_field_obj(w, "result"), "contents"));
+  w2 = jw_field_str(jw_field_str(jw_field_str(w1, "uri", uri), "mimeType", mime_type), "text", text);
+  jw_end_obj(jw_end_arr(jw_end_obj(w2)))
+}
+
+local write_prompt_args(w: JsonWriter, args: [McpPromptArg]) -> JsonWriter {
+  n = args.len;
+  loop {
+    initial i = 0;
+    initial .acc = w;
+    while i < n;
+    a = args[i] else #outOfBounds -> McpPromptArg(name: "", description: "", required: false);
+    w1 = jw_field_str(jw_field_str(jw_begin_obj(acc), "name", a.name), "description", a.description);
+    acc' = jw_end_obj(jw_field_bool(w1, "required", a.required));
+    i' = i + 1;
+  }.acc
+}
+
+local write_prompt_entry(
+  w: JsonWriter,
+  name: Utf8String,
+  description: Utf8String,
+  args: [McpPromptArg],
+) -> JsonWriter {
+  w1 = jw_field_str(jw_field_str(jw_begin_obj(w), "name", name), "description", description);
+  w2 = jw_end_arr(write_prompt_args(jw_begin_field_arr(w1, "arguments"), args));
+  jw_end_obj(w2)
+}
+
+/// Writes the MCP 2024-11-05 `prompts/list` `result` object.
+write_mcp_prompts_list_result(w: JsonWriter) -> JsonWriter {
+  w0 = jw_begin_field_arr(jw_begin_field_obj(w, "result"), "prompts");
+  w1 = write_prompt_entry(
+    w0,
+    "zed-authoring",
+    "Version-pinned Zed language authoring prompt.",
+    [
+      McpPromptArg(name: "section", description: "Optional section heading filter.", required: false),
+      McpPromptArg(name: "focus", description: "Alias for section.", required: false),
+    ],
+  );
+  w2 = write_prompt_entry(
+    w1,
+    "zed-skill",
+    "Retrieve an embedded Zed compiler skill topic.",
+    [
+      McpPromptArg(name: "topic", description: "Embedded skill topic id.", required: true),
+      McpPromptArg(name: "section", description: "Optional section heading prefix.", required: false),
+    ],
+  );
+  jw_end_obj(jw_end_arr(w2))
+}
+
+/// Writes the MCP 2024-11-05 `prompts/get` `result` object.
+write_mcp_prompt_get_result(w: JsonWriter, description: Utf8String, text: Utf8String) -> JsonWriter {
+  w1 = jw_begin_field_arr(
+    jw_field_str(jw_begin_field_obj(w, "result"), "description", description),
+    "messages",
+  );
+  w2 = jw_field_str(jw_begin_obj(w1), "role", "user");
+  w3 = jw_end_obj(
+    jw_field_str(jw_field_str(jw_begin_field_obj(w2, "content"), "type", "text"), "text", text),
+  );
+  jw_end_obj(jw_end_arr(jw_end_obj(w3)))
 }

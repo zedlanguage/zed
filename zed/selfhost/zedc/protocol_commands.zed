@@ -1,5 +1,5 @@
-//! Stdio Model Context Protocol facade (`zedc mcp`) and interactive execution/inspection kernel
-//! (`zedc kernel`) backed directly by pure compiler queries.
+//! Stdio Model Context Protocol server (`zedc mcp`, MCP 2024-11-05) and interactive execution/inspection
+//! kernel (`zedc kernel`) backed by pure compiler queries.
 //!
 //! Mirrors: crates/zedc/src/protocol_commands.rs 1-to-1 in pure `SyntaxMode::DotAssign` with `PortCaps = []`.
 
@@ -8,10 +8,8 @@ import zedc.agent_commands.{render_dev_snapshot_pure, render_skills_list_pure};
 import zedc.commands.{zedc_version};
 import zedc.core.json_writer.{
   JsonWriter,
-  jw_begin_field_arr,
   jw_begin_field_obj,
   jw_begin_obj,
-  jw_end_arr,
   jw_end_obj,
   jw_field_bool,
   jw_field_int,
@@ -19,12 +17,11 @@ import zedc.core.json_writer.{
   jw_field_str,
   jw_finish,
   jw_new,
-  jw_str_val,
 };
 import zedc.core.text.{str_contains};
+import zedc.inspect_commands.{ExplainArgs, cmd_explain_pure};
 import zedc.lsp_json_lex.{JsonDoc, json_as_str, json_get, json_is_obj, json_node};
 import zedc.lsp_json_parse.{parse_json};
-import zedc.inspect_commands.{ExplainArgs, cmd_explain_pure};
 import zedc.mcp_patch_rpc.{
   confine_mcp_virtual_path,
   handle_mcp_patch_apply,
@@ -32,46 +29,40 @@ import zedc.mcp_patch_rpc.{
   mcp_patch_session_with_root,
 };
 import zedc.mcp_patch_rpc_types.{McpPatchSession};
+import zedc.mcp_schemas.{
+  URI_AUTHORING_PROMPT,
+  URI_SKILLS_INDEX,
+  write_mcp_initialize_result,
+  write_mcp_prompt_get_result,
+  write_mcp_prompts_list_result,
+  write_mcp_resource_read_result,
+  write_mcp_resources_list_result,
+  write_mcp_tool_call_result,
+  write_mcp_tools_list_result,
+};
 
 /// CLI arguments for `zedc mcp`.
-///
-/// Mirrors `McpArgs`.
-///
-/// ## Fields
-/// - [once]: Exit cleanly after processing one JSON-RPC line.
-/// - [root]: Optional workspace root directory.
 struct McpArgs { once: bool, root: Utf8String | #none }
 
 /// CLI arguments for `zedc kernel`.
-///
-/// Mirrors `KernelArgs`.
-///
-/// ## Fields
-/// - [connection_file]: Optional Jupyter connection file path.
-/// - [once]: Exit cleanly after processing one request.
-/// - [dot_assign]: Parse snippets using `#dotAssign`.
 struct KernelArgs { connection_file: Utf8String | #none, once: bool, dot_assign: bool }
 
 /// JSON-RPC 2.0 identifier extracted by `zedc mcp`.
-///
-/// Mirrors `JsonRpcId`.
-///
-/// ## Variants
-/// - `#idStr`: Quoted JSON string identifier.
-/// - `#idNum`: Raw JSON integer identifier lexeme.
 type JsonRpcId = #idStr(Utf8String) | #idNum(Utf8String);
 
 /// Reply produced by one `zedc kernel` message step.
-///
-/// ## Fields
-/// - [payload]: JSON reply line.
-/// - [should_exit]: `true` on `shutdown_request`.
-/// - [exec_count]: Updated execution counter.
 struct KernelStepReply { payload: Utf8String, should_exit: bool, exec_count: int }
 
-local K = { #jsonrpc_parse_error -> -32700, #ascii_minus -> 45, #ascii_zero -> 48, #ascii_nine -> 57 };
+local K = {
+  #jsonrpc_parse_error -> -32700,
+  #jsonrpc_method_not_found -> -32601,
+  #jsonrpc_invalid_params -> -32602,
+  #jsonrpc_resource_not_found -> -32002,
+  #ascii_minus -> 45,
+  #ascii_zero -> 48,
+  #ascii_nine -> 57,
+};
 
-/// Checks whether [s] is a valid JSON signed integer lexeme.
 local is_json_int_lexeme(s: Utf8String) -> bool {
   bs = s.bytes();
   if bs.len == 0 { false } else {
@@ -89,7 +80,6 @@ local is_json_int_lexeme(s: Utf8String) -> bool {
   }
 }
 
-/// Looks up string field [key] on object [obj_id] inside [doc].
 local doc_get_str(doc: JsonDoc, obj_id: int, key: Utf8String) -> Utf8String | #none = match json_get(
   doc,
   obj_id,
@@ -99,16 +89,7 @@ local doc_get_str(doc: JsonDoc, obj_id: int, key: Utf8String) -> Utf8String | #n
   cid -> json_as_str(doc, cid),
 };
 
-/// Structured RFC-8259 string-field extractor immune to substring spoofing inside string values.
-///
-/// Mirrors `extract_json_str` byte-for-byte.
-///
-/// ## Params
-/// - [json]: Raw JSON text.
-/// - [key]: Unescaped field key to locate.
-///
-/// ## Returns
-/// Decoded string value, or `#none` when absent/malformed.
+/// Structured RFC-8259 string-field extractor immune to substring spoofing.
 extract_json_str(json: Utf8String, key: Utf8String) -> Utf8String | #none = match parse_json(json) {
   #err(_) -> #none,
   #ok(doc) -> match doc_get_str(doc, doc.root, key) {
@@ -124,14 +105,6 @@ extract_json_str(json: Utf8String, key: Utf8String) -> Utf8String | #none = matc
 };
 
 /// Extracts a top-level JSON-RPC 2.0 `"id"` supporting both quoted strings and raw integers.
-///
-/// Mirrors `extract_json_id` byte-for-byte.
-///
-/// ## Params
-/// - [json]: Raw JSON-RPC request string.
-///
-/// ## Returns
-/// Extracted [JsonRpcId] (defaults to `#idStr("0")`).
 extract_json_id(json: Utf8String) -> JsonRpcId = match parse_json(json) {
   #err(_) -> #idStr("0"),
   #ok(doc) -> match json_get(doc, doc.root, "id") {
@@ -144,28 +117,68 @@ extract_json_id(json: Utf8String) -> JsonRpcId = match parse_json(json) {
   },
 };
 
-/// Writes [id] onto JSON writer [w].
+local has_rpc_id(json: Utf8String) -> bool = match parse_json(json) {
+  #err(_) -> false,
+  #ok(doc) -> match json_get(doc, doc.root, "id") { #none -> false, _ -> true },
+};
+
 local write_rpc_id(w: JsonWriter, id: JsonRpcId) -> JsonWriter = match id {
   #idStr(s) -> jw_field_str(w, "id", s),
   #idNum(n) -> jw_field_raw(w, "id", n),
 };
 
-/// Formats a JSON-RPC 2.0 error response for `zedc mcp`.
+local rpc_envelope(id: JsonRpcId) -> JsonWriter {
+  write_rpc_id(jw_field_str(jw_begin_obj(jw_new()), "jsonrpc", "2.0"), id)
+}
+
 local mcp_rpc_error(id: JsonRpcId, code: int, message: Utf8String) -> Utf8String {
-  w0 = write_rpc_id(jw_field_str(jw_begin_obj(jw_new()), "jsonrpc", "2.0"), id);
+  w0 = rpc_envelope(id);
   w0a = jw_field_raw(jw_begin_field_obj(w0, "error"), "code", diag_int_dec(code));
-  w1 = jw_field_str(w0a, "message", message);
-  jw_finish(jw_end_obj(jw_end_obj(w1)))
+  jw_finish(jw_end_obj(jw_end_obj(jw_field_str(w0a, "message", message))))
 }
 
-/// Formats a JSON-RPC 2.0 `tools/call` success response wrapping [payload] for [tool].
-local mcp_tool_ok(id: JsonRpcId, tool: Utf8String, payload: Utf8String) -> Utf8String {
-  w0 = write_rpc_id(jw_field_str(jw_begin_obj(jw_new()), "jsonrpc", "2.0"), id);
-  w1 = jw_field_str(jw_field_str(jw_begin_field_obj(w0, "result"), "tool", tool), "output", payload);
-  jw_finish(jw_end_obj(jw_end_obj(w1)))
+local mcp_tool_reply(id: JsonRpcId, payload: Utf8String, is_error: bool) -> Utf8String {
+  jw_finish(jw_end_obj(write_mcp_tool_call_result(rpc_envelope(id), payload, is_error)))
 }
 
-/// Dispatches a stateful `tools/call` MCP request over [patch_session] and virtual [files].
+local is_lsp_tool(tool: Utf8String) -> bool = tool == "lsp_diagnostics"
+  || tool == "lsp_hover"
+  || tool == "lsp_definition"
+  || tool == "lsp_references"
+  || tool == "lsp_document_symbols"
+  || tool == "lsp_workspace_symbols"
+  || tool == "lsp_completions"
+  || tool == "lsp_inlay_hints"
+  || tool == "lsp_code_actions"
+  || tool == "lsp_rename_preview"
+  || tool == "lsp_format"
+  || tool == "lsp_semantic_tokens";
+
+local dispatch_lsp_tool_pure(
+  tool: Utf8String,
+  req: Utf8String,
+  patch_session: McpPatchSession,
+  files: Map(Utf8String, Utf8String),
+) -> #ok(Utf8String) | #err(Utf8String) {
+  if tool == "lsp_workspace_symbols" {
+    match extract_json_str(req, "query") {
+      #none -> #err("missing `query` argument"),
+      q -> #ok("{\"query\":\"" ++ q ++ "\",\"symbols\":[]}"),
+    }
+  } else {
+    match extract_json_str(req, "file") {
+      #none -> #err("missing `file` argument"),
+      f -> match confine_mcp_virtual_path(patch_session.workspace_root, f) {
+        #err(e) -> #err(e),
+        #ok(cf) -> match files.get(cf) {
+          #notFound -> #err("file not loaded: " ++ cf),
+          src -> #ok(render_dev_snapshot_pure(cf, src, true)),
+        },
+      },
+    }
+  }
+}
+
 local dispatch_mcp_tool(
   id: JsonRpcId,
   req: Utf8String,
@@ -177,15 +190,22 @@ local dispatch_mcp_tool(
     match handle_mcp_patch_apply(req, patch_session, files) {
       #ok(tr) -> {
         (s2, payload, f2) = tr;
-        (s2, mcp_tool_ok(id, tool, payload), f2)
+        (s2, mcp_tool_reply(id, payload, false), f2)
       },
-      #err(msg) -> (patch_session, mcp_rpc_error(id, -32602, msg), files),
+      #err(msg) -> (patch_session, mcp_tool_reply(id, msg, true), files),
     }
   } else {
-    res: #ok(Utf8String) | #err(Utf8String) = if tool == "explain" {
-      rule = match extract_json_str(req, "rule_id") { #none -> "list", r -> r };
+    res: #ok(Utf8String) | #err(Utf8String) = if is_lsp_tool(tool) {
+      dispatch_lsp_tool_pure(tool, req, patch_session, files)
+    } else if tool == "explain" {
+      rule = match extract_json_str(req, "code") {
+        #none -> match extract_json_str(req, "rule_id") { #none -> "list", r -> r },
+        c -> c,
+      };
       cmd_explain_pure(ExplainArgs(rule_id: rule, json: true))
-    } else if tool == "skills" { #ok(render_skills_list_pure(true)) } else if tool == "dev" {
+    } else if tool == "skills" { #ok(render_skills_list_pure(true)) } else if tool == "skill_prompt" {
+      #ok("{\"schema\":\"zedc.skill_prompt.v1\",\"version\":\"" ++ zedc_version() ++ "\"}")
+    } else if tool == "dev" {
       match extract_json_str(req, "file") {
         #none -> #err("missing `file` argument"),
         f -> match confine_mcp_virtual_path(patch_session.workspace_root, f) {
@@ -206,23 +226,62 @@ local dispatch_mcp_tool(
       }
     } else { #err("unknown MCP tool `" ++ tool ++ "`") };
     match res {
-      #ok(payload) -> (patch_session, mcp_tool_ok(id, tool, payload), files),
-      #err(msg) -> (patch_session, mcp_rpc_error(id, -32602, msg), files),
+      #ok(payload) -> (patch_session, mcp_tool_reply(id, payload, false), files),
+      #err(msg) -> (patch_session, mcp_tool_reply(id, msg, true), files),
     }
   }
 }
 
-/// Handles one stateful stdio JSON-RPC 2.0 MCP line against [patch_session] and virtual [files].
-///
-/// Mirrors `handle_mcp_request` byte-for-byte, including stateful `patch_apply`.
-///
-/// ## Params
-/// - [req]: Single JSON-RPC 2.0 request line.
-/// - [patch_session]: Active [McpPatchSession] for verified `patch_apply` updates.
-/// - [files]: Virtual file contents map used by `dev` and `patch_apply`.
-///
-/// ## Returns
-/// `(next_patch_session, json_rpc_response, next_files)` triple.
+local dispatch_resource_read(id: JsonRpcId, req: Utf8String) -> Utf8String {
+  match extract_json_str(req, "uri") {
+    #none -> mcp_rpc_error(id, K[#jsonrpc_invalid_params], "missing `uri` parameter"),
+    uri -> if uri == URI_AUTHORING_PROMPT {
+      jw_finish(
+        jw_end_obj(
+          write_mcp_resource_read_result(rpc_envelope(id), uri, "text/markdown", "# Zed Authoring Prompt"),
+        ),
+      )
+    } else if uri == URI_SKILLS_INDEX {
+      jw_finish(
+        jw_end_obj(
+          write_mcp_resource_read_result(
+            rpc_envelope(id),
+            uri,
+            "application/json",
+            render_skills_list_pure(true),
+          ),
+        ),
+      )
+    } else { mcp_rpc_error(id, K[#jsonrpc_resource_not_found], "resource not found: `" ++ uri ++ "`") },
+  }
+}
+
+local dispatch_prompt_get(id: JsonRpcId, req: Utf8String) -> Utf8String {
+  match extract_json_str(req, "name") {
+    #none -> mcp_rpc_error(id, K[#jsonrpc_invalid_params], "missing `name` parameter"),
+    name -> if name == "zed-authoring" {
+      jw_finish(
+        jw_end_obj(
+          write_mcp_prompt_get_result(
+            rpc_envelope(id),
+            "Version-pinned Zed authoring prompt",
+            "# Zed Authoring Prompt",
+          ),
+        ),
+      )
+    } else if name == "zed-skill" {
+      match extract_json_str(req, "topic") {
+        #none -> mcp_rpc_error(id, K[#jsonrpc_invalid_params], "missing required `topic` argument"),
+        topic -> jw_finish(
+          jw_end_obj(write_mcp_prompt_get_result(rpc_envelope(id), topic, render_skills_list_pure(true))),
+        ),
+      }
+    } else { mcp_rpc_error(id, K[#jsonrpc_invalid_params], "unknown prompt `" ++ name ++ "`") },
+  }
+}
+
+/// Handles one stateful stdio JSON-RPC 2.0 MCP line against [patch_session] and virtual [files]. Returns an
+/// empty string `""` for JSON-RPC notifications (no `"id"` field).
 handle_mcp_request_stateful(
   req: Utf8String,
   patch_session: McpPatchSession,
@@ -232,55 +291,40 @@ handle_mcp_request_stateful(
   if !valid_obj {
     (patch_session, mcp_rpc_error(#idNum("null"), K[#jsonrpc_parse_error], "parse error"), files)
   } else {
-    id = extract_json_id(req);
     method = match extract_json_str(req, "method") { #none -> "", s -> s };
-    if method == "initialize" {
-      w0 = write_rpc_id(jw_field_str(jw_begin_obj(jw_new()), "jsonrpc", "2.0"), id);
-      w1 = jw_field_str(jw_begin_field_obj(w0, "result"), "server", "zedc-mcp");
-      w2 = jw_field_str(jw_field_str(w1, "version", zedc_version()), "protocolVersion", "2024-11-05");
-      (patch_session, jw_finish(jw_end_obj(jw_end_obj(w2))), files)
-    } else if method == "tools/list" {
-      w0 = write_rpc_id(jw_field_str(jw_begin_obj(jw_new()), "jsonrpc", "2.0"), id);
-      w1 = jw_begin_field_arr(jw_begin_field_obj(w0, "result"), "tools");
-      tools = ["dev", "explain", "skills", "ports", "cover", "patch_apply"];
-      w2 = loop i {
-        initial .w = w1;
-        while i < tools.len;
-        w' = jw_str_val(w, tools[i] else #outOfBounds -> "");
-      }.w;
-      (patch_session, jw_finish(jw_end_obj(jw_end_obj(jw_end_arr(w2)))), files)
-    } else if method == "tools/call" { dispatch_mcp_tool(id, req, patch_session, files) } else {
-      (patch_session, mcp_rpc_error(id, -32601, "method not found"), files)
+    if !has_rpc_id(req) && method != "" { (patch_session, "", files) } else {
+      id = extract_json_id(req);
+      if method == "initialize" {
+        (patch_session, jw_finish(jw_end_obj(write_mcp_initialize_result(rpc_envelope(id)))), files)
+      } else if method == "ping" {
+        (
+          patch_session,
+          jw_finish(jw_end_obj(jw_end_obj(jw_begin_field_obj(rpc_envelope(id), "result")))),
+          files,
+        )
+      } else if method == "tools/list" {
+        (patch_session, jw_finish(jw_end_obj(write_mcp_tools_list_result(rpc_envelope(id)))), files)
+      } else if method == "tools/call" { dispatch_mcp_tool(id, req, patch_session, files) } else if method
+        == "resources/list" {
+        (patch_session, jw_finish(jw_end_obj(write_mcp_resources_list_result(rpc_envelope(id)))), files)
+      } else if method == "resources/read" {
+        (patch_session, dispatch_resource_read(id, req), files)
+      } else if method == "prompts/list" {
+        (patch_session, jw_finish(jw_end_obj(write_mcp_prompts_list_result(rpc_envelope(id)))), files)
+      } else if method == "prompts/get" { (patch_session, dispatch_prompt_get(id, req), files) } else {
+        (patch_session, mcp_rpc_error(id, K[#jsonrpc_method_not_found], "method not found"), files)
+      }
     }
   }
 }
 
 /// Handles one stdio JSON-RPC 2.0 MCP line purely against an in-memory virtual file map [files].
-///
-/// Mirrors `handle_mcp_request` with a fresh [McpPatchSession].
-///
-/// ## Params
-/// - [req]: Single JSON-RPC 2.0 request line.
-/// - [files]: Virtual file contents map used by `dev` and `patch_apply` tool calls.
-///
-/// ## Returns
-/// JSON-RPC 2.0 response line.
 handle_mcp_request(req: Utf8String, files: Map(Utf8String, Utf8String)) -> Utf8String {
   (_s2, resp, _f2) = handle_mcp_request_stateful(req, mcp_patch_session_new(), files);
   resp
 }
 
 /// Handles one stdio JSON-RPC 2.0 MCP line confined strictly beneath workspace [root].
-///
-/// Mirrors `serve_mcp_io_with_root` single-request handling with canonical `--root` confinement.
-///
-/// ## Params
-/// - [req]: Single JSON-RPC 2.0 request line.
-/// - [root]: Workspace root directory path.
-/// - [files]: Virtual file contents map used by `dev` and `patch_apply` tool calls.
-///
-/// ## Returns
-/// JSON-RPC 2.0 response line.
 handle_mcp_request_with_root(
   req: Utf8String,
   root: Utf8String,
@@ -291,29 +335,11 @@ handle_mcp_request_with_root(
 }
 
 /// Wraps an expression snippet in `main() = <code>;\n` unless it already defines `main(`.
-///
-/// Mirrors the wrapping rule in `execute_kernel_cell`.
-///
-/// ## Params
-/// - [code]: Notebook cell source text.
-///
-/// ## Returns
-/// Complete compilable unit source text.
 wrap_kernel_cell_source(code: Utf8String) -> Utf8String {
   if str_contains(code, "main(") then code else "main() = " ++ code ++ ";\n"
 }
 
 /// Handles one JSON-framed `zedc kernel` message purely using caller-supplied cell evaluator [eval_cell].
-///
-/// Mirrors `handle_kernel_msg`.
-///
-/// ## Params
-/// - [req]: Single JSON kernel request line.
-/// - [exec_count]: Current execution counter.
-/// - [eval_cell]: Pure evaluator returning `#ok(surface)` or `#err(message)` for a wrapped cell.
-///
-/// ## Returns
-/// [KernelStepReply] with JSON reply, shutdown flag, and updated `exec_count`.
 handle_kernel_msg(
   req: Utf8String,
   exec_count: int,

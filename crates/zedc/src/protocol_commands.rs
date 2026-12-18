@@ -1,6 +1,6 @@
-//! Stdio Model Context Protocol facade (`zedc mcp`) and interactive execution
-//! / inspection kernel (`zedc kernel`) backed directly by live compiler queries
-//! (`R9-04c` `A9`, `design/06-01 §§1.1, 1.5`).
+//! Stdio Model Context Protocol server (`zedc mcp`, MCP 2024-11-05) backed by
+//! a live stateful [`LspServer`] workspace session, embedded authoring prompt &
+//! skills, plus interactive execution/inspection kernel (`zedc kernel`).
 
 #![forbid(unsafe_code)]
 
@@ -16,7 +16,12 @@ use zed_driver::{
 
 use crate::cover_and_ports::{CoverArgs, PortsArgs, cmd_cover, cmd_ports};
 use crate::lsp_json::{JsonVal, parse_json};
+use crate::mcp_lsp_bridge::McpLspBridge;
 use crate::mcp_patch_rpc::{McpPatchSession, handle_mcp_patch_apply, resolve_confined_mcp_path};
+use crate::mcp_resources_prompts::{
+    get_mcp_prompt, handle_skill_prompt_tool, read_mcp_resource, write_mcp_prompt_get_result,
+    write_mcp_prompts_list_result, write_mcp_resource_read_result, write_mcp_resources_list_result,
+};
 use crate::mcp_schemas::{
     write_mcp_initialize_result, write_mcp_tool_call_result, write_mcp_tools_list_result,
 };
@@ -46,31 +51,30 @@ pub(crate) struct KernelArgs {
     pub(crate) dot_assign: bool,
 }
 
-/// Runs `zedc mcp [--once] [--root <dir>]` over stdin/stdout JSON-RPC 2.0 lines.
 pub(crate) fn cmd_mcp(args: McpArgs) -> Result<String> {
-    let root = match args.root {
-        Some(r) => r,
-        None => {
-            std::env::current_dir().context("failed to resolve current directory for `zedc mcp`")?
-        }
-    };
-    let stdin = io::stdin();
-    let stdout = io::stdout();
-    let mut reader = stdin.lock();
-    let mut writer = stdout.lock();
-    let _handled = serve_mcp_io_with_root(&mut reader, &mut writer, args.once, Some(&root))?;
+    let root = args.root.map_or_else(
+        || std::env::current_dir().context("failed to resolve current directory for `zedc mcp`"),
+        Ok,
+    )?;
+    let (stdin, stdout) = (io::stdin(), io::stdout());
+    serve_mcp_io_with_root(
+        &mut stdin.lock(),
+        &mut stdout.lock(),
+        args.once,
+        Some(&root),
+    )?;
     Ok(String::new())
 }
 
-/// Runs `zedc kernel [--connection-file <p>] [--once]` over JSON-framed stdio.
 pub(crate) fn cmd_kernel(args: KernelArgs) -> Result<String> {
-    let stdin = io::stdin();
-    let stdout = io::stdout();
-    let mut reader = stdin.lock();
-    let mut writer = stdout.lock();
-    let mode = crate::syntax_mode_flag(args.dot_assign);
     let _ = args.connection_file;
-    let _ = serve_kernel_io(&mut reader, &mut writer, mode, args.once)?;
+    let (stdin, stdout) = (io::stdin(), io::stdout());
+    serve_kernel_io(
+        &mut stdin.lock(),
+        &mut stdout.lock(),
+        crate::syntax_mode_flag(args.dot_assign),
+        args.once,
+    )?;
     Ok(String::new())
 }
 
@@ -84,11 +88,25 @@ pub(crate) fn serve_mcp_io(
     serve_mcp_io_with_root(reader, writer, once, None)
 }
 
-/// Deterministic stdio JSON-RPC 2.0 MCP loop with optional canonical `--root` confinement.
 const MAX_RPC_LINE_BYTES: usize = 16 * 1024 * 1024;
 const JSONRPC_PARSE_ERROR: i64 = -32700;
+const JSONRPC_INVALID_PARAMS: i64 = -32602;
 
-pub(crate) fn serve_mcp_io_with_root(
+struct McpSession {
+    patch: McpPatchSession,
+    lsp: McpLspBridge,
+}
+
+impl McpSession {
+    fn new(root: Option<&Path>) -> Result<Self> {
+        let patch = root.map_or_else(|| Ok(McpPatchSession::new()), McpPatchSession::with_root)?;
+        let lsp = McpLspBridge::new(patch.workspace_root().map(Path::to_path_buf));
+        Ok(Self { patch, lsp })
+    }
+}
+
+/// Deterministic stdio JSON-RPC 2.0 MCP loop with optional canonical `--root` confinement.
+pub fn serve_mcp_io_with_root(
     reader: &mut dyn BufRead,
     writer: &mut dyn Write,
     once: bool,
@@ -96,10 +114,7 @@ pub(crate) fn serve_mcp_io_with_root(
 ) -> Result<usize> {
     let mut handled = 0usize;
     let mut raw_buf = Vec::new();
-    let mut patch_session = match root {
-        Some(r) => McpPatchSession::with_root(r)?,
-        None => McpPatchSession::new(),
-    };
+    let mut session = McpSession::new(root)?;
     while let Some(line) =
         crate::lsp_workspace::read_bounded_line(reader, &mut raw_buf, MAX_RPC_LINE_BYTES)?
     {
@@ -107,9 +122,10 @@ pub(crate) fn serve_mcp_io_with_root(
         if trimmed.is_empty() {
             continue;
         }
-        let resp = handle_mcp_request(trimmed, &mut patch_session);
-        writeln!(writer, "{resp}")?;
-        writer.flush()?;
+        if let Some(resp) = handle_mcp_request(trimmed, &mut session) {
+            writeln!(writer, "{resp}")?;
+            writer.flush()?;
+        }
         handled += 1;
         if once {
             break;
@@ -131,111 +147,154 @@ fn write_rpc_id(w: &mut JsonWriter, id: &JsonRpcId) {
     }
 }
 
-fn handle_mcp_request(req: &str, patch_session: &mut McpPatchSession) -> String {
-    let Ok(parsed) = crate::lsp_json::parse_json(req) else {
-        return json_rpc_error(
-            &JsonRpcId::Num("null".to_owned()),
-            JSONRPC_PARSE_ERROR,
-            "parse error",
-        );
+fn handle_mcp_request(req: &str, session: &mut McpSession) -> Option<String> {
+    let Ok(parsed) = parse_json(req) else {
+        return Some(parse_error_resp());
     };
     if parsed.as_obj().is_none() {
-        return json_rpc_error(
-            &JsonRpcId::Num("null".to_owned()),
-            JSONRPC_PARSE_ERROR,
-            "parse error",
-        );
+        return Some(parse_error_resp());
     }
-    let id = extract_json_id_from_val(&parsed);
+    // JSON-RPC 2.0 notifications omit `"id"` and MUST NOT emit a response line.
     let method = parsed
         .get("method")
-        .and_then(crate::lsp_json::JsonVal::as_str)
-        .unwrap_or_default()
-        .to_owned();
-    match method.as_str() {
-        "initialize" => {
-            let mut w = JsonWriter::with_capacity(256);
-            w.begin_obj();
-            w.field_str("jsonrpc", "2.0");
-            write_rpc_id(&mut w, &id);
-            write_mcp_initialize_result(&mut w);
+        .and_then(JsonVal::as_str)
+        .unwrap_or_default();
+    if parsed.get("id").is_none() && !method.is_empty() {
+        return None;
+    }
+    let id = extract_json_id_from_val(&parsed);
+    Some(match method {
+        "initialize" => wrap_rpc_result(&id, 384, write_mcp_initialize_result),
+        "ping" => wrap_rpc_result(&id, 64, |w| {
+            w.begin_field_obj("result");
             w.end_obj();
-            w.finish()
-        }
-        "tools/list" => {
-            let mut w = JsonWriter::with_capacity(1536);
-            w.begin_obj();
-            w.field_str("jsonrpc", "2.0");
-            write_rpc_id(&mut w, &id);
-            write_mcp_tools_list_result(&mut w);
-            w.end_obj();
-            w.finish()
-        }
-        "tools/call" => dispatch_mcp_tool(&id, &parsed, req, patch_session),
+        }),
+        "tools/list" => wrap_rpc_result(&id, 4096, write_mcp_tools_list_result),
+        "tools/call" => dispatch_mcp_tool(&id, &parsed, req, session),
+        "resources/list" => wrap_rpc_result(&id, 2048, write_mcp_resources_list_result),
+        "resources/read" => dispatch_mcp_resource_read(&id, &parsed),
+        "prompts/list" => wrap_rpc_result(&id, 1024, write_mcp_prompts_list_result),
+        "prompts/get" => dispatch_mcp_prompt_get(&id, &parsed),
         _ => json_rpc_error(&id, -32601, "method not found"),
+    })
+}
+
+fn wrap_rpc_result(id: &JsonRpcId, cap: usize, write_body: impl FnOnce(&mut JsonWriter)) -> String {
+    let mut w = JsonWriter::with_capacity(cap);
+    w.begin_obj();
+    w.field_str("jsonrpc", "2.0");
+    write_rpc_id(&mut w, id);
+    write_body(&mut w);
+    w.end_obj();
+    w.finish()
+}
+
+fn dispatch_mcp_resource_read(id: &JsonRpcId, parsed: &JsonVal) -> String {
+    let Some(uri) = extract_json_str_from_val(parsed, "uri") else {
+        return json_rpc_error(id, JSONRPC_INVALID_PARAMS, "missing `uri` parameter");
+    };
+    match read_mcp_resource(&uri) {
+        Ok((mime, text)) => wrap_rpc_result(id, text.len() + 192, |w| {
+            write_mcp_resource_read_result(w, &uri, mime, &text);
+        }),
+        Err((code, msg)) => json_rpc_error(id, code, &msg),
+    }
+}
+
+fn dispatch_mcp_prompt_get(id: &JsonRpcId, parsed: &JsonVal) -> String {
+    let Some(name) = extract_json_str_from_val(parsed, "name") else {
+        return json_rpc_error(id, JSONRPC_INVALID_PARAMS, "missing `name` parameter");
+    };
+    let args = parsed.get("params").and_then(|p| p.get("arguments"));
+    match get_mcp_prompt(&name, args) {
+        Ok((desc, text)) => wrap_rpc_result(id, text.len() + 192, |w| {
+            write_mcp_prompt_get_result(w, &desc, &text);
+        }),
+        Err((code, msg)) => json_rpc_error(id, code, &msg),
     }
 }
 
 fn dispatch_mcp_tool(
     id: &JsonRpcId,
-    parsed: &crate::lsp_json::JsonVal,
+    parsed: &JsonVal,
     req: &str,
-    patch_session: &mut McpPatchSession,
+    session: &mut McpSession,
 ) -> String {
     let tool = extract_json_str_from_val(parsed, "name").unwrap_or_default();
-    let res: Result<String> = match tool.as_str() {
-        "explain" => {
-            let rule = extract_json_str_from_val(parsed, "code")
-                .or_else(|| extract_json_str_from_val(parsed, "rule_id"))
-                .unwrap_or_else(|| "list".to_owned());
-            match explain_rule(&rule, true) {
-                Ok(s) => Ok(s),
-                Err(e) => Err(e.into()),
-            }
-        }
-        "skills" => Ok(render_skills_list(true)),
-        "dev" => match extract_json_str_from_val(parsed, "file") {
-            Some(f) => resolve_mcp_tool_file(&f, patch_session).and_then(|path| {
-                dev_snapshot_file(&path)
-                    .map(|s| render_dev_snapshot(&s, true))
-                    .map_err(Into::into)
-            }),
-            None => Err(anyhow::anyhow!("missing `file` argument")),
-        },
-        "ports" => match extract_json_str_from_val(parsed, "file") {
-            Some(f) => resolve_mcp_tool_file(&f, patch_session).and_then(|file| {
-                cmd_ports(PortsArgs {
-                    file,
-                    json: true,
-                    dot_assign: false,
-                })
-            }),
-            None => Err(anyhow::anyhow!("missing `file` argument")),
-        },
-        "cover" => match extract_json_str_from_val(parsed, "file") {
-            Some(f) => resolve_mcp_tool_file(&f, patch_session).and_then(|file| {
-                cmd_cover(CoverArgs {
-                    file,
-                    json: true,
-                    dot_assign: false,
-                })
-            }),
-            None => Err(anyhow::anyhow!("missing `file` argument")),
-        },
-        "patch_apply" => handle_mcp_patch_apply(req, patch_session),
-        _ => Err(anyhow::anyhow!("unknown MCP tool `{tool}`")),
+    let tool_args = parsed.get("params").and_then(|p| p.get("arguments"));
+    let res: Result<String> = if tool.starts_with("lsp_") {
+        session.lsp.dispatch_tool(&tool, tool_args)
+    } else {
+        dispatch_core_tool(&tool, parsed, tool_args, req, session)
     };
     let (payload, is_error) = match res {
         Ok(p) => (p, false),
         Err(err) => (err.to_string(), true),
     };
-    let mut w = JsonWriter::with_capacity(128 + payload.len());
-    w.begin_obj();
-    w.field_str("jsonrpc", "2.0");
-    write_rpc_id(&mut w, id);
-    write_mcp_tool_call_result(&mut w, &payload, is_error);
-    w.end_obj();
-    w.finish()
+    wrap_rpc_result(id, 128 + payload.len(), |w| {
+        write_mcp_tool_call_result(w, &payload, is_error);
+    })
+}
+
+fn dispatch_core_tool(
+    tool: &str,
+    parsed: &JsonVal,
+    tool_args: Option<&JsonVal>,
+    req: &str,
+    session: &mut McpSession,
+) -> Result<String> {
+    match tool {
+        "explain" => {
+            let rule = extract_json_str_from_val(parsed, "code")
+                .or_else(|| extract_json_str_from_val(parsed, "rule_id"))
+                .unwrap_or_else(|| "list".to_owned());
+            explain_rule(&rule, true).map_err(Into::into)
+        }
+        "skills" => Ok(render_skills_list(true)),
+        "skill_prompt" => {
+            let topic = extract_json_str_from_val(parsed, "topic");
+            let section = extract_json_str_from_val(parsed, "section");
+            let full = tool_args
+                .and_then(|a| a.get("full"))
+                .and_then(JsonVal::as_bool);
+            handle_skill_prompt_tool(topic.as_deref(), section.as_deref(), full)
+        }
+        "dev" => req_tool_file(parsed, &session.patch).and_then(|p| {
+            dev_snapshot_file(&p)
+                .map(|s| render_dev_snapshot(&s, true))
+                .map_err(Into::into)
+        }),
+        "ports" => req_tool_file(parsed, &session.patch).and_then(|file| {
+            cmd_ports(PortsArgs {
+                file,
+                json: true,
+                dot_assign: false,
+            })
+        }),
+        "cover" => req_tool_file(parsed, &session.patch).and_then(|file| {
+            cmd_cover(CoverArgs {
+                file,
+                json: true,
+                dot_assign: false,
+            })
+        }),
+        "patch_apply" => {
+            let out = handle_mcp_patch_apply(req, &mut session.patch)?;
+            if let Some(f) = extract_json_str_from_val(parsed, "file")
+                && let Ok(p) = resolve_mcp_tool_file(&f, &session.patch)
+            {
+                session.lsp.invalidate_file(&p);
+            }
+            Ok(out)
+        }
+        _ => Err(anyhow::anyhow!("unknown MCP tool `{tool}`")),
+    }
+}
+
+fn req_tool_file(parsed: &JsonVal, session: &McpPatchSession) -> Result<PathBuf> {
+    let f = extract_json_str_from_val(parsed, "file")
+        .ok_or_else(|| anyhow::anyhow!("missing `file` argument"))?;
+    resolve_mcp_tool_file(&f, session)
 }
 
 fn resolve_mcp_tool_file(raw: &str, session: &McpPatchSession) -> Result<PathBuf> {
@@ -243,6 +302,14 @@ fn resolve_mcp_tool_file(raw: &str, session: &McpPatchSession) -> Result<PathBuf
         Some(root) => resolve_confined_mcp_path(root, Path::new(raw)),
         None => Ok(PathBuf::from(raw)),
     }
+}
+
+fn parse_error_resp() -> String {
+    json_rpc_error(
+        &JsonRpcId::Num("null".to_owned()),
+        JSONRPC_PARSE_ERROR,
+        "parse error",
+    )
 }
 
 fn json_rpc_error(id: &JsonRpcId, code: i64, message: &str) -> String {
@@ -323,23 +390,15 @@ fn handle_kernel_msg(
                 .unwrap_or_default();
             (inspect_kernel_cell(&code), false)
         }
-        "shutdown_request" => {
-            let mut w = JsonWriter::with_capacity(96);
-            w.begin_obj();
-            w.field_str("msg_type", "shutdown_reply");
-            w.field_str("status", "ok");
-            w.end_obj();
-            (w.finish(), true)
-        }
-        _ => {
-            let mut w = JsonWriter::with_capacity(128);
-            w.begin_obj();
-            w.field_str("msg_type", "error_reply");
-            w.field_str("status", "error");
-            w.field_str("error", "unsupported msg_type");
-            w.end_obj();
-            (w.finish(), false)
-        }
+        "shutdown_request" => (
+            r#"{"msg_type":"shutdown_reply","status":"ok"}"#.to_owned(),
+            true,
+        ),
+        _ => (
+            r#"{"msg_type":"error_reply","status":"error","error":"unsupported msg_type"}"#
+                .to_owned(),
+            false,
+        ),
     }
 }
 
@@ -396,12 +455,10 @@ fn inspect_kernel_cell(code: &str) -> String {
     w.finish()
 }
 
-fn extract_json_id_from_val(val: &crate::lsp_json::JsonVal) -> JsonRpcId {
+fn extract_json_id_from_val(val: &JsonVal) -> JsonRpcId {
     match val.get("id") {
-        Some(crate::lsp_json::JsonVal::Str(s)) => JsonRpcId::Str(s.clone()),
-        Some(crate::lsp_json::JsonVal::Num(n)) if n.parse::<i64>().is_ok() => {
-            JsonRpcId::Num(n.clone())
-        }
+        Some(JsonVal::Str(s)) => JsonRpcId::Str(s.clone()),
+        Some(JsonVal::Num(n)) if n.parse::<i64>().is_ok() => JsonRpcId::Num(n.clone()),
         _ => JsonRpcId::Str("0".to_owned()),
     }
 }
@@ -409,31 +466,31 @@ fn extract_json_id_from_val(val: &crate::lsp_json::JsonVal) -> JsonRpcId {
 /// Extracts a top-level JSON-RPC 2.0 `"id"` supporting both quoted strings and raw integers.
 #[cfg(test)]
 pub(crate) fn extract_json_id(json: &str) -> JsonRpcId {
-    crate::lsp_json::parse_json(json).ok().map_or_else(
+    parse_json(json).ok().map_or_else(
         || JsonRpcId::Str("0".to_owned()),
         |v| extract_json_id_from_val(&v),
     )
 }
 
 /// Structured RFC-8259 string-field extractor immune to substring spoofing inside string values.
-fn extract_json_str_from_val(val: &crate::lsp_json::JsonVal, key: &str) -> Option<String> {
-    let direct = val.get(key).and_then(crate::lsp_json::JsonVal::as_str);
+fn extract_json_str_from_val(val: &JsonVal, key: &str) -> Option<String> {
+    let direct = val.get(key).and_then(JsonVal::as_str);
     let in_params = val
         .get("params")
         .and_then(|p| {
             p.get(key)
                 .or_else(|| p.get("arguments").and_then(|a| a.get(key)))
         })
-        .and_then(crate::lsp_json::JsonVal::as_str);
+        .and_then(JsonVal::as_str);
     let in_content = val
         .get("content")
         .and_then(|c| c.get(key))
-        .and_then(crate::lsp_json::JsonVal::as_str);
+        .and_then(JsonVal::as_str);
     direct.or(in_params).or(in_content).map(str::to_owned)
 }
 
 #[cfg(test)]
 pub(crate) fn extract_json_str(json: &str, key: &str) -> Option<String> {
-    let val = crate::lsp_json::parse_json(json).ok()?;
+    let val = parse_json(json).ok()?;
     extract_json_str_from_val(&val, key)
 }

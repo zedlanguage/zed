@@ -38,7 +38,12 @@ mod lsp_json;
 mod lsp_json_commands_cov_tests;
 mod lsp_session_rpc;
 mod lsp_workspace;
+mod mcp_lsp_bridge;
+mod mcp_lsp_queries;
+#[cfg(test)]
+mod mcp_lsp_tests;
 pub mod mcp_patch_rpc;
+mod mcp_resources_prompts;
 mod mcp_schemas;
 mod merge_driver;
 mod pkg_commands;
@@ -443,6 +448,7 @@ pub use port_cli::{
     bench_a9_audit_zir_ports, bench_a9_build_export_spec, bench_a9_collect_public_doc_items,
     bench_a9_has_doc_hidden, bench_a9_merge_three_way, bench_lsp_non_comment_reflow_check,
 };
+pub use protocol_commands::serve_mcp_io_with_root;
 #[doc(hidden)]
 pub use repl::bench_repl_session;
 

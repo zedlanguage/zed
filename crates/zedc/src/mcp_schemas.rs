@@ -12,6 +12,13 @@ pub(crate) fn write_mcp_initialize_result(w: &mut JsonWriter) {
     w.begin_field_obj("capabilities");
     w.begin_field_obj("tools");
     w.end_obj();
+    w.begin_field_obj("resources");
+    w.field_bool("subscribe", false);
+    w.field_bool("listChanged", false);
+    w.end_obj();
+    w.begin_field_obj("prompts");
+    w.field_bool("listChanged", false);
+    w.end_obj();
     w.end_obj();
     w.begin_field_obj("serverInfo");
     w.field_str("name", "zedc-mcp");
@@ -50,10 +57,35 @@ fn write_tool_schema(
     w.end_obj();
 }
 
-/// Writes the MCP 2024-11-05 `tools/list` `result` object with full `Tool` schemas.
-pub(crate) fn write_mcp_tools_list_result(w: &mut JsonWriter) {
-    w.begin_field_obj("result");
-    w.begin_field_arr("tools");
+const FILE_OPT_CONTENT: &[(&str, &str, &str)] = &[
+    (
+        "file",
+        "string",
+        "Path or file:// URI to the target .zed file.",
+    ),
+    (
+        "content",
+        "string",
+        "Optional in-memory source text override for unsaved edits.",
+    ),
+];
+
+const FILE_POS_OPT_CONTENT: &[(&str, &str, &str)] = &[
+    (
+        "file",
+        "string",
+        "Path or file:// URI to the target .zed file.",
+    ),
+    ("line", "integer", "0-based LSP line number."),
+    ("character", "integer", "0-based UTF-16 column offset."),
+    (
+        "content",
+        "string",
+        "Optional in-memory source text override for unsaved edits.",
+    ),
+];
+
+fn write_core_tools(w: &mut JsonWriter) {
     write_tool_schema(
         w,
         "dev",
@@ -115,6 +147,200 @@ pub(crate) fn write_mcp_tools_list_result(w: &mut JsonWriter) {
         ],
         &["file", "expect_hash", "edits"],
     );
+    write_tool_schema(
+        w,
+        "skill_prompt",
+        "Return version-pinned Zed authoring prompt or a specific embedded skill topic/section.",
+        &[
+            ("topic", "string", "Optional embedded skill topic id."),
+            ("section", "string", "Optional `##` section heading filter."),
+            (
+                "full",
+                "boolean",
+                "When true (default), return full prompt text.",
+            ),
+        ],
+        &[],
+    );
+}
+
+fn write_lsp_nav_tools(w: &mut JsonWriter) {
+    write_tool_schema(
+        w,
+        "lsp_diagnostics",
+        "Return live parse, resolve, type, effect, and lint diagnostics for a .zed file.",
+        FILE_OPT_CONTENT,
+        &["file"],
+    );
+    write_tool_schema(
+        w,
+        "lsp_hover",
+        "Return resolved symbol type, signature, doc comment, and domain info at a position.",
+        FILE_POS_OPT_CONTENT,
+        &["file", "line", "character"],
+    );
+    write_tool_schema(
+        w,
+        "lsp_definition",
+        "Return go-to-definition location(s) confined to the MCP workspace root.",
+        FILE_POS_OPT_CONTENT,
+        &["file", "line", "character"],
+    );
+    write_tool_schema(
+        w,
+        "lsp_references",
+        "Find all workspace/file references for the symbol at a position.",
+        &[
+            (
+                "file",
+                "string",
+                "Path or file:// URI to the target .zed file.",
+            ),
+            ("line", "integer", "0-based LSP line number."),
+            ("character", "integer", "0-based UTF-16 column offset."),
+            (
+                "include_declaration",
+                "boolean",
+                "Include declaration site (default: true).",
+            ),
+            (
+                "content",
+                "string",
+                "Optional in-memory source text override.",
+            ),
+        ],
+        &["file", "line", "character"],
+    );
+    write_tool_schema(
+        w,
+        "lsp_document_symbols",
+        "Return hierarchical symbol outline (fn, struct, type, interface, method, const).",
+        FILE_OPT_CONTENT,
+        &["file"],
+    );
+    write_tool_schema(
+        w,
+        "lsp_workspace_symbols",
+        "Search symbols across indexed .zed files under the confined workspace root.",
+        &[(
+            "query",
+            "string",
+            "Case-insensitive symbol substring query.",
+        )],
+        &["query"],
+    );
+}
+
+fn write_lsp_edit_tools(w: &mut JsonWriter) {
+    write_tool_schema(
+        w,
+        "lsp_completions",
+        "Return semantic completions with kinds and signatures at a position.",
+        FILE_POS_OPT_CONTENT,
+        &["file", "line", "character"],
+    );
+    write_tool_schema(
+        w,
+        "lsp_inlay_hints",
+        "Return inferred type and parameter inlay hints for a .zed file or line range.",
+        &[
+            (
+                "file",
+                "string",
+                "Path or file:// URI to the target .zed file.",
+            ),
+            (
+                "start_line",
+                "integer",
+                "Optional inclusive 0-based start line.",
+            ),
+            (
+                "end_line",
+                "integer",
+                "Optional inclusive 0-based end line.",
+            ),
+            (
+                "content",
+                "string",
+                "Optional in-memory source text override.",
+            ),
+        ],
+        &["file"],
+    );
+    write_tool_schema(
+        w,
+        "lsp_code_actions",
+        "Return quick-fixes and mechanical repair actions overlapping a position/range.",
+        &[
+            (
+                "file",
+                "string",
+                "Path or file:// URI to the target .zed file.",
+            ),
+            ("line", "integer", "0-based start line."),
+            ("character", "integer", "0-based start character."),
+            ("end_line", "integer", "Optional 0-based end line."),
+            (
+                "end_character",
+                "integer",
+                "Optional 0-based end character.",
+            ),
+            (
+                "content",
+                "string",
+                "Optional in-memory source text override.",
+            ),
+        ],
+        &["file", "line", "character"],
+    );
+}
+
+fn write_lsp_refactor_tools(w: &mut JsonWriter) {
+    write_tool_schema(
+        w,
+        "lsp_rename_preview",
+        "Compute a read-only dry-run rename edit preview without mutating disk.",
+        &[
+            (
+                "file",
+                "string",
+                "Path or file:// URI to the target .zed file.",
+            ),
+            ("line", "integer", "0-based LSP line number."),
+            ("character", "integer", "0-based UTF-16 column offset."),
+            ("new_name", "string", "Replacement Zed identifier."),
+            (
+                "content",
+                "string",
+                "Optional in-memory source text override.",
+            ),
+        ],
+        &["file", "line", "character", "new_name"],
+    );
+    write_tool_schema(
+        w,
+        "lsp_format",
+        "Return canonical CanonFmt(DotAssign) formatted source with packed imports.",
+        FILE_OPT_CONTENT,
+        &["file"],
+    );
+    write_tool_schema(
+        w,
+        "lsp_semantic_tokens",
+        "Return LSP semantic token classification for a .zed file.",
+        FILE_OPT_CONTENT,
+        &["file"],
+    );
+}
+
+/// Writes the MCP 2024-11-05 `tools/list` `result` object with full `Tool` schemas.
+pub(crate) fn write_mcp_tools_list_result(w: &mut JsonWriter) {
+    w.begin_field_obj("result");
+    w.begin_field_arr("tools");
+    write_core_tools(w);
+    write_lsp_nav_tools(w);
+    write_lsp_edit_tools(w);
+    write_lsp_refactor_tools(w);
     w.end_arr();
     w.end_obj();
 }
