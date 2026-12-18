@@ -23,7 +23,7 @@ use crate::sanitize::{
 /// Renders a single diagnostic in plain text against `sources`.
 #[must_use]
 pub fn render_plain(diag: &DiagDoc, sources: &SourceMap) -> String {
-    let mut out = String::new();
+    let mut out = String::with_capacity(256);
     write_doc(
         &mut out,
         diag,
@@ -42,7 +42,7 @@ pub fn render_plain_batch(diags: &[DiagDoc], sources: &SourceMap) -> String {
 /// Renders a single diagnostic with ANSI terminal colors against `sources`.
 #[must_use]
 pub fn render_ansi(diag: &DiagDoc, sources: &SourceMap) -> String {
-    let mut out = String::new();
+    let mut out = String::with_capacity(256);
     write_doc(
         &mut out,
         diag,
@@ -109,7 +109,7 @@ pub fn render(diag: &DiagDoc, file_name: &str, source: &str) -> String {
 
 fn render_batch_with_style(diags: &[DiagDoc], sources: &SourceMap, style: RenderStyle) -> String {
     let palette = Palette::for_style(style);
-    let mut out = String::with_capacity(diags.len().saturating_mul(160));
+    let mut out = String::with_capacity(diags.len().saturating_mul(320));
     for (idx, diag) in diags.iter().enumerate() {
         if idx > 0 {
             out.push('\n');
@@ -385,18 +385,28 @@ fn write_window_with_underlines(
             LabelStyle::Secondary => ('-', p.secondary),
         };
         let _ = write!(out, "{:>gw$} {}|{} ", "", p.gutter, p.reset, gw = gutter_w);
-        for _ in 0..pad {
-            out.push(' ');
-        }
+        push_repeat_ascii(out, b' ', pad);
         out.push_str(color);
-        for _ in 0..width {
-            out.push(marker);
-        }
+        push_repeat_ascii(out, marker as u8, width);
         if span.show_msg && !r.label.message.is_empty() {
             out.push(' ');
             push_sanitized_inline(out, &r.label.message);
         }
         out.push_str(p.reset);
         out.push('\n');
+    }
+}
+
+#[inline]
+fn push_repeat_ascii(out: &mut String, byte: u8, mut count: usize) {
+    let chunk = [byte; 64];
+    if let Ok(chunk_str) = std::str::from_utf8(&chunk) {
+        while count >= chunk.len() {
+            out.push_str(chunk_str);
+            count -= chunk.len();
+        }
+        if count > 0 {
+            out.push_str(&chunk_str[..count]);
+        }
     }
 }

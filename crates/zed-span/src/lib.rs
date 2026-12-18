@@ -66,6 +66,7 @@ impl Span {
     /// If `end < start`, the end is clamped to `start` so every span has a
     /// non-negative length.
     #[must_use]
+    #[inline]
     pub const fn new(file: FileId, start: BytePos, end: BytePos) -> Self {
         let clamped_end = if end.0 < start.0 { start } else { end };
         Self {
@@ -106,6 +107,7 @@ impl Span {
     /// Returns the smallest span covering both `self` and `other` when they
     /// belong to the same file, or `self` if their files differ.
     #[must_use]
+    #[inline]
     pub const fn merge(self, other: Self) -> Self {
         if self.file.0 != other.file.0 {
             return self;

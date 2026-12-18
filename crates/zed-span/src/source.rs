@@ -57,6 +57,7 @@ impl SourceFile {
 
     /// Resolves a byte offset in this file to a one-based UTF-8 scalar [`LineCol`].
     #[must_use]
+    #[inline]
     pub fn line_col(&self, pos: BytePos) -> LineCol {
         self.lines.line_col(pos)
     }
@@ -64,6 +65,7 @@ impl SourceFile {
     /// Returns the text of a one-based line number (excluding trailing `\r`/`\n`),
     /// or `None` if out of range. `O(1)` lookup.
     #[must_use]
+    #[inline]
     pub fn line_text(&self, line: u32) -> Option<&str> {
         let (start, end) = self.lines.line_byte_range(&self.text, line)?;
         self.text.get(start..end)
@@ -73,6 +75,7 @@ impl SourceFile {
     /// `span` belongs to another file, exceeds file bounds, or splits a UTF-8
     /// scalar. Never panics.
     #[must_use]
+    #[inline]
     pub fn slice(&self, span: Span) -> Option<&str> {
         if span.file != self.id {
             return None;
@@ -185,6 +188,7 @@ impl SourceMap {
     /// Looks up a file by [`FileId`] in `O(1)`. Returns `None` for
     /// [`FileId::SYNTHETIC`] or unknown identifiers.
     #[must_use]
+    #[inline]
     pub fn get(&self, id: FileId) -> Option<&SourceFile> {
         if id.is_synthetic() {
             return None;
@@ -212,6 +216,7 @@ impl SourceMap {
 
     /// Resolves `(file, pos)` to a one-based UTF-8 scalar [`LineCol`] in `O(1)`.
     #[must_use]
+    #[inline]
     pub fn line_col(&self, file: FileId, pos: BytePos) -> Option<LineCol> {
         Some(self.get(file)?.line_col(pos))
     }

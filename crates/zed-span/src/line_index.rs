@@ -45,9 +45,6 @@ pub(crate) const fn is_valid_source_len(len: usize) -> bool {
 /// Log2 of the coarse block stride in bytes (`1 << 7 = 128` bytes per block).
 const BLOCK_SHIFT: u32 = 7;
 
-/// Bitmask for detecting block boundaries (`idx & BLOCK_MASK == 0`).
-const BLOCK_MASK: usize = (1 << BLOCK_SHIFT) - 1;
-
 /// Normalizes `\r\n` and standalone `\r` line endings to `\n`.
 ///
 /// Fast path: borrows `text` with zero allocation and zero copying whenever no
@@ -151,26 +148,39 @@ impl LineIndex {
         let clamped_len = clamp_source_len(source, MAX_SOURCE_LEN);
         let text_len = u32::try_from(clamped_len).unwrap_or(u32::MAX - 1);
         let num_blocks = ((text_len >> BLOCK_SHIFT) as usize) + 1;
-        let mut line_starts = vec![0u32];
+        let est_lines = (clamped_len >> 5).max(16);
+        let mut line_starts = Vec::with_capacity(est_lines);
+        line_starts.push(0u32);
         let mut line_blocks = Vec::with_capacity(num_blocks);
         let mut cont_bytes = Vec::new();
         let bytes = &source.as_bytes()[..clamped_len];
 
-        for (idx, &byte) in bytes.iter().enumerate() {
-            // Invariant: before inspecting `bytes[idx]`, `line_starts` contains
-            // every line start `<= idx` and nothing `> idx`.
-            if (idx & BLOCK_MASK) == 0 {
-                let cur_line = u32::try_from(line_starts.len() - 1).unwrap_or(u32::MAX);
-                line_blocks.push(cur_line);
-            }
-            if byte == b'\n' || (byte == b'\r' && bytes.get(idx + 1) != Some(&b'\n')) {
-                if let Ok(next) = u32::try_from(idx + 1) {
-                    line_starts.push(next);
+        for (block_idx, chunk) in bytes.chunks(1 << BLOCK_SHIFT).enumerate() {
+            let cur_line = u32::try_from(line_starts.len() - 1).unwrap_or(u32::MAX);
+            line_blocks.push(cur_line);
+            let base = block_idx << BLOCK_SHIFT;
+            if chunk.is_ascii() {
+                for (off, &byte) in chunk.iter().enumerate() {
+                    if (byte == b'\n'
+                        || (byte == b'\r' && bytes.get(base + off + 1) != Some(&b'\n')))
+                        && let Ok(next) = u32::try_from(base + off + 1)
+                    {
+                        line_starts.push(next);
+                    }
                 }
-            } else if (byte & 0xC0) == 0x80
-                && let Ok(pos) = u32::try_from(idx)
-            {
-                cont_bytes.push(pos);
+            } else {
+                for (off, &byte) in chunk.iter().enumerate() {
+                    let idx = base + off;
+                    if byte == b'\n' || (byte == b'\r' && bytes.get(idx + 1) != Some(&b'\n')) {
+                        if let Ok(next) = u32::try_from(idx + 1) {
+                            line_starts.push(next);
+                        }
+                    } else if (byte & 0xC0) == 0x80
+                        && let Ok(pos) = u32::try_from(idx)
+                    {
+                        cont_bytes.push(pos);
+                    }
+                }
             }
         }
         // Cover empty files (`text_len == 0`) and files whose length is a multiple of 128.
@@ -235,6 +245,7 @@ impl LineIndex {
     ///    bytes, so both block-bounded `partition_point` slices have length
     ///    `<= 129`, guaranteeing `<= 8` comparisons per lookup for any file size.
     #[must_use]
+    #[inline]
     pub fn line_col(&self, offset: BytePos) -> LineCol {
         let mut clamped = offset.0.min(self.text_len);
         let cont_before_clamped = if self.cont_bytes.is_empty() {
@@ -281,6 +292,7 @@ impl LineIndex {
 
     /// Resolves a byte offset into a one-based line and raw byte column in worst-case `O(1)`.
     #[must_use]
+    #[inline]
     pub fn line_col_byte(&self, offset: BytePos) -> LineCol {
         let clamped = offset.0.min(self.text_len);
         let line_idx = self.line_index_of(clamped);
@@ -301,7 +313,17 @@ impl LineIndex {
             .map_or(self.line_starts.len(), |&v| {
                 (v as usize + 1).min(self.line_starts.len())
             });
+        if hi <= lo + 1 {
+            return lo;
+        }
         let window = &self.line_starts[lo..hi];
+        if window.len() <= 8 {
+            let mut i = 1usize;
+            while i < window.len() && window[i] <= clamped {
+                i += 1;
+            }
+            return lo + i - 1;
+        }
         lo + window
             .partition_point(|&start| start <= clamped)
             .saturating_sub(1)
@@ -323,6 +345,7 @@ impl LineIndex {
     /// Returns the byte range `(start, end)` (excluding trailing `\n`, `\r\n`,
     /// or bare `\r`) for a one-based line number, or `None` if out of range.
     #[must_use]
+    #[inline]
     pub fn line_byte_range(&self, source: &str, line: u32) -> Option<(usize, usize)> {
         let idx = usize::try_from(line.checked_sub(1)?).ok()?;
         let start = usize::try_from(*self.line_starts.get(idx)?).ok()?;

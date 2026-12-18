@@ -223,19 +223,22 @@ impl PmuSession {
         Self {}
     }
 
-    /// Enables all opened counters without heap allocation.
+    /// Resets and enables all opened counters without heap allocation or
+    /// reopening `perf_event_open(2)` file descriptors across repetitions.
     #[cfg(target_os = "linux")]
+    #[inline]
     pub(crate) fn enable(&mut self) -> bool {
         self.self_counter.as_mut().is_some_and(|self_c| {
-            retry_eintr(|| self_c.enable()).is_ok()
-                && self
-                    .sibling_counters
-                    .iter_mut()
-                    .all(|c| retry_eintr(|| c.enable()).is_ok())
+            retry_eintr(|| self_c.reset()).is_ok()
+                && retry_eintr(|| self_c.enable()).is_ok()
+                && self.sibling_counters.iter_mut().all(|c| {
+                    retry_eintr(|| c.reset()).is_ok() && retry_eintr(|| c.enable()).is_ok()
+                })
         })
     }
 
     #[cfg(not(target_os = "linux"))]
+    #[inline]
     pub(crate) fn enable(&mut self) -> bool {
         false
     }

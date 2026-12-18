@@ -271,11 +271,13 @@ fn best_sample_shared_mode<I, R>(
     if reps >= 2 {
         black_box(run(black_box(input)));
     }
+    let mut pmu = PmuSession::open(include_process_threads);
     let mut best = BestSamples::default();
     for _ in 0..reps {
-        let sample = measure_once_with(input, run, include_process_threads);
+        let sample = measure_once_with_session(input, run, &mut pmu);
         accumulate_sample(&mut best, sample);
     }
+    drop(pmu);
     best
 }
 
@@ -289,21 +291,23 @@ pub(crate) fn best_sample_fresh<I, R>(
         let warmup = setup(size);
         black_box(run(black_box(warmup)));
     }
+    let mut pmu = PmuSession::open(false);
     let mut best = BestSamples::default();
     for _ in 0..reps {
         let input = setup(size);
-        let sample = measure_once_with(input, run, false);
+        let sample = measure_once_with_session(input, run, &mut pmu);
         accumulate_sample(&mut best, sample);
     }
+    drop(pmu);
     best
 }
 
-fn measure_once_with<I, R>(
+#[inline]
+fn measure_once_with_session<I, R>(
     input: I,
     run: &mut impl FnMut(I) -> R,
-    include_process_threads: bool,
+    pmu: &mut PmuSession,
 ) -> RawSample {
-    let mut pmu = PmuSession::open(include_process_threads);
     let enabled = pmu.enable();
     let b0 = allocated_bytes();
     let t0 = Instant::now();
@@ -312,10 +316,9 @@ fn measure_once_with<I, R>(
     let b1 = allocated_bytes();
     let instrs = enabled.then(|| pmu.stop_and_read()).flatten();
     let bytes = byte_delta(b0, b1);
-    // Drop `out` and PMU counters AFTER stopping PMU, wall clock, and byte
-    // counters so O(n) destructors never contaminate O(log n) updates (`C1-10`).
+    // Drop `out` AFTER stopping PMU, wall clock, and byte counters so O(n)
+    // destructors never contaminate O(log n) updates (`C1-10`).
     drop(out);
-    drop(pmu);
 
     RawSample {
         instrs,

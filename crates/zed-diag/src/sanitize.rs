@@ -90,6 +90,7 @@ pub(crate) fn write_escaped_char(out: &mut String, ch: char) -> usize {
 
 /// Appends `text` to `out` with all terminal-unsafe characters escaped and tabs
 /// expanded to 4 spaces. Uses a zero-overhead fast path for clean printable ASCII.
+#[inline]
 pub(crate) fn push_sanitized_inline(out: &mut String, text: &str) {
     if text.bytes().all(|b| (0x20..=0x7E).contains(&b)) {
         out.push_str(text);
@@ -175,15 +176,21 @@ pub(crate) fn build_source_window(raw_line: &str, focus_byte: usize) -> Sanitize
         col += ELISION_MARKER.len();
     }
 
-    let mut byte_to_col = vec![0usize; slice.len() + 1];
-    for (idx, ch) in slice.char_indices() {
-        let ch_len = ch.len_utf8();
-        for slot in &mut byte_to_col[idx..idx + ch_len] {
-            *slot = col;
+    let byte_to_col = if slice.bytes().all(|b| (0x20..=0x7E).contains(&b)) {
+        rendered.push_str(slice);
+        (col..=col + slice.len()).collect()
+    } else {
+        let mut map = vec![0usize; slice.len() + 1];
+        for (idx, ch) in slice.char_indices() {
+            let ch_len = ch.len_utf8();
+            for slot in &mut map[idx..idx + ch_len] {
+                *slot = col;
+            }
+            col += write_escaped_char(&mut rendered, ch);
         }
-        col += write_escaped_char(&mut rendered, ch);
-    }
-    byte_to_col[slice.len()] = col;
+        map[slice.len()] = col;
+        map
+    };
 
     if elide_right {
         rendered.push_str(ELISION_MARKER);

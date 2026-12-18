@@ -19,7 +19,7 @@ pub fn render_json(diag: &DiagDoc, sources: &SourceMap) -> String {
 /// Renders a slice of [`DiagDoc`]s as a deterministic JSON array.
 #[must_use]
 pub fn render_json_batch(diags: &[DiagDoc], sources: &SourceMap) -> String {
-    let mut out = String::with_capacity(diags.len().saturating_mul(256) + 2);
+    let mut out = String::with_capacity(diags.len().saturating_mul(420) + 2);
     out.push('[');
     for (idx, diag) in diags.iter().enumerate() {
         if idx > 0 {
@@ -133,44 +133,78 @@ fn write_edit_json(out: &mut String, edit: &TextEdit, sources: &SourceMap) {
     out.push('}');
 }
 
+#[inline]
+fn push_u32(out: &mut String, mut n: u32) {
+    let mut buf = [0u8; 10];
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    if let Ok(s) = std::str::from_utf8(&buf[i..]) {
+        out.push_str(s);
+    }
+}
+
+#[inline]
 fn write_span_fields(out: &mut String, span: Span, sources: &SourceMap) {
-    let _ = write!(
-        out,
-        "\"file_id\":{},\"start\":{},\"end\":{}",
-        span.file.0, span.start.0, span.end.0
-    );
+    out.push_str("\"file_id\":");
+    push_u32(out, span.file.0);
+    out.push_str(",\"start\":");
+    push_u32(out, span.start.0);
+    out.push_str(",\"end\":");
+    push_u32(out, span.end.0);
     if let Some(file) = sources.get(span.file) {
         let start_lc = file.line_col(span.start);
         let end_lc = file.line_col(span.end);
         out.push_str(",\"file\":");
         write_json_str(out, file.name());
-        let _ = write!(
-            out,
-            ",\"start_line\":{},\"start_col\":{},\"end_line\":{},\"end_col\":{}",
-            start_lc.line, start_lc.col, end_lc.line, end_lc.col
-        );
+        out.push_str(",\"start_line\":");
+        push_u32(out, start_lc.line);
+        out.push_str(",\"start_col\":");
+        push_u32(out, start_lc.col);
+        out.push_str(",\"end_line\":");
+        push_u32(out, end_lc.line);
+        out.push_str(",\"end_col\":");
+        push_u32(out, end_lc.col);
     } else {
         out.push_str(",\"file\":null,\"start_line\":null,\"start_col\":null,\"end_line\":null,\"end_col\":null");
     }
 }
 
 /// Escapes and quotes `text` as a valid RFC 8259 JSON string literal.
+#[inline]
 pub(crate) fn write_json_str(out: &mut String, text: &str) {
     out.push('"');
-    for ch in text.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\u{08}' => out.push_str("\\b"),
-            '\u{0C}' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
+    let bytes = text.as_bytes();
+    let mut seg_start = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        if b >= 0x20 && b != b'"' && b != b'\\' {
+            continue;
         }
+        if i > seg_start {
+            out.push_str(&text[seg_start..i]);
+        }
+        match b {
+            b'"' => out.push_str("\\\""),
+            b'\\' => out.push_str("\\\\"),
+            0x08 => out.push_str("\\b"),
+            0x0C => out.push_str("\\f"),
+            b'\n' => out.push_str("\\n"),
+            b'\r' => out.push_str("\\r"),
+            b'\t' => out.push_str("\\t"),
+            c => {
+                let _ = write!(out, "\\u{:04x}", u32::from(c));
+            }
+        }
+        seg_start = i + 1;
+    }
+    if seg_start < bytes.len() {
+        out.push_str(&text[seg_start..]);
     }
     out.push('"');
 }

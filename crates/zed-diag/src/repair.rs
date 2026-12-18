@@ -234,31 +234,30 @@ impl RepairOption {
     /// Validates all edits against `source` (in `file`) and produces the patched
     /// source text in `O(n + e log e)` without mutating `source`.
     pub fn apply(&self, source: &str, file: FileId) -> Result<String, DiagError> {
-        let mut ordered: Vec<&TextEdit> = self.edits.iter().collect();
-        ordered.sort_by_key(|e| (e.span.start, e.span.end));
-
-        let mut prev: Option<Span> = None;
-        for edit in &ordered {
-            if edit.span.file != file {
-                return Err(DiagError::FileMismatch {
-                    expected: file,
-                    found: edit.span.file,
-                });
-            }
+        if let [edit] = self.edits.as_slice() {
+            validate_single_edit(edit, source, file)?;
             let start = edit.span.start.as_usize();
             let end = edit.span.end.as_usize();
-            if start > end {
-                return Err(DiagError::InvertedSpan { span: edit.span });
-            }
-            if end > source.len() {
-                return Err(DiagError::OutOfBounds {
-                    span: edit.span,
-                    len: source.len(),
-                });
-            }
-            if !source.is_char_boundary(start) || !source.is_char_boundary(end) {
-                return Err(DiagError::InvalidCharBoundary { span: edit.span });
-            }
+            let cap = source
+                .len()
+                .saturating_sub(end - start)
+                .saturating_add(edit.replacement.len());
+            let mut out = String::with_capacity(cap);
+            out.push_str(&source[..start]);
+            out.push_str(&edit.replacement);
+            out.push_str(&source[end..]);
+            return Ok(out);
+        }
+        let mut ordered: Vec<&TextEdit> = self.edits.iter().collect();
+        if !ordered.is_sorted_by_key(|e| (e.span.start, e.span.end)) {
+            ordered.sort_by_key(|e| (e.span.start, e.span.end));
+        }
+
+        let mut prev: Option<Span> = None;
+        let mut delta_add = 0usize;
+        let mut delta_sub = 0usize;
+        for edit in &ordered {
+            validate_single_edit(edit, source, file)?;
             if let Some(prev_span) = prev
                 && edit.span.start < prev_span.end
             {
@@ -267,10 +266,16 @@ impl RepairOption {
                     second: edit.span,
                 });
             }
+            delta_add = delta_add.saturating_add(edit.replacement.len());
+            delta_sub = delta_sub.saturating_add(edit.span.len() as usize);
             prev = Some(edit.span);
         }
 
-        let mut out = String::with_capacity(source.len());
+        let cap = source
+            .len()
+            .saturating_sub(delta_sub)
+            .saturating_add(delta_add);
+        let mut out = String::with_capacity(cap);
         let mut cursor = 0usize;
         for edit in ordered {
             let start = edit.span.start.as_usize();
@@ -292,4 +297,29 @@ impl From<Repair> for RepairOption {
     fn from(r: Repair) -> Self {
         Self::single(r.span, r.replacement, r.description)
     }
+}
+
+#[inline]
+fn validate_single_edit(edit: &TextEdit, source: &str, file: FileId) -> Result<(), DiagError> {
+    if edit.span.file != file {
+        return Err(DiagError::FileMismatch {
+            expected: file,
+            found: edit.span.file,
+        });
+    }
+    let start = edit.span.start.as_usize();
+    let end = edit.span.end.as_usize();
+    if start > end {
+        return Err(DiagError::InvertedSpan { span: edit.span });
+    }
+    if end > source.len() {
+        return Err(DiagError::OutOfBounds {
+            span: edit.span,
+            len: source.len(),
+        });
+    }
+    if !source.is_char_boundary(start) || !source.is_char_boundary(end) {
+        return Err(DiagError::InvalidCharBoundary { span: edit.span });
+    }
+    Ok(())
 }

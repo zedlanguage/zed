@@ -116,7 +116,7 @@ impl DiagnosticFixPlan {
     /// Renders a concise plain-text fix plan for CLI users and agents.
     #[must_use]
     pub fn render_plain(&self, sources: &SourceMap) -> String {
-        let mut out = String::new();
+        let mut out = String::with_capacity(self.entries.len().saturating_mul(160) + 96);
         let _ = writeln!(
             out,
             "fix-plan (max-safety: {}): {} eligible, {} skipped, {} diagnostics without repairs",

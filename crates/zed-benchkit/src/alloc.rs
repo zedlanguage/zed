@@ -8,6 +8,7 @@ static ALLOCATED_BYTES: AtomicU64 = AtomicU64::new(0);
 
 /// Returns cumulative bytes allocated via [`CountingAllocator`] since process start.
 #[must_use]
+#[inline]
 pub fn allocated_bytes() -> u64 {
     ALLOCATED_BYTES.load(Ordering::Relaxed)
 }
