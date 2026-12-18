@@ -170,16 +170,12 @@ pub(super) fn scan_pe_coff(
         scan_pe_tls_directory(bytes, opt_off, opt_sz, member, out)?;
     }
     let strtab_off = if sym_off != 0 {
-        Some(
-            nsyms
-                .checked_mul(18)
-                .and_then(|n| sym_off.checked_add(n))
-                .ok_or_else(|| {
-                    FfiCallError::StaticCtorAuditError(
-                        "PE/COFF string table offset overflow".to_owned(),
-                    )
-                })?,
-        )
+        Some(checked_table_off(
+            sym_off,
+            nsyms,
+            18,
+            "PE/COFF string table offset overflow",
+        )?)
     } else {
         None
     };

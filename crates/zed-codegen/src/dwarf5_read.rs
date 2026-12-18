@@ -1,6 +1,8 @@
 //! DWARF Version 5 `.debug_line` inspection for relocatable ELF `.o` files and
 //! linked executables.
 
+#![forbid(unsafe_code)]
+
 use gimli::{LittleEndian, SectionId as GimliSection};
 use object::{
     Object, ObjectKind, ObjectSection, ObjectSymbol, RelocationTarget, SectionIndex, SectionKind,

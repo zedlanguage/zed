@@ -34,9 +34,9 @@ pub enum BinaryFormat {
 /// Specific category of static constructor/destructor hook found in a native binary.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum CtorHookKind {
-    /// ELF static constructor/destructor section (`.init_array`, `.preinit_array`, `.ctors`, `.fini_array`, `.dtors`).
+    /// ELF static ctor/dtor section (`.init_array`, `.preinit_array`, `.ctors`, `.fini_array`, `.dtors`).
     ElfSection,
-    /// ELF `PT_DYNAMIC` / `SHT_DYNAMIC` entry (`DT_INIT`, `DT_FINI`, `DT_INIT_ARRAY`, `DT_FINI_ARRAY`, `DT_PREINIT_ARRAY`).
+    /// ELF `PT_DYNAMIC`/`SHT_DYNAMIC` entry (`DT_INIT`, `DT_FINI`, `DT_*_ARRAY`).
     ElfDynamicTag,
     /// Mach-O 64 `__mod_init_func` / `__mod_term_func` section or init/term section type.
     MachOSection,

@@ -192,7 +192,8 @@ fn emit_plain_struct_asserts(
     for (fname, foff) in placed {
         let _ = writeln!(
             out,
-            "{kw}(offsetof(struct {struct_name}, {fname}) == {foff}, \"offsetof(struct {struct_name}, {fname}) mismatch\");"
+            "{kw}(offsetof(struct {struct_name}, {fname}) == {foff}, \
+            \"offsetof(struct {struct_name}, {fname}) mismatch\");"
         );
     }
     Ok(())

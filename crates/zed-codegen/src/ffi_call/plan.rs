@@ -251,13 +251,19 @@ fn validate_owned_handle_return(
         (false, false) => {
             return Err(FfiCallError::InvalidOwnedHandlePolicy {
                 symbol: symbol.to_owned(),
-                reason: "owned handle return must specify either `release(...)` or non-empty `mustConsume(by: [...])`",
+                reason: concat!(
+                    "owned handle return must specify either `release(...)` ",
+                    "or non-empty `mustConsume(by: [...])`",
+                ),
             });
         }
         (true, false) if on_abort.is_some() => {
             return Err(FfiCallError::InvalidOwnedHandlePolicy {
                 symbol: symbol.to_owned(),
-                reason: "`onAbort(...)` requires `mustConsume(by: [...])` and cannot combine with `release(...)`",
+                reason: concat!(
+                    "`onAbort(...)` requires `mustConsume(by: [...])` ",
+                    "and cannot combine with `release(...)`",
+                ),
             });
         }
         _ => {}

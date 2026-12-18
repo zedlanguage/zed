@@ -2,6 +2,8 @@
 //! `.debug_line`, `.debug_str`, `.debug_line_str`) and programmatic ELF/DWARF5
 //! line-table inspection (`R1-08b` `dwarf5`).
 
+#![forbid(unsafe_code)]
+
 pub(crate) mod frame;
 
 use cranelift_codegen::isa::unwind::systemv::UnwindInfo as SysVUnwindInfo;

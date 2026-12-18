@@ -231,12 +231,15 @@ fn emit_utf8_check(
     if is_struct {
         let _ = writeln!(
             out,
-            "{ind}if (({expr}.len > 0U && {expr}.ptr == NULL) || ({expr}.ptr != NULL && {expr}.ptr[{expr}.len] != '\\0') || ({expr}.len > 0U && !{pfx}__valid_utf8((const uint8_t *){expr}.ptr, {expr}.len))) {{"
+            "{ind}if (({expr}.len > 0U && {expr}.ptr == NULL) \
+             || ({expr}.ptr != NULL && {expr}.ptr[{expr}.len] != '\\0') \
+             || ({expr}.len > 0U && !{pfx}__valid_utf8((const uint8_t *){expr}.ptr, {expr}.len))) {{"
         );
     } else {
         let _ = writeln!(
             out,
-            "{ind}if ({expr} == NULL || !{pfx}__valid_utf8((const uint8_t *){expr}, strlen((const char *){expr}))) {{"
+            "{ind}if ({expr} == NULL || !{pfx}__valid_utf8((const uint8_t *){expr}, \
+             strlen((const char *){expr}))) {{"
         );
     }
     emit_fail_return(out, sym, p1, needs_fenv, &format!("{ind}    "));
@@ -307,7 +310,8 @@ fn emit_ascending_check(
         );
         let _ = writeln!(
             out,
-            "{ind}    if (zed_k.ptr == NULL || zed_k.ptr[zed_k.len] != '\0' || !{pfx}__valid_utf8((const uint8_t *)zed_k.ptr, zed_k.len)) {{"
+            "{ind}    if (zed_k.ptr == NULL || zed_k.ptr[zed_k.len] != '\\0' \
+             || !{pfx}__valid_utf8((const uint8_t *)zed_k.ptr, zed_k.len)) {{"
         );
         emit_fail_return(out, sym, p1, needs_fenv, &format!("{ind}        "));
         let _ = writeln!(out, "{ind}    }}");
@@ -405,7 +409,8 @@ fn emit_dlpack_check(
     }
     if aligned > 1 {
         parts.push(format!(
-            "({expr}->dl_tensor.data != NULL && ((((uintptr_t){expr}->dl_tensor.data + (uintptr_t){expr}->dl_tensor.byte_offset) % {aligned}U) != 0U))"
+            "({expr}->dl_tensor.data != NULL && ((((uintptr_t){expr}->dl_tensor.data \
+             + (uintptr_t){expr}->dl_tensor.byte_offset) % {aligned}U) != 0U))"
         ));
     }
     let _ = writeln!(out, "{ind}if ({}) {{", parts.join(" || "));

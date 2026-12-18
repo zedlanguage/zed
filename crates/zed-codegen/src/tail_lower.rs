@@ -1,6 +1,8 @@
 //! Cranelift SSA loop-header setup, lazy merge blocks, loop-carried borrowed
 //! parameter ownership tracking, and tail-call dispatch (`R2-04` `tail-codegen`).
 
+#![forbid(unsafe_code)]
+
 #[cfg(test)]
 pub(crate) use self::tail_return_call::find_drop_pos;
 #[path = "tail_return_call.rs"]
@@ -138,7 +140,7 @@ fn build_mask_only_tail_state(
 /// borrowed-parameter ownership flags from optional `tail_borrow_mask`.
 #[expect(
     clippy::too_many_arguments,
-    reason = "tail header setup coordinates builder, opt plan, params, val_map, tail plan, borrowed meta, borrow mask, and stack guard"
+    reason = "tail header setup coordinates builder, opt, params, val_map, slots, and mask"
 )]
 pub(crate) fn enter_tail_loop_header(
     builder: &mut FunctionBuilder<'_>,
@@ -189,7 +191,6 @@ pub(crate) fn enter_tail_loop_header(
         header_reprs.push(ValRepr::UnboxedBool);
         init_vals.push(SsaVal::Bool(flag));
     }
-
     let _ = crate::ssa_o15b_fast::hoist_self_tail_flat_headers(
         builder,
         (zir, opt, body_rid),
@@ -201,7 +202,6 @@ pub(crate) fn enter_tail_loop_header(
     append_merge_params(builder, header_blk, &header_reprs);
     jump_with_results(builder, header_blk, &init_vals, &header_reprs);
     builder.switch_to_block(header_blk);
-
     let carried = unpack_block_results(builder, header_blk, &header_reprs)?;
     for (&pidx, &val) in carried_indices.iter().zip(carried.iter()) {
         val_map.insert(param_vids[pidx], val);

@@ -13,6 +13,8 @@
 //!    arms, while strictly excluding `ElseHandle.body` and non-drop exit
 //!    continuations) in strict `O(|nodes_in_func|)` time.
 
+#![forbid(unsafe_code)]
+
 #[path = "tail_borrow.rs"]
 pub(crate) mod tail_borrow;
 #[path = "tree_shake_cg.rs"]

@@ -258,7 +258,7 @@ fn unix_archive_and_path_audit_and_malformed_fail_closed() {
 
 #[test]
 fn covers_elf_be_phdr_dynamic_tags_and_ar_error_paths() {
-    // Big-endian ELF64 with PT_DYNAMIC (no SHT_DYNAMIC) covering DT_FINI/INIT_ARRAY/FINI_ARRAY + shstrndx OOB.
+    // Big-endian ELF64 PT_DYNAMIC (no SHT_DYNAMIC): DT_FINI/INIT_ARRAY/FINI_ARRAY + OOB.
     let mut elf_be = vec![0u8; 64];
     elf_be[0..4].copy_from_slice(b"\x7fELF");
     elf_be[4] = 2;
@@ -464,4 +464,34 @@ fn catches_pe_term_tls_macho_dirty_fat_and_bsd_ar_names() {
     let mut ovf = synth_elf64(&[(".text", 1, &[0xC3])], &[]);
     ovf[40..48].copy_from_slice(&(u64::MAX - 8).to_le_bytes());
     assert!(audit_ffi_library_bytes("ovf.so", &ovf, &CtorAuditPolicy::strict()).is_err());
+}
+
+#[test]
+fn ctor_audit_formats_invalid_magic_pe_strtab_overflow_and_bad_phdr() {
+    let mut findings = Vec::new();
+    assert!(super::formats::scan_macho64(&[0u8; 32], None, &mut findings).is_err());
+    let mut pe = vec![0u8; 64];
+    pe[0..2].copy_from_slice(&0x8664u16.to_le_bytes());
+    pe[8..12].copy_from_slice(&1u32.to_le_bytes());
+    pe[12..16].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert!(super::formats::scan_pe_coff(&pe, None, &mut findings).is_ok());
+    assert!(
+        super::formats::scan_elf64_phdrs(&[0u8; 64], 0, 16, 1, true, &[], None, &mut findings)
+            .is_err()
+    );
+    assert!(
+        super::formats::scan_elf64_phdrs(&[0u8; 64], 32, 56, 1, true, &[], None, &mut findings)
+            .is_err()
+    );
+    let mut bad_dyn = vec![0u8; 64];
+    bad_dyn[0..4].copy_from_slice(&2u32.to_le_bytes());
+    bad_dyn[8..16].copy_from_slice(&128u64.to_le_bytes());
+    bad_dyn[32..40].copy_from_slice(&32u64.to_le_bytes());
+    assert!(
+        super::formats::scan_elf64_phdrs(&bad_dyn, 0, 56, 1, true, &[], None, &mut findings)
+            .is_err()
+    );
+    assert!(
+        super::formats::scan_macho_fat(&[0xCA, 0xFE, 0xBA, 0xBE], None, &mut findings).is_err()
+    );
 }

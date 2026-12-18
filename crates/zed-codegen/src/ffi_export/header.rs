@@ -73,21 +73,25 @@ fn emit_header_prologue(out: &mut String, pfx: &str, upper: &str, manifest: &Exp
         AbiStandard::C11 => {
             let _ = writeln!(
                 out,
-                "#define {upper}_LAYOUT(T, sz, al) _Static_assert(sizeof(T) == (sz) && _Alignof(T) == (al), \"layout mismatch\")"
+                "#define {upper}_LAYOUT(T, sz, al) _Static_assert(\
+                sizeof(T) == (sz) && _Alignof(T) == (al), \"layout mismatch\")"
             );
             let _ = writeln!(
                 out,
-                "#define {upper}_FIELD(T, f, off) _Static_assert(offsetof(T, f) == (off), \"field offset mismatch\")"
+                "#define {upper}_FIELD(T, f, off) _Static_assert(\
+                offsetof(T, f) == (off), \"field offset mismatch\")"
             );
         }
         AbiStandard::Cpp11 => {
             let _ = writeln!(
                 out,
-                "#define {upper}_LAYOUT(T, sz, al) static_assert(sizeof(T) == (sz) && alignof(T) == (al), \"layout mismatch\")"
+                "#define {upper}_LAYOUT(T, sz, al) static_assert(\
+                sizeof(T) == (sz) && alignof(T) == (al), \"layout mismatch\")"
             );
             let _ = writeln!(
                 out,
-                "#define {upper}_FIELD(T, f, off) static_assert(offsetof(T, f) == (off), \"field offset mismatch\")"
+                "#define {upper}_FIELD(T, f, off) static_assert(\
+                offsetof(T, f) == (off), \"field offset mismatch\")"
             );
         }
     }
@@ -420,7 +424,8 @@ pub fn emit_abi_dump_json(
         let fields_json = format_json_fields(layout, escape_json);
         let _ = writeln!(
             out,
-            "    {{\"name\": \"{}\", \"size\": {}, \"align\": {}, \"padding_gaps\": {}, \"fields\": {}, \"digest\": \"{}\"}}{comma}",
+            "    {{\"name\": \"{}\", \"size\": {}, \"align\": {}, \
+            \"padding_gaps\": {}, \"fields\": {}, \"digest\": \"{}\"}}{comma}",
             escape_json(&t.canonical_name),
             t.size,
             t.align,
@@ -440,7 +445,9 @@ pub fn emit_abi_dump_json(
         let ret_ty = emit_c_declarator(arena, f.spec.ret_c_ty, "", manifest.standard);
         let _ = writeln!(
             out,
-            "    {{\"c_symbol\": \"{}\", \"zed_name\": \"{}\", \"ret_c\": \"{}\", \"fp_isolation\": \"{}\", \"boundary_checks\": {}, \"needs_arena\": {}, \"needs_dlpack\": {}, \"call_digest\": \"{}\"}}{comma}",
+            "    {{\"c_symbol\": \"{}\", \"zed_name\": \"{}\", \"ret_c\": \"{}\", \
+            \"fp_isolation\": \"{}\", \"boundary_checks\": {}, \"needs_arena\": {}, \
+            \"needs_dlpack\": {}, \"call_digest\": \"{}\"}}{comma}",
             escape_json(&f.spec.c_symbol),
             escape_json(&f.spec.zed_name),
             escape_json(&ret_ty),

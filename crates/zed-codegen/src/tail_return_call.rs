@@ -151,15 +151,14 @@ pub(crate) fn compute_transfer_owned_flag<M: Module>(
     if !value_needs_rc(fl.mctx.zir, arg_vid) {
         return fl.builder.ins().iconst(types::I8, 0);
     }
-    if find_drop_pos(cleanups, arg_vid).is_none()
-        && let Some(cs_i) = find_unforwarded_caller_slot(caller_slots, forwarded, arg_vid)
-    {
-        forwarded[cs_i] = true;
-        return caller_slots[cs_i].owned_flag;
-    }
-    if let Some(drop_pos) = find_drop_pos(cleanups, arg_vid) {
+    let drop_pos = find_drop_pos(cleanups, arg_vid);
+    if let Some(drop_pos) = drop_pos {
         cleanups.remove(drop_pos);
         return fl.builder.ins().iconst(types::I8, 1);
+    }
+    if let Some(cs_i) = find_unforwarded_caller_slot(caller_slots, forwarded, arg_vid) {
+        forwarded[cs_i] = true;
+        return caller_slots[cs_i].owned_flag;
     }
     crate::ssa_niche_pair::emit_inc_val(fl, arg_vid, arg_val);
     fl.builder.ins().iconst(types::I8, 1)
@@ -414,7 +413,7 @@ fn build_direct_tail_args<M: Module>(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "fueled direct return_call coordinates active fuel, worker target, callee args, borrowed mask, and stack guard"
+    reason = "fueled return_call coordinates fuel, worker, args, borrow mask, and guard"
 )]
 fn emit_fueled_direct_return_call<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,

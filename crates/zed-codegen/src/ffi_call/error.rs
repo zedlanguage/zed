@@ -235,7 +235,8 @@ pub enum FfiCallError {
     },
     /// Native library contains forbidden non-empty static constructor/destructor hooks.
     #[error(
-        "FFI static constructor/destructor ban violation in `{library}`: {findings} (declare `isolate: true` or waive in `zed.manifest`)"
+        "FFI static constructor/destructor ban violation in `{library}`: {findings} \
+        (declare `isolate: true` or waive in `zed.manifest`)"
     )]
     StaticCtorViolation {
         /// Offending library name or path.

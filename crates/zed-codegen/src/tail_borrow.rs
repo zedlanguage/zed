@@ -199,7 +199,7 @@ pub(crate) fn select_unopt_repr(zir: &ZirModule, vid: ValueId) -> ValRepr {
 /// safely to Cranelift `return_call`.
 #[expect(
     clippy::too_many_arguments,
-    reason = "tail eligibility checks ZIR, RC, opt plan, borrow mask plan, fuel SCC, caller/callee IDs, and node arities"
+    reason = "tail eligibility checks ZIR, RC, opt, borrow mask, fuel SCC, and arities"
 )]
 pub(crate) fn can_direct_tail_call(
     zir: &ZirModule,

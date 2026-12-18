@@ -141,7 +141,10 @@ fn audit_pending_value(kind: ValueKind, val: &str, full_arg: &str) -> Result<(),
             if kind == ValueKind::InterpPath && !val.starts_with('/') {
                 return Err(FfiCallError::HostPathLeak {
                     arg: full_arg.to_owned(),
-                    reason: "relative or prefixed dynamic linker interpreter path forbidden in sealed link plan",
+                    reason: concat!(
+                        "relative or prefixed dynamic linker interpreter path ",
+                        "forbidden in sealed link plan",
+                    ),
                 });
             }
             let (cleaned, stripped_sysroot) = strip_linker_path_prefixes(val);

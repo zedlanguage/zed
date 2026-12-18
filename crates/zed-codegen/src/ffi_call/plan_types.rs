@@ -70,7 +70,7 @@ pub enum ForeignParamMarshaling {
         /// Target foreign allocator/arena identifier.
         arena_name: String,
     },
-    /// Logical ordering token not physically dereferenced during Step-2 stop (`with notPassed(duringStop: #release)`).
+    /// Logical ordering token not dereferenced during Step-2 stop (`notPassed(duringStop: #release)`).
     NotPassedDuringStop,
 }
 

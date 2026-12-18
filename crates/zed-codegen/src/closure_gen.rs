@@ -2,6 +2,8 @@
 //! (`R1-08a`, `R2-04`). Direct-argument indirect call emission lives in
 //! `crate::tail_lower::tail_return_indirect`.
 
+#![forbid(unsafe_code)]
+
 use std::fmt::Write as _;
 
 use cranelift_codegen::ir::condcodes::IntCC;
@@ -327,7 +329,7 @@ pub fn define_lambda_function<M: Module>(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "lambda IR builder threads metadata, region params, tail plan, stack guard, atomic flags, and Cranelift builder"
+    reason = "lambda IR builder threads metadata, params, tail plan, guard, and builder"
 )]
 fn build_lambda_body_ir<M: Module>(
     mctx: &mut LowerModuleCtx<'_, M>,

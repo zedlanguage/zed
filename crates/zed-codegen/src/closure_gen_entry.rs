@@ -77,7 +77,7 @@ pub(crate) fn emit_lambda_stack_guard<M: Module>(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "unpacks direct-arg closure parameters with tag validation and captured environment slots into SSA registers"
+    reason = "unpacks direct-arg closure parameters and captured environment slots"
 )]
 pub(crate) fn load_lambda_params<M: Module>(
     mctx: &mut LowerModuleCtx<'_, M>,
@@ -131,4 +131,109 @@ pub(crate) fn load_lambda_params<M: Module>(
         val_map.insert(pvid, unbox_from_word(builder, repr, wt, wp));
     }
     val_map
+}
+
+#[cfg(test)]
+mod closure_gen_cov_tests {
+    use super::super::closure_gen::declare_lambdas;
+    use crate::{AtomTable, JitConfig, JitModule, OptLevel};
+    use cranelift_jit::{JITBuilder, JITModule};
+    use zed_intern::Interner;
+    use zed_num::Int;
+    use zed_rt::{OwnedWord, RtContext};
+    use zed_span::Span;
+    use zed_zir::{
+        ConstVal, EdgeFact, ModuleBuilder, ParamSpec, PrimOp, RcOp, RegionKind, ZirType,
+        plan_module_rc,
+    };
+
+    #[test]
+    fn declare_lambdas_rejects_u16_overflow_and_lowers_closure_reuse() {
+        let (mut intr, sp) = (Interner::new(), Span::synthetic());
+        let int_f = EdgeFact::typed(ZirType::Int);
+        let atoms = AtomTable::from_interner(&mut intr);
+
+        // 1. Arity > u16::MAX fails closed in declare_lambdas.
+        let mut mb0 = ModuleBuilder::new();
+        let (f0, r0, _) = mb0
+            .begin_function(intr.intern("bad_arity"), &[], true, sp)
+            .expect("f0");
+        let (lr, _) = mb0.create_region(RegionKind::Lambda, &[]).expect("lr");
+        let lc = mb0
+            .emit_const(lr, ConstVal::Int(Int::from(1_i64)), int_f.clone(), sp)
+            .expect("c")
+            .1;
+        mb0.set_region_results(lr, &[lc]).expect("lr");
+        let (_, lv) = mb0
+            .emit_lambda(
+                r0,
+                lr,
+                u32::from(u16::MAX) + 1,
+                1,
+                &[],
+                EdgeFact::unknown(),
+                sp,
+            )
+            .expect("l");
+        mb0.set_region_results(r0, &[lv]).expect("r0");
+        mb0.set_entry(f0);
+        let z0 = mb0.finish();
+        let mut jm =
+            JITModule::new(JITBuilder::new(cranelift_module::default_libcall_names()).expect("jb"));
+        assert!(declare_lambdas(&z0, &mut jm).is_err());
+
+        // 2. Closure reuse path (reuse_from = Some(old_clo)) + CLIF dump in emit_lambda_alloc.
+        let mut mb = ModuleBuilder::new();
+        let ps = [ParamSpec::new(int_f.clone())];
+        let (f1, r1, p1) = mb
+            .begin_function(intr.intern("reuse_clo"), &ps, true, sp)
+            .expect("f1");
+        let ps2 = [ParamSpec::new(int_f.clone()), ParamSpec::new(int_f.clone())];
+        let (lb1, lbp1) = mb.create_region(RegionKind::Lambda, &ps2).expect("lb1");
+        let s1 = mb
+            .emit_prim(lb1, PrimOp::Add, &[lbp1[0], lbp1[1]], int_f.clone(), sp)
+            .expect("a1")
+            .1;
+        mb.set_region_results(lb1, &[s1]).expect("lbr1");
+        let (lb2, lbp2) = mb.create_region(RegionKind::Lambda, &ps2).expect("lb2");
+        let s2 = mb
+            .emit_prim(lb2, PrimOp::Add, &[lbp2[0], lbp2[1]], int_f.clone(), sp)
+            .expect("a2")
+            .1;
+        mb.set_region_results(lb2, &[s2]).expect("lbr2");
+        let (_, _lam1) = mb
+            .emit_lambda(r1, lb1, 1, 1, &[p1[0]], EdgeFact::unknown(), sp)
+            .expect("l1");
+        let (nid, lam2) = mb
+            .emit_lambda(r1, lb2, 1, 1, &[p1[0]], EdgeFact::unknown(), sp)
+            .expect("l2");
+        mb.set_region_results(r1, &[lam2]).expect("r1r");
+        mb.set_entry(f1);
+        let z = mb.finish();
+        let rc = plan_module_rc(&z).expect("rc");
+        assert!(
+            rc.node_ops
+                .get(nid)
+                .is_some_and(|o| o.pre.iter().any(|op| matches!(op, RcOp::TryReuse { .. })))
+        );
+        let opt = crate::proof_opts::analyze_module_opts(&z, &rc, true);
+        let mut jm2 =
+            JITModule::new(JITBuilder::new(cranelift_module::default_libcall_names()).expect("jb"));
+        let rt2 = crate::rt_symbols::declare_rt_symbols(&mut jm2).expect("rt");
+        let (_, clif) = crate::ssa_lower::lower_module_with_clif_dump(
+            &z, &rc, &opt, &mut jm2, rt2, atoms, None,
+        )
+        .expect("clif");
+        assert!(clif.contains("zed_lam_"));
+        let cfg = JitConfig {
+            opt_level: OptLevel::Fast,
+            enable_proof_opts: true,
+            atoms,
+        };
+        let jit = JitModule::compile(&z, &rc, cfg).expect("jit");
+        let mut ctx = RtContext::new(256);
+        let v = OwnedWord::int(7);
+        assert!(jit.call_func_owned(f1, &mut ctx, &[&v]).is_err());
+        assert_eq!(ctx.heap.live_objects(), 0);
+    }
 }

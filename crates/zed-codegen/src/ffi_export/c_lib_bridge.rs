@@ -6,7 +6,8 @@
 
 use std::fmt::Write as _;
 
-use zed_intern::Interner;
+use zed_hash::FastHashMap;
+use zed_intern::{Interner, SymId};
 use zed_zir::{FuncId, ModuleRcPlan, OwnershipMode, ZirModule};
 
 use crate::CodegenError;
@@ -44,12 +45,36 @@ pub(super) fn emit_c_bridge_source(
     );
     let _ = writeln!(
         out,
-        "extern uint32_t zed_rt_export_invoke(zed_entry_fn_t entry, const zed_export_arg_t *args, size_t len, uint64_t owned_mask, uint8_t arena_mode, zed_word_t *out_word, void **out_arena_ptr, size_t *out_arena_len);"
+        concat!(
+            "extern uint32_t zed_rt_export_invoke(zed_entry_fn_t entry, ",
+            "const zed_export_arg_t *args, size_t len, uint64_t owned_mask, ",
+            "uint8_t arena_mode, zed_word_t *out_word, ",
+            "void **out_arena_ptr, size_t *out_arena_len);"
+        )
     );
     let _ = writeln!(out);
 
+    let mut by_export: FastHashMap<&str, FuncId> =
+        FastHashMap::with_capacity_and_hasher(module.c_exports.len(), Default::default());
+    for exp in &module.c_exports {
+        by_export.entry(exp.zed_name.as_str()).or_insert(exp.func);
+    }
+    let mut by_sym: FastHashMap<SymId, FuncId> =
+        FastHashMap::with_capacity_and_hasher(module.funcs.len(), Default::default());
+    if names.is_some() {
+        for (fid, f) in module.funcs.iter_enumerated() {
+            by_sym.entry(f.name).or_insert(fid);
+        }
+    }
     for plan in &manifest.functions {
-        let Some(fid) = find_export_func_id(module, &plan.spec.zed_name, names) else {
+        let fid = by_export
+            .get(plan.spec.zed_name.as_str())
+            .copied()
+            .or_else(|| {
+                let want = names?.get(&plan.spec.zed_name)?;
+                by_sym.get(&want).copied()
+            });
+        let Some(fid) = fid else {
             return Err(CodegenError::Backend(format!(
                 "exported function `{}` missing from ZIR module",
                 plan.spec.zed_name
@@ -168,7 +193,8 @@ fn emit_single_bridge_fn(
     let _ = writeln!(out, "    size_t zed_arena_len = 0U;");
     let _ = writeln!(
         out,
-        "    uint32_t zed_rc = zed_rt_export_invoke({entry_sym}, zed_args, {}U, {owned_mask}ULL, {arena_flag}U, &zed_ret, &zed_arena_ptr, &zed_arena_len);",
+        "    uint32_t zed_rc = zed_rt_export_invoke({entry_sym}, zed_args, {}U, \
+            {owned_mask}ULL, {arena_flag}U, &zed_ret, &zed_arena_ptr, &zed_arena_len);",
         req_params.len()
     );
     let _ = writeln!(out, "    if (zed_rc != 0U) {{");
@@ -244,13 +270,17 @@ fn emit_marshal_param(
         Some(CType::Prim(CPrim::F32)) => {
             let _ = writeln!(
                 out,
-                "    {{ double zed_d = (double){name}; uint64_t zed_b = 0ULL; memcpy(&zed_b, &zed_d, 8U); zed_args[{idx}].kind = 0ULL; zed_args[{idx}].a = 3ULL; zed_args[{idx}].b = zed_b; }}"
+                "    {{ double zed_d = (double){name}; uint64_t zed_b = 0ULL; \
+                memcpy(&zed_b, &zed_d, 8U); zed_args[{idx}].kind = 0ULL; \
+                zed_args[{idx}].a = 3ULL; zed_args[{idx}].b = zed_b; }}"
             );
         }
         Some(CType::Prim(CPrim::F64)) => {
             let _ = writeln!(
                 out,
-                "    {{ uint64_t zed_b = 0ULL; memcpy(&zed_b, &{name}, 8U); zed_args[{idx}].kind = 0ULL; zed_args[{idx}].a = 3ULL; zed_args[{idx}].b = zed_b; }}"
+                "    {{ uint64_t zed_b = 0ULL; memcpy(&zed_b, &{name}, 8U); \
+                zed_args[{idx}].kind = 0ULL; zed_args[{idx}].a = 3ULL; \
+                zed_args[{idx}].b = zed_b; }}"
             );
         }
         Some(CType::Prim(p)) if p.is_signed_int() => {
@@ -291,7 +321,10 @@ fn emit_unmarshal_return(
         Some(CType::Prim(CPrim::F32)) => {
             let _ = writeln!(
                 out,
-                "    {{ double zed_d = 0.0; memcpy(&zed_d, &zed_ret.payload, 8U); res.value = (float)zed_d; }}"
+                concat!(
+                    "    {{ double zed_d = 0.0; memcpy(&zed_d, &zed_ret.payload, 8U); ",
+                    "res.value = (float)zed_d; }}"
+                )
             );
             Ok(())
         }
