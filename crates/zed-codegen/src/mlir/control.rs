@@ -178,6 +178,10 @@ mod tests {
             r.results.clear();
         }
         let nid = NodeId(0);
+        assert!(
+            run_control_for_test(&valid, &valid, K::Const(zed_zir::ConstId(0)), nid, &[], &[])
+                .is_err()
+        );
         let pf = K::ParFork {
             join_mode: JoinMode::All,
             fork_mode: ForkMode::Guarded,
@@ -214,5 +218,15 @@ mod tests {
             run_control_for_test(&m, &valid, eh, nid, &[], &[]),
             Err(Error::Invalid("empty else body"))
         ));
+        let mut bad_bind = valid.clone();
+        bad_bind.nodes.get_mut(NodeId(0)).expect("n0").kind = K::Gamma {
+            branches: IdSpan::EMPTY,
+        };
+        bad_bind.region_pool.push(root);
+        let one_br = IdSpan { start: 0, len: 1 };
+        let g_err = K::Gamma { branches: one_br };
+        let _ = run_control_for_test(&bad_bind, &valid, g_err, nid, &[0], &[]);
+        let _ = run_control_for_test(&bad_bind, &valid, K::Theta { body: root }, nid, &[], &[]);
+        let _ = run_control_for_test(&bad_bind, &valid, eh, nid, &[], &[]);
     }
 }

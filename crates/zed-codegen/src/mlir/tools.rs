@@ -81,5 +81,10 @@ mod tests {
         assert!(reserved.is_dir());
         assert!(work.write("absent/file", "source").is_err());
         assert!(work.publish(&parent.0.join("out")).is_err());
+        assert!(work.tool("true", &[]).is_ok());
+        assert!(work.tool("false", &[]).is_err());
+        assert!(Scratch::new(Path::new("/nonexistent_zed_mlir_dir/sub")).is_err());
+        let bare = Scratch::for_output(Path::new("bare_artifact")).expect("bare output");
+        assert!(bare.0.is_dir());
     }
 }

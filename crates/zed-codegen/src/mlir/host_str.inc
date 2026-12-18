@@ -103,8 +103,7 @@ static W z_str_concat(W a, W b) {
     return slice_alloc(a.x, reinterpret_cast<const uint8_t *>(out.data()), out.size());
 }
 FN W z_str_from_cp(W a) {
-    if (a.x == 4)
-        return a;
+    if (a.x == 4) return a;
     if (a.x != 0)
         return word(4, TYPE_MISMATCH);
     if (a.y < 0 || a.y > 0x10FFFF || (a.y >= 0xD800 && a.y <= 0xDFFF))
@@ -134,8 +133,7 @@ FN W z_str_from_cp(W a) {
     return slice_alloc(9, buf, n);
 }
 FN W z_str_byte_len(W s) {
-    if (s.x == 4)
-        return s;
+    if (s.x == 4) return s;
     const uint8_t *p = nullptr;
     size_t n = 0;
     if (s.x != 9 || !slice_view(s, &p, &n))
@@ -143,10 +141,8 @@ FN W z_str_byte_len(W s) {
     return word(0, I(n));
 }
 FN W z_str_byte_at(W s, W idx) {
-    if (s.x == 4)
-        return s;
-    if (idx.x == 4)
-        return idx;
+    if (s.x == 4) return s;
+    if (idx.x == 4) return idx;
     const uint8_t *p = nullptr;
     size_t n = 0;
     if (s.x != 9 || !slice_view(s, &p, &n) || idx.x != 0)
@@ -156,8 +152,7 @@ FN W z_str_byte_at(W s, W idx) {
     return word(0, I(p[size_t(idx.y)]));
 }
 FN W z_str_len(W s) {
-    if (s.x == 4)
-        return s;
+    if (s.x == 4) return s;
     const uint8_t *p = nullptr;
     size_t n = 0;
     if (s.x != 9 || !slice_view(s, &p, &n))
@@ -169,10 +164,8 @@ FN W z_str_len(W s) {
     return word(0, chars);
 }
 FN W z_str_char_at(W s, W idx) {
-    if (s.x == 4)
-        return s;
-    if (idx.x == 4)
-        return idx;
+    if (s.x == 4) return s;
+    if (idx.x == 4) return idx;
     const uint8_t *p = nullptr;
     size_t n = 0;
     if (s.x != 9 || !slice_view(s, &p, &n) || idx.x != 0)
@@ -190,12 +183,9 @@ FN W z_str_char_at(W s, W idx) {
     return word(4, BOUNDS);
 }
 FN W z_str_slice(W s, W lo, W hi) {
-    if (s.x == 4)
-        return s;
-    if (lo.x == 4)
-        return lo;
-    if (hi.x == 4)
-        return hi;
+    if (s.x == 4) return s;
+    if (lo.x == 4) return lo;
+    if (hi.x == 4) return hi;
     const uint8_t *p = nullptr;
     size_t n = 0;
     if (s.x != 9 || !slice_view(s, &p, &n) || lo.x != 0 || hi.x != 0)
@@ -219,8 +209,7 @@ FN W z_str_slice(W s, W lo, W hi) {
     return slice_alloc(9, p + b_lo, b_hi - b_lo);
 }
 FN W z_str_bytes(W s) {
-    if (s.x == 4)
-        return s;
+    if (s.x == 4) return s;
     const uint8_t *p = nullptr;
     size_t n = 0;
     if (s.x != 9 || !slice_view(s, &p, &n))
@@ -228,8 +217,7 @@ FN W z_str_bytes(W s) {
     return word(10, s.y);
 }
 FN W z_str_from_bytes(W bs) {
-    if (bs.x == 4)
-        return bs;
+    if (bs.x == 4) return bs;
     const uint8_t *p = nullptr;
     size_t n = 0;
     if (bs.x != 10 || !slice_view(bs, &p, &n))
@@ -239,8 +227,7 @@ FN W z_str_from_bytes(W bs) {
     return word(9, bs.y);
 }
 FN W z_str_codepoints(W s) {
-    if (s.x == 4)
-        return s;
+    if (s.x == 4) return s;
     const uint8_t *p = nullptr;
     size_t n = 0;
     if (s.x != 9 || !slice_view(s, &p, &n))
@@ -261,10 +248,8 @@ FN W z_str_codepoints(W s) {
     return out;
 }
 FN W z_str_split(W s, W sep) {
-    if (s.x == 4)
-        return s;
-    if (sep.x == 4)
-        return sep;
+    if (s.x == 4) return s;
+    if (sep.x == 4) return sep;
     const uint8_t *p = nullptr, *q = nullptr;
     size_t n = 0, m = 0;
     if (s.x != 9 || sep.x != 9 || !slice_view(s, &p, &n) || !slice_view(sep, &q, &m))
@@ -295,32 +280,41 @@ FN W z_str_split(W s, W sep) {
     return out;
 }
 FN W z_str_join(W arr, W sep) {
-    if (arr.x == 4)
-        return arr;
-    if (sep.x == 4)
-        return sep;
+    if (arr.x == 4) return arr;
+    if (sep.x == 4) return sep;
     const uint8_t *q = nullptr;
     size_t m = 0;
     if (arr.x != 6 || sep.x != 9 || !slice_view(sep, &q, &m))
         return word(4, TYPE_MISMATCH);
-    int64_t n = arr.y >= 0 && size_t(arr.y) < heap.size() ? heap[size_t(arr.y)].y : 0;
+    constexpr size_t kHeapCap = sizeof(heap) / sizeof(heap[0]);
+    if (arr.y < 0 || size_t(arr.y) >= kHeapCap)
+        return word(4, BOUNDS);
+    size_t base = size_t(arr.y);
+    int64_t n = heap[base].y;
     if (n <= 0)
-        return slice_alloc(9, nullptr, 0);
+        return slice_alloc(9, reinterpret_cast<const uint8_t *>(""), 0);
+    if (size_t(n) > kHeapCap - 1 - base)
+        return fault();
     size_t total = 0;
     for (int64_t i = 0; i < n; i++) {
-        W el = heap[size_t(arr.y + 1 + i)];
+        W el = heap[base + 1 + size_t(i)];
         const uint8_t *p = nullptr;
         size_t len = 0;
         if (el.x != 9 || !slice_view(el, &p, &len))
             return word(4, TYPE_MISMATCH);
+        if (len > SIZE_MAX - total)
+            return fault();
         total += len;
-        if (i + 1 < n)
+        if (i + 1 < n) {
+            if (m > SIZE_MAX - total)
+                return fault();
             total += m;
+        }
     }
     std::string out;
     out.reserve(total);
     for (int64_t i = 0; i < n; i++) {
-        W el = heap[size_t(arr.y + 1 + i)];
+        W el = heap[base + 1 + size_t(i)];
         const uint8_t *p = nullptr;
         size_t len = 0;
         if (slice_view(el, &p, &len) && len > 0)
@@ -331,8 +325,7 @@ FN W z_str_join(W arr, W sep) {
     return slice_alloc(9, reinterpret_cast<const uint8_t *>(out.data()), out.size());
 }
 FN W z_str_lower(W s) {
-    if (s.x == 4)
-        return s;
+    if (s.x == 4) return s;
     const uint8_t *p = nullptr;
     size_t n = 0;
     if (s.x != 9 || !slice_view(s, &p, &n))
@@ -344,8 +337,7 @@ FN W z_str_lower(W s) {
     return slice_alloc(9, reinterpret_cast<const uint8_t *>(out.data()), out.size());
 }
 FN W z_str_upper(W s) {
-    if (s.x == 4)
-        return s;
+    if (s.x == 4) return s;
     const uint8_t *p = nullptr;
     size_t n = 0;
     if (s.x != 9 || !slice_view(s, &p, &n))
@@ -357,8 +349,7 @@ FN W z_str_upper(W s) {
     return slice_alloc(9, reinterpret_cast<const uint8_t *>(out.data()), out.size());
 }
 FN W z_str_trim(W s) {
-    if (s.x == 4)
-        return s;
+    if (s.x == 4) return s;
     const uint8_t *p = nullptr;
     size_t n = 0;
     if (s.x != 9 || !slice_view(s, &p, &n))
@@ -399,8 +390,7 @@ FN W z_bytes_put(W b, W i, W v) {
     return b;
 }
 FN W z_bytes_len(W bs) {
-    if (bs.x == 4)
-        return bs;
+    if (bs.x == 4) return bs;
     const uint8_t *p = nullptr;
     size_t n = 0;
     if (bs.x != 10 || !slice_view(bs, &p, &n))
@@ -408,10 +398,8 @@ FN W z_bytes_len(W bs) {
     return word(0, I(n));
 }
 FN W z_bytes_get(W bs, W idx) {
-    if (bs.x == 4)
-        return bs;
-    if (idx.x == 4)
-        return idx;
+    if (bs.x == 4) return bs;
+    if (idx.x == 4) return idx;
     const uint8_t *p = nullptr;
     size_t n = 0;
     if (bs.x != 10 || !slice_view(bs, &p, &n) || idx.x != 0)
@@ -421,12 +409,9 @@ FN W z_bytes_get(W bs, W idx) {
     return word(0, I(p[size_t(idx.y)]));
 }
 FN W z_bytes_slice(W bs, W lo, W hi) {
-    if (bs.x == 4)
-        return bs;
-    if (lo.x == 4)
-        return lo;
-    if (hi.x == 4)
-        return hi;
+    if (bs.x == 4) return bs;
+    if (lo.x == 4) return lo;
+    if (hi.x == 4) return hi;
     const uint8_t *p = nullptr;
     size_t n = 0;
     if (bs.x != 10 || !slice_view(bs, &p, &n) || lo.x != 0 || hi.x != 0)
@@ -438,52 +423,40 @@ FN W z_bytes_slice(W bs, W lo, W hi) {
     return slice_alloc(10, p + a, b - a);
 }
 FN W z_bytes_concat(W a, W b) {
-    if (a.x == 4)
-        return a;
-    if (b.x == 4)
-        return b;
+    if (a.x == 4) return a;
+    if (b.x == 4) return b;
     if (a.x != 10 || b.x != 10)
         return word(4, TYPE_MISMATCH);
     return z_str_concat(a, b);
 }
 FN W z_bit_and(W a, W b) {
-    if (a.x == 4)
-        return a;
-    if (b.x == 4)
-        return b;
+    if (a.x == 4) return a;
+    if (b.x == 4) return b;
     return a.x == 0 && b.x == 0 ? word(0, a.y & b.y) : fault();
 }
 FN W z_bit_or(W a, W b) {
-    if (a.x == 4)
-        return a;
-    if (b.x == 4)
-        return b;
+    if (a.x == 4) return a;
+    if (b.x == 4) return b;
     return a.x == 0 && b.x == 0 ? word(0, a.y | b.y) : fault();
 }
 FN W z_bit_xor(W a, W b) {
-    if (a.x == 4)
-        return a;
-    if (b.x == 4)
-        return b;
+    if (a.x == 4) return a;
+    if (b.x == 4) return b;
     return a.x == 0 && b.x == 0 ? word(0, a.y ^ b.y) : fault();
 }
 FN W z_bit_not(W a) {
     return a.x == 4 ? a : a.x == 0 ? word(0, ~a.y) : fault();
 }
 FN W z_shl(W a, W b) {
-    if (a.x == 4)
-        return a;
-    if (b.x == 4)
-        return b;
+    if (a.x == 4) return a;
+    if (b.x == 4) return b;
     if (a.x != 0 || b.x != 0 || b.y < 0)
         return fault();
     return b.y >= 64 ? word(0, 0) : word(0, I(uint64_t(a.y) << unsigned(b.y)));
 }
 FN W z_shr(W a, W b) {
-    if (a.x == 4)
-        return a;
-    if (b.x == 4)
-        return b;
+    if (a.x == 4) return a;
+    if (b.x == 4) return b;
     if (a.x != 0 || b.x != 0 || b.y < 0)
         return fault();
     return b.y >= 64 ? word(0, a.y < 0 ? -1 : 0) : word(0, a.y >> unsigned(b.y));

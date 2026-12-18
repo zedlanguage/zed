@@ -39,12 +39,18 @@ FN W z_arr_slice(W a, W lo, W hi) {
         return hi;
     if (a.x != 6 || lo.x != 0 || hi.x != 0)
         return fault();
-    I n = heap[int(a.y)].y;
+    constexpr size_t kHeapCap = sizeof(heap) / sizeof(heap[0]);
+    if (a.y < 0 || size_t(a.y) >= kHeapCap)
+        return fault();
+    size_t base = size_t(a.y);
+    I n = heap[base].y;
+    if (n < 0 || size_t(n) > kHeapCap - 1 - base)
+        return fault();
     I s = lo.y < 0 ? 0 : (lo.y > n ? n : lo.y);
     I e = hi.y < s ? s : (hi.y > n ? n : hi.y);
     W res = z_alloc(word(6, e - s));
     for (I i = 0; i < e - s; i++)
-        heap[int(res.y + 1 + i)] = heap[int(a.y + 1 + s + i)];
+        heap[size_t(res.y) + 1 + size_t(i)] = heap[base + 1 + size_t(s + i)];
     return res;
 }
 FN W z_atom_tag(W a) {
