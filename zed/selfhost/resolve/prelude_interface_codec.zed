@@ -54,12 +54,12 @@ local K = {
 local decode_utf8_slice(bytes: [int], start: int, end: int) -> #ok(Utf8String) | #bad {
   st = loop {
     initial pos = start;
-    initial .out = "";
+    initial .parts: [Utf8String] = [];
     initial .ok = true;
     while pos < end && ok;
     b0 = get_int(bytes, pos, -1);
     if b0 is int[0..=127] && b0 <= K[#pic_ascii_max] {
-      out' = out ++ from_codepoint(b0);
+      parts' = parts.push(from_codepoint(b0));
       pos' = pos + 1;
     } else if b0 >= K[#pic_utf8_2b_min] && b0 <= K[#pic_utf8_2b_max] && pos + 1 < end {
       b1 = get_int(bytes, pos + 1, 0);
@@ -70,7 +70,7 @@ local decode_utf8_slice(bytes: [int], start: int, end: int) -> #ok(Utf8String) |
           shl(bitAnd(b0, K[#pic_utf8_2b_mask]), K[#pic_shift_6]),
           bitAnd(b1, K[#pic_utf8_payload_mask]),
         );
-        out' = out ++ from_codepoint(cp);
+        parts' = parts.push(from_codepoint(cp));
         pos' = pos + 2;
       };
     } else if b0 >= K[#pic_utf8_3b_min] && b0 <= K[#pic_utf8_3b_max] && pos + 2 < end {
@@ -89,7 +89,7 @@ local decode_utf8_slice(bytes: [int], start: int, end: int) -> #ok(Utf8String) |
         || cp >= K[#pic_surr_min] && cp <= K[#pic_surr_max] {
         ok' = false;
       } else {
-        out' = out ++ (if cp is int[0..=55295] | int[57344..=1114111] then from_codepoint(cp) else "");
+        parts' = parts.push(if cp is int[0..=55295] | int[57344..=1114111] then from_codepoint(cp) else "");
         pos' = pos + 3;
       };
     } else if b0 >= K[#pic_utf8_4b_min] && b0 <= K[#pic_utf8_4b_max] && pos + 3 < end {
@@ -113,14 +113,14 @@ local decode_utf8_slice(bytes: [int], start: int, end: int) -> #ok(Utf8String) |
         || cp > K[#pic_unicode_max] {
         ok' = false;
       } else {
-        out' = out ++ (if cp is int[0..=55295] | int[57344..=1114111] then from_codepoint(cp) else "");
+        parts' = parts.push(if cp is int[0..=55295] | int[57344..=1114111] then from_codepoint(cp) else "");
         pos' = pos + K[#pic_utf8_4b_len];
       };
     } else {
       ok' = false;
     };
   };
-  if st.ok then #ok(st.out) else #bad
+  if st.ok then #ok(st.parts.concat("")) else #bad
 }
 
 /// Reads a little-endian `u16` from `bytes[pos..limit]`, returning `(value, next_pos)`.

@@ -104,12 +104,12 @@ is_strictly_local_def_kind(same_unit: bool, kind: DefKind) -> bool = match kind 
 ///
 /// Mirrors `export_hash_queries::format_dotted`.
 format_dotted(interner: StringInterner, path: [SymId]) -> Utf8String = loop i {
-  initial .out = "";
+  initial .parts: [Utf8String] = [];
   while i < path.len;
   seg = path[i] else #outOfBounds -> SymId(raw: 0);
   piece = interner_resolve_or_empty(interner, seg);
-  out' = if i == 0 then piece else out ++ "." ++ piece;
-}.out;
+  parts' = parts.push(piece);
+}.parts.concat(".");
 
 /// Maps a [DefKind] to its canonical [Namespace], falling back to [fallback] for imports and prelude defs.
 ///

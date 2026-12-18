@@ -96,11 +96,11 @@ dep_allows(ctx: GrantCheckCtx, dep_u_idx: int, target_path: [Utf8String], cap: C
 /// ## Returns
 /// Comma-separated decimal string key.
 encode_slots_key(slots: [int]) -> Utf8String = loop i {
-  initial .acc = "";
+  initial .parts: [Utf8String] = [];
   while i < slots.len;
   s = int_to_str(get_int(slots, i, 0));
-  acc' = if i == 0 then s else acc ++ "," ++ s;
-}.acc;
+  parts' = parts.push(s);
+}.parts.concat(",");
 
 /// Returns a synthetic fallback [FallbackEntry] for impossible `#outOfBounds` guards.
 ///

@@ -1,0 +1,371 @@
+//! AST expression, type, pattern, statement, and declaration query collectors backing
+//! `resolve.export_hash_queries` (`R9-02c/scope-graph-resolver`).
+//!
+//! Mirrors: crates/zed-resolve/src/export_hash_queries.rs
+
+import resolve.deps.ast.{AstArena, ast_decl, ast_expr, ast_pat, ast_stmt, ast_ty};
+import resolve.deps.ast_decl.{AstIfaceField, AstInterfaceMember, AstStructField, AstStructFieldTyped};
+import resolve.deps.ast_expr.{AstExpr, AstRecordField};
+import resolve.deps.ast_ops.{AstCallArg};
+import resolve.deps.intern.{StringInterner, SymId, interner_resolve_or_empty};
+import resolve.export_hash_symbol.{SymbolQueryKey, ns_index};
+import resolve.lookup.{ResolvedUnit, resolved_unit_def};
+import resolve.model.{DefKind, Namespace, Resolution, def_kind_is_overloadable};
+import span.types.{span_synthetic};
+
+/// Sentinel negative index indicating an absent optional AST node ID.
+local NO_AST_ID = -1;
+
+/// Segment count for an unqualified single-identifier path.
+local PATH_LEN_SINGLE = 1;
+
+/// Segment count for a `unit_alias.member` qualified path.
+local PATH_LEN_QUALIFIED = 2;
+
+/// Shared immutable context passed across AST query collection passes.
+///
+/// ## Fields
+/// - [arena]: Parsed surface `AstArena` for the current compilation unit.
+/// - [resolved]: Completed `ResolvedUnit` tables for the current unit.
+/// - [interner]: Shared `StringInterner` for resolving `SymId` names.
+/// - [unit_names]: Canonical unit path names keyed by raw `UnitId`.
+/// - [alias_to_unit]: Whole-unit import alias map from raw `SymId` to dotted unit paths.
+/// - [wildcard_units]: Canonical dotted names of wildcard/prelude-imported upstream units.
+struct QueryCtx {
+  arena: AstArena,
+  resolved: ResolvedUnit,
+  interner: StringInterner,
+  unit_names: Map(int, Utf8String),
+  alias_to_unit: Map(int, [Utf8String]),
+  wildcard_units: [Utf8String],
+}
+
+/// Deduplicated accumulator of outgoing [SymbolQueryKey] entries.
+///
+/// ## Fields
+/// - [seen]: Set of canonical composite deduplication keys.
+/// - [keys]: Collected unique [SymbolQueryKey] entries.
+struct QueryKeyAcc { seen: Set(Utf8String), keys: [SymbolQueryKey] }
+
+/// Creates an empty [QueryKeyAcc].
+query_key_acc_new() -> QueryKeyAcc = QueryKeyAcc(seen: Set(), keys: []);
+
+/// Encodes a deduplication key for `(unit, sym, ns)`.
+local encode_query_dedup_key(unit: Utf8String, sym: Utf8String, ns: Namespace) -> Utf8String {
+  ns_tag = match ns { #nsValue -> "V", #nsType -> "T", #nsUnit -> "U" };
+  unit ++ "::" ++ ns_tag ++ "::" ++ sym
+}
+
+/// Inserts `(unit, sym, ns)` into [acc] if not already recorded.
+///
+/// Mirrors `export_hash_queries::push_key`.
+push_query_key(acc: QueryKeyAcc, unit: Utf8String, sym: Utf8String, ns: Namespace) -> QueryKeyAcc {
+  dkey = encode_query_dedup_key(unit, sym, ns);
+  if acc.seen.contains(dkey) { acc } else {
+    k = SymbolQueryKey(target_unit: unit, symbol_name: sym, namespace: ns);
+    QueryKeyAcc(seen: acc.seen.insert(dkey), keys: acc.keys.push(k))
+  }
+}
+
+/// Inserts `(w, sym, ns)` for every wildcard unit `w` in [wildcard_units].
+///
+/// Mirrors `export_hash_queries::push_wildcard_keys`.
+push_wildcard_keys(
+  acc: QueryKeyAcc,
+  wildcard_units: [Utf8String],
+  sym: Utf8String,
+  ns: Namespace,
+) -> QueryKeyAcc = loop i {
+  initial .cur = acc;
+  while i < wildcard_units.len;
+  w = wildcard_units[i] else #outOfBounds -> "";
+  cur' = push_query_key(cur, w, sym, ns);
+}.cur;
+
+/// Resolves the unit target paths for a bare-name [receiver] expression via [alias_to_unit].
+///
+/// Mirrors `export_hash_queries::qualified_receiver_units`.
+qualified_receiver_units(
+  arena: AstArena,
+  receiver: int,
+  alias_to_unit: Map(int, [Utf8String]),
+) -> [Utf8String] | #none = match ast_expr(arena, receiver) {
+  #exprName(sym) -> match alias_to_unit.get(sym.raw) { #notFound -> #none, units -> units },
+  _ -> #none,
+};
+
+/// Returns `true` when [res] is a single non-prelude, non-overloadable definition strictly local to
+/// [resolved] (param, local, type param, or same-unit non-overloadable def).
+///
+/// Mirrors `export_hash_queries::is_strictly_local_resolution`.
+is_strictly_local_resolution(resolved: ResolvedUnit, res: Resolution | #none) -> bool = match res {
+  #resSingle(def_id) -> match resolved_unit_def(resolved, def_id) {
+    #none -> false,
+    info -> match info.kind {
+      #dkParam -> true,
+      #dkLocal -> true,
+      #dkTypeParam -> true,
+      #dkPrelude(_) -> false,
+      _ -> info.unit.raw == resolved.unit.raw && !def_kind_is_overloadable(info.kind),
+    },
+  },
+  _ -> false,
+};
+
+/// Looks up an optional `Resolution` by integer key in [mp].
+local map_get_res(mp: Map(int, Resolution), key: int) -> Resolution | #none = match mp.get(key) {
+  #notFound -> #none,
+  r -> r,
+};
+
+/// Looks up an optional `Resolution` by `(node_id, slot_idx)` pair in [mp].
+local map_get_pair_res(mp: Map((int, int), Resolution), node_id: int, slot_idx: int) -> Resolution
+  | #none = match mp.get((node_id, slot_idx)) { #notFound -> #none, r -> r };
+
+/// Records member-access or UFCS queries for `receiver.field` in [q].
+///
+/// Mirrors `export_hash_queries::record_member_access_query`.
+record_member_access_query(
+  q: QueryCtx,
+  ufcs_targets: [Utf8String],
+  receiver: int,
+  field: SymId,
+  acc: QueryKeyAcc,
+) -> QueryKeyAcc {
+  member = interner_resolve_or_empty(q.interner, field);
+  match map_get_res(q.resolved.tables.expr_res, receiver) {
+    #resUnitQual(uid) -> match q.unit_names.get(uid.raw) {
+      #notFound -> match qualified_receiver_units(q.arena, receiver, q.alias_to_unit) {
+        #none -> acc,
+        units -> push_wildcard_keys(acc, units, member, #nsValue),
+      },
+      target_u -> push_query_key(acc, target_u, member, #nsValue),
+    },
+    _ -> push_wildcard_keys(acc, ufcs_targets, member, #nsValue),
+  }
+}
+
+/// Records wildcard value queries for punned call arguments (`label:`) on expression [eid].
+///
+/// Mirrors `export_hash_queries::record_punned_call_args`.
+record_punned_call_args(
+  q: QueryCtx,
+  eid: int,
+  args: [AstCallArg],
+  acc: QueryKeyAcc,
+) -> QueryKeyAcc = if q.wildcard_units.len == 0 { acc } else {
+  dummy_arg = AstCallArg(label: #none, value: 0, span: span_synthetic());
+  loop idx {
+    initial .cur = acc;
+    while idx < args.len;
+    arg = args[idx] else #outOfBounds -> dummy_arg;
+    cur' = if arg.value < 0 {
+      match arg.label {
+        #none -> cur,
+        lbl -> {
+          pun_res = map_get_pair_res(q.resolved.tables.call_arg_pun_res, eid, idx);
+          if is_strictly_local_resolution(q.resolved, pun_res) { cur } else {
+            s = interner_resolve_or_empty(q.interner, lbl);
+            push_wildcard_keys(cur, q.wildcard_units, s, #nsValue)
+          }
+        },
+      }
+    } else { cur };
+  }.cur
+};
+
+/// Records wildcard value queries for punned record literal fields on expression [eid].
+local record_punned_record_fields(
+  q: QueryCtx,
+  eid: int,
+  fields: [AstRecordField],
+  acc: QueryKeyAcc,
+) -> QueryKeyAcc = if q.wildcard_units.len == 0 { acc } else {
+  dummy_f = AstRecordField(name: SymId(raw: 0), value: 0, span: span_synthetic());
+  loop idx {
+    initial .cur = acc;
+    while idx < fields.len;
+    f = fields[idx] else #outOfBounds -> dummy_f;
+    cur' = if f.value < 0 {
+      pun_res = map_get_pair_res(q.resolved.tables.record_field_pun_res, eid, idx);
+      if is_strictly_local_resolution(q.resolved, pun_res) { cur } else {
+        s = interner_resolve_or_empty(q.interner, f.name);
+        push_wildcard_keys(cur, q.wildcard_units, s, #nsValue)
+      }
+    } else { cur };
+  }.cur
+};
+
+/// Builds the deduplicated UFCS candidate target list from [whole_unit_targets] and [wildcard_units].
+local build_ufcs_targets(whole_unit_targets: [Utf8String], wildcard_units: [Utf8String]) -> [Utf8String] {
+  seed = loop i {
+    initial .seen: Set(Utf8String) = Set();
+    initial .out: [Utf8String] = [];
+    while i < whole_unit_targets.len;
+    u = whole_unit_targets[i] else #outOfBounds -> "";
+    (seen', out') = if seen.contains(u) then (seen, out) else (seen.insert(u), out.push(u));
+  };
+  loop i {
+    initial .seen = seed.seen;
+    initial .out = seed.out;
+    while i < wildcard_units.len;
+    w = wildcard_units[i] else #outOfBounds -> "";
+    (seen', out') = if seen.contains(w) then (seen, out) else (seen.insert(w), out.push(w));
+  }.out
+}
+
+/// Scans every expression in [q.arena] to collect member-access, UFCS, punned, and wildcard queries.
+///
+/// Mirrors `export_hash_queries::collect_ast_expr_queries`.
+collect_ast_expr_queries(q: QueryCtx, whole_unit_targets: [Utf8String], acc: QueryKeyAcc) -> QueryKeyAcc {
+  ufcs_targets = build_ufcs_targets(whole_unit_targets, q.wildcard_units);
+  loop raw {
+    initial .cur = acc;
+    while raw < q.arena.exprs.len;
+    cur' = match ast_expr(q.arena, raw) {
+      #none -> cur,
+      #exprField(f) -> record_member_access_query(q, ufcs_targets, f.receiver, f.field, cur),
+      #exprSafeField(f) -> record_member_access_query(q, ufcs_targets, f.receiver, f.field, cur),
+      #exprMethodCall(mc) -> {
+        c1 = record_member_access_query(q, ufcs_targets, mc.receiver, mc.method, cur);
+        record_punned_call_args(q, raw, mc.args, c1)
+      },
+      #exprMutMethodCall(mc) -> {
+        c1 = record_member_access_query(q, ufcs_targets, mc.receiver, mc.method, cur);
+        record_punned_call_args(q, raw, mc.args, c1)
+      },
+      #exprCall(c) -> record_punned_call_args(q, raw, c.args, cur),
+      #exprRecord(fields) -> record_punned_record_fields(q, raw, fields, cur),
+      #exprName(sym) -> if q.wildcard_units.len > 0
+        && !is_strictly_local_resolution(q.resolved, map_get_res(q.resolved.tables.expr_res, raw)) {
+        push_wildcard_keys(cur, q.wildcard_units, interner_resolve_or_empty(q.interner, sym), #nsValue)
+      } else { cur },
+      #exprInfixCall(ic) -> if q.wildcard_units.len > 0 {
+        push_wildcard_keys(cur, q.wildcard_units, interner_resolve_or_empty(q.interner, ic.op), #nsValue)
+      } else { cur },
+      _ -> cur,
+    };
+  }.cur
+}
+
+/// Records value-namespace queries for a 2-segment `alias.member` push/emit target [path].
+///
+/// Mirrors `export_hash_queries::record_push_target_query`.
+record_push_target_query(q: QueryCtx, path: [SymId], acc: QueryKeyAcc) -> QueryKeyAcc = if path.len
+  == PATH_LEN_QUALIFIED {
+  alias = path[0] else #outOfBounds -> SymId(raw: NO_AST_ID);
+  member = path[1] else #outOfBounds -> SymId(raw: NO_AST_ID);
+  match q.alias_to_unit.get(alias.raw) {
+    #notFound -> acc,
+    targets -> push_wildcard_keys(acc, targets, interner_resolve_or_empty(q.interner, member), #nsValue),
+  }
+} else { acc };
+
+/// Records type-namespace queries for a 2-segment qualified path or 1-segment wildcard path.
+///
+/// Mirrors `export_hash_queries::record_path_type_query`.
+record_path_type_query(
+  q: QueryCtx,
+  path: [SymId],
+  res: Resolution | #none,
+  acc: QueryKeyAcc,
+) -> QueryKeyAcc = if path.len == PATH_LEN_QUALIFIED {
+  alias = path[0] else #outOfBounds -> SymId(raw: NO_AST_ID);
+  member = path[1] else #outOfBounds -> SymId(raw: NO_AST_ID);
+  match q.alias_to_unit.get(alias.raw) {
+    #notFound -> acc,
+    targets -> push_wildcard_keys(acc, targets, interner_resolve_or_empty(q.interner, member), #nsType),
+  }
+} else if path.len == PATH_LEN_SINGLE
+  && q.wildcard_units.len > 0
+  && !is_strictly_local_resolution(q.resolved, res) {
+  single = path[0] else #outOfBounds -> SymId(raw: NO_AST_ID);
+  push_wildcard_keys(acc, q.wildcard_units, interner_resolve_or_empty(q.interner, single), #nsType)
+} else { acc };
+
+/// Scans all declarations in [q.arena] for push targets, method receivers, and struct/interface imports.
+///
+/// Mirrors `export_hash_queries::collect_decl_queries`.
+collect_decl_queries(q: QueryCtx, acc: QueryKeyAcc) -> QueryKeyAcc {
+  dummy_sf: AstStructField = #sfTyped(
+    AstStructFieldTyped(
+      local_kw: false,
+      name: SymId(raw: 0),
+      ty: 0,
+      default_expr: NO_AST_ID,
+      span: span_synthetic(),
+    ),
+  );
+  dummy_if: AstInterfaceMember = #ifField(AstIfaceField(name: SymId(raw: 0), ty: 0, span: span_synthetic()));
+  loop raw {
+    initial .cur = acc;
+    while raw < q.arena.decls.len;
+    cur' = match ast_decl(q.arena, raw) {
+      #none -> cur,
+      #declPush(p) -> record_push_target_query(q, p.target.path, cur),
+      #declMethod(m) -> if q.wildcard_units.len > 0 {
+        push_wildcard_keys(cur, q.wildcard_units, interner_resolve_or_empty(q.interner, m.receiver), #nsType)
+      } else { cur },
+      #declStruct(s) -> loop f_idx {
+        initial .c = cur;
+        while f_idx < s.fields.len;
+        fld = s.fields[f_idx] else #outOfBounds -> dummy_sf;
+        c' = match fld {
+          #sfImport(imp) -> {
+            res = map_get_pair_res(q.resolved.tables.struct_import_res, raw, f_idx);
+            record_path_type_query(q, imp.path, res, c)
+          },
+          _ -> c,
+        };
+      }.c,
+      #declInterface(iface) -> loop m_idx {
+        initial .c = cur;
+        while m_idx < iface.members.len;
+        mem = iface.members[m_idx] else #outOfBounds -> dummy_if;
+        c' = match mem { #ifImport(imp) -> record_path_type_query(q, imp.path, #none, c), _ -> c };
+      }.c,
+      _ -> cur,
+    };
+  }.cur
+}
+
+/// Scans all types, patterns, statements, and declarations in [q.arena] for outgoing symbol queries.
+///
+/// Mirrors `export_hash_queries::collect_type_pat_stmt_queries`.
+collect_type_pat_stmt_queries(q: QueryCtx, acc: QueryKeyAcc) -> QueryKeyAcc {
+  a1 = loop raw {
+    initial .cur = acc;
+    while raw < q.arena.types.len;
+    cur' = match ast_ty(q.arena, raw) {
+      #tyName(path) -> record_path_type_query(q, path, map_get_res(q.resolved.tables.type_res, raw), cur),
+      #tyApply(ap) -> record_path_type_query(q, ap.path, map_get_res(q.resolved.tables.type_res, raw), cur),
+      _ -> cur,
+    };
+  }.cur;
+  a2 = loop raw {
+    initial .cur = a1;
+    while raw < q.arena.pats.len;
+    cur' = match ast_pat(q.arena, raw) {
+      #patCtor(c) -> record_path_type_query(q, c.path, map_get_res(q.resolved.tables.pat_res, raw), cur),
+      _ -> cur,
+    };
+  }.cur;
+  a3 = loop raw {
+    initial .cur = a2;
+    while raw < q.arena.stmts.len;
+    cur' = match ast_stmt(q.arena, raw) {
+      #stmtPush(p) -> record_push_target_query(q, p.target.path, cur),
+      #stmtEmit(em) -> match em.target { #none -> cur, t -> record_push_target_query(q, t.path, cur) },
+      _ -> cur,
+    };
+  }.cur;
+  collect_decl_queries(q, a3)
+}
+
+/// Compares two [SymbolQueryKey] values in canonical Rust `Ord` order:
+/// `(target_unit, symbol_name, ns_index(namespace))`.
+symbol_query_key_lt(a: SymbolQueryKey, b: SymbolQueryKey) -> bool = if a.target_unit != b.target_unit {
+  a.target_unit < b.target_unit
+} else if a.symbol_name != b.symbol_name { a.symbol_name < b.symbol_name } else {
+  ns_index(a.namespace) < ns_index(b.namespace)
+};

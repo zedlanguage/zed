@@ -69,12 +69,12 @@ type TopoOrderResult = #topoOrderOk([UnitId]) | #topoOrderErr([ResolveError]);
 /// ## Returns
 /// Dot-separated raw symbol ID string (e.g. `"3.7"`).
 local encode_path_key(path: [SymId]) -> Utf8String = loop i {
-  initial .acc = "";
+  initial .parts: [Utf8String] = [];
   while i < path.len;
   seg = path[i] else #outOfBounds -> SymId(raw: 0);
   piece = int_to_str(seg.raw);
-  acc' = if i == 0 then piece else acc ++ "." ++ piece;
-}.acc;
+  parts' = parts.push(piece);
+}.parts.concat(".");
 
 /// Returns a synthetic fallback [UnitInfo] for impossible `#outOfBounds` handlers.
 ///

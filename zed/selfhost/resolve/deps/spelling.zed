@@ -64,13 +64,13 @@ local fold_ident_key(text: Utf8String) -> Utf8String {
   if !has_us { lowered } else {
     n = lowered.len;
     loop i {
-      initial .out = "";
+      initial .parts: [Utf8String] = [];
       while i < n;
       ch = lowered.char_at(i) else #outOfBounds -> "";
       if ch != "_" {
-        out' = out ++ ch;
+        parts' = parts.push(ch);
       };
-    }.out
+    }.parts.concat("")
   }
 }
 

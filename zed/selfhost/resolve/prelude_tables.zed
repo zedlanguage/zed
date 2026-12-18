@@ -71,6 +71,7 @@ local embedded_prelude_unary_funcs_p1() -> [Utf8String] = [
   "flip_ordering",
   "floor_f64",
   "frobeniusNorm",
+  "gzipWithLimit",
   "hex_nibble",
   "hex_nibble_upper",
 ];
@@ -267,6 +268,7 @@ local unit_3_codec_bin_exports() -> [Utf8String] = [
   "bin_zigzag_encode",
   "bzip2",
   "gzip",
+  "gzipWithLimit",
   "rar",
   "rarArchive",
   "rarCompressed",

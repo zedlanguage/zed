@@ -196,12 +196,7 @@ str_split_once_byte(s: Utf8String, delim_byte: int) -> (Utf8String, Utf8String) 
 ///
 /// ## Returns
 /// Concatenated `Utf8String`.
-str_join(parts: [Utf8String], sep: Utf8String) -> Utf8String = loop i {
-  initial .acc = "";
-  while i < parts.len;
-  piece = get_str(parts, i, "");
-  acc' = if i == 0 then piece else acc ++ sep ++ piece;
-}.acc;
+str_join(parts: [Utf8String], sep: Utf8String) -> Utf8String = parts.concat(sep);
 
 /// Strips literal byte prefix [prefix] from [s], returning `[#none]` when absent.
 ///
@@ -257,17 +252,22 @@ str_strip_suffix(s: Utf8String, suffix: Utf8String) -> Utf8String | #none {
 int_to_str(n: int) -> Utf8String = if n == 0 { "0" } else {
   neg = n < 0;
   mag = if neg then -n else n;
-  // Collect base-10 digits least-significant first, then prepend.
-  digits = loop {
+  // Collect base-10 digits least-significant first, then reverse-join in O(n).
+  rev = loop {
     initial rem = mag;
-    initial .acc = "";
+    initial .acc: [Utf8String] = [];
     while rem > 0;
     d = rem mod K[#tx_dec_radix];
     // Clamp ensures static scalar interval `48..=57`.
     cp = if d >= 0 && d <= K[#tx_dec_max_digit] then K[#tx_zero] + d else K[#tx_zero];
-    acc' = from_codepoint(cp) ++ acc;
+    acc' = acc.push(from_codepoint(cp));
     rem' = rem div K[#tx_dec_radix];
   }.acc;
+  digits = loop i {
+    initial .parts: [Utf8String] = [];
+    while i < rev.len;
+    parts' = parts.push(get_str(rev, rev.len - 1 - i, "0"));
+  }.parts.concat("");
   if neg then "-" ++ digits else digits
 };
 

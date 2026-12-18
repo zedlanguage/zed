@@ -101,11 +101,11 @@ local span_key(sp: Span) -> Utf8String = int_to_str(sp.file.raw)
 local import_dedup_key(spec: ImportSpec) -> Utf8String {
   if spec.span.is_synthetic {
     path_key = loop i {
-      initial .acc = "syn:";
+      initial .parts: [Utf8String] = ["syn:"];
       while i < spec.path.len;
       seg = spec.path[i] else #outOfBounds -> SymId(raw: 0);
-      acc' = acc ++ int_to_str(seg.raw) ++ ".";
-    }.acc;
+      parts' = parts.push(int_to_str(seg.raw) ++ ".");
+    }.parts.concat("");
     return path_key;
   };
   span_key(spec.span)

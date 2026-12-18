@@ -299,6 +299,7 @@ local embedded_export_names_p2() -> [Utf8String] = [
 local embedded_export_names_p2b() -> [Utf8String] = [
   "gcd",
   "gzip",
+  "gzipWithLimit",
   "hex_nibble",
   "hex_nibble_upper",
   "hypot",

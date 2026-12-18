@@ -119,10 +119,10 @@ local normalize_line_breaks(s: Utf8String) -> Utf8String {
   n = s.byte_len;
   loop {
     initial i = 0;
-    initial .out = "";
+    initial .parts: [Utf8String] = [];
     while i < n;
     if str_byte(s, i) == K[#sd_cr] {
-      out' = out ++ "\n";
+      parts' = parts.push("\n");
       i' = if i + 1 < n && str_byte(s, i + 1) == K[#sd_lf] then i + 2 else i + 1;
     } else {
       // Batch contiguous non-CR bytes in one slice append.
@@ -131,10 +131,10 @@ local normalize_line_breaks(s: Utf8String) -> Utf8String {
         while j < n && str_byte(s, j) != K[#sd_cr];
         j' = j + 1;
       }.j;
-      out' = out ++ str_slice_bytes(s, i, end);
+      parts' = parts.push(str_slice_bytes(s, i, end));
       i' = end;
     };
-  }.out
+  }.parts.concat("")
 }
 
 /// Strips canonical triple-quote indentation [prefix] from every line of [content].
@@ -150,7 +150,7 @@ local dedent_content(content: Utf8String, prefix: Utf8String) -> Utf8String {
   plen = prefix.byte_len;
   loop {
     initial pos = 0;
-    initial .out = "";
+    initial .parts: [Utf8String] = [];
     while pos < n;
     // Locate end of current line (`\n` or `\r`).
     eol = loop {
@@ -180,9 +180,9 @@ local dedent_content(content: Utf8String, prefix: Utf8String) -> Utf8String {
     };
     // Ensure `plen` stays referenced cleanly via explicit empty-prefix fast check.
     emitted = if plen == 0 && !is_blank then str_slice_bytes(content, pos, eol) else line_txt;
-    out' = if brk_len > 0 then out ++ emitted ++ "\n" else out ++ emitted;
+    parts' = parts.push(if brk_len > 0 then emitted ++ "\n" else emitted);
     pos' = eol + brk_len;
-  }.out
+  }.parts.concat("")
 }
 
 /// Parses a single hex digit byte into `0..=15`, or `-1` if not hexadecimal.
@@ -254,7 +254,7 @@ decode_escapes(inner: Utf8String) -> Utf8String | #none {
   n = inner.byte_len;
   st = loop {
     initial i = 0;
-    initial .out = "";
+    initial .parts: [Utf8String] = [];
     initial .ok = true;
     while i < n && ok;
     b = str_byte(inner, i);
@@ -265,48 +265,48 @@ decode_escapes(inner: Utf8String) -> Utf8String | #none {
         while j < n && str_byte(inner, j) != K[#sd_backslash];
         j' = j + 1;
       }.j;
-      out' = out ++ str_slice_bytes(inner, i, end);
+      parts' = parts.push(str_slice_bytes(inner, i, end));
       i' = end;
     } else if i + 1 >= n {
       ok' = false;
     } else {
       esc = str_byte(inner, i + 1);
       if esc == K[#sd_lower_n] {
-        out' = out ++ "\n";
+        parts' = parts.push("\n");
         i' = i + 2;
       } else if esc == K[#sd_lower_r] {
-        out' = out ++ "\r";
+        parts' = parts.push("\r");
         i' = i + 2;
       } else if esc == K[#sd_lower_t] {
-        out' = out ++ "\t";
+        parts' = parts.push("\t");
         i' = i + 2;
       } else if esc == K[#sd_zero] {
-        out' = out ++ from_codepoint(0);
+        parts' = parts.push(from_codepoint(0));
         i' = i + 2;
       } else if esc == K[#sd_backslash] {
-        out' = out ++ "\\";
+        parts' = parts.push("\\");
         i' = i + 2;
       } else if esc == K[#sd_dquote] {
-        out' = out ++ "\"";
+        parts' = parts.push("\"");
         i' = i + 2;
       } else if esc == K[#sd_dollar] {
-        out' = out ++ "$";
+        parts' = parts.push("$");
         i' = i + 2;
       } else if esc == K[#sd_lower_u] {
         u_res = decode_unicode_escape(inner, i + 2);
-        out' = out ++ u_res[0];
+        parts' = parts.push(u_res[0]);
         i' = u_res[1];
       } else {
         // Decode one full UTF-8 scalar after `\` verbatim (matching Rust `other => out.push(other)`).
         step_bytes = if esc < K[#sd_utf8_ascii_lim] { 1 } else if esc < K[#sd_utf8_2b_lim] { 2 } else if esc
           < K[#sd_utf8_3b_lim] { 3 } else { K[#sd_utf8_4b_len] };
         end_b = if i + 1 + step_bytes <= n then i + 1 + step_bytes else n;
-        out' = out ++ str_slice_bytes(inner, i + 1, end_b);
+        parts' = parts.push(str_slice_bytes(inner, i + 1, end_b));
         i' = end_b;
       };
     };
   };
-  if st.ok then st.out else #none
+  if st.ok then st.parts.concat("") else #none
 }
 
 /// Decodes a raw Zed string literal (`"..."` or `"""..."""`), applying canonical triple-string dedent before

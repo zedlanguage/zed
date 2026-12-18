@@ -63,12 +63,12 @@ format_dotted_path(
   interner: StringInterner,
 ) -> Utf8String = // Join the path segments with `.`.
 loop i {
-  initial .acc = "";
+  initial .parts: [Utf8String] = [];
   while i < segs.len;
   sym = segs[i] else #outOfBounds -> SymId(raw: 0);
   part = match interner_resolve(interner, sym) { #none -> "<unknown>", s -> s };
-  acc' = if i == 0 then part else acc ++ "." ++ part;
-}.acc;
+  parts' = parts.push(part);
+}.parts.concat(".");
 
 /// Formats [report] as `"a.b -> c.d -> a.b"`.
 ///
@@ -83,12 +83,12 @@ cycle_report_format_chain(
   interner: StringInterner,
 ) -> Utf8String = // Join the cycle's unit paths with ` -> `.
 loop i {
-  initial .acc = "";
+  initial .parts: [Utf8String] = [];
   while i < report.paths.len;
   p = report.paths[i] else #outOfBounds -> [];
   part = format_dotted_path(p, interner);
-  acc' = if i == 0 then part else acc ++ " -> " ++ part;
-}.acc;
+  parts' = parts.push(part);
+}.parts.concat(" -> ");
 
 /// Compares two [CycleEdge]s by `(path_segs[dst], span)`.
 local cmp_cycle_edge(a: CycleEdge, b: CycleEdge, names: [[Utf8String]]) -> int {

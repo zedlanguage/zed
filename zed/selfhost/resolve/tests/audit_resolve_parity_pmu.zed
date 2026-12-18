@@ -1,0 +1,63 @@
+//! Pre-retirement pure-Zed 4-way parity & Core-0 PMU harness for `zed/selfhost/resolve/**`.
+//!
+//! Exercises:
+//! 1. `prelude_tables`: `is_embedded_prelude_export("gzipWithLimit")` and
+//!    `is_embedded_prelude_unary_func("gzipWithLimit")` (lockstep parity with Rust `a6ff57a9d`).
+//! 2. `deps.text`: `O(n)` `str_join` (`.concat`) and `O(n)` `int_to_str`.
+//! 3. `deps.spelling`: `O(n)` `matches_folded` underscore stripping.
+//! 4. `deps.str_decode`: `O(n)` `decode_string_literal` escape and dedent decoding.
+//! 5. `grants_dp`: `O(n)` `encode_slots_key`.
+
+import resolve.deps.spelling.{matches_folded};
+import resolve.deps.str_decode.{decode_string_literal};
+import resolve.deps.text.{int_to_str, str_join};
+import resolve.grants_dp.{encode_slots_key};
+import resolve.prelude_tables.{is_embedded_prelude_export, is_embedded_prelude_unary_func};
+
+/// Builds a setup fixture of [n] short strings outside the measured PMU closure.
+///
+/// ## Params
+/// - [n]: Number of string elements to build.
+///
+/// ## Returns
+/// Array of [n] identifier strings.
+bench_make_parts(n: int) -> [Utf8String] = loop i {
+  initial .parts: [Utf8String] = [];
+  while i < n;
+  parts' = parts.push("seg");
+}.parts;
+
+/// Measures `O(n)` `str_join` (`PrimOp::StrJoin` via `.concat`) on pre-built [parts].
+///
+/// ## Params
+/// - [parts]: Pre-built array of string segments.
+///
+/// ## Returns
+/// Byte length of the joined dotted path string.
+bench_str_join_only(parts: [Utf8String]) -> int = str_join(parts, ".").byte_len;
+
+/// Runs all `selfhost.resolve` parity checks and returns `111111` on success.
+///
+/// ## Returns
+/// `111111` when every check passes; `-1` otherwise.
+check_resolve_parity() -> int {
+  ok_prelude = is_embedded_prelude_export("gzipWithLimit")
+    && is_embedded_prelude_unary_func("gzipWithLimit")
+    && !is_embedded_prelude_export("nonexistent_prelude_sym_xyz");
+  ok_text = str_join(["alpha", "beta", "gamma"], ".") == "alpha.beta.gamma"
+    && int_to_str(0) == "0"
+    && int_to_str(-123456) == "-123456";
+  ok_spell = matches_folded("foo_bar_baz", "FOOBARBAZ") && !matches_folded("foo_bar", "foo_baz");
+  ok_dec = match decode_string_literal("\"hello\\nworld\\t!\"") {
+    #none -> false,
+    s -> s == "hello\nworld\t!",
+  };
+  ok_slots = encode_slots_key([1, 4, 12, 99]) == "1,4,12,99";
+  if ok_prelude && ok_text && ok_spell && ok_dec && ok_slots { 111111 } else { -1 }
+}
+
+/// Standalone 4-way differential entry point.
+///
+/// ## Returns
+/// `111111` when all resolve parity checks pass.
+main() -> int = check_resolve_parity();

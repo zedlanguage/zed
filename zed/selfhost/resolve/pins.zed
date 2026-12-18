@@ -380,10 +380,10 @@ pin_file_format_canonical(pf: PinFile) -> Utf8String {
   sorted = sort_pin_entries(pf.entries);
   // Render each sorted entry as one line.
   loop i {
-    initial .out = "";
+    initial .parts: [Utf8String] = [];
     while i < sorted.len;
     e: PinEntry = sorted[i] else #outOfBounds -> dummy_pin_entry();
     line = pin_kind_as_str(e.kind) ++ " " ++ e.digest.to_hex ++ " " ++ e.key ++ "\n";
-    out' = out ++ line;
-  }.out
+    parts' = parts.push(line);
+  }.parts.concat("")
 }
