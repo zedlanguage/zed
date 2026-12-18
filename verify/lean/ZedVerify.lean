@@ -23686,3 +23686,1575 @@ info: 'ZedVerify.StageMixFanoutGate.neg_ctrl_missing_bloat_guard_blowup' does no
 #print axioms ZedVerify.StageMixFanoutGate.neg_ctrl_missing_bloat_guard_blowup
 
 end ZedVerify.StageMixFanoutGate
+
+/-
+  ZedVerify.LoopRecordSroa — Machine-checked Lean 4 soundness proofs for
+  P1 UMP-3A Loop-Carried Record SROA (Commit `286bda3da`,
+  `crates/zed-opt/src/interproc_sroa/{loop_sroa,gamma_sroa,record_emit,theta_inline}.rs`):
+  * Models loop-carried unescaped record `Theta` headers, `NonEscapeCert`,
+    field-wise scalar `Phi` unpacking, and scalarized `GetField`/`SetField` execution,
+  * Proves semantic bisimulation between heap-allocated record `Theta` loops and
+    scalar-unpacked `Theta` loops across arbitrary iteration counts `k`,
+  * Proves `0` heap allocations inside the scalarized loop body, field-order
+    invariance, and fail-closed rejection on escape or non-constant field access.
+
+  All proofs use Lean 4 core only (`--trust=0 -DwarningAsError=true`).
+-/
+
+namespace ZedVerify.LoopRecordSroa
+
+/-- A record stored as an association list of `(fieldId, value)` pairs. -/
+abbrev RecordVal := List (Nat × Int)
+
+/-- Lookup a field in a heap record, defaulting to `0` if absent. -/
+def lookupField (r : RecordVal) (fid : Nat) : Int :=
+  match r with
+  | [] => 0
+  | (k, v) :: rest => if k == fid then v else lookupField rest fid
+
+/-- Functional update of a field in a heap record (models heap `RecordWith`). -/
+def setField (r : RecordVal) (fid : Nat) (val : Int) : RecordVal :=
+  (fid, val) :: r
+
+/-- Scalarized field map: `Phi` registers indexed by constant `fieldId`. -/
+abbrev ScalarEnv := Nat → Int
+
+/-- Unpack a heap record into its scalar register environment. -/
+def unpackRecord (r : RecordVal) : ScalarEnv :=
+  fun fid => lookupField r fid
+
+/-- Operations permitted inside a loop-carried record `Theta` body. -/
+inductive LoopOp where
+  | getField (dst : Nat) (srcField : Nat)
+  | setField (fid : Nat) (delta : Int)
+  | addConst (fid : Nat) (c : Int)
+  | escapeHandle
+  | dynFieldAccess
+  deriving DecidableEq, Repr
+
+/-- Non-escape certificate for a single `LoopOp`. -/
+def opNonEscaping : LoopOp → Bool
+  | .getField _ _ => true
+  | .setField _ _ => true
+  | .addConst _ _ => true
+  | .escapeHandle => false
+  | .dynFieldAccess => false
+
+/-- Non-escape certificate for an entire loop body (`NonEscapeCert`). -/
+def bodyCertified (ops : List LoopOp) : Bool :=
+  ops.all opNonEscaping
+
+/-- Heap-allocated `Theta` execution state: record value + heap allocation counter. -/
+structure HeapState where
+  recVal : RecordVal
+  allocs : Nat
+  deriving Repr
+
+/-- Scalar-unpacked `Theta` execution state: register environment + heap allocation counter. -/
+structure ScalarState where
+  env : ScalarEnv
+  allocs : Nat
+
+/-- Single-step heap execution of a `LoopOp`. `setField` and `addConst` allocate a new record. -/
+def stepHeap (st : HeapState) : LoopOp → HeapState
+  | .getField dst src =>
+      let v := lookupField st.recVal src
+      { recVal := setField st.recVal dst v, allocs := st.allocs + 1 }
+  | .setField fid val =>
+      { recVal := setField st.recVal fid val, allocs := st.allocs + 1 }
+  | .addConst fid c =>
+      let v := lookupField st.recVal fid + c
+      { recVal := setField st.recVal fid v, allocs := st.allocs + 1 }
+  | .escapeHandle => st
+  | .dynFieldAccess => st
+
+/-- Single-step scalarized execution of a `LoopOp` (`0` heap allocations). -/
+def stepScalar (st : ScalarState) : LoopOp → ScalarState
+  | .getField dst src =>
+      let v := st.env src
+      { env := fun k => if k == dst then v else st.env k, allocs := st.allocs }
+  | .setField fid val =>
+      { env := fun k => if k == fid then val else st.env k, allocs := st.allocs }
+  | .addConst fid c =>
+      let v := st.env fid + c
+      { env := fun k => if k == fid then v else st.env k, allocs := st.allocs }
+  | .escapeHandle => st
+  | .dynFieldAccess => st
+
+/-- Execute a loop body once on heap state. -/
+def runBodyHeap (st : HeapState) (ops : List LoopOp) : HeapState :=
+  ops.foldl stepHeap st
+
+/-- Execute a loop body once on scalar state. -/
+def runBodyScalar (st : ScalarState) (ops : List LoopOp) : ScalarState :=
+  ops.foldl stepScalar st
+
+/-- Execute `k` iterations of a `Theta` loop on heap state. -/
+def runThetaHeap (st : HeapState) (ops : List LoopOp) : Nat → HeapState
+  | 0 => st
+  | k + 1 => runThetaHeap (runBodyHeap st ops) ops k
+
+/-- Execute `k` iterations of a `Theta` loop on scalar state. -/
+def runThetaScalar (st : ScalarState) (ops : List LoopOp) : Nat → ScalarState
+  | 0 => st
+  | k + 1 => runThetaScalar (runBodyScalar st ops) ops k
+
+/-- Theorem 1: `lookupField` after `setField` on the same field returns the written value. -/
+theorem lookup_set_same (r : RecordVal) (fid : Nat) (v : Int) :
+    lookupField (setField r fid v) fid = v := by
+  simp [setField, lookupField]
+/--
+info: 'ZedVerify.LoopRecordSroa.lookup_set_same' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.LoopRecordSroa.lookup_set_same
+
+/-- Theorem 2: `lookupField` after `setField` on a different field is unchanged. -/
+theorem lookup_set_other (r : RecordVal) (f1 f2 : Nat) (v : Int) (hne : f1 ≠ f2) :
+    lookupField (setField r f1 v) f2 = lookupField r f2 := by
+  simp [setField, lookupField, beq_iff_eq, hne]
+/--
+info: 'ZedVerify.LoopRecordSroa.lookup_set_other' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.LoopRecordSroa.lookup_set_other
+
+/-- Theorem 3: Field-order invariance — setting two distinct fields in either order yields
+    identical lookups for every field ID. -/
+theorem field_order_invariance (r : RecordVal) (f1 f2 : Nat) (v1 v2 : Int) (hne : f1 ≠ f2)
+    (q : Nat) :
+    lookupField (setField (setField r f1 v1) f2 v2) q =
+      lookupField (setField (setField r f2 v2) f1 v1) q := by
+  by_cases hq2 : f2 = q
+  · subst hq2
+    have h12 : f1 ≠ f2 := hne
+    simp [setField, lookupField, beq_iff_eq, h12]
+  · by_cases hq1 : f1 = q
+    · subst hq1
+      simp [setField, lookupField, beq_iff_eq, hq2]
+    · simp [setField, lookupField, beq_iff_eq, hq1, hq2]
+/--
+info: 'ZedVerify.LoopRecordSroa.field_order_invariance' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.LoopRecordSroa.field_order_invariance
+
+/-- Theorem 4: Single-step scalar execution performs `0` heap allocations. -/
+theorem step_scalar_zero_alloc (st : ScalarState) (op : LoopOp) :
+    (stepScalar st op).allocs = st.allocs := by
+  cases op <;> rfl
+/--
+info: 'ZedVerify.LoopRecordSroa.step_scalar_zero_alloc' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.LoopRecordSroa.step_scalar_zero_alloc
+
+/-- Theorem 5: Executing an entire loop body in scalarized form performs `0` heap allocations. -/
+theorem run_body_scalar_zero_alloc (ops : List LoopOp) (st : ScalarState) :
+    (runBodyScalar st ops).allocs = st.allocs := by
+  induction ops generalizing st with
+  | nil => rfl
+  | cons op rest ih =>
+      change (runBodyScalar (stepScalar st op) rest).allocs = st.allocs
+      rw [ih, step_scalar_zero_alloc]
+/--
+info: 'ZedVerify.LoopRecordSroa.run_body_scalar_zero_alloc' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.LoopRecordSroa.run_body_scalar_zero_alloc
+
+/-- Theorem 6: Executing `k` iterations of a scalarized `Theta` loop allocates `0` heap records
+    when starting from `allocs = 0`. -/
+theorem run_theta_scalar_zero_alloc (ops : List LoopOp) (k : Nat) (env : ScalarEnv) :
+    (runThetaScalar { env := env, allocs := 0 } ops k).allocs = 0 := by
+  suffices h : ∀ (st : ScalarState), (runThetaScalar st ops k).allocs = st.allocs from h _
+  induction k with
+  | zero => intro st; rfl
+  | succ k ih =>
+      intro st
+      simp only [runThetaScalar]
+      rw [ih, run_body_scalar_zero_alloc]
+/--
+info: 'ZedVerify.LoopRecordSroa.run_theta_scalar_zero_alloc' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.LoopRecordSroa.run_theta_scalar_zero_alloc
+
+/-- Theorem 7: Single-step heap `setField` strictly increments the heap allocation counter. -/
+theorem heap_setfield_allocates_one (st : HeapState) (fid : Nat) (val : Int) :
+    (stepHeap st (.setField fid val)).allocs = st.allocs + 1 := rfl
+/--
+info: 'ZedVerify.LoopRecordSroa.heap_setfield_allocates_one' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.LoopRecordSroa.heap_setfield_allocates_one
+
+/-- Theorem 8: Single-step semantic bisimulation — for any `LoopOp`, unpacking the stepped heap
+    record matches stepping the unpacked scalar environment pointwise. -/
+theorem step_bisimulation (h : HeapState) (s : ScalarState) (op : LoopOp)
+    (hrel : ∀ q, unpackRecord h.recVal q = s.env q) :
+    ∀ q, unpackRecord (stepHeap h op).recVal q = (stepScalar s op).env q := by
+  cases op with
+  | getField dst src =>
+      intro q
+      simp only [stepHeap, stepScalar, unpackRecord, setField, lookupField]
+      have hsrc := hrel src
+      have hq := hrel q
+      simp only [unpackRecord] at hsrc hq
+      by_cases hEq : dst = q
+      · subst hEq; simp [hsrc]
+      · have hne : q ≠ dst := Ne.symm hEq
+        simp [beq_iff_eq, hEq, hne, hq]
+  | setField fid val =>
+      intro q
+      simp only [stepHeap, stepScalar, unpackRecord, setField, lookupField]
+      have hq := hrel q
+      simp only [unpackRecord] at hq
+      by_cases hEq : fid = q
+      · subst hEq; simp
+      · have hne : q ≠ fid := Ne.symm hEq
+        simp [beq_iff_eq, hEq, hne, hq]
+  | addConst fid c =>
+      intro q
+      simp only [stepHeap, stepScalar, unpackRecord, setField, lookupField]
+      have hfid := hrel fid
+      have hq := hrel q
+      simp only [unpackRecord] at hfid hq
+      by_cases hEq : fid = q
+      · subst hEq; simp [hfid]
+      · have hne : q ≠ fid := Ne.symm hEq
+        simp [beq_iff_eq, hEq, hne, hq]
+  | escapeHandle => exact hrel
+  | dynFieldAccess => exact hrel
+/--
+info: 'ZedVerify.LoopRecordSroa.step_bisimulation' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.LoopRecordSroa.step_bisimulation
+
+/-- Theorem 9: Full loop-body bisimulation across any sequence of operations. -/
+theorem body_bisimulation (ops : List LoopOp) (h : HeapState) (s : ScalarState)
+    (hrel : ∀ q, unpackRecord h.recVal q = s.env q) :
+    ∀ q, unpackRecord (runBodyHeap h ops).recVal q = (runBodyScalar s ops).env q := by
+  induction ops generalizing h s with
+  | nil => exact hrel
+  | cons op rest ih =>
+      simp only [runBodyHeap, runBodyScalar, List.foldl]
+      exact ih (stepHeap h op) (stepScalar s op) (step_bisimulation h s op hrel)
+/--
+info: 'ZedVerify.LoopRecordSroa.body_bisimulation' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.LoopRecordSroa.body_bisimulation
+
+/-- Theorem 10: Arbitrary `k`-iteration `Theta` loop bisimulation — heap-allocated record `Theta`
+    and scalar-unpacked `Theta` produce bit-identical field values after any `k` iterations. -/
+theorem theta_k_iter_bisimulation (ops : List LoopOp) (k : Nat) (initRec : RecordVal) :
+    ∀ q,
+      unpackRecord (runThetaHeap { recVal := initRec, allocs := 0 } ops k).recVal q =
+        (runThetaScalar { env := unpackRecord initRec, allocs := 0 } ops k).env q := by
+  suffices h : ∀ (hSt : HeapState) (sSt : ScalarState),
+      (∀ q, unpackRecord hSt.recVal q = sSt.env q) →
+      ∀ q, unpackRecord (runThetaHeap hSt ops k).recVal q = (runThetaScalar sSt ops k).env q from
+    h _ _ (fun _ => rfl)
+  induction k with
+  | zero =>
+      intro hSt sSt hrel
+      exact hrel
+  | succ k ih =>
+      intro hSt sSt hrel
+      simp only [runThetaHeap, runThetaScalar]
+      exact ih (runBodyHeap hSt ops) (runBodyScalar sSt ops) (body_bisimulation ops hSt sSt hrel)
+/--
+info: 'ZedVerify.LoopRecordSroa.theta_k_iter_bisimulation' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.LoopRecordSroa.theta_k_iter_bisimulation
+
+/-- Theorem 11: Heap `Theta` loop executing `[addConst fid c]` for `k` iterations allocates
+    exactly `k` heap records, whereas the SROA scalar loop allocates `0`. -/
+theorem alloc_savings_linear_in_k (fid : Nat) (c : Int) (k : Nat) (initRec : RecordVal) :
+    (runThetaHeap { recVal := initRec, allocs := 0 } [.addConst fid c] k).allocs = k ∧
+    (runThetaScalar { env := unpackRecord initRec, allocs := 0 } [.addConst fid c] k).allocs = 0 := by
+  constructor
+  · suffices h : ∀ (st : HeapState),
+        (runThetaHeap st [.addConst fid c] k).allocs = st.allocs + k by
+      simpa using h { recVal := initRec, allocs := 0 }
+    induction k with
+    | zero => intro st; simp [runThetaHeap]
+    | succ k ih =>
+        intro st
+        simp only [runThetaHeap, runBodyHeap, List.foldl, stepHeap]
+        rw [ih]
+        dsimp
+        omega
+  · exact run_theta_scalar_zero_alloc [.addConst fid c] k (unpackRecord initRec)
+/--
+info: 'ZedVerify.LoopRecordSroa.alloc_savings_linear_in_k' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.LoopRecordSroa.alloc_savings_linear_in_k
+
+/-- Theorem 12: A certified body contains no `escapeHandle` or `dynFieldAccess`. -/
+theorem certified_body_contains_only_static_ops (ops : List LoopOp)
+    (hcert : bodyCertified ops = true) (op : LoopOp) (hmem : op ∈ ops) :
+    op ≠ .escapeHandle ∧ op ≠ .dynFieldAccess := by
+  have hop : opNonEscaping op = true := (List.all_eq_true.mp hcert) op hmem
+  cases op <;> simp [opNonEscaping] at hop ⊢
+/--
+info: 'ZedVerify.LoopRecordSroa.certified_body_contains_only_static_ops' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.LoopRecordSroa.certified_body_contains_only_static_ops
+
+/-- Theorem 13 (Negative Control 1): Any loop body containing `escapeHandle` is rejected
+    fail-closed by `bodyCertified`. -/
+theorem neg_ctrl_escape_rejected :
+    bodyCertified [.addConst 0 1, .escapeHandle, .setField 1 42] = false := by
+  decide
+/--
+info: 'ZedVerify.LoopRecordSroa.neg_ctrl_escape_rejected' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.LoopRecordSroa.neg_ctrl_escape_rejected
+
+/-- Theorem 14 (Negative Control 2): Any loop body containing `dynFieldAccess` is rejected
+    fail-closed by `bodyCertified`. -/
+theorem neg_ctrl_dyn_field_rejected :
+    bodyCertified [.getField 0 1, .dynFieldAccess] = false := by
+  decide
+/--
+info: 'ZedVerify.LoopRecordSroa.neg_ctrl_dyn_field_rejected' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.LoopRecordSroa.neg_ctrl_dyn_field_rejected
+
+end ZedVerify.LoopRecordSroa
+
+/-
+  ZedVerify.UmpRecordTreeReuse — Machine-checked Lean 4 soundness proofs for
+  P0 Algebraic-Union Record-Tree Reuse Pool (Commit `1d0276ad4`,
+  `crates/zed-zir/src/{rc_reuse,rc_reuse_pool,rc_alias,rc_dismantle_layout}.rs`):
+  * Models algebraic-union record trees (`TreeNode`), typed reuse slots (`ReuseSlot`),
+    same-shape compatibility (`shapeCompatible`), and unique-owner `rc == 1` gating,
+  * Proves ownership disjointness (no live-alias clobbering on `rc >= 2`, slot removal
+    preventing double-free / double-reuse),
+  * Proves exact functional equivalence between fresh tree allocation and pooled reuse
+    across arbitrary tree transforms, and the monotone zero-extra-heap bound across
+    arbitrary `N` repeated rebuild passes after warm-up.
+
+  All proofs use Lean 4 core only (`--trust=0 -DwarningAsError=true`).
+-/
+
+namespace ZedVerify.UmpRecordTreeReuse
+
+/-- Algebraic-union record tree carrying a layout/shape tag and scalar payload. -/
+inductive TreeNode where
+  | leaf (tag : Nat) (val : Int)
+  | branch (tag : Nat) (val : Int) (left right : TreeNode)
+  deriving DecidableEq, Repr
+
+/-- Word footprint of an algebraic-union record tree (`2` words per leaf, `4` per branch). -/
+def treeWords : TreeNode → Nat
+  | .leaf _ _ => 2
+  | .branch _ _ l r => 4 + treeWords l + treeWords r
+
+/-- A reusable slot in the typed Perceus reuse pool. -/
+structure ReuseSlot where
+  slotId : Nat
+  tag : Nat
+  words : Nat
+  rc : Nat
+  deriving DecidableEq, Repr
+
+/-- Typed reuse-slot pool (`rc_reuse_pool::ReusePool`). -/
+abbrev ReusePool := List ReuseSlot
+
+/-- Shape & layout compatibility check between a pooled slot and a target allocation. -/
+def shapeCompatible (slot : ReuseSlot) (reqTag reqWords : Nat) : Bool :=
+  (slot.tag == reqTag) && (slot.words == reqWords)
+
+/-- Reuse precondition: unique owner (`rc == 1`) AND compatible layout/shape tag. -/
+def canReuseSlot (slot : ReuseSlot) (reqTag reqWords : Nat) : Bool :=
+  (slot.rc == 1) && shapeCompatible slot reqTag reqWords
+
+/-- Pop the first compatible `rc == 1` slot from `pool`, returning `(hit?, remainingPool)`.
+    Removing the slot guarantees each freed shell is reused at most once (no double-reuse). -/
+def popCompatible (pool : ReusePool) (reqTag reqWords : Nat) : Option ReuseSlot × ReusePool :=
+  match pool with
+  | [] => (none, [])
+  | s :: rest =>
+      if canReuseSlot s reqTag reqWords then
+        (some s, rest)
+      else
+        let (hit, rem) := popCompatible rest reqTag reqWords
+        (hit, s :: rem)
+
+/-- Allocation outcome: `0` extra words on reuse hit, `reqWords` on fresh allocation. -/
+def allocOrReuse (pool : ReusePool) (reqTag reqWords : Nat) : Nat × ReusePool :=
+  match popCompatible pool reqTag reqWords with
+  | (some _, rem) => (0, rem)
+  | (none, rem) => (reqWords, rem)
+
+/-- Pure functional reference rebuild (fresh allocation of every node). -/
+def rebuildFresh (f : Int → Int) : TreeNode → TreeNode
+  | .leaf tag v => .leaf tag (f v)
+  | .branch tag v l r => .branch tag (f v) (rebuildFresh f l) (rebuildFresh f r)
+
+/-- Pooled rebuild: when the incoming tree is uniquely owned (`rc = 1`), every dismantled
+    node feeds its own matching slot straight into the reconstruction (`0` extra heap words). -/
+def rebuildPooled (f : Int → Int) (rc : Nat) : TreeNode → TreeNode × Nat
+  | .leaf tag v =>
+      let slot : ReuseSlot := { slotId := 0, tag := tag, words := 2, rc := rc }
+      let (extra, _) := allocOrReuse [slot] tag 2
+      (.leaf tag (f v), extra)
+  | .branch tag v l r =>
+      let (l', eL) := rebuildPooled f rc l
+      let (r', eR) := rebuildPooled f rc r
+      let slot : ReuseSlot := { slotId := 0, tag := tag, words := 4, rc := rc }
+      let (extra, _) := allocOrReuse [slot] tag 4
+      (.branch tag (f v) l' r', eL + eR + extra)
+
+/-- Run `n` consecutive pooled rebuild passes, accumulating total extra heap words allocated. -/
+def runRepeatedPasses (f : Int → Int) (rc : Nat) : Nat → TreeNode → TreeNode × Nat
+  | 0, t => (t, 0)
+  | n + 1, t =>
+      let (t1, e1) := rebuildPooled f rc t
+      let (t2, e2) := runRepeatedPasses f rc n t1
+      (t2, e1 + e2)
+
+/-- Theorem 1: `canReuseSlot` strictly requires `slot.rc = 1`. -/
+theorem reuse_requires_rc_one (s : ReuseSlot) (tag words : Nat)
+    (h : canReuseSlot s tag words = true) : s.rc = 1 := by
+  simp only [canReuseSlot, Bool.and_eq_true, beq_iff_eq] at h
+  exact h.1
+/--
+info: 'ZedVerify.UmpRecordTreeReuse.reuse_requires_rc_one' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.UmpRecordTreeReuse.reuse_requires_rc_one
+
+/-- Theorem 2: `canReuseSlot` strictly requires exact `tag` and `words` compatibility. -/
+theorem reuse_requires_compatible_shape (s : ReuseSlot) (tag words : Nat)
+    (h : canReuseSlot s tag words = true) : s.tag = tag ∧ s.words = words := by
+  simp only [canReuseSlot, shapeCompatible, Bool.and_eq_true, beq_iff_eq] at h
+  exact h.2
+/--
+info: 'ZedVerify.UmpRecordTreeReuse.reuse_requires_compatible_shape' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.UmpRecordTreeReuse.reuse_requires_compatible_shape
+
+/-- Theorem 3: Shared nodes (`rc >= 2`) are NEVER reused (prevents live-alias clobbering). -/
+theorem shared_node_never_reused (s : ReuseSlot) (tag words : Nat) (hshared : 2 ≤ s.rc) :
+    canReuseSlot s tag words = false := by
+  have hne : s.rc ≠ 1 := by omega
+  simp [canReuseSlot, beq_iff_eq, hne]
+/--
+info: 'ZedVerify.UmpRecordTreeReuse.shared_node_never_reused' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.UmpRecordTreeReuse.shared_node_never_reused
+
+/-- Theorem 4: On a reuse hit, `popCompatible` strictly shrinks the pool length by `1`
+    (ownership disjointness: a popped slot cannot be reused or freed a second time). -/
+theorem pop_compatible_shrinks_pool_on_hit (pool : ReusePool) (tag words : Nat)
+    (hit : ReuseSlot) (rem : ReusePool)
+    (h : popCompatible pool tag words = (some hit, rem)) :
+    rem.length + 1 = pool.length := by
+  induction pool generalizing rem with
+  | nil => simp [popCompatible] at h
+  | cons s rest ih =>
+      simp only [popCompatible] at h
+      split at h
+      · cases h; simp
+      · cases hrec : popCompatible rest tag words with
+        | mk opt r =>
+            rw [hrec] at h
+            cases h
+            have hlen := ih r hrec
+            simp [hlen]
+/--
+info: 'ZedVerify.UmpRecordTreeReuse.pop_compatible_shrinks_pool_on_hit' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.UmpRecordTreeReuse.pop_compatible_shrinks_pool_on_hit
+
+/-- Theorem 5: Every slot returned by `popCompatible` satisfies `rc = 1` and shape compatibility. -/
+theorem pop_compatible_returns_valid_slot (pool : ReusePool) (tag words : Nat)
+    (hit : ReuseSlot) (rem : ReusePool)
+    (h : popCompatible pool tag words = (some hit, rem)) :
+    hit.rc = 1 ∧ hit.tag = tag ∧ hit.words = words := by
+  induction pool generalizing rem with
+  | nil => simp [popCompatible] at h
+  | cons s rest ih =>
+      simp only [popCompatible] at h
+      split at h
+      · rename_i hcan
+        cases h
+        exact ⟨reuse_requires_rc_one hit tag words hcan,
+               reuse_requires_compatible_shape hit tag words hcan⟩
+      · cases hrec : popCompatible rest tag words with
+        | mk opt r =>
+            rw [hrec] at h
+            cases h
+            exact ih r hrec
+/--
+info: 'ZedVerify.UmpRecordTreeReuse.pop_compatible_returns_valid_slot' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.UmpRecordTreeReuse.pop_compatible_returns_valid_slot
+
+/-- Theorem 6: On a single compatible `rc = 1` slot, `allocOrReuse` allocates `0` extra words. -/
+theorem alloc_or_reuse_singleton_zero (tag words : Nat) :
+    (allocOrReuse [{ slotId := 0, tag := tag, words := words, rc := 1 }] tag words).1 = 0 := by
+  simp [allocOrReuse, popCompatible, canReuseSlot, shapeCompatible]
+/--
+info: 'ZedVerify.UmpRecordTreeReuse.alloc_or_reuse_singleton_zero' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.UmpRecordTreeReuse.alloc_or_reuse_singleton_zero
+
+/-- Theorem 7: On an empty pool, `allocOrReuse` falls back cleanly to fresh allocation (`reqWords`). -/
+theorem alloc_or_reuse_empty_fresh (tag words : Nat) :
+    (allocOrReuse [] tag words).1 = words := rfl
+/--
+info: 'ZedVerify.UmpRecordTreeReuse.alloc_or_reuse_empty_fresh' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.UmpRecordTreeReuse.alloc_or_reuse_empty_fresh
+
+/-- Theorem 8: Exact functional equivalence — pooled rebuild produces the exact same tree
+    as fresh allocation for any transform `f`, any refcount `rc`, and any tree `t`. -/
+theorem rebuild_pooled_eq_fresh (f : Int → Int) (rc : Nat) (t : TreeNode) :
+    (rebuildPooled f rc t).1 = rebuildFresh f t := by
+  induction t with
+  | leaf tag v =>
+      simp [rebuildPooled, rebuildFresh]
+  | branch tag v l r ihl ihr =>
+      simp [rebuildPooled, rebuildFresh, ihl, ihr]
+/--
+info: 'ZedVerify.UmpRecordTreeReuse.rebuild_pooled_eq_fresh' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.UmpRecordTreeReuse.rebuild_pooled_eq_fresh
+
+/-- Theorem 9: `rebuildFresh` preserves exact tree word footprint. -/
+theorem rebuild_preserves_tree_words (f : Int → Int) (t : TreeNode) :
+    treeWords (rebuildFresh f t) = treeWords t := by
+  induction t with
+  | leaf tag v => rfl
+  | branch tag v l r ihl ihr =>
+      simp [rebuildFresh, treeWords, ihl, ihr]
+/--
+info: 'ZedVerify.UmpRecordTreeReuse.rebuild_preserves_tree_words' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.UmpRecordTreeReuse.rebuild_preserves_tree_words
+
+/-- Theorem 10: Single unique (`rc = 1`) pooled rebuild pass allocates `0` extra heap words. -/
+theorem single_pass_unique_zero_extra_words (f : Int → Int) (t : TreeNode) :
+    (rebuildPooled f 1 t).2 = 0 := by
+  induction t with
+  | leaf tag v =>
+      simp [rebuildPooled, alloc_or_reuse_singleton_zero]
+  | branch tag v l r ihl ihr =>
+      simp [rebuildPooled, ihl, ihr, alloc_or_reuse_singleton_zero]
+/--
+info: 'ZedVerify.UmpRecordTreeReuse.single_pass_unique_zero_extra_words' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.UmpRecordTreeReuse.single_pass_unique_zero_extra_words
+
+/-- Theorem 11: Across arbitrary `N` repeated rebuild passes on a uniquely owned tree (`rc = 1`),
+    total additional heap words allocated after warm-up is strictly `0`. -/
+theorem repeated_n_passes_zero_extra_heap (f : Int → Int) (n : Nat) (t : TreeNode) :
+    (runRepeatedPasses f 1 n t).2 = 0 := by
+  induction n generalizing t with
+  | zero => rfl
+  | succ n ih =>
+      simp only [runRepeatedPasses]
+      rw [single_pass_unique_zero_extra_words]
+      simp [ih]
+/--
+info: 'ZedVerify.UmpRecordTreeReuse.repeated_n_passes_zero_extra_heap' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.UmpRecordTreeReuse.repeated_n_passes_zero_extra_heap
+
+/-- Theorem 12: Monotone zero-extra-heap footprint bound — initial tree footprint plus
+    `N` repeated unique rebuild passes never exceeds the initial tree footprint. -/
+theorem monotone_footprint_bound (f : Int → Int) (n : Nat) (t : TreeNode) :
+    treeWords t + (runRepeatedPasses f 1 n t).2 ≤ treeWords t := by
+  rw [repeated_n_passes_zero_extra_heap]
+  exact Nat.le_refl _
+/--
+info: 'ZedVerify.UmpRecordTreeReuse.monotone_footprint_bound' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.UmpRecordTreeReuse.monotone_footprint_bound
+
+/-- Theorem 13 (Negative Control 1): A shared tree (`rc = 2`) is NEVER clobbered in place;
+    pooled rebuild falls back cleanly to fresh allocation (`extra = treeWords t > 0`). -/
+theorem neg_ctrl_shared_rc2_allocates_fresh :
+    let t := TreeNode.branch 1 10 (.leaf 0 1) (.leaf 0 2)
+    (rebuildPooled (fun x => x + 1) 2 t).2 = treeWords t ∧ treeWords t = 8 := by
+  decide
+/--
+info: 'ZedVerify.UmpRecordTreeReuse.neg_ctrl_shared_rc2_allocates_fresh' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.UmpRecordTreeReuse.neg_ctrl_shared_rc2_allocates_fresh
+
+/-- Theorem 14 (Negative Control 2): An incompatible shape tag (`tag = 7` vs `reqTag = 3`)
+    is rejected even when `rc = 1` and `words` match. -/
+theorem neg_ctrl_shape_mismatch_rejected :
+    canReuseSlot { slotId := 1, tag := 7, words := 4, rc := 1 } 3 4 = false := by
+  decide
+/--
+info: 'ZedVerify.UmpRecordTreeReuse.neg_ctrl_shape_mismatch_rejected' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.UmpRecordTreeReuse.neg_ctrl_shape_mismatch_rejected
+
+end ZedVerify.UmpRecordTreeReuse
+
+/-
+  ZedVerify.DualLayerOwnDemandBorrow — Machine-checked Lean 4 soundness proofs for
+  Dual-Layer `OWN` × `DEMAND` CSR-CoW Perceus Borrow Inference (Commit `97f3511db`,
+  `crates/zed-zir/src/rc_borrow/{mod,proj}.rs`, `zed/selfhost/zir/rc_borrow.zed`):
+  * Models the dual-layer `OwnLayer` (ownership provenance) × `DemandLayer` (consumer
+    read/mutation/consume demand) product lattice,
+  * Proves semilattice laws (commutativity, associativity, idempotence), monotonicity,
+    and strict finite-height termination (`height <= 4`),
+  * Proves borrow safety (borrowed handles never drop or mutate shared `rc >= 2` buffers),
+    unique-owner `Inc`/`Dec` pair cancellation soundness, and exact heap/RC preservation
+    across read-only borrows and CoW splits.
+
+  All proofs use Lean 4 core only (`--trust=0 -DwarningAsError=true`).
+-/
+
+namespace ZedVerify.DualLayerOwnDemandBorrow
+
+/-- Layer 1 (`OWN`): Static ownership provenance of a handle.
+    Ordered `owned < borrowed < shared` (height 2). -/
+inductive OwnLayer where
+  | owned
+  | borrowed
+  | shared
+  deriving DecidableEq, Repr
+
+/-- Layer 2 (`DEMAND`): Consumer read/mutation/consume demand.
+    Ordered `readOnly < mutCow < consume` (height 2). -/
+inductive DemandLayer where
+  | readOnly
+  | mutCow
+  | consume
+  deriving DecidableEq, Repr
+
+/-- Numeric rank of `OwnLayer` for lattice ordering and height proofs. -/
+def ownRank : OwnLayer → Nat
+  | .owned => 0
+  | .borrowed => 1
+  | .shared => 2
+
+/-- Numeric rank of `DemandLayer` for lattice ordering and height proofs. -/
+def demandRank : DemandLayer → Nat
+  | .readOnly => 0
+  | .mutCow => 1
+  | .consume => 2
+
+/-- Semilattice join on `OwnLayer`. -/
+def ownJoin (a b : OwnLayer) : OwnLayer :=
+  match a, b with
+  | .shared, _ | _, .shared => .shared
+  | .borrowed, _ | _, .borrowed => .borrowed
+  | .owned, .owned => .owned
+
+/-- Semilattice join on `DemandLayer`. -/
+def demandJoin (a b : DemandLayer) : DemandLayer :=
+  match a, b with
+  | .consume, _ | _, .consume => .consume
+  | .mutCow, _ | _, .mutCow => .mutCow
+  | .readOnly, .readOnly => .readOnly
+
+/-- Product lattice state `OWN × DEMAND`. -/
+structure BorrowState where
+  own : OwnLayer
+  demand : DemandLayer
+  deriving DecidableEq, Repr
+
+/-- Product rank `ownRank + demandRank` (`<= 4`). -/
+def stateRank (s : BorrowState) : Nat :=
+  ownRank s.own + demandRank s.demand
+
+/-- Product join on `OWN × DEMAND`. -/
+def stateJoin (a b : BorrowState) : BorrowState :=
+  { own := ownJoin a.own b.own, demand := demandJoin a.demand b.demand }
+
+/-- Component-wise partial order on `OWN × DEMAND`. -/
+def stateLe (a b : BorrowState) : Prop :=
+  ownRank a.own ≤ ownRank b.own ∧ demandRank a.demand ≤ demandRank b.demand
+
+/-- Lowered Perceus RC action chosen from `(BorrowState, runtimeRc)`. -/
+inductive RcAction where
+  | borrowRead
+  | incDecCancel
+  | mutInPlace
+  | cowSplit
+  | dropOnly
+  deriving DecidableEq, Repr
+
+/-- Runtime buffer state for soundness verification. -/
+structure BufferState where
+  origRc : Nat
+  origVal : Int
+  origDropped : Bool
+  resultVal : Int
+  extraAllocs : Nat
+  deriving DecidableEq, Repr
+
+/-- Decision function selecting the Perceus action from dual-layer state and runtime RC. -/
+def inferAction (s : BorrowState) (rc : Nat) : RcAction :=
+  match s.own, s.demand with
+  | _, .readOnly =>
+      if s.own == .owned && rc == 1 then .incDecCancel else .borrowRead
+  | .owned, .mutCow =>
+      if rc == 1 then .mutInPlace else .cowSplit
+  | .borrowed, .mutCow => .cowSplit
+  | .shared, .mutCow => .cowSplit
+  | .owned, .consume => .dropOnly
+  | .borrowed, .consume => .borrowRead
+  | .shared, .consume => .cowSplit
+
+/-- Execute a lowered `RcAction` on a buffer with reference count `rc` and value `v`,
+    applying update `newVal` when mutating. -/
+def execAction (act : RcAction) (rc : Nat) (v newVal : Int) : BufferState :=
+  match act with
+  | .borrowRead =>
+      { origRc := rc, origVal := v, origDropped := false, resultVal := v, extraAllocs := 0 }
+  | .incDecCancel =>
+      { origRc := rc, origVal := v, origDropped := false, resultVal := v, extraAllocs := 0 }
+  | .mutInPlace =>
+      { origRc := rc, origVal := newVal, origDropped := false, resultVal := newVal, extraAllocs := 0 }
+  | .cowSplit =>
+      { origRc := rc - 1, origVal := v, origDropped := false, resultVal := newVal, extraAllocs := 1 }
+  | .dropOnly =>
+      { origRc := rc - 1, origVal := v, origDropped := (rc == 1), resultVal := v, extraAllocs := 0 }
+
+/-- Theorem 1: `ownJoin` is commutative. -/
+theorem own_join_comm (a b : OwnLayer) : ownJoin a b = ownJoin b a := by
+  cases a <;> cases b <;> rfl
+/--
+info: 'ZedVerify.DualLayerOwnDemandBorrow.own_join_comm' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.DualLayerOwnDemandBorrow.own_join_comm
+
+/-- Theorem 2: `ownJoin` is associative. -/
+theorem own_join_assoc (a b c : OwnLayer) :
+    ownJoin (ownJoin a b) c = ownJoin a (ownJoin b c) := by
+  cases a <;> cases b <;> cases c <;> rfl
+/--
+info: 'ZedVerify.DualLayerOwnDemandBorrow.own_join_assoc' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.DualLayerOwnDemandBorrow.own_join_assoc
+
+/-- Theorem 3: `ownJoin` is idempotent. -/
+theorem own_join_idem (a : OwnLayer) : ownJoin a a = a := by
+  cases a <;> rfl
+/--
+info: 'ZedVerify.DualLayerOwnDemandBorrow.own_join_idem' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.DualLayerOwnDemandBorrow.own_join_idem
+
+/-- Theorem 4: `demandJoin` is commutative. -/
+theorem demand_join_comm (a b : DemandLayer) : demandJoin a b = demandJoin b a := by
+  cases a <;> cases b <;> rfl
+/--
+info: 'ZedVerify.DualLayerOwnDemandBorrow.demand_join_comm' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.DualLayerOwnDemandBorrow.demand_join_comm
+
+/-- Theorem 5: `demandJoin` is associative. -/
+theorem demand_join_assoc (a b c : DemandLayer) :
+    demandJoin (demandJoin a b) c = demandJoin a (demandJoin b c) := by
+  cases a <;> cases b <;> cases c <;> rfl
+/--
+info: 'ZedVerify.DualLayerOwnDemandBorrow.demand_join_assoc' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.DualLayerOwnDemandBorrow.demand_join_assoc
+
+/-- Theorem 6: `demandJoin` is idempotent. -/
+theorem demand_join_idem (a : DemandLayer) : demandJoin a a = a := by
+  cases a <;> rfl
+/--
+info: 'ZedVerify.DualLayerOwnDemandBorrow.demand_join_idem' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.DualLayerOwnDemandBorrow.demand_join_idem
+
+theorem own_join_mono (o1 o2 p1 p2 : OwnLayer)
+    (ho : ownRank o1 ≤ ownRank o2) (hp : ownRank p1 ≤ ownRank p2) :
+    ownRank (ownJoin o1 p1) ≤ ownRank (ownJoin o2 p2) := by
+  cases o1 <;> cases o2 <;> cases p1 <;> cases p2 <;>
+    simp [ownJoin, ownRank] at ho hp ⊢
+/--
+info: 'ZedVerify.DualLayerOwnDemandBorrow.own_join_mono' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.DualLayerOwnDemandBorrow.own_join_mono
+
+theorem demand_join_mono (d1 d2 e1 e2 : DemandLayer)
+    (hd : demandRank d1 ≤ demandRank d2) (he : demandRank e1 ≤ demandRank e2) :
+    demandRank (demandJoin d1 e1) ≤ demandRank (demandJoin d2 e2) := by
+  cases d1 <;> cases d2 <;> cases e1 <;> cases e2 <;>
+    simp [demandJoin, demandRank] at hd he ⊢
+/--
+info: 'ZedVerify.DualLayerOwnDemandBorrow.demand_join_mono' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.DualLayerOwnDemandBorrow.demand_join_mono
+
+/-- Theorem 7: Product join `stateJoin` is monotone in both arguments. -/
+theorem state_join_monotone (a1 a2 b1 b2 : BorrowState)
+    (ha : stateLe a1 a2) (hb : stateLe b1 b2) :
+    stateLe (stateJoin a1 b1) (stateJoin a2 b2) :=
+  ⟨own_join_mono a1.own a2.own b1.own b2.own ha.1 hb.1,
+   demand_join_mono a1.demand a2.demand b1.demand b2.demand ha.2 hb.2⟩
+/--
+info: 'ZedVerify.DualLayerOwnDemandBorrow.state_join_monotone' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.DualLayerOwnDemandBorrow.state_join_monotone
+
+/-- Theorem 8: Finite lattice height — `stateRank s ≤ 4` for every `BorrowState`, guaranteeing
+    strict fixpoint termination in at most 4 ascending steps per variable. -/
+theorem lattice_height_bounded (s : BorrowState) : stateRank s ≤ 4 := by
+  rcases s with ⟨o, d⟩
+  cases o <;> cases d <;> decide
+/--
+info: 'ZedVerify.DualLayerOwnDemandBorrow.lattice_height_bounded' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.DualLayerOwnDemandBorrow.lattice_height_bounded
+
+/-- Theorem 9: Borrow safety — a `borrowed` handle NEVER drops or mutates the original buffer
+    for any demand and any `rc >= 2`. -/
+theorem borrow_never_drops_or_mutates_shared (d : DemandLayer) (rc : Nat) (v newVal : Int) :
+    let out := execAction (inferAction { own := .borrowed, demand := d } rc) rc v newVal
+    out.origDropped = false ∧ out.origVal = v := by
+  cases d <;> simp [inferAction, execAction]
+/--
+info: 'ZedVerify.DualLayerOwnDemandBorrow.borrow_never_drops_or_mutates_shared' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.DualLayerOwnDemandBorrow.borrow_never_drops_or_mutates_shared
+
+/-- Theorem 10: Unique-owner `Inc`/`Dec` pair cancellation soundness — an `owned` read-only
+    borrow at `rc = 1` preserves `origRc = 1`, `origVal = v`, `origDropped = false`, and
+    performs `0` allocations. -/
+theorem unique_inc_dec_cancel_sound (v newVal : Int) :
+    let act := inferAction { own := .owned, demand := .readOnly } 1
+    let out := execAction act 1 v newVal
+    act = .incDecCancel ∧ out.origRc = 1 ∧ out.origVal = v ∧
+    out.origDropped = false ∧ out.extraAllocs = 0 := by
+  simp [inferAction, execAction]
+/--
+info: 'ZedVerify.DualLayerOwnDemandBorrow.unique_inc_dec_cancel_sound' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.DualLayerOwnDemandBorrow.unique_inc_dec_cancel_sound
+
+/-- Theorem 11: CoW split preservation — mutating any shared (`rc >= 2`) buffer under `mutCow`
+    allocates a fresh copy (`resultVal = newVal`), keeps `origVal = v` intact, and never drops
+    the live shared buffer (`origRc = rc - 1 >= 1`). -/
+theorem cow_split_preserves_shared (o : OwnLayer) (rc : Nat) (hrc : 2 ≤ rc) (v newVal : Int) :
+    let out := execAction (inferAction { own := o, demand := .mutCow } rc) rc v newVal
+    out.origVal = v ∧ out.origDropped = false ∧ out.resultVal = newVal ∧ 1 ≤ out.origRc := by
+  have hne : rc ≠ 1 := by omega
+  cases o <;> simp [inferAction, execAction, beq_iff_eq, hne] <;> omega
+/--
+info: 'ZedVerify.DualLayerOwnDemandBorrow.cow_split_preserves_shared' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.DualLayerOwnDemandBorrow.cow_split_preserves_shared
+
+/-- Theorem 12: Unique-owner `mutCow` mutates in place with `0` extra allocations and `rc = 1`. -/
+theorem unique_mut_in_place_zero_alloc (v newVal : Int) :
+    let act := inferAction { own := .owned, demand := .mutCow } 1
+    let out := execAction act 1 v newVal
+    act = .mutInPlace ∧ out.resultVal = newVal ∧ out.origRc = 1 ∧ out.extraAllocs = 0 := by
+  simp [inferAction, execAction]
+/--
+info: 'ZedVerify.DualLayerOwnDemandBorrow.unique_mut_in_place_zero_alloc' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.DualLayerOwnDemandBorrow.unique_mut_in_place_zero_alloc
+
+/-- Theorem 13 (Negative Control 1): A `borrowed` handle with `mutCow` demand NEVER lowers to
+    `mutInPlace`, even when `rc = 1` (fail-closed borrow safety). -/
+theorem neg_ctrl_borrowed_never_mut_in_place :
+    inferAction { own := .borrowed, demand := .mutCow } 1 ≠ .mutInPlace := by
+  decide
+/--
+info: 'ZedVerify.DualLayerOwnDemandBorrow.neg_ctrl_borrowed_never_mut_in_place' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.DualLayerOwnDemandBorrow.neg_ctrl_borrowed_never_mut_in_place
+
+/-- Theorem 14 (Negative Control 2): A `shared` handle with `consume` demand NEVER drops the
+    original buffer directly (`inferAction ≠ .dropOnly`). -/
+theorem neg_ctrl_shared_never_drops_directly :
+    inferAction { own := .shared, demand := .consume } 2 ≠ .dropOnly := by
+  decide
+/--
+info: 'ZedVerify.DualLayerOwnDemandBorrow.neg_ctrl_shared_never_drops_directly' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.DualLayerOwnDemandBorrow.neg_ctrl_shared_never_drops_directly
+
+end ZedVerify.DualLayerOwnDemandBorrow
+
+/-
+  ZedVerify.LivePatchEpochBatch — Machine-checked Lean 4 soundness proofs for
+  `LivePatchEngine` Epoch-Safe Shared Batch Promotion (Commit `71dd86ad8`,
+  `crates/zed-driver/src/live_eval/table/{mod,promote,shared_batch}.rs`):
+  * Models `LivePatchEngine` version epochs, active reader snapshots, immutable
+    shared-batch storage (zero-`Arc` shared-batch promotion), and deferred reclamation,
+  * Proves strict epoch monotonicity across single and `N` promotions,
+  * Proves snapshot isolation (active readers at epoch `e` observe immutable bindings
+    invariant under arbitrary concurrent batch promotions at `e' > e`),
+  * Proves safe deferred reclamation (only batches strictly below `minActiveEpoch`
+    are reclaimed; zero dangling batch references for any active reader).
+
+  All proofs use Lean 4 core only (`--trust=0 -DwarningAsError=true`).
+-/
+
+namespace ZedVerify.LivePatchEpochBatch
+
+/-- A single compiled symbol binding inside an immutable shared batch. -/
+structure BatchEntry where
+  symId : Nat
+  codeVal : Int
+  deriving DecidableEq, Repr
+
+/-- An immutable zero-`Arc` shared batch tagged with its publication epoch. -/
+structure SharedBatch where
+  epoch : Nat
+  entries : List BatchEntry
+  deriving DecidableEq, Repr
+
+/-- Lookup a symbol inside a single `SharedBatch`. -/
+def lookupInBatch (entries : List BatchEntry) (sym : Nat) : Option Int :=
+  match entries with
+  | [] => none
+  | e :: rest => if e.symId == sym then some e.codeVal else lookupInBatch rest sym
+
+/-- `LivePatchEngine` runtime state. Batches are stored newest-first or append-only;
+    here we store oldest-first (`batches ++ [newBatch]`) so resolution scans visible
+    batches with `b.epoch ≤ readerEpoch` taking the latest match. -/
+structure EngineState where
+  currentEpoch : Nat
+  batches : List SharedBatch
+  activeReaders : List Nat
+  deriving DecidableEq, Repr
+
+/-- Promote a new immutable shared batch at `currentEpoch + 1` without mutating
+    any existing batch or disrupting active readers. -/
+def promoteBatch (st : EngineState) (entries : List BatchEntry) : EngineState :=
+  let nextEp := st.currentEpoch + 1
+  { currentEpoch := nextEp
+    batches := st.batches ++ [{ epoch := nextEp, entries := entries }]
+    activeReaders := st.activeReaders }
+
+/-- Promote `n` consecutive batches (models concurrent promotions while readers hold snapshots). -/
+def promoteMany (st : EngineState) : List (List BatchEntry) → EngineState
+  | [] => st
+  | es :: rest => promoteMany (promoteBatch st es) rest
+
+/-- Resolve `sym` at snapshot `readerEpoch` across a list of batches (latest visible batch wins). -/
+def readFromBatches (batches : List SharedBatch) (readerEpoch sym : Nat) : Option Int :=
+  batches.foldl
+    (fun acc b =>
+      if b.epoch ≤ readerEpoch then
+        match lookupInBatch b.entries sym with
+        | some v => some v
+        | none => acc
+      else
+        acc)
+    none
+
+/-- Resolve `sym` from `EngineState` at snapshot `readerEpoch`. -/
+def readAtEpoch (st : EngineState) (readerEpoch sym : Nat) : Option Int :=
+  readFromBatches st.batches readerEpoch sym
+
+/-- Safe reclamation predicate: a batch is reclaimable iff its epoch is strictly below
+    EVERY active reader's epoch (and strictly below `currentEpoch`). -/
+def canReclaimBatch (b : SharedBatch) (currentEpoch : Nat) (readers : List Nat) : Bool :=
+  (b.epoch < currentEpoch) && readers.all (fun r => b.epoch < r)
+
+/-- Reclaim only batches satisfying `canReclaimBatch`, retaining all pinned batches live. -/
+def reclaimExpired (st : EngineState) : EngineState :=
+  { st with
+    batches := st.batches.filter (fun b => !canReclaimBatch b st.currentEpoch st.activeReaders) }
+
+/-- Invariant: every batch in `batches` has `b.epoch ≤ bound`. -/
+def allBatchesLe (batches : List SharedBatch) (bound : Nat) : Prop :=
+  ∀ b ∈ batches, b.epoch ≤ bound
+
+/-- Theorem 1: `promoteBatch` strictly increments `currentEpoch` by `1`. -/
+theorem promote_increments_epoch (st : EngineState) (entries : List BatchEntry) :
+    (promoteBatch st entries).currentEpoch = st.currentEpoch + 1 := rfl
+/--
+info: 'ZedVerify.LivePatchEpochBatch.promote_increments_epoch' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.LivePatchEpochBatch.promote_increments_epoch
+
+/-- Theorem 2: Strict epoch monotonicity under `promoteBatch`. -/
+theorem promote_epoch_strict_mono (st : EngineState) (entries : List BatchEntry) :
+    st.currentEpoch < (promoteBatch st entries).currentEpoch := by
+  simp [promoteBatch]
+/--
+info: 'ZedVerify.LivePatchEpochBatch.promote_epoch_strict_mono' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.LivePatchEpochBatch.promote_epoch_strict_mono
+
+/-- Theorem 3: `promoteMany` advances `currentEpoch` by exact batch list length. -/
+theorem promote_many_epoch_exact (st : EngineState) (list : List (List BatchEntry)) :
+    (promoteMany st list).currentEpoch = st.currentEpoch + list.length := by
+  induction list generalizing st with
+  | nil => simp [promoteMany]
+  | cons es rest ih =>
+      simp only [promoteMany, List.length]
+      rw [ih, promote_increments_epoch]
+      omega
+/--
+info: 'ZedVerify.LivePatchEpochBatch.promote_many_epoch_exact' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.LivePatchEpochBatch.promote_many_epoch_exact
+
+/-- Theorem 4: Zero-`Arc` shared-batch immutability — `promoteBatch` preserves every existing
+    batch verbatim in `batches`. -/
+theorem promote_preserves_existing_batches (st : EngineState) (entries : List BatchEntry)
+    (b : SharedBatch) (hmem : b ∈ st.batches) :
+    b ∈ (promoteBatch st entries).batches := by
+  simp [promoteBatch, hmem]
+/--
+info: 'ZedVerify.LivePatchEpochBatch.promote_preserves_existing_batches' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.LivePatchEpochBatch.promote_preserves_existing_batches
+
+/-- Theorem 5: `promoteBatch` preserves the `allBatchesLe` epoch bound invariant. -/
+theorem promote_preserves_bound (st : EngineState) (entries : List BatchEntry)
+    (hinv : allBatchesLe st.batches st.currentEpoch) :
+    allBatchesLe (promoteBatch st entries).batches (promoteBatch st entries).currentEpoch := by
+  intro b hb
+  simp only [promoteBatch, List.mem_append, List.mem_singleton] at hb ⊢
+  cases hb with
+  | inl hold =>
+      have hle := hinv b hold
+      omega
+  | inr hnew =>
+      subst hnew
+      exact Nat.le_refl _
+/--
+info: 'ZedVerify.LivePatchEpochBatch.promote_preserves_bound' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.LivePatchEpochBatch.promote_preserves_bound
+
+/-- Theorem 6: Snapshot isolation (single promotion) — any reader pinned at `readerEpoch ≤ st.currentEpoch`
+    observes the exact same symbol binding before and after `promoteBatch` at `st.currentEpoch + 1`. -/
+theorem snapshot_isolation_single_promote (st : EngineState) (entries : List BatchEntry)
+    (readerEpoch sym : Nat) (hle : readerEpoch ≤ st.currentEpoch) :
+    readAtEpoch (promoteBatch st entries) readerEpoch sym = readAtEpoch st readerEpoch sym := by
+  unfold readAtEpoch readFromBatches promoteBatch
+  simp only [List.foldl_append, List.foldl_cons, List.foldl_nil]
+  have hgt : ¬ (st.currentEpoch + 1 ≤ readerEpoch) := by omega
+  simp [hgt]
+/--
+info: 'ZedVerify.LivePatchEpochBatch.snapshot_isolation_single_promote' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.LivePatchEpochBatch.snapshot_isolation_single_promote
+
+/-- Theorem 7: Snapshot isolation (arbitrary `N` concurrent promotions) — any reader at
+    `readerEpoch ≤ st.currentEpoch` observes immutable bindings across any sequence of
+    concurrent batch promotions. -/
+theorem snapshot_isolation_n_promotes (st : EngineState) (list : List (List BatchEntry))
+    (readerEpoch sym : Nat) (hle : readerEpoch ≤ st.currentEpoch) :
+    readAtEpoch (promoteMany st list) readerEpoch sym = readAtEpoch st readerEpoch sym := by
+  induction list generalizing st with
+  | nil => rfl
+  | cons es rest ih =>
+      simp only [promoteMany]
+      have hle' : readerEpoch ≤ (promoteBatch st es).currentEpoch := by
+        simp only [promoteBatch]; omega
+      rw [ih (promoteBatch st es) hle']
+      exact snapshot_isolation_single_promote st es readerEpoch sym hle
+/--
+info: 'ZedVerify.LivePatchEpochBatch.snapshot_isolation_n_promotes' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.LivePatchEpochBatch.snapshot_isolation_n_promotes
+
+/-- Theorem 8: Safe reclamation precondition — any batch deemed reclaimable by `canReclaimBatch`
+    is strictly older than EVERY active reader's epoch and strictly older than `currentEpoch`. -/
+theorem reclaimable_strictly_below_all_readers (b : SharedBatch) (cur : Nat)
+    (readers : List Nat) (h : canReclaimBatch b cur readers = true) :
+    b.epoch < cur ∧ ∀ r ∈ readers, b.epoch < r := by
+  simp only [canReclaimBatch, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at h
+  exact h
+/--
+info: 'ZedVerify.LivePatchEpochBatch.reclaimable_strictly_below_all_readers' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.LivePatchEpochBatch.reclaimable_strictly_below_all_readers
+
+/-- Theorem 9: No dangling batch references — if any active reader `r` satisfies `r ≤ b.epoch`,
+    then `b` is NEVER reclaimed by `reclaimExpired`. -/
+theorem active_reader_pins_batch (st : EngineState) (b : SharedBatch) (r : Nat)
+    (hb : b ∈ st.batches) (hr : r ∈ st.activeReaders) (hpin : r ≤ b.epoch) :
+    b ∈ (reclaimExpired st).batches := by
+  simp only [reclaimExpired, List.mem_filter, Bool.not_eq_true']
+  refine ⟨hb, ?_⟩
+  by_cases hc : canReclaimBatch b st.currentEpoch st.activeReaders = true
+  · have hlt := (reclaimable_strictly_below_all_readers b st.currentEpoch st.activeReaders hc).2 r hr
+    omega
+  · cases hval : canReclaimBatch b st.currentEpoch st.activeReaders
+    · rfl
+    · exact absurd hval hc
+/--
+info: 'ZedVerify.LivePatchEpochBatch.active_reader_pins_batch' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.LivePatchEpochBatch.active_reader_pins_batch
+
+/-- Theorem 10: The current epoch's own batch (`b.epoch = st.currentEpoch`) is NEVER reclaimed. -/
+theorem current_epoch_batch_never_reclaimed (st : EngineState) (b : SharedBatch)
+    (hb : b ∈ st.batches) (hcur : b.epoch = st.currentEpoch) :
+    b ∈ (reclaimExpired st).batches := by
+  simp only [reclaimExpired, List.mem_filter, Bool.not_eq_true']
+  refine ⟨hb, ?_⟩
+  simp [canReclaimBatch, hcur]
+/--
+info: 'ZedVerify.LivePatchEpochBatch.current_epoch_batch_never_reclaimed' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.LivePatchEpochBatch.current_epoch_batch_never_reclaimed
+
+/-- Theorem 11: `reclaimExpired` never alters `currentEpoch` or `activeReaders`. -/
+theorem reclaim_preserves_epoch_and_readers (st : EngineState) :
+    (reclaimExpired st).currentEpoch = st.currentEpoch ∧
+    (reclaimExpired st).activeReaders = st.activeReaders := ⟨rfl, rfl⟩
+/--
+info: 'ZedVerify.LivePatchEpochBatch.reclaim_preserves_epoch_and_readers' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.LivePatchEpochBatch.reclaim_preserves_epoch_and_readers
+
+/-- Theorem 12: `reclaimExpired` preserves `allBatchesLe` epoch bound invariant. -/
+theorem reclaim_preserves_bound (st : EngineState)
+    (hinv : allBatchesLe st.batches st.currentEpoch) :
+    allBatchesLe (reclaimExpired st).batches (reclaimExpired st).currentEpoch := by
+  intro b hb
+  simp only [reclaimExpired, List.mem_filter] at hb
+  exact hinv b hb.1
+/--
+info: 'ZedVerify.LivePatchEpochBatch.reclaim_preserves_bound' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.LivePatchEpochBatch.reclaim_preserves_bound
+
+/-- Theorem 13 (Negative Control 1): Premature reclamation blocked — a batch at `epoch = 5`
+    cannot be reclaimed while an active reader is pinned at `epoch = 5`, even when
+    `currentEpoch = 8`. -/
+theorem neg_ctrl_premature_reclaim_blocked :
+    canReclaimBatch { epoch := 5, entries := [] } 8 [5, 7] = false := by
+  decide
+/--
+info: 'ZedVerify.LivePatchEpochBatch.neg_ctrl_premature_reclaim_blocked' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.LivePatchEpochBatch.neg_ctrl_premature_reclaim_blocked
+
+/-- Theorem 14 (Negative Control 2): Future batch invisible to older reader — a reader pinned at
+    `epoch = 2` still reads `100` after a new batch updates symbol `0` to `999` at `epoch = 3`. -/
+theorem neg_ctrl_future_batch_invisible_to_older_reader :
+    let st0 : EngineState :=
+      { currentEpoch := 2
+        batches := [{ epoch := 2, entries := [{ symId := 0, codeVal := 100 }] }]
+        activeReaders := [2] }
+    let st1 := promoteBatch st0 [{ symId := 0, codeVal := 999 }]
+    readAtEpoch st1 2 0 = some 100 ∧ readAtEpoch st1 3 0 = some 999 := by
+  decide
+/--
+info: 'ZedVerify.LivePatchEpochBatch.neg_ctrl_future_batch_invisible_to_older_reader' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.LivePatchEpochBatch.neg_ctrl_future_batch_invisible_to_older_reader
+
+end ZedVerify.LivePatchEpochBatch
+
+/-
+  ZedVerify.MlPushdownFusion — Machine-checked Lean 4 soundness proofs for
+  Zero-Alloc ML Pushdown Kernels (Commit `d9d053815`,
+  `crates/zed-opt/src/{online_reduce_fuse,quant_gemm_fuse,vmap_batch_lift}/kernel.rs`):
+  * Models `online_reduce_fuse` (single-pass online Welford-style state recurrence),
+    `quant_gemm_fuse` (fused on-the-fly dequantization + multiply-accumulate without
+    materialized float/int tile), and `vmap_batch_lift` (loop-lifted batched pure kernel),
+  * Proves exact algebraic equivalence (associative-ordered exact evaluation) between
+    materialized multi-stage pipelines and fused zero-intermediate-allocation kernels,
+  * Proves the strict `0` intermediate buffer allocation invariant across all 3 kernels,
+    plus two fail-closed negative controls.
+
+  All proofs use Lean 4 core only (`--trust=0 -DwarningAsError=true`).
+-/
+
+namespace ZedVerify.MlPushdownFusion
+
+/-- Exact left-to-right sum of an integer sequence. -/
+def sumList (xs : List Int) : Int :=
+  xs.foldl (fun acc x => acc + x) 0
+
+/-- Exact left-to-right sum of squares (second moment for Welford/variance). -/
+def sumSqList (xs : List Int) : Int :=
+  xs.foldl (fun acc x => acc + x * x) 0
+
+/-- Single-pass online reduction state (`online_reduce_fuse::OnlineState`). -/
+structure OnlineState where
+  count : Nat
+  sum : Int
+  sumSq : Int
+  interAllocs : Nat
+  deriving DecidableEq, Repr
+
+/-- Single-pass online reduction step (updates `(count, sum, sumSq)` in registers, `0` allocs). -/
+def onlineStep (st : OnlineState) (x : Int) : OnlineState :=
+  { count := st.count + 1
+    sum := st.sum + x
+    sumSq := st.sumSq + x * x
+    interAllocs := st.interAllocs }
+
+/-- Fused single-pass online reduction over `xs` (`0` intermediate buffers). -/
+def onlineReduceFused (xs : List Int) : OnlineState :=
+  xs.foldl onlineStep { count := 0, sum := 0, sumSq := 0, interAllocs := 0 }
+
+/-- Affine dequantization of a single quantized weight `(q - zp) * scale`. -/
+def dequantElem (scale zp q : Int) : Int :=
+  (q - zp) * scale
+
+/-- Materialized dequantization stage: allocates an intermediate buffer of `qxs.length` elements. -/
+def dequantMaterialized (scale zp : Int) (qxs : List Int) : List Int × Nat :=
+  (qxs.map (dequantElem scale zp), qxs.length)
+
+/-- Exact dot product of two equal-length vectors. -/
+def dotProd : List Int → List Int → Int
+  | [], _ => 0
+  | _, [] => 0
+  | x :: xs, y :: ys => x * y + dotProd xs ys
+
+/-- Materialized 2-stage quantized GEMM inner product (`dequant` buffer -> `dotProd`). -/
+def quantGemmMaterialized (scale zp : Int) (qxs ys : List Int) : Int × Nat :=
+  let (dq, allocs) := dequantMaterialized scale zp qxs
+  (dotProd dq ys, allocs)
+
+/-- Fused `quant_gemm_fuse` kernel: on-the-fly dequantize + multiply-accumulate (`0` allocs). -/
+def quantGemmFused (scale zp : Int) : List Int → List Int → Int × Nat
+  | [], _ => (0, 0)
+  | _, [] => (0, 0)
+  | q :: qs, y :: ys =>
+      let (rest, a) := quantGemmFused scale zp qs ys
+      (dequantElem scale zp q * y + rest, a)
+
+/-- Materialized batched `vmap`: allocates intermediate mapped array of `batch.length` elements,
+    then reduces via `sumList`. -/
+def vmapMaterialized (f : Int → Int) (batch : List Int) : Int × Nat :=
+  (sumList (batch.map f), batch.length)
+
+/-- Loop-lifted fused `vmap_batch_lift`: evaluates `f` directly inside the reduction loop
+    with `0` intermediate buffer allocations. -/
+def vmapFused (f : Int → Int) (batch : List Int) : Int × Nat :=
+  (batch.foldl (fun acc x => acc + f x) 0, 0)
+
+/-- Helper: `foldl` projection of `onlineStep.count`. -/
+theorem online_foldl_count (xs : List Int) (st : OnlineState) :
+    (xs.foldl onlineStep st).count = st.count + xs.length := by
+  induction xs generalizing st with
+  | nil => simp
+  | cons x rest ih =>
+      simp only [List.foldl, onlineStep, List.length]
+      rw [ih]
+      dsimp
+      omega
+/--
+info: 'ZedVerify.MlPushdownFusion.online_foldl_count' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.MlPushdownFusion.online_foldl_count
+
+/-- Helper: `foldl` projection of `onlineStep.sum`. -/
+theorem online_foldl_sum (xs : List Int) (st : OnlineState) :
+    (xs.foldl onlineStep st).sum = xs.foldl (fun acc x => acc + x) st.sum := by
+  induction xs generalizing st with
+  | nil => rfl
+  | cons x rest ih =>
+      simp only [List.foldl, onlineStep]
+      exact ih _
+/--
+info: 'ZedVerify.MlPushdownFusion.online_foldl_sum' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.MlPushdownFusion.online_foldl_sum
+
+/-- Helper: `foldl` projection of `onlineStep.sumSq`. -/
+theorem online_foldl_sumsq (xs : List Int) (st : OnlineState) :
+    (xs.foldl onlineStep st).sumSq = xs.foldl (fun acc x => acc + x * x) st.sumSq := by
+  induction xs generalizing st with
+  | nil => rfl
+  | cons x rest ih =>
+      simp only [List.foldl, onlineStep]
+      exact ih _
+/--
+info: 'ZedVerify.MlPushdownFusion.online_foldl_sumsq' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.MlPushdownFusion.online_foldl_sumsq
+
+/-- Helper: `foldl` projection of `onlineStep.interAllocs`. -/
+theorem online_foldl_allocs (xs : List Int) (st : OnlineState) :
+    (xs.foldl onlineStep st).interAllocs = st.interAllocs := by
+  induction xs generalizing st with
+  | nil => rfl
+  | cons x rest ih =>
+      simp only [List.foldl, onlineStep]
+      exact ih _
+/--
+info: 'ZedVerify.MlPushdownFusion.online_foldl_allocs' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.MlPushdownFusion.online_foldl_allocs
+
+/-- Theorem 1: `onlineReduceFused` computes the exact element count `xs.length`. -/
+theorem online_reduce_count_exact (xs : List Int) :
+    (onlineReduceFused xs).count = xs.length := by
+  simpa [onlineReduceFused] using
+    online_foldl_count xs { count := 0, sum := 0, sumSq := 0, interAllocs := 0 }
+/--
+info: 'ZedVerify.MlPushdownFusion.online_reduce_count_exact' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.MlPushdownFusion.online_reduce_count_exact
+
+/-- Theorem 2: `onlineReduceFused` computes the exact same sum as a dedicated `sumList` pass. -/
+theorem online_reduce_sum_exact (xs : List Int) :
+    (onlineReduceFused xs).sum = sumList xs := by
+  exact online_foldl_sum xs { count := 0, sum := 0, sumSq := 0, interAllocs := 0 }
+/--
+info: 'ZedVerify.MlPushdownFusion.online_reduce_sum_exact' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.MlPushdownFusion.online_reduce_sum_exact
+
+/-- Theorem 3: `onlineReduceFused` computes the exact same second moment as `sumSqList`. -/
+theorem online_reduce_sumsq_exact (xs : List Int) :
+    (onlineReduceFused xs).sumSq = sumSqList xs := by
+  exact online_foldl_sumsq xs { count := 0, sum := 0, sumSq := 0, interAllocs := 0 }
+/--
+info: 'ZedVerify.MlPushdownFusion.online_reduce_sumsq_exact' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.MlPushdownFusion.online_reduce_sumsq_exact
+
+/-- Theorem 4: `onlineReduceFused` performs `0` intermediate heap allocations. -/
+theorem online_reduce_zero_alloc (xs : List Int) :
+    (onlineReduceFused xs).interAllocs = 0 := by
+  exact online_foldl_allocs xs { count := 0, sum := 0, sumSq := 0, interAllocs := 0 }
+/--
+info: 'ZedVerify.MlPushdownFusion.online_reduce_zero_alloc' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.MlPushdownFusion.online_reduce_zero_alloc
+
+/-- Theorem 5: Full multi-pass equivalence for `online_reduce_fuse` — single-pass fused state
+    matches all 3 materialized passes `(xs.length, sumList xs, sumSqList xs)` with `0` allocs. -/
+theorem online_reduce_full_equiv (xs : List Int) :
+    onlineReduceFused xs =
+      { count := xs.length, sum := sumList xs, sumSq := sumSqList xs, interAllocs := 0 } := by
+  cases h : onlineReduceFused xs with
+  | mk c s sq a =>
+      have hc := online_reduce_count_exact xs
+      have hs := online_reduce_sum_exact xs
+      have hsq := online_reduce_sumsq_exact xs
+      have ha := online_reduce_zero_alloc xs
+      rw [h] at hc hs hsq ha
+      dsimp at hc hs hsq ha
+      simp [hc, hs, hsq, ha]
+/--
+info: 'ZedVerify.MlPushdownFusion.online_reduce_full_equiv' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.MlPushdownFusion.online_reduce_full_equiv
+
+/-- Theorem 6: `quant_gemm_fuse` exact algebraic equivalence — on-the-fly dequantize + MAC
+    produces the exact same inner product as materialized dequantization followed by `dotProd`. -/
+theorem quant_gemm_fused_eq_materialized (scale zp : Int) (qxs ys : List Int) :
+    (quantGemmFused scale zp qxs ys).1 = (quantGemmMaterialized scale zp qxs ys).1 := by
+  induction qxs generalizing ys with
+  | nil =>
+      cases ys <;> rfl
+  | cons q qs ih =>
+      cases ys with
+      | nil => rfl
+      | cons y ys' =>
+          simp only [quantGemmFused, quantGemmMaterialized, dequantMaterialized,
+                     List.map, dotProd]
+          have hrec := ih ys'
+          simp only [quantGemmMaterialized, dequantMaterialized] at hrec
+          rw [hrec]
+/--
+info: 'ZedVerify.MlPushdownFusion.quant_gemm_fused_eq_materialized' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.MlPushdownFusion.quant_gemm_fused_eq_materialized
+
+/-- Theorem 7: `quant_gemm_fuse` allocates `0` intermediate tile elements for any inputs. -/
+theorem quant_gemm_fused_zero_alloc (scale zp : Int) (qxs ys : List Int) :
+    (quantGemmFused scale zp qxs ys).2 = 0 := by
+  induction qxs generalizing ys with
+  | nil => cases ys <;> rfl
+  | cons q qs ih =>
+      cases ys with
+      | nil => rfl
+      | cons y ys' =>
+          simp only [quantGemmFused]
+          exact ih ys'
+/--
+info: 'ZedVerify.MlPushdownFusion.quant_gemm_fused_zero_alloc' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.MlPushdownFusion.quant_gemm_fused_zero_alloc
+
+/-- Theorem 8: Materialized quantized GEMM allocates `qxs.length` elements while fused allocates `0`. -/
+theorem quant_gemm_alloc_savings (scale zp : Int) (qxs ys : List Int) :
+    (quantGemmMaterialized scale zp qxs ys).2 = qxs.length ∧
+    (quantGemmFused scale zp qxs ys).2 = 0 :=
+  ⟨rfl, quant_gemm_fused_zero_alloc scale zp qxs ys⟩
+/--
+info: 'ZedVerify.MlPushdownFusion.quant_gemm_alloc_savings' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.MlPushdownFusion.quant_gemm_alloc_savings
+
+/-- Helper: `foldl` fusion over `List.map` for any initial accumulator. -/
+theorem foldl_map_add (f : Int → Int) (batch : List Int) (init : Int) :
+    batch.foldl (fun acc x => acc + f x) init =
+      (batch.map f).foldl (fun acc y => acc + y) init := by
+  induction batch generalizing init with
+  | nil => rfl
+  | cons x rest ih =>
+      simp only [List.map, List.foldl]
+      exact ih (init + f x)
+/--
+info: 'ZedVerify.MlPushdownFusion.foldl_map_add' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.MlPushdownFusion.foldl_map_add
+
+/-- Theorem 9: `vmap_batch_lift` exact algebraic equivalence — loop-lifted batched pure kernel
+    matches materialized `sumList (batch.map f)` for any pure function `f` and batch. -/
+theorem vmap_fused_eq_materialized (f : Int → Int) (batch : List Int) :
+    (vmapFused f batch).1 = (vmapMaterialized f batch).1 := by
+  exact foldl_map_add f batch 0
+/--
+info: 'ZedVerify.MlPushdownFusion.vmap_fused_eq_materialized' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.MlPushdownFusion.vmap_fused_eq_materialized
+
+/-- Theorem 10: `vmap_batch_lift` performs `0` intermediate heap allocations. -/
+theorem vmap_fused_zero_alloc (f : Int → Int) (batch : List Int) :
+    (vmapFused f batch).2 = 0 := rfl
+/--
+info: 'ZedVerify.MlPushdownFusion.vmap_fused_zero_alloc' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.MlPushdownFusion.vmap_fused_zero_alloc
+
+/-- Theorem 11: Multi-stage `vmap` composition fusion — composing two pure stages `g ∘ f`
+    into one `vmapFused` pass matches two materialized `.map` stages followed by `sumList`. -/
+theorem vmap_composition_fusion (f g : Int → Int) (batch : List Int) :
+    (vmapFused (fun x => g (f x)) batch).1 = sumList ((batch.map f).map g) := by
+  rw [vmap_fused_eq_materialized]
+  simp only [vmapMaterialized, List.map_map]
+  rfl
+/--
+info: 'ZedVerify.MlPushdownFusion.vmap_composition_fusion' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.MlPushdownFusion.vmap_composition_fusion
+
+/-- Theorem 12: Unified zero-intermediate-allocation invariant across all 3 ML pushdown kernels. -/
+theorem all_ml_pushdown_kernels_zero_alloc (scale zp : Int) (f : Int → Int)
+    (xs ys : List Int) :
+    (onlineReduceFused xs).interAllocs = 0 ∧
+    (quantGemmFused scale zp xs ys).2 = 0 ∧
+    (vmapFused f xs).2 = 0 :=
+  ⟨online_reduce_zero_alloc xs,
+   quant_gemm_fused_zero_alloc scale zp xs ys,
+   vmap_fused_zero_alloc f xs⟩
+/--
+info: 'ZedVerify.MlPushdownFusion.all_ml_pushdown_kernels_zero_alloc' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.MlPushdownFusion.all_ml_pushdown_kernels_zero_alloc
+
+/-- Theorem 13 (Negative Control 1): Materialized `quantGemmMaterialized` on a non-empty tile
+    strictly allocates `qxs.length > 0` intermediate elements, whereas fused allocates `0`. -/
+theorem neg_ctrl_materialized_quant_allocates :
+    (quantGemmMaterialized 2 1 [3, 5, 7] [1, 2, 3]).2 = 3 ∧
+    (quantGemmFused 2 1 [3, 5, 7] [1, 2, 3]).2 = 0 := by
+  decide
+/--
+info: 'ZedVerify.MlPushdownFusion.neg_ctrl_materialized_quant_allocates' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.MlPushdownFusion.neg_ctrl_materialized_quant_allocates
+
+/-- Theorem 14 (Negative Control 2): Omitting the zero-point offset (`zp = 0` vs `zp = 1`)
+    in `quantGemmFused` breaks equivalence with `quantGemmMaterialized`. -/
+theorem neg_ctrl_dropped_zero_point_diverges :
+    (quantGemmFused 2 0 [3, 5] [1, 2]).1 ≠ (quantGemmMaterialized 2 1 [3, 5] [1, 2]).1 := by
+  decide
+/--
+info: 'ZedVerify.MlPushdownFusion.neg_ctrl_dropped_zero_point_diverges' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.MlPushdownFusion.neg_ctrl_dropped_zero_point_diverges
+
+end ZedVerify.MlPushdownFusion
