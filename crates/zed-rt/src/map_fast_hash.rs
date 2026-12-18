@@ -283,6 +283,7 @@ impl RtHeap {
     /// Computes a deterministic non-zero 64-bit hash agreeing with [`Self::cmp_words_inner`]
     /// on all canonical equivalence classes (`Int`/`BigInt`, `SmallString`/`Rope`,
     /// `SmallBytes`/`Bytes`, `Array`/`PVec`/`PamSeq`, `PMap`/`FlatMap`/`PSet`).
+    #[inline]
     pub(crate) fn fast_word_hash(&self, word: Word) -> Result<u64, RtError> {
         if word.is_scalar() {
             return Ok(self.hash_scalar_fast(word));
@@ -359,11 +360,17 @@ impl RtHeap {
     #[inline]
     pub(crate) fn hash_scalar_fast(&self, word: Word) -> u64 {
         if let Some(n) = word.as_int() {
-            return if n == 0 {
-                hash_int_parts(0, &[])
+            if n == 0 {
+                return const { mix64(H_INT) };
+            }
+            let seed = if n > 0 {
+                const { H_INT ^ H_MUL }
             } else {
-                hash_int_parts(if n > 0 { 1 } else { -1 }, &[n.unsigned_abs()])
+                const { H_INT ^ 2u64.wrapping_mul(H_MUL) }
             };
+            let mut acc = (seed ^ n.unsigned_abs()).wrapping_mul(H_MUL);
+            acc ^= acc >> 29;
+            return mix64(acc ^ 1);
         }
         if word.is_small_str() || word.is_small_bytes() {
             let (buf, len) = word.unpack_small_bytes();
@@ -410,6 +417,81 @@ impl RtHeap {
         if a == b {
             return Ok(true);
         }
+        if a.as_int().is_some() && b.as_int().is_some() {
+            return Ok(false);
+        }
         self.words_eq_inner(a, b)
+    }
+}
+
+#[inline]
+pub(crate) const fn probe_dist(idx: usize, hash: u64, mask: usize) -> usize {
+    idx.wrapping_sub(hash as usize) & mask
+}
+
+/// Displaces `(cur_h, cur_k, cur_v)` into `slots` starting at `(idx, cur_d)`.
+#[inline]
+pub(crate) fn robin_hood_displace_from(
+    slots: &mut [FlatMapSlot],
+    mut idx: usize,
+    mut cur_d: usize,
+    mut cur_h: u64,
+    mut cur_k: Word,
+    mut cur_v: Word,
+) {
+    let mask = slots.len() - 1;
+    loop {
+        let slot = slots[idx];
+        if slot.hash == 0 {
+            slots[idx] = FlatMapSlot {
+                hash: cur_h,
+                key: cur_k,
+                val: cur_v,
+            };
+            return;
+        }
+        let slot_d = probe_dist(idx, slot.hash, mask);
+        if cur_d > slot_d {
+            slots[idx] = FlatMapSlot {
+                hash: cur_h,
+                key: cur_k,
+                val: cur_v,
+            };
+            cur_h = slot.hash;
+            cur_k = slot.key;
+            cur_v = slot.val;
+            cur_d = slot_d;
+        }
+        idx = (idx + 1) & mask;
+        cur_d += 1;
+    }
+}
+
+/// Inserts a distinct `(hash, key, val)` into `slots` (guaranteed to have free space)
+/// using Robin-Hood displacement.
+#[inline]
+pub(crate) fn robin_hood_place_new(
+    slots: &mut [FlatMapSlot],
+    cur_h: u64,
+    cur_k: Word,
+    cur_v: Word,
+) {
+    let idx = (cur_h as usize) & (slots.len() - 1);
+    robin_hood_displace_from(slots, idx, 0, cur_h, cur_k, cur_v);
+}
+
+/// Deletes occupied slot `found_idx` via Robin-Hood backward shift (zero tombstones).
+pub(crate) fn robin_hood_backshift_delete(slots: &mut [FlatMapSlot], found_idx: usize) {
+    let mask = slots.len() - 1;
+    let mut hole = found_idx;
+    loop {
+        let next = (hole + 1) & mask;
+        let next_slot = slots[next];
+        if next_slot.hash == 0 || probe_dist(next, next_slot.hash, mask) == 0 {
+            slots[hole] = FlatMapSlot::EMPTY;
+            return;
+        }
+        slots[hole] = next_slot;
+        hole = next;
     }
 }

@@ -4,7 +4,7 @@
 use std::ptr::NonNull;
 
 use crate::heap::{RcHeader, RtError, RtHeap};
-use crate::pmap::MAX_AVL_DEPTH;
+use crate::pmap::{MAX_AVL_DEPTH, PathStep};
 use crate::word::Word;
 
 impl RtHeap {
@@ -416,5 +416,57 @@ impl RtHeap {
         };
         self.release_live(right);
         self.avl_join_owned(left, k, v, rest_right)
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn rebuild_shared_step(
+        &mut self,
+        step: PathStep,
+        child: Word,
+        rebalance: bool,
+    ) -> Result<Word, RtError> {
+        let b = *self.pmap_node_ref(step.ptr);
+        let (l, r) = if step.went_left {
+            self.retain_live(b.right);
+            (child, b.right)
+        } else {
+            self.retain_live(b.left);
+            (b.left, child)
+        };
+        self.retain_live(b.key);
+        self.retain_live(b.val);
+        let updated = self.alloc_pmap_node_ptr_owned(b.key, b.val, l, r)?;
+        if rebalance {
+            self.avl_balance_owned(updated)
+        } else {
+            Ok(Self::word_from_ptr(updated))
+        }
+    }
+
+    pub(crate) fn tree_kth(&self, mut node: Word, mut rank: u64) -> Result<(Word, Word), RtError> {
+        let total = self.pmap_node_meta(node).0;
+        if rank >= total {
+            return Err(RtError::OutOfBounds {
+                index: usize::try_from(rank).unwrap_or(usize::MAX),
+                len: usize::try_from(total).unwrap_or(usize::MAX),
+            });
+        }
+        while let Some(ptr) = Self::opt_ptr(node) {
+            let b = *self.pmap_node_ref(ptr);
+            let left_sz = self.pmap_node_meta(b.left).0;
+            if rank < left_sz {
+                node = b.left;
+            } else if rank == left_sz {
+                return Ok((b.key, b.val));
+            } else {
+                rank -= left_sz + 1;
+                node = b.right;
+            }
+        }
+        Err(RtError::OutOfBounds {
+            index: usize::try_from(rank).unwrap_or(usize::MAX),
+            len: 0,
+        })
     }
 }

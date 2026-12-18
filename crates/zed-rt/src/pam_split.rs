@@ -163,6 +163,19 @@ fn short_circuit_missed_split<K, V, M: AugMonoid<K, V>>(
     None
 }
 
+struct RejoinGuard<'a, 'b, K, V, M: AugMonoid<K, V>> {
+    l_acc: OptNode<K, V, M>,
+    r_acc: OptNode<K, V, M>,
+    budget: &'a mut Option<&'b mut PamBudget>,
+}
+
+impl<K, V, M: AugMonoid<K, V>> Drop for RejoinGuard<'_, '_, K, V, M> {
+    fn drop(&mut self) {
+        release_opt(self.l_acc.take(), self.budget);
+        release_opt(self.r_acc.take(), self.budget);
+    }
+}
+
 fn rejoin_borrowed_pair<K, V, M>(
     left_frames: &[NodePtr<K, V, M>],
     right_frames: &[NodePtr<K, V, M>],
@@ -175,12 +188,9 @@ where
     V: Clone,
     M: AugMonoid<K, V>,
 {
-    let mut guard = OwnedSplitGuard {
-        cur: None,
+    let mut guard = RejoinGuard {
         l_acc: l_seed,
         r_acc: r_seed,
-        left: Vec::new(),
-        right: Vec::new(),
         budget,
     };
     for &ptr in left_frames.iter().rev() {
@@ -309,14 +319,16 @@ fn combine_opt_right<K, V, M: AugMonoid<K, V>>(
 /// `lo <= key <= hi` in `O(log n)` time and **zero heap allocations**.
 ///
 /// Preserves strict left-to-right combination order for non-commutative monoids.
-pub(crate) fn range_summary_raw<K, V, M>(
+#[inline]
+pub(crate) fn range_summary_raw<K, V, M, O>(
     root: OptNode<K, V, M>,
-    ord: &dyn PamOrder<K>,
+    ord: &O,
     lo: &K,
     hi: &K,
 ) -> Result<M::Summary, PamError>
 where
     M: AugMonoid<K, V>,
+    O: PamOrder<K> + ?Sized,
 {
     if ord.cmp_keys(lo, hi)? == Ordering::Greater {
         return Ok(M::identity());
@@ -352,24 +364,28 @@ where
 
 /// Computes the exact associative monoid summary over all entries with
 /// `key <= hi` in `O(log n)` time and **zero heap allocations**.
-pub(crate) fn prefix_summary_raw<K, V, M>(
+#[inline]
+pub(crate) fn prefix_summary_raw<K, V, M, O>(
     root: OptNode<K, V, M>,
-    ord: &dyn PamOrder<K>,
+    ord: &O,
     hi: &K,
 ) -> Result<M::Summary, PamError>
 where
     M: AugMonoid<K, V>,
+    O: PamOrder<K> + ?Sized,
 {
     Ok(prefix_to_hi(root, ord, hi)?.unwrap_or_else(M::identity))
 }
 
-fn suffix_from_lo<K, V, M>(
+#[inline]
+fn suffix_from_lo<K, V, M, O>(
     mut cur: OptNode<K, V, M>,
-    ord: &dyn PamOrder<K>,
+    ord: &O,
     lo: &K,
 ) -> Result<Option<M::Summary>, PamError>
 where
     M: AugMonoid<K, V>,
+    O: PamOrder<K> + ?Sized,
 {
     let mut acc: Option<M::Summary> = None;
     while let Some(ptr) = cur {
@@ -392,13 +408,15 @@ where
     Ok(acc)
 }
 
-fn prefix_to_hi<K, V, M>(
+#[inline]
+fn prefix_to_hi<K, V, M, O>(
     mut cur: OptNode<K, V, M>,
-    ord: &dyn PamOrder<K>,
+    ord: &O,
     hi: &K,
 ) -> Result<Option<M::Summary>, PamError>
 where
     M: AugMonoid<K, V>,
+    O: PamOrder<K> + ?Sized,
 {
     let mut acc: Option<M::Summary> = None;
     while let Some(ptr) = cur {

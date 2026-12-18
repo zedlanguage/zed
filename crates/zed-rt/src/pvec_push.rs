@@ -6,7 +6,6 @@ use std::ptr::NonNull;
 use crate::heap::{ObjTag, RcHeader, RtError, RtHeap};
 use crate::heap_coll::PVecRootBody;
 use crate::pvec::chunk_tree::PVEC_MODE_CHUNK_TREE;
-use crate::pvec::lazy_flat::PVEC_MODE_LAZY_FLAT;
 use crate::pvec::{
     MAX_PVEC_DEPTH, PVEC_BITS, PVEC_BRANCH, PVEC_MASK, PVecTarget, pvec_tail_offset,
 };
@@ -20,41 +19,64 @@ impl RtHeap {
     /// When `old` and its tail/rightmost leaf buffer are uniquely owned (`refcount == 1`)
     /// with spare capacity (`< 32`), appends directly in place with zero heap allocation.
     /// Consumes one ownership reference to `old` on `Ok` and retains `val` on `Ok`.
+    #[inline]
     pub(crate) fn pvec_push_inner(&mut self, old: Word, val: Word) -> Result<Word, RtError> {
         let (old_ptr, body) = self.pvec_root_body(old)?;
-        if !val.is_scalar() {
+        let val_heap = !val.is_scalar();
+        if val_heap {
             self.header_inner(val)?;
         }
-        if body.pad == PVEC_MODE_CHUNK_TREE {
-            return self.pvec_push_chunk_tree(old, old_ptr, body, val);
+        if body.pad != 0 {
+            return if body.pad == PVEC_MODE_CHUNK_TREE {
+                self.pvec_push_chunk_tree(old, old_ptr, body, val)
+            } else {
+                self.pvec_push_lazy_flat(old, old_ptr, body, val)
+            };
         }
-        if body.pad == PVEC_MODE_LAZY_FLAT {
-            return self.pvec_push_lazy_flat(old, old_ptr, body, val);
+        if val_heap {
+            self.retain_live(val);
         }
-        self.retain_live(val);
+        let unique = self.is_unique_ptr(old_ptr);
+        if let Some(tail_ptr) = Self::opt_ptr(body.tail) {
+            let tail_len = self.header_ref(tail_ptr).len as usize;
+            if tail_len < PVEC_BRANCH && unique && self.is_unique_ptr(tail_ptr) {
+                Self::write_word_at(tail_ptr, tail_len, val);
+                self.set_header_len(tail_ptr, (tail_len + 1) as u32);
+                self.pvec_root_mut(old_ptr).len = body.len + 1;
+                self.bump_reuse_count();
+                return Ok(old);
+            }
+            let target = PVecTarget {
+                old,
+                ptr: old_ptr,
+                body,
+                unique,
+            };
+            let res = if tail_len < PVEC_BRANCH {
+                self.pvec_push_in_tail(target, tail_ptr, val)
+            } else {
+                self.pvec_push_overflow_tail(target, val)
+            };
+            if res.is_err() && val_heap {
+                self.release_live(val);
+            }
+            return res;
+        }
         let target = PVecTarget {
             old,
             ptr: old_ptr,
             body,
-            unique: self.is_unique_ptr(old_ptr),
+            unique,
         };
-        let res = match Self::opt_ptr(body.tail) {
-            None => self.pvec_push_empty(target, val),
-            Some(tail_ptr) => {
-                let tail_len = self.header_ref(tail_ptr).len as usize;
-                if tail_len < PVEC_BRANCH {
-                    self.pvec_push_in_tail(target, tail_ptr, tail_len, val)
-                } else {
-                    self.pvec_push_overflow_tail(target, val)
-                }
-            }
-        };
-        if res.is_err() {
+        let res = self.pvec_push_empty(target, val);
+        if res.is_err() && val_heap {
             self.release_live(val);
         }
         res
     }
 
+    #[cold]
+    #[inline(never)]
     fn pvec_push_empty(&mut self, target: PVecTarget, val: Word) -> Result<Word, RtError> {
         let new_tail = self.alloc_pvec_node(&[val])?;
         let new_body = PVecRootBody {
@@ -82,20 +104,14 @@ impl RtHeap {
         }
     }
 
+    #[cold]
+    #[inline(never)]
     fn pvec_push_in_tail(
         &mut self,
         target: PVecTarget,
         tail_ptr: NonNull<RcHeader>,
-        tail_len: usize,
         val: Word,
     ) -> Result<Word, RtError> {
-        if target.unique && self.is_unique_ptr(tail_ptr) {
-            Self::write_word_at(tail_ptr, tail_len, val);
-            self.set_header_len(tail_ptr, (tail_len + 1) as u32);
-            self.pvec_root_mut(target.ptr).len = target.body.len + 1;
-            self.bump_reuse_count();
-            return Ok(target.old);
-        }
         let new_tail = self.clone_node_append(tail_ptr, val)?;
         if target.unique {
             let old_tail = target.body.tail;
@@ -123,6 +139,8 @@ impl RtHeap {
         Ok(fresh)
     }
 
+    #[cold]
+    #[inline(never)]
     fn pvec_push_overflow_tail(&mut self, target: PVecTarget, val: Word) -> Result<Word, RtError> {
         let new_tail = self.alloc_pvec_node(&[val])?;
         let body = target.body;

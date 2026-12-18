@@ -167,22 +167,32 @@ impl RtHeap {
     }
 
     /// Returns the number of entries in `map` (`PMap` or `FlatMap`) in `O(1)`.
+    #[inline]
     pub(crate) fn pmap_len_inner(&self, map: Word) -> Result<u64, RtError> {
-        if self.is_flat_map_word(map) {
-            return self.flat_map_len_inner(map);
+        let (ptr, hdr) = self.live_ptr_and_header(map)?;
+        match hdr.tag {
+            ObjTag::FlatMap => Ok(u64::from(hdr.len)),
+            ObjTag::PMap => Ok(self.pmap_node_meta(self.words_slice_raw(ptr, 1)[0]).0),
+            actual => Err(RtError::TagMismatch {
+                expected: ObjTag::PMap,
+                actual,
+            }),
         }
-        let (_, root) = self.tree_wrapper_root(map, ObjTag::PMap)?;
-        Ok(self.pmap_node_meta(root).0)
     }
 
     /// Looks up `key` in `map` (`O(1)` on `FlatMap`, `O(log N)` on `PMap`) under
     /// canonical [`Self::cmp_words`].
+    #[inline]
     pub(crate) fn pmap_get_inner(&self, map: Word, key: Word) -> Result<Option<Word>, RtError> {
-        if self.is_flat_map_word(map) {
-            return self.flat_map_get_inner(map, key);
+        let (ptr, hdr) = self.live_ptr_and_header(map)?;
+        match hdr.tag {
+            ObjTag::FlatMap => self.flat_map_get_ptr(ptr, hdr.len, hdr.cap, key),
+            ObjTag::PMap => self.tree_find(self.words_slice_raw(ptr, 1)[0], key),
+            actual => Err(RtError::TagMismatch {
+                expected: ObjTag::PMap,
+                actual,
+            }),
         }
-        let (_, root) = self.tree_wrapper_root(map, ObjTag::PMap)?;
-        self.tree_find(root, key)
     }
 
     /// Returns `true` iff `map` contains `key` in `O(log N)`.
@@ -190,11 +200,15 @@ impl RtHeap {
         Ok(self.pmap_get_inner(map, key)?.is_some())
     }
 
+    #[inline]
     pub(crate) fn tree_find(&self, mut node: Word, key: Word) -> Result<Option<Word>, RtError> {
-        self.validate_orderable_key(key)?;
+        let key_int = key.as_int();
+        if key_int.is_none() {
+            self.validate_orderable_key(key)?;
+        }
         while let Some(ptr) = Self::opt_ptr(node) {
             let b = self.pmap_node_ref(ptr);
-            let ord = if let (Some(kx), Some(ky)) = (key.as_int(), b.key.as_int()) {
+            let ord = if let (Some(kx), Some(ky)) = (key_int, b.key.as_int()) {
                 kx.cmp(&ky)
             } else {
                 self.cmp_words_inner(key, b.key)?
@@ -217,32 +231,6 @@ impl RtHeap {
         self.tree_kth(root, rank)
     }
 
-    pub(crate) fn tree_kth(&self, mut node: Word, mut rank: u64) -> Result<(Word, Word), RtError> {
-        let total = self.pmap_node_meta(node).0;
-        if rank >= total {
-            return Err(RtError::OutOfBounds {
-                index: usize::try_from(rank).unwrap_or(usize::MAX),
-                len: usize::try_from(total).unwrap_or(usize::MAX),
-            });
-        }
-        while let Some(ptr) = Self::opt_ptr(node) {
-            let b = *self.pmap_node_ref(ptr);
-            let left_sz = self.pmap_node_meta(b.left).0;
-            if rank < left_sz {
-                node = b.left;
-            } else if rank == left_sz {
-                return Ok((b.key, b.val));
-            } else {
-                rank -= left_sz + 1;
-                node = b.right;
-            }
-        }
-        Err(RtError::OutOfBounds {
-            index: usize::try_from(rank).unwrap_or(usize::MAX),
-            len: 0,
-        })
-    }
-
     /// Collects all `(key, val)` entries of `map` (`PMap` or `FlatMap`) in canonical ascending key order.
     pub(crate) fn pmap_entries_inner(&self, map: Word) -> Result<Vec<(Word, Word)>, RtError> {
         if self.is_flat_map_word(map) {
@@ -263,18 +251,22 @@ impl RtHeap {
 
     /// Inserts or updates `(key, val)` in `old` (`O(1)` amortized on unique `FlatMap`,
     /// `O(log N)` on `PMap`).
-    ///
-    /// Consumes one ownership reference to `old` on `Ok` and retains `key` and `val`.
+    #[inline]
     pub(crate) fn pmap_insert_inner(
         &mut self,
         old: Word,
         key: Word,
         val: Word,
     ) -> Result<Word, RtError> {
-        if self.is_flat_map_word(old) {
-            return self.flat_map_insert_inner(old, key, val);
+        let (ptr, hdr) = self.live_ptr_and_header(old)?;
+        match hdr.tag {
+            ObjTag::FlatMap => self.flat_map_insert_ptr(old, ptr, hdr.len, hdr.cap, key, val),
+            ObjTag::PMap => self.tree_wrapper_insert_ptr(old, ptr, ObjTag::PMap, key, val),
+            actual => Err(RtError::TagMismatch {
+                expected: ObjTag::PMap,
+                actual,
+            }),
         }
-        self.tree_wrapper_insert(old, ObjTag::PMap, key, val)
     }
 
     pub(crate) fn tree_wrapper_insert(
@@ -284,14 +276,29 @@ impl RtHeap {
         key: Word,
         val: Word,
     ) -> Result<Word, RtError> {
-        let (wrapper_ptr, root) = self.tree_wrapper_root(old, tag)?;
-        self.validate_orderable_key(key)?;
+        let (wrapper_ptr, _) = self.tree_wrapper_root(old, tag)?;
+        self.tree_wrapper_insert_ptr(old, wrapper_ptr, tag, key, val)
+    }
+
+    fn tree_wrapper_insert_ptr(
+        &mut self,
+        old: Word,
+        wrapper_ptr: NonNull<RcHeader>,
+        tag: ObjTag,
+        key: Word,
+        val: Word,
+    ) -> Result<Word, RtError> {
+        let root = self.words_slice_raw(wrapper_ptr, 1)[0];
+        if key.as_int().is_none() {
+            self.validate_orderable_key(key)?;
+            if !key.is_scalar() {
+                self.retain_live(key);
+            }
+        }
         if !val.is_scalar() {
             self.header_inner(val)?;
+            self.retain_live(val);
         }
-        // Retain key & val before checking `is_unique_ptr` so self-insertion triggers copy.
-        self.retain_live(key);
-        self.retain_live(val);
         let wrapper_unique = self.is_unique_ptr(wrapper_ptr);
         let new_root = self.tree_insert_owned(wrapper_ptr, root, key, val, wrapper_unique)?;
         if wrapper_unique {
@@ -299,7 +306,9 @@ impl RtHeap {
             if old_root != new_root {
                 self.words_slice_mut_raw(wrapper_ptr, 1)[0] = new_root;
                 self.bump_reuse_count();
-                self.release_live(old_root);
+                if !old_root.is_unit() {
+                    self.release_live(old_root);
+                }
             }
             return Ok(old);
         }
@@ -317,13 +326,12 @@ impl RtHeap {
         wrapper_unique: bool,
         path: &mut [PathStep; MAX_AVL_DEPTH],
     ) -> Result<(usize, usize, Option<NonNull<RcHeader>>), RtError> {
-        let mut depth = 0usize;
-        let mut unique_prefix = 0usize;
-        let mut still_unique = wrapper_unique;
-        let mut cur = root;
+        let (mut depth, mut unique_prefix, mut still_unique, mut cur) =
+            (0, 0, wrapper_unique, root);
+        let key_int = key.as_int();
         while let Some(ptr) = Self::opt_ptr(cur) {
             let b = self.pmap_node_ref(ptr);
-            let ord = if let (Some(kx), Some(ky)) = (key.as_int(), b.key.as_int()) {
+            let ord = if let (Some(kx), Some(ky)) = (key_int, b.key.as_int()) {
                 kx.cmp(&ky)
             } else {
                 self.cmp_words_inner(key, b.key)?
@@ -471,29 +479,5 @@ impl RtHeap {
             }
         }
         Ok(child)
-    }
-
-    fn rebuild_shared_step(
-        &mut self,
-        step: PathStep,
-        child: Word,
-        rebalance: bool,
-    ) -> Result<Word, RtError> {
-        let b = *self.pmap_node_ref(step.ptr);
-        let (l, r) = if step.went_left {
-            self.retain_live(b.right);
-            (child, b.right)
-        } else {
-            self.retain_live(b.left);
-            (b.left, child)
-        };
-        self.retain_live(b.key);
-        self.retain_live(b.val);
-        let updated = self.alloc_pmap_node_ptr_owned(b.key, b.val, l, r)?;
-        if rebalance {
-            self.avl_balance_owned(updated)
-        } else {
-            Ok(Self::word_from_ptr(updated))
-        }
     }
 }

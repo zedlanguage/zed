@@ -107,6 +107,7 @@ impl RtHeap {
         Ok(Self::word_from_ptr(ptr))
     }
 
+    #[inline]
     pub(crate) fn pvec_root_body(
         &self,
         word: Word,
@@ -119,6 +120,7 @@ impl RtHeap {
     }
 
     /// Reads element `idx < body.len` directly from an already-validated [`PVecRootBody`].
+    #[inline]
     pub(crate) fn pvec_get_from_body(&self, body: PVecRootBody, idx: u64) -> Word {
         if body.pad == 0 && body.len <= PVEC_BRANCH as u64 {
             return self.pvec_node_words_opt(body.tail)[idx as usize];
@@ -156,6 +158,7 @@ impl RtHeap {
     }
 
     /// Reads element `idx` of a persistent vector (or flat array) with a single header check.
+    #[inline]
     pub(crate) fn pvec_get_inner(&self, word: Word, idx: u64) -> Result<Word, RtError> {
         let (ptr, hdr) = self.live_ptr_and_header(word)?;
         let body = match hdr.tag {
@@ -182,11 +185,12 @@ impl RtHeap {
         let (old_ptr, body) = self.pvec_root_body(old)?;
         if idx >= body.len {
             return Err(RtError::OutOfBounds {
-                index: usize::try_from(idx).unwrap_or(usize::MAX),
-                len: usize::try_from(body.len).unwrap_or(usize::MAX),
+                index: idx as usize,
+                len: body.len as usize,
             });
         }
-        if !val.is_scalar() {
+        let val_heap = !val.is_scalar();
+        if val_heap {
             self.header_inner(val)?;
         }
         match body.pad {
@@ -196,12 +200,13 @@ impl RtHeap {
         }
         let Some(tail_ptr) = Self::opt_ptr(body.tail) else {
             return Err(RtError::OutOfBounds {
-                index: usize::try_from(idx).unwrap_or(usize::MAX),
+                index: idx as usize,
                 len: 0,
             });
         };
-        // Retain `val` before checking uniqueness so `val == old` automatically triggers copy.
-        self.retain_live(val);
+        if val_heap {
+            self.retain_live(val);
+        }
         let target = PVecTarget {
             old,
             ptr: old_ptr,
@@ -214,12 +219,13 @@ impl RtHeap {
         } else {
             self.pvec_set_in_trie(target, idx, val)
         };
-        if res.is_err() {
+        if res.is_err() && val_heap {
             self.release_live(val);
         }
         res
     }
 
+    #[inline]
     pub(crate) fn replace_node_slot_in_place(
         &mut self,
         ptr: NonNull<RcHeader>,
@@ -234,7 +240,9 @@ impl RtHeap {
             prev
         };
         self.bump_reuse_count();
-        self.release_live(prev);
+        if !prev.is_scalar() {
+            self.release_live(prev);
+        }
     }
 
     fn pvec_set_in_tail(
@@ -283,30 +291,22 @@ impl RtHeap {
     ) -> Result<Word, RtError> {
         let mut nodes = [target.ptr; MAX_PVEC_DEPTH];
         let mut slots = [0usize; MAX_PVEC_DEPTH];
-        let mut depth = 0usize;
-        let mut cur = target.body.root;
-        let mut level = target.body.shift;
+        let (mut depth, mut cur, mut level) = (0usize, target.body.root, target.body.shift);
+        let (mut all_unique, mut highest_shared) = (target.unique, None);
         while let Some(ptr) = Self::opt_ptr(cur) {
+            if all_unique && !self.is_unique_ptr(ptr) {
+                all_unique = false;
+                highest_shared = Some(depth);
+            }
             let slot = ((idx >> level) & PVEC_MASK) as usize;
             nodes[depth] = ptr;
             slots[depth] = slot;
             depth += 1;
             if level == 0 {
-                cur = Word::unit();
-            } else {
-                cur = self.pvec_node_words(ptr)[slot];
-                level -= PVEC_BITS;
+                break;
             }
-        }
-        let mut all_unique = target.unique;
-        let mut highest_shared: Option<usize> = None;
-        for (d, &ptr) in nodes[..depth].iter().enumerate() {
-            if !all_unique || !self.is_unique_ptr(ptr) {
-                all_unique = false;
-                if highest_shared.is_none() {
-                    highest_shared = Some(d);
-                }
-            }
+            cur = self.pvec_node_words(ptr)[slot];
+            level -= PVEC_BITS;
         }
         if all_unique {
             self.replace_node_slot_in_place(nodes[depth - 1], slots[depth - 1], val);
@@ -333,6 +333,8 @@ impl RtHeap {
         self.finish_trie_update(ctx, &nodes, &slots)
     }
 
+    #[cold]
+    #[inline(never)]
     fn finish_trie_update(
         &mut self,
         ctx: TrieFinishCtx,
@@ -371,6 +373,8 @@ impl RtHeap {
     }
 
     /// Clones a `PVecNode` replacing `slot` with `new_owned_child`.
+    #[cold]
+    #[inline(never)]
     pub(crate) fn clone_node_with_slot(
         &mut self,
         src_ptr: NonNull<RcHeader>,
@@ -400,7 +404,7 @@ impl RtHeap {
         Ok(Self::word_from_ptr(fresh))
     }
 
-    fn pvec_for_each_body(&self, body: PVecRootBody, mut visit: impl FnMut(Word)) {
+    pub(crate) fn pvec_for_each_body(&self, body: PVecRootBody, mut visit: impl FnMut(Word)) {
         match body.pad {
             PVEC_MODE_CHUNK_TREE => return self.pvec_for_each_chunk_tree(body.root, visit),
             PVEC_MODE_LAZY_FLAT => return self.pvec_for_each_lazy_flat(body, visit),
@@ -440,18 +444,6 @@ impl RtHeap {
         let (_, body) = self.pvec_root_body(word)?;
         self.pvec_for_each_body(body, visit);
         Ok(())
-    }
-
-    /// Materializes a persistent vector (or flat array) into a Rust `Vec<Word>` in `O(N)`.
-    pub(crate) fn pvec_to_vec_inner(&self, word: Word) -> Result<Vec<Word>, RtError> {
-        if self.flat_view(word).is_ok() {
-            return self.flat_to_words_inner(word);
-        }
-        let (_, body) = self.pvec_root_body(word)?;
-        let cap = usize::try_from(body.len).unwrap_or(0);
-        let mut out = Vec::with_capacity(cap);
-        self.pvec_for_each_body(body, |w| out.push(w));
-        Ok(out)
     }
 
     /// Slices `vec[start..end]` into a persistent vector retaining sliced items.

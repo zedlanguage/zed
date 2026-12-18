@@ -6,7 +6,6 @@ use std::ptr::NonNull;
 use crate::heap::{ObjTag, RcHeader, RtError, RtHeap};
 use crate::heap_coll::PVecRootBody;
 use crate::pvec::chunk_tree::PVEC_MODE_CHUNK_TREE;
-use crate::pvec::lazy_flat::PVEC_MODE_LAZY_FLAT;
 use crate::pvec::{MAX_PVEC_DEPTH, PVEC_BITS, PVEC_BRANCH, PVEC_MASK, PVecTarget};
 use crate::word::Word;
 
@@ -15,30 +14,40 @@ impl RtHeap {
     ///
     /// Consumes one ownership reference to `old` on `Ok`; both returned words are owned
     /// by the caller. Uses Perceus in-place reuse when uniquely owned.
+    #[inline]
     pub(crate) fn pvec_pop_inner(&mut self, old: Word) -> Result<(Word, Word), RtError> {
         let (old_ptr, body) = self.pvec_root_body(old)?;
         if body.len == 0 {
             return Err(RtError::OutOfBounds { index: 0, len: 0 });
         }
-        if body.pad == PVEC_MODE_CHUNK_TREE {
-            return self.pvec_pop_chunk_tree(old, body);
-        }
-        if body.pad == PVEC_MODE_LAZY_FLAT {
-            return self.pvec_pop_lazy_flat(old, old_ptr, body);
+        if body.pad != 0 {
+            return if body.pad == PVEC_MODE_CHUNK_TREE {
+                self.pvec_pop_chunk_tree(old, body)
+            } else {
+                self.pvec_pop_lazy_flat(old, old_ptr, body)
+            };
         }
         let Some(tail_ptr) = Self::opt_ptr(body.tail) else {
             return Err(RtError::OutOfBounds { index: 0, len: 0 });
         };
+        let unique = self.is_unique_ptr(old_ptr);
+        let tail_len = self.header_ref(tail_ptr).len as usize;
+        if tail_len > 1 && unique && self.is_unique_ptr(tail_ptr) {
+            let popped = self.pvec_node_words(tail_ptr)[tail_len - 1];
+            self.set_header_len(tail_ptr, (tail_len - 1) as u32);
+            self.pvec_root_mut(old_ptr).len = body.len - 1;
+            self.bump_reuse_count();
+            return Ok((old, popped));
+        }
         let target = PVecTarget {
             old,
             ptr: old_ptr,
             body,
-            unique: self.is_unique_ptr(old_ptr),
+            unique,
         };
         if body.len == 1 {
             return self.pvec_pop_singleton(target, tail_ptr);
         }
-        let tail_len = self.header_ref(tail_ptr).len as usize;
         if tail_len > 1 {
             return self.pvec_pop_in_tail(target, tail_ptr, tail_len);
         }
@@ -77,6 +86,8 @@ impl RtHeap {
         }
     }
 
+    #[cold]
+    #[inline(never)]
     fn pvec_pop_singleton(
         &mut self,
         target: PVecTarget,
@@ -108,6 +119,8 @@ impl RtHeap {
         Ok((empty, popped))
     }
 
+    #[cold]
+    #[inline(never)]
     fn pvec_pop_in_tail(
         &mut self,
         target: PVecTarget,
@@ -115,12 +128,6 @@ impl RtHeap {
         tail_len: usize,
     ) -> Result<(Word, Word), RtError> {
         let popped = self.pvec_node_words(tail_ptr)[tail_len - 1];
-        if target.unique && self.is_unique_ptr(tail_ptr) {
-            self.set_header_len(tail_ptr, (tail_len - 1) as u32);
-            self.pvec_root_mut(target.ptr).len = target.body.len - 1;
-            self.bump_reuse_count();
-            return Ok((target.old, popped));
-        }
         let new_tail = self.clone_node_truncate(tail_ptr, tail_len - 1)?;
         self.retain_live(popped);
         if target.unique {
@@ -149,6 +156,8 @@ impl RtHeap {
         Ok((fresh, popped))
     }
 
+    #[cold]
+    #[inline(never)]
     fn pvec_pop_underflow_tail(
         &mut self,
         target: PVecTarget,
@@ -392,5 +401,17 @@ impl RtHeap {
         for &w in words {
             self.release_live(w);
         }
+    }
+
+    /// Materializes a persistent vector (or flat array) into a Rust `Vec<Word>` in `O(N)`.
+    pub(crate) fn pvec_to_vec_inner(&self, word: Word) -> Result<Vec<Word>, RtError> {
+        if self.flat_view(word).is_ok() {
+            return self.flat_to_words_inner(word);
+        }
+        let (_, body) = self.pvec_root_body(word)?;
+        let cap = usize::try_from(body.len).unwrap_or(0);
+        let mut out = Vec::with_capacity(cap);
+        self.pvec_for_each_body(body, |w| out.push(w));
+        Ok(out)
     }
 }

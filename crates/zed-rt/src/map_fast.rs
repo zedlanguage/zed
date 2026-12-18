@@ -10,15 +10,14 @@
 use std::ptr::NonNull;
 
 use crate::heap::{ObjTag, RcHeader, RtError, RtHeap};
-use crate::map_fast_hash::{select_kth_kv_checked, sort_kv_checked};
+pub(crate) use crate::map_fast_hash::robin_hood_place_new;
+use crate::map_fast_hash::{
+    probe_dist, robin_hood_backshift_delete, robin_hood_displace_from, select_kth_kv_checked,
+    sort_kv_checked,
+};
 use crate::word::Word;
 
 pub(crate) use crate::map_fast_hash::read_flat_map_child_word;
-
-#[inline]
-const fn probe_dist(idx: usize, hash: u64, mask: usize) -> usize {
-    idx.wrapping_sub(hash as usize) & mask
-}
 
 fn next_flat_cap(min_entries: usize) -> Result<u32, RtError> {
     if min_entries == 0 {
@@ -30,60 +29,6 @@ fn next_flat_cap(min_entries: usize) -> Result<u32, RtError> {
         .max(8)
         .next_power_of_two();
     u32::try_from(need).map_err(|_| RtError::OutOfMemory { bytes: need })
-}
-
-/// Inserts a distinct `(hash, key, val)` into `slots` (guaranteed to have free space)
-/// using Robin-Hood displacement.
-pub(crate) fn robin_hood_place_new(
-    slots: &mut [FlatMapSlot],
-    mut cur_h: u64,
-    mut cur_k: Word,
-    mut cur_v: Word,
-) {
-    let mask = slots.len() - 1;
-    let mut idx = (cur_h as usize) & mask;
-    let mut cur_d = 0usize;
-    loop {
-        let slot = slots[idx];
-        if slot.hash == 0 {
-            slots[idx] = FlatMapSlot {
-                hash: cur_h,
-                key: cur_k,
-                val: cur_v,
-            };
-            return;
-        }
-        let slot_d = probe_dist(idx, slot.hash, mask);
-        if cur_d > slot_d {
-            slots[idx] = FlatMapSlot {
-                hash: cur_h,
-                key: cur_k,
-                val: cur_v,
-            };
-            cur_h = slot.hash;
-            cur_k = slot.key;
-            cur_v = slot.val;
-            cur_d = slot_d;
-        }
-        idx = (idx + 1) & mask;
-        cur_d += 1;
-    }
-}
-
-/// Deletes occupied slot `found_idx` via Robin-Hood backward shift (zero tombstones).
-fn robin_hood_backshift_delete(slots: &mut [FlatMapSlot], found_idx: usize) {
-    let mask = slots.len() - 1;
-    let mut hole = found_idx;
-    loop {
-        let next = (hole + 1) & mask;
-        let next_slot = slots[next];
-        if next_slot.hash == 0 || probe_dist(next, next_slot.hash, mask) == 0 {
-            slots[hole] = FlatMapSlot::EMPTY;
-            return;
-        }
-        slots[hole] = next_slot;
-        hole = next;
-    }
 }
 
 enum BuildAvlTask {
@@ -142,6 +87,7 @@ impl RtHeap {
     }
 
     /// Returns the number of entries in an [`ObjTag::FlatMap`] in `O(1)`.
+    #[cfg(test)]
     pub(crate) fn flat_map_len_inner(&self, map: Word) -> Result<u64, RtError> {
         let (_, len, _) = self.flat_map_header(map)?;
         Ok(u64::from(len))
@@ -174,24 +120,113 @@ impl RtHeap {
         }
     }
 
-    /// Looks up `key` in an [`ObjTag::FlatMap`] in `O(1)` expected time.
-    pub(crate) fn flat_map_get_inner(&self, map: Word, key: Word) -> Result<Option<Word>, RtError> {
-        let (ptr, len, cap) = self.flat_map_header(map)?;
+    /// Looks up `key` in a pre-validated [`ObjTag::FlatMap`] in `O(1)` expected time.
+    #[inline]
+    pub(crate) fn flat_map_get_ptr(
+        &self,
+        ptr: NonNull<RcHeader>,
+        len: u32,
+        cap: u32,
+        key: Word,
+    ) -> Result<Option<Word>, RtError> {
         let hash = self.fast_word_hash(key)?;
         if len == 0 {
             return Ok(None);
         }
-        let Some(idx) = self.flat_map_probe_index(ptr, cap as usize, key, hash)? else {
-            return Ok(None);
-        };
-        Ok(Some(self.flat_map_slots_raw(ptr, cap as usize)[idx].val))
+        let slots = self.flat_map_slots_raw(ptr, cap as usize);
+        let mask = (cap as usize) - 1;
+        let mut idx = (hash as usize) & mask;
+        let mut dist = 0usize;
+        loop {
+            let slot = slots[idx];
+            if slot.hash == 0 || dist > probe_dist(idx, slot.hash, mask) {
+                return Ok(None);
+            }
+            if slot.hash == hash && self.keys_equal_fast(key, slot.key)? {
+                return Ok(Some(slot.val));
+            }
+            idx = (idx + 1) & mask;
+            dist += 1;
+        }
+    }
+
+    /// Looks up `key` in an [`ObjTag::FlatMap`] in `O(1)` expected time.
+    #[cfg(test)]
+    pub(crate) fn flat_map_get_inner(&self, map: Word, key: Word) -> Result<Option<Word>, RtError> {
+        let (ptr, len, cap) = self.flat_map_header(map)?;
+        self.flat_map_get_ptr(ptr, len, cap, key)
+    }
+
+    /// Inserts or updates `(key, val)` in a pre-validated [`ObjTag::FlatMap`].
+    #[inline]
+    pub(crate) fn flat_map_insert_ptr(
+        &mut self,
+        old: Word,
+        ptr: NonNull<RcHeader>,
+        len: u32,
+        cap: u32,
+        key: Word,
+        val: Word,
+    ) -> Result<Word, RtError> {
+        let hash = self.fast_word_hash(key)?;
+        if !val.is_scalar() {
+            self.header_inner(val)?;
+            self.retain_live(val);
+        }
+        if !key.is_scalar() {
+            self.retain_live(key);
+        }
+        if !self.is_unique_ptr(ptr) {
+            return self.flat_map_insert_shared(old, key, val);
+        }
+        if cap == 0 {
+            return self.flat_map_grow_and_insert(old, ptr, len, cap, hash, key, val);
+        }
+        let cap_u = cap as usize;
+        let mask = cap_u - 1;
+        let mut idx = (hash as usize) & mask;
+        let mut dist = 0usize;
+        loop {
+            let slot = self.flat_map_slots_raw(ptr, cap_u)[idx];
+            if slot.hash == 0 || dist > probe_dist(idx, slot.hash, mask) {
+                let next_len = len.saturating_add(1);
+                if (next_len as usize).saturating_mul(10) <= cap_u.saturating_mul(7) {
+                    let slots = self.flat_map_slots_mut_raw(ptr, cap_u);
+                    robin_hood_displace_from(slots, idx, dist, hash, key, val);
+                    self.set_header_len(ptr, next_len);
+                    self.bump_reuse_count();
+                    return Ok(old);
+                }
+                return self.flat_map_grow_and_insert(old, ptr, len, cap, hash, key, val);
+            }
+            if slot.hash == hash {
+                let eq = match self.keys_equal_fast(key, slot.key) {
+                    Ok(b) => b,
+                    Err(err) => {
+                        self.release_live(key);
+                        self.release_live(val);
+                        return Err(err);
+                    }
+                };
+                if eq {
+                    let old_val = slot.val;
+                    self.flat_map_slots_mut_raw(ptr, cap_u)[idx].val = val;
+                    self.bump_reuse_count();
+                    if !key.is_scalar() {
+                        self.release_live(key);
+                    }
+                    if !old_val.is_scalar() {
+                        self.release_live(old_val);
+                    }
+                    return Ok(old);
+                }
+            }
+            idx = (idx + 1) & mask;
+            dist += 1;
+        }
     }
 
     /// Inserts or updates `(key, val)` in an [`ObjTag::FlatMap`].
-    ///
-    /// Mutates in place (`O(1)` amortized, zero allocation on update or when load
-    /// factor permits) when `old` is Perceus-unique (`rc == 1`); transparently
-    /// converts to persistent AVL [`ObjTag::PMap`] when `old` is shared (`rc > 1`).
     pub(crate) fn flat_map_insert_inner(
         &mut self,
         old: Word,
@@ -199,47 +234,11 @@ impl RtHeap {
         val: Word,
     ) -> Result<Word, RtError> {
         let (ptr, len, cap) = self.flat_map_header(old)?;
-        let hash = self.fast_word_hash(key)?;
-        if !val.is_scalar() {
-            self.header_inner(val)?;
-        }
-        // Retain key & val BEFORE inspecting uniqueness so self-insertion triggers conversion.
-        self.retain_live(key);
-        self.retain_live(val);
-        if !self.is_unique_ptr(ptr) {
-            return self.flat_map_insert_shared(old, key, val);
-        }
-        let probed = match self.flat_map_probe_index(ptr, cap as usize, key, hash) {
-            Ok(p) => p,
-            Err(err) => {
-                self.release_live(key);
-                self.release_live(val);
-                return Err(err);
-            }
-        };
-        if let Some(found) = probed {
-            let old_val = {
-                let slots = self.flat_map_slots_mut_raw(ptr, cap as usize);
-                let prev = slots[found].val;
-                slots[found].val = val;
-                prev
-            };
-            self.bump_reuse_count();
-            self.release_live(key);
-            self.release_live(old_val);
-            return Ok(old);
-        }
-        let next_len = len.saturating_add(1);
-        if cap > 0 && (next_len as usize).saturating_mul(10) <= (cap as usize).saturating_mul(7) {
-            let slots = self.flat_map_slots_mut_raw(ptr, cap as usize);
-            robin_hood_place_new(slots, hash, key, val);
-            self.set_header_len(ptr, next_len);
-            self.bump_reuse_count();
-            return Ok(old);
-        }
-        self.flat_map_grow_and_insert(old, ptr, len, cap, hash, key, val)
+        self.flat_map_insert_ptr(old, ptr, len, cap, key, val)
     }
 
+    #[cold]
+    #[inline(never)]
     fn flat_map_insert_shared(&mut self, old: Word, key: Word, val: Word) -> Result<Word, RtError> {
         let pmap = match self.flat_map_to_pmap_inner(old) {
             Ok(p) => p,
@@ -268,6 +267,8 @@ impl RtHeap {
         clippy::too_many_arguments,
         reason = "internal grow helper moves uniquely owned FlatMap slots into doubled table"
     )]
+    #[cold]
+    #[inline(never)]
     pub(crate) fn flat_map_grow_and_insert(
         &mut self,
         old: Word,

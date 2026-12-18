@@ -378,3 +378,27 @@ fn flat_map_remove_and_promote_empty_and_missing_key_paths() {
     heap.release_live(map);
     assert_eq!(heap.live_objects(), 0);
 }
+
+#[test]
+#[expect(
+    unsafe_code,
+    reason = "exercises public unsafe FlatMap wrappers on local heap"
+)]
+fn flat_map_public_wrappers_and_heap_kv_overwrite() {
+    let mut heap = RtHeap::new();
+    let k = heap.alloc_bigint(1, &[0, 1]).expect("k");
+    let v1 = heap.alloc_bigint(1, &[0, 2]).expect("v1");
+    let v2 = heap.alloc_bigint(1, &[0, 3]).expect("v2");
+    // SAFETY: `k`, `v1`, `v2` are live allocations owned by `heap`.
+    let (fm, pmap) = unsafe {
+        let fm = heap.alloc_flat_map(&[(k, v1)]).expect("alloc_flat_map");
+        let fm = heap.pmap_insert(fm, k, v2).expect("overwrite heap kv");
+        let pmap = heap.flat_map_to_pmap(fm).expect("flat_map_to_pmap");
+        (fm, pmap)
+    };
+    assert_eq!(heap.pmap_get_inner(pmap, k).expect("get"), Some(v2));
+    for w in [k, v1, v2, fm, pmap] {
+        heap.release_live(w);
+    }
+    assert_eq!(heap.live_objects(), 0);
+}
