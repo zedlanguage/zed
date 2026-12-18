@@ -202,11 +202,15 @@ pub(crate) fn emit_const_euclid_mod_pos<M: Module>(
     if d.cast_unsigned().is_power_of_two() {
         return Some(fl.builder.ins().band_imm_s(a, d - 1));
     }
-    if a_nonneg
-        && let Some((lo, hi)) = inputs.first().and_then(|&v| resolve_i64_bounds(fl, v))
-        && lo >= 0
-        && let Some(c) = compute_lemire_fastmod(d, hi)
-    {
+    let lemire_hi = if a_nonneg {
+        inputs
+            .first()
+            .and_then(|&v| resolve_i64_bounds(fl, v))
+            .map_or(i64::MAX as i128, |(_, hi)| hi.min(i64::MAX as i128))
+    } else {
+        -1
+    };
+    if a_nonneg && let Some(c) = compute_lemire_fastmod(d, lemire_hi) {
         let c_val = fl.builder.ins().iconst(types::I64, c.cast_signed());
         let d_val = fl.builder.ins().iconst(types::I64, d);
         let lowbits = fl.builder.ins().imul(a, c_val);
@@ -284,6 +288,7 @@ pub(crate) fn try_emit_i64_const_rhs<M: Module>(
     let c = resolve_const_i64(fl, *inputs.get(1)?)?;
     let a_nonneg = inputs.first().is_some_and(|&v| resolve_nonneg_i64(fl, v));
     match op {
+        PrimOp::Div if c == -1 && elide_overflow => Some(SsaVal::I64(fl.builder.ins().ineg(a))),
         PrimOp::Div if c > 0 || c <= -2 => try_emit_bounded_const_div_mod(fl, op, inputs, a, c)
             .or_else(|| emit_const_euclid_div(fl, a, c, a_nonneg))
             .map(SsaVal::I64),
@@ -446,6 +451,25 @@ pub(crate) fn try_emit_word_const_fast<M: Module>(
     } else {
         unbox_owned_word(fl, out_repr, ps[0], ps[1])
     })
+}
+
+/// Returns `true` when `a <op> b` on inclusive `i128` bounds cannot overflow `i64`.
+#[must_use]
+pub(crate) fn arith_bounds_fit_i64(op: PrimOp, a: (i128, i128), b: (i128, i128)) -> bool {
+    let in_i64 = |v: i128| (i128::from(i64::MIN)..=i128::from(i64::MAX)).contains(&v);
+    match op {
+        PrimOp::Add => in_i64(a.0 + b.0) && in_i64(a.1 + b.1),
+        PrimOp::Sub => in_i64(a.0 - b.1) && in_i64(a.1 - b.0),
+        PrimOp::Mul => [
+            a.0.checked_mul(b.0),
+            a.0.checked_mul(b.1),
+            a.1.checked_mul(b.0),
+            a.1.checked_mul(b.1),
+        ]
+        .into_iter()
+        .all(|p| p.is_some_and(in_i64)),
+        _ => false,
+    }
 }
 
 #[cfg(test)]

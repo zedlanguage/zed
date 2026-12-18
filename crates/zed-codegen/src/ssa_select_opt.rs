@@ -19,7 +19,7 @@ use crate::ssa_range_opt::{
 
 /// Maximum nesting depth for speculative branchless `select` lowering of pure
 /// scalar `Gamma` diamonds (depth 2 covers `clamp(x, lo, hi)` and 3-way `signum`).
-const MAX_SELECT_GAMMA_DEPTH: u8 = 2;
+const MAX_SELECT_GAMMA_DEPTH: u8 = 3;
 
 /// Maximum cheap non-constant ALU ops per arm of a branchless `select` `Gamma`.
 const MAX_SELECT_ARM_OPS: usize = 3;
@@ -147,8 +147,12 @@ fn is_pure_select_region<M: Module>(
     depth: u8,
 ) -> Option<(ValueId, Vec<(NodeId, SelectOp)>)> {
     let (reg, rplan) = fl.mctx.zir.regions.get(rid).zip(fl.mctx.rc.region(rid))?;
+    let params_unboxed = reg
+        .params
+        .iter()
+        .all(|&p| fl.mctx.opt.repr(p) != ValRepr::BoxedWord);
     let dirty = reg.results.len() != 1
-        || !reg.params.is_empty()
+        || !params_unboxed
         || !rplan.entry_ops.is_empty()
         || !rplan.exit_ops.is_empty()
         || !fl.mctx.rc.region_refills(rid).is_empty()
@@ -174,10 +178,13 @@ fn is_pure_select_region<M: Module>(
 
 fn eval_pure_select_region<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
+    rid: RegionId,
+    fwd_vals: &[SsaVal],
     res_vid: ValueId,
     ops: Vec<(NodeId, SelectOp)>,
     out_repr: ValRepr,
 ) -> Result<Value, CodegenError> {
+    crate::ssa_ctrl::bind_region_params(fl, rid, fwd_vals);
     for (nid, op) in ops {
         let opt = fl.mctx.opt.node(nid);
         let ovid = fl.mctx.zir.node_outputs(nid).unwrap_or(&[])[0];
@@ -193,7 +200,8 @@ fn eval_pure_select_region<M: Module>(
                 let brs = fl.mctx.zir.gamma_branches(branches).unwrap_or(&[]).to_vec();
                 let mut c_vals = Vec::with_capacity(1);
                 fl.val(ins[0]).push_values(&mut c_vals);
-                try_emit_nested_select_gamma(fl, c_vals[0], brs[0], brs[1], &[], repr)?
+                let nested_fwd: Vec<SsaVal> = ins[1..].iter().map(|&v| fl.val(v)).collect();
+                try_emit_nested_select_gamma(fl, c_vals[0], brs[0], brs[1], &nested_fwd, repr)?
                     .unwrap_or(SsaVal::Unit)
             }
         };
@@ -235,7 +243,7 @@ pub(crate) fn try_emit_nested_select_gamma<M: Module>(
     cond: Value,
     br_false: RegionId,
     br_true: RegionId,
-    _fwd_vals: &[SsaVal],
+    fwd_vals: &[SsaVal],
     out_repr: ValRepr,
 ) -> Result<Option<SsaVal>, CodegenError> {
     let (Some((res_f, ops_f)), Some((res_t, ops_t))) = (
@@ -244,8 +252,8 @@ pub(crate) fn try_emit_nested_select_gamma<M: Module>(
     ) else {
         return Ok(None);
     };
-    let rf = eval_pure_select_region(fl, res_f, ops_f, out_repr)?;
-    let rt = eval_pure_select_region(fl, res_t, ops_t, out_repr)?;
+    let rf = eval_pure_select_region(fl, br_false, fwd_vals, res_f, ops_f, out_repr)?;
+    let rt = eval_pure_select_region(fl, br_true, fwd_vals, res_t, ops_t, out_repr)?;
     let chosen = emit_bool_or_select(fl, cond, br_false, br_true, rt, rf, out_repr);
     Ok(Some(match out_repr {
         ValRepr::UnboxedBool => SsaVal::Bool(chosen),

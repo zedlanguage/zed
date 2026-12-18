@@ -164,7 +164,13 @@ pub(crate) fn emit_guarded_euclid_div<M: Module>(
     fl.builder.seal_block(ok_blk);
     let q = const_b
         .and_then(|d| emit_const_euclid_div(fl, a, d, a_nonneg))
-        .unwrap_or_else(|| emit_inline_euclid_div(fl, a, b));
+        .unwrap_or_else(|| {
+            if a_nonneg {
+                fl.builder.ins().sdiv(a, b)
+            } else {
+                emit_inline_euclid_div(fl, a, b)
+            }
+        });
     let it = fl.builder.ins().iconst(types::I64, tag::INT as i64);
     fl.builder
         .ins()
@@ -236,6 +242,24 @@ pub(crate) fn emit_guarded_euclid_mod<M: Module>(
 /// Lowers unboxed `i64` `Div`/`Mod` via power-of-two shift/mask reduction, Lemire
 /// `fastmod` / Granlund-Montgomery `FastDiv`, branchless Euclidean ops when proved
 /// safe, or cold-guarded zero/overflow fallbacks otherwise.
+fn try_emit_const_div_or_mod<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    op: PrimOp,
+    inputs: &[ValueId],
+    a: Value,
+    d: i64,
+    a_nonneg: bool,
+) -> Option<SsaVal> {
+    let val = match op {
+        PrimOp::Div if d > 0 || d <= -2 => try_emit_bounded_const_div_mod(fl, op, inputs, a, d)
+            .or_else(|| emit_const_euclid_div(fl, a, d, a_nonneg))?,
+        PrimOp::Mod if d > 0 => try_emit_bounded_const_div_mod(fl, op, inputs, a, d)
+            .or_else(|| emit_const_euclid_mod_pos(fl, inputs, a, d, a_nonneg))?,
+        _ => return None,
+    };
+    Some(SsaVal::I64(val))
+}
+
 pub(crate) fn emit_i64_div_or_mod<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
     op: PrimOp,
@@ -245,13 +269,10 @@ pub(crate) fn emit_i64_div_or_mod<M: Module>(
     a_nonneg: bool,
     opt: NodeOptInfo,
 ) -> Option<SsaVal> {
-    if op == PrimOp::Div
-        && let Some(d) = const_b
-        && (d > 0 || d <= -2)
-        && let Some(q) = try_emit_bounded_const_div_mod(fl, op, inputs, a, d)
-            .or_else(|| emit_const_euclid_div(fl, a, d, a_nonneg))
+    if let Some(d) = const_b
+        && let Some(res) = try_emit_const_div_or_mod(fl, op, inputs, a, d, a_nonneg)
     {
-        return Some(SsaVal::I64(q));
+        return Some(res);
     }
     if let Some(res) = crate::ssa_prim_domain::try_emit_domain_div_mod(fl, op, inputs, a, b, true) {
         return Some(res);
@@ -286,7 +307,12 @@ pub(crate) fn emit_i64_div_or_mod<M: Module>(
                 ));
             }
             if opt.elide_div_zero && opt.elide_overflow {
-                Some(SsaVal::I64(emit_inline_euclid_div(fl, a, b)))
+                let q = if a_nonneg {
+                    fl.builder.ins().sdiv(a, b)
+                } else {
+                    emit_inline_euclid_div(fl, a, b)
+                };
+                Some(SsaVal::I64(q))
             } else {
                 Some(emit_guarded_euclid_div(
                     fl,
@@ -300,15 +326,13 @@ pub(crate) fn emit_i64_div_or_mod<M: Module>(
             }
         }
         PrimOp::Mod => {
-            if let Some(d) = const_b
-                && d > 0
-                && let Some(r) = try_emit_bounded_const_div_mod(fl, op, inputs, a, d)
-                    .or_else(|| emit_const_euclid_mod_pos(fl, inputs, a, d, a_nonneg))
-            {
-                return Some(SsaVal::I64(r));
-            }
             if opt.elide_div_zero {
-                Some(SsaVal::I64(emit_inline_euclid_mod_pos(fl, a, b)))
+                let r = if a_nonneg {
+                    fl.builder.ins().srem(a, b)
+                } else {
+                    emit_inline_euclid_mod_pos(fl, a, b)
+                };
+                Some(SsaVal::I64(r))
             } else {
                 Some(emit_guarded_euclid_mod(fl, a, b))
             }
@@ -324,33 +348,14 @@ fn emit_small_word_fast_mask<M: Module>(
 ) -> Value {
     let ka = fl.builder.ins().band_imm_u(ta, 0xFF);
     let kb = fl.builder.ins().band_imm_u(tb, 0xFF);
-    let a_str = fl
-        .builder
-        .ins()
-        .icmp_imm_s(IntCC::Equal, ka, tag::SMALL_STR as i64);
-    let b_str = fl
-        .builder
-        .ins()
-        .icmp_imm_s(IntCC::Equal, kb, tag::SMALL_STR as i64);
-    let both_str = fl.builder.ins().band(a_str, b_str);
-    let a_bytes = fl
-        .builder
-        .ins()
-        .icmp_imm_s(IntCC::Equal, ka, tag::SMALL_BYTES as i64);
-    let b_bytes = fl
-        .builder
-        .ins()
-        .icmp_imm_s(IntCC::Equal, kb, tag::SMALL_BYTES as i64);
-    let both_bytes = fl.builder.ins().band(a_bytes, b_bytes);
-    let a_int = fl
-        .builder
-        .ins()
-        .icmp_imm_s(IntCC::Equal, ta, tag::INT as i64);
-    let b_int = fl
-        .builder
-        .ins()
-        .icmp_imm_s(IntCC::Equal, tb, tag::INT as i64);
-    let both_int = fl.builder.ins().band(a_int, b_int);
+    let mut both_eq = |x: Value, y: Value, k: u64| {
+        let a = fl.builder.ins().icmp_imm_s(IntCC::Equal, x, k as i64);
+        let b = fl.builder.ins().icmp_imm_s(IntCC::Equal, y, k as i64);
+        fl.builder.ins().band(a, b)
+    };
+    let both_str = both_eq(ka, kb, tag::SMALL_STR);
+    let both_bytes = both_eq(ka, kb, tag::SMALL_BYTES);
+    let both_int = both_eq(ta, tb, tag::INT);
     let fast_sb = fl.builder.ins().bor(both_str, both_bytes);
     fl.builder.ins().bor(fast_sb, both_int)
 }

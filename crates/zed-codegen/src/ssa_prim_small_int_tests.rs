@@ -439,3 +439,47 @@ fn small_int_abs_bitnot_peephole_and_word_const_paths() {
     ctx.heap.release(csa).unwrap();
     assert_eq!(ctx.heap.live_objects(), 0);
 }
+
+#[test]
+fn bounded_word_no_ovf_sub_mul_shr_const_and_boxed_cmp() {
+    use zed_rt::{DEFAULT_STACK_LIMIT, OwnedWord, RtContext};
+    use zed_zir::{ConstVal, ZirType};
+    let (mut intern, sp, mut b) = (Interner::new(), Span::synthetic(), ModuleBuilder::new());
+    let word_f = EdgeFact::typed(ZirType::Int);
+    let any_f = EdgeFact::unknown();
+    let f = intern.intern("bounded_word_ops");
+    let (_, r, ps) = b
+        .begin_function(f, &[ParamSpec::new(word_f.clone())], true, sp)
+        .unwrap();
+    let (_, c1) = b
+        .emit_const(r, ConstVal::Int(1.into()), word_f.clone(), sp)
+        .unwrap();
+    let (_, shr_v) = b
+        .emit_prim(r, PrimOp::Shr, &[ps[0], c1], word_f, sp)
+        .unwrap();
+    let (_, cmp_v) = b
+        .emit_prim(r, PrimOp::Lt, &[ps[0], c1], any_f.clone(), sp)
+        .unwrap();
+    let (_, tup) = b
+        .emit_prim(r, PrimOp::TupleMake, &[shr_v, cmp_v], any_f, sp)
+        .unwrap();
+    b.set_region_results(r, &[tup]).unwrap();
+    let zir = b.finish();
+    let rc = plan_module_rc(&zir).unwrap();
+    let jit = crate::JitModule::compile(
+        &zir,
+        &rc,
+        crate::JitConfig {
+            atoms: AtomTable::default(),
+            opt_level: crate::OptLevel::Speed,
+            enable_proof_opts: true,
+        },
+    )
+    .unwrap();
+    let mut ctx = RtContext::new(DEFAULT_STACK_LIMIT);
+    let a = OwnedWord::int(40);
+    let out = jit.call_by_name_owned(f, &mut ctx, &[&a]).unwrap();
+    ctx.heap.release(out).unwrap();
+    ctx.heap.release(a).unwrap();
+    assert_eq!(ctx.heap.live_objects(), 0);
+}

@@ -13,12 +13,11 @@ use zed_zir::{NodeKind, PrimOp, ValueId, ValueOrigin};
 
 use crate::abi_map::{SsaVal, ValRepr, box_to_word};
 use crate::ssa_coll::unbox_owned_word;
-use crate::ssa_fast_div::resolve_const_i64;
+use crate::ssa_fast_div::{arith_bounds_fit_i64, resolve_const_i64, resolve_i64_bounds};
 use crate::ssa_lower::FuncLowerCtx;
 use crate::ssa_prim::prim_opcode;
 
-/// Maximum function count for emitting boxed small-int inline fast paths outside loops
-/// while preserving the `< 1 MB` stripped standalone AOT ELF budget on large modules.
+/// Max function count for non-loop boxed small-int fast paths (`< 1 MB` AOT budget).
 pub(crate) const SMALL_INT_NONLOOP_MAX_FUNCS: usize = 32;
 
 /// Classifies whether `op` supports inline `tag::INT` fast-path lowering.
@@ -43,8 +42,7 @@ pub(crate) const fn is_small_int_fast_op(op: PrimOp) -> bool {
     )
 }
 
-/// Returns `true` when `(op, f32_flag, in_loop, func_count)` qualifies for inline
-/// boxed `Word` small-int lowering.
+/// Returns `true` when `(op, f32_flag, in_loop, func_count)` qualifies.
 #[must_use]
 pub(crate) const fn small_int_fast_eligible(
     op: PrimOp,
@@ -64,10 +62,7 @@ enum JoinShape {
     Word,
 }
 
-/// Emits an inline checked `i64` fast path for boxed `Word` binary integer/comparison ops
-/// inside loops (or small modules `<= 32` functions), branching to a cold
-/// `zed_jit_prim_binary` block on any non-`tag::INT` operand, shift out-of-range, or
-/// signed 64-bit overflow.
+/// Emits inline checked `i64` fast path for boxed `Word` binary ops with cold fallback.
 #[cfg(test)]
 pub(crate) fn try_emit_word_small_int_binop<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
@@ -90,10 +85,12 @@ pub(crate) fn try_emit_word_small_int_binop_with_inputs<M: Module>(
     if crate::rt_symbols_slim::is_known_str_concat(fl.mctx.zir, op, inputs) {
         return None;
     }
-    let in_loop = fl.mctx.ext.theta_depth > 0;
-    let func_count = fl.mctx.zir.funcs.len();
-    if !small_int_fast_eligible(op, f32_flag, in_loop, func_count)
-        || crate::ssa_prim_domain::is_cryptosafe_func(fl)
+    if !small_int_fast_eligible(
+        op,
+        f32_flag,
+        fl.mctx.ext.theta_depth > 0,
+        fl.mctx.zir.funcs.len(),
+    ) || crate::ssa_prim_domain::is_cryptosafe_func(fl)
     {
         return None;
     }
@@ -106,6 +103,11 @@ pub(crate) fn try_emit_word_small_int_binop_with_inputs<M: Module>(
     let raw_op = prim_opcode(op).ok()?;
     let ca = inputs.first().and_then(|&v| resolve_const_i64(fl, v));
     let cb = inputs.get(1).and_then(|&v| resolve_const_i64(fl, v));
+    let no_ovf = inputs
+        .first()
+        .and_then(|&v| resolve_i64_bounds(fl, v))
+        .zip(inputs.get(1).and_then(|&v| resolve_i64_bounds(fl, v)))
+        .is_some_and(|(ab, bb)| arith_bounds_fit_i64(op, ab, bb));
     let fast_ok = emit_small_int_tag_guard(fl, a, b, ca.is_some(), cb.is_some());
 
     let shape = if cmp_cc(op).is_some() && out_repr == ValRepr::UnboxedBool {
@@ -133,7 +135,7 @@ pub(crate) fn try_emit_word_small_int_binop_with_inputs<M: Module>(
         fl.builder.switch_to_block(fast_blk);
         fl.builder.seal_block(fast_blk);
     }
-    emit_fast_body(fl, op, ap, bp, cb, shape, slow_blk, join_blk);
+    emit_fast_body(fl, op, ap, bp, cb, no_ovf, shape, slow_blk, join_blk);
 
     fl.builder.switch_to_block(slow_blk);
     fl.builder.seal_block(slow_blk);
@@ -161,25 +163,18 @@ fn jump_slow_join<M: Module>(
     rt: Value,
     rp: Value,
 ) {
-    match shape {
-        JoinShape::Bool => {
-            let SsaVal::Bool(bv) = unbox_owned_word(fl, ValRepr::UnboxedBool, rt, rp) else {
-                unreachable!("unbox_owned_word(UnboxedBool) always yields SsaVal::Bool");
-            };
-            fl.builder.ins().jump(join_blk, &[BlockArg::Value(bv)]);
-        }
-        JoinShape::I64 => {
-            let SsaVal::I64(iv) = unbox_owned_word(fl, ValRepr::UnboxedI64, rt, rp) else {
-                unreachable!("unbox_owned_word(UnboxedI64) always yields SsaVal::I64");
-            };
-            fl.builder.ins().jump(join_blk, &[BlockArg::Value(iv)]);
-        }
-        JoinShape::Word => {
-            fl.builder
-                .ins()
-                .jump(join_blk, &[BlockArg::Value(rt), BlockArg::Value(rp)]);
-        }
-    }
+    let args: Vec<BlockArg> = match shape {
+        JoinShape::Bool => match unbox_owned_word(fl, ValRepr::UnboxedBool, rt, rp) {
+            SsaVal::Bool(bv) => vec![BlockArg::Value(bv)],
+            _ => unreachable!(),
+        },
+        JoinShape::I64 => match unbox_owned_word(fl, ValRepr::UnboxedI64, rt, rp) {
+            SsaVal::I64(iv) => vec![BlockArg::Value(iv)],
+            _ => unreachable!(),
+        },
+        JoinShape::Word => vec![BlockArg::Value(rt), BlockArg::Value(rp)],
+    };
+    fl.builder.ins().jump(join_blk, &args);
 }
 fn jump_int_fast<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
@@ -227,6 +222,7 @@ fn emit_fast_body<M: Module>(
     ap: Value,
     bp: Value,
     cb: Option<i64>,
+    no_ovf: bool,
     shape: JoinShape,
     slow_blk: Block,
     join_blk: Block,
@@ -292,7 +288,11 @@ fn emit_fast_body<M: Module>(
                 PrimOp::Sub => fl.builder.ins().ssub_overflow(ap, bp),
                 _ => fl.builder.ins().smul_overflow(ap, bp),
             };
-            brif_int_fast(fl, shape, ovf, slow_blk, join_blk, res);
+            if no_ovf {
+                jump_int_fast(fl, shape, join_blk, res);
+            } else {
+                brif_int_fast(fl, shape, ovf, slow_blk, join_blk, res);
+            }
         }
     }
 }
@@ -388,11 +388,7 @@ pub(crate) fn try_emit_boxed_unary_fast<M: Module>(
     } else {
         tag_ok
     };
-    let (fast_blk, slow_blk, merge_blk) = (
-        fl.builder.create_block(),
-        fl.builder.create_block(),
-        fl.builder.create_block(),
-    );
+    let [fast_blk, slow_blk, merge_blk] = [0; 3].map(|_| fl.builder.create_block());
     fl.builder.set_cold_block(slow_blk);
     fl.builder.append_block_param(merge_blk, types::I64);
     fl.builder.append_block_param(merge_blk, types::I64);
@@ -421,10 +417,8 @@ pub(crate) fn try_emit_boxed_unary_fast<M: Module>(
         .builder
         .ins()
         .call(callee, &[fl.ctx_val, op_v, atoms_ptr, ta, pa]);
-    let (rt, rp) = {
-        let r = fl.builder.inst_results(call);
-        (r[0], r[1])
-    };
+    let r = fl.builder.inst_results(call);
+    let (rt, rp) = (r[0], r[1]);
     fl.builder
         .ins()
         .jump(merge_blk, &[BlockArg::Value(rt), BlockArg::Value(rp)]);

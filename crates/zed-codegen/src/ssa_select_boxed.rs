@@ -14,7 +14,7 @@ use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{Block, InstBuilder, Value, types};
 use cranelift_module::Module;
 use zed_rt::tag;
-use zed_zir::{NodeId, NodeKind, RcOp, RegionId, ValueId, ZirType};
+use zed_zir::{ConstVal, NodeId, NodeKind, RcOp, RegionId, ValueId, ZirType};
 
 use super::{AnalysisCtx, eval_pure_prefix_nodes};
 use crate::CodegenError;
@@ -29,48 +29,66 @@ fn passthrough_arm(
     ctx: AnalysisCtx<'_>,
     rid: RegionId,
     allowed: [ValueId; 2],
-) -> Option<Vec<NodeId>> {
+) -> Option<(Vec<NodeId>, Vec<ValueId>)> {
     let (reg, rplan) = (ctx.zir.regions.get(rid)?, ctx.rc.region(rid)?);
     let &[res] = reg.results.as_slice() else {
         return None;
     };
-    let is_int = ctx
-        .zir
-        .edge_fact(res)
-        .is_some_and(|f| matches!(f.ty, ZirType::Int));
-    let ops_ok = rplan
-        .entry_ops
-        .iter()
-        .chain(&rplan.exit_ops)
-        .all(|op| matches!(*op, RcOp::Dup(v) | RcOp::Drop(v) if allowed.contains(&v)));
+    let is_int_v = |v| {
+        ctx.zir
+            .edge_fact(v)
+            .is_some_and(|f| matches!(f.ty, ZirType::Int))
+    };
+    let is_int = is_int_v(res);
+    let mut extra_checked = Vec::new();
+    let ops_ok = rplan.entry_ops.iter().chain(&rplan.exit_ops).all(|op| {
+        let (RcOp::Dup(v) | RcOp::Drop(v)) = *op else {
+            return false;
+        };
+        if allowed.contains(&v) {
+            return true;
+        }
+        if reg.params.contains(&v) && is_int_v(v) {
+            extra_checked.push(v);
+            return true;
+        }
+        false
+    });
     let nodes_ok = rplan.node_order.iter().all(|&nid| {
         let no_rc = ctx
             .rc
             .node(nid)
             .is_none_or(|o| o.pre.is_empty() && o.post.is_empty());
         no_rc
-            && matches!(
-                ctx.zir.nodes.get(nid).map(|n| n.kind),
-                Some(NodeKind::LoadParam { .. })
-            )
+            && match ctx.zir.nodes.get(nid).map(|n| n.kind) {
+                Some(NodeKind::LoadParam { .. }) => true,
+                Some(NodeKind::Const(cid)) => matches!(
+                    ctx.zir.const_val(cid),
+                    Some(ConstVal::Int(n)) if n.to_i64().is_some()
+                ),
+                _ => false,
+            }
             && !ctx.share.has_node_promotions(nid)
     });
     let clean = ctx.rc.region_refills(rid).is_empty() && !ctx.share.has_region_exit_promotions(rid);
-    (is_int && ops_ok && nodes_ok && clean).then(|| rplan.node_order.clone())
+    (is_int && ops_ok && nodes_ok && clean).then(|| (rplan.node_order.clone(), extra_checked))
 }
 
 /// Returns the `(false_result, true_result)` pair when both arms are pass-through
 /// `int` forwards eligible for speculative `select`.
+type BoxedSelectArms = (ValueId, ValueId, Vec<NodeId>, Vec<NodeId>, Vec<ValueId>);
+
 fn boxed_int_select_arms(
     ctx: AnalysisCtx<'_>,
     br_false: RegionId,
     br_true: RegionId,
-) -> Option<(ValueId, ValueId, Vec<NodeId>, Vec<NodeId>)> {
+) -> Option<BoxedSelectArms> {
     let res_f = *ctx.zir.regions.get(br_false)?.results.first()?;
     let res_t = *ctx.zir.regions.get(br_true)?.results.first()?;
-    let nodes_f = passthrough_arm(ctx, br_false, [res_f, res_t])?;
-    let nodes_t = passthrough_arm(ctx, br_true, [res_f, res_t])?;
-    Some((res_f, res_t, nodes_f, nodes_t))
+    let (nodes_f, mut extras) = passthrough_arm(ctx, br_false, [res_f, res_t])?;
+    let (nodes_t, extras_t) = passthrough_arm(ctx, br_true, [res_f, res_t])?;
+    extras.extend(extras_t);
+    Some((res_f, res_t, nodes_f, nodes_t, extras))
 }
 
 /// Splits an `int` [`SsaVal`] into `(Option<tag>, payload)` (`None` tag = statically inline).
@@ -84,10 +102,15 @@ fn int_word_parts(v: SsaVal) -> Option<(Option<Value>, Value)> {
 
 fn emit_both_inline_int<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
-    tags: [Option<Value>; 2],
+    tags: &[Option<Value>],
 ) -> Option<Value> {
+    let mut seen: Vec<Value> = Vec::with_capacity(tags.len());
     let mut acc: Option<Value> = None;
-    for t in tags.into_iter().flatten() {
+    for &t in tags.iter().flatten() {
+        if seen.contains(&t) {
+            continue;
+        }
+        seen.push(t);
         let is_int = fl
             .builder
             .ins()
@@ -115,7 +138,8 @@ pub(crate) fn try_emit_boxed_int_select<M: Module>(
         opt: fl.mctx.opt,
         share: &fl.mctx.share,
     };
-    let Some((res_f, res_t, nodes_f, nodes_t)) = boxed_int_select_arms(actx, br_false, br_true)
+    let Some((res_f, res_t, nodes_f, nodes_t, extras)) =
+        boxed_int_select_arms(actx, br_false, br_true)
     else {
         return Ok(None);
     };
@@ -126,10 +150,17 @@ pub(crate) fn try_emit_boxed_int_select<M: Module>(
     let (Some((tf, pf)), Some((tt, pt))) = (int_word_parts(raw_f), int_word_parts(raw_t)) else {
         return Ok(None);
     };
+    let mut tags = vec![tf, tt];
+    for v in extras {
+        let Some((tv, _)) = int_word_parts(fl.val(v)) else {
+            return Ok(None);
+        };
+        tags.push(tv);
+    }
     let merge = fl.builder.create_block();
     fl.builder.append_block_param(merge, types::I64);
     fl.builder.append_block_param(merge, types::I64);
-    if let Some(ok) = emit_both_inline_int(fl, [tf, tt]) {
+    if let Some(ok) = emit_both_inline_int(fl, &tags) {
         let (fast, slow) = (fl.builder.create_block(), fl.builder.create_block());
         fl.builder.set_cold_block(slow);
         fl.builder.ins().brif(ok, fast, &[], slow, &[]);
