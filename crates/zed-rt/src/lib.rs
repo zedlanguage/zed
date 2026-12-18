@@ -236,6 +236,7 @@ mod store_schema;
 mod store_txn;
 pub mod tls_chain;
 pub mod tls_tcp;
+pub mod unicode_norm;
 pub mod user_grammar_rt;
 pub mod vfs;
 pub mod wavefront;
@@ -472,6 +473,7 @@ pub use tls_tcp::{
     hkdf_expand_label, hkdf_extract, hmac_sha256, poly1305_mac, tls_record_nonce, wipe_bytes,
     x25519, x25519_public_key,
 };
+pub use unicode_norm::{NormForm, canonical_combining_class, normalize_str, str_chars};
 pub use user_grammar_rt::{
     RtCharClass, RtEndian, RtGExpr, RtGrammarMode, RtGrammarOutcome, RtGrammarProgram,
     RtGrammarRule, RtGrammarSyntaxError, RtGrammarVal, RtRepeatKind, RtRuleKind, RtScalarType,
@@ -488,13 +490,10 @@ pub use zset::{
 
 pub use crate::abi_gen_wave::{WavefrontCellCb, WavefrontTile2DCb};
 pub use scheduler::{Scheduler, SerialScheduler};
-
 #[cfg(test)]
 extern crate self as zed_rt;
-
 #[cfg(test)]
 #[path = "../tests/cov_unit/mod.rs"]
 mod wave1b_cov_unit;
-
 #[cfg(test)]
 mod wave2_cov_tests;

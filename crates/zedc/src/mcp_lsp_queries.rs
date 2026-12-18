@@ -6,13 +6,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail};
-use zed_driver::{
-    EditOp, EditOptions, JsonWriter, QueryMode, edit_source, hash_source_hex, query_source,
-};
+use zed_driver::{EditOp, EditOptions, JsonWriter, QueryMode, edit_source, query_source};
 
 use crate::lsp_json::{JsonVal, lsp_pos_to_byte_offset};
 use crate::lsp_workspace::{ident_at_lsp_pos, should_skip_dir};
-use crate::mcp_lsp_bridge::{McpLspBridge, opt_usize, req_pos};
+use crate::mcp_lsp_bridge::{McpLspBridge, WorkspaceSymEntry, opt_usize, req_pos};
 
 const MAX_WORKSPACE_SCAN_FILES: usize = 256;
 const MAX_WORKSPACE_SCAN_DEPTH: usize = 10;
@@ -42,19 +40,19 @@ impl McpLspBridge {
         Ok(w.finish())
     }
 
-    pub(crate) fn tool_workspace_symbols(&mut self, args: Option<&JsonVal>) -> Result<String> {
-        let query = args
-            .and_then(|a| a.get("query"))
-            .and_then(JsonVal::as_str)
-            .ok_or_else(|| anyhow::anyhow!("missing `query` argument"))?;
-        let needle = query.trim().to_ascii_lowercase();
+    fn ensure_workspace_symbols(&mut self) {
+        if self.workspace_syms_valid {
+            return;
+        }
         let mut paths = Vec::new();
-        if let Some(ref root) = self.workspace_root.clone() {
-            collect_zed_files(root, 0, &mut paths);
+        if let Some(root) = self.workspace_root.clone() {
+            collect_zed_files(&root, 0, &mut paths);
         }
         let mut uris = Vec::with_capacity(paths.len().max(self.docs.len()));
         for p in paths {
-            if let Ok((u, _)) = self.sync_document(&p.display().to_string(), None) {
+            if let Some(raw) = p.to_str()
+                && let Ok((u, _)) = self.sync_document(raw, None)
+            {
                 uris.push(u);
             }
         }
@@ -63,23 +61,45 @@ impl McpLspBridge {
         }
         uris.sort();
         uris.dedup();
+        let mut entries = Vec::with_capacity(uris.len().saturating_mul(4));
+        for uri in &uris {
+            if let Ok(snap) = self.ensure_snapshot(uri) {
+                for sym in &snap.symbols {
+                    entries.push(WorkspaceSymEntry {
+                        name_lower: sym.name.to_ascii_lowercase(),
+                        name: sym.name.clone(),
+                        kind: sym.kind,
+                        uri: uri.clone(),
+                        line: sym.line.saturating_sub(1),
+                        character: sym.col.saturating_sub(1),
+                    });
+                }
+            }
+        }
+        self.workspace_syms = entries;
+        self.workspace_syms_valid = true;
+    }
+
+    pub(crate) fn tool_workspace_symbols(&mut self, args: Option<&JsonVal>) -> Result<String> {
+        let query = args
+            .and_then(|a| a.get("query"))
+            .and_then(JsonVal::as_str)
+            .ok_or_else(|| anyhow::anyhow!("missing `query` argument"))?;
+        let needle = query.trim().to_ascii_lowercase();
+        self.ensure_workspace_symbols();
         let mut w = JsonWriter::with_capacity(512);
         w.begin_obj();
         w.field_str("query", query);
         w.begin_field_arr("symbols");
-        for uri in &uris {
-            if let Ok(snap) = self.ensure_snapshot(uri) {
-                for sym in &snap.symbols {
-                    if needle.is_empty() || sym.name.to_ascii_lowercase().contains(&needle) {
-                        w.begin_obj();
-                        w.field_str("name", &sym.name);
-                        w.field_str("kind", sym.kind);
-                        w.field_str("uri", uri);
-                        w.field_usize("line", sym.line.saturating_sub(1));
-                        w.field_usize("character", sym.col.saturating_sub(1));
-                        w.end_obj();
-                    }
-                }
+        for sym in &self.workspace_syms {
+            if needle.is_empty() || sym.name_lower.contains(&needle) {
+                w.begin_obj();
+                w.field_str("name", &sym.name);
+                w.field_str("kind", sym.kind);
+                w.field_str("uri", &sym.uri);
+                w.field_usize("line", sym.line);
+                w.field_usize("character", sym.character);
+                w.end_obj();
             }
         }
         w.end_arr();
@@ -97,12 +117,12 @@ impl McpLspBridge {
         let text = self
             .docs
             .get(&uri)
-            .map(|c| c.text.clone())
+            .map(|c| c.text.as_str())
             .unwrap_or_default();
-        let Some(ident) = ident_at_lsp_pos(&text, line, character).map(str::to_owned) else {
+        let Some(ident) = ident_at_lsp_pos(text, line, character).map(str::to_owned) else {
             bail!("no identifier at {line}:{character}");
         };
-        let out = query_source(&uri, &text, &QueryMode::Refs(ident.clone()))?;
+        let out = query_source(&uri, text, &QueryMode::Refs(ident.clone()))?;
         let mut w = JsonWriter::with_capacity(512);
         w.begin_obj();
         w.field_str("symbol", &ident);
@@ -134,10 +154,10 @@ impl McpLspBridge {
         let text = self
             .docs
             .get(&uri)
-            .map(|c| c.text.clone())
+            .map(|c| c.text.as_str())
             .unwrap_or_default();
-        let start_b = lsp_pos_to_byte_offset(&text, line, character);
-        let end_b = lsp_pos_to_byte_offset(&text, end_line, end_char).max(start_b);
+        let start_b = lsp_pos_to_byte_offset(text, line, character);
+        let end_b = lsp_pos_to_byte_offset(text, end_line, end_char).max(start_b);
         let diags = self.lsp.session().unit_diagnostics(&uri).unwrap_or(&[]);
         let mut w = JsonWriter::with_capacity(512);
         w.begin_obj();
@@ -185,16 +205,15 @@ impl McpLspBridge {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| anyhow::anyhow!("missing `new_name` argument"))?;
-        let text = self
-            .docs
-            .get(&uri)
-            .map(|c| c.text.clone())
-            .unwrap_or_default();
-        let Some(old_name) = ident_at_lsp_pos(&text, line, character).map(str::to_owned) else {
+        let Some(cached) = self.docs.get(&uri) else {
+            bail!("document `{uri}` not loaded");
+        };
+        let text = cached.text.as_str();
+        let Some(old_name) = ident_at_lsp_pos(text, line, character).map(str::to_owned) else {
             bail!("no identifier at {line}:{character}");
         };
         let opts = EditOptions {
-            expect_hash: hash_source_hex(&text),
+            expect_hash: cached.hash.clone(),
             op: EditOp::Rename {
                 old: old_name.clone(),
                 new: new_name.to_owned(),
@@ -202,7 +221,7 @@ impl McpLspBridge {
             dry_run: true,
             force: false,
         };
-        let out = edit_source(&uri, &text, &opts)?;
+        let out = edit_source(&uri, text, &opts)?;
         let mut w = JsonWriter::with_capacity(out.formatted.len() + 256);
         w.begin_obj();
         w.field_str("uri", &uri);

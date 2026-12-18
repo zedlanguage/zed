@@ -244,7 +244,8 @@ pub enum TerminationVerifyError {
     EmptyExhaustAtom,
     /// `RecursiveWithLoops` wraps a non-recursive proof witness as its base proof.
     #[error(
-        "RecursiveWithLoops requires StructuralDescent, NumericDescent, LexicographicRank, or ExplicitMeasure as its base proof"
+        "RecursiveWithLoops requires StructuralDescent, NumericDescent, \
+         LexicographicRank, or ExplicitMeasure as its base proof"
     )]
     InvalidRecursiveWithLoopsBase,
     /// `@preallocated` / `StaticBytes` rejected because member allocates on heap.

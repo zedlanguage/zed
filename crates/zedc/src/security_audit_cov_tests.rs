@@ -225,12 +225,14 @@ pub s() -> int = helper.h();
     dirty.insert(sib_uri);
     let mut doc_imports = zed_hash::FastHashMap::default();
     let mut session = zed_driver::LspWorkspaceSession::new(zed_driver::LspSessionConfig::default());
+    let mut doc_import_specs = zed_hash::FastHashMap::default();
     crate::lsp_workspace::flush_dirty_docs_into_session(
         Some(&main_uri),
         &mut dirty,
         std::slice::from_ref(&tmp),
         &mut docs,
         &mut doc_imports,
+        &mut doc_import_specs,
         &mut session,
     );
     assert!(dirty.is_empty());

@@ -101,9 +101,12 @@ synthesize_map_guarantee(arena0: TypeArena, keys: [TypeId], vals: [TypeId], allo
     }.acc
   };
   gu = ty_union(arena0, g_keys);
-  ku = ty_union(gu.arena, keys);
-  vu = ty_union(ku.arena, vals);
-  mr = arena_bounded_morphism(vu.arena, gu.id, ku.id, vu.id, true);
+  (ar_k, k_ty) = if g_keys.len == keys.len { (gu.arena, gu.id) } else {
+    ku = ty_union(gu.arena, keys);
+    (ku.arena, ku.id)
+  };
+  vu = ty_union(ar_k, vals);
+  mr = arena_bounded_morphism(vu.arena, gu.id, k_ty, vu.id, true);
   (mr.arena, mr.id)
 }
 
@@ -230,9 +233,12 @@ narrow_map_cond(env: TypeEnv, ctx: NarrowCtx, expr_id: ExprId, pol: bool) -> Typ
   _ -> env,
 };
 
-/// Extracts a canonical key tag from a static constant map key expression (int, negative int, string, bool,
-/// atom, or flat tuple/unit of scalars).
-static_const_map_key_tag(ast: AstArena, interner: StringInterner, eid0: ExprId) -> Utf8String | #none {
+/// Extracts a canonical key tag from a scalar static constant map key expression (peeling `#annotated`).
+local scalar_const_map_key_tag(
+  ast: AstArena,
+  interner: StringInterner,
+  eid0: ExprId,
+) -> Utf8String | #none {
   eid = loop {
     initial .cur = eid0;
     while match arena_expr(ast, cur) { #annotated(_) -> true, _ -> false };
@@ -240,27 +246,35 @@ static_const_map_key_tag(ast: AstArena, interner: StringInterner, eid0: ExprId) 
   }.cur;
   match arena_expr(ast, eid) {
     #int(sym) -> "i:" ++ (interner_resolve(interner, sym) else #none -> ""),
+    #float(sym) -> "f:" ++ (interner_resolve(interner, sym) else #none -> ""),
     #string(sym) -> "s:" ++ (interner_resolve(interner, sym) else #none -> ""),
     #bool(b) -> if b then "b:1" else "b:0",
     #atom(sym) -> "a:" ++ (interner_resolve(interner, sym) else #none -> ""),
     #unary(u) -> if u.op == #neg then match arena_expr(ast, u.operand) {
       #int(sym) -> "i:-" ++ (interner_resolve(interner, sym) else #none -> ""),
+      #float(sym) -> "f:-" ++ (interner_resolve(interner, sym) else #none -> ""),
       _ -> #none,
     } else #none,
+    _ -> #none,
+  }
+}
+
+/// Extracts a canonical key tag from a static constant map key expression (int, float, string, bool, atom, or
+/// flat tuple/unit of scalars).
+static_const_map_key_tag(ast: AstArena, interner: StringInterner, eid0: ExprId) -> Utf8String | #none {
+  eid = loop {
+    initial .cur = eid0;
+    while match arena_expr(ast, cur) { #annotated(_) -> true, _ -> false };
+    cur' = match arena_expr(ast, cur) { #annotated(a) -> a.expr, _ -> cur };
+  }.cur;
+  match arena_expr(ast, eid) {
     #tuple(es) -> {
       st = loop i {
         initial .parts: [Utf8String] = [];
         initial .ok = true;
         while i < es.len && ok;
         sub = es[i] else #outOfBounds -> -1;
-        t = match arena_expr(ast, sub) {
-          #int(sym) -> "i:" ++ (interner_resolve(interner, sym) else #none -> ""),
-          #string(sym) -> "s:" ++ (interner_resolve(interner, sym) else #none -> ""),
-          #bool(b) -> if b then "b:1" else "b:0",
-          #atom(sym) -> "a:" ++ (interner_resolve(interner, sym) else #none -> ""),
-          _ -> #none,
-        };
-        match t {
+        match scalar_const_map_key_tag(ast, interner, sub) {
           #none -> {
             ok' = false;
           },
@@ -271,43 +285,68 @@ static_const_map_key_tag(ast: AstArena, interner: StringInterner, eid0: ExprId) 
       };
       if !st.ok then #none else "t(" ++ st.parts.concat(",") ++ ")"
     },
-    _ -> #none,
+    _ -> scalar_const_map_key_tag(ast, interner, eid),
   }
 }
 
-/// Attempts an exact per-key lookup on an inline constant map literal `{ k -> v }[key]`, enabling total
-/// string/atom/int/tuple lookups and exact value narrowing in selfhost.
+/// Resolves an inline constant map display receiver against a static key expression.
+local lookup_const_map_display_pair(
+  ast: AstArena,
+  interner: StringInterner,
+  expr_types: Map(ExprId, TypeId),
+  recv_id: ExprId,
+  key_id: ExprId,
+) -> #total(int) | #alwaysMiss | #none = match static_const_map_key_tag(ast, interner, key_id) {
+  #none -> #none,
+  ktag -> match arena_expr(ast, recv_id) {
+    #display(d) -> match d {
+      #map(entries) -> {
+        st = loop i {
+          initial .hit: int | #none = #none;
+          initial .all_const = true;
+          while i < entries.len && all_const;
+          (ke, ve) = entries[i] else #outOfBounds -> (-1, -1);
+          match static_const_map_key_tag(ast, interner, ke) {
+            #none -> {
+              all_const' = false;
+            },
+            etag -> if etag == ktag {
+              hit' = match expr_types[ve] { #notFound -> #none, vt -> vt.raw };
+            },
+          };
+        };
+        if !st.all_const then #none else match st.hit { #none -> #alwaysMiss, vraw -> #total(vraw) }
+      },
+      _ -> #none,
+    },
+    _ -> #none,
+  },
+};
+
+/// Attempts an exact per-key lookup on an inline constant map literal `{ k -> v }[key]` or
+/// `{ k -> v }.get(key)`, enabling total string/atom/int/float/tuple lookups and exact value narrowing in
+/// selfhost.
 try_lookup_const_map_display(
   ast: AstArena,
   interner: StringInterner,
   expr_types: Map(ExprId, TypeId),
   id: ExprId,
 ) -> #total(int) | #alwaysMiss | #none = match arena_expr(ast, id) {
-  #index(ix) -> match static_const_map_key_tag(ast, interner, ix.index) {
+  #index(ix) -> lookup_const_map_display_pair(ast, interner, expr_types, ix.receiver, ix.index),
+  #methodCall(mc) -> match interner_resolve(interner, mc.method) {
     #none -> #none,
-    ktag -> match arena_expr(ast, ix.receiver) {
-      #display(d) -> match d {
-        #map(entries) -> {
-          st = loop i {
-            initial .hit: int | #none = #none;
-            initial .all_const = true;
-            while i < entries.len && all_const;
-            (ke, ve) = entries[i] else #outOfBounds -> (-1, -1);
-            match static_const_map_key_tag(ast, interner, ke) {
-              #none -> {
-                all_const' = false;
-              },
-              etag -> if etag == ktag {
-                hit' = match expr_types[ve] { #notFound -> #none, vt -> vt.raw };
-              },
-            };
-          };
-          if !st.all_const then #none else match st.hit { #none -> #alwaysMiss, vraw -> #total(vraw) }
+    mname -> if mname == "get" && mc.args.len == 1 {
+      match mc.args[0] {
+        #outOfBounds -> #none,
+        a0 -> match a0.label {
+          #none -> match a0.value {
+            #none -> #none,
+            ke -> lookup_const_map_display_pair(ast, interner, expr_types, mc.receiver, ke),
+          },
+          _ -> #none,
         },
-        _ -> #none,
-      },
-      _ -> #none,
-    },
+      }
+    } else { #none },
   },
   _ -> #none,
 };

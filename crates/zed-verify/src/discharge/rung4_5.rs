@@ -88,15 +88,17 @@ fn split_premises(premises: &[ProofExpr], ind_var: SymId) -> (Vec<ProofExpr>, Ve
 }
 
 fn is_exact_successor(var: SymId, expr: &ProofExpr) -> bool {
-    matches!(
-        expr,
-        ProofExpr::Binary {
-            op: BinOp::Add,
-            lhs,
-            rhs,
-        } if (*lhs.as_ref() == ProofExpr::Var(var) && *rhs.as_ref() == ProofExpr::Val(ProofVal::Int(Int::one())))
-            || (*rhs.as_ref() == ProofExpr::Var(var) && *lhs.as_ref() == ProofExpr::Val(ProofVal::Int(Int::one())))
-    )
+    let ProofExpr::Binary {
+        op: BinOp::Add,
+        lhs,
+        rhs,
+    } = expr
+    else {
+        return false;
+    };
+    let v = ProofExpr::Var(var);
+    let one = ProofExpr::Val(ProofVal::Int(Int::one()));
+    (*lhs.as_ref() == v && *rhs.as_ref() == one) || (*rhs.as_ref() == v && *lhs.as_ref() == one)
 }
 
 pub(super) fn negate_cond(cond: &ProofExpr) -> ProofExpr {
@@ -301,7 +303,10 @@ fn build_reach_subgoals(
         return None;
     }
     let (global, dep) = split_premises(ctx.premises, state_var);
-    let other_dep: Vec<ProofExpr> = dep.into_iter().filter(|p| *p != reach_prem).collect();
+    let other_dep: Vec<ProofExpr> = dep
+        .into_iter()
+        .filter_map(|p| (p != reach_prem).then_some(p))
+        .collect();
     let sb = single_subst(state_var, init.clone());
     let ss = single_subst(state_var, step_expr.clone());
     let mut sp = global;
@@ -415,11 +420,12 @@ pub(super) fn discharge_subgoal(
     for p in premises {
         vars.extend(collect_vars(p));
     }
-    let sub_binders: Vec<ObligationBinder> = binders
-        .iter()
-        .filter(|b| vars.contains(&b.var))
-        .cloned()
-        .collect();
+    let mut sub_binders = Vec::new();
+    for b in binders {
+        if vars.contains(&b.var) {
+            sub_binders.push(b.clone());
+        }
+    }
     match run_rung1(&sub_binders, premises, goal, false, config) {
         RungOutcome::Open => {}
         done => return done,

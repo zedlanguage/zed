@@ -13,7 +13,6 @@ use crate::elab::ElabError;
 use crate::elab::lower_closure::{CaptureInputs, compute_lambda_captures_typed};
 use crate::elab::lower_expr::lower_expr_iter;
 use crate::elab::lower_expr_step::{LowerStep, SavedLambdaEnv, ZirLowerer};
-use crate::elab::lower_ty::lower_type_to_edge_fact;
 use crate::elab::unwrap_annotated;
 
 pub(super) struct CapturingRecMember {
@@ -36,6 +35,7 @@ struct AllocatedRecMember {
     param_facts: Vec<EdgeFact>,
     ret_fact: EdgeFact,
     fn_fact: EdgeFact,
+    is_method: bool,
 }
 
 /// Collects a capturing mutual local-function group sitting at the top of `work`
@@ -102,9 +102,14 @@ fn collect_mutual_candidates(
             break;
         };
         let did = unwrap_annotated(ctx.ast, *raw);
-        let Some(Decl::Function {
-            name, params, body, ..
-        }) = ctx.ast.decl(did)
+        let Some(
+            Decl::Function {
+                name, params, body, ..
+            }
+            | Decl::Method {
+                name, params, body, ..
+            },
+        ) = ctx.ast.decl(did)
         else {
             break;
         };
@@ -246,15 +251,16 @@ fn collect_shared_outer_captures(
 ) -> (bool, Vec<DefId>) {
     let mut cap_this = false;
     let mut free_set: FastHashSet<DefId> = FastHashSet::default();
-    let cap_inputs = CaptureInputs {
-        ast: ctx.ast,
-        resolved: ctx.resolved,
-        binder_defs: &ctx.binder_defs,
-        outer_locals: &ctx.def_values,
-        outer_scope_syms: &ctx.scope_syms,
-        has_this: ctx.this_val.is_some(),
-    };
     for m in members {
+        let is_method = ctx.local_method_defs.contains(&m.def_id);
+        let cap_inputs = CaptureInputs {
+            ast: ctx.ast,
+            resolved: ctx.resolved,
+            binder_defs: &ctx.binder_defs,
+            outer_locals: &ctx.def_values,
+            outer_scope_syms: &ctx.scope_syms,
+            has_this: !is_method && ctx.this_val.is_some(),
+        };
         let caps = compute_lambda_captures_typed(
             &cap_inputs,
             Some(ctx.typed),
@@ -281,37 +287,10 @@ fn allocate_rec_helper_fn(
     cap_defs: &[DefId],
     cap_this: bool,
 ) -> AllocatedRecMember {
-    let (fn_param_tys, ret_ty) = match ctx
-        .typed
-        .def_type(m.def_id)
-        .and_then(|t| ctx.typed.arena.get(t).cloned())
-    {
-        Some(TypeNode::Fn { params: ps, ret }) => (ps.to_vec(), ret),
-        _ => (Vec::new(), ctx.typed.arena.any),
-    };
-    let mut specs = Vec::with_capacity(m.params.len() + cap_facts.len());
-    let mut param_facts = Vec::with_capacity(m.params.len());
-    for (i, p) in m.params.iter().enumerate() {
-        let pty = fn_param_tys.get(i).copied().unwrap_or(ctx.typed.arena.any);
-        let pf = lower_type_to_edge_fact(&ctx.typed.arena, pty);
-        specs.push(ParamSpec::named(p.name, pf.clone()));
-        param_facts.push(pf);
-    }
-    let cap_offset = usize::from(cap_this);
-    if cap_this && let Some(tf) = cap_facts.first() {
-        specs.push(ParamSpec::new(tf.clone()));
-    }
-    for (j, &d) in cap_defs.iter().enumerate() {
-        let cf = cap_facts
-            .get(j + cap_offset)
-            .cloned()
-            .unwrap_or_else(EdgeFact::unknown);
-        specs.push(ParamSpec {
-            name: ctx.resolved.def(d).map(|info| info.name),
-            fact: cf,
-        });
-    }
-    let ret_fact = lower_type_to_edge_fact(&ctx.typed.arena, ret_ty);
+    let (specs, param_facts, ret_fact, is_method) =
+        super::local_method::build_rec_member_param_specs(
+            ctx, m.def_id, &m.params, cap_facts, cap_defs, cap_this,
+        );
     let fn_fact = ctx.def_fact(m.def_id);
     let (body_rid, param_vids) = ctx.create_region(RegionKind::Function, &specs);
     let fid = ctx.add_function(m.name, body_rid, false, m.span);
@@ -327,6 +306,7 @@ fn allocate_rec_helper_fn(
         param_facts,
         ret_fact,
         fn_fact,
+        is_method,
     }
 }
 
@@ -349,20 +329,24 @@ fn lower_rec_helper_body(
     };
 
     ctx.cur_region = m.body_rid;
-    ctx.def_values = FastHashMap::default();
+    let offset = usize::from(m.is_method);
+    ctx.this_val = m.is_method.then(|| m.param_vids.first().copied()).flatten();
     for (i, p) in m.params.iter().enumerate() {
-        if let (Some(&p_def), Some(&p_vid)) =
-            (ctx.binder_defs.get(&(p.name, p.span)), m.param_vids.get(i))
-        {
+        if let (Some(&p_def), Some(&p_vid)) = (
+            ctx.binder_defs.get(&(p.name, p.span)),
+            m.param_vids.get(i + offset),
+        ) {
             ctx.def_values.insert(p_def, p_vid);
             ctx.scope_syms.insert(p.name, p_def);
         }
     }
-    let mut cap_slot = m.params.len();
+    let mut cap_slot = m.params.len() + offset;
     let mut inner_cap_vids = Vec::with_capacity(cap_defs.len() + usize::from(cap_this));
     let mut inner_cap_facts = Vec::with_capacity(inner_cap_vids.capacity());
     if cap_this && let Some(&tv) = m.param_vids.get(cap_slot) {
-        ctx.this_val = Some(tv);
+        if !m.is_method {
+            ctx.this_val = Some(tv);
+        }
         inner_cap_vids.push(tv);
         inner_cap_facts.push(value_edge_fact(ctx, tv));
         cap_slot += 1;
@@ -414,13 +398,21 @@ fn emit_rec_wrapper_lambda(
     cap_facts: &[EdgeFact],
     span: Span,
 ) -> ValueId {
+    let offset = usize::from(target.is_method);
     let mut specs = Vec::with_capacity(target.param_facts.len() + cap_facts.len());
-    for (p, pf) in target.params.iter().zip(&target.param_facts) {
+    if target.is_method
+        && let Some(rf) = target.param_facts.first()
+    {
+        specs.push(ParamSpec::new(rf.clone()));
+    }
+    for (p, pf) in target
+        .params
+        .iter()
+        .zip(target.param_facts.iter().skip(offset))
+    {
         specs.push(ParamSpec::named(p.name, pf.clone()));
     }
-    for cf in cap_facts {
-        specs.push(ParamSpec::new(cf.clone()));
-    }
+    specs.extend(cap_facts.iter().cloned().map(ParamSpec::new));
     let (lam_rid, lam_params) = ctx.create_region(RegionKind::Lambda, &specs);
     let call_res = ctx.emit_apply(
         lam_rid,
@@ -430,7 +422,7 @@ fn emit_rec_wrapper_lambda(
         span,
     );
     ctx.set_region_results(lam_rid, &[call_res]);
-    let p_count = u32::try_from(target.params.len()).unwrap_or(u32::MAX);
+    let p_count = u32::try_from(target.param_facts.len()).unwrap_or(u32::MAX);
     ctx.emit_lambda(
         parent_rid,
         lam_rid,

@@ -9,14 +9,23 @@ use zed_hash::{Digest, Domain, FastHashMap, FastHashSet, Hasher};
 use zed_intern::SymId;
 use zed_num::Int;
 
-use crate::discharge::expr_util::{RungOutcome, collect_vars, combine_premises_goal, subst_expr};
+use crate::discharge::expr_util::{
+    RungOutcome, collect_vars, combine_premises_goal, expr_ast_size, subst_expr,
+};
 use crate::discharge::lattice::ObligationGrade;
-use crate::discharge::rung2_poly::{expr_to_gf2_anf, normalize_poly, poly_add};
+use crate::discharge::rung2_poly::{
+    CrtMerge, combine_crt, expr_to_gf2_anf, normalize_poly, poly_add,
+};
 use crate::discharge::stirling::SparsePoly;
 use crate::discharge::types::{
     BinderDomain, CounterexampleWitness, ObligationBinder, OperatorSyms, RungId,
 };
 use crate::proof_kernel::{BinOp, ProofExpr, ProofVal, expr_digest};
+
+const MAX_EQ_CHAIN_VISITS: usize = 256;
+
+type EqSubPlan = (FastHashMap<SymId, ProofExpr>, Vec<(SymId, ProofExpr)>);
+const MAX_EQ_TOTAL_NODES: usize = 65_536;
 
 /// Structurally compares canonical multiplicative & power factorizations without expanding.
 pub(super) fn is_factor_preserved_eq(
@@ -24,38 +33,29 @@ pub(super) fn is_factor_preserved_eq(
     rhs: &ProofExpr,
     op_syms: OperatorSyms,
 ) -> bool {
-    let (Some(lf), Some(rf)) = (
-        collect_power_factors(lhs, op_syms.pow),
-        collect_power_factors(rhs, op_syms.pow),
-    ) else {
-        return false;
-    };
-    lf == rf
+    collect_power_factors(lhs, op_syms.pow)
+        .zip(collect_power_factors(rhs, op_syms.pow))
+        .is_some_and(|(lf, rf)| lf == rf)
 }
 
 fn collect_power_factors(
     root: &ProofExpr,
     pow_sym: Option<SymId>,
 ) -> Option<BTreeMap<Digest, u128>> {
-    let mut factors: BTreeMap<Digest, u128> = BTreeMap::new();
-    let mut stack = vec![(root, 1u128)];
+    let (mut factors, mut stack) = (BTreeMap::<Digest, u128>::new(), vec![(root, 1u128)]);
     while let Some((node, mult)) = stack.pop() {
         match node {
             ProofExpr::Binary {
                 op: BinOp::Mul,
                 lhs,
                 rhs,
-            } => {
-                stack.push((lhs, mult));
-                stack.push((rhs, mult));
-            }
+            } => stack.extend([(lhs.as_ref(), mult), (rhs.as_ref(), mult)]),
             ProofExpr::Call { func, args } if Some(*func) == pow_sym && args.len() == 2 => {
                 if let ProofExpr::Val(ProofVal::Int(exp)) = &args[1]
                     && let Some(e) = exp.to_i64().and_then(|v| u128::try_from(v).ok())
                     && e >= 1
                 {
-                    let next_m = mult.checked_mul(e)?;
-                    stack.push((&args[0], next_m));
+                    stack.push((&args[0], mult.checked_mul(e)?));
                     continue;
                 }
                 let slot = factors.entry(expr_digest(node)).or_insert(0);
@@ -78,28 +78,25 @@ pub(super) fn predict_expansion_work(root: &ProofExpr, op_syms: OperatorSyms) ->
         Mul,
         PowConst(u64),
     }
-    let mut stack = vec![Step::Visit(root)];
-    let mut terms: Vec<u64> = Vec::new();
+    let (mut stack, mut terms) = (vec![Step::Visit(root)], Vec::<u64>::new());
     while let Some(step) = stack.pop() {
         match step {
             Step::Visit(node) => match node {
                 ProofExpr::Val(_) | ProofExpr::Var(_) => terms.push(1),
                 ProofExpr::Unary { arg, .. } => stack.push(Step::Visit(arg)),
                 ProofExpr::Binary { op, lhs, rhs } => {
-                    stack.push(if *op == BinOp::Mul {
+                    let comb = if *op == BinOp::Mul {
                         Step::Mul
                     } else {
                         Step::Add
-                    });
-                    stack.push(Step::Visit(rhs));
-                    stack.push(Step::Visit(lhs));
+                    };
+                    stack.extend([comb, Step::Visit(rhs), Step::Visit(lhs)]);
                 }
                 ProofExpr::Call { func, args } if Some(*func) == op_syms.pow && args.len() == 2 => {
                     if let ProofExpr::Val(ProofVal::Int(exp)) = &args[1]
                         && let Some(e) = exp.to_i64().and_then(|v| u64::try_from(v).ok())
                     {
-                        stack.push(Step::PowConst(e));
-                        stack.push(Step::Visit(&args[0]));
+                        stack.extend([Step::PowConst(e), Step::Visit(&args[0])]);
                     } else {
                         terms.push(1);
                     }
@@ -107,23 +104,21 @@ pub(super) fn predict_expansion_work(root: &ProofExpr, op_syms: OperatorSyms) ->
                 _ => terms.push(1),
             },
             Step::Add => {
-                let b = terms.pop().unwrap_or(1);
-                let a = terms.pop().unwrap_or(1);
+                let (b, a) = (terms.pop().unwrap_or(1), terms.pop().unwrap_or(1));
                 terms.push(a.saturating_add(b));
             }
             Step::Mul => {
-                let b = terms.pop().unwrap_or(1);
-                let a = terms.pop().unwrap_or(1);
+                let (b, a) = (terms.pop().unwrap_or(1), terms.pop().unwrap_or(1));
                 terms.push(a.saturating_mul(b));
             }
             Step::PowConst(e) => {
                 let base = terms.pop().unwrap_or(1);
-                let est = if base <= 1 {
+                let exp_u32 = u32::try_from(e.min(64)).unwrap_or(64);
+                terms.push(if base <= 1 {
                     1
                 } else {
-                    base.saturating_pow(u32::try_from(e.min(64)).unwrap_or(64))
-                };
-                terms.push(est);
+                    base.saturating_pow(exp_u32)
+                });
             }
         }
     }
@@ -145,8 +140,7 @@ pub(super) fn try_bool_anf(
         return None;
     }
     let vars: Vec<SymId> = binders.iter().map(|b| b.var).collect();
-    let full = combine_premises_goal(premises, goal);
-    let anf = expr_to_gf2_anf(&full, &vars)?;
+    let anf = expr_to_gf2_anf(&combine_premises_goal(premises, goal), &vars)?;
     if anf.len() == 1 && anf.contains_key(&0u16) {
         return Some(RungOutcome::Proved {
             grade: ObligationGrade::Proved {
@@ -156,12 +150,9 @@ pub(super) fn try_bool_anf(
         });
     }
     for mask in 0u16..(1u16 << vars.len()) {
-        let mut parity = false;
-        for &mon in anf.keys() {
-            if (mask & mon) == mon {
-                parity = !parity;
-            }
-        }
+        let parity = anf
+            .keys()
+            .fold(false, |acc, &mon| acc ^ ((mask & mon) == mon));
         if !parity {
             let bindings = vars
                 .iter()
@@ -195,25 +186,20 @@ pub(super) fn try_lattice_normal_form(
     else {
         return None;
     };
-    let (lk, lset) = lattice_terms(lhs, op_syms)?;
-    let (rk, rset) = lattice_terms(rhs, op_syms)?;
-    if lk == rk && lset == rset {
-        return Some(RungOutcome::Proved {
-            grade: ObligationGrade::Proved {
-                cert_digest: rung2_norm_cert("lattice_normal_form", &[], goal),
-            },
-            witness: None,
-        });
-    }
-    None
+    let ((lk, lset), (rk, rset)) = (lattice_terms(lhs, op_syms)?, lattice_terms(rhs, op_syms)?);
+    (lk == rk && lset == rset).then(|| RungOutcome::Proved {
+        grade: ObligationGrade::Proved {
+            cert_digest: rung2_norm_cert("lattice_normal_form", &[], goal),
+        },
+        witness: None,
+    })
 }
 
 fn lattice_terms(
     root: &ProofExpr,
     op_syms: OperatorSyms,
 ) -> Option<(SymId, BTreeMap<SparsePoly, ()>)> {
-    let mut kind: Option<SymId> = None;
-    let mut terms: BTreeMap<SparsePoly, ()> = BTreeMap::new();
+    let (mut kind, mut terms) = (None, BTreeMap::new());
     let mut stack = vec![(root, SparsePoly::new())];
     while let Some((node, shift)) = stack.pop() {
         match node {
@@ -221,15 +207,11 @@ fn lattice_terms(
                 if (Some(*func) == op_syms.min || Some(*func) == op_syms.max)
                     && args.len() == 2 =>
             {
-                if let Some(prev) = kind {
-                    if prev != *func {
-                        return None;
-                    }
-                } else {
-                    kind = Some(*func);
+                if kind.is_some_and(|prev| prev != *func) {
+                    return None;
                 }
-                stack.push((&args[0], shift.clone()));
-                stack.push((&args[1], shift));
+                kind = Some(*func);
+                stack.extend([(&args[0], shift.clone()), (&args[1], shift)]);
             }
             ProofExpr::Binary {
                 op: BinOp::Add,
@@ -267,43 +249,181 @@ pub(super) fn rung2_norm_cert(tag: &str, premises: &[ProofExpr], goal: &ProofExp
 /// Modulus and remainder pair `(m, r)` representing `x % m == r`.
 pub(super) type ResidueInfo = (Int, Int);
 
-/// Stage 1: sequential acyclic equality premise substitution.
+fn resolve_var_alias(mut sym: SymId, aliases: &mut FastHashMap<SymId, SymId>) -> SymId {
+    let mut trail: Vec<SymId> = Vec::new();
+    while let Some(&next) = aliases.get(&sym) {
+        if next == sym {
+            break;
+        }
+        trail.push(sym);
+        sym = next;
+    }
+    for prev in trail {
+        aliases.insert(prev, sym);
+    }
+    sym
+}
+
+fn rhs_avoids_var_bounded(
+    target: SymId,
+    rhs: &ProofExpr,
+    aliases: &mut FastHashMap<SymId, SymId>,
+    raw_rhs: &FastHashMap<SymId, (ProofExpr, Vec<SymId>)>,
+) -> Option<Vec<SymId>> {
+    let direct: Vec<SymId> = collect_vars(rhs).into_iter().collect();
+    let (mut stack, mut seen) = (direct.clone(), FastHashSet::default());
+    while let Some(u) = stack.pop() {
+        let root = resolve_var_alias(u, aliases);
+        if root == target {
+            return None;
+        }
+        if !seen.insert(root) {
+            continue;
+        }
+        if seen.len() > MAX_EQ_CHAIN_VISITS {
+            return None;
+        }
+        if let Some((_, deps)) = raw_rhs.get(&root) {
+            stack.extend_from_slice(deps);
+        }
+    }
+    Some(direct)
+}
+
+fn materialize_eq_dag(
+    elim_order: &[SymId],
+    raw_rhs: &FastHashMap<SymId, (ProofExpr, Vec<SymId>)>,
+) -> Option<EqSubPlan> {
+    let mut resolved: FastHashMap<SymId, ProofExpr> = FastHashMap::default();
+    let mut topo_steps: Vec<(SymId, ProofExpr)> = Vec::with_capacity(elim_order.len());
+    let (mut total_nodes, mut stack) = (0usize, Vec::<(SymId, bool)>::new());
+    for &start in elim_order {
+        if resolved.contains_key(&start) {
+            continue;
+        }
+        stack.push((start, false));
+        while let Some((sym, ready)) = stack.pop() {
+            if resolved.contains_key(&sym) {
+                continue;
+            }
+            let Some((expr, deps)) = raw_rhs.get(&sym) else {
+                continue;
+            };
+            if !ready {
+                stack.push((sym, true));
+                for &d in deps {
+                    if raw_rhs.contains_key(&d) && !resolved.contains_key(&d) {
+                        stack.push((d, false));
+                    }
+                }
+            } else {
+                let exp = subst_expr(expr, &resolved);
+                total_nodes = total_nodes.saturating_add(expr_ast_size(&exp));
+                if total_nodes > MAX_EQ_TOTAL_NODES {
+                    return None;
+                }
+                topo_steps.push((sym, exp.clone()));
+                resolved.insert(sym, exp);
+            }
+        }
+    }
+    topo_steps.reverse();
+    Some((resolved, topo_steps))
+}
+
+/// Stage 1: single-pass acyclic equality premise DAG substitution (`O(N)`).
 pub(super) fn apply_equality_premises(
     premises: &[ProofExpr],
     goal: &ProofExpr,
 ) -> (Vec<ProofExpr>, ProofExpr, Vec<(SymId, ProofExpr)>) {
-    let mut cur_prems = premises.to_vec();
-    let mut cur_goal = goal.clone();
-    let mut eliminated: FastHashSet<SymId> = FastHashSet::default();
-    let mut steps: Vec<(SymId, ProofExpr)> = Vec::new();
-    let mut idx = 0usize;
-    while idx < cur_prems.len() {
-        if let ProofExpr::Binary {
+    let mut aliases: FastHashMap<SymId, SymId> = FastHashMap::default();
+    let mut raw_rhs: FastHashMap<SymId, (ProofExpr, Vec<SymId>)> = FastHashMap::default();
+    let (mut elim_order, mut elim_prem) = (Vec::new(), vec![false; premises.len()]);
+    for (idx, p) in premises.iter().enumerate() {
+        let ProofExpr::Binary {
             op: BinOp::Eq,
             lhs,
             rhs,
-        } = &cur_prems[idx]
-            && let ProofExpr::Var(v) = lhs.as_ref()
-            && !eliminated.contains(v)
-            && !collect_vars(rhs).contains(v)
-        {
-            let var = *v;
-            let repl = (**rhs).clone();
-            eliminated.insert(var);
-            steps.push((var, repl.clone()));
-            let mut single = FastHashMap::default();
-            single.insert(var, repl);
-            cur_goal = subst_expr(&cur_goal, &single);
-            for p in &mut cur_prems {
-                *p = subst_expr(p, &single);
+        } = p
+        else {
+            continue;
+        };
+        let ProofExpr::Var(u0) = lhs.as_ref() else {
+            continue;
+        };
+        let v = resolve_var_alias(*u0, &mut aliases);
+        if raw_rhs.contains_key(&v) {
+            continue;
+        }
+        if let ProofExpr::Var(r0) = rhs.as_ref() {
+            let r_root = resolve_var_alias(*r0, &mut aliases);
+            if r_root == v {
+                continue;
+            }
+            if !raw_rhs.contains_key(&r_root) {
+                aliases.insert(v, r_root);
+                raw_rhs.insert(v, (ProofExpr::Var(r_root), vec![r_root]));
+                elim_order.push(v);
+                elim_prem[idx] = true;
+                continue;
             }
         }
-        idx += 1;
+        if let Some(deps) = rhs_avoids_var_bounded(v, rhs, &mut aliases, &raw_rhs) {
+            raw_rhs.insert(v, ((**rhs).clone(), deps));
+            elim_order.push(v);
+            elim_prem[idx] = true;
+        }
     }
+    let Some((resolved, steps)) = (!elim_order.is_empty())
+        .then(|| materialize_eq_dag(&elim_order, &raw_rhs))
+        .flatten()
+    else {
+        return (premises.to_vec(), goal.clone(), Vec::new());
+    };
+    let cur_goal = subst_expr(goal, &resolved);
+    let cur_prems = premises
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            if elim_prem[i] {
+                ProofExpr::Val(ProofVal::Bool(true))
+            } else {
+                subst_expr(p, &resolved)
+            }
+        })
+        .collect();
     (cur_prems, cur_goal, steps)
 }
 
-/// Stage 2: CRT-combined Euclidean residue premise substitution.
+fn parse_mod_premise<'a>(
+    p: &'a ProofExpr,
+    int_binders: &FastHashSet<SymId>,
+) -> Option<(SymId, &'a Int, &'a Int)> {
+    let ProofExpr::Binary {
+        op: BinOp::Eq,
+        lhs,
+        rhs,
+    } = p
+    else {
+        return None;
+    };
+    let ProofExpr::Binary {
+        op: BinOp::ModEuclid,
+        lhs: mod_lhs,
+        rhs: mod_rhs,
+    } = lhs.as_ref()
+    else {
+        return None;
+    };
+    let (ProofExpr::Var(var), ProofExpr::Val(ProofVal::Int(m)), ProofExpr::Val(ProofVal::Int(r))) =
+        (mod_lhs.as_ref(), mod_rhs.as_ref(), rhs.as_ref())
+    else {
+        return None;
+    };
+    (*m > Int::zero() && int_binders.contains(var)).then_some((*var, m, r))
+}
+
+/// Stage 2: CRT-combined Euclidean residue premise substitution (`O(N)`).
 pub(super) fn apply_residue_premises(
     binders: &[ObligationBinder],
     premises: &[ProofExpr],
@@ -314,125 +434,58 @@ pub(super) fn apply_residue_premises(
     FastHashMap<SymId, ResidueInfo>,
     bool,
 ) {
-    let mut residues: FastHashMap<SymId, ResidueInfo> = FastHashMap::default();
-    let mut blocked: FastHashSet<SymId> = FastHashSet::default();
+    let int_binders: FastHashSet<SymId> = binders
+        .iter()
+        .filter_map(|b| {
+            matches!(b.domain, BinderDomain::Int | BinderDomain::IntRange { .. }).then_some(b.var)
+        })
+        .collect();
+    let (mut residues, mut blocked) = (FastHashMap::default(), FastHashSet::default());
     for p in premises {
-        if let ProofExpr::Binary {
-            op: BinOp::Eq,
-            lhs,
-            rhs,
-        } = p
-            && let ProofExpr::Binary {
-                op: BinOp::ModEuclid,
-                lhs: mod_lhs,
-                rhs: mod_rhs,
-            } = lhs.as_ref()
-            && let (
-                ProofExpr::Var(var),
-                ProofExpr::Val(ProofVal::Int(m)),
-                ProofExpr::Val(ProofVal::Int(r)),
-            ) = (mod_lhs.as_ref(), mod_rhs.as_ref(), rhs.as_ref())
-            && *m > Int::zero()
-            && binders.iter().any(|b| {
-                b.var == *var
-                    && matches!(b.domain, BinderDomain::Int | BinderDomain::IntRange { .. })
-            })
-        {
-            if *r < Int::zero() || r >= m {
-                return (premises.to_vec(), goal.clone(), residues, true);
-            }
-            if blocked.contains(var) {
-                continue;
-            }
-            if let Some((m1, r1)) = residues.get(var).cloned() {
-                match combine_crt(&m1, &r1, m, r) {
-                    CrtMerge::Contradiction => {
-                        return (premises.to_vec(), goal.clone(), residues, true);
-                    }
-                    CrtMerge::Combined(lm, lr) => {
-                        residues.insert(*var, (lm, lr));
-                    }
-                    CrtMerge::TooLarge => {
-                        residues.remove(var);
-                        blocked.insert(*var);
-                    }
+        let Some((var, m, r)) = parse_mod_premise(p, &int_binders) else {
+            continue;
+        };
+        if *r < Int::zero() || r >= m {
+            return (premises.to_vec(), goal.clone(), residues, true);
+        }
+        if blocked.contains(&var) {
+            continue;
+        }
+        if let Some((m1, r1)) = residues.get(&var).cloned() {
+            match combine_crt(&m1, &r1, m, r) {
+                CrtMerge::Contradiction => {
+                    return (premises.to_vec(), goal.clone(), residues, true);
                 }
-            } else {
-                residues.insert(*var, (m.clone(), r.clone()));
+                CrtMerge::Combined(lm, lr) => {
+                    residues.insert(var, (lm, lr));
+                }
+                CrtMerge::TooLarge => {
+                    residues.remove(&var);
+                    blocked.insert(var);
+                }
             }
+        } else {
+            residues.insert(var, (m.clone(), r.clone()));
         }
     }
     if residues.is_empty() {
         return (premises.to_vec(), goal.clone(), residues, false);
     }
-    let mut subst = FastHashMap::default();
-    for (&var, (m, r)) in &residues {
-        let repl = ProofExpr::binary(
-            BinOp::Add,
-            ProofExpr::binary(
+    let subst: FastHashMap<SymId, ProofExpr> = residues
+        .iter()
+        .map(|(&var, (m, r))| {
+            let scaled = ProofExpr::binary(
                 BinOp::Mul,
                 ProofExpr::Val(ProofVal::Int(m.clone())),
                 ProofExpr::Var(var),
-            ),
-            ProofExpr::Val(ProofVal::Int(r.clone())),
-        );
-        subst.insert(var, repl);
-    }
+            );
+            (
+                var,
+                ProofExpr::binary(BinOp::Add, scaled, ProofExpr::Val(ProofVal::Int(r.clone()))),
+            )
+        })
+        .collect();
     let eff_goal = subst_expr(goal, &subst);
     let eff_prems = premises.iter().map(|p| subst_expr(p, &subst)).collect();
     (eff_prems, eff_goal, residues, false)
-}
-
-enum CrtMerge {
-    Combined(Int, Int),
-    Contradiction,
-    TooLarge,
-}
-
-fn combine_crt(m1: &Int, r1: &Int, m2: &Int, r2: &Int) -> CrtMerge {
-    let (g, s, _) = egcd_int(m1, m2);
-    let diff = r2.sub(r1);
-    let Ok(rem) = diff.rem_euclid(&g) else {
-        return CrtMerge::TooLarge;
-    };
-    if !rem.is_zero() {
-        return CrtMerge::Contradiction;
-    }
-    let (Ok(m1_g), Ok(m2_g), Ok(diff_g)) =
-        (m1.div_euclid(&g), m2.div_euclid(&g), diff.div_euclid(&g))
-    else {
-        return CrtMerge::TooLarge;
-    };
-    let lcm = m1_g.mul(m2);
-    if lcm > Int::from(1i64 << 30) {
-        return CrtMerge::TooLarge;
-    }
-    let Ok(k) = diff_g.mul(&s).rem_euclid(&m2_g) else {
-        return CrtMerge::TooLarge;
-    };
-    let Ok(r_new) = r1.add(&m1.mul(&k)).rem_euclid(&lcm) else {
-        return CrtMerge::TooLarge;
-    };
-    CrtMerge::Combined(lcm, r_new)
-}
-
-fn egcd_int(a: &Int, b: &Int) -> (Int, Int, Int) {
-    let (mut old_r, mut r) = (a.clone(), b.clone());
-    let (mut old_s, mut s) = (Int::one(), Int::zero());
-    let (mut old_t, mut t) = (Int::zero(), Int::one());
-    while !r.is_zero() {
-        let Ok(q) = old_r.div_euclid(&r) else {
-            break;
-        };
-        let nr = old_r.sub(&q.mul(&r));
-        old_r = r;
-        r = nr;
-        let ns = old_s.sub(&q.mul(&s));
-        old_s = s;
-        s = ns;
-        let nt = old_t.sub(&q.mul(&t));
-        old_t = t;
-        t = nt;
-    }
-    (old_r, old_s, old_t)
 }

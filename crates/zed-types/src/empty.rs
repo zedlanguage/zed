@@ -94,6 +94,8 @@ pub struct EmptyEngine<'a> {
     coind: CoindState,
     neg_depth: usize,
     saw_conservative: bool,
+    scratch_stack: Vec<EmptyGoal>,
+    scratch_vals: Vec<bool>,
 }
 
 impl<'a> EmptyEngine<'a> {
@@ -105,6 +107,8 @@ impl<'a> EmptyEngine<'a> {
             coind: CoindState::new(),
             neg_depth: 0,
             saw_conservative: false,
+            scratch_stack: Vec::new(),
+            scratch_vals: Vec::new(),
         }
     }
 
@@ -151,12 +155,21 @@ impl<'a> EmptyEngine<'a> {
         self.coind.reset_query();
         self.neg_depth = 0;
         self.saw_conservative = false;
-        let mut stack = vec![root];
-        let mut vals: Vec<bool> = Vec::new();
+        let mut stack = std::mem::take(&mut self.scratch_stack);
+        let mut vals = std::mem::take(&mut self.scratch_vals);
+        stack.push(root);
+        let mut res = Ok(());
         while let Some(goal) = stack.pop() {
-            self.step_goal(goal, &mut stack, &mut vals)?;
+            res = self.step_goal(goal, &mut stack, &mut vals);
+            if res.is_err() {
+                break;
+            }
         }
-        pop_answer(&mut vals)
+        let ans = res.and_then(|()| pop_answer(&mut vals));
+        stack.clear();
+        vals.clear();
+        (self.scratch_stack, self.scratch_vals) = (stack, vals);
+        ans
     }
 
     fn step_goal(
@@ -252,16 +265,7 @@ impl<'a> EmptyEngine<'a> {
                 self.coind.fn_depth = self.coind.fn_depth.saturating_sub(1);
                 Ok(())
             }
-            EmptyGoal::EmptyType(_)
-            | EmptyGoal::Subtype(..)
-            | EmptyGoal::ConjDiff { .. }
-            | EmptyGoal::IntSubBound { .. }
-            | EmptyGoal::Dnf(_)
-            | EmptyGoal::Payload(_)
-            | EmptyGoal::TupleWork(_)
-            | EmptyGoal::FnWork(_)
-            | EmptyGoal::FnDisj(_)
-            | EmptyGoal::ArrayPartition(_) => Err(TypeRefusal::compound_dnf_cross_product(
+            _ => Err(TypeRefusal::compound_dnf_cross_product(
                 "data goal routed to control dispatcher",
             )),
         }
@@ -471,13 +475,10 @@ mod invariant_tests {
     fn malformed_goals_refuse_without_supplying_an_answer() {
         let arena = TypeArena::new();
         let mut engine = EmptyEngine::new(&arena);
+        let bad = EmptyGoal::EmptyType(arena.any);
         assert!(
             engine
-                .step_control_goal(
-                    EmptyGoal::EmptyType(arena.any),
-                    &mut Vec::new(),
-                    &mut Vec::new()
-                )
+                .step_control_goal(bad, &mut Vec::new(), &mut Vec::new())
                 .is_err()
         );
         for goal in [

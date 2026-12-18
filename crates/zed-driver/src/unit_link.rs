@@ -4,7 +4,7 @@ mod build;
 mod frontier;
 mod interp;
 
-pub use self::build::compile_workspace_for_build;
+pub use self::build::{compile_workspace_for_build, compile_workspace_for_check};
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -100,7 +100,10 @@ impl CompiledWorkspace {
     /// Returns the number of loaded units (`1` on single-file fast path).
     #[must_use]
     pub fn unit_count(&self) -> usize {
-        self.workspace.as_ref().map_or(1, |ws| ws.units.len())
+        self.workspace.as_ref().map_or_else(
+            || build::compiled_unit_count(self.compiled.as_ref()),
+            |ws| ws.units.len(),
+        )
     }
 }
 

@@ -9,7 +9,7 @@ import resolve.model.{DefId};
 import span.types.{Span, span_synthetic};
 import syntax.ast.{AstArena, arena_decl, arena_decl_span, arena_stmt, arena_stmt_span};
 import syntax.ast.expr_ops.{Param};
-import syntax.ast.ids.{DeclId, StmtId};
+import syntax.ast.ids.{DeclId, ExprId, StmtId};
 import zir.ir_ids.{ValueId};
 import check.elab.{ElabError, unwrap_annotated};
 import check.elab.lower_closure.{compute_lambda_captures_typed};
@@ -58,7 +58,7 @@ collect_block_local_fns(ast: AstArena, resolved: ResolvedUnit, stmts: [StmtId]) 
     #decl(raw_did) -> {
       did = unwrap_annotated(ast, raw_did);
       match arena_decl(ast, did) {
-        #function(_) -> match resolved_decl_def(resolved, did) {
+        #function(_) | #method(_) -> match resolved_decl_def(resolved, did) {
           #none -> out,
           def_id -> out.push(LocalFnEntry(decl_id: did, def_id:)),
         },
@@ -208,24 +208,32 @@ local push_zir_decl(
 ) -> ([ZirBlockItem], [BlockLocalFn], [(SymId, DefId)]) {
   span = match arena_decl_span(ctx.ast, decl_id) { #none -> span_synthetic(), s -> s };
   match arena_decl(ctx.ast, decl_id) {
-    #function(f) -> match resolved_decl_def(ctx.resolved, decl_id) {
-      #none -> (items.push(#stmt(stmt_id, [])), fns, pending),
-      def_id -> match ctx.func_metas.get(def_id.raw) {
-        #notFound -> {
-          fn_idx = fns.len;
-          entry = BlockLocalFn(
-            def_id:,
-            name: f.name,
-            params: f.params,
-            body: f.body,
-            span:,
-            item_idx: items.len,
-          );
-          (items.push(#localFn(fn_idx, stmt_id)), fns.push(entry), pending)
-        },
-        _ -> (items.push(#stmt(stmt_id, [])), fns, pending),
-      },
-    },
+    #function(f) -> push_zir_callable(
+      ctx,
+      decl_id,
+      stmt_id,
+      f.name,
+      f.params,
+      f.body,
+      span,
+      false,
+      items,
+      fns,
+      pending,
+    ),
+    #method(m) -> push_zir_callable(
+      ctx,
+      decl_id,
+      stmt_id,
+      m.name,
+      m.params,
+      m.body,
+      span,
+      true,
+      items,
+      fns,
+      pending,
+    ),
     #bind(b) -> {
       (bdefs, p_new) = collect_bind_defs(ctx, b.targets, span);
       (items.push(#stmt(stmt_id, bdefs)), fns, append_sym_defs(pending, p_new))
@@ -243,6 +251,31 @@ local push_zir_decl(
     _ -> (items.push(#stmt(stmt_id, [])), fns, pending),
   }
 }
+
+/// Registers one local `#function` or `#method` declaration into `items` and `fns` if not yet lifted.
+local push_zir_callable(
+  ctx: ZirLowerer,
+  decl_id: DeclId,
+  stmt_id: StmtId,
+  name: SymId,
+  params: [Param],
+  body: ExprId,
+  span: Span,
+  is_method: bool,
+  items: [ZirBlockItem],
+  fns: [BlockLocalFn],
+  pending: [(SymId, DefId)],
+) -> ([ZirBlockItem], [BlockLocalFn], [(SymId, DefId)]) = match resolved_decl_def(ctx.resolved, decl_id) {
+  #none -> (items.push(#stmt(stmt_id, [])), fns, pending),
+  def_id -> match ctx.func_metas.get(def_id.raw) {
+    #notFound -> {
+      fn_idx = fns.len;
+      entry = BlockLocalFn(def_id:, name:, params:, body:, span:, item_idx: items.len, is_method:);
+      (items.push(#localFn(fn_idx, stmt_id)), fns.push(entry), pending)
+    },
+    _ -> (items.push(#stmt(stmt_id, [])), fns, pending),
+  },
+};
 
 /// Appends `(SymId, DefId)` pairs from [extra] onto [dst].
 local append_sym_defs(dst: [(SymId, DefId)], extra: [(SymId, DefId)]) -> [(SymId, DefId)] = loop i {
@@ -351,8 +384,9 @@ local collect_zir_fn_captures(
     (sc1, step) = match fns[i] {
       #outOfBounds -> (sc, FnCapAccum(cap:, edges:, rev:, bdeps:)),
       f -> {
-        (sc_next, cs) = compute_lambda_captures_typed(cap_inputs, ctx.typed, f.params, f.body, sc);
-        c0 = if cs.captures_this then set_bool_at(cap, i, true) else cap;
+        ci = if f.is_method then cap_inputs with { has_this = false } else cap_inputs;
+        (sc_next, cs) = compute_lambda_captures_typed(ci, ctx.typed, f.params, f.body, sc);
+        c0 = if f.is_method || cs.captures_this then set_bool_at(cap, i, true) else cap;
         (sc_next, record_fn_free_defs(i, cs.free_defs, fn_index, bind_set, c0, edges, rev, bdeps))
       },
     };

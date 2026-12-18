@@ -105,7 +105,14 @@ fn emit_kmutual_fn_scc(
         if let Some(item @ KBlockItem::BindDef { sym, span }) = old_items[lo].take() {
             let def_id = DefId(sym.0 & 0x7FFF_FFFF);
             if let Some(info) = ctx.func_infos.get(&def_id) {
-                members.push((sym, span, info.name, info.params.clone(), info.body));
+                members.push((
+                    sym,
+                    span,
+                    info.name,
+                    info.params.clone(),
+                    info.body,
+                    info.is_method,
+                ));
                 items.push(item);
             }
         }
@@ -122,21 +129,21 @@ fn emit_kmutual_fn_scc(
         count: k,
         span: block_span,
     });
-    for &(_, span, _, ref params, body) in members.iter().rev() {
+    for &(_, span, _, ref params, body, is_method) in members.iter().rev() {
         chunk0.push(KStep::EnterKLambda {
             params: params.clone(),
             body,
             self_rec_sym: None,
-            is_method: false,
+            is_method,
             span,
         });
     }
     chunk0.push(KStep::PushNonTail);
-    for &(sym, _, name, _, _) in members.iter().rev() {
+    for &(sym, _, name, _, _, _) in members.iter().rev() {
         chunk0.push(KStep::BindLocalSym { name, synth: sym });
     }
     stmt_chunks.push(chunk0);
-    for &(_, span, _, _, _) in members.iter().skip(1) {
+    for &(_, span, _, _, _, _) in members.iter().skip(1) {
         stmt_chunks.push(vec![KStep::FinishTuple { count: 0, span }]);
     }
 }

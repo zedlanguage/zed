@@ -427,3 +427,47 @@ fn emit_coll_prim(
         P::Search(s) => emit_zir_search_op(ctx, s, args, &fact, ct, span),
     }
 }
+
+#[cfg(test)]
+mod bimap_const_tests {
+    use zed_intern::Interner;
+    use zed_span::FileId;
+    use zed_zir::{NodeKind, PrimOp};
+
+    #[test]
+    fn local_and_public_bimap_displays_lower_to_zir_map_make_without_runtime_inverse() {
+        let src = r#"
+local TAGS = { #a <-> 1, #b <-> 2, #c <-> 3 };
+PUB = { #x <-> 10, #y <-> 20 };
+
+main() -> int {
+  f = TAGS[#b];
+  r = match TAGS.inv[3] { #a -> 10, #b -> 20, #c -> 30 };
+  d = TAGS.inv.inv[#a];
+  p = PUB[#x];
+  q = match PUB.inv[20] { #x -> 100, #y -> 200 };
+  f + r + d + p + q
+}
+"#;
+        let mut interner = Interner::new();
+        let res = crate::elab::elaborate_module_source(FileId(0), src, &mut interner);
+        assert!(res.is_ok(), "local/public BiMap ZIR elab failed: {res:?}");
+        if let Ok((_p, _r, typed, elab)) = res {
+            assert!(!typed.diags.has_errors(), "diags: {:?}", typed.diags);
+            let map_makes = elab
+                .module
+                .nodes
+                .values()
+                .filter(|n| matches!(n.kind, NodeKind::Prim(PrimOp::MapMake)))
+                .count();
+            let map_invs = elab
+                .module
+                .nodes
+                .values()
+                .filter(|n| matches!(n.kind, NodeKind::Prim(PrimOp::MapInverse)))
+                .count();
+            assert!(map_makes >= 2, "expected ZIR PrimOp::MapMake for BiMaps");
+            assert_eq!(map_invs, 0, "static BiMap .inv must not emit MapInverse");
+        }
+    }
+}

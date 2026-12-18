@@ -1,0 +1,32 @@
+//! Exact zero-dependency Unicode UAX #15 normalization (`NFC`, `NFD`, `NFKC`, `NFKD`)
+//! and `::chars` scalar view helpers for `zed-rt` runtime `ReadFacet` views (§9.1).
+//!
+//! Features an `O(N)` zero-copy ASCII fast path (`s.byte_len == s.len`) and zero-copy
+//! return when already-normalized non-ASCII input matches its normalized output.
+//!
+//! Mirrors: crates/zed-rt/src/unicode_norm.rs
+
+import intern.unicode_case.{utf8_decode_scalars};
+import rt.abi_str_unicode_norm.{
+  NormForm,
+  canonical_combining_class,
+  normalize_str as abi_normalize_str,
+};
+
+/// Returns `true` iff UTF-8 string [s] is pure ASCII (`byte_len == len`), enabling zero-copy bypass.
+is_ascii_fast(s: Utf8String) -> bool = s.byte_len == s.len;
+
+/// Extracts the Unicode scalar codepoints (`::chars` `ReadFacet` view) of UTF-8 string [s].
+str_chars(s: Utf8String) -> [int] = utf8_decode_scalars(s);
+
+/// Normalizes UTF-8 string [s] into Unicode UAX #15 [form], returning [s] zero-copy when pure ASCII
+/// or already normalized.
+normalize_str(s: Utf8String, form: NormForm) -> Utf8String {
+  if is_ascii_fast(s) { s } else {
+    out = abi_normalize_str(s, form);
+    if out == s then s else out
+  }
+}
+
+/// Returns the Canonical Combining Class (`0..=255`) for Unicode scalar [cp].
+ccc(cp: int) -> int = canonical_combining_class(cp);

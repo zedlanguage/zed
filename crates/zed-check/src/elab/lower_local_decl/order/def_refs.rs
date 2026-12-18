@@ -103,11 +103,12 @@ pub(super) fn has_unregistered_local_fn(ctx: &ZirLowerer<'_>, work: &[LowerStep]
         };
         if let Some(Stmt::Decl(raw)) = ctx.ast.stmt(sid) {
             let did = unwrap_annotated(ctx.ast, *raw);
-            if matches!(ctx.ast.decl(did), Some(Decl::Function { .. }))
-                && ctx.resolved.decl_def(did).is_some_and(|d| {
-                    !ctx.func_meta.contains_key(&d) && !ctx.local_fn_params.contains_key(&d)
-                })
-            {
+            if matches!(
+                ctx.ast.decl(did),
+                Some(Decl::Function { .. } | Decl::Method { .. })
+            ) && ctx.resolved.decl_def(did).is_some_and(|d| {
+                !ctx.func_meta.contains_key(&d) && !ctx.local_fn_params.contains_key(&d)
+            }) {
                 return true;
             }
         }

@@ -139,7 +139,9 @@ fn is_pure_const_map_body_node(module: &ZirModule, nid: NodeId) -> bool {
     match module.nodes.get(nid).map(|n| n.kind) {
         Some(
             NodeKind::Const(_)
-            | NodeKind::Prim(PrimOp::MapMake | PrimOp::MapInverse | PrimOp::MapSet),
+            | NodeKind::Prim(
+                PrimOp::MapMake | PrimOp::MapInverse | PrimOp::MapSet | PrimOp::TupleMake,
+            ),
         ) => true,
         Some(NodeKind::Apply {
             target: ApplyTarget::Direct(_),
@@ -389,6 +391,9 @@ fn try_lower_map_contains(
         report.dynamic_ops_lowered += 1;
         return true;
     }
+    if entries.iter().any(|e| matches!(e.key, ConstKey::Tuple(_))) {
+        return false;
+    }
     let true_cid = module.consts.push(ConstVal::Bool(true));
     let false_cid = module.consts.push(ConstVal::Bool(false));
     let steps: Vec<(ConstKey, ConstId)> = entries.into_iter().map(|e| (e.key, true_cid)).collect();
@@ -455,6 +460,9 @@ fn try_lower_map_get(
         emit_affine_int_get(module, ctx.rid, nid, key_vid, delta, prefix_nodes);
         report.dynamic_ops_lowered += 1;
         return true;
+    }
+    if entries.iter().any(|e| matches!(e.key, ConstKey::Tuple(_))) {
+        return false;
     }
     sort_int_steps_for_lut(&mut entries);
     let default_cid = if can_miss {

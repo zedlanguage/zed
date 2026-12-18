@@ -81,8 +81,17 @@ pub(crate) fn doc_with_options(
         None => None,
     };
     if args.markdown {
-        let rendered: Vec<String> = ws.modules.iter().map(render_module_markdown).collect();
-        return Ok(rendered.join("\n---\n\n"));
+        if let [single] = ws.modules.as_slice() {
+            return Ok(render_module_markdown(single));
+        }
+        let mut out = String::with_capacity(ws.modules.len() * 256);
+        for (idx, module) in ws.modules.iter().enumerate() {
+            if idx > 0 {
+                out.push_str("\n---\n\n");
+            }
+            out.push_str(&render_module_markdown(module));
+        }
+        return Ok(out);
     }
     if args.json {
         return Ok(render_doc_json(
@@ -113,11 +122,9 @@ fn render_doc_plain(
     } else {
         "public item"
     };
-    let mut out = format!(
-        "doc {}: {} {vis_label}(s)",
-        path.display(),
-        ws.total_items()
-    );
+    let total = ws.total_items();
+    let mut out = String::with_capacity(64 + total * 64);
+    let _ = write!(out, "doc {}: {total} {vis_label}(s)", path.display());
     if ws.modules.len() > 1 {
         let _ = write!(out, " across {} module(s)", ws.modules.len());
     }
@@ -153,10 +160,11 @@ fn render_doc_json(
     test_rep: Option<&DocTestReport>,
     build_rep: Option<&DocBuildReport>,
 ) -> String {
-    let mut w = JsonWriter::with_capacity(1024);
+    let mut w = JsonWriter::with_capacity(256 + ws.total_items() * 192);
     w.begin_obj();
     w.field_str("schema", "zedc.doc.v1");
-    w.field_str("file", &path.display().to_string());
+    let path_str = path.to_string_lossy();
+    w.field_str("file", &path_str);
     w.field_u64("modules", ws.modules.len() as u64);
     w.field_u64("fences_ok", test_rep.map_or(0, |r| r.fences_ok as u64));
     w.field_u64(
@@ -168,7 +176,8 @@ fn render_doc_json(
         test_rep.map_or(0, |r| r.links_checked as u64),
     );
     if let Some(br) = build_rep {
-        w.field_str("out_dir", &br.out_dir.display().to_string());
+        let out_dir_str = br.out_dir.to_string_lossy();
+        w.field_str("out_dir", &out_dir_str);
         w.field_u64("files_written", br.files_written.len() as u64);
     }
     w.begin_field_arr("items");
@@ -272,8 +281,16 @@ fn verify_cached(
                     || f.code.contains('✗')
                     || !replay(&f.code, &mut fence_hits)
             });
+            let mut eval_buf = String::new();
             doc.directives.retain(|dir| {
-                dir.tag != "eval" || !replay(&format!("main() = {};\n", dir.arg), &mut eval_hits)
+                if dir.tag != "eval" {
+                    return true;
+                }
+                eval_buf.clear();
+                eval_buf.push_str("main() = ");
+                eval_buf.push_str(&dir.arg);
+                eval_buf.push_str(";\n");
+                !replay(&eval_buf, &mut eval_hits)
             });
         }
     }

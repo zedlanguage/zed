@@ -1,13 +1,15 @@
-//! Kernel-bridge lowering for built-in collection primitives (arrays, maps, sets, bytes, strings, ranges,
-//! sequences, `.patch`, `.splice`, and `IntervalSet`).
+//! Kernel-bridge lowering for built-in collection primitives (arrays, maps, bijective maps, sets, bytes,
+//! strings, ranges, sequences, `.patch`, `.splice`, and `IntervalSet`).
 //!
 //! Mirrors: crates/zed-check/src/elab/kernel_bridge_coll.rs
 
 import kernel.term_prim.{Prim};
 import kernel.value_types.{TermId};
 import span.types.{Span};
+import syntax.ast.{arena_expr};
 import syntax.ast.expr_ops.{CallArg};
 import syntax.ast.ids.{ExprId};
+import check.elab.{ArgSource};
 import check.elab.call_reorder.{reorder_kernel_terms};
 import check.elab.kernel_bridge_coll.patch.{emit_kmap_patch};
 import check.elab.kernel_bridge_coll.patch_fn.{emit_kfn_patch};
@@ -17,7 +19,36 @@ import check.elab.lower_local_decl.order.kernel_order.{raw_karg_sources};
 import check.s4_core.check_types.{CollectionOp};
 import check.s4_core.typed_unit.{typed_indirect_call_arg_order};
 
-/// Schedules kernel lowering for a resolved `CollectionOp` call or method call onto [work].
+/// Flattens `Map` (`{ k -> v }`) and `BiMap` (`{ k <-> v }`) display entry pairs into `[k0, v0, ...]` arg
+/// sources for `#mapMake` kernel lowering.
+///
+/// Mirrors the `DisplayExpr::Map | DisplayExpr::BiMap` branch in
+/// `crates/zed-check/src/elab/kernel_bridge_coll.rs::enter_kcoll_op`.
+local flatten_kmap_display_pairs(pairs: [(ExprId, ExprId)]) -> [ArgSource] = loop i {
+  initial .out: [ArgSource] = [];
+  while i < pairs.len;
+  (k, v) = pairs[i] else #outOfBounds -> (-1, -1);
+  out' = out.push(#expr(k)).push(#expr(v));
+}.out test { [] -> [], [(1, 2), (3, 4)] -> [#expr(1), #expr(2), #expr(3), #expr(4)] }
+
+/// Resolves argument sources for a kernel `#mapMake` expression, supporting empty `{}` and `Map`/`BiMap`
+/// displays (`#display(#map(pairs))`) as well as call-style constructors.
+local kmap_make_arg_sources(
+  ctx: KernelLowerer,
+  call_id: ExprId,
+  receiver: ExprId | #none,
+  args: [CallArg],
+) -> [ArgSource] = match arena_expr(ctx.ast, call_id) {
+  #display(d) -> match d {
+    #empty -> [],
+    #map(pairs) -> flatten_kmap_display_pairs(pairs),
+    _ -> raw_karg_sources(call_id, receiver, args),
+  },
+  _ -> raw_karg_sources(call_id, receiver, args),
+};
+
+/// Schedules kernel lowering for a resolved `CollectionOp` call, method call, or display (`Map`, `BiMap`,
+/// `Set`) onto [work].
 ///
 /// Mirrors `enter_kcoll_op`.
 enter_kcoll_op(
@@ -29,7 +60,9 @@ enter_kcoll_op(
   span: Span,
   work: [KStep],
 ) -> (KernelLowerer, [KStep]) {
-  srcs = raw_karg_sources(call_id, receiver, args);
+  srcs = if op == #mapMake { kmap_make_arg_sources(ctx, call_id, receiver, args) } else {
+    raw_karg_sources(call_id, receiver, args)
+  };
   w0 = work.push(#coll(KCollStep(call_id:, op:, count: srcs.len, span:)));
   w1 = loop i {
     initial .w = w0;

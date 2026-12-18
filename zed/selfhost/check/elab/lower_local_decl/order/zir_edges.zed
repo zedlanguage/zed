@@ -33,7 +33,15 @@ local INVALID_ID = -1;
 /// Metadata for one nested block-local `#function` collected at block entry.
 ///
 /// Mirrors `crates/zed-check/src/elab/lower_local_decl/order.rs::BlockLocalFn`.
-struct BlockLocalFn { def_id: DefId, name: SymId, params: [Param], body: ExprId, span: Span, item_idx: int }
+struct BlockLocalFn {
+  def_id: DefId,
+  name: SymId,
+  params: [Param],
+  body: ExprId,
+  span: Span,
+  item_idx: int,
+  is_method: bool,
+}
 
 /// Classified sibling item inside a ZIR block statement slice.
 ///
@@ -105,6 +113,7 @@ index_zir_block_defs(items: [ZirBlockItem], fns: [BlockLocalFn], capturing: [boo
     body: INVALID_ID,
     span: span_synthetic(),
     item_idx: 0,
+    is_method: false,
   );
   loop idx {
     initial .by_def: Map(int, int) = Map();
@@ -240,6 +249,7 @@ local build_fn_item_edges(
     body: INVALID_ID,
     span: span_synthetic(),
     item_idx: 0,
+    is_method: false,
   );
   f_deps: [int] = fn_edges[fn_idx] else #outOfBounds -> [];
   r0 = loop k {

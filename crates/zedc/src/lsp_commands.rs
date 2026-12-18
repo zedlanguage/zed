@@ -1,6 +1,4 @@
-//! Stdio Language Server Protocol server (`zedc lsp`) with live Markdown-aware
-//! comment auto-wrap/unwrap (`zed/reflowComment`, `textDocument/onTypeFormatting`,
-//! and `textDocument/formatting`) backed by `zed_syntax` (`R9-04`, `design/02-03 §5`).
+//! Stdio LSP server (`zedc lsp`) with live Markdown-aware comment reflow (`R9-04`).
 
 #![forbid(unsafe_code)]
 
@@ -19,22 +17,20 @@ use crate::lsp_diagnostics::{
     build_publish_diagnostics_notification, build_pull_diagnostics_response,
     build_reflow_comment_response,
 };
-use crate::lsp_json::{
-    JsonVal, RpcId, lsp_pos_to_byte_offset, parse_json, read_lsp_frame, write_lsp_frame,
-};
+use crate::lsp_json::{JsonVal, LineIndex, RpcId, parse_json, read_lsp_frame, write_lsp_frame};
 use crate::lsp_session_rpc::{
     dispatch_session_request, extract_position, json_rpc_error, json_rpc_null_result,
 };
 pub(crate) use crate::lsp_workspace::reflow_comment_for_lsp;
 use crate::lsp_workspace::{
-    extract_workspace_roots, flush_dirty_docs_into_session, ident_at_lsp_pos, load_doc_on_demand,
-    load_scoped_imports_for_doc,
+    extract_import_module_paths, extract_workspace_roots, flush_dirty_docs_into_session,
+    ident_at_lsp_pos_indexed, load_doc_on_demand, load_scoped_imports_for_doc,
 };
 
 /// CLI arguments for `zedc lsp`.
 #[derive(Debug, Args)]
 pub(crate) struct LspArgs {
-    /// Target maximum rendered line width for comment reflow (default: `110`).
+    /// Target max rendered line width for comment reflow (default: `110`).
     #[arg(long, default_value_t = CANON_LINE_WIDTH)]
     pub(crate) max_width: usize,
     /// Format documents using `SyntaxMode::DotAssign`.
@@ -51,30 +47,44 @@ pub(crate) struct LspArgs {
 /// Runs `zedc lsp [--max-width 110] [--dot-assign] [--once]` over stdio.
 pub(crate) fn cmd_lsp(args: LspArgs) -> Result<String> {
     let (stdin, stdout) = (io::stdin(), io::stdout());
-    let (mut reader, mut writer) = (stdin.lock(), stdout.lock());
-    let clean_exit = serve_lsp_io(
-        &mut reader,
-        &mut writer,
+    let ok = serve_lsp_io(
+        &mut stdin.lock(),
+        &mut stdout.lock(),
         args.max_width,
         crate::syntax_mode_flag(args.dot_assign),
         args.once,
         args.live_patch,
     )?;
-    clean_exit
-        .then(String::new)
-        .ok_or_else(|| CliExitCode(1).into())
+    ok.then(String::new).ok_or_else(|| CliExitCode(1).into())
+}
+
+#[derive(Default)]
+struct LspDocState {
+    docs: FastHashMap<String, String>,
+    workspace_roots: Vec<PathBuf>,
+    doc_imports: FastHashMap<String, Vec<String>>,
+    doc_import_specs: FastHashMap<String, Vec<String>>,
+    line_indices: FastHashMap<String, LineIndex>,
+    dirty_uris: FastHashSet<String>,
+    pending_notifications: Vec<String>,
+}
+
+impl LspDocState {
+    fn clear_doc(&mut self, uri: &str) {
+        self.docs.remove(uri);
+        self.doc_imports.remove(uri);
+        self.doc_import_specs.remove(uri);
+        self.line_indices.remove(uri);
+        self.dirty_uris.remove(uri);
+    }
 }
 
 /// Stateful stdio JSON-RPC 2.0 LSP server.
 pub struct LspServer {
-    docs: FastHashMap<String, String>,
-    workspace_roots: Vec<PathBuf>,
-    doc_imports: FastHashMap<String, Vec<String>>,
-    dirty_uris: FastHashSet<String>,
+    st: LspDocState,
     session: LspWorkspaceSession,
     default_max_width: usize,
     syntax_mode: SyntaxMode,
-    pending_notifications: Vec<String>,
     shutdown_requested: bool,
     exited: bool,
 }
@@ -88,14 +98,10 @@ impl LspServer {
             ..LspSessionConfig::default()
         };
         Self {
-            docs: FastHashMap::default(),
-            workspace_roots: Vec::new(),
-            doc_imports: FastHashMap::default(),
-            dirty_uris: FastHashSet::default(),
+            st: LspDocState::default(),
             session: LspWorkspaceSession::new(cfg),
             default_max_width: default_max_width.max(20),
             syntax_mode,
-            pending_notifications: Vec::new(),
             shutdown_requested: false,
             exited: false,
         }
@@ -104,8 +110,8 @@ impl LspServer {
     /// Enables live W^X single-function hot-patching (`zed/livePatch`) on this LSP server.
     pub fn enable_live_patch(&mut self) {
         let pcap = zed_driver::live_patch::LivePatchCap::new(PortCaps::deny_all(), true);
-        let ecap = LivePatchCap::new(1, "zedc-lsp");
-        self.session.enable_live_patch(pcap, ecap);
+        self.session
+            .enable_live_patch(pcap, LivePatchCap::new(1, "zedc-lsp"));
     }
 
     /// Borrows the underlying incremental [`LspWorkspaceSession`].
@@ -121,14 +127,13 @@ impl LspServer {
 
     /// Drains queued server-to-client JSON-RPC notifications (e.g. `publishDiagnostics`).
     pub fn drain_notifications(&mut self) -> Vec<String> {
-        std::mem::take(&mut self.pending_notifications)
+        std::mem::take(&mut self.st.pending_notifications)
     }
 
     /// Processes a single JSON-RPC 2.0 payload; returns `None` for notifications.
     pub fn handle_message(&mut self, payload: &str) -> Option<String> {
-        let root = match parse_json(payload) {
-            Ok(v) => v,
-            Err(_) => return Some(json_rpc_error(&RpcId::Null, -32700, "parse error")),
+        let Ok(root) = parse_json(payload) else {
+            return Some(json_rpc_error(&RpcId::Null, -32700, "parse error"));
         };
         let Some(obj) = root.as_obj() else {
             return Some(json_rpc_error(&RpcId::Null, -32600, "invalid request"));
@@ -150,21 +155,14 @@ impl LspServer {
         }
         if method == "initialize" {
             for r in extract_workspace_roots(params) {
-                if !self.workspace_roots.contains(&r) {
-                    self.workspace_roots.push(r);
+                if !self.st.workspace_roots.contains(&r) {
+                    self.st.workspace_roots.push(r);
                 }
             }
             return Some(build_initialize_response(&req_id, self.default_max_width));
         }
         self.ensure_request_doc_loaded(params);
-        flush_dirty_docs_into_session(
-            Self::request_doc_uri(params),
-            &mut self.dirty_uris,
-            &self.workspace_roots,
-            &mut self.docs,
-            &mut self.doc_imports,
-            &mut self.session,
-        );
+        self.flush_dirty(Self::request_doc_uri(params));
         if let Some(resp) = self.dispatch_session(&req_id, method, params) {
             if self.needs_cross_file_retry(method, params, &resp)
                 && self.open_scoped_import_deps(params)
@@ -181,9 +179,8 @@ impl LspServer {
     /// Processes a read-only JSON-RPC 2.0 request without mutating server state.
     #[must_use]
     pub fn handle_readonly_request(&self, payload: &str) -> String {
-        let root = match parse_json(payload) {
-            Ok(v) => v,
-            Err(_) => return json_rpc_error(&RpcId::Null, -32700, "parse error"),
+        let Ok(root) = parse_json(payload) else {
+            return json_rpc_error(&RpcId::Null, -32700, "parse error");
         };
         let Some(obj) = root.as_obj() else {
             return json_rpc_error(&RpcId::Null, -32600, "invalid request");
@@ -205,17 +202,26 @@ impl LspServer {
             "exit" => self.exited = true,
             "textDocument/didOpen" => {
                 if let Some(td) = params.and_then(|p| p.get("textDocument"))
-                    && let Some(uri) = td.get("uri").and_then(JsonVal::as_str)
-                    && let Some(text) = td.get("text").and_then(JsonVal::as_str)
+                    && let (Some(uri), Some(text)) = (
+                        td.get("uri").and_then(JsonVal::as_str),
+                        td.get("text").and_then(JsonVal::as_str),
+                    )
                 {
-                    self.docs.insert(uri.to_owned(), text.to_owned());
-                    let deps = load_scoped_imports_for_doc(
-                        uri,
-                        text,
-                        &self.workspace_roots,
-                        &mut self.docs,
-                    );
-                    self.doc_imports.insert(uri.to_owned(), deps);
+                    self.st.docs.insert(uri.to_owned(), text.to_owned());
+                    self.st.line_indices.remove(uri);
+                    let specs = if text.contains("import ") {
+                        extract_import_module_paths(text)
+                    } else {
+                        Vec::new()
+                    };
+                    let deps = if specs.is_empty() {
+                        Vec::new()
+                    } else {
+                        let r = &self.st.workspace_roots;
+                        load_scoped_imports_for_doc(uri, text, r, &mut self.st.docs)
+                    };
+                    self.st.doc_import_specs.insert(uri.to_owned(), specs);
+                    self.st.doc_imports.insert(uri.to_owned(), deps);
                     let _ = self.session.open_unit(uri, text, &[]);
                     self.queue_publish_diagnostics(uri);
                 }
@@ -223,22 +229,20 @@ impl LspServer {
             "textDocument/didChange" => self.apply_did_change(params),
             "textDocument/didSave" => {
                 if let Some(uri) = Self::request_doc_uri(params).map(str::to_owned) {
-                    if let Some(text) = params.and_then(|p| p.get("text")).and_then(JsonVal::as_str)
-                    {
-                        self.docs.insert(uri.clone(), text.to_owned());
+                    if let Some(t) = params.and_then(|p| p.get("text")).and_then(JsonVal::as_str) {
+                        self.st.docs.insert(uri.clone(), t.to_owned());
+                        self.st.line_indices.remove(&uri);
                     }
-                    self.dirty_uris.insert(uri.clone());
+                    self.st.dirty_uris.insert(uri.clone());
                     self.flush_and_publish(&uri);
                 }
             }
             "textDocument/didClose" => {
                 if let Some(uri) = Self::request_doc_uri(params).map(str::to_owned) {
-                    self.docs.remove(&uri);
-                    self.doc_imports.remove(&uri);
-                    self.dirty_uris.remove(&uri);
+                    self.st.clear_doc(&uri);
                     let _ = self.session.close_unit(&uri);
-                    self.pending_notifications
-                        .push(build_publish_diagnostics_notification(&uri, "", &[]));
+                    let n = build_publish_diagnostics_notification(&uri, "", &[]);
+                    self.st.pending_notifications.push(n);
                 }
             }
             _ => {}
@@ -246,8 +250,8 @@ impl LspServer {
     }
 
     fn dispatch_session(&mut self, id: &RpcId, m: &str, p: Option<&JsonVal>) -> Option<String> {
-        let r = &self.workspace_roots;
-        dispatch_session_request(&mut self.session, &self.docs, r, id, m, p)
+        let (d, r) = (&self.st.docs, &self.st.workspace_roots);
+        dispatch_session_request(&mut self.session, d, r, id, m, p)
     }
 
     fn request_doc_uri(p: Option<&JsonVal>) -> Option<&str> {
@@ -259,70 +263,84 @@ impl LspServer {
     }
 
     fn ensure_request_doc_loaded(&mut self, params: Option<&JsonVal>) {
-        let Some(uri) = Self::request_doc_uri(params).map(str::to_owned) else {
+        let Some(uri) = Self::request_doc_uri(params) else {
             return;
         };
-        if let Some(deps) = load_doc_on_demand(&uri, &self.workspace_roots, &mut self.docs) {
-            self.doc_imports.insert(uri, deps);
+        if self.st.docs.contains_key(uri) {
+            return;
+        }
+        let owned = uri.to_owned();
+        let r = &self.st.workspace_roots;
+        if let Some(deps) = load_doc_on_demand(&owned, r, &mut self.st.docs) {
+            self.st.doc_imports.insert(owned, deps);
         }
     }
 
-    fn needs_cross_file_retry(&self, method: &str, params: Option<&JsonVal>, resp: &str) -> bool {
-        if method != "textDocument/hover" && method != "textDocument/definition" {
+    fn needs_cross_file_retry(&mut self, m: &str, params: Option<&JsonVal>, resp: &str) -> bool {
+        if m != "textDocument/hover" && m != "textDocument/definition" {
             return false;
         }
         let Some(uri) = Self::request_doc_uri(params) else {
             return false;
         };
-        let Some(src) = self.docs.get(uri) else {
+        if self.st.doc_imports.get(uri).is_none_or(Vec::is_empty) {
             return false;
-        };
+        }
         let Some((line, ch)) = extract_position(params.and_then(|p| p.get("position"))) else {
             return false;
         };
-        let Some(ident) = ident_at_lsp_pos(src, line, ch) else {
+        let Some(src) = self.st.docs.get(uri) else {
+            return false;
+        };
+        let idx = self
+            .st
+            .line_indices
+            .entry(uri.to_owned())
+            .or_insert_with(|| LineIndex::new(src));
+        let Some(ident) = ident_at_lsp_pos_indexed(src, idx, line, ch) else {
             return false;
         };
         if resp.contains("\"result\":null") || resp.contains("\"inferredType\":\"never\"") {
             return true;
         }
-        if method == "textDocument/hover" {
-            return !resp.contains(&format!("\"symbol\":\"{ident}\""));
+        if m == "textDocument/hover" {
+            !resp.contains(&format!("\"symbol\":\"{ident}\""))
+        } else {
+            resp.contains(&format!("\"uri\":\"{uri}\""))
         }
-        resp.contains(&format!("\"uri\":\"{uri}\""))
     }
 
     fn open_scoped_import_deps(&mut self, params: Option<&JsonVal>) -> bool {
-        let Some(uri) = Self::request_doc_uri(params) else {
+        let Some(deps) = Self::request_doc_uri(params)
+            .and_then(|u| self.st.doc_imports.get(u))
+            .cloned()
+        else {
             return false;
         };
-        let Some(deps) = self.doc_imports.get(uri).cloned() else {
-            return false;
-        };
-        let mut opened_any = false;
+        let mut opened = false;
         for dep_uri in deps {
-            if let Some(dep_src) = self.docs.get(&dep_uri) {
+            if let Some(dep_src) = self.st.docs.get(&dep_uri) {
                 let before = self.session.open_unit_count();
                 let _ = self.session.open_unit(&dep_uri, dep_src, &[]);
-                if self.session.open_unit_count() > before {
-                    opened_any = true;
-                }
+                opened |= self.session.open_unit_count() > before;
             }
         }
-        opened_any
+        opened
     }
 
     fn apply_did_change(&mut self, params: Option<&JsonVal>) {
         let Some(p) = params else {
             return;
         };
-        let Some(uri) = p.get("textDocument").and_then(|td| td.get("uri")?.as_str()) else {
+        let Some(uri) = Self::request_doc_uri(Some(p)) else {
             return;
         };
         let Some(changes) = p.get("contentChanges").and_then(JsonVal::as_arr) else {
             return;
         };
-        let doc = self.docs.entry(uri.to_owned()).or_default();
+        let owned = uri.to_owned();
+        let doc = self.st.docs.entry(owned.clone()).or_default();
+        let mut idx = self.st.line_indices.remove(&owned);
         for ch in changes {
             let Some(new_text) = ch.get("text").and_then(JsonVal::as_str) else {
                 continue;
@@ -331,29 +349,44 @@ impl LspServer {
                 && let Some((sl, sc)) = extract_position(range.get("start"))
                 && let Some((el, ec)) = extract_position(range.get("end"))
             {
-                let start_b = lsp_pos_to_byte_offset(doc, sl, sc);
-                let end_b = lsp_pos_to_byte_offset(doc, el, ec).max(start_b);
+                let cur = idx.get_or_insert_with(|| LineIndex::new(doc));
+                let start_b = cur.lsp_pos_to_byte_offset(doc, sl, sc);
+                let end_b = cur.lsp_pos_to_byte_offset(doc, el, ec).max(start_b);
                 doc.replace_range(start_b..end_b, new_text);
+                if sl == el && !new_text.contains('\n') {
+                    cur.apply_single_line_edit(sl, end_b - start_b, new_text.len());
+                } else {
+                    idx = None;
+                }
             } else {
                 doc.clear();
                 doc.push_str(new_text);
+                idx = None;
             }
         }
-        let owned = uri.to_owned();
-        self.dirty_uris.insert(owned.clone());
+        if let Some(kept) = idx {
+            self.st.line_indices.insert(owned.clone(), kept);
+        }
+        self.st.dirty_uris.insert(owned.clone());
         self.flush_and_publish(&owned);
     }
 
-    fn flush_and_publish(&mut self, uri: &str) {
+    fn flush_dirty(&mut self, req_uri: Option<&str>) {
+        let s = &mut self.st;
         flush_dirty_docs_into_session(
-            Some(uri),
-            &mut self.dirty_uris,
-            &self.workspace_roots,
-            &mut self.docs,
-            &mut self.doc_imports,
+            req_uri,
+            &mut s.dirty_uris,
+            &s.workspace_roots,
+            &mut s.docs,
+            &mut s.doc_imports,
+            &mut s.doc_import_specs,
             &mut self.session,
         );
-        for (other, deps) in &self.doc_imports {
+    }
+
+    fn flush_and_publish(&mut self, uri: &str) {
+        self.flush_dirty(Some(uri));
+        for (other, deps) in &self.st.doc_imports {
             if other != uri && deps.iter().any(|d| d == uri) {
                 let _ = self.session.refresh_unit_overlay(other);
             }
@@ -362,99 +395,72 @@ impl LspServer {
     }
 
     fn queue_publish_diagnostics(&mut self, uri: &str) {
-        let src = self.docs.get(uri).map_or("", String::as_str);
+        let src = self.st.docs.get(uri).map_or("", String::as_str);
         let diags = self.session.unit_diagnostics(uri).unwrap_or(&[]);
-        self.pending_notifications
-            .push(build_publish_diagnostics_notification(uri, src, diags));
+        let n = build_publish_diagnostics_notification(uri, src, diags);
+        self.st.pending_notifications.push(n);
     }
 
-    fn dispatch_readonly_request(
-        &self,
-        id: &RpcId,
-        method: &str,
-        params: Option<&JsonVal>,
-    ) -> String {
-        match method {
+    fn dispatch_readonly_request(&self, id: &RpcId, m: &str, p: Option<&JsonVal>) -> String {
+        match m {
             "initialize" => build_initialize_response(id, self.default_max_width),
             "textDocument/diagnostic" => {
-                let uri = Self::request_doc_uri(params).unwrap_or("");
-                let src = self.docs.get(uri).map_or("", String::as_str);
-                let diags = self.session.unit_diagnostics(uri).unwrap_or(&[]);
-                build_pull_diagnostics_response(id, src, diags)
+                let u = Self::request_doc_uri(p).unwrap_or("");
+                let s = self.st.docs.get(u).map_or("", String::as_str);
+                let d = self.session.unit_diagnostics(u).unwrap_or(&[]);
+                build_pull_diagnostics_response(id, s, d)
             }
-            "textDocument/formatting" => match self.resolve_doc_text(params) {
-                Some(src) => build_formatting_response(id, src, self.syntax_mode),
-                None => json_rpc_error(id, -32602, "unknown document uri"),
-            },
-            "textDocument/onTypeFormatting" => self.handle_on_type_formatting(id, params),
-            "zed/reflowComment" => self.handle_reflow_comment(id, params),
+            "textDocument/formatting" => self.resolve_doc_text(p).map_or_else(
+                || json_rpc_error(id, -32602, "unknown document uri"),
+                |src| build_formatting_response(id, src, self.syntax_mode),
+            ),
+            "textDocument/onTypeFormatting" => self.handle_reflow(id, p, true),
+            "zed/reflowComment" => self.handle_reflow(id, p, false),
             _ => json_rpc_error(id, -32601, "method not found"),
         }
     }
 
     fn resolve_doc_text<'a>(&'a self, params: Option<&'a JsonVal>) -> Option<&'a str> {
-        if let Some(inline) = params.and_then(|p| p.get("text")).and_then(JsonVal::as_str) {
-            return Some(inline);
-        }
-        self.docs
-            .get(Self::request_doc_uri(params)?)
-            .map(String::as_str)
+        params
+            .and_then(|p| p.get("text"))
+            .and_then(JsonVal::as_str)
+            .or_else(|| {
+                self.st
+                    .docs
+                    .get(Self::request_doc_uri(params)?)
+                    .map(String::as_str)
+            })
     }
 
-    fn resolve_reflow_inputs<'a>(
-        &'a self,
-        id: &RpcId,
-        params: Option<&'a JsonVal>,
-        opt_width: Option<usize>,
-    ) -> Result<(&'a str, usize, usize, usize), String> {
+    fn handle_reflow(&self, id: &RpcId, params: Option<&JsonVal>, on_type: bool) -> String {
         let Some(src) = self.resolve_doc_text(params) else {
-            return Err(json_rpc_error(id, -32602, "unknown document uri"));
+            return json_rpc_error(id, -32602, "unknown document uri");
         };
-        let Some((line, utf16_char)) = extract_position(params.and_then(|p| p.get("position")))
-        else {
-            return Err(json_rpc_error(id, -32602, "missing position"));
+        let Some((line, ch)) = extract_position(params.and_then(|p| p.get("position"))) else {
+            return json_rpc_error(id, -32602, "missing position");
         };
-        Ok((
-            src,
-            line,
-            utf16_char,
-            opt_width.unwrap_or(self.default_max_width),
-        ))
-    }
-
-    fn handle_on_type_formatting(&self, id: &RpcId, params: Option<&JsonVal>) -> String {
-        let width = params.and_then(|p| p.get("options")?.get("maxWidth")?.as_usize());
-        let (src, line, utf16_char, width) = match self.resolve_reflow_inputs(id, params, width) {
-            Ok(v) => v,
-            Err(resp) => return resp,
+        let w = if on_type {
+            params.and_then(|p| p.get("options")?.get("maxWidth")?.as_usize())
+        } else {
+            params.and_then(|p| p.get("maxWidth")?.as_usize())
         };
-        let res = reflow_comment_for_lsp(src, line, utf16_char, width);
-        let edit = res.as_ref().map(|r| {
-            (
-                r.start_line,
-                r.end_line,
-                r.end_utf16_char,
-                r.new_text.as_str(),
-            )
-        });
-        build_on_type_formatting_response(id, edit)
-    }
-
-    fn handle_reflow_comment(&self, id: &RpcId, params: Option<&JsonVal>) -> String {
-        let width = params.and_then(|p| p.get("maxWidth")?.as_usize());
-        let (src, line, utf16_char, width) = match self.resolve_reflow_inputs(id, params, width) {
-            Ok(v) => v,
-            Err(resp) => return resp,
-        };
-        let Some(res) = reflow_comment_for_lsp(src, line, utf16_char, width) else {
+        let res = reflow_comment_for_lsp(src, line, ch, w.unwrap_or(self.default_max_width));
+        if on_type {
+            let e = res.as_ref().map(|r| {
+                (
+                    r.start_line,
+                    r.end_line,
+                    r.end_utf16_char,
+                    r.new_text.as_str(),
+                )
+            });
+            return build_on_type_formatting_response(id, e);
+        }
+        let Some(r) = res else {
             return json_rpc_null_result(id);
         };
-        build_reflow_comment_response(
-            id,
-            (res.start_line, res.end_line, res.end_utf16_char),
-            &res.new_text,
-            (res.cursor_line, res.cursor_utf16_char),
-        )
+        let rng = (r.start_line, r.end_line, r.end_utf16_char);
+        build_reflow_comment_response(id, rng, &r.new_text, (r.cursor_line, r.cursor_utf16_char))
     }
 }
 
@@ -476,10 +482,8 @@ pub(crate) fn serve_lsp_io(
             Ok(Some(body)) => body,
             Ok(None) => return Ok(true),
             Err(err) => {
-                let _ = write_lsp_frame(
-                    writer,
-                    &json_rpc_error(&RpcId::Null, -32700, &err.to_string()),
-                );
+                let e = json_rpc_error(&RpcId::Null, -32700, &err.to_string());
+                let _ = write_lsp_frame(writer, &e);
                 return Ok(false);
             }
         };

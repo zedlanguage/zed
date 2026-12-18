@@ -354,12 +354,14 @@ fn lsp_workspace_helpers_confinement_and_reflow_edges() -> anyhow::Result<()> {
     let mut session = zed_driver::LspWorkspaceSession::new(zed_driver::LspSessionConfig::default());
     dirty.insert(uri_main.clone());
     docs.insert(uri_main.clone(), main_src.to_owned());
+    let mut doc_import_specs = FastHashMap::default();
     crate::lsp_workspace::flush_dirty_docs_into_session(
         Some(&uri_helper),
         &mut dirty,
         &roots,
         &mut docs,
         &mut doc_imports,
+        &mut doc_import_specs,
         &mut session,
     );
     assert!(dirty.is_empty());

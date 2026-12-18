@@ -375,6 +375,8 @@ impl WalkCtx<'_> {
     ) {
         let owner = if is_top {
             local.then(|| self.decl_defs.get(id.0).copied()).flatten()
+        } else if let Some(&existing) = self.decl_defs.get(id.0) {
+            Some(existing)
         } else {
             let kind = DefKind::Method { receiver };
             self.bind_nested_value(name, kind, local, span, true, id)

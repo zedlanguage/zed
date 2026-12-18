@@ -11,7 +11,7 @@ use zed_types::TypeId;
 use crate::env::{FnSig, ParamSig, TypeEnv};
 use crate::failure::{CheckExpectation, check_subtype_with_repairs};
 use crate::infer::{CheckInputs, CheckMode, FnContext, check_expr_iter};
-use crate::record::register_struct_decl;
+use crate::record::{register_struct_decl, resolve_named_receiver_ty};
 use crate::ty_lower::{lower_struct_by_def, lower_type};
 
 /// Checks block-local callable parameter defaults strictly left-to-right,
@@ -115,7 +115,10 @@ pub(crate) fn prepass_block_local_fns_at_entry(
         while let Some(Decl::Annotated { decl, .. }) = inputs.ast.decl(did) {
             did = *decl;
         }
-        matches!(inputs.ast.decl(did), Some(Decl::Function { .. }))
+        matches!(
+            inputs.ast.decl(did),
+            Some(Decl::Function { .. } | Decl::Method { .. })
+        )
     });
     if has_fn {
         prepass_block_decls(env, inputs, stmts);
@@ -147,7 +150,7 @@ fn prepass_block_decls(env: &mut TypeEnv, inputs: &CheckInputs<'_>, stmts: &[Stm
                     env, inputs, did, *name, members,
                 );
             }
-            Some(Decl::Function { name, .. }) => {
+            Some(Decl::Function { name, .. } | Decl::Method { name, .. }) => {
                 if let Some(d) = inputs.resolved.decl_def(did)
                     && !env.fn_sigs.contains_key(&d)
                 {
@@ -166,12 +169,35 @@ fn prepass_block_decls(env: &mut TypeEnv, inputs: &CheckInputs<'_>, stmts: &[Stm
         let _ = lower_struct_by_def(env, inputs.ast, inputs.resolved, inputs.interner, d);
     }
     for (root, did, d, name) in fn_decls {
-        let Some(Decl::Function { params, ret_ty, .. }) = inputs.ast.decl(did) else {
-            continue;
-        };
         let dspan = inputs.ast.decl_span(did).unwrap_or_else(Span::synthetic);
-        let (param_sigs, param_tys, declared_ret) =
-            lower_local_callable_sig(env, inputs, params, *ret_ty, dspan);
+        let (param_sigs, param_tys, declared_ret, ret_ty_ast, is_method) =
+            match inputs.ast.decl(did) {
+                Some(Decl::Function { params, ret_ty, .. }) => {
+                    let (ps, pt, dr) =
+                        lower_local_callable_sig(env, inputs, params, *ret_ty, dspan);
+                    (ps, pt, dr, *ret_ty, false)
+                }
+                Some(Decl::Method {
+                    receiver,
+                    params,
+                    ret_ty,
+                    ..
+                }) => {
+                    let rt = resolve_named_receiver_ty(env, inputs, *receiver);
+                    let (ps, _, dr) = lower_local_callable_sig(env, inputs, params, *ret_ty, dspan);
+                    let mut full_sigs = Vec::with_capacity(ps.len() + 1);
+                    full_sigs.push(ParamSig {
+                        name,
+                        ty: rt,
+                        has_default: false,
+                        span: dspan,
+                    });
+                    full_sigs.extend(ps);
+                    let full_tys: Vec<TypeId> = full_sigs.iter().map(|p| p.ty).collect();
+                    (full_sigs, full_tys, dr, *ret_ty, true)
+                }
+                _ => continue,
+            };
         let ret = declared_ret.map_or(env.arena.any, |(t, _)| t);
         let fn_ty = env.arena.func(param_tys, ret);
         env.set_def_type(d, fn_ty);
@@ -182,10 +208,10 @@ fn prepass_block_decls(env: &mut TypeEnv, inputs: &CheckInputs<'_>, stmts: &[Stm
                 name,
                 params: param_sigs,
                 ret_ty: ret,
-                is_method: false,
+                is_method,
                 is_prelude: false,
                 span: dspan,
-                ret_span: ret_ty.and_then(|t| inputs.ast.type_span(t)),
+                ret_span: ret_ty_ast.and_then(|t| inputs.ast.type_span(t)),
             },
         );
         crate::contracts::refine_signatures(env, inputs, &[root]);

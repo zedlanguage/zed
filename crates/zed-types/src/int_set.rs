@@ -169,8 +169,9 @@ fn subtract_one_span(base: &IntSpan, neg: &[IntSpan], out: &mut Vec<IntSpan>) ->
 /// Checks whether integer `x` belongs to any sorted disjoint span in `O(log |spans|)`.
 #[must_use]
 pub fn spans_contain(spans: &[IntSpan], x: &Int) -> bool {
-    let target = Bound::Finite(x.clone());
-    let idx = spans.partition_point(|s| s.hi < target);
+    let idx = spans.partition_point(|s| {
+        matches!(&s.hi, Bound::NegInf) || matches!(&s.hi, Bound::Finite(hi) if hi < x)
+    });
     spans.get(idx).is_some_and(|s| s.contains(x))
 }
 
@@ -216,6 +217,13 @@ pub fn int_diff_is_empty(pos: &[IntDomain], neg: &[IntDomain]) -> Result<bool, T
 }
 
 fn pure_int_diff_is_empty(pos: &[IntDomain], neg: &[IntDomain]) -> bool {
+    if pos.len() == 1
+        && neg.len() == 1
+        && pos[0].finite_set().is_none()
+        && neg[0].finite_set().is_none()
+    {
+        return pos[0].interval().is_subset_of(neg[0].interval());
+    }
     let mut pos_spans = Vec::with_capacity(pos.len());
     pos.iter()
         .for_each(|d| push_domain_as_spans(d, &mut pos_spans));
@@ -267,6 +275,52 @@ pub(crate) fn merge_sorted_int_spans(a: Vec<IntSpan>, b: Vec<IntSpan>) -> Vec<In
             }
         } else {
             out.push(next);
+        }
+    }
+    out
+}
+
+pub(crate) fn negate_int_spans(spans: &[IntSpan]) -> Vec<IntSpan> {
+    let mut out = Vec::with_capacity(spans.len() + 1);
+    let mut cur = Bound::NegInf;
+    for sp in spans {
+        if let Bound::Finite(lo) = &sp.lo {
+            let hi = Bound::Finite(lo.sub(&Int::one()));
+            if cur <= hi {
+                let prev = std::mem::replace(&mut cur, Bound::PosInf);
+                out.push(IntSpan { lo: prev, hi });
+            }
+        }
+        match &sp.hi {
+            Bound::PosInf => return out,
+            Bound::Finite(hi) => cur = Bound::Finite(hi.add(&Int::one())),
+            Bound::NegInf => {}
+        }
+    }
+    out.push(IntSpan {
+        lo: cur,
+        hi: Bound::PosInf,
+    });
+    out
+}
+
+pub(crate) fn intersect_int_spans(a: &[IntSpan], b: &[IntSpan]) -> Vec<IntSpan> {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    let mut j = 0usize;
+    while i < a.len() && j < b.len() {
+        let lo = (&a[i].lo).max(&b[j].lo);
+        let hi = (&a[i].hi).min(&b[j].hi);
+        if lo <= hi {
+            out.push(IntSpan {
+                lo: lo.clone(),
+                hi: hi.clone(),
+            });
+        }
+        if a[i].hi < b[j].hi {
+            i += 1;
+        } else {
+            j += 1;
         }
     }
     out

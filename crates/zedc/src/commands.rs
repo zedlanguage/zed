@@ -115,48 +115,43 @@ pub(crate) fn format_json_error_payload(msg: &str) -> String {
 pub(crate) fn normalize_top_level_format_args(
     args: impl IntoIterator<Item = OsString>,
 ) -> Vec<OsString> {
-    let raw: Vec<OsString> = args.into_iter().collect();
+    let mut raw: Vec<OsString> = args.into_iter().collect();
     if raw.len() < 2 {
         return raw;
     }
-    let first = raw[1].to_str();
-    if first == Some("--format") {
-        let mut out = Vec::with_capacity(raw.len());
-        out.push(raw[0].clone());
-        out.push(OsString::from("fmt"));
-        out.extend_from_slice(&raw[2..]);
-        return out;
+    if raw[1].to_str() == Some("--format") {
+        raw[1] = OsString::from("fmt");
+        return raw;
     }
-    if let Some(rest) = first.and_then(|s| s.strip_prefix("--format=")) {
-        let mut out = Vec::with_capacity(raw.len() + 1);
-        out.push(raw[0].clone());
-        out.push(OsString::from("fmt"));
+    if let Some(rest) = raw[1]
+        .to_str()
+        .and_then(|s| s.strip_prefix("--format="))
+        .map(OsString::from)
+    {
+        raw[1] = OsString::from("fmt");
         if !rest.is_empty() {
-            out.push(OsString::from(rest));
+            raw.insert(2, rest);
         }
-        out.extend_from_slice(&raw[2..]);
-        return out;
+        return raw;
     }
-    if first == Some("--check") {
-        let second = raw.get(2).and_then(|s| s.to_str());
-        if second == Some("--format") {
-            let mut out = Vec::with_capacity(raw.len());
-            out.push(raw[0].clone());
-            out.push(OsString::from("fmt"));
-            out.push(OsString::from("--check"));
-            out.extend_from_slice(&raw[3..]);
-            return out;
+    if raw[1].to_str() == Some("--check") {
+        if raw.get(2).and_then(|s| s.to_str()) == Some("--format") {
+            raw[1] = OsString::from("fmt");
+            raw[2] = OsString::from("--check");
+            return raw;
         }
-        if let Some(rest) = second.and_then(|s| s.strip_prefix("--format=")) {
-            let mut out = Vec::with_capacity(raw.len() + 1);
-            out.push(raw[0].clone());
-            out.push(OsString::from("fmt"));
-            out.push(OsString::from("--check"));
+        if let Some(rest) = raw
+            .get(2)
+            .and_then(|s| s.to_str())
+            .and_then(|s| s.strip_prefix("--format="))
+            .map(OsString::from)
+        {
+            raw[1] = OsString::from("fmt");
+            raw[2] = OsString::from("--check");
             if !rest.is_empty() {
-                out.push(OsString::from(rest));
+                raw.insert(3, rest);
             }
-            out.extend_from_slice(&raw[3..]);
-            return out;
+            return raw;
         }
     }
     raw

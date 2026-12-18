@@ -202,7 +202,8 @@ pub enum BilinearCatalogError {
     Verify(#[from] BilinearError),
     /// Input vector length disagrees with `cert.dim_a` or `cert.dim_b`.
     #[error(
-        "bilinear evaluation dimension mismatch: expected ({expected_a}, {expected_b}), got ({got_a}, {got_b})"
+        "bilinear evaluation dimension mismatch: \
+         expected ({expected_a}, {expected_b}), got ({got_a}, {got_b})"
     )]
     EvalDimMismatch {
         /// Declared `dim_a`.

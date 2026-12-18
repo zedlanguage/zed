@@ -4,9 +4,8 @@
 use zed_intern::SymId;
 use zed_span::Span;
 use zed_syntax::ast::{
-    BindTarget, BoundaryItem, Decl, DeclId, DisplayExpr, ElseArm, Expr, ExprId, ForGen, IndexKey,
-    InitTarget, MatchArm, Param, Stmt, StmtId, TypeId, collect_loop_primed_targets,
-    primed_base_name,
+    BindTarget, BoundaryItem, DisplayExpr, ElseArm, Expr, ExprId, ForGen, IndexKey, InitTarget,
+    MatchArm, Param, Stmt, StmtId, TypeId, collect_loop_primed_targets, primed_base_name,
 };
 
 use crate::model::{DefId, DefKind, Resolution, ScopeKind, Visibility};
@@ -271,19 +270,7 @@ impl WalkCtx<'_> {
     }
 
     fn prebind_loop_block_fns(&mut self, stmts: &[StmtId], fallback_span: Span) {
-        for &stmt_id in stmts {
-            let Some(Stmt::Decl(raw_decl)) = self.arena.stmt(stmt_id) else {
-                continue;
-            };
-            let mut decl_id: DeclId = *raw_decl;
-            while let Some(Decl::Annotated { decl, .. }) = self.arena.decl(decl_id) {
-                decl_id = *decl;
-            }
-            if let Some(Decl::Function { local, name, .. }) = self.arena.decl(decl_id) {
-                let dspan = self.arena.decl_span(decl_id).unwrap_or(fallback_span);
-                let _ = self.bind_nested_value(*name, DefKind::Func, *local, dspan, true, decl_id);
-            }
-        }
+        self.prebind_block_local_fns(stmts, fallback_span);
     }
 
     fn push_loop_top_stmt(

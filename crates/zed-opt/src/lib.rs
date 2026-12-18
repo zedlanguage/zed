@@ -27,6 +27,7 @@ pub mod closure_defunc;
 /// UMP-8B multi-stage allocation-less push-automaton codec fusion (`Law M6`).
 pub mod codec_fuse;
 /// Certified RVSDG formulation-convergence pass (`R4` Corpus `#27`).
+mod const_map_key;
 /// Zero-allocation constant-map lowering (`MapMake` / 0-arg helper maps).
 pub mod const_map_lower;
 mod const_map_lower_emit;

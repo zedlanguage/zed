@@ -104,7 +104,15 @@ impl<T: Ord> FiniteSet<T> {
     /// Returns `true` when `self ⊆ other` (`O(|self| + |other|)`).
     #[must_use]
     pub fn is_subset_of(&self, other: &Self) -> bool {
-        if self.len() > other.len() {
+        if self.elems.is_empty() || std::ptr::eq(self, other) {
+            return true;
+        }
+        if self.elems.len() > other.elems.len() {
+            return false;
+        }
+        if self.elems[0] < other.elems[0]
+            || self.elems[self.elems.len() - 1] > other.elems[other.elems.len() - 1]
+        {
             return false;
         }
         let mut i = 0usize;
@@ -153,6 +161,24 @@ impl<T: Ord> FiniteSet<T> {
     where
         T: Clone,
     {
+        if self.elems.is_empty() {
+            return other.clone();
+        }
+        if other.elems.is_empty() || std::ptr::eq(self, other) {
+            return self.clone();
+        }
+        if self.elems[self.elems.len() - 1] < other.elems[0] {
+            let mut out = Vec::with_capacity(self.elems.len() + other.elems.len());
+            out.extend_from_slice(&self.elems);
+            out.extend_from_slice(&other.elems);
+            return Self { elems: out };
+        }
+        if other.elems[other.elems.len() - 1] < self.elems[0] {
+            let mut out = Vec::with_capacity(self.elems.len() + other.elems.len());
+            out.extend_from_slice(&other.elems);
+            out.extend_from_slice(&self.elems);
+            return Self { elems: out };
+        }
         let mut out = Vec::with_capacity(self.len() + other.len());
         let mut i = 0usize;
         let mut j = 0usize;
@@ -184,6 +210,17 @@ impl<T: Ord> FiniteSet<T> {
     where
         T: Clone,
     {
+        if self.elems.is_empty() || other.elems.is_empty() {
+            return Self::empty();
+        }
+        if std::ptr::eq(self, other) {
+            return self.clone();
+        }
+        if self.elems[self.elems.len() - 1] < other.elems[0]
+            || other.elems[other.elems.len() - 1] < self.elems[0]
+        {
+            return Self::empty();
+        }
         let mut out = Vec::with_capacity(self.len().min(other.len()));
         let mut i = 0usize;
         let mut j = 0usize;
@@ -207,6 +244,15 @@ impl<T: Ord> FiniteSet<T> {
     where
         T: Clone,
     {
+        if self.elems.is_empty() || std::ptr::eq(self, other) {
+            return Self::empty();
+        }
+        if other.elems.is_empty()
+            || self.elems[self.elems.len() - 1] < other.elems[0]
+            || other.elems[other.elems.len() - 1] < self.elems[0]
+        {
+            return self.clone();
+        }
         let mut out = Vec::with_capacity(self.len());
         let mut i = 0usize;
         let mut j = 0usize;

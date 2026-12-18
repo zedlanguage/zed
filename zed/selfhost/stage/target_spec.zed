@@ -1,0 +1,399 @@
+//! Mirrors: crates/zed-stage/src/target_spec.rs
+//!
+//! Pure-Zed lockstep mirror of the two-axis `HostSpec × TargetProfile` compiler specialization model
+//! (§10.0), computing retained backends, scheduler mode, GPU pipelines, numeric representations,
+//! dead-code pruning bitmasks, and canonical FNV-1a-32 fingerprints.
+
+/// Grouped constants for two-axis target specialization bitmasks and FNV-1a hashing.
+local SPEC_CFG = {
+  #maxTargets -> 16,
+  #hostFeatSimd -> 1,
+  #hostFeatThreads -> 2,
+  #hostFeatMmap -> 4,
+  #hostFeatNativeLinker -> 8,
+  #hostFeatAll -> 15,
+  #gpuNone -> 0,
+  #gpuVulkan -> 1,
+  #gpuMetal -> 2,
+  #gpuWebgpu -> 4,
+  #gpuCuda -> 8,
+  #gpuAll -> 15,
+  #numI64 -> 1,
+  #numF64 -> 2,
+  #numBigint -> 4,
+  #numDecimal -> 8,
+  #numF32 -> 16,
+  #numI32Only -> 32,
+  #numAll -> 63,
+  #backendX86_64 -> 1,
+  #backendAarch64 -> 2,
+  #backendRiscv64 -> 4,
+  #backendRiscv32 -> 8,
+  #backendCortexM -> 16,
+  #backendAvr -> 32,
+  #backendWasm32 -> 64,
+  #backendAll -> 127,
+  #pruneDesktopLinker -> 1,
+  #pruneGpuPipeline -> 2,
+  #pruneMtScheduler -> 4,
+  #pruneBigintNum -> 8,
+  #pruneDecimalNum -> 16,
+  #pruneF64Num -> 32,
+  #pruneF32Num -> 64,
+  #pruneHeapRc -> 128,
+  #pruneNonHostBackends -> 256,
+  #fnvOffset -> 2_166_136_261,
+  #fnvPrime -> 16_777_619,
+  #u32Mask -> 4_294_967_295,
+  #byteMask -> 255,
+  #u32Bytes -> 4,
+  #bitsPerByte -> 8,
+};
+
+/// Host operating system tag.
+type HostOs = #hostLinux | #hostMacOs | #hostWindows | #hostWasi;
+
+/// Host CPU/VM architecture tag.
+type HostArch = #hostX86_64 | #hostAarch64 | #hostRiscv64 | #hostWasm32;
+
+/// Host WebAssembly runtime mode tag.
+type HostWasmMode = #wasmNone | #wasiPreview2 | #browserWasm;
+
+/// Axis 1 specification: platform on which `zedc` executes.
+struct HostSpec { os: HostOs, arch: HostArch, wasm: HostWasmMode, features: int }
+
+/// Target output architecture tag.
+type TargetArch =
+  | #archX86_64
+  | #archAarch64
+  | #archRiscv64
+  | #archRiscv32
+  | #archCortexM
+  | #archAvr
+  | #archWasm32;
+
+/// Target output ABI tag.
+type TargetAbi = #abiSysV | #abiDarwin | #abiWin64 | #abiEabi | #abiWasiP2 | #abiFreestanding;
+
+/// Target output OS tag.
+type TargetOs = #osLinux | #osMacOs | #osWindows | #osWasi | #osNone;
+
+/// Target concurrency class.
+type CoreCount = #singleCore | #multiCore;
+
+/// Target memory management mode.
+type AllocMode = #heapRc | #arenaOnly | #staticNoAlloc;
+
+/// Axis 2 specification: target profile for compiled output.
+struct TargetProfile {
+  arch: TargetArch,
+  abi: TargetAbi,
+  os: TargetOs,
+  cores: CoreCount,
+  gpu_caps: int,
+  numeric_reprs: int,
+  alloc_mode: AllocMode,
+}
+
+/// Scheduler codegen mode selected by [SpecializationPlan].
+type SchedulerMode = #elidedSingleCore | #workStealingMultiCore;
+
+/// Validation error tag for [HostSpec], [TargetProfile], or target sets.
+type TargetSpecError =
+  | #invalidHostSpec
+  | #unknownCapabilityBit
+  | #invalidTargetProfile
+  | #invalidNumericReprs
+  | #invalidTargetSetSize;
+
+/// Computed specialization plan for a `(HostSpec, TargetProfileSet)` pair.
+struct SpecializationPlan {
+  retained_backends: int,
+  scheduler_mode: SchedulerMode,
+  retained_gpu_backends: int,
+  retained_numerics: int,
+  needs_desktop_linker: bool,
+  needs_heap_rc: bool,
+  prune_mask: int,
+}
+
+/// Masks [x] to an unsigned 64-bit integer.
+
+/// Mixes a 32-bit little-endian integer [v] into FNV-1a-64 state [h].
+local fnv1a_u32(h: int, v: int) -> int = loop i {
+  initial .acc = h;
+  while i < SPEC_CFG[#u32Bytes];
+  b = bitAnd(shr(v, i * SPEC_CFG[#bitsPerByte]), SPEC_CFG[#byteMask]);
+  acc' = bitAnd(bitXor(acc, b) * SPEC_CFG[#fnvPrime], SPEC_CFG[#u32Mask]);
+}.acc;
+
+/// Maps [arch] to its single retained backend bit.
+backend_bit_for_arch(arch: TargetArch) -> int = match arch {
+  #archX86_64 -> SPEC_CFG[#backendX86_64],
+  #archAarch64 -> SPEC_CFG[#backendAarch64],
+  #archRiscv64 -> SPEC_CFG[#backendRiscv64],
+  #archRiscv32 -> SPEC_CFG[#backendRiscv32],
+  #archCortexM -> SPEC_CFG[#backendCortexM],
+  #archAvr -> SPEC_CFG[#backendAvr],
+  #archWasm32 -> SPEC_CFG[#backendWasm32],
+};
+
+/// Validates [host] against two-axis consistency invariants.
+validate_host_spec(host: HostSpec) -> #ok | TargetSpecError {
+  if host.features < 0 || bitAnd(host.features, SPEC_CFG[#hostFeatAll]) != host.features {
+    #unknownCapabilityBit
+  } else {
+    is_wasi = match host.os { #hostWasi -> true, _ -> false };
+    is_wasm_arch = match host.arch { #hostWasm32 -> true, _ -> false };
+    has_wasm_mode = match host.wasm { #wasmNone -> false, _ -> true };
+    has_linker = bitAnd(host.features, SPEC_CFG[#hostFeatNativeLinker]) != 0;
+    if is_wasi && (!is_wasm_arch || !has_wasm_mode || has_linker) { #invalidHostSpec } else if has_wasm_mode
+      && !is_wasm_arch { #invalidHostSpec } else if is_wasm_arch && !has_wasm_mode {
+      #invalidHostSpec
+    } else { #ok }
+  }
+}
+
+/// Validates [target] against architecture, ABI, OS, GPU, and numeric invariants.
+validate_target_profile(target: TargetProfile) -> #ok | TargetSpecError {
+  bad_gpu = target.gpu_caps < 0 || bitAnd(target.gpu_caps, SPEC_CFG[#gpuAll]) != target.gpu_caps;
+  bad_num = target.numeric_reprs < 0
+    || bitAnd(target.numeric_reprs, SPEC_CFG[#numAll]) != target.numeric_reprs;
+  if bad_gpu || bad_num { #unknownCapabilityBit } else if target.numeric_reprs == 0 {
+    #invalidNumericReprs
+  } else if match target.alloc_mode { #staticNoAlloc -> true, _ -> false }
+    && bitAnd(target.numeric_reprs, SPEC_CFG[#numBigint]) != 0 { #invalidNumericReprs } else {
+    match target.arch {
+      #archAvr -> {
+        ok_os = match target.os { #osNone -> true, _ -> false };
+        ok_abi = match target.abi { #abiFreestanding -> true, _ -> false };
+        ok_core = match target.cores { #singleCore -> true, _ -> false };
+        if ok_os && ok_abi && ok_core && target.gpu_caps == SPEC_CFG[#gpuNone] { #ok } else {
+          #invalidTargetProfile
+        }
+      },
+      #archCortexM -> {
+        ok_os = match target.os { #osNone -> true, _ -> false };
+        ok_abi = match target.abi { #abiEabi -> true, #abiFreestanding -> true, _ -> false };
+        if ok_os && ok_abi { #ok } else { #invalidTargetProfile }
+      },
+      #archRiscv32 -> {
+        ok_os = match target.os { #osNone -> true, _ -> false };
+        ok_abi = match target.abi { #abiEabi -> true, #abiFreestanding -> true, _ -> false };
+        if ok_os && ok_abi { #ok } else { #invalidTargetProfile }
+      },
+      #archWasm32 -> {
+        ok_os = match target.os { #osWasi -> true, #osNone -> true, _ -> false };
+        ok_abi = match target.abi { #abiWasiP2 -> true, #abiFreestanding -> true, _ -> false };
+        if ok_os && ok_abi { #ok } else { #invalidTargetProfile }
+      },
+      _ -> #ok,
+    }
+  }
+}
+
+/// Returns `true` iff [os] requires a desktop ELF/Mach-O/PE linker.
+local is_desktop_os(os: TargetOs) -> bool = match os {
+  #osLinux -> true,
+  #osMacOs -> true,
+  #osWindows -> true,
+  _ -> false,
+};
+
+/// Finalizes a [SpecializationPlan] and its `S0` PE dead-code pruning bitmask.
+local finalize_plan(
+  retained_backends: int,
+  any_multicore: bool,
+  retained_gpu_backends: int,
+  retained_numerics: int,
+  needs_desktop_linker: bool,
+  needs_heap_rc: bool,
+) -> SpecializationPlan {
+  scheduler_mode = if any_multicore then #workStealingMultiCore else #elidedSingleCore;
+  p0 = if !needs_desktop_linker then SPEC_CFG[#pruneDesktopLinker] else 0;
+  p1 = bitOr(p0, if retained_gpu_backends == SPEC_CFG[#gpuNone] then SPEC_CFG[#pruneGpuPipeline] else 0);
+  p2 = bitOr(p1, if !any_multicore then SPEC_CFG[#pruneMtScheduler] else 0);
+  p3 = bitOr(
+    p2,
+    if bitAnd(retained_numerics, SPEC_CFG[#numBigint]) == 0 then SPEC_CFG[#pruneBigintNum] else 0,
+  );
+  p4 = bitOr(
+    p3,
+    if bitAnd(retained_numerics, SPEC_CFG[#numDecimal]) == 0 then SPEC_CFG[#pruneDecimalNum] else 0,
+  );
+  p5 = bitOr(p4, if bitAnd(retained_numerics, SPEC_CFG[#numF64]) == 0 then SPEC_CFG[#pruneF64Num] else 0);
+  p6 = bitOr(p5, if bitAnd(retained_numerics, SPEC_CFG[#numF32]) == 0 then SPEC_CFG[#pruneF32Num] else 0);
+  p7 = bitOr(p6, if !needs_heap_rc then SPEC_CFG[#pruneHeapRc] else 0);
+  prune_mask = bitOr(
+    p7,
+    if retained_backends != SPEC_CFG[#backendAll] then SPEC_CFG[#pruneNonHostBackends] else 0,
+  );
+  SpecializationPlan(
+    retained_backends:,
+    scheduler_mode:,
+    retained_gpu_backends:,
+    retained_numerics:,
+    needs_desktop_linker:,
+    needs_heap_rc:,
+    prune_mask:,
+  )
+}
+
+/// Computes the [SpecializationPlan] for a single `(host, target)` pair in `O(1)`.
+plan_for_target(host: HostSpec, target: TargetProfile) -> SpecializationPlan
+  | TargetSpecError = match validate_host_spec(host) {
+  #ok -> match validate_target_profile(target) {
+    #ok -> finalize_plan(
+      backend_bit_for_arch(target.arch),
+      match target.cores { #multiCore -> true, #singleCore -> false },
+      target.gpu_caps,
+      target.numeric_reprs,
+      is_desktop_os(target.os),
+      match target.alloc_mode { #heapRc -> true, _ -> false },
+    ),
+    e -> e,
+  },
+  e -> e,
+};
+
+/// Computes the [SpecializationPlan] for a non-empty list of [targets] in `O(k)`.
+plan_for_target_set(host: HostSpec, targets: [TargetProfile]) -> SpecializationPlan
+  | TargetSpecError = match validate_host_spec(host) {
+  #ok -> if targets.len == 0 || targets.len > SPEC_CFG[#maxTargets] { #invalidTargetSetSize } else {
+    st = loop i {
+      initial .backends = 0;
+      initial .multi = false;
+      initial .gpu = 0;
+      initial .nums = 0;
+      initial .linker = false;
+      initial .rc = false;
+      initial .err: #ok | TargetSpecError = #ok;
+      while i < targets.len && match err { #ok -> true, _ -> false };
+      t = targets[i] else #outOfBounds -> preset_target_mcu_avr();
+      match validate_target_profile(t) {
+        #ok -> {
+          backends' = bitOr(backends, backend_bit_for_arch(t.arch));
+          multi' = multi || match t.cores { #multiCore -> true, #singleCore -> false };
+          gpu' = bitOr(gpu, t.gpu_caps);
+          nums' = bitOr(nums, t.numeric_reprs);
+          linker' = linker || is_desktop_os(t.os);
+          rc' = rc || match t.alloc_mode { #heapRc -> true, _ -> false };
+        },
+        e -> {
+          err' = e;
+        },
+      };
+    };
+    match st.err {
+      #ok -> finalize_plan(st.backends, st.multi, st.gpu, st.nums, st.linker, st.rc),
+      e -> e,
+    }
+  },
+  e -> e,
+};
+
+/// Computes the deterministic 64-bit FNV-1a fingerprint over [plan].
+plan_canonical_fingerprint(plan: SpecializationPlan) -> int {
+  sched = match plan.scheduler_mode { #elidedSingleCore -> 0, #workStealingMultiCore -> 1 };
+  flags = (if plan.needs_desktop_linker then 1 else 0) + (if plan.needs_heap_rc then 2 else 0);
+  h0 = fnv1a_u32(SPEC_CFG[#fnvOffset], plan.retained_backends);
+  h1 = fnv1a_u32(h0, sched);
+  h2 = fnv1a_u32(h1, plan.retained_gpu_backends);
+  h3 = fnv1a_u32(h2, plan.retained_numerics);
+  h4 = fnv1a_u32(h3, flags);
+  fnv1a_u32(h4, plan.prune_mask)
+}
+
+/// Packs [plan] into its deterministic 7-word canonical array.
+plan_encode_canonical(plan: SpecializationPlan) -> [int] {
+  sched = match plan.scheduler_mode { #elidedSingleCore -> 0, #workStealingMultiCore -> 1 };
+  flags = (if plan.needs_desktop_linker then 1 else 0) + (if plan.needs_heap_rc then 2 else 0);
+  fp_lo = bitAnd(plan_canonical_fingerprint(plan), SPEC_CFG[#u32Mask]);
+  [
+    plan.retained_backends,
+    sched,
+    plan.retained_gpu_backends,
+    plan.retained_numerics,
+    flags,
+    plan.prune_mask,
+    fp_lo,
+  ]
+}
+
+/// Canonical Linux x86-64 desktop host preset.
+host_linux_x86_64() -> HostSpec = HostSpec(
+  os: #hostLinux,
+  arch: #hostX86_64,
+  wasm: #wasmNone,
+  features: SPEC_CFG[#hostFeatAll],
+);
+
+/// Canonical WASI Preview 2 host preset.
+host_wasi_wasm32() -> HostSpec = HostSpec(
+  os: #hostWasi,
+  arch: #hostWasm32,
+  wasm: #wasiPreview2,
+  features: SPEC_CFG[#hostFeatSimd],
+);
+
+/// Canonical ARM Cortex-M microcontroller target preset.
+preset_target_mcu_cortex_m() -> TargetProfile = TargetProfile(
+  arch: #archCortexM,
+  abi: #abiEabi,
+  os: #osNone,
+  cores: #singleCore,
+  gpu_caps: SPEC_CFG[#gpuNone],
+  numeric_reprs: bitOr(SPEC_CFG[#numI32Only], SPEC_CFG[#numI64]),
+  alloc_mode: #staticNoAlloc,
+);
+
+/// Canonical AVR microcontroller target preset.
+preset_target_mcu_avr() -> TargetProfile = TargetProfile(
+  arch: #archAvr,
+  abi: #abiFreestanding,
+  os: #osNone,
+  cores: #singleCore,
+  gpu_caps: SPEC_CFG[#gpuNone],
+  numeric_reprs: SPEC_CFG[#numI32Only],
+  alloc_mode: #staticNoAlloc,
+);
+
+/// Canonical RV32 embedded target preset.
+preset_target_mcu_rv32() -> TargetProfile = TargetProfile(
+  arch: #archRiscv32,
+  abi: #abiEabi,
+  os: #osNone,
+  cores: #singleCore,
+  gpu_caps: SPEC_CFG[#gpuNone],
+  numeric_reprs: bitOr(SPEC_CFG[#numI32Only], SPEC_CFG[#numI64]),
+  alloc_mode: #arenaOnly,
+);
+
+/// Canonical same-arch native target profile for `zedc-native-self`.
+preset_target_native_self(host: HostSpec) -> TargetProfile {
+  n = bitOr(
+    SPEC_CFG[#numI64],
+    bitOr(
+      SPEC_CFG[#numF64],
+      bitOr(SPEC_CFG[#numBigint], bitOr(SPEC_CFG[#numDecimal], SPEC_CFG[#numF32]))
+    )
+  );
+  match host.os {
+    #hostLinux -> TargetProfile(
+      arch: #archX86_64, abi: #abiSysV, os: #osLinux, cores: #multiCore,
+      gpu_caps: SPEC_CFG[#gpuVulkan], numeric_reprs: n, alloc_mode: #heapRc,
+    ),
+    #hostMacOs -> TargetProfile(
+      arch: #archAarch64, abi: #abiDarwin, os: #osMacOs, cores: #multiCore,
+      gpu_caps: SPEC_CFG[#gpuMetal], numeric_reprs: n, alloc_mode: #heapRc,
+    ),
+    #hostWindows -> TargetProfile(
+      arch: #archX86_64, abi: #abiWin64, os: #osWindows, cores: #multiCore,
+      gpu_caps: SPEC_CFG[#gpuVulkan], numeric_reprs: n, alloc_mode: #heapRc,
+    ),
+    _ -> TargetProfile(
+      arch: #archWasm32, abi: #abiWasiP2, os: #osWasi, cores: #singleCore,
+      gpu_caps: SPEC_CFG[#gpuNone], numeric_reprs: n, alloc_mode: #heapRc,
+    ),
+  }
+}

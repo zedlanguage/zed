@@ -128,6 +128,14 @@ impl WalkCtx<'_> {
         span: Span,
     ) {
         self.enter_tracked_scope(ScopeKind::Block, span);
+        self.prebind_block_local_fns(stmts, span);
+    }
+
+    pub(crate) fn prebind_block_local_fns(
+        &mut self,
+        stmts: &[zed_syntax::ast::StmtId],
+        span: Span,
+    ) {
         for &stmt_id in stmts {
             let Some(zed_syntax::ast::Stmt::Decl(raw_decl)) = self.arena.stmt(stmt_id) else {
                 continue;
@@ -137,18 +145,37 @@ impl WalkCtx<'_> {
             {
                 decl_id = *decl;
             }
-            if let Some(zed_syntax::ast::Decl::Function { local, name, .. }) =
-                self.arena.decl(decl_id)
-            {
-                let dspan = self.arena.decl_span(decl_id).unwrap_or(span);
-                let _ = self.bind_nested_value(
-                    *name,
-                    crate::model::DefKind::Func,
-                    *local,
-                    dspan,
-                    true,
-                    decl_id,
-                );
+            match self.arena.decl(decl_id) {
+                Some(zed_syntax::ast::Decl::Function { local, name, .. }) => {
+                    let dspan = self.arena.decl_span(decl_id).unwrap_or(span);
+                    let _ = self.bind_nested_value(
+                        *name,
+                        crate::model::DefKind::Func,
+                        *local,
+                        dspan,
+                        true,
+                        decl_id,
+                    );
+                }
+                Some(zed_syntax::ast::Decl::Method {
+                    local,
+                    receiver,
+                    name,
+                    ..
+                }) => {
+                    let dspan = self.arena.decl_span(decl_id).unwrap_or(span);
+                    let _ = self.bind_nested_value(
+                        *name,
+                        crate::model::DefKind::Method {
+                            receiver: *receiver,
+                        },
+                        *local,
+                        dspan,
+                        true,
+                        decl_id,
+                    );
+                }
+                _ => {}
             }
         }
     }

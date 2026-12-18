@@ -73,7 +73,8 @@ impl FormatTreeReport {
     /// Renders a deterministic human-readable report suitable for CLI stdout/stderr.
     #[must_use]
     pub fn render_summary(&self, check: bool) -> String {
-        let mut out = String::new();
+        let active = self.formatted + self.needs_format + self.failed;
+        let mut out = String::with_capacity(72 + active * 48);
         for item in &self.files {
             match &item.status {
                 FormatFileStatus::Formatted => {
@@ -113,13 +114,18 @@ impl FormatTreeReport {
 
 fn map_canonical_format_error(
     file_name: &str,
-    sources: &SourceMap,
+    source: &str,
     err: CanonicalFormatError,
 ) -> DriverError {
     match err {
         CanonicalFormatError::ParseFailed(errors) => {
+            let mut sources = SourceMap::new();
             let docs = syntax_errors_to_docs(&errors);
-            let rendered = render_diagnostics(&docs, sources, DiagFormat::Plain);
+            let rendered = if sources.add_file_raw(file_name, source).is_ok() {
+                render_diagnostics(&docs, &sources, DiagFormat::Plain)
+            } else {
+                format!("{file_name}: parse failed")
+            };
             DriverError::CompileFailed {
                 error_count: docs.len(),
                 rendered,
@@ -139,14 +145,12 @@ pub fn format_source_verified_with_mode(
     source: &str,
     mode: SyntaxMode,
 ) -> Result<FormatOutput, DriverError> {
-    let mut sources = SourceMap::new();
-    let file_id = sources.add_file_raw(file_name, source).map_err(io_err)?;
-    match format_source_canonical_with_mode(file_id, source, mode) {
+    match format_source_canonical_with_mode(FileId(0), source, mode) {
         Ok(out) => Ok(FormatOutput {
             formatted: out.formatted,
             changed: out.changed,
         }),
-        Err(err) => Err(map_canonical_format_error(file_name, &sources, err)),
+        Err(err) => Err(map_canonical_format_error(file_name, source, err)),
     }
 }
 
@@ -154,14 +158,12 @@ pub fn format_source_verified_with_mode(
 /// formatter with lossless comment trivia preservation and fail-closed
 /// structural AST equality verification.
 pub fn format_source_verified(file_name: &str, source: &str) -> Result<FormatOutput, DriverError> {
-    let mut sources = SourceMap::new();
-    let file_id = sources.add_file_raw(file_name, source).map_err(io_err)?;
-    match format_source_canonical(file_id, source) {
+    match format_source_canonical(FileId(0), source) {
         Ok(out) => Ok(FormatOutput {
             formatted: out.formatted,
             changed: out.changed,
         }),
-        Err(err) => Err(map_canonical_format_error(file_name, &sources, err)),
+        Err(err) => Err(map_canonical_format_error(file_name, source, err)),
     }
 }
 
@@ -195,19 +197,19 @@ pub fn discover_zed_files(root: &Path) -> Result<Vec<PathBuf>, DriverError> {
         let entries = fs::read_dir(&dir).map_err(io_err)?;
         for entry_res in entries {
             let entry = entry_res.map_err(io_err)?;
-            let path = entry.path();
             let file_type = entry.file_type().map_err(io_err)?;
             if file_type.is_symlink() {
                 continue;
             }
+            let name = entry.file_name();
             if file_type.is_dir() {
-                if !should_skip_dir(&path) {
-                    stack.push(path);
+                if !should_skip_dir_name(&name) {
+                    stack.push(entry.path());
                 }
                 continue;
             }
-            if file_type.is_file() && is_zed_source_file(&path) {
-                files.push(path);
+            if file_type.is_file() && is_zed_file_name(&name) {
+                files.push(entry.path());
             }
         }
     }
@@ -270,7 +272,7 @@ fn format_one_file(
         Ok(text) => text,
         Err(err) => return FormatFileStatus::Failed(format!("failed to read file: {err}")),
     };
-    let name = file.display().to_string();
+    let name = file.to_string_lossy();
     let out = match formatter(&name, &source) {
         Ok(out) => out,
         Err(err) => return FormatFileStatus::Failed(err.to_string()),
@@ -310,25 +312,28 @@ pub(crate) fn read_to_string_nofollow(path: &Path) -> std::io::Result<String> {
         }
     }
     let mut file = opts.open(path)?;
-    if !file.metadata()?.is_file() {
+    let meta = file.metadata()?;
+    if !meta.is_file() {
         return Err(std::io::Error::new(
             ErrorKind::PermissionDenied,
             format!("refusing non-regular file `{}`", path.display()),
         ));
     }
-    let mut text = String::new();
+    let cap = usize::try_from(meta.len())
+        .unwrap_or(0)
+        .min(16 * 1024 * 1024);
+    let mut text = String::with_capacity(cap);
     file.read_to_string(&mut text)?;
     Ok(text)
 }
 
-fn should_skip_dir(path: &Path) -> bool {
-    path.file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|name| name.starts_with('.') || matches!(name, "build" | "target"))
+fn should_skip_dir_name(name: &std::ffi::OsStr) -> bool {
+    name.to_str()
+        .is_some_and(|n| n.starts_with('.') || matches!(n, "build" | "target"))
 }
 
-fn is_zed_source_file(path: &Path) -> bool {
-    path.extension().and_then(|e| e.to_str()) == Some("zed")
+fn is_zed_file_name(name: &std::ffi::OsStr) -> bool {
+    name.to_str().is_some_and(|n| n.ends_with(".zed"))
 }
 
 #[cfg(test)]
@@ -339,10 +344,9 @@ mod tests {
 
     #[test]
     fn map_canonical_format_error_handles_reparse_and_mismatch() {
-        let sources = SourceMap::new();
         let err = map_canonical_format_error(
             "a.zed",
-            &sources,
+            "",
             CanonicalFormatError::AstMismatch {
                 formatted: String::new(),
                 mismatch: AstMismatch {

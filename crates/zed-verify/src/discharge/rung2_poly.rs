@@ -1,5 +1,5 @@
 //! Sparse multivariate integer polynomial arithmetic, bilinear premise product
-//! reasoning, and boolean GF(2) ANF helpers for Rung 2.
+//! reasoning, CRT residue combination, and boolean GF(2) ANF helpers for Rung 2.
 
 #![forbid(unsafe_code)]
 
@@ -12,7 +12,47 @@ use zed_num::Int;
 use crate::discharge::stirling::{Monomial, SparsePoly};
 use crate::proof_kernel::{BinOp, ProofExpr, ProofVal, UnOp};
 
-/// Normalizes an integer polynomial `ProofExpr` iteratively under work ceiling `limit`.
+struct SignedPoly {
+    poly: SparsePoly,
+    negated: bool,
+}
+
+impl SignedPoly {
+    fn into_poly(mut self) -> SparsePoly {
+        if self.negated {
+            for c in self.poly.values_mut() {
+                *c = c.neg();
+            }
+        }
+        self.poly
+    }
+}
+
+fn merge_signed_polys(mut a: SignedPoly, mut b: SignedPoly, limit: u64) -> Option<SignedPoly> {
+    if a.poly.len() < b.poly.len() {
+        std::mem::swap(&mut a, &mut b);
+    }
+    let same_sign = a.negated == b.negated;
+    for (m, cb) in b.poly {
+        let delta = if same_sign { cb } else { cb.neg() };
+        let next = a
+            .poly
+            .get(&m)
+            .map_or_else(|| delta.clone(), |p| p.add(&delta));
+        if next.is_zero() {
+            a.poly.remove(&m);
+        } else {
+            a.poly.insert(m, next);
+            if (a.poly.len() as u64) > limit {
+                return None;
+            }
+        }
+    }
+    Some(a)
+}
+
+/// Normalizes an integer polynomial `ProofExpr` iteratively under work ceiling `limit`
+/// using small-to-large signed polynomial merging (`<= O(n log^2 n)` across all tree shapes).
 pub(super) fn normalize_poly(expr: &ProofExpr, limit: u64) -> Option<SparsePoly> {
     enum PolyOp {
         Add,
@@ -24,16 +64,20 @@ pub(super) fn normalize_poly(expr: &ProofExpr, limit: u64) -> Option<SparsePoly>
         Neg,
         Bin(PolyOp),
     }
-    let mut stack = vec![Step::Visit(expr)];
-    let mut vals: Vec<SparsePoly> = Vec::new();
+    let (mut stack, mut vals) = (vec![Step::Visit(expr)], Vec::<SignedPoly>::new());
     while let Some(step) = stack.pop() {
         match step {
             Step::Visit(node) => match node {
-                ProofExpr::Val(ProofVal::Int(n)) => vals.push(poly_const(n)),
-                ProofExpr::Var(s) => vals.push(poly_var(*s)),
+                ProofExpr::Val(ProofVal::Int(n)) => vals.push(SignedPoly {
+                    poly: poly_const(n),
+                    negated: false,
+                }),
+                ProofExpr::Var(s) => vals.push(SignedPoly {
+                    poly: BTreeMap::from([(vec![(s.raw(), 1)], Int::one())]),
+                    negated: false,
+                }),
                 ProofExpr::Unary { op: UnOp::Neg, arg } => {
-                    stack.push(Step::Neg);
-                    stack.push(Step::Visit(arg));
+                    stack.extend([Step::Neg, Step::Visit(arg)]);
                 }
                 ProofExpr::Binary { op, lhs, rhs } => {
                     let next = match op {
@@ -42,33 +86,33 @@ pub(super) fn normalize_poly(expr: &ProofExpr, limit: u64) -> Option<SparsePoly>
                         BinOp::Mul => PolyOp::Mul,
                         _ => return None,
                     };
-                    stack.push(Step::Bin(next));
-                    stack.push(Step::Visit(rhs));
-                    stack.push(Step::Visit(lhs));
+                    stack.extend([Step::Bin(next), Step::Visit(rhs), Step::Visit(lhs)]);
                 }
                 _ => return None,
             },
             Step::Neg => {
                 let mut a = vals.pop()?;
-                for c in a.values_mut() {
-                    *c = c.neg();
-                }
+                a.negated = !a.negated;
                 vals.push(a);
             }
             Step::Bin(op) => {
-                let (Some(b), Some(a)) = (vals.pop(), vals.pop()) else {
-                    return None;
-                };
+                let (mut b, a) = (vals.pop()?, vals.pop()?);
                 let res = match op {
-                    PolyOp::Add => poly_add(&a, &b, limit)?,
-                    PolyOp::Sub => poly_sub(&a, &b, limit)?,
-                    PolyOp::Mul => poly_mul(&a, &b, limit)?,
+                    PolyOp::Add => merge_signed_polys(a, b, limit)?,
+                    PolyOp::Sub => {
+                        b.negated = !b.negated;
+                        merge_signed_polys(a, b, limit)?
+                    }
+                    PolyOp::Mul => SignedPoly {
+                        poly: poly_mul(&a.poly, &b.poly, limit)?,
+                        negated: a.negated ^ b.negated,
+                    },
                 };
                 vals.push(res);
             }
         }
     }
-    vals.pop()
+    vals.pop().map(SignedPoly::into_poly)
 }
 
 pub(super) fn poly_const(n: &Int) -> SparsePoly {
@@ -79,19 +123,11 @@ pub(super) fn poly_const(n: &Int) -> SparsePoly {
     out
 }
 
-fn poly_var(sym: SymId) -> SparsePoly {
-    let mut out = BTreeMap::new();
-    out.insert(vec![(sym.raw(), 1)], Int::one());
-    out
-}
-
 pub(super) fn poly_add(a: &SparsePoly, b: &SparsePoly, limit: u64) -> Option<SparsePoly> {
-    let mut out = a.clone();
-    for (m, c) in b {
-        let next = match out.get(m) {
-            Some(prev) => prev.add(c),
-            None => c.clone(),
-        };
+    let (big, small) = if a.len() >= b.len() { (a, b) } else { (b, a) };
+    let mut out = big.clone();
+    for (m, c) in small {
+        let next = out.get(m).map_or_else(|| c.clone(), |prev| prev.add(c));
         if next.is_zero() {
             out.remove(m);
         } else {
@@ -108,10 +144,9 @@ pub(super) fn poly_sub(a: &SparsePoly, b: &SparsePoly, limit: u64) -> Option<Spa
     let mut out = a.clone();
     for (m, c) in b {
         let neg = c.neg();
-        let next = match out.get(m) {
-            Some(prev) => prev.add(&neg),
-            None => neg,
-        };
+        let next = out
+            .get(m)
+            .map_or_else(|| neg.clone(), |prev| prev.add(&neg));
         if next.is_zero() {
             out.remove(m);
         } else {
@@ -130,10 +165,9 @@ pub(super) fn poly_mul(a: &SparsePoly, b: &SparsePoly, limit: u64) -> Option<Spa
         for (m2, c2) in b {
             let m = mul_mono(m1, m2)?;
             let prod = c1.mul(c2);
-            let next = match out.get(&m) {
-                Some(prev) => prev.add(&prod),
-                None => prod,
-            };
+            let next = out
+                .get(&m)
+                .map_or_else(|| prod.clone(), |prev| prev.add(&prod));
             if next.is_zero() {
                 out.remove(&m);
             } else {
@@ -162,8 +196,7 @@ fn mul_mono(a: &Monomial, b: &Monomial) -> Option<Monomial> {
             }
             Ordering::Equal => {
                 out.push((a[i].0, a[i].1.checked_add(b[j].1)?));
-                i += 1;
-                j += 1;
+                (i, j) = (i + 1, j + 1);
             }
         }
     }
@@ -173,10 +206,7 @@ fn mul_mono(a: &Monomial, b: &Monomial) -> Option<Monomial> {
 }
 
 pub(super) fn is_const_nonneg(p: &SparsePoly) -> bool {
-    if p.is_empty() {
-        return true;
-    }
-    p.len() == 1 && p.get(&Vec::new()).is_some_and(|c| *c >= Int::zero())
+    p.is_empty() || (p.len() == 1 && p.get(&Vec::new()).is_some_and(|c| *c >= Int::zero()))
 }
 
 pub(super) fn cmp_to_nonneg(
@@ -187,21 +217,14 @@ pub(super) fn cmp_to_nonneg(
 ) -> Option<SparsePoly> {
     match op {
         BinOp::Le => poly_sub(pr, pl, limit),
-        BinOp::Lt => {
-            let diff = poly_sub(pr, pl, limit)?;
-            poly_sub(&diff, &poly_const(&Int::one()), limit)
-        }
+        BinOp::Lt => poly_sub(&poly_sub(pr, pl, limit)?, &poly_const(&Int::one()), limit),
         BinOp::Ge => poly_sub(pl, pr, limit),
-        BinOp::Gt => {
-            let diff = poly_sub(pl, pr, limit)?;
-            poly_sub(&diff, &poly_const(&Int::one()), limit)
-        }
+        BinOp::Gt => poly_sub(&poly_sub(pl, pr, limit)?, &poly_const(&Int::one()), limit),
         _ => None,
     }
 }
 
-/// Collects linear `p >= 0` premises plus single-round pairwise linear sums,
-/// failing closed with `Err(predicted_pairs)` when pairwise work exceeds `limit`.
+/// Collects linear `p >= 0` premises plus single-round pairwise linear sums.
 pub(super) fn collect_nonneg_premises(
     premises: &[ProofExpr],
     limit: u64,
@@ -232,13 +255,9 @@ pub(super) fn collect_nonneg_premises(
             }
         }
     }
-    // Sound weakening: if `e - c >= 0` with `c > 0`, then `e >= c > 0` so `e >= 0`.
     let mut seen: BTreeSet<SparsePoly> = out.iter().cloned().collect();
-    let sum_len = out.len();
-    for i in 0..sum_len {
-        if let Some(c) = out[i].get(&Vec::new())
-            && *c < Int::zero()
-        {
+    for i in 0..out.len() {
+        if out[i].get(&Vec::new()).is_some_and(|c| *c < Int::zero()) {
             let mut weakened = out[i].clone();
             weakened.remove(&Vec::new());
             if !weakened.is_empty() && seen.insert(weakened.clone()) {
@@ -249,15 +268,13 @@ pub(super) fn collect_nonneg_premises(
     Ok(out)
 }
 
-/// Single-round bilinear premise multiplication `p >= 0, q >= 0 => p * q >= 0`,
-/// proving symbolic degree-2 stride bounds like `y * w + x < h * w`.
+/// Single-round bilinear premise multiplication `p >= 0, q >= 0 => p * q >= 0`.
 pub(super) fn check_bilinear_discharge(
     prems: &[SparsePoly],
     goal: &SparsePoly,
     limit: u64,
 ) -> bool {
-    let mut candidates: Vec<SparsePoly> = prems.to_vec();
-    let mut ops = 0u64;
+    let (mut candidates, mut ops) = (prems.to_vec(), 0u64);
     for i in 0..prems.len() {
         for j in i..prems.len() {
             ops += 1;
@@ -276,9 +293,7 @@ pub(super) fn check_bilinear_discharge(
         if ops > limit {
             return false;
         }
-        if let Some(rem) = poly_sub(goal, p, limit)
-            && is_const_nonneg(&rem)
-        {
+        if poly_sub(goal, p, limit).is_some_and(|rem| is_const_nonneg(&rem)) {
             return true;
         }
     }
@@ -293,9 +308,7 @@ pub(super) fn check_bilinear_discharge(
                 if ops > limit {
                     return false;
                 }
-                if let Some(rem2) = poly_sub(&rem1, cand, limit)
-                    && is_const_nonneg(&rem2)
-                {
+                if poly_sub(&rem1, cand, limit).is_some_and(|rem2| is_const_nonneg(&rem2)) {
                     return true;
                 }
             }
@@ -312,8 +325,7 @@ enum AnfStep<'a> {
 
 /// Converts a boolean `ProofExpr` over `<= 10` variables into GF(2) Algebraic Normal Form.
 pub(super) fn expr_to_gf2_anf(root: &ProofExpr, vars: &[SymId]) -> Option<BTreeMap<u16, ()>> {
-    let mut stack = vec![AnfStep::Visit(root)];
-    let mut vals: Vec<BTreeMap<u16, ()>> = Vec::new();
+    let (mut stack, mut vals) = (vec![AnfStep::Visit(root)], Vec::new());
     while let Some(step) = stack.pop() {
         match step {
             AnfStep::Visit(node) => push_anf_node(node, vars, &mut stack, &mut vals)?,
@@ -322,8 +334,7 @@ pub(super) fn expr_to_gf2_anf(root: &ProofExpr, vars: &[SymId]) -> Option<BTreeM
                 vals.push(anf_xor(a, &anf_one()));
             }
             AnfStep::Bin(op) => {
-                let b = vals.pop()?;
-                let a = vals.pop()?;
+                let (b, a) = (vals.pop()?, vals.pop()?);
                 vals.push(apply_anf_bin(op, a, &b)?);
             }
         }
@@ -339,21 +350,14 @@ fn push_anf_node<'a>(
 ) -> Option<()> {
     match node {
         ProofExpr::Val(ProofVal::Bool(b)) => {
-            let mut m = BTreeMap::new();
-            if *b {
-                m.insert(0, ());
-            }
-            vals.push(m);
+            vals.push(if *b { anf_one() } else { BTreeMap::new() });
         }
         ProofExpr::Var(s) => {
             let pos = vars.iter().position(|v| v == s)?;
-            let mut m = BTreeMap::new();
-            m.insert(1u16 << pos, ());
-            vals.push(m);
+            vals.push(BTreeMap::from([(1u16 << pos, ())]));
         }
         ProofExpr::Unary { op: UnOp::Not, arg } => {
-            stack.push(AnfStep::Not);
-            stack.push(AnfStep::Visit(arg));
+            stack.extend([AnfStep::Not, AnfStep::Visit(arg)]);
         }
         ProofExpr::Binary { op, lhs, rhs }
             if matches!(
@@ -361,9 +365,7 @@ fn push_anf_node<'a>(
                 BinOp::And | BinOp::Or | BinOp::Implies | BinOp::Eq | BinOp::Ne
             ) =>
         {
-            stack.push(AnfStep::Bin(*op));
-            stack.push(AnfStep::Visit(rhs));
-            stack.push(AnfStep::Visit(lhs));
+            stack.extend([AnfStep::Bin(*op), AnfStep::Visit(rhs), AnfStep::Visit(lhs)]);
         }
         _ => return None,
     }
@@ -392,9 +394,7 @@ fn apply_anf_bin(
 }
 
 fn anf_one() -> BTreeMap<u16, ()> {
-    let mut m = BTreeMap::new();
-    m.insert(0, ());
-    m
+    BTreeMap::from([(0u16, ())])
 }
 
 fn anf_xor(mut a: BTreeMap<u16, ()>, b: &BTreeMap<u16, ()>) -> BTreeMap<u16, ()> {
@@ -417,4 +417,50 @@ fn anf_mul(a: &BTreeMap<u16, ()>, b: &BTreeMap<u16, ()>) -> BTreeMap<u16, ()> {
         }
     }
     out
+}
+
+pub(super) enum CrtMerge {
+    Combined(Int, Int),
+    Contradiction,
+    TooLarge,
+}
+
+pub(super) fn combine_crt(m1: &Int, r1: &Int, m2: &Int, r2: &Int) -> CrtMerge {
+    let (g, s) = egcd_int(m1, m2);
+    let diff = r2.sub(r1);
+    let Ok(rem) = diff.rem_euclid(&g) else {
+        return CrtMerge::TooLarge;
+    };
+    if !rem.is_zero() {
+        return CrtMerge::Contradiction;
+    }
+    let (Ok(m1_g), Ok(m2_g), Ok(diff_g)) =
+        (m1.div_euclid(&g), m2.div_euclid(&g), diff.div_euclid(&g))
+    else {
+        return CrtMerge::TooLarge;
+    };
+    let lcm = m1_g.mul(m2);
+    if lcm > Int::from(1i64 << 30) {
+        return CrtMerge::TooLarge;
+    }
+    let Ok(k) = diff_g.mul(&s).rem_euclid(&m2_g) else {
+        return CrtMerge::TooLarge;
+    };
+    let Ok(r_new) = r1.add(&m1.mul(&k)).rem_euclid(&lcm) else {
+        return CrtMerge::TooLarge;
+    };
+    CrtMerge::Combined(lcm, r_new)
+}
+
+fn egcd_int(a: &Int, b: &Int) -> (Int, Int) {
+    let (mut old_r, mut r) = (a.clone(), b.clone());
+    let (mut old_s, mut s) = (Int::one(), Int::zero());
+    while !r.is_zero() {
+        let Ok(q) = old_r.div_euclid(&r) else {
+            break;
+        };
+        (old_r, r) = (r.clone(), old_r.sub(&q.mul(&r)));
+        (old_s, s) = (s.clone(), old_s.sub(&q.mul(&s)));
+    }
+    (old_r, old_s)
 }

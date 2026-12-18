@@ -423,6 +423,7 @@ pub const E_DUP_MAP_KEY: &str = "E_DUP_MAP_KEY";
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum MapLitKey {
     Int(zed_num::Int),
+    FloatBits(u64),
     Str(String),
     Bool(bool),
     Atom(SymId),
@@ -435,6 +436,16 @@ fn static_map_lit_key(inputs: &CheckInputs<'_>, mut key: ExprId) -> Option<MapLi
     }
     if let Some(n) = crate::lit::eval_const_int(inputs.ast, inputs.interner, key) {
         return Some(MapLitKey::Int(n));
+    }
+    if let Some(f) = crate::lit::eval_const_f64(inputs.ast, inputs.interner, key)
+        && !f.is_nan()
+    {
+        let bits = if f == 0.0 {
+            0.0_f64.to_bits()
+        } else {
+            f.to_bits()
+        };
+        return Some(MapLitKey::FloatBits(bits));
     }
     match inputs.ast.expr(key)? {
         Expr::String(sym) => {

@@ -15,20 +15,20 @@ use zed_hash::{FastHashMap, FastHashSet};
 use zed_num::Int;
 use zed_zir::{ValueId, ZirModule};
 
-use crate::linear::{LinearIneq, LinearTerm};
+use crate::termination::zir::BoundTimeline;
 use crate::termination_zir_arith::domain_int_bounds;
 use crate::termination_zir_ineq::FlatArg;
-use crate::termination_zir_walk::{ReturnVal, ZirCallSite, ZirMemberFacts};
+use crate::termination_zir_walk::{ReturnVal, ZirMemberFacts};
 
 /// Surviving inductive parameter/return bounds for one SCC (indexed by member).
 pub(crate) struct ResolvedSccBounds {
     pub(crate) cand_lo: Vec<BTreeMap<u32, Int>>,
     pub(crate) cand_hi: Vec<BTreeMap<u32, Int>>,
     pub(crate) cand_ret_lo: FastHashMap<u32, Int>,
+    pub(crate) timelines: Vec<BoundTimeline>,
 }
 
-/// Extracts candidate `(lo, hi)` bounds from a value's `EdgeFact` across
-/// intervals, singleton congruences, and finite sets.
+/// Extracts candidate `(lo, hi)` bounds from a value's `EdgeFact`.
 pub(crate) fn extract_edge_fact_interval(
     module: &ZirModule,
     vid: ValueId,
@@ -39,11 +39,8 @@ pub(crate) fn extract_edge_fact_interval(
     domain_int_bounds(dom)
 }
 
-/// Runs a worklist greatest-fixpoint inductive preservation check in `O(V + E)`
-/// over all candidate `EdgeFact` parameter/return bounds across the SCC,
-/// materializes verified guards in deterministic ascending parameter order on
-/// every intra-SCC call site, and flags `@preallocated` arithmetic whose
-/// relied-on parameter bounds failed inductive preservation.
+/// Runs a worklist greatest-fixpoint inductive preservation check over all
+/// candidate `EdgeFact` parameter/return bounds across the SCC (`O(N log N)`).
 pub(crate) fn resolve_inductive_bounds(facts: &mut [ZirMemberFacts]) -> ResolvedSccBounds {
     let n = facts.len();
     let mut cand_lo: Vec<BTreeMap<u32, Int>> = vec![BTreeMap::new(); n];
@@ -63,24 +60,36 @@ pub(crate) fn resolve_inductive_bounds(facts: &mut [ZirMemberFacts]) -> Resolved
         }
     }
 
+    let mut cached_tl: Vec<Option<BoundTimeline>> = (0..n).map(|_| None).collect();
     if total_calls > 0 {
-        run_inductive_gfp(facts, &mut cand_lo, &mut cand_hi, &mut cand_ret_lo);
+        run_inductive_gfp(
+            facts,
+            &mut cand_lo,
+            &mut cand_hi,
+            &mut cand_ret_lo,
+            &mut cached_tl,
+        );
     }
 
+    let mut timelines = Vec::with_capacity(n);
     for (u, f) in facts.iter_mut().enumerate() {
         for &dep_p in &f.i64_arith_param_deps {
             if !cand_lo[u].contains_key(&dep_p) || !cand_hi[u].contains_key(&dep_p) {
                 f.has_bigint_arith_alloc = true;
             }
         }
-        for site in &mut f.intra_calls {
-            materialize_site_guards(site, &cand_lo[u], &cand_hi[u]);
-        }
+        f.surviving_lo.clone_from(&cand_lo[u]);
+        f.surviving_hi.clone_from(&cand_hi[u]);
+        let tl = cached_tl[u]
+            .take()
+            .unwrap_or_else(|| BoundTimeline::build(&f.guard_tree, &cand_lo[u], &cand_hi[u]));
+        timelines.push(tl);
     }
     ResolvedSccBounds {
         cand_lo,
         cand_hi,
         cand_ret_lo,
+        timelines,
     }
 }
 
@@ -127,7 +136,9 @@ fn build_gfp_index(facts: &[ZirMemberFacts], cand_lo: &[BTreeMap<u32, Int>]) -> 
                 } => Some(*rc as usize),
                 _ => None,
             };
-            if let Some(rci) = rc.filter(|&i| i < n) {
+            if let Some(rci) = rc
+                && rci < n
+            {
                 ret_dependents[rci].push(GfpItem::RetLo(u));
             }
         }
@@ -152,6 +163,7 @@ struct GfpWork<'a> {
     cand_lo: &'a mut [BTreeMap<u32, Int>],
     cand_hi: &'a mut [BTreeMap<u32, Int>],
     cand_ret_lo: &'a mut FastHashMap<u32, Int>,
+    timelines: &'a mut [Option<BoundTimeline>],
     queue: VecDeque<GfpItem>,
     in_q: FastHashSet<GfpItem>,
 }
@@ -163,105 +175,77 @@ impl GfpWork<'_> {
         }
     }
 
-    fn push_member_deps(&mut self, u: usize) {
-        let Self {
-            idx,
-            cand_lo,
-            cand_hi,
-            cand_ret_lo,
-            queue,
-            in_q,
-        } = self;
-        let mut add = |item: GfpItem| {
-            if in_q.insert(item) {
-                queue.push_back(item);
-            }
-        };
-        if cand_ret_lo.contains_key(&(u as u32)) {
-            add(GfpItem::RetLo(u));
+    fn invalidate_and_push_deps(&mut self, u: usize) {
+        self.timelines[u] = None;
+        if self.cand_ret_lo.contains_key(&(u as u32)) && self.in_q.insert(GfpItem::RetLo(u)) {
+            self.queue.push_back(GfpItem::RetLo(u));
         }
-        for &callee in &idx.member_dependents[u] {
-            for &p in cand_lo[callee].keys() {
-                add(GfpItem::Lo(callee, p));
+        for &callee in &self.idx.member_dependents[u] {
+            for &p in self.cand_lo[callee].keys() {
+                if self.in_q.insert(GfpItem::Lo(callee, p)) {
+                    self.queue.push_back(GfpItem::Lo(callee, p));
+                }
             }
-            for &p in cand_hi[callee].keys() {
-                add(GfpItem::Hi(callee, p));
+            for &p in self.cand_hi[callee].keys() {
+                if self.in_q.insert(GfpItem::Hi(callee, p)) {
+                    self.queue.push_back(GfpItem::Hi(callee, p));
+                }
             }
         }
     }
-}
 
-fn run_inductive_gfp(
-    facts: &[ZirMemberFacts],
-    cand_lo: &mut [BTreeMap<u32, Int>],
-    cand_hi: &mut [BTreeMap<u32, Int>],
-    cand_ret_lo: &mut FastHashMap<u32, Int>,
-) {
-    let idx = build_gfp_index(facts, cand_lo);
-    let mut w = GfpWork {
-        idx,
-        cand_lo,
-        cand_hi,
-        cand_ret_lo,
-        queue: VecDeque::new(),
-        in_q: FastHashSet::default(),
-    };
-    for u in 0..facts.len() {
-        for &p in w.cand_lo[u].keys() {
-            if w.in_q.insert(GfpItem::Lo(u, p)) {
-                w.queue.push_back(GfpItem::Lo(u, p));
-            }
-        }
-        for &p in w.cand_hi[u].keys() {
-            if w.in_q.insert(GfpItem::Hi(u, p)) {
-                w.queue.push_back(GfpItem::Hi(u, p));
-            }
-        }
-        if w.cand_ret_lo.contains_key(&(u as u32)) {
-            w.push(GfpItem::RetLo(u));
-        }
-    }
-    while let Some(item) = w.queue.pop_front() {
-        w.in_q.remove(&item);
+    fn step_item(&mut self, facts: &[ZirMemberFacts], item: GfpItem) {
         match item {
             GfpItem::Lo(v, p) => {
-                if w.cand_lo[v].get(&p).is_some_and(|req| {
+                let drop_it = self.cand_lo[v].get(&p).cloned().is_some_and(|req| {
                     !all_calls_preserve_lo(
                         facts,
-                        &w.idx.incoming[v],
+                        &self.idx.incoming[v],
                         p,
-                        req,
-                        w.cand_lo,
-                        w.cand_hi,
-                        w.cand_ret_lo,
+                        &req,
+                        self.cand_lo,
+                        self.cand_hi,
+                        self.cand_ret_lo,
+                        self.timelines,
                     )
-                }) {
-                    w.cand_lo[v].remove(&p);
-                    w.push_member_deps(v);
+                });
+                if drop_it {
+                    self.cand_lo[v].remove(&p);
+                    self.invalidate_and_push_deps(v);
                 }
             }
             GfpItem::Hi(v, p) => {
-                if w.cand_hi[v].get(&p).is_some_and(|req| {
-                    !all_calls_preserve_hi(facts, &w.idx.incoming[v], p, req, w.cand_lo, w.cand_hi)
-                }) {
-                    w.cand_hi[v].remove(&p);
-                    w.push_member_deps(v);
+                let drop_it = self.cand_hi[v].get(&p).cloned().is_some_and(|req| {
+                    !all_calls_preserve_hi(
+                        facts,
+                        &self.idx.incoming[v],
+                        p,
+                        &req,
+                        self.cand_lo,
+                        self.cand_hi,
+                        self.timelines,
+                    )
+                });
+                if drop_it {
+                    self.cand_hi[v].remove(&p);
+                    self.invalidate_and_push_deps(v);
                 }
             }
             GfpItem::RetLo(u) => {
-                if w.cand_ret_lo.get(&(u as u32)).is_some_and(|req| {
-                    !all_returns_preserve_lo(
-                        &facts[u],
-                        req,
-                        &w.cand_lo[u],
-                        &w.cand_hi[u],
-                        w.cand_ret_lo,
-                    )
-                }) {
-                    w.cand_ret_lo.remove(&(u as u32));
-                    for &dep in &w.idx.ret_dependents[u] {
-                        if w.in_q.insert(dep) {
-                            w.queue.push_back(dep);
+                let drop_it = self
+                    .cand_ret_lo
+                    .get(&(u as u32))
+                    .cloned()
+                    .is_some_and(|req| {
+                        let tl =
+                            ensure_timeline(u, facts, self.cand_lo, self.cand_hi, self.timelines);
+                        !all_returns_preserve_lo(&facts[u], &req, tl, self.cand_ret_lo)
+                    });
+                if drop_it {
+                    self.cand_ret_lo.remove(&(u as u32));
+                    for &dep in &self.idx.ret_dependents[u] {
+                        if self.in_q.insert(dep) {
+                            self.queue.push_back(dep);
                         }
                     }
                 }
@@ -270,6 +254,57 @@ fn run_inductive_gfp(
     }
 }
 
+fn ensure_timeline<'a>(
+    u: usize,
+    facts: &[ZirMemberFacts],
+    cand_lo: &[BTreeMap<u32, Int>],
+    cand_hi: &[BTreeMap<u32, Int>],
+    timelines: &'a mut [Option<BoundTimeline>],
+) -> &'a BoundTimeline {
+    timelines[u]
+        .get_or_insert_with(|| BoundTimeline::build(&facts[u].guard_tree, &cand_lo[u], &cand_hi[u]))
+}
+
+fn run_inductive_gfp(
+    facts: &[ZirMemberFacts],
+    cand_lo: &mut [BTreeMap<u32, Int>],
+    cand_hi: &mut [BTreeMap<u32, Int>],
+    cand_ret_lo: &mut FastHashMap<u32, Int>,
+    timelines: &mut [Option<BoundTimeline>],
+) {
+    let idx = build_gfp_index(facts, cand_lo);
+    let mut w = GfpWork {
+        idx,
+        cand_lo,
+        cand_hi,
+        cand_ret_lo,
+        timelines,
+        queue: VecDeque::new(),
+        in_q: FastHashSet::default(),
+    };
+    for u in 0..facts.len() {
+        let lo_keys: Vec<u32> = w.cand_lo[u].keys().copied().collect();
+        for p in lo_keys {
+            w.push(GfpItem::Lo(u, p));
+        }
+        let hi_keys: Vec<u32> = w.cand_hi[u].keys().copied().collect();
+        for p in hi_keys {
+            w.push(GfpItem::Hi(u, p));
+        }
+        if w.cand_ret_lo.contains_key(&(u as u32)) {
+            w.push(GfpItem::RetLo(u));
+        }
+    }
+    while let Some(item) = w.queue.pop_front() {
+        w.in_q.remove(&item);
+        w.step_item(facts, item);
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "GFP preservation check threads SCC facts, incoming edges, candidate bounds, and timeline cache"
+)]
 fn all_calls_preserve_lo(
     facts: &[ZirMemberFacts],
     incoming: &[(usize, usize)],
@@ -278,22 +313,15 @@ fn all_calls_preserve_lo(
     cand_lo: &[BTreeMap<u32, Int>],
     cand_hi: &[BTreeMap<u32, Int>],
     cand_ret_lo: &FastHashMap<u32, Int>,
+    timelines: &mut [Option<BoundTimeline>],
 ) -> bool {
     for &(u, si) in incoming {
         let site = &facts[u].intra_calls[si];
-        let (lbs, ubs) = caller_param_bounds(
-            &site.explicit_guards,
-            &site.raw_neq_guards,
-            &cand_lo[u],
-            &cand_hi[u],
-        );
         let Some(Some(arg)) = site.args.get(dst_p as usize) else {
             return false;
         };
-        let Some(arg_lo) = eval_arg_lb(arg, &lbs, &ubs, cand_ret_lo) else {
-            return false;
-        };
-        if arg_lo < *req_lo {
+        let tl = ensure_timeline(u, facts, cand_lo, cand_hi, timelines);
+        if !eval_arg_lb(arg, site.guard_ctx, tl, cand_ret_lo).is_some_and(|lo| lo >= *req_lo) {
             return false;
         }
     }
@@ -307,22 +335,15 @@ fn all_calls_preserve_hi(
     req_hi: &Int,
     cand_lo: &[BTreeMap<u32, Int>],
     cand_hi: &[BTreeMap<u32, Int>],
+    timelines: &mut [Option<BoundTimeline>],
 ) -> bool {
     for &(u, si) in incoming {
         let site = &facts[u].intra_calls[si];
-        let (lbs, ubs) = caller_param_bounds(
-            &site.explicit_guards,
-            &site.raw_neq_guards,
-            &cand_lo[u],
-            &cand_hi[u],
-        );
         let Some(Some(arg)) = site.args.get(dst_p as usize) else {
             return false;
         };
-        let Some(arg_hi) = eval_arg_ub(arg, &lbs, &ubs) else {
-            return false;
-        };
-        if arg_hi > *req_hi {
+        let tl = ensure_timeline(u, facts, cand_lo, cand_hi, timelines);
+        if !eval_arg_ub(arg, site.guard_ctx, tl).is_some_and(|hi| hi <= *req_hi) {
             return false;
         }
     }
@@ -332,8 +353,7 @@ fn all_calls_preserve_hi(
 fn all_returns_preserve_lo(
     f: &ZirMemberFacts,
     req_lo: &Int,
-    member_lo: &BTreeMap<u32, Int>,
-    member_hi: &BTreeMap<u32, Int>,
+    tl: &BoundTimeline,
     cand_ret_lo: &FastHashMap<u32, Int>,
 ) -> bool {
     if f.return_vals.is_empty() {
@@ -347,136 +367,12 @@ fn all_returns_preserve_lo(
                     return false;
                 }
             }
-            ReturnVal::Expr {
-                arg,
-                explicit_guards,
-                raw_neq_guards,
-            } => {
-                let (lbs, ubs) =
-                    caller_param_bounds(explicit_guards, raw_neq_guards, member_lo, member_hi);
-                let Some(val_lo) = eval_arg_lb(arg, &lbs, &ubs, cand_ret_lo) else {
-                    return false;
-                };
-                if val_lo < *req_lo {
+            ReturnVal::Expr { arg, guard_ctx } => {
+                if !eval_arg_lb(arg, *guard_ctx, tl, cand_ret_lo).is_some_and(|lo| lo >= *req_lo) {
                     return false;
                 }
             }
         }
     }
     true
-}
-
-pub(super) fn caller_param_bounds(
-    explicit_guards: &[LinearIneq],
-    raw_neq_guards: &[(u32, Int)],
-    member_lo: &BTreeMap<u32, Int>,
-    member_hi: &BTreeMap<u32, Int>,
-) -> (FastHashMap<u32, Int>, FastHashMap<u32, Int>) {
-    let mut lbs: FastHashMap<u32, Int> = FastHashMap::default();
-    let mut ubs: FastHashMap<u32, Int> = FastHashMap::default();
-    for (&p, lo) in member_lo {
-        lbs.insert(p, lo.clone());
-    }
-    for (&p, hi) in member_hi {
-        ubs.insert(p, hi.clone());
-    }
-    for g in explicit_guards {
-        if let [t] = g.terms.as_slice() {
-            if t.coeff == Int::from(-1) {
-                tighten_lb(&mut lbs, t.var, g.bound.neg());
-            } else if t.coeff == Int::one() {
-                tighten_ub(&mut ubs, t.var, g.bound.clone());
-            }
-        }
-    }
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for (var, target) in raw_neq_guards {
-            if lbs.get(var) == Some(target) {
-                tighten_lb(&mut lbs, *var, target.add(&Int::one()));
-                changed = true;
-            }
-            if ubs.get(var) == Some(target) {
-                tighten_ub(&mut ubs, *var, target.sub(&Int::one()));
-                changed = true;
-            }
-        }
-    }
-    (lbs, ubs)
-}
-
-fn tighten_lb(lbs: &mut FastHashMap<u32, Int>, var: u32, cand: Int) {
-    lbs.entry(var)
-        .and_modify(|cur| {
-            if cand > *cur {
-                *cur = cand.clone();
-            }
-        })
-        .or_insert(cand);
-}
-
-fn tighten_ub(ubs: &mut FastHashMap<u32, Int>, var: u32, cand: Int) {
-    ubs.entry(var)
-        .and_modify(|cur| {
-            if cand < *cur {
-                *cur = cand.clone();
-            }
-        })
-        .or_insert(cand);
-}
-
-fn materialize_site_guards(
-    site: &mut ZirCallSite,
-    member_lo: &BTreeMap<u32, Int>,
-    member_hi: &BTreeMap<u32, Int>,
-) {
-    let mut guards = site.explicit_guards.clone();
-    let (lbs, ubs) = caller_param_bounds(
-        &site.explicit_guards,
-        &site.raw_neq_guards,
-        member_lo,
-        member_hi,
-    );
-    for (&p, lo) in member_lo {
-        guards.push(LinearIneq {
-            terms: vec![LinearTerm {
-                var: p,
-                coeff: Int::from(-1),
-            }],
-            bound: lo.neg(),
-        });
-    }
-    for (&p, hi) in member_hi {
-        guards.push(LinearIneq {
-            terms: vec![LinearTerm {
-                var: p,
-                coeff: Int::one(),
-            }],
-            bound: hi.clone(),
-        });
-    }
-    for (var, target) in &site.raw_neq_guards {
-        let lb = target.add(&Int::one());
-        if member_lo.get(var) == Some(target) && lbs.get(var).is_some_and(|cur| *cur >= lb) {
-            guards.push(LinearIneq {
-                terms: vec![LinearTerm {
-                    var: *var,
-                    coeff: Int::from(-1),
-                }],
-                bound: lb.neg(),
-            });
-        }
-        let ub = target.sub(&Int::one());
-        if member_hi.get(var) == Some(target) && ubs.get(var).is_some_and(|cur| *cur <= ub) {
-            guards.push(LinearIneq {
-                terms: vec![LinearTerm {
-                    var: *var,
-                    coeff: Int::one(),
-                }],
-                bound: ub,
-            });
-        }
-    }
-    site.guards = guards;
 }

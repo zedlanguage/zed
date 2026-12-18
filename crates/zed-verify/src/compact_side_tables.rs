@@ -24,10 +24,14 @@ pub(crate) fn remap_dag_schedule_plan(
     node_map: &[Option<NodeId>],
     out: &mut ZirModule,
 ) -> u32 {
-    let map_r = |r: RegionId| region_map[r.index()].unwrap_or(r);
+    let map_r = |r: RegionId| region_map.get(r.index()).copied().flatten().unwrap_or(r);
     let new_idx = u32::try_from(out.dag_schedules.len()).unwrap_or(u32::MAX);
     if let Some(plan) = module.dag_schedule_plan(schedule_idx) {
-        let new_nid = node_map[old_nid.index()].unwrap_or(old_nid);
+        let new_nid = node_map
+            .get(old_nid.index())
+            .copied()
+            .flatten()
+            .unwrap_or(old_nid);
         let new_chunks = plan
             .chunks
             .iter()
@@ -130,22 +134,23 @@ fn preserve_ddg_ranks(
     collect_node_constraints(out, &mut by_val, &mut dependents, &mut queue);
 
     while let Some(dropped) = queue.pop() {
-        for &dep in &dependents[dropped.index()] {
-            if by_val[dep.index()].take().is_some() {
-                queue.push(dep);
-            }
+        let Some(deps) = dependents.get(dropped.index()) else {
+            continue;
+        };
+        for &dep in deps {
+            drop_val(dep, &mut by_val, &mut queue);
         }
     }
 
     for (v, _) in order {
-        if let Some(rank) = by_val[v.index()] {
+        if let Some(rank) = by_val.get(v.index()).copied().flatten() {
             out.ddg_ranks.push(rank);
         }
     }
 }
 
 fn drop_val(v: ValueId, by_val: &mut [Option<ValueDdgRank>], queue: &mut Vec<ValueId>) {
-    if by_val[v.index()].take().is_some() {
+    if by_val.get_mut(v.index()).and_then(Option::take).is_some() {
         queue.push(v);
     }
 }
@@ -157,13 +162,16 @@ fn require_precedes(
     dependents: &mut [Vec<ValueId>],
     queue: &mut Vec<ValueId>,
 ) {
-    let Some(sr) = by_val[succ.index()] else {
+    let Some(sr) = by_val.get(succ.index()).copied().flatten() else {
         return;
     };
-    let ok =
-        by_val[pred.index()].is_some_and(|pr| pr.version_rank.strictly_precedes(sr.version_rank));
-    if ok {
-        dependents[pred.index()].push(succ);
+    let ok = by_val
+        .get(pred.index())
+        .copied()
+        .flatten()
+        .is_some_and(|pr| pr.version_rank.strictly_precedes(sr.version_rank));
+    if ok && let Some(deps) = dependents.get_mut(pred.index()) {
+        deps.push(succ);
     } else {
         drop_val(succ, by_val, queue);
     }
@@ -179,15 +187,21 @@ fn collect_source_constraints(
         let Some(src) = entry.source else {
             continue;
         };
-        let ok = by_val[src.index()].is_some_and(|sr| {
-            let epoch_ok = match entry.edge_rank {
-                DdgEdgeRank::Tier2VersionedRead { ver_epoch } => sr.version_rank.epoch == ver_epoch,
-                _ => true,
-            };
-            epoch_ok && sr.version_rank.strictly_precedes(entry.version_rank)
-        });
-        if ok {
-            dependents[src.index()].push(v);
+        let ok = by_val
+            .get(src.index())
+            .copied()
+            .flatten()
+            .is_some_and(|sr| {
+                let epoch_ok = match entry.edge_rank {
+                    DdgEdgeRank::Tier2VersionedRead { ver_epoch } => {
+                        sr.version_rank.epoch == ver_epoch
+                    }
+                    _ => true,
+                };
+                epoch_ok && sr.version_rank.strictly_precedes(entry.version_rank)
+            });
+        if ok && let Some(deps) = dependents.get_mut(src.index()) {
+            deps.push(v);
         } else {
             drop_val(v, by_val, queue);
         }
@@ -203,7 +217,10 @@ fn collect_node_constraints(
     for (nid, node) in out.nodes.iter_enumerated() {
         collect_child_param_edges(out, nid, node.kind, by_val, dependents, queue);
         let outputs = out.node_outputs(nid).unwrap_or(&[]);
-        if !outputs.iter().any(|&o| by_val[o.index()].is_some()) {
+        if !outputs
+            .iter()
+            .any(|&o| by_val.get(o.index()).copied().flatten().is_some())
+        {
             continue;
         }
         for &inp in out.node_inputs(nid).unwrap_or(&[]) {

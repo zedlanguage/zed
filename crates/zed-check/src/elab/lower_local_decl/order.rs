@@ -32,6 +32,7 @@ struct BlockLocalFn {
     body: ExprId,
     span: Span,
     item_idx: usize,
+    is_method: bool,
 }
 
 enum ZirBlockItem {
@@ -59,6 +60,9 @@ pub(crate) fn pre_register_zir_block_at_entry(
     let (base, items, fns, pending_binds) = collect_zir_block_items(ctx, work);
     let (capturing, fn_edges, fn_bind_deps) = analyze_zir_block_captures(ctx, &fns, &pending_binds);
     for (i, f) in fns.iter().enumerate() {
+        if f.is_method {
+            ctx.local_method_defs.insert(f.def_id);
+        }
         if capturing[i] {
             ctx.local_fn_params.insert(f.def_id, f.params.clone());
         } else {
@@ -144,9 +148,14 @@ fn push_zir_decl(
 ) {
     let span = ctx.ast.decl_span(decl_id).unwrap_or_else(Span::synthetic);
     match ctx.ast.decl(decl_id) {
-        Some(Decl::Function {
-            name, params, body, ..
-        }) if ctx
+        Some(
+            decl @ (Decl::Function {
+                name, params, body, ..
+            }
+            | Decl::Method {
+                name, params, body, ..
+            }),
+        ) if ctx
             .resolved
             .decl_def(decl_id)
             .is_some_and(|d| !ctx.func_meta.contains_key(&d)) =>
@@ -161,6 +170,7 @@ fn push_zir_decl(
                     body: *body,
                     span,
                     item_idx,
+                    is_method: matches!(decl, Decl::Method { .. }),
                 });
                 items.push(ZirBlockItem::LocalFn { fn_idx, stmt_id });
             }
@@ -254,7 +264,7 @@ fn collect_zir_fn_captures(
             binder_defs: &ctx.binder_defs,
             outer_locals: &ctx.def_values,
             outer_scope_syms: &ctx.scope_syms,
-            has_this: ctx.this_val.is_some(),
+            has_this: !f.is_method && ctx.this_val.is_some(),
         };
         let caps = compute_lambda_captures_typed(
             &cap_inputs,
@@ -263,7 +273,7 @@ fn collect_zir_fn_captures(
             f.body,
             &mut ctx.capture_scratch,
         );
-        if caps.captures_this {
+        if f.is_method || caps.captures_this {
             capturing[i] = true;
         }
         for d in caps.free_defs {

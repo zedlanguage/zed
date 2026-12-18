@@ -327,7 +327,7 @@ fn zed_types_slice03_opt_scaling_suite() {
                 conj_maps.push(arena.map(dom, arena.int_ty));
             }
             let inter_maps = arena.inter(conj_maps);
-            let tight_dom = arena.int_interval(Interval::from_i64(0, (n as i64) * 2));
+            let tight_dom = arena.int_interval(Interval::from_i64(-1, (n as i64) * 2));
             let target = arena.map(tight_dom, arena.int_ty);
             (arena, inter_maps, target)
         },
@@ -382,7 +382,19 @@ fn zed_types_slice03_opt_scaling_suite() {
     assert_scaling(&unreach_rep);
 
     eprintln!(
-        "ZED-TYPES OPT SCALING SUMMARY:\n  empty_tuple_deferred_factor_sort:      work={:.2}x ({:?}) bytes={:.2}x\n  dnf_balanced_n_way_inter:              work={:.2}x ({:?}) bytes={:.2}x\n  int_set_indexed_p_vs_n_congruence:     work={:.2}x ({:?}) bytes={:.2}x\n  union_tracker_rat_lit_arms:            work={:.2}x ({:?}) bytes={:.2}x\n  print_deep_nested_union_chain:         work={:.2}x ({:?}) bytes={:.2}x\n  atoms_repeated_calls_large_arena:      work={:.2}x ({:?}) bytes={:.2}x\n  int_set_partial_congruence_sweep_line: work={:.2}x ({:?}) bytes={:.2}x\n  dnf_scalar_congruence_interval_sweep:  work={:.2}x ({:?}) bytes={:.2}x\n  empty_map_multi_morphism_conj_sub:     work={:.2}x ({:?}) bytes={:.2}x\n  match_tracker_many_unreachable_arms:   work={:.2}x ({:?}) bytes={:.2}x",
+        concat!(
+            "ZED-TYPES OPT SCALING SUMMARY:\n",
+            "  empty_tuple_deferred_factor_sort:      work={:.2}x ({:?}) bytes={:.2}x\n",
+            "  dnf_balanced_n_way_inter:              work={:.2}x ({:?}) bytes={:.2}x\n",
+            "  int_set_indexed_p_vs_n_congruence:     work={:.2}x ({:?}) bytes={:.2}x\n",
+            "  union_tracker_rat_lit_arms:            work={:.2}x ({:?}) bytes={:.2}x\n",
+            "  print_deep_nested_union_chain:         work={:.2}x ({:?}) bytes={:.2}x\n",
+            "  atoms_repeated_calls_large_arena:      work={:.2}x ({:?}) bytes={:.2}x\n",
+            "  int_set_partial_congruence_sweep_line: work={:.2}x ({:?}) bytes={:.2}x\n",
+            "  dnf_scalar_congruence_interval_sweep:  work={:.2}x ({:?}) bytes={:.2}x\n",
+            "  empty_map_multi_morphism_conj_sub:     work={:.2}x ({:?}) bytes={:.2}x\n",
+            "  match_tracker_many_unreachable_arms:   work={:.2}x ({:?}) bytes={:.2}x",
+        ),
         tuple_rep.work_ratio,
         tuple_rep.metric,
         tuple_rep.bytes_ratio.unwrap_or(0.0),

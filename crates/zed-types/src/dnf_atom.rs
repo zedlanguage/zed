@@ -52,6 +52,13 @@ impl Drop for PayloadExpr {
 
 impl PartialEq for PayloadExpr {
     fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Empty, Self::Empty) | (Self::Any, Self::Any) => return true,
+            (Self::Pos(x), Self::Pos(y)) => return x == y,
+            (Self::Empty | Self::Any | Self::Pos(_), _)
+            | (_, Self::Empty | Self::Any | Self::Pos(_)) => return false,
+            _ => {}
+        }
         let mut stack = vec![(self, other)];
         while let Some((a, b)) = stack.pop() {
             match (a, b) {
@@ -72,6 +79,12 @@ impl PartialEq for PayloadExpr {
 
 impl Clone for PayloadExpr {
     fn clone(&self) -> Self {
+        match self {
+            Self::Empty => return Self::Empty,
+            Self::Any => return Self::Any,
+            Self::Pos(id) => return Self::Pos(*id),
+            _ => {}
+        }
         enum Step<'a> {
             Enter(&'a PayloadExpr),
             FinishNot,

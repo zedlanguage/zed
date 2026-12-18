@@ -162,19 +162,49 @@ impl Dnf {
         acc
     }
 
-    /// Componentwise union `self | other`.
+    /// Componentwise union `self | other` without intermediate vector allocation.
     #[must_use]
     pub fn union(self, other: Self) -> Self {
-        Self::union_many([self, other])
+        Self {
+            unit: self.unit || other.unit,
+            bool_bits: self.bool_bits | other.bool_bits,
+            int: self.int.union(other.int),
+            rat: self.rat || other.rat,
+            f16: self.f16.union(other.f16),
+            bf16: self.bf16.union(other.bf16),
+            f32: self.f32.union(other.f32),
+            f64: self.f64.union(other.f64),
+            str_ty: self.str_ty || other.str_ty,
+            bytes_ty: self.bytes_ty || other.bytes_ty,
+            atoms: self.atoms.union(other.atoms),
+            tuples: self.tuples.union(other.tuples),
+            fns: self.fns.union(other.fns),
+            arrays: self.arrays.union(other.arrays),
+            sets: self.sets.union(other.sets),
+            maps: self.maps.union(other.maps),
+            structs: self.structs.union(other.structs),
+            ranges: self.ranges.union(other.ranges),
+        }
     }
 
     /// Balanced pairwise intersection of an iterator of [`Dnf`] values so
     /// `n`-way compound intersections copy `O(n log n)` literals instead of `O(n^2)`.
     pub fn inter_many(items: impl IntoIterator<Item = Self>) -> Result<Self, TypeRefusal> {
-        let mut layer: Vec<Self> = items.into_iter().collect();
-        if layer.is_empty() {
+        let mut iter = items.into_iter();
+        let Some(first) = iter.next() else {
             return Ok(Self::full());
-        }
+        };
+        let Some(second) = iter.next() else {
+            return Ok(first);
+        };
+        let Some(third) = iter.next() else {
+            return first.inter(second);
+        };
+        let mut layer: Vec<Self> = Vec::with_capacity(iter.size_hint().0 + 3);
+        layer.push(first);
+        layer.push(second);
+        layer.push(third);
+        layer.extend(iter);
         while layer.len() > 1 {
             let mut next = Vec::with_capacity(layer.len().div_ceil(2));
             let mut iter = layer.into_iter();

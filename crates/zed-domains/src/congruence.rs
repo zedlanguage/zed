@@ -122,8 +122,17 @@ impl Congruence {
             return self.clone();
         }
         let g12 = gcd(&self.modulus, &other.modulus);
+        if g12 == Int::one() {
+            return Self::top();
+        }
+        if self.residue == other.residue {
+            return Self::new(g12, self.residue.clone());
+        }
         let diff = self.residue.sub(&other.residue).abs();
         let m = gcd(&g12, &diff);
+        if m == Int::one() {
+            return Self::top();
+        }
         Self::new(m, self.residue.clone())
     }
 

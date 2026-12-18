@@ -86,7 +86,7 @@ impl<'a> SolverState<'a> {
     fn all_vars_int(&self, row: &LinearIneq) -> bool {
         row.terms
             .iter()
-            .all(|t| self.problem.domains[t.var as usize] == VarDomain::Int)
+            .all(|t| self.problem.domains.get(t.var as usize) == Some(&VarDomain::Int))
     }
 
     /// Normalizes `row` via Gomory–Chvátal GCD tightening when all variables are
@@ -179,7 +179,7 @@ impl<'a> SolverState<'a> {
         if let Some(goal) = &self.problem.goal {
             check_row(goal, var_count).map_err(|defect| FarkasError::MalformedGoal { defect })?;
             for t in &goal.terms {
-                if self.problem.domains[t.var as usize] != VarDomain::Int {
+                if self.problem.domains.get(t.var as usize) != Some(&VarDomain::Int) {
                     return Err(OmegaRefusal::NonIntegerGoal { var: t.var });
                 }
             }
@@ -211,13 +211,11 @@ impl<'a> SolverState<'a> {
 
         let pos: Vec<usize> = self.pos_rows[v]
             .iter()
-            .copied()
-            .filter(|&r| self.rows[r].alive)
+            .filter_map(|&r| self.rows[r].alive.then_some(r))
             .collect();
         let neg: Vec<usize> = self.neg_rows[v]
             .iter()
-            .copied()
-            .filter(|&r| self.rows[r].alive)
+            .filter_map(|&r| self.rows[r].alive.then_some(r))
             .collect();
 
         for &u_idx in &pos {
@@ -325,11 +323,14 @@ pub(crate) fn prune_farkas_cert(steps: &[FarkasStep], root_step: u32) -> FarkasC
     let mut keep = vec![false; steps.len()];
     let mut stack = vec![root_step as usize];
     while let Some(idx) = stack.pop() {
-        if keep[idx] {
+        let Some(slot) = keep.get_mut(idx) else {
+            continue;
+        };
+        if *slot {
             continue;
         }
-        keep[idx] = true;
-        if let FarkasStep::Combine(c) = &steps[idx] {
+        *slot = true;
+        if let Some(FarkasStep::Combine(c)) = steps.get(idx) {
             stack.push(c.r1 as usize);
             stack.push(c.r2 as usize);
         }
@@ -346,9 +347,9 @@ pub(crate) fn prune_farkas_cert(steps: &[FarkasStep], root_step: u32) -> FarkasC
             FarkasStep::NegatedGoal => FarkasStep::NegatedGoal,
             FarkasStep::Combine(c) => FarkasStep::Combine(Combine {
                 w1: c.w1.clone(),
-                r1: remap[c.r1 as usize],
+                r1: remap.get(c.r1 as usize).copied().unwrap_or(0),
                 w2: c.w2.clone(),
-                r2: remap[c.r2 as usize],
+                r2: remap.get(c.r2 as usize).copied().unwrap_or(0),
                 divisor: c.divisor.clone(),
             }),
         };

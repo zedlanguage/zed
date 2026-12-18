@@ -1,6 +1,8 @@
 //! Strictly iterative RVSDG ZIR fact extractor for ZIR-bound termination
 //! verification (`design/05-02 §4.1–§4.4`).
 
+use std::collections::BTreeMap;
+
 use zed_hash::{FastHashMap, FastHashSet};
 use zed_num::Int;
 use zed_zir::{
@@ -9,6 +11,7 @@ use zed_zir::{
 };
 
 use crate::linear::LinearIneq;
+use crate::termination::zir::GuardTree;
 use crate::termination_zir_arith::{
     I64Bound, eval_exact_i64_arith, is_exact_arith_op, is_non_alloc_scalar_arith,
     param_edge_fact_i64_bound, prim_allocates_heap,
@@ -23,30 +26,26 @@ use crate::termination_zir_theta::{ZirThetaInfo, extract_theta_info};
 pub(crate) struct ZirCallSite {
     pub(crate) callee: u32,
     pub(crate) is_tail_call: bool,
-    pub(crate) explicit_guards: Vec<LinearIneq>,
-    pub(crate) raw_neq_guards: Vec<(u32, Int)>,
-    pub(crate) guards: Vec<LinearIneq>,
+    pub(crate) guard_ctx: u32,
     pub(crate) args: Vec<Option<FlatArg>>,
 }
 
 pub(crate) enum ReturnVal {
     IntraCall(u32),
-    Expr {
-        arg: FlatArg,
-        explicit_guards: Vec<LinearIneq>,
-        raw_neq_guards: Vec<(u32, Int)>,
-    },
+    Expr { arg: FlatArg, guard_ctx: u32 },
     Unknown,
 }
 
 pub(crate) struct ZirExtCallSite {
     pub(crate) callee: FuncId,
-    pub(crate) explicit_guards: Vec<LinearIneq>,
-    pub(crate) raw_neq_guards: Vec<(u32, Int)>,
+    pub(crate) guard_ctx: u32,
     pub(crate) args: Vec<Option<FlatArg>>,
 }
 
 pub(crate) struct ZirMemberFacts {
+    pub(crate) guard_tree: GuardTree,
+    pub(crate) surviving_lo: BTreeMap<u32, Int>,
+    pub(crate) surviving_hi: BTreeMap<u32, Int>,
     pub(crate) intra_calls: Vec<ZirCallSite>,
     pub(crate) ext_callees: FastHashSet<FuncId>,
     pub(crate) ext_calls: Vec<ZirExtCallSite>,
@@ -70,11 +69,11 @@ type BranchGuards = (
     Option<(u32, Int)>,
 );
 
+#[derive(Clone, Copy)]
 struct RegionFrame {
     region: RegionId,
     in_tail: bool,
-    guards: Vec<LinearIneq>,
-    neq_guards: Vec<(u32, Int)>,
+    guard_ctx: u32,
 }
 
 struct ZirWalkState<'a> {
@@ -101,6 +100,9 @@ pub(crate) fn extract_member_facts(
         int_bounds: FastHashMap::default(),
         gamma_outputs: FastHashSet::default(),
         facts: ZirMemberFacts {
+            guard_tree: GuardTree::default(),
+            surviving_lo: BTreeMap::new(),
+            surviving_hi: BTreeMap::new(),
             intra_calls: Vec::new(),
             ext_callees: FastHashSet::default(),
             ext_calls: Vec::new(),
@@ -139,22 +141,17 @@ pub(crate) fn extract_member_facts(
             state.facts.ret_cand_lo = extract_edge_fact_interval(module, res_vid).0;
         }
     }
-    state.work.push(RegionFrame {
-        region: body,
-        in_tail: true,
-        guards: Vec::new(),
-        neq_guards: Vec::new(),
-    });
+    state.push_region(body, true, 0);
     while let Some(frame) = state.work.pop() {
         if let Some(reg) = module.regions.get(frame.region) {
             let tail_val = (frame.in_tail && reg.results.len() == 1).then(|| reg.results[0]);
             for &nid in &reg.nodes {
-                state.visit_node(nid, tail_val, &frame.guards, &frame.neq_guards);
+                state.visit_node(nid, tail_val, frame.guard_ctx);
             }
             if let Some(tv) = tail_val
                 && !state.gamma_outputs.contains(&tv)
             {
-                state.record_tail_return(tv, &frame.guards, &frame.neq_guards);
+                state.record_tail_return(tv, frame.guard_ctx);
             }
         }
     }
@@ -162,13 +159,7 @@ pub(crate) fn extract_member_facts(
 }
 
 impl ZirWalkState<'_> {
-    fn visit_node(
-        &mut self,
-        nid: NodeId,
-        tail_val: Option<ValueId>,
-        guards: &[LinearIneq],
-        neq_guards: &[(u32, Int)],
-    ) {
+    fn visit_node(&mut self, nid: NodeId, tail_val: Option<ValueId>, guard_ctx: u32) {
         let Some(node) = self.module.nodes.get(nid) else {
             return;
         };
@@ -196,34 +187,34 @@ impl ZirWalkState<'_> {
             NodeKind::Prim(op) => self.record_prim(op, inputs, outputs),
             NodeKind::Lambda { body, .. } => {
                 self.facts.has_heap_alloc = true;
-                self.push_region(body, false, guards, neq_guards);
+                self.push_region(body, false, guard_ctx);
             }
             NodeKind::Apply { target } => {
-                self.record_apply(target, inputs, outputs, tail_val, guards, neq_guards);
+                self.record_apply(target, inputs, outputs, tail_val, guard_ctx);
             }
             NodeKind::Gamma { branches } => {
                 for &out in outputs {
                     self.gamma_outputs.insert(out);
                 }
-                self.schedule_gamma(branches, inputs, outputs, tail_val, guards, neq_guards);
+                self.schedule_gamma(branches, inputs, outputs, tail_val, guard_ctx);
             }
             NodeKind::Theta { body } => {
                 self.facts
                     .thetas
                     .push(extract_theta_info(self.module, body));
-                self.push_region(body, false, guards, neq_guards);
+                self.push_region(body, false, guard_ctx);
             }
             NodeKind::ElseHandle {
                 body,
                 arms,
                 default_arm,
             } => {
-                self.push_region(body, false, guards, neq_guards);
+                self.push_region(body, false, guard_ctx);
                 for arm in self.module.else_arms(arms).unwrap_or(&[]) {
-                    self.push_region(arm.handler, false, guards, neq_guards);
+                    self.push_region(arm.handler, false, guard_ctx);
                 }
                 if let Some(def_r) = default_arm {
-                    self.push_region(def_r, false, guards, neq_guards);
+                    self.push_region(def_r, false, guard_ctx);
                 }
             }
             NodeKind::ParBool { branches, .. }
@@ -232,19 +223,14 @@ impl ZirWalkState<'_> {
                 chunks: branches, ..
             } => {
                 for &br in self.module.gamma_branches(branches).unwrap_or(&[]) {
-                    self.push_region(br, false, guards, neq_guards);
+                    self.push_region(br, false, guard_ctx);
                 }
             }
             NodeKind::PortCall { .. } | NodeKind::Return => {}
         }
     }
 
-    fn record_tail_return(
-        &mut self,
-        tv: ValueId,
-        guards: &[LinearIneq],
-        neq_guards: &[(u32, Int)],
-    ) {
+    fn record_tail_return(&mut self, tv: ValueId, guard_ctx: u32) {
         match self.models.get(&tv).copied() {
             Some(ValModel::CallResult(callee)) => {
                 self.facts.return_vals.push(ReturnVal::IntraCall(callee));
@@ -252,8 +238,7 @@ impl ZirWalkState<'_> {
             Some(m) => {
                 self.facts.return_vals.push(ReturnVal::Expr {
                     arg: self.arena.materialize_arg(m),
-                    explicit_guards: guards.to_vec(),
-                    raw_neq_guards: neq_guards.to_vec(),
+                    guard_ctx,
                 });
             }
             None => self.facts.return_vals.push(ReturnVal::Unknown),
@@ -292,18 +277,11 @@ impl ZirWalkState<'_> {
         }
     }
 
-    fn push_region(
-        &mut self,
-        region: RegionId,
-        in_tail: bool,
-        guards: &[LinearIneq],
-        neq_guards: &[(u32, Int)],
-    ) {
+    fn push_region(&mut self, region: RegionId, in_tail: bool, guard_ctx: u32) {
         self.work.push(RegionFrame {
             region,
             in_tail,
-            guards: guards.to_vec(),
-            neq_guards: neq_guards.to_vec(),
+            guard_ctx,
         });
     }
 
@@ -355,39 +333,31 @@ impl ZirWalkState<'_> {
         inputs: &[ValueId],
         outputs: &[ValueId],
         tail_val: Option<ValueId>,
-        guards: &[LinearIneq],
-        neq_guards: &[(u32, Int)],
+        guard_ctx: u32,
     ) {
         match target {
             ApplyTarget::Indirect => self.facts.has_indirect_call = true,
             ApplyTarget::Direct(callee_fid) => {
+                let args = inputs
+                    .iter()
+                    .map(|v| self.models.get(v).map(|&m| self.arena.materialize_arg(m)))
+                    .collect();
                 if let Some(&callee) = self.func_to_member.get(&callee_fid) {
                     let is_tail_call = tail_val.is_some_and(|tv| outputs.first() == Some(&tv));
-                    let args = inputs
-                        .iter()
-                        .map(|v| self.models.get(v).map(|&m| self.arena.materialize_arg(m)))
-                        .collect();
                     if let Some(&out) = outputs.first() {
                         self.models.insert(out, ValModel::CallResult(callee));
                     }
                     self.facts.intra_calls.push(ZirCallSite {
                         callee,
                         is_tail_call,
-                        explicit_guards: guards.to_vec(),
-                        raw_neq_guards: neq_guards.to_vec(),
-                        guards: Vec::new(),
+                        guard_ctx,
                         args,
                     });
                 } else {
-                    let args = inputs
-                        .iter()
-                        .map(|v| self.models.get(v).map(|&m| self.arena.materialize_arg(m)))
-                        .collect();
                     self.facts.ext_callees.insert(callee_fid);
                     self.facts.ext_calls.push(ZirExtCallSite {
                         callee: callee_fid,
-                        explicit_guards: guards.to_vec(),
-                        raw_neq_guards: neq_guards.to_vec(),
+                        guard_ctx,
                         args,
                     });
                 }
@@ -401,8 +371,7 @@ impl ZirWalkState<'_> {
         inputs: &[ValueId],
         outputs: &[ValueId],
         tail_val: Option<ValueId>,
-        guards: &[LinearIneq],
-        neq_guards: &[(u32, Int)],
+        guard_ctx: u32,
     ) {
         let brs = self.module.gamma_branches(branches).unwrap_or(&[]);
         let br_tail = tail_val.is_some_and(|tv| outputs.first() == Some(&tv));
@@ -426,29 +395,19 @@ impl ZirWalkState<'_> {
                     }
                 }
             }
-            let mut g = guards.to_vec();
-            let mut ng = neq_guards.to_vec();
-            if idx == 0 {
-                if let Some(fg) = &false_g {
-                    g.push(fg.clone());
+            let child_ctx = match idx {
+                0 => {
+                    self.facts
+                        .guard_tree
+                        .push_branch(guard_ctx, false_g.clone(), false_neq.clone())
                 }
-                if let Some(fnq) = &false_neq {
-                    ng.push(fnq.clone());
-                }
-            } else if idx == 1 {
-                if let Some(tg) = &true_g {
-                    g.push(tg.clone());
-                }
-                if let Some(tnq) = &true_neq {
-                    ng.push(tnq.clone());
-                }
-            }
-            self.work.push(RegionFrame {
-                region: br,
-                in_tail: br_tail,
-                guards: g,
-                neq_guards: ng,
-            });
+                1 => self
+                    .facts
+                    .guard_tree
+                    .push_branch(guard_ctx, true_g.clone(), true_neq.clone()),
+                _ => guard_ctx,
+            };
+            self.push_region(br, br_tail, child_ctx);
         }
     }
 

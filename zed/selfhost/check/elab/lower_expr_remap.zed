@@ -15,6 +15,7 @@ import zir.keypath.{keypath_root, origin_with_span, value_keypath_derived};
 import zir.remap.{ReindexEmitSpec};
 import zir.remap_emit.{builder_emit_reindex};
 import check.elab.{ElabError};
+import check.elab.lower_as_into_fold_custom.{emit_guarded_custom_folds};
 import check.elab.lower_expr_remap_key.{CheckedRemapExpr, OutKeySpec, build_key_lambda, build_val_lambda};
 import check.elab.lower_expr_step.{ZirLowerer, pop_val};
 import check.elab.lower_remap.{lower_cert_to_zir};
@@ -66,12 +67,71 @@ nested_map_zir_type(key_tys: [ZirType], leaf_ty: ZirType) -> ZirType = loop {
   i' = ni;
 }.cur;
 
-/// Completes a [RemapExprZirStep] frame, emitting `key_fn`, `val_fn`, and `builder_emit_reindex`.
+/// Collects effective per-level ZIR key types including carried residue input coordinates for reducers.
+local collect_eff_key_tys(
+  ctx: ZirLowerer,
+  r: RemapClause,
+  plan: CheckedRemapExpr,
+  in_key_zir: [ZirType],
+) -> [ZirType] {
+  base = loop i {
+    initial .acc: [ZirType] = [];
+    while i < plan.out_key_tys.len;
+    acc' = match plan.out_key_tys[i] {
+      #outOfBounds -> acc,
+      t -> acc.push(lower_type_to_edge_fact(ctx.typed.arena, t).ty),
+    };
+  }.acc;
+  if r.reducer is #none { base } else {
+    loop i {
+      initial .acc = base;
+      while i < plan.residue_in_indices.len;
+      acc' = match plan.residue_in_indices[i] {
+        #outOfBounds -> acc,
+        idx -> acc.push(in_key_zir[idx] else #outOfBounds -> #unknown),
+      };
+    }.acc
+  }
+}
+
+/// Applies optional post-reindex reducer folding (`CustomFn` via `emit_guarded_custom_folds`).
+local finish_zir_remap_reducer(
+  ctx: ZirLowerer,
+  r: RemapClause,
+  step: RemapExprZirStep,
+  reindexed: ValueId,
+  custom_red_val: ValueId | #none,
+  level_key_tys: [ZirType],
+  leaf_fact: EdgeFact,
+) -> (ZirLowerer, ValueId) = match step.plan.reducer {
+  #customFn -> {
+    red_val = match custom_red_val { #none -> 0, rv -> rv };
+    emit_guarded_custom_folds(
+      ctx,
+      step.eid,
+      reindexed,
+      red_val,
+      level_key_tys,
+      r.out_keys.len,
+      leaf_fact,
+      step.fact,
+      step.span,
+    )
+  },
+  _ -> (ctx, reindexed),
+};
+
+/// Completes a [RemapExprZirStep] frame, emitting `key_fn`, `val_fn`, `builder_emit_reindex`, and optional
+/// reducer folds.
 ///
 /// Mirrors `crates/zed-check/src/elab/lower_expr_remap.rs::run_zir_remap_expr_step`.
 run_zir_remap_expr_step(ctx: ZirLowerer, step: RemapExprZirStep, vals: [ValueId]) -> (ZirLowerer, [ValueId])
   | #err(ElabError) {
-  (v_rest, src_val) = pop_val(vals);
+  (v_after_red, custom_red_val): ([ValueId], ValueId | #none) = if step.plan.reducer is #customFn {
+    (vr, rv) = pop_val(vals);
+    (vr, rv)
+  } else { (vals, #none) };
+  (v_rest, src_val) = pop_val(v_after_red);
   match arena_expr(ctx.ast, step.eid) {
     #remap(r) -> {
       sp = step.span;
@@ -87,6 +147,7 @@ run_zir_remap_expr_step(ctx: ZirLowerer, step: RemapExprZirStep, vals: [ValueId]
       }.acc;
       in_val_fact = lower_type_to_edge_fact(ctx.typed.arena, plan.in_val_ty);
       eff_keys = build_eff_out_keys(r, plan);
+      level_key_tys = collect_eff_key_tys(ctx, r, plan, in_key_zir);
       is_flat_tuple_out = r.output_tupled && r.out_keys.len >= 2 && plan.reducer is #none;
       reindex_out_depth = if is_flat_tuple_out then 1 else eff_keys.len;
       leaf_fact = lower_type_to_edge_fact(ctx.typed.arena, plan.out_val_ty);
@@ -103,16 +164,8 @@ run_zir_remap_expr_step(ctx: ZirLowerer, step: RemapExprZirStep, vals: [ValueId]
       );
       (c2, val_fn) = build_val_lambda(c1, plan, in_key_zir, in_val_fact, leaf_fact, in_depth, sp);
       spec = build_reindex_spec(plan, src_val, sp);
-      out_key_zir = loop i {
-        initial .acc: [ZirType] = [];
-        while i < plan.out_key_tys.len;
-        acc' = match plan.out_key_tys[i] {
-          #outOfBounds -> acc,
-          t -> acc.push(lower_type_to_edge_fact(c2.typed.arena, t).ty),
-        };
-      }.acc;
       r_fact = if plan.reducer is not #none {
-        edge_fact_typed(nested_map_zir_type(out_key_zir, leaf_fact.ty))
+        edge_fact_typed(nested_map_zir_type(level_key_tys, leaf_fact.ty))
       } else { step.fact };
       match builder_emit_reindex(
         c2.builder,
@@ -125,7 +178,18 @@ run_zir_remap_expr_step(ctx: ZirLowerer, step: RemapExprZirStep, vals: [ValueId]
         sp,
       ) {
         #err(ze) -> #err(#zir(ze)),
-        (b1, _, out_v) -> (c2 with { builder = b1 }, v_rest.push(out_v)),
+        (b1, _, reindexed) -> {
+          (c3, out_v) = finish_zir_remap_reducer(
+            c2 with { builder = b1 },
+            r,
+            step,
+            reindexed,
+            custom_red_val,
+            level_key_tys,
+            leaf_fact,
+          );
+          (c3, v_rest.push(out_v))
+        },
       }
     },
     _ -> #err(#missingAstNode("remap", step.eid)),

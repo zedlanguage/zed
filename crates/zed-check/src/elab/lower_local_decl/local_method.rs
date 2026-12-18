@@ -29,9 +29,22 @@ pub(super) fn enter_zir_local_method(
         .resolved
         .decl_def(decl_id)
         .ok_or(ElabError::UnresolvedBinding { name, span })?;
-    let fn_fact = ctx.def_fact(def_id);
+    if ctx.def_values.contains_key(&def_id) {
+        return Ok(());
+    }
     ctx.local_fn_params.insert(def_id, params.clone());
     ctx.local_method_defs.insert(def_id);
+    let first = super::mutual_zir::CapturingRecMember {
+        def_id,
+        name,
+        params: params.clone(),
+        body,
+        span,
+    };
+    if let Some(group) = super::mutual_zir::collect_capturing_rec_group(ctx, first, work) {
+        return super::mutual_zir::lower_capturing_rec_zir_scc(ctx, group);
+    }
+    let fn_fact = ctx.def_fact(def_id);
     let cap_inputs = CaptureInputs {
         ast: ctx.ast,
         resolved: ctx.resolved,
@@ -204,6 +217,59 @@ pub(super) fn enter_kernel_local_method(
     ]);
     items.push(KBlockItem::BindDef { sym: fn_sym, span });
     Ok(())
+}
+
+pub(super) fn build_rec_member_param_specs(
+    ctx: &ZirLowerer<'_>,
+    def_id: DefId,
+    params: &[Param],
+    cap_facts: &[EdgeFact],
+    cap_defs: &[DefId],
+    cap_this: bool,
+) -> (Vec<ParamSpec>, Vec<EdgeFact>, EdgeFact, bool) {
+    let (fn_param_tys, ret_ty) = match ctx
+        .typed
+        .def_type(def_id)
+        .and_then(|t| ctx.typed.arena.get(t).cloned())
+    {
+        Some(TypeNode::Fn { params: ps, ret }) => (ps.to_vec(), ret),
+        _ => (Vec::new(), ctx.typed.arena.any),
+    };
+    let is_method = ctx.local_method_defs.contains(&def_id);
+    let offset = usize::from(is_method);
+    let mut specs = Vec::with_capacity(params.len() + offset + cap_facts.len());
+    let mut param_facts = Vec::with_capacity(params.len() + offset);
+    if is_method {
+        let rty = fn_param_tys.first().copied().unwrap_or(ctx.typed.arena.any);
+        let rf = lower_type_to_edge_fact(&ctx.typed.arena, rty);
+        specs.push(ParamSpec::new(rf.clone()));
+        param_facts.push(rf);
+    }
+    for (i, p) in params.iter().enumerate() {
+        let pty = fn_param_tys
+            .get(i + offset)
+            .copied()
+            .unwrap_or(ctx.typed.arena.any);
+        let pf = lower_type_to_edge_fact(&ctx.typed.arena, pty);
+        specs.push(ParamSpec::named(p.name, pf.clone()));
+        param_facts.push(pf);
+    }
+    let cap_offset = usize::from(cap_this);
+    if cap_this && let Some(tf) = cap_facts.first() {
+        specs.push(ParamSpec::new(tf.clone()));
+    }
+    for (j, &d) in cap_defs.iter().enumerate() {
+        let cf = cap_facts
+            .get(j + cap_offset)
+            .cloned()
+            .unwrap_or_else(EdgeFact::unknown);
+        specs.push(ParamSpec {
+            name: ctx.resolved.def(d).map(|info| info.name),
+            fact: cf,
+        });
+    }
+    let ret_fact = lower_type_to_edge_fact(&ctx.typed.arena, ret_ty);
+    (specs, param_facts, ret_fact, is_method)
 }
 
 #[cfg(test)]

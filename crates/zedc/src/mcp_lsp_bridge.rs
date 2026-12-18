@@ -1,8 +1,9 @@
 //! Stateful LSP-backed semantic bridge (`McpLspBridge`) for `zedc mcp` tools.
 //!
 //! Wraps a live [`LspServer`] initialized with the canonical MCP `--root`,
-//! caches loaded `.zed` documents by mtime/hash, invalidates on `patch_apply`,
-//! and enforces fail-closed root confinement on every file/URI argument.
+//! caches loaded `.zed` documents by mtime/hash, caches workspace symbol tables
+//! and doc-level LSP responses across unchanged hashes, invalidates on
+//! `patch_apply`, and enforces fail-closed root confinement on every file/URI.
 
 #![forbid(unsafe_code)]
 
@@ -30,11 +31,25 @@ pub(crate) struct CachedDoc {
     pub(crate) snapshot: Option<DevSnapshot>,
 }
 
+/// Cached workspace symbol row with pre-lowercased name for allocation-free matching.
+pub(crate) struct WorkspaceSymEntry {
+    pub(crate) name: String,
+    pub(crate) name_lower: String,
+    pub(crate) kind: &'static str,
+    pub(crate) uri: String,
+    pub(crate) line: usize,
+    pub(crate) character: usize,
+}
+
 /// Stateful LSP-backed workspace bridge held inside an MCP session.
 pub(crate) struct McpLspBridge {
     pub(crate) lsp: LspServer,
     pub(crate) workspace_root: Option<PathBuf>,
     pub(crate) docs: FastHashMap<String, CachedDoc>,
+    path_cache: FastHashMap<String, (PathBuf, String)>,
+    doc_resp_cache: FastHashMap<(String, &'static str), (String, String)>,
+    pub(crate) workspace_syms: Vec<WorkspaceSymEntry>,
+    pub(crate) workspace_syms_valid: bool,
     next_id: i64,
 }
 
@@ -59,17 +74,23 @@ impl McpLspBridge {
             lsp,
             workspace_root,
             docs: FastHashMap::default(),
+            path_cache: FastHashMap::default(),
+            doc_resp_cache: FastHashMap::default(),
+            workspace_syms: Vec::new(),
+            workspace_syms_valid: false,
             next_id: 1,
         }
     }
 
-    /// Invalidates cached document state after `patch_apply` mutates `path` on disk.
+    /// Invalidates cached document state and workspace symbols after `patch_apply`.
     pub(crate) fn invalidate_file(&mut self, path: &Path) {
         let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         let uri = path_to_file_uri(&canon);
-        self.docs.remove(&uri);
+        let was_open = self.docs.remove(&uri).is_some();
+        self.workspace_syms_valid = false;
+        self.doc_resp_cache.retain(|(u, _), _| u != &uri);
         if let Ok(text) = fs::read_to_string(&canon) {
-            self.push_open_or_change(&uri, &text, false);
+            self.push_open_or_change(&uri, &text, was_open);
             let mtime = fs::metadata(&canon).ok().and_then(|m| m.modified().ok());
             let hash = hash_source_hex(&text);
             self.docs.insert(
@@ -115,18 +136,33 @@ impl McpLspBridge {
         resolve_confined_mcp_path(root, &raw_path)
     }
 
+    fn resolve_cached_path_and_uri(&mut self, raw: &str) -> Result<(PathBuf, String)> {
+        if let Some(hit) = self.path_cache.get(raw) {
+            return Ok(hit.clone());
+        }
+        let path = self.resolve_confined_file(raw)?;
+        let uri = path_to_file_uri(&path);
+        self.path_cache
+            .insert(raw.to_owned(), (path.clone(), uri.clone()));
+        Ok((path, uri))
+    }
+
     pub(crate) fn sync_document(
         &mut self,
         raw: &str,
         content_override: Option<&str>,
     ) -> Result<(String, PathBuf)> {
-        let path = self.resolve_confined_file(raw)?;
-        let uri = path_to_file_uri(&path);
+        let (path, uri) = self.resolve_cached_path_and_uri(raw)?;
         if let Some(override_text) = content_override {
+            if self.docs.get(&uri).is_some_and(|c| c.text == override_text) {
+                return Ok((uri, path));
+            }
             let hash = hash_source_hex(override_text);
             let is_open = self.docs.contains_key(&uri);
             if self.docs.get(&uri).is_none_or(|c| c.hash != hash) {
                 self.push_open_or_change(&uri, override_text, is_open);
+                self.workspace_syms_valid = false;
+                self.doc_resp_cache.retain(|(u, _), _| u != &uri);
                 self.docs.insert(
                     uri.clone(),
                     CachedDoc {
@@ -149,10 +185,16 @@ impl McpLspBridge {
         let text = fs::read_to_string(&path)
             .with_context(|| format!("failed to read `{}`", path.display()))?;
         let hash = hash_source_hex(&text);
-        let is_open = self.docs.contains_key(&uri);
-        if self.docs.get(&uri).is_none_or(|c| c.hash != hash) {
-            self.push_open_or_change(&uri, &text, is_open);
+        if let Some(cached) = self.docs.get_mut(&uri)
+            && cached.hash == hash
+        {
+            cached.mtime = mtime;
+            return Ok((uri, path));
         }
+        let is_open = self.docs.contains_key(&uri);
+        self.push_open_or_change(&uri, &text, is_open);
+        self.workspace_syms_valid = false;
+        self.doc_resp_cache.retain(|(u, _), _| u != &uri);
         self.docs.insert(
             uri.clone(),
             CachedDoc {
@@ -214,6 +256,9 @@ impl McpLspBridge {
         let Some(raw_resp) = self.lsp.handle_message(&w.finish()) else {
             bail!("LSP `{method}` produced no response");
         };
+        if raw_resp.starts_with('{') && !raw_resp.contains("\"error\"") {
+            return Ok(raw_resp);
+        }
         let Ok(parsed) = parse_json(&raw_resp) else {
             bail!("malformed LSP response for `{method}`");
         };
@@ -227,13 +272,27 @@ impl McpLspBridge {
         Ok(raw_resp)
     }
 
-    fn tool_doc_lsp(&mut self, method: &str, args: Option<&JsonVal>) -> Result<String> {
+    fn tool_doc_lsp(&mut self, method: &'static str, args: Option<&JsonVal>) -> Result<String> {
         let (uri, _) = self.sync_from_args(args)?;
-        self.call_lsp(method, |w| {
+        let doc_hash = self
+            .docs
+            .get(&uri)
+            .map(|c| c.hash.as_str())
+            .unwrap_or_default();
+        if let Some((cached_hash, cached_resp)) = self.doc_resp_cache.get(&(uri.clone(), method))
+            && cached_hash == doc_hash
+        {
+            return Ok(cached_resp.clone());
+        }
+        let hash_owned = doc_hash.to_owned();
+        let resp = self.call_lsp(method, |w| {
             w.begin_field_obj("textDocument");
             w.field_str("uri", &uri);
             w.end_obj();
-        })
+        })?;
+        self.doc_resp_cache
+            .insert((uri, method), (hash_owned, resp.clone()));
+        Ok(resp)
     }
 
     fn tool_pos_lsp(&mut self, method: &str, args: Option<&JsonVal>) -> Result<String> {

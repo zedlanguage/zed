@@ -19,13 +19,60 @@ enum DnfOp {
     Diff,
 }
 
+#[inline]
+fn is_bool_or_mu(node: &TypeNode) -> bool {
+    matches!(
+        node,
+        TypeNode::Union(_)
+            | TypeNode::Inter(_)
+            | TypeNode::Neg(_)
+            | TypeNode::Diff(_, _)
+            | TypeNode::Mu { .. }
+    )
+}
+
+fn try_normalize_shallow(arena: &TypeArena, ty: TypeId) -> Option<Result<Dnf, TypeRefusal>> {
+    let Some(node) = arena.get(ty) else {
+        return Some(Ok(Dnf::empty()));
+    };
+    if !is_bool_or_mu(node) {
+        return Some(leaf_node_to_dnf(arena, ty, node));
+    }
+    if let TypeNode::Union(items) = node
+        && items.len() == 2
+        && let (Some(n0), Some(n1)) = (arena.get(items[0]), arena.get(items[1]))
+        && !is_bool_or_mu(n0)
+        && !is_bool_or_mu(n1)
+    {
+        return Some((|| {
+            let d0 = leaf_node_to_dnf(arena, items[0], n0)?;
+            let d1 = leaf_node_to_dnf(arena, items[1], n1)?;
+            Ok(d0.union(d1))
+        })());
+    }
+    None
+}
+
 /// Iteratively normalizes `ty` into a carrier-partitioned [`Dnf`] (zero native recursion).
 pub fn normalize_dnf(arena: &TypeArena, ty: TypeId) -> Result<Dnf, TypeRefusal> {
+    arena.check_capacity()?;
+    if let Some(res) = try_normalize_shallow(arena, ty) {
+        return res;
+    }
     eval_dnf_ops(arena, vec![DnfOp::Eval(ty)])
 }
 
 /// Iteratively normalizes `sub \ sup` (`sub & !sup`) directly into a [`Dnf`].
 pub fn normalize_diff_dnf(arena: &TypeArena, sub: TypeId, sup: TypeId) -> Result<Dnf, TypeRefusal> {
+    arena.check_capacity()?;
+    if let (Some(lhs_res), Some(rhs_res)) = (
+        try_normalize_shallow(arena, sub),
+        try_normalize_shallow(arena, sup),
+    ) {
+        let lhs = lhs_res?;
+        let rhs_neg = rhs_res?.complement()?;
+        return lhs.inter(rhs_neg);
+    }
     eval_dnf_ops(arena, vec![DnfOp::Diff, DnfOp::Eval(sup), DnfOp::Eval(sub)])
 }
 
@@ -118,7 +165,9 @@ fn eval_dnf_ops(arena: &TypeArena, mut ops: Vec<DnfOp>) -> Result<Dnf, TypeRefus
     while let Some(op) = ops.pop() {
         match op {
             DnfOp::Eval(id) => {
-                if let Some(rem) = remaining.get_mut(&id) {
+                if !remaining.is_empty()
+                    && let Some(rem) = remaining.get_mut(&id)
+                {
                     if *rem <= 1
                         && let Some(cached) = memo.remove(&id)
                     {
@@ -172,14 +221,18 @@ fn eval_dnf_ops(arena: &TypeArena, mut ops: Vec<DnfOp>) -> Result<Dnf, TypeRefus
 }
 
 fn count_shared_bool_nodes(arena: &TypeArena, ops: &[DnfOp]) -> FastHashMap<TypeId, usize> {
+    let mut walk: Vec<TypeId> = Vec::new();
+    for op in ops {
+        if let DnfOp::Eval(id) = op
+            && arena.get(*id).is_some_and(is_bool_or_mu)
+        {
+            walk.push(*id);
+        }
+    }
+    if walk.is_empty() {
+        return FastHashMap::default();
+    }
     let mut counts: FastHashMap<TypeId, usize> = FastHashMap::default();
-    let mut walk: Vec<TypeId> = ops
-        .iter()
-        .filter_map(|op| match op {
-            DnfOp::Eval(id) => Some(*id),
-            _ => None,
-        })
-        .collect();
     while let Some(id) = walk.pop() {
         let Some(node) = arena.get(id) else {
             continue;

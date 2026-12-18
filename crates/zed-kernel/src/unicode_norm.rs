@@ -70,6 +70,9 @@ pub fn normalize_str(s: &str, form: NormForm) -> Cow<'_, str> {
             out.push(c);
         }
     }
+    if out == s {
+        return Cow::Borrowed(s);
+    }
     Cow::Owned(out)
 }
 

@@ -9,7 +9,9 @@ use crate::error::TypeRefusal;
 use crate::float_domain::{
     FloatKind, bf16_to_key, f16_to_key, f32_to_key, f64_to_key, merge_key_ranges,
 };
-use crate::int_set::{IntSpan, merge_int_spans, merge_sorted_int_spans};
+use crate::int_set::{
+    IntSpan, intersect_int_spans, merge_int_spans, merge_sorted_int_spans, negate_int_spans,
+};
 
 /// Closed exact Boolean representation of a single IEEE float precision carrier.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -59,7 +61,7 @@ impl FloatSet {
 
     /// Exact union `self | other` in `O(n + m)` via sorted two-pointer merge.
     #[must_use]
-    pub fn union(self, other: Self) -> Self {
+    pub fn union(mut self, other: Self) -> Self {
         let may_nan = self.may_nan || other.may_nan;
         if self.ranges.is_empty() {
             return Self {
@@ -68,6 +70,13 @@ impl FloatSet {
             };
         }
         if other.ranges.is_empty() {
+            return Self {
+                ranges: self.ranges,
+                may_nan,
+            };
+        }
+        if self.ranges[self.ranges.len() - 1].1.saturating_add(1) < other.ranges[0].0 {
+            self.ranges.extend_from_slice(&other.ranges);
             return Self {
                 ranges: self.ranges,
                 may_nan,
@@ -110,6 +119,17 @@ impl FloatSet {
     /// Exact intersection `self & other` in `O(n + m)`.
     #[must_use]
     pub fn inter(&self, other: &Self) -> Self {
+        let may_nan = self.may_nan && other.may_nan;
+        if self.ranges.is_empty()
+            || other.ranges.is_empty()
+            || self.ranges[self.ranges.len() - 1].1 < other.ranges[0].0
+            || other.ranges[other.ranges.len() - 1].1 < self.ranges[0].0
+        {
+            return Self {
+                ranges: Vec::new(),
+                may_nan,
+            };
+        }
         let mut out = Vec::new();
         let mut i = 0usize;
         let mut j = 0usize;
@@ -127,7 +147,7 @@ impl FloatSet {
         }
         Self {
             ranges: out,
-            may_nan: self.may_nan && other.may_nan,
+            may_nan,
         }
     }
 
@@ -196,14 +216,20 @@ impl IntSet {
     #[must_use]
     pub fn from_domain(dom: &IntDomain) -> Self {
         if let Some(set) = dom.finite_set() {
-            let mut spans: Vec<IntSpan> = set
-                .iter()
-                .map(|x| IntSpan {
-                    lo: Bound::Finite(x.clone()),
-                    hi: Bound::Finite(x.clone()),
-                })
-                .collect();
-            merge_int_spans(&mut spans);
+            let mut spans: Vec<IntSpan> = Vec::new();
+            for x in set.iter() {
+                if let Some(last) = spans.last_mut()
+                    && let Bound::Finite(hi) = &last.hi
+                    && hi.add(&Int::one()) == *x
+                {
+                    last.hi = Bound::Finite(x.clone());
+                } else {
+                    spans.push(IntSpan {
+                        lo: Bound::Finite(x.clone()),
+                        hi: Bound::Finite(x.clone()),
+                    });
+                }
+            }
             return Self::Pure(spans);
         }
         if dom.congruence().is_top() {
@@ -231,9 +257,19 @@ impl IntSet {
     /// spans in a single final sort rather than sorting at every fold step).
     #[must_use]
     pub fn union_many(items: impl IntoIterator<Item = Self>) -> Self {
+        let mut iter = items.into_iter();
+        let Some(first) = iter.next() else {
+            return Self::empty();
+        };
+        let Some(second) = iter.next() else {
+            return first;
+        };
+        let Some(third) = iter.next() else {
+            return first.union(second);
+        };
         let mut pure_spans: Vec<IntSpan> = Vec::new();
         let mut general: Option<Vec<IntClause>> = None;
-        for item in items {
+        for item in [first, second, third].into_iter().chain(iter) {
             match (item, &mut general) {
                 (Self::Pure(spans), None) => pure_spans.extend(spans),
                 (other, Some(clauses)) => merge_into_clauses(clauses, other.into_clauses()),
@@ -259,7 +295,11 @@ impl IntSet {
     pub fn union(self, other: Self) -> Self {
         match (self, other) {
             (Self::Pure(a), Self::Pure(b)) => Self::Pure(merge_sorted_int_spans(a, b)),
-            (a, b) => Self::union_many([a, b]),
+            (a, b) => {
+                let mut clauses = a.into_clauses();
+                merge_into_clauses(&mut clauses, b.into_clauses());
+                Self::General(clauses)
+            }
         }
     }
 
@@ -349,52 +389,6 @@ fn float_full_key_range(kind: FloatKind) -> (u64, u64) {
             f64_to_key(CanonF64::new(f64::INFINITY)),
         ),
     }
-}
-
-fn negate_int_spans(spans: &[IntSpan]) -> Vec<IntSpan> {
-    let mut out = Vec::with_capacity(spans.len() + 1);
-    let mut cur = Bound::NegInf;
-    for sp in spans {
-        if let Bound::Finite(lo) = &sp.lo {
-            let hi = Bound::Finite(lo.sub(&Int::one()));
-            if cur <= hi {
-                let prev = std::mem::replace(&mut cur, Bound::PosInf);
-                out.push(IntSpan { lo: prev, hi });
-            }
-        }
-        match &sp.hi {
-            Bound::PosInf => return out,
-            Bound::Finite(hi) => cur = Bound::Finite(hi.add(&Int::one())),
-            Bound::NegInf => {}
-        }
-    }
-    out.push(IntSpan {
-        lo: cur,
-        hi: Bound::PosInf,
-    });
-    out
-}
-
-fn intersect_int_spans(a: &[IntSpan], b: &[IntSpan]) -> Vec<IntSpan> {
-    let mut out = Vec::new();
-    let mut i = 0usize;
-    let mut j = 0usize;
-    while i < a.len() && j < b.len() {
-        let lo = (&a[i].lo).max(&b[j].lo);
-        let hi = (&a[i].hi).min(&b[j].hi);
-        if lo <= hi {
-            out.push(IntSpan {
-                lo: lo.clone(),
-                hi: hi.clone(),
-            });
-        }
-        if a[i].hi < b[j].hi {
-            i += 1;
-        } else {
-            j += 1;
-        }
-    }
-    out
 }
 
 fn intersect_int_clauses(a: &[IntClause], b: &[IntClause]) -> Result<IntSet, TypeRefusal> {

@@ -8,10 +8,10 @@
 
 use std::borrow::Cow;
 
-use super::unicode_norm::{NormForm, normalize_str};
 use crate::abi::{ctx_mut, error_atom};
 use crate::heap::{RtError, RtHeap};
 use crate::stack::RtContext;
+use crate::unicode_norm::{NormForm, normalize_str};
 use crate::word::{Word, builtin_atom};
 
 impl RtHeap {
@@ -156,7 +156,7 @@ mod tests {
             zed_rt_dec_rc(ctx, w_nfkc);
             zed_rt_dec_rc(ctx, w_nfkd);
             // Already-normalized non-ASCII UTF-8 hits Cow::Borrowed zero-alloc fast path.
-            let pre_nfc = "caf\u{00E9} \u{D55C}".as_bytes();
+            let pre_nfc = "caf\u{00E9} \u{D55C} already-normalized-heap-rope".as_bytes();
             let w_pre = zed_rt_str_new(ctx, pre_nfc.as_ptr(), pre_nfc.len());
             let allocs_before = (*ctx).heap.stats().total_allocs;
             let w_pre_nfc = zed_rt_str_nfc(ctx, w_pre);

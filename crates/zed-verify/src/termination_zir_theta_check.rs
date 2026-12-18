@@ -29,22 +29,16 @@ pub(crate) fn apply_pred_assumption(
     while let Some((cur, is_true)) = stack.pop() {
         match cur {
             BoolPred::Not(inner) => stack.push((inner, !is_true)),
-            BoolPred::And(parts) if is_true => {
-                for p in parts {
-                    stack.push((p, true));
-                }
-            }
+            BoolPred::And(parts) if is_true => stack.extend(parts.iter().map(|p| (p, true))),
             BoolPred::FixEq(slot, new_v) if !is_true => fix_stops.push((*slot, *new_v)),
             BoolPred::Cmp {
                 true_ineq,
                 false_ineq,
-            } => {
-                guards.push(if is_true {
-                    true_ineq.clone()
-                } else {
-                    false_ineq.clone()
-                });
-            }
+            } => guards.push(if is_true {
+                true_ineq.clone()
+            } else {
+                false_ineq.clone()
+            }),
             _ => {}
         }
     }
@@ -65,13 +59,11 @@ pub(crate) fn finalize_theta_leaf(
     if matches!(cont_pred, BoolPred::Const(false)) {
         return None;
     }
-    let mut cont_guards = frame.guards.clone();
-    let mut raw_fix_stops = frame.fix_stops.clone();
+    let (mut cont_guards, mut raw_fix_stops) = (frame.guards.clone(), frame.fix_stops.clone());
     apply_pred_assumption(&cont_pred, true, &mut cont_guards, &mut raw_fix_stops);
-
     let mut slot_updates: FastHashMap<ThetaSlot, ThetaSlotUpdate> = FastHashMap::default();
-    let mut inv_params: FastHashSet<u32> = FastHashSet::default();
-    let mut preserved_arr_params: FastHashSet<u32> = FastHashSet::default();
+    let (mut inv_params, mut preserved_arr_params) =
+        (FastHashSet::default(), FastHashSet::default());
     collect_theta_slot_updates(
         frame,
         arena,
@@ -81,10 +73,9 @@ pub(crate) fn finalize_theta_leaf(
         &mut preserved_arr_params,
         &mut slot_updates,
     );
-    let cont_fix_stops = ground_fix_stops(frame, results, &raw_fix_stops);
     Some(ThetaContPath {
         cont_guards,
-        cont_fix_stops,
+        cont_fix_stops: ground_fix_stops(frame, results, &raw_fix_stops),
         slot_updates,
         slot_var: frame.slot_var.clone(),
         inv_params,
@@ -98,7 +89,7 @@ fn ground_fix_stops(
     results: &[ValueId],
     raw_fix_stops: &[(ThetaSlot, ValueId)],
 ) -> Vec<ThetaSlot> {
-    let mut out = Vec::new();
+    let (mut seen, mut out) = (FastHashSet::default(), Vec::new());
     for &(slot, new_v) in raw_fix_stops {
         let matched = match slot {
             ThetaSlot::Param(j) => results
@@ -109,7 +100,7 @@ fn ground_fix_stops(
                 .and_then(|&arr_v| frame.arr_writes.get(&(arr_v, index)))
                 .is_some_and(|&wv| canonical_val(frame, wv) == new_v),
         };
-        if matched && !out.contains(&slot) {
+        if matched && seen.insert(slot) {
             out.push(slot);
         }
     }
@@ -141,12 +132,9 @@ fn collect_theta_slot_updates(
         } else {
             record_slot_update(frame, arena, slot, next_v, slot_updates);
         }
-        for (&(arr_v, idx), &val_v) in &frame.arr_writes {
+        for (&(arr_v, index), &val_v) in &frame.arr_writes {
             if arr_v == next_v {
-                let aslot = ThetaSlot::ArraySlot {
-                    param: j,
-                    index: idx,
-                };
+                let aslot = ThetaSlot::ArraySlot { param: j, index };
                 if frame.slot_origin.get(&val_v) == Some(&aslot) {
                     slot_updates.insert(aslot, ThetaSlotUpdate::Invariant);
                 } else {
@@ -200,13 +188,13 @@ fn record_slot_update(
 }
 
 fn compute_global_inv_params(th: &ZirThetaInfo) -> FastHashSet<u32> {
-    let mut inv = FastHashSet::default();
+    let mut out = FastHashSet::default();
     for j in 0..th.param_count {
         if th.cont_paths.iter().all(|p| p.inv_params.contains(&j)) {
-            inv.insert(j);
+            out.insert(j);
         }
     }
-    inv
+    out
 }
 
 fn guard_bounds_counter(
@@ -214,19 +202,15 @@ fn guard_bounds_counter(
     counter: u32,
     increasing: bool,
     global_inv: &FastHashSet<u32>,
-    outer_inv: &[u32],
+    outer_inv: &FastHashSet<u32>,
 ) -> bool {
     let is_inv = |v: u32| global_inv.contains(&v) || outer_inv.contains(&v);
+    let check = |c: &LinearTerm, o: &LinearTerm| {
+        c.var == counter && (c.coeff > Int::zero()) == increasing && is_inv(o.var)
+    };
     match g.terms.as_slice() {
         [t] if t.var == counter => (t.coeff > Int::zero()) == increasing,
-        [a, b] => {
-            let check = |c_term: &LinearTerm, other: &LinearTerm| {
-                c_term.var == counter
-                    && (c_term.coeff > Int::zero()) == increasing
-                    && is_inv(other.var)
-            };
-            check(a, b) || check(b, a)
-        }
+        [a, b] => check(a, b) || check(b, a),
         _ => false,
     }
 }
@@ -241,18 +225,16 @@ pub(crate) fn verify_proof_thetas(
     let all_thetas: Vec<&ZirThetaInfo> = facts.iter().flat_map(|f| f.thetas.iter()).collect();
     let total_combinators: usize = facts.iter().map(|f| usize::from(f.has_combinator_op)).sum();
     let has_open_range = facts.iter().any(|f| f.has_open_range);
-
+    let mismatch = |detail| Err(TerminationVerifyError::ZirBindingMismatch { detail });
     match &scc.proof {
         TerminationProofWitness::Acyclic
         | TerminationProofWitness::StructuralDescent { .. }
         | TerminationProofWitness::NumericDescent { .. }
         | TerminationProofWitness::LexicographicRank { .. }
-        | TerminationProofWitness::ExplicitMeasure { .. } => {
-            if !all_thetas.is_empty() {
-                return Err(TerminationVerifyError::ZirBindingMismatch {
-                    detail: "non-loop proof witness disagrees with ZIR Theta loop",
-                });
-            }
+        | TerminationProofWitness::ExplicitMeasure { .. }
+            if !all_thetas.is_empty() =>
+        {
+            return mismatch("non-loop proof witness disagrees with ZIR Theta loop");
         }
         TerminationProofWitness::BoundedLoop { loops } => {
             verify_bounded_loops_match(loops, &all_thetas, 0, has_open_range)?;
@@ -269,19 +251,16 @@ pub(crate) fn verify_proof_thetas(
             if has_open_range
                 || (total_combinators == 0 && euler_call_count == 0 && all_thetas.is_empty())
             {
-                return Err(TerminationVerifyError::ZirBindingMismatch {
-                    detail: "FiniteCombinator disagrees with ZIR ops or open range",
-                });
+                return mismatch("FiniteCombinator disagrees with ZIR ops or open range");
             }
-            for th in &all_thetas {
-                if !theta_matches_finite_for(th, false) {
-                    return Err(TerminationVerifyError::ZirBindingMismatch {
-                        detail: "FiniteCombinator ZIR Theta loop lacks grounded finite bound",
-                    });
-                }
+            if !all_thetas
+                .iter()
+                .all(|th| theta_matches_finite_for(th, false))
+            {
+                return mismatch("FiniteCombinator ZIR Theta loop lacks grounded finite bound");
             }
         }
-        TerminationProofWitness::FuelBounded { .. } => {}
+        _ => {}
     }
     Ok(())
 }
@@ -344,18 +323,16 @@ fn theta_matches_loop_witness(
     lw: &LoopWitnessKind,
     has_open_range: bool,
 ) -> bool {
-    if th.path_overflow {
-        return false;
-    }
-    match lw {
-        LoopWitnessKind::FiniteFor { domain_is_finite } => {
-            *domain_is_finite && theta_matches_finite_for(th, has_open_range)
+    !th.path_overflow
+        && match lw {
+            LoopWitnessKind::FiniteFor { domain_is_finite } => {
+                *domain_is_finite && theta_matches_finite_for(th, has_open_range)
+            }
+            LoopWitnessKind::NumericVariant { witness, .. } => {
+                theta_matches_numeric_variant(th, witness)
+            }
+            LoopWitnessKind::FiniteFix { .. } => theta_matches_finite_fix(th),
         }
-        LoopWitnessKind::NumericVariant { witness, .. } => {
-            theta_matches_numeric_variant(th, witness)
-        }
-        LoopWitnessKind::FiniteFix { .. } => theta_matches_finite_fix(th),
-    }
 }
 
 fn theta_matches_finite_for(th: &ZirThetaInfo, has_open_range: bool) -> bool {
@@ -374,15 +351,19 @@ fn theta_matches_finite_for(th: &ZirThetaInfo, has_open_range: bool) -> bool {
                 else {
                     return false;
                 };
-                if map.len() != 1 || map.get(&counter) != Some(&Int::one()) || delta.is_zero() {
-                    return false;
-                }
-                if (*delta > Int::zero()) != increasing {
-                    return false;
-                }
-                path.cont_guards.iter().any(|g| {
-                    guard_bounds_counter(g, counter, increasing, &global_inv, &path.outer_inv_vars)
-                })
+                map.len() == 1
+                    && map.get(&counter) == Some(&Int::one())
+                    && !delta.is_zero()
+                    && ((*delta > Int::zero()) == increasing)
+                    && path.cont_guards.iter().any(|g| {
+                        guard_bounds_counter(
+                            g,
+                            counter,
+                            increasing,
+                            &global_inv,
+                            &path.outer_inv_vars,
+                        )
+                    })
             });
             if all_ok {
                 return true;
@@ -462,9 +443,10 @@ fn theta_matches_numeric_variant(th: &ZirThetaInfo, witness: &NumericEdgeWitness
         NumericEdgeWitness::WeakNonIncrease { .. } => return false,
     };
     let mut cand_slots: Vec<ThetaSlot> = th.cont_paths[0].slot_updates.keys().copied().collect();
+    let mut seen_slots: FastHashSet<ThetaSlot> = cand_slots.iter().copied().collect();
     for j in 0..th.param_count {
         let s = ThetaSlot::Param(j);
-        if !cand_slots.contains(&s) {
+        if seen_slots.insert(s) {
             cand_slots.push(s);
         }
     }
@@ -487,12 +469,23 @@ fn theta_matches_numeric_variant(th: &ZirThetaInfo, witness: &NumericEdgeWitness
 }
 
 fn premises_grounded(witness: &LinearObligationWitness, allowed: &[LinearIneq]) -> bool {
+    let mut best: FastHashMap<&[LinearTerm], &Int> =
+        FastHashMap::with_capacity_and_hasher(allowed.len(), Default::default());
+    for g in allowed {
+        best.entry(g.terms.as_slice())
+            .and_modify(|cur| {
+                if g.bound < **cur {
+                    *cur = &g.bound;
+                }
+            })
+            .or_insert(&g.bound);
+    }
     witness.cert.steps.iter().all(|step| match step {
-        FarkasStep::Premise(id) => witness.problem.premises.get(*id as usize).is_some_and(|p| {
-            allowed
-                .iter()
-                .any(|g| g.terms == p.terms && g.bound <= p.bound)
-        }),
+        FarkasStep::Premise(id) => witness
+            .problem
+            .premises
+            .get(*id as usize)
+            .is_some_and(|p| best.get(p.terms.as_slice()).is_some_and(|b| **b <= p.bound)),
         _ => true,
     })
 }

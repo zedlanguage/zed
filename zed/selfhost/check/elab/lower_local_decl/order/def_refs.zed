@@ -135,7 +135,7 @@ local stmt_is_unregistered_local_fn(
   #decl(raw) -> {
     did = unwrap_annotated(ctx.ast, raw);
     match arena_decl(ctx.ast, did) {
-      #function(_) -> match resolved_decl_def(ctx.resolved, did) {
+      #function(_) | #method(_) -> match resolved_decl_def(ctx.resolved, did) {
         #none -> false,
         d -> {
           in_meta = match ctx.func_metas.get(d.raw) { #notFound -> false, _ -> true };

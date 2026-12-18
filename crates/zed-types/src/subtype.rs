@@ -74,6 +74,9 @@ impl<'a> SubtypeChecker<'a> {
             if !arena.carriers(a).intersects(arena.carriers(b)) {
                 return Ok(true);
             }
+            if let Some(fast) = try_zero_alloc_disjoint(arena, a, b) {
+                return Ok(fast);
+            }
         }
         self.engine.is_conj_diff_empty(vec![a, b], Vec::new())
     }
@@ -126,6 +129,35 @@ impl TypeArena {
     #[must_use]
     pub fn is_subtype(&self, sub: TypeId, sup: TypeId) -> bool {
         self.try_is_subtype(sub, sup).unwrap_or(false)
+    }
+}
+
+fn try_zero_alloc_disjoint(arena: &TypeArena, a: TypeId, b: TypeId) -> Option<bool> {
+    match (arena.get(a)?, arena.get(b)?) {
+        (TypeNode::Int(da), TypeNode::Int(db)) => {
+            if da.interval().meet(db.interval()).is_empty() {
+                return Some(true);
+            }
+            if let (Some(fa), Some(fb)) = (da.finite_set(), db.finite_set())
+                && fa.intersect(fb).is_empty()
+            {
+                return Some(true);
+            }
+            None
+        }
+        (TypeNode::Float(fa), TypeNode::Float(fb)) => {
+            Some(fa.meet(*fb).is_none_or(|d| d.is_empty()))
+        }
+        (TypeNode::BoolLit(ba), TypeNode::BoolLit(bb)) => Some(ba != bb),
+        (TypeNode::Atom(ta), TypeNode::Atom(tb)) => Some(ta != tb),
+        (TypeNode::Atom(_), TypeNode::AtomPayload { .. })
+        | (TypeNode::AtomPayload { .. }, TypeNode::Atom(_)) => Some(true),
+        (TypeNode::AtomPayload { tag: ta, .. }, TypeNode::AtomPayload { tag: tb, .. })
+            if ta != tb =>
+        {
+            Some(true)
+        }
+        _ => None,
     }
 }
 

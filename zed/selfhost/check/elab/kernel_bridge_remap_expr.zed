@@ -13,6 +13,7 @@ import syntax.ast.{arena_expr};
 import syntax.ast.ids.{ExprId};
 import check.elab.{ElabError};
 import check.elab.kernel_bridge_step.{KernelLowerer, def_sym, drain_terms, kfresh_sym};
+import check.elab.lower_as_into_fold_custom.{assemble_kernel_key_slice, wrap_custom_kernel_folds};
 import check.elab.lower_expr_remap_key.{CheckedRemapExpr};
 
 /// Kernel lowering completion frame for surface `Expr::Remap`.
@@ -25,6 +26,7 @@ struct RemapExprKernelStep {
   val_sym: SymId,
   key_syms: [SymId],
   out_key_count: int,
+  has_custom_reducer: bool,
   span: Span,
 }
 
@@ -48,6 +50,7 @@ prepare_kremap_step(ctx: KernelLowerer, eid: ExprId, plan: CheckedRemapExpr, spa
       c' = cn;
       ks' = ks.push(s);
     };
+    has_custom_reducer = plan.reducer is #customFn && r.reducer is not #none;
     step = RemapExprKernelStep(
       eid:,
       plan:,
@@ -55,6 +58,7 @@ prepare_kremap_step(ctx: KernelLowerer, eid: ExprId, plan: CheckedRemapExpr, spa
       val_sym:,
       key_syms: st.ks,
       out_key_count: r.out_keys.len,
+      has_custom_reducer:,
       span:,
     );
     (st.c, step)
@@ -97,15 +101,6 @@ local wrap_key_binder_lets(
   (res.c, res.cur)
 };
 
-/// Assembles a kernel output key slice as a single term (singleton) or tuple.
-local assemble_kernel_key_slice(ctx: KernelLowerer, terms: [TermId], is_flat_tuple: bool, span: Span) -> (
-  KernelLowerer,
-  TermId,
-) = if terms.len == 1 && !is_flat_tuple { (ctx, terms[0] else #outOfBounds -> TermId(raw: 0)) } else {
-  (ar1, tt) = term_alloc_spanned(ctx.arena, #tuple(terms), span);
-  (ctx with { arena = ar1 }, tt)
-};
-
 /// Completes a [RemapExprKernelStep] frame, emitting exact `Term::Reindex`.
 ///
 /// Mirrors `crates/zed-check/src/elab/kernel_bridge_remap_expr.rs::run_kremap_expr_step`.
@@ -114,10 +109,14 @@ run_kremap_expr_step(ctx: KernelLowerer, step: RemapExprKernelStep, vals: [TermI
   [TermId],
 )
   | #err(ElabError) {
-  (v_rest, terms) = drain_terms(vals, 1 + step.out_key_count + 1);
+  extra = if step.has_custom_reducer then 1 else 0;
+  (v_rest, terms) = drain_terms(vals, 1 + step.out_key_count + 1 + extra);
   raw_src = terms[0] else #outOfBounds -> TermId(raw: 0);
   out_key_terms = terms.slice(1, 1 + step.out_key_count);
   out_val_term = terms[1 + step.out_key_count] else #outOfBounds -> TermId(raw: 0);
+  custom_red: TermId | #none = if step.has_custom_reducer {
+    terms[1 + step.out_key_count + 1] else #outOfBounds -> TermId(raw: 0)
+  } else { #none };
   match arena_expr(ctx.ast, step.eid) {
     #remap(r) -> {
       sp = step.span;
@@ -160,7 +159,15 @@ run_kremap_expr_step(ctx: KernelLowerer, step: RemapExprKernelStep, vals: [TermI
         #reindex(source, step.kp_sym, step.val_sym, new_key, new_val, wit),
         sp,
       );
-      (c4 with { arena = ar_fin }, v_rest.push(re_t))
+      c5 = c4 with { arena = ar_fin };
+      out_n = r.out_keys.len;
+      total = out_n + plan.residue_in_indices.len;
+      (c6, body_t) = match (plan.reducer, custom_red) {
+        (#customFn, #none) -> (c5, re_t),
+        (#customFn, func) -> wrap_custom_kernel_folds(c5, re_t, func, out_n, total, sp),
+        _ -> (c5, re_t),
+      };
+      (c6, v_rest.push(body_t))
     },
     _ -> #err(#missingAstNode("remap", step.eid)),
   }

@@ -419,3 +419,46 @@ fn emit_kmap_pair_step(
         span,
     )
 }
+
+#[cfg(test)]
+mod bimap_kernel_const_tests {
+    use zed_intern::Interner;
+    use zed_kernel::Value;
+    use zed_span::FileId;
+
+    #[test]
+    fn local_and_public_bimap_constants_eval_forward_and_inv_in_kernel() {
+        let src = r#"
+local TAGS = { #a <-> 1, #b <-> 2, #c <-> 3 };
+PUB = { #x <-> 10, #y <-> 20 };
+
+main() -> int {
+  f = TAGS[#b];
+  r = match TAGS.inv[3] { #a -> 10, #b -> 20, #c -> 30 };
+  d = TAGS.inv.inv[#a];
+  p = PUB[#x];
+  q = match PUB.inv[20] { #x -> 100, #y -> 200 };
+  f + r + d + p + q
+}
+"#;
+        let mut interner = Interner::new();
+        let res = crate::elab::elaborate_module_source(FileId(0), src, &mut interner);
+        assert!(res.is_ok(), "BiMap kernel elab failed: {res:?}");
+        if let Ok((_p, _r, typed, elab)) = res {
+            assert!(!typed.diags.has_errors(), "diags: {:?}", typed.diags);
+            let eval = elab.kernel.eval_entry(&mut interner);
+            assert_eq!(eval, Ok(Some(Value::Int(243.into()))));
+        }
+    }
+
+    #[test]
+    fn local_bimap_rejects_duplicate_keys_and_values() {
+        let dup_key = "local K = { #a <-> 1, #a <-> 2 };\nmain() -> int = K[#a];\n";
+        let dup_val = "local V = { #a <-> 1, #b <-> 1 };\nmain() -> int = V[#a];\n";
+        for src in [dup_key, dup_val] {
+            let mut interner = Interner::new();
+            let (_p, _r, typed) = crate::check_module_source(FileId(1), src, &mut interner);
+            assert!(typed.diags.has_errors(), "expected duplicate BiMap error");
+        }
+    }
+}

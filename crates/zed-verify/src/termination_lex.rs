@@ -4,7 +4,7 @@
 //! and weak numeric edges.
 
 use zed_ds::{DiGraphBuilder, NodeId, tarjan_scc};
-use zed_hash::FastHashSet;
+use zed_hash::{FastHashMap, FastHashSet};
 use zed_num::Int;
 
 use crate::termination::{
@@ -20,6 +20,42 @@ pub(crate) fn verify_acyclic(scc: &TerminationSccCert) -> Result<(), Termination
         return Err(TerminationVerifyError::NotAcyclic);
     }
     Ok(())
+}
+
+struct IndexedCallEdge<'a> {
+    best_ev: FastHashMap<(u32, u32), EdgeEvidence>,
+    num_witness: FastHashMap<(u32, u32), &'a NumericEdgeWitness>,
+}
+
+impl<'a> IndexedCallEdge<'a> {
+    fn build(edge: &'a TermCallEdge) -> Self {
+        let mut best_ev: FastHashMap<(u32, u32), EdgeEvidence> =
+            FastHashMap::with_capacity_and_hasher(edge.edges.len(), Default::default());
+        for e in &edge.edges {
+            let key = (e.src_param, e.dst_param);
+            let next = merge_edge_evidence(best_ev.get(&key).copied(), e);
+            best_ev.insert(key, next);
+        }
+        let mut num_witness: FastHashMap<(u32, u32), &'a NumericEdgeWitness> =
+            FastHashMap::with_capacity_and_hasher(edge.numeric_witnesses.len(), Default::default());
+        for sw in &edge.numeric_witnesses {
+            num_witness
+                .entry((sw.src_param, sw.dst_param))
+                .or_insert(&sw.witness);
+        }
+        Self {
+            best_ev,
+            num_witness,
+        }
+    }
+
+    fn evidence(&self, src: u32, dst: u32) -> Option<EdgeEvidence> {
+        self.best_ev.get(&(src, dst)).copied()
+    }
+
+    fn witness(&self, src: u32, dst: u32) -> Option<&'a NumericEdgeWitness> {
+        self.num_witness.get(&(src, dst)).copied()
+    }
 }
 
 /// Verifies that `levels` are structurally well-formed and eliminate every
@@ -45,19 +81,35 @@ pub(crate) fn verify_lexicographic_rank(
         return Err(TerminationVerifyError::MissingCallEdgesForRecursiveProof);
     }
 
+    let indexed: Vec<IndexedCallEdge<'_>> =
+        scc.call_edges.iter().map(IndexedCallEdge::build).collect();
+    let mut verified_numeric: FastHashSet<(usize, u32, u32)> = FastHashSet::default();
+
     for (level_idx, level) in levels.iter().enumerate() {
         if active.is_empty() {
             return Ok(());
         }
         let eliminated = match level {
-            LexLevelSpec::ParamTuple { slots } => {
-                verify_param_tuple_level(scc, level_idx, slots, &active)?
-            }
+            LexLevelSpec::ParamTuple { slots } => verify_param_tuple_level(
+                scc,
+                &indexed,
+                level_idx,
+                slots,
+                &active,
+                &mut verified_numeric,
+            )?,
             LexLevelSpec::SwapSum {
                 member_idx,
                 param_a,
                 param_b,
-            } => verify_swap_sum_level(scc, level_idx, *member_idx, *param_a, *param_b, &active)?,
+            } => verify_swap_sum_level(
+                scc,
+                &indexed,
+                level_idx,
+                (*member_idx, *param_a, *param_b),
+                &active,
+                &mut verified_numeric,
+            )?,
         };
         if eliminated.is_empty() {
             return Err(TerminationVerifyError::LexNoProgress { level_idx });
@@ -146,24 +198,28 @@ fn check_level_domain(
 
 fn verify_param_tuple_level(
     scc: &TerminationSccCert,
+    indexed: &[IndexedCallEdge<'_>],
     level_idx: usize,
     slots: &[Option<u32>],
     active: &[usize],
+    verified_numeric: &mut FastHashSet<(usize, u32, u32)>,
 ) -> Result<FastHashSet<usize>, TerminationVerifyError> {
     let mut eliminated = FastHashSet::default();
     let mut level_domain: Option<bool> = None;
     let mut level_floor: Option<&Int> = None;
     for &edge_idx in active {
         let edge = &scc.call_edges[edge_idx];
-        let (Some(src_slot), Some(dst_slot)) =
-            (slots[edge.caller as usize], slots[edge.callee as usize])
-        else {
+        let idx_edge = &indexed[edge_idx];
+        let (Some(src_slot), Some(dst_slot)) = (
+            slots.get(edge.caller as usize).copied().flatten(),
+            slots.get(edge.callee as usize).copied().flatten(),
+        ) else {
             return Err(TerminationVerifyError::LexUnrankedEdge {
                 level_idx,
                 edge_idx,
             });
         };
-        let Some(rel_kind) = best_edge_evidence(&edge.edges, src_slot, dst_slot) else {
+        let Some(rel_kind) = idx_edge.evidence(src_slot, dst_slot) else {
             return Err(TerminationVerifyError::LexUnrankedEdge {
                 level_idx,
                 edge_idx,
@@ -176,13 +232,12 @@ fn verify_param_tuple_level(
             &mut level_domain,
         )?;
         verify_edge_evidence(
-            level_idx,
-            edge_idx,
-            edge,
-            src_slot,
-            dst_slot,
+            (level_idx, edge_idx),
+            idx_edge,
+            (src_slot, dst_slot),
             rel_kind,
             &mut level_floor,
+            verified_numeric,
         )?;
         if rel_kind.is_strict() {
             eliminated.insert(edge_idx);
@@ -195,25 +250,27 @@ type SlotEvidence = (u32, u32, EdgeEvidence);
 
 fn verify_swap_sum_level(
     scc: &TerminationSccCert,
+    indexed: &[IndexedCallEdge<'_>],
     level_idx: usize,
-    member_idx: u32,
-    param_a: u32,
-    param_b: u32,
+    spec: (u32, u32, u32),
     active: &[usize],
+    verified_numeric: &mut FastHashSet<(usize, u32, u32)>,
 ) -> Result<FastHashSet<usize>, TerminationVerifyError> {
+    let (member_idx, param_a, param_b) = spec;
     let mut eliminated = FastHashSet::default();
     let mut level_domain: Option<bool> = None;
     let mut level_floor: Option<&Int> = None;
     for &edge_idx in active {
         let edge = &scc.call_edges[edge_idx];
+        let idx_edge = &indexed[edge_idx];
         if edge.caller != member_idx || edge.callee != member_idx {
             return Err(TerminationVerifyError::LexUnrankedEdge {
                 level_idx,
                 edge_idx,
             });
         }
-        let stay_pair = compatible_pair(&edge.edges, (param_a, param_a), (param_b, param_b));
-        let swap_pair = compatible_pair(&edge.edges, (param_a, param_b), (param_b, param_a));
+        let stay_pair = compatible_pair(idx_edge, (param_a, param_a), (param_b, param_b));
+        let swap_pair = compatible_pair(idx_edge, (param_a, param_b), (param_b, param_a));
         let Some(((s0, d0, p0), (s1, d1, p1))) = select_best_pair(stay_pair, swap_pair) else {
             return Err(TerminationVerifyError::LexUnrankedEdge {
                 level_idx,
@@ -221,8 +278,22 @@ fn verify_swap_sum_level(
             });
         };
         check_level_domain(level_idx, edge_idx, p0.is_structural(), &mut level_domain)?;
-        verify_edge_evidence(level_idx, edge_idx, edge, s0, d0, p0, &mut level_floor)?;
-        verify_edge_evidence(level_idx, edge_idx, edge, s1, d1, p1, &mut level_floor)?;
+        verify_edge_evidence(
+            (level_idx, edge_idx),
+            idx_edge,
+            (s0, d0),
+            p0,
+            &mut level_floor,
+            verified_numeric,
+        )?;
+        verify_edge_evidence(
+            (level_idx, edge_idx),
+            idx_edge,
+            (s1, d1),
+            p1,
+            &mut level_floor,
+            verified_numeric,
+        )?;
         if p0.is_strict() || p1.is_strict() {
             eliminated.insert(edge_idx);
         }
@@ -231,12 +302,12 @@ fn verify_swap_sum_level(
 }
 
 fn compatible_pair(
-    edges: &[TermSizeEdge],
+    idx_edge: &IndexedCallEdge<'_>,
     first: (u32, u32),
     second: (u32, u32),
 ) -> Option<(SlotEvidence, SlotEvidence)> {
-    let e0 = best_edge_evidence(edges, first.0, first.1)?;
-    let e1 = best_edge_evidence(edges, second.0, second.1)?;
+    let e0 = idx_edge.evidence(first.0, first.1)?;
+    let e1 = idx_edge.evidence(second.0, second.1)?;
     e0.domain_matches(e1)
         .then_some(((first.0, first.1, e0), (second.0, second.1, e1)))
 }
@@ -276,58 +347,49 @@ fn select_best_pair(
     }
 }
 
-fn best_edge_evidence(edges: &[TermSizeEdge], src: u32, dst: u32) -> Option<EdgeEvidence> {
-    let mut best: Option<EdgeEvidence> = None;
-    for e in edges {
-        if e.src_param != src || e.dst_param != dst {
-            continue;
-        }
-        let cand = match e.rel {
-            TermSizeRel::Weak => match e.origin {
-                TermEdgeOrigin::StructuralSubterm => EdgeEvidence::WeakStructural,
-                TermEdgeOrigin::NumericDiff | TermEdgeOrigin::NumericDiv(_) => {
-                    EdgeEvidence::WeakNumeric
-                }
-            },
-            TermSizeRel::Strict => match e.origin {
-                TermEdgeOrigin::StructuralSubterm => return Some(EdgeEvidence::StrictStructural),
-                TermEdgeOrigin::NumericDiff => EdgeEvidence::StrictNumericDiff,
-                TermEdgeOrigin::NumericDiv(d) => EdgeEvidence::StrictNumericDiv(d),
-            },
-        };
-        if best.is_none()
-            || (cand.is_strict()
-                && matches!(
-                    best,
-                    Some(EdgeEvidence::WeakStructural | EdgeEvidence::WeakNumeric)
-                ))
-        {
-            best = Some(cand);
-        }
+fn merge_edge_evidence(cur: Option<EdgeEvidence>, e: &TermSizeEdge) -> EdgeEvidence {
+    let cand = match e.rel {
+        TermSizeRel::Weak => match e.origin {
+            TermEdgeOrigin::StructuralSubterm => EdgeEvidence::WeakStructural,
+            TermEdgeOrigin::NumericDiff | TermEdgeOrigin::NumericDiv(_) => {
+                EdgeEvidence::WeakNumeric
+            }
+        },
+        TermSizeRel::Strict => match e.origin {
+            TermEdgeOrigin::StructuralSubterm => return EdgeEvidence::StrictStructural,
+            TermEdgeOrigin::NumericDiff => EdgeEvidence::StrictNumericDiff,
+            TermEdgeOrigin::NumericDiv(d) => EdgeEvidence::StrictNumericDiv(d),
+        },
+    };
+    match cur {
+        Some(EdgeEvidence::StrictStructural) => EdgeEvidence::StrictStructural,
+        None => cand,
+        Some(EdgeEvidence::WeakStructural | EdgeEvidence::WeakNumeric) if cand.is_strict() => cand,
+        Some(existing) => existing,
     }
-    best
 }
 
 fn verify_edge_evidence<'a>(
-    level_idx: usize,
-    edge_idx: usize,
-    edge: &'a TermCallEdge,
-    src_param: u32,
-    dst_param: u32,
+    pos: (usize, usize),
+    idx_edge: &IndexedCallEdge<'a>,
+    slots: (u32, u32),
     ev: EdgeEvidence,
     level_floor: &mut Option<&'a Int>,
+    verified_numeric: &mut FastHashSet<(usize, u32, u32)>,
 ) -> Result<(), TerminationVerifyError> {
+    let (level_idx, edge_idx) = pos;
+    let (src_param, dst_param) = slots;
     let witness = match ev {
         EdgeEvidence::WeakStructural | EdgeEvidence::StrictStructural => return Ok(()),
         EdgeEvidence::WeakNumeric => {
-            let Some(w) = edge.numeric_witness_for(src_param, dst_param) else {
+            let Some(w) = idx_edge.witness(src_param, dst_param) else {
                 return Err(TerminationVerifyError::MissingNumericWitness { edge_idx });
             };
             w
         }
         EdgeEvidence::StrictNumericDiff => {
             let Some(w @ NumericEdgeWitness::LinearDecrease { .. }) =
-                edge.numeric_witness_for(src_param, dst_param)
+                idx_edge.witness(src_param, dst_param)
             else {
                 return Err(TerminationVerifyError::MissingNumericWitness { edge_idx });
             };
@@ -335,7 +397,7 @@ fn verify_edge_evidence<'a>(
         }
         EdgeEvidence::StrictNumericDiv(d) => {
             let Some(w @ NumericEdgeWitness::ConstantHalving { divisor, .. }) =
-                edge.numeric_witness_for(src_param, dst_param)
+                idx_edge.witness(src_param, dst_param)
             else {
                 return Err(TerminationVerifyError::MissingNumericWitness { edge_idx });
             };
@@ -356,11 +418,16 @@ fn verify_edge_evidence<'a>(
         }
         Some(_) => {}
     }
-    verify_numeric_edge_witness(*level_floor, witness)
+    if verified_numeric.contains(&(edge_idx, src_param, dst_param)) {
+        return Ok(());
+    }
+    verify_numeric_edge_witness(*level_floor, witness)?;
+    verified_numeric.insert((edge_idx, src_param, dst_param));
+    Ok(())
 }
 
 /// Retains strictly those call-edge indices lying inside a directed cycle
-/// (SCC of size `>= 2` or self-loop) using `zed_ds::tarjan_scc`.
+/// (SCC of size `>= 2` or self-loop) in `O(|active|)` time regardless of `node_count`.
 pub(crate) fn filter_cyclic_edges(
     node_count: usize,
     call_edges: &[TermCallEdge],
@@ -369,30 +436,42 @@ pub(crate) fn filter_cyclic_edges(
     if active.is_empty() {
         return Vec::new();
     }
-    let mut gb = DiGraphBuilder::with_nodes(node_count);
-    let mut self_loop = vec![false; node_count];
+    let mut dense_id: FastHashMap<u32, u32> =
+        FastHashMap::with_capacity_and_hasher(active.len() * 2, Default::default());
+    let mut dense_edges: Vec<(usize, u32, u32)> = Vec::with_capacity(active.len());
     for &idx in active {
-        let e = &call_edges[idx];
-        let u = e.caller as usize;
-        let v = e.callee as usize;
-        if u == v {
-            self_loop[u] = true;
+        let Some(e) = call_edges.get(idx) else {
+            continue;
+        };
+        if (e.caller as usize) >= node_count || (e.callee as usize) >= node_count {
+            continue;
         }
-        gb.add_edge(NodeId(e.caller), NodeId(e.callee));
+        let next_u = dense_id.len() as u32;
+        let du = *dense_id.entry(e.caller).or_insert(next_u);
+        let next_v = dense_id.len() as u32;
+        let dv = *dense_id.entry(e.callee).or_insert(next_v);
+        dense_edges.push((idx, du, dv));
+    }
+    let dense_n = dense_id.len();
+    if dense_n == 0 {
+        return Vec::new();
+    }
+    let mut gb = DiGraphBuilder::with_nodes(dense_n);
+    let mut self_loop = vec![false; dense_n];
+    for &(_, du, dv) in &dense_edges {
+        if du == dv {
+            self_loop[du as usize] = true;
+        }
+        gb.add_edge(NodeId(du), NodeId(dv));
     }
     let scc = tarjan_scc(&gb.build());
-    let mut comp_sizes = vec![0usize; scc.components.len()];
-    for (cid, comp) in scc.components.iter().enumerate() {
-        comp_sizes[cid] = comp.len();
+    let mut out = Vec::with_capacity(dense_edges.len());
+    for (idx, du, dv) in dense_edges {
+        let cu = scc.component_of[du as usize] as usize;
+        let cv = scc.component_of[dv as usize] as usize;
+        if cu == cv && (scc.components[cu].len() > 1 || self_loop[du as usize]) {
+            out.push(idx);
+        }
     }
-    active
-        .iter()
-        .copied()
-        .filter(|&idx| {
-            let e = &call_edges[idx];
-            let cu = scc.component_of[e.caller as usize] as usize;
-            let cv = scc.component_of[e.callee as usize] as usize;
-            cu == cv && (comp_sizes[cu] > 1 || self_loop[e.caller as usize])
-        })
-        .collect()
+    out
 }

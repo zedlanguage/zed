@@ -1,14 +1,16 @@
-//! Iterative ZIR lowering for built-in collection primitives (arrays, maps, sets, bytes, strings, ranges,
-//! sequences, `.patch`, `.splice`, and `IntervalSet`).
+//! Iterative ZIR lowering for built-in collection primitives (arrays, maps, bijective maps, sets, bytes,
+//! strings, ranges, sequences, `.patch`, `.splice`, and `IntervalSet`).
 //!
 //! Mirrors: crates/zed-check/src/elab/lower_expr_coll.rs
 
 import span.types.{Span};
+import syntax.ast.{arena_expr};
 import syntax.ast.expr_ops.{CallArg};
 import syntax.ast.ids.{ExprId};
 import zir.facts.{EdgeFact, edge_fact_typed};
 import zir.ir_ids.{ValueId};
 import zir.ir_ops.{PrimOp};
+import check.elab.{ArgSource};
 import check.elab.call_reorder.{reorder_zir_coll_args};
 import check.elab.lower_call_args.{raw_arg_sources};
 import check.elab.lower_expr_coll.patch.{emit_zir_map_patch};
@@ -20,7 +22,36 @@ import check.s4_core.typed_unit.{typed_indirect_call_arg_order};
 import check.s4_core.util.{get_int_or};
 import check.s4_core.zir_step_types.{CollStep};
 
-/// Schedules ZIR lowering for a resolved built-in `CollectionOp` call or method call onto [work].
+/// Flattens `Map` (`{ k -> v }`) and `BiMap` (`{ k <-> v }`) display entry pairs into `[k0, v0, ...]` arg
+/// sources for `#mapMake` lowering.
+///
+/// Mirrors the `DisplayExpr::Map | DisplayExpr::BiMap` branch in
+/// `crates/zed-check/src/elab/lower_expr_coll.rs::enter_coll_op`.
+local flatten_map_display_pairs(pairs: [(ExprId, ExprId)]) -> [ArgSource] = loop i {
+  initial .out: [ArgSource] = [];
+  while i < pairs.len;
+  (k, v) = pairs[i] else #outOfBounds -> (-1, -1);
+  out' = out.push(#expr(k)).push(#expr(v));
+}.out test { [] -> [], [(10, 20), (30, 40)] -> [#expr(10), #expr(20), #expr(30), #expr(40)] }
+
+/// Resolves argument sources for a `#mapMake` expression, supporting empty `{}` and `Map`/`BiMap` displays
+/// (`#display(#map(pairs))`) as well as call-style constructors.
+local map_make_arg_sources(
+  ctx: ZirLowerer,
+  call_id: ExprId,
+  receiver: ExprId | #none,
+  args: [CallArg],
+) -> [ArgSource] = match arena_expr(ctx.ast, call_id) {
+  #display(d) -> match d {
+    #empty -> [],
+    #map(pairs) -> flatten_map_display_pairs(pairs),
+    _ -> raw_arg_sources(call_id, receiver, args),
+  },
+  _ -> raw_arg_sources(call_id, receiver, args),
+};
+
+/// Schedules ZIR lowering for a resolved built-in `CollectionOp` call, method call, or display (`Map`,
+/// `BiMap`, `Set`) onto [work].
 ///
 /// Mirrors `crates/zed-check/src/elab/lower_expr_coll.rs::enter_coll_op`.
 enter_coll_op(
@@ -33,7 +64,9 @@ enter_coll_op(
   span: Span,
   work: [LowerStep],
 ) -> (ZirLowerer, [LowerStep]) {
-  srcs = raw_arg_sources(call_id, receiver, args);
+  srcs = if op == #mapMake { map_make_arg_sources(ctx, call_id, receiver, args) } else {
+    raw_arg_sources(call_id, receiver, args)
+  };
   w0 = work.push(#coll(CollStep(call_id:, op:, count: srcs.len, fact:, span:)));
   w1 = loop i {
     initial .w = w0;

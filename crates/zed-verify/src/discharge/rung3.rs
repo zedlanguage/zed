@@ -14,6 +14,11 @@ use crate::discharge::types::{
 };
 use crate::proof_kernel::{BinOp, ProofExpr, ProofVal, UnOp, expr_digest};
 
+struct CompiledRule<'a> {
+    spec: &'a RewriteLawSpec,
+    binder_set: FastHashSet<SymId>,
+}
+
 /// Executes Rung 3: verifies static weak term-acyclicity over `rewrite_laws`,
 /// then runs bounded iterative rewrite normalization + AC operand sorting.
 pub(super) fn run_rung3(
@@ -33,24 +38,24 @@ pub(super) fn run_rung3(
             detail: "rewrite rule set failed static weak term-acyclicity check".to_owned(),
         });
     }
+    let compiled: Vec<CompiledRule<'_>> = rewrite_laws
+        .iter()
+        .map(|spec| CompiledRule {
+            spec,
+            binder_set: spec.binders.iter().copied().collect(),
+        })
+        .collect();
 
     let mut cur = canonicalize_ac(goal);
     for _step in 0..config.max_rewrite_steps {
-        if let Some(next) = apply_one_rewrite_iter(&cur, rewrite_laws) {
-            cur = canonicalize_ac(&next);
-        } else {
+        if is_merged_true(&cur) {
             break;
         }
-        if is_merged_true(&cur) {
-            return RungOutcome::Proved {
-                grade: ObligationGrade::Proved {
-                    cert_digest: rung3_cert(goal, &cur),
-                },
-                witness: None,
-            };
-        }
+        let Some(next) = apply_one_rewrite_iter(&cur, &compiled) else {
+            break;
+        };
+        cur = canonicalize_ac(&next);
     }
-
     if is_merged_true(&cur) {
         return RungOutcome::Proved {
             grade: ObligationGrade::Proved {
@@ -59,7 +64,6 @@ pub(super) fn run_rung3(
             witness: None,
         };
     }
-
     if cur != *goal {
         return run_rung2(binders, premises, &cur, config);
     }
@@ -69,38 +73,47 @@ pub(super) fn run_rung3(
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum HeadOp {
     Call(SymId),
-    Bin(u8),
-    Un(u8),
+    Bin(BinOp),
+    Un(UnOp),
 }
 
+const BIN_TAG_ORDER: [BinOp; 14] = [
+    BinOp::Add,
+    BinOp::Sub,
+    BinOp::Mul,
+    BinOp::DivEuclid,
+    BinOp::ModEuclid,
+    BinOp::Eq,
+    BinOp::Ne,
+    BinOp::Lt,
+    BinOp::Le,
+    BinOp::Gt,
+    BinOp::Ge,
+    BinOp::And,
+    BinOp::Or,
+    BinOp::Implies,
+];
+
 fn bin_tag(op: BinOp) -> u8 {
+    BIN_TAG_ORDER
+        .iter()
+        .position(|&x| x == op)
+        .map_or(0, |i| (i + 1) as u8)
+}
+
+const fn un_tag(op: UnOp) -> u8 {
     match op {
-        BinOp::Add => 1,
-        BinOp::Sub => 2,
-        BinOp::Mul => 3,
-        BinOp::DivEuclid => 4,
-        BinOp::ModEuclid => 5,
-        BinOp::Eq => 6,
-        BinOp::Ne => 7,
-        BinOp::Lt => 8,
-        BinOp::Le => 9,
-        BinOp::Gt => 10,
-        BinOp::Ge => 11,
-        BinOp::And => 12,
-        BinOp::Or => 13,
-        BinOp::Implies => 14,
+        UnOp::Neg => 1,
+        UnOp::Not => 2,
+        UnOp::Abs => 3,
     }
 }
 
-fn head_of(expr: &ProofExpr) -> Option<HeadOp> {
+const fn head_of(expr: &ProofExpr) -> Option<HeadOp> {
     match expr {
         ProofExpr::Call { func, .. } => Some(HeadOp::Call(*func)),
-        ProofExpr::Binary { op, .. } => Some(HeadOp::Bin(bin_tag(*op))),
-        ProofExpr::Unary { op, .. } => Some(HeadOp::Un(match op {
-            crate::proof_kernel::UnOp::Neg => 1,
-            crate::proof_kernel::UnOp::Not => 2,
-            crate::proof_kernel::UnOp::Abs => 3,
-        })),
+        ProofExpr::Binary { op, .. } => Some(HeadOp::Bin(*op)),
+        ProofExpr::Unary { op, .. } => Some(HeadOp::Un(*op)),
         _ => None,
     }
 }
@@ -132,27 +145,26 @@ fn var_multiplicity(root: &ProofExpr) -> FastHashMap<SymId, usize> {
             }
             Frame::Enter(ProofExpr::Unary { arg, .. }) => stack.push(Frame::Enter(arg)),
             Frame::Enter(ProofExpr::Binary { lhs, rhs, .. }) => {
-                stack.push(Frame::Enter(lhs));
-                stack.push(Frame::Enter(rhs));
+                stack.extend([Frame::Enter(lhs), Frame::Enter(rhs)]);
             }
             Frame::Enter(ProofExpr::If {
                 cond,
                 then_branch,
                 else_branch,
-            }) => {
-                stack.push(Frame::Enter(cond));
-                stack.push(Frame::Enter(then_branch));
-                stack.push(Frame::Enter(else_branch));
-            }
+            }) => stack.extend([
+                Frame::Enter(cond),
+                Frame::Enter(then_branch),
+                Frame::Enter(else_branch),
+            ]),
             Frame::Enter(ProofExpr::Tuple(es) | ProofExpr::Call { args: es, .. }) => {
                 stack.extend(es.iter().map(Frame::Enter));
             }
-            Frame::Enter(ProofExpr::Let { name, value, body }) => {
-                stack.push(Frame::Unshadow(*name));
-                stack.push(Frame::Enter(body));
-                stack.push(Frame::Shadow(*name));
-                stack.push(Frame::Enter(value));
-            }
+            Frame::Enter(ProofExpr::Let { name, value, body }) => stack.extend([
+                Frame::Unshadow(*name),
+                Frame::Enter(body),
+                Frame::Shadow(*name),
+                Frame::Enter(value),
+            ]),
             Frame::Enter(ProofExpr::Val(_)) => {}
         }
     }
@@ -165,13 +177,11 @@ fn is_weakly_term_acyclic(rules: &[RewriteLawSpec]) -> bool {
     let mut indeg: FastHashMap<HeadOp, usize> = FastHashMap::default();
 
     for rule in rules {
-        let lhs_sz = expr_ast_size(&rule.lhs);
-        let rhs_sz = expr_ast_size(&rule.rhs);
+        let (lhs_sz, rhs_sz) = (expr_ast_size(&rule.lhs), expr_ast_size(&rule.rhs));
         if rule.lhs == rule.rhs || rhs_sz > lhs_sz {
             return false;
         }
-        let lhs_counts = var_multiplicity(&rule.lhs);
-        let rhs_counts = var_multiplicity(&rule.rhs);
+        let (lhs_counts, rhs_counts) = (var_multiplicity(&rule.lhs), var_multiplicity(&rule.rhs));
         if rhs_counts
             .iter()
             .any(|(v, &rc)| rc > lhs_counts.get(v).copied().unwrap_or(0))
@@ -219,8 +229,7 @@ fn is_weakly_term_acyclic(rules: &[RewriteLawSpec]) -> bool {
 }
 
 fn collect_all_heads(root: &ProofExpr) -> FastHashSet<HeadOp> {
-    let mut out = FastHashSet::default();
-    let mut stack = vec![root];
+    let (mut out, mut stack) = (FastHashSet::default(), vec![root]);
     while let Some(node) = stack.pop() {
         if let Some(h) = head_of(node) {
             out.insert(h);
@@ -228,23 +237,13 @@ fn collect_all_heads(root: &ProofExpr) -> FastHashSet<HeadOp> {
         match node {
             ProofExpr::Call { args, .. } | ProofExpr::Tuple(args) => stack.extend(args.iter()),
             ProofExpr::Unary { arg, .. } => stack.push(arg),
-            ProofExpr::Binary { lhs, rhs, .. } => {
-                stack.push(lhs);
-                stack.push(rhs);
-            }
+            ProofExpr::Binary { lhs, rhs, .. } => stack.extend([lhs.as_ref(), rhs.as_ref()]),
             ProofExpr::If {
                 cond,
                 then_branch,
                 else_branch,
-            } => {
-                stack.push(cond);
-                stack.push(then_branch);
-                stack.push(else_branch);
-            }
-            ProofExpr::Let { value, body, .. } => {
-                stack.push(value);
-                stack.push(body);
-            }
+            } => stack.extend([cond.as_ref(), then_branch.as_ref(), else_branch.as_ref()]),
+            ProofExpr::Let { value, body, .. } => stack.extend([value.as_ref(), body.as_ref()]),
             ProofExpr::Val(_) | ProofExpr::Var(_) => {}
         }
     }
@@ -260,123 +259,157 @@ enum ExprStep<'a> {
     RebuildIf,
 }
 
-fn apply_rebuild_step(step: ExprStep<'_>, sort_comm: bool, out: &mut Vec<ProofExpr>) {
+fn merkle_step(tag: u8, meta: u64, children: &[Digest]) -> Digest {
+    let mut h = Hasher::new(Domain::Cert);
+    h.write_tag(tag);
+    h.write_u64(meta);
+    for d in children {
+        h.write_digest(*d);
+    }
+    h.finish()
+}
+
+fn apply_rebuild_step(step: ExprStep<'_>, sort_ac: bool, out: &mut Vec<(ProofExpr, Digest)>) {
+    let zero_d = Digest::ZERO;
     match step {
         ExprStep::Visit(_) => {}
         ExprStep::RebuildUnary(op) => {
-            if let Some(a) = out.pop() {
-                out.push(ProofExpr::unary(op, a));
+            if let Some((a, da)) = out.pop() {
+                let d = if sort_ac {
+                    merkle_step(1, u64::from(un_tag(op)), &[da])
+                } else {
+                    zero_d
+                };
+                out.push((ProofExpr::unary(op, a), d));
             }
         }
         ExprStep::RebuildBinary(op) => {
-            if let (Some(r), Some(l)) = (out.pop(), out.pop()) {
-                let comm = sort_comm
+            if let (Some((r, dr)), Some((l, dl))) = (out.pop(), out.pop()) {
+                let comm = sort_ac
                     && matches!(
                         op,
                         BinOp::Add | BinOp::Mul | BinOp::And | BinOp::Or | BinOp::Eq | BinOp::Ne
                     );
-                if comm && expr_digest(&r) < expr_digest(&l) {
-                    out.push(ProofExpr::binary(op, r, l));
+                let (a, d0, b, d1) = if comm && dr < dl {
+                    (r, dr, l, dl)
                 } else {
-                    out.push(ProofExpr::binary(op, l, r));
-                }
+                    (l, dl, r, dr)
+                };
+                let d = if sort_ac {
+                    merkle_step(2, u64::from(bin_tag(op)), &[d0, d1])
+                } else {
+                    zero_d
+                };
+                out.push((ProofExpr::binary(op, a, b), d));
             }
         }
         ExprStep::RebuildCall(func, n) => {
-            let start = out.len().saturating_sub(n);
-            let args = out.split_off(start);
-            out.push(ProofExpr::Call { func, args });
+            let pairs = out.split_off(out.len().saturating_sub(n));
+            let (args, digests): (Vec<_>, Vec<_>) = pairs.into_iter().unzip();
+            let d = if sort_ac {
+                merkle_step(3, u64::from(func.raw()), &digests)
+            } else {
+                zero_d
+            };
+            out.push((ProofExpr::Call { func, args }, d));
         }
         ExprStep::RebuildTuple(n) => {
-            let start = out.len().saturating_sub(n);
-            let elems = out.split_off(start);
-            out.push(ProofExpr::Tuple(elems));
+            let pairs = out.split_off(out.len().saturating_sub(n));
+            let (elems, digests): (Vec<_>, Vec<_>) = pairs.into_iter().unzip();
+            let d = if sort_ac {
+                merkle_step(4, n as u64, &digests)
+            } else {
+                zero_d
+            };
+            out.push((ProofExpr::Tuple(elems), d));
         }
         ExprStep::RebuildIf => {
-            if let (Some(e), Some(t), Some(c)) = (out.pop(), out.pop(), out.pop()) {
-                out.push(ProofExpr::If {
-                    cond: Box::new(c),
-                    then_branch: Box::new(t),
-                    else_branch: Box::new(e),
-                });
+            if let (Some((e, de)), Some((t, dt)), Some((c, dc))) = (out.pop(), out.pop(), out.pop())
+            {
+                let d = if sort_ac {
+                    merkle_step(5, 3, &[dc, dt, de])
+                } else {
+                    zero_d
+                };
+                out.push((
+                    ProofExpr::If {
+                        cond: Box::new(c),
+                        then_branch: Box::new(t),
+                        else_branch: Box::new(e),
+                    },
+                    d,
+                ));
             }
         }
     }
 }
 
-/// Strictly iterative canonical AC operand ordering (`Add`/`Mul`/`And`/`Or`/`Eq`/`Ne`).
+/// Strictly `O(|expr|)` bottom-up Merkle AC operand ordering (`Add`/`Mul`/`And`/`Or`/`Eq`/`Ne`).
 fn canonicalize_ac(root: &ProofExpr) -> ProofExpr {
-    let mut stack = vec![ExprStep::Visit(root)];
-    let mut out: Vec<ProofExpr> = Vec::new();
+    let (mut stack, mut out) = (vec![ExprStep::Visit(root)], Vec::new());
     while let Some(step) = stack.pop() {
         match step {
-            ExprStep::Visit(node) => push_expr_visit(node, &mut stack, &mut out),
+            ExprStep::Visit(node) => {
+                if let Some(leaf) = push_children_or_leaf(node, &mut stack) {
+                    out.push((leaf.clone(), expr_digest(leaf)));
+                }
+            }
             other => apply_rebuild_step(other, true, &mut out),
         }
     }
-    if let Some(res) = out.pop() {
-        res
-    } else {
-        root.clone()
-    }
+    out.pop().map_or_else(|| root.clone(), |(res, _)| res)
 }
 
-fn push_expr_visit<'a>(
+fn push_children_or_leaf<'a>(
     node: &'a ProofExpr,
     stack: &mut Vec<ExprStep<'a>>,
-    out: &mut Vec<ProofExpr>,
-) {
+) -> Option<&'a ProofExpr> {
     match node {
-        ProofExpr::Val(_) | ProofExpr::Var(_) | ProofExpr::Let { .. } => out.push(node.clone()),
+        ProofExpr::Val(_) | ProofExpr::Var(_) | ProofExpr::Let { .. } => return Some(node),
         ProofExpr::Unary { op, arg } => {
-            stack.push(ExprStep::RebuildUnary(*op));
-            stack.push(ExprStep::Visit(arg));
+            stack.extend([ExprStep::RebuildUnary(*op), ExprStep::Visit(arg)]);
         }
-        ProofExpr::Binary { op, lhs, rhs } => {
-            stack.push(ExprStep::RebuildBinary(*op));
-            stack.push(ExprStep::Visit(rhs));
-            stack.push(ExprStep::Visit(lhs));
-        }
+        ProofExpr::Binary { op, lhs, rhs } => stack.extend([
+            ExprStep::RebuildBinary(*op),
+            ExprStep::Visit(rhs),
+            ExprStep::Visit(lhs),
+        ]),
         ProofExpr::Call { func, args } => {
             stack.push(ExprStep::RebuildCall(*func, args.len()));
-            for a in args.iter().rev() {
-                stack.push(ExprStep::Visit(a));
-            }
+            stack.extend(args.iter().rev().map(ExprStep::Visit));
         }
         ProofExpr::Tuple(es) => {
             stack.push(ExprStep::RebuildTuple(es.len()));
-            for e in es.iter().rev() {
-                stack.push(ExprStep::Visit(e));
-            }
+            stack.extend(es.iter().rev().map(ExprStep::Visit));
         }
         ProofExpr::If {
             cond,
             then_branch,
             else_branch,
-        } => {
-            stack.push(ExprStep::RebuildIf);
-            stack.push(ExprStep::Visit(else_branch));
-            stack.push(ExprStep::Visit(then_branch));
-            stack.push(ExprStep::Visit(cond));
-        }
+        } => stack.extend([
+            ExprStep::RebuildIf,
+            ExprStep::Visit(else_branch),
+            ExprStep::Visit(then_branch),
+            ExprStep::Visit(cond),
+        ]),
     }
+    None
 }
 
 /// Strictly iterative first-match single-step rewrite across `root`.
-fn apply_one_rewrite_iter(root: &ProofExpr, rules: &[RewriteLawSpec]) -> Option<ProofExpr> {
-    let mut applied = false;
-    let mut stack = vec![ExprStep::Visit(root)];
-    let mut out: Vec<ProofExpr> = Vec::new();
+fn apply_one_rewrite_iter(root: &ProofExpr, rules: &[CompiledRule<'_>]) -> Option<ProofExpr> {
+    let (mut applied, mut stack, mut out) = (false, vec![ExprStep::Visit(root)], Vec::new());
     while let Some(step) = stack.pop() {
         match step {
             ExprStep::Visit(node) => {
                 if !applied {
                     for rule in rules {
-                        if let Some(binding) = match_pattern(&rule.lhs, node, &rule.binders) {
-                            let next = subst_expr(&rule.rhs, &binding);
+                        if let Some(binding) = match_pattern(&rule.spec.lhs, node, &rule.binder_set)
+                        {
+                            let next = subst_expr(&rule.spec.rhs, &binding);
                             if next != *node {
                                 applied = true;
-                                out.push(next);
+                                out.push((next, Digest::ZERO));
                                 break;
                             }
                         }
@@ -385,68 +418,56 @@ fn apply_one_rewrite_iter(root: &ProofExpr, rules: &[RewriteLawSpec]) -> Option<
                         continue;
                     }
                 }
-                push_expr_visit(node, &mut stack, &mut out);
+                if let Some(leaf) = push_children_or_leaf(node, &mut stack) {
+                    out.push((leaf.clone(), Digest::ZERO));
+                }
             }
             other => apply_rebuild_step(other, false, &mut out),
         }
     }
-    if applied { out.pop() } else { None }
+    applied.then(|| out.pop().map(|(e, _)| e)).flatten()
 }
 
 fn match_pattern(
     pat: &ProofExpr,
     target: &ProofExpr,
-    binders: &[SymId],
+    binder_set: &FastHashSet<SymId>,
 ) -> Option<FastHashMap<SymId, ProofExpr>> {
-    let binder_set: FastHashSet<SymId> = binders.iter().copied().collect();
-    let mut env: FastHashMap<SymId, ProofExpr> = FastHashMap::default();
-    let mut stack = vec![(pat, target)];
+    let (mut env, mut stack) = (FastHashMap::default(), vec![(pat, target)]);
     while let Some((p, t)) = stack.pop() {
-        match p {
-            ProofExpr::Var(sym) if binder_set.contains(sym) => {
-                if let Some(prev) = env.get(sym) {
-                    if prev != t {
-                        return None;
-                    }
-                } else {
-                    env.insert(*sym, t.clone());
+        match (p, t) {
+            (ProofExpr::Var(sym), _) if binder_set.contains(sym) => {
+                if env.get(sym).is_some_and(|prev| prev != t) {
+                    return None;
                 }
+                env.entry(*sym).or_insert_with(|| t.clone());
             }
-            ProofExpr::Var(s1) => match t {
-                ProofExpr::Var(s2) if s1 == s2 => {}
-                _ => return None,
-            },
-            ProofExpr::Val(v1) => match t {
-                ProofExpr::Val(v2) if v1 == v2 => {}
-                _ => return None,
-            },
-            ProofExpr::Unary { op: o1, arg: a1 } => match t {
-                ProofExpr::Unary { op: o2, arg: a2 } if o1 == o2 => stack.push((a1, a2)),
-                _ => return None,
-            },
-            ProofExpr::Binary {
-                op: o1,
-                lhs: l1,
-                rhs: r1,
-            } => match t {
+            (ProofExpr::Var(s1), ProofExpr::Var(s2)) if s1 == s2 => {}
+            (ProofExpr::Val(v1), ProofExpr::Val(v2)) if v1 == v2 => {}
+            (ProofExpr::Unary { op: o1, arg: a1 }, ProofExpr::Unary { op: o2, arg: a2 })
+                if o1 == o2 =>
+            {
+                stack.push((a1, a2));
+            }
+            (
+                ProofExpr::Binary {
+                    op: o1,
+                    lhs: l1,
+                    rhs: r1,
+                },
                 ProofExpr::Binary {
                     op: o2,
                     lhs: l2,
                     rhs: r2,
-                } if o1 == o2 => {
-                    stack.push((l1, l2));
-                    stack.push((r1, r2));
-                }
-                _ => return None,
-            },
-            ProofExpr::Call { func: f1, args: a1 } => match t {
-                ProofExpr::Call { func: f2, args: a2 } if f1 == f2 && a1.len() == a2.len() => {
-                    for (x, y) in a1.iter().zip(a2.iter()) {
-                        stack.push((x, y));
-                    }
-                }
-                _ => return None,
-            },
+                },
+            ) if o1 == o2 => {
+                stack.extend([(l1.as_ref(), l2.as_ref()), (r1.as_ref(), r2.as_ref())]);
+            }
+            (ProofExpr::Call { func: f1, args: a1 }, ProofExpr::Call { func: f2, args: a2 })
+                if f1 == f2 && a1.len() == a2.len() =>
+            {
+                stack.extend(a1.iter().zip(a2.iter()));
+            }
             _ => return None,
         }
     }
@@ -455,14 +476,7 @@ fn match_pattern(
 
 fn is_merged_true(expr: &ProofExpr) -> bool {
     matches!(expr, ProofExpr::Val(ProofVal::Bool(true)))
-        || matches!(
-            expr,
-            ProofExpr::Binary {
-                op: BinOp::Eq,
-                lhs,
-                rhs,
-            } if lhs == rhs
-        )
+        || matches!(expr, ProofExpr::Binary { op: BinOp::Eq, lhs, rhs } if lhs == rhs)
 }
 
 fn rung3_cert(orig: &ProofExpr, norm: &ProofExpr) -> Digest {

@@ -68,8 +68,13 @@ pub(crate) fn synthesize_map_literal(
         .copied()
         .filter(|&k| is_exact_singleton_type(&env.arena, k))
         .collect();
+    let all_singleton = guar_keys.len() == keys.len();
     let guarantee = env.arena.union(guar_keys);
-    let k_ty = env.arena.union(keys.iter().copied());
+    let k_ty = if all_singleton {
+        guarantee
+    } else {
+        env.arena.union(keys.iter().copied())
+    };
     let v_ty = env.arena.union(vals.iter().copied());
     let key_exprs = match ast.expr(id) {
         Some(Expr::Display(DisplayExpr::Map(entries))) if entries.len() == keys.len() => {
@@ -111,15 +116,16 @@ pub(crate) fn synthesize_map_ctor(
     vals: &[TypeId],
     had_atoms: bool,
 ) -> TypeId {
-    let guarantee = if had_atoms {
-        env.arena.never
+    let (guarantee, all_singleton) = if had_atoms {
+        (env.arena.never, false)
     } else {
         let guar_keys: Vec<TypeId> = keys
             .iter()
             .copied()
             .filter(|&k| is_exact_singleton_type(&env.arena, k))
             .collect();
-        env.arena.union(guar_keys)
+        let all = guar_keys.len() == keys.len();
+        (env.arena.union(guar_keys), all)
     };
     if !had_atoms {
         let arg_exprs = match ast.expr(call_id) {
@@ -153,7 +159,11 @@ pub(crate) fn synthesize_map_ctor(
             );
         }
     }
-    let k_ty = env.arena.union(keys.iter().copied());
+    let k_ty = if all_singleton {
+        guarantee
+    } else {
+        env.arena.union(keys.iter().copied())
+    };
     let v_ty = env.arena.union(vals.iter().copied());
     env.arena.bounded_morphism(guarantee, k_ty, v_ty, true)
 }

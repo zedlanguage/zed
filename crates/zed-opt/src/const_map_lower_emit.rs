@@ -5,8 +5,6 @@
 #![forbid(unsafe_code)]
 
 use zed_ds::Id;
-use zed_hash::{FastHashMap, FastHashSet};
-use zed_intern::SymId;
 use zed_num::Int;
 use zed_span::Span;
 use zed_zir::{
@@ -14,109 +12,12 @@ use zed_zir::{
     RegionId, RegionKind, ValueId, ValueOrigin, ZirModule, ZirType,
 };
 
+pub(crate) use crate::const_map_key::{
+    ConstKey, ConstMapEntries, ConstMapEntry, extract_map_make_entries, invert_const_entries,
+    value_const_id, value_const_key,
+};
 use crate::const_map_lower::{ConstMapLowerReport, replace_node_with_const, resolve_const_map};
 use crate::wave_o8_util::{alloc_value, collect_used_values_in_region_tree, push_value_pool};
-
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum ConstKey {
-    Int(Int),
-    Bool(bool),
-    Atom(SymId),
-    Str(String),
-}
-
-impl ConstKey {
-    pub(crate) fn from_const_val(val: &ConstVal) -> Option<Self> {
-        match val {
-            ConstVal::Int(n) => Some(Self::Int(n.clone())),
-            ConstVal::Bool(b) => Some(Self::Bool(*b)),
-            ConstVal::Atom(sym) => Some(Self::Atom(*sym)),
-            ConstVal::Str(s) => Some(Self::Str(s.clone())),
-            ConstVal::Unit
-            | ConstVal::Rat(_)
-            | ConstVal::F64(_)
-            | ConstVal::F32(_)
-            | ConstVal::Bytes(_) => None,
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ConstMapEntry {
-    pub(crate) key: ConstKey,
-    pub(crate) key_cid: ConstId,
-    pub(crate) val_cid: ConstId,
-}
-
-pub(crate) type ConstMapEntries = Vec<ConstMapEntry>;
-
-pub(crate) fn value_const_id(module: &ZirModule, vid: ValueId) -> Option<ConstId> {
-    let ValueOrigin::NodeOutput { node, index: 0 } = module.values.get(vid)?.origin else {
-        return None;
-    };
-    match module.nodes.get(node)?.kind {
-        NodeKind::Const(cid) => Some(cid),
-        _ => None,
-    }
-}
-
-pub(crate) fn value_const_key(module: &ZirModule, vid: ValueId) -> Option<(ConstKey, ConstId)> {
-    let cid = value_const_id(module, vid)?;
-    Some((ConstKey::from_const_val(module.consts.get(cid)?)?, cid))
-}
-
-pub(crate) fn extract_map_make_entries(module: &ZirModule, nid: NodeId) -> Option<ConstMapEntries> {
-    if module.nodes.get(nid)?.kind != NodeKind::Prim(PrimOp::MapMake) {
-        return None;
-    }
-    let inputs = module.node_inputs(nid)?;
-    if !inputs.len().is_multiple_of(2) {
-        return None;
-    }
-    let cap = inputs.len() / 2;
-    let mut entries: ConstMapEntries = Vec::with_capacity(cap);
-    let mut seen: FastHashMap<ConstKey, usize> =
-        FastHashMap::with_capacity_and_hasher(cap, Default::default());
-    for pair in inputs.as_chunks::<2>().0 {
-        let (key, key_cid) = value_const_key(module, pair[0])?;
-        let val_cid = value_const_id(module, pair[1])?;
-        if let Some(&idx) = seen.get(&key) {
-            entries[idx].key_cid = key_cid;
-            entries[idx].val_cid = val_cid;
-        } else {
-            seen.insert(key.clone(), entries.len());
-            entries.push(ConstMapEntry {
-                key,
-                key_cid,
-                val_cid,
-            });
-        }
-    }
-    Some(entries)
-}
-
-/// Inverts `(k, v) -> (v, k)` on a constant map, returning `None` if any value
-/// is unsupported or duplicated (preserving runtime `#collision` semantics).
-pub(crate) fn invert_const_entries(
-    module: &ZirModule,
-    entries: &[ConstMapEntry],
-) -> Option<ConstMapEntries> {
-    let mut out = Vec::with_capacity(entries.len());
-    let mut seen: FastHashSet<ConstKey> =
-        FastHashSet::with_capacity_and_hasher(entries.len(), Default::default());
-    for e in entries {
-        let inv_key = ConstKey::from_const_val(module.consts.get(e.val_cid)?)?;
-        if !seen.insert(inv_key.clone()) {
-            return None;
-        }
-        out.push(ConstMapEntry {
-            key: inv_key,
-            key_cid: e.val_cid,
-            val_cid: e.key_cid,
-        });
-    }
-    Some(out)
-}
 
 /// Returns `Some((lo, hi))` when `entries` (`len >= 2`) covers every integer
 /// in the closed range `lo..=hi` with zero gaps.
@@ -307,7 +208,7 @@ fn emit_key_pred(
         ConstKey::Int(n) => (ConstVal::Int(n.clone()), ZirType::Int),
         ConstKey::Bool(b) => (ConstVal::Bool(*b), ZirType::Bool),
         ConstKey::Str(s) => (ConstVal::Str(s.clone()), ZirType::Str),
-        ConstKey::Atom(_) => (ConstVal::Unit, ZirType::Unit),
+        ConstKey::Atom(_) | ConstKey::Tuple(_) => (ConstVal::Unit, ZirType::Unit),
     };
     let k_cid = module.consts.push(cval);
     let (kc_nid, kc_vid) = emit_const_node(module, rid, k_cid, EdgeFact::typed(cty), span);
@@ -442,9 +343,13 @@ fn is_const_map_producer(
 ) -> bool {
     match module.nodes.get(nid).map(|n| n.kind) {
         Some(NodeKind::Prim(PrimOp::MapMake)) => extract_map_make_entries(module, nid).is_some(),
+        Some(NodeKind::Prim(PrimOp::TupleMake)) => module
+            .node_outputs(nid)
+            .and_then(|o| o.first().copied())
+            .is_some_and(|v| value_const_key(module, v).is_some()),
         Some(NodeKind::Prim(PrimOp::MapInverse | PrimOp::MapSet)) => module
             .node_outputs(nid)
-            .and_then(|outs| outs.first().copied())
+            .and_then(|o| o.first().copied())
             .is_some_and(|v| resolve_const_map(module, const_map_funcs, parent_node, v).is_some()),
         Some(NodeKind::Apply {
             target: ApplyTarget::Direct(fid),

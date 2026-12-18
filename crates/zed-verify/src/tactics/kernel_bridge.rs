@@ -20,6 +20,7 @@ use super::types::{KernelOmegaOutcome, OmegaRefusal, OmegaVerdict, OmegaWorkBudg
 struct LinForm {
     coeffs: FastHashMap<u32, Int>,
     constant: Int,
+    negated: bool,
 }
 
 impl LinForm {
@@ -27,6 +28,7 @@ impl LinForm {
         Self {
             coeffs: FastHashMap::default(),
             constant: c,
+            negated: false,
         }
     }
 
@@ -36,57 +38,64 @@ impl LinForm {
         Self {
             coeffs,
             constant: Int::zero(),
+            negated: false,
         }
     }
 
-    fn neg(&self) -> Self {
-        let mut coeffs =
-            FastHashMap::with_capacity_and_hasher(self.coeffs.len(), Default::default());
-        for (&v, c) in &self.coeffs {
-            coeffs.insert(v, c.neg());
-        }
-        Self {
-            coeffs,
-            constant: self.constant.neg(),
-        }
+    fn neg_owned(mut self) -> Self {
+        self.negated = !self.negated;
+        self.constant = self.constant.neg();
+        self
     }
 
-    fn scale(&self, factor: &Int) -> Self {
+    fn scale_owned(mut self, factor: &Int) -> Self {
         if factor.is_zero() {
             return Self::constant(Int::zero());
         }
-        let mut coeffs =
-            FastHashMap::with_capacity_and_hasher(self.coeffs.len(), Default::default());
-        for (&v, c) in &self.coeffs {
-            coeffs.insert(v, c.mul(factor));
-        }
-        Self {
-            coeffs,
-            constant: self.constant.mul(factor),
-        }
-    }
-
-    fn add(&self, other: &Self) -> Self {
-        let mut coeffs = self.coeffs.clone();
-        for (&v, c) in &other.coeffs {
-            let next = match coeffs.get(&v) {
-                Some(prev) => prev.add(c),
-                None => c.clone(),
-            };
-            if next.is_zero() {
-                coeffs.remove(&v);
-            } else {
-                coeffs.insert(v, next);
+        let mag = if factor.is_negative() {
+            self.negated = !self.negated;
+            factor.neg()
+        } else {
+            factor.clone()
+        };
+        if mag != Int::one() {
+            for c in self.coeffs.values_mut() {
+                *c = c.mul(&mag);
             }
         }
-        Self {
-            coeffs,
-            constant: self.constant.add(&other.constant),
+        self.constant = self.constant.mul(factor);
+        self
+    }
+
+    /// Small-to-large signed merge (`<= O(n log n)` across arbitrary expression trees).
+    fn add_owned(mut self, mut other: Self) -> Self {
+        if self.coeffs.len() < other.coeffs.len() {
+            std::mem::swap(&mut self, &mut other);
         }
+        let same_sign = self.negated == other.negated;
+        for (v, cb) in other.coeffs {
+            let delta = if same_sign { cb } else { cb.neg() };
+            let next = match self.coeffs.get(&v) {
+                Some(prev) => prev.add(&delta),
+                None => delta,
+            };
+            if next.is_zero() {
+                self.coeffs.remove(&v);
+            } else {
+                self.coeffs.insert(v, next);
+            }
+        }
+        self.constant = self.constant.add(&other.constant);
+        self
     }
 
     fn into_le_zero(self) -> LinearIneq {
-        let mut pairs: Vec<(u32, Int)> = self.coeffs.into_iter().collect();
+        let neg = self.negated;
+        let mut pairs: Vec<(u32, Int)> = self
+            .coeffs
+            .into_iter()
+            .map(|(v, c)| (v, if neg { c.neg() } else { c }))
+            .collect();
         pairs.sort_unstable_by_key(|(v, _)| *v);
         LinearIneq {
             terms: pairs
@@ -141,16 +150,22 @@ fn extract_lin_form(expr: &ProofExpr, map: &FastHashMap<SymId, u32>) -> Option<L
             },
             Task::Neg => {
                 let a = vals.pop()?;
-                vals.push(a.neg());
+                vals.push(a.neg_owned());
             }
             Task::Bin(op) => {
                 let b = vals.pop()?;
                 let a = vals.pop()?;
                 let res = match op {
-                    Op::Add => a.add(&b),
-                    Op::Sub => a.add(&b.neg()),
-                    Op::Mul if a.coeffs.is_empty() => b.scale(&a.constant),
-                    Op::Mul if b.coeffs.is_empty() => a.scale(&b.constant),
+                    Op::Add => a.add_owned(b),
+                    Op::Sub => a.add_owned(b.neg_owned()),
+                    Op::Mul if a.coeffs.is_empty() => {
+                        let factor = a.constant;
+                        b.scale_owned(&factor)
+                    }
+                    Op::Mul if b.coeffs.is_empty() => {
+                        let factor = b.constant;
+                        a.scale_owned(&factor)
+                    }
                     Op::Mul => return None,
                 };
                 vals.push(res);
@@ -164,13 +179,16 @@ fn expr_to_linear_rows(expr: &ProofExpr, map: &FastHashMap<SymId, u32>) -> Optio
     let ProofExpr::Binary { op, lhs, rhs } = expr else {
         return None;
     };
-    let diff = extract_lin_form(lhs, map)?.add(&extract_lin_form(rhs, map)?.neg());
+    let diff = extract_lin_form(lhs, map)?.add_owned(extract_lin_form(rhs, map)?.neg_owned());
     match op {
         BinOp::Le => Some(vec![diff.into_le_zero()]),
         BinOp::Lt => Some(vec![diff.into_lt_zero()]),
-        BinOp::Ge => Some(vec![diff.neg().into_le_zero()]),
-        BinOp::Gt => Some(vec![diff.neg().into_lt_zero()]),
-        BinOp::Eq => Some(vec![diff.clone().into_le_zero(), diff.neg().into_le_zero()]),
+        BinOp::Ge => Some(vec![diff.neg_owned().into_le_zero()]),
+        BinOp::Gt => Some(vec![diff.neg_owned().into_lt_zero()]),
+        BinOp::Eq => Some(vec![
+            diff.clone().into_le_zero(),
+            diff.neg_owned().into_le_zero(),
+        ]),
         _ => None,
     }
 }

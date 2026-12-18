@@ -11,7 +11,7 @@ use zed_num::Int;
 
 use crate::discharge::eval::eval_ground;
 use crate::discharge::expr_util::{
-    RungOutcome, collect_vars, default_domain_val, eval_implication, val_in_domain,
+    RungOutcome, default_domain_val, eval_implication, val_in_domain,
 };
 use crate::discharge::lattice::ObligationGrade;
 use crate::discharge::rung2_norm::{
@@ -195,6 +195,10 @@ fn is_trivial_tautology(premises: &[ProofExpr], goal: &ProofExpr) -> bool {
     )
 }
 
+fn is_int_like(dom: &BinderDomain) -> bool {
+    matches!(dom, BinderDomain::Int | BinderDomain::IntRange { .. })
+}
+
 fn try_stirling_congruence(ctx: &Rung2Ctx<'_>) -> Option<RungOutcome> {
     let ProofExpr::Binary {
         op: BinOp::Eq,
@@ -222,8 +226,7 @@ fn try_stirling_congruence(ctx: &Rung2Ctx<'_>) -> Option<RungOutcome> {
     let var_syms: Vec<SymId> = ctx
         .binders
         .iter()
-        .filter(|b| matches!(b.domain, BinderDomain::Int | BinderDomain::IntRange { .. }))
-        .map(|b| b.var)
+        .filter_map(|b| is_int_like(&b.domain).then_some(b.var))
         .collect();
     match decide_stirling_congruence(&poly, m, c, &var_syms, bound) {
         StirlingCongruenceResult::Proved => {
@@ -264,10 +267,13 @@ fn try_poly_and_bilinear(ctx: &Rung2Ctx<'_>) -> Option<RungOutcome> {
                 let raw: Vec<(SymId, ProofVal)> = ctx
                     .binders
                     .iter()
-                    .filter(|b| {
-                        matches!(b.domain, BinderDomain::Int | BinderDomain::IntRange { .. })
+                    .filter_map(|b| {
+                        if is_int_like(&b.domain) {
+                            Some((b.var, ProofVal::Int(Int::zero())))
+                        } else {
+                            None
+                        }
                     })
-                    .map(|b| (b.var, ProofVal::Int(Int::zero())))
                     .collect();
                 let valid = validate_refutation(ctx, &raw, true)?;
                 return Some(RungOutcome::Refuted(CounterexampleWitness {
@@ -357,36 +363,79 @@ fn validate_refutation(
     .then_some(out)
 }
 
+/// Strictly `O(|expr|)` single-pass post-order check for nonlinear products
+/// (`lhs * rhs` where both subtrees reference free variables).
 fn contains_nonlinear_poly(root: &ProofExpr) -> bool {
-    let mut stack = vec![root];
-    while let Some(node) = stack.pop() {
-        match node {
-            ProofExpr::Binary {
-                op: BinOp::Mul,
-                lhs,
-                rhs,
-            } => {
-                if !collect_vars(lhs).is_empty() && !collect_vars(rhs).is_empty() {
-                    return true;
+    enum Step<'a> {
+        Enter(&'a ProofExpr, bool),
+        Bind(SymId),
+        Unbind(SymId),
+        Combine(usize, bool),
+    }
+    let mut bound: FastHashMap<SymId, u32> = FastHashMap::default();
+    let mut stack = vec![Step::Enter(root, true)];
+    let mut has_var: Vec<bool> = Vec::new();
+    while let Some(step) = stack.pop() {
+        match step {
+            Step::Bind(sym) => *bound.entry(sym).or_insert(0) += 1,
+            Step::Unbind(sym) => {
+                if let Some(c) = bound.get_mut(&sym) {
+                    *c -= 1;
+                    if *c == 0 {
+                        bound.remove(&sym);
+                    }
                 }
-                stack.push(lhs);
-                stack.push(rhs);
             }
-            ProofExpr::Unary { arg, .. } => stack.push(arg),
-            ProofExpr::Binary { lhs, rhs, .. } => {
-                stack.push(lhs);
-                stack.push(rhs);
+            Step::Combine(n, check_mul) => {
+                if check_mul && let (Some(r), Some(l)) = (has_var.pop(), has_var.pop()) {
+                    if l && r {
+                        return true;
+                    }
+                    has_var.push(l || r);
+                } else {
+                    let mut any = false;
+                    for _ in 0..n {
+                        any |= has_var.pop().unwrap_or(false);
+                    }
+                    has_var.push(any);
+                }
             }
-            ProofExpr::If {
-                cond,
-                then_branch,
-                else_branch,
-            } => {
-                stack.push(cond);
-                stack.push(then_branch);
-                stack.push(else_branch);
-            }
-            _ => {}
+            Step::Enter(node, active) => match node {
+                ProofExpr::Val(_) => has_var.push(false),
+                ProofExpr::Var(s) => has_var.push(!bound.contains_key(s)),
+                ProofExpr::Unary { arg, .. } => {
+                    stack.push(Step::Combine(1, false));
+                    stack.push(Step::Enter(arg, active));
+                }
+                ProofExpr::Binary { op, lhs, rhs } => {
+                    stack.push(Step::Combine(2, active && *op == BinOp::Mul));
+                    stack.push(Step::Enter(rhs, active));
+                    stack.push(Step::Enter(lhs, active));
+                }
+                ProofExpr::If {
+                    cond,
+                    then_branch,
+                    else_branch,
+                } => {
+                    stack.push(Step::Combine(3, false));
+                    stack.push(Step::Enter(else_branch, active));
+                    stack.push(Step::Enter(then_branch, active));
+                    stack.push(Step::Enter(cond, active));
+                }
+                ProofExpr::Tuple(es) | ProofExpr::Call { args: es, .. } => {
+                    stack.push(Step::Combine(es.len(), false));
+                    for e in es.iter().rev() {
+                        stack.push(Step::Enter(e, false));
+                    }
+                }
+                ProofExpr::Let { name, value, body } => {
+                    stack.push(Step::Combine(2, false));
+                    stack.push(Step::Unbind(*name));
+                    stack.push(Step::Enter(body, false));
+                    stack.push(Step::Bind(*name));
+                    stack.push(Step::Enter(value, false));
+                }
+            },
         }
     }
     false

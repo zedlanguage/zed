@@ -1,7 +1,7 @@
 //! Cranelift JIT/AOT C-ABI runtime shims for Unicode UAX #15 string
 //! normalization facets (`StrNfc`, `StrNfd`, `StrNfkc`, `StrNfkd`).
 
-use zed_rt::abi_str::unicode_norm::NormForm;
+use zed_rt::unicode_norm::NormForm;
 use zed_rt::{RtContext, Word, builtin_atom};
 
 use crate::abi_map::AtomTable;

@@ -25,14 +25,10 @@ pub fn validate_verify_cert(cert: &VerifyCert) -> Result<(), CertError> {
         if !strictly_ascending(&step.matched) {
             return Err(CertError::UnsortedMatchedNodes { step: index });
         }
-        if let StepJustification::LawMulti { sides, .. } = &step.justification {
-            let canonical = sides.len() >= 2
-                && sides
-                    .windows(2)
-                    .all(|w| linear_witness_digest(&w[0]) < linear_witness_digest(&w[1]));
-            if !canonical {
-                return Err(CertError::NonCanonicalLawSides { step: index });
-            }
+        if let StepJustification::LawMulti { sides, .. } = &step.justification
+            && !canonical_law_sides(sides)
+        {
+            return Err(CertError::NonCanonicalLawSides { step: index });
         }
         for linear in step.justification.linear_witnesses() {
             check_farkas_structure(&linear.problem, &linear.cert).map_err(|source| {
@@ -50,6 +46,21 @@ pub fn validate_verify_cert(cert: &VerifyCert) -> Result<(), CertError> {
         return Err(CertError::FinalHashMismatch);
     }
     Ok(())
+}
+
+fn canonical_law_sides(sides: &[LinearWitness]) -> bool {
+    if sides.len() < 2 {
+        return false;
+    }
+    let mut prev = linear_witness_digest(&sides[0]);
+    for w in &sides[1..] {
+        let next = linear_witness_digest(w);
+        if prev >= next {
+            return false;
+        }
+        prev = next;
+    }
+    true
 }
 
 /// Structurally validates `cert`, then independently replays every embedded

@@ -11,7 +11,7 @@
 #[path = "termination_builders.rs"]
 mod builders;
 #[path = "termination_zir.rs"]
-mod zir;
+pub(crate) mod zir;
 
 use zed_hash::Digest;
 use zed_num::Int;
@@ -94,7 +94,8 @@ pub enum NumericEdgeWitness {
         /// Farkas witness entailing `-x[0] + x[1] <= -1`.
         decrease: LinearObligationWitness,
     },
-    /// Proves `x >= lower_bound >= 1` (`-x <= -lower_bound`) and `divisor * y <= x` (`-x + divisor * y <= 0`) for `divisor >= 2`.
+    /// Proves `x >= lower_bound >= 1` (`-x <= -lower_bound`) and `divisor * y <= x`
+    /// (`-x + divisor * y <= 0`) for `divisor >= 2`.
     ConstantHalving {
         /// Constant integer divisor (`>= 2`).
         divisor: i64,
@@ -215,7 +216,8 @@ pub struct AffineMeasure {
 /// Finite collection combinator obligation witness (Catalog Entry 4).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct CombinatorSiteWitness {
-    /// True iff the receiver is statically proved finite (`[T]`, `Map`, `Set`, finite range, fold-eligible `Mu`).
+    /// True iff the receiver is statically proved finite
+    /// (`[T]`, `Map`, `Set`, finite range, or fold-eligible `Mu`).
     pub is_finite_receiver: bool,
     /// True iff the combinator body/callback is itself verified total.
     pub body_is_total: bool,

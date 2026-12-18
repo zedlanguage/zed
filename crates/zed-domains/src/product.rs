@@ -192,6 +192,14 @@ impl IntDomain {
     /// Least upper bound `self ⊔ other`.
     #[must_use]
     pub fn join(&self, other: &Self) -> Self {
+        if self == other {
+            return self.clone();
+        }
+        if (self.interval.is_top() && self.congruence.is_top() && self.finite.is_none())
+            || (other.interval.is_top() && other.congruence.is_top() && other.finite.is_none())
+        {
+            return Self::top();
+        }
         let interval = self.interval.join(&other.interval);
         let congruence = self.congruence.join(&other.congruence);
         let finite = match (&self.finite, &other.finite) {
@@ -208,6 +216,9 @@ impl IntDomain {
     /// Greatest lower bound `self ⊓ other`, returning `Ok(None)` when empty or
     /// `Err(DomainRefusal)` on congruence modulus overflow.
     pub fn meet(&self, other: &Self, max_bits: u64) -> Result<Option<Self>, DomainRefusal> {
+        if self == other && self.congruence.modulus.bit_len() <= max_bits {
+            return Ok(Some(self.clone()));
+        }
         let interval = self.interval.meet(&other.interval);
         if interval.is_empty() {
             return Ok(None);
@@ -216,7 +227,13 @@ impl IntDomain {
             return Ok(None);
         };
         let finite = match (&self.finite, &other.finite) {
-            (Some(a), Some(b)) => Some(a.intersect(b)),
+            (Some(a), Some(b)) => {
+                let inter = a.intersect(b);
+                if inter.is_empty() {
+                    return Ok(None);
+                }
+                Some(inter)
+            }
             (Some(a), None) => Some(a.clone()),
             (None, Some(b)) => Some(b.clone()),
             (None, None) => None,

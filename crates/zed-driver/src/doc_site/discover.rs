@@ -38,12 +38,14 @@ pub(super) fn discover_doc_sources(root: &Path) -> Result<Vec<DiscoveredSource>,
     let mut out = Vec::with_capacity(zed_files.len());
     for file in zed_files {
         let (pkg, base) = nearest_manifest_for(&file, root, &manifests, &fallback_pkg);
+        let pkg = pkg.to_owned();
         let mod_path = compute_mod_path(&file, Some(base));
-        let rel_path = file
-            .strip_prefix(root)
-            .unwrap_or(&file)
-            .to_string_lossy()
-            .replace('\\', "/");
+        let rel_cow = file.strip_prefix(root).unwrap_or(&file).to_string_lossy();
+        let rel_path = if rel_cow.contains('\\') {
+            rel_cow.replace('\\', "/")
+        } else {
+            rel_cow.into_owned()
+        };
         out.push(DiscoveredSource {
             pkg,
             mod_path,
@@ -80,30 +82,30 @@ fn walk_dir_tree(root: &Path) -> Result<(BTreeMap<PathBuf, String>, Vec<PathBuf>
     let mut zed_files = Vec::new();
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
-        let mut entries: Vec<PathBuf> = fs::read_dir(&dir)
-            .map_err(io_err)?
-            .filter_map(|res| res.ok().map(|e| e.path()))
-            .collect();
-        entries.sort();
-        for path in entries {
-            let Ok(md) = fs::symlink_metadata(&path) else {
+        for res in fs::read_dir(&dir).map_err(io_err)? {
+            let Ok(entry) = res else {
                 continue;
             };
-            if md.file_type().is_symlink() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
                 continue;
             }
-            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            if md.is_dir() {
+            let raw_name = entry.file_name();
+            let name = raw_name.to_str().unwrap_or("");
+            if ft.is_dir() {
                 if !name.starts_with('.') && name != "build" && name != "target" {
-                    stack.push(path);
+                    stack.push(entry.path());
                 }
-            } else if md.is_file() {
-                if name == "zed.manifest"
-                    && let Some(pkg) = read_manifest_pkg_name(&dir)
-                {
-                    manifests.insert(dir.clone(), pkg);
-                } else if path.extension().and_then(|e| e.to_str()) == Some("zed") {
-                    zed_files.push(path);
+            } else if ft.is_file() {
+                if name == "zed.manifest" {
+                    let path = entry.path();
+                    if let Some(pkg) = read_manifest_pkg_name_file(&path, &dir) {
+                        manifests.insert(dir.clone(), pkg);
+                    }
+                } else if name.ends_with(".zed") {
+                    zed_files.push(entry.path());
                 }
             }
         }
@@ -116,19 +118,19 @@ fn nearest_manifest_for<'a>(
     file: &'a Path,
     root: &'a Path,
     manifests: &'a BTreeMap<PathBuf, String>,
-    fallback_pkg: &str,
-) -> (String, &'a Path) {
+    fallback_pkg: &'a str,
+) -> (&'a str, &'a Path) {
     let mut cur = file.parent();
     while let Some(dir) = cur {
         if let Some(pkg) = manifests.get(dir) {
-            return (pkg.clone(), dir);
+            return (pkg.as_str(), dir);
         }
         if dir == root {
             break;
         }
         cur = dir.parent();
     }
-    (fallback_pkg.to_owned(), root)
+    (fallback_pkg, root)
 }
 
 fn read_manifest_pkg_name(dir: &Path) -> Option<String> {
@@ -137,7 +139,11 @@ fn read_manifest_pkg_name(dir: &Path) -> Option<String> {
     if md.file_type().is_symlink() || !md.is_file() {
         return None;
     }
-    let text = fs::read_to_string(&path).ok()?;
+    read_manifest_pkg_name_file(&path, dir)
+}
+
+fn read_manifest_pkg_name_file(path: &Path, dir: &Path) -> Option<String> {
+    let text = fs::read_to_string(path).ok()?;
     for line in text.lines() {
         let trimmed = line.trim();
         let val = trimmed
@@ -183,31 +189,43 @@ fn compute_mod_path(file: &Path, base_dir: Option<&Path>) -> String {
     let rel = base_dir
         .and_then(|b| file.strip_prefix(b).ok())
         .unwrap_or_else(|| Path::new(file.file_name().unwrap_or(file.as_os_str())));
-    let mut segs = Vec::new();
+    let mut out = String::with_capacity(rel.as_os_str().len());
     for comp in rel.components() {
         let s = comp.as_os_str().to_string_lossy();
         let trimmed = s.strip_suffix(".zed").unwrap_or(&s);
         if !trimmed.is_empty() && trimmed != "." && trimmed != "src" {
-            segs.push(sanitize_segment(trimmed));
+            if !out.is_empty() {
+                out.push('.');
+            }
+            push_sanitized_segment(&mut out, trimmed);
         }
     }
-    if segs.is_empty() {
+    if out.is_empty() {
         "main".to_owned()
     } else {
-        segs.join(".")
+        out
+    }
+}
+
+fn push_sanitized_segment(out: &mut String, raw: &str) {
+    if raw.is_empty() {
+        out.push_str("mod");
+        return;
+    }
+    for c in raw.chars() {
+        if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+            out.push(c);
+        } else {
+            out.push('_');
+        }
     }
 }
 
 fn sanitize_segment(raw: &str) -> String {
-    let s: String = raw
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    if s.is_empty() { "mod".to_owned() } else { s }
+    if raw.is_empty() {
+        return "mod".to_owned();
+    }
+    let mut s = String::with_capacity(raw.len());
+    push_sanitized_segment(&mut s, raw);
+    s
 }

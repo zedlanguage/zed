@@ -119,10 +119,10 @@ else
   # Fail-safe fallback if GitHub Releases is unreachable in this sandbox.
   export CARGO_BUILD_JOBS=1
   export CARGO_TARGET_DIR="${_zed_shared_root}/.zed_shared_target"
-  zed_cargo() { flock "${_zed_shared_root}/.zed_cargo.lock" cargo "$@"; }
+  zed_cargo() { flock "${_zed_mbx_root}/build.lock" cargo "$@"; }
   zed_reserve_run() {
     shift
-    flock "${_zed_shared_root}/.zed_cargo.lock" "$@"
+    flock "${_zed_mbx_root}/build.lock" "$@"
   }
   echo "zed sandbox build env: mbx unavailable, fell back to flock + CARGO_TARGET_DIR=${CARGO_TARGET_DIR}"
 fi

@@ -40,36 +40,29 @@ enum SubstTask<'a> {
     RebuildIf,
     RebuildTuple(usize),
     RebuildCall(SymId, usize),
-    ShadowVar(SymId),
-    BindVar(SymId, ProofExpr),
+    SetOverlay(SymId, Option<ProofExpr>),
     RebuildLet {
         orig_name: SymId,
         bound_name: SymId,
-        prev: Option<ProofExpr>,
+        prev_overlay: Option<Option<ProofExpr>>,
     },
 }
 
 /// Strictly iterative capture-avoiding substitution over `ProofExpr`.
 fn max_sym_in_expr(root: &ProofExpr) -> u32 {
-    let mut stack = vec![root];
-    let mut max_sym = 0u32;
+    let (mut stack, mut max_sym) = (vec![root], 0u32);
     while let Some(node) = stack.pop() {
         match node {
             ProofExpr::Val(_) => {}
             ProofExpr::Var(s) => max_sym = max_sym.max(s.0),
             ProofExpr::Unary { arg, .. } => stack.push(arg),
-            ProofExpr::Binary { lhs, rhs, .. } => {
-                stack.push(lhs);
-                stack.push(rhs);
-            }
+            ProofExpr::Binary { lhs, rhs, .. } => stack.extend([lhs.as_ref(), rhs.as_ref()]),
             ProofExpr::If {
                 cond,
                 then_branch,
                 else_branch,
             } => {
-                stack.push(cond);
-                stack.push(then_branch);
-                stack.push(else_branch);
+                stack.extend([cond.as_ref(), then_branch.as_ref(), else_branch.as_ref()]);
             }
             ProofExpr::Tuple(es) => stack.extend(es.iter()),
             ProofExpr::Call { func, args } => {
@@ -78,42 +71,74 @@ fn max_sym_in_expr(root: &ProofExpr) -> u32 {
             }
             ProofExpr::Let { name, value, body } => {
                 max_sym = max_sym.max(name.0);
-                stack.push(value);
-                stack.push(body);
+                stack.extend([value.as_ref(), body.as_ref()]);
             }
         }
     }
     max_sym
 }
 
-fn would_capture(name: SymId, active: &FastHashMap<SymId, ProofExpr>) -> bool {
-    active
-        .iter()
-        .any(|(&k, v)| k != name && collect_vars(v).contains(&name))
+struct SubstEnv<'a> {
+    root: &'a ProofExpr,
+    base: &'a FastHashMap<SymId, ProofExpr>,
+    overlay: FastHashMap<SymId, Option<ProofExpr>>,
+    next_fresh: Option<u32>,
+}
+
+impl<'a> SubstEnv<'a> {
+    fn get(&self, s: &SymId) -> Option<&ProofExpr> {
+        self.overlay
+            .get(s)
+            .map_or_else(|| self.base.get(s), Option::as_ref)
+    }
+
+    fn would_capture(&self, name: SymId) -> bool {
+        for (&k, v) in self.base {
+            if k != name && !self.overlay.contains_key(&k) && collect_vars(v).contains(&name) {
+                return true;
+            }
+        }
+        for (&k, v) in &self.overlay {
+            if let Some(e) = v
+                && k != name
+                && collect_vars(e).contains(&name)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn alloc_fresh(&mut self) -> SymId {
+        let next = self.next_fresh.get_or_insert_with(|| {
+            let mut m = max_sym_in_expr(self.root);
+            for (&k, v) in self.base {
+                m = m.max(k.0).max(max_sym_in_expr(v));
+            }
+            m.saturating_add(1)
+        });
+        let fresh = SymId(*next);
+        *next = next.saturating_add(1);
+        fresh
+    }
 }
 
 pub(super) fn subst_expr(root: &ProofExpr, bindings: &FastHashMap<SymId, ProofExpr>) -> ProofExpr {
     if bindings.is_empty() {
         return root.clone();
     }
-    let mut max_sym = max_sym_in_expr(root);
-    for (&k, v) in bindings {
-        max_sym = max_sym.max(k.0).max(max_sym_in_expr(v));
-    }
-    let mut next_fresh = max_sym.saturating_add(1);
-    let mut active = bindings.clone();
-    let mut tasks = vec![SubstTask::Visit(root)];
-    let mut out: Vec<ProofExpr> = Vec::new();
+    let mut env = SubstEnv {
+        root,
+        base: bindings,
+        overlay: FastHashMap::default(),
+        next_fresh: None,
+    };
+    let (mut tasks, mut out) = (vec![SubstTask::Visit(root)], Vec::<ProofExpr>::new());
     while let Some(task) = tasks.pop() {
         match task {
-            SubstTask::Visit(node) => {
-                push_subst_visit(node, &active, &mut next_fresh, &mut tasks, &mut out);
-            }
-            SubstTask::ShadowVar(sym) => {
-                active.remove(&sym);
-            }
-            SubstTask::BindVar(sym, expr) => {
-                active.insert(sym, expr);
+            SubstTask::Visit(node) => push_subst_visit(node, &mut env, &mut tasks, &mut out),
+            SubstTask::SetOverlay(sym, val) => {
+                env.overlay.insert(sym, val);
             }
             SubstTask::RebuildUnary(op) => {
                 if let Some(a) = out.pop() {
@@ -135,24 +160,22 @@ pub(super) fn subst_expr(root: &ProofExpr, bindings: &FastHashMap<SymId, ProofEx
                 }
             }
             SubstTask::RebuildTuple(n) => {
-                let start = out.len().saturating_sub(n);
-                let elems = out.split_off(start);
+                let elems = out.split_off(out.len().saturating_sub(n));
                 out.push(ProofExpr::Tuple(elems));
             }
             SubstTask::RebuildCall(func, n) => {
-                let start = out.len().saturating_sub(n);
-                let args = out.split_off(start);
+                let args = out.split_off(out.len().saturating_sub(n));
                 out.push(ProofExpr::Call { func, args });
             }
             SubstTask::RebuildLet {
                 orig_name,
                 bound_name,
-                prev,
+                prev_overlay,
             } => {
-                if let Some(p) = prev {
-                    active.insert(orig_name, p);
+                if let Some(p) = prev_overlay {
+                    env.overlay.insert(orig_name, p);
                 } else {
-                    active.remove(&orig_name);
+                    env.overlay.remove(&orig_name);
                 }
                 if let (Some(b), Some(v)) = (out.pop(), out.pop()) {
                     out.push(ProofExpr::Let {
@@ -164,73 +187,66 @@ pub(super) fn subst_expr(root: &ProofExpr, bindings: &FastHashMap<SymId, ProofEx
             }
         }
     }
-    let Some(v) = out.pop() else {
-        return root.clone();
-    };
-    v
+    if let Some(v) = out.pop() {
+        return v;
+    }
+    root.clone()
 }
 
 fn push_subst_visit<'a>(
     node: &'a ProofExpr,
-    active: &FastHashMap<SymId, ProofExpr>,
-    next_fresh: &mut u32,
+    env: &mut SubstEnv<'a>,
     tasks: &mut Vec<SubstTask<'a>>,
     out: &mut Vec<ProofExpr>,
 ) {
     match node {
         ProofExpr::Val(v) => out.push(ProofExpr::Val(v.clone())),
-        ProofExpr::Var(s) => out.push(active.get(s).cloned().unwrap_or_else(|| ProofExpr::Var(*s))),
+        ProofExpr::Var(s) => out.push(env.get(s).cloned().unwrap_or_else(|| ProofExpr::Var(*s))),
         ProofExpr::Unary { op, arg } => {
-            tasks.push(SubstTask::RebuildUnary(*op));
-            tasks.push(SubstTask::Visit(arg));
+            tasks.extend([SubstTask::RebuildUnary(*op), SubstTask::Visit(arg)])
         }
         ProofExpr::Binary { op, lhs, rhs } => {
-            tasks.push(SubstTask::RebuildBinary(*op));
-            tasks.push(SubstTask::Visit(rhs));
-            tasks.push(SubstTask::Visit(lhs));
+            tasks.extend([
+                SubstTask::RebuildBinary(*op),
+                SubstTask::Visit(rhs),
+                SubstTask::Visit(lhs),
+            ]);
         }
         ProofExpr::If {
             cond,
             then_branch,
             else_branch,
         } => {
-            tasks.push(SubstTask::RebuildIf);
-            tasks.push(SubstTask::Visit(else_branch));
-            tasks.push(SubstTask::Visit(then_branch));
-            tasks.push(SubstTask::Visit(cond));
+            tasks.extend([
+                SubstTask::RebuildIf,
+                SubstTask::Visit(else_branch),
+                SubstTask::Visit(then_branch),
+                SubstTask::Visit(cond),
+            ]);
         }
         ProofExpr::Tuple(es) => {
             tasks.push(SubstTask::RebuildTuple(es.len()));
-            for e in es.iter().rev() {
-                tasks.push(SubstTask::Visit(e));
-            }
+            tasks.extend(es.iter().rev().map(SubstTask::Visit));
         }
         ProofExpr::Call { func, args } => {
             tasks.push(SubstTask::RebuildCall(*func, args.len()));
-            for a in args.iter().rev() {
-                tasks.push(SubstTask::Visit(a));
-            }
+            tasks.extend(args.iter().rev().map(SubstTask::Visit));
         }
         ProofExpr::Let { name, value, body } => {
-            let prev = active.get(name).cloned();
-            let bound_name = if would_capture(*name, active) {
-                let fresh = SymId(*next_fresh);
-                *next_fresh = next_fresh.saturating_add(1);
-                fresh
+            let prev_overlay = env.overlay.get(name).cloned();
+            let bound_name = if env.would_capture(*name) {
+                env.alloc_fresh()
             } else {
                 *name
             };
             tasks.push(SubstTask::RebuildLet {
                 orig_name: *name,
                 bound_name,
-                prev,
+                prev_overlay,
             });
             tasks.push(SubstTask::Visit(body));
-            if bound_name != *name {
-                tasks.push(SubstTask::BindVar(*name, ProofExpr::Var(bound_name)));
-            } else {
-                tasks.push(SubstTask::ShadowVar(*name));
-            }
+            let next_val = (bound_name != *name).then(|| ProofExpr::Var(bound_name));
+            tasks.push(SubstTask::SetOverlay(*name, next_val));
             tasks.push(SubstTask::Visit(value));
         }
     }

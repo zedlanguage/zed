@@ -48,6 +48,7 @@ pub mod rt_compile;
 pub mod spec;
 pub mod spec_dedup;
 mod stage_guard;
+pub mod target_spec;
 pub mod tree_shake;
 mod unit_env;
 mod unit_env_prune;

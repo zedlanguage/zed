@@ -142,21 +142,23 @@ fn negate_clauses(
     carrier: Carrier,
 ) -> Result<CompoundDnf, TypeRefusal> {
     if clauses.len() == 1 && clauses[0].neg.is_empty() {
-        let c = &clauses[0];
+        let Some(c) = clauses.into_iter().next() else {
+            return Ok(CompoundDnf::Empty);
+        };
         if c.pos_conj.is_empty() && c.pos_disj.is_empty() {
             return Ok(CompoundDnf::Empty);
         }
         if c.pos_conj.is_empty() {
-            return Ok(CompoundDnf::UniverseMinus(c.pos_disj.clone()));
+            return Ok(CompoundDnf::UniverseMinus(c.pos_disj));
         }
         if c.pos_disj.is_empty() && c.pos_conj.len() == 1 {
-            return Ok(CompoundDnf::UniverseMinus(c.pos_conj.clone()));
+            return Ok(CompoundDnf::UniverseMinus(c.pos_conj));
         }
         if c.pos_disj.is_empty() {
             let out = c
                 .pos_conj
-                .iter()
-                .map(|&p| CompoundClause {
+                .into_iter()
+                .map(|p| CompoundClause {
                     pos_conj: Vec::new(),
                     pos_disj: Vec::new(),
                     neg: vec![p],
@@ -164,6 +166,7 @@ fn negate_clauses(
                 .collect();
             return Ok(CompoundDnf::Clauses(out));
         }
+        return Ok(negate_single_clause(c));
     }
     let mut acc = CompoundDnf::UniverseMinus(Vec::new());
     for c in clauses {
