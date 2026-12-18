@@ -87,12 +87,14 @@ impl DetHasher {
 
     /// Hashes a single value deterministically using [`DEFAULT_SEED`].
     #[must_use]
+    #[inline]
     pub fn hash_one<T: Hash + ?Sized>(value: &T) -> u64 {
         Self::hash_one_seeded(DEFAULT_SEED, value)
     }
 
     /// Hashes a single value deterministically using `seed`.
     #[must_use]
+    #[inline]
     pub fn hash_one_seeded<T: Hash + ?Sized>(seed: u64, value: &T) -> u64 {
         let mut hasher = Self::with_seed(seed);
         value.hash(&mut hasher);
@@ -112,6 +114,7 @@ impl Default for DetHasher {
 }
 
 impl StdHasher for DetHasher {
+    #[inline]
     fn finish(&self) -> u64 {
         mix64(self.state)
     }
@@ -140,10 +143,12 @@ impl StdHasher for DetHasher {
         self.absorb(u64::from(i));
     }
 
+    #[inline]
     fn write_u32(&mut self, i: u32) {
         self.absorb(u64::from(i));
     }
 
+    #[inline]
     fn write_u64(&mut self, i: u64) {
         self.absorb(i);
     }

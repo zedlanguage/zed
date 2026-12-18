@@ -10,6 +10,7 @@ use std::fmt;
 use crate::NumError;
 use crate::int::Int;
 
+mod fast;
 pub(crate) mod float_conv;
 mod sort;
 
@@ -52,12 +53,16 @@ impl Rat {
     }
 
     /// Constructs a canonical rational `num / den`.
+    #[inline]
     pub fn new(num: Int, den: Int) -> Result<Self, NumError> {
         if den.is_zero() {
             return Err(NumError::DivisionByZero);
         }
         if num.is_zero() {
             return Ok(Self::zero());
+        }
+        if let (Some(n), Some(d)) = (num.as_small(), den.as_small()) {
+            return Ok(fast::new_small(n, d));
         }
         let (n, d) = if den.is_negative() {
             (num.neg(), den.neg())
@@ -152,12 +157,22 @@ impl Rat {
 
     /// Exact sum `self + rhs`.
     #[must_use]
+    #[inline]
     pub fn add(&self, rhs: &Self) -> Self {
         if self.is_zero() {
             return rhs.clone();
         }
         if rhs.is_zero() {
             return self.clone();
+        }
+        if let (Some(an), Some(ad), Some(bn), Some(bd)) = (
+            self.num.as_small(),
+            self.den.as_small(),
+            rhs.num.as_small(),
+            rhs.den.as_small(),
+        ) && let Some(fast) = fast::add_small_signed(an, ad, i128::from(bn), bd)
+        {
+            return fast;
         }
         let g = self.den.gcd(&rhs.den);
         if g == Int::one() {
@@ -191,15 +206,40 @@ impl Rat {
 
     /// Exact difference `self - rhs`.
     #[must_use]
+    #[inline]
     pub fn sub(&self, rhs: &Self) -> Self {
+        if rhs.is_zero() {
+            return self.clone();
+        }
+        if self.is_zero() {
+            return rhs.neg();
+        }
+        if let (Some(an), Some(ad), Some(bn), Some(bd)) = (
+            self.num.as_small(),
+            self.den.as_small(),
+            rhs.num.as_small(),
+            rhs.den.as_small(),
+        ) && let Some(fast) = fast::add_small_signed(an, ad, -i128::from(bn), bd)
+        {
+            return fast;
+        }
         self.add(&rhs.neg())
     }
 
     /// Exact product `self * rhs`.
     #[must_use]
+    #[inline]
     pub fn mul(&self, rhs: &Self) -> Self {
         if self.is_zero() || rhs.is_zero() {
             return Self::zero();
+        }
+        if let (Some(an), Some(ad), Some(bn), Some(bd)) = (
+            self.num.as_small(),
+            self.den.as_small(),
+            rhs.num.as_small(),
+            rhs.den.as_small(),
+        ) {
+            return fast::mul_small_signed(an, ad, i128::from(bn), bd as u64);
         }
         if self.num == Int::one() && self.den == Int::one() {
             return rhs.clone();
@@ -254,7 +294,27 @@ impl Rat {
     }
 
     /// Exact quotient `self / rhs`.
+    #[inline]
     pub fn div(&self, rhs: &Self) -> Result<Self, NumError> {
+        if let (Some(an), Some(ad), Some(bn), Some(bd)) = (
+            self.num.as_small(),
+            self.den.as_small(),
+            rhs.num.as_small(),
+            rhs.den.as_small(),
+        ) {
+            if bn == 0 {
+                return Err(NumError::DivisionByZero);
+            }
+            if an == 0 {
+                return Ok(Self::zero());
+            }
+            let (inv_n, inv_d_u) = if bn < 0 {
+                (-i128::from(bd), bn.unsigned_abs())
+            } else {
+                (i128::from(bd), bn as u64)
+            };
+            return Ok(fast::mul_small_signed(an, ad, inv_n, inv_d_u));
+        }
         let inv = rhs.recip()?;
         Ok(self.mul(&inv))
     }
@@ -336,6 +396,11 @@ impl Rat {
         } else {
             self.floor()
         }
+    }
+
+    #[inline]
+    pub(super) const fn from_raw_parts(num: Int, den: Int) -> Self {
+        Self { num, den }
     }
 
     /// Exact comparison between this rational and an [`Int`].

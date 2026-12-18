@@ -57,18 +57,18 @@ impl Hasher {
 
     /// Creates a framed hasher under a custom string domain separation tag.
     #[must_use]
+    #[inline]
     pub fn with_domain(domain: &str) -> Self {
         let mut hasher = Self {
             inner: blake3::Hasher::new(),
         };
-        hasher.inner.update(&[KIND_CUSTOM_DOMAIN]);
-        hasher.write_len(domain.len());
-        hasher.inner.update(domain.as_bytes());
+        hasher.write_framed_bytes(KIND_CUSTOM_DOMAIN, domain.as_bytes());
         hasher
     }
 
     /// One-shot helper hashing a single byte slice under `domain`.
     #[must_use]
+    #[inline]
     pub fn hash_bytes(domain: Domain, bytes: &[u8]) -> Digest {
         let mut hasher = Self::new(domain);
         hasher.write_bytes(bytes);
@@ -77,6 +77,7 @@ impl Hasher {
 
     /// One-shot helper hashing a single UTF-8 string under `domain`.
     #[must_use]
+    #[inline]
     pub fn hash_str(domain: Domain, text: &str) -> Digest {
         let mut hasher = Self::new(domain);
         hasher.write_str(text);
@@ -84,71 +85,83 @@ impl Hasher {
     }
 
     /// Writes a single discriminant tag byte.
+    #[inline]
     pub fn write_tag(&mut self, tag: u8) {
         self.inner.update(&[KIND_TAG, tag]);
     }
 
     /// Writes a boolean flag (`0` for `false`, `1` for `true`).
+    #[inline]
     pub fn write_bool(&mut self, value: bool) {
         self.inner.update(&[KIND_BOOL, u8::from(value)]);
     }
 
     /// Writes a single unsigned byte value.
+    #[inline]
     pub fn write_u8(&mut self, value: u8) {
         self.inner.update(&[KIND_U8, value]);
     }
 
     /// Writes a 32-bit unsigned integer in little-endian order.
+    #[inline]
     pub fn write_u32(&mut self, value: u32) {
-        self.inner.update(&[KIND_U32]);
-        self.inner.update(&value.to_le_bytes());
+        let le = value.to_le_bytes();
+        self.inner.update(&[KIND_U32, le[0], le[1], le[2], le[3]]);
     }
 
     /// Writes a 64-bit unsigned integer in little-endian order.
+    #[inline]
     pub fn write_u64(&mut self, value: u64) {
-        self.inner.update(&[KIND_U64]);
-        self.inner.update(&value.to_le_bytes());
+        self.write_kind_u64(KIND_U64, value);
     }
 
     /// Writes a 64-bit signed integer in little-endian order.
+    #[inline]
     pub fn write_i64(&mut self, value: i64) {
-        self.inner.update(&[KIND_I64]);
-        self.inner.update(&value.to_le_bytes());
+        self.write_kind_u64(KIND_I64, value as u64);
     }
 
     /// Writes a 128-bit unsigned integer in little-endian order.
+    #[inline]
     pub fn write_u128(&mut self, value: u128) {
-        self.inner.update(&[KIND_U128]);
-        self.inner.update(&value.to_le_bytes());
+        let mut buf = [0u8; 17];
+        buf[0] = KIND_U128;
+        buf[1..].copy_from_slice(&value.to_le_bytes());
+        self.inner.update(&buf);
     }
 
     /// Writes a 128-bit signed integer in little-endian order.
+    #[inline]
     pub fn write_i128(&mut self, value: i128) {
-        self.inner.update(&[KIND_I128]);
-        self.inner.update(&value.to_le_bytes());
+        let mut buf = [0u8; 17];
+        buf[0] = KIND_I128;
+        buf[1..].copy_from_slice(&value.to_le_bytes());
+        self.inner.update(&buf);
     }
 
     /// Writes a length-framed byte slice.
+    #[inline]
     pub fn write_bytes(&mut self, bytes: &[u8]) {
-        self.inner.update(&[KIND_BYTES]);
-        self.write_len(bytes.len());
-        self.inner.update(bytes);
+        self.write_framed_bytes(KIND_BYTES, bytes);
     }
 
     /// Writes a length-framed UTF-8 string.
+    #[inline]
     pub fn write_str(&mut self, text: &str) {
-        self.inner.update(&[KIND_STR]);
-        self.write_len(text.len());
-        self.inner.update(text.as_bytes());
+        self.write_framed_bytes(KIND_STR, text.as_bytes());
     }
 
     /// Writes a nested [`Digest`] value.
+    #[inline]
     pub fn write_digest(&mut self, digest: Digest) {
-        self.inner.update(&[KIND_DIGEST]);
-        self.inner.update(digest.as_bytes());
+        let mut buf = [0u8; 33];
+        buf[0] = KIND_DIGEST;
+        buf[1..].copy_from_slice(digest.as_bytes());
+        self.inner.update(&buf);
     }
 
     /// Writes a nested [`ContentAddress`] by reference (backwards-compatible helper).
+    #[inline]
     pub fn write_address(&mut self, addr: &ContentAddress) {
         self.write_digest(*addr);
     }
@@ -156,9 +169,10 @@ impl Hasher {
     /// Writes a length-framed slice, encoding each item in slice order with an
     /// explicit closing frame marker per item so nested multi-write callbacks
     /// (`[[1], [2, 3]]` vs `[[1, 2], [3]]`) can never collide.
+    #[inline]
     pub fn write_slice<T>(&mut self, items: &[T], mut encode: impl FnMut(&mut Self, &T)) {
-        self.inner.update(&[KIND_SLICE]);
-        self.write_len(items.len());
+        let len64 = u64::try_from(items.len()).unwrap_or(u64::MAX);
+        self.write_kind_u64(KIND_SLICE, len64);
         for item in items {
             encode(self, item);
             self.inner.update(&[KIND_END]);
@@ -167,6 +181,7 @@ impl Hasher {
 
     /// Writes a tagged optional value (`0` for `None`, `1` followed by the
     /// encoded payload and closing frame marker for `Some`).
+    #[inline]
     pub fn write_option<T>(&mut self, item: Option<&T>, encode: impl FnOnce(&mut Self, &T)) {
         match item {
             None => {
@@ -185,6 +200,7 @@ impl Hasher {
     ///
     /// Pairing the discriminant and framed payload callback prevents both
     /// discriminant-only collisions and cross-boundary payload shifts.
+    #[inline]
     pub fn write_variant(&mut self, tag: u8, encode_payload: impl FnOnce(&mut Self)) {
         self.inner.update(&[KIND_VARIANT, tag]);
         encode_payload(self);
@@ -193,19 +209,39 @@ impl Hasher {
 
     /// Computes the current [`Digest`] without consuming the hasher.
     #[must_use]
+    #[inline]
     pub fn snapshot(&self) -> Digest {
         Digest(*self.inner.finalize().as_bytes())
     }
 
     /// Finalizes the framed stream into a 256-bit [`Digest`].
     #[must_use]
+    #[inline]
     pub fn finish(self) -> Digest {
         Digest(*self.inner.finalize().as_bytes())
     }
 
-    fn write_len(&mut self, len: usize) {
-        let len64 = u64::try_from(len).unwrap_or(u64::MAX);
-        self.inner.update(&len64.to_le_bytes());
+    #[inline]
+    fn write_kind_u64(&mut self, kind: u8, value: u64) {
+        let mut buf = [0u8; 9];
+        buf[0] = kind;
+        buf[1..].copy_from_slice(&value.to_le_bytes());
+        self.inner.update(&buf);
+    }
+
+    #[inline]
+    fn write_framed_bytes(&mut self, kind: u8, bytes: &[u8]) {
+        let len64 = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        if bytes.len() <= 55 {
+            let mut buf = [0u8; 64];
+            buf[0] = kind;
+            buf[1..9].copy_from_slice(&len64.to_le_bytes());
+            buf[9..9 + bytes.len()].copy_from_slice(bytes);
+            self.inner.update(&buf[..9 + bytes.len()]);
+        } else {
+            self.write_kind_u64(kind, len64);
+            self.inner.update(bytes);
+        }
     }
 }
 

@@ -158,6 +158,7 @@ impl Int {
 
     /// Exact sum `self + rhs`.
     #[must_use]
+    #[inline]
     pub fn add(&self, rhs: &Self) -> Self {
         match (&self.0, &rhs.0) {
             (IntRepr::Small(a), IntRepr::Small(b)) => match a.checked_add(*b) {
@@ -172,6 +173,7 @@ impl Int {
 
     /// Exact difference `self - rhs`.
     #[must_use]
+    #[inline]
     pub fn sub(&self, rhs: &Self) -> Self {
         match (&self.0, &rhs.0) {
             (IntRepr::Small(a), IntRepr::Small(b)) => match a.checked_sub(*b) {
@@ -186,6 +188,7 @@ impl Int {
 
     /// Exact product `self * rhs`.
     #[must_use]
+    #[inline]
     pub fn mul(&self, rhs: &Self) -> Self {
         match (&self.0, &rhs.0) {
             (IntRepr::Small(a), IntRepr::Small(b)) => match a.checked_mul(*b) {
@@ -362,6 +365,7 @@ impl Int {
 
     /// Non-negative greatest common divisor (`gcd(0, 0) == 0`).
     #[must_use]
+    #[inline]
     pub fn gcd(&self, rhs: &Self) -> Self {
         match (&self.0, &rhs.0) {
             (IntRepr::Small(a), IntRepr::Small(b)) => {
@@ -391,6 +395,7 @@ impl Int {
     }
 }
 
+#[inline]
 pub(crate) fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
     while b != 0 {
         let r = a % b;

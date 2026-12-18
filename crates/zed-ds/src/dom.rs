@@ -78,18 +78,21 @@ impl Dominators {
 
     /// Returns `true` when `u` is reachable from `entry`.
     #[must_use]
+    #[inline]
     pub fn is_reachable(&self, u: NodeId) -> bool {
         self.reachable.get(u.index()).copied().unwrap_or(false)
     }
 
     /// Returns the immediate dominator of `u`, or `None` for `entry` and unreachable nodes.
     #[must_use]
+    #[inline]
     pub fn idom(&self, u: NodeId) -> Option<NodeId> {
         self.idom.get(u.index()).copied().flatten()
     }
 
     /// Returns `true` iff `a` dominates `b` (`a dom b`), in `O(1)`.
     #[must_use]
+    #[inline]
     pub fn dominates(&self, a: NodeId, b: NodeId) -> bool {
         if !self.is_reachable(a) || !self.is_reachable(b) {
             return false;
@@ -218,7 +221,8 @@ fn compute_dfs_preorder(
     vertex.push(entry);
     parent.push(0);
 
-    let mut stack: Vec<(NodeId, u32, usize)> = vec![(entry, 1, 0)];
+    let mut stack: Vec<(NodeId, u32, usize)> = Vec::with_capacity(n.min(64));
+    stack.push((entry, 1, 0));
     while let Some(&mut (u, u_dfn, ref mut edge_idx)) = stack.last_mut() {
         let succs = g.successors(u);
         if *edge_idx < succs.len() {
@@ -438,7 +442,8 @@ fn compute_euler_tour(
     let mut tin = vec![0u32; n];
     let mut tout = vec![0u32; n];
     let mut timer = 0u32;
-    let mut stack: Vec<(u32, usize)> = vec![(entry.0, offsets[entry.index()] as usize)];
+    let mut stack: Vec<(u32, usize)> = Vec::with_capacity(n.min(64));
+    stack.push((entry.0, offsets[entry.index()] as usize));
     timer += 1;
     tin[entry.index()] = timer;
 

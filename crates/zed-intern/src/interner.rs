@@ -4,6 +4,7 @@ use std::hash::BuildHasher;
 use std::iter::FusedIterator;
 
 use hashbrown::HashTable;
+use hashbrown::hash_table::Entry;
 use rustc_hash::FxBuildHasher;
 
 use crate::error::InternError;
@@ -114,6 +115,7 @@ impl StringInterner {
     /// handle if `text` is already present, or the sentinel `SymId(u32::MAX)`
     /// without mutating the arena if 32-bit capacity is exhausted. Prefer
     /// [`StringInterner::try_intern`] when handling untrusted input sizes.
+    #[inline]
     pub fn intern(&mut self, text: &str) -> SymId {
         match self.try_intern(text) {
             Ok(id) => id,
@@ -123,53 +125,62 @@ impl StringInterner {
 
     /// Interns `text` and returns its stable [`SymId`], or an [`InternError`] if
     /// the 32-bit symbol count or byte-offset limit would be exceeded.
+    #[inline]
     pub fn try_intern(&mut self, text: &str) -> Result<SymId, InternError> {
         let hash = hash_str(text);
-        if let Some(&id) = self
-            .table
-            .find(hash, |&id| slice_of(&self.buf, &self.starts, id) == text)
-        {
-            return Ok(id);
-        }
-
-        let (id, new_end) = checked_append_bounds(self.len(), self.buf.len(), text.len())?;
-        self.buf.push_str(text);
-        self.starts.push(new_end);
-
         let buf = &self.buf;
         let starts = &self.starts;
-        self.table.insert_unique(hash, id, |&existing| {
-            hash_str(slice_of(buf, starts, existing))
-        });
-        Ok(id)
+        let entry = self.table.entry(
+            hash,
+            |&id| eq_slice(buf, starts, id, text),
+            |&existing| hash_str(slice_of(buf, starts, existing)),
+        );
+        match entry {
+            Entry::Occupied(occ) => Ok(*occ.get()),
+            Entry::Vacant(vac) => {
+                let (id, new_end) = checked_append_bounds(
+                    self.starts.len().saturating_sub(1),
+                    self.buf.len(),
+                    text.len(),
+                )?;
+                self.buf.push_str(text);
+                self.starts.push(new_end);
+                vac.insert(id);
+                Ok(id)
+            }
+        }
     }
 
     /// Looks up `text` without inserting it.
     #[must_use]
+    #[inline]
     pub fn get(&self, text: &str) -> Option<SymId> {
         let hash = hash_str(text);
         self.table
-            .find(hash, |&id| slice_of(&self.buf, &self.starts, id) == text)
+            .find(hash, |&id| eq_slice(&self.buf, &self.starts, id, text))
             .copied()
     }
 
     /// Returns `true` if `text` is already interned.
     #[must_use]
+    #[inline]
     pub fn contains(&self, text: &str) -> bool {
         self.get(text).is_some()
     }
 
     /// Resolves `id` to its interned string slice, or `None` if out of bounds.
     #[must_use]
+    #[inline]
     pub fn resolve(&self, id: SymId) -> Option<&str> {
         let i = id.index();
-        let start = usize::try_from(*self.starts.get(i)?).ok()?;
-        let end = usize::try_from(*self.starts.get(i + 1)?).ok()?;
+        let start = *self.starts.get(i)? as usize;
+        let end = *self.starts.get(i + 1)? as usize;
         self.buf.get(start..end)
     }
 
     /// Resolves `id` to its interned string slice, or `""` if out of bounds.
     #[must_use]
+    #[inline]
     pub fn resolve_or_empty(&self, id: SymId) -> &str {
         self.resolve(id).unwrap_or("")
     }
@@ -255,15 +266,25 @@ fn checked_append_bounds(
     Ok((SymId(raw_id), total))
 }
 
+#[inline]
 fn hash_str(text: &str) -> u64 {
     FxBuildHasher.hash_one(text)
 }
 
+#[inline]
 fn slice_of<'a>(buf: &'a str, starts: &[u32], id: SymId) -> &'a str {
     let i = id.index();
     let start = starts.get(i).copied().unwrap_or(0) as usize;
     let end = starts.get(i + 1).copied().unwrap_or(0) as usize;
     buf.get(start..end).unwrap_or("")
+}
+
+#[inline]
+fn eq_slice(buf: &str, starts: &[u32], id: SymId, text: &str) -> bool {
+    let i = id.index();
+    let start = starts.get(i).copied().unwrap_or(0) as usize;
+    let end = starts.get(i + 1).copied().unwrap_or(0) as usize;
+    end.wrapping_sub(start) == text.len() && buf.as_bytes().get(start..end) == Some(text.as_bytes())
 }
 
 #[cfg(test)]

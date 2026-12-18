@@ -84,54 +84,69 @@ impl BitSet {
     }
 
     /// Computes `self |= other` word-by-word, returning `true` if any bit changed.
+    #[inline]
     pub fn union_with(&mut self, other: &Self) -> bool {
         let rhs = other.trimmed_words();
         if rhs.len() > self.words.len() {
             self.words.resize(rhs.len(), 0);
         }
-        let mut changed = false;
+        let mut diff = 0u64;
         for (dst, &src) in self.words.iter_mut().zip(rhs.iter()) {
-            let next = *dst | src;
-            changed |= next != *dst;
+            let prev = *dst;
+            let next = prev | src;
+            diff |= prev ^ next;
             *dst = next;
         }
-        changed
+        diff != 0
     }
 
     /// Computes `self &= other` word-by-word, returning `true` if any bit changed.
+    #[inline]
     pub fn intersect_with(&mut self, other: &Self) -> bool {
-        let mut changed = false;
-        for (idx, dst) in self.words.iter_mut().enumerate() {
-            let src = other.words.get(idx).copied().unwrap_or(0);
-            let next = *dst & src;
-            changed |= next != *dst;
+        let common = self.words.len().min(other.words.len());
+        let mut diff = 0u64;
+        for (dst, &src) in self.words[..common]
+            .iter_mut()
+            .zip(other.words[..common].iter())
+        {
+            let prev = *dst;
+            let next = prev & src;
+            diff |= prev ^ next;
             *dst = next;
         }
-        changed
+        if self.words.len() > common {
+            for &tail in &self.words[common..] {
+                diff |= tail;
+            }
+            self.words.truncate(common);
+        }
+        diff != 0
     }
 
     /// Computes `self &= !other` word-by-word, returning `true` if any bit changed.
+    #[inline]
     pub fn difference_with(&mut self, other: &Self) -> bool {
-        let mut changed = false;
+        let mut diff = 0u64;
         for (dst, &src) in self.words.iter_mut().zip(other.words.iter()) {
-            let next = *dst & !src;
-            changed |= next != *dst;
+            let prev = *dst;
+            let next = prev & !src;
+            diff |= prev ^ next;
             *dst = next;
         }
-        changed
+        diff != 0
     }
 
     /// Returns `true` when every set bit in `self` is also set in `other`.
     #[must_use]
+    #[inline]
     pub fn is_subset(&self, other: &Self) -> bool {
         let lhs = self.trimmed_words();
-        for (idx, &a) in lhs.iter().enumerate() {
-            let b = other.words.get(idx).copied().unwrap_or(0);
-            if (a & !b) != 0 {
-                return false;
-            }
+        if lhs.len() > other.words.len() {
+            return false;
         }
-        true
+        lhs.iter()
+            .zip(other.words.iter())
+            .all(|(&a, &b)| (a & !b) == 0)
     }
 
     /// Returns `true` when `self` and `other` share no set bits.

@@ -93,6 +93,7 @@ impl UnionFind {
     /// Finds the canonical representative of `x` using iterative path halving.
     ///
     /// Out-of-range inputs return `x` unchanged without panicking.
+    #[inline]
     pub fn find(&mut self, mut x: u32) -> u32 {
         let len = self.parent.len();
         if (x as usize) >= len {
@@ -113,6 +114,7 @@ impl UnionFind {
     ///
     /// Complexity: `O(log n)` worst case (rank bounds tree height to `<= log2 n`).
     #[must_use]
+    #[inline]
     pub fn find_immutable(&self, mut x: u32) -> u32 {
         if (x as usize) >= self.parent.len() {
             return x;
