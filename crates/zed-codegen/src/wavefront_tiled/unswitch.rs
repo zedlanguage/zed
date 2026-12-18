@@ -127,15 +127,20 @@ fn fold_interior_bin(op: BodyBinOp, a: AbsVal, b: AbsVal) -> Option<(bool, bool)
     }
 }
 
-fn compact_live_body(
-    orig: &LoopBodyProgram,
+fn mark_live_insts(
     insts: &[BodyInst],
     alias: &[u32],
+    elided_guards: &[bool],
     raw_result: u32,
-) -> LoopBodyProgram {
+) -> Vec<bool> {
     let n = insts.len();
     let mut live = vec![false; n];
     let mut stack = vec![alias[raw_result as usize] as usize];
+    for (idx, inst) in insts.iter().enumerate() {
+        if matches!(inst, BodyInst::GuardFail { .. }) && !elided_guards[idx] {
+            stack.push(idx);
+        }
+    }
     while let Some(i) = stack.pop() {
         if i >= n || live[i] {
             continue;
@@ -160,6 +165,18 @@ fn compact_live_body(
             BodyInst::Param(_) | BodyInst::ConstInt(_) | BodyInst::ConstBool(_) => {}
         }
     }
+    live
+}
+
+fn compact_live_body(
+    orig: &LoopBodyProgram,
+    insts: &[BodyInst],
+    alias: &[u32],
+    elided_guards: &[bool],
+    raw_result: u32,
+) -> LoopBodyProgram {
+    let n = insts.len();
+    let live = mark_live_insts(insts, alias, elided_guards, raw_result);
     let mut remap = vec![0u32; n];
     let mut out = Vec::with_capacity(n);
     for (i, &inst) in insts.iter().enumerate() {
@@ -213,6 +230,32 @@ fn compact_live_body(
     }
 }
 
+fn rewrite_inst_aliases(raw: BodyInst, alias: &[u32]) -> BodyInst {
+    match raw {
+        BodyInst::Un(op, a) => BodyInst::Un(op, alias[a as usize]),
+        BodyInst::Bin(op, a, b) => BodyInst::Bin(op, alias[a as usize], alias[b as usize]),
+        BodyInst::Select {
+            cond,
+            then_val,
+            else_val,
+        } => BodyInst::Select {
+            cond: alias[cond as usize],
+            then_val: alias[then_val as usize],
+            else_val: alias[else_val as usize],
+        },
+        BodyInst::GuardFail {
+            cond,
+            fail_on_true,
+            atom_id,
+        } => BodyInst::GuardFail {
+            cond: alias[cond as usize],
+            fail_on_true,
+            atom_id,
+        },
+        other => other,
+    }
+}
+
 /// Applies interior-tile boundary unswitching (`tile_middle_unswitch_boundaries`) to a
 /// `Wavefront2D` [`LoopBodyProgram`], eliminating `r`/`c` boundary comparisons (`<= 1`,
 /// `== 0`, `== 1`, `< 2`) and dead boundary `Select` branches when `r0 > 0 && c0 > 0`.
@@ -222,32 +265,11 @@ pub fn unswitch_wavefront_2d_interior_body(body: &LoopBodyProgram) -> Wavefront2
     let mut abs = vec![AbsVal::Unknown; n];
     let mut insts = Vec::with_capacity(n);
     let mut alias: Vec<u32> = (0..n as u32).collect();
-    let (mut elim_sel, mut elim_cmp) = (0usize, 0usize);
+    let mut elided_guards = vec![false; n];
+    let (mut elim_sel, mut elim_cmp, mut elim_guard) = (0usize, 0usize, 0usize);
 
     for (idx, &raw) in body.insts.iter().enumerate() {
-        let mut cur = match raw {
-            BodyInst::Un(op, a) => BodyInst::Un(op, alias[a as usize]),
-            BodyInst::Bin(op, a, b) => BodyInst::Bin(op, alias[a as usize], alias[b as usize]),
-            BodyInst::Select {
-                cond,
-                then_val,
-                else_val,
-            } => BodyInst::Select {
-                cond: alias[cond as usize],
-                then_val: alias[then_val as usize],
-                else_val: alias[else_val as usize],
-            },
-            BodyInst::GuardFail {
-                cond,
-                fail_on_true,
-                atom_id,
-            } => BodyInst::GuardFail {
-                cond: alias[cond as usize],
-                fail_on_true,
-                atom_id,
-            },
-            other => other,
-        };
+        let mut cur = rewrite_inst_aliases(raw, &alias);
         match cur {
             BodyInst::Param(5) | BodyInst::Param(6) => abs[idx] = AbsVal::GeTwo,
             BodyInst::ConstInt(k) => abs[idx] = AbsVal::ConstInt(k),
@@ -281,13 +303,23 @@ pub fn unswitch_wavefront_2d_interior_body(body: &LoopBodyProgram) -> Wavefront2
                     elim_sel += 1;
                 }
             }
+            BodyInst::GuardFail {
+                cond, fail_on_true, ..
+            } => {
+                if let AbsVal::ConstBool(bv) = abs[cond as usize]
+                    && bv != fail_on_true
+                {
+                    elided_guards[idx] = true;
+                    elim_guard += 1;
+                }
+            }
             _ => {}
         }
         insts.push(cur);
     }
 
-    let interior_body = (elim_sel > 0 || elim_cmp > 0)
-        .then(|| compact_live_body(body, &insts, &alias, body.result_slot));
+    let interior_body = (elim_sel > 0 || elim_cmp > 0 || elim_guard > 0)
+        .then(|| compact_live_body(body, &insts, &alias, &elided_guards, body.result_slot));
     Wavefront2DUnswitchPlan {
         interior_body,
         eliminated_selects: elim_sel,

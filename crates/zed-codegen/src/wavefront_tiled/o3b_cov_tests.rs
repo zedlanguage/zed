@@ -391,7 +391,7 @@ fn detect_and_extract_fail_closed_on_conflicting_theta_plan() {
         source: None,
     });
     assert_eq!(detect_certified_wavefront_2d_thetas(&m_hyp2).len(), 1);
-    // Cover `emit_wavefront_tiled_kernels` with `bundle: Some(no_threads=true + explicit plan)` and certified fallback.
+    // Cover `emit_wavefront_tiled_kernels` with explicit plan & zero `zed_wf_auto_t*` stubs.
     let isa = crate::host_isa(OptLevel::Speed).expect("isa");
     let ob = cranelift_object::ObjectBuilder::new(
         isa,
@@ -427,7 +427,9 @@ fn detect_and_extract_fail_closed_on_conflicting_theta_plan() {
     )
     .expect("emit bundle");
     assert_eq!(cert_n, 1);
-    assert!(lowered_n >= 2);
+    assert_eq!(lowered_n, 1);
+    let obj_bytes = om.finish().emit().expect("emit obj");
+    assert!(!String::from_utf8_lossy(&obj_bytes).contains("zed_wf_auto_t"));
     // Cover parallel ObjectModule import (`emit.rs:170-171`), `body: None` + parallel (`emit.rs:182`),
     // non-hyperplane ddg_rank (`wavefront_tiled.rs:214`), and bad/duplicate regions (`261,264,268`).
     let sched2 = plan_wavefront_hyperplane(&[1, 1], &[&[1, 0], &[0, 1], &[1, 1]]).expect("sched2");
@@ -463,7 +465,9 @@ fn detect_and_extract_fail_closed_on_conflicting_theta_plan() {
         Some(&par_bundle),
     )
     .expect("emit par bundle");
-    assert!(lowered_par >= 2);
+    assert_eq!(lowered_par, 1);
+    let obj_par_bytes = om2.finish().emit().expect("emit par obj");
+    assert!(!String::from_utf8_lossy(&obj_par_bytes).contains("zed_wf_auto_t"));
     // Cover `emit.rs:351-353` runtime error (`rc < -1`) via invalid worker count on parallel path.
     let pol_err = WavefrontDispatchPolicy {
         min_work_quantum: 1,

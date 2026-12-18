@@ -28,7 +28,7 @@ pub mod unswitch;
 use cranelift_module::{FuncId as ClifFuncId, Module};
 use zed_rt::{
     DEFAULT_TILE_COLS, DEFAULT_TILE_ROWS, HyperplaneSchedule, SkewSchedule2D, TileSpec,
-    WAVEFRONT_MIN_WORK_QUANTUM, plan_wavefront_hyperplane,
+    WAVEFRONT_MIN_WORK_QUANTUM,
 };
 use zed_zir::{DdgEdgeRank, NodeId, NodeKind, RegionId, ValueId, ZirModule};
 
@@ -464,24 +464,6 @@ pub(crate) fn emit_wavefront_tiled_kernels<M: Module>(
             },
         );
         lowered += 1;
-    }
-    if !certified.is_empty()
-        && let Ok(sched) = plan_wavefront_hyperplane(&[1, 1], &[&[1, 0], &[0, 1], &[1, 1]])
-    {
-        for (idx, cert) in certified.iter().enumerate() {
-            if families.contains_key(&cert.outer_theta) {
-                continue;
-            }
-            let plan = WavefrontTiled2DPlan {
-                symbol: format!("zed_wf_auto_t{}_{idx}", cert.outer_theta.0),
-                schedule: sched.clone(),
-                body: None,
-                policy,
-                static_dims: None,
-            };
-            let _ = lower_wavefront_tiled_2d_into_module(clif, rt_wf_tiled, &plan)?;
-            lowered += 1;
-        }
     }
     if let Some(b) = bundle {
         for plan in &b.wavefront_tiled_plans {

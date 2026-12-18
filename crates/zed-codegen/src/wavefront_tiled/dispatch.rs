@@ -29,12 +29,9 @@ use crate::ssa_flat_vec::{FLAT_DATA_OFF, FLAT_LEN_OFF, FLAT_RC_OFF, FLAT_TAG_OFF
 use crate::ssa_lower::FuncLowerCtx;
 use crate::ssa_vec_backends::BackendKernelBundle;
 use crate::strategy::TargetKind;
-use crate::wavefront_tiled::extract::{ExtractedWavefront2DFamily, extract_wavefront_2d_families};
+use crate::wavefront_tiled::extract::ExtractedWavefront2DFamily;
 use crate::wavefront_tiled::unswitch::SeqElemKind;
-use crate::wavefront_tiled::{
-    WavefrontDispatchPolicy, WavefrontEmitOut, detect_certified_wavefront_2d_thetas,
-    lower_wavefront_tiled_2d_family_into_module, lower_wavefront_tiled_2d_into_module,
-};
+use crate::wavefront_tiled::{WavefrontEmitOut, emit_wavefront_tiled_kernels};
 
 /// Lowered Cranelift handles for one certified declarative 2D `Ring2` family.
 #[derive(Clone, Debug)]
@@ -205,6 +202,24 @@ fn emit_row0_init_guard<M: Module>(
         &[],
     );
 
+    emit_row0_fill_loop(
+        fl,
+        row0_prog,
+        n_val,
+        extras,
+        (loop_hdr, loop_body, after_blk),
+    );
+}
+
+fn emit_row0_fill_loop<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    row0_prog: &LoopBodyProgram,
+    n_val: Value,
+    extras: &[Value],
+    blks: (Block, Block, Block),
+) {
+    let mf = MachMemFlags::trusted();
+    let (loop_hdr, loop_body, after_blk) = blks;
     fl.builder.switch_to_block(loop_hdr);
     let (j, ptr) = (
         fl.builder.block_params(loop_hdr)[0],
@@ -298,6 +313,28 @@ pub(crate) fn emit_wavefront_2d_fast_path<M: Module>(
     let ok = fl.builder.ins().icmp_imm_s(IntCC::Equal, rc, 0);
     fl.builder.ins().brif(ok, ok_blk, &[], fb_blk, &[]);
 
+    emit_fast_path_ok_exit(
+        fl,
+        fam.needs_last_col,
+        (m_val, ok_blk, exit_blk, out_row_slot, out_col_slot),
+        init_vals,
+        out_reprs,
+    );
+
+    fl.builder.switch_to_block(fb_blk);
+    fl.builder.seal_block(fb_blk);
+    jump_with_results(&mut fl.builder, header_blk, init_vals, param_reprs);
+    Ok(())
+}
+
+fn emit_fast_path_ok_exit<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    needs_last_col: bool,
+    cfg: (Value, Block, Block, StackSlot, StackSlot),
+    init_vals: &[SsaVal],
+    out_reprs: &[ValRepr],
+) {
+    let (m_val, ok_blk, exit_blk, out_row_slot, out_col_slot) = cfg;
     fl.builder.switch_to_block(ok_blk);
     fl.builder.seal_block(ok_blk);
     let next_i = fl.builder.ins().iadd_imm_s(m_val, 1);
@@ -305,18 +342,13 @@ pub(crate) fn emit_wavefront_2d_fast_path<M: Module>(
     let final_row = load_word_slot(fl, out_row_slot, out_reprs[1]);
     let prev_row = convert_repr(&mut fl.builder, init_vals[1], out_reprs[2]);
     let mut fast_outs = vec![final_i, final_row, prev_row];
-    if fam.needs_last_col {
+    if needs_last_col {
         fast_outs.push(load_word_slot(fl, out_col_slot, out_reprs[3]));
     }
     for k in fast_outs.len()..out_reprs.len() {
         fast_outs.push(convert_repr(&mut fl.builder, init_vals[k], out_reprs[k]));
     }
     jump_with_results(&mut fl.builder, exit_blk, &fast_outs, out_reprs);
-
-    fl.builder.switch_to_block(fb_blk);
-    fl.builder.seal_block(fb_blk);
-    jump_with_results(&mut fl.builder, header_blk, init_vals, param_reprs);
-    Ok(())
 }
 
 fn populate_call_args_slot<M: Module>(
@@ -327,7 +359,6 @@ fn populate_call_args_slot<M: Module>(
     init_vals: &[SsaVal],
 ) {
     let fam = &wf.extracted;
-    let (m_val, n_val, extras_ptr, out_row_ptr, out_col_ptr) = ptrs;
     let init_col_v = if fam.needs_last_col {
         init_vals[3]
     } else {
@@ -347,6 +378,17 @@ fn populate_call_args_slot<M: Module>(
     ] {
         store_word_slot(fl, args_slot, off, val);
     }
+    store_i64_call_args(fl, wf, args_slot, ptrs);
+}
+
+fn store_i64_call_args<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    wf: &LoweredWavefront2DFamily,
+    args_slot: StackSlot,
+    ptrs: (Value, Value, Value, Value, Value),
+) {
+    let fam = &wf.extracted;
+    let (m_val, n_val, extras_ptr, out_row_ptr, out_col_ptr) = ptrs;
     let a_def = fl.builder.ins().iconst(
         types::I64,
         fam.a_seq.and_then(|s| s.default_val).unwrap_or(0),
@@ -401,19 +443,8 @@ fn populate_call_args_slot<M: Module>(
     }
 }
 
-/// Keeps legacy `wavefront_tiled::emit_wavefront_tiled_kernels` linked without touching `wavefront_tiled.rs`.
-type LegacyWfEmitFn = fn(
-    &ZirModule,
-    &ModuleOptPlan,
-    &mut cranelift_object::ObjectModule,
-    Option<ClifFuncId>,
-    TargetKind,
-    Option<&BackendKernelBundle>,
-) -> Result<WavefrontEmitOut, CodegenError>;
-const _: LegacyWfEmitFn = crate::wavefront_tiled::emit_wavefront_tiled_kernels;
-
 /// Lowers only live-dispatched 2D `Ring2` wavefront families (plus any explicitly
-/// configured `bundle.wavefront_tiled_plans`), eliminating dead `zed_wf_auto_t*` stubs.
+/// configured `bundle.wavefront_tiled_plans`), with zero dead `zed_wf_auto_t*` stubs.
 pub(crate) fn emit_real_wavefront_tiled_kernels<M: Module>(
     zir: &ZirModule,
     opt: &ModuleOptPlan,
@@ -422,35 +453,7 @@ pub(crate) fn emit_real_wavefront_tiled_kernels<M: Module>(
     target: TargetKind,
     bundle: Option<&BackendKernelBundle>,
 ) -> Result<WavefrontEmitOut, CodegenError> {
-    let no_threads = bundle.is_some_and(|b| b.no_threads);
-    let policy = WavefrontDispatchPolicy::for_target(target, no_threads);
-    let certified = detect_certified_wavefront_2d_thetas(zir);
-    let extracted = extract_wavefront_2d_families(zir, opt);
-    let mut families = zed_hash::FastHashMap::default();
-    let mut lowered = 0usize;
-    for (idx, fam) in extracted.into_iter().enumerate() {
-        let sym = format!("zed_wf_fam_t{}_{idx}", fam.outer_theta.0);
-        let (disp_fid, col0_fid) =
-            lower_wavefront_tiled_2d_family_into_module(clif, rt_wf_tiled, &sym, policy, &fam)?;
-        let outer = fam.outer_theta;
-        families.insert(
-            outer,
-            LoweredWavefront2DFamily {
-                extracted: fam,
-                disp_fid,
-                col0_fid,
-                force_single_worker: !policy.allows_parallel(),
-            },
-        );
-        lowered += 1;
-    }
-    if let Some(b) = bundle {
-        for plan in &b.wavefront_tiled_plans {
-            let _ = lower_wavefront_tiled_2d_into_module(clif, rt_wf_tiled, plan)?;
-            lowered += 1;
-        }
-    }
-    Ok((certified.len(), lowered, families))
+    emit_wavefront_tiled_kernels(zir, opt, clif, rt_wf_tiled, target, bundle)
 }
 
 /// Dispatches a `Theta` entry through the lowered 2D wavefront fast path when `nid`

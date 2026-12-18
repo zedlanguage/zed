@@ -323,3 +323,83 @@ fn dispatch_explicit_bundle_plan_and_error_propagation() {
     };
     assert!(JitModule::compile_with_backends(&zir, &rc, cfg, &bad).is_err());
 }
+
+#[test]
+fn unswitch_preserves_live_guard_and_elides_dead_boundary_guard() {
+    use crate::loop_gen_body::BodyBinOp;
+    use crate::wavefront_tiled::unswitch_wavefront_2d_interior_body;
+
+    // Params: 0=ca, 1=cb, 2=up, 3=left, 4=diag, 5=r, 6=c.
+    // Includes a dead boundary guard (r <= 1 -> fail_on_true) AND a live interior guard (ca == 99).
+    let insts = vec![
+        BodyInst::Param(0),                 // 0: ca
+        BodyInst::Param(4),                 // 1: diag
+        BodyInst::Param(5),                 // 2: r
+        BodyInst::ConstInt(1),              // 3: 1
+        BodyInst::ConstInt(99),             // 4: 99
+        BodyInst::Bin(BodyBinOp::Le, 2, 3), // 5: r <= 1 (always false on interior r >= 2)
+        BodyInst::GuardFail {
+            cond: 5,
+            fail_on_true: true,
+            atom_id: 11,
+        }, // 6: dead on interior
+        BodyInst::Bin(BodyBinOp::Eq, 0, 4), // 7: ca == 99 (live on interior!)
+        BodyInst::GuardFail {
+            cond: 7,
+            fail_on_true: true,
+            atom_id: 22,
+        }, // 8: MUST survive unswitching
+        BodyInst::Bin(BodyBinOp::Add, 1, 3), // 9: diag + 1
+    ];
+    let digest =
+        compute_loop_body_digest(LoopBodyKind::Wavefront2D, 7, &insts, 9, true, Digest::ZERO);
+    let body = LoopBodyProgram {
+        kind: LoopBodyKind::Wavefront2D,
+        param_count: 7,
+        insts,
+        result_slot: 9,
+        has_guard_fail: true,
+        module_alpha_digest: Digest::ZERO,
+        digest,
+    };
+    let plan = unswitch_wavefront_2d_interior_body(&body);
+    let int_body = plan.interior_body.expect("dead boundary guard elided");
+    assert!(int_body.has_guard_fail, "live interior GuardFail erased");
+    let live_atoms: Vec<u32> = int_body
+        .insts
+        .iter()
+        .filter_map(|i| match *i {
+            BodyInst::GuardFail { atom_id, .. } => Some(atom_id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(live_atoms, vec![22]);
+    assert!(int_body.validate_structural().is_ok());
+
+    // Dead-guard-only body (no Select elimination, only boundary GuardFail elision).
+    let insts2 = vec![
+        BodyInst::Param(4),
+        BodyInst::Param(5),
+        BodyInst::ConstInt(1),
+        BodyInst::Bin(BodyBinOp::Ge, 1, 2), // r >= 1 (always true on interior)
+        BodyInst::GuardFail {
+            cond: 3,
+            fail_on_true: false,
+            atom_id: 33,
+        },
+        BodyInst::Bin(BodyBinOp::Add, 0, 2),
+    ];
+    let d2 = compute_loop_body_digest(LoopBodyKind::Wavefront2D, 7, &insts2, 5, true, Digest::ZERO);
+    let body2 = LoopBodyProgram {
+        kind: LoopBodyKind::Wavefront2D,
+        param_count: 7,
+        insts: insts2,
+        result_slot: 5,
+        has_guard_fail: true,
+        module_alpha_digest: Digest::ZERO,
+        digest: d2,
+    };
+    let plan2 = unswitch_wavefront_2d_interior_body(&body2);
+    let int2 = plan2.interior_body.expect("boundary guard elided");
+    assert!(!int2.has_guard_fail);
+}
