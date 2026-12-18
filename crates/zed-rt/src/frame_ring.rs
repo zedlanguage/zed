@@ -418,3 +418,58 @@ pub(crate) fn retain_slice_atomic(heap: &mut RtHeap, words: &[Word]) -> Result<(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{FrameRetention, FrameRing};
+    use crate::heap::RtHeap;
+
+    #[test]
+    fn push_raw_frame_and_sentinel_with_heap_word_and_ref_lookup() {
+        let mut h = RtHeap::new();
+        let b1 = h
+            .alloc_bytes_owned(b"frame-ring-raw-heap-0123456789")
+            .unwrap();
+        let b2 = h
+            .alloc_bytes_owned(b"frame-ring-raw-sent-0123456789")
+            .unwrap();
+        let mut r = FrameRing::new(FrameRetention::FixedRing(2), 1).unwrap();
+        r.push_raw_words(&mut h, &[b1.as_raw_word()]).unwrap();
+        r.push_raw_sentinel(&mut h, &[b2.as_raw_word()]).unwrap();
+        assert!(r.get_relative_ref(&h, 1, 0).unwrap().word.is_heap_ptr());
+        let mut z = FrameRing::new(FrameRetention::InPlaceZero, 1).unwrap();
+        z.push_scalars(&mut h, &[crate::Word::int(42)]).unwrap();
+        assert!(z.get_relative_slot(1, 0).is_err());
+        assert!(r.get_relative_slot(0, 0).is_err());
+        assert!(r.get_relative_slot(99, 0).is_err());
+        let mut fh = FrameRing::new(FrameRetention::FullHistory, 1).unwrap();
+        fh.push_scalars(&mut h, &[crate::Word::int(7)]).unwrap();
+        assert!(fh.get_relative_slot(99, 0).is_err());
+        assert_eq!(fh.get_relative_slot(1, 0).unwrap(), crate::Word::int(7));
+        fh.release_into(&mut h).unwrap();
+        z.release_into(&mut h).unwrap();
+        let dead = h
+            .alloc_bytes_owned(b"freed-word-for-rollback-0123456789")
+            .unwrap();
+        let stale = dead.as_raw_word();
+        h.release(dead).unwrap();
+        assert!(super::retain_slice_atomic(&mut h, &[b1.as_raw_word(), stale]).is_err());
+        let mut bank = super::FrameBank::new(&[FrameRetention::FixedRing(2)]).unwrap();
+        bank.push_step_raw_words(&mut h, &[b1.as_raw_word()])
+            .unwrap();
+        bank.release_into(&mut h).unwrap();
+        let mut bank2 =
+            super::FrameBank::new(&[FrameRetention::FixedRing(2), FrameRetention::FixedRing(2)])
+                .unwrap();
+        assert!(
+            bank2
+                .push_step_raw_words(&mut h, &[b1.as_raw_word(), stale])
+                .is_err()
+        );
+        bank2.release_into(&mut h).unwrap();
+        r.release_into(&mut h).unwrap();
+        h.release(b2).unwrap();
+        h.release(b1).unwrap();
+        assert_eq!(h.live_objects(), 0);
+    }
+}

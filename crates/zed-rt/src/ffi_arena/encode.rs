@@ -361,4 +361,55 @@ mod tests {
         assert_eq!(src.live_objects(), 0);
         assert_eq!(dst.live_objects(), 0);
     }
+
+    #[test]
+    fn bytes_and_flat_arrays_encode_and_decode_cleanly() {
+        let mut heap = RtHeap::new();
+        let b_own = heap.alloc_bytes_owned(b"arena-bytes-payload").unwrap();
+        let i_raw = heap.alloc_flat_i64(&[10, 20, 30, 40], 4).unwrap();
+        let f_raw = heap.alloc_flat_f64(&[1.5, 2.5, 3.5], 3).unwrap();
+        let i_own = OwnedWord::heap_word(heap.heap_id(), i_raw);
+        let f_own = OwnedWord::heap_word(heap.heap_id(), f_raw);
+        let owned = heap.alloc_tuple_owned(&[&b_own, &i_own, &f_own]).unwrap();
+        let t_a = OwnedWord::from_scalar(Word::int(1)).unwrap();
+        let t_b = OwnedWord::from_scalar(Word::int(2)).unwrap();
+        let pair_own = heap.alloc_tuple_owned(&[&t_a, &t_b]).unwrap();
+        let pair_ref = pair_own.as_ref(&heap).unwrap();
+        for mb in 0usize..=160 {
+            let lim = FfiArenaLimits {
+                max_bytes: mb,
+                ..FfiArenaLimits::DEFAULT
+            };
+            let _ = encode_dag_arena(&heap, pair_ref, &lim);
+        }
+        heap.release(pair_own).unwrap();
+        let wref = owned.as_ref(&heap).unwrap();
+        let zero_lim = FfiArenaLimits {
+            max_nodes: 0,
+            ..FfiArenaLimits::DEFAULT
+        };
+        let s_own = OwnedWord::from_scalar(Word::int(1)).unwrap();
+        assert!(encode_dag_arena(&heap, s_own.as_ref(&heap).unwrap(), &zero_lim).is_err());
+        let tight_lim = FfiArenaLimits {
+            max_nodes: 3,
+            ..FfiArenaLimits::DEFAULT
+        };
+        assert!(encode_dag_arena(&heap, wref, &tight_lim).is_err());
+        for mb in (32usize..=256).step_by(8) {
+            let lim = FfiArenaLimits {
+                max_bytes: mb,
+                ..FfiArenaLimits::DEFAULT
+            };
+            let _ = encode_dag_arena(&heap, wref, &lim);
+        }
+        let arena = encode_dag_arena(&heap, wref, &FfiArenaLimits::DEFAULT).unwrap();
+        let decoded =
+            decode_dag_arena(&mut heap, arena.as_bytes(), &FfiArenaLimits::DEFAULT).unwrap();
+        heap.release(decoded).unwrap();
+        heap.release(owned).unwrap();
+        heap.release(f_own).unwrap();
+        heap.release(i_own).unwrap();
+        heap.release(b_own).unwrap();
+        assert_eq!(heap.live_objects(), 0);
+    }
 }

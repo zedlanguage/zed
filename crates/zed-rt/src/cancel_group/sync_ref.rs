@@ -139,7 +139,8 @@ impl RefCapabilityGrant {
 pub enum EopRefError {
     /// Effectful updater (`readsExternal || writesExternal`) was passed to a lock-free CAS API.
     #[error(
-        "effectful updater (readsExternal={reads_external}, writesExternal={writes_external}) is forbidden in lock-free CAS; use `update_effect` or `modify_effect`"
+        "effectful updater (readsExternal={reads_external}, writesExternal={writes_external}) \
+         is forbidden in lock-free CAS; use `update_effect` or `modify_effect`"
     )]
     EffectfulUpdaterForbiddenInCas {
         /// Whether the rejected updater carried `readsExternal`.

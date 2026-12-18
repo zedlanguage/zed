@@ -446,3 +446,40 @@ pub(super) fn register_returned_handle(
         );
     }
 }
+
+#[cfg(test)]
+mod iso_cov_tests {
+    use super::DecodedFfiDesc;
+    use super::iso::{dispatch_child_ffi_op, marshal_raw_to_word_inner};
+    use crate::ffi_isolate::WorkerDispatchResult;
+    use crate::{RtContext, RtHeap};
+
+    #[test]
+    fn iso_unknown_op_and_oom_u64_return_fail_closed() {
+        assert!(matches!(
+            dispatch_child_ffi_op(999, &mut std::collections::BTreeMap::new(), &[]),
+            WorkerDispatchResult::Fault(_)
+        ));
+        let mut rt = RtContext::new(0);
+        rt.heap = RtHeap::with_memory_limit(1);
+        let desc = DecodedFfiDesc {
+            isolated: true,
+            ret_must_consume: false,
+            ret_prim: 9, // U64
+            lost_atom: 77,
+            signal_atom: 78,
+            exit_atom: 79,
+            none_atom: 80,
+            param_prims: Vec::new(),
+            param_consumes: Vec::new(),
+            ret_refinement: None,
+            library: String::new(),
+            symbol: String::new(),
+            release_symbol: None,
+        };
+        assert_eq!(
+            marshal_raw_to_word_inner(&mut rt, &desc, u64::MAX, None).as_atom(),
+            Some(77)
+        );
+    }
+}

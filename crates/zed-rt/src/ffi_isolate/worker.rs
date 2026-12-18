@@ -446,3 +446,44 @@ pub(super) fn require_open_pipe<'a>(
         atom: FailureAtom::Lost,
     })
 }
+
+#[cfg(test)]
+mod fatal_reply_tests {
+    use super::*;
+
+    #[test]
+    fn handle_call_response_fatal_mismatch_kills_and_returns_protocol_err() {
+        let cfg = IsolateConfig::new("libtest.so");
+        let policy = compile_sandbox_policy(&cfg, 0).unwrap();
+        let mut w = IsolatedWorker {
+            pid: 0,
+            config: cfg,
+            compiled_policy: policy,
+            sandbox_report: SandboxReport {
+                dumpable_disabled: false,
+                rlimits_applied: false,
+                no_new_privs_applied: false,
+                landlock_abi_detected: 0,
+                landlock_enforced: false,
+                seccomp_enforced: false,
+                launcher_used: LauncherMode::MemfdExecveat,
+            },
+            req_tx: None,
+            resp_rx: None,
+            next_seq: 1,
+            alive: false,
+            reaped: true,
+            owned_handles: HandleLossTracker::new(),
+            frame_buf: Vec::new(),
+        };
+        let bad = IsolateFrame {
+            kind: IsolateFrameKind::ResponseOk,
+            seq: 99,
+            opcode: 0,
+            handles: Vec::new(),
+            payload: Vec::new(),
+        };
+        let err = w.handle_call_response(1, bad, None, None).unwrap_err();
+        assert!(matches!(err, IsolateFailure::ProtocolError { .. }));
+    }
+}

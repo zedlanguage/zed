@@ -442,4 +442,58 @@ mod tests {
         assert_eq!(resolve_env_workers_from(Some("1"), Some("8")), Some(1));
         assert_eq!(resolve_env_workers_from(Some("0"), Some("6")), Some(6));
     }
+
+    #[test]
+    fn par_fold_rt_covers_flat_i64_f64_bool_carrier_and_range_overflow() {
+        use super::{
+            ParFoldCfg, PooledBackend, SerialBackend, finish_fold_outcome, par_fold_carrier as c,
+            par_fold_op as op, par_fold_policy as pol, run_coll_inner,
+        };
+        use crate::{RtContext, Word};
+        let mut ctx = RtContext::new(64);
+        let fi = ctx.heap.alloc_flat_i64(&[1, 2, 3, 4, 5], 5).unwrap();
+        let ff = ctx.heap.alloc_flat_f64(&[1.0, 2.0, 3.0, 4.0], 4).unwrap();
+        let bs = ctx
+            .heap
+            .alloc_array_inner(&[Word::bool(true), Word::bool(false)])
+            .unwrap();
+        let rg = ctx
+            .heap
+            .alloc_range(i64::MAX - 10, i64::MAX, 1, true)
+            .unwrap();
+        let mk = |o, k| ParFoldCfg {
+            op: o,
+            policy: pol::CANONICAL_TREE,
+            carrier: k,
+            empty_returns_atom: false,
+            empty_atom: 1,
+            type_err_atom: 2,
+            req_workers: 2,
+        };
+        let p_i = run_coll_inner::<PooledBackend>(&mut ctx, fi, mk(op::ADD, c::INT)).unwrap();
+        let s_i = run_coll_inner::<SerialBackend>(&mut ctx, fi, mk(op::ADD, c::INT)).unwrap();
+        let p_f = run_coll_inner::<PooledBackend>(&mut ctx, ff, mk(op::ADD, c::F64)).unwrap();
+        let p_b = run_coll_inner::<PooledBackend>(&mut ctx, bs, mk(op::AND, c::BOOL)).unwrap();
+        let p_r = run_coll_inner::<PooledBackend>(&mut ctx, rg, mk(op::ADD, c::INT)).unwrap();
+        let _ = super::run_words_par_fold(&mut ctx, &[], mk(op::BIT_AND, c::F64));
+        let _ = super::run_words_par_fold(
+            &mut ctx,
+            &[Word::bool(true), Word::bool(false)],
+            mk(op::PAR_AND, c::BOOL),
+        );
+        let _ = super::run_words_par_fold(&mut ctx, &[Word::int(1)], mk(op::AND, c::INT));
+        assert_eq!(finish_fold_outcome(&mut ctx.heap, p_i).as_int(), Some(15));
+        assert_eq!(finish_fold_outcome(&mut ctx.heap, s_i).as_int(), Some(15));
+        assert_eq!(finish_fold_outcome(&mut ctx.heap, p_f).as_f64(), Some(10.0));
+        assert_eq!(
+            finish_fold_outcome(&mut ctx.heap, p_b).as_bool(),
+            Some(false)
+        );
+        let r_w = finish_fold_outcome(&mut ctx.heap, p_r);
+        assert!(r_w.is_heap_ptr());
+        for x in [r_w, rg, bs, ff, fi] {
+            ctx.heap.dec_rc_inner(x).unwrap();
+        }
+        assert_eq!(ctx.heap.live_objects(), 0);
+    }
 }

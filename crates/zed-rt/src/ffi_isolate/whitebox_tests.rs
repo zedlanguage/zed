@@ -4,22 +4,21 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
-use std::io::{self, Cursor};
+use std::io;
 use std::os::fd::AsRawFd;
 use std::thread;
 
 use crate::ffi_handle::{FailureAtom, HandleId};
 
-use super::config::{IsolateConfig, LauncherMode, SandboxEnforcement, SandboxReport};
+use super::config::{LauncherMode, SandboxEnforcement, SandboxReport};
 use super::error::IsolateFailure;
-use super::ipc::{IsolateFrame, IsolateFrameKind, write_frame};
+use super::ipc::{IsolateFrame, IsolateFrameKind};
 use super::sandbox::{
     BpfInsn, CompiledLandlockPlan, LANDLOCK_ACCESS_FS_IOCTL_DEV, LANDLOCK_ACCESS_FS_REFER,
     LANDLOCK_ACCESS_FS_TRUNCATE, LandlockPathRule,
 };
 use super::seccomp::push_deny_jumps;
-use super::server::{WorkerDispatchResult, run_child_worker_over};
+use super::server::WorkerDispatchResult;
 use super::sys_fd_hygiene::run_pre_exec_fd_setup;
 use super::sys_linux::{
     NonblockStep, WaitTermination, apply_nonblock_step, check_rc_bool, check_rc_unit,
@@ -36,9 +35,8 @@ use super::sys_sandbox::{
 };
 use super::worker::require_open_pipe;
 use super::worker_launch::{
-    build_launcher_command, call_deadline_ns, classify_call_reply, classify_termination,
-    map_timeout_or_lost, parse_handshake_reply, try_io, try_timeout, validate_child_args,
-    validate_child_env,
+    call_deadline_ns, classify_call_reply, classify_termination, map_timeout_or_lost,
+    parse_handshake_reply, try_io, try_timeout,
 };
 
 fn echo_dispatch(_op: u32, _handles: &[HandleId], payload: &[u8]) -> WorkerDispatchResult {
@@ -481,39 +479,5 @@ fn worker_and_server_internal_classifiers() {
             }
         ),
         IsolateFailure::Lost { .. }
-    ));
-
-    let mut cfg = IsolateConfig::new("libw");
-    cfg.launcher = LauncherMode::MemfdExecveat;
-    let mut env = BTreeMap::new();
-    env.insert("K".to_owned(), "V".to_owned());
-    assert!(validate_child_args(&["--ok".to_owned()]).is_ok());
-    assert!(validate_child_args(&["bad\0arg".to_owned()]).is_err());
-    assert!(validate_child_env(&env).is_ok());
-    assert!(build_launcher_command(&cfg, None, &[], &env).is_ok());
-    assert!(build_launcher_command(&cfg, Some(b""), &["--flag".to_owned()], &env).is_ok());
-    assert!(build_launcher_command(&cfg, Some(b"ELF"), &[], &env).is_ok());
-    env.insert(String::new(), "bad".to_owned());
-    assert!(validate_child_env(&env).is_err());
-
-    let mut out = Vec::new();
-    let mut handler = echo_dispatch;
-    assert!(matches!(
-        run_child_worker_over(&mut Cursor::new(&[][..]), &mut out, 1024, &mut handler),
-        Err(IsolateFailure::Lost { .. })
-    ));
-    let mut non_init = Vec::new();
-    let shut = IsolateFrame::new(IsolateFrameKind::Shutdown, 0, 0, Vec::new(), Vec::new());
-    assert!(write_frame(&mut non_init, &shut, 1024).is_ok());
-    assert!(matches!(
-        run_child_worker_over(&mut Cursor::new(&non_init), &mut out, 1024, &mut handler),
-        Err(IsolateFailure::ProtocolError { .. })
-    ));
-    let mut bad_init = Vec::new();
-    let init_bad = IsolateFrame::new(IsolateFrameKind::Init, 0, 2, Vec::new(), vec![0u8; 4]);
-    assert!(write_frame(&mut bad_init, &init_bad, 1024).is_ok());
-    assert!(matches!(
-        run_child_worker_over(&mut Cursor::new(&bad_init), &mut out, 1024, &mut handler),
-        Err(IsolateFailure::ProtocolError { .. })
     ));
 }

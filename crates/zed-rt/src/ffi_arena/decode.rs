@@ -275,7 +275,7 @@ pub(super) fn wrap_rt(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "decodes one flat-arena node with heap, id, record, leaf weight, payload, prior nodes/meta, limits, and comparison budget"
+    reason = "decodes one flat-arena node with heap, id, record, payload, limits, and budget"
 )]
 fn decode_one_node(
     heap: &mut RtHeap,

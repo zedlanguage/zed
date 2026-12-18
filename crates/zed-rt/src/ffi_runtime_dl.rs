@@ -151,7 +151,11 @@ fn call_c_fn_with_fp_guard(sym: DynSym<'_>, g: [u64; 6], f: [f64; 4], ret_prim: 
         #[cfg(target_arch = "x86_64")]
         {
             let default_csr: u32 = 0x1F80;
-            std::arch::asm!("ldmxcsr [{}]", in(reg) &raw const default_csr, options(nostack, preserves_flags));
+            std::arch::asm!(
+                "ldmxcsr [{}]",
+                in(reg) &raw const default_csr,
+                options(nostack, preserves_flags),
+            );
         }
 
         let ret_bits = match ret_prim {

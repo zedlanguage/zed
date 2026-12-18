@@ -227,7 +227,8 @@ pub fn compile_sandbox_policy(
             return Err(IsolateFailure::SandboxViolation {
                 mechanism: "landlock",
                 detail: format!(
-                    "Landlock ABI {detected_landlock_abi} (< 3) cannot enforce LANDLOCK_ACCESS_FS_TRUNCATE under Strict enforcement"
+                    "Landlock ABI {detected_landlock_abi} (< 3) cannot enforce \
+                     LANDLOCK_ACCESS_FS_TRUNCATE under Strict enforcement"
                 ),
                 atom: FailureAtom::Lost,
             });
@@ -236,7 +237,8 @@ pub fn compile_sandbox_policy(
             return Err(IsolateFailure::SandboxViolation {
                 mechanism: "landlock",
                 detail: format!(
-                    "Landlock ABI {detected_landlock_abi} (< 4) cannot enforce allowed_tcp_ports under Strict enforcement"
+                    "Landlock ABI {detected_landlock_abi} (< 4) cannot enforce \
+                     allowed_tcp_ports under Strict enforcement"
                 ),
                 atom: FailureAtom::Lost,
             });

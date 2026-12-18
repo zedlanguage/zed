@@ -341,34 +341,49 @@ pub(super) fn compute_path_access_mask(is_dir: bool, rule_access: u64, handled_f
     }
 }
 
+#[inline]
+fn landlock_syscall(nr: c_long, a1: c_ulong, a2: c_ulong, a3: c_ulong, a4: c_ulong) -> isize {
+    #[expect(unsafe_code, reason = "dispatching Linux Landlock syscall")]
+    // SAFETY: Caller passes valid Landlock syscall number, fd, and initialized stack attr pointer.
+    unsafe {
+        syscall(nr, a1, a2, a3, a4) as isize
+    }
+}
+
 pub(super) fn apply_landlock_ruleset(
     plan: &CompiledLandlockPlan,
     detected_abi: u32,
     strict: bool,
 ) -> io::Result<bool> {
+    apply_landlock_ruleset_with(plan, detected_abi, strict, landlock_syscall)
+}
+
+pub(super) fn apply_landlock_ruleset_with(
+    plan: &CompiledLandlockPlan,
+    detected_abi: u32,
+    strict: bool,
+    sys_fn: fn(c_long, c_ulong, c_ulong, c_ulong, c_ulong) -> isize,
+) -> io::Result<bool> {
     let Some((eff_abi, attr, attr_size)) = build_landlock_ruleset_attr(plan, detected_abi) else {
         return Ok(false);
     };
-    #[expect(unsafe_code, reason = "creating Linux Landlock ruleset fd via syscall")]
-    // SAFETY: `attr` is initialized stack storage and `attr_size <= size_of::<LandlockRulesetAttr>()`.
-    let rs_raw = unsafe {
-        syscall(
-            SYS_LANDLOCK_CREATE_RULESET,
-            &raw const attr,
-            attr_size,
-            0 as c_ulong,
-        )
-    };
-    let rs_fd = check_rc(rs_raw as isize)? as c_int;
+    let rs_raw = sys_fn(
+        SYS_LANDLOCK_CREATE_RULESET,
+        (&raw const attr) as c_ulong,
+        attr_size as c_ulong,
+        0,
+        0,
+    );
+    let rs_fd = check_rc(rs_raw)? as c_int;
     #[expect(
         unsafe_code,
         reason = "wrapping freshly created Landlock ruleset fd in OwnedFd"
     )]
     // SAFETY: `rs_fd` is a uniquely owned valid ruleset fd.
     let rs_owned = unsafe { OwnedFd::from_raw_fd(rs_fd) };
-    let rs_arg = c_long::from(rs_owned.as_raw_fd());
+    let rs_arg = rs_owned.as_raw_fd() as c_ulong;
     for rule in &plan.path_rules {
-        match add_landlock_path_rule(&rs_owned, rule, attr.handled_access_fs) {
+        match add_landlock_path_rule(&rs_owned, rule, attr.handled_access_fs, sys_fn) {
             Ok(()) => {}
             Err(err) if !strict && err.raw_os_error() == Some(ENOENT) => {}
             Err(err) => return Err(err),
@@ -380,31 +395,23 @@ pub(super) fn apply_landlock_ruleset(
                 allowed_access: nr.access_net & attr.handled_access_net,
                 port: u64::from(nr.port),
             };
-            #[expect(unsafe_code, reason = "adding LANDLOCK_RULE_NET_PORT rule to ruleset")]
-            // SAFETY: `rs_arg` is a valid widened ruleset fd and `nattr` is initialized stack storage.
-            check_rc(unsafe {
-                syscall(
-                    SYS_LANDLOCK_ADD_RULE,
-                    rs_arg,
-                    LANDLOCK_RULE_NET_PORT,
-                    &raw const nattr,
-                    0 as c_ulong,
-                )
-            } as isize)?;
+            check_rc(sys_fn(
+                SYS_LANDLOCK_ADD_RULE,
+                rs_arg,
+                LANDLOCK_RULE_NET_PORT,
+                (&raw const nattr) as c_ulong,
+                0,
+            ))?;
         }
     }
-    #[expect(
-        unsafe_code,
-        reason = "enforcing compiled Landlock ruleset on child thread"
-    )]
-    // SAFETY: `rs_arg` is a valid widened Landlock ruleset fd and `NO_NEW_PRIVS` is already set.
-    check_rc_bool(unsafe { syscall(SYS_LANDLOCK_RESTRICT_SELF, rs_arg, 0 as c_ulong) } as isize)
+    check_rc_bool(sys_fn(SYS_LANDLOCK_RESTRICT_SELF, rs_arg, 0, 0, 0))
 }
 
 fn add_landlock_path_rule(
     rs_owned: &OwnedFd,
     rule: &LandlockPathRule,
     handled_fs: u64,
+    sys_fn: fn(c_long, c_ulong, c_ulong, c_ulong, c_ulong) -> isize,
 ) -> io::Result<()> {
     let Ok(cpath) = CString::new(rule.path.as_str()) else {
         return Err(io::Error::new(
@@ -431,21 +438,14 @@ fn add_landlock_path_rule(
         allowed_access: mask,
         parent_fd: p_file.as_raw_fd(),
     };
-    let rs_arg = c_long::from(rs_owned.as_raw_fd());
-    #[expect(
-        unsafe_code,
-        reason = "adding LANDLOCK_RULE_PATH_BENEATH rule to ruleset"
-    )]
-    // SAFETY: `rs_arg` is a valid widened ruleset fd and `pattr.parent_fd` is open in `p_file`.
-    check_rc_unit(unsafe {
-        syscall(
-            SYS_LANDLOCK_ADD_RULE,
-            rs_arg,
-            LANDLOCK_RULE_PATH_BENEATH,
-            &raw const pattr,
-            0 as c_ulong,
-        )
-    } as isize)
+    let rs_arg = rs_owned.as_raw_fd() as c_ulong;
+    check_rc_unit(sys_fn(
+        SYS_LANDLOCK_ADD_RULE,
+        rs_arg,
+        LANDLOCK_RULE_PATH_BENEATH,
+        (&raw const pattr) as c_ulong,
+        0,
+    ))
 }
 
 pub(super) fn apply_seccomp_filter(insns: &[BpfInsn]) -> io::Result<bool> {

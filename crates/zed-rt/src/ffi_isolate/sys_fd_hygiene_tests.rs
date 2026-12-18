@@ -160,6 +160,7 @@ fn fd_hygiene_close_range_proc_fallback_and_live_pre_exec() -> Result<(), Box<dy
 
 #[test]
 fn sys_linux_wait_pid_guard_and_deadline_edges() -> io::Result<()> {
+    let _fd_lock = TEST_FD_LOCK.lock().ok();
     use super::sys_linux::{
         NonblockStep, apply_nonblock_step, check_rc_bool, check_rc_unit, kill_pgroup, pgroup_alive,
         read_exact_timeout, set_fd_nonblocking, wait_pid_status, write_all_raw, write_all_timeout,
@@ -216,4 +217,274 @@ fn sys_linux_wait_pid_guard_and_deadline_edges() -> io::Result<()> {
         write_all_timeout(w.as_raw_fd(), b"x", u64::MAX).expect_err("closed read end must fail");
     assert_eq!(err_bp.kind(), io::ErrorKind::BrokenPipe);
     Ok(())
+}
+
+#[test]
+fn landlock_apply_ruleset_with_mock_kernel_covers_paths_net_and_errors() -> io::Result<()> {
+    use super::sandbox::{
+        CompiledLandlockPlan, LANDLOCK_ACCESS_FS_MAKE_REG, LANDLOCK_ACCESS_FS_READ_FILE,
+        LANDLOCK_ACCESS_NET_CONNECT_TCP, LandlockNetRule, LandlockPathRule,
+    };
+    use super::sys_sandbox::{apply_landlock_ruleset, apply_landlock_ruleset_with};
+    use std::ffi::{c_long, c_ulong};
+    use std::os::fd::IntoRawFd;
+
+    fn mock_sys_ok(nr: c_long, _a1: c_ulong, _a2: c_ulong, _a3: c_ulong, _a4: c_ulong) -> isize {
+        if nr == 444 {
+            create_cloexec_pipe()
+                .map(|(r, _w)| r.into_raw_fd() as isize)
+                .unwrap_or(-1)
+        } else {
+            0
+        }
+    }
+
+    let plan = CompiledLandlockPlan {
+        abi: 4,
+        handled_access_fs: LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_MAKE_REG,
+        handled_access_net: LANDLOCK_ACCESS_NET_CONNECT_TCP,
+        scoped: 0,
+        path_rules: vec![
+            LandlockPathRule {
+                path: "/tmp".to_owned(),
+                access_fs: LANDLOCK_ACCESS_FS_READ_FILE,
+            },
+            LandlockPathRule {
+                path: "/dev/null".to_owned(),
+                access_fs: LANDLOCK_ACCESS_FS_MAKE_REG,
+            },
+            LandlockPathRule {
+                path: "/nonexistent_zed_landlock_probe_path".to_owned(),
+                access_fs: LANDLOCK_ACCESS_FS_READ_FILE,
+            },
+        ],
+        net_port_rules: vec![LandlockNetRule {
+            port: 443,
+            access_net: LANDLOCK_ACCESS_NET_CONNECT_TCP,
+        }],
+        digest: [0u8; 32],
+    };
+    // Best-effort mode skips ENOENT, applies dir + file (mask==0) + net port + restrict_self.
+    assert!(apply_landlock_ruleset_with(&plan, 4, false, mock_sys_ok)?);
+    // Strict mode fails closed on ENOENT.
+    assert!(apply_landlock_ruleset_with(&plan, 4, true, mock_sys_ok).is_err());
+    // NUL byte in path fails closed before restrict_self; safe to probe real landlock_syscall too.
+    let nul_plan = CompiledLandlockPlan {
+        path_rules: vec![LandlockPathRule {
+            path: "/tmp/bad\0path".to_owned(),
+            access_fs: LANDLOCK_ACCESS_FS_READ_FILE,
+        }],
+        ..plan
+    };
+    assert!(apply_landlock_ruleset(&nul_plan, 4, true).is_err());
+    assert!(apply_landlock_ruleset_with(&nul_plan, 4, false, mock_sys_ok).is_err());
+    Ok(())
+}
+
+#[test]
+fn worker_launcher_and_child_worker_over_errors() {
+    use super::config::{IsolateConfig, LauncherMode};
+    use super::error::IsolateFailure;
+    use super::ipc::{IsolateFrame, IsolateFrameKind, write_frame};
+    use super::server::{WorkerDispatchResult, run_child_worker_over};
+    use super::worker_launch::{build_launcher_command, validate_child_args, validate_child_env};
+    use std::collections::BTreeMap;
+    use std::io::Cursor;
+
+    fn echo_dispatch(
+        _op: u32,
+        _handles: &[crate::ffi_handle::HandleId],
+        payload: &[u8],
+    ) -> WorkerDispatchResult {
+        WorkerDispatchResult::Ok(payload.to_vec())
+    }
+
+    let mut cfg = IsolateConfig::new("libw");
+    cfg.launcher = LauncherMode::MemfdExecveat;
+    let mut env = BTreeMap::new();
+    env.insert("K".to_owned(), "V".to_owned());
+    assert!(validate_child_args(&["--ok".to_owned()]).is_ok());
+    assert!(validate_child_args(&["bad\0arg".to_owned()]).is_err());
+    assert!(validate_child_env(&env).is_ok());
+    assert!(build_launcher_command(&cfg, None, &[], &env).is_ok());
+    assert!(build_launcher_command(&cfg, Some(b""), &["--flag".to_owned()], &env).is_ok());
+    assert!(build_launcher_command(&cfg, Some(b"ELF"), &[], &env).is_ok());
+    env.insert(String::new(), "bad".to_owned());
+    assert!(validate_child_env(&env).is_err());
+
+    let mut out = Vec::new();
+    let mut handler = echo_dispatch;
+    assert!(matches!(
+        run_child_worker_over(&mut Cursor::new(&[][..]), &mut out, 1024, &mut handler),
+        Err(IsolateFailure::Lost { .. })
+    ));
+    let mut non_init = Vec::new();
+    let shut = IsolateFrame::new(IsolateFrameKind::Shutdown, 0, 0, Vec::new(), Vec::new());
+    assert!(write_frame(&mut non_init, &shut, 1024).is_ok());
+    assert!(matches!(
+        run_child_worker_over(&mut Cursor::new(&non_init), &mut out, 1024, &mut handler),
+        Err(IsolateFailure::ProtocolError { .. })
+    ));
+    let mut bad_init = Vec::new();
+    let init_bad = IsolateFrame::new(IsolateFrameKind::Init, 0, 2, Vec::new(), vec![0u8; 4]);
+    assert!(write_frame(&mut bad_init, &init_bad, 1024).is_ok());
+    assert!(matches!(
+        run_child_worker_over(&mut Cursor::new(&bad_init), &mut out, 1024, &mut handler),
+        Err(IsolateFailure::ProtocolError { .. })
+    ));
+}
+
+#[test]
+fn sandbox_strict_abi_server_fault_and_loss_held_buffer_edges() {
+    use super::config::SandboxReport;
+    use super::config::{IsolateConfig, LauncherMode, SandboxEnforcement};
+    use super::error::IsolateFailure;
+    use super::ipc::{IsolateFrame, IsolateFrameKind, read_frame, write_frame};
+    use super::loss::HandleLossTracker;
+    use super::sandbox::compile_sandbox_policy;
+    use super::sandbox_wire::encode_sandbox_policy_bytes;
+    use super::server::{WorkerDispatchResult, run_child_worker_over_with};
+    use crate::RtHeap;
+    use crate::ffi_handle::{
+        FailureAtom, FfiHandleError, FfiHandleRegistry, HandleConsumePolicy, HandleKind, HandleSpec,
+    };
+    use std::io::Cursor;
+
+    // 1. sandbox.rs strict ABI < 3 (fs paths) and ABI < 4 (tcp ports).
+    let mut cfg_fs = IsolateConfig::new("libfs");
+    cfg_fs.restrict.enforcement = SandboxEnforcement::Strict;
+    cfg_fs.restrict.read_paths.push("/tmp".to_owned());
+    assert!(compile_sandbox_policy(&cfg_fs, 2).is_err());
+
+    let mut cfg_net = IsolateConfig::new("libnet");
+    cfg_net.restrict.enforcement = SandboxEnforcement::Strict;
+    cfg_net.restrict.read_paths.clear();
+    cfg_net.restrict.write_paths.clear();
+    cfg_net.restrict.allow_network = true;
+    cfg_net.restrict.allowed_tcp_ports.push(443);
+    assert!(compile_sandbox_policy(&cfg_net, 3).is_err());
+    cfg_net.restrict.enforcement = SandboxEnforcement::BestEffort;
+    let _ = compile_sandbox_policy(&cfg_net, 4);
+
+    // 2. server.rs: apply_child_sandbox failure emits ResponseFault frame.
+    let mut strict_cfg = IsolateConfig::new("libstrict");
+    strict_cfg.restrict.enforcement = SandboxEnforcement::Strict;
+    strict_cfg.restrict.read_paths.push("/tmp".to_owned());
+    if let Ok(policy) = compile_sandbox_policy(&strict_cfg, 4) {
+        let mut init_bytes = Vec::new();
+        let init_frame = IsolateFrame::new(
+            IsolateFrameKind::Init,
+            7,
+            u32::from(LauncherMode::SelfExeFallback.tag()),
+            Vec::new(),
+            encode_sandbox_policy_bytes(&policy),
+        );
+        assert!(write_frame(&mut init_bytes, &init_frame, 64 * 1024).is_ok());
+        let mut out = Vec::new();
+        let mut h = |_: u32, _: &[crate::ffi_handle::HandleId], payload: &[u8]| {
+            WorkerDispatchResult::Ok(payload.to_vec())
+        };
+        // Inject sandbox failure via `run_child_worker_over_with` so we never mutate
+        // process-wide `RLIMIT_AS` / `PR_SET_NO_NEW_PRIVS` inside the live test runner.
+        let err_res = run_child_worker_over_with(
+            &mut Cursor::new(&init_bytes),
+            &mut out,
+            64 * 1024,
+            &mut h,
+            |_, _| {
+                Err(IsolateFailure::SandboxViolation {
+                    mechanism: "landlock",
+                    detail: "injected sandbox failure".to_owned(),
+                    atom: FailureAtom::Lost,
+                })
+            },
+        );
+        assert!(err_res.is_err());
+        let reply = read_frame(&mut Cursor::new(&out), 64 * 1024);
+        assert!(matches!(reply, Ok(f) if f.kind == IsolateFrameKind::ResponseFault));
+        // Also exercise Ok(report) -> Handshake + Shutdown via run_child_worker_over_with.
+        let mut ok_in = init_bytes.clone();
+        let shut = IsolateFrame::new(IsolateFrameKind::Shutdown, 8, 0, Vec::new(), Vec::new());
+        assert!(write_frame(&mut ok_in, &shut, 64 * 1024).is_ok());
+        let mut ok_out = Vec::new();
+        let handled = run_child_worker_over_with(
+            &mut Cursor::new(&ok_in),
+            &mut ok_out,
+            64 * 1024,
+            &mut h,
+            |_, mode| {
+                Ok(SandboxReport {
+                    dumpable_disabled: true,
+                    rlimits_applied: true,
+                    no_new_privs_applied: true,
+                    landlock_abi_detected: 4,
+                    landlock_enforced: true,
+                    seccomp_enforced: true,
+                    launcher_used: mode,
+                })
+            },
+        );
+        assert_eq!(handled.ok(), Some(0));
+        let hs = read_frame(&mut Cursor::new(&ok_out), 64 * 1024);
+        assert!(matches!(hs, Ok(f) if f.kind == IsolateFrameKind::Handshake));
+    }
+
+    // 3. loss.rs: HeldBuffer reverse CSR edge + MissingHeapForPinnedWord on dependent.
+    let mut heap = RtHeap::new();
+    let mut reg = FfiHandleRegistry::new();
+    let holder = reg
+        .register(HandleSpec {
+            kind: HandleKind::IntegerFd {
+                raw_fd: 5,
+                min_valid: 0,
+            },
+            policy: HandleConsumePolicy::AutoRelease {
+                release_fn: "close".to_owned(),
+            },
+            keeps: Vec::new(),
+            not_passed_during_stop: false,
+        })
+        .unwrap();
+    let pinned = heap.alloc_bytes_owned(b"pinned").unwrap();
+    let held = reg
+        .register_with_pinned_word(
+            HandleSpec {
+                kind: HandleKind::HeldBuffer {
+                    holder,
+                    raw_addr: 0x1000,
+                    byte_len: 6,
+                    align: 1,
+                },
+                policy: HandleConsumePolicy::AutoRelease {
+                    release_fn: "drop_buf".to_owned(),
+                },
+                keeps: Vec::new(),
+                not_passed_during_stop: false,
+            },
+            &pinned,
+            &mut heap,
+        )
+        .unwrap();
+    heap.release(pinned).unwrap();
+    let mut tracker = HandleLossTracker::new();
+    tracker.track(holder);
+    let err = tracker
+        .mark_all_lost(&mut reg, None)
+        .expect_err("missing heap for pinned dependent must fail closed");
+    assert!(matches!(
+        err,
+        IsolateFailure::Handle(FfiHandleError::MissingHeapForPinnedWord { id }) if id == held
+    ));
+    let lost = tracker.mark_all_lost(&mut reg, Some(&mut heap)).unwrap();
+    assert_eq!(lost, 2);
+    assert_eq!(heap.live_objects(), 0);
+    // 4. ffi_runtime_iso: dispatch_child_ffi_release truncated & zero-ptr payloads.
+    assert!(matches!(
+        crate::ffi_runtime::dispatch_ffi_isolate_release_payload(&[]),
+        WorkerDispatchResult::Fault(_)
+    ));
+    assert!(matches!(
+        crate::ffi_runtime::dispatch_ffi_isolate_release_payload(&[0u8; 24]),
+        WorkerDispatchResult::Fault(_)
+    ));
 }

@@ -104,10 +104,23 @@ where
 }
 
 pub(super) fn run_child_worker_over(
+    rx: &mut dyn Read,
+    tx: &mut dyn Write,
+    max_payload_bytes: usize,
+    handler: DispatchFn<'_>,
+) -> Result<usize, IsolateFailure> {
+    run_child_worker_over_with(rx, tx, max_payload_bytes, handler, apply_child_sandbox)
+}
+
+pub(super) fn run_child_worker_over_with(
     mut rx: &mut dyn Read,
     mut tx: &mut dyn Write,
     max_payload_bytes: usize,
     handler: DispatchFn<'_>,
+    apply_sb: fn(
+        &super::sandbox::CompiledSandboxPolicy,
+        LauncherMode,
+    ) -> Result<super::config::SandboxReport, IsolateFailure>,
 ) -> Result<usize, IsolateFailure> {
     let init = read_frame(&mut rx, max_payload_bytes)?;
     if init.kind != IsolateFrameKind::Init {
@@ -118,7 +131,7 @@ pub(super) fn run_child_worker_over(
     let launcher_used =
         LauncherMode::from_tag(init.opcode as u8).unwrap_or(LauncherMode::SelfExeFallback);
     let policy = decode_sandbox_policy_bytes(&init.payload)?;
-    match apply_child_sandbox(&policy, launcher_used) {
+    match apply_sb(&policy, launcher_used) {
         Ok(report) => {
             let hs = IsolateFrame::new(
                 IsolateFrameKind::Handshake,

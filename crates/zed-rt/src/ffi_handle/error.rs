@@ -70,7 +70,8 @@ pub enum FfiHandleError {
     },
     /// Registering a `HeldBuffer` with `keeps(...)` would form a transitive stop-release cycle.
     #[error(
-        "held buffer with holder {holder} cannot transitively keep {dependency} (stop-release dependency cycle)"
+        "held buffer with holder {holder} cannot transitively keep {dependency} \
+         (stop-release dependency cycle)"
     )]
     DependencyCycle {
         /// Owning holder handle that must release before the held buffer.

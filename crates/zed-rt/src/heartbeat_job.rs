@@ -44,7 +44,7 @@ impl JobHeader {
     pub(crate) fn is_completed_raw(ptr: NonNull<Self>) -> bool {
         #[expect(
             unsafe_code,
-            reason = "atomic Acquire load of JobHeader::state via raw pointer without creating a &JobSlot reference while thief is active"
+            reason = "Acquire load of JobHeader::state via raw ptr without &JobSlot while thief active"
         )]
         // SAFETY: `ptr` points to a stack-pinned `JobHeader` alive on the
         // owner's frame until `JOB_COMPLETED` is observed; `state` is an
@@ -58,7 +58,7 @@ impl JobHeader {
     pub(crate) fn execute(ptr: NonNull<Self>, ctx: &WorkerCtx<'_>) {
         #[expect(
             unsafe_code,
-            reason = "reading immutable exec function pointer via addr_of! from live stack-pinned JobHeader won exclusively by thief"
+            reason = "reading immutable exec fn ptr via addr_of! from stack-pinned JobHeader won by thief"
         )]
         // SAFETY: `ptr` was won exclusively via Chase-Lev steal or injector pop
         // and remains pinned on its owner's stack until `JOB_COMPLETED` is stored.
@@ -110,7 +110,7 @@ where
         self.header.state.store(JOB_CONSUMED, Ordering::Relaxed);
         #[expect(
             unsafe_code,
-            reason = "owner reads initialized un-stolen JobSlot::func via UnsafeCell::raw_get after reclaiming it"
+            reason = "owner reads un-stolen JobSlot::func via UnsafeCell::raw_get after reclaim"
         )]
         // SAFETY: Caller proved the job pointer was either never published or
         // reclaimed before any thief claimed it, so `func` is initialized and
@@ -127,7 +127,7 @@ where
         self.header.state.store(JOB_CONSUMED, Ordering::Relaxed);
         #[expect(
             unsafe_code,
-            reason = "owner reads initialized JobSlot::result via UnsafeCell::raw_get after Acquire sync with thief"
+            reason = "owner reads JobSlot::result via UnsafeCell::raw_get after Acquire sync"
         )]
         // SAFETY: `JobHeader::is_completed_raw` observed `JOB_COMPLETED` with
         // `Acquire`, establishing happens-before from the thief's write to
@@ -144,7 +144,7 @@ where
         let slot_ptr: *const Self = header_ptr.cast::<Self>().as_ptr();
         #[expect(
             unsafe_code,
-            reason = "reading FB via addr_of! + UnsafeCell::raw_get from #[repr(C)] JobSlot<FB, B> without creating &mut"
+            reason = "reading FB via addr_of! + UnsafeCell::raw_get from JobSlot without &mut"
         )]
         // SAFETY: `header_ptr` originated from `JobSlot::<FB, B>::header_ptr`
         // (full provenance over `Self`), `#[repr(C)]` places `header` at offset 0,
@@ -160,7 +160,7 @@ where
         ctx.flush_local_stats();
         #[expect(
             unsafe_code,
-            reason = "writing JobSlot::result via raw pointer and publishing JOB_COMPLETED with Release (zero &mut created)"
+            reason = "writing JobSlot::result via raw ptr and publishing JOB_COMPLETED (Release)"
         )]
         // SAFETY: Thief holds exclusive access to `result` via raw pointer
         // until the `Release` store to `header.state`, after which `slot_ptr`
@@ -181,7 +181,7 @@ impl<FB, B> Drop for JobSlot<FB, B> {
             JOB_QUEUED => {
                 #[expect(
                     unsafe_code,
-                    reason = "dropping initialized unrun closure FB on unwind after reclaiming un-stolen JobSlot"
+                    reason = "dropping unrun closure FB on unwind after reclaiming un-stolen JobSlot"
                 )]
                 // SAFETY: `JOB_QUEUED` means `func` was initialized and never
                 // moved out by a thief or `take_unrun`.
@@ -192,7 +192,7 @@ impl<FB, B> Drop for JobSlot<FB, B> {
             JOB_COMPLETED => {
                 #[expect(
                     unsafe_code,
-                    reason = "dropping initialized ThreadResult<B> on unwind after awaiting stolen JobSlot completion"
+                    reason = "dropping ThreadResult<B> on unwind after stolen JobSlot completion"
                 )]
                 // SAFETY: `JOB_COMPLETED` means the thief wrote `result` and
                 // released exclusive ownership back to this thread.

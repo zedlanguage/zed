@@ -61,7 +61,8 @@ pub enum TimerPoll {
 pub enum TestClockError {
     /// Virtual clock stalled without `adjust_ms` progress while timers waited (`#clockHang`).
     #[error(
-        "{EOP_ATOM_CLOCK_HANG}: virtual clock stuck at {now_ms}ms after {polls} idle polls (next timer at {next_fire_at_ms}ms)"
+        "{EOP_ATOM_CLOCK_HANG}: virtual clock stuck at {now_ms}ms after {polls} idle polls \
+         (next timer at {next_fire_at_ms}ms)"
     )]
     ClockHang {
         /// Current virtual clock timestamp in milliseconds.

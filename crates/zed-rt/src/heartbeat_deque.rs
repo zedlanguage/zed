@@ -38,7 +38,8 @@ pub enum DequeError {
     /// Supplied capacity was below [`MIN_DEQUE_CAPACITY`], not a power of two,
     /// or `initial_capacity > max_capacity`.
     #[error(
-        "invalid work-stealing deque capacity: initial={initial}, max={max} (must be powers of two >= 4 with initial <= max)"
+        "invalid work-stealing deque capacity: initial={initial}, max={max} \
+         (must be powers of two >= 4 with initial <= max)"
     )]
     InvalidCapacity {
         /// Requested initial capacity.
@@ -93,7 +94,7 @@ struct RetiredBuf(NonNull<RingBuf>);
 
 #[expect(
     unsafe_code,
-    reason = "RetiredBuf exclusively owns a heap RingBuf whose slots are AtomicPtr<u8>; transferring ownership across threads is sound"
+    reason = "RetiredBuf exclusively owns heap RingBuf<AtomicPtr<u8>>; cross-thread Send is sound"
 )]
 // SAFETY: `RingBuf` contains only `AtomicPtr<u8>` slots and an immutable `mask`.
 unsafe impl Send for RetiredBuf {}
@@ -159,7 +160,7 @@ impl RawDequeCore {
     fn buf_ref(&self, ptr: *const RingBuf) -> &RingBuf {
         #[expect(
             unsafe_code,
-            reason = "RingBuf pointer is owned by self.buffers until RawDequeCore::drop, outliving every &self borrow"
+            reason = "RingBuf is owned by self.buffers until RawDequeCore::drop, outliving &self"
         )]
         // SAFETY: Every pointer stored in `self.array` points to a heap-pinned
         // `Box<RingBuf>` kept inside `self.buffers` until `RawDequeCore` drops;
@@ -181,7 +182,7 @@ pub(crate) struct RawWorkWorker {
 
 #[expect(
     unsafe_code,
-    reason = "RawWorkWorker owns exclusive producer access to RawDequeCore and is !Sync; sending it to one worker thread is sound"
+    reason = "RawWorkWorker has exclusive producer access (!Sync); sending to one thread is sound"
 )]
 // SAFETY: `RawWorkWorker` holds an `Arc<RawDequeCore>` and a pointer into
 // `core.buffers` (heap-allocated `Box<RingBuf>`). Because `RawWorkWorker` is
@@ -363,7 +364,7 @@ impl<T: Send> Drop for OwnedCleanup<T> {
             if !raw.is_null() {
                 #[expect(
                     unsafe_code,
-                    reason = "reclaiming remaining owned Box<T> slots when the last WorkWorker/WorkStealer handle drops"
+                    reason = "reclaiming owned Box<T> slots when the last WorkWorker/WorkStealer drops"
                 )]
                 // SAFETY: Every non-null pointer in `[top..bottom)` was created
                 // via `Box::into_raw` in `WorkWorker::push` and never popped or stolen.

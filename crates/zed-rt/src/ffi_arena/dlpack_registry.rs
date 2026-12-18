@@ -109,7 +109,7 @@ impl HeldTensorRegistry {
     /// `DLPack` v1.0 [`DLManagedTensorVersioned`] capsule pinned under `holder_id`.
     #[expect(
         clippy::too_many_arguments,
-        reason = "DLPack v1.0 export accepts heap, backing tensor, holder, device, dtype, shape, strides, and byte offset"
+        reason = "DLPack v1.0 export accepts heap, tensor, holder, device, dtype, shape, strides, offset"
     )]
     pub fn export_tensor(
         &mut self,
