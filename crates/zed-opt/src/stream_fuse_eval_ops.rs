@@ -11,7 +11,7 @@ use zed_zir::{
 
 use super::eval::{
     DEFAULT_OVERFLOW_ATOM, StreamEvalError, StreamEvalOutcome, StreamRow, StreamValue,
-    canonicalize_rows,
+    canonicalize_rows_in_place,
 };
 
 pub(super) fn failure_tag_of(effect: StreamEffect) -> u32 {
@@ -120,8 +120,8 @@ pub(super) fn eval_map_batch(
             Err(atom) => return Ok(StreamEvalOutcome::FailureAtom(atom)),
         }
     }
-    match canonicalize_rows(&out, failure_tag_of(effect)) {
-        Ok(canon) => Ok(StreamEvalOutcome::Value(StreamValue::Batch(canon))),
+    match canonicalize_rows_in_place(&mut out, failure_tag_of(effect)) {
+        Ok(()) => Ok(StreamEvalOutcome::Value(StreamValue::Batch(out))),
         Err(atom) => Ok(StreamEvalOutcome::FailureAtom(atom)),
     }
 }
@@ -162,8 +162,8 @@ pub(super) fn eval_flatmap_batch(
             out.push(StreamRow::new(base.key, val, base.weight));
         }
     }
-    match canonicalize_rows(&out, tag) {
-        Ok(canon) => Ok(StreamEvalOutcome::Value(StreamValue::Batch(canon))),
+    match canonicalize_rows_in_place(&mut out, tag) {
+        Ok(()) => Ok(StreamEvalOutcome::Value(StreamValue::Batch(out))),
         Err(atom) => Ok(StreamEvalOutcome::FailureAtom(atom)),
     }
 }
@@ -192,8 +192,8 @@ pub(super) fn eval_fused_batch(
         out.push(cur);
     }
     let collapse_effect = steps.last().copied().map_or(effect, FusedChainStep::effect);
-    match canonicalize_rows(&out, failure_tag_of(collapse_effect)) {
-        Ok(canon) => Ok(StreamEvalOutcome::Value(StreamValue::Batch(canon))),
+    match canonicalize_rows_in_place(&mut out, failure_tag_of(collapse_effect)) {
+        Ok(()) => Ok(StreamEvalOutcome::Value(StreamValue::Batch(out))),
         Err(atom) => Ok(StreamEvalOutcome::FailureAtom(atom)),
     }
 }
@@ -272,10 +272,10 @@ pub(super) fn eval_differentiate(
         };
         combined.push(StreamRow::new(row.key, row.val, neg));
     }
-    match canonicalize_rows(&combined, tag) {
-        Ok(delta) => {
+    match canonicalize_rows_in_place(&mut combined, tag) {
+        Ok(()) => {
             *prev = snapshot.to_vec();
-            StreamEvalOutcome::Value(StreamValue::Batch(delta))
+            StreamEvalOutcome::Value(StreamValue::Batch(combined))
         }
         Err(atom) => StreamEvalOutcome::FailureAtom(atom),
     }
@@ -306,8 +306,8 @@ pub(super) fn eval_arrangement(
         };
         out.push(StreamRow::new(new_key, row.val, row.weight));
     }
-    match canonicalize_rows(&out, tag) {
-        Ok(canon) => Ok(StreamEvalOutcome::Value(StreamValue::Batch(canon))),
+    match canonicalize_rows_in_place(&mut out, tag) {
+        Ok(()) => Ok(StreamEvalOutcome::Value(StreamValue::Batch(out))),
         Err(atom) => Ok(StreamEvalOutcome::FailureAtom(atom)),
     }
 }
@@ -355,8 +355,8 @@ pub(super) fn eval_join_stage(
             }
         }
     }
-    match canonicalize_rows(&out, tag) {
-        Ok(canon) => Ok(StreamEvalOutcome::Value(StreamValue::Batch(canon))),
+    match canonicalize_rows_in_place(&mut out, tag) {
+        Ok(()) => Ok(StreamEvalOutcome::Value(StreamValue::Batch(out))),
         Err(atom) => Ok(StreamEvalOutcome::FailureAtom(atom)),
     }
 }
@@ -392,8 +392,8 @@ pub(super) fn eval_tumbling_window(
             closed.extend(items);
         }
     }
-    match canonicalize_rows(&closed, tag) {
-        Ok(canon) => StreamEvalOutcome::Value(StreamValue::Batch(canon)),
+    match canonicalize_rows_in_place(&mut closed, tag) {
+        Ok(()) => StreamEvalOutcome::Value(StreamValue::Batch(closed)),
         Err(atom) => StreamEvalOutcome::FailureAtom(atom),
     }
 }

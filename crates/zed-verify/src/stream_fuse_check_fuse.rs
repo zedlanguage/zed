@@ -1,13 +1,10 @@
-//! Independent Phase-3 (`ElideDistinct`) and Phase-4 (`PushPullFuse`) soundness
-//! verification and deterministic replay for [`crate::StreamFuseCert`]
-//! (`R5-02a/stream-fuse`).
+//! Independent Phase-3 (`ElideDistinct`) soundness verification and deterministic
+//! replay for [`crate::StreamFuseCert`] (`R5-02a/stream-fuse`).
 
 #![forbid(unsafe_code)]
 
 use zed_zir::{
-    FusedChainStep, FusedTerminalFold, STREAM_DEFAULT_OVERFLOW_ATOM, StreamEffect, StreamPlan,
-    StreamStage, StreamStageId, StreamStageKind, preserves_key_uniqueness, remap_stage_inputs,
-    stage_use_counts,
+    FusedChainStep, StreamPlan, StreamStageId, StreamStageKind, preserves_key_uniqueness,
 };
 
 use super::replay::compact_with_redirects;
@@ -122,6 +119,21 @@ fn compute_independent_distinct_flags(plan: &StreamPlan) -> Vec<(bool, Option<St
                     (false, None)
                 }
             }
+            StreamStageKind::FusedPushPull {
+                input,
+                steps,
+                terminal_fold: None,
+            } => {
+                let all_pure_where = !stage.effect.is_impure()
+                    && steps.iter().all(|s| {
+                        matches!(s, FusedChainStep::Where { .. }) && !s.effect().is_impure()
+                    });
+                if all_pure_where {
+                    distinct[input.index()]
+                } else {
+                    (false, None)
+                }
+            }
             StreamStageKind::Map {
                 input,
                 op,
@@ -149,7 +161,10 @@ fn compute_independent_distinct_flags(plan: &StreamPlan) -> Vec<(bool, Option<St
             | StreamStageKind::StreamJoin { .. }
             | StreamStageKind::TumblingWindow { .. }
             | StreamStageKind::Fold { .. }
-            | StreamStageKind::FusedPushPull { .. }
+            | StreamStageKind::FusedPushPull {
+                terminal_fold: Some(_),
+                ..
+            }
             | StreamStageKind::EnterScope { .. }
             | StreamStageKind::LeaveScope { .. }
             | StreamStageKind::NestedFixFeedback { .. } => (false, None),
@@ -158,298 +173,315 @@ fn compute_independent_distinct_flags(plan: &StreamPlan) -> Vec<(bool, Option<St
     distinct
 }
 
-pub(super) fn replay_phase_push_pull(
-    plan: &StreamPlan,
-    steps: &[StreamFuseStep],
-    base_idx: usize,
-) -> Result<StreamPlan, StreamFuseCheckError> {
-    let n = plan.stages.len();
-    let uses = stage_use_counts(plan);
-    let mut is_output = vec![false; n];
-    for out in &plan.outputs {
-        is_output[out.index()] = true;
+#[cfg(test)]
+mod tests {
+    use zed_hash::Digest;
+    use zed_zir::{
+        FusedChainStep, FusedTerminalFold, OrderTag, StreamEffect, StreamFoldOp, StreamMapOp,
+        StreamPlan, StreamPredOp, StreamStage, StreamStageId, StreamStageKind, WaveScopeDepth,
+        ZirEdgeInvertibility, compute_stream_plan_digest,
+    };
+
+    use crate::stream_fuse_check::{
+        StreamFuseCert, StreamFuseCheckError, StreamFuseStep, StreamFuseStepKind,
+        compute_stream_fuse_cert_digest, compute_stream_fuse_step_digest, verify_stream_fuse_cert,
+    };
+
+    const PURE: StreamEffect = StreamEffect::Pure;
+
+    fn st(id: u32, effect: StreamEffect, kind: StreamStageKind) -> StreamStage {
+        StreamStage {
+            id: StreamStageId(id),
+            region_id: 0,
+            scope: WaveScopeDepth(0),
+            order: OrderTag::Lex,
+            effect,
+            kind,
+        }
     }
 
-    let mut updated = plan.clone();
-    let mut eliminated = vec![false; n];
-    let mut claimed = vec![false; n];
+    fn fused(
+        id: u32,
+        input: u32,
+        effect: StreamEffect,
+        steps: Vec<FusedChainStep>,
+        terminal_fold: Option<FusedTerminalFold>,
+    ) -> StreamStage {
+        st(
+            id,
+            effect,
+            StreamStageKind::FusedPushPull {
+                input: StreamStageId(input),
+                steps,
+                terminal_fold,
+            },
+        )
+    }
 
-    for (offset, step) in steps.iter().enumerate() {
-        let chain = verify_push_pull_step(
-            plan,
-            &uses,
-            &is_output,
-            &mut claimed,
-            step,
-            base_idx + offset,
-        )?;
-        for &sid in &chain.intermediate_ids {
-            eliminated[sid.index()] = true;
-        }
-        let last = &mut updated.stages[chain.target_idx];
-        last.effect = chain.combined_effect;
-        last.kind = StreamStageKind::FusedPushPull {
-            input: chain.chain_input,
-            steps: chain.fused_steps,
-            terminal_fold: chain.terminal_fold,
+    fn seal(
+        before: &StreamPlan,
+        after: &StreamPlan,
+        kinds: Vec<StreamFuseStepKind>,
+    ) -> StreamFuseCert {
+        let bd = compute_stream_plan_digest(before);
+        let ad = compute_stream_plan_digest(after);
+        let mut cur = bd;
+        let steps = kinds
+            .into_iter()
+            .map(|kind| {
+                let next = compute_stream_fuse_step_digest(cur, &kind);
+                let s = StreamFuseStep {
+                    kind,
+                    before_chain_digest: cur,
+                    after_chain_digest: next,
+                };
+                cur = next;
+                s
+            })
+            .collect();
+        let mut cert = StreamFuseCert {
+            before_digest: bd,
+            after_digest: ad,
+            final_chain_digest: cur,
+            steps,
+            cert_digest: Digest::ZERO,
         };
+        cert.cert_digest = compute_stream_fuse_cert_digest(&cert);
+        cert
     }
-    Ok(compact_eliminated(&updated, &eliminated))
-}
 
-struct VerifiedFusedChain {
-    target_idx: usize,
-    chain_input: StreamStageId,
-    combined_effect: StreamEffect,
-    fused_steps: Vec<FusedChainStep>,
-    terminal_fold: Option<FusedTerminalFold>,
-    intermediate_ids: Vec<StreamStageId>,
-}
-
-struct ChainVerifyCtx<'a> {
-    plan: &'a StreamPlan,
-    uses: &'a [u32],
-    is_output: &'a [bool],
-    head: &'a StreamStage,
-    has_terminal_fold: bool,
-    step_idx: usize,
-}
-
-struct ChainAccum {
-    active_may_fail: Option<StreamEffect>,
-    seen_pure_fallible: bool,
-    seen_non_pair_injective: bool,
-    fused_steps: Vec<FusedChainStep>,
-    terminal_fold: Option<FusedTerminalFold>,
-}
-
-fn is_non_default_may_fail(effect: StreamEffect) -> bool {
-    matches!(
-        effect,
-        StreamEffect::MayFailPure { failure_tag } if failure_tag != STREAM_DEFAULT_OVERFLOW_ATOM
-    )
-}
-
-fn stage_op_can_fail(kind: &StreamStageKind) -> bool {
-    match kind {
-        StreamStageKind::Map { op, .. } => op.can_fail_stage(),
-        StreamStageKind::Where { pred, .. } => pred.can_fail(),
-        StreamStageKind::Fold { op, .. } => op.can_fail(),
-        _ => false,
-    }
-}
-
-fn verify_push_pull_step(
-    plan: &StreamPlan,
-    uses: &[u32],
-    is_output: &[bool],
-    claimed: &mut [bool],
-    step: &StreamFuseStep,
-    step_idx: usize,
-) -> Result<VerifiedFusedChain, StreamFuseCheckError> {
-    let n = plan.stages.len();
-    let StreamFuseStepKind::PushPullFuse {
-        stage_ids,
-        has_terminal_fold,
-    } = &step.kind
-    else {
-        return Err(StreamFuseCheckError::OutOfOrderPhase { step: step_idx });
-    };
-    if stage_ids.len() < 2 || stage_ids[0].index() >= n {
-        return Err(StreamFuseCheckError::InvalidPushPullFuse {
-            step: step_idx,
-            reason: "push-pull fusion chain requires >= 2 valid stages",
-        });
-    }
-    let head = &plan.stages[stage_ids[0].index()];
-    let chain_input = match head.kind {
-        StreamStageKind::Map { input, .. } | StreamStageKind::Where { input, .. } => input,
-        _ => {
-            return Err(StreamFuseCheckError::InvalidPushPullFuse {
-                step: step_idx,
-                reason: "push-pull chain must start with a Map or Where stage",
-            });
-        }
-    };
-
-    let ctx = ChainVerifyCtx {
-        plan,
-        uses,
-        is_output,
-        head,
-        has_terminal_fold: *has_terminal_fold,
-        step_idx,
-    };
-    let mut accum = ChainAccum {
-        active_may_fail: None,
-        seen_pure_fallible: false,
-        seen_non_pair_injective: false,
-        fused_steps: Vec::with_capacity(stage_ids.len()),
-        terminal_fold: None,
-    };
-    for (pos, &sid) in stage_ids.iter().enumerate() {
-        let is_last = pos + 1 == stage_ids.len();
-        let expected_in = if pos == 0 {
-            chain_input
-        } else {
-            stage_ids[pos - 1]
+    #[test]
+    fn verifier_covers_fused_where_distinct_elision_and_push_pull_chaining() {
+        let src = st(
+            0,
+            PURE,
+            StreamStageKind::Source {
+                source_id: 0,
+                initially_distinct: true,
+            },
+        );
+        let wh = FusedChainStep::Where {
+            pred: StreamPredOp::ValueGt(0),
+            effect: PURE,
         };
-        check_chain_stage(&ctx, claimed, sid, pos, expected_in, is_last, &mut accum)?;
-        claimed[sid.index()] = true;
-    }
+        let mp = FusedChainStep::Map {
+            op: StreamMapOp::AddConst(1),
+            effect: PURE,
+        };
+        let tf = FusedTerminalFold {
+            op: StreamFoldOp::SumWeighted,
+            effect: PURE,
+        };
 
-    Ok(VerifiedFusedChain {
-        target_idx: stage_ids[stage_ids.len() - 1].index(),
-        chain_input,
-        combined_effect: accum.active_may_fail.unwrap_or(StreamEffect::Pure),
-        fused_steps: accum.fused_steps,
-        terminal_fold: accum.terminal_fold,
-        intermediate_ids: stage_ids[..stage_ids.len() - 1].to_vec(),
-    })
-}
+        // Valid: Source(distinct) -> FusedPushPull([Where]) -> Distinct -> FusedPushPull([Map], Some(fold))
+        let before = StreamPlan {
+            stages: vec![
+                src.clone(),
+                fused(1, 0, PURE, vec![wh], None),
+                st(
+                    2,
+                    PURE,
+                    StreamStageKind::Distinct {
+                        input: StreamStageId(1),
+                    },
+                ),
+                fused(3, 2, PURE, vec![mp], Some(tf)),
+            ],
+            outputs: vec![StreamStageId(3)],
+        };
+        let after = StreamPlan {
+            stages: vec![src.clone(), fused(1, 0, PURE, vec![wh, mp], Some(tf))],
+            outputs: vec![StreamStageId(1)],
+        };
+        let cert = seal(
+            &before,
+            &after,
+            vec![
+                StreamFuseStepKind::ElideDistinct {
+                    distinct_stage: StreamStageId(2),
+                    upstream_stage: StreamStageId(1),
+                    witness_stage: None,
+                    witness: None,
+                },
+                StreamFuseStepKind::PushPullFuse {
+                    stage_ids: vec![StreamStageId(1), StreamStageId(2)],
+                    has_terminal_fold: true,
+                },
+            ],
+        );
+        assert_eq!(verify_stream_fuse_cert(&before, &after, &cert).err(), None);
 
-fn check_chain_stage(
-    ctx: &ChainVerifyCtx<'_>,
-    claimed: &[bool],
-    sid: StreamStageId,
-    pos: usize,
-    expected_in: StreamStageId,
-    is_last: bool,
-    accum: &mut ChainAccum,
-) -> Result<(), StreamFuseCheckError> {
-    let si = sid.index();
-    let step_idx = ctx.step_idx;
-    if si >= ctx.plan.stages.len() || claimed[si] || (pos > 0 && sid <= expected_in) {
-        return Err(StreamFuseCheckError::InvalidPushPullFuse {
-            step: step_idx,
-            reason: "chain stage id out of bounds, non-ascending, or overlapping",
-        });
-    }
-    let st = &ctx.plan.stages[si];
-    if st.region_id != ctx.head.region_id
-        || st.scope != ctx.head.scope
-        || st.order != ctx.head.order
-    {
-        return Err(StreamFuseCheckError::InvalidPushPullFuse {
-            step: step_idx,
-            reason: "fused stages must share region, wave scope, and order tag",
-        });
-    }
-    if st.effect.is_impure() {
-        return Err(StreamFuseCheckError::InvalidPushPullFuse {
-            step: step_idx,
-            reason: "cannot fuse across StreamEffect::Impure port barrier",
-        });
-    }
-    if accum.seen_non_pair_injective {
-        return Err(StreamFuseCheckError::InvalidPushPullFuse {
-            step: step_idx,
-            reason: "cannot append stages after non-pair-injective Map (Z-set cancellation risk)",
-        });
-    }
-    let op_can_fail = stage_op_can_fail(&st.kind);
-    if st.effect.may_fail() {
-        if accum.active_may_fail.is_some()
-            || (is_non_default_may_fail(st.effect) && accum.seen_pure_fallible)
-        {
-            return Err(StreamFuseCheckError::InvalidPushPullFuse {
-                step: step_idx,
-                reason: "cannot fuse multiple potentially-failing stages with distinct failure tags",
-            });
-        }
-        accum.active_may_fail = Some(st.effect);
-    } else if op_can_fail {
-        if accum.active_may_fail.is_some_and(is_non_default_may_fail) {
-            return Err(StreamFuseCheckError::InvalidPushPullFuse {
-                step: step_idx,
-                reason: "cannot fuse Pure fallible op with non-default MayFailPure stage",
-            });
-        }
-        accum.seen_pure_fallible = true;
-    }
-    if !is_last && (ctx.uses[si] != 1 || ctx.is_output[si]) {
-        return Err(StreamFuseCheckError::InvalidPushPullFuse {
-            step: step_idx,
-            reason: "intermediate fused stage must be single-use and non-output",
-        });
-    }
-    check_chain_stage_kind(ctx, st, expected_in, is_last, accum)
-}
+        // Invalid: non-Where FusedPushPull cannot elide Distinct.
+        let non_wh = StreamPlan {
+            stages: vec![
+                src.clone(),
+                fused(1, 0, PURE, vec![mp], None),
+                st(
+                    2,
+                    PURE,
+                    StreamStageKind::Distinct {
+                        input: StreamStageId(1),
+                    },
+                ),
+            ],
+            outputs: vec![StreamStageId(2)],
+        };
+        let bad_elide = seal(
+            &non_wh,
+            &non_wh,
+            vec![StreamFuseStepKind::ElideDistinct {
+                distinct_stage: StreamStageId(2),
+                upstream_stage: StreamStageId(1),
+                witness_stage: None,
+                witness: None,
+            }],
+        );
+        assert!(matches!(
+            verify_stream_fuse_cert(&non_wh, &non_wh, &bad_elide),
+            Err(StreamFuseCheckError::InvalidDistinctElision { .. })
+        ));
 
-fn check_chain_stage_kind(
-    ctx: &ChainVerifyCtx<'_>,
-    st: &StreamStage,
-    expected_in: StreamStageId,
-    is_last: bool,
-    accum: &mut ChainAccum,
-) -> Result<(), StreamFuseCheckError> {
-    let step_idx = ctx.step_idx;
-    match &st.kind {
-        StreamStageKind::Map { input, op, .. } if *input == expected_in => {
-            if is_last && ctx.has_terminal_fold {
-                return Err(StreamFuseCheckError::InvalidPushPullFuse {
-                    step: step_idx,
-                    reason: "witness declared terminal fold but final stage is Map",
-                });
-            }
-            if !op.is_pair_injective() {
-                accum.seen_non_pair_injective = true;
-            }
-            accum.fused_steps.push(FusedChainStep::Map {
-                op: *op,
-                effect: st.effect,
-            });
-        }
-        StreamStageKind::Where { input, pred } if *input == expected_in => {
-            if is_last && ctx.has_terminal_fold {
-                return Err(StreamFuseCheckError::InvalidPushPullFuse {
-                    step: step_idx,
-                    reason: "witness declared terminal fold but final stage is Where",
-                });
-            }
-            accum.fused_steps.push(FusedChainStep::Where {
-                pred: *pred,
-                effect: st.effect,
-            });
-        }
-        StreamStageKind::Fold { input, op }
-            if is_last && ctx.has_terminal_fold && *input == expected_in =>
-        {
-            accum.terminal_fold = Some(FusedTerminalFold {
-                op: *op,
-                effect: st.effect,
-            });
-        }
-        _ => {
-            return Err(StreamFuseCheckError::InvalidPushPullFuse {
-                step: step_idx,
-                reason: "stage kind or producer link breaks push-pull chain",
-            });
-        }
-    }
-    Ok(())
-}
+        // Invalid: flattened FusedPushPull exceeds crate::stream_fuse_check::MAX_FUSED_CHAIN_STEPS.
+        let full = vec![wh; crate::stream_fuse_check::MAX_FUSED_CHAIN_STEPS];
+        let over_max = StreamPlan {
+            stages: vec![
+                src.clone(),
+                fused(1, 0, PURE, full, None),
+                st(
+                    2,
+                    PURE,
+                    StreamStageKind::Where {
+                        input: StreamStageId(1),
+                        pred: StreamPredOp::AlwaysTrue,
+                    },
+                ),
+            ],
+            outputs: vec![StreamStageId(2)],
+        };
+        let bad_max = seal(
+            &over_max,
+            &over_max,
+            vec![StreamFuseStepKind::PushPullFuse {
+                stage_ids: vec![StreamStageId(1), StreamStageId(2)],
+                has_terminal_fold: false,
+            }],
+        );
+        assert!(matches!(
+            verify_stream_fuse_cert(&over_max, &over_max, &bad_max),
+            Err(StreamFuseCheckError::InvalidPushPullFuse { .. })
+        ));
 
-fn compact_eliminated(plan: &StreamPlan, eliminated: &[bool]) -> StreamPlan {
-    let n = plan.stages.len();
-    let mut new_id = vec![StreamStageId(0); n];
-    let mut kept: Vec<StreamStage> = Vec::with_capacity(n);
-    for (idx, stage) in plan.stages.iter().enumerate() {
-        if eliminated[idx] {
-            continue;
-        }
-        let assigned = StreamStageId(kept.len() as u32);
-        new_id[idx] = assigned;
-        let mut cloned = stage.clone();
-        cloned.id = assigned;
-        kept.push(cloned);
-    }
-    for stage in &mut kept {
-        remap_stage_inputs(&mut stage.kind, &new_id);
-    }
-    let outputs = plan.outputs.iter().map(|o| new_id[o.index()]).collect();
-    StreamPlan {
-        stages: kept,
-        outputs,
+        // Invalid: non-pair-injective Map inside FusedPushPull before downstream Fold.
+        let npi_f = StreamPlan {
+            stages: vec![
+                src.clone(),
+                fused(
+                    1,
+                    0,
+                    PURE,
+                    vec![FusedChainStep::Map {
+                        op: StreamMapOp::KeyMod { modulus: 2 },
+                        effect: PURE,
+                    }],
+                    None,
+                ),
+                fused(2, 1, PURE, vec![wh], Some(tf)),
+            ],
+            outputs: vec![StreamStageId(2)],
+        };
+        let bad_npi = seal(
+            &npi_f,
+            &npi_f,
+            vec![StreamFuseStepKind::PushPullFuse {
+                stage_ids: vec![StreamStageId(1), StreamStageId(2)],
+                has_terminal_fold: true,
+            }],
+        );
+        assert!(matches!(
+            verify_stream_fuse_cert(&npi_f, &npi_f, &bad_npi),
+            Err(StreamFuseCheckError::InvalidPushPullFuse { .. })
+        ));
+
+        // Invalid: Pure fallible Map fused with non-default MayFailPure FusedPushPull,
+        // and dual MayFailPure across FusedPushPull stages.
+        let mf7 = StreamEffect::MayFailPure { failure_tag: 7 };
+        let mf8 = StreamEffect::MayFailPure { failure_tag: 8 };
+        let bad_eff = StreamPlan {
+            stages: vec![
+                src.clone(),
+                fused(
+                    1,
+                    0,
+                    mf7,
+                    vec![FusedChainStep::Map {
+                        op: StreamMapOp::AddConst(1),
+                        effect: mf7,
+                    }],
+                    None,
+                ),
+                st(
+                    2,
+                    PURE,
+                    StreamStageKind::Map {
+                        input: StreamStageId(1),
+                        op: StreamMapOp::AddConst(1),
+                        invertibility: ZirEdgeInvertibility::Injective,
+                        witness: None,
+                    },
+                ),
+            ],
+            outputs: vec![StreamStageId(2)],
+        };
+        let c_eff = seal(
+            &bad_eff,
+            &bad_eff,
+            vec![StreamFuseStepKind::PushPullFuse {
+                stage_ids: vec![StreamStageId(1), StreamStageId(2)],
+                has_terminal_fold: false,
+            }],
+        );
+        assert!(matches!(
+            verify_stream_fuse_cert(&bad_eff, &bad_eff, &c_eff),
+            Err(StreamFuseCheckError::InvalidPushPullFuse { .. })
+        ));
+
+        let dual_mf = StreamPlan {
+            stages: vec![
+                src,
+                fused(
+                    1,
+                    0,
+                    mf7,
+                    vec![FusedChainStep::Where {
+                        pred: StreamPredOp::AlwaysTrue,
+                        effect: mf7,
+                    }],
+                    None,
+                ),
+                fused(
+                    2,
+                    1,
+                    mf8,
+                    vec![FusedChainStep::Where {
+                        pred: StreamPredOp::AlwaysTrue,
+                        effect: mf8,
+                    }],
+                    None,
+                ),
+            ],
+            outputs: vec![StreamStageId(2)],
+        };
+        let c_dual = seal(
+            &dual_mf,
+            &dual_mf,
+            vec![StreamFuseStepKind::PushPullFuse {
+                stage_ids: vec![StreamStageId(1), StreamStageId(2)],
+                has_terminal_fold: false,
+            }],
+        );
+        assert!(matches!(
+            verify_stream_fuse_cert(&dual_mf, &dual_mf, &c_dual),
+            Err(StreamFuseCheckError::InvalidPushPullFuse { .. })
+        ));
     }
 }

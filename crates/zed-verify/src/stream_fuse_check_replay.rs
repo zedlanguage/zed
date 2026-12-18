@@ -19,7 +19,8 @@ use zed_zir::{
 use crate::Grade;
 
 use super::codec::{compute_stream_fuse_cert_digest, compute_stream_fuse_step_digest};
-use super::fuse_replay::{replay_phase_elide_distinct, replay_phase_push_pull};
+use super::fuse_replay::replay_phase_elide_distinct;
+use super::push_pull_replay::replay_phase_push_pull;
 use super::{
     StreamFuseAuditReport, StreamFuseCert, StreamFuseCheckError, StreamFuseStep, StreamFuseStepKind,
 };
@@ -414,7 +415,8 @@ fn verify_one_sided_left(
         if !arr_ok {
             return Err(StreamFuseCheckError::InvalidOneSidedJoin {
                 step: step_idx,
-                reason: "eliminated left arrangement must be non-impure single-use IdentityKey in same region/scope/order over non-stateful stream",
+                reason: "eliminated left arrangement must be non-impure single-use IdentityKey \
+                    in same region/scope/order over non-stateful stream",
             });
         }
         return Ok(Some((a_i, ephemeral_stream)));

@@ -114,17 +114,13 @@ pub struct StreamParityReport {
     pub after_stats: StreamEvalStats,
 }
 
-/// Consolidates arbitrary rows into canonical Z-set normal form sorted by `(key, val)`,
-/// dropping zero-weight cancellations and reporting `overflow_atom` on `i64` overflow.
-pub fn canonicalize_rows(rows: &[StreamRow], overflow_atom: u32) -> Result<Vec<StreamRow>, u32> {
-    let mut out: Vec<StreamRow> = Vec::with_capacity(rows.len());
-    for row in rows {
-        if row.weight != 0 {
-            out.push(*row);
-        }
-    }
+pub(super) fn canonicalize_rows_in_place(
+    out: &mut Vec<StreamRow>,
+    overflow_atom: u32,
+) -> Result<(), u32> {
+    out.retain(|r| r.weight != 0);
     if out.len() <= 1 {
-        return Ok(out);
+        return Ok(());
     }
     out.sort_unstable_by_key(|r| (r.key, r.val));
     let mut write = 0usize;
@@ -145,6 +141,19 @@ pub fn canonicalize_rows(rows: &[StreamRow], overflow_atom: u32) -> Result<Vec<S
         }
     }
     out.truncate(write);
+    Ok(())
+}
+
+/// Consolidates arbitrary rows into canonical Z-set normal form sorted by `(key, val)`,
+/// dropping zero-weight cancellations and reporting `overflow_atom` on `i64` overflow.
+pub fn canonicalize_rows(rows: &[StreamRow], overflow_atom: u32) -> Result<Vec<StreamRow>, u32> {
+    let mut out: Vec<StreamRow> = Vec::with_capacity(rows.len());
+    for row in rows {
+        if row.weight != 0 {
+            out.push(*row);
+        }
+    }
+    canonicalize_rows_in_place(&mut out, overflow_atom)?;
     Ok(out)
 }
 

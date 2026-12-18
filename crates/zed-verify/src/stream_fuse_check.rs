@@ -22,6 +22,8 @@ use crate::Grade;
 mod codec;
 #[path = "stream_fuse_check_fuse.rs"]
 mod fuse_replay;
+#[path = "stream_fuse_check_push_pull.rs"]
+mod push_pull_replay;
 #[path = "stream_fuse_check_replay.rs"]
 mod replay;
 
@@ -205,4 +207,126 @@ pub enum StreamFuseCheckError {
     /// Independently replayed plan digest does not match `after` / `cert.after_digest`.
     #[error("independently replayed stream plan digest does not match certified after plan")]
     ReplayDigestMismatch,
+}
+
+#[cfg(test)]
+mod tests {
+    use zed_hash::Digest;
+    use zed_zir::{
+        FusedChainStep as CStep, FusedTerminalFold, OrderTag, StreamEffect, StreamFoldOp,
+        StreamMapOp, StreamPlan, StreamPredOp, StreamStage, StreamStageId as Id,
+        StreamStageKind as Kind, WaveScopeDepth, compute_stream_plan_digest,
+    };
+
+    use crate::stream_fuse_check::{
+        StreamFuseCert, StreamFuseCheckError, StreamFuseStep, StreamFuseStepKind,
+        compute_stream_fuse_cert_digest, compute_stream_fuse_step_digest, verify_stream_fuse_cert,
+    };
+
+    const PURE: StreamEffect = StreamEffect::Pure;
+
+    fn st(id: u32, kind: Kind) -> StreamStage {
+        let (id, scope, order) = (Id(id), WaveScopeDepth(0), OrderTag::Lex);
+        StreamStage {
+            id,
+            region_id: 0,
+            scope,
+            order,
+            effect: PURE,
+            kind,
+        }
+    }
+
+    fn reject(stages: Vec<StreamStage>, out: u32, ids: &[u32], has_terminal_fold: bool) {
+        let p = StreamPlan {
+            stages,
+            outputs: vec![Id(out)],
+        };
+        let d = compute_stream_plan_digest(&p);
+        let stage_ids = ids.iter().copied().map(Id).collect();
+        let kind = StreamFuseStepKind::PushPullFuse {
+            stage_ids,
+            has_terminal_fold,
+        };
+        let after = compute_stream_fuse_step_digest(d, &kind);
+        let step = StreamFuseStep {
+            kind,
+            before_chain_digest: d,
+            after_chain_digest: after,
+        };
+        let mut c = StreamFuseCert {
+            before_digest: d,
+            after_digest: d,
+            final_chain_digest: after,
+            steps: vec![step],
+            cert_digest: Digest::ZERO,
+        };
+        c.cert_digest = compute_stream_fuse_cert_digest(&c);
+        let res = verify_stream_fuse_cert(&p, &p, &c);
+        assert!(matches!(
+            res,
+            Err(StreamFuseCheckError::InvalidPushPullFuse { .. })
+        ));
+    }
+
+    #[test]
+    fn push_pull_verifier_rejects_malformed_fused_subchains() {
+        let src = st(
+            0,
+            Kind::Source {
+                source_id: 0,
+                initially_distinct: false,
+            },
+        );
+        let wh_st = |id, inp| {
+            st(
+                id,
+                Kind::Where {
+                    input: Id(inp),
+                    pred: StreamPredOp::AlwaysTrue,
+                },
+            )
+        };
+        let wh = CStep::Where {
+            pred: StreamPredOp::AlwaysTrue,
+            effect: PURE,
+        };
+        let km = CStep::Map {
+            op: StreamMapOp::KeyMod { modulus: 2 },
+            effect: PURE,
+        };
+        let tf = Some(FusedTerminalFold {
+            op: StreamFoldOp::CountWeighted,
+            effect: PURE,
+        });
+        let fs = |id, inp, steps, terminal_fold| {
+            st(
+                id,
+                Kind::FusedPushPull {
+                    input: Id(inp),
+                    steps,
+                    terminal_fold,
+                },
+            )
+        };
+
+        reject(
+            vec![src.clone(), wh_st(1, 0), fs(2, 1, vec![wh], tf)],
+            2,
+            &[1, 2],
+            false,
+        );
+        reject(
+            vec![src.clone(), wh_st(1, 0), fs(2, 1, vec![km], tf)],
+            2,
+            &[1, 2],
+            true,
+        );
+        reject(
+            vec![src, wh_st(1, 0), fs(2, 1, vec![wh], tf), wh_st(3, 2)],
+            3,
+            &[1, 2, 3],
+            false,
+        );
+    }
 }

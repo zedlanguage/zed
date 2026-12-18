@@ -21,6 +21,10 @@ mod eval;
 mod eval_ops;
 #[path = "stream_fuse_lower.rs"]
 mod lower;
+#[path = "stream_fuse_push_pull.rs"]
+mod push_pull;
+#[path = "stream_fuse_shortcircuit.rs"]
+mod shortcircuit;
 
 pub use self::cse::RegionArrangementIndex;
 pub use self::eval::{
@@ -28,10 +32,15 @@ pub use self::eval::{
     StreamPlanExecutor, StreamRow, StreamValue, canonicalize_rows,
     eval_fused_push_pull_fold_zero_alloc, verify_stream_fuse_parity,
 };
+pub use self::shortcircuit::{
+    FusedPipelineStep, FusedShortCircuitOutcome, FusedShortCircuitStats, FusedShortCircuitTerminal,
+    eval_fused_pipeline_zero_alloc,
+};
 
 use self::cert::StreamFuseCertBuilder;
 use self::cse::run_arrangement_cse;
-use self::lower::{run_distinct_elision, run_one_sided_join_lowering, run_push_pull_fusion};
+use self::lower::{run_distinct_elision, run_one_sided_join_lowering};
+use self::push_pull::run_push_pull_fusion;
 
 /// Pass toggles controlling [`optimize_stream_plan`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -165,4 +174,100 @@ pub fn optimize_stream_plan(
         cert,
         stats,
     })
+}
+
+#[cfg(test)]
+mod eval_error_cov_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use zed_zir::{
+        OrderTag, StreamEffect, StreamFoldOp, StreamMapOp, StreamPlan, StreamStage, StreamStageId,
+        StreamStageKind,
+    };
+
+    fn stage(id: u32, kind: StreamStageKind) -> StreamStage {
+        StreamStage {
+            id: StreamStageId(id),
+            region_id: 0,
+            scope: zed_zir::WaveScopeDepth(0),
+            order: OrderTag::Lex,
+            effect: StreamEffect::Pure,
+            kind,
+        }
+    }
+
+    #[test]
+    fn eval_error_paths_cover_validation_and_expected_batch() {
+        let src = stage(
+            0,
+            StreamStageKind::Source {
+                source_id: 1,
+                initially_distinct: false,
+            },
+        );
+        let valid = StreamPlan {
+            stages: vec![src.clone()],
+            outputs: vec![StreamStageId(0)],
+        };
+        let invalid = StreamPlan {
+            stages: vec![],
+            outputs: vec![StreamStageId(9)],
+        };
+        assert!(verify_stream_fuse_parity(&invalid, &valid, &[]).is_err());
+        assert!(verify_stream_fuse_parity(&valid, &invalid, &[]).is_err());
+
+        let scalar_id = StreamStageId(1);
+        let kinds = [
+            StreamStageKind::Distinct { input: scalar_id },
+            StreamStageKind::Delay {
+                input: scalar_id,
+                depth: 1,
+            },
+            StreamStageKind::Integrate { input: scalar_id },
+            StreamStageKind::Differentiate { input: scalar_id },
+            StreamStageKind::TumblingWindow {
+                input: scalar_id,
+                width: 4,
+                allowed_lateness: 0,
+            },
+            StreamStageKind::FlatMap {
+                input: scalar_id,
+                fanout_bound: Some(2),
+                op: StreamMapOp::AddConst(1),
+            },
+            StreamStageKind::Fold {
+                input: scalar_id,
+                op: StreamFoldOp::SumWeighted,
+            },
+            StreamStageKind::FusedPushPull {
+                input: scalar_id,
+                steps: vec![],
+                terminal_fold: None,
+            },
+        ];
+        let empty = BTreeMap::new();
+        for kind in kinds {
+            let plan = StreamPlan {
+                stages: vec![
+                    src.clone(),
+                    stage(
+                        1,
+                        StreamStageKind::Fold {
+                            input: StreamStageId(0),
+                            op: StreamFoldOp::SumWeighted,
+                        },
+                    ),
+                    stage(2, kind),
+                ],
+                outputs: vec![StreamStageId(2)],
+            };
+            let Ok(mut exec) = StreamPlanExecutor::new(plan) else {
+                continue;
+            };
+            assert!(matches!(
+                exec.step_wave(&empty),
+                Err(StreamEvalError::ExpectedBatchInput { .. })
+            ));
+        }
+    }
 }
