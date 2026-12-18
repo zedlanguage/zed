@@ -2,12 +2,11 @@
 //! and poisoned-heap RC isolation (`design/05-10` §3.3, UMP-3B).
 
 use std::alloc::{Layout, alloc, dealloc};
-use std::ptr::NonNull;
+use std::ptr::{NonNull, null_mut};
 use std::sync::atomic::AtomicU64;
 
 use crate::heap::{ObjTag, RcHeader, RtError, RtHeap};
-use crate::heap_raw::{HEADER_ALIGN, HEADER_SIZE, len_to_u32, object_layout};
-use crate::word::Word;
+use crate::heap_raw::{HEADER_ALIGN, HEADER_SIZE, object_layout};
 
 /// Non-RC refcount sentinel stored in [`RcHeader::refcount`] for [`RegionArena`] objects.
 pub const RC_REGION_ARENA: u64 = (1u64 << 62) | 0xA2E4_A2E4_u64;
@@ -36,10 +35,11 @@ struct ArenaChunk {
     ptr: NonNull<u8>,
     layout: Layout,
     cap: usize,
-    used: usize,
 }
 
 impl ArenaChunk {
+    #[cold]
+    #[inline(never)]
     fn alloc_new(cap: usize) -> Result<Self, RtError> {
         let aligned = align_up(cap.max(HEADER_SIZE), HEADER_ALIGN)?;
         let layout = Layout::from_size_align(aligned, HEADER_ALIGN)
@@ -55,24 +55,7 @@ impl ArenaChunk {
             ptr,
             layout,
             cap: aligned,
-            used: 0,
         })
-    }
-
-    #[inline]
-    fn try_bump(&mut self, bytes: usize) -> Option<NonNull<u8>> {
-        let next = self.used.checked_add(bytes)?;
-        if next > self.cap {
-            return None;
-        }
-        let off = self.used;
-        self.used = next;
-        #[expect(
-            unsafe_code,
-            reason = "advancing bump cursor inside owned RegionArena chunk"
-        )]
-        // SAFETY: `off <= self.cap` and `off + bytes <= self.cap` within one allocation.
-        NonNull::new(unsafe { self.ptr.as_ptr().add(off) })
     }
 }
 
@@ -94,6 +77,8 @@ impl Drop for ArenaChunk {
 pub struct RegionArena {
     chunks: Vec<ArenaChunk>,
     active_chunk: usize,
+    cur_ptr: *mut u8,
+    cur_end: *mut u8,
     chunk_bytes: usize,
     live_objects: u64,
     live_bytes: u64,
@@ -121,6 +106,8 @@ impl RegionArena {
         Self {
             chunks: Vec::new(),
             active_chunk: 0,
+            cur_ptr: null_mut(),
+            cur_end: null_mut(),
             chunk_bytes,
             live_objects: 0,
             live_bytes: 0,
@@ -164,7 +151,10 @@ impl RegionArena {
     /// Enters a nested region frame and returns its [`ArenaMark`] snapshot.
     #[inline]
     pub fn enter_region(&mut self) -> ArenaMark {
-        let chunk_offset = self.chunks.get(self.active_chunk).map_or(0, |c| c.used);
+        let chunk_offset = self
+            .chunks
+            .get(self.active_chunk)
+            .map_or(0, |c| self.cur_ptr.addr().wrapping_sub(c.ptr.addr().get()));
         let mark = ArenaMark {
             chunk_idx: self.active_chunk,
             chunk_offset,
@@ -190,10 +180,21 @@ impl RegionArena {
         let freed_bytes = self.live_bytes.saturating_sub(mark.live_bytes);
         if mark.chunk_idx < self.chunks.len() {
             self.active_chunk = mark.chunk_idx;
-            let cap = self.chunks[mark.chunk_idx].cap;
-            self.chunks[mark.chunk_idx].used = mark.chunk_offset.min(cap);
+            let chunk = &self.chunks[mark.chunk_idx];
+            let used = mark.chunk_offset.min(chunk.cap);
+            #[expect(
+                unsafe_code,
+                reason = "restoring RegionArena bump cursor within owned chunk"
+            )]
+            // SAFETY: `used <= chunk.cap` inside the allocation starting at `chunk.ptr`.
+            unsafe {
+                self.cur_ptr = chunk.ptr.as_ptr().add(used);
+                self.cur_end = chunk.ptr.as_ptr().add(chunk.cap);
+            }
         } else {
             self.active_chunk = 0;
+            self.cur_ptr = null_mut();
+            self.cur_end = null_mut();
         }
         self.live_objects = mark.live_objects;
         self.live_bytes = mark.live_bytes;
@@ -211,6 +212,7 @@ impl RegionArena {
     }
 
     /// Bump-allocates `aligned_bytes` and writes an arena-tagged [`RcHeader`].
+    #[inline(always)]
     pub fn alloc_raw_header(
         &mut self,
         tag: ObjTag,
@@ -241,32 +243,71 @@ impl RegionArena {
         Ok(ptr)
     }
 
+    #[inline(always)]
     fn bump_bytes(&mut self, aligned_bytes: usize) -> Result<NonNull<u8>, RtError> {
-        if let Some(chunk) = self.chunks.get_mut(self.active_chunk)
-            && let Some(p) = chunk.try_bump(aligned_bytes)
-        {
-            return Ok(p);
+        let avail = self.cur_end.addr().wrapping_sub(self.cur_ptr.addr());
+        if aligned_bytes <= avail {
+            let ptr = self.cur_ptr;
+            #[expect(
+                unsafe_code,
+                reason = "advancing cached RegionArena bump cursor within active chunk"
+            )]
+            // SAFETY: `aligned_bytes <= cur_end - cur_ptr` within the active chunk allocation.
+            unsafe {
+                self.cur_ptr = ptr.add(aligned_bytes);
+                return Ok(NonNull::new_unchecked(ptr));
+            }
         }
+        self.bump_bytes_slow(aligned_bytes)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn bump_bytes_slow(&mut self, aligned_bytes: usize) -> Result<NonNull<u8>, RtError> {
         let mut next_idx = if self.chunks.is_empty() {
             0
         } else {
             self.active_chunk + 1
         };
         while next_idx < self.chunks.len() {
-            self.chunks[next_idx].used = 0;
-            if let Some(p) = self.chunks[next_idx].try_bump(aligned_bytes) {
+            let chunk = &self.chunks[next_idx];
+            if aligned_bytes <= chunk.cap {
+                let base = chunk.ptr.as_ptr();
                 self.active_chunk = next_idx;
-                return Ok(p);
+                #[expect(
+                    unsafe_code,
+                    reason = "activating existing RegionArena chunk bump cursor"
+                )]
+                // SAFETY: `aligned_bytes <= chunk.cap` inside the allocation starting at `base`.
+                unsafe {
+                    self.cur_ptr = base.add(aligned_bytes);
+                    self.cur_end = base.add(chunk.cap);
+                    return Ok(chunk.ptr);
+                }
             }
             next_idx += 1;
         }
-        let mut fresh = ArenaChunk::alloc_new(self.chunk_bytes.max(aligned_bytes))?;
-        let p = fresh.try_bump(aligned_bytes).ok_or(RtError::OutOfMemory {
-            bytes: aligned_bytes,
-        })?;
+        let fresh = ArenaChunk::alloc_new(self.chunk_bytes.max(aligned_bytes))?;
+        let base = fresh.ptr.as_ptr();
+        let cap = fresh.cap;
+        if aligned_bytes > cap {
+            return Err(RtError::OutOfMemory {
+                bytes: aligned_bytes,
+            });
+        }
+        let out = fresh.ptr;
         self.active_chunk = self.chunks.len();
         self.chunks.push(fresh);
-        Ok(p)
+        #[expect(
+            unsafe_code,
+            reason = "initializing bump cursor on newly allocated RegionArena chunk"
+        )]
+        // SAFETY: `aligned_bytes <= cap` inside the newly allocated chunk starting at `base`.
+        unsafe {
+            self.cur_ptr = base.add(aligned_bytes);
+            self.cur_end = base.add(cap);
+        }
+        Ok(out)
     }
 }
 
@@ -288,10 +329,21 @@ fn align_up(bytes: usize, align: usize) -> Result<usize, RtError> {
 }
 
 impl RtHeap {
-    #[inline]
+    #[cold]
+    #[inline(never)]
+    fn init_region_arena(&mut self) -> &mut RegionArena {
+        self.ensure_heap_id();
+        self.region_arena.insert(Box::new(RegionArena::new()))
+    }
+
+    #[inline(always)]
     pub(crate) fn arena_mut(&mut self) -> &mut RegionArena {
-        self.region_arena
-            .get_or_insert_with(|| Box::new(RegionArena::new()))
+        if self.region_arena.is_some() {
+            // SAFETY: checked `is_some()` on the line above.
+            #[expect(unsafe_code, reason = "fast-path deref of initialized RegionArena")]
+            return unsafe { self.region_arena.as_deref_mut().unwrap_unchecked() };
+        }
+        self.init_region_arena()
     }
 
     /// Configures a custom backing chunk size for this heap's [`RegionArena`].
@@ -354,17 +406,20 @@ impl RtHeap {
     ///
     /// # Errors
     /// Returns [`RtError::OutOfMemory`] if `layout` overflows or the heap budget is exceeded.
-    pub fn alloc_bump_obj(
+    #[inline(always)]
+    pub(crate) fn alloc_bump_aligned(
         &mut self,
         tag: ObjTag,
         len: u32,
         cap: u32,
-        bytes: usize,
+        aligned: usize,
     ) -> Result<NonNull<RcHeader>, RtError> {
-        self.ensure_heap_id();
-        let aligned = align_up(bytes.max(object_layout(tag, cap)?.size()), HEADER_ALIGN)?;
         let size_u64 = aligned as u64;
-        let cur_live = self.budget_check_with_retire_relief(aligned)?;
+        let cur_live = if self.max_live_bytes.is_none() && self.shared_budget.is_none() {
+            self.stats.live_bytes
+        } else {
+            self.budget_check_with_retire_relief(aligned)?
+        };
         let ptr = match self.arena_mut().alloc_raw_header(tag, len, cap, aligned) {
             Ok(p) => p,
             Err(err) => {
@@ -374,54 +429,24 @@ impl RtHeap {
                 return Err(err);
             }
         };
-        self.stats.live_objects = self.stats.live_objects.saturating_add(1);
-        self.stats.live_bytes = self.stats.live_bytes.saturating_add(size_u64);
-        self.stats.total_allocs = self.stats.total_allocs.saturating_add(1);
-        self.stats.total_alloc_bytes = self.stats.total_alloc_bytes.saturating_add(size_u64);
-        self.stats.peak_live_bytes = self
-            .stats
-            .peak_live_bytes
-            .max(cur_live.saturating_add(size_u64));
+        self.record_slab_alloc(size_u64, cur_live);
         Ok(ptr)
     }
 
-    /// Allocates a zero-initialized [`ObjTag::FlatI64`] array of `len` elements in [`RegionArena`].
+    /// Bump-allocates a [`RegionArena`] object enforcing `max_live_bytes` / `SharedMemBudget`.
     ///
     /// # Errors
-    /// Returns [`RtError::OutOfMemory`] if `len` overflows or exceeds the heap memory limit.
-    pub fn alloc_arena_flat_i64(&mut self, len: usize) -> Result<Word, RtError> {
-        let len_u32 = len_to_u32(len)?;
-        let layout = object_layout(ObjTag::FlatI64, len_u32)?;
-        let ptr = self.alloc_bump_obj(ObjTag::FlatI64, len_u32, len_u32, layout.size())?;
-        if len > 0 {
-            #[expect(
-                unsafe_code,
-                reason = "zero-initializing bump-allocated FlatI64 payload"
-            )]
-            // SAFETY: `ptr` has `HEADER_SIZE + len * 8` exclusively owned bytes at offset 24.
-            unsafe {
-                std::ptr::write_bytes(
-                    ptr.as_ptr().cast::<u8>().add(HEADER_SIZE).cast::<i64>(),
-                    0,
-                    len,
-                );
-            }
-        }
-        Ok(Self::word_from_ptr(ptr))
-    }
-
-    /// Allocates an [`ObjTag::Tuple`] copying `elems` inside [`RegionArena`] with zero RC traffic.
-    ///
-    /// # Errors
-    /// Returns [`RtError::OutOfMemory`] if `elems.len()` overflows or exceeds the heap memory limit.
-    pub fn alloc_arena_tuple(&mut self, elems: &[Word]) -> Result<Word, RtError> {
-        let len_u32 = len_to_u32(elems.len())?;
-        let layout = object_layout(ObjTag::Tuple, len_u32)?;
-        let ptr = self.alloc_bump_obj(ObjTag::Tuple, len_u32, len_u32, layout.size())?;
-        if !elems.is_empty() {
-            Self::write_words_at(ptr, elems);
-        }
-        Ok(Self::word_from_ptr(ptr))
+    /// Returns [`RtError::OutOfMemory`] if `layout` overflows or exceeds the heap memory limit.
+    pub fn alloc_bump_obj(
+        &mut self,
+        tag: ObjTag,
+        len: u32,
+        cap: u32,
+        bytes: usize,
+    ) -> Result<NonNull<RcHeader>, RtError> {
+        self.ensure_heap_id();
+        let aligned = align_up(bytes.max(object_layout(tag, cap)?.size()), HEADER_ALIGN)?;
+        self.alloc_bump_aligned(tag, len, cap, aligned)
     }
 
     #[inline]

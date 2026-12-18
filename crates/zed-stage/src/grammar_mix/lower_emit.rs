@@ -149,7 +149,7 @@ impl<'a> ZirEmitter<'a> {
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "parser ZIR emission takes builder, interner, rule metadata, scanner handle, fields, literals, tags, and staging limits"
+    reason = "parser ZIR emission threads builder, interner, rule metadata, scanner, and limits"
 )]
 pub(super) fn emit_parser_func(
     b: &mut ModuleBuilder,
@@ -181,17 +181,6 @@ pub(super) fn emit_parser_func(
     )?;
     let input_val = params[0];
     let mut em = ZirEmitter::new(b, limits, budget);
-    let ok_val = emit_parser_ok_value(
-        &mut em,
-        interner,
-        rid,
-        input_val,
-        kind,
-        mode,
-        fields,
-        literals,
-        fixed_bit_width,
-    );
     let (cond, err_byte) = emit_parser_scan_cond(
         &mut em,
         rid,
@@ -203,12 +192,16 @@ pub(super) fn emit_parser_func(
     );
     finish_parser_gamma(
         &mut em,
+        interner,
         rid,
         input_val,
-        ok_val,
+        kind,
+        mode,
+        fields,
+        literals,
+        fixed_bit_width,
         cond,
         err_byte,
-        mode,
         syntax_err_sym,
     );
     em.finish()?;
@@ -262,41 +255,32 @@ fn emit_parser_scan_cond(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "parser Gamma merges ok_val and exact #syntaxError(pos) branch from input and err_byte"
+    reason = "parser Gamma merges ok branch and #syntaxError(pos) branch"
 )]
 fn finish_parser_gamma(
     em: &mut ZirEmitter<'_>,
+    interner: &mut Interner,
     rid: RegionId,
     input_val: ValueId,
-    ok_val: ValueId,
+    kind: RuleKind,
+    mode: GrammarMode,
+    fields: &[FieldDesc],
+    literals: &[LitDesc],
+    fixed_bit_width: Option<u64>,
     cond: ValueId,
     err_byte: ValueId,
-    mode: GrammarMode,
     syntax_err_sym: SymId,
 ) {
     let sp = Span::synthetic();
     let int_fact = EdgeFact::typed(ZirType::Int);
     let bytes_fact = EdgeFact::typed(ZirType::Bytes);
-    // `AtomWrap` produces a heap-allocated `ObjTag::AtomPayload` (`ValueRepr::Mixed`),
-    // so its edge type must be `ZirType::Atom(None)` (not bare scalar `Atom(Some(_))`).
     let err_fact = EdgeFact::typed(ZirType::Atom(None));
-    let ok_ty =
-        em.b.module()
-            .edge_facts
-            .get(ok_val.index())
-            .map_or(ZirType::Unknown, |f| f.ty.clone());
-    let ok_fact = EdgeFact::typed(ok_ty.clone());
-    let res_fact = EdgeFact::typed(ZirType::Union(vec![ok_ty, ZirType::Atom(None)]));
-    let branch_params = [
-        ParamSpec::new(ok_fact),
-        ParamSpec::new(bytes_fact),
-        ParamSpec::new(int_fact),
-    ];
+    let branch_params = [ParamSpec::new(bytes_fact), ParamSpec::new(int_fact)];
 
-    // Gamma index 0 = false (`#syntaxError`), index 1 = true (`ok_val`).
+    // Gamma index 0 = false (`#syntaxError`), index 1 = true (ok value).
     let (br_err, bp_err) = em.create_region(RegionKind::GammaBranch, &branch_params);
-    let b_in = bp_err.get(1).copied().unwrap_or(input_val);
-    let b_err_byte = bp_err.get(2).copied().unwrap_or(err_byte);
+    let b_in = bp_err.first().copied().unwrap_or(input_val);
+    let b_err_byte = bp_err.get(1).copied().unwrap_or(err_byte);
     let err_pos = match mode {
         GrammarMode::Text => emit_utf8_cp_offset(em, br_err, b_in, b_err_byte),
         GrammarMode::Binary => b_err_byte,
@@ -311,13 +295,30 @@ fn finish_parser_gamma(
     em.set_results(br_err, &[wrapped_err]);
 
     let (br_ok, bp_ok) = em.create_region(RegionKind::GammaBranch, &branch_params);
-    let ok_res = bp_ok.first().copied().unwrap_or(ok_val);
-    em.set_results(br_ok, &[ok_res]);
+    let b_ok_in = bp_ok.first().copied().unwrap_or(input_val);
+    let ok_val = emit_parser_ok_value(
+        em,
+        interner,
+        br_ok,
+        b_ok_in,
+        kind,
+        mode,
+        fields,
+        literals,
+        fixed_bit_width,
+    );
+    let ok_ty =
+        em.b.module()
+            .edge_facts
+            .get(ok_val.index())
+            .map_or(ZirType::Unknown, |f| f.ty.clone());
+    let res_fact = EdgeFact::typed(ZirType::Union(vec![ok_ty, ZirType::Atom(None)]));
+    em.set_results(br_ok, &[ok_val]);
 
     let gamma_outs = em.emit_gamma(
         rid,
         cond,
-        &[ok_val, input_val, err_byte],
+        &[input_val, err_byte],
         &[br_err, br_ok],
         std::slice::from_ref(&res_fact),
         sp,
@@ -485,15 +486,13 @@ fn emit_printer_scaffolding(
             em.emit_const(rid, ConstVal::Str(lit_buf), out_fact, sp)
         }
         GrammarMode::Binary => {
-            let mut cur = em.emit_const(rid, ConstVal::Bytes(Vec::new()), out_fact.clone(), sp);
+            let mut lit_buf = Vec::new();
             for l in literals {
                 if let LitDesc::Bytes(bs) = l {
-                    em.charge(2, BYTES_PER_ZIR_NODE * 2);
-                    let bv = em.emit_const(rid, ConstVal::Bytes(bs.clone()), out_fact.clone(), sp);
-                    cur = em.emit_prim(rid, PrimOp::BytesConcat, &[cur, bv], out_fact.clone(), sp);
+                    lit_buf.extend_from_slice(bs);
                 }
             }
-            cur
+            em.emit_const(rid, ConstVal::Bytes(lit_buf), out_fact, sp)
         }
     }
 }

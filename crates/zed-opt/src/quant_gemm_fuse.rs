@@ -19,10 +19,18 @@
 #![forbid(unsafe_code)]
 
 mod bound;
+mod fused_ext;
 mod kernel;
 
 pub use self::bound::{QuantErrorBound, block_error_bound};
-pub use self::kernel::{QuantOperand, quant_gemv_fused, quant_gemv_reference};
+pub use self::fused_ext::{
+    f16_gemm_fused_into, f16_gemv_fused_into, f16_gemv_reference, f16_to_f32, f16_to_f64,
+    f32_to_f16, quant_gemm_fused_into, quant_gemm_fused_nt_into, quant_gemm_reference,
+    quant_gemv_f32_fused_into, quant_gemv_f32_reference,
+};
+pub use self::kernel::{
+    QuantOperand, quant_gemv_fused, quant_gemv_fused_into, quant_gemv_reference,
+};
 
 use zed_hash::Digest;
 use zed_num::Rat;
@@ -209,9 +217,9 @@ fn scale_blocks(view: &MlView<'_>, s: ValueId, body: RegionId) -> Option<Vec<u32
     Some(blocks)
 }
 
-/// Decodes a dequantized leaf: `f64(code)` or `lut[code]`.
+/// Decodes a dequantized leaf: `f64(code)`, `f32(code)`, or `lut[code]`.
 fn decode_leaf(view: &MlView<'_>, v: ValueId, body: RegionId) -> Option<QuantCodec> {
-    if let Some((PrimOp::CastToF64, [c])) = view.prim(v) {
+    if let Some((PrimOp::CastToF64 | PrimOp::CastToF32, [c])) = view.prim(v) {
         return code_codec(view, *c, body, false);
     }
     let (lut, idx) = view.read(v)?;
@@ -326,3 +334,5 @@ const fn gcd(mut a: u32, mut b: u32) -> u32 {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_ext;

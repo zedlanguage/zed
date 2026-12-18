@@ -1,23 +1,12 @@
 //! Critical-path `min` reassociation for loop-carried `UnboxedI64` `Gamma`
-//! recurrences (`0` `unsafe`).
-//!
-//! Applies two exact integer identities (guarded by `opt.elide_overflow` on
-//! distributed `Add` nodes):
-//! - `min(a, b) + c == min(a + c, b + c)`
-//! - `min(min(a, b), c) == min(min(a, c), b)`
-//!
-//! When a `min`-chain inside a `Theta` body combines `>= 2` loop-independent
-//! terms with a loop-carried `Theta` parameter `p` (e.g., DP `left' =
-//! min(min(min(up, left) + 1, diag + cost), cap)`), folds all loop-independent
-//! terms first off the critical path and folds the loop-carried term last,
-//! shrinking the loop-carried latency chain to a single `add + cmp + cmovl`.
+//! recurrences and dispatch to strict-IEEE `f64`/`f32` branchless `min`/`max` (`0` `unsafe`).
 
 #![forbid(unsafe_code)]
 
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{InstBuilder, MachMemFlags, Value, types};
 use cranelift_module::Module;
-use zed_zir::{NodeKind, PrimOp, RegionId, ValueId, ValueOrigin, ZirModule};
+use zed_zir::{ConstVal, NodeKind, PrimOp, RegionId, ValueId, ValueOrigin, ZirModule};
 
 use crate::abi_map::{SsaVal, ValRepr};
 use crate::ssa_flat_vec::{FLAT_CAP_OFF, FLAT_DATA_OFF, FLAT_LEN_OFF, FLAT_TAG_OFF};
@@ -34,8 +23,8 @@ struct MinTerm {
     is_carried: bool,
 }
 
-/// Attempts to emit a critical-path-reassociated branchless `min` for a 2-branch
-/// `UnboxedI64` `Gamma` inside a `Theta` body.
+/// Attempts to emit a branchless strict-IEEE `f64`/`f32` `min`/`max` or a
+/// critical-path-reassociated branchless `UnboxedI64` `min` for a 2-branch `Gamma`.
 pub(crate) fn try_emit_reassoc_min_gamma<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
     sel_vid: ValueId,
@@ -43,33 +32,32 @@ pub(crate) fn try_emit_reassoc_min_gamma<M: Module>(
     fwd_vids: &[ValueId],
     out_reprs: &[ValRepr],
 ) -> Option<SsaVal> {
-    if fl.mctx.ext.theta_depth == 0 || !fl.mctx.opt.enabled {
+    if !fl.mctx.opt.enabled {
         return None;
     }
-    let ([br_false, br_true], &[ValRepr::UnboxedI64]) = (br_ids, out_reprs) else {
+    let ([br_false, br_true], &[out_repr]) = (br_ids, out_reprs) else {
         return None;
     };
+    if matches!(out_repr, ValRepr::UnboxedF64 | ValRepr::UnboxedF32) {
+        return crate::ssa_prim_boxed_f64::try_emit_float_minmax_gamma(
+            fl, sel_vid, *br_false, *br_true, fwd_vids, out_repr,
+        );
+    }
+    if fl.mctx.ext.theta_depth == 0 || out_repr != ValRepr::UnboxedI64 {
+        return None;
+    }
     let (a, b) = match_min_gamma_parts(fl.mctx.zir, sel_vid, *br_false, *br_true, fwd_vids)?;
     let theta_rid = fl.mctx.zir.values.get(sel_vid)?.region;
     if fl.mctx.zir.regions.get(theta_rid)?.kind != zed_zir::RegionKind::ThetaBody {
         return None;
     }
-
     let mut terms = Vec::with_capacity(MAX_MIN_TERMS);
     collect_min_terms(fl, a, None, theta_rid, 0, &mut terms)?;
     collect_min_terms(fl, b, None, theta_rid, 0, &mut terms)?;
-    if terms.len() < 3 {
-        return None;
-    }
     let indep_count = terms.iter().filter(|t| !t.is_carried).count();
-    let carried_count = terms.len() - indep_count;
-    if carried_count == 0 || indep_count < 2 {
+    if terms.len() < 3 || indep_count < 2 || indep_count == terms.len() {
         return None;
     }
-
-    // Fold all loop-independent terms first (off the loop-carried critical path),
-    // then fold loop-carried terms last.
-    let mut acc: Option<Value> = None;
     for t in &terms {
         if let Some(off) = t.offset
             && !no_i64_add_overflow(fl.mctx.zir, t.base, off)
@@ -77,14 +65,12 @@ pub(crate) fn try_emit_reassoc_min_gamma<M: Module>(
             return None;
         }
     }
-    for t in terms.iter().filter(|t| !t.is_carried) {
-        let v = eval_min_term(fl, *t)?;
-        acc = Some(match acc {
-            None => v,
-            Some(cur) => emit_i64_min(fl, cur, v),
-        });
-    }
-    for t in terms.iter().filter(|t| t.is_carried) {
+    let mut acc: Option<Value> = None;
+    for t in terms
+        .iter()
+        .filter(|t| !t.is_carried)
+        .chain(terms.iter().filter(|t| t.is_carried))
+    {
         let v = eval_min_term(fl, *t)?;
         acc = Some(acc.map_or(v, |cur| emit_i64_min(fl, cur, v)));
     }
@@ -105,7 +91,7 @@ fn value_i64_bounds(zir: &ZirModule, vid: ValueId) -> Option<(i64, i64)> {
     }
     if let Some(ValueOrigin::NodeOutput { node, .. }) = zir.values.get(vid).map(|v| v.origin)
         && let Some(NodeKind::Const(cid)) = zir.nodes.get(node).map(|n| n.kind)
-        && let Some(zed_zir::ConstVal::Int(n)) = zir.consts.get(cid)
+        && let Some(ConstVal::Int(n)) = zir.consts.get(cid)
         && let Some(v) = n.to_i64()
     {
         return Some((v, v));
@@ -348,8 +334,7 @@ pub(crate) fn try_emit_inline_flat_seed_stores<M: Module>(
         .builder
         .ins()
         .icmp_imm_s(IntCC::Equal, at, zed_rt::tag::HEAP_PTR as i64);
-    let fast_blk = fl.builder.create_block();
-    let done_blk = fl.builder.create_block();
+    let (fast_blk, done_blk) = (fl.builder.create_block(), fl.builder.create_block());
     fl.builder.ins().brif(is_heap, fast_blk, &[], done_blk, &[]);
     fl.builder.switch_to_block(fast_blk);
     fl.builder.seal_block(fast_blk);
@@ -369,8 +354,9 @@ pub(crate) fn try_emit_inline_flat_seed_stores<M: Module>(
     fl.builder.switch_to_block(write_blk);
     fl.builder.seal_block(write_blk);
     for (idx, val) in vals.iter().copied().enumerate() {
-        let off = FLAT_DATA_OFF + (idx as i32) * 8;
-        fl.builder.ins().store(flags, val, ap, off);
+        fl.builder
+            .ins()
+            .store(flags, val, ap, FLAT_DATA_OFF + (idx as i32) * 8);
     }
     let len_v = fl.builder.ins().iconst(types::I32, vals.len() as i64);
     fl.builder.ins().store(flags, len_v, ap, FLAT_LEN_OFF);
@@ -387,107 +373,100 @@ mod bounds_tests {
     use zed_num::Int;
     use zed_span::Span;
     use zed_zir::{
-        ConstVal, DomainSummary, EdgeFact, IntInterval, ModuleBuilder, ParamSpec, RegionKind,
-        ZirType,
+        DomainSummary, EdgeFact, IntInterval, ModuleBuilder, ParamSpec, RegionKind, ZirType,
     };
 
     #[test]
     fn min_reassoc_bounds_pure_expr_carried_and_gt_gamma() {
         let (mut it, mut b, sp) = (Interner::new(), ModuleBuilder::new(), Span::synthetic());
-        let fi = EdgeFact::typed(ZirType::Int);
-        let fb = EdgeFact::typed(ZirType::Bool);
-        let safe = fi
-            .clone()
-            .with_domain(DomainSummary::from_interval(IntInterval::closed(
-                Int::from(0),
-                Int::from(100),
-            )));
-        let near = fi
-            .clone()
-            .with_domain(DomainSummary::from_interval(IntInterval::closed(
-                Int::from(0),
-                Int::from(i64::MAX),
-            )));
+        let (fi, fb) = (
+            EdgeFact::typed(ZirType::Int),
+            EdgeFact::typed(ZirType::Bool),
+        );
+        let iv = |h| DomainSummary::from_interval(IntInterval::closed(Int::from(0), Int::from(h)));
         let ps_in = [
-            ParamSpec::new(safe),
-            ParamSpec::new(near),
+            ParamSpec::new(fi.clone().with_domain(iv(100))),
+            ParamSpec::new(fi.clone().with_domain(iv(i64::MAX))),
             ParamSpec::new(fi.clone()),
         ];
         let (_, r, ps) = b
             .begin_function(it.intern("f"), &ps_in, false, sp)
-            .expect("fn");
+            .expect("f");
         let (tb, tps) = b
             .create_region(RegionKind::ThetaBody, &[ParamSpec::new(fi.clone())])
-            .expect("tb");
+            .expect("t");
         let c1a = b
-            .emit_const(tb, ConstVal::Int(Int::from(1)), fi.clone(), sp)
-            .expect("c1a")
+            .emit_const(tb, ConstVal::Int(1.into()), fi.clone(), sp)
+            .expect("1")
             .1;
         let c1b = b
-            .emit_const(tb, ConstVal::Int(Int::from(1)), fi.clone(), sp)
-            .expect("c1b")
+            .emit_const(tb, ConstVal::Int(1.into()), fi.clone(), sp)
+            .expect("1")
             .1;
         let c2 = b
-            .emit_const(tb, ConstVal::Int(Int::from(2)), fi.clone(), sp)
-            .expect("c2")
+            .emit_const(tb, ConstVal::Int(2.into()), fi.clone(), sp)
+            .expect("2")
             .1;
-        let add1 = b
+        let a1 = b
             .emit_prim(tb, PrimOp::Add, &[tps[0], c1a], fi.clone(), sp)
-            .expect("add1")
+            .expect("a")
             .1;
-        let add2 = b
+        let a2 = b
             .emit_prim(tb, PrimOp::Add, &[c1b, tps[0]], fi.clone(), sp)
-            .expect("add2")
+            .expect("a")
             .1;
-        let sub1 = b
+        let s1 = b
             .emit_prim(tb, PrimOp::Sub, &[ps[0], c1a], fi.clone(), sp)
-            .expect("sub1")
+            .expect("s")
             .1;
-        let sub2 = b
+        let s2 = b
             .emit_prim(tb, PrimOp::Sub, &[ps[0], c1b], fi.clone(), sp)
-            .expect("sub2")
+            .expect("s")
             .1;
-        let mul1 = b
+        let m1 = b
             .emit_prim(tb, PrimOp::Mul, &[ps[0], c2], fi.clone(), sp)
-            .expect("mul1")
+            .expect("m")
             .1;
         let gt = b
-            .emit_prim(tb, PrimOp::Gt, &[add1, sub1], fb.clone(), sp)
+            .emit_prim(tb, PrimOp::Gt, &[a1, s1], fb.clone(), sp)
             .expect("gt")
             .1;
         let (bf, bfp) = b
             .create_region(RegionKind::GammaBranch, &[ParamSpec::new(fi.clone())])
-            .expect("bf");
-        b.set_region_results(bf, &[bfp[0]]).expect("bf res");
+            .expect("b");
+        b.set_region_results(bf, &[bfp[0]]).expect("bf");
         let (bt, _) = b.create_region(RegionKind::GammaBranch, &[]).expect("bt");
-        b.set_region_results(bt, &[sub2]).expect("bt res");
-        let g_out = b
-            .emit_gamma(tb, gt, &[add2], &[bf, bt], std::slice::from_ref(&fi), sp)
-            .expect("gamma")
+        b.set_region_results(bt, &[s2]).expect("bt");
+        let go = b
+            .emit_gamma(tb, gt, &[a2], &[bf, bt], std::slice::from_ref(&fi), sp)
+            .expect("g")
             .1;
         let dn = b
             .emit_const(tb, ConstVal::Bool(false), fb, sp)
             .expect("dn")
             .1;
-        b.set_region_results(tb, &[dn, g_out[0]]).expect("tb res");
+        b.set_region_results(tb, &[dn, go[0]]).expect("tb");
         let th = b
             .emit_theta(r, tb, &[ps[0]], std::slice::from_ref(&fi), sp)
-            .expect("theta")
+            .expect("th")
             .1;
-        b.set_region_results(r, &[th[0]]).expect("r res");
+        b.set_region_results(r, &[th[0]]).expect("r");
         let m = b.finish();
-        assert!(no_i64_add_overflow(&m, ps[0], c1a));
-        assert!(!no_i64_add_overflow(&m, ps[1], c1a) && !no_i64_add_overflow(&m, ps[2], c1a));
-        assert!(same_pure_expr(&m, c1a, c1b) && !same_pure_expr(&m, c1a, c2));
-        assert!(same_pure_expr(&m, add1, add2) && same_pure_expr(&m, sub1, sub2));
-        assert!(!same_pure_expr(&m, add1, mul1) && !same_pure_expr(&m, ps[0], add1));
-        assert!(is_theta_carried_term(&m, tps[0], tb) && is_theta_carried_term(&m, add1, tb));
-        assert!(!is_theta_carried_term(&m, sub1, tb) && !is_theta_carried_term(&m, ps[0], tb));
-        assert!(is_min_gamma_val(&m, g_out[0]) && !is_min_gamma_val(&m, add1));
-        assert!(!is_min_gamma_val(&m, ps[0]));
-        assert_eq!(
-            match_min_gamma_parts(&m, gt, bf, bt, &[add2]),
-            Some((sub2, add2))
+        assert!(no_i64_add_overflow(&m, ps[0], c1a) && !no_i64_add_overflow(&m, ps[1], c1a));
+        assert!(!no_i64_add_overflow(&m, ps[2], c1a) && same_pure_expr(&m, c1a, c1b));
+        assert!(
+            !same_pure_expr(&m, c1a, c2)
+                && same_pure_expr(&m, a1, a2)
+                && same_pure_expr(&m, s1, s2)
         );
+        assert!(!same_pure_expr(&m, a1, m1) && !same_pure_expr(&m, ps[0], a1));
+        assert!(is_theta_carried_term(&m, tps[0], tb) && is_theta_carried_term(&m, a1, tb));
+        assert!(!is_theta_carried_term(&m, s1, tb) && !is_theta_carried_term(&m, ps[0], tb));
+        assert!(
+            is_min_gamma_val(&m, go[0])
+                && !is_min_gamma_val(&m, a1)
+                && !is_min_gamma_val(&m, ps[0])
+        );
+        assert_eq!(match_min_gamma_parts(&m, gt, bf, bt, &[a2]), Some((s2, a2)));
     }
 }

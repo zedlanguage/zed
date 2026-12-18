@@ -93,3 +93,153 @@ pub unsafe extern "C" fn zed_rt_arena_reset_count(ctx: *const RtContext) -> u64 
     // SAFETY: Forwarded to `ctx_ref` with caller's shared context precondition.
     unsafe { ctx_ref(ctx) }.map_or(0, |c| c.heap.arena_reset_count())
 }
+
+impl crate::heap::RtHeap {
+    /// Allocates a zero-initialized [`crate::heap::ObjTag::FlatI64`] array of `len` elements in
+    /// [`super::RegionArena`].
+    ///
+    /// # Errors
+    /// Returns [`crate::heap::RtError::OutOfMemory`] if `len` overflows or exceeds the heap memory limit.
+    pub fn alloc_arena_flat_i64(&mut self, len: usize) -> Result<Word, crate::heap::RtError> {
+        let len_u32 = crate::heap_raw::len_to_u32(len)?;
+        let layout = crate::heap_raw::object_layout(crate::heap::ObjTag::FlatI64, len_u32)?;
+        let ptr = self.alloc_bump_aligned(
+            crate::heap::ObjTag::FlatI64,
+            len_u32,
+            len_u32,
+            layout.size(),
+        )?;
+        if len > 0 {
+            #[expect(
+                unsafe_code,
+                reason = "zero-initializing bump-allocated FlatI64 payload"
+            )]
+            // SAFETY: `ptr` has `crate::heap_raw::HEADER_SIZE + len * 8` exclusively owned bytes at
+            // offset 24.
+            unsafe {
+                std::ptr::write_bytes(
+                    ptr.as_ptr()
+                        .cast::<u8>()
+                        .add(crate::heap_raw::HEADER_SIZE)
+                        .cast::<i64>(),
+                    0,
+                    len,
+                );
+            }
+        }
+        Ok(Self::word_from_ptr(ptr))
+    }
+
+    /// Allocates an [`crate::heap::ObjTag::Tuple`] copying `elems` inside [`super::RegionArena`] with
+    /// zero RC traffic.
+    ///
+    /// # Errors
+    /// Returns [`crate::heap::RtError::OutOfMemory`] if `elems.len()` overflows or exceeds the
+    /// heap memory limit.
+    #[inline]
+    pub fn alloc_arena_tuple(&mut self, elems: &[Word]) -> Result<Word, crate::heap::RtError> {
+        let len_u32 = crate::heap_raw::len_to_u32(elems.len())?;
+        let layout = crate::heap_raw::object_layout(crate::heap::ObjTag::Tuple, len_u32)?;
+        let ptr =
+            self.alloc_bump_aligned(crate::heap::ObjTag::Tuple, len_u32, len_u32, layout.size())?;
+        if !elems.is_empty() {
+            Self::write_words_at(ptr, elems);
+        }
+        Ok(Self::word_from_ptr(ptr))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ptr;
+
+    use super::*;
+
+    #[test]
+    fn arena_cabi_entrypoints_cover_null_valid_and_oom() {
+        // SAFETY: Test passes null pointers (exercising null-guard branches) and a valid
+        // stack-pinned `RtContext` pointer exclusively owned by this test thread.
+        #[expect(unsafe_code, reason = "unit testing C-ABI RegionArena entrypoints")]
+        unsafe {
+            assert_eq!(zed_rt_arena_enter(ptr::null_mut()), 0);
+            zed_rt_arena_leave(ptr::null_mut(), 1);
+            assert_eq!(
+                zed_rt_arena_alloc_flat_i64(ptr::null_mut(), 4),
+                Word::atom(builtin_atom::TYPE_MISMATCH)
+            );
+            assert_eq!(
+                zed_rt_arena_alloc_tuple(ptr::null_mut(), ptr::null(), 1),
+                Word::atom(builtin_atom::TYPE_MISMATCH)
+            );
+            assert_eq!(zed_rt_arena_live_bytes(ptr::null()), 0);
+            assert_eq!(zed_rt_arena_reset_count(ptr::null()), 0);
+
+            let mut ctx = RtContext::new(16);
+            ctx.heap = crate::heap::RtHeap::with_memory_limit(256);
+            let ctx_ptr: *mut RtContext = &raw mut ctx;
+            let mark = zed_rt_arena_enter(ctx_ptr);
+            assert_ne!(mark, 0);
+
+            let empty_arr = zed_rt_arena_alloc_flat_i64(ctx_ptr, 0);
+            assert!(empty_arr.is_heap_ptr());
+            let arr = zed_rt_arena_alloc_flat_i64(ctx_ptr, 4);
+            assert!(arr.is_heap_ptr());
+
+            let elems = [Word::int(7), Word::int(9)];
+            let tup = zed_rt_arena_alloc_tuple(ctx_ptr, elems.as_ptr(), elems.len());
+            assert!(tup.is_heap_ptr());
+            let empty_tup = zed_rt_arena_alloc_tuple(ctx_ptr, ptr::null(), 0);
+            assert!(empty_tup.is_heap_ptr());
+            assert!(zed_rt_arena_live_bytes(ctx_ptr.cast_const()) > 0);
+
+            let oom_arr = zed_rt_arena_alloc_flat_i64(ctx_ptr, 128);
+            assert_eq!(oom_arr, Word::atom(builtin_atom::OUT_OF_MEMORY));
+            let big = [Word::int(1); 64];
+            let oom_tup = zed_rt_arena_alloc_tuple(ctx_ptr, big.as_ptr(), big.len());
+            assert_eq!(oom_tup, Word::atom(builtin_atom::OUT_OF_MEMORY));
+
+            zed_rt_arena_leave(ctx_ptr, mark);
+            assert_eq!(zed_rt_arena_live_bytes(ctx_ptr.cast_const()), 0);
+            assert_eq!(zed_rt_arena_reset_count(ctx_ptr.cast_const()), 1);
+        }
+    }
+
+    #[test]
+    fn heap_drop_retire_and_zero_rc_error_coverage() {
+        use std::sync::atomic::AtomicU64;
+
+        use crate::heap::{ObjTag, RcHeader, RtHeap};
+
+        let mut h = RtHeap::new();
+        let zero_hdr = Box::new(RcHeader {
+            refcount: AtomicU64::new(0),
+            tag: ObjTag::Tuple,
+            aux: 0,
+            flags: 0,
+            len: 0,
+            cap: 0,
+            reserved: 0,
+        });
+        let zero_word = Word::from_addr(std::ptr::from_ref(&*zero_hdr).expose_provenance());
+        assert!(h.refcount_inner(zero_word).is_err());
+        assert!(h.dec_rc_inner(zero_word).is_err());
+        assert!(h.live_ptr_and_header(zero_word).is_err());
+        drop(zero_hdr);
+
+        let mut retiring = RtHeap::new();
+        retiring.set_retire_quantum(1);
+        let Ok(mut cur) = retiring.alloc_tuple_inner(&[Word::int(0), Word::unit()]) else {
+            return;
+        };
+        for i in 1..6 {
+            let Ok(next) = retiring.alloc_tuple_inner(&[Word::int(i), cur]) else {
+                return;
+            };
+            let _ = retiring.dec_rc_inner(cur);
+            cur = next;
+        }
+        let _ = retiring.dec_rc_inner(cur);
+        assert!(retiring.retire_pending() > 0);
+        drop(retiring);
+    }
+}

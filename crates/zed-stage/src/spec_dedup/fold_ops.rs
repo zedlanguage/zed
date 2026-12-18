@@ -44,9 +44,7 @@ impl CandidateFolder<'_> {
         if rw.spliced {
             if let Some(outs) = rw.splice_outputs {
                 for (&old_out, &taken_res) in outs.iter().zip(old_reg.results.iter()) {
-                    if let Some(v) = self.get_val(taken_res) {
-                        self.set_val(old_out, v);
-                    } else if let Some(lc) = self.lazy_consts.get(&taken_res).cloned() {
+                    if let Some(lc) = self.lazy_consts.get(&taken_res).cloned() {
                         self.record_lazy_const_tagged(
                             old_out,
                             lc.val,
@@ -177,6 +175,21 @@ impl CandidateFolder<'_> {
         }
     }
 
+    fn forward_lazy_const_param(
+        &mut self,
+        dst_region: RegionId,
+        src_pvid: Option<ValueId>,
+        old_out: ValueId,
+    ) -> bool {
+        if let Some(pvid) = src_pvid
+            && let Some(lc) = self.lazy_consts.get(&pvid).cloned()
+        {
+            self.record_lazy_const_tagged(old_out, lc.val, dst_region, lc.span, lc.from_param);
+            return true;
+        }
+        false
+    }
+
     fn step_load_param(
         &mut self,
         rw: &RegionWork,
@@ -193,19 +206,9 @@ impl CandidateFolder<'_> {
             .and_then(|r| r.params.get(index as usize))
             .copied();
         if rw.spliced {
-            if let Some(pvid) = src_pvid
-                && let Some(lc) = self.lazy_consts.get(&pvid).cloned()
+            if !self.forward_lazy_const_param(rw.dst_region, src_pvid, old_outs[0])
+                && let Some(&mapped) = rw.spliced_params.get(index as usize)
             {
-                self.record_lazy_const_tagged(
-                    old_outs[0],
-                    lc.val,
-                    rw.dst_region,
-                    lc.span,
-                    lc.from_param,
-                );
-                return;
-            }
-            if let Some(&mapped) = rw.spliced_params.get(index as usize) {
                 self.set_val(old_outs[0], mapped);
             }
             return;
@@ -216,17 +219,7 @@ impl CandidateFolder<'_> {
             match remap.get(index as usize).copied().flatten() {
                 Some(new_idx) => new_idx,
                 None => {
-                    if let Some(pvid) = src_pvid
-                        && let Some(lc) = self.lazy_consts.get(&pvid).cloned()
-                    {
-                        self.record_lazy_const_tagged(
-                            old_outs[0],
-                            lc.val,
-                            rw.dst_region,
-                            lc.span,
-                            lc.from_param,
-                        );
-                    }
+                    let _ = self.forward_lazy_const_param(rw.dst_region, src_pvid, old_outs[0]);
                     return;
                 }
             }
@@ -259,6 +252,9 @@ impl CandidateFolder<'_> {
         out_facts: &[EdgeFact],
         span: Span,
     ) {
+        if self.try_fold_projection(dst_region, op, old_ins, old_outs, span) {
+            return;
+        }
         if !old_outs.is_empty()
             && old_ins.iter().all(|v| self.lazy_consts.contains_key(v))
             && self.budget.fold_budget.tick()
@@ -286,6 +282,7 @@ impl CandidateFolder<'_> {
             .emit_prim(dst_region, op, &new_ins, out_facts[0].clone(), span);
         let (new_nid, new_out) = self.latch_zir(res, (NodeId(0), ValueId(0)));
         self.record_node_outs(nid, new_nid, old_outs, &[new_out]);
+        self.record_aggregate_def(dst_region, op, old_ins, old_outs);
     }
 
     #[expect(

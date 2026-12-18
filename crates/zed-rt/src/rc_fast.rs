@@ -6,9 +6,10 @@ use std::sync::atomic::Ordering;
 use crate::RcHeader;
 use crate::flat_vec::flat_slab::FlatSlab;
 use crate::heap::region_arena::{RC_REGION_ARENA, REGION_ARENA_FLAG};
-use crate::heap_atomic::{RC_COUNT_MASK, RC_FRAME_IMMORTAL, rc_is_atomic};
-use crate::heap_raw::object_layout;
-use crate::{ObjTag, RtError};
+use crate::heap_atomic::{RC_FRAME_IMMORTAL, rc_is_atomic};
+use crate::heap_raw::{HEADER_SIZE, object_layout};
+use crate::pair_slab::TUPLE2_SLAB_FLAG;
+use crate::{ObjTag, RtError, Word};
 
 /// Outcome of [`try_inc_rc_fast`].
 pub(crate) enum FastInc {
@@ -21,6 +22,7 @@ pub(crate) enum FastInc {
 pub(crate) enum FastDec {
     Done,
     FreedLeaf(u64),
+    RecycleTuple2,
     Arena,
     Slow,
 }
@@ -33,7 +35,7 @@ pub(crate) const fn is_scalar_leaf_tag(tag: ObjTag) -> bool {
     )
 }
 
-#[inline]
+#[inline(always)]
 pub(crate) fn try_inc_rc_fast(ptr: NonNull<RcHeader>) -> FastInc {
     #[expect(
         unsafe_code,
@@ -43,52 +45,83 @@ pub(crate) fn try_inc_rc_fast(ptr: NonNull<RcHeader>) -> FastInc {
     unsafe {
         let hdr = ptr.as_ref();
         let raw = hdr.refcount.load(Ordering::Relaxed);
-        if (hdr.flags & REGION_ARENA_FLAG) != 0 || raw == RC_REGION_ARENA {
-            return FastInc::Arena;
-        }
-        if raw.wrapping_sub(1) < RC_COUNT_MASK - 2 {
+        const FAST_RC_CEIL: u64 = 1u64 << 62;
+        if (hdr.flags & REGION_ARENA_FLAG) == 0 && raw.wrapping_sub(1) < FAST_RC_CEIL - 1 {
             hdr.refcount.store(raw + 1, Ordering::Relaxed);
             return FastInc::Done;
+        }
+        if (hdr.flags & REGION_ARENA_FLAG) != 0 || raw == RC_REGION_ARENA {
+            return FastInc::Arena;
         }
         FastInc::Slow(raw)
     }
 }
 
-#[inline]
-pub(crate) fn try_dec_rc_fast(
+#[cold]
+#[inline(never)]
+fn dec_rc_leaf_slow(
     flat_slab: &mut FlatSlab,
     ptr: NonNull<RcHeader>,
-) -> Result<FastDec, RtError> {
-    #[expect(
-        unsafe_code,
-        reason = "fast non-atomic RC decrement and leaf recycle on RtHeap"
-    )]
-    // SAFETY: Caller holds `&mut RtHeap`, granting exclusive access to `ptr`.
-    let leaf = unsafe {
-        let hdr = ptr.as_ref();
-        let raw = hdr.refcount.load(Ordering::Relaxed);
-        if (hdr.flags & REGION_ARENA_FLAG) != 0 || raw == RC_REGION_ARENA {
-            return Ok(FastDec::Arena);
-        }
-        if raw > 1 && raw < RC_COUNT_MASK {
-            hdr.refcount.store(raw - 1, Ordering::Relaxed);
-            return Ok(FastDec::Done);
-        }
-        if raw == 1 && is_scalar_leaf_tag(hdr.tag) {
-            hdr.refcount.store(0, Ordering::Relaxed);
-            Some((hdr.tag, hdr.cap))
-        } else {
-            None
-        }
+    tag: ObjTag,
+    cap: u32,
+) -> FastDec {
+    let Ok(layout) = object_layout(tag, cap) else {
+        return FastDec::Slow;
     };
-    let Some((tag, cap)) = leaf else {
-        return Ok(FastDec::Slow);
-    };
-    let layout = object_layout(tag, cap)?;
     if !flat_slab.try_recycle(ptr, tag, layout.size()) {
         crate::iter_drop_raw::dealloc_dead_node(ptr, layout);
     }
-    Ok(FastDec::FreedLeaf(layout.size() as u64))
+    FastDec::FreedLeaf(layout.size() as u64)
+}
+
+#[inline(always)]
+pub(crate) fn try_dec_rc_fast(flat_slab: &mut FlatSlab, ptr: NonNull<RcHeader>) -> FastDec {
+    #[expect(
+        unsafe_code,
+        reason = "fast non-atomic RC decrement and leaf/tuple2 recycle on RtHeap"
+    )]
+    // SAFETY: Caller holds `&mut RtHeap`, granting exclusive access to `ptr`.
+    let (tag, cap) = unsafe {
+        let hdr = ptr.as_ref();
+        let raw = hdr.refcount.load(Ordering::Relaxed);
+        let flags = hdr.flags;
+        const FAST_RC_CEIL: u64 = 1u64 << 62;
+        if (flags & REGION_ARENA_FLAG) == 0 && raw.wrapping_sub(2) < FAST_RC_CEIL - 2 {
+            hdr.refcount.store(raw - 1, Ordering::Relaxed);
+            return FastDec::Done;
+        }
+        if (flags & REGION_ARENA_FLAG) != 0 || raw == RC_REGION_ARENA {
+            return FastDec::Arena;
+        }
+        if raw != 1 {
+            return FastDec::Slow;
+        }
+        let tag = hdr.tag;
+        if matches!(tag, ObjTag::FlatI64 | ObjTag::FlatF64) {
+            let cap = hdr.cap;
+            hdr.refcount.store(0, Ordering::Relaxed);
+            if flat_slab.try_recycle_flat_cap(ptr, cap) {
+                return FastDec::FreedLeaf((HEADER_SIZE + (cap as usize) * 8) as u64);
+            }
+            return dec_rc_leaf_slow(flat_slab, ptr, tag, cap);
+        }
+        if flags == TUPLE2_SLAB_FLAG && tag == ObjTag::Tuple {
+            let words = ptr.as_ptr().cast::<u8>().add(HEADER_SIZE).cast::<Word>();
+            if (*words).is_scalar() && (*words.add(1)).is_scalar() {
+                hdr.refcount.store(0, Ordering::Relaxed);
+                return FastDec::RecycleTuple2;
+            }
+            return FastDec::Slow;
+        }
+        if is_scalar_leaf_tag(tag) {
+            let cap = hdr.cap;
+            hdr.refcount.store(0, Ordering::Relaxed);
+            (tag, cap)
+        } else {
+            return FastDec::Slow;
+        }
+    };
+    dec_rc_leaf_slow(flat_slab, ptr, tag, cap)
 }
 
 /// Fast-path decrement for `dec_rc_atomic`: handles immortal and live shared
@@ -120,6 +153,31 @@ pub(crate) fn try_dec_rc_atomic_fast(ptr: NonNull<RcHeader>) -> bool {
     }
 }
 
+impl crate::heap::RtHeap {
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn alloc_global_slow(
+        &mut self,
+        layout: std::alloc::Layout,
+    ) -> Result<std::ptr::NonNull<crate::heap::RcHeader>, RtError> {
+        #[expect(
+            unsafe_code,
+            reason = "allocating a single contiguous [RcHeader | payload] block from global allocator"
+        )]
+        // SAFETY: `layout` has non-zero size (`>= 24`) and valid power-of-two alignment `8`.
+        let raw = unsafe { std::alloc::alloc(layout) };
+        let Some(nn_u8) = std::ptr::NonNull::new(raw) else {
+            if let Some(sb) = &self.shared_budget {
+                sb.credit(layout.size() as u64);
+            }
+            return Err(RtError::OutOfMemory {
+                bytes: layout.size(),
+            });
+        };
+        Ok(nn_u8.cast::<crate::heap::RcHeader>())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -143,12 +201,12 @@ mod tests {
         let ptr = RtHeap::ptr_of(w).expect("ptr");
         assert!(matches!(try_inc_rc_fast(ptr), FastInc::Done));
         assert!(matches!(
-            try_dec_rc_fast(&mut heap.flat_slab, ptr).expect("dec"),
+            try_dec_rc_fast(&mut heap.flat_slab, ptr),
             FastDec::Done
         ));
         // Second fast dec frees the scalar leaf directly into FlatSlab.
         assert!(matches!(
-            try_dec_rc_fast(&mut heap.flat_slab, ptr).expect("dec leaf"),
+            try_dec_rc_fast(&mut heap.flat_slab, ptr),
             FastDec::FreedLeaf(_)
         ));
         // Release accounting via fresh object to test atomic-fast & slow branches.
@@ -161,7 +219,7 @@ mod tests {
         // Now rc == 1 on non-leaf Tuple: fast dec returns Slow, atomic fast returns false.
         assert!(!try_dec_rc_atomic_fast(tptr));
         assert!(matches!(
-            try_dec_rc_fast(&mut heap.flat_slab, tptr).expect("slow"),
+            try_dec_rc_fast(&mut heap.flat_slab, tptr),
             FastDec::Slow
         ));
         // Immortal header returns Slow on inc, Done on atomic fast dec.
@@ -187,7 +245,7 @@ mod tests {
         }
         assert!(matches!(try_inc_rc_fast(tptr), FastInc::Arena));
         assert!(matches!(
-            try_dec_rc_fast(&mut heap.flat_slab, tptr).expect("arena"),
+            try_dec_rc_fast(&mut heap.flat_slab, tptr),
             FastDec::Arena
         ));
         assert!(!try_dec_rc_atomic_fast(tptr));

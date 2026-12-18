@@ -7,7 +7,7 @@
 use crate::heap::{ObjTag, RcHeader, RopeConcatBody, RtError, RtHeap};
 use crate::heap_raw::len_to_u32;
 use crate::rope_balance::{LEAF_COALESCE_BYTES, MAX_ROPE_DEPTH, MAX_ROPE_LEAF_BYTES};
-use crate::rope_ops::{count_utf8_chars, nth_utf8_char};
+use crate::rope_ops::{count_utf8_chars, nth_utf8_char, split_small_str_byte};
 use crate::word::Word;
 
 #[derive(Clone, Copy, Debug)]
@@ -204,6 +204,9 @@ impl RtHeap {
             match self.rope_node(word) {
                 RopeNode::Leaf { bytes, chars } => {
                     let target = char_idx as usize;
+                    if bytes.len() == chars {
+                        return Ok(char::from(bytes[target]));
+                    }
                     return nth_utf8_char(bytes, target).ok_or(RtError::OutOfBounds {
                         index: target,
                         len: chars,
@@ -246,8 +249,12 @@ impl RtHeap {
             return Ok(());
         }
         let _ = self.rope_meta(word)?;
-        let mut stack = vec![word];
-        while let Some(cur) = stack.pop() {
+        let mut stack = [Word::unit(); MAX_ROPE_DEPTH];
+        let mut top = 1usize;
+        stack[0] = word;
+        while top > 0 {
+            top -= 1;
+            let cur = stack[top];
             match self.rope_node(cur) {
                 RopeNode::Leaf { bytes, .. } => {
                     let text = std::str::from_utf8(bytes).unwrap_or("");
@@ -256,8 +263,9 @@ impl RtHeap {
                     }
                 }
                 RopeNode::Concat(body) => {
-                    stack.push(body.right);
-                    stack.push(body.left);
+                    stack[top] = body.right;
+                    stack[top + 1] = body.left;
+                    top += 2;
                 }
             }
         }
@@ -477,21 +485,4 @@ impl RtHeap {
         Self::write_bytes_at(dst, &src_bytes[offset..offset + len]);
         Ok(Self::word_from_ptr(dst))
     }
-}
-
-fn split_small_str_byte(word: Word, byte_idx: u64) -> Result<(Word, Word), RtError> {
-    let (buf, len) = word.unpack_small_bytes();
-    let split_at = usize::try_from(byte_idx).unwrap_or(usize::MAX);
-    if split_at > len {
-        return Err(RtError::OutOfBounds {
-            index: split_at,
-            len,
-        });
-    }
-    if split_at < len && (buf[split_at] & 0xC0) == 0x80 {
-        return Err(RtError::InvalidUtf8 { offset: split_at });
-    }
-    let l = Word::small_str_from_utf8(&buf[..split_at]).unwrap_or_else(Word::unit);
-    let r = Word::small_str_from_utf8(&buf[split_at..len]).unwrap_or_else(Word::unit);
-    Ok((l, r))
 }

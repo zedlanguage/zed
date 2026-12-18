@@ -1,16 +1,5 @@
-//! Inline hardware float-to-int SSA lowering (`fcvt_to_sint_sat` -> `cvttsd2si` / `fcvtzs`)
-//! for [`zed_zir::PrimOp::CastToInt`] (`Wave O18` + `§6.1` range-elision & `trunc` fusion).
-//!
-//! - When `EdgeFact` proves the `f64`/`f32` operand is finite and within
-//!   `[-2^63, 2^63 - 1024]`, emits a single branchless `fcvt_to_sint_sat` with
-//!   zero range-check branches and zero cold fallback block.
-//! - Fuses `CastToInt(math.trunc(x))` directly onto `x` (since `fcvt_to_sint_sat`
-//!   already truncates toward zero and `trunc(x)` preserves `[-2^63, +2^63)` and
-//!   non-finite classification identically), and elides lossless `[-2^53, +2^53]`
-//!   `CastToInt(CastToF64(n))` round-trips.
-//! - Otherwise handles any `f64` (or promoted `f32` or boxed `Word::f64`) inside
-//!   `[-2^63, +2^63)` inline and branches to a cold `zed_jit_cast_to_int_owned`
-//!   fallback for `NaN`, `±Inf`, and out-of-`i64`-range `BigInt` values.
+//! Inline hardware float-to-int SSA lowering (`fcvt_to_sint_sat`) for [`zed_zir::PrimOp::CastToInt`],
+//! with proven-range elision, round-trip elision, `trunc` fusion, and cold out-of-range fallback.
 
 #![forbid(unsafe_code)]
 
@@ -19,7 +8,9 @@ use cranelift_codegen::ir::{Block, BlockArg, InstBuilder, MachMemFlags, Value, t
 use cranelift_module::{FuncId as ClifFuncId, Module};
 use zed_num::Int;
 use zed_rt::tag;
-use zed_zir::{ApplyTarget, DomainSummary, IntrinsicId, NodeKind, PrimOp, ValueId, ValueOrigin};
+use zed_zir::{
+    ApplyTarget, ConstVal, DomainSummary, IntrinsicId, NodeKind, PrimOp, ValueId, ValueOrigin,
+};
 
 use crate::abi_map::{SsaVal, ValRepr, box_to_word, convert_repr};
 use crate::ssa_coll::unbox_owned_word;
@@ -37,6 +28,9 @@ pub(crate) const MAX_EXACT_I64_IN_F64: i64 = 9_223_372_036_854_774_784;
 /// Maximum magnitude `2^53` where `i64 -> f64 -> i64` is guaranteed lossless.
 const MAX_LOSSLESS_I64_IN_F64: i64 = 9_007_199_254_740_992;
 
+/// Maximum magnitude `2^24` where `i64 -> f32 -> i64` is guaranteed lossless.
+const MAX_LOSSLESS_I64_IN_F32: i64 = 16_777_216;
+
 const _: () = {
     assert!(I64_MIN_F64.to_bits() == 0xc3e0_0000_0000_0000);
     assert!(I64_BOUND_F64.to_bits() == 0x43e0_0000_0000_0000);
@@ -46,17 +40,15 @@ const _: () = {
 
 fn domain_within_bounds(dom: &DomainSummary, lo_bound: i64, hi_bound: i64) -> bool {
     let iv_ok = dom.interval.as_ref().is_some_and(|iv| {
-        let lo_ok = iv
-            .lo
+        iv.lo
             .as_ref()
             .and_then(Int::to_i64)
-            .is_some_and(|v| v >= lo_bound);
-        let hi_ok = iv
-            .hi
-            .as_ref()
-            .and_then(Int::to_i64)
-            .is_some_and(|v| v <= hi_bound);
-        lo_ok && hi_ok
+            .is_some_and(|v| v >= lo_bound)
+            && iv
+                .hi
+                .as_ref()
+                .and_then(Int::to_i64)
+                .is_some_and(|v| v <= hi_bound)
     });
     iv_ok
         || dom.finite_set.as_ref().is_some_and(|set| {
@@ -80,37 +72,54 @@ fn edge_within_bounds<M: Module>(
         .is_some_and(|d| domain_within_bounds(d, lo_bound, hi_bound))
 }
 
-fn producer_kind_and_input<M: Module>(
+fn producer_node_kind<M: Module>(
     fl: &FuncLowerCtx<'_, '_, M>,
     vid: ValueId,
-) -> Option<(NodeKind, ValueId)> {
-    fl.mctx.zir.values.get(vid).and_then(|vdef| {
-        let ValueOrigin::NodeOutput { node, .. } = vdef.origin else {
-            return None;
-        };
-        fl.mctx
-            .zir
-            .nodes
-            .get(node)
-            .zip(fl.mctx.zir.node_inputs(node).and_then(|ins| ins.first()))
-            .map(|(n, &src_vid)| (n.kind, src_vid))
-    })
+) -> Option<(NodeKind, Option<ValueId>)> {
+    let ValueOrigin::NodeOutput { node, .. } = fl.mctx.zir.values.get(vid)?.origin else {
+        return None;
+    };
+    let kind = fl.mctx.zir.nodes.get(node)?.kind;
+    let first_in = fl
+        .mctx
+        .zir
+        .node_inputs(node)
+        .and_then(|ins| ins.first())
+        .copied();
+    Some((kind, first_in))
 }
 
 fn is_proven_i64_range_f64<M: Module>(fl: &FuncLowerCtx<'_, '_, M>, vid: ValueId) -> bool {
     if edge_within_bounds(fl, vid, i64::MIN, MAX_EXACT_I64_IN_F64) {
         return true;
     }
-    let Some((kind, src_vid)) = producer_kind_and_input(fl, vid) else {
+    let Some((kind, first_in)) = producer_node_kind(fl, vid) else {
         return false;
     };
-    match kind {
-        NodeKind::Prim(PrimOp::CastToF64) => {
+    match (kind, first_in) {
+        (NodeKind::Const(cid), _) => match fl.mctx.zir.consts.get(cid) {
+            Some(ConstVal::F64(c)) => {
+                let x = c.get();
+                x.is_finite() && (I64_MIN_F64..I64_BOUND_F64).contains(&x)
+            }
+            Some(ConstVal::F32(c)) => {
+                let x = f64::from(c.get());
+                x.is_finite() && (I64_MIN_F64..I64_BOUND_F64).contains(&x)
+            }
+            _ => false,
+        },
+        (NodeKind::Prim(PrimOp::CastToF64 | PrimOp::CastToF32), Some(src_vid)) => {
             edge_within_bounds(fl, src_vid, i64::MIN, MAX_EXACT_I64_IN_F64)
         }
-        NodeKind::Apply {
-            target: ApplyTarget::Direct(fid),
-        } => match fl.mctx.zir.intrinsic_of(fid) {
+        (NodeKind::Prim(PrimOp::Neg | PrimOp::Abs), Some(src_vid)) => {
+            edge_within_bounds(fl, src_vid, i64::MIN + 1, MAX_EXACT_I64_IN_F64)
+        }
+        (
+            NodeKind::Apply {
+                target: ApplyTarget::Direct(fid),
+            },
+            Some(src_vid),
+        ) => match fl.mctx.zir.intrinsic_of(fid) {
             Some(
                 IntrinsicId::MathFloor
                 | IntrinsicId::MathCeil
@@ -123,21 +132,20 @@ fn is_proven_i64_range_f64<M: Module>(fl: &FuncLowerCtx<'_, '_, M>, vid: ValueId
     }
 }
 
-fn try_elide_cast_to_f64_roundtrip<M: Module>(
+fn try_elide_cast_to_float_roundtrip<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
     vid: ValueId,
     out_repr: ValRepr,
 ) -> Option<SsaVal> {
-    let (kind, src_vid) = producer_kind_and_input(fl, vid)?;
-    if !matches!(kind, NodeKind::Prim(PrimOp::CastToF64)) {
+    let (kind, Some(src_vid)) = producer_node_kind(fl, vid)? else {
         return None;
-    }
-    if !edge_within_bounds(
-        fl,
-        src_vid,
-        -MAX_LOSSLESS_I64_IN_F64,
-        MAX_LOSSLESS_I64_IN_F64,
-    ) {
+    };
+    let max_lossless = match kind {
+        NodeKind::Prim(PrimOp::CastToF64) => MAX_LOSSLESS_I64_IN_F64,
+        NodeKind::Prim(PrimOp::CastToF32) => MAX_LOSSLESS_I64_IN_F32,
+        _ => return None,
+    };
+    if !edge_within_bounds(fl, src_vid, -max_lossless, max_lossless) {
         return None;
     }
     let SsaVal::I64(n) = fl.val(src_vid) else {
@@ -150,10 +158,12 @@ fn unwrap_math_trunc_input<M: Module>(
     fl: &FuncLowerCtx<'_, '_, M>,
     vid: ValueId,
 ) -> Option<ValueId> {
-    let (kind, src_vid) = producer_kind_and_input(fl, vid)?;
-    let NodeKind::Apply {
-        target: ApplyTarget::Direct(fid),
-    } = kind
+    let (
+        NodeKind::Apply {
+            target: ApplyTarget::Direct(fid),
+        },
+        Some(src_vid),
+    ) = producer_node_kind(fl, vid)?
     else {
         return None;
     };
@@ -276,6 +286,7 @@ fn emit_word_to_int_fast<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
     wt: Value,
     wp: Value,
+    proven_in_range: bool,
     sym: ClifFuncId,
     out_repr: ValRepr,
 ) -> SsaVal {
@@ -311,7 +322,13 @@ fn emit_word_to_int_fast<M: Module>(
         .builder
         .ins()
         .bitcast(types::F64, MachMemFlags::new(), wp);
-    emit_f64_range_checked_fcvt(fl, f, slow_blk, merge_blk, out_repr);
+    if proven_in_range {
+        let iv = fl.builder.ins().fcvt_to_sint_sat(types::I64, f);
+        let fast_val = convert_repr(&mut fl.builder, SsaVal::I64(iv), out_repr);
+        jump_conv_val(fl, merge_blk, fast_val);
+    } else {
+        emit_f64_range_checked_fcvt(fl, f, slow_blk, merge_blk, out_repr);
+    }
 
     fl.builder.switch_to_block(slow_blk);
     fl.builder.seal_block(slow_blk);
@@ -331,7 +348,7 @@ pub(crate) fn emit_cast_to_int_fast<M: Module>(
     out_repr: ValRepr,
 ) -> SsaVal {
     if let Some(&orig_vid) = inputs.first() {
-        if let Some(elided) = try_elide_cast_to_f64_roundtrip(fl, orig_vid, out_repr) {
+        if let Some(elided) = try_elide_cast_to_float_roundtrip(fl, orig_vid, out_repr) {
             return elided;
         }
         let proven_in_range = is_proven_i64_range_f64(fl, orig_vid);
@@ -344,7 +361,9 @@ pub(crate) fn emit_cast_to_int_fast<M: Module>(
                 let f64_v = fl.builder.ins().fpromote(types::F64, f);
                 return emit_f64_to_int_fast(fl, f64_v, in_range, sym, out_repr);
             }
-            SsaVal::Word(wt, wp) => return emit_word_to_int_fast(fl, wt, wp, sym, out_repr),
+            SsaVal::Word(wt, wp) => {
+                return emit_word_to_int_fast(fl, wt, wp, in_range, sym, out_repr);
+            }
             _ => {}
         }
     }
@@ -355,76 +374,103 @@ pub(crate) fn emit_cast_to_int_fast<M: Module>(
 
 #[cfg(test)]
 mod tests {
+    use super::domain_within_bounds;
     use crate::{AtomTable, JitConfig, JitModule, OptLevel};
     use zed_intern::Interner;
+    use zed_num::{CanonF32, CanonF64, Int};
     use zed_rt::{DEFAULT_STACK_LIMIT, OwnedWord, RtContext};
     use zed_span::Span;
     use zed_zir::{
-        ApplyTarget, ConstVal, EdgeFact, IntrinsicId, ModuleBuilder, ParamSpec, PrimOp, ZirType,
-        plan_module_rc,
+        ApplyTarget, ConstVal, DomainSummary, EdgeFact, IntInterval, IntrinsicId, ModuleBuilder,
+        ParamSpec, PrimOp, ZirType, plan_module_rc,
     };
 
-    fn emit_sqrt_cast(mb: &mut ModuleBuilder, intr: &mut Interner, r: zed_zir::RegionId, sp: Span) {
-        let f64_f = EdgeFact::typed(ZirType::F64);
-        let ps = [ParamSpec {
-            name: None,
-            fact: f64_f.clone(),
-        }];
-        let (fid, sr, sps) = mb
-            .begin_function(intr.intern("math.sqrt"), &ps, false, sp)
+    #[test]
+    fn cast_to_int_fast_covers_i64_f32_const_neg_boxed_and_non_float() {
+        let fs = DomainSummary {
+            finite_set: Some(vec![Int::from(-5)]),
+            ..Default::default()
+        };
+        assert!(domain_within_bounds(&fs, -10, 10) && !domain_within_bounds(&fs, 0, 10));
+        let (mut it, sp, mut b) = (Interner::new(), Span::synthetic(), ModuleBuilder::new());
+        let iv = DomainSummary::from_interval(IntInterval::closed(Int::from(-100), Int::from(100)));
+        let (ti, tf, tf3) = (
+            EdgeFact::typed(ZirType::Int),
+            EdgeFact::typed(ZirType::F64),
+            EdgeFact::typed(ZirType::F32),
+        );
+        let bx = EdgeFact::typed(ZirType::Union(vec![ZirType::F64, ZirType::Int]))
+            .with_domain(iv.clone());
+        let ps = [
+            ParamSpec::new(ti.clone().with_domain(iv)),
+            ParamSpec::new(EdgeFact::typed(ZirType::Bool)),
+            ParamSpec::new(bx),
+            ParamSpec::new(tf.clone()),
+        ];
+        let (_, r, p) = b.begin_function(it.intern("f"), &ps, true, sp).expect("f");
+        let fp = [ParamSpec::new(tf.clone())];
+        let (sq_id, sr, sps) = b
+            .begin_function(it.intern("ms"), &fp, false, sp)
             .expect("sr");
-        mb.set_region_results(sr, &[sps[0]]).expect("sr_res");
-        mb.record_intrinsic(fid, IntrinsicId::MathSqrt);
-        let (_, f4) = mb
-            .emit_const(
+        b.set_region_results(sr, &[sps[0]]).expect("sr");
+        b.record_intrinsic(sq_id, IntrinsicId::MathSqrt);
+        let (tr_id, tr, tps) = b
+            .begin_function(it.intern("mt"), &fp, false, sp)
+            .expect("tr");
+        b.set_region_results(tr, &[tps[0]]).expect("tr");
+        b.record_intrinsic(tr_id, IntrinsicId::MathTrunc);
+        let mut ep = |op, ins: &[_], ef| b.emit_prim(r, op, ins, ef, sp).expect("p").1;
+        let (ci, cw, cu) = (
+            ep(PrimOp::CastToInt, &[p[0]], ti.clone()),
+            ep(PrimOp::CastToInt, &[p[2]], ti.clone()),
+            ep(PrimOp::CastToInt, &[p[3]], ti.clone()),
+        );
+        let tf32 = ep(PrimOp::CastToF32, &[p[0]], tf3.clone());
+        let neg = ep(PrimOp::Neg, &[p[0]], tf.clone());
+        let s0 = ep(PrimOp::Add, &[ci, cw], ti.clone());
+        let sum = ep(PrimOp::Add, &[s0, cu], ti.clone());
+        let f4 = b
+            .emit_const(r, ConstVal::F64(CanonF64::new(4.0)), tf.clone(), sp)
+            .expect("4")
+            .1;
+        let f3 = b
+            .emit_const(r, ConstVal::F32(CanonF32::new(3.0)), tf3, sp)
+            .expect("3")
+            .1;
+        let sq = b
+            .emit_apply(
                 r,
-                ConstVal::F64(zed_num::CanonF64::new(4.0)),
-                f64_f.clone(),
+                ApplyTarget::Direct(sq_id),
+                &[f4],
+                std::slice::from_ref(&tf),
                 sp,
             )
-            .expect("f4");
-        let (_, sq) = mb
-            .emit_apply(r, ApplyTarget::Direct(fid), &[f4], &[f64_f], sp)
-            .expect("sq");
-        let _ = mb
-            .emit_prim(r, PrimOp::CastToInt, &[sq[0]], EdgeFact::default(), sp)
-            .expect("csq");
-    }
-
-    #[test]
-    fn cast_to_int_fast_covers_i64_and_non_float_fallback() {
-        let mut intr = Interner::new();
-        let sp = Span::synthetic();
-        let mut mb = ModuleBuilder::new();
-        let int_f = EdgeFact::typed(ZirType::Int);
-        let ps = [
-            ParamSpec {
-                name: Some(intr.intern("x")),
-                fact: int_f.clone(),
-            },
-            ParamSpec {
-                name: Some(intr.intern("b")),
-                fact: EdgeFact::typed(ZirType::Bool),
-            },
-        ];
-        let (_, r, params) = mb
-            .begin_function(intr.intern("f"), &ps, true, sp)
-            .expect("begin_fn");
-        let (_, cast_i) = mb
-            .emit_prim(r, PrimOp::CastToInt, &[params[0]], int_f.clone(), sp)
-            .expect("ci");
-        let _ = mb
-            .emit_prim(r, PrimOp::CastToInt, &[params[1]], EdgeFact::default(), sp)
-            .expect("cb");
-        let (_, c1) = mb
-            .emit_const(r, ConstVal::Int(1.into()), int_f.clone(), sp)
-            .expect("c1");
-        let (_, sum) = mb
-            .emit_prim(r, PrimOp::Add, &[cast_i, c1], int_f, sp)
-            .expect("sum");
-        emit_sqrt_cast(&mut mb, &mut intr, r, sp);
-        mb.set_region_results(r, &[sum]).expect("res");
-        let zir = mb.finish();
+            .expect("s")
+            .1[0];
+        let trv = b
+            .emit_apply(
+                r,
+                ApplyTarget::Direct(tr_id),
+                &[p[3]],
+                std::slice::from_ref(&tf),
+                sp,
+            )
+            .expect("t")
+            .1[0];
+        let trb = b
+            .emit_apply(r, ApplyTarget::Direct(tr_id), &[p[0]], &[tf], sp)
+            .expect("t")
+            .1[0];
+        for (i, &v) in [p[1], sq, f4, f3, tf32, neg, trv, trb].iter().enumerate() {
+            let ef = if i < 2 {
+                EdgeFact::default()
+            } else {
+                ti.clone()
+            };
+            let _ = b.emit_prim(r, PrimOp::CastToInt, &[v], ef, sp).expect("c");
+        }
+        b.set_region_results(r, &[sum]).expect("res");
+        let zir = b.finish();
         let rc = plan_module_rc(&zir).expect("rc");
         let cfg = JitConfig {
             atoms: AtomTable::default(),
@@ -433,12 +479,17 @@ mod tests {
         };
         let jit = JitModule::compile(&zir, &rc, cfg).expect("jit");
         let mut ctx = RtContext::new(DEFAULT_STACK_LIMIT);
-        let (a0, a1) = (OwnedWord::int(7), OwnedWord::bool(true));
+        let a = [
+            OwnedWord::int(7),
+            OwnedWord::bool(true),
+            OwnedWord::f64(3.9),
+            OwnedWord::f64(2.5),
+        ];
         let out = jit
-            .call_by_name_owned(intr.intern("f"), &mut ctx, &[&a0, &a1])
-            .expect("call");
-        assert_eq!(out.as_int(), Some(8));
-        ctx.heap.release(out).expect("release");
+            .call_by_name_owned(it.intern("f"), &mut ctx, &[&a[0], &a[1], &a[2], &a[3]])
+            .expect("ok");
+        assert_eq!(out.as_int(), Some(12));
+        ctx.heap.release(out).expect("rel");
         assert_eq!(ctx.heap.live_objects(), 0);
     }
 }

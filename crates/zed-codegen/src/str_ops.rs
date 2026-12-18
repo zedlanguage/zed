@@ -14,6 +14,7 @@ use crate::rt_cast_str;
 use crate::rt_cast_str_norm;
 use crate::rt_low_float;
 use crate::rt_str;
+use crate::rt_str_eq;
 use crate::rt_type_test;
 use crate::ssa_lower::FuncLowerCtx;
 
@@ -68,6 +69,8 @@ pub struct StrRtSymbols {
     pub nfkd: ClifFuncId,
     /// `zed_jit_type_test(ctx, spec_ptr, spec_len, w) -> u8`
     pub type_test: ClifFuncId,
+    /// `zed_jit_str_eq_static(ctx, atoms, wt, wp, ptr, len) -> Word`
+    pub eq_static: ClifFuncId,
 }
 
 const I64: Type = types::I64;
@@ -103,6 +106,7 @@ const STR_DECL_SPECS: &[(&str, &[Type], &[Type])] = &[
     ("zed_jit_str_nfkc_owned", W1, WORD),
     ("zed_jit_str_nfkd_owned", W1, WORD),
     ("zed_jit_type_test", TY_TEST, &[types::I8]),
+    ("zed_jit_str_eq_static", W2, WORD),
 ];
 
 /// Registers all `Utf8String` and cast primitive C-ABI symbols with Cranelift JIT.
@@ -201,6 +205,10 @@ pub(crate) fn register_str_rt_symbols(builder: &mut JITBuilder) {
             "zed_jit_type_test",
             rt_type_test::zed_jit_type_test as *const u8,
         ),
+        (
+            "zed_jit_str_eq_static",
+            rt_str_eq::zed_jit_str_eq_static as *const u8,
+        ),
     ];
     for &(name, ptr) in entries {
         builder.symbol(name, ptr);
@@ -241,6 +249,7 @@ pub(crate) fn declare_str_rt_symbols<M: Module>(
         nfkc: ids[21],
         nfkd: ids[22],
         type_test: ids[23],
+        eq_static: ids[24],
     })
 }
 

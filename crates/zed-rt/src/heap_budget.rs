@@ -266,3 +266,63 @@ impl RtHeap {
 #[cfg(test)]
 #[path = "heap_budget_tests.rs"]
 mod tests;
+
+impl RtHeap {
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn inc_rc_slow(
+        &mut self,
+        ptr: std::ptr::NonNull<crate::heap::RcHeader>,
+        raw: u64,
+    ) -> Result<(), RtError> {
+        if raw == crate::heap_atomic::RC_FRAME_IMMORTAL {
+            return Ok(());
+        }
+        if crate::heap_atomic::rc_is_atomic(raw) {
+            return self.inc_rc_atomic_ptr(ptr);
+        }
+        crate::heap_atomic::check_rc_live(raw, "incremented object with zero refcount")?;
+        Err(RtError::RefCount {
+            reason: "reference count overflowed u64::MAX",
+        })
+    }
+}
+
+#[cfg(test)]
+mod fastpath_cov_tests {
+    use super::*;
+    use crate::heap::{ObjTag, RcHeader};
+
+    #[test]
+    fn fastpath_heap_budget_and_layout_errors() -> Result<(), RtError> {
+        let shared = SharedMemBudget::new(4096);
+        let mut lane = RtHeap::new();
+        lane.set_shared_budget(Arc::clone(&shared));
+        lane.set_retire_quantum(1);
+        let a = lane.alloc_flat_i64(&[1, 2, 3, 4], 4)?;
+        lane.dec_rc_inner(a)?;
+        let atm = lane.alloc_flat_i64(&[5, 6], 2)?;
+        lane.promote_rc_atomic_inner(atm)?;
+        lane.dec_rc_atomic_inner(atm)?;
+        let t1 = lane.alloc_tuple_inner(&[Word::int(0), Word::unit()])?;
+        let t2 = lane.alloc_tuple_inner(&[Word::int(1), t1])?;
+        lane.dec_rc_inner(t2)?;
+        let mk_bad = || RcHeader {
+            refcount: std::sync::atomic::AtomicU64::new(1),
+            tag: ObjTag::Tuple,
+            aux: 0,
+            flags: 0,
+            len: 0,
+            cap: u32::MAX,
+            reserved: 0,
+        };
+        assert!(lane.alloc_raw(mk_bad()).is_err());
+        assert!(
+            lane.try_reuse_or_alloc(Word::unit(), mk_bad(), |_| {})
+                .is_err()
+        );
+        drop(lane);
+        assert_eq!(shared.remaining(), 4096);
+        Ok(())
+    }
+}

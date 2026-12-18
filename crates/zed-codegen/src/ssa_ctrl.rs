@@ -1,6 +1,8 @@
 //! Structured RVSDG control-flow (`Gamma`, `Theta`, `ElseHandle`, `ParBool`), direct
 //! call (`ApplyTarget::Direct`), and port-call SSA CFG lowering (`R1-08a`).
 
+#![forbid(unsafe_code)]
+
 #[path = "ssa_lower_par_bool.rs"]
 pub(crate) mod ssa_lower_par_bool;
 #[path = "ssa_theta_fast_loop.rs"]
@@ -9,6 +11,7 @@ pub(crate) mod ssa_theta_fast_loop;
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{Block, InstBuilder, Value, types};
 use cranelift_module::Module;
+use zed_hash::FastHashSet;
 use zed_zir::{FuncId, IdSpan, NodeId, RegionId, ValueId};
 
 use crate::CodegenError;
@@ -27,6 +30,7 @@ pub use crate::ssa_ports::emit_port_call;
 use crate::ssa_restitute::{
     emit_else_unhandled_drops, emit_extra_callee_tag_drops, release_discarded_else_body_results,
 };
+use crate::ssa_small_inline::try_emit_small_inline_gamma;
 use crate::tail_lower::{
     RegionOutcome, append_merge_params, finish_lazy_merge, jump_with_results, unpack_block_results,
 };
@@ -104,9 +108,15 @@ pub(crate) fn emit_gamma_outcome<M: Module>(
     )? {
         return Ok(RegionOutcome::Value(vec![sel_res]));
     }
+    let parent_rid = gamma_nid.and_then(|nid| fl.mctx.zir.nodes.get(nid).map(|n| n.region));
+    if let Some(inline_vals) =
+        try_emit_small_inline_gamma(fl, parent_rid, sel_vid, &br_ids, &fwd_vals, &out_reprs)?
+    {
+        return Ok(RegionOutcome::Value(inline_vals));
+    }
 
     let mut merge_blk: Option<Block> = None;
-    let Some(sel_i64) = lower_gamma_selector(
+    let Some(sel) = lower_gamma_selector(
         fl,
         gamma_nid,
         sel_vid,
@@ -118,7 +128,7 @@ pub(crate) fn emit_gamma_outcome<M: Module>(
     };
 
     crate::ssa_gamma_fuse::emit_gamma_branches(
-        fl, sel_i64, &br_ids, &fwd_vals, &out_reprs, in_tail, merge_blk,
+        fl, sel, &br_ids, &fwd_vals, &out_reprs, in_tail, merge_blk,
     )
 }
 
@@ -243,10 +253,7 @@ pub(crate) fn emit_else_handle_outcome<M: Module>(
             bind_region_params(fl, body, &fwd_vals);
             let res = lower_region(fl, body)?;
             let first_val = res.first().copied().unwrap_or(SsaVal::Unit);
-            if !matches!(
-                first_val.repr(),
-                ValRepr::BoxedWord | ValRepr::UnboxedAtom | ValRepr::NichedPtr(_)
-            ) {
+            if !matches!(first_val.repr(), ValRepr::BoxedWord | ValRepr::UnboxedAtom) {
                 let vals = res
                     .into_iter()
                     .zip(out_reprs)
@@ -322,11 +329,10 @@ fn emit_else_dispatch<M: Module>(
             let next_blk = fl.builder.create_block();
             fl.builder.set_cold_block(hit_blk);
             fl.builder.set_cold_block(next_blk);
-            let target_id = fl.builder.ins().iconst(types::I64, i64::from(arm.atom.0));
-            let matches = fl
-                .builder
-                .ins()
-                .icmp(IntCC::Equal, ectx.atom_id_val, target_id);
+            let matches =
+                fl.builder
+                    .ins()
+                    .icmp_imm_s(IntCC::Equal, ectx.atom_id_val, i64::from(arm.atom.0));
             fl.builder.ins().brif(matches, hit_blk, &[], next_blk, &[]);
 
             fl.builder.switch_to_block(hit_blk);
@@ -364,13 +370,22 @@ fn emit_else_switch<M: Module>(
             key_map.entry(i64::from(arm.atom.0))
         {
             let blk = fl.builder.create_block();
+            fl.builder.set_cold_block(blk);
             slot.insert(blk);
             arm_blocks.push((blk, arm.handler));
         }
     }
     let default_blk = fl.builder.create_block();
+    fl.builder.set_cold_block(default_blk);
     let cases: Vec<(i64, Block)> = key_map.into_iter().collect();
+    let pre_blocks: FastHashSet<Block> = fl.builder.func.layout.blocks().collect();
     crate::match_gen::emit_switch_dispatch(&mut fl.builder, ectx.atom_id_val, &cases, default_blk);
+    let post_blocks: Vec<Block> = fl.builder.func.layout.blocks().collect();
+    for blk in post_blocks {
+        if !pre_blocks.contains(&blk) {
+            fl.builder.set_cold_block(blk);
+        }
+    }
     for (blk, handler) in arm_blocks {
         fl.builder.switch_to_block(blk);
         fl.builder.seal_block(blk);

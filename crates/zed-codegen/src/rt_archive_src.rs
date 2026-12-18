@@ -85,6 +85,7 @@ pub const ARCHIVE_RT_MODULES: &[&str] = &[
     "rt_remap",
     "rt_remap_nested",
     "rt_str",
+    "rt_str_eq",
     "rt_cast_str",
     "rt_cast_str_norm",
     "rt_low_float",
@@ -280,6 +281,7 @@ export_shim!(zed_jit_str_len => rt_str::zed_jit_str_len : (c: *mut RtContext, a:
 export_shim!(zed_jit_str_byte_len => rt_str::zed_jit_str_byte_len : (c: *mut RtContext, a: *const AtomTable, st: u64, sp: u64) -> Word);
 export_shim!(zed_jit_str_bytes_owned => rt_str::zed_jit_str_bytes_owned : (c: *mut RtContext, a: *const AtomTable, st: u64, sp: u64) -> Word);
 export_shim!(zed_jit_str_from_bytes_owned => rt_str::zed_jit_str_from_bytes_owned : (c: *mut RtContext, a: *const AtomTable, bt: u64, bp: u64) -> Word);
+export_shim!(zed_jit_str_eq_static => rt_str_eq::zed_jit_str_eq_static : (c: *mut RtContext, a: *const AtomTable, wt: u64, wp: u64, p: *const u8, l: usize) -> Word);
 export_shim!(zed_jit_cast_to_int_owned => rt_cast_str::zed_jit_cast_to_int_owned : (c: *mut RtContext, a: *const AtomTable, wt: u64, wp: u64) -> Word);
 export_shim!(zed_jit_cast_to_f64 => rt_cast_str::zed_jit_cast_to_f64 : (c: *mut RtContext, a: *const AtomTable, wt: u64, wp: u64) -> Word);
 export_shim!(zed_jit_cast_to_f32 => rt_cast_str::zed_jit_cast_to_f32 : (c: *mut RtContext, a: *const AtomTable, wt: u64, wp: u64) -> Word);

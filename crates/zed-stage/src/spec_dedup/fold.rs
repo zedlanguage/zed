@@ -5,7 +5,7 @@
 
 use zed_ds::Id;
 use zed_hash::FastHashMap;
-use zed_intern::Interner;
+use zed_intern::{Interner, SymId};
 use zed_resolve::DefId;
 use zed_span::Span;
 use zed_zir::{ConstVal, FuncId, ModuleBuilder, NodeId, RegionId, ValueId, ZirError, ZirModule};
@@ -106,6 +106,8 @@ pub(crate) struct CandidateFolder<'a> {
     pub(crate) lazy_consts: FastHashMap<ValueId, LazyConst>,
     pub(crate) touched_consts: Vec<ValueId>,
     pub(crate) closure_params: FastHashMap<ValueId, DefId>,
+    pub(crate) tuple_elems: FastHashMap<ValueId, (RegionId, Vec<ValueId>)>,
+    pub(crate) record_fields: FastHashMap<ValueId, (RegionId, Vec<(SymId, ValueId)>)>,
     pub(crate) active_caller_spec: Option<SpecId>,
     pub(crate) active_param_remap: Option<Vec<Option<u32>>>,
     pub(crate) suppress_callsite_rewrite: bool,
@@ -131,45 +133,14 @@ pub(crate) fn build_candidate_module(
     let callsite_index = build_callsite_index(input);
     let (remaps_by_node, keypaths_by_region) = index_src_metadata(src);
 
-    let mut folder = CandidateFolder {
+    let mut folder = CandidateFolder::new(
         input,
-        src,
+        limits,
         interner,
-        func_is_pure: compute_pure_funcs(src, interner, input.extra_impure),
-        fold_cache: FoldCache::new(src),
-        budget: DedupBudget::new(limits),
-        builder: ModuleBuilder::new(),
-        base_cand_fids: Vec::with_capacity(src.funcs.len()),
-        base_new_bodies: Vec::with_capacity(src.funcs.len()),
-        clone_cand_fids: Vec::with_capacity(input.spec.specs.len()),
-        clone_new_bodies: Vec::with_capacity(input.spec.specs.len()),
-        clone_surviving_params: Vec::with_capacity(input.spec.specs.len()),
-        clone_param_remaps: Vec::with_capacity(input.spec.specs.len()),
-        clone_base_arity: Vec::with_capacity(input.spec.specs.len()),
         callsite_index,
         remaps_by_node,
         keypaths_by_region,
-        val_stamp: vec![0u32; src.values.len()],
-        val_map: vec![ValueId(0); src.values.len()],
-        node_stamp: vec![0u32; src.nodes.len()],
-        node_map: vec![NodeId(0); src.nodes.len()],
-        cur_stamp: 0,
-        lazy_consts: FastHashMap::default(),
-        touched_consts: Vec::new(),
-        closure_params: FastHashMap::default(),
-        active_caller_spec: None,
-        active_param_remap: None,
-        suppress_callsite_rewrite: false,
-        cur_func_cryptosafe: false,
-        active_clone_simplified: false,
-        clone_intrinsic_simplified: vec![false; input.spec.specs.len()],
-        clone_call_edges: vec![Vec::new(); input.spec.specs.len()],
-        unsimplified_clones: Vec::new(),
-        touched_remaps: Vec::new(),
-        touched_keypaths: Vec::new(),
-        stack: Vec::new(),
-        first_err: None,
-    };
+    );
 
     folder.preregister_base_funcs()?;
     folder.preregister_clone_funcs(&decl_meta, &policy.preserve_base)?;
@@ -199,6 +170,60 @@ pub(crate) fn build_candidate_module(
         unsimplified_clones: folder.unsimplified_clones,
         decl_meta,
     })
+}
+
+impl<'a> CandidateFolder<'a> {
+    fn new(
+        input: &'a SpecDedupInput<'a>,
+        limits: StageLimits,
+        interner: &'a Interner,
+        callsite_index: FastHashMap<(Option<SpecId>, Span, FuncId), Option<SpecId>>,
+        remaps_by_node: FastHashMap<NodeId, usize>,
+        keypaths_by_region: FastHashMap<RegionId, Vec<usize>>,
+    ) -> Self {
+        let (src, n_specs) = (input.pre_spec, input.spec.specs.len());
+        Self {
+            input,
+            src,
+            interner,
+            func_is_pure: compute_pure_funcs(src, interner, input.extra_impure),
+            fold_cache: FoldCache::new(src),
+            budget: DedupBudget::new(limits),
+            builder: ModuleBuilder::new(),
+            base_cand_fids: Vec::with_capacity(src.funcs.len()),
+            base_new_bodies: Vec::with_capacity(src.funcs.len()),
+            clone_cand_fids: Vec::with_capacity(n_specs),
+            clone_new_bodies: Vec::with_capacity(n_specs),
+            clone_surviving_params: Vec::with_capacity(n_specs),
+            clone_param_remaps: Vec::with_capacity(n_specs),
+            clone_base_arity: Vec::with_capacity(n_specs),
+            callsite_index,
+            remaps_by_node,
+            keypaths_by_region,
+            val_stamp: vec![0u32; src.values.len()],
+            val_map: vec![ValueId(0); src.values.len()],
+            node_stamp: vec![0u32; src.nodes.len()],
+            node_map: vec![NodeId(0); src.nodes.len()],
+            cur_stamp: 0,
+            lazy_consts: FastHashMap::default(),
+            touched_consts: Vec::new(),
+            closure_params: FastHashMap::default(),
+            tuple_elems: FastHashMap::default(),
+            record_fields: FastHashMap::default(),
+            active_caller_spec: None,
+            active_param_remap: None,
+            suppress_callsite_rewrite: false,
+            cur_func_cryptosafe: false,
+            active_clone_simplified: false,
+            clone_intrinsic_simplified: vec![false; n_specs],
+            clone_call_edges: vec![Vec::new(); n_specs],
+            unsimplified_clones: Vec::new(),
+            touched_remaps: Vec::new(),
+            touched_keypaths: Vec::new(),
+            stack: Vec::new(),
+            first_err: None,
+        }
+    }
 }
 
 impl CandidateFolder<'_> {
@@ -273,6 +298,8 @@ impl CandidateFolder<'_> {
             self.lazy_consts.remove(&vid);
         }
         self.closure_params.clear();
+        self.tuple_elems.clear();
+        self.record_fields.clear();
         self.touched_remaps.clear();
         self.touched_keypaths.clear();
     }

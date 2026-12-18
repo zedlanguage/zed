@@ -98,6 +98,8 @@ pub(crate) struct PairSlab {
     niched_bump_end: *mut NichedPairNode,
     tuple2_chunks: Vec<NonNull<u8>>,
     tuple2_free_head: Option<NonNull<RcHeader>>,
+    tuple2_bump_cur: *mut u8,
+    tuple2_bump_end: *mut u8,
     atomic_tuple2_free: AtomicPtr<RcHeader>,
 }
 
@@ -110,6 +112,8 @@ impl PairSlab {
             niched_bump_end: null_mut(),
             tuple2_chunks: Vec::new(),
             tuple2_free_head: None,
+            tuple2_bump_cur: null_mut(),
+            tuple2_bump_end: null_mut(),
             atomic_tuple2_free: AtomicPtr::new(null_mut()),
         }
     }
@@ -176,7 +180,9 @@ impl PairSlab {
         push_niched_free(&mut self.niched_free_head, slot);
     }
 
-    fn grow_tuple2_chunk(&mut self) -> Result<(), RtError> {
+    #[cold]
+    #[inline(never)]
+    fn grow_tuple2_chunk_and_pop(&mut self) -> Result<NonNull<RcHeader>, RtError> {
         let layout = Self::tuple2_chunk_layout();
         #[expect(
             unsafe_code,
@@ -190,24 +196,17 @@ impl PairSlab {
             });
         };
         self.tuple2_chunks.push(base);
-        let mut head = self.tuple2_free_head;
-        for idx in (0..TUPLE2_CHUNK_CAP).rev() {
-            #[expect(
-                unsafe_code,
-                reason = "linking freshly allocated 56-byte Tuple2 slab slots"
-            )]
-            // SAFETY: `idx < TUPLE2_CHUNK_CAP`, offset `idx * 56` is 8-byte aligned inside chunk.
-            let slot = unsafe {
-                NonNull::new_unchecked(
-                    base.as_ptr()
-                        .add(idx * TUPLE2_SLOT_BYTES)
-                        .cast::<RcHeader>(),
-                )
-            };
-            push_hdr_free(&mut head, slot);
+        let first = base.as_ptr();
+        #[expect(
+            unsafe_code,
+            reason = "initializing O(1) sequential bump cursor across fresh Tuple2 chunk"
+        )]
+        // SAFETY: `first` points to `TUPLE2_CHUNK_CAP >= 1` contiguous 56-byte 8-aligned slots.
+        unsafe {
+            self.tuple2_bump_cur = first.add(TUPLE2_SLOT_BYTES);
+            self.tuple2_bump_end = first.add(TUPLE2_CHUNK_CAP * TUPLE2_SLOT_BYTES);
+            Ok(NonNull::new_unchecked(first.cast::<RcHeader>()))
         }
-        self.tuple2_free_head = head;
-        Ok(())
     }
 
     fn drain_atomic_tuple2(&mut self) {
@@ -224,16 +223,34 @@ impl PairSlab {
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    fn pop_tuple2_slow(&mut self) -> Result<NonNull<RcHeader>, RtError> {
+        self.drain_atomic_tuple2();
+        if let Some(slot) = pop_hdr_free(&mut self.tuple2_free_head) {
+            return Ok(slot);
+        }
+        self.grow_tuple2_chunk_and_pop()
+    }
+
+    #[inline(always)]
     fn pop_tuple2(&mut self) -> Result<NonNull<RcHeader>, RtError> {
-        if self.tuple2_free_head.is_none() {
-            self.drain_atomic_tuple2();
+        if let Some(slot) = pop_hdr_free(&mut self.tuple2_free_head) {
+            return Ok(slot);
         }
-        if self.tuple2_free_head.is_none() {
-            self.grow_tuple2_chunk()?;
+        let cur = self.tuple2_bump_cur;
+        if cur < self.tuple2_bump_end {
+            #[expect(
+                unsafe_code,
+                reason = "bumping sequential 56-byte Tuple2 slab cursor within allocated chunk"
+            )]
+            // SAFETY: `cur < tuple2_bump_end` ensures `cur` is valid, 8-aligned, and non-null.
+            unsafe {
+                self.tuple2_bump_cur = cur.add(TUPLE2_SLOT_BYTES);
+                return Ok(NonNull::new_unchecked(cur.cast::<RcHeader>()));
+            }
         }
-        pop_hdr_free(&mut self.tuple2_free_head).ok_or(RtError::OutOfMemory {
-            bytes: TUPLE2_SLOT_BYTES,
-        })
+        self.pop_tuple2_slow()
     }
 
     #[inline(always)]
@@ -405,14 +422,18 @@ impl RtHeap {
 
     /// Allocates a slab-backed 2-element [`ObjTag::Tuple`] taking ownership of `w0` and `w1`
     /// directly (zero redundant retain/release roundtrip, zero `malloc`).
+    #[inline]
     pub(crate) fn alloc_tuple_pair_owned_inner(
         &mut self,
         w0: Word,
         w1: Word,
     ) -> Result<Word, RtError> {
-        self.ensure_heap_id();
         let size_u64 = TUPLE2_SLOT_BYTES as u64;
-        let cur_live = self.budget_check_with_retire_relief(TUPLE2_SLOT_BYTES)?;
+        let cur_live = if self.max_live_bytes.is_none() && self.shared_budget.is_none() {
+            self.stats.live_bytes
+        } else {
+            self.budget_check_with_retire_relief(TUPLE2_SLOT_BYTES)?
+        };
         let ptr = match self.ensure_pair_slab().pop_tuple2() {
             Ok(p) => p,
             Err(err) => {

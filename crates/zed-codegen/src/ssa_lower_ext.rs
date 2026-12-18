@@ -67,6 +67,7 @@ pub(crate) struct LowerExtState {
     pub(crate) pingpong: ssa_theta_pingpong::PingPongState,
     pub(crate) ump: ssa_ump_elide::UmpLowerState,
     pub(crate) loop_hot_funcs: crate::ssa_loop_hot::LoopHotFuncs,
+    pub(crate) static_str_eq: crate::ssa_str_eq_static::StaticStrEqPlan,
 }
 
 impl LowerExtState {

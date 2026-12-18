@@ -156,19 +156,15 @@ fn fold_plan_lower_guard_theta_and_carrier_edges() {
 
     let (mut m_f64, _, _, _) =
         build_theta_module(ZirType::F64, PrimOp::Add, 0, false, false, false);
-    assert_eq!(
-        apply_fold_plans(&mut m_f64, Determinism::Nondeterministic)
-            .expect("f64")
-            .rewritten_thetas,
-        0
-    );
+    let r_f64 = apply_fold_plans(&mut m_f64, Determinism::Nondeterministic).expect("f64");
+    assert_eq!(r_f64.rewritten_thetas, 1);
+    let (mut m_f32, _, _, _) =
+        build_theta_module(ZirType::F32, PrimOp::Add, 0, false, false, false);
+    let r_f32 = apply_fold_plans(&mut m_f32, Determinism::Nondeterministic).expect("f32");
+    assert_eq!(r_f32.rewritten_thetas, 0);
     let (mut m_le, _, _, _) = build_theta_module(ZirType::Int, PrimOp::Add, 0, false, false, true);
-    assert_eq!(
-        apply_fold_plans(&mut m_le, Determinism::BitIdentical)
-            .expect("le")
-            .rewritten_thetas,
-        0
-    );
+    let r_le = apply_fold_plans(&mut m_le, Determinism::BitIdentical).expect("le");
+    assert_eq!(r_le.rewritten_thetas, 0);
 
     let (m_rp, b_rp, len_rp, str_vid) =
         build_theta_module(ZirType::Int, PrimOp::Add, 2, false, false, false);

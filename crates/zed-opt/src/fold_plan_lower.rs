@@ -1,19 +1,26 @@
 //! Active [`FoldPlan`] middle-end pass: validates/normalizes [`PrimOp::ParFold`]
 //! nodes against [`Determinism`] contracts and upgrades eligible non-`@cryptosafe`
-//! `Gamma`-guarded `Theta` array-reduction loops into [`PrimOp::ParFold`] (`R3-04`).
+//! non-empty-guarded `Theta` array-reduction loops (exact `Int`/`Bool` and
+//! `F64` under permissive/exact policies) into [`PrimOp::ParFold`] (`R3-04`).
 
 #![forbid(unsafe_code)]
 
-use zed_ds::Id;
+#[path = "fold_plan_lower_match.rs"]
+mod matcher;
+
 use zed_num::Int;
 use zed_span::Span;
 use zed_zir::par_fold_flags::{self as pf, ParFoldFlags};
 use zed_zir::validate::validate_module;
 use zed_zir::{
-    ConstVal, EdgeFact, NodeId, NodeKind, PrimOp, RegionId, ValueId, ValueOrigin, ZirModule,
-    ZirType,
+    ConstVal, EdgeFact, NodeId, NodeKind, PrimOp, RegionId, ValueId, ZirModule, ZirType,
 };
 
+use self::matcher::{
+    const_i64, match_array_reduce_theta, region_in_cryptosafe_func, theta_region_guards_non_empty,
+};
+#[cfg(test)]
+use self::matcher::{match_lt_array_len, value_defined_in_region};
 use crate::OptError;
 use crate::fold_plan::{
     Determinism, FoldCarrier, FoldPlan, FoldPlanError, FoldPolicy, MonoidOp, PolicyRequest,
@@ -29,7 +36,7 @@ pub struct FoldPlanApplyReport {
     pub validated_par_folds: usize,
     /// Existing [`PrimOp::ParFold`] nodes whose flag descriptors were canonicalized.
     pub normalized_par_folds: usize,
-    /// Pure exact-monoid `Theta` array-reduction loops upgraded into [`PrimOp::ParFold`].
+    /// Pure `Theta` array-reduction loops upgraded into [`PrimOp::ParFold`].
     pub rewritten_thetas: usize,
     /// Total fold plans accounted for (`validated_par_folds + extracted_theta_plans`).
     pub total_plans: usize,
@@ -53,7 +60,7 @@ const OP_MAP: [(u8, MonoidOp); 11] = [
 
 /// Validates every [`PrimOp::ParFold`] node in `module` against `determinism`,
 /// canonicalizes its flags from [`FoldPlan`], and upgrades eligible non-`@cryptosafe`
-/// `Gamma`-guarded exact-monoid `Theta` array-reduction loops into [`PrimOp::ParFold`].
+/// non-empty-guarded `Theta` array-reduction loops into [`PrimOp::ParFold`].
 pub fn apply_fold_plans(
     module: &mut ZirModule,
     determinism: Determinism,
@@ -223,6 +230,7 @@ fn try_rewrite_theta_to_par_fold(
     };
     let flag_carrier = match ef.plan.spec.carrier {
         FoldCarrier::Int => pf::carrier::INT,
+        FoldCarrier::F64 => pf::carrier::F64,
         FoldCarrier::Bool => pf::carrier::BOOL,
         _ => return false,
     };
@@ -274,183 +282,6 @@ fn try_rewrite_theta_to_par_fold(
     true
 }
 
-fn region_in_cryptosafe_func(
-    idx: &ModuleIndex,
-    crypto_roots: &[RegionId],
-    mut rid: RegionId,
-) -> bool {
-    if crypto_roots.is_empty() {
-        return false;
-    }
-    while let Some(parent) = idx.region_parent.get(rid.index()).copied().flatten() {
-        rid = parent;
-    }
-    crypto_roots.contains(&rid)
-}
-
-fn match_array_reduce_theta(
-    module: &ZirModule,
-    idx: &ModuleIndex,
-    ef: &ExtractedFold,
-) -> Option<(RegionId, ValueId, ValueId, ValueId)> {
-    let theta_node = module.nodes.get(ef.theta)?;
-    let NodeKind::Theta { body } = theta_node.kind else {
-        return None;
-    };
-    let (t_in, t_out) = (
-        module.node_inputs(ef.theta).unwrap_or(&[]),
-        module.node_outputs(ef.theta).unwrap_or(&[]),
-    );
-    let breg = module.regions.get(body)?;
-    if t_in.len() != 2
-        || t_out.len() != 2
-        || ef.slot > 1
-        || breg.params.len() != 2
-        || breg.results.len() != 3
-    {
-        return None;
-    }
-    let (acc_slot, idx_slot) = (ef.slot as usize, 1 - ef.slot as usize);
-    if idx.use_counts.get(t_out[idx_slot].index()).copied() != Some(0)
-        || const_i64(module, idx, t_in[idx_slot]) != Some(0)
-    {
-        return None;
-    }
-    let (idx_param, acc_param, next_idx) = (
-        breg.params[idx_slot],
-        breg.params[acc_slot],
-        breg.results[1 + idx_slot],
-    );
-    let inc_ok = idx
-        .producer(next_idx)
-        .and_then(|nid| module.nodes.get(nid).map(|n| (nid, n)))
-        .is_some_and(|(nid, n)| {
-            n.region == body
-                && n.kind == NodeKind::Prim(PrimOp::Add)
-                && matches!(
-                    module.node_inputs(nid),
-                    Some([a, b])
-                        if (*a == idx_param && const_i64(module, idx, *b) == Some(1))
-                            || (*b == idx_param && const_i64(module, idx, *a) == Some(1))
-                )
-        });
-    if !inc_ok {
-        return None;
-    }
-    let elem = match module.node_inputs(ef.update)? {
-        [a, b] if *a == acc_param => *b,
-        [a, b] if *b == acc_param => *a,
-        _ => return None,
-    };
-    let elem_nid = idx.producer(elem)?;
-    let elem_node = module.nodes.get(elem_nid)?;
-    let [arr, get_idx] = module.node_inputs(elem_nid).unwrap_or(&[]) else {
-        return None;
-    };
-    let arr_ok = matches!(
-        (module.edge_fact(*arr).map(|f| &f.ty), ef.plan.spec.carrier),
-        (Some(ZirType::Array(e)), FoldCarrier::Int) if matches!(e.as_ref(), ZirType::Int)
-    ) || matches!(
-        (module.edge_fact(*arr).map(|f| &f.ty), ef.plan.spec.carrier),
-        (Some(ZirType::Array(e)), FoldCarrier::Bool) if matches!(e.as_ref(), ZirType::Bool)
-    );
-    if elem_node.region != body
-        || elem_node.kind != NodeKind::Prim(PrimOp::ArrayGet)
-        || *get_idx != idx_param
-        || value_defined_in_region(module, *arr, body)
-        || !arr_ok
-    {
-        return None;
-    }
-    let len_val = match_lt_array_len(module, idx, body, breg.results[0], next_idx, *arr)?;
-    Some((theta_node.region, *arr, len_val, t_out[acc_slot]))
-}
-
-fn match_lt_array_len(
-    module: &ZirModule,
-    idx: &ModuleIndex,
-    body: RegionId,
-    cont: ValueId,
-    next_idx: ValueId,
-    arr: ValueId,
-) -> Option<ValueId> {
-    let cont_nid = idx.producer(cont)?;
-    let [lt_a, lt_b] = module.node_inputs(cont_nid).unwrap_or(&[]) else {
-        return None;
-    };
-    let is_lt = module.nodes.get(cont_nid)?.kind == NodeKind::Prim(PrimOp::Lt);
-    if !is_lt || *lt_a != next_idx || value_defined_in_region(module, *lt_b, body) {
-        return None;
-    }
-    let len_nid = idx.producer(*lt_b)?;
-    let is_len = module.nodes.get(len_nid)?.kind == NodeKind::Prim(PrimOp::ArrayLen);
-    (is_len && module.node_inputs(len_nid).unwrap_or(&[]) == [arr]).then_some(*lt_b)
-}
-
-fn theta_region_guards_non_empty(
-    module: &ZirModule,
-    idx: &ModuleIndex,
-    theta_region: RegionId,
-    len_val: ValueId,
-) -> bool {
-    let parent_id = idx
-        .region_parent
-        .get(theta_region.index())
-        .copied()
-        .flatten();
-    let Some(parent) = parent_id.and_then(|rid| module.regions.get(rid)) else {
-        return false;
-    };
-    let is_zero = |v: ValueId| const_i64(module, idx, v) == Some(0);
-    let eq_zero = |a, b| (a == len_val && is_zero(b)) || (b == len_val && is_zero(a));
-    parent.nodes.iter().any(|&nid| {
-        let Some(NodeKind::Gamma { branches }) = module.nodes.get(nid).map(|n| n.kind) else {
-            return false;
-        };
-        let brs = module.gamma_branches(branches).unwrap_or(&[]);
-        let pnid = module
-            .node_inputs(nid)
-            .and_then(|s| s.first())
-            .and_then(|&p| idx.producer(p));
-        let Some((pnid, pnode)) = pnid.and_then(|id| Some((id, module.nodes.get(id)?))) else {
-            return false;
-        };
-        if brs.len() != 2 {
-            return false;
-        }
-        let pin = module.node_inputs(pnid).unwrap_or(&[]);
-        let ne_true = match (pnode.kind, pin) {
-            (NodeKind::Prim(PrimOp::Lt), [a, b]) => *b == len_val && is_zero(*a),
-            (NodeKind::Prim(PrimOp::Gt), [a, b]) => *a == len_val && is_zero(*b),
-            (NodeKind::Prim(PrimOp::Ne), [a, b]) => eq_zero(*a, *b),
-            _ => false,
-        };
-        let eq_true = matches!(
-            (pnode.kind, pin),
-            (NodeKind::Prim(PrimOp::Eq), [a, b]) if eq_zero(*a, *b)
-        );
-        (ne_true && brs[1] == theta_region) || (eq_true && brs[0] == theta_region)
-    })
-}
-
-fn value_defined_in_region(module: &ZirModule, vid: ValueId, region: RegionId) -> bool {
-    match module.values.get(vid).map(|v| v.origin) {
-        Some(ValueOrigin::RegionParam { region: r, .. }) => r == region,
-        Some(ValueOrigin::NodeOutput { node, .. }) => {
-            module.nodes.get(node).is_some_and(|n| n.region == region)
-        }
-        None => false,
-    }
-}
-
-fn const_i64(module: &ZirModule, idx: &ModuleIndex, vid: ValueId) -> Option<i64> {
-    if let ConstVal::Int(n) = idx.const_of(module, vid)? {
-        n.to_i64()
-    } else {
-        None
-    }
-}
-
 fn infer_par_fold_carrier(module: &ZirModule, coll: ValueId, out: ValueId) -> Option<FoldCarrier> {
     let elem = match module.edge_fact(coll).map(|f| &f.ty) {
         Some(ZirType::Array(e) | ZirType::Set(e) | ZirType::Range(e)) => Some(e.as_ref()),
@@ -480,6 +311,7 @@ const fn zir_scalar_carrier(ty: &ZirType) -> Option<FoldCarrier> {
     match ty {
         ZirType::Int => Some(FoldCarrier::Int),
         ZirType::F64 => Some(FoldCarrier::F64),
+        ZirType::F32 => Some(FoldCarrier::F32),
         ZirType::Bool => Some(FoldCarrier::Bool),
         _ => None,
     }

@@ -230,6 +230,10 @@ pub(crate) fn lower_module_inner<M: Module>(
             }
         )
     });
+    let ct_rc_scopes = crate::ssa_flat_mut::CtRcScopeIndex::build(zir);
+    let mut ext = ext;
+    ext.static_str_eq =
+        crate::ssa_str_eq_static::StaticStrEqPlan::build(zir, rc, opt, &share, &ct_rc_scopes);
     let mut mctx = Box::new(LowerModuleCtx {
         zir,
         rc,
@@ -259,7 +263,7 @@ pub(crate) fn lower_module_inner<M: Module>(
         par_bool,
         slp: ModuleSlpState::new(zir, opt.enabled, opts.backends),
         wavefront_2d_families,
-        ct_rc_scopes: crate::ssa_flat_mut::CtRcScopeIndex::build(zir),
+        ct_rc_scopes,
     });
     mctx.ext
         .ump
@@ -417,7 +421,11 @@ pub(crate) fn lower_node<M: Module>(
         lower_node_kind(fl, rid, nid, kind, &inputs, &outputs, opt)?
     };
     fl.mctx.ext.ump.active_node = prev_ump_node;
-    sr::commit_node_outputs(fl, &outputs, out_vals);
+    if outputs.len() == 1 && fl.mctx.ext.static_str_eq.is_elided(outputs[0]) {
+        fl.set_val(outputs[0], SsaVal::Unit);
+    } else {
+        sr::commit_node_outputs(fl, &outputs, out_vals);
+    }
     let post_masks = fl.mctx.ext.ump.node_masks(nid, true);
     crate::ssa_lower_ext::ssa_ump_elide::emit_rc_ops_ump(fl, rid, &nops.post, None, post_masks);
     fl.rc_ledger

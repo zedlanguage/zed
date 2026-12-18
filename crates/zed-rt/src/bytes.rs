@@ -32,7 +32,7 @@ pub enum BytesView<'a> {
 
 impl BytesView<'_> {
     /// Returns the active byte slice of this view.
-    #[inline]
+    #[inline(always)]
     #[must_use]
     pub fn as_slice(&self) -> &[u8] {
         match self {
@@ -153,7 +153,7 @@ impl RtHeap {
         Ok(Self::word_from_ptr(ptr))
     }
 
-    fn alloc_bytes_slice_raw(&mut self, body: BytesSliceBody) -> Result<Word, RtError> {
+    pub(crate) fn alloc_bytes_slice_raw(&mut self, body: BytesSliceBody) -> Result<Word, RtError> {
         let ptr = self.alloc_raw(RcHeader {
             refcount: std::sync::atomic::AtomicU64::new(1),
             tag: ObjTag::BytesSlice,
@@ -199,6 +199,7 @@ impl RtHeap {
     }
 
     /// Returns the byte length of a `SmallBytes` or [`ObjTag::BytesSlice`] in `O(1)`.
+    #[inline]
     pub(crate) fn bytes_len_inner(&self, word: Word) -> Result<usize, RtError> {
         if word.is_small_bytes() {
             return Ok(word.small_len());
@@ -207,6 +208,7 @@ impl RtHeap {
     }
 
     /// Borrows or unpacks the exact byte slice `[offset..offset + len]` in `O(1)`.
+    #[inline]
     pub(crate) fn bytes_as_slice_inner(&self, word: Word) -> Result<BytesView<'_>, RtError> {
         if word.is_small_bytes() {
             let (buf, len) = word.unpack_small_bytes();
@@ -261,6 +263,10 @@ impl RtHeap {
             });
         }
         let new_len = end - start;
+        if start == 0 && new_len == len {
+            self.retain_live(word);
+            return Ok(word);
+        }
         if new_len <= SMALL_INLINE_CAP {
             let sub = &self.bytes_slice_from_ptr(ptr)[start..end];
             return Ok(Word::small_bytes(sub).unwrap_or_else(Word::unit));
@@ -298,6 +304,9 @@ impl RtHeap {
             });
         }
         let new_len = end - start;
+        if start == 0 && new_len == len {
+            return Ok(old);
+        }
         if new_len <= SMALL_INLINE_CAP {
             let inline = Word::small_bytes(&self.bytes_slice_from_ptr(ptr)[start..end])
                 .unwrap_or_else(Word::unit);
@@ -322,8 +331,22 @@ impl RtHeap {
     /// retains in `O(1)` when either side is empty, and promotes directly to [`ObjTag::BytesBuf`]
     /// when overflowing inline capacity.
     pub(crate) fn bytes_concat_inner(&mut self, a: Word, b: Word) -> Result<Word, RtError> {
-        let len_a = self.bytes_as_slice_inner(a)?.len();
-        let len_b = self.bytes_as_slice_inner(b)?.len();
+        let (len_a, len_b, small_out) = {
+            let sa = self.bytes_as_slice_inner(a)?;
+            let sb = self.bytes_as_slice_inner(b)?;
+            let (la, lb) = (sa.len(), sb.len());
+            if la > 0 && lb > 0 && la.saturating_add(lb) <= SMALL_INLINE_CAP {
+                let mut buf = [0u8; SMALL_INLINE_CAP];
+                buf[..la].copy_from_slice(&sa);
+                buf[la..la + lb].copy_from_slice(&sb);
+                (la, lb, Word::small_bytes(&buf[..la + lb]))
+            } else {
+                (la, lb, None)
+            }
+        };
+        if let Some(small) = small_out {
+            return Ok(small);
+        }
         if len_a == 0 {
             self.retain_live(b);
             return Ok(b);
@@ -335,12 +358,6 @@ impl RtHeap {
         let total = len_a
             .checked_add(len_b)
             .ok_or(RtError::OutOfMemory { bytes: usize::MAX })?;
-        if total <= SMALL_INLINE_CAP {
-            let mut buf = [0u8; SMALL_INLINE_CAP];
-            buf[..len_a].copy_from_slice(&self.bytes_as_slice_inner(a)?);
-            buf[len_a..total].copy_from_slice(&self.bytes_as_slice_inner(b)?);
-            return Ok(Word::small_bytes(&buf[..total]).unwrap_or_else(Word::unit));
-        }
         let len_u32 = len_to_u32(total)?;
         let dst = self.alloc_raw(RcHeader {
             refcount: std::sync::atomic::AtomicU64::new(1),
@@ -389,5 +406,55 @@ impl RtHeap {
             return Ok(Word::unit());
         }
         Ok(self.bytes_slice_body(word)?.1.buf)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bytes_view_traits_and_full_range_slice_fastpaths() {
+        let mut heap = RtHeap::new();
+        let sm = heap.alloc_bytes(b"hello").unwrap_or(Word::unit());
+        let v1 = heap.bytes_as_slice_inner(sm).unwrap_or(BytesView::Inline {
+            buf: [0; 14],
+            len: 0,
+        });
+        assert_eq!(v1.as_ref(), b"hello");
+        assert!(v1 == b"hello"[..]);
+        assert!(v1 == *b"hello");
+        assert!(v1 == b"hello".to_vec());
+        assert_eq!(v1.partial_cmp(&v1), Some(Ordering::Equal));
+        assert!(heap.bytes_slice_inner(sm, 4, 2).is_err());
+        assert!(heap.bytes_as_slice_inner(Word::int(1)).is_err());
+        assert_eq!(heap.bytes_backing_word_inner(sm), Ok(Word::unit()));
+        let sm_reuse = heap
+            .bytes_slice_or_reuse_inner(sm, 1, 4)
+            .unwrap_or(Word::unit());
+        assert_eq!(heap.bytes_len_inner(sm_reuse), Ok(3));
+
+        let big = heap.alloc_bytes(&[0x42u8; 64]).unwrap_or(Word::unit());
+        let full = heap.bytes_slice_inner(big, 0, 64).unwrap_or(Word::unit());
+        assert_eq!(full, big);
+        let _ = heap.dec_rc_inner(full);
+        let kept = heap
+            .bytes_slice_or_reuse_inner(big, 0, 64)
+            .unwrap_or(Word::unit());
+        assert_eq!(kept, big);
+        if let Ok((_, body)) = heap.bytes_slice_body(kept)
+            && let Ok(buf_ptr) = RtHeap::ptr_of(body.buf)
+        {
+            assert_eq!(heap.bytes_slice_from_ptr(buf_ptr).len(), 64);
+        }
+        let rope = heap
+            .alloc_rope_str("0123456789abcdef0123456789abcdef")
+            .unwrap_or(Word::unit());
+        if let Ok(rp) = RtHeap::ptr_of(rope) {
+            assert!(heap.bytes_slice_from_ptr(rp).is_empty());
+        }
+        let _ = heap.dec_rc_inner(rope);
+        let _ = heap.dec_rc_inner(kept);
+        assert_eq!(heap.live_objects(), 0);
     }
 }

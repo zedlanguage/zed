@@ -3,7 +3,9 @@
 
 #![forbid(unsafe_code)]
 
-use crate::heap::{RtError, RtHeap};
+use crate::heap::{ObjTag, RcHeader, RtError, RtHeap};
+use crate::heap_coll::BytesSliceBody;
+use crate::heap_raw::len_to_u32;
 use crate::rope::{RopeMeta, RopeNode};
 use crate::word::{SMALL_INLINE_CAP, Word};
 
@@ -108,6 +110,9 @@ impl RtHeap {
         if char_idx >= meta.chars {
             return meta.bytes;
         }
+        if meta.bytes == meta.chars {
+            return char_idx;
+        }
         if word.is_small_str() {
             let (buf, len) = word.unpack_small_bytes();
             let target = usize::try_from(char_idx).unwrap_or(usize::MAX);
@@ -123,7 +128,10 @@ impl RtHeap {
         let mut byte_acc = 0u64;
         loop {
             match self.rope_node(word) {
-                RopeNode::Leaf { bytes, .. } => {
+                RopeNode::Leaf { bytes, chars } => {
+                    if bytes.len() == chars {
+                        return byte_acc + rem;
+                    }
                     let target = usize::try_from(rem).unwrap_or(usize::MAX);
                     let mut seen = 0usize;
                     let mut pos = 0usize;
@@ -170,14 +178,44 @@ impl RtHeap {
         self.rope_slice_bytes_inner(word, b_start, b_end)
     }
 
-    /// Materializes the UTF-8 bytes of a string (`SmallString` or rope) into an immutable `Bytes` value.
+    /// Materializes the UTF-8 bytes of a string (`SmallString` or rope) into an immutable `Bytes` value
+    /// in a single direct pass without an intermediate `String` allocation.
     pub(crate) fn rope_to_bytes_inner(&mut self, word: Word) -> Result<Word, RtError> {
         if word.is_small_str() {
             let (buf, len) = word.unpack_small_bytes();
             return Ok(Word::small_bytes(&buf[..len]).unwrap_or_else(Word::unit));
         }
-        let text = self.rope_to_string_inner(word)?;
-        self.alloc_bytes(text.as_bytes())
+        let meta = self.rope_meta(word)?;
+        let total =
+            usize::try_from(meta.bytes).map_err(|_| RtError::OutOfMemory { bytes: usize::MAX })?;
+        let len_u32 = len_to_u32(total)?;
+        let dst = self.alloc_raw(RcHeader {
+            refcount: std::sync::atomic::AtomicU64::new(1),
+            tag: ObjTag::BytesBuf,
+            aux: 0,
+            flags: 0,
+            len: len_u32,
+            cap: len_u32,
+            reserved: 0,
+        })?;
+        let mut off = 0usize;
+        self.rope_for_each_chunk_inner(word, |chunk| {
+            let b = chunk.as_bytes();
+            Self::write_bytes_at_offset(dst, off, b);
+            off += b.len();
+        })?;
+        let buf = Self::word_from_ptr(dst);
+        match self.alloc_bytes_slice_raw(BytesSliceBody {
+            buf,
+            offset: 0,
+            len: total as u64,
+        }) {
+            Ok(w) => Ok(w),
+            Err(err) => {
+                self.release_live(buf);
+                Err(err)
+            }
+        }
     }
 
     /// Validates a `Bytes` value as strict UTF-8 and constructs an inline `SmallString`
@@ -195,9 +233,36 @@ impl RtHeap {
     }
 }
 
+const ASCII_HI_MASK: u64 = 0x8080_8080_8080_8080;
+
+#[inline]
+pub(crate) fn is_ascii_swar(bytes: &[u8]) -> bool {
+    let (chunks, rem) = bytes.as_chunks::<8>();
+    for &chunk in chunks {
+        if (u64::from_ne_bytes(chunk) & ASCII_HI_MASK) != 0 {
+            return false;
+        }
+    }
+    rem.iter().all(|&b| b < 0x80)
+}
+
 #[inline]
 pub(crate) fn count_utf8_chars(bytes: &[u8]) -> usize {
-    bytes.iter().filter(|&&b| (b & 0xC0) != 0x80).count()
+    let mut count = 0usize;
+    let (chunks, rem) = bytes.as_chunks::<8>();
+    for &chunk in chunks {
+        let w = u64::from_ne_bytes(chunk);
+        if (w & ASCII_HI_MASK) == 0 {
+            count += 8;
+        } else {
+            let non_cont = ((!w) | (w << 1)) & ASCII_HI_MASK;
+            count += non_cont.count_ones() as usize;
+        }
+    }
+    for &b in rem {
+        count += usize::from((b & 0xC0) != 0x80);
+    }
+    count
 }
 
 #[inline]
@@ -216,6 +281,23 @@ pub(crate) const fn utf8_char_width(lead: u8) -> usize {
 pub(crate) fn nth_utf8_char(bytes: &[u8], target: usize) -> Option<char> {
     let mut seen = 0usize;
     let mut pos = 0usize;
+    while target.saturating_sub(seen) >= 8 && pos + 8 <= bytes.len() {
+        let w = u64::from_ne_bytes([
+            bytes[pos],
+            bytes[pos + 1],
+            bytes[pos + 2],
+            bytes[pos + 3],
+            bytes[pos + 4],
+            bytes[pos + 5],
+            bytes[pos + 6],
+            bytes[pos + 7],
+        ]);
+        if (w & ASCII_HI_MASK) != 0 {
+            break;
+        }
+        seen += 8;
+        pos += 8;
+    }
     while pos < bytes.len() {
         let width = utf8_char_width(bytes[pos]);
         if seen == target {
@@ -226,6 +308,23 @@ pub(crate) fn nth_utf8_char(bytes: &[u8], target: usize) -> Option<char> {
         pos += width;
     }
     None
+}
+
+pub(crate) fn split_small_str_byte(word: Word, byte_idx: u64) -> Result<(Word, Word), RtError> {
+    let (buf, len) = word.unpack_small_bytes();
+    let split_at = usize::try_from(byte_idx).unwrap_or(usize::MAX);
+    if split_at > len {
+        return Err(RtError::OutOfBounds {
+            index: split_at,
+            len,
+        });
+    }
+    if split_at < len && (buf[split_at] & 0xC0) == 0x80 {
+        return Err(RtError::InvalidUtf8 { offset: split_at });
+    }
+    let l = Word::small_str_from_utf8(&buf[..split_at]).unwrap_or_else(Word::unit);
+    let r = Word::small_str_from_utf8(&buf[split_at..len]).unwrap_or_else(Word::unit);
+    Ok((l, r))
 }
 
 #[cfg(test)]
@@ -264,6 +363,78 @@ mod tests {
             );
             assert_eq!(heap.dec_rc_inner(rope), Ok(()));
         }
+        assert_eq!(heap.live_objects(), 0);
+    }
+
+    #[test]
+    fn swar_utf8_ascii_fastpaths_and_direct_rope_to_bytes() {
+        assert!(is_ascii_swar(b"0123456789abcdefXYZ"));
+        assert!(!is_ascii_swar("abcdé1234567".as_bytes()));
+        assert!(!is_ascii_swar("01234567é".as_bytes()));
+        assert!(!is_ascii_swar("0123456789abcdefé".as_bytes()));
+        assert_eq!(count_utf8_chars(b"0123456789abcdef"), 16);
+        assert_eq!(count_utf8_chars("01234567日本語🚀a".as_bytes()), 13);
+        assert_eq!(nth_utf8_char("0123456789abcdefé".as_bytes(), 16), Some('é'));
+        assert_eq!(nth_utf8_char("01234567é01234567".as_bytes(), 8), Some('é'));
+        assert_eq!(nth_utf8_char("abc".as_bytes(), 9), None);
+
+        let mut heap = RtHeap::new();
+        // Pure-ASCII heap rope: O(1) char_to_byte + O(1) char_at + direct rope_to_bytes.
+        let ascii = heap
+            .alloc_rope_str("0123456789abcdef0123456789abcdef")
+            .unwrap_or(Word::unit());
+        assert_eq!(heap.rope_char_to_byte_offset_inner(ascii, 20), Ok(20));
+        assert_eq!(heap.rope_char_at_inner(ascii, 20), Ok('4'));
+        let b = heap.rope_to_bytes_inner(ascii).unwrap_or(Word::unit());
+        assert_eq!(heap.bytes_len_inner(b), Ok(32));
+        let _ = heap.dec_rc_inner(b);
+
+        // Mixed rope (ASCII leaf + UTF-8 leaf): exercises Leaf ASCII fast path & non-ASCII scan.
+        let utf8 = heap
+            .alloc_rope_str("日本語🚀日本語🚀日本語🚀")
+            .unwrap_or(Word::unit());
+        let joined = heap.rope_concat_inner(ascii, utf8).unwrap_or(Word::unit());
+        assert_eq!(heap.rope_char_to_byte_offset_inner(joined, 10), Ok(10));
+        assert_eq!(heap.rope_char_to_byte_offset_inner(joined, 33), Ok(35));
+        assert!(matches!(
+            heap.rope_node(Word::unit()),
+            RopeNode::Leaf {
+                bytes: &[],
+                chars: 0
+            }
+        ));
+        let jb = heap.rope_to_bytes_inner(joined).unwrap_or(Word::unit());
+        assert_eq!(
+            heap.bytes_len_inner(jb),
+            Ok(32 + "日本語🚀日本語🚀日本語🚀".len())
+        );
+        let back = heap.bytes_to_rope_inner(jb).unwrap_or(Word::unit());
+        assert_eq!(
+            heap.rope_meta(back).map(|m| m.bytes),
+            Ok(32 + "日本語🚀日本語🚀日本語🚀".len() as u64)
+        );
+        let _ = heap.dec_rc_inner(back);
+        let _ = heap.dec_rc_inner(jb);
+        let big_a = heap
+            .alloc_rope_str(&"a".repeat(600))
+            .unwrap_or(Word::unit());
+        let big_u = heap
+            .alloc_rope_str(&"日".repeat(200))
+            .unwrap_or(Word::unit());
+        let big_j = heap.rope_concat_inner(big_a, big_u).unwrap_or(Word::unit());
+        assert_eq!(heap.rope_char_to_byte_offset_inner(big_j, 10), Ok(10));
+        let _ = heap.dec_rc_inner(big_j);
+        let _ = heap.dec_rc_inner(big_u);
+        let _ = heap.dec_rc_inner(big_a);
+        let _ = heap.dec_rc_inner(joined);
+        let _ = heap.dec_rc_inner(utf8);
+        let _ = heap.dec_rc_inner(ascii);
+
+        // split_small_str_byte valid, OOB, and mid-UTF8 error paths.
+        let sm = Word::small_str("aé").unwrap_or_else(Word::unit);
+        assert!(split_small_str_byte(sm, 1).is_ok());
+        assert!(split_small_str_byte(sm, 2).is_err());
+        assert!(split_small_str_byte(sm, 9).is_err());
         assert_eq!(heap.live_objects(), 0);
     }
 }

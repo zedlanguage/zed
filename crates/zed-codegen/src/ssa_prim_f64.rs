@@ -1,12 +1,12 @@
 //! Inline `BoxedWord` `tag::F64` arithmetic, comparison, unary, and
-//! `CastToF64` fast paths (`Wave O17` + `§6.1` boundary-only NaN canonicalization
-//! and `Union([F64, Atom])` AD unboxing).
+//! `CastToF64` fast paths with boundary-only NaN canonicalization and
+//! cold runtime fallbacks.
 //!
 //! When one or both operands of an IEEE-754 `f64` `PrimOp` have
-//! `ValRepr::BoxedWord` (e.g. elements loaded from `[f64]`, `f64 | #notDifferentiable`
-//! AD unions, or loop-carried accumulators), this module emits branch-predicted
+//! `ValRepr::BoxedWord` (e.g. elements loaded from `[f64]`, `f64 | #atom`
+//! unions, or loop-carried accumulators), this module emits branch-predicted
 //! inline `tag::F64` fast paths with boundary-only canonical NaN preservation
-//! and cold runtime fallbacks on non-`tag::F64` tags.
+//! and cold runtime fallbacks (`set_cold_block`) on non-`tag::F64` tags.
 
 #![forbid(unsafe_code)]
 
@@ -70,6 +70,11 @@ impl BoxedF64Args {
 
     fn emit_tag_ok<M: Module>(self, fl: &mut FuncLowerCtx<'_, '_, M>) -> Value {
         match self {
+            Self::BothWords { ta, tb, .. } if ta == tb => {
+                fl.builder
+                    .ins()
+                    .icmp_imm_s(IntCC::Equal, ta, tag::F64 as i64)
+            }
             Self::BothWords { ta, tb, .. } => {
                 let da = fl.builder.ins().bxor_imm_s(ta, tag::F64 as i64);
                 let db = fl.builder.ins().bxor_imm_s(tb, tag::F64 as i64);
@@ -88,6 +93,10 @@ impl BoxedF64Args {
         match self {
             Self::LeftWord { pa, fb, .. } => (fl.builder.ins().bitcast(types::F64, mf, pa), fb),
             Self::RightWord { fa, pb, .. } => (fa, fl.builder.ins().bitcast(types::F64, mf, pb)),
+            Self::BothWords { pa, pb, .. } if pa == pb => {
+                let fa = fl.builder.ins().bitcast(types::F64, mf, pa);
+                (fa, fa)
+            }
             Self::BothWords { pa, pb, .. } => (
                 fl.builder.ins().bitcast(types::F64, mf, pa),
                 fl.builder.ins().bitcast(types::F64, mf, pb),

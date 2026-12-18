@@ -2,7 +2,8 @@
 //! guard optimization for `Theta` loops (`Wave O21`, `#![forbid(unsafe_code)]`).
 //!
 //! Verifies `HEAP_PTR && ptr != 0 && rc == 1 && obj_tag ∈ {FlatI64, FlatF64}`
-//! once in the preheader; inside the loop, `cp == pre_ptr` proves uniqueness,
+//! once in the preheader (and reuses outer hoisted headers in nested `Theta`s
+//! with zero memory loads); inside the loop, `cp == pre_ptr` proves uniqueness,
 //! flat tag, and fixed length in one compare, falling back cleanly on COW.
 
 #![forbid(unsafe_code)]
@@ -35,6 +36,8 @@ pub(crate) struct HoistedMutFlat {
 
 #[path = "ssa_flat_mut_bce.rs"]
 mod ssa_flat_mut_bce;
+#[path = "ssa_flat_mut_nested.rs"]
+mod ssa_flat_mut_nested;
 #[path = "ssa_flat_mut_tail.rs"]
 mod ssa_flat_mut_tail;
 #[path = "ssa_flat_mut_tail_bce.rs"]
@@ -62,11 +65,11 @@ pub(super) fn resolve_root(aliases: &FastHashMap<ValueId, ValueId>, mut v: Value
 }
 
 #[derive(Default)]
-struct MutScan {
-    aliases: FastHashMap<ValueId, ValueId>,
-    set_roots: FastHashSet<ValueId>,
-    disqualified: FastHashSet<ValueId>,
-    exit_escaped: FastHashSet<ValueId>,
+pub(super) struct MutScan {
+    pub(super) aliases: FastHashMap<ValueId, ValueId>,
+    pub(super) set_roots: FastHashSet<ValueId>,
+    pub(super) disqualified: FastHashSet<ValueId>,
+    pub(super) exit_escaped: FastHashSet<ValueId>,
 }
 
 pub(super) fn record_dup_disqual(
@@ -196,7 +199,7 @@ fn scan_mut_flat_gamma<M: Module>(
     intersect_results(zir, brs, nouts, param_set, scan);
 }
 
-fn scan_mut_flat_region<M: Module>(
+pub(super) fn scan_mut_flat_region<M: Module>(
     fl: &FuncLowerCtx<'_, '_, M>,
     rid: RegionId,
     param_set: &FastHashSet<ValueId>,
@@ -218,120 +221,81 @@ fn scan_mut_flat_region<M: Module>(
         .region(rid)
         .map_or(reg.nodes.as_slice(), |rp| rp.node_order.as_slice());
     for &nid in ordered {
-        let Some(node) = zir.nodes.get(nid) else {
-            continue;
-        };
-        if let Some(nops) = fl.mctx.rc.node(nid) {
-            record_dup_disqual(&nops.pre, &scan.aliases, &mut scan.disqualified);
-            record_dup_disqual(&nops.post, &scan.aliases, &mut scan.disqualified);
+        scan_mut_flat_node(fl, reg, nid, param_set, is_tail, is_exit_only, scan);
+    }
+}
+
+fn scan_mut_flat_node<M: Module>(
+    fl: &FuncLowerCtx<'_, '_, M>,
+    reg: &zed_zir::Region,
+    nid: zed_zir::NodeId,
+    ps: &FastHashSet<ValueId>,
+    is_tail: bool,
+    exit_only: bool,
+    scan: &mut MutScan,
+) {
+    let zir = fl.mctx.zir;
+    let Some(node) = zir.nodes.get(nid) else {
+        return;
+    };
+    if let Some(nops) = fl.mctx.rc.node(nid) {
+        record_dup_disqual(&nops.pre, &scan.aliases, &mut scan.disqualified);
+        record_dup_disqual(&nops.post, &scan.aliases, &mut scan.disqualified);
+    }
+    let ins = zir.node_inputs(nid).unwrap_or(&[]);
+    let outs = zir.node_outputs(nid).unwrap_or(&[]);
+    match node.kind {
+        NodeKind::LoadParam { index } => {
+            ssa_flat_mut_nested::scan_load_param(reg, index, outs, ps, scan);
         }
-        let nins = zir.node_inputs(nid).unwrap_or(&[]);
-        let nouts = zir.node_outputs(nid).unwrap_or(&[]);
-        match node.kind {
-            NodeKind::LoadParam { index } => {
-                if let (Some(&pv), Some(&ov)) = (reg.params.get(index as usize), nouts.first()) {
-                    let r = resolve_root(&scan.aliases, pv);
-                    if param_set.contains(&r) {
-                        scan.aliases.insert(ov, r);
-                    }
+        NodeKind::Prim(PrimOp::ArrayGet | PrimOp::ArrayLen) => {
+            if exit_only && let Some(&a) = ins.first() {
+                let r = resolve_root(&scan.aliases, a);
+                if scan.exit_escaped.contains(&r) {
+                    scan.disqualified.insert(r);
                 }
             }
-            NodeKind::Prim(PrimOp::ArrayGet | PrimOp::ArrayLen) => {
-                if is_exit_only && let Some(&arr) = nins.first() {
-                    let r = resolve_root(&scan.aliases, arr);
-                    if scan.exit_escaped.contains(&r) {
-                        scan.disqualified.insert(r);
-                    }
-                }
-            }
-            NodeKind::Prim(PrimOp::ArraySet) => {
-                if let Some(&arr) = nins.first() {
-                    let r = resolve_root(&scan.aliases, arr);
-                    if param_set.contains(&r) {
-                        if is_exit_only && scan.exit_escaped.contains(&r) {
-                            scan.disqualified.insert(r);
-                        }
-                        scan.set_roots.insert(r);
-                        if let Some(&ov) = nouts.first() {
-                            scan.aliases.insert(ov, r);
-                        }
-                    }
-                }
-                for &extra in nins.get(1..).unwrap_or(&[]) {
-                    scan.disqualified.insert(resolve_root(&scan.aliases, extra));
-                }
-            }
-            NodeKind::Gamma { branches } => {
-                let tail_cont =
-                    is_tail && !nouts.is_empty() && reg.results.first() == nouts.first();
-                scan_mut_flat_gamma(
-                    fl,
-                    branches,
-                    nins,
-                    nouts,
-                    tail_cont,
-                    is_exit_only,
-                    param_set,
-                    scan,
-                );
-            }
-            NodeKind::ElseHandle {
-                body: eb,
+        }
+        NodeKind::Prim(PrimOp::ArraySet) => {
+            ssa_flat_mut_nested::scan_array_set(ins, outs, exit_only, ps, scan);
+        }
+        NodeKind::Gamma { branches } => {
+            let tc = is_tail && !outs.is_empty() && reg.results.first() == outs.first();
+            scan_mut_flat_gamma(fl, branches, ins, outs, tc, exit_only, ps, scan);
+        }
+        NodeKind::ElseHandle {
+            body,
+            arms,
+            default_arm,
+        } => {
+            ssa_flat_mut_nested::scan_mut_flat_else_handle(
+                fl,
+                body,
                 arms,
                 default_arm,
-            } => {
-                let mut regs = vec![eb];
-                alias_params(zir, eb, 0, nins, param_set, scan);
-                scan_mut_flat_region(fl, eb, param_set, false, is_exit_only, scan);
-                for arm in zir.else_arms(arms).unwrap_or(&[]) {
-                    alias_params(zir, arm.handler, 1, nins, param_set, scan);
-                    regs.push(arm.handler);
-                    scan_mut_flat_region(fl, arm.handler, param_set, false, is_exit_only, scan);
-                }
-                if let Some(dr) = default_arm {
-                    alias_params(zir, dr, 1, nins, param_set, scan);
-                    regs.push(dr);
-                    scan_mut_flat_region(fl, dr, param_set, false, is_exit_only, scan);
-                }
-                intersect_results(zir, &regs, nouts, param_set, scan);
-            }
-            NodeKind::Prim(PrimOp::TupleMake) => {
-                let exit_only = is_exit_only
-                    || nouts.iter().all(|ov| {
-                        reg.nodes.iter().all(|&onid| {
-                            onid == nid || !zir.node_inputs(onid).unwrap_or(&[]).contains(ov)
-                        })
-                    });
-                if !exit_only {
-                    for &iv in nins {
-                        let r = resolve_root(&scan.aliases, iv);
-                        if param_set.contains(&r) {
-                            scan.disqualified.insert(r);
-                        }
-                    }
-                }
-            }
-            _ => {
-                for &iv in nins {
-                    let r = resolve_root(&scan.aliases, iv);
-                    if param_set.contains(&r) {
-                        if is_exit_only {
-                            scan.exit_escaped.insert(r);
-                        } else {
-                            scan.disqualified.insert(r);
-                        }
-                    }
-                }
-                if let NodeKind::Theta { body: tb } = node.kind {
-                    scan_mut_flat_region(fl, tb, param_set, false, is_exit_only, scan);
-                }
-            }
+                ins,
+                outs,
+                exit_only,
+                ps,
+                scan,
+            );
         }
+        NodeKind::Theta { body } => {
+            ssa_flat_mut_nested::scan_mut_flat_nested_theta(
+                fl, body, ins, outs, exit_only, ps, scan,
+            );
+        }
+        NodeKind::Prim(PrimOp::TupleMake) => {
+            ssa_flat_mut_nested::scan_mut_flat_tuple_make(
+                zir, &reg.nodes, nid, ins, outs, exit_only, ps, scan,
+            );
+        }
+        _ => ssa_flat_mut_nested::disqualify_inputs(ins, exit_only, ps, scan),
     }
 }
 
 /// Hoists preheader uniqueness + flat-tag + length checks for fixed-length
-/// `ArraySet`-only `Theta`-carried arrays.
+/// `ArraySet`-only `Theta`-carried arrays (reusing outer hoisted headers when nested).
 pub(crate) fn hoist_theta_mut_flat_headers<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
     body: RegionId,
@@ -361,18 +325,17 @@ pub(crate) fn hoist_theta_mut_flat_headers<M: Module>(
     }
     let mut scan = MutScan::default();
     scan_mut_flat_region(fl, body, &param_set, true, false, &mut scan);
+    let theta_inputs = ssa_flat_mut_nested::find_theta_inputs(fl.mctx.zir, body);
     let mut hoisted_roots: FastHashMap<ValueId, HoistedMutFlat> = FastHashMap::default();
-    for (&pv, &init_v) in body_params.iter().zip(init_vals) {
+    for (k, (&pv, &init_v)) in body_params.iter().zip(init_vals).enumerate() {
         if !scan.set_roots.contains(&pv) || scan.disqualified.contains(&pv) {
             continue;
         }
         let (ct, cp) = box_to_word(&mut fl.builder, init_v);
-        let hdr = emit_preheader_mut_flat_guard(
-            &mut fl.builder,
-            ct,
-            cp,
-            known_flat_elem_tag(fl.mctx.zir, pv),
-        );
+        let want_tag = known_flat_elem_tag(fl.mctx.zir, pv);
+        let init_vid = theta_inputs.and_then(|ins| ins.get(k).copied());
+        let hdr = ssa_flat_mut_nested::try_reuse_outer_mut_flat(fl, init_vid, cp, want_tag)
+            .unwrap_or_else(|| emit_preheader_mut_flat_guard(&mut fl.builder, ct, cp, want_tag));
         hoisted_roots.insert(pv, hdr);
         state
             .undo
@@ -478,3 +441,7 @@ mod wave_o34_cov_tests;
 #[cfg(test)]
 #[path = "wave_o34_cov_tests_b.rs"]
 mod wave_o34_cov_tests_b;
+
+#[cfg(test)]
+#[path = "ssa_flat_mut_p4e_tests.rs"]
+mod ssa_flat_mut_p4e_tests;

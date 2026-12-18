@@ -419,18 +419,24 @@ pub(super) fn emit_read_bin_int(
     em.set_results(br_no, &[neg1]);
     let (br_yes, bp) = em.create_region(RegionKind::GammaBranch, &ps);
     let (b_in, b_pos) = (nth_or(&bp, 0, env.input), nth_or(&bp, 1, cur));
-    let mut acc = emit_i(em, br_yes, 0);
-    let c256 = emit_i(em, br_yes, 256);
+    let c256 = (cap.width > 1).then(|| emit_i(em, br_yes, 256));
+    let mut acc = b_pos;
     for k in 0..cap.width {
         let byte_idx = if cap.is_little { cap.width - 1 - k } else { k };
-        let off = emit_i(em, br_yes, byte_idx as i64);
-        let at = em.emit_prim(br_yes, PrimOp::Add, &[b_pos, off], int_fact(), sp);
-        let b = em.emit_prim(br_yes, PrimOp::BytesGet, &[b_in, at], int_fact(), sp);
-        acc = if k == 0 {
-            b
+        let at = if byte_idx == 0 {
+            b_pos
         } else {
-            let hi = em.emit_prim(br_yes, PrimOp::Mul, &[acc, c256], int_fact(), sp);
-            em.emit_prim(br_yes, PrimOp::Add, &[hi, b], int_fact(), sp)
+            let off = emit_i(em, br_yes, byte_idx as i64);
+            em.emit_prim(br_yes, PrimOp::Add, &[b_pos, off], int_fact(), sp)
+        };
+        let b = em.emit_prim(br_yes, PrimOp::BytesGet, &[b_in, at], int_fact(), sp);
+        acc = match (k, c256) {
+            (0, _) => b,
+            (_, Some(mul)) => {
+                let hi = em.emit_prim(br_yes, PrimOp::Mul, &[acc, mul], int_fact(), sp);
+                em.emit_prim(br_yes, PrimOp::Add, &[hi, b], int_fact(), sp)
+            }
+            (_, None) => b,
         };
     }
     if cap.is_signed {

@@ -120,6 +120,7 @@ pub mod rt_restitute;
 mod rt_restitute_tests;
 pub mod rt_shims;
 pub mod rt_str;
+mod rt_str_eq;
 pub mod rt_symbols;
 mod rt_symbols_slim;
 pub(crate) mod rt_type_test;
@@ -211,6 +212,7 @@ pub mod ssa_share;
 mod ssa_slp;
 mod ssa_small_inline;
 mod ssa_stack_fast;
+mod ssa_str_eq_static;
 mod ssa_str_fast;
 mod ssa_theta_dispatch;
 mod ssa_theta_thread;
@@ -453,7 +455,6 @@ pub(crate) fn host_isa(opt: OptLevel) -> Result<OwnedTargetIsa, CodegenError> {
 pub(crate) fn host_isa_pic(opt: OptLevel) -> Result<OwnedTargetIsa, CodegenError> {
     intrinsics::build_native_host_isa(opt, true)
 }
-
 /// Compiles a pure `i64` [`ZirGraph`] with Cranelift JIT and executes `zed_root`,
 /// returning `Err(CodegenError::Runtime(_))` on signed `i64` arithmetic overflow.
 pub fn eval_i64_jit(graph: &ZirGraph, opt: OptLevel) -> Result<i64, CodegenError> {
@@ -481,7 +482,6 @@ pub fn eval_i64_jit(graph: &ZirGraph, opt: OptLevel) -> Result<i64, CodegenError
         Ok(result)
     })
 }
-
 /// Compiles a pure `i64` [`ZirGraph`] into an AOT relocatable object file (`.o` bytes).
 pub fn emit_object(graph: &ZirGraph, opt: OptLevel) -> Result<Vec<u8>, CodegenError> {
     host_isa(opt)

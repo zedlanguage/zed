@@ -117,6 +117,9 @@ pub fn emit_const<M: Module>(
             ConstVal::Atom(sym) => {
                 SsaVal::Atom(fl.builder.ins().iconst(types::I64, i64::from(sym.0)))
             }
+            ConstVal::Str(_) if out_vid.is_some_and(|v| fl.mctx.ext.static_str_eq.is_elided(v)) => {
+                return Ok(SsaVal::Unit);
+            }
             ConstVal::Str(s) => match try_emit_small_const(fl, &cv) {
                 Some(inline) => inline,
                 None => emit_blob_call(fl, s.as_bytes(), fl.mctx.rt.const_str)?,
@@ -292,6 +295,11 @@ fn emit_scalar_or_boxed_prim<M: Module>(
     out_repr: ValRepr,
     opt: NodeOptInfo,
 ) -> Result<SsaVal, CodegenError> {
+    if let Some(sv) =
+        crate::ssa_str_eq_static::try_emit_static_str_eq(fl, nid, op, inputs, out_repr)?
+    {
+        return Ok(sv);
+    }
     let vals = fl.vals(inputs);
     let f32_flag = if is_f32_boxed_op(fl, nid, op, inputs) {
         F32_OP_FLAG

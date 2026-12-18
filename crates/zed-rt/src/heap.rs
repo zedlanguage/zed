@@ -8,7 +8,6 @@ pub mod heap_unique_drop;
 #[path = "region_arena.rs"]
 pub mod region_arena;
 
-use std::alloc::alloc;
 use std::marker::PhantomData;
 use std::ptr::NonNull;
 use std::sync::Arc;
@@ -20,7 +19,7 @@ pub(crate) mod budget;
 use self::budget::SharedMemBudget;
 
 pub use crate::heap_atomic::RC_FRAME_IMMORTAL;
-use crate::heap_atomic::{check_rc_live, rc_count_of, rc_is_atomic};
+use crate::heap_atomic::{check_rc_live, rc_count_of};
 pub use crate::heap_raw::RtError;
 use crate::heap_raw::object_layout;
 use crate::iter_drop::{DropTelemetry, IntrusiveDropQueue, RetireQueue};
@@ -196,11 +195,20 @@ impl RtHeap {
         self.heap_id
     }
 
+    #[cold]
+    #[inline(never)]
+    fn init_heap_id_slow(&mut self) -> u64 {
+        let id = NEXT_HEAP_ID.fetch_add(1, Ordering::Relaxed);
+        self.heap_id = id;
+        id
+    }
+
+    #[inline(always)]
     pub(crate) fn ensure_heap_id(&mut self) -> u64 {
-        if self.heap_id == 0 {
-            self.heap_id = NEXT_HEAP_ID.fetch_add(1, Ordering::Relaxed);
+        if self.heap_id != 0 {
+            return self.heap_id;
         }
-        self.heap_id
+        self.init_heap_id_slow()
     }
 
     /// Creates an RC heap enforcing a deterministic ceiling on live heap bytes.
@@ -270,6 +278,7 @@ impl RtHeap {
     }
 
     /// Resolves a [`Word`] into a validated non-null header pointer.
+    #[inline(always)]
     pub(crate) fn ptr_of(word: Word) -> Result<NonNull<RcHeader>, RtError> {
         let Some(addr) = word.heap_addr() else {
             return Err(RtError::NotHeapPtr { tag: word.tag });
@@ -279,6 +288,7 @@ impl RtHeap {
     }
 
     /// Converts a live header pointer into a tagged [`Word`].
+    #[inline(always)]
     #[must_use]
     pub(crate) fn word_from_ptr(ptr: NonNull<RcHeader>) -> Word {
         Word::from_addr(ptr.as_ptr().expose_provenance())
@@ -286,6 +296,7 @@ impl RtHeap {
 
     /// Callers establish allocation liveness through an owner, a borrow, or the raw ABI contract.
     /// The refcount check below inspects the state of that live allocation.
+    #[inline]
     pub(crate) fn live_ptr_and_header(
         &self,
         word: Word,
@@ -341,6 +352,7 @@ impl RtHeap {
         self.stats.total_reuses = self.stats.total_reuses.saturating_add(1);
     }
 
+    #[inline]
     pub(crate) fn inc_rc_inner(&mut self, word: Word) -> Result<(), RtError> {
         if word.is_scalar() {
             return Ok(());
@@ -349,26 +361,27 @@ impl RtHeap {
         match crate::rc_fast::try_inc_rc_fast(ptr) {
             crate::rc_fast::FastInc::Done => Ok(()),
             crate::rc_fast::FastInc::Arena => self.reject_arena_rc_ptr(ptr),
-            crate::rc_fast::FastInc::Slow(raw) if raw == RC_FRAME_IMMORTAL => Ok(()),
-            crate::rc_fast::FastInc::Slow(raw) if rc_is_atomic(raw) => self.inc_rc_atomic_ptr(ptr),
-            crate::rc_fast::FastInc::Slow(raw) => {
-                check_rc_live(raw, "incremented object with zero refcount")?;
-                Err(RtError::RefCount {
-                    reason: "reference count overflowed u64::MAX",
-                })
-            }
+            crate::rc_fast::FastInc::Slow(raw) => self.inc_rc_slow(ptr, raw),
         }
     }
 
+    #[inline]
     pub(crate) fn dec_rc_inner(&mut self, word: Word) -> Result<(), RtError> {
         if word.is_scalar() {
             return Ok(());
         }
         let ptr = Self::ptr_of(word)?;
-        match crate::rc_fast::try_dec_rc_fast(&mut self.flat_slab, ptr)? {
+        match crate::rc_fast::try_dec_rc_fast(&mut self.flat_slab, ptr) {
             crate::rc_fast::FastDec::Done => Ok(()),
             crate::rc_fast::FastDec::FreedLeaf(bytes) => {
                 self.record_direct_free(bytes);
+                Ok(())
+            }
+            crate::rc_fast::FastDec::RecycleTuple2 => {
+                if let Some(slab) = self.pair_slab.as_deref_mut() {
+                    slab.recycle_tuple2_mut(ptr);
+                }
+                self.record_direct_free(crate::pair_slab::TUPLE2_SLOT_BYTES as u64);
                 Ok(())
             }
             crate::rc_fast::FastDec::Arena => self.reject_arena_rc_ptr(ptr),
@@ -379,32 +392,23 @@ impl RtHeap {
     }
 
     /// Allocates a raw header + trailing payload buffer with `refcount = 1`.
+    #[inline]
     pub(crate) fn alloc_raw(&mut self, hdr: RcHeader) -> Result<NonNull<RcHeader>, RtError> {
         self.ensure_heap_id();
         let layout = object_layout(hdr.tag, hdr.cap)?;
         let size_u64 = layout.size() as u64;
-        let cur_live = self.budget_check_with_retire_relief(layout.size())?;
+        let cur_live = if self.max_live_bytes.is_none() && self.shared_budget.is_none() {
+            self.stats.live_bytes
+        } else {
+            self.budget_check_with_retire_relief(layout.size())?
+        };
         let ptr = if let Some(recycled) =
             self.flat_slab
                 .pop_recycled(hdr.tag, hdr.cap, layout.size(), &mut self.tuple2_free)
         {
             recycled
         } else {
-            #[expect(
-                unsafe_code,
-                reason = "allocating a single contiguous [RcHeader | payload] block from global allocator"
-            )]
-            // SAFETY: `layout` has non-zero size (`>= 24`) and valid power-of-two alignment `8`.
-            let raw = unsafe { alloc(layout) };
-            let Some(nn_u8) = NonNull::new(raw) else {
-                if let Some(sb) = &self.shared_budget {
-                    sb.credit(size_u64);
-                }
-                return Err(RtError::OutOfMemory {
-                    bytes: layout.size(),
-                });
-            };
-            nn_u8.cast::<RcHeader>()
+            self.alloc_global_slow(layout)?
         };
         #[expect(
             unsafe_code,
@@ -414,14 +418,7 @@ impl RtHeap {
         unsafe {
             ptr.as_ptr().write(hdr);
         }
-        self.stats.live_objects = self.stats.live_objects.saturating_add(1);
-        self.stats.live_bytes = self.stats.live_bytes.saturating_add(size_u64);
-        self.stats.total_allocs = self.stats.total_allocs.saturating_add(1);
-        self.stats.total_alloc_bytes = self.stats.total_alloc_bytes.saturating_add(size_u64);
-        let new_live = cur_live.saturating_add(size_u64);
-        if new_live > self.stats.peak_live_bytes {
-            self.stats.peak_live_bytes = new_live;
-        }
+        self.record_slab_alloc(size_u64, cur_live);
         Ok(ptr)
     }
 

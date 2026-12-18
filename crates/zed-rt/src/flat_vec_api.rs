@@ -4,8 +4,15 @@
 //! Like [`crate::heap_api`], dereferencing a raw heap-pointer [`Word`] requires the
 //! caller to uphold liveness and heap-ownership preconditions.
 
-use crate::flat_vec::FlatKind;
+use std::sync::atomic::AtomicU64;
+
+use crate::flat_vec::{
+    ARRAY_PREALLOC_FLAT_F64, ARRAY_PREALLOC_FLAT_I64, FlatKind, MAX_PREALLOC_CAP, canon_f64_bits,
+    grown_cap,
+};
+use crate::heap::{ObjTag, RcHeader};
 use crate::heap::{RtError, RtHeap};
+use crate::heap_raw::{HEADER_SIZE, len_to_u32};
 use crate::word::Word;
 
 #[expect(
@@ -223,6 +230,89 @@ impl RtHeap {
         }
         self.bump_reuse_count();
         Ok(Some(arr))
+    }
+}
+
+impl RtHeap {
+    /// Clamps a speculative preallocation capacity `requested` to `MAX_PREALLOC_CAP` and at most
+    /// half of the remaining heap memory budget so adversarial huge trip counts never trigger
+    /// false OOM on loop entry.
+    #[must_use]
+    pub(crate) fn clamped_prealloc_cap(&self, elem_bytes: usize, requested: usize) -> usize {
+        if requested == 0 {
+            return 0;
+        }
+        let mut cap = requested.min(MAX_PREALLOC_CAP);
+        if let Some(rem) = self.remaining_budget() {
+            let Some(usable) = rem.checked_sub(HEADER_SIZE) else {
+                return 0;
+            };
+            let denom = elem_bytes.saturating_mul(2).max(1);
+            cap = cap.min(usable / denom);
+        }
+        cap
+    }
+
+    /// Allocates an empty (`len = 0`) array of `kind` (`0` = `FlatI64`, `1` = `FlatF64`,
+    /// `2` = boxed `Array`) with budget-clamped capacity `cap` for loop-builder preallocation.
+    pub(crate) fn alloc_array_with_capacity_inner(
+        &mut self,
+        kind: u8,
+        requested_cap: usize,
+    ) -> Result<Word, RtError> {
+        let (tag, elem_bytes) = match kind {
+            ARRAY_PREALLOC_FLAT_I64 => (ObjTag::FlatI64, std::mem::size_of::<u64>()),
+            ARRAY_PREALLOC_FLAT_F64 => (ObjTag::FlatF64, std::mem::size_of::<u64>()),
+            _ => (ObjTag::Array, std::mem::size_of::<Word>()),
+        };
+        let cap = self.clamped_prealloc_cap(elem_bytes, requested_cap);
+        let cap_u32 = len_to_u32(cap)?;
+        let ptr = self.alloc_raw(RcHeader {
+            refcount: AtomicU64::new(1),
+            tag,
+            aux: 0,
+            flags: 0,
+            len: 0,
+            cap: cap_u32,
+            reserved: 0,
+        })?;
+        Ok(Self::word_from_ptr(ptr))
+    }
+
+    /// Starts a fresh growable flat array `[val]` (capacity `4`) when `val` is an inline
+    /// `int` or `f64`; returns `Ok(None)` for any other element.
+    pub(crate) fn flat_singleton_inner(&mut self, val: Word) -> Result<Option<Word>, RtError> {
+        let Some(kind) = FlatKind::of_word(val) else {
+            return Ok(None);
+        };
+        let bits = match kind {
+            FlatKind::I64 => val.payload,
+            FlatKind::F64 => canon_f64_bits(val.payload),
+        };
+        let ptr = self.flat_alloc_bits(kind, &[bits], grown_cap(0))?;
+        Ok(Some(Self::word_from_ptr(ptr)))
+    }
+
+    /// Allocates a flat array when `items` is non-empty and homogeneous `int`/`f64`,
+    /// otherwise falls back to [`Self::alloc_array_inner`].
+    pub(crate) fn array_any_new_inner(&mut self, items: &[Word]) -> Result<Word, RtError> {
+        if let Some(flat) = self.alloc_flat_from_words_inner(items)? {
+            return Ok(flat);
+        }
+        self.alloc_array_inner(items)
+    }
+
+    /// Allocates a length-`len` array filled with `init` (`FlatI64`/`FlatF64` for inline
+    /// `int`/`f64`, otherwise `ObjTag::Array`).
+    pub(crate) fn array_any_make_inner(&mut self, len: usize, init: Word) -> Result<Word, RtError> {
+        if let Some(flat) = self.alloc_flat_filled(len, init)? {
+            return Ok(flat);
+        }
+        if !init.is_scalar() {
+            self.header_inner(init)?;
+        }
+        let items = vec![init; len];
+        self.alloc_array_inner(&items)
     }
 }
 

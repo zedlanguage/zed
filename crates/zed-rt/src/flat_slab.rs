@@ -46,20 +46,17 @@ pub(crate) const fn bucket_for_cap(cap: u32) -> Option<usize> {
 }
 
 /// Returns the bucket index for an exact freed flat-array byte size.
-#[inline]
+#[inline(always)]
 pub(crate) const fn bucket_for_size(bytes: usize) -> Option<usize> {
-    if bytes <= HEADER_SIZE {
+    let delta = bytes.wrapping_sub(HEADER_SIZE + 8);
+    if (delta & 7) != 0 {
         return None;
     }
-    let payload = bytes - HEADER_SIZE;
-    if !payload.is_multiple_of(8) {
-        return None;
-    }
-    let cap = payload / 8;
-    if cap == 0 || cap > BUCKET_COUNT {
-        None
+    let bucket = delta >> 3;
+    if bucket < BUCKET_COUNT {
+        Some(bucket)
     } else {
-        Some(cap - 1)
+        None
     }
 }
 
@@ -87,7 +84,7 @@ impl FlatSlab {
     /// Pops a recycled block matching `(tag, cap, layout_size)` after budget checks pass.
     /// Every `object_layout` shares `HEADER_ALIGN == 8`, so any 8-byte-multiple block
     /// up to `HEADER_SIZE + FLAT_SLAB_MAX_CAP * 8` bytes recycles safely across tags.
-    #[inline]
+    #[inline(always)]
     pub(crate) fn pop_recycled(
         &mut self,
         tag: ObjTag,
@@ -107,7 +104,18 @@ impl FlatSlab {
 
     /// Attempts to recycle any dead 8-byte-aligned block into its exact-size pool.
     /// Returns `true` if retained in the pool, `false` if the caller must `dealloc`.
-    #[inline]
+    /// Fast-path recycle for `FlatI64`/`FlatF64` blocks given exact `cap` (`1 <= cap <= 64`).
+    #[inline(always)]
+    pub(crate) fn try_recycle_flat_cap(&mut self, ptr: NonNull<RcHeader>, cap: u32) -> bool {
+        let bucket = cap.wrapping_sub(1) as usize;
+        if bucket < BUCKET_COUNT && self.buckets[bucket].len() < BUCKET_POOL_LIMIT {
+            self.buckets[bucket].push_dead(ptr);
+            return true;
+        }
+        false
+    }
+
+    #[inline(always)]
     pub(crate) fn try_recycle(
         &mut self,
         ptr: NonNull<RcHeader>,

@@ -30,26 +30,31 @@ pub const fn canonicalize_f64(value: f64) -> f64 {
 }
 
 /// Encodes one `u8` byte into `out`.
+#[inline(always)]
 pub fn encode_u8(value: u8, out: &mut Vec<u8>) {
     out.push(value);
 }
 
 /// Decodes one `u8` byte from `cursor`.
+#[inline(always)]
 pub fn decode_u8(cursor: &mut BinCursor<'_>) -> Result<u8, BinCodecError> {
     cursor.read_u8("u8")
 }
 
 /// Encodes one `i8` byte into `out`.
+#[inline(always)]
 pub fn encode_i8(value: i8, out: &mut Vec<u8>) {
     out.push(value as u8);
 }
 
 /// Decodes one `i8` byte from `cursor`.
+#[inline(always)]
 pub fn decode_i8(cursor: &mut BinCursor<'_>) -> Result<i8, BinCodecError> {
     Ok(cursor.read_u8("i8")? as i8)
 }
 
 /// Encodes a `u16` in explicit `endian` byte order into `out`.
+#[inline(always)]
 pub fn encode_u16(value: u16, endian: Endian, out: &mut Vec<u8>) {
     let bytes = match endian {
         Endian::Big => value.to_be_bytes(),
@@ -59,9 +64,9 @@ pub fn encode_u16(value: u16, endian: Endian, out: &mut Vec<u8>) {
 }
 
 /// Decodes a `u16` in explicit `endian` byte order from `cursor`.
+#[inline(always)]
 pub fn decode_u16(cursor: &mut BinCursor<'_>, endian: Endian) -> Result<u16, BinCodecError> {
-    let b = cursor.read_exact(2, "u16")?;
-    let arr = [b[0], b[1]];
+    let arr = cursor.read_array::<2>("u16")?;
     Ok(match endian {
         Endian::Big => u16::from_be_bytes(arr),
         Endian::Little => u16::from_le_bytes(arr),
@@ -69,6 +74,7 @@ pub fn decode_u16(cursor: &mut BinCursor<'_>, endian: Endian) -> Result<u16, Bin
 }
 
 /// Encodes an `i16` in explicit `endian` byte order into `out`.
+#[inline(always)]
 pub fn encode_i16(value: i16, endian: Endian, out: &mut Vec<u8>) {
     let bytes = match endian {
         Endian::Big => value.to_be_bytes(),
@@ -78,9 +84,9 @@ pub fn encode_i16(value: i16, endian: Endian, out: &mut Vec<u8>) {
 }
 
 /// Decodes an `i16` in explicit `endian` byte order from `cursor`.
+#[inline(always)]
 pub fn decode_i16(cursor: &mut BinCursor<'_>, endian: Endian) -> Result<i16, BinCodecError> {
-    let b = cursor.read_exact(2, "i16")?;
-    let arr = [b[0], b[1]];
+    let arr = cursor.read_array::<2>("i16")?;
     Ok(match endian {
         Endian::Big => i16::from_be_bytes(arr),
         Endian::Little => i16::from_le_bytes(arr),
@@ -88,6 +94,7 @@ pub fn decode_i16(cursor: &mut BinCursor<'_>, endian: Endian) -> Result<i16, Bin
 }
 
 /// Encodes a `u32` in explicit `endian` byte order into `out`.
+#[inline(always)]
 pub fn encode_u32(value: u32, endian: Endian, out: &mut Vec<u8>) {
     let bytes = match endian {
         Endian::Big => value.to_be_bytes(),
@@ -97,9 +104,9 @@ pub fn encode_u32(value: u32, endian: Endian, out: &mut Vec<u8>) {
 }
 
 /// Decodes a `u32` in explicit `endian` byte order from `cursor`.
+#[inline(always)]
 pub fn decode_u32(cursor: &mut BinCursor<'_>, endian: Endian) -> Result<u32, BinCodecError> {
-    let b = cursor.read_exact(4, "u32")?;
-    let arr = [b[0], b[1], b[2], b[3]];
+    let arr = cursor.read_array::<4>("u32")?;
     Ok(match endian {
         Endian::Big => u32::from_be_bytes(arr),
         Endian::Little => u32::from_le_bytes(arr),
@@ -107,6 +114,7 @@ pub fn decode_u32(cursor: &mut BinCursor<'_>, endian: Endian) -> Result<u32, Bin
 }
 
 /// Encodes an `i32` in explicit `endian` byte order into `out`.
+#[inline(always)]
 pub fn encode_i32(value: i32, endian: Endian, out: &mut Vec<u8>) {
     let bytes = match endian {
         Endian::Big => value.to_be_bytes(),
@@ -116,9 +124,9 @@ pub fn encode_i32(value: i32, endian: Endian, out: &mut Vec<u8>) {
 }
 
 /// Decodes an `i32` in explicit `endian` byte order from `cursor`.
+#[inline(always)]
 pub fn decode_i32(cursor: &mut BinCursor<'_>, endian: Endian) -> Result<i32, BinCodecError> {
-    let b = cursor.read_exact(4, "i32")?;
-    let arr = [b[0], b[1], b[2], b[3]];
+    let arr = cursor.read_array::<4>("i32")?;
     Ok(match endian {
         Endian::Big => i32::from_be_bytes(arr),
         Endian::Little => i32::from_le_bytes(arr),
@@ -126,6 +134,7 @@ pub fn decode_i32(cursor: &mut BinCursor<'_>, endian: Endian) -> Result<i32, Bin
 }
 
 /// Encodes a `u64` in explicit `endian` byte order into `out`.
+#[inline(always)]
 pub fn encode_u64(value: u64, endian: Endian, out: &mut Vec<u8>) {
     let bytes = match endian {
         Endian::Big => value.to_be_bytes(),
@@ -135,9 +144,9 @@ pub fn encode_u64(value: u64, endian: Endian, out: &mut Vec<u8>) {
 }
 
 /// Decodes a `u64` in explicit `endian` byte order from `cursor`.
+#[inline(always)]
 pub fn decode_u64(cursor: &mut BinCursor<'_>, endian: Endian) -> Result<u64, BinCodecError> {
-    let b = cursor.read_exact(8, "u64")?;
-    let arr = [b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]];
+    let arr = cursor.read_array::<8>("u64")?;
     Ok(match endian {
         Endian::Big => u64::from_be_bytes(arr),
         Endian::Little => u64::from_le_bytes(arr),
@@ -145,6 +154,7 @@ pub fn decode_u64(cursor: &mut BinCursor<'_>, endian: Endian) -> Result<u64, Bin
 }
 
 /// Encodes an `i64` in explicit `endian` byte order into `out`.
+#[inline(always)]
 pub fn encode_i64(value: i64, endian: Endian, out: &mut Vec<u8>) {
     let bytes = match endian {
         Endian::Big => value.to_be_bytes(),
@@ -154,9 +164,9 @@ pub fn encode_i64(value: i64, endian: Endian, out: &mut Vec<u8>) {
 }
 
 /// Decodes an `i64` in explicit `endian` byte order from `cursor`.
+#[inline(always)]
 pub fn decode_i64(cursor: &mut BinCursor<'_>, endian: Endian) -> Result<i64, BinCodecError> {
-    let b = cursor.read_exact(8, "i64")?;
-    let arr = [b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]];
+    let arr = cursor.read_array::<8>("i64")?;
     Ok(match endian {
         Endian::Big => i64::from_be_bytes(arr),
         Endian::Little => i64::from_le_bytes(arr),
@@ -164,6 +174,7 @@ pub fn decode_i64(cursor: &mut BinCursor<'_>, endian: Endian) -> Result<i64, Bin
 }
 
 /// Encodes an IEEE-754 `f32` (canonicalizing any NaN to [`CANON_F32_NAN_BITS`]) in `endian` order.
+#[inline(always)]
 pub fn encode_f32(value: f32, endian: Endian, out: &mut Vec<u8>) {
     let bits = canonicalize_f32(value).to_bits();
     encode_u32(bits, endian, out);
@@ -171,9 +182,9 @@ pub fn encode_f32(value: f32, endian: Endian, out: &mut Vec<u8>) {
 
 /// Decodes an IEEE-754 `f32` in `endian` order, canonicalizing any NaN to [`CANON_F32_NAN_BITS`]
 /// while preserving `-0.0` vs `+0.0` bit-identically.
+#[inline(always)]
 pub fn decode_f32(cursor: &mut BinCursor<'_>, endian: Endian) -> Result<f32, BinCodecError> {
-    let b = cursor.read_exact(4, "f32")?;
-    let arr = [b[0], b[1], b[2], b[3]];
+    let arr = cursor.read_array::<4>("f32")?;
     let bits = match endian {
         Endian::Big => u32::from_be_bytes(arr),
         Endian::Little => u32::from_le_bytes(arr),
@@ -205,6 +216,7 @@ pub fn decode_f32_canonical(
 }
 
 /// Encodes an IEEE-754 `f64` (canonicalizing any NaN to [`CANON_NAN_BITS`]) in `endian` order.
+#[inline(always)]
 pub fn encode_f64(value: f64, endian: Endian, out: &mut Vec<u8>) {
     let bits = canonicalize_f64(value).to_bits();
     encode_u64(bits, endian, out);
@@ -212,9 +224,9 @@ pub fn encode_f64(value: f64, endian: Endian, out: &mut Vec<u8>) {
 
 /// Decodes an IEEE-754 `f64` in `endian` order, canonicalizing any NaN to [`CANON_NAN_BITS`]
 /// while preserving `-0.0` vs `+0.0` bit-identically.
+#[inline(always)]
 pub fn decode_f64(cursor: &mut BinCursor<'_>, endian: Endian) -> Result<f64, BinCodecError> {
-    let b = cursor.read_exact(8, "f64")?;
-    let arr = [b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]];
+    let arr = cursor.read_array::<8>("f64")?;
     let bits = match endian {
         Endian::Big => u64::from_be_bytes(arr),
         Endian::Little => u64::from_le_bytes(arr),

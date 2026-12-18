@@ -15,6 +15,10 @@
 
 #![forbid(unsafe_code)]
 
+/// Zero-allocation in-register bilinear contraction executors (`f64`, `f32`, `f16`).
+pub mod exec;
+#[cfg(test)]
+mod exec_tests;
 /// Checked-in `BilinearCert` replay lowering and `FPTaylor` float Strassen verification.
 pub mod lower;
 mod strassen_rec;
@@ -23,6 +27,11 @@ pub mod templates;
 /// Carrier descriptors, lowering policies, decisions, and fail-closed errors.
 pub mod types;
 
+pub use exec::{
+    bilinear_contract_schoolbook_f16_into, bilinear_contract_schoolbook_f64_into,
+    bilinear_gemm_2x2_tiled_f16_into, bilinear_gemm_2x2_tiled_f64_into,
+    strassen_winograd_2x2_f16_into, strassen_winograd_2x2_f32_into, strassen_winograd_2x2_f64_into,
+};
 pub use lower::{
     build_strassen_winograd_entry_dag, verify_and_lower_bilinear, verify_custom_bilinear_cert,
     verify_float_strassen_fptaylor, verify_float_strassen_fptaylor_for_size,

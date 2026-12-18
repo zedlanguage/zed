@@ -12,6 +12,8 @@ mod lower_scan;
 mod lower_scan_bin;
 mod lower_scan_leaf;
 mod lower_scan_loop;
+pub mod project;
+mod project_emit;
 
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, VecDeque};
 
@@ -28,6 +30,10 @@ use zed_zir::{FuncId, ZirError, ZirModule, alpha_hash_module, validate_module};
 use crate::StageLimits;
 
 pub use digest::{compute_combined_plan_digest, compute_spec_digest};
+pub use project::{
+    GrammarFieldProjection, ProjectedFieldLayout, ProjectedGrammarPlan,
+    stage_user_grammar_projected, stage_user_grammar_source_projected,
+};
 
 /// Domain separation tag for staged user-grammar plan BLAKE3 digests.
 pub const DOM_USER_GRAMMAR_PLAN: u8 = 0x7A;
@@ -231,6 +237,17 @@ pub fn stage_user_grammar(
     spec: &UserGrammarSpec,
     limits: StageLimits,
 ) -> Result<StagedGrammarPlan, GrammarMixError> {
+    let report = verify_user_grammar(spec)?;
+    let spec_digest = compute_spec_digest(spec, report.mode);
+    stage_user_grammar_verified(spec, report, spec_digest, limits)
+}
+
+fn stage_user_grammar_verified(
+    spec: &UserGrammarSpec,
+    report: GrammarVerifyReport,
+    spec_digest: Digest,
+    limits: StageLimits,
+) -> Result<StagedGrammarPlan, GrammarMixError> {
     let mut budget = GrammarStageBudget::default();
     let base_work = (spec.rules.len() as u64)
         .saturating_add(spec.exprs.len() as u64)
@@ -245,9 +262,7 @@ pub fn stage_user_grammar(
         .saturating_add(spec.facets.len().saturating_mul(32));
     budget.charge_mem(base_mem, limits)?;
 
-    let report = verify_user_grammar(spec)?;
     let compiled = CompiledUserGrammar::compile_with_report(spec, &report)?;
-    let spec_digest = compute_spec_digest(spec, report.mode);
 
     let (zir_interner, parser_zir, printer_zir, rule_plans) =
         lower::lower_grammar_zir_plans(spec, &report, limits, &mut budget)?;
@@ -313,7 +328,7 @@ pub fn stage_user_grammar_cached(
         return Ok(hit);
     }
     cache.misses = cache.misses.saturating_add(1);
-    let plan = stage_user_grammar(spec, limits)?;
+    let plan = stage_user_grammar_verified(spec, report, spec_digest, limits)?;
     let summary = plan.summary;
     cache.entries.insert(spec_digest, summary.clone());
     Ok(summary)

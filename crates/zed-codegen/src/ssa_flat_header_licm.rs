@@ -9,23 +9,21 @@
 
 #![forbid(unsafe_code)]
 
-use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{InstBuilder, MachMemFlags, Value, types};
 use cranelift_module::Module;
 use zed_hash::{FastHashMap, FastHashSet};
-use zed_rt::{ObjTag, tag};
 use zed_zir::{NodeKind, PrimOp, RegionId, ValueId, ZirModule, ZirType};
 
 use crate::abi_map::{SsaVal, box_to_word};
+use crate::ssa_flat_licm::{FlatLicmScope, HoistedFlatArray};
 use crate::ssa_flat_vec::{FLAT_LEN_OFF, FLAT_TAG_OFF};
 use crate::ssa_lower::FuncLowerCtx;
 use crate::ssa_str_fast::ssa_str_licm::{ThetaStrLicmState, hoist_theta_strs};
 
+#[path = "ssa_flat_header_licm_ext.rs"]
+mod ext;
+
 /// Preheader-hoisted `FlatI64`/`FlatF64` header registers for one array pointer.
-///
-/// `obj_tag` is `ObjTag::FlatI64` (`20`), `ObjTag::FlatF64` (`21`), or `0` when
-/// the value was not a heap-allocated flat vector (so downstream tag checks
-/// safely fall back to the slow path without re-checking `ct == HEAP_PTR`).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct HoistedFlatHeader {
     pub(crate) obj_tag: Value,
@@ -71,6 +69,7 @@ impl HoistedFlatTable {
 pub(crate) struct ThetaLicmState {
     undo: Vec<(Value, Option<HoistedFlatHeader>)>,
     param_bindings: Vec<(usize, HoistedFlatHeader)>,
+    flat_licm_undo: Vec<(ValueId, Option<HoistedFlatArray>)>,
     strs: ThetaStrLicmState,
 }
 
@@ -93,6 +92,13 @@ impl ThetaLicmState {
 
     /// Restores the hoisted table when leaving the `Theta` body.
     pub(crate) fn restore<M: Module>(self, fl: &mut FuncLowerCtx<'_, '_, M>) {
+        if !self.flat_licm_undo.is_empty() {
+            fl.mctx
+                .ext
+                .active_frame_slots
+                .flat_licm
+                .restore(FlatLicmScope::from_saved(self.flat_licm_undo));
+        }
         fl.mctx.ext.hoisted_flat_vecs.restore(self.undo);
         self.strs.restore(fl);
     }
@@ -119,7 +125,7 @@ pub(crate) struct BodyArrayScan {
     pub(crate) local_defs: FastHashSet<ValueId>,
     pub(crate) aliases: FastHashMap<ValueId, ValueId>,
     read_arrs: Vec<ValueId>,
-    len_arrs: FastHashSet<ValueId>,
+    pub(super) len_arrs: FastHashSet<ValueId>,
     mut_arrs: FastHashSet<ValueId>,
     pub(crate) read_strs: Vec<ValueId>,
 }
@@ -233,10 +239,7 @@ pub(crate) fn is_gamma_invariant_carried(zir: &ZirModule, pvid: ValueId, start: 
     let mut stack = vec![start];
     let mut visited: FastHashSet<ValueId> = FastHashSet::default();
     while let Some(v) = stack.pop() {
-        if v == pvid {
-            continue;
-        }
-        if !visited.insert(v) {
+        if v == pvid || !visited.insert(v) {
             continue;
         }
         let Some(def) = zir.values.get(v) else {
@@ -275,14 +278,14 @@ pub(crate) fn is_gamma_invariant_carried(zir: &ZirModule, pvid: ValueId, start: 
     true
 }
 
-fn collect_theta_hoist_candidates(
+fn collect_theta_hoist_candidates_with_scan(
     zir: &ZirModule,
     body: RegionId,
     body_params: &[ValueId],
     inputs: &[ValueId],
-) -> Vec<HoistCandidate> {
+) -> (Vec<HoistCandidate>, BodyArrayScan) {
     let Some(body_reg) = zir.regions.get(body) else {
-        return Vec::new();
+        return (Vec::new(), BodyArrayScan::default());
     };
     let next_carried = body_reg.results.get(1..).unwrap_or(&[]);
     let mut inv_params: FastHashMap<ValueId, (ValueId, usize)> = FastHashMap::default();
@@ -293,28 +296,20 @@ fn collect_theta_hoist_candidates(
             inv_params.insert(pvid, (init_v, k));
         }
     }
-    let BodyArrayScan {
-        local_defs,
-        aliases,
-        read_arrs,
-        len_arrs,
-        mut_arrs,
-        ..
-    } = scan_theta_body_array_uses(zir, body);
-
+    let scan = scan_theta_body_array_uses(zir, body);
     let mut by_pre: FastHashMap<ValueId, usize> = FastHashMap::default();
     let mut out: Vec<HoistCandidate> = Vec::new();
-    for raw in read_arrs {
-        let root = resolve_alias(&aliases, raw);
-        if mut_arrs.contains(&raw) || mut_arrs.contains(&root) {
+    for &raw in &scan.read_arrs {
+        let root = resolve_alias(&scan.aliases, raw);
+        if scan.mut_arrs.contains(&raw) || scan.mut_arrs.contains(&root) {
             continue;
         }
         let (pre_vid, carried_idx) = if let Some(&(init_v, k)) = inv_params.get(&root) {
-            if mut_arrs.contains(&init_v) {
+            if scan.mut_arrs.contains(&init_v) {
                 continue;
             }
             (init_v, Some(k))
-        } else if !local_defs.contains(&root) {
+        } else if !scan.local_defs.contains(&root) {
             (root, None)
         } else {
             continue;
@@ -328,8 +323,9 @@ fn collect_theta_hoist_candidates(
         }) {
             continue;
         }
-        let needs_len =
-            len_arrs.contains(&raw) || len_arrs.contains(&root) || len_arrs.contains(&pre_vid);
+        let needs_len = scan.len_arrs.contains(&raw)
+            || scan.len_arrs.contains(&root)
+            || scan.len_arrs.contains(&pre_vid);
         if let Some(&slot) = by_pre.get(&pre_vid) {
             out[slot].needs_len |= needs_len;
             if let Some(k) = carried_idx
@@ -346,69 +342,22 @@ fn collect_theta_hoist_candidates(
             });
         }
     }
-    out
+    (out, scan)
 }
 
-fn emit_preheader_flat_header<M: Module>(
-    fl: &mut FuncLowerCtx<'_, '_, M>,
-    ct: Value,
-    cp: Value,
-) -> HoistedFlatHeader {
-    let done_blk = fl.builder.create_block();
-    fl.builder.append_block_param(done_blk, types::I64);
-    fl.builder.append_block_param(done_blk, types::I64);
-    let not_flat_blk = fl.builder.create_block();
-    fl.builder.set_cold_block(not_flat_blk);
-    let load_len_blk = fl.builder.create_block();
-
-    let check_tag_blk = fl.builder.create_block();
-    let is_heap = fl
-        .builder
-        .ins()
-        .icmp_imm_s(IntCC::Equal, ct, tag::HEAP_PTR as i64);
-    fl.builder
-        .ins()
-        .brif(is_heap, check_tag_blk, &[], not_flat_blk, &[]);
-    fl.builder.switch_to_block(check_tag_blk);
-    fl.builder.seal_block(check_tag_blk);
-    let mf = MachMemFlags::trusted();
-    let obj_tag = fl.builder.ins().uload8(types::I64, mf, cp, FLAT_TAG_OFF);
-    let delta = fl
-        .builder
-        .ins()
-        .iadd_imm_s(obj_tag, -(ObjTag::FlatI64 as i64));
-    let is_flat = fl
-        .builder
-        .ins()
-        .icmp_imm_u(IntCC::UnsignedLessThanOrEqual, delta, 1);
-    fl.builder
-        .ins()
-        .brif(is_flat, load_len_blk, &[], not_flat_blk, &[]);
-
-    fl.builder.switch_to_block(load_len_blk);
-    fl.builder.seal_block(load_len_blk);
-    let len = fl.builder.ins().uload32(mf, cp, FLAT_LEN_OFF);
-    fl.builder
-        .ins()
-        .jump(done_blk, &[obj_tag.into(), len.into()]);
-
-    fl.builder.switch_to_block(not_flat_blk);
-    fl.builder.seal_block(not_flat_blk);
-    let zero = fl.builder.ins().iconst(types::I64, 0);
-    fl.builder.ins().jump(done_blk, &[zero.into(), zero.into()]);
-
-    fl.builder.switch_to_block(done_blk);
-    fl.builder.seal_block(done_blk);
-    let params = fl.builder.block_params(done_blk);
-    HoistedFlatHeader {
-        obj_tag: params[0],
-        len: params[1],
-    }
+#[cfg(test)]
+fn collect_theta_hoist_candidates(
+    zir: &ZirModule,
+    body: RegionId,
+    body_params: &[ValueId],
+    inputs: &[ValueId],
+) -> Vec<HoistCandidate> {
+    collect_theta_hoist_candidates_with_scan(zir, body, body_params, inputs).0
 }
 
 /// Emits preheader `FlatI64`/`FlatF64` header loads for all loop-invariant arrays
-/// read inside `Theta` `body` and registers them in `fl.mctx.ext.hoisted_flat_vecs`.
-/// Also hoists loop-invariant `Utf8String` byte views into `hoisted_strs` (`Wave O25`).
+/// read inside `Theta` `body` and registers them in `fl.mctx.ext.hoisted_flat_vecs`
+/// and `flat_licm`. Also hoists loop-invariant `Utf8String` byte views.
 pub(crate) fn hoist_theta_flat_headers<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
     body: RegionId,
@@ -419,12 +368,15 @@ pub(crate) fn hoist_theta_flat_headers<M: Module>(
     let mut state = ThetaLicmState {
         undo: Vec::new(),
         param_bindings: Vec::new(),
+        flat_licm_undo: Vec::new(),
         strs: ThetaStrLicmState::default(),
     };
-    if !fl.mctx.opt.enabled {
+    if !fl.mctx.opt.enabled || fl.mctx.ct_rc_scopes.is_cryptosafe_switch(body) {
         return state;
     }
-    let cands = collect_theta_hoist_candidates(fl.mctx.zir, body, body_params, inputs);
+    let (cands, scan) =
+        collect_theta_hoist_candidates_with_scan(fl.mctx.zir, body, body_params, inputs);
+    let get_tags = ext::collect_read_get_tags(fl.mctx.zir, fl.mctx.opt, body, &scan.aliases);
     for cand in cands {
         if !cand.needs_len
             && cand.carried_indices.is_empty()
@@ -446,15 +398,28 @@ pub(crate) fn hoist_theta_flat_headers<M: Module>(
         let hdr = if let Some(existing) = fl.mctx.ext.hoisted_flat_vecs.get(cp) {
             existing
         } else {
-            let h = emit_preheader_flat_header(fl, ct, cp);
+            let h = ext::emit_preheader_flat_header(fl, ct, cp);
             let prev = fl.mctx.ext.hoisted_flat_vecs.insert(cp, h);
             state.undo.push((cp, prev));
             h
         };
-        for k in cand.carried_indices {
+        for &k in &cand.carried_indices {
             state.param_bindings.push((k, hdr));
+            if let Some(&pv) = body_params.get(k)
+                && let Some((want_tag, vids)) = get_tags.get(&pv)
+            {
+                ext::bind_flat_licm_from_header(
+                    fl,
+                    cp,
+                    hdr,
+                    *want_tag,
+                    vids,
+                    &mut state.flat_licm_undo,
+                );
+            }
         }
     }
+    ext::bind_mut_invariant_len_headers(fl, body_params, &scan, &mut state.param_bindings);
     state.strs = hoist_theta_strs(fl, body, body_params, inputs, init_vals);
     state
 }
@@ -494,3 +459,7 @@ pub(crate) fn flat_len_val<M: Module>(
 #[cfg(test)]
 #[path = "ssa_flat_header_licm_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "ssa_flat_header_licm_p4e_tests.rs"]
+mod ssa_flat_header_licm_p4e_tests;

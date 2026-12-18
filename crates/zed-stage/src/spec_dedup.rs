@@ -19,6 +19,7 @@ mod fold;
 mod fold_driver;
 mod fold_else;
 mod fold_ops;
+mod fold_proj;
 mod fold_regions;
 mod hash;
 mod hash_plan;

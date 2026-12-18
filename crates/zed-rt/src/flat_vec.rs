@@ -130,16 +130,17 @@ pub const fn canon_f64_bits(bits: u64) -> u64 {
     }
 }
 
-/// Borrowed metadata of a live flat array: `(kind, header ptr, len, cap)`.
+/// Borrowed metadata of a live flat array: `(kind, header ptr, len, cap, unique)`.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct FlatView {
     pub(crate) kind: FlatKind,
     pub(crate) ptr: NonNull<RcHeader>,
     pub(crate) len: usize,
     pub(crate) cap: usize,
+    pub(crate) unique: bool,
 }
 
-/// Capacity after one amortized `2x` growth step from `len` (at least `4`, at least `len + 1`).
+/// Capacity after one amortized `2x` growth step (`>= 4`, `>= len + 1`).
 pub(crate) const fn grown_cap(len: usize) -> usize {
     let doubled = len.saturating_mul(2);
     let at_least = if doubled > len { doubled } else { len + 1 };
@@ -166,6 +167,24 @@ impl RtHeap {
         })?;
         Self::flat_write_bits_at(ptr, 0, bits);
         Ok(ptr)
+    }
+
+    /// Writes one `u64` element `bits` at `idx` of an exclusively owned flat allocation.
+    #[inline(always)]
+    pub(crate) fn flat_write_one_raw(ptr: NonNull<RcHeader>, idx: usize, bits: u64) {
+        #[expect(
+            unsafe_code,
+            reason = "writing one trailing u64 flat payload slot of an exclusively owned allocation"
+        )]
+        // SAFETY: Caller owns `ptr` exclusively (`rc == 1` or fresh) with `idx < cap`.
+        unsafe {
+            ptr.as_ptr()
+                .cast::<u8>()
+                .add(FLAT_PAYLOAD_OFFSET)
+                .cast::<u64>()
+                .add(idx)
+                .write(bits);
+        }
     }
 
     /// Copies `bits` into slots `start..start + bits.len()` of a flat allocation.
@@ -203,8 +222,17 @@ impl RtHeap {
     }
 
     /// Resolves `word` into a [`FlatView`], or [`RtError::TagMismatch`] if not flat.
+    #[inline(always)]
     pub(crate) fn flat_view(&self, word: Word) -> Result<FlatView, RtError> {
-        let (ptr, hdr) = self.live_ptr_and_header(word)?;
+        let ptr = Self::ptr_of(word)?;
+        let raw = Self::rc_load_raw(ptr);
+        crate::heap_atomic::check_rc_live(raw, "header accessed after refcount reached zero")?;
+        #[expect(
+            unsafe_code,
+            reason = "reading live FlatVec header under exclusive &RtHeap"
+        )]
+        // SAFETY: `ptr` was produced by `RtHeap::alloc_raw` and `raw` was verified live.
+        let hdr = unsafe { ptr.as_ref() };
         let Some(kind) = FlatKind::of_tag(hdr.tag) else {
             return Err(RtError::TagMismatch {
                 expected: ObjTag::FlatI64,
@@ -216,6 +244,7 @@ impl RtHeap {
             ptr,
             len: hdr.len as usize,
             cap: hdr.cap as usize,
+            unique: raw == 1,
         })
     }
 
@@ -246,24 +275,6 @@ impl RtHeap {
                 .add(FLAT_PAYLOAD_OFFSET)
                 .cast::<u64>();
             std::slice::from_raw_parts(base, len)
-        }
-    }
-
-    /// Mutably borrows the initialized `u64` element bits of a uniquely owned flat array.
-    pub(crate) fn flat_bits_mut_raw(&mut self, ptr: NonNull<RcHeader>, len: usize) -> &mut [u64] {
-        #[expect(
-            unsafe_code,
-            reason = "mutably borrowing initialized trailing u64 flat payload under &mut self"
-        )]
-        // SAFETY: `&mut self` plus caller-verified `rc == 1` grants exclusive access to the
-        // `len` initialized u64 slots at 8-aligned offset 24.
-        unsafe {
-            let base = ptr
-                .as_ptr()
-                .cast::<u8>()
-                .add(FLAT_PAYLOAD_OFFSET)
-                .cast::<u64>();
-            std::slice::from_raw_parts_mut(base, len)
         }
     }
 
@@ -328,11 +339,6 @@ impl RtHeap {
         Ok(v)
     }
 
-    /// Returns the logical element count of a live flat array.
-    pub(crate) fn flat_len_inner(&self, word: Word) -> Result<u64, RtError> {
-        Ok(self.flat_view(word)?.len as u64)
-    }
-
     /// Reads element `idx` of a live flat array as an (unretained, scalar) [`Word`].
     pub(crate) fn flat_get_inner(&self, word: Word, idx: u64) -> Result<Word, RtError> {
         let v = self.flat_view(word)?;
@@ -393,18 +399,64 @@ impl RtHeap {
         Ok(Some(Self::word_from_ptr(ptr)))
     }
 
+    fn flat_alloc_hdr(
+        &mut self,
+        tag: ObjTag,
+        len: usize,
+        cap: usize,
+    ) -> Result<NonNull<RcHeader>, RtError> {
+        let len_u32 = len_to_u32(len)?;
+        let cap_u32 = len_to_u32(cap.max(len))?;
+        self.alloc_raw(RcHeader {
+            refcount: AtomicU64::new(1),
+            tag,
+            aux: 0,
+            flags: 0,
+            len: len_u32,
+            cap: cap_u32,
+            reserved: 0,
+        })
+    }
+
     /// Allocates a [`ObjTag::FlatI64`] holding `items` with capacity `max(cap, items.len())`.
     pub fn alloc_flat_i64(&mut self, items: &[i64], cap: usize) -> Result<Word, RtError> {
-        let bits: Vec<u64> = items.iter().map(|&x| x.cast_unsigned()).collect();
-        let ptr = self.flat_alloc_bits(FlatKind::I64, &bits, cap)?;
+        let ptr = self.flat_alloc_hdr(ObjTag::FlatI64, items.len(), cap)?;
+        if !items.is_empty() {
+            #[expect(unsafe_code, reason = "copying i64 slice into fresh FlatI64 payload")]
+            // SAFETY: `i64`/`u64` share layout; `ptr` has `cap >= items.len()` slots at +24.
+            unsafe {
+                let dst = ptr
+                    .as_ptr()
+                    .cast::<u8>()
+                    .add(FLAT_PAYLOAD_OFFSET)
+                    .cast::<i64>();
+                std::ptr::copy_nonoverlapping(items.as_ptr(), dst, items.len());
+            }
+        }
         Ok(Self::word_from_ptr(ptr))
     }
 
     /// Allocates a [`ObjTag::FlatF64`] holding `items` (NaNs canonicalized) with capacity
     /// `max(cap, items.len())`.
     pub fn alloc_flat_f64(&mut self, items: &[f64], cap: usize) -> Result<Word, RtError> {
-        let bits: Vec<u64> = items.iter().map(|&x| canon_f64_bits(x.to_bits())).collect();
-        let ptr = self.flat_alloc_bits(FlatKind::F64, &bits, cap)?;
+        let ptr = self.flat_alloc_hdr(ObjTag::FlatF64, items.len(), cap)?;
+        if !items.is_empty() {
+            #[expect(
+                unsafe_code,
+                reason = "writing canonicalized f64 bits into fresh FlatF64"
+            )]
+            // SAFETY: `ptr` has `cap >= items.len()` u64 slots at 8-aligned offset 24.
+            unsafe {
+                let dst = ptr
+                    .as_ptr()
+                    .cast::<u8>()
+                    .add(FLAT_PAYLOAD_OFFSET)
+                    .cast::<u64>();
+                for (i, &x) in items.iter().enumerate() {
+                    dst.add(i).write(canon_f64_bits(x.to_bits()));
+                }
+            }
+        }
         Ok(Self::word_from_ptr(ptr))
     }
 
@@ -443,50 +495,5 @@ impl RtHeap {
                 base.add(i).write(bits);
             }
         }
-    }
-
-    /// Clamps a speculative preallocation capacity `requested` to `MAX_PREALLOC_CAP` and at most
-    /// half of the remaining heap memory budget so adversarial huge trip counts never trigger
-    /// false OOM on loop entry.
-    #[must_use]
-    pub(crate) fn clamped_prealloc_cap(&self, elem_bytes: usize, requested: usize) -> usize {
-        if requested == 0 {
-            return 0;
-        }
-        let mut cap = requested.min(MAX_PREALLOC_CAP);
-        if let Some(rem) = self.remaining_budget() {
-            let Some(usable) = rem.checked_sub(HEADER_SIZE) else {
-                return 0;
-            };
-            let denom = elem_bytes.saturating_mul(2).max(1);
-            cap = cap.min(usable / denom);
-        }
-        cap
-    }
-
-    /// Allocates an empty (`len = 0`) array of `kind` (`0` = `FlatI64`, `1` = `FlatF64`,
-    /// `2` = boxed `Array`) with budget-clamped capacity `cap` for loop-builder preallocation.
-    pub(crate) fn alloc_array_with_capacity_inner(
-        &mut self,
-        kind: u8,
-        requested_cap: usize,
-    ) -> Result<Word, RtError> {
-        let (tag, elem_bytes) = match kind {
-            ARRAY_PREALLOC_FLAT_I64 => (ObjTag::FlatI64, std::mem::size_of::<u64>()),
-            ARRAY_PREALLOC_FLAT_F64 => (ObjTag::FlatF64, std::mem::size_of::<u64>()),
-            _ => (ObjTag::Array, std::mem::size_of::<Word>()),
-        };
-        let cap = self.clamped_prealloc_cap(elem_bytes, requested_cap);
-        let cap_u32 = len_to_u32(cap)?;
-        let ptr = self.alloc_raw(RcHeader {
-            refcount: AtomicU64::new(1),
-            tag,
-            aux: 0,
-            flags: 0,
-            len: 0,
-            cap: cap_u32,
-            reserved: 0,
-        })?;
-        Ok(Self::word_from_ptr(ptr))
     }
 }

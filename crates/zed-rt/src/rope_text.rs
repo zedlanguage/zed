@@ -7,6 +7,7 @@ use crate::ObjTag;
 use crate::heap::{RtError, RtHeap};
 use crate::pvec::PVEC_BRANCH;
 use crate::rope_balance::MAX_ROPE_LEAF_BYTES;
+use crate::rope_ops::is_ascii_swar;
 use crate::word::{SMALL_INLINE_CAP, Word};
 
 enum RopeStrRef {
@@ -291,14 +292,22 @@ impl RtHeap {
 
     /// Returns the Unicode lowercase mapping of a UTF-8 rope in `O(N)` time.
     pub(crate) fn rope_lower_inner(&mut self, word: Word) -> Result<Word, RtError> {
-        let text = self.rope_to_string_inner(word)?;
+        let mut text = self.rope_to_string_inner(word)?;
+        if is_ascii_swar(text.as_bytes()) {
+            text.make_ascii_lowercase();
+            return self.alloc_rope_str(&text);
+        }
         let lowered = text.to_lowercase();
         self.alloc_rope_str(&lowered)
     }
 
     /// Returns the Unicode uppercase mapping of a UTF-8 rope in `O(N)` time.
     pub(crate) fn rope_upper_inner(&mut self, word: Word) -> Result<Word, RtError> {
-        let text = self.rope_to_string_inner(word)?;
+        let mut text = self.rope_to_string_inner(word)?;
+        if is_ascii_swar(text.as_bytes()) {
+            text.make_ascii_uppercase();
+            return self.alloc_rope_str(&text);
+        }
         let uppered = text.to_uppercase();
         self.alloc_rope_str(&uppered)
     }
@@ -306,7 +315,12 @@ impl RtHeap {
     /// Trims leading and trailing Unicode whitespace from a UTF-8 rope in `O(N)`.
     pub(crate) fn rope_trim_inner(&mut self, word: Word) -> Result<Word, RtError> {
         let text = self.rope_to_string_inner(word)?;
-        self.alloc_rope_str(text.trim())
+        let trimmed = text.trim();
+        if trimmed.len() == text.len() {
+            self.retain_live(word);
+            return Ok(word);
+        }
+        self.alloc_rope_str(trimmed)
     }
 }
 
@@ -314,133 +328,133 @@ impl RtHeap {
 mod tests {
     use super::*;
 
+    fn rs(h: &RtHeap, w: Word) -> String {
+        h.rope_to_string_inner(w).unwrap_or_default()
+    }
+
     #[test]
     fn rope_text_ops_cover_unicode_empty_sep_streaming_oom_and_type_errors() {
-        let mut heap = RtHeap::new();
+        let mut h = RtHeap::new();
         let bad = Word::int(7);
-        for res in [
-            heap.rope_codepoints_inner(bad),
-            heap.rope_lower_inner(bad),
-            heap.rope_upper_inner(bad),
-            heap.rope_trim_inner(bad),
-            heap.rope_split_inner(bad, bad),
-        ] {
-            assert!(res.is_err());
-        }
-        let s = heap.alloc_rope_str("  a,é,🚀  ").unwrap_or(bad);
-        let sep = heap.alloc_rope_str(",").unwrap_or(bad);
-        let empty = heap.alloc_rope_str("").unwrap_or(bad);
-        assert!(heap.rope_split_inner(s, bad).is_err());
-
-        let cps = heap.rope_codepoints_inner(s).unwrap_or(bad);
-        let cp_items = heap.pvec_to_vec_inner(cps).unwrap_or_default();
-        assert_eq!(cp_items.len(), 9);
-        assert_eq!(cp_items[6], Word::int(i64::from('🚀' as u32)));
-        let _ = heap.dec_rc_inner(cps);
-
-        let trimmed = heap.rope_trim_inner(s).unwrap_or(bad);
-        assert_eq!(heap.rope_to_string_inner(trimmed), Ok("a,é,🚀".to_owned()));
-        let parts = heap.rope_split_inner(trimmed, sep).unwrap_or(bad);
-        let part_items = heap.pvec_to_vec_inner(parts).unwrap_or_default();
-        assert_eq!(part_items.len(), 3);
-        assert_eq!(heap.rope_to_string_inner(part_items[1]), Ok("é".to_owned()));
-        let _ = heap.dec_rc_inner(parts);
-
-        let chars = heap.rope_split_inner(trimmed, empty).unwrap_or(bad);
-        let char_items = heap.pvec_to_vec_inner(chars).unwrap_or_default();
-        assert_eq!(char_items.len(), 5);
+        assert!(h.rope_codepoints_inner(bad).is_err() && h.rope_lower_inner(bad).is_err());
+        assert!(h.rope_upper_inner(bad).is_err() && h.rope_trim_inner(bad).is_err());
+        assert!(h.rope_split_inner(bad, bad).is_err());
+        let s = h.alloc_rope_str("  a,é,🚀  ").unwrap_or(bad);
+        let sep = h.alloc_rope_str(",").unwrap_or(bad);
+        let empty = h.alloc_rope_str("").unwrap_or(bad);
+        assert!(h.rope_split_inner(s, bad).is_err());
+        let cps = h.rope_codepoints_inner(s).unwrap_or(bad);
+        let cp_items = h.pvec_to_vec_inner(cps).unwrap_or_default();
         assert_eq!(
-            heap.rope_to_string_inner(char_items[4]),
-            Ok("🚀".to_owned())
+            (cp_items.len(), cp_items[6]),
+            (9, Word::int(i64::from('🚀' as u32)))
         );
-        let chars_empty = heap.rope_split_inner(empty, empty).unwrap_or(bad);
-        assert_eq!(heap.pvec_to_vec_inner(chars_empty), Ok(Vec::new()));
-
-        let mixed = heap.alloc_rope_str("HeLLo Äß").unwrap_or(bad);
-        let lo = heap.rope_lower_inner(mixed).unwrap_or(bad);
-        let up = heap.rope_upper_inner(mixed).unwrap_or(bad);
-        assert_eq!(heap.rope_to_string_inner(lo), Ok("hello äß".to_owned()));
-        assert_eq!(heap.rope_to_string_inner(up), Ok("HELLO ÄSS".to_owned()));
-        for w in [chars, trimmed, chars_empty, s, sep, empty, mixed, lo, up] {
-            let _ = heap.dec_rc_inner(w);
+        let _ = h.dec_rc_inner(cps);
+        let trimmed = h.rope_trim_inner(s).unwrap_or(bad);
+        let trimmed_noop = h.rope_trim_inner(trimmed).unwrap_or(bad);
+        assert_eq!(trimmed_noop, trimmed);
+        let uni = h.alloc_rope_str("0123456789ABCDEFÉ").unwrap_or(bad);
+        let ulo = h.rope_lower_inner(uni).unwrap_or(bad);
+        let uup = h.rope_upper_inner(ulo).unwrap_or(bad);
+        assert_eq!(rs(&h, uup), "0123456789ABCDEFÉ");
+        assert_eq!(rs(&h, trimmed), "a,é,🚀");
+        for w in [trimmed_noop, uup, ulo, uni] {
+            let _ = h.dec_rc_inner(w);
         }
-
-        // Streaming > 2 chunks (70 segs) + OOM mid-chunk/tail unwind with 0 leaks.
-        let src_str = (0..70)
+        let parts = h.rope_split_inner(trimmed, sep).unwrap_or(bad);
+        let part_items = h.pvec_to_vec_inner(parts).unwrap_or_default();
+        assert_eq!(
+            (part_items.len(), rs(&h, part_items[1])),
+            (3, "é".to_owned())
+        );
+        let _ = h.dec_rc_inner(parts);
+        let chars = h.rope_split_inner(trimmed, empty).unwrap_or(bad);
+        let char_items = h.pvec_to_vec_inner(chars).unwrap_or_default();
+        assert_eq!(
+            (char_items.len(), rs(&h, char_items[4])),
+            (5, "🚀".to_owned())
+        );
+        let chars_empty = h.rope_split_inner(empty, empty).unwrap_or(bad);
+        assert_eq!(h.pvec_to_vec_inner(chars_empty), Ok(Vec::new()));
+        let mixed = h.alloc_rope_str("HeLLo Äß").unwrap_or(bad);
+        let lo = h.rope_lower_inner(mixed).unwrap_or(bad);
+        let up = h.rope_upper_inner(mixed).unwrap_or(bad);
+        assert_eq!(
+            (rs(&h, lo), rs(&h, up)),
+            ("hello äß".into(), "HELLO ÄSS".into())
+        );
+        for w in [chars, trimmed, chars_empty, s, sep, empty, mixed, lo, up] {
+            let _ = h.dec_rc_inner(w);
+        }
+        let src = (0..70)
             .map(|i| format!("s{i:02}"))
             .collect::<Vec<_>>()
             .join("&&&");
-        let hs = heap.alloc_rope_str(&src_str).unwrap_or(bad);
-        let hsep = heap.alloc_rope_str("&&&").unwrap_or(bad);
-        let hrep = heap.alloc_rope_str("&&").unwrap_or(bad);
-        let hp = heap.rope_split_inner(hs, hsep).unwrap_or(bad);
-        let hj = heap.rope_join_inner(hp, hrep).unwrap_or(bad);
-        assert_eq!(heap.pvec_len_inner(hp), Ok(70));
+        let hs = h.alloc_rope_str(&src).unwrap_or(bad);
+        let hsep = h.alloc_rope_str("&&&").unwrap_or(bad);
+        let hrep = h.alloc_rope_str("&&").unwrap_or(bad);
+        let hp = h.rope_split_inner(hs, hsep).unwrap_or(bad);
+        let hj = h.rope_join_inner(hp, hrep).unwrap_or(bad);
         assert_eq!(
-            heap.rope_to_string_inner(hj),
-            Ok(src_str.replace("&&&", "&&"))
+            (h.pvec_len_inner(hp), rs(&h, hj)),
+            (Ok(70), src.replace("&&&", "&&"))
         );
         for w in [hs, hsep, hrep, hp, hj] {
-            let _ = heap.dec_rc_inner(w);
+            let _ = h.dec_rc_inner(w);
         }
-        for limit in [256u64, 512, 768, 1024, 1280, 1536, 1792, 2048] {
-            let mut tight = RtHeap::with_memory_limit(limit);
-            let long_csv = vec!["0123456789abcdef"; 40].join(",");
-            if let Ok(ts) = tight.alloc_rope_str(&long_csv) {
-                let tc = tight.alloc_rope_str(",").unwrap_or(bad);
-                let te = tight.alloc_rope_str("").unwrap_or(bad);
-                if let Ok(p) = tight.rope_split_inner(ts, tc) {
-                    let _ = tight.dec_rc_inner(p);
-                }
-                if let Ok(p) = tight.rope_split_inner(ts, te) {
-                    let _ = tight.dec_rc_inner(p);
-                }
-                let _ = tight.dec_rc_inner(ts);
-            }
-            assert_eq!(tight.live_objects(), 0);
-        }
+        let long_csv = vec!["0123456789abcdef"; 40].join(",");
         let tiny_csv = vec!["a"; 40].join(",");
-        for limit in [128u64, 384, 600, 900, 1150] {
-            let mut tight = RtHeap::with_memory_limit(limit);
-            if let Ok(ts) = tight.alloc_rope_str(&tiny_csv) {
-                let tc = tight.alloc_rope_str(",").unwrap_or(bad);
-                if let Ok(p) = tight.rope_split_inner(ts, tc) {
-                    let _ = tight.dec_rc_inner(p);
+        for (csv, limits, with_empty) in [
+            (
+                &long_csv,
+                &[256u64, 512, 768, 1024, 1280, 1536, 1792, 2048][..],
+                true,
+            ),
+            (&tiny_csv, &[128u64, 384, 600, 900, 1150][..], false),
+        ] {
+            for &limit in limits {
+                let mut tight = RtHeap::with_memory_limit(limit);
+                if let Ok(ts) = tight.alloc_rope_str(csv) {
+                    let tc = tight.alloc_rope_str(",").unwrap_or(bad);
+                    let te = tight.alloc_rope_str("").unwrap_or(bad);
+                    if let Ok(p) = tight.rope_split_inner(ts, tc) {
+                        let _ = tight.dec_rc_inner(p);
+                    }
+                    if with_empty && let Ok(p) = tight.rope_split_inner(ts, te) {
+                        let _ = tight.dec_rc_inner(p);
+                    }
+                    let _ = tight.dec_rc_inner(ts);
                 }
-                let _ = tight.dec_rc_inner(ts);
+                assert_eq!(tight.live_objects(), 0);
             }
-            assert_eq!(tight.live_objects(), 0);
         }
-        assert_eq!(heap.live_objects(), 0);
+        assert_eq!(h.live_objects(), 0);
     }
 
     #[test]
     fn rope_join_covers_empty_single_small_leaf_multi_leaf_utf8_and_errors() {
-        let mut heap = RtHeap::new();
+        let mut h = RtHeap::new();
         let bad = Word::int(9);
-        let empty_arr = heap.alloc_pvec_inner(&[]).unwrap_or(bad);
-        let sep = heap.alloc_rope_str(", ").unwrap_or(bad);
-        let empty_sep = heap.alloc_rope_str("").unwrap_or(bad);
-        let s1 = heap.alloc_rope_str("a").unwrap_or(bad);
-        let s2 = heap.alloc_rope_str("é🚀").unwrap_or(bad);
-        let long_el = heap.alloc_rope_str("0123456789abcdef_long").unwrap_or(bad);
-        assert!(heap.rope_join_inner(bad, sep).is_err());
-        assert!(heap.rope_join_inner(empty_arr, bad).is_err());
-        let j0 = heap.rope_join_inner(empty_arr, sep).unwrap_or(bad);
-        assert!(j0.is_small_str() && heap.rope_to_string_inner(j0) == Ok(String::new()));
-        let one_h = heap.alloc_pvec_inner(&[long_el]).unwrap_or(bad);
-        let j1h = heap.rope_join_inner(one_h, sep).unwrap_or(bad);
-        assert_eq!(
-            heap.rope_to_string_inner(j1h),
-            Ok("0123456789abcdef_long".to_owned())
+        let empty_arr = h.alloc_pvec_inner(&[]).unwrap_or(bad);
+        let sep = h.alloc_rope_str(", ").unwrap_or(bad);
+        let empty_sep = h.alloc_rope_str("").unwrap_or(bad);
+        let s1 = h.alloc_rope_str("a").unwrap_or(bad);
+        let s2 = h.alloc_rope_str("é🚀").unwrap_or(bad);
+        let long_el = h.alloc_rope_str("0123456789abcdef_long").unwrap_or(bad);
+        assert!(h.rope_join_inner(bad, sep).is_err() && h.rope_join_inner(empty_arr, bad).is_err());
+        let j0 = h.rope_join_inner(empty_arr, sep).unwrap_or(bad);
+        assert!(j0.is_small_str() && rs(&h, j0).is_empty());
+        let one_h = h.alloc_pvec_inner(&[long_el]).unwrap_or(bad);
+        let j1h = h.rope_join_inner(one_h, sep).unwrap_or(bad);
+        assert_eq!(rs(&h, j1h), "0123456789abcdef_long");
+        let bad_one = h.alloc_pvec_inner(&[bad]).unwrap_or(bad);
+        let bad_two = h.alloc_pvec_inner(&[s1, bad]).unwrap_or(bad);
+        assert!(
+            h.rope_join_inner(bad_one, sep).is_err() && h.rope_join_inner(bad_two, sep).is_err()
         );
-        let bad_one = heap.alloc_pvec_inner(&[bad]).unwrap_or(bad);
-        let bad_two = heap.alloc_pvec_inner(&[s1, bad]).unwrap_or(bad);
-        assert!(heap.rope_join_inner(bad_one, sep).is_err());
-        assert!(heap.rope_join_inner(bad_two, sep).is_err());
-        let two_s = heap.alloc_pvec_inner(&[s1, s2]).unwrap_or(bad);
-        let j_in = heap.rope_join_inner(two_s, sep).unwrap_or(bad);
-        assert!(j_in.is_small_str() && heap.rope_to_string_inner(j_in) == Ok("a, é🚀".to_owned()));
+        let two_s = h.alloc_pvec_inner(&[s1, s2]).unwrap_or(bad);
+        let j_in = h.rope_join_inner(two_s, sep).unwrap_or(bad);
+        assert!(j_in.is_small_str() && rs(&h, j_in) == "a, é🚀");
         let mut tj = RtHeap::with_memory_limit(1400);
         if let (Ok(ts1), Ok(ts2)) = (tj.alloc_rope_str(&"x".repeat(600)), tj.alloc_rope_str(","))
             && let Ok(ta) = tj.alloc_pvec_inner(&[ts1, ts1])
@@ -449,50 +463,33 @@ mod tests {
             let _ = tj.dec_rc_inner(ta);
             let _ = tj.dec_rc_inner(ts1);
         }
-        let j_in0 = heap.rope_join_inner(two_s, empty_sep).unwrap_or(bad);
-        assert_eq!(heap.rope_to_string_inner(j_in0), Ok("aé🚀".to_owned()));
-
-        let two_h = heap.alloc_pvec_inner(&[long_el, s2]).unwrap_or(bad);
-        let j_leaf = heap.rope_join_inner(two_h, sep).unwrap_or(bad);
-        assert_eq!(
-            heap.rope_to_string_inner(j_leaf),
-            Ok("0123456789abcdef_long, é🚀".to_owned())
-        );
-        let j_leaf0 = heap.rope_join_inner(two_h, empty_sep).unwrap_or(bad);
-        assert_eq!(
-            heap.rope_to_string_inner(j_leaf0),
-            Ok("0123456789abcdef_longé🚀".to_owned())
-        );
-
-        // > MAX_ROPE_LEAF_BYTES (> 1024 B) multi-leaf join path.
+        let j_in0 = h.rope_join_inner(two_s, empty_sep).unwrap_or(bad);
+        assert_eq!(rs(&h, j_in0), "aé🚀");
+        let two_h = h.alloc_pvec_inner(&[long_el, s2]).unwrap_or(bad);
+        let j_leaf = h.rope_join_inner(two_h, sep).unwrap_or(bad);
+        let j_leaf0 = h.rope_join_inner(two_h, empty_sep).unwrap_or(bad);
+        assert_eq!(rs(&h, j_leaf), "0123456789abcdef_long, é🚀");
+        assert_eq!(rs(&h, j_leaf0), "0123456789abcdef_longé🚀");
         let big_str = vec!["abcdefghij"; 140].join(",");
-        let big = heap.alloc_rope_str(&big_str).unwrap_or(bad);
-        let comma = heap.alloc_rope_str(",").unwrap_or(bad);
-        let bp = heap.rope_split_inner(big, comma).unwrap_or(bad);
-        let bj = heap.rope_join_inner(bp, sep).unwrap_or(bad);
-        assert_eq!(
-            heap.rope_to_string_inner(bj),
-            Ok(big_str.replace(',', ", "))
-        );
-
-        let pam = heap.alloc_pam_seq_inner(&[s1, s2, long_el]).unwrap_or(bad);
-        let j_pam = heap.rope_join_inner(pam, sep).unwrap_or(bad);
-        assert_eq!(
-            heap.rope_to_string_inner(j_pam),
-            Ok("a, é🚀, 0123456789abcdef_long".to_owned())
-        );
-        let arr = heap.alloc_array_inner(&[s1, s2]).unwrap_or(bad);
-        let j_arr = heap.rope_join_inner(arr, sep).unwrap_or(bad);
-        assert_eq!(heap.rope_to_string_inner(j_arr), Ok("a, é🚀".to_owned()));
-        let flat = heap.alloc_flat_i64(&[1, 2], 2).unwrap_or(bad);
-        assert!(heap.rope_join_inner(flat, sep).is_err());
-
+        let big = h.alloc_rope_str(&big_str).unwrap_or(bad);
+        let comma = h.alloc_rope_str(",").unwrap_or(bad);
+        let bp = h.rope_split_inner(big, comma).unwrap_or(bad);
+        let bj = h.rope_join_inner(bp, sep).unwrap_or(bad);
+        assert_eq!(rs(&h, bj), big_str.replace(',', ", "));
+        let pam = h.alloc_pam_seq_inner(&[s1, s2, long_el]).unwrap_or(bad);
+        let j_pam = h.rope_join_inner(pam, sep).unwrap_or(bad);
+        assert_eq!(rs(&h, j_pam), "a, é🚀, 0123456789abcdef_long");
+        let arr = h.alloc_array_inner(&[s1, s2]).unwrap_or(bad);
+        let j_arr = h.rope_join_inner(arr, sep).unwrap_or(bad);
+        assert_eq!(rs(&h, j_arr), "a, é🚀");
+        let flat = h.alloc_flat_i64(&[1, 2], 2).unwrap_or(bad);
+        assert!(h.rope_join_inner(flat, sep).is_err());
         for w in [
             one_h, j1h, bad_one, bad_two, two_s, two_h, j_leaf, j_leaf0, big, comma, bp, bj, pam,
             j_pam, arr, flat, empty_arr, sep, empty_sep, s1, s2, long_el,
         ] {
-            let _ = heap.dec_rc_inner(w);
+            let _ = h.dec_rc_inner(w);
         }
-        assert_eq!(heap.live_objects(), 0);
+        assert_eq!(h.live_objects(), 0);
     }
 }

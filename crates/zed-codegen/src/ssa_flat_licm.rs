@@ -1,12 +1,5 @@
 //! Loop-invariant `FlatI64`/`FlatF64` header, tag, and length hoisting across
 //! structured `Theta` pre-headers (`0` `unsafe`).
-//!
-//! For each loop-invariant `ArrayGet` base `arr_vid` in a `Theta` body, emits
-//! a pre-header guard computing `eff_len = if is_heap && obj_tag == want_tag {
-//! uload32(ptr, FLAT_LEN_OFF) } else { 0 }`. Inside the loop, every matching
-//! `ArrayGet` reduces to a single unsigned `idx < eff_len` guard (which fails
-//! closed to `slow_blk` whenever `eff_len == 0` or `idx` is out of bounds)
-//! followed by an inline 8-byte element load.
 
 #![forbid(unsafe_code)]
 
@@ -19,6 +12,7 @@ use zed_zir::{NodeKind, PrimOp, RegionId, ValueId, ZirModule, ZirType};
 
 use crate::abi_map::{SsaVal, ValRepr, box_to_word};
 use crate::proof_opts::ModuleOptPlan;
+use crate::ssa_flat_header_licm::resolve_alias;
 use crate::ssa_flat_vec::{FLAT_LEN_OFF, FLAT_TAG_OFF, emit_flat_get_load, guard_step};
 use crate::ssa_lower::FuncLowerCtx;
 use crate::ssa_lower_frame::push_child_regions;
@@ -66,6 +60,11 @@ impl FlatLicmCache {
         ok.then_some(entry)
     }
 
+    pub(crate) fn lookup_exact(&self, vid: ValueId, want_tag: ObjTag) -> Option<HoistedFlatArray> {
+        let entry = *self.entries.get(&vid)?;
+        (entry.want_tag == want_tag).then_some(entry)
+    }
+
     pub(crate) fn has_matching(&self, vid: ValueId, want_tag: ObjTag) -> bool {
         self.entries
             .get(&vid)
@@ -107,7 +106,7 @@ const fn repr_to_flat_tag(repr: ValRepr) -> Option<ObjTag> {
     }
 }
 
-fn zir_type_to_flat_tag(ty: &ZirType) -> Option<ObjTag> {
+pub(crate) fn zir_type_to_flat_tag(ty: &ZirType) -> Option<ObjTag> {
     match ty {
         ZirType::Int => Some(ObjTag::FlatI64),
         ZirType::F64 => Some(ObjTag::FlatF64),
@@ -147,48 +146,90 @@ pub(crate) fn expected_flat_tag(
         })
 }
 
-/// Scans `body` and nested non-lambda regions to collect loop-invariant `ArrayGet`
-/// base [`ValueId`]s together with their expected [`ObjTag`].
-pub(crate) fn collect_theta_invariant_flat_gets(
+fn record_region_aliases(
+    zir: &ZirModule,
+    reg_params: &[ValueId],
+    kind: NodeKind,
+    nins: &[ValueId],
+    nouts: &[ValueId],
+    aliases: &mut FastHashMap<ValueId, ValueId>,
+) {
+    match kind {
+        NodeKind::LoadParam { index } => {
+            if let (Some(&pv), Some(&ov)) = (reg_params.get(index as usize), nouts.first()) {
+                aliases.insert(ov, resolve_alias(aliases, pv));
+            }
+        }
+        NodeKind::Gamma { branches } => {
+            let fwd = nins.get(1..).unwrap_or(&[]);
+            for &br in zir.gamma_branches(branches).unwrap_or(&[]) {
+                if let Some(breg) = zir.regions.get(br) {
+                    for (&p, &iv) in breg.params.iter().zip(fwd) {
+                        aliases.insert(p, resolve_alias(aliases, iv));
+                    }
+                }
+            }
+        }
+        NodeKind::ElseHandle { body: eb, .. } => {
+            if let Some(ereg) = zir.regions.get(eb) {
+                for (&p, &iv) in ereg.params.iter().zip(nins) {
+                    aliases.insert(p, resolve_alias(aliases, iv));
+                }
+            }
+        }
+        NodeKind::Theta { body: tb } => {
+            if let Some(treg) = zir.regions.get(tb) {
+                let tnext = treg.results.get(1..).unwrap_or(&[]);
+                for ((&tp, &iv), &tn) in treg.params.iter().zip(nins).zip(tnext) {
+                    if tn == tp {
+                        aliases.insert(tp, resolve_alias(aliases, iv));
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_theta_invariant_flat_get_groups(
     zir: &ZirModule,
     opt: &ModuleOptPlan,
     body: RegionId,
-) -> Vec<(ValueId, ObjTag)> {
+) -> Vec<(ValueId, ObjTag, Vec<ValueId>)> {
     let mut defined_inside = FastHashSet::default();
+    let mut aliases: FastHashMap<ValueId, ValueId> = FastHashMap::default();
+    let mut mut_arrs = FastHashSet::default();
+    let mut reads: Vec<(ValueId, ObjTag)> = Vec::new();
     let mut work = vec![body];
-    let mut regions = Vec::new();
     while let Some(rid) = work.pop() {
         let Some(reg) = zir.regions.get(rid) else {
             continue;
         };
-        regions.push(rid);
         defined_inside.extend(reg.params.iter().copied());
         for &nid in &reg.nodes {
-            if let Some(outs) = zir.node_outputs(nid) {
-                defined_inside.extend(outs.iter().copied());
-            }
-            if let Some(node) = zir.nodes.get(nid) {
-                push_child_regions(zir, node.kind, &mut work);
-            }
-        }
-    }
-
-    let mut seen = FastHashSet::default();
-    let mut out = Vec::new();
-    for rid in regions {
-        for &nid in zir.regions.get(rid).map_or(&[][..], |r| &r.nodes) {
             let Some(node) = zir.nodes.get(nid) else {
                 continue;
             };
-            let cand = match node.kind {
+            let nins = zir.node_inputs(nid).unwrap_or(&[]);
+            let nouts = zir.node_outputs(nid).unwrap_or(&[]);
+            defined_inside.extend(nouts.iter().copied());
+            record_region_aliases(zir, &reg.params, node.kind, nins, nouts, &mut aliases);
+            match node.kind {
+                NodeKind::Prim(PrimOp::ArraySet | PrimOp::ArrayPush | PrimOp::ArrayPop) => {
+                    if let Some(&arr) = nins.first() {
+                        mut_arrs.insert(arr);
+                        mut_arrs.insert(resolve_alias(&aliases, arr));
+                    }
+                }
                 NodeKind::Prim(PrimOp::ArrayGet) => {
-                    let coll = zir.node_inputs(nid).and_then(|ins| ins.first()).copied();
-                    let out_v = zir.node_outputs(nid).and_then(|outs| outs.first()).copied();
-                    coll.zip(out_v)
-                        .and_then(|(c, o)| expected_flat_tag(zir, opt, o, c).map(|t| (c, t)))
+                    if let (Some(&c), Some(&o)) = (nins.first(), nouts.first())
+                        && let Some(t) = expected_flat_tag(zir, opt, o, c)
+                    {
+                        reads.push((c, t));
+                    }
                 }
                 NodeKind::ElseHandle { body: eb, .. } => {
-                    let out_v = zir.node_outputs(nid).filter(|o| o.len() == 1).map(|o| o[0]);
+                    let out_v = (nouts.len() == 1).then(|| nouts[0]);
                     let last = zir.regions.get(eb).and_then(|r| r.nodes.last().copied());
                     let coll = last.and_then(|ln| {
                         let is_get = zir
@@ -199,89 +240,144 @@ pub(crate) fn collect_theta_invariant_flat_gets(
                             .then(|| zir.node_inputs(ln).and_then(|ins| ins.first()).copied())
                             .flatten()
                     });
-                    coll.zip(out_v)
+                    if let Some((c, t)) = coll
+                        .zip(out_v)
                         .and_then(|(c, o)| expected_flat_tag(zir, opt, o, c).map(|t| (c, t)))
+                    {
+                        reads.push((c, t));
+                    }
                 }
-                _ => None,
-            };
-            if let Some((coll_vid, want_tag)) = cand
-                && !defined_inside.contains(&coll_vid)
-                && seen.insert(coll_vid)
-            {
-                out.push((coll_vid, want_tag));
-                if out.len() >= MAX_HOISTED_PER_THETA {
-                    return out;
-                }
+                _ => {}
             }
+            push_child_regions(zir, node.kind, &mut work);
+        }
+    }
+    group_invariant_reads(&reads, &defined_inside, &aliases, &mut_arrs)
+}
+
+fn group_invariant_reads(
+    reads: &[(ValueId, ObjTag)],
+    defined_inside: &FastHashSet<ValueId>,
+    aliases: &FastHashMap<ValueId, ValueId>,
+    mut_arrs: &FastHashSet<ValueId>,
+) -> Vec<(ValueId, ObjTag, Vec<ValueId>)> {
+    let mut by_root: FastHashMap<ValueId, usize> = FastHashMap::default();
+    let mut out: Vec<(ValueId, ObjTag, Vec<ValueId>)> = Vec::new();
+    for &(raw, want_tag) in reads {
+        let root = resolve_alias(aliases, raw);
+        if defined_inside.contains(&root) || mut_arrs.contains(&raw) || mut_arrs.contains(&root) {
+            continue;
+        }
+        if let Some(&slot) = by_root.get(&root) {
+            if out[slot].1 == want_tag && raw != root && !out[slot].2.contains(&raw) {
+                out[slot].2.push(raw);
+            }
+        } else if out.len() < MAX_HOISTED_PER_THETA {
+            by_root.insert(root, out.len());
+            out.push((
+                root,
+                want_tag,
+                if raw != root { vec![raw] } else { Vec::new() },
+            ));
         }
     }
     out
 }
 
+/// Scans `body` and nested non-lambda regions to collect loop-invariant `ArrayGet`
+/// base [`ValueId`]s together with their expected [`ObjTag`].
+#[cfg(test)]
+pub(crate) fn collect_theta_invariant_flat_gets(
+    zir: &ZirModule,
+    opt: &ModuleOptPlan,
+    body: RegionId,
+) -> Vec<(ValueId, ObjTag)> {
+    collect_theta_invariant_flat_get_groups(zir, opt, body)
+        .into_iter()
+        .map(|(root, tag, _)| (root, tag))
+        .collect()
+}
+
 /// Emits pre-header `is_heap && obj_tag == want_tag` guards for loop-invariant
-/// flat arrays in `body` and registers them in `fl.mctx.ext.active_frame_slots.flat_licm`.
+/// flat arrays in `body` and registers them (plus aliases) in `flat_licm`.
 pub(crate) fn hoist_theta_flat_arrays<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
     body: RegionId,
 ) -> FlatLicmScope {
-    let cands = collect_theta_invariant_flat_gets(fl.mctx.zir, fl.mctx.opt, body);
+    if !fl.mctx.opt.enabled || fl.mctx.ct_rc_scopes.is_cryptosafe_switch(body) {
+        return FlatLicmScope::empty();
+    }
+    let groups = collect_theta_invariant_flat_get_groups(fl.mctx.zir, fl.mctx.opt, body);
     let mut saved = Vec::new();
-    for (coll_vid, want_tag) in cands {
-        if fl
+    for (coll_vid, want_tag, alias_vids) in groups {
+        let entry = if let Some(existing) = fl
             .mctx
             .ext
             .active_frame_slots
             .flat_licm
-            .has_matching(coll_vid, want_tag)
+            .lookup_exact(coll_vid, want_tag)
         {
-            continue;
+            existing
+        } else {
+            let Some(&coll_v) = fl.val_map.get(coll_vid) else {
+                continue;
+            };
+            let e = emit_preheader_flat_licm_guard(fl, coll_v, want_tag);
+            let prev = fl
+                .mctx
+                .ext
+                .active_frame_slots
+                .flat_licm
+                .insert_entry(coll_vid, e);
+            saved.push((coll_vid, prev));
+            e
+        };
+        for av in alias_vids {
+            let cache = &mut fl.mctx.ext.active_frame_slots.flat_licm;
+            if !cache.has_matching(av, want_tag) {
+                saved.push((av, cache.insert_entry(av, entry)));
+            }
         }
-        let Some(&coll_v) = fl.val_map.get(coll_vid) else {
-            continue;
-        };
-        let (ct, cp) = box_to_word(&mut fl.builder, coll_v);
-        let zero = fl.builder.ins().iconst(types::I64, 0);
-        let check_blk = fl.builder.create_block();
-        let merge_blk = fl.builder.create_block();
-        fl.builder.append_block_param(merge_blk, types::I64);
-        let is_heap = fl
-            .builder
-            .ins()
-            .icmp_imm_s(IntCC::Equal, ct, tag::HEAP_PTR as i64);
-        fl.builder
-            .ins()
-            .brif(is_heap, check_blk, &[], merge_blk, &[BlockArg::Value(zero)]);
-        fl.builder.switch_to_block(check_blk);
-        fl.builder.seal_block(check_blk);
-        let mf = MachMemFlags::trusted();
-        let obj_tag = fl.builder.ins().uload8(types::I64, mf, cp, FLAT_TAG_OFF);
-        let tag_ok = fl
-            .builder
-            .ins()
-            .icmp_imm_s(IntCC::Equal, obj_tag, want_tag as i64);
-        let len = fl.builder.ins().uload32(mf, cp, FLAT_LEN_OFF);
-        let eff_len = fl.builder.ins().select(tag_ok, len, zero);
-        fl.builder
-            .ins()
-            .jump(merge_blk, &[BlockArg::Value(eff_len)]);
-        fl.builder.switch_to_block(merge_blk);
-        fl.builder.seal_block(merge_blk);
-        let hoisted_len = fl.builder.block_params(merge_blk)[0];
-        let entry = HoistedFlatArray {
-            ptr: cp,
-            eff_len: hoisted_len,
-            want_tag,
-        };
-        let prev = fl
-            .mctx
-            .ext
-            .active_frame_slots
-            .flat_licm
-            .entries
-            .insert(coll_vid, entry);
-        saved.push((coll_vid, prev));
     }
     FlatLicmScope { saved }
+}
+
+fn emit_preheader_flat_licm_guard<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    coll_v: SsaVal,
+    want_tag: ObjTag,
+) -> HoistedFlatArray {
+    let (ct, cp) = box_to_word(&mut fl.builder, coll_v);
+    let zero = fl.builder.ins().iconst(types::I64, 0);
+    let (check_blk, merge_blk) = (fl.builder.create_block(), fl.builder.create_block());
+    fl.builder.append_block_param(merge_blk, types::I64);
+    let is_heap = fl
+        .builder
+        .ins()
+        .icmp_imm_s(IntCC::Equal, ct, tag::HEAP_PTR as i64);
+    fl.builder
+        .ins()
+        .brif(is_heap, check_blk, &[], merge_blk, &[BlockArg::Value(zero)]);
+    fl.builder.switch_to_block(check_blk);
+    fl.builder.seal_block(check_blk);
+    let mf = MachMemFlags::trusted();
+    let obj_tag = fl.builder.ins().uload8(types::I64, mf, cp, FLAT_TAG_OFF);
+    let tag_ok = fl
+        .builder
+        .ins()
+        .icmp_imm_s(IntCC::Equal, obj_tag, want_tag as i64);
+    let len = fl.builder.ins().uload32(mf, cp, FLAT_LEN_OFF);
+    let eff_len = fl.builder.ins().select(tag_ok, len, zero);
+    fl.builder
+        .ins()
+        .jump(merge_blk, &[BlockArg::Value(eff_len)]);
+    fl.builder.switch_to_block(merge_blk);
+    fl.builder.seal_block(merge_blk);
+    HoistedFlatArray {
+        ptr: cp,
+        eff_len: fl.builder.block_params(merge_blk)[0],
+        want_tag,
+    }
 }
 
 /// Emits the single-branch hoisted `FlatI64`/`FlatF64` load inside a `Theta` body.
@@ -332,6 +428,8 @@ mod tests {
         };
         cache.entries.insert(v0, e_i64);
         assert!(cache.has_matching(v0, ObjTag::FlatI64));
+        assert!(cache.lookup_exact(v0, ObjTag::FlatI64).is_some());
+        assert!(cache.lookup_exact(v0, ObjTag::FlatF64).is_none());
         assert!(!cache.has_matching(v0, ObjTag::FlatF64));
         assert!(cache.lookup(v0, ValRepr::UnboxedI64).is_some());
         assert!(cache.lookup(v0, ValRepr::UnboxedF64).is_none());
@@ -361,9 +459,11 @@ mod tests {
         });
         assert!(collect_theta_invariant_flat_gets(&zir, &opt, RegionId(999)).is_empty());
         for i in 0..(MAX_HOISTED_PER_THETA + 2) {
-            let base = ValueId((i * 2 + 100) as u32);
-            let idx = ValueId((i * 2 + 101) as u32);
-            let ov = ValueId((i * 2 + 200) as u32);
+            let (base, idx, ov) = (
+                ValueId((i * 2 + 100) as u32),
+                ValueId((i * 2 + 101) as u32),
+                ValueId((i * 2 + 200) as u32),
+            );
             let in_start = zir.value_pool.len() as u32;
             zir.value_pool.extend_from_slice(&[base, idx]);
             let out_start = zir.value_pool.len() as u32;
@@ -377,12 +477,11 @@ mod tests {
             if let Some(reg) = zir.regions.get_mut(r0) {
                 reg.nodes.push(nid);
             }
+            opt.val_reprs.insert(ov, ValRepr::UnboxedI64);
         }
-        for i in 0..(MAX_HOISTED_PER_THETA + 2) {
-            opt.val_reprs
-                .insert(ValueId((i * 2 + 200) as u32), ValRepr::UnboxedI64);
-        }
-        let cands = collect_theta_invariant_flat_gets(&zir, &opt, r0);
-        assert_eq!(cands.len(), MAX_HOISTED_PER_THETA);
+        assert_eq!(
+            collect_theta_invariant_flat_gets(&zir, &opt, r0).len(),
+            MAX_HOISTED_PER_THETA
+        );
     }
 }

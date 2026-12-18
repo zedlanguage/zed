@@ -16,7 +16,8 @@ use crate::fold_plan::{
     AccumulatorSide, FoldCarrier, FoldPlan, FoldPlanError, FoldPolicy, MonoidOp,
 };
 use crate::fold_plan_exact::ExactF64Accumulator;
-pub use crate::fold_plan_f32::{CanonicalF32Tree, fold_f32};
+pub use crate::fold_plan_exact::exact_dot_f32;
+pub use crate::fold_plan_f32::{CanonicalF32Tree, NeumaierF32Tree, fold_f32, fold_f32_exact};
 
 /// Returns `true` iff canonical-tree / unordered execution reverses leaf order
 /// and places `init` on the right (`AccumulatorSide::Right` with a
@@ -258,6 +259,12 @@ impl CanonicalF64Tree {
             acc = canon((self.op)(self.blocks[h], acc));
         }
         Some(acc)
+    }
+
+    /// Evaluates the current prefix reduction without consuming the tree (for canonical scans).
+    #[must_use]
+    pub fn current_prefix(&self) -> Option<f64> {
+        self.finish()
     }
 }
 

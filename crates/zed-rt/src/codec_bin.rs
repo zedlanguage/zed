@@ -309,27 +309,52 @@ impl<'a> BinCursor<'a> {
         self.pos >= self.buf.len()
     }
 
-    /// Reads exactly `n` bytes as a zero-copy borrowed slice, advancing the cursor.
-    pub fn read_exact(&mut self, n: usize, layer: &'static str) -> Result<&'a [u8], BinCodecError> {
-        let have = self.buf.len().saturating_sub(self.pos);
-        if have < n {
-            return Err(BinCodecError::Truncated {
-                at: self.base_pos(),
-                layer,
-                need: n,
-                have,
-            });
+    #[cold]
+    #[inline(never)]
+    fn truncated_err(&self, layer: &'static str, need: usize) -> BinCodecError {
+        BinCodecError::Truncated {
+            at: self.base_pos(),
+            layer,
+            need,
+            have: self.buf.len().saturating_sub(self.pos),
         }
-        let start = self.pos;
-        let end = start + n;
-        self.pos = end;
-        Ok(&self.buf[start..end])
+    }
+
+    /// Reads exactly `n` bytes as a zero-copy borrowed slice, advancing the cursor.
+    #[inline(always)]
+    pub fn read_exact(&mut self, n: usize, layer: &'static str) -> Result<&'a [u8], BinCodecError> {
+        let Some(slice) = self.buf.get(self.pos..).and_then(|rest| rest.get(..n)) else {
+            return Err(self.truncated_err(layer, n));
+        };
+        self.pos += n;
+        Ok(slice)
+    }
+
+    /// Reads exactly `N` bytes as a fixed-size array with a single bounds check.
+    #[inline(always)]
+    pub(crate) fn read_array<const N: usize>(
+        &mut self,
+        layer: &'static str,
+    ) -> Result<[u8; N], BinCodecError> {
+        let Some((head, _)) = self
+            .buf
+            .get(self.pos..)
+            .and_then(|rest| rest.split_first_chunk::<N>())
+        else {
+            return Err(self.truncated_err(layer, N));
+        };
+        self.pos += N;
+        Ok(*head)
     }
 
     /// Reads one byte, advancing the cursor.
+    #[inline(always)]
     pub fn read_u8(&mut self, layer: &'static str) -> Result<u8, BinCodecError> {
-        let b = self.read_exact(1, layer)?;
-        Ok(b[0])
+        let Some(&b) = self.buf.get(self.pos) else {
+            return Err(self.truncated_err(layer, 1));
+        };
+        self.pos += 1;
+        Ok(b)
     }
 
     /// Slices a child [`BinCursor`] of `len` bytes carrying its exact `base_offset` in `B`.

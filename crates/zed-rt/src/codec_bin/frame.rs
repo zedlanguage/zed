@@ -50,6 +50,7 @@ pub fn encode_fixed_size(
 }
 
 /// Decodes one `fixedSize(size)` frame as a zero-copy borrowed [`FrameSlice`].
+#[inline]
 pub fn decode_fixed_size_slice<'a>(
     cursor: &mut BinCursor<'a>,
     size: usize,
@@ -119,6 +120,7 @@ pub fn decode_fixed_size_heap(
 
 /// Encodes a `lengthPrefixed(width, endian)` frame rejecting payloads exceeding
 /// `max_frame_len` or `width.max_len()`.
+#[inline]
 pub fn encode_length_prefixed(
     payload: &[u8],
     width: LengthWidth,
@@ -142,6 +144,7 @@ pub fn encode_length_prefixed(
 }
 
 /// Decodes one `lengthPrefixed` frame as a zero-copy borrowed [`FrameSlice`].
+#[inline]
 pub fn decode_length_prefixed_slice<'a>(
     cursor: &mut BinCursor<'a>,
     width: LengthWidth,

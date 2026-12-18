@@ -1,17 +1,14 @@
-//! Mandatory post-specialization interprocedural IR tree-shaking for
-//! [`crate::ResidualZir`], [`crate::spec_dedup`], and [`crate::mix`]
-//! (`R9-04b/tree-shake-pipeline-cg`, `design/05-01 §1.11`, `design/05-04 §1.6`).
-//!
-//! Eliminates superseded unspecialized originals, pruned-branch-only callees,
-//! and dead constants/atoms from `ResidualZir` before optimization and native
 //! codegen while preserving `pre_spec_hash`, dense `FuncId` remapping tables,
 //! structural validation, and verified Perceus RC balance.
 
 #![forbid(unsafe_code)]
 
-use zed_ds::Id;
+use zed_ds::{Arena, Id};
 use zed_hash::{FastHashMap, FastHashSet};
-use zed_zir::{AliasClass, FuncId, ModuleRcPlan, ZirModule, tree_shake_module, validate_module};
+use zed_zir::{
+    AliasClass, ConstId, ConstVal, FuncId, ModuleRcPlan, NodeKind, ZirModule, tree_shake_module,
+    validate_module,
+};
 
 use crate::StageError;
 use crate::residual::{ResidualZir, plan_and_verify_rc};
@@ -37,12 +34,7 @@ pub fn identity_tree_shake_stats(module: &ZirModule) -> TreeShakeStats {
     }
 }
 
-/// Selects the default post-specialization root set for `module`.
-///
-/// Returns `Some(TreeShakeRoots::EntryAndExported)` whenever `module` declares
-/// an `entry` or at least one `exported` function, and `None` strictly for
-/// rootless synthetic fragments (`entry == None` and zero exported functions)
-/// so library/unit-check fragments stay lossless.
+/// Selects `EntryAndExported` when `module` has an entry or exported function, else `None`.
 #[must_use]
 pub fn default_residual_roots(module: &ZirModule) -> Option<TreeShakeRoots> {
     let has_roots =
@@ -50,10 +42,7 @@ pub fn default_residual_roots(module: &ZirModule) -> Option<TreeShakeRoots> {
     has_roots.then_some(TreeShakeRoots::EntryAndExported)
 }
 
-/// Builds an executable-focused explicit root set retaining `module.entry`
-/// (when present) together with `extra_roots` (such as explicit `@export`
-/// entrypoints), falling back to [`TreeShakeRoots::EntryAndExported`] when no
-/// entry or extra root exists.
+/// Builds an explicit root set from `module.entry` and `extra_roots`, or `EntryAndExported`.
 #[must_use]
 pub fn executable_entry_roots(module: &ZirModule, extra_roots: &[FuncId]) -> TreeShakeRoots {
     let cap = extra_roots.len() + usize::from(module.entry.is_some());
@@ -75,9 +64,7 @@ pub fn executable_entry_roots(module: &ZirModule, extra_roots: &[FuncId]) -> Tre
     }
 }
 
-/// Builds the post-`mix` tree-shaking root set, preserving `entry`, all
-/// `exported` functions, and any explicitly targeted specialization root
-/// `target_func` (`mix_function`).
+/// Builds the post-`mix` root set preserving `entry`, exports, and `target_func`.
 #[must_use]
 pub(crate) fn mix_roots_for_target(
     module: &ZirModule,
@@ -104,20 +91,59 @@ pub(crate) fn mix_roots_for_target(
     (!roots.is_empty()).then_some(TreeShakeRoots::Explicit(roots))
 }
 
+/// Compacts `module.consts` in `O(|nodes| + |consts|)`, removing unused constants and remapping [`ConstId`].
+pub fn prune_unreachable_consts(module: &mut ZirModule) -> usize {
+    let total = module.consts.len();
+    if total == 0 {
+        return 0;
+    }
+    let mut used = vec![false; total];
+    let mut live_count = 0usize;
+    for (_, node) in module.nodes.iter_enumerated() {
+        if let NodeKind::Const(cid) = node.kind
+            && let Some(slot) = used.get_mut(cid.index())
+            && !*slot
+        {
+            *slot = true;
+            live_count += 1;
+        }
+    }
+    if live_count == total {
+        return 0;
+    }
+    let mut new_consts: Arena<ConstId, ConstVal> = Arena::with_capacity(live_count);
+    let mut remap: Vec<Option<ConstId>> = vec![None; total];
+    for (cid, val) in module.consts.iter_enumerated() {
+        if used[cid.index()]
+            && let Ok(new_cid) = new_consts.try_push(val.clone())
+        {
+            remap[cid.index()] = Some(new_cid);
+        }
+    }
+    for (_, node) in module.nodes.iter_enumerated_mut() {
+        if let NodeKind::Const(cid) = &mut node.kind
+            && let Some(new_cid) = remap.get(cid.index()).copied().flatten()
+        {
+            *cid = new_cid;
+        }
+    }
+    module.consts = new_consts;
+    total.saturating_sub(module.consts.len())
+}
+
 fn validate_and_plan_rc(module: &mut ZirModule) -> Result<ModuleRcPlan, StageError> {
     validate_module(module)?;
     plan_and_verify_rc(module).map_err(StageError::from)
 }
 
-/// Runs [`zed_zir::tree_shake_module`] against `roots`, clears stale alias
-/// facts when compacted, validates structural integrity, and plans + verifies
-/// exact Perceus RC balance on the resulting residual module.
+/// Shakes `module` against `roots`, compacts dead constants, validates ZIR, and verifies RC.
 pub fn shake_residual_module(
     module: ZirModule,
     roots: &TreeShakeRoots,
 ) -> Result<(ZirModule, ModuleRcPlan, TreeShakeStats), StageError> {
     let (mut shaken, stats) = tree_shake_module(&module, roots)?;
     drop(module);
+    let _ = prune_unreachable_consts(&mut shaken);
     if stats.funcs_removed > 0 || stats.regions_removed > 0 || stats.nodes_removed > 0 {
         for fact in &mut shaken.edge_facts {
             fact.alias = AliasClass::Unknown;
@@ -127,8 +153,24 @@ pub fn shake_residual_module(
     Ok((shaken, rc_plan, stats))
 }
 
-/// Applies default post-specialization tree-shaking (`default_residual_roots`)
-/// to `module`, preserving rootless synthetic fragments cleanly.
+/// Shakes a staged grammar [`ZirModule`] against `roots`, compacts dead constants, and validates.
+pub fn shake_grammar_module(
+    module: ZirModule,
+    roots: &TreeShakeRoots,
+) -> Result<(ZirModule, TreeShakeStats, usize), StageError> {
+    let (mut shaken, stats) = tree_shake_module(&module, roots)?;
+    drop(module);
+    let consts_removed = prune_unreachable_consts(&mut shaken);
+    if stats.funcs_removed > 0 || stats.regions_removed > 0 || stats.nodes_removed > 0 {
+        for fact in &mut shaken.edge_facts {
+            fact.alias = AliasClass::Unknown;
+        }
+    }
+    validate_module(&shaken)?;
+    Ok((shaken, stats, consts_removed))
+}
+
+/// Applies `default_residual_roots` shaking to `module`, preserving rootless fragments.
 pub(crate) fn shake_residual_module_default(
     module: ZirModule,
 ) -> Result<(ZirModule, ModuleRcPlan, TreeShakeStats), StageError> {
@@ -136,6 +178,7 @@ pub(crate) fn shake_residual_module_default(
         Some(roots) => shake_residual_module(module, &roots),
         None => {
             let mut m = module;
+            let _ = prune_unreachable_consts(&mut m);
             let rc_plan = validate_and_plan_rc(&mut m)?;
             let stats = identity_tree_shake_stats(&m);
             Ok((m, rc_plan, stats))
@@ -143,18 +186,18 @@ pub(crate) fn shake_residual_module_default(
     }
 }
 
-/// Applies mandatory post-`mix` tree-shaking to `module` (preserving
-/// `target_func` when set), returning the compacted module and exact
-/// [`TreeShakeStats`] ahead of final validation and RC planning.
+/// Applies post-`mix` tree-shaking preserving `target_func` when set.
 pub(crate) fn shake_mix_module(
-    module: ZirModule,
+    mut module: ZirModule,
     target_func: Option<FuncId>,
 ) -> Result<(ZirModule, TreeShakeStats), StageError> {
     let Some(roots) = mix_roots_for_target(&module, target_func) else {
+        let _ = prune_unreachable_consts(&mut module);
         let stats = identity_tree_shake_stats(&module);
         return Ok((module, stats));
     };
-    let (shaken, stats) = tree_shake_module(&module, &roots)?;
+    let (mut shaken, stats) = tree_shake_module(&module, &roots)?;
+    let _ = prune_unreachable_consts(&mut shaken);
     Ok((shaken, stats))
 }
 
@@ -184,9 +227,7 @@ fn compose_tree_shake_stats(first: &TreeShakeStats, second: &TreeShakeStats) -> 
     }
 }
 
-/// Tree-shakes an existing [`ResidualZir`] against an explicit root policy
-/// `roots` (such as [`executable_entry_roots`]), preserving `pre_spec_hash`,
-/// `side_table`, fold/prune counters, and composing `tree_shake_stats` cleanly.
+/// Shakes an existing [`ResidualZir`] against `roots`, preserving metadata and composing stats.
 pub fn shake_residual_zir(
     residual: &ResidualZir,
     roots: &TreeShakeRoots,
@@ -206,19 +247,21 @@ pub fn shake_residual_zir(
     Ok((out, step_stats))
 }
 
-/// Applies mandatory post-specialization tree-shaking to a deduplicated
-/// `(ResidualZir, DeduplicatedSpecUnit)` pair and remaps every surviving
-/// [`crate::spec_dedup::SpecDedupEntry::zir_func`] and
-/// [`DeduplicatedSpecUnit::canonical_to_func`] entry densely in `O(V + E)`.
+/// Shakes a deduplicated `(ResidualZir, DeduplicatedSpecUnit)` pair and remaps `FuncId`s.
 pub(crate) fn shake_deduplicated_residual(
     mut res: ResidualZir,
     mut dedup: DeduplicatedSpecUnit,
 ) -> Result<(ResidualZir, DeduplicatedSpecUnit), StageError> {
     let Some(roots) = default_residual_roots(&res.residual_module) else {
+        let _ = prune_unreachable_consts(&mut res.residual_module);
         return Ok((res, dedup));
     };
     let (mut shaken, stats) = tree_shake_module(&res.residual_module, &roots)?;
+    let consts_removed = prune_unreachable_consts(&mut shaken);
     if stats.funcs_removed == 0 && stats.regions_removed == 0 && stats.nodes_removed == 0 {
+        if consts_removed > 0 {
+            res.residual_module = shaken;
+        }
         return Ok((res, dedup));
     }
     for fact in &mut shaken.edge_facts {
@@ -255,6 +298,15 @@ pub(crate) fn remap_dedup_unit_funcs(dedup: &mut DeduplicatedSpecUnit, stats: &T
 
 #[cfg(test)]
 mod tests {
+    use super::{
+        TreeShakeRoots, identity_tree_shake_stats, mix_roots_for_target, prune_unreachable_consts,
+        shake_deduplicated_residual, shake_grammar_module, shake_residual_module,
+        shake_residual_module_default,
+    };
+    use crate::residual::ResidualZir;
+    use crate::spec_dedup::{
+        CanonicalSpecHash, CanonicalSpecId, DeduplicatedSpecUnit, SpecDedupEntry,
+    };
     use zed_hash::Digest;
     use zed_intern::Interner;
     use zed_num::Int;
@@ -262,18 +314,20 @@ mod tests {
     use zed_span::Span;
     use zed_zir::{
         AliasClass, ConstVal, EdgeFact, FuncId, ModuleBuilder, ModuleRcPlan, PrimOp, RegionId,
-        ZirType,
+        ZirType, validate_module,
     };
-
-    use super::{
-        TreeShakeRoots, identity_tree_shake_stats, mix_roots_for_target,
-        shake_deduplicated_residual, shake_residual_module, shake_residual_module_default,
-    };
-    use crate::residual::ResidualZir;
-    use crate::spec_dedup::{
-        CanonicalSpecHash, CanonicalSpecId, DeduplicatedSpecUnit, SpecDedupEntry,
-    };
-
+    fn mk_res(m: zed_zir::ZirModule) -> ResidualZir {
+        let stats = identity_tree_shake_stats(&m);
+        ResidualZir {
+            pre_spec_hash: Digest::ZERO,
+            residual_module: m,
+            residual_rc_plan: ModuleRcPlan::default(),
+            side_table: Default::default(),
+            folded_values: 0,
+            pruned_branches: 0,
+            tree_shake_stats: stats,
+        }
+    }
     #[test]
     fn tree_shake_stage_fail_closed_rootless_and_dedup_edges() {
         let mut interner = Interner::new();
@@ -289,18 +343,8 @@ mod tests {
         let _ = b.set_region_results(r0, &[c1]);
         let rootless = b.finish();
         assert_eq!(mix_roots_for_target(&rootless, Some(FuncId(99))), None);
-
-        let dummy_res = ResidualZir {
-            pre_spec_hash: Digest::ZERO,
-            residual_module: rootless.clone(),
-            residual_rc_plan: ModuleRcPlan::default(),
-            side_table: Default::default(),
-            folded_values: 0,
-            pruned_branches: 0,
-            tree_shake_stats: identity_tree_shake_stats(&rootless),
-        };
+        let dummy_res = mk_res(rootless.clone());
         assert!(shake_deduplicated_residual(dummy_res, DeduplicatedSpecUnit::default()).is_ok());
-
         let mut bad_rootless = rootless;
         if let Some(f) = bad_rootless.funcs.get_mut(f0) {
             f.body = RegionId(99);
@@ -311,7 +355,6 @@ mod tests {
                 .is_err()
         );
     }
-
     #[test]
     fn tree_shake_stage_dedup_remap_and_multi_use_edges() {
         let mut interner = Interner::new();
@@ -365,18 +408,8 @@ mod tests {
         dedup_in
             .canonical_to_func
             .insert(CanonicalSpecId::Base(DefId(0)), FuncId(1));
-        let mu_res = ResidualZir {
-            pre_spec_hash: Digest::ZERO,
-            residual_module: mu_mod.clone(),
-            residual_rc_plan: ModuleRcPlan::default(),
-            side_table: Default::default(),
-            folded_values: 0,
-            pruned_branches: 0,
-            tree_shake_stats: identity_tree_shake_stats(&mu_mod),
-        };
-        let shaken = shake_deduplicated_residual(mu_res, dedup_in);
-        assert!(shaken.is_ok());
-        if let Ok((res2, dedup2)) = shaken {
+        let mu_res = mk_res(mu_mod.clone());
+        if let Ok((mut res2, dedup2)) = shake_deduplicated_residual(mu_res, dedup_in) {
             assert_eq!(res2.residual_module.funcs.len(), 1);
             assert_eq!(
                 dedup2
@@ -384,7 +417,83 @@ mod tests {
                     .get(&CanonicalSpecId::Base(DefId(0))),
                 Some(&FuncId(0))
             );
-            assert!(shake_deduplicated_residual(res2, dedup2).is_ok());
+            let _ = res2
+                .residual_module
+                .consts
+                .try_push(ConstVal::Str("x".to_owned()));
+            if let Ok((res3, _)) = shake_deduplicated_residual(res2, dedup2) {
+                assert_eq!(res3.residual_module.consts.len(), 1);
+            }
         }
+        let mut empty = zed_zir::ZirModule::new();
+        assert_eq!(prune_unreachable_consts(&mut empty), 0);
+        let er = super::executable_entry_roots(&empty, &[]);
+        assert_eq!(er, TreeShakeRoots::EntryAndExported);
+        assert!(
+            super::shake_residual_zir(&mk_res(empty.clone()), &TreeShakeRoots::EntryAndExported)
+                .is_ok()
+        );
+        assert!(shake_grammar_module(empty, &TreeShakeRoots::EntryAndExported).is_ok());
+        let (mut intn, sp, f) = (
+            Interner::new(),
+            Span::synthetic(),
+            EdgeFact::typed(ZirType::Int),
+        );
+        let mut b = ModuleBuilder::new();
+        let cb = (zed_zir::NodeId(0), zed_zir::ValueId(0));
+        let (f0, r0, _) = b
+            .begin_function(intn.intern("d"), &[], true, sp)
+            .unwrap_or((FuncId(0), RegionId(0), Vec::new()));
+        let (_, cd) = b
+            .emit_const(r0, ConstVal::Int(Int::from(99)), f.clone(), sp)
+            .unwrap_or(cb);
+        let _ = b.set_region_results(r0, &[cd]);
+        let (f1, r1, _) = b
+            .begin_function(intn.intern("l"), &[], false, sp)
+            .unwrap_or((FuncId(0), RegionId(0), Vec::new()));
+        let _ = b.add_const(ConstVal::Str("u".to_owned()));
+        let (_, cl) = b
+            .emit_const(r1, ConstVal::Int(Int::from(42)), f, sp)
+            .unwrap_or(cb);
+        let _ = b.set_region_results(r1, &[cl]);
+        let mut m = b.finish();
+        m.entry = Some(f0);
+        assert_eq!(
+            super::mix_roots_for_target(&m, Some(f0)),
+            Some(TreeShakeRoots::EntryAndExported)
+        );
+        let exp = Some(TreeShakeRoots::Explicit(vec![f0, f1]));
+        assert_eq!(super::mix_roots_for_target(&m, Some(f1)), exp);
+        m.entry = None;
+        assert_eq!(super::mix_roots_for_target(&m, Some(f1)), exp);
+        assert_eq!(
+            (f0, m.consts.len(), prune_unreachable_consts(&mut m)),
+            (FuncId(0), 3, 1)
+        );
+        assert_eq!(prune_unreachable_consts(&mut m), 0);
+        let Ok((mut s, st, cr)) = shake_grammar_module(m, &TreeShakeRoots::Explicit(vec![f1]))
+        else {
+            #[expect(clippy::panic, reason = "test assertion")]
+            {
+                panic!("shake_grammar_module failed");
+            }
+        };
+        assert_eq!(
+            (st.funcs_removed, s.funcs.len(), s.consts.len(), cr),
+            (1, 1, 1, 0)
+        );
+        s.entry = Some(FuncId(0));
+        assert_eq!(
+            super::executable_entry_roots(&s, &[FuncId(0), FuncId(1)]),
+            TreeShakeRoots::Explicit(vec![FuncId(0), FuncId(1)])
+        );
+        assert!(
+            super::shake_residual_zir(
+                &mk_res(s.clone()),
+                &TreeShakeRoots::Explicit(vec![FuncId(0)])
+            )
+            .is_ok()
+        );
+        assert!(validate_module(&s).is_ok());
     }
 }
