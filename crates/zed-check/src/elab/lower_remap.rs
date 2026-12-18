@@ -1,12 +1,6 @@
 //! Iterative RVSDG ZIR lowering for remap, grouping, filtering, inversion,
-//! image, and connected-component operations carrying verified
-//! [`ZirInjectivityCert`] and logical [`ValueKeyPath`] provenance (`R3-02a`).
-//!
-//! Logical keypaths in emitted ZIR remap nodes are strictly decoupled from
-//! physical memory layout: `Reindex`, `Group`, and `Discard` emit as fusible,
-//! layout-abstract logical morphism operations without mandatory materialization
-//! or fixed storage ordering, allowing downstream deforestation and bijective
-//! dimension remapping (Entry 2/7/8) prior to lowering.
+//! image, and connected-component operations carrying [`ZirInjectivityCert`]
+//! and layout-abstract [`ValueKeyPath`] provenance (`R3-02a`).
 
 use zed_domains::{
     CatalogEntry, EdgeInvertibility, FacetProofGrade, InjectivityWitness, WitnessDetail,
@@ -213,13 +207,60 @@ fn lower_witness_detail(detail: &WitnessDetail, inv: EdgeInvertibility) -> ZirWi
 /// Enqueues ZIR lowering for a checked [`RemapPlan`] expression.
 pub(crate) fn enter_remap_op(
     ctx: &mut ZirLowerer<'_>,
-    _eid: ExprId,
+    eid: ExprId,
     plan: RemapPlan,
     expr: Expr,
     fact: EdgeFact,
     span: Span,
     work: &mut Vec<LowerStep>,
 ) -> Result<(), ElabError> {
+    if plan.op == RemapOpKind::Inverse
+        && let Some(inv_plan) =
+            crate::bimap::plan_bimap_inv(ctx.ast, ctx.interner, ctx.typed, eid, |b| {
+                let zed_resolve::Resolution::Single(d) = ctx.resolved.expr_resolution(b)? else {
+                    return None;
+                };
+                ctx.top_binds
+                    .get(d)
+                    .filter(|i| i.tuple_slot.is_none())
+                    .map(|i| i.value_expr)
+            })
+    {
+        return match inv_plan {
+            crate::bimap::BiMapInvPlan::Identity(base) => {
+                work.push(LowerStep::EnterExpr(base));
+                Ok(())
+            }
+            crate::bimap::BiMapInvPlan::SwappedLit(pairs) => {
+                work.push(LowerStep::Coll(
+                    crate::elab::lower_expr_coll::CollStep::Map {
+                        entries: vec![true; pairs.len()],
+                        fact,
+                        span,
+                    },
+                ));
+                work.push(LowerStep::PopNonTail);
+                ctx.non_tail_depth += 1;
+                for (k, v) in pairs.into_iter().rev() {
+                    work.push(LowerStep::EvalArg(ArgSource::Expr(k)));
+                    work.push(LowerStep::EvalArg(ArgSource::Expr(v)));
+                }
+                Ok(())
+            }
+            crate::bimap::BiMapInvPlan::Dynamic(base) => {
+                work.push(LowerStep::Remap(Box::new(RemapStep::Plan {
+                    plan,
+                    count: 1,
+                    fact,
+                    span,
+                })));
+                work.push(LowerStep::PopNonTail);
+                ctx.non_tail_depth += 1;
+                work.push(LowerStep::EvalArg(ArgSource::Expr(base)));
+                Ok(())
+            }
+        };
+    }
     let sources = collect_remap_sources(expr, span)?;
     work.push(LowerStep::Remap(Box::new(RemapStep::Plan {
         plan,
@@ -315,16 +356,20 @@ pub(crate) fn run_remap_step(
             fact,
             span,
         ),
-        RemapOpKind::Discard { top_down, .. } => emit_zir_discard(
-            ctx,
-            src,
-            args.get(1).copied().unwrap_or(ValueId(0)),
-            top_down,
-            plan.empty_level_policy,
-            kp,
-            fact,
-            span,
-        ),
+        RemapOpKind::Discard { top_down, .. } => {
+            let pred = args.get(1).copied().unwrap_or(ValueId(0));
+            let r = ctx.builder.emit_discard(
+                ctx.cur_region,
+                src,
+                pred,
+                top_down,
+                plan.empty_level_policy,
+                Some(kp),
+                fact,
+                span,
+            );
+            ctx.try_zir(r, (zed_zir::NodeId(0), ValueId(0))).1
+        }
         RemapOpKind::Inverse => emit_zir_unary(
             ctx,
             ZirRemapOp::Inverse,
@@ -374,34 +419,7 @@ fn emit_zir_group(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "discard ZIR emission threads ctx, source, predicate, top-down flag, empty policy, keypath, fact, and span"
-)]
-fn emit_zir_discard(
-    ctx: &mut ZirLowerer<'_>,
-    src: ValueId,
-    pred_fn: ValueId,
-    top_down: bool,
-    empty_policy: zed_zir::EmptyLevelPolicy,
-    kp: ValueKeyPath,
-    fact: EdgeFact,
-    span: Span,
-) -> ValueId {
-    let res = ctx.builder.emit_discard(
-        ctx.cur_region,
-        src,
-        pred_fn,
-        top_down,
-        empty_policy,
-        Some(kp),
-        fact,
-        span,
-    );
-    ctx.try_zir(res, (zed_zir::NodeId(0), ValueId(0))).1
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "rekey ZIR emission threads ctx, operand values, plan, move kind, value_only flag, keypath, fact, and span"
+    reason = "rekey ZIR emission threads ctx, values, plan, move kind, value_only, keypath, fact, span"
 )]
 fn emit_zir_rekey(
     ctx: &mut ZirLowerer<'_>,

@@ -59,7 +59,10 @@ pub(crate) fn enter_coll_op(
                 }));
                 Ok(())
             }
-            Expr::Display(zed_syntax::ast::DisplayExpr::Map(pairs)) => {
+            Expr::Display(
+                zed_syntax::ast::DisplayExpr::Map(pairs)
+                | zed_syntax::ast::DisplayExpr::BiMap(pairs),
+            ) => {
                 let entries = vec![true; pairs.len()];
                 work.push(LowerStep::Coll(CollStep::Map {
                     entries,

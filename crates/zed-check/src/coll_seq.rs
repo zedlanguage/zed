@@ -39,7 +39,7 @@ pub(crate) fn try_check_coll_field(
     let raw_pure = without_atoms(&mut env.arena, recv_ty);
     let pure = crate::remap::join_morphism_union(&mut env.arena, raw_pure).unwrap_or(raw_pure);
     let non_neg = env.arena.int_interval(Interval::at_least(Int::zero()));
-    if let Some((cop, res)) = crate::bimap::try_check_bimap_field(env, pure, fname) {
+    if let Some((cop, res)) = crate::bimap::try_check_bimap_field(env, id, pure, fname) {
         if let Some(op) = cop {
             env.coll_ops.insert(id, op);
         }

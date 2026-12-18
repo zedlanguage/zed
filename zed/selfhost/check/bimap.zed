@@ -1,4 +1,5 @@
-//! Bijective map literal duplicate checking and `.inv`/field typing (`zed/selfhost/check/bimap.zed`).
+//! Bijective map literal duplicate checking, UFCS receiver matching, and `.inv` field/lowering planning
+//! (`zed/selfhost/check/bimap.zed`).
 //!
 //! Mirrors: crates/zed-check/src/bimap.rs
 
@@ -80,7 +81,7 @@ check_dup_bimap_entries(entries: [BiMapLitEntry]) -> BiMapDupResult = check_dup_
 /// Result of resolving a built-in field on a `BiMapType` receiver.
 ///
 /// ## Variants
-/// - `#inv(BiMapType)`: `.inv` returns the inverted `BiMapType`.
+/// - `#inv(BiMapType)`: `.inv` returns the inverted `BiMapType` (collision-free `RemapPlan`).
 /// - `#len`: `.len` / `.count` returns non-negative `int[0..]`.
 /// - `#keys(int)`: `.keys` returns `[K]`.
 /// - `#values(int)`: `.values` returns `[V]`.
@@ -111,4 +112,95 @@ try_check_bimap_field(m: BiMapType, fname: Utf8String) -> BiMapFieldResult = mat
   ({ key: 1, val: 2, total: true }, "keys") -> #keys(1),
   ({ key: 1, val: 2, total: true }, "values") -> #values(2),
   ({ key: 1, val: 2, total: true }, "bogus") -> #unknown,
+}
+
+/// Candidate zero-arg UFCS overload inspected before built-in field dispatch.
+///
+/// Mirrors the candidate check in `has_matching_user_ufcs` (`crates/zed-check/src/bimap.rs`).
+///
+/// ## Fields
+/// - [is_prelude]: True for compiler standard-prelude definitions.
+/// - [is_active_fn]: True when the candidate is the currently typechecked function.
+/// - [has_receiver_only]: True when param 0 exists and all extra params have defaults.
+/// - [accepts_receiver]: True when `recv_ty <: params[0].ty`.
+struct UfcsFieldCandidate {
+  is_prelude: bool,
+  is_active_fn: bool,
+  has_receiver_only: bool,
+  accepts_receiver: bool,
+}
+
+/// Returns `true` iff any non-prelude, non-active UFCS candidate accepts the receiver, preventing unrelated
+/// `inv(Matrix)` overloads from shadowing `BiMap.inv`.
+///
+/// Mirrors `has_matching_user_ufcs` in `crates/zed-check/src/bimap.rs`.
+has_matching_user_ufcs(cands: [UfcsFieldCandidate]) -> bool = loop i {
+  initial .found = false;
+  while i < cands.len && !found;
+  c = cands[i]
+    else #outOfBounds -> UfcsFieldCandidate(
+      is_prelude: true,
+      is_active_fn: false,
+      has_receiver_only: false,
+      accepts_receiver: false,
+    );
+  ok = !c.is_prelude && !c.is_active_fn && c.has_receiver_only && c.accepts_receiver;
+  found' = found || ok;
+}.found test {
+  [
+    UfcsFieldCandidate(
+      is_prelude: true,
+      is_active_fn: false,
+      has_receiver_only: true,
+      accepts_receiver: true,
+    ),
+  ] -> false,
+  [
+    UfcsFieldCandidate(
+      is_prelude: false,
+      is_active_fn: false,
+      has_receiver_only: true,
+      accepts_receiver: false,
+    ),
+  ] -> false,
+  [
+    UfcsFieldCandidate(
+      is_prelude: false,
+      is_active_fn: true,
+      has_receiver_only: true,
+      accepts_receiver: true,
+    ),
+  ] -> false,
+  [
+    UfcsFieldCandidate(
+      is_prelude: false,
+      is_active_fn: false,
+      has_receiver_only: true,
+      accepts_receiver: true,
+    ),
+  ] -> true,
+}
+
+/// Lowering strategy for a `BiMap` `.inv` chain.
+///
+/// Mirrors `BiMapInvPlan` in `crates/zed-check/src/bimap.rs`.
+///
+/// ## Variants
+/// - `#identity`: even `.inv` count (`m.inv.inv == m`).
+/// - `#swappedLit`: odd `.inv` on static literal `BiMap` (zero-alloc swapped `MapMake`).
+/// - `#dynamic`: odd `.inv` on runtime `BiMap` (single `MapInverse`, `may_collide = false`).
+type BiMapInvPlanKind = #identity | #swappedLit | #dynamic;
+
+/// Selects the lowering strategy for a `BiMap` `.inv` chain of length `inv_count`.
+///
+/// Mirrors `plan_bimap_inv` in `crates/zed-check/src/bimap.rs`.
+plan_bimap_inv_kind(inv_count: int, is_static_lit: bool) -> BiMapInvPlanKind = if inv_count mod 2 == 0 {
+  #identity
+} else if is_static_lit { #swappedLit } else { #dynamic } test {
+  (2, false) -> #identity,
+  (2, true) -> #identity,
+  (1, true) -> #swappedLit,
+  (3, true) -> #swappedLit,
+  (1, false) -> #dynamic,
+  (3, false) -> #dynamic,
 }

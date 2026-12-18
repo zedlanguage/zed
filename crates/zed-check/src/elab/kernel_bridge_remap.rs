@@ -23,6 +23,7 @@ pub(crate) enum KRemapStep {
         may_be_array: bool,
         span: Span,
     },
+    SwappedMap(Vec<TermId>, Span),
     Keypath(crate::elab::kernel_bridge_keypath::KeypathKernelStep),
     RemapExpr(crate::elab::kernel_bridge_remap_expr::RemapExprKernelStep),
 }
@@ -30,12 +31,59 @@ pub(crate) enum KRemapStep {
 /// Enqueues `zed-kernel` lowering for a checked [`RemapPlan`] expression.
 pub(crate) fn enter_kremap_op(
     ctx: &KernelLowerer<'_>,
-    _eid: ExprId,
+    eid: ExprId,
     plan: RemapPlan,
     expr: Expr,
     span: Span,
     work: &mut Vec<KStep>,
 ) -> Result<(), ElabError> {
+    if plan.op == RemapOpKind::Inverse
+        && let Some(inv_plan) =
+            crate::bimap::plan_bimap_inv(ctx.ast, ctx.interner, ctx.typed, eid, |_| None)
+    {
+        return match inv_plan {
+            crate::bimap::BiMapInvPlan::Identity(base) => {
+                work.push(KStep::EnterExpr(base));
+                Ok(())
+            }
+            crate::bimap::BiMapInvPlan::SwappedLit(pairs) => {
+                work.push(KStep::Coll(
+                    crate::elab::kernel_bridge_coll::KCollStep::Map {
+                        entries: vec![true; pairs.len()],
+                        span,
+                    },
+                ));
+                work.push(KStep::PopNonTail);
+                for (k, v) in pairs.into_iter().rev() {
+                    work.push(KStep::EvalArg(crate::elab::ArgSource::Expr(k)));
+                    work.push(KStep::EvalArg(crate::elab::ArgSource::Expr(v)));
+                }
+                work.push(KStep::PushNonTail);
+                Ok(())
+            }
+            crate::bimap::BiMapInvPlan::Dynamic(base) => {
+                if let Some(args) = crate::bimap::try_swapped_def_map_terms(
+                    &ctx.arena,
+                    ctx.resolved,
+                    &ctx.def_terms,
+                    base,
+                ) {
+                    work.push(KStep::Remap(Box::new(KRemapStep::SwappedMap(args, span))));
+                    return Ok(());
+                }
+                work.push(KStep::Remap(Box::new(KRemapStep::Plan {
+                    plan,
+                    count: 1,
+                    may_be_array: false,
+                    span,
+                })));
+                work.push(KStep::PopNonTail);
+                work.push(KStep::EvalArg(crate::elab::ArgSource::Expr(base)));
+                work.push(KStep::PushNonTail);
+                Ok(())
+            }
+        };
+    }
     let sources = collect_remap_sources(expr, span)?;
     let may_be_array = sources.first().is_some_and(|src| match *src {
         crate::elab::ArgSource::Expr(se) => ctx.typed.expr_type(se).is_some_and(|t| {
@@ -73,6 +121,17 @@ pub(crate) fn run_kremap_step(
             may_be_array,
             span,
         } => (plan, count, may_be_array, span),
+        KRemapStep::SwappedMap(args, span) => {
+            let out = ctx.arena.alloc_spanned(
+                Term::Prim {
+                    prim: Prim::MapMake,
+                    args,
+                },
+                span,
+            );
+            vals.push(out);
+            return Ok(());
+        }
         KRemapStep::Keypath(ks) => {
             return crate::elab::kernel_bridge_keypath::run_kkeypath_step(ctx, ks, vals);
         }
@@ -169,7 +228,12 @@ fn emit_krekey(
     let kf_term = args.get(1).copied().unwrap_or(TermId(0));
     let kf_sym = ctx.fresh_sym();
     let new_key = make_closure_call(ctx, kf_sym, key_var, val_var, key_two_arg, true, span);
-    let witness = remap_plan_kernel_witness(plan);
+    let witness = match plan.cert.as_ref() {
+        Some(c) if matches!(c.witness.detail, WitnessDetail::Identity) => ReindexWitness::Identity,
+        Some(c) if c.witness.entry == CatalogEntry::WideningResidue => ReindexWitness::Residue,
+        Some(c) => ReindexWitness::Catalog(SymId(u32::from(c.witness.entry.number()))),
+        None => ReindexWitness::Residue,
+    };
     let (new_val, vf_bind) = if let Some(&vf_term) = args.get(2) {
         let vf_sym = ctx.fresh_sym();
         let nv = make_closure_call(ctx, vf_sym, key_var, val_var, val_two_arg, false, span);
@@ -387,20 +451,19 @@ fn emit_kunary(ctx: &mut KernelLowerer<'_>, prim: Prim, args: &[TermId], span: S
 fn maybe_wrap_array_src(
     ctx: &mut KernelLowerer<'_>,
     src: TermId,
-    is_array_src: bool,
+    is_arr: bool,
     span: Span,
 ) -> TermId {
-    if is_array_src {
-        ctx.arena.alloc_spanned(
-            Term::Prim {
-                prim: Prim::ArrayToFamily,
-                args: vec![src],
-            },
-            span,
-        )
-    } else {
-        src
+    if !is_arr {
+        return src;
     }
+    ctx.arena.alloc_spanned(
+        Term::Prim {
+            prim: Prim::ArrayToFamily,
+            args: vec![src],
+        },
+        span,
+    )
 }
 
 fn make_closure_call(
@@ -430,13 +493,4 @@ fn make_closure_call(
         },
         span,
     )
-}
-
-fn remap_plan_kernel_witness(plan: &RemapPlan) -> ReindexWitness {
-    match plan.cert.as_ref() {
-        Some(c) if matches!(c.witness.detail, WitnessDetail::Identity) => ReindexWitness::Identity,
-        Some(c) if c.witness.entry == CatalogEntry::WideningResidue => ReindexWitness::Residue,
-        Some(c) => ReindexWitness::Catalog(SymId(u32::from(c.witness.entry.number()))),
-        None => ReindexWitness::Residue,
-    }
 }

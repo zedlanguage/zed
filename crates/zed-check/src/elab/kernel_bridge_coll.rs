@@ -60,7 +60,10 @@ pub(crate) fn enter_kcoll_op(
                 }));
                 Ok(())
             }
-            Expr::Display(zed_syntax::ast::DisplayExpr::Map(pairs)) => {
+            Expr::Display(
+                zed_syntax::ast::DisplayExpr::Map(pairs)
+                | zed_syntax::ast::DisplayExpr::BiMap(pairs),
+            ) => {
                 let entries = vec![true; pairs.len()];
                 work.push(KStep::Coll(KCollStep::Map { entries, span }));
                 work.push(KStep::PopNonTail);
@@ -168,7 +171,7 @@ pub(crate) fn coll_elem_carrier_hint(arena: &TypeArena, tid: TypeId) -> u8 {
             Some(
                 TypeNode::Array { elem, .. } | TypeNode::Set(elem) | TypeNode::Range { elem, .. },
             ) => *elem,
-            Some(TypeNode::Morphism { val, .. }) => *val,
+            Some(TypeNode::Morphism { val, .. } | TypeNode::BiMap { val, .. }) => *val,
             Some(TypeNode::Union(arms)) => {
                 stack.extend(arms.iter().copied());
                 continue;
@@ -269,7 +272,7 @@ fn emit_kcoll_prim(
 ) -> TermId {
     match plan_kcoll_prim(op) {
         KCollPrimPlan::Simple(prim, swap_contains, negated) => {
-            // Kernel `Prim::ContainsKey` takes `(key, collection)` whereas internal order is `(collection, key)`.
+            // Kernel `Prim::ContainsKey` takes `(key, collection)`; internal order is `(collection, key)`.
             if swap_contains && args.len() == 2 {
                 args.swap(0, 1);
             }

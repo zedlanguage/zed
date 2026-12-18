@@ -52,21 +52,21 @@ pub(crate) fn try_check_coll_method(
             TypeNode::Array { elem, len } => {
                 check_array_method(env, interner, call_id, mname, elem, len, rest, span)?
             }
-            TypeNode::Morphism {
-                guarantee,
-                permission,
-                val,
-                finite,
-            } => check_map_method(
-                env,
-                inputs,
-                call_id,
-                mname,
-                pure_r,
-                (guarantee, permission, val, finite),
-                rest,
-                span,
-            )?,
+            TypeNode::Morphism { .. } | TypeNode::BiMap { .. } => {
+                let shape = match node {
+                    TypeNode::Morphism {
+                        guarantee,
+                        permission,
+                        val,
+                        finite,
+                    } => (guarantee, permission, val, finite),
+                    TypeNode::BiMap { key, val, total } => {
+                        (if total { key } else { env.arena.never }, key, val, true)
+                    }
+                    _ => unreachable!(),
+                };
+                check_map_method(env, inputs, call_id, mname, pure_r, shape, rest, span)?
+            }
             TypeNode::Fn { params, ret } if mname == "patch" && params.len() == 1 => {
                 check_fn_patch(env, interner, call_id, params[0], ret, rest, span)
             }

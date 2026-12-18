@@ -267,10 +267,7 @@ fn try_field_coll_or_ufcs(
     recv_span: Span,
     span: Span,
 ) -> Option<TypeId> {
-    let has_user_ufcs = env.ufcs_by_name.get(&field).is_some_and(|defs| {
-        defs.iter()
-            .any(|d| env.fn_sigs.get(d).is_some_and(|s| !s.is_prelude))
-    });
+    let has_user_ufcs = crate::bimap::has_matching_user_ufcs(env, field, recv_ty);
     if !has_user_ufcs
         && let Some(ret_ty) =
             crate::user_grammar_wire::try_check_grammar_field(env, inputs, id, field, recv_ty, span)
