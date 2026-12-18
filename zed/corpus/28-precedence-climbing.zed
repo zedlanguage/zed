@@ -9,17 +9,15 @@ struct Stacks { vals: [int], ops: [Utf8String] }
 
 MOD_U16 = 65536;
 
-PREC = { #add -> 1, #mul -> 2, #pow -> 3 };
+OP_PREC = { "+" -> 1, "-" -> 1, "*" -> 2, "^" -> 3 };
 
 BIN_ARITY = 2;
 
 wrap(x: int) -> int = x mod MOD_U16;
 
-prec(o: Utf8String) -> int = if o == "+" || o == "-" { PREC[#add] } else if o == "*" { PREC[#mul] } else {
-  PREC[#pow]
-};
+prec(o: Utf8String) -> int = OP_PREC[o] else #notFound -> 3;
 
-isOp(tok: Utf8String) -> bool = tok == "+" || tok == "-" || tok == "*" || tok == "^";
+isOp(tok: Utf8String) -> bool = match OP_PREC[tok] { #notFound -> false, _ -> true };
 
 // Modular exponentiation by squaring (O(log b) depth) modulo 65536.
 pow(a: int, b: int) -> int = if b <= 0 { 1 } else if b mod 2 == 0 {
@@ -36,7 +34,7 @@ reduce1(s: Stacks) -> Stacks {
   b = s.vals.last else #none -> 0;
   a = s.vals[s.vals::len - BIN_ARITY] else #outOfBounds -> 0;
   o = s.ops.last else #none -> "+";
-  Stacks(vals: s.vals.take(s.vals::len - BIN_ARITY) ++ [apply(o, a, b)], ops: s.ops.take(s.ops::len - 1))
+  Stacks(vals: s.vals.take(s.vals::len - BIN_ARITY).push(apply(o, a, b)), ops: s.ops.take(s.ops::len - 1))
 }
 
 // Left-associative ops pop on `>=` precedence; right-associative `^` pops only on `>`.
@@ -51,8 +49,8 @@ flush(s: Stacks) -> Stacks = if s.ops::len == 0 { s } else { flush(reduce1(s)) }
 
 step(s: Stacks, tok: Utf8String) -> Stacks = if isOp(tok) {
   r = reduceFor(s, tok);
-  Stacks(vals: r.vals, ops: r.ops ++ [tok])
-} else { Stacks(vals: s.vals ++ [wrap(int(tok) else #invalid -> 0)], ops: s.ops) };
+  Stacks(vals: r.vals, ops: r.ops.push(tok))
+} else { Stacks(vals: s.vals.push(wrap(int(tok) else #invalid -> 0)), ops: s.ops) };
 
 // Runs `t in 0..=toks::len` so the final step `t == toks::len` flushes pending operators.
 evalLine(l: Utf8String) -> int {

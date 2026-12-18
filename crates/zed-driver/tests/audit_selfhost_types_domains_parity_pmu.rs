@@ -224,14 +224,11 @@ fn check_pmu(
 
 const ENTRY_4WAY_SRC: &str = r#"
 import domains.congruence.{cong_add, cong_contains, cong_is_subset_of, cong_join, cong_meet_default, cong_new, cong_top};
-import domains.finite_set.{fs_from_sorted_unique, fs_len};
-import domains.interval.{iv_closed, iv_top};
+import domains.finite_set.{fs_from_sorted_unique, fs_len}; import domains.interval.{iv_closed, iv_top};
 import domains.product.{idom_is_subset_of, idom_neg, idom_reduce, idom_top};
-import types.dnf.scalar_float.{FloatSet, float_set_union};
-import types.dnf_scalar.{IntSet, int_set_union};
+import types.dnf.scalar_float.{FloatSet, float_set_union}; import types.dnf_scalar.{IntSet, int_set_union};
 import types.empty.fast_cover.{bound_entry_new, pure_int_cover_any, pure_int_cover_collect, pure_int_cover_new};
-import types.float_domain.{KeyRange};
-import types.int_set.{IntSpan};
+import types.float_domain.{KeyRange}; import types.int_set.{IntSpan};
 main() -> int {
   c_top = cong_top(); c_even = cong_new(2, 0);
   c_ok = cong_contains(c_top, 99) && cong_is_subset_of(c_even, c_even)
@@ -241,49 +238,32 @@ main() -> int {
   d_fin = idom_reduce(iv_closed(#finite(v: 4), #finite(v: 10)), c_even, #some(set: fs)) else #none -> idom_top();
   d_inf = idom_reduce(iv_closed(#finite(v: 0), #finite(v: 100)), c_even, #none) else #none -> idom_top();
   dom_ok = idom_is_subset_of(d_fin, d_inf) && match idom_neg(d_fin).finite { #some(s) -> fs_len(s) == 4, #none -> false };
-  fu = float_set_union(
-    FloatSet(ranges: [KeyRange(lo: 10, hi: 20), KeyRange(lo: 40, hi: 50)], may_nan: false),
-    FloatSet(ranges: [KeyRange(lo: 21, hi: 30), KeyRange(lo: 45, hi: 60)], may_nan: true),
-  );
+  fu = float_set_union(FloatSet(ranges: [KeyRange(lo: 10, hi: 20), KeyRange(lo: 40, hi: 50)], may_nan: false),
+    FloatSet(ranges: [KeyRange(lo: 21, hi: 30), KeyRange(lo: 45, hi: 60)], may_nan: true));
   flt_ok = fu.may_nan && fu.ranges.len == 2;
   ia: IntSet = #pure([IntSpan(lo: #finite(v: 1), hi: #finite(v: 5)), IntSpan(lo: #finite(v: 10), hi: #finite(v: 12))]);
   ib: IntSet = #pure([IntSpan(lo: #finite(v: 6), hi: #finite(v: 8)), IntSpan(lo: #finite(v: 11), hi: #finite(v: 15))]);
   int_ok = match int_set_union(ia, ib) { #pure(sp) -> sp.len == 2, _ -> false };
   cov = pure_int_cover_new([bound_entry_new(#finite(v: 0), #finite(v: 10), 1), bound_entry_new(#finite(v: 5), #finite(v: 20), 2)]);
   cov_ok = pure_int_cover_any(cov, #finite(v: 6), #finite(v: 18)) && pure_int_cover_collect(cov, #finite(v: 6), #finite(v: 9)).len == 2;
-  (if c_ok then 1 else 0) + (if dom_ok then 2 else 0) + (if flt_ok then 4 else 0)
-    + (if int_ok then 8 else 0) + (if cov_ok then 16 else 0)
-}
-"#;
-
+  (if c_ok then 1 else 0) + (if dom_ok then 2 else 0) + (if flt_ok then 4 else 0) + (if int_ok then 8 else 0) + (if cov_ok then 16 else 0)
+}"#;
 const ENTRY_SRC: &str = r#"
-import domains.congruence.{cong_top, cong_new};
-import domains.finite_set.{fs_from_sorted_unique};
-import domains.interval.{iv_closed, iv_top};
-import domains.product.{IntDomain, idom_is_subset_of, idom_reduce, idom_top};
-import types.arena_ctors.{arena_int_domain};
-import types.arena_intern.{arena_new};
-import types.arena_node.{TypeArena, TypeId};
-import types.arena_ops_union.{arena_union};
-import types.dnf.scalar_float.{FloatSet, float_set_union};
-import types.dnf_scalar.{IntSet, int_set_union};
-import types.float_domain.{KeyRange};
-import types.int_set.{IntSpan};
-import types.subtype.{is_subtype};
-struct SubsetCase { fin: IntDomain, inf: IntDomain }
-struct SubtypeCase { arena: TypeArena, sub: int, sup: int }
-struct IntPair { a: IntSet, b: IntSet }
-struct FloatPair { a: FloatSet, b: FloatSet }
+import domains.congruence.{cong_top, cong_new}; import domains.finite_set.{fs_from_sorted_unique};
+import domains.interval.{iv_closed, iv_top}; import domains.product.{IntDomain, idom_is_subset_of, idom_reduce, idom_top};
+import types.arena_ctors.{arena_int_domain}; import types.arena_intern.{arena_new};
+import types.arena_node.{TypeArena, TypeId}; import types.arena_ops_union.{arena_union};
+import types.dnf.scalar_float.{FloatSet, float_set_union}; import types.dnf_scalar.{IntSet, int_set_union};
+import types.float_domain.{KeyRange}; import types.int_set.{IntSpan}; import types.subtype.{is_subtype};
+struct SubsetCase { fin: IntDomain, inf: IntDomain } struct SubtypeCase { arena: TypeArena, sub: int, sup: int }
+struct IntPair { a: IntSet, b: IntSet } struct FloatPair { a: FloatSet, b: FloatSet }
 setup_idom_subset(n: int) -> SubsetCase {
   elems: [int] = for i in 0..<n { i * 2 };
   fin = idom_reduce(iv_top(), cong_top(), #some(set: fs_from_sorted_unique(elems))) else #none -> idom_top();
   inf = idom_reduce(iv_closed(#finite(v: 0), #finite(v: n * 4)), cong_new(2, 0), #none) else #none -> idom_top();
   SubsetCase(fin:, inf:)
 }
-bench_idom_subset_o1(c: SubsetCase) -> int = loop i {
-  initial .acc = 0; while i < 2000;
-  acc' = acc + (if idom_is_subset_of(c.fin, c.inf) then 1 else 0);
-}.acc;
+bench_idom_subset_o1(c: SubsetCase) -> int = loop i { initial .acc = 0; while i < 2000; acc' = acc + (if idom_is_subset_of(c.fin, c.inf) then 1 else 0); }.acc;
 setup_union_subtype(k: int) -> SubtypeCase {
   built = loop i {
     initial .a = arena_new(); initial .ms: [TypeId] = []; while i < k;
@@ -293,10 +273,7 @@ setup_union_subtype(k: int) -> SubtypeCase {
   u = arena_union(built.a, built.ms);
   SubtypeCase(arena: u.arena, sub: (built.ms[k div 2] else #outOfBounds -> TypeId(raw: 0)).raw, sup: u.id.raw)
 }
-bench_union_subtype_ologk(c: SubtypeCase) -> int = loop i {
-  initial .acc = 0; while i < 500;
-  acc' = acc + (if (match is_subtype(c.arena, c.sub, c.sup) { #ok(b) -> b, _ -> false }) then 1 else 0);
-}.acc;
+bench_union_subtype_ologk(c: SubtypeCase) -> int = loop i { initial .acc = 0; while i < 500; acc' = acc + (if (match is_subtype(c.arena, c.sub, c.sup) { #ok(b) -> b, _ -> false }) then 1 else 0); }.acc;
 setup_int_union(n: int) -> IntPair {
   a: [IntSpan] = for i in 0..<n { IntSpan(lo: #finite(v: i * 6), hi: #finite(v: i * 6 + 1)) };
   b: [IntSpan] = for i in 0..<n { IntSpan(lo: #finite(v: i * 6 + 3), hi: #finite(v: i * 6 + 4)) };
@@ -309,8 +286,7 @@ setup_float_union(n: int) -> FloatPair {
   FloatPair(a: FloatSet(ranges: a, may_nan: false), b: FloatSet(ranges: b, may_nan: true))
 }
 bench_float_union_linear(p: FloatPair) -> FloatSet = float_set_union(p.a, p.b);
-main() -> int = 1;
-"#;
+main() -> int = 1;"#;
 
 #[test]
 fn selfhost_types_domains_hygiene_and_canon_fmt_zero_drift() -> TestRes {
