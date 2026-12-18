@@ -143,7 +143,7 @@ local extract_top_tests(src: Utf8String) -> ExtractedSuite | #err(Utf8String) {
     };
     if st.err != "" { #err(st.err) } else {
       tail = utf8_byte_slice(src, st.last_cut, src.byte_len) else #none -> "";
-      stripped = st.out_parts.push(tail) >< (++) else #empty -> "";
+      stripped = st.out_parts.push(tail).concat("");
       ExtractedSuite(stripped:, tests: st.tests)
     }
   }

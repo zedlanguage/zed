@@ -93,7 +93,7 @@ normalize_fs_path(path: Utf8String) -> Utf8String {
     seg = parts[k] else #outOfBounds -> "";
     if seg == ".." {
       if stk.len > 0 && (stk[stk.len - 1] else #outOfBounds -> "") != ".." {
-        stk' = match stk.pop() { #empty -> stk, (rest, _) -> rest };
+        stk' = match stk.pop() { #empty -> [], (rest, _) -> rest };
       } else if !is_abs {
         stk' = stk.push("..");
       };
@@ -101,12 +101,7 @@ normalize_fs_path(path: Utf8String) -> Utf8String {
       stk' = stk.push(seg);
     };
   };
-  joined = loop k {
-    initial .out = "";
-    while k < st.stk.len;
-    seg = st.stk[k] else #outOfBounds -> "";
-    out' = if k == 0 then seg else out ++ "/" ++ seg;
-  }.out;
+  joined = st.stk.concat("/");
   if is_abs then "/" ++ joined else if joined == "" then "." else joined
 }
 
@@ -129,30 +124,21 @@ canonicalize_import_mod(cur_mod: Utf8String, raw_mod: Utf8String) -> Utf8String 
   "libzed." ++ raw_mod
 } else { raw_mod };
 
-/// Converts dotted module name [mod_name] into its slash-separated `.zed` relative path.
-mod_name_to_rel_path(mod_name: Utf8String) -> Utf8String {
-  segs = mod_name.split(".");
-  joined = loop k {
-    initial .out = "";
-    while k < segs.len;
-    seg = segs[k] else #outOfBounds -> "";
-    out' = if k == 0 then seg else out ++ "/" ++ seg;
-  }.out;
-  joined ++ ".zed"
-}
+/// Converts dotted module name [mod_name] into its slash-separated `.zed` relative path in `O(n)`.
+mod_name_to_rel_path(mod_name: Utf8String) -> Utf8String = mod_name.split(".").concat("/") ++ ".zed";
 
-/// Splits dotted [mod_name] into `(top_pkg, remainder_slash_rel_zed)` (or `("", "")` if single-segment).
+/// Splits dotted [mod_name] into `(top_pkg, remainder_slash_rel_zed)` (or `(mod_name, "lib.zed")` if single).
 split_mod_pkg_prefix(mod_name: Utf8String) -> (Utf8String, Utf8String) {
   segs = mod_name.split(".");
   if segs.len < 2 { (mod_name, "lib.zed") } else {
     pkg = segs[0] else #outOfBounds -> "";
-    rest = loop k {
-      initial .out = "";
+    rest_parts = loop k {
+      initial .ps: [Utf8String] = [];
       while k < segs.len - 1;
       seg = segs[k + 1] else #outOfBounds -> "";
-      out' = if k == 0 then seg else out ++ "/" ++ seg;
-    }.out;
-    (pkg, rest ++ ".zed")
+      ps' = ps.push(seg);
+    }.ps;
+    (pkg, rest_parts.concat("/") ++ ".zed")
   }
 }
 

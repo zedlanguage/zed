@@ -10,7 +10,9 @@
 import stage1_driver.compiler.{check_source};
 import stage1_driver.lower_expr.{lower_fn_to_ir_with_closures};
 import stage1_driver.lower_frames.{ext_pool_new};
+import stage1_driver.manifest_roots.{mod_name_to_rel_path, normalize_fs_path};
 import stage1_driver.mod_graph.{build_workspace_env};
+import stage1_driver.mod_topo.{sanitize_mod_prefix};
 import stage1_driver.rc_meta.{RC_TAG_NZ, RC_TAG_ZERO, s1_tagged_mode_enc};
 import stage1_driver.rodata.{rodata_pool_new};
 import stage1_driver.types.{empty_fn_sig};
@@ -67,7 +69,23 @@ bench_o1_tagged_mode_enc(n: int[0..]) -> int {
   s1_tagged_mode_enc(kind, n)
 }
 
-/// Sanity test pinning all three PMU benchmark workloads.
+/// Benchmarks `O(n)` single-pass path/module joining (`mod_name_to_rel_path`, `normalize_fs_path`,
+/// `sanitize_mod_prefix`) across `n * 8` dotted segments.
+bench_alloc_path_sanitize_linear(n: int[0..]) -> int {
+  segs = loop i {
+    initial .ps: [Utf8String] = [];
+    while i < n * 8;
+    ps' = ps.push("modseg_alpha");
+  }.ps;
+  dotted = segs.concat(".");
+  rel = mod_name_to_rel_path(dotted);
+  norm = normalize_fs_path("/root/./" ++ rel);
+  san = sanitize_mod_prefix(dotted);
+  rel.byte_len + norm.byte_len + san.byte_len
+}
+
+/// Sanity test pinning all four PMU benchmark workloads.
 test_stage1_pmu_workloads() -> bool = bench_alloc_check_linear(2) == 2
   && bench_alloc_lower_rc_linear(2) > 0
-  && bench_o1_tagged_mode_enc(2) == 0;
+  && bench_o1_tagged_mode_enc(2) == 0
+  && bench_alloc_path_sanitize_linear(2) > 0;

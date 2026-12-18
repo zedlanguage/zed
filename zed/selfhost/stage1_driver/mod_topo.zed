@@ -45,37 +45,25 @@ struct ImportSpec { mod_name: Utf8String, rel_path: Utf8String, is_selective: bo
 /// Deduplicated directed dependency edge lists `dep -> importer` and in-degrees for Kahn sort.
 local struct DepGraph { in_deg: [int], edge_from: [int], edge_to: [int] }
 
-/// Joins path segments [segs] with separator [sep].
-local join_segs(it: StringInterner, segs: [SymId], sep: Utf8String) -> Utf8String = loop i {
-  initial .out = "";
-  while i < segs.len;
-  seg = match segs[i] { #outOfBounds -> "", s -> interner_resolve_or_empty(it, s) };
-  out' = if i == 0 then seg else out ++ sep ++ seg;
-}.out;
+/// Joins path segments [segs] with separator [sep] in single-pass `O(n)` time.
+local join_segs(it: StringInterner, segs: [SymId], sep: Utf8String) -> Utf8String {
+  parts = loop i {
+    initial .ps: [Utf8String] = [];
+    while i < segs.len;
+    seg = match segs[i] { #outOfBounds -> "", s -> interner_resolve_or_empty(it, s) };
+    ps' = ps.push(seg);
+  }.ps;
+  parts.concat(sep)
+}
 
-/// Sanitizes a dotted module name [name] into an ELF-safe symbol prefix (`'.'` / `'/'` -> `'_'`).
+/// Sanitizes a dotted module name [name] into an ELF-safe symbol prefix (`'.'` / `'/'` -> `'_'`) in `O(n)`.
 ///
 /// ## Params
 /// - [name]: Dotted module identifier.
 ///
 /// ## Returns
 /// Sanitized symbol prefix safe for ELF64 `.symtab` names.
-sanitize_mod_prefix(name: Utf8String) -> Utf8String {
-  blen = name.byte_len;
-  st = loop i {
-    initial .out = "";
-    initial .seg_start = 0;
-    while i < blen;
-    b = name.byte_at(i) else #outOfBounds -> 0;
-    if b == ASCII_DOT || b == ASCII_SLASH {
-      piece = utf8_byte_slice(name, seg_start, i) else #none -> "";
-      out' = out ++ piece ++ "_";
-      seg_start' = i + 1;
-    };
-  };
-  tail = utf8_byte_slice(name, st.seg_start, blen) else #none -> "";
-  st.out ++ tail
-}
+sanitize_mod_prefix(name: Utf8String) -> Utf8String = name.split(".").concat("_").split("/").concat("_");
 
 /// Extracts all top-level [ImportSpec] declarations from [top_decls] for unit [cur_mod] in `O(D)`,
 /// canonicalizing `libzed.<domain>.<mod>` and internal `src.<domain>.<mod>` imports.
@@ -279,15 +267,15 @@ kahn_topo_sort(
       q' = upd.qq;
     };
     if kahn.order.len < n {
-      cyc_names = loop v {
-        initial .s = "";
+      cyc_parts = loop v {
+        initial .ps: [Utf8String] = [];
         while v < n;
         if gi(kahn.deg, v, 0) > 0 {
           nm = names[v] else #outOfBounds -> "?";
-          s' = if s == "" then nm else s ++ " <-> " ++ nm;
+          ps' = ps.push(nm);
         };
-      }.s;
-      err_import_cycle("cyclic module imports detected: " ++ cyc_names)
+      }.ps;
+      err_import_cycle("cyclic module imports detected: " ++ cyc_parts.concat(" <-> "))
     } else { kahn.order }
   },
 };

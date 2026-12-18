@@ -187,7 +187,7 @@ local file_exists_c(path: Utf8String) -> bool {
 local find_workspace_root_and_mod(start_dir: Utf8String, stem: Utf8String) -> (Utf8String, Utf8String) {
   st = loop {
     initial .cur_dir = start_dir;
-    initial .cur_mod = stem;
+    initial .rev_segs: [Utf8String] = [stem];
     initial .found = false;
     initial done = false;
     while !done && !found;
@@ -202,11 +202,19 @@ local find_workspace_root_and_mod(start_dir: Utf8String, stem: Utf8String) -> (U
         done' = true;
       } else {
         cur_dir' = par_dir;
-        cur_mod' = leaf_dir ++ "." ++ cur_mod;
+        rev_segs' = rev_segs.push(leaf_dir);
       };
     };
   };
-  if st.found then (st.cur_dir, st.cur_mod) else (start_dir, stem)
+  if !st.found { (start_dir, stem) } else {
+    n = st.rev_segs.len;
+    fwd = loop i {
+      initial .ps: [Utf8String] = [];
+      while i < n;
+      ps' = ps.push(st.rev_segs[n - 1 - i] else #outOfBounds -> "");
+    }.ps;
+    (st.cur_dir, fwd.concat("."))
+  }
 }
 
 /// Reads a UTF-8 `.zed` file at [path] in linear `O(N)` time via balanced chunked `Bytes` accumulation.
