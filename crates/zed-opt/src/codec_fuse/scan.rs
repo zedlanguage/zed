@@ -3,10 +3,10 @@
 #![forbid(unsafe_code)]
 
 use zed_hash::FastHashSet;
-use zed_intern::SymId;
 use zed_zir::{ConstVal, NodeId, NodeKind, PrimOp, RegionId, ValueId, ValueOrigin, ZirModule};
 
 use crate::codec_fuse::cert::{CarrierKind, StageRole};
+use crate::codec_fuse::emit::{collect_fail_atoms, same_const_or_empty_init};
 use crate::codec_fuse::graph::ConsumerPlan;
 use crate::wave_o8_util::push_child_regions;
 
@@ -29,48 +29,25 @@ pub(super) fn empty_buffer_init(module: &ZirModule, val: ValueId) -> Option<(Nod
     }
 }
 
-/// If `val` is produced by `PrimOp::BytesMake` with 1 element input, returns `(node, elem)`.
-pub(super) fn single_byte_make_elem(module: &ZirModule, val: ValueId) -> Option<(NodeId, ValueId)> {
+fn is_const_i64(module: &ZirModule, val: ValueId, target: i64) -> bool {
     let Some(ValueOrigin::NodeOutput { node, .. }) = module.values.get(val).map(|v| v.origin)
     else {
-        return None;
+        return false;
     };
-    let is_make = module
-        .nodes
-        .get(node)
-        .is_some_and(|n| n.kind == NodeKind::Prim(PrimOp::BytesMake));
-    let ins = module.node_inputs(node).unwrap_or(&[]);
-    (is_make && ins.len() == 1).then(|| (node, ins[0]))
+    let Some(NodeKind::Const(cid)) = module.nodes.get(node).map(|n| n.kind) else {
+        return false;
+    };
+    matches!(module.consts.get(cid), Some(ConstVal::Int(x)) if x.to_i64() == Some(target))
 }
 
 /// Returns `true` iff `val` is `ConstVal::Int(0)`.
 pub(super) fn is_const_zero(module: &ZirModule, val: ValueId) -> bool {
-    module.values.get(val).is_some_and(|v| match v.origin {
-        ValueOrigin::NodeOutput { node, .. } => {
-            module.nodes.get(node).is_some_and(|n| match n.kind {
-                NodeKind::Const(cid) => {
-                    matches!(module.consts.get(cid), Some(ConstVal::Int(x)) if x.is_zero())
-                }
-                _ => false,
-            })
-        }
-        _ => false,
-    })
+    is_const_i64(module, val, 0)
 }
 
 /// Returns `true` iff `val` is `ConstVal::Int(1)`.
 pub(super) fn is_const_one(module: &ZirModule, val: ValueId) -> bool {
-    module.values.get(val).is_some_and(|v| match v.origin {
-        ValueOrigin::NodeOutput { node, .. } => {
-            module.nodes.get(node).is_some_and(|n| match n.kind {
-                NodeKind::Const(cid) => {
-                    matches!(module.consts.get(cid), Some(ConstVal::Int(x)) if x.to_i64() == Some(1))
-                }
-                _ => false,
-            })
-        }
-        _ => false,
-    })
+    is_const_i64(module, val, 1)
 }
 
 /// Returns `true` iff `cond_node` computes `len_val > 0`, `0 < len_val`, or `len_val != 0`.
@@ -116,8 +93,70 @@ pub(super) fn find_idx_plus_one(
         .then_some(node)
 }
 
-/// Finds the unique element load `Get(buf_val, idx_param)` in `body` and ensures
-/// `idx_param` is only used by `elem_get` and `next_idx_node`.
+/// Matches an `ElseHandle` node in `theta_body` whose `ElseBody` is a single in-bounds
+/// element load `expected_op(buf_val, idx_param)` yielding that loaded element.
+fn match_else_wrapped_get(
+    module: &ZirModule,
+    else_nid: NodeId,
+    buf_val: ValueId,
+    idx_param: ValueId,
+    expected_op: PrimOp,
+) -> Option<(NodeId, ValueId)> {
+    let Some(NodeKind::ElseHandle {
+        body: else_body,
+        arms,
+        default_arm,
+    }) = module.nodes.get(else_nid).map(|n| n.kind)
+    else {
+        return None;
+    };
+    if module
+        .node_inputs(else_nid)
+        .is_some_and(|ins| ins.contains(&buf_val))
+    {
+        return None;
+    }
+    let mut buf_set = FastHashSet::default();
+    buf_set.insert(buf_val);
+    let arm_uses_buf = module
+        .else_arms(arms)
+        .unwrap_or(&[])
+        .iter()
+        .any(|a| region_tree_uses_any(module, a.handler, &buf_set))
+        || default_arm.is_some_and(|d| region_tree_uses_any(module, d, &buf_set));
+    if arm_uses_buf {
+        return None;
+    }
+    let outs = module.node_outputs(else_nid).unwrap_or(&[]);
+    if outs.len() != 1 {
+        return None;
+    }
+    let eb = module.regions.get(else_body)?;
+    if eb.nodes.len() != 1 || eb.results.len() != 1 {
+        return None;
+    }
+    let get_nid = eb.nodes[0];
+    let is_get = module
+        .nodes
+        .get(get_nid)
+        .is_some_and(|n| n.kind == NodeKind::Prim(expected_op));
+    let gins = module.node_inputs(get_nid).unwrap_or(&[]);
+    let gouts = module.node_outputs(get_nid).unwrap_or(&[]);
+    if is_get
+        && gins.len() == 2
+        && gins[0] == buf_val
+        && gins[1] == idx_param
+        && gouts.len() == 1
+        && eb.results[0] == gouts[0]
+    {
+        Some((else_nid, outs[0]))
+    } else {
+        None
+    }
+}
+
+/// Finds the unique element load `Get(buf_val, idx_param)` in `body` (either directly or
+/// wrapped in a single-node `ElseHandle`), returning `(elem_node, elem_val, idx_used_elsewhere)`.
 pub(super) fn find_single_elem_get(
     module: &ZirModule,
     body: RegionId,
@@ -125,13 +164,14 @@ pub(super) fn find_single_elem_get(
     idx_param: ValueId,
     next_idx_node: NodeId,
     carrier: CarrierKind,
-) -> Option<(NodeId, ValueId)> {
+) -> Option<(NodeId, ValueId, bool)> {
     let expected_op = match carrier {
         CarrierKind::Bytes => PrimOp::BytesGet,
         CarrierKind::Array => PrimOp::ArrayGet,
         CarrierKind::Str => PrimOp::StrByteAt,
     };
     let mut found: Option<(NodeId, ValueId)> = None;
+    let mut idx_used_elsewhere = false;
     let mut stack = vec![(body, false)];
     while let Some((rid, _)) = stack.pop() {
         let nodes = module
@@ -139,6 +179,14 @@ pub(super) fn find_single_elem_get(
             .get(rid)
             .map_or(&[][..], |r| r.nodes.as_slice());
         for &nid in nodes {
+            if rid == body
+                && found.is_none()
+                && let Some((enid, eout)) =
+                    match_else_wrapped_get(module, nid, buf_val, idx_param, expected_op)
+            {
+                found = Some((enid, eout));
+                continue;
+            }
             let kind = module.nodes.get(nid).map(|n| n.kind);
             let ins = module.node_inputs(nid).unwrap_or(&[]);
             if ins.contains(&buf_val) {
@@ -155,14 +203,14 @@ pub(super) fn find_single_elem_get(
                     return None;
                 }
             } else if ins.contains(&idx_param) && nid != next_idx_node {
-                return None;
+                idx_used_elsewhere = true;
             }
             for &k in kind.as_slice() {
                 push_child_regions(module, k, false, &mut stack);
             }
         }
     }
-    found
+    found.map(|(n, v)| (n, v, idx_used_elsewhere))
 }
 
 /// Parses a consumer `Theta` continuation predicate into `(bound_cmp, early_stop, and_node)`.
@@ -280,34 +328,6 @@ pub(super) fn region_tree_has_impure_or_call(module: &ZirModule, root: RegionId)
     false
 }
 
-/// Collects sorted failure atoms raised or handled inside `root`.
-pub(super) fn collect_fail_atoms(module: &ZirModule, root: RegionId) -> Vec<SymId> {
-    let mut atoms = Vec::new();
-    let mut stack = vec![(root, false)];
-    while let Some((rid, _)) = stack.pop() {
-        for reg in module.regions.get(rid).as_slice() {
-            for &nid in &reg.nodes {
-                for n in module.nodes.get(nid).as_slice() {
-                    if let NodeKind::Prim(PrimOp::AtomWrap(sym)) = n.kind {
-                        if !atoms.contains(&sym) {
-                            atoms.push(sym);
-                        }
-                    } else if let NodeKind::ElseHandle { arms, .. } = n.kind {
-                        for arm in module.else_arms(arms).unwrap_or(&[]) {
-                            if !atoms.contains(&arm.atom) {
-                                atoms.push(arm.atom);
-                            }
-                        }
-                    }
-                    push_child_regions(module, n.kind, false, &mut stack);
-                }
-            }
-        }
-    }
-    atoms.sort_unstable();
-    atoms
-}
-
 pub(super) fn recognize_consumer(
     module: &ZirModule,
     buf_val: ValueId,
@@ -339,14 +359,19 @@ pub(super) fn recognize_consumer(
         .regions
         .get(t_br)
         .map_or(&[][..], |r| r.nodes.as_slice());
-    if t_nodes.len() != 1 {
-        return None;
+    let mut found_theta: Option<(NodeId, RegionId)> = None;
+    for &tn in t_nodes {
+        match module.nodes.get(tn).map(|n| n.kind) {
+            Some(NodeKind::Theta { body }) if found_theta.is_none() => {
+                found_theta = Some((tn, body));
+            }
+            Some(NodeKind::Const(_)) => {}
+            Some(NodeKind::Prim(PrimOp::ArrayMake | PrimOp::BytesMake))
+                if module.node_inputs(tn).is_some_and(<[ValueId]>::is_empty) => {}
+            _ => return None,
+        }
     }
-    let theta_node = t_nodes[0];
-    let Some(NodeKind::Theta { body: theta_body }) = module.nodes.get(theta_node).map(|n| n.kind)
-    else {
-        return None;
-    };
+    let (theta_node, theta_body) = found_theta?;
     build_consumer_plan(
         module,
         buf_val,
@@ -389,7 +414,7 @@ fn build_consumer_plan(
     let idx_param = breg.params[idx_slot];
     let next_idx_val = breg.results[idx_slot + 1];
     let next_idx_node = find_idx_plus_one(module, idx_param, next_idx_val)?;
-    let (elem_get_node, elem_val) = find_single_elem_get(
+    let (elem_get_node, elem_val, keep_idx_state) = find_single_elem_get(
         module,
         theta_body,
         buf_val,
@@ -399,28 +424,12 @@ fn build_consumer_plan(
     )?;
     let (bound_cmp_node, early_stop_pred, cont_and_node) =
         parse_continue_pred(module, breg.results[0], next_idx_val, len_val)?;
-    let state_slots: Vec<usize> = (0..t_ins.len()).filter(|&i| i != idx_slot).collect();
+    let state_slots: Vec<usize> = (0..t_ins.len())
+        .filter(|&i| keep_idx_state || i != idx_slot)
+        .collect();
     let state_inits: Vec<ValueId> = state_slots.iter().map(|&s| t_ins[s]).collect();
-    let f_res = module
-        .regions
-        .get(f_br)
-        .map_or(&[][..], |r| r.results.as_slice());
-    let t_res = module
-        .regions
-        .get(t_br)
-        .map_or(&[][..], |r| r.results.as_slice());
-    if f_res.len() != t_res.len() {
-        return None;
-    }
-    let mut outer_out_to_state = Vec::with_capacity(t_res.len());
-    for (&fv, &tv) in f_res.iter().zip(t_res.iter()) {
-        let t_out_idx = t_outs.iter().position(|&o| o == tv)?;
-        let st_pos = state_slots.iter().position(|&s| s == t_out_idx)?;
-        if fv != state_inits[st_pos] {
-            return None;
-        }
-        outer_out_to_state.push(st_pos);
-    }
+    let outer_out_to_state =
+        map_outer_outputs(module, f_br, t_br, t_outs, &state_slots, &state_inits)?;
     let produces_buf = state_inits
         .iter()
         .any(|&v| empty_buffer_init(module, v).is_some());
@@ -434,6 +443,7 @@ fn build_consumer_plan(
     Some(ConsumerPlan {
         outer_node,
         guard_cond_node: Some(guard_cond_node),
+        cons_t_br: t_br,
         len_node,
         theta_body,
         state_slots,
@@ -441,11 +451,43 @@ fn build_consumer_plan(
         elem_get_node,
         elem_val,
         next_idx_node,
+        keep_idx_state,
         bound_cmp_node,
         early_stop_pred,
         cont_and_node,
         outer_out_to_state,
         role,
-        fail_atoms: collect_fail_atoms(module, theta_body),
+        fail_atoms: collect_fail_atoms(module, theta_body, Some(elem_get_node)),
     })
+}
+
+fn map_outer_outputs(
+    module: &ZirModule,
+    f_br: RegionId,
+    t_br: RegionId,
+    t_outs: &[ValueId],
+    state_slots: &[usize],
+    state_inits: &[ValueId],
+) -> Option<Vec<usize>> {
+    let f_res = module
+        .regions
+        .get(f_br)
+        .map_or(&[][..], |r| r.results.as_slice());
+    let t_res = module
+        .regions
+        .get(t_br)
+        .map_or(&[][..], |r| r.results.as_slice());
+    if f_res.len() != t_res.len() {
+        return None;
+    }
+    let mut out_map = Vec::with_capacity(t_res.len());
+    for (&fv, &tv) in f_res.iter().zip(t_res.iter()) {
+        let t_out_idx = t_outs.iter().position(|&o| o == tv)?;
+        let st_pos = state_slots.iter().position(|&s| s == t_out_idx)?;
+        if !same_const_or_empty_init(module, fv, state_inits[st_pos]) {
+            return None;
+        }
+        out_map.push(st_pos);
+    }
+    Some(out_map)
 }

@@ -8,9 +8,10 @@ use zed_intern::SymId;
 use zed_zir::{NodeId, NodeKind, PrimOp, RegionId, ValueId, ZirModule};
 
 use crate::codec_fuse::cert::{CarrierKind, StageRole};
+use crate::codec_fuse::emit::{collect_fail_atoms, recognize_emit_op};
 use crate::codec_fuse::scan::{
-    collect_fail_atoms, empty_buffer_init, node_tree_uses_val, recognize_consumer,
-    region_tree_has_impure_or_call, region_tree_uses_any, single_byte_make_elem,
+    empty_buffer_init, node_tree_uses_val, recognize_consumer, region_tree_has_impure_or_call,
+    region_tree_uses_any,
 };
 
 /// Reason a candidate stage pair was rejected (fail-closed).
@@ -64,6 +65,8 @@ pub struct ConsumerPlan {
     pub outer_node: NodeId,
     /// Optional `0 < len(buf)` condition node feeding `outer_node`.
     pub guard_cond_node: Option<NodeId>,
+    /// True-branch region of the consumer `Gamma` wrapper.
+    pub cons_t_br: RegionId,
     /// The `BytesLen`/`ArrayLen`/`StrByteLen` node on `buf_val`.
     pub len_node: NodeId,
     /// Body region of the consumer `Theta` node.
@@ -78,6 +81,8 @@ pub struct ConsumerPlan {
     pub elem_val: ValueId,
     /// The `idx + 1` node in `theta_body`.
     pub next_idx_node: NodeId,
+    /// `true` iff the consumer body uses `idx` outside `elem_get`/`next_idx`.
+    pub keep_idx_state: bool,
     /// The `next_idx < len` comparison node in `theta_body`.
     pub bound_cmp_node: NodeId,
     /// Optional `EarlyStop` predicate value combined with `bound_cmp_node`.
@@ -252,7 +257,7 @@ fn recognize_theta_producer(
             carrier,
             emit_sites,
             role: StageRole::Producer1ToN,
-            fail_atoms: collect_fail_atoms(module, theta_body),
+            fail_atoms: collect_fail_atoms(module, theta_body, None),
         });
     }
     None
@@ -288,29 +293,38 @@ fn verify_append_only_with_set(
         let ins = module.node_inputs(nid).unwrap_or(&[]);
         let outs = module.node_outputs(nid).unwrap_or(&[]);
         let uses_tracked = ins.iter().any(|v| tracked.contains(v));
+        if recognize_emit_op(module, nid, carrier, tracked).is_some() {
+            tracked.insert(outs[0]);
+            emit_count = emit_count.saturating_add(1);
+            continue;
+        }
         match module.nodes.get(nid).map(|n| n.kind) {
-            Some(NodeKind::Prim(PrimOp::ArrayPush))
-                if carrier == CarrierKind::Array
-                    && ins.len() == 2
-                    && tracked.contains(&ins[0])
-                    && !tracked.contains(&ins[1]) =>
-            {
-                tracked.insert(outs[0]);
-                emit_count = emit_count.saturating_add(1);
+            Some(NodeKind::Gamma { .. } | NodeKind::ElseHandle { .. }) if uses_tracked => {
+                return None;
             }
-            Some(NodeKind::Prim(PrimOp::BytesConcat))
-                if carrier == CarrierKind::Bytes
-                    && ins.len() == 2
-                    && tracked.contains(&ins[0])
-                    && !tracked.contains(&ins[1])
-                    && single_byte_make_elem(module, ins[1]).is_some() =>
-            {
-                tracked.insert(outs[0]);
-                emit_count = emit_count.saturating_add(1);
-            }
-            Some(NodeKind::Gamma { .. }) if uses_tracked => return None,
             Some(NodeKind::Gamma { branches }) => {
-                let (c, out_idx) = verify_append_only_gamma(module, branches, tracked, carrier)?;
+                let brs = module.gamma_branches(branches).unwrap_or(&[]).to_vec();
+                let (c, out_idx) = verify_append_only_branches(module, &brs, tracked, carrier)?;
+                emit_count = emit_count.saturating_add(c);
+                for &ri in out_idx.as_slice() {
+                    for &ov in outs.get(ri).as_slice() {
+                        tracked.insert(*ov);
+                    }
+                }
+            }
+            Some(NodeKind::ElseHandle {
+                body,
+                arms,
+                default_arm,
+            }) => {
+                let mut regs = vec![body];
+                for arm in module.else_arms(arms).unwrap_or(&[]) {
+                    regs.push(arm.handler);
+                }
+                if let Some(da) = default_arm {
+                    regs.push(da);
+                }
+                let (c, out_idx) = verify_append_only_branches(module, &regs, tracked, carrier)?;
                 emit_count = emit_count.saturating_add(c);
                 for &ri in out_idx.as_slice() {
                     for &ov in outs.get(ri).as_slice() {
@@ -340,13 +354,12 @@ fn verify_append_only_with_set(
     tracked.contains(&buf_result).then_some(emit_count)
 }
 
-fn verify_append_only_gamma(
+fn verify_append_only_branches(
     module: &ZirModule,
-    branches: zed_zir::IdSpan,
+    brs: &[RegionId],
     outer_tracked: &FastHashSet<ValueId>,
     carrier: CarrierKind,
 ) -> Option<(u32, Option<usize>)> {
-    let brs = module.gamma_branches(branches).unwrap_or(&[]);
     let mut emit_count = 0_u32;
     let mut produced_out: Option<usize> = None;
     for &br in brs {

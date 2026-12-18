@@ -11,8 +11,8 @@ use zed_ds::Id;
 use zed_hash::{FastHashMap, FastHashSet};
 use zed_span::Span;
 use zed_zir::{
-    ConstId, ConstVal, EdgeFact, IdSpan, Node, NodeId, NodeKind, PrimOp, RegionId, RegionKind,
-    ValueDef, ValueId, ValueOrigin, ZirModule, ZirType,
+    ConstId, ConstVal, EdgeFact, IdSpan, Node, NodeId, NodeKind, RegionId, RegionKind, ValueDef,
+    ValueId, ValueOrigin, ZirModule, ZirType,
 };
 
 use crate::codec_fuse::cert::CarrierKind;
@@ -20,8 +20,12 @@ use crate::codec_fuse::clone::{
     clone_node_into, create_empty_region, push_region_pool, remap_val, splice_node_inputs,
     splice_node_outputs, splice_region_params, splice_region_results,
 };
+use crate::codec_fuse::emit::{
+    EmitSpec, collect_dead_emit_rhs, emit_const_before, emit_const_byte_in_region,
+    ensure_init_in_enclosing, recognize_emit_op,
+};
 use crate::codec_fuse::graph::{ConsumerPlan, ProducerPlan};
-use crate::codec_fuse::scan::{node_tree_uses_val, single_byte_make_elem};
+use crate::codec_fuse::scan::node_tree_uses_val;
 use crate::wave_o8_util::{push_value_pool, rewrite_uses_in_region_tree};
 
 /// Fuses one verified `(prod, cons)` pair in `enclosing` into a single product
@@ -34,7 +38,16 @@ pub(super) fn fuse_producer_consumer(
 ) -> Option<()> {
     hoist_independent_nodes_before_prod(module, enclosing, prod.outer_node, cons.outer_node)?;
     let unit_cid = module.consts.push(ConstVal::Unit);
-    let mut init_tuple = cons.state_inits.clone();
+    let mut init_tuple = Vec::with_capacity(cons.state_inits.len() + 1);
+    for &iv in &cons.state_inits {
+        init_tuple.push(ensure_init_in_enclosing(
+            module,
+            enclosing,
+            cons.cons_t_br,
+            prod.outer_node,
+            iv,
+        )?);
+    }
     if cons.early_stop_pred.is_some() {
         let true_val = emit_const_before(
             module,
@@ -118,45 +131,6 @@ pub(super) fn hoist_independent_nodes_before_prod(
     Some(())
 }
 
-fn emit_const_before(
-    module: &mut ZirModule,
-    enclosing: RegionId,
-    before_node: NodeId,
-    val: ConstVal,
-    ty: ZirType,
-) -> ValueId {
-    let cid = module.consts.push(val);
-    let nid = module.nodes.push(Node {
-        region: enclosing,
-        kind: NodeKind::Const(cid),
-        inputs: IdSpan::EMPTY,
-        outputs: IdSpan::EMPTY,
-    });
-    module.node_spans.push(Span::synthetic());
-    let vid = module.values.push(ValueDef {
-        region: enclosing,
-        origin: ValueOrigin::NodeOutput {
-            node: nid,
-            index: 0,
-        },
-        name: None,
-    });
-    module.edge_facts.push(EdgeFact::typed(ty));
-    let out_span = push_value_pool(module, &[vid]);
-    for n in module.nodes.get_mut(nid).as_mut_slice() {
-        n.outputs = out_span;
-    }
-    for r in module.regions.get_mut(enclosing).as_mut_slice() {
-        let pos = r
-            .nodes
-            .iter()
-            .position(|&n| n == before_node)
-            .unwrap_or(r.nodes.len());
-        r.nodes.insert(pos, nid);
-    }
-    vid
-}
-
 #[expect(
     clippy::too_many_arguments,
     reason = "internal ZIR stage rewrite helper"
@@ -203,42 +177,51 @@ fn rewrite_buf_in_region(
         .regions
         .get(rid)
         .map_or_else(Vec::new, |r| r.nodes.clone());
-    let dead_byte_makes = collect_dead_single_byte_makes(module, &orig_nodes, buf_map, carrier);
+    let dead_rhs = collect_dead_emit_rhs(module, &orig_nodes, buf_map, carrier);
     for r in module.regions.get_mut(rid).as_mut_slice() {
         r.nodes.clear();
     }
     for nid in orig_nodes {
-        if dead_byte_makes.contains(&nid) {
+        if dead_rhs.contains(&nid) {
             push_reg_node(module, rid, nid);
             continue;
         }
         let ins = module.node_inputs(nid).unwrap_or(&[]).to_vec();
         let outs = module.node_outputs(nid).unwrap_or(&[]).to_vec();
+        let mut tracked = FastHashSet::default();
+        for &v in buf_map.keys() {
+            tracked.insert(v);
+        }
+        if let Some(spec) = recognize_emit_op(module, nid, carrier, &tracked)
+            && let Some(cur) = buf_map.get(&ins[0]).cloned()
+        {
+            let next = inline_emit_spec(module, rid, cur, &spec, cons)?;
+            neutralize_1out_node(module, nid, unit_cid, ZirType::Unit);
+            push_reg_node(module, rid, nid);
+            buf_map.insert(outs[0], next);
+            continue;
+        }
         match module.nodes.get(nid).map(|n| n.kind) {
-            Some(NodeKind::Prim(PrimOp::ArrayPush))
-                if carrier == CarrierKind::Array
-                    && ins.len() == 2
-                    && let Some(cur) = buf_map.get(&ins[0]).cloned() =>
-            {
-                let next = inline_consumer_step(module, rid, &cur, ins[1], cons)?;
-                neutralize_1out_node(module, nid, unit_cid, ZirType::Unit);
-                push_reg_node(module, rid, nid);
-                buf_map.insert(outs[0], next);
-            }
-            Some(NodeKind::Prim(PrimOp::BytesConcat))
-                if carrier == CarrierKind::Bytes
-                    && ins.len() == 2
-                    && let Some(cur) = buf_map.get(&ins[0]).cloned() =>
-            {
-                let (_, elem) = single_byte_make_elem(module, ins[1])?;
-                let next = inline_consumer_step(module, rid, &cur, elem, cons)?;
-                neutralize_1out_node(module, nid, unit_cid, ZirType::Unit);
-                push_reg_node(module, rid, nid);
-                buf_map.insert(outs[0], next);
-            }
             Some(NodeKind::Gamma { branches }) => {
-                rewrite_gamma_buf_outputs(
-                    module, rid, nid, branches, &outs, buf_map, carrier, cons, unit_cid,
+                let brs = module.gamma_branches(branches).unwrap_or(&[]).to_vec();
+                rewrite_branched_buf_outputs(
+                    module, rid, nid, &brs, &outs, buf_map, carrier, cons, unit_cid,
+                )?;
+            }
+            Some(NodeKind::ElseHandle {
+                body,
+                arms,
+                default_arm,
+            }) => {
+                let mut regs = vec![body];
+                for arm in module.else_arms(arms).unwrap_or(&[]) {
+                    regs.push(arm.handler);
+                }
+                if let Some(da) = default_arm {
+                    regs.push(da);
+                }
+                rewrite_branched_buf_outputs(
+                    module, rid, nid, &regs, &outs, buf_map, carrier, cons, unit_cid,
                 )?;
             }
             Some(NodeKind::Theta { body })
@@ -255,7 +238,7 @@ fn rewrite_buf_in_region(
             _ => push_reg_node(module, rid, nid),
         }
     }
-    for dead_nid in dead_byte_makes {
+    for dead_nid in dead_rhs {
         neutralize_1out_node(module, dead_nid, unit_cid, ZirType::Unit);
     }
     Some(())
@@ -267,25 +250,49 @@ fn push_reg_node(module: &mut ZirModule, rid: RegionId, nid: NodeId) {
     }
 }
 
+fn inline_emit_spec(
+    module: &mut ZirModule,
+    dst_region: RegionId,
+    mut cur: Vec<ValueId>,
+    spec: &EmitSpec,
+    cons: &ConsumerPlan,
+) -> Option<Vec<ValueId>> {
+    match spec {
+        EmitSpec::SingleVal(elem) => inline_consumer_step(module, dst_region, &cur, *elem, cons),
+        EmitSpec::MultiVals { elems, .. } => {
+            for &elem in elems {
+                cur = inline_consumer_step(module, dst_region, &cur, elem, cons)?;
+            }
+            Some(cur)
+        }
+        EmitSpec::ConstBytes { bytes } => {
+            for &b in bytes {
+                let bv = emit_const_byte_in_region(module, dst_region, b);
+                cur = inline_consumer_step(module, dst_region, &cur, bv, cons)?;
+            }
+            Some(cur)
+        }
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "internal ZIR stage rewrite helper"
 )]
-fn rewrite_gamma_buf_outputs(
+fn rewrite_branched_buf_outputs(
     module: &mut ZirModule,
     rid: RegionId,
-    gamma_nid: NodeId,
-    branches: IdSpan,
+    branch_nid: NodeId,
+    brs: &[RegionId],
     outs: &[ValueId],
     buf_map: &mut FastHashMap<ValueId, Vec<ValueId>>,
     carrier: CarrierKind,
     cons: &ConsumerPlan,
     unit_cid: ConstId,
 ) -> Option<()> {
-    let brs = module.gamma_branches(branches).unwrap_or(&[]).to_vec();
     let mut buf_out_idx: Option<usize> = None;
     let mut branch_states: Vec<Vec<ValueId>> = Vec::with_capacity(brs.len());
-    for &br in &brs {
+    for &br in brs {
         let mut local = buf_map.clone();
         rewrite_buf_in_region(module, br, &mut local, carrier, cons, unit_cid)?;
         let bres = module
@@ -305,10 +312,10 @@ fn rewrite_gamma_buf_outputs(
         for (&br, st) in brs.iter().zip(branch_states.iter()) {
             splice_region_results(module, br, ri, st);
         }
-        let new_outs = splice_node_outputs(module, gamma_nid, ri, &branch_states[0]);
+        let new_outs = splice_node_outputs(module, branch_nid, ri, &branch_states[0]);
         buf_map.insert(outs[ri], new_outs);
     }
-    push_reg_node(module, rid, gamma_nid);
+    push_reg_node(module, rid, branch_nid);
     Some(())
 }
 
@@ -389,7 +396,7 @@ fn clone_step_body_into(
     }
     for nid in body_nodes {
         if nid == cons.elem_get_node
-            || nid == cons.next_idx_node
+            || (!cons.keep_idx_state && nid == cons.next_idx_node)
             || nid == cons.bound_cmp_node
             || cons.cont_and_node == Some(nid)
         {
@@ -406,35 +413,6 @@ fn clone_step_body_into(
         out.push(remap_val(&vmap, es));
     }
     Some(out)
-}
-
-fn collect_dead_single_byte_makes(
-    module: &ZirModule,
-    nodes: &[NodeId],
-    buf_map: &FastHashMap<ValueId, Vec<ValueId>>,
-    carrier: CarrierKind,
-) -> FastHashSet<NodeId> {
-    let mut dead = FastHashSet::default();
-    if carrier != CarrierKind::Bytes {
-        return dead;
-    }
-    for &nid in nodes {
-        let is_concat = module
-            .nodes
-            .get(nid)
-            .is_some_and(|n| n.kind == NodeKind::Prim(PrimOp::BytesConcat));
-        if !is_concat {
-            continue;
-        }
-        let ins = module.node_inputs(nid).unwrap_or(&[]);
-        if ins.len() == 2
-            && buf_map.contains_key(&ins[0])
-            && let Some((mk_nid, _)) = single_byte_make_elem(module, ins[1])
-        {
-            dead.insert(mk_nid);
-        }
-    }
-    dead
 }
 
 fn neutralize_1out_node(module: &mut ZirModule, nid: NodeId, cid: ConstId, ty: ZirType) {
@@ -457,7 +435,28 @@ fn neutralize_dead_consumer(
     unit_cid: ConstId,
 ) {
     let false_cid = module.consts.push(ConstVal::Bool(false));
-    neutralize_1out_node(module, cons.elem_get_node, unit_cid, ZirType::Unit);
+    if let Some(NodeKind::ElseHandle { body, arms, .. }) =
+        module.nodes.get(cons.elem_get_node).map(|n| n.kind)
+    {
+        if let Some(inner_get) = module
+            .regions
+            .get(body)
+            .and_then(|r| r.nodes.first().copied())
+        {
+            if let Some(atom) = module
+                .else_arms(arms)
+                .and_then(|s| s.first())
+                .map(|a| a.atom)
+            {
+                let atom_cid = module.consts.push(ConstVal::Atom(atom));
+                neutralize_1out_node(module, inner_get, atom_cid, ZirType::Atom(Some(atom)));
+            } else {
+                neutralize_1out_node(module, inner_get, unit_cid, ZirType::Unit);
+            }
+        }
+    } else {
+        neutralize_1out_node(module, cons.elem_get_node, unit_cid, ZirType::Unit);
+    }
     neutralize_1out_node(module, cons.bound_cmp_node, false_cid, ZirType::Bool);
     neutralize_1out_node(module, cons.len_node, unit_cid, ZirType::Unit);
     for &gc in cons.guard_cond_node.as_slice() {

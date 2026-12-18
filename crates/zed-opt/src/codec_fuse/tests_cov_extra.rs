@@ -357,7 +357,7 @@ fn scan_consumer_and_else_handle_rejections() {
 
     assert!(empty_buffer_init(&m, v_add).is_none());
     assert!(find_single_elem_get(&m, mr, mp[0], mp[1], n_add, CarrierKind::Array).is_none());
-    assert_eq!(super::scan::collect_fail_atoms(&m, mr), vec![sym_err]);
+    assert_eq!(super::emit::collect_fail_atoms(&m, mr, None), vec![sym_err]);
     let mut set = zed_hash::FastHashSet::default();
     set.insert(mp[1]);
     assert!(super::scan::region_tree_uses_any(&m, res_r, &set));

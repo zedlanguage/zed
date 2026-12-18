@@ -21,7 +21,7 @@ use super::clone::clone_node_into;
 use super::graph::{RejectReason, scan_region_stage_graph, verify_append_only_buf};
 use super::scan::{
     empty_buffer_init, find_idx_plus_one, find_single_elem_get, is_const_one, is_const_zero,
-    is_len_gt_zero_guard, node_tree_uses_val, parse_continue_pred, single_byte_make_elem,
+    is_len_gt_zero_guard, node_tree_uses_val, parse_continue_pred,
 };
 use super::{CodecFuseConfig, fuse_codec_pipelines};
 
@@ -319,9 +319,9 @@ fn scan_and_clone_edge_predicates_and_rejections() {
     );
     assert!(empty_buffer_init(&m, ns).is_none());
     assert!(empty_buffer_init(&m, mp[0]).is_none());
-    // single_byte_make_elem: 2-arg BytesMake and param return None.
-    assert!(single_byte_make_elem(&m, v_b2).is_none());
-    assert!(single_byte_make_elem(&m, mp[0]).is_none());
+    // recognize_emit_op on non-concat node returns None.
+    let empty_set = zed_hash::FastHashSet::default();
+    assert!(super::emit::recognize_emit_op(&m, n_b2, CarrierKind::Bytes, &empty_set).is_none());
     assert!(!is_const_zero(&m, mp[1]) && !is_const_zero(&m, v_b2));
     assert!(!is_const_one(&m, mp[1]) && !is_const_one(&m, v_b2));
     // is_len_gt_zero_guard variants + invalid NodeId.
@@ -334,8 +334,11 @@ fn scan_and_clone_edge_predicates_and_rejections() {
     assert!(find_idx_plus_one(&m, mp[1], mp[1]).is_none());
     assert!(find_idx_plus_one(&m, mp[1], v_sub).is_none());
     assert!(find_idx_plus_one(&m, mp[1], c0).is_none());
-    // find_single_elem_get Str carrier & extra idx use rejection.
-    assert!(find_single_elem_get(&m, mr, mp[0], mp[1], n_str_add, CarrierKind::Str).is_none());
+    // find_single_elem_get Str carrier with extra idx use sets keep_idx_state = true.
+    assert!(matches!(
+        find_single_elem_get(&m, mr, mp[0], mp[1], n_str_add, CarrierKind::Str),
+        Some((_, v, true)) if v == v_str_at
+    ));
     let _ = n_extra;
     // parse_continue_pred negatives.
     assert!(parse_continue_pred(&m, mp[1], c0, c1).is_none());

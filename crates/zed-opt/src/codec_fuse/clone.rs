@@ -7,8 +7,8 @@ use zed_ds::Id;
 use zed_hash::FastHashMap;
 use zed_span::Span;
 use zed_zir::{
-    EdgeFact, IdSpan, Node, NodeId, NodeKind, Region, RegionId, RegionKind, ValueDef, ValueId,
-    ValueOrigin, ZirModule,
+    EdgeFact, ElseArm, IdSpan, Node, NodeId, NodeKind, Region, RegionId, RegionKind, ValueDef,
+    ValueId, ValueOrigin, ZirModule,
 };
 
 use crate::wave_o8_util::push_value_pool;
@@ -20,6 +20,16 @@ pub(super) fn push_region_pool(module: &mut ZirModule, regs: &[RegionId]) -> IdS
     IdSpan {
         start,
         len: regs.len() as u32,
+    }
+}
+
+/// Appends a slice of [`ElseArm`]s into `module.else_arm_pool`.
+pub(super) fn push_else_arm_pool(module: &mut ZirModule, arms: &[ElseArm]) -> IdSpan {
+    let start = module.else_arm_pool.len() as u32;
+    module.else_arm_pool.extend_from_slice(arms);
+    IdSpan {
+        start,
+        len: arms.len() as u32,
     }
 }
 
@@ -165,6 +175,31 @@ fn clone_node_kind(
             }
             Some(NodeKind::Gamma {
                 branches: push_region_pool(module, &dst_brs),
+            })
+        }
+        NodeKind::ElseHandle {
+            body,
+            arms,
+            default_arm,
+        } => {
+            let new_body = clone_subregion(module, body, vmap)?;
+            let src_arms = module.else_arms(arms).unwrap_or(&[]).to_vec();
+            let mut dst_arms = Vec::with_capacity(src_arms.len());
+            for arm in src_arms {
+                let handler = clone_subregion(module, arm.handler, vmap)?;
+                dst_arms.push(ElseArm {
+                    atom: arm.atom,
+                    handler,
+                });
+            }
+            let new_default = match default_arm {
+                Some(da) => Some(clone_subregion(module, da, vmap)?),
+                None => None,
+            };
+            Some(NodeKind::ElseHandle {
+                body: new_body,
+                arms: push_else_arm_pool(module, &dst_arms),
+                default_arm: new_default,
             })
         }
         _ => None,

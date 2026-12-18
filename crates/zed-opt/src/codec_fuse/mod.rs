@@ -11,6 +11,7 @@
 
 pub mod cert;
 mod clone;
+mod emit;
 mod fuse_pair;
 pub mod graph;
 mod scan;
@@ -20,6 +21,8 @@ mod tests;
 mod tests_cov;
 #[cfg(test)]
 mod tests_cov_extra;
+#[cfg(test)]
+mod tests_multistage;
 
 use thiserror::Error;
 use zed_ds::Id;
@@ -152,10 +155,45 @@ pub fn fuse_codec_pipelines(
     };
 
     let mut report = CodecFuseReport::default();
-    let mut cert_stages: Vec<CodecStageSummary> = Vec::new();
-    let region_to_func = map_regions_to_funcs(module);
+    let mut cert_stages = Vec::new();
+    run_fusion_rounds(module, config.max_rounds, &mut report, &mut cert_stages);
 
-    for _round in 0..config.max_rounds {
+    if report.changed() {
+        if config.run_sroa_handoff {
+            let sroa = sroa_loop_records_validated(module);
+            report.sroa_records_eliminated = sroa.record_makes_eliminated;
+            report.sroa_gets_folded = sroa.record_gets_folded;
+        }
+        validate_module(module)?;
+    }
+
+    let cert = if let Some((before_mod, before_digest)) = before_snapshot
+        && !cert_stages.is_empty()
+    {
+        let after_digest = alpha_hash_module(module, interner)?;
+        let c = build_codec_fuse_cert(
+            before_digest,
+            after_digest,
+            cert_stages,
+            report.sroa_records_eliminated as u32,
+        );
+        verify_codec_fuse_cert(&before_mod, module, interner, &c)?;
+        Some(c)
+    } else {
+        None
+    };
+
+    Ok(CodecFuseResult { report, cert })
+}
+
+fn run_fusion_rounds(
+    module: &mut ZirModule,
+    max_rounds: usize,
+    report: &mut CodecFuseReport,
+    cert_stages: &mut Vec<CodecStageSummary>,
+) {
+    let region_to_func = map_regions_to_funcs(module);
+    for _round in 0..max_rounds {
         let (preorder, in_crypto) = compute_region_preorder_and_crypto(module);
         let mut round_fused = false;
         for &rid in &preorder {
@@ -193,33 +231,6 @@ pub fn fuse_codec_pipelines(
             break;
         }
     }
-
-    if report.changed() {
-        if config.run_sroa_handoff {
-            let sroa = sroa_loop_records_validated(module);
-            report.sroa_records_eliminated = sroa.record_makes_eliminated;
-            report.sroa_gets_folded = sroa.record_gets_folded;
-        }
-        validate_module(module)?;
-    }
-
-    let cert = if let Some((before_mod, before_digest)) = before_snapshot
-        && !cert_stages.is_empty()
-    {
-        let after_digest = alpha_hash_module(module, interner)?;
-        let c = build_codec_fuse_cert(
-            before_digest,
-            after_digest,
-            cert_stages,
-            report.sroa_records_eliminated as u32,
-        );
-        verify_codec_fuse_cert(&before_mod, module, interner, &c)?;
-        Some(c)
-    } else {
-        None
-    };
-
-    Ok(CodecFuseResult { report, cert })
 }
 
 fn map_regions_to_funcs(module: &ZirModule) -> Vec<FuncId> {
