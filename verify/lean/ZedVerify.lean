@@ -26757,3 +26757,1500 @@ theorem neg_hull_not_subset :
 #print axioms ZedVerify.IntDomainHullSpanUnion.neg_hull_not_subset
 
 end ZedVerify.IntDomainHullSpanUnion
+
+/-
+  Wave 10 — DBSP Empty-Delta Noop Bypass, Monotonic ZBatch Sorted-Key Map,
+  Memo-Cache Exact Lookup Invariance, and Zero-Realloc Replay/Merkle Codec Roundtrip (#122)
+  Zero-trust Lean 4 formal soundness proofs.
+-/
+
+namespace ZedVerify.DbspEmptyDeltaMonotonic
+
+/-- Weighted Z-set entry `(key, weight)` in a sorted `ZBatch`. -/
+structure ZEntry where
+  key    : Int
+  weight : Int
+  deriving DecidableEq, Repr
+
+/-- Sorted `ZBatch` predicate: strictly increasing keys. -/
+def isSortedBatch : List ZEntry → Prop
+  | [] => True
+  | [_] => True
+  | e1 :: e2 :: rest => e1.key < e2.key ∧ isSortedBatch (e2 :: rest)
+
+/-- DBSP integrator step: empty delta is a zero-cost noop bypass. -/
+def dbspIntegrate (state delta : List ZEntry) : List ZEntry × Nat :=
+  if delta.isEmpty then
+    (state, 0)
+  else
+    (state ++ delta, delta.length)
+
+/-- Monotonic key map over a `ZBatch` (preserves order without re-sorting). -/
+def mapBatchKeys (f : Int → Int) (xs : List ZEntry) : List ZEntry :=
+  xs.map fun e => { key := f e.key, weight := e.weight }
+
+/-- Pure memo-cache modeled as an association list `(key, val)`. -/
+def memoLookup (cache : List (Int × Int)) (k : Int) : Option Int :=
+  match cache with
+  | [] => none
+  | (ck, cv) :: rest => if ck = k then some cv else memoLookup rest k
+
+/-- Memo-cache consistency invariant for pure function `f`. -/
+def memoSound (f : Int → Int) (cache : List (Int × Int)) : Prop :=
+  ∀ k v, memoLookup cache k = some v → v = f k
+
+/-- Memoized evaluation: cache hit returns stored value, miss computes `f k` and inserts. -/
+def memoEval (f : Int → Int) (cache : List (Int × Int)) (k : Int) : Int × List (Int × Int) :=
+  match memoLookup cache k with
+  | some v => (v, cache)
+  | none   => let v := f k; (v, (k, v) :: cache)
+
+/-- Replay/Merkle frame record `(epoch, hashLo, hashHi)` encoded into a fixed 3-word buffer. -/
+structure ReplayFrame where
+  epoch  : Nat
+  hashLo : Nat
+  hashHi : Nat
+  deriving DecidableEq, Repr
+
+/-- Fixed-size replay frame encoder (3 words). -/
+def encodeReplay (r : ReplayFrame) : List Nat :=
+  [r.epoch, r.hashLo, r.hashHi]
+
+/-- Fixed-size replay frame decoder. -/
+def decodeReplay : List Nat → Option ReplayFrame
+  | [e, lo, hi] => some { epoch := e, hashLo := lo, hashHi := hi }
+  | _           => none
+
+/-- Buffer write reallocation counter when pre-allocated capacity is `cap`. -/
+def codecReallocs (cap needed : Nat) : Nat :=
+  if needed ≤ cap then 0 else 1
+
+/-- Theorem 1: Empty-delta DBSP integration leaves state strictly unchanged. -/
+theorem dbsp_empty_delta_noop_state (state : List ZEntry) :
+    (dbspIntegrate state []).1 = state := by
+  rfl
+
+/--
+info: 'ZedVerify.DbspEmptyDeltaMonotonic.dbsp_empty_delta_noop_state' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.DbspEmptyDeltaMonotonic.dbsp_empty_delta_noop_state
+
+/-- Theorem 2: Empty-delta DBSP integration performs strictly 0 merge steps. -/
+theorem dbsp_empty_delta_zero_work (state : List ZEntry) :
+    (dbspIntegrate state []).2 = 0 := by
+  rfl
+
+/--
+info: 'ZedVerify.DbspEmptyDeltaMonotonic.dbsp_empty_delta_zero_work' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.DbspEmptyDeltaMonotonic.dbsp_empty_delta_zero_work
+
+/-- Theorem 3: Strictly increasing key map preserves `ZBatch` sortedness without re-sorting. -/
+theorem monotonic_map_preserves_sorted (f : Int → Int)
+    (hmono : ∀ a b, a < b → f a < f b) (xs : List ZEntry)
+    (hs : isSortedBatch xs) :
+    isSortedBatch (mapBatchKeys f xs) := by
+  induction xs with
+  | nil => trivial
+  | cons e1 rest ih =>
+      cases rest with
+      | nil => trivial
+      | cons e2 tail =>
+          have ⟨hlt, hrest⟩ := hs
+          exact ⟨hmono e1.key e2.key hlt, ih hrest⟩
+
+/--
+info: 'ZedVerify.DbspEmptyDeltaMonotonic.monotonic_map_preserves_sorted' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.DbspEmptyDeltaMonotonic.monotonic_map_preserves_sorted
+
+/-- Theorem 4: Monotonic key map preserves exact batch length (zero dropped entries). -/
+theorem monotonic_map_preserves_length (f : Int → Int) (xs : List ZEntry) :
+    (mapBatchKeys f xs).length = xs.length := by
+  simp [mapBatchKeys]
+
+/--
+info: 'ZedVerify.DbspEmptyDeltaMonotonic.monotonic_map_preserves_length' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.DbspEmptyDeltaMonotonic.monotonic_map_preserves_length
+
+/-- Theorem 5: Monotonic key map fusion (`map g (map f xs) = map (g ∘ f) xs`). -/
+theorem monotonic_map_compose (f g : Int → Int) (xs : List ZEntry) :
+    mapBatchKeys g (mapBatchKeys f xs) = mapBatchKeys (fun x => g (f x)) xs := by
+  induction xs with
+  | nil => rfl
+  | cons e rest ih =>
+      simp [mapBatchKeys]
+
+/--
+info: 'ZedVerify.DbspEmptyDeltaMonotonic.monotonic_map_compose' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.DbspEmptyDeltaMonotonic.monotonic_map_compose
+
+/-- Theorem 6: Memo-cache lookup returns exact `f k` under `memoSound`. -/
+theorem memo_eval_exact (f : Int → Int) (cache : List (Int × Int)) (k : Int)
+    (hs : memoSound f cache) :
+    (memoEval f cache k).1 = f k := by
+  unfold memoEval
+  cases h : memoLookup cache k with
+  | none => rfl
+  | some v => exact hs k v h
+
+/--
+info: 'ZedVerify.DbspEmptyDeltaMonotonic.memo_eval_exact' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.DbspEmptyDeltaMonotonic.memo_eval_exact
+
+/-- Theorem 7: Memo-cache evaluation preserves the `memoSound` invariant on both hit and miss. -/
+theorem memo_eval_preserves_sound (f : Int → Int) (cache : List (Int × Int)) (k : Int)
+    (hs : memoSound f cache) :
+    memoSound f (memoEval f cache k).2 := by
+  unfold memoEval
+  cases h : memoLookup cache k with
+  | some v => exact hs
+  | none =>
+      intro k' v' hlk
+      simp only [memoLookup] at hlk
+      split at hlk
+      · rename_i heq
+        cases hlk
+        rw [heq]
+      · exact hs k' v' hlk
+
+/--
+info: 'ZedVerify.DbspEmptyDeltaMonotonic.memo_eval_preserves_sound' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.DbspEmptyDeltaMonotonic.memo_eval_preserves_sound
+
+/-- Theorem 8: Replay/Merkle codec roundtrip is exact (`decodeReplay (encodeReplay r) = some r`). -/
+theorem replay_codec_roundtrip (r : ReplayFrame) :
+    decodeReplay (encodeReplay r) = some r := by
+  rfl
+
+/--
+info: 'ZedVerify.DbspEmptyDeltaMonotonic.replay_codec_roundtrip' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.DbspEmptyDeltaMonotonic.replay_codec_roundtrip
+
+/-- Theorem 9: Replay/Merkle frame encoding always uses exactly 3 words. -/
+theorem replay_codec_fixed_len (r : ReplayFrame) :
+    (encodeReplay r).length = 3 := by
+  rfl
+
+/--
+info: 'ZedVerify.DbspEmptyDeltaMonotonic.replay_codec_fixed_len' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.DbspEmptyDeltaMonotonic.replay_codec_fixed_len
+
+/-- Theorem 10: Pre-reserved buffer (`cap ≥ 3`) encodes a replay frame with strictly 0 reallocations. -/
+theorem replay_codec_zero_realloc (r : ReplayFrame) (cap : Nat) (hcap : 3 ≤ cap) :
+    codecReallocs cap (encodeReplay r).length = 0 := by
+  simp [codecReallocs, encodeReplay, hcap]
+
+/--
+info: 'ZedVerify.DbspEmptyDeltaMonotonic.replay_codec_zero_realloc' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.DbspEmptyDeltaMonotonic.replay_codec_zero_realloc
+
+/-- Theorem 11 (Negative Control 1): Non-empty delta does NOT take the zero-work noop bypass. -/
+theorem neg_nonempty_delta_does_work (state : List ZEntry) (e : ZEntry) :
+    (dbspIntegrate state [e]).2 ≠ 0 := by
+  simp [dbspIntegrate]
+
+/--
+info: 'ZedVerify.DbspEmptyDeltaMonotonic.neg_nonempty_delta_does_work' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.DbspEmptyDeltaMonotonic.neg_nonempty_delta_does_work
+
+/-- Theorem 12 (Negative Control 2): Non-monotonic negation `(-x)` breaks `ZBatch` sortedness. -/
+theorem neg_nonmonotonic_map_breaks_sorted :
+    ¬ isSortedBatch (mapBatchKeys (fun x => -x) [{ key := 1, weight := 1 }, { key := 2, weight := 1 }]) := by
+  simp [mapBatchKeys, isSortedBatch]
+
+/--
+info: 'ZedVerify.DbspEmptyDeltaMonotonic.neg_nonmonotonic_map_breaks_sorted' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.DbspEmptyDeltaMonotonic.neg_nonmonotonic_map_breaks_sorted
+
+end ZedVerify.DbspEmptyDeltaMonotonic
+
+/-
+  Wave 10 — 128-Byte ASCII Block-Scan LineIndex & BiMap Bijection Soundness (#123)
+  Zero-trust Lean 4 formal soundness proofs.
+-/
+
+namespace ZedVerify.LineIndexBimapSoundness
+
+/-- Byte-by-byte newline counter (`0x0A = 10`). -/
+def countNewlines (xs : List Nat) : Nat :=
+  (xs.filter (fun b => decide (b = 10))).length
+
+/-- 128-byte block-scan newline counter (splits one 128-byte block plus tail). -/
+def countNewlinesBlock (blockSize : Nat) (xs : List Nat) : Nat :=
+  countNewlines (xs.take blockSize) + countNewlines (xs.drop blockSize)
+
+/-- 1-indexed `(line, col)` coordinate for a byte offset given `lineStart ≤ offset`. -/
+structure LineCol where
+  line : Nat
+  col  : Nat
+  deriving DecidableEq, Repr
+
+/-- Convert byte offset into `(line, col)` given current line index and line start offset. -/
+def byteToLineCol (lineIdx lineStart offset : Nat) : LineCol :=
+  { line := lineIdx, col := offset - lineStart }
+
+/-- Pure ASCII predicate: every byte is `< 128` (so UTF-8 char column equals byte column). -/
+def isAsciiByte (b : Nat) : Bool :=
+  decide (b < 128)
+
+/-- UTF-8 character width in bytes for a single ASCII byte (`< 128` => `1` byte/char). -/
+def utf8CharCount (xs : List Nat) : Nat :=
+  (xs.filter (fun b => decide (¬ (128 ≤ b ∧ b < 192)))).length
+
+/-- BiMap diagnostic error codes matching `E_DUP_BIMAP_KEY` and `E_DUP_BIMAP_VAL`. -/
+inductive BiMapErr where
+  | dupKey
+  | dupVal
+  deriving DecidableEq, Repr
+
+/-- Finite `BiMap` modeled as a list of `(key, val)` pairs. -/
+abbrev BiMap := List (Nat × Nat)
+
+/-- Forward key lookup in `BiMap`. -/
+def bimapFwd (m : BiMap) (k : Nat) : Option Nat :=
+  match m with
+  | [] => none
+  | (mk, mv) :: rest => if mk = k then some mv else bimapFwd rest k
+
+/-- Reverse value lookup in `BiMap`. -/
+def bimapRev (m : BiMap) (v : Nat) : Option Nat :=
+  match m with
+  | [] => none
+  | (mk, mv) :: rest => if mv = v then some mk else bimapRev rest v
+
+/-- Checked `BiMap` insertion enforcing unique keys (`E_DUP_BIMAP_KEY`) and unique values (`E_DUP_BIMAP_VAL`). -/
+def bimapInsert (m : BiMap) (k v : Nat) : Except BiMapErr BiMap :=
+  match bimapFwd m k with
+  | some _ => Except.error BiMapErr.dupKey
+  | none =>
+      match bimapRev m v with
+      | some _ => Except.error BiMapErr.dupVal
+      | none   => Except.ok ((k, v) :: m)
+
+/-- Bijection invariant: forward and reverse lookups are mutual inverses. -/
+def isBijective (m : BiMap) : Prop :=
+  (∀ k v, bimapFwd m k = some v → bimapRev m v = some k) ∧
+  (∀ k v, bimapRev m v = some k → bimapFwd m k = some v)
+
+/-- Theorem 1: 128-byte block-scan newline count equals exact byte-by-byte newline count. -/
+theorem block_scan_128_eq_byte_scan (xs : List Nat) :
+    countNewlinesBlock 128 xs = countNewlines xs := by
+  unfold countNewlinesBlock countNewlines
+  rw [← List.length_append, ← List.filter_append, List.take_append_drop]
+
+/--
+info: 'ZedVerify.LineIndexBimapSoundness.block_scan_128_eq_byte_scan' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.LineIndexBimapSoundness.block_scan_128_eq_byte_scan
+
+/-- Theorem 2: General block-size newline scan is exact for any block width `B`. -/
+theorem block_scan_any_width_exact (B : Nat) (xs : List Nat) :
+    countNewlinesBlock B xs = countNewlines xs := by
+  unfold countNewlinesBlock countNewlines
+  rw [← List.length_append, ← List.filter_append, List.take_append_drop]
+
+/--
+info: 'ZedVerify.LineIndexBimapSoundness.block_scan_any_width_exact' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.LineIndexBimapSoundness.block_scan_any_width_exact
+
+/-- Theorem 3: `byteToLineCol` reconstructs exact byte offset (`lineStart + col = offset`). -/
+theorem line_col_reconstruct_offset (lineIdx lineStart offset : Nat) (h : lineStart ≤ offset) :
+    lineStart + (byteToLineCol lineIdx lineStart offset).col = offset := by
+  simp only [byteToLineCol]
+  omega
+
+/--
+info: 'ZedVerify.LineIndexBimapSoundness.line_col_reconstruct_offset' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.LineIndexBimapSoundness.line_col_reconstruct_offset
+
+/-- Theorem 4: `byteToLineCol` column is monotone in byte offset within the same line. -/
+theorem line_col_monotone (lineIdx lineStart o1 o2 : Nat)
+    (h1 : lineStart ≤ o1) (h12 : o1 ≤ o2) :
+    (byteToLineCol lineIdx lineStart o1).col ≤ (byteToLineCol lineIdx lineStart o2).col := by
+  simp only [byteToLineCol]
+  omega
+
+/--
+info: 'ZedVerify.LineIndexBimapSoundness.line_col_monotone' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.LineIndexBimapSoundness.line_col_monotone
+
+/-- Theorem 5: On pure ASCII slices (`∀ b ∈ xs, b < 128`), UTF-8 char count equals byte length. -/
+theorem ascii_utf8_char_count_eq_len (xs : List Nat) (hascii : ∀ b ∈ xs, b < 128) :
+    utf8CharCount xs = xs.length := by
+  induction xs with
+  | nil => rfl
+  | cons b rest ih =>
+      have hb : b < 128 := hascii b List.mem_cons_self
+      have hrest : ∀ c ∈ rest, c < 128 := fun c hc => hascii c (List.mem_cons_of_mem b hc)
+      have hpred : decide (¬ (128 ≤ b ∧ b < 192)) = true := by
+        simp only [decide_eq_true_eq]
+        omega
+      simp only [utf8CharCount, List.filter_cons, hpred, ↓reduceIte, List.length_cons]
+      have hrec := ih hrest
+      simp only [utf8CharCount] at hrec
+      omega
+
+/--
+info: 'ZedVerify.LineIndexBimapSoundness.ascii_utf8_char_count_eq_len' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.LineIndexBimapSoundness.ascii_utf8_char_count_eq_len
+
+/-- Theorem 6: Empty `BiMap` satisfies the bijection invariant. -/
+theorem bimap_empty_bijective :
+    isBijective [] := by
+  constructor <;> (intro k v h; simp [bimapFwd, bimapRev] at h)
+
+/--
+info: 'ZedVerify.LineIndexBimapSoundness.bimap_empty_bijective' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.LineIndexBimapSoundness.bimap_empty_bijective
+
+/-- Theorem 7: `bimapInsert` rejects duplicate keys with `E_DUP_BIMAP_KEY`. -/
+theorem bimap_rejects_dup_key (m : BiMap) (k v v0 : Nat) (h : bimapFwd m k = some v0) :
+    bimapInsert m k v = Except.error BiMapErr.dupKey := by
+  simp [bimapInsert, h]
+
+/--
+info: 'ZedVerify.LineIndexBimapSoundness.bimap_rejects_dup_key' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.LineIndexBimapSoundness.bimap_rejects_dup_key
+
+/-- Theorem 8: `bimapInsert` rejects duplicate values with `E_DUP_BIMAP_VAL`. -/
+theorem bimap_rejects_dup_val (m : BiMap) (k v k0 : Nat)
+    (hk : bimapFwd m k = none) (hv : bimapRev m v = some k0) :
+    bimapInsert m k v = Except.error BiMapErr.dupVal := by
+  simp [bimapInsert, hk, hv]
+
+/--
+info: 'ZedVerify.LineIndexBimapSoundness.bimap_rejects_dup_val' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.LineIndexBimapSoundness.bimap_rejects_dup_val
+
+/-- Theorem 9: Successful `bimapInsert` preserves the `BiMap` bijection invariant. -/
+theorem bimap_insert_preserves_bijection (m m' : BiMap) (k v : Nat)
+    (hb : isBijective m) (hok : bimapInsert m k v = Except.ok m') :
+    isBijective m' := by
+  unfold bimapInsert at hok
+  cases hfk : bimapFwd m k with
+  | some _ => simp [hfk] at hok
+  | none =>
+      simp only [hfk] at hok
+      cases hrv : bimapRev m v with
+      | some _ => simp [hrv] at hok
+      | none =>
+          simp only [hrv, Except.ok.injEq] at hok
+          subst hok
+          constructor
+          · intro k' v' hfwd
+            simp only [bimapFwd] at hfwd
+            split at hfwd
+            · rename_i heq
+              cases hfwd
+              simp [bimapRev, heq]
+            · rename_i hne
+              have hrev := hb.1 k' v' hfwd
+              have hvne : v ≠ v' := by
+                intro hveq
+                rw [hveq, hrev] at hrv
+                cases hrv
+              simp [bimapRev, hvne, hrev]
+          · intro k' v' hrev
+            simp only [bimapRev] at hrev
+            split at hrev
+            · rename_i heq
+              cases hrev
+              simp [bimapFwd, heq]
+            · rename_i hne
+              have hfwd := hb.2 k' v' hrev
+              have hkne : k ≠ k' := by
+                intro hkeq
+                rw [hkeq, hfwd] at hfk
+                cases hfk
+              simp [bimapFwd, hkne, hfwd]
+
+/--
+info: 'ZedVerify.LineIndexBimapSoundness.bimap_insert_preserves_bijection' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.LineIndexBimapSoundness.bimap_insert_preserves_bijection
+
+/-- Theorem 10: Newly inserted `(k, v)` roundtrips immediately through `bimapFwd` and `bimapRev`. -/
+theorem bimap_insert_lookup_self (m m' : BiMap) (k v : Nat)
+    (hok : bimapInsert m k v = Except.ok m') :
+    bimapFwd m' k = some v ∧ bimapRev m' v = some k := by
+  unfold bimapInsert at hok
+  cases hfk : bimapFwd m k with
+  | some _ => simp [hfk] at hok
+  | none =>
+      simp only [hfk] at hok
+      cases hrv : bimapRev m v with
+      | some _ => simp [hrv] at hok
+      | none =>
+          simp only [hrv, Except.ok.injEq] at hok
+          subst hok
+          simp [bimapFwd, bimapRev]
+
+/--
+info: 'ZedVerify.LineIndexBimapSoundness.bimap_insert_lookup_self' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.LineIndexBimapSoundness.bimap_insert_lookup_self
+
+/-- Theorem 11 (Negative Control 1): Inserting duplicate key `1` into `[(1, 10)]` triggers `dupKey`. -/
+theorem neg_bimap_dup_key_rejected :
+    bimapInsert [(1, 10)] 1 20 = Except.error BiMapErr.dupKey := by
+  rfl
+
+/--
+info: 'ZedVerify.LineIndexBimapSoundness.neg_bimap_dup_key_rejected' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.LineIndexBimapSoundness.neg_bimap_dup_key_rejected
+
+/-- Theorem 12 (Negative Control 2): Inserting duplicate value `10` into `[(1, 10)]` triggers `dupVal`. -/
+theorem neg_bimap_dup_val_rejected :
+    bimapInsert [(1, 10)] 2 10 = Except.error BiMapErr.dupVal := by
+  rfl
+
+/--
+info: 'ZedVerify.LineIndexBimapSoundness.neg_bimap_dup_val_rejected' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.LineIndexBimapSoundness.neg_bimap_dup_val_rejected
+
+end ZedVerify.LineIndexBimapSoundness
+
+/-
+  Wave 10 — Mutating Method Desugaring (`inst*.method`), Nested Place-Path Lenses (`a.b*.m()`),
+  Form 2 Dot-Exposed vs Form 3 Trailing Expression Equivalence, and `W_UNUSED_VALUE` Liveness (#124)
+  Zero-trust Lean 4 formal soundness proofs.
+-/
+
+namespace ZedVerify.MutMethodForm23Bisim
+
+/-- Nested outer record `Outer { inner: Inner, cold: Int }` for place-path lens laws. -/
+structure Inner where
+  count : Int
+  acc   : Int
+  deriving DecidableEq, Repr
+
+structure Outer where
+  inner : Inner
+  cold  : Int
+  deriving DecidableEq, Repr
+
+/-- Pure state-only mutating method `inst*.m(arg)` desugared to `inst' = m(inst, arg)`. -/
+def desugarMutState {S A : Type} (m : S → A → S) (s : S) (a : A) : S :=
+  m s a
+
+/-- Pure value-returning mutating method `let r = inst*.m(arg)` desugared to `(inst', r) = m(inst, arg)`. -/
+def desugarMutVal {S A R : Type} (m : S → A → S × R) (s : S) (a : A) : S × R :=
+  m s a
+
+/-- Nested place-path lens getter/setter for `a.inner`. -/
+def getInner (o : Outer) : Inner := o.inner
+def setInner (o : Outer) (i : Inner) : Outer := { o with inner := i }
+
+/-- Desugaring of nested `o.inner*.m(arg)` (state-only). -/
+def desugarNestedMut (m : Inner → Int → Inner) (o : Outer) (arg : Int) : Outer :=
+  setInner o (m (getInner o) arg)
+
+/-- Loop frame state with two loop-carried bindings `(x, y)`. -/
+structure LoopFrame where
+  x : Int
+  y : Int
+  deriving DecidableEq, Repr
+
+/-- Execute `k` loop steps updating `(x, y)`. -/
+def runLoop (step : LoopFrame → LoopFrame) : Nat → LoopFrame → LoopFrame
+  | 0, f     => f
+  | k + 1, f => runLoop step k (step f)
+
+/-- Form 2 readout: bind loop frame and project `.x` (`let f = loop ...; f.x`). -/
+def evalForm2 (step : LoopFrame → LoopFrame) (k : Nat) (init : LoopFrame) : Int :=
+  (runLoop step k init).x
+
+/-- Form 3 readout: bare trailing expression `x` inside loop body evaluated on final frame. -/
+def evalForm3 (step : LoopFrame → LoopFrame) (k : Nat) (init : LoopFrame) : Int :=
+  let finalFrame := runLoop step k init
+  finalFrame.x
+
+/-- Liveness diagnostic model for `W_UNUSED_VALUE` on a primed binding `x'`. -/
+structure BindingUse where
+  readInBody : Bool
+  readInTail : Bool
+  deriving DecidableEq, Repr
+
+/-- `W_UNUSED_VALUE` fires iff a binding is read in neither the body nor the trailing readout. -/
+def triggersUnusedWarning (u : BindingUse) : Bool :=
+  !u.readInBody && !u.readInTail
+
+/-- Theorem 1: State-only `inst*.m(arg)` desugaring is exact functional state threading. -/
+theorem mut_state_desugar_exact {S A : Type} (m : S → A → S) (s : S) (a : A) :
+    desugarMutState m s a = m s a := by
+  rfl
+
+/--
+info: 'ZedVerify.MutMethodForm23Bisim.mut_state_desugar_exact' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.MutMethodForm23Bisim.mut_state_desugar_exact
+
+/-- Theorem 2: Value-returning `let r = inst*.m(arg)` desugaring preserves both state and result. -/
+theorem mut_val_desugar_exact {S A R : Type} (m : S → A → S × R) (s : S) (a : A) :
+    (desugarMutVal m s a).1 = (m s a).1 ∧ (desugarMutVal m s a).2 = (m s a).2 := by
+  exact ⟨rfl, rfl⟩
+
+/--
+info: 'ZedVerify.MutMethodForm23Bisim.mut_val_desugar_exact' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.MutMethodForm23Bisim.mut_val_desugar_exact
+
+/-- Theorem 3: Lens Get-Put law (`setInner o (getInner o) = o`). -/
+theorem lens_get_put (o : Outer) :
+    setInner o (getInner o) = o := by
+  cases o
+  rfl
+
+/--
+info: 'ZedVerify.MutMethodForm23Bisim.lens_get_put' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.MutMethodForm23Bisim.lens_get_put
+
+/-- Theorem 4: Lens Put-Get law (`getInner (setInner o i) = i`). -/
+theorem lens_put_get (o : Outer) (i : Inner) :
+    getInner (setInner o i) = i := by
+  rfl
+
+/--
+info: 'ZedVerify.MutMethodForm23Bisim.lens_put_get' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.MutMethodForm23Bisim.lens_put_get
+
+/-- Theorem 5: Lens Put-Put law (`setInner (setInner o i1) i2 = setInner o i2`). -/
+theorem lens_put_put (o : Outer) (i1 i2 : Inner) :
+    setInner (setInner o i1) i2 = setInner o i2 := by
+  rfl
+
+/--
+info: 'ZedVerify.MutMethodForm23Bisim.lens_put_put' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.MutMethodForm23Bisim.lens_put_put
+
+/-- Theorem 6: Nested `o.inner*.m(arg)` preserves cold sibling field `o.cold` unchanged. -/
+theorem nested_mut_preserves_cold_sibling (m : Inner → Int → Inner) (o : Outer) (arg : Int) :
+    (desugarNestedMut m o arg).cold = o.cold := by
+  rfl
+
+/--
+info: 'ZedVerify.MutMethodForm23Bisim.nested_mut_preserves_cold_sibling' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.MutMethodForm23Bisim.nested_mut_preserves_cold_sibling
+
+/-- Theorem 7: Sequential nested calls `o.inner*.m1(a1); o.inner*.m2(a2)` fuse over `o.inner`. -/
+theorem nested_mut_seq_fusion (m1 m2 : Inner → Int → Inner) (o : Outer) (a1 a2 : Int) :
+    desugarNestedMut m2 (desugarNestedMut m1 o a1) a2 =
+    setInner o (m2 (m1 o.inner a1) a2) := by
+  rfl
+
+/--
+info: 'ZedVerify.MutMethodForm23Bisim.nested_mut_seq_fusion' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.MutMethodForm23Bisim.nested_mut_seq_fusion
+
+/-- Theorem 8: Form 2 dot-exposed final frame equals Form 3 bare trailing expression for all `k`. -/
+theorem form2_eq_form3 (step : LoopFrame → LoopFrame) (k : Nat) (init : LoopFrame) :
+    evalForm2 step k init = evalForm3 step k init := by
+  rfl
+
+/--
+info: 'ZedVerify.MutMethodForm23Bisim.form2_eq_form3' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.MutMethodForm23Bisim.form2_eq_form3
+
+/-- Theorem 9: Primed binding read in trailing Form 3 expression suppresses `W_UNUSED_VALUE`. -/
+theorem primed_tail_read_suppresses_unused (readInBody : Bool) :
+    triggersUnusedWarning { readInBody := readInBody, readInTail := true } = false := by
+  cases readInBody <;> rfl
+
+/--
+info: 'ZedVerify.MutMethodForm23Bisim.primed_tail_read_suppresses_unused' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.MutMethodForm23Bisim.primed_tail_read_suppresses_unused
+
+/-- Theorem 10: Primed binding read in loop body suppresses `W_UNUSED_VALUE`. -/
+theorem primed_body_read_suppresses_unused (readInTail : Bool) :
+    triggersUnusedWarning { readInBody := true, readInTail := readInTail } = false := by
+  cases readInTail <;> rfl
+
+/--
+info: 'ZedVerify.MutMethodForm23Bisim.primed_body_read_suppresses_unused' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.MutMethodForm23Bisim.primed_body_read_suppresses_unused
+
+/-- Theorem 11 (Negative Control 1): Binding read in neither body nor tail triggers `W_UNUSED_VALUE`. -/
+theorem neg_unread_binding_triggers_warning :
+    triggersUnusedWarning { readInBody := false, readInTail := false } = true := by
+  rfl
+
+/--
+info: 'ZedVerify.MutMethodForm23Bisim.neg_unread_binding_triggers_warning' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.MutMethodForm23Bisim.neg_unread_binding_triggers_warning
+
+/-- Theorem 12 (Negative Control 2): Mutating `o.inner.count` by `+1` produces a strictly distinct `Outer`. -/
+theorem neg_mut_inner_changes_outer :
+    let inc : Inner → Int → Inner := fun i d => { i with count := i.count + d }
+    let o : Outer := { inner := { count := 0, acc := 0 }, cold := 42 }
+    desugarNestedMut inc o 1 ≠ o := by
+  decide
+
+/--
+info: 'ZedVerify.MutMethodForm23Bisim.neg_mut_inner_changes_outer' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.MutMethodForm23Bisim.neg_mut_inner_changes_outer
+
+end ZedVerify.MutMethodForm23Bisim
+
+/-
+  Wave 10 — Cross-Function Producer/Consumer Stream Fusion & Multi-Stage Deforestation
+  Zero-trust Lean 4 formal soundness proofs.
+-/
+
+namespace ZedVerify.CrossFnStreamFusion
+
+/-- Allocation-instrumented execution result `(value, intermediateHeapAllocs)`. -/
+structure FusionRun (α : Type) where
+  val    : α
+  allocs : Nat
+  deriving DecidableEq, Repr
+
+/-- Unfused 2-stage producer (`map`) -> consumer (`foldl`), allocating 1 intermediate list. -/
+def unfusedMapFold (f : Int → Int) (g : Int → Int → Int) (init : Int) (xs : List Int) : FusionRun Int :=
+  let mid := xs.map f
+  { val := mid.foldl g init, allocs := 1 }
+
+/-- Fused single-pass `cross_fn_fuse` (`map` + `foldl`) with 0 intermediate allocations. -/
+def fusedMapFold (f : Int → Int) (g : Int → Int → Int) (init : Int) (xs : List Int) : FusionRun Int :=
+  { val := xs.foldl (fun acc x => g acc (f x)) init, allocs := 0 }
+
+/-- Unfused 3-stage `map -> filter -> foldl`, allocating 2 intermediate lists. -/
+def unfusedMapFilterFold (f : Int → Int) (p : Int → Bool) (g : Int → Int → Int)
+    (init : Int) (xs : List Int) : FusionRun Int :=
+  let s1 := xs.map f
+  let s2 := s1.filter p
+  { val := s2.foldl g init, allocs := 2 }
+
+/-- Fused single-pass `map + filter + foldl` with 0 intermediate allocations. -/
+def fusedMapFilterFold (f : Int → Int) (p : Int → Bool) (g : Int → Int → Int)
+    (init : Int) (xs : List Int) : FusionRun Int :=
+  { val := xs.foldl (fun acc x => let y := f x; if p y then g acc y else acc) init, allocs := 0 }
+
+/-- Unfused fallible codec pipeline: decode all bytes to a list, then fold-validate. -/
+def decodeAll (dec : Nat → Except Nat Int) : List Nat → Except Nat (List Int)
+  | [] => Except.ok []
+  | b :: rest =>
+      match dec b with
+      | Except.error e => Except.error e
+      | Except.ok v =>
+          match decodeAll dec rest with
+          | Except.error e => Except.error e
+          | Except.ok vs => Except.ok (v :: vs)
+
+def unfusedCodecSum (dec : Nat → Except Nat Int) (xs : List Nat) (init : Int) : Except Nat Int :=
+  match decodeAll dec xs with
+  | Except.error e => Except.error e
+  | Except.ok vs => Except.ok (vs.foldl (· + ·) init)
+
+/-- Fused zero-alloc fallible codec pipeline: decode and accumulate in one pass. -/
+def fusedCodecSum (dec : Nat → Except Nat Int) : List Nat → Int → Except Nat Int
+  | [], acc => Except.ok acc
+  | b :: rest, acc =>
+      match dec b with
+      | Except.error e => Except.error e
+      | Except.ok v => fusedCodecSum dec rest (acc + v)
+
+/-- Theorem 1: Cross-function `map -> foldl` fusion preserves exact observable output. -/
+theorem cross_fn_map_fold_equiv (f : Int → Int) (g : Int → Int → Int) (init : Int) (xs : List Int) :
+    (fusedMapFold f g init xs).val = (unfusedMapFold f g init xs).val := by
+  unfold fusedMapFold unfusedMapFold
+  induction xs generalizing init with
+  | nil => rfl
+  | cons x rest ih =>
+      simp only [List.map_cons, List.foldl_cons]
+      exact ih (g init (f x))
+
+/--
+info: 'ZedVerify.CrossFnStreamFusion.cross_fn_map_fold_equiv' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.CrossFnStreamFusion.cross_fn_map_fold_equiv
+
+/-- Theorem 2: Cross-function `map -> foldl` fusion performs strictly 0 intermediate allocations. -/
+theorem cross_fn_map_fold_zero_allocs (f : Int → Int) (g : Int → Int → Int) (init : Int) (xs : List Int) :
+    (fusedMapFold f g init xs).allocs = 0 := by
+  rfl
+
+/--
+info: 'ZedVerify.CrossFnStreamFusion.cross_fn_map_fold_zero_allocs' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.CrossFnStreamFusion.cross_fn_map_fold_zero_allocs
+
+/-- Theorem 3: 3-stage `map -> filter -> foldl` deforestation preserves exact observable output. -/
+theorem deforest_map_filter_fold_equiv (f : Int → Int) (p : Int → Bool) (g : Int → Int → Int)
+    (init : Int) (xs : List Int) :
+    (fusedMapFilterFold f p g init xs).val = (unfusedMapFilterFold f p g init xs).val := by
+  unfold fusedMapFilterFold unfusedMapFilterFold
+  induction xs generalizing init with
+  | nil => rfl
+  | cons x rest ih =>
+      simp only [List.map_cons, List.filter_cons, List.foldl_cons]
+      cases h : p (f x) with
+      | false =>
+          simp only [Bool.false_eq_true, ↓reduceIte]
+          exact ih init
+      | true =>
+          simp only [↓reduceIte, List.foldl_cons]
+          exact ih (g init (f x))
+
+/--
+info: 'ZedVerify.CrossFnStreamFusion.deforest_map_filter_fold_equiv' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.CrossFnStreamFusion.deforest_map_filter_fold_equiv
+
+/-- Theorem 4: 3-stage `map -> filter -> foldl` deforestation performs strictly 0 intermediate allocations. -/
+theorem deforest_map_filter_fold_zero_allocs (f : Int → Int) (p : Int → Bool) (g : Int → Int → Int)
+    (init : Int) (xs : List Int) :
+    (fusedMapFilterFold f p g init xs).allocs = 0 := by
+  rfl
+
+/--
+info: 'ZedVerify.CrossFnStreamFusion.deforest_map_filter_fold_zero_allocs' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.CrossFnStreamFusion.deforest_map_filter_fold_zero_allocs
+
+/-- Theorem 5: Double-map deforestation (`map f2 (map f1 xs) = map (f2 ∘ f1) xs`). -/
+theorem map_map_deforest (f1 f2 : Int → Int) (xs : List Int) :
+    (xs.map f1).map f2 = xs.map (fun x => f2 (f1 x)) := by
+  induction xs with
+  | nil => rfl
+  | cons x rest ih =>
+      simp only [List.map_cons, ih]
+
+/--
+info: 'ZedVerify.CrossFnStreamFusion.map_map_deforest' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.CrossFnStreamFusion.map_map_deforest
+
+/-- Theorem 6: Double-filter deforestation (`filter p2 (filter p1 xs) = filter (p1 && p2) xs`). -/
+theorem filter_filter_deforest (p1 p2 : Int → Bool) (xs : List Int) :
+    (xs.filter p1).filter p2 = xs.filter (fun x => p1 x && p2 x) := by
+  induction xs with
+  | nil => rfl
+  | cons x rest ih =>
+      cases hp1 : p1 x <;> cases hp2 : p2 x <;> simp [hp1, hp2, ih]
+
+/--
+info: 'ZedVerify.CrossFnStreamFusion.filter_filter_deforest' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.CrossFnStreamFusion.filter_filter_deforest
+
+/-- Theorem 7: Fallible codec stream fusion preserves exact `Except` values and first-error short-circuit. -/
+theorem fused_codec_sum_equiv (dec : Nat → Except Nat Int) (xs : List Nat) (init : Int) :
+    fusedCodecSum dec xs init = unfusedCodecSum dec xs init := by
+  induction xs generalizing init with
+  | nil => rfl
+  | cons b rest ih =>
+      simp only [fusedCodecSum, unfusedCodecSum, decodeAll]
+      cases dec b with
+      | error e => rfl
+      | ok v =>
+          dsimp only
+          rw [ih (init + v)]
+          unfold unfusedCodecSum
+          cases decodeAll dec rest with
+          | error e => rfl
+          | ok vs => rfl
+
+/--
+info: 'ZedVerify.CrossFnStreamFusion.fused_codec_sum_equiv' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.CrossFnStreamFusion.fused_codec_sum_equiv
+
+/-- Theorem 8: Empty stream fused `map -> filter -> foldl` returns exact `init`. -/
+theorem fused_empty_stream_id (f : Int → Int) (p : Int → Bool) (g : Int → Int → Int) (init : Int) :
+    (fusedMapFilterFold f p g init []).val = init := by
+  rfl
+
+/--
+info: 'ZedVerify.CrossFnStreamFusion.fused_empty_stream_id' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.CrossFnStreamFusion.fused_empty_stream_id
+
+/-- Theorem 9: Fused `map -> foldl` distributes over stream concatenation `xs ++ ys`. -/
+theorem fused_map_fold_append (f : Int → Int) (g : Int → Int → Int) (init : Int) (xs ys : List Int) :
+    (fusedMapFold f g init (xs ++ ys)).val =
+    (fusedMapFold f g (fusedMapFold f g init xs).val ys).val := by
+  simp [fusedMapFold, List.foldl_append]
+
+/--
+info: 'ZedVerify.CrossFnStreamFusion.fused_map_fold_append' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.CrossFnStreamFusion.fused_map_fold_append
+
+/-- Theorem 10: Fused stream length after `map` equals input length. -/
+theorem stream_map_preserves_len (f : Int → Int) (xs : List Int) :
+    (xs.map f).length = xs.length := by
+  simp
+
+/--
+info: 'ZedVerify.CrossFnStreamFusion.stream_map_preserves_len' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.CrossFnStreamFusion.stream_map_preserves_len
+
+/-- Theorem 11 (Negative Control 1): Unfused 3-stage pipeline strictly allocates `> 0` intermediate lists. -/
+theorem neg_unfused_allocates_intermediates (f : Int → Int) (p : Int → Bool) (g : Int → Int → Int)
+    (init : Int) (xs : List Int) :
+    (unfusedMapFilterFold f p g init xs).allocs > 0 := by
+  simp [unfusedMapFilterFold]
+
+/--
+info: 'ZedVerify.CrossFnStreamFusion.neg_unfused_allocates_intermediates' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.CrossFnStreamFusion.neg_unfused_allocates_intermediates
+
+/-- Theorem 12 (Negative Control 2): First-byte decode error short-circuits immediately in fused codec. -/
+theorem neg_codec_first_error_short_circuits (rest : List Nat) (init : Int) :
+    let dec : Nat → Except Nat Int := fun b => if b = 0 then Except.error 99 else Except.ok (Int.ofNat b)
+    fusedCodecSum dec (0 :: rest) init = Except.error 99 := by
+  rfl
+
+/--
+info: 'ZedVerify.CrossFnStreamFusion.neg_codec_first_error_short_circuits' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.CrossFnStreamFusion.neg_codec_first_error_short_circuits
+
+end ZedVerify.CrossFnStreamFusion
+
+/-
+  Wave 10 — Two-Axis `HostSpec × TargetProfile` Partial Evaluation Specialization Soundness
+  Zero-trust Lean 4 formal soundness proofs.
+-/
+
+namespace ZedVerify.TwoAxisSpecSoundness
+
+/-- Host environment axis (`HostSpec`). -/
+inductive HostArch where
+  | x86_64
+  | aarch64
+  deriving DecidableEq, Repr
+
+structure HostSpec where
+  arch      : HostArch
+  simdLanes : Nat
+  deriving DecidableEq, Repr
+
+/-- Target profile axis (`TargetProfile`): backend × scheduler. -/
+inductive Backend where
+  | native
+  | wasm
+  | mlir
+  deriving DecidableEq, Repr
+
+inductive Scheduler where
+  | serial
+  | heartbeat
+  deriving DecidableEq, Repr
+
+structure TargetProfile where
+  backend   : Backend
+  scheduler : Scheduler
+  deriving DecidableEq, Repr
+
+/-- Mini-IR with two-axis dispatch branches over `HostSpec` and `TargetProfile`. -/
+inductive SpecIR where
+  | lit (v : Int)
+  | add (a b : SpecIR)
+  | ifArch (expected : HostArch) (t e : SpecIR)
+  | ifBackend (expected : Backend) (t e : SpecIR)
+  | ifSched (expected : Scheduler) (t e : SpecIR)
+  deriving DecidableEq, Repr
+
+/-- Full dynamic evaluation of `SpecIR` under `(host, target)`. -/
+def evalIR (h : HostSpec) (t : TargetProfile) : SpecIR → Int
+  | .lit v => v
+  | .add a b => evalIR h t a + evalIR h t b
+  | .ifArch exp tb eb => if h.arch = exp then evalIR h t tb else evalIR h t eb
+  | .ifBackend exp tb eb => if t.backend = exp then evalIR h t tb else evalIR h t eb
+  | .ifSched exp tb eb => if t.scheduler = exp then evalIR h t tb else evalIR h t eb
+
+/-- Axis-1 partial evaluation: specialize away `HostSpec` arch branches. -/
+def specializeHost (h : HostSpec) : SpecIR → SpecIR
+  | .lit v => .lit v
+  | .add a b => .add (specializeHost h a) (specializeHost h b)
+  | .ifArch exp tb eb => if h.arch = exp then specializeHost h tb else specializeHost h eb
+  | .ifBackend exp tb eb => .ifBackend exp (specializeHost h tb) (specializeHost h eb)
+  | .ifSched exp tb eb => .ifSched exp (specializeHost h tb) (specializeHost h eb)
+
+/-- Axis-2 partial evaluation: specialize away `TargetProfile` backend & scheduler branches. -/
+def specializeTarget (t : TargetProfile) : SpecIR → SpecIR
+  | .lit v => .lit v
+  | .add a b => .add (specializeTarget t a) (specializeTarget t b)
+  | .ifArch exp tb eb => .ifArch exp (specializeTarget t tb) (specializeTarget t eb)
+  | .ifBackend exp tb eb => if t.backend = exp then specializeTarget t tb else specializeTarget t eb
+  | .ifSched exp tb eb => if t.scheduler = exp then specializeTarget t tb else specializeTarget t eb
+
+/-- Joint two-axis partial evaluation (`HostSpec × TargetProfile`). -/
+def specializeTwoAxis (h : HostSpec) (t : TargetProfile) (ir : SpecIR) : SpecIR :=
+  specializeTarget t (specializeHost h ir)
+
+/-- Count remaining dynamic dispatch branches in `SpecIR`. -/
+def branchCount : SpecIR → Nat
+  | .lit _ => 0
+  | .add a b => branchCount a + branchCount b
+  | .ifArch _ tb eb => 1 + branchCount tb + branchCount eb
+  | .ifBackend _ tb eb => 1 + branchCount tb + branchCount eb
+  | .ifSched _ tb eb => 1 + branchCount tb + branchCount eb
+
+/-- Theorem 1: Axis-1 `HostSpec` specialization preserves exact evaluation on every target. -/
+theorem specialize_host_sound (h : HostSpec) (t : TargetProfile) (ir : SpecIR) :
+    evalIR h t (specializeHost h ir) = evalIR h t ir := by
+  induction ir with
+  | lit v => rfl
+  | add a b iha ihb => simp [specializeHost, evalIR, iha, ihb]
+  | ifArch exp tb eb iht ihe =>
+      by_cases hc : h.arch = exp <;> simp [specializeHost, evalIR, hc, iht, ihe]
+  | ifBackend exp tb eb iht ihe =>
+      by_cases hc : t.backend = exp <;> simp [specializeHost, evalIR, hc, iht, ihe]
+  | ifSched exp tb eb iht ihe =>
+      by_cases hc : t.scheduler = exp <;> simp [specializeHost, evalIR, hc, iht, ihe]
+
+/--
+info: 'ZedVerify.TwoAxisSpecSoundness.specialize_host_sound' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.TwoAxisSpecSoundness.specialize_host_sound
+
+/-- Theorem 2: Axis-2 `TargetProfile` specialization preserves exact evaluation on every host. -/
+theorem specialize_target_sound (h : HostSpec) (t : TargetProfile) (ir : SpecIR) :
+    evalIR h t (specializeTarget t ir) = evalIR h t ir := by
+  induction ir with
+  | lit v => rfl
+  | add a b iha ihb => simp [specializeTarget, evalIR, iha, ihb]
+  | ifArch exp tb eb iht ihe =>
+      by_cases hc : h.arch = exp <;> simp [specializeTarget, evalIR, hc, iht, ihe]
+  | ifBackend exp tb eb iht ihe =>
+      by_cases hc : t.backend = exp <;> simp [specializeTarget, evalIR, hc, iht, ihe]
+  | ifSched exp tb eb iht ihe =>
+      by_cases hc : t.scheduler = exp <;> simp [specializeTarget, evalIR, hc, iht, ihe]
+
+/--
+info: 'ZedVerify.TwoAxisSpecSoundness.specialize_target_sound' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.TwoAxisSpecSoundness.specialize_target_sound
+
+/-- Theorem 3: Joint two-axis `HostSpec × TargetProfile` specialization is bit-exact sound. -/
+theorem specialize_two_axis_sound (h : HostSpec) (t : TargetProfile) (ir : SpecIR) :
+    evalIR h t (specializeTwoAxis h t ir) = evalIR h t ir := by
+  unfold specializeTwoAxis
+  rw [specialize_target_sound, specialize_host_sound]
+
+/--
+info: 'ZedVerify.TwoAxisSpecSoundness.specialize_two_axis_sound' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.TwoAxisSpecSoundness.specialize_two_axis_sound
+
+/-- Theorem 4: Two-axis specialization eliminates 100% of dynamic host/target dispatch branches. -/
+theorem specialize_two_axis_zero_branches (h : HostSpec) (t : TargetProfile) (ir : SpecIR) :
+    branchCount (specializeTwoAxis h t ir) = 0 := by
+  unfold specializeTwoAxis
+  induction ir with
+  | lit v => rfl
+  | add a b iha ihb => simp [specializeHost, specializeTarget, branchCount, iha, ihb]
+  | ifArch exp tb eb iht ihe =>
+      simp only [specializeHost]
+      split
+      · exact iht
+      · exact ihe
+  | ifBackend exp tb eb iht ihe =>
+      simp only [specializeHost, specializeTarget]
+      split
+      · exact iht
+      · exact ihe
+  | ifSched exp tb eb iht ihe =>
+      simp only [specializeHost, specializeTarget]
+      split
+      · exact iht
+      · exact ihe
+
+/--
+info: 'ZedVerify.TwoAxisSpecSoundness.specialize_two_axis_zero_branches' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.TwoAxisSpecSoundness.specialize_two_axis_zero_branches
+
+/-- Theorem 5: Axis-1 and Axis-2 specializations commute. -/
+theorem specialize_axes_commute (h : HostSpec) (t : TargetProfile) (ir : SpecIR) :
+    specializeTarget t (specializeHost h ir) = specializeHost h (specializeTarget t ir) := by
+  induction ir with
+  | lit v => rfl
+  | add a b iha ihb => simp [specializeHost, specializeTarget, iha, ihb]
+  | ifArch exp tb eb iht ihe =>
+      simp only [specializeHost, specializeTarget]
+      split <;> simp [iht, ihe]
+  | ifBackend exp tb eb iht ihe =>
+      simp only [specializeHost, specializeTarget]
+      split <;> simp [iht, ihe]
+  | ifSched exp tb eb iht ihe =>
+      simp only [specializeHost, specializeTarget]
+      split <;> simp [iht, ihe]
+
+/--
+info: 'ZedVerify.TwoAxisSpecSoundness.specialize_axes_commute' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.TwoAxisSpecSoundness.specialize_axes_commute
+
+/-- Theorem 6: `specializeHost` is idempotent. -/
+theorem specialize_host_idempotent (h : HostSpec) (ir : SpecIR) :
+    specializeHost h (specializeHost h ir) = specializeHost h ir := by
+  induction ir with
+  | lit v => rfl
+  | add a b iha ihb => simp [specializeHost, iha, ihb]
+  | ifArch exp tb eb iht ihe =>
+      simp only [specializeHost]
+      split
+      · exact iht
+      · exact ihe
+  | ifBackend exp tb eb iht ihe =>
+      simp [specializeHost, iht, ihe]
+  | ifSched exp tb eb iht ihe =>
+      simp [specializeHost, iht, ihe]
+
+/--
+info: 'ZedVerify.TwoAxisSpecSoundness.specialize_host_idempotent' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.TwoAxisSpecSoundness.specialize_host_idempotent
+
+/-- Theorem 7: `specializeTarget` is idempotent. -/
+theorem specialize_target_idempotent (t : TargetProfile) (ir : SpecIR) :
+    specializeTarget t (specializeTarget t ir) = specializeTarget t ir := by
+  induction ir with
+  | lit v => rfl
+  | add a b iha ihb => simp [specializeTarget, iha, ihb]
+  | ifArch exp tb eb iht ihe =>
+      simp [specializeTarget, iht, ihe]
+  | ifBackend exp tb eb iht ihe =>
+      simp only [specializeTarget]
+      split
+      · exact iht
+      · exact ihe
+  | ifSched exp tb eb iht ihe =>
+      simp only [specializeTarget]
+      split
+      · exact iht
+      · exact ihe
+
+/--
+info: 'ZedVerify.TwoAxisSpecSoundness.specialize_target_idempotent' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.TwoAxisSpecSoundness.specialize_target_idempotent
+
+/-- Theorem 8: Two-axis specialization is idempotent. -/
+theorem specialize_two_axis_idempotent (h : HostSpec) (t : TargetProfile) (ir : SpecIR) :
+    specializeTwoAxis h t (specializeTwoAxis h t ir) = specializeTwoAxis h t ir := by
+  unfold specializeTwoAxis
+  calc specializeTarget t (specializeHost h (specializeTarget t (specializeHost h ir)))
+    _ = specializeTarget t (specializeTarget t (specializeHost h (specializeHost h ir))) := by
+          rw [← specialize_axes_commute]
+    _ = specializeTarget t (specializeHost h (specializeHost h ir)) :=
+          specialize_target_idempotent t _
+    _ = specializeTarget t (specializeHost h ir) := by
+          rw [specialize_host_idempotent]
+
+/--
+info: 'ZedVerify.TwoAxisSpecSoundness.specialize_two_axis_idempotent' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.TwoAxisSpecSoundness.specialize_two_axis_idempotent
+
+/-- Theorem 9: `specializeHost` never increases branch count. -/
+theorem specialize_host_branch_le (h : HostSpec) (ir : SpecIR) :
+    branchCount (specializeHost h ir) ≤ branchCount ir := by
+  induction ir with
+  | lit v => exact Nat.le_refl 0
+  | add a b iha ihb =>
+      simp only [specializeHost, branchCount]
+      omega
+  | ifArch exp tb eb iht ihe =>
+      simp only [specializeHost, branchCount]
+      split <;> omega
+  | ifBackend exp tb eb iht ihe =>
+      simp only [specializeHost, branchCount]
+      omega
+  | ifSched exp tb eb iht ihe =>
+      simp only [specializeHost, branchCount]
+      omega
+
+/--
+info: 'ZedVerify.TwoAxisSpecSoundness.specialize_host_branch_le' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.TwoAxisSpecSoundness.specialize_host_branch_le
+
+/-- Theorem 10: Specialized IR evaluates identically regardless of unused target/host metadata. -/
+theorem specialized_ir_target_invariant (h1 h2 : HostSpec) (t1 t2 : TargetProfile) (ir : SpecIR) :
+    evalIR h2 t2 (specializeTwoAxis h1 t1 ir) = evalIR h1 t1 ir := by
+  have hzero := specialize_two_axis_zero_branches h1 t1 ir
+  have hinv : ∀ e, branchCount e = 0 → evalIR h2 t2 e = evalIR h1 t1 e := by
+    intro e
+    induction e with
+    | lit v => intro _; rfl
+    | add a b iha ihb =>
+        intro hz
+        simp only [branchCount] at hz
+        simp only [evalIR, iha (by omega), ihb (by omega)]
+    | ifArch _ _ _ _ _ => intro hz; simp [branchCount] at hz
+    | ifBackend _ _ _ _ _ => intro hz; simp [branchCount] at hz
+    | ifSched _ _ _ _ _ => intro hz; simp [branchCount] at hz
+  rw [hinv _ hzero, specialize_two_axis_sound]
+
+/--
+info: 'ZedVerify.TwoAxisSpecSoundness.specialized_ir_target_invariant' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.TwoAxisSpecSoundness.specialized_ir_target_invariant
+
+/-- Theorem 11 (Negative Control 1): Running `wasm`-specialized IR on a `native`-expecting branch diverges from `native`. -/
+theorem neg_wrong_backend_spec_diverges :
+    let h : HostSpec := { arch := .x86_64, simdLanes := 4 }
+    let tNative : TargetProfile := { backend := .native, scheduler := .heartbeat }
+    let tWasm : TargetProfile := { backend := .wasm, scheduler := .serial }
+    let ir : SpecIR := .ifBackend .native (.lit 1) (.lit 2)
+    evalIR h tNative (specializeTwoAxis h tWasm ir) ≠ evalIR h tNative ir := by
+  decide
+
+/--
+info: 'ZedVerify.TwoAxisSpecSoundness.neg_wrong_backend_spec_diverges' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.TwoAxisSpecSoundness.neg_wrong_backend_spec_diverges
+
+/-- Theorem 12 (Negative Control 2): Running `aarch64`-specialized IR on an `x86_64` branch diverges from `x86_64`. -/
+theorem neg_wrong_arch_spec_diverges :
+    let hX86 : HostSpec := { arch := .x86_64, simdLanes := 4 }
+    let hArm : HostSpec := { arch := .aarch64, simdLanes := 4 }
+    let t : TargetProfile := { backend := .native, scheduler := .serial }
+    let ir : SpecIR := .ifArch .x86_64 (.lit 10) (.lit 20)
+    evalIR hX86 t (specializeTwoAxis hArm t ir) ≠ evalIR hX86 t ir := by
+  decide
+
+/--
+info: 'ZedVerify.TwoAxisSpecSoundness.neg_wrong_arch_spec_diverges' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.TwoAxisSpecSoundness.neg_wrong_arch_spec_diverges
+
+end ZedVerify.TwoAxisSpecSoundness
+
+/-
+  Wave 10 — S0 Partial-Evaluation Stdlib Pushdown Equivalence
+  Zero-trust Lean 4 formal soundness proofs.
+-/
+
+namespace ZedVerify.StdlibPushdownEquiv
+
+/-- Allocation-tracked result for comparing high-level stdlib combinators vs lowered `PrimOp` loops. -/
+structure PushdownRes (α : Type) where
+  val    : α
+  allocs : Nat
+  deriving DecidableEq, Repr
+
+/-- High-level stdlib `sumSquares` (`xs.map (x => x * x)` then `foldl (+)`): 1 intermediate list. -/
+def stdSumSquares (xs : List Int) : PushdownRes Int :=
+  let sq := xs.map (fun x => x * x)
+  { val := sq.foldl (· + ·) 0, allocs := 1 }
+
+/-- S0 pushed-down `PrimOp` loop for `sumSquares`: 0 intermediate allocations. -/
+def coreSumSquares (xs : List Int) : PushdownRes Int :=
+  { val := xs.foldl (fun acc x => acc + x * x) 0, allocs := 0 }
+
+/-- High-level stdlib `countWhere` (`(xs.filter p).length`): 1 intermediate list. -/
+def stdCountWhere (p : Int → Bool) (xs : List Int) : PushdownRes Nat :=
+  { val := (xs.filter p).length, allocs := 1 }
+
+/-- S0 pushed-down `PrimOp` loop for `countWhere`: 0 intermediate allocations. -/
+def coreCountWhere (p : Int → Bool) (xs : List Int) : PushdownRes Nat :=
+  { val := xs.foldl (fun acc x => if p x then acc + 1 else acc) 0, allocs := 0 }
+
+/-- High-level stdlib `clamp` (`min hi (max lo x)`). -/
+def stdClamp (lo hi x : Int) : Int :=
+  min hi (max lo x)
+
+/-- S0 pushed-down branchless `PrimOp` `clamp` (`if x < lo then lo else if hi < x then hi else x`). -/
+def coreClamp (lo hi x : Int) : Int :=
+  if x < lo then lo else if hi < x then hi else x
+
+/-- High-level stdlib `dotProduct` (`(zip xs ys).map (p => p.1 * p.2)` then `foldl (+)`). -/
+def stdDot (xs ys : List Int) : PushdownRes Int :=
+  let prods := (xs.zip ys).map (fun p => p.1 * p.2)
+  { val := prods.foldl (· + ·) 0, allocs := 2 }
+
+/-- S0 pushed-down `PrimOp` loop for `dotProduct`: 0 intermediate allocations. -/
+def coreDotLoop : List Int → List Int → Int → Int
+  | [], _, acc => acc
+  | _, [], acc => acc
+  | x :: xs, y :: ys, acc => coreDotLoop xs ys (acc + x * y)
+
+def coreDot (xs ys : List Int) : PushdownRes Int :=
+  { val := coreDotLoop xs ys 0, allocs := 0 }
+
+/-- High-level stdlib `allMatch` (`(xs.filter (fun x => !p x)).isEmpty`). -/
+def stdAllMatch (p : Int → Bool) (xs : List Int) : PushdownRes Bool :=
+  { val := (xs.filter (fun x => !p x)).isEmpty, allocs := 1 }
+
+/-- S0 pushed-down `PrimOp` `allMatch` (`xs.all p`): 0 intermediate allocations. -/
+def coreAllMatch (p : Int → Bool) (xs : List Int) : PushdownRes Bool :=
+  { val := xs.all p, allocs := 0 }
+
+/-- Helper: general accumulator equivalence for `sumSquares`. -/
+theorem sum_squares_acc_equiv (xs : List Int) (init : Int) :
+    xs.foldl (fun acc x => acc + x * x) init = (xs.map (fun x => x * x)).foldl (· + ·) init := by
+  induction xs generalizing init with
+  | nil => rfl
+  | cons x rest ih =>
+      simp only [List.map_cons, List.foldl_cons]
+      exact ih (init + x * x)
+
+/--
+info: 'ZedVerify.StdlibPushdownEquiv.sum_squares_acc_equiv' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.StdlibPushdownEquiv.sum_squares_acc_equiv
+
+/-- Theorem 1: Pushed-down `coreSumSquares` is bit-exact equivalent to `stdSumSquares`. -/
+theorem pushdown_sum_squares_equiv (xs : List Int) :
+    (coreSumSquares xs).val = (stdSumSquares xs).val := by
+  exact sum_squares_acc_equiv xs 0
+
+/--
+info: 'ZedVerify.StdlibPushdownEquiv.pushdown_sum_squares_equiv' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.StdlibPushdownEquiv.pushdown_sum_squares_equiv
+
+/-- Theorem 2: Pushed-down `coreSumSquares` performs strictly 0 intermediate allocations. -/
+theorem pushdown_sum_squares_zero_allocs (xs : List Int) :
+    (coreSumSquares xs).allocs = 0 := by
+  rfl
+
+/--
+info: 'ZedVerify.StdlibPushdownEquiv.pushdown_sum_squares_zero_allocs' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.StdlibPushdownEquiv.pushdown_sum_squares_zero_allocs
+
+/-- Theorem 3: Pushed-down `coreCountWhere` is bit-exact equivalent to `stdCountWhere`. -/
+theorem pushdown_count_where_equiv (p : Int → Bool) (xs : List Int) :
+    (coreCountWhere p xs).val = (stdCountWhere p xs).val := by
+  have hgen : ∀ (l : List Int) (acc : Nat),
+      l.foldl (fun a x => if p x then a + 1 else a) acc = acc + (l.filter p).length := by
+    intro l
+    induction l with
+    | nil => intro acc; simp
+    | cons x rest ih =>
+        intro acc
+        simp only [List.foldl_cons, List.filter_cons]
+        cases hp : p x with
+        | false =>
+            simp only [Bool.false_eq_true, ↓reduceIte]
+            exact ih acc
+        | true =>
+            simp only [↓reduceIte, List.length_cons]
+            rw [ih (acc + 1)]
+            omega
+  simpa [coreCountWhere, stdCountWhere] using hgen xs 0
+
+/--
+info: 'ZedVerify.StdlibPushdownEquiv.pushdown_count_where_equiv' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.StdlibPushdownEquiv.pushdown_count_where_equiv
+
+/-- Theorem 4: Pushed-down `coreCountWhere` performs strictly 0 intermediate allocations. -/
+theorem pushdown_count_where_zero_allocs (p : Int → Bool) (xs : List Int) :
+    (coreCountWhere p xs).allocs = 0 := by
+  rfl
+
+/--
+info: 'ZedVerify.StdlibPushdownEquiv.pushdown_count_where_zero_allocs' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.StdlibPushdownEquiv.pushdown_count_where_zero_allocs
+
+/-- Theorem 5: Pushed-down `coreClamp` equals `stdClamp` whenever `lo ≤ hi`. -/
+theorem pushdown_clamp_equiv (lo hi x : Int) (h : lo ≤ hi) :
+    coreClamp lo hi x = stdClamp lo hi x := by
+  unfold coreClamp stdClamp
+  split
+  · omega
+  · split <;> omega
+
+/--
+info: 'ZedVerify.StdlibPushdownEquiv.pushdown_clamp_equiv' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.StdlibPushdownEquiv.pushdown_clamp_equiv
+
+/-- Theorem 6: Pushed-down `coreClamp` always lies within `[lo, hi]` when `lo ≤ hi`. -/
+theorem pushdown_clamp_in_bounds (lo hi x : Int) (h : lo ≤ hi) :
+    lo ≤ coreClamp lo hi x ∧ coreClamp lo hi x ≤ hi := by
+  unfold coreClamp
+  split
+  · exact ⟨Int.le_refl lo, h⟩
+  · split
+    · exact ⟨h, Int.le_refl hi⟩
+    · exact ⟨by omega, by omega⟩
+
+/--
+info: 'ZedVerify.StdlibPushdownEquiv.pushdown_clamp_in_bounds' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.StdlibPushdownEquiv.pushdown_clamp_in_bounds
+
+/-- Theorem 7: Pushed-down `coreDot` is bit-exact equivalent to `stdDot`. -/
+theorem pushdown_dot_equiv (xs ys : List Int) :
+    (coreDot xs ys).val = (stdDot xs ys).val := by
+  have hgen : ∀ (a b : List Int) (acc : Int),
+      coreDotLoop a b acc = ((a.zip b).map (fun p => p.1 * p.2)).foldl (· + ·) acc := by
+    intro a
+    induction a with
+    | nil => intro b acc; rfl
+    | cons x xt ih =>
+        intro b acc
+        cases b with
+        | nil => rfl
+        | cons y yt =>
+            simp only [coreDotLoop, List.zip_cons_cons, List.map_cons, List.foldl_cons]
+            exact ih yt (acc + x * y)
+  exact hgen xs ys 0
+
+/--
+info: 'ZedVerify.StdlibPushdownEquiv.pushdown_dot_equiv' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.StdlibPushdownEquiv.pushdown_dot_equiv
+
+/-- Theorem 8: Pushed-down `coreDot` performs strictly 0 intermediate allocations. -/
+theorem pushdown_dot_zero_allocs (xs ys : List Int) :
+    (coreDot xs ys).allocs = 0 := by
+  rfl
+
+/--
+info: 'ZedVerify.StdlibPushdownEquiv.pushdown_dot_zero_allocs' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.StdlibPushdownEquiv.pushdown_dot_zero_allocs
+
+/-- Theorem 9: Pushed-down `coreAllMatch` is bit-exact equivalent to `stdAllMatch`. -/
+theorem pushdown_all_match_equiv (p : Int → Bool) (xs : List Int) :
+    (coreAllMatch p xs).val = (stdAllMatch p xs).val := by
+  unfold coreAllMatch stdAllMatch
+  induction xs with
+  | nil => rfl
+  | cons x rest ih =>
+      simp only [List.all_cons, List.filter_cons]
+      cases hp : p x with
+      | false => rfl
+      | true =>
+          simp only [Bool.not_true, Bool.true_and]
+          exact ih
+
+/--
+info: 'ZedVerify.StdlibPushdownEquiv.pushdown_all_match_equiv' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.StdlibPushdownEquiv.pushdown_all_match_equiv
+
+/-- Theorem 10 (Negative Control 1): Unfused `stdDot` allocates `2` intermediate lists (`> 0`). -/
+theorem neg_std_dot_allocates_two (xs ys : List Int) :
+    (stdDot xs ys).allocs = 2 := by
+  rfl
+
+/--
+info: 'ZedVerify.StdlibPushdownEquiv.neg_std_dot_allocates_two' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.StdlibPushdownEquiv.neg_std_dot_allocates_two
+
+/-- Theorem 11 (Negative Control 2): Inverted bounds (`lo = 10 > hi = 5`) break `coreClamp = stdClamp` at `x = 0`. -/
+theorem neg_inverted_clamp_bounds_diverge :
+    coreClamp 10 5 0 ≠ stdClamp 10 5 0 := by
+  decide
+
+/--
+info: 'ZedVerify.StdlibPushdownEquiv.neg_inverted_clamp_bounds_diverge' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.StdlibPushdownEquiv.neg_inverted_clamp_bounds_diverge
+
+end ZedVerify.StdlibPushdownEquiv
