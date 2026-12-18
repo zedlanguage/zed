@@ -99,7 +99,11 @@ impl CanonFmt<'_> {
                 }
                 end_idx += 1;
             }
-            let mut joined = String::new();
+            let est_len: usize = comments[start_idx..end_idx]
+                .iter()
+                .map(|c| c.text.len())
+                .sum();
+            let mut joined = String::with_capacity(est_len);
             for (offset, c) in comments[start_idx..end_idx].iter().enumerate() {
                 if offset > 0 {
                     joined.push('\n');
@@ -290,25 +294,27 @@ fn anchor_kind_and_prefix(text: &str) -> (u8, &'static str) {
     }
 }
 
-fn anchor_signature_stream(anchors: &[(u32, String)]) -> Vec<(u32, u8, usize, &str, usize)> {
+fn anchor_signature_stream<'a>(
+    anchors: &[(u32, &'a str)],
+) -> Vec<(u32, u8, usize, &'a str, usize)> {
     let mut out = Vec::with_capacity(anchors.len() * 2);
     let mut i = 0usize;
     while i < anchors.len() {
-        let (anchor, ref text) = anchors[i];
+        let (anchor, text) = anchors[i];
         let (kind, _) = anchor_kind_and_prefix(text);
         if kind == ANCHOR_VERBATIM {
-            out.push((anchor, kind, 0, text.as_str(), i));
+            out.push((anchor, kind, 0, text, i));
             i += 1;
             continue;
         }
         let run_start = i;
         let out_start = out.len();
         while i < anchors.len() && anchors[i].0 == anchor {
-            let (k, p) = anchor_kind_and_prefix(&anchors[i].1);
+            let (k, p) = anchor_kind_and_prefix(anchors[i].1);
             if k != kind {
                 break;
             }
-            let body = strip_comment_body(&anchors[i].1, p);
+            let body = strip_comment_body(anchors[i].1, p);
             let qd = blockquote_depth(body);
             let inner = if qd > 0 {
                 strip_blockquote_depth(body, qd).0
@@ -331,7 +337,10 @@ fn anchor_signature_stream(anchors: &[(u32, String)]) -> Vec<(u32, u8, usize, &s
 /// blockquote depth, and lossless token stream (verbatim for `/* ... */` and
 /// `////`, word-stream invariant under Markdown-aware reflow for `//`, `///`,
 /// and `//!`).
-pub(super) fn first_anchor_mismatch(lhs: &[(u32, String)], rhs: &[(u32, String)]) -> Option<usize> {
+pub(super) fn first_anchor_mismatch(lhs: &[(u32, &str)], rhs: &[(u32, &str)]) -> Option<usize> {
+    if lhs.is_empty() && rhs.is_empty() {
+        return None;
+    }
     let left = anchor_signature_stream(lhs);
     let right = anchor_signature_stream(rhs);
     for (a, b) in left.iter().zip(right.iter()) {

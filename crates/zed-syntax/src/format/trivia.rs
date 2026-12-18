@@ -54,6 +54,14 @@ impl SourceTrivia {
                 newlines.push(u32::try_from(i).unwrap_or(u32::MAX));
             }
         }
+        let comments = Self::extract_comments_only(source, tokens);
+        Self { comments, newlines }
+    }
+
+    /// Extracts only comments from inter-token gaps without building the newline index.
+    #[must_use]
+    pub(crate) fn extract_comments_only(source: &str, tokens: &[Token]) -> Vec<TriviaComment> {
+        let bytes = source.as_bytes();
         let mut comments = Vec::new();
         let mut prev_end: usize = 0;
         let mut has_prev_tok = false;
@@ -78,8 +86,7 @@ impl SourceTrivia {
             has_prev_tok = true;
             prev_is_comma = tok.kind == TokenKind::Comma;
         }
-
-        Self { comments, newlines }
+        comments
     }
 
     /// Returns `true` iff `>= 2` newlines appear in `source[start..end]` (meaning
@@ -254,34 +261,23 @@ fn is_anchor_token(kind: TokenKind) -> bool {
     )
 }
 
-/// Extracts `(anchor_count, normalized_comment_text)` pairs for every comment in
-/// `source`, where `anchor_count` is the count of identifier, literal, and
-/// keyword tokens preceding the comment (invariant under canonical formatting).
+/// Borrows `(anchor_count, normalized_comment_text)` pairs for every comment in
+/// `comments`, where `anchor_count` is the count of identifier, literal, and
+/// keyword tokens preceding the comment (zero string cloning).
 #[must_use]
-pub(crate) fn comment_anchors(source: &str, tokens: &[Token]) -> Vec<(u32, String)> {
-    let trivia = SourceTrivia::extract(source, tokens);
-    comment_anchors_from_trivia(&trivia, tokens)
-}
-
-#[must_use]
-pub(crate) fn comment_anchors_from_trivia(
-    trivia: &SourceTrivia,
-    tokens: &[Token],
-) -> Vec<(u32, String)> {
-    comment_anchors_excluding(trivia, tokens, &[])
-}
-
-#[must_use]
-pub(crate) fn comment_anchors_excluding(
-    trivia: &SourceTrivia,
+pub(crate) fn comment_anchors_from_comments<'a>(
+    comments: &'a [TriviaComment],
     tokens: &[Token],
     excluded_tok_starts: &[u32],
-) -> Vec<(u32, String)> {
-    let mut out = Vec::with_capacity(trivia.comments.len());
+) -> Vec<(u32, &'a str)> {
+    if comments.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(comments.len());
     let mut tok_idx = 0usize;
     let mut excl_idx = 0usize;
     let mut anchor: u32 = 0;
-    for comment in &trivia.comments {
+    for comment in comments {
         while let Some(tok) = tokens.get(tok_idx) {
             if tok.kind == TokenKind::Eof || tok.span.start.as_usize() >= comment.start as usize {
                 break;
@@ -299,7 +295,7 @@ pub(crate) fn comment_anchors_excluding(
             }
             tok_idx += 1;
         }
-        out.push((anchor, comment.text.clone()));
+        out.push((anchor, comment.text.as_str()));
     }
     out
 }

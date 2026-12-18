@@ -9,13 +9,20 @@
 
 #![forbid(unsafe_code)]
 
+use super::doc_render::{RenderState, finalize_output};
+
 /// Opinionated non-configurable target line width in Unicode scalar columns (`design/02-03 §6`).
 pub const CANON_LINE_WIDTH: usize = 110;
 
 /// Opinionated non-configurable block/continuation indentation width (`design/02-03 §§4, 6`).
 pub const CANON_INDENT_WIDTH: usize = 2;
 
-const BROKEN: u32 = u32::MAX;
+pub(super) const BROKEN: u32 = u32::MAX;
+const PRINTABLE_ASCII: &str = concat!(
+    " !\"#$%&'()*+,-./0123456789:;<=>?@",
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`",
+    "abcdefghijklmnopqrstuvwxyz{|}~",
+);
 
 /// Compact `Copy` handle into [`DocArena`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -54,7 +61,7 @@ enum DocNode {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Mode {
+pub(super) enum Mode {
     Flat,
     Break,
 }
@@ -71,6 +78,7 @@ pub struct DocArena {
     soft_line_id: DocId,
     hard_line_id: DocId,
     blank_line_id: DocId,
+    trailing_comma_id: DocId,
 }
 
 impl Default for DocArena {
@@ -83,23 +91,49 @@ impl DocArena {
     /// Creates a new [`DocArena`] pre-populated with canonical singleton primitives.
     #[must_use]
     pub fn new() -> Self {
+        Self::with_capacity(64, 256)
+    }
+
+    /// Creates a new [`DocArena`] pre-sized for `node_cap` nodes and `text_cap` text bytes.
+    #[must_use]
+    pub(crate) fn with_capacity(node_cap: usize, text_cap: usize) -> Self {
+        let cap = node_cap.max(16);
         let mut arena = Self {
-            nodes: Vec::with_capacity(64),
-            flat_lens: Vec::with_capacity(64),
-            children: Vec::with_capacity(64),
-            text_buf: String::with_capacity(256),
+            nodes: Vec::with_capacity(cap),
+            flat_lens: Vec::with_capacity(cap),
+            children: Vec::with_capacity(cap),
+            text_buf: String::with_capacity(text_cap.max(64)),
             empty_id: DocId(0),
             line_id: DocId(1),
             soft_line_id: DocId(2),
             hard_line_id: DocId(3),
             blank_line_id: DocId(4),
+            trailing_comma_id: DocId(0),
         };
         arena.empty_id = arena.push_node(DocNode::Empty, 0);
         arena.line_id = arena.push_node(DocNode::Line, 1);
         arena.soft_line_id = arena.push_node(DocNode::SoftLine, 0);
         arena.hard_line_id = arena.push_node(DocNode::HardLine, BROKEN);
         arena.blank_line_id = arena.push_node(DocNode::BlankLine, BROKEN);
+        let comma = arena.push_node(DocNode::StaticText(","), 1);
+        arena.trailing_comma_id = arena.if_break(comma, arena.empty_id);
         arena
+    }
+
+    /// Cached `if_break(",", "")` trailing-comma singleton.
+    #[must_use]
+    pub(crate) const fn trailing_comma(&self) -> DocId {
+        self.trailing_comma_id
+    }
+
+    /// Allocates a single character leaf without touching `text_buf` for printable ASCII.
+    pub(crate) fn char_doc(&mut self, c: char) -> DocId {
+        if c.is_ascii() && (0x20..=0x7E).contains(&(c as u32)) {
+            let idx = (c as usize) - 0x20;
+            return self.push_node(DocNode::StaticText(&PRINTABLE_ASCII[idx..idx + 1]), 1);
+        }
+        let mut buf = [0u8; 4];
+        self.text(c.encode_utf8(&mut buf))
     }
 
     fn push_node(&mut self, node: DocNode, flat_len: u32) -> DocId {
@@ -250,35 +284,27 @@ impl DocArena {
     /// Renders `root` using strictly iterative Wadler–Lindig layout at `max_width` columns.
     #[must_use]
     pub fn render(&self, root: DocId, max_width: usize) -> String {
-        let mut st = RenderState {
-            out: String::with_capacity(self.text_buf.len().saturating_add(64)),
-            stack: vec![(0, Mode::Break, root)],
-            fits_scratch: Vec::with_capacity(32),
-            max_width,
-            col: 0,
-            pending_indent: 0,
-            trailing_newlines: 0,
-        };
+        let mut st = RenderState::new(self.text_buf.len().saturating_add(64), root, max_width);
 
         while let Some((ind, mode, id)) = st.stack.pop() {
             let Some(&node) = self.nodes.get(id.0 as usize) else {
                 continue;
             };
-            self.step_render(ind, mode, node, &mut st);
+            self.step_render(ind, mode, id, node, &mut st);
         }
         finalize_output(&mut st.out);
         st.out
     }
 
-    fn step_render(&self, ind: usize, mode: Mode, node: DocNode, st: &mut RenderState) {
+    fn step_render(&self, ind: usize, mode: Mode, id: DocId, node: DocNode, st: &mut RenderState) {
         match node {
             DocNode::Empty => {}
             DocNode::StaticText(_) | DocNode::BufText { .. } => {
-                st.emit_text(self.resolve_text(node));
+                st.emit_text_with_width(self.resolve_text(node), self.flat_len(id));
             }
             DocNode::Line => {
                 if mode == Mode::Flat {
-                    st.emit_text(" ");
+                    st.emit_text_with_width(" ", 1);
                 } else {
                     st.emit_newline(ind);
                 }
@@ -347,7 +373,7 @@ impl DocArena {
         mut rem: usize,
         inner: DocId,
         rest: &[(usize, Mode, DocId)],
-        scratch: &mut Vec<(Mode, DocId)>,
+        scratch: &mut Vec<DocId>,
     ) -> bool {
         let iw = self.flat_len(inner);
         if iw == BROKEN || (iw as usize) > rem {
@@ -358,23 +384,14 @@ impl DocArena {
         scratch.clear();
         let mut rest_idx = rest.len();
         loop {
-            let (mode, id) = if let Some(item) = scratch.pop() {
+            let id = if let Some(item) = scratch.pop() {
                 item
             } else if rest_idx > 0 {
                 rest_idx -= 1;
-                (rest[rest_idx].1, rest[rest_idx].2)
+                rest[rest_idx].2
             } else {
                 return true;
             };
-
-            if mode == Mode::Flat {
-                let w = self.flat_len(id);
-                if w == BROKEN || (w as usize) > rem {
-                    return false;
-                }
-                rem -= w as usize;
-                continue;
-            }
 
             let Some(&node) = self.nodes.get(id.0 as usize) else {
                 continue;
@@ -400,14 +417,14 @@ impl DocArena {
                     }
                     rem -= w as usize;
                 }
-                DocNode::IfBreak { broken, .. } => scratch.push((Mode::Break, broken)),
-                DocNode::Nest { doc, .. } | DocNode::Group(doc) => scratch.push((Mode::Break, doc)),
+                DocNode::IfBreak { broken, .. } => scratch.push(broken),
+                DocNode::Nest { doc, .. } | DocNode::Group(doc) => scratch.push(doc),
                 DocNode::Concat { start, len } => {
                     let s = start as usize;
                     let e = s.saturating_add(len as usize);
                     if let Some(slice) = self.children.get(s..e) {
                         for &child in slice.iter().rev() {
-                            scratch.push((Mode::Break, child));
+                            scratch.push(child);
                         }
                     }
                 }
@@ -418,79 +435,19 @@ impl DocArena {
 }
 
 fn text_flat_width(s: &str) -> u32 {
-    if s.contains('\n') {
-        BROKEN
+    let mut all_ascii = true;
+    for &b in s.as_bytes() {
+        if b == b'\n' {
+            return BROKEN;
+        }
+        if b >= 0x80 {
+            all_ascii = false;
+        }
+    }
+    let len = if all_ascii {
+        s.len()
     } else {
-        u32::try_from(s.chars().count()).unwrap_or(BROKEN - 1)
-    }
-}
-
-struct RenderState {
-    out: String,
-    stack: Vec<(usize, Mode, DocId)>,
-    fits_scratch: Vec<(Mode, DocId)>,
-    max_width: usize,
-    col: usize,
-    pending_indent: usize,
-    trailing_newlines: u8,
-}
-
-impl RenderState {
-    fn emit_text(&mut self, s: &str) {
-        if s.is_empty() {
-            return;
-        }
-        if self.col == 0 && self.pending_indent > 0 {
-            for _ in 0..self.pending_indent {
-                self.out.push(' ');
-            }
-            self.col = self.pending_indent;
-            self.pending_indent = 0;
-        }
-        self.out.push_str(s);
-        self.trailing_newlines = 0;
-        if let Some(last_nl) = s.rfind('\n') {
-            self.col = s[last_nl + 1..].chars().count();
-            if s.ends_with('\n') {
-                self.trailing_newlines = 1;
-            }
-        } else {
-            self.col += s.chars().count();
-        }
-    }
-
-    fn emit_newline(&mut self, ind: usize) {
-        if self.out.is_empty() {
-            self.pending_indent = ind;
-            return;
-        }
-        if self.trailing_newlines == 0 {
-            self.out.push('\n');
-            self.trailing_newlines = 1;
-        }
-        self.col = 0;
-        self.pending_indent = ind;
-    }
-
-    fn emit_blank_line(&mut self, ind: usize) {
-        if self.out.is_empty() {
-            self.pending_indent = ind;
-            return;
-        }
-        while self.trailing_newlines < 2 {
-            self.out.push('\n');
-            self.trailing_newlines += 1;
-        }
-        self.col = 0;
-        self.pending_indent = ind;
-    }
-}
-
-fn finalize_output(out: &mut String) {
-    while out.ends_with('\n') || out.ends_with(' ') || out.ends_with('\t') {
-        out.pop();
-    }
-    if !out.is_empty() {
-        out.push('\n');
-    }
+        s.chars().count()
+    };
+    u32::try_from(len).unwrap_or(BROKEN - 1)
 }

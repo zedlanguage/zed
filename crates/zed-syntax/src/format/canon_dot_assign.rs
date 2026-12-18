@@ -12,7 +12,7 @@ use crate::ast::{
 };
 use crate::ast_eq::check_modules_structurally_equal_with_mode;
 use crate::lexer::lex_recovering;
-use crate::parser::parse_module_with_mode;
+use crate::parser::parse_module_from_lexed;
 
 use super::canon::{
     BuildTask, CanonFmt, CanonicalFormatError, CanonicalFormatOutput,
@@ -21,7 +21,7 @@ use super::canon::{
 use super::decl_prints_local;
 use super::dot_assign::FormatOptions;
 use super::prec::then_else_arm_needs_parens_of;
-use super::trivia::{SourceTrivia, comment_anchors, comment_anchors_excluding};
+use super::trivia::{SourceTrivia, comment_anchors_from_comments};
 use super::{PREC_ELSE, PREC_LAMBDA, PREC_OR, TPREC_BOUNDS};
 
 /// Formats a parsed module canonically under an explicit [`SyntaxMode`].
@@ -66,7 +66,14 @@ pub fn format_source_canonical_with_options(
         return Err(CanonicalFormatError::ParseFailed(lexed.errors));
     }
     let trivia = SourceTrivia::extract(source, &lexed.tokens);
-    let parsed = parse_module_with_mode(file, source, &mut orig_interner, options.mode);
+    let parsed = parse_module_from_lexed(
+        source,
+        &lexed.tokens,
+        Vec::new(),
+        &mut orig_interner,
+        options.mode,
+        None,
+    );
     if !parsed.errors.is_empty() {
         return Err(CanonicalFormatError::ParseFailed(parsed.errors));
     }
@@ -80,7 +87,15 @@ pub fn format_source_canonical_with_options(
     punned_starts.sort_unstable();
 
     let mut new_interner = Interner::new();
-    let reparsed = parse_module_with_mode(file, &formatted, &mut new_interner, options.mode);
+    let relexed = lex_recovering(file, &formatted, &mut new_interner);
+    let reparsed = parse_module_from_lexed(
+        &formatted,
+        &relexed.tokens,
+        relexed.errors,
+        &mut new_interner,
+        options.mode,
+        None,
+    );
     if !reparsed.errors.is_empty() {
         return Err(CanonicalFormatError::ReparseFailed {
             formatted,
@@ -102,15 +117,33 @@ pub fn format_source_canonical_with_options(
         });
     }
 
-    let relexed = lex_recovering(file, &formatted, &mut new_interner);
-    let orig_anchors = comment_anchors_excluding(&trivia, &lexed.tokens, &punned_starts);
-    let new_anchors = comment_anchors(&formatted, &relexed.tokens);
+    let new_comments = SourceTrivia::extract_comments_only(&formatted, &relexed.tokens);
+    let orig_anchors =
+        comment_anchors_from_comments(&trivia.comments, &lexed.tokens, &punned_starts);
+    let new_anchors = comment_anchors_from_comments(&new_comments, &relexed.tokens, &[]);
     if let Some(index) = first_anchor_mismatch(&orig_anchors, &new_anchors) {
         return Err(CanonicalFormatError::CommentRelocated { formatted, index });
     }
 
     let changed = formatted != source;
     Ok(CanonicalFormatOutput { formatted, changed })
+}
+
+pub(super) fn lex_and_parse_dot(
+    file: FileId,
+    src: &str,
+    interner: &mut Interner,
+) -> (Vec<crate::token::Token>, crate::parser::ParseOutput) {
+    let lexed = lex_recovering(file, src, interner);
+    let out = parse_module_from_lexed(
+        src,
+        &lexed.tokens,
+        lexed.errors,
+        interner,
+        SyntaxMode::DotAssign,
+        None,
+    );
+    (lexed.tokens, out)
 }
 
 impl CanonFmt<'_> {

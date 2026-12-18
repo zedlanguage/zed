@@ -23,6 +23,7 @@ mod comment_reflow_wrap;
 mod decl;
 mod decl_spec;
 pub mod doc;
+mod doc_render;
 mod dot_assign;
 mod else_fmt;
 mod expr;

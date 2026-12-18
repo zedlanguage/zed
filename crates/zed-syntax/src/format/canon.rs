@@ -12,14 +12,12 @@ use zed_span::FileId;
 
 use crate::ast::{AstArena, DeclId, ExprId, PatId, StmtId, SyntaxMode, TypeId};
 use crate::ast_eq::check_modules_structurally_equal;
-use crate::lexer::lex_recovering;
-use crate::parser::parse_module;
 
 use super::BlockDecls;
 pub use super::canon_error::CanonicalFormatError;
 use super::doc::{CANON_INDENT_WIDTH, DocArena, DocId};
 use super::dot_assign::FormatOptions;
-use super::trivia::{SourceTrivia, comment_anchors};
+use super::trivia::{SourceTrivia, comment_anchors_from_comments};
 
 /// Verified output of [`format_source_canonical`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -67,12 +65,12 @@ pub fn verify_formatted_ast_equality(
     formatted: &str,
 ) -> Result<(), CanonicalFormatError> {
     let mut orig_interner = Interner::new();
-    let orig = parse_module(file, original, &mut orig_interner);
+    let (orig_tokens, orig) = lex_and_parse_dot(file, original, &mut orig_interner);
     if !orig.errors.is_empty() {
         return Err(CanonicalFormatError::ParseFailed(orig.errors));
     }
     let mut new_interner = Interner::new();
-    let reparsed = parse_module(file, formatted, &mut new_interner);
+    let (new_tokens, reparsed) = lex_and_parse_dot(file, formatted, &mut new_interner);
     if !reparsed.errors.is_empty() {
         return Err(CanonicalFormatError::ReparseFailed {
             formatted: formatted.to_owned(),
@@ -91,10 +89,10 @@ pub fn verify_formatted_ast_equality(
         formatted: formatted.to_owned(),
         mismatch,
     })?;
-    let orig_lexed = lex_recovering(file, original, &mut orig_interner);
-    let new_lexed = lex_recovering(file, formatted, &mut new_interner);
-    let orig_anchors = comment_anchors(original, &orig_lexed.tokens);
-    let new_anchors = comment_anchors(formatted, &new_lexed.tokens);
+    let orig_comments = SourceTrivia::extract_comments_only(original, &orig_tokens);
+    let new_comments = SourceTrivia::extract_comments_only(formatted, &new_tokens);
+    let orig_anchors = comment_anchors_from_comments(&orig_comments, &orig_tokens, &[]);
+    let new_anchors = comment_anchors_from_comments(&new_comments, &new_tokens, &[]);
     if let Some(index) = first_anchor_mismatch(&orig_anchors, &new_anchors) {
         return Err(CanonicalFormatError::CommentRelocated {
             formatted: formatted.to_owned(),
@@ -104,6 +102,7 @@ pub fn verify_formatted_ast_equality(
     Ok(())
 }
 
+use super::canon_dot_assign::lex_and_parse_dot;
 pub(super) use super::canon_trivia::first_anchor_mismatch;
 
 pub(super) fn build_and_render_with_options(
@@ -185,7 +184,8 @@ pub(super) struct CanonFmt<'a> {
     pub(super) mode: SyntaxMode,
     pub(super) docs: DocArena,
     pub(super) tasks: Vec<BuildTask>,
-    frames: Vec<Vec<DocId>>,
+    frame_items: Vec<DocId>,
+    frame_starts: Vec<usize>,
     pub(super) comment_cursor: usize,
     pub(super) punned_val_starts: Vec<u32>,
     pub(super) block_decls: BlockDecls,
@@ -198,14 +198,23 @@ impl<'a> CanonFmt<'a> {
         trivia: &'a SourceTrivia,
         mode: SyntaxMode,
     ) -> Self {
+        let n = arena.expr_count()
+            + arena.stmt_count()
+            + arena.decl_count()
+            + arena.type_count()
+            + arena.pat_count();
+        let est = n.saturating_mul(6).max(64);
+        let mut frame_starts = Vec::with_capacity(32);
+        frame_starts.push(0);
         Self {
             arena,
             interner,
             trivia,
             mode,
-            docs: DocArena::new(),
-            tasks: Vec::with_capacity(128),
-            frames: vec![Vec::with_capacity(32)],
+            docs: DocArena::with_capacity(est, est.saturating_mul(4)),
+            tasks: Vec::with_capacity(est.clamp(128, 4096)),
+            frame_items: Vec::with_capacity(est.clamp(64, 4096)),
+            frame_starts,
             comment_cursor: 0,
             punned_val_starts: Vec::new(),
             block_decls: BlockDecls::default(),
@@ -229,8 +238,7 @@ impl<'a> CanonFmt<'a> {
                 self.emit_doc(d);
             }
             BuildTask::Char(c) => {
-                let mut buf = [0u8; 4];
-                let d = self.docs.text(c.encode_utf8(&mut buf));
+                let d = self.docs.char_doc(c);
                 self.emit_doc(d);
             }
             BuildTask::Sym(s) => {
@@ -248,13 +256,8 @@ impl<'a> CanonFmt<'a> {
             BuildTask::Line => self.emit_doc(self.docs.line()),
             BuildTask::SoftLine => self.emit_doc(self.docs.soft_line()),
             BuildTask::HardLine => self.emit_doc(self.docs.hard_line()),
-            BuildTask::TrailingComma => {
-                let comma = self.docs.static_text(",");
-                let empty = self.docs.empty();
-                let d = self.docs.if_break(comma, empty);
-                self.emit_doc(d);
-            }
-            BuildTask::BeginFrame => self.frames.push(Vec::new()),
+            BuildTask::TrailingComma => self.emit_doc(self.docs.trailing_comma()),
+            BuildTask::BeginFrame => self.frame_starts.push(self.frame_items.len()),
             BuildTask::EndGroup => self.close_frame(FrameKind::Group),
             BuildTask::EndNest(ind) => self.close_frame(FrameKind::Nest(ind)),
             BuildTask::DrainLeading {
@@ -316,19 +319,20 @@ impl<'a> CanonFmt<'a> {
     }
 
     fn finish_root(&mut self) -> DocId {
-        let items = self.frames.pop().unwrap_or_default();
-        self.docs.concat(&items)
+        let start = self.frame_starts.pop().unwrap_or(0);
+        let root = self.docs.concat(&self.frame_items[start..]);
+        self.frame_items.truncate(start);
+        root
     }
 
     pub(super) fn emit_doc(&mut self, doc: DocId) {
-        if let Some(frame) = self.frames.last_mut() {
-            frame.push(doc);
-        }
+        self.frame_items.push(doc);
     }
 
     fn close_frame(&mut self, kind: FrameKind) {
-        let items = self.frames.pop().unwrap_or_default();
-        let cat = self.docs.concat(&items);
+        let start = self.frame_starts.pop().unwrap_or(0);
+        let cat = self.docs.concat(&self.frame_items[start..]);
+        self.frame_items.truncate(start);
         let doc = match kind {
             FrameKind::Group => self.docs.group(cat),
             FrameKind::Nest(ind) => self.docs.nest(ind, cat),

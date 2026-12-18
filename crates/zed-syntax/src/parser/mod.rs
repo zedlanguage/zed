@@ -74,9 +74,29 @@ pub fn parse_module_with_prelude(
     prelude_start: Option<u32>,
 ) -> ParseOutput {
     let lexed = lex_recovering(file, source, interner);
-    let mut parser = Parser::new_with_mode(source, &lexed.tokens, interner, lexed.errors, mode);
+    parse_module_from_lexed(
+        source,
+        &lexed.tokens,
+        lexed.errors,
+        interner,
+        mode,
+        prelude_start,
+    )
+}
+
+/// Parses a Zed module from an already-lexed token stream without re-lexing.
+#[must_use]
+pub(crate) fn parse_module_from_lexed(
+    source: &str,
+    tokens: &[Token],
+    errors: Vec<SyntaxError>,
+    interner: &mut Interner,
+    mode: SyntaxMode,
+    prelude_start: Option<u32>,
+) -> ParseOutput {
+    let mut parser = Parser::new_with_mode(source, tokens, interner, errors, mode);
     parser.arena.set_linked_prelude_start(prelude_start);
-    let mut top_decls = Vec::new();
+    let mut top_decls = Vec::with_capacity((tokens.len() / 16).max(4));
     while !parser.at_eof() {
         if prelude_start.is_some_and(|off| parser.current().span.start.0 >= off) {
             parser.mode = SyntaxMode::DotAssign;
@@ -454,7 +474,7 @@ impl<'a> Parser<'a> {
 /// Precomputes matching closer indices for `(`, `[`, and `{` in a single `O(n)` pass.
 fn precompute_matching_close(tokens: &[Token]) -> Vec<u32> {
     let mut close = vec![u32::MAX; tokens.len()];
-    let mut stack: Vec<(usize, TokenKind)> = Vec::new();
+    let mut stack: Vec<(usize, TokenKind)> = Vec::with_capacity(32);
     for (idx, tok) in tokens.iter().enumerate() {
         match tok.kind {
             TokenKind::LParen => stack.push((idx, TokenKind::RParen)),
