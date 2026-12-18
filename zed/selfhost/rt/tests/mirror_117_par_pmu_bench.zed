@@ -1,0 +1,112 @@
+//! Core-0 Hardware-PMU `1x -> 8x` scaling benchmarks and fail-closed negative controls for the `#117`
+//! pure-Zed selfhost runtime mirror (`heartbeat_deque`, `heartbeat_par`, `cancel_group`).
+
+import rt.cancel_group.{cancel_group_cancel_lane, cancel_group_new, eval_par_bool_serial};
+import rt.heartbeat.{worker_ctx_external};
+import rt.heartbeat_clock.{heartbeat_config_deterministic};
+import rt.heartbeat_deque.{raw_work_deque_new, raw_work_deque_pop, raw_work_deque_push};
+import rt.heartbeat_par.{worker_ctx_par_for_each_mut};
+import rt.heartbeat_pool.{heartbeat_scheduler_new};
+
+/// Constants for deterministic benchmark payloads.
+local BENCH_CFG = { #dequeInitCap -> 16, #dequeMaxCap -> 16384, #negMod -> 7 };
+
+/// Benchmarks `O(n)` Chase-Lev [RawWorkDeque] push + pop cycle (catches RC=2 `RingBuf` copies).
+bench_heartbeat_deque_push_pop(n: int) -> int = match raw_work_deque_new(
+  BENCH_CFG[#dequeInitCap],
+  BENCH_CFG[#dequeMaxCap],
+) {
+  #dequeErr(_) -> -1,
+  dq0 -> {
+    pushed = loop i {
+      initial .dq = dq0;
+      initial .ok = true;
+      while i < n && ok;
+      match raw_work_deque_push(dq, i + 1) {
+        #dequeErr(_) -> {
+          ok' = false;
+        },
+        next_dq -> {
+          dq' = next_dq;
+        },
+      };
+    };
+    if !pushed.ok { -1 } else {
+      loop i {
+        initial .dq = pushed.dq;
+        initial .sum = 0;
+        while i < n;
+        (dq1, item) = raw_work_deque_pop(dq);
+        dq' = dq1;
+        sum' = sum + match item { #none -> 0, v -> v };
+      }.sum
+    }
+  },
+};
+
+/// Benchmarks `O(n)` `worker_ctx_par_for_each_mut` (catches RC=2 `else -> arr` aliasing).
+bench_heartbeat_par_for_each(n: int) -> int {
+  xs = loop i {
+    initial .out: [int] = [];
+    while i < n;
+    out' = out.push(i + 1);
+  }.out;
+  match heartbeat_scheduler_new(heartbeat_config_deterministic(2, 1)) {
+    #heartbeatErr(_) -> -1,
+    sched -> {
+      ctx = worker_ctx_external(sched.state, false);
+      (_c1, ys) = worker_ctx_par_for_each_mut(ctx, xs, x -> x * 2 + 1);
+      ys.len
+    },
+  }
+}
+
+/// Benchmarks `O(n)` sequential lane cancellations on [CancelGroup].
+bench_cancel_group_lane_cancel(n: int) -> int {
+  g0 = cancel_group_new(32);
+  g1 = loop i {
+    initial .g = g0;
+    while i < n;
+    g' = cancel_group_cancel_lane(g, i mod 32);
+  }.g;
+  g1.lane_cancelled.len
+}
+
+/// Fail-closed negative control (`O(n^2)`): intentionally scales `~64x` from `n` to `8*n`.
+bench_neg_quadratic(n: int) -> int = loop i {
+  initial .acc = 0;
+  while i < n;
+  inner = loop j {
+    initial .s = 0;
+    while j < n;
+    s' = s + (i + j) mod BENCH_CFG[#negMod];
+  }.s;
+  acc' = acc + inner;
+}.acc;
+
+/// Fail-closed `ExpectZero` negative control: allocates an `n`-element array.
+bench_zero_neg_unexpected_alloc(n: int) -> int = loop i {
+  initial .out: [int] = [];
+  while i < n;
+  out' = out.push(i);
+}.out.len;
+
+/// Benchmarks `#117` zero-alloc `eval_par_bool_serial` (`!full_scan` linear scan, zero CancelGroup alloc).
+bench_par_bool_serial_scan(n: int) -> int = match eval_par_bool_serial(
+  #parAnd,
+  n,
+  false,
+  i -> #parBoolVal(i + 1 < n),
+) {
+  #parBoolOk(v) -> if v then 1 else 0,
+  _ -> -1,
+};
+
+/// Smoke-verifies every `#117` benchmark workload returns its exact expected checksum.
+main() -> int {
+  ok = bench_heartbeat_deque_push_pop(32) == 528
+    && bench_heartbeat_par_for_each(32) == 32
+    && bench_cancel_group_lane_cancel(32) == 32
+    && bench_par_bool_serial_scan(32) == 0;
+  if ok then 0 else 1
+}

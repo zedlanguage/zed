@@ -1,0 +1,66 @@
+//! Core-0 Hardware-PMU `1x -> 8x` scaling benchmarks for the `#122` pure-Zed codec mirror (`replay_merkle`,
+//! `persist_store`).
+
+import rt.persist_store.{
+  WalEntryOp,
+  WalReplayDecoded,
+  decode_wal,
+  encode_wal_frame,
+  encode_wal_header,
+  replay_wal_to_live_rows,
+};
+import rt.port_cap.{ClockReading};
+import rt.replay_merkle.{ReplayEvent, ReplayLog, replay_merkle_build, replay_merkle_verify};
+
+/// Benchmarks `O(n)` `ZEDRLOG3` BLAKE3 Merkle chain build + verify over mixed replay events.
+bench_replay_merkle_build_verify(n: int) -> int {
+  evs = loop i {
+    initial .out: [ReplayEvent] = [];
+    while i < n;
+    m = i mod 3;
+    ev: ReplayEvent = if m == 0 { #stdoutWrite([1, 2, 3, 4, 5, 6, 7, 8]) } else if m == 1 {
+      #fileWrite("/tmp/a.bin", [9, 8, 7, 6])
+    } else { #clockNow(ClockReading(wall_ns: 1000 + i, monotonic_ns: 100 + i)) };
+    out' = out.push(ev);
+  }.out;
+  log = ReplayLog(has_initial_mono: true, initial_monotonic_ns: 42, events: evs);
+  chain = replay_merkle_build(log, []);
+  match replay_merkle_verify(log, chain, []) { true -> chain.entries.len, _ -> -1 }
+}
+
+/// Benchmarks `O(n)` `ZEDPWAL1` WAL frame encode + decode + live-row replay.
+bench_persist_store_wal_roundtrip(n: int) -> int {
+  schema_hash = loop i {
+    initial .out: [int] = [];
+    while i < 32;
+    out' = out.push(i + 1);
+  }.out;
+  ops = loop i {
+    initial .out: [WalEntryOp] = [];
+    while i < n;
+    out' = out.push(#walPut([i mod 251, i div 251 mod 251], [10, 20, 30, 40]));
+  }.out;
+  match encode_wal_header(1, 0, schema_hash) {
+    (hdr_bytes, hdr_hash) -> match encode_wal_frame(1, 1, hdr_hash, ops) {
+      (frame_bytes, _fh) -> {
+        wal = loop i {
+          initial .out = hdr_bytes;
+          while i < frame_bytes.len;
+          out' = out.push(frame_bytes[i] else #outOfBounds -> 0);
+        }.out;
+        match decode_wal(wal, false) {
+          (dec is WalReplayDecoded) -> replay_wal_to_live_rows(dec.frames).len,
+          _ -> -1,
+        }
+      },
+      _ -> -1,
+    },
+    _ -> -1,
+  }
+}
+
+/// Smoke-verifies every `#122` codec benchmark workload returns its exact expected checksum.
+main() -> int {
+  ok = bench_replay_merkle_build_verify(16) == 16 && bench_persist_store_wal_roundtrip(16) == 16;
+  if ok then 0 else 1
+}

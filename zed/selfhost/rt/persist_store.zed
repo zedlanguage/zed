@@ -99,9 +99,20 @@ encode_wal_header(schema_version: int, base_generation: int, schema_hash: [int])
   (append_b(body, h), h)
 };
 
-/// Encodes WAL commit operations into binary payload bytes.
-local encode_wal_ops(ops: [WalEntryOp]) -> [int] = loop i {
-  initial .buf = push_le_bytes([], ops.len, PERSIST_WAL_CFG[#u32Len]);
+/// Computes exact encoded payload byte length for [ops] in `O(ops.len)` (`#122` single-pass codec).
+local wal_ops_byte_len(ops: [WalEntryOp]) -> int = loop i {
+  initial .n = PERSIST_WAL_CFG[#u32Len];
+  while i < ops.len;
+  op = ops[i] else #outOfBounds -> #walDelete([]);
+  n' = match op {
+    #walPut(k, v) -> n + PERSIST_WAL_CFG[#opHdrLen] + k.len + PERSIST_WAL_CFG[#u32Len] + v.len,
+    #walDelete(k) -> n + PERSIST_WAL_CFG[#opHdrLen] + k.len,
+  };
+}.n;
+
+/// Appends encoded WAL commit operations directly onto [dst] in a single pass.
+local encode_wal_ops_into(dst: [int], ops: [WalEntryOp]) -> [int] = loop i {
+  initial .buf = push_le_bytes(dst, ops.len, PERSIST_WAL_CFG[#u32Len]);
   while i < ops.len;
   op = ops[i] else #outOfBounds -> #walDelete([]);
   buf' = match op {
@@ -117,6 +128,12 @@ local encode_wal_ops(ops: [WalEntryOp]) -> [int] = loop i {
     },
   };
 }.buf;
+
+/// Checks `"ZFRM"` magic at [pos] in [bytes] with zero allocations.
+local has_frame_magic_at(bytes: [int], pos: int) -> bool = (bytes[pos] else #outOfBounds -> -1) == 90
+  && (bytes[pos + 1] else #outOfBounds -> -1) == 70
+  && (bytes[pos + 2] else #outOfBounds -> -1) == 82
+  && (bytes[pos + 3] else #outOfBounds -> -1) == 77;
 
 /// Decodes WAL commit operations from [payload], failing closed on malformed or trailing bytes.
 local decode_wal_ops(payload: [int]) -> [WalEntryOp] | PersistError = if payload.len
@@ -169,14 +186,14 @@ local decode_wal_ops(payload: [int]) -> [WalEntryOp] | PersistError = if payload
 /// Encodes one hash-chained `ZFRM` commit frame returning `(frame_bytes, frame_hash)`.
 encode_wal_frame(generation: int, schema_version: int, prev_hash: [int], ops: [WalEntryOp]) -> ([int], [int])
   | PersistError = if prev_hash.len != PERSIST_WAL_CFG[#hashLen] { #corruptWalFrame } else {
-  payload = encode_wal_ops(ops);
+  plen = wal_ops_byte_len(ops);
   h0 = wal_frame_magic().push(1);
   h1 = push_le_bytes(h0, mask_u64(generation), PERSIST_WAL_CFG[#u64Len]);
   h2 = push_le_bytes(h1, mask_u64(schema_version), PERSIST_WAL_CFG[#u64Len]);
   h3 = append_b(h2, prev_hash);
-  h4 = push_le_bytes(h3, payload.len, PERSIST_WAL_CFG[#u32Len]);
+  h4 = push_le_bytes(h3, plen, PERSIST_WAL_CFG[#u32Len]);
   hdr = append_b(h4, wal_frame_hdr_check(h4));
-  body = append_b(hdr, payload);
+  body = encode_wal_ops_into(hdr, ops);
   digest = blake3_hash(body);
   (append_b(body, digest), digest)
 };
@@ -253,13 +270,14 @@ decode_wal(bytes: [int], truncate_torn_tail: bool) -> WalReplayDecoded
       initial .err: PersistError | #none = #none;
       while pos < bytes.len && !trunc && err == #none;
       rem = bytes.len - pos;
-      if tail_all_zero(bytes, pos) || rem < wal_frame_fixed_hdr_len() + PERSIST_WAL_CFG[#hashLen] {
+      if (bytes[pos] else #outOfBounds -> 1) == 0 && tail_all_zero(bytes, pos)
+        || rem < wal_frame_fixed_hdr_len() + PERSIST_WAL_CFG[#hashLen] {
         if truncate_torn_tail {
           trunc' = true;
         } else {
           err' = #truncatedWalFrame;
         };
-      } else if !eq_b(slice_b(bytes, pos, pos + PERSIST_WAL_CFG[#u32Len]), wal_frame_magic()) {
+      } else if !has_frame_magic_at(bytes, pos) {
         err' = #corruptWalFrame;
       } else if !eq_b(
         slice_b(bytes, pos + PERSIST_WAL_CFG[#frameCheckOff], pos + wal_frame_fixed_hdr_len()),

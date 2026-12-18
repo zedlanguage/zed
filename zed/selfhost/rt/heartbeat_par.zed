@@ -81,7 +81,7 @@ worker_ctx_par_for_each_mut(ctx: WorkerCtx, items: [int], f: int -> int) -> (Wor
           while idx < len;
           pos = span.start + idx;
           cur = arr[pos] else #outOfBounds -> 0;
-          arr' = arr.set(pos, f(cur)) else #outOfBounds -> arr;
+          arr' = arr.set(pos, f(cur)) else #outOfBounds -> [];
         }.arr;
         stack' = rest;
       } else {

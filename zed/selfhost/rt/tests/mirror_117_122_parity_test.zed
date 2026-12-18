@@ -1,0 +1,305 @@
+//! Pure-Zed differential & edge-case parity test suite for the `#117` + `#122` selfhost runtime mirror
+//! (`cancel_group`, `heartbeat_deque`, `heartbeat_par`, `dbsp_plan_ops`, `dbsp_plan_exec`, `memo/arena`,
+//! `memo/arena_ops`, `replay_merkle`, `persist_store`).
+
+import rt.cancel_group.{
+  cancel_group_cancel,
+  cancel_group_cancel_lane,
+  cancel_group_disarm_hook,
+  cancel_group_new,
+  eval_par_bool_serial,
+};
+import rt.dbsp_plan.{
+  CompiledDbspPlan,
+  DbspPlanBuilder,
+  JoinOp,
+  JoinProjection,
+  TagOp,
+  plan_builder_build,
+  plan_builder_input,
+  plan_builder_new,
+  plan_builder_output,
+  plan_builder_push,
+};
+import rt.dbsp_plan_exec.{
+  DbspPlanHandle,
+  plan_handle_commit,
+  plan_handle_prepare_with,
+  plan_handle_rollback,
+  plan_handle_stage,
+  plan_handle_stage_port,
+  plan_handle_step,
+  plan_instantiate,
+};
+import rt.dbsp_plan_ops.{eval_filter, eval_map};
+import rt.heap.{heap_new, rt_heap_live_objects};
+import rt.heartbeat.{worker_ctx_external};
+import rt.heartbeat_clock.{heartbeat_config_deterministic};
+import rt.heartbeat_deque.{raw_work_deque_new, raw_work_deque_pop, raw_work_deque_push, raw_work_deque_steal};
+import rt.heartbeat_par.{worker_ctx_par_for_each_mut};
+import rt.heartbeat_pool.{heartbeat_scheduler_new};
+import rt.memo.{FactAddr, memo_limits_unbounded};
+import rt.memo.arena.{memo_arena_get_and_touch, memo_arena_insert_with_digest};
+import rt.memo.arena_core.{memo_arena_with_config};
+import rt.memo.arena_ops.{memo_arena_release_all};
+import rt.owned_core.{owned_word_int};
+import rt.persist_store.{
+  WalEntryOp,
+  WalReplayDecoded,
+  decode_wal,
+  encode_wal_frame,
+  encode_wal_header,
+  replay_wal_to_live_rows,
+};
+import rt.port_cap.{ClockReading};
+import rt.replay_merkle.{
+  ReplayMerkleChain,
+  ReplayEvent,
+  ReplayLog,
+  replay_merkle_build,
+  replay_merkle_decode,
+  replay_merkle_encode,
+  replay_merkle_verify,
+};
+import rt.word.{word_int};
+import rt.zset_types.{ZBatch, ZEntry, zbatch_empty};
+
+/// Tests `#117` `eval_par_bool_serial`, `cancel_group_cancel_lane`, and idempotent short-circuits.
+local test_cancel_and_par_bool() -> bool {
+  g0 = cancel_group_new(4);
+  g1 = cancel_group_cancel_lane(g0, 2);
+  g2 = cancel_group_cancel_lane(g1, 99);
+  (g3, dis_empty) = cancel_group_disarm_hook(g2, 1);
+  g4 = cancel_group_cancel(g3);
+  g5 = cancel_group_cancel(g4);
+  lane_ok = (g1.lane_cancelled[2] else #outOfBounds -> false)
+    && !(g1.lane_cancelled[1] else #outOfBounds -> true)
+    && g2.lane_cancelled.len == 4
+    && !dis_empty
+    && g5.root_cancelled;
+  pb_and_hit = match eval_par_bool_serial(#parAnd, 16, false, i -> #parBoolVal(i != 3)) {
+    #parBoolOk(v) -> !v,
+    _ -> false,
+  };
+  pb_or_hit = match eval_par_bool_serial(#parOr, 16, false, i -> #parBoolVal(i == 5)) {
+    #parBoolOk(v) -> v,
+    _ -> false,
+  };
+  pb_full = match eval_par_bool_serial(#parAnd, 8, true, i -> #parBoolVal(i != 6)) {
+    #parBoolOk(v) -> !v,
+    _ -> false,
+  };
+  pb_err = match eval_par_bool_serial(
+    #parOr,
+    8,
+    false,
+    i -> if i == 2 { #parBoolFail(77) } else { #parBoolVal(false) },
+  ) {
+    #parBoolFailed(c) -> c == 77,
+    _ -> false,
+  };
+  pb_empty = match eval_par_bool_serial(#parAnd, 0, false, _i -> #parBoolVal(false)) {
+    #parBoolOk(v) -> v,
+    _ -> false,
+  };
+  lane_ok && pb_and_hit && pb_or_hit && pb_full && pb_err && pb_empty
+}
+
+/// Tests `#117` `RawWorkDeque` push/pop/steal/grow and `worker_ctx_par_for_each_mut`.
+local test_heartbeat_deque_and_par() -> bool {
+  dq_ok = match raw_work_deque_new(4, 64) {
+    #dequeErr(_) -> false,
+    dq0 -> {
+      p = loop i {
+        initial .d = dq0;
+        initial .ok = true;
+        while i < 12 && ok;
+        match raw_work_deque_push(d, (i + 1) * 10) {
+          #dequeErr(_) -> {
+            ok' = false;
+          },
+          nd -> {
+            d' = nd;
+          },
+        };
+      };
+      if !p.ok { false } else {
+        (d1, st) = raw_work_deque_steal(p.d);
+        (d2, pp) = raw_work_deque_pop(d1);
+        st_ok = match st { #success(v) -> v == 10, _ -> false };
+        pp_ok = match pp { #none -> false, v -> v == 120 };
+        st_ok && pp_ok && d2.bottom - d2.top == 10
+      }
+    },
+  };
+  par_ok = match heartbeat_scheduler_new(heartbeat_config_deterministic(2, 1)) {
+    #heartbeatErr(_) -> false,
+    sched -> {
+      ctx = worker_ctx_external(sched.state, false);
+      (_c1, ys) = worker_ctx_par_for_each_mut(ctx, [1, 2, 3, 4, 5], x -> x * 3);
+      ys.len == 5 && (ys[0] else #outOfBounds -> 0) == 3 && (ys[4] else #outOfBounds -> 0) == 15
+    },
+  };
+  dq_ok && par_ok
+}
+
+/// Tests `#122` DBSP `eval_map`, `eval_filter`, and `DbspPlanHandle` empty-delta noop + abort parity.
+local test_dbsp_fastpaths() -> bool {
+  b = ZBatch(
+    entries: [
+      ZEntry(key: word_int(1), val: word_int(10), weight: 1),
+      ZEntry(key: word_int(2), val: word_int(20), weight: 1),
+    ],
+  );
+  m_id = match eval_map(b, 0, 0) { ZBatch(entries:) -> entries.len == 2, _ -> false };
+  m_add = match eval_map(b, 1, 5) { ZBatch(entries:) -> entries.len == 2, _ -> false };
+  m_neg = match eval_map(b, 4, -1) { ZBatch(entries:) -> entries.len == 2, _ -> false };
+  f_all = match eval_filter(b, 0, 0) { ZBatch(entries:) -> entries.len == 2, _ -> false };
+  b0 = plan_builder_new();
+  (b1, in_l) = match plan_builder_input(b0, "l") { (nb, id) -> (nb, id), _ -> (b0, 0) };
+  (b2, in_r) = match plan_builder_input(b1, "r") { (nb, id) -> (nb, id), _ -> (b1, 0) };
+  (b3, ml) = match plan_builder_push(b2, #map(TagOp(src: in_l, tag: 1, param: 5))) {
+    (nb, id) -> (nb, id),
+    _ -> (b2, 0),
+  };
+  (b4, jn) = match plan_builder_push(
+    b3,
+    #join(JoinOp(left: ml, right: in_r, proj: JoinProjection(key: #colKey, val: #colLeft))),
+  ) {
+    (nb, id) -> (nb, id),
+    _ -> (b3, 0),
+  };
+  b5 = match plan_builder_output(b4, "o", jn) { (nb is DbspPlanBuilder) -> nb, _ -> b4 };
+  plan_ok = match plan_builder_build(b5) {
+    (plan is CompiledDbspPlan) -> match plan_instantiate(plan) {
+      (h0 is DbspPlanHandle) -> {
+        (h1, s1) = plan_handle_step(h0, [b, b]);
+        (h2, s2) = plan_handle_step(h1, [zbatch_empty(), zbatch_empty()]);
+        h3 = match plan_handle_stage_port(h2, 0, zbatch_empty()) { (nh is DbspPlanHandle) -> nh, _ -> h2 };
+        h4 = match plan_handle_stage(h3, [zbatch_empty(), zbatch_empty()]) {
+          (nh is DbspPlanHandle) -> nh,
+          _ -> h3,
+        };
+        (h5, ab) = plan_handle_prepare_with(h4, i -> if i == 1 then #abort else #continue);
+        (h6, s6) = plan_handle_prepare_with(h5, _i -> #continue);
+        h7 = plan_handle_rollback(h6);
+        (h8, s8) = plan_handle_prepare_with(h7, _i -> #continue);
+        h9 = match plan_handle_commit(h8) { (nh is DbspPlanHandle) -> nh, _ -> h8 };
+        ok1 = match s1 { #ok -> true, _ -> false };
+        ok2 = match s2 { #ok -> true, _ -> false };
+        ok_ab = match ab { #stepAborted(n) -> n == 1, _ -> false };
+        ok6 = match s6 { #ok -> true, _ -> false };
+        ok8 = match s8 { #ok -> true, _ -> false };
+        ok1 && ok2 && ok_ab && ok6 && ok8 && h9.epoch == 3
+      },
+      _ -> false,
+    },
+    _ -> false,
+  };
+  m_id && m_add && m_neg && f_all && plan_ok
+}
+
+/// Tests `#122` `memo_arena_get_and_touch` same-epoch hit, cross-epoch touch, and empty release.
+local test_memo_arena_fastpaths() -> bool {
+  h0 = heap_new();
+  a0 = memo_arena_with_config(memo_limits_unbounded(), #standard);
+  r0 = memo_arena_release_all(a0, h0);
+  k = FactAddr(
+    bytes: [
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19,
+      20,
+      21,
+      22,
+      23,
+      24,
+      25,
+      26,
+      27,
+      28,
+      29,
+      30,
+      31,
+      32,
+    ],
+  );
+  ins = memo_arena_insert_with_digest(r0.arena, r0.heap, k, owned_word_int(42), k, 1);
+  (a1, hit1) = memo_arena_get_and_touch(ins.arena, r0.heap, k, 1);
+  (a2, hit2) = memo_arena_get_and_touch(a1, r0.heap, k, 5);
+  r1 = memo_arena_release_all(a2, r0.heap);
+  ok1 = match hit1 { (_w, m) -> m.last_accessed_epoch == 1, _ -> false };
+  ok2 = match hit2 { (_w, m) -> m.last_accessed_epoch == 5, _ -> false };
+  r0.ok
+    && r0.count == 0
+    && ins.ok
+    && ok1
+    && ok2
+    && r1.ok
+    && r1.count == 1
+    && rt_heap_live_objects(r1.heap) == 0
+}
+
+/// Tests `#122` `replay_merkle` and `persist_store` roundtrip parity.
+local test_codec_roundtrips() -> bool {
+  evs: [ReplayEvent] = [
+    #stdoutWrite([1, 2, 3]),
+    #fileWrite("/tmp/x", [4, 5]),
+    #clockNow(ClockReading(wall_ns: 100, monotonic_ns: 50)),
+  ];
+  log = ReplayLog(has_initial_mono: true, initial_monotonic_ns: 10, events: evs);
+  chain = replay_merkle_build(log, []);
+  enc = replay_merkle_encode(chain);
+  merkle_ok = match replay_merkle_verify(log, chain, []) { true -> true, _ -> false }
+    && match replay_merkle_decode(enc) { (dec is ReplayMerkleChain) -> dec.event_count == 3, _ -> false };
+  sh = loop i {
+    initial .out: [int] = [];
+    while i < 32;
+    out' = out.push(i + 1);
+  }.out;
+  ops: [WalEntryOp] = [#walPut([1, 2], [9, 8]), #walPut([3, 4], [7, 6]), #walDelete([1, 2])];
+  wal_ok = match encode_wal_header(1, 0, sh) {
+    (hb, hh) -> match encode_wal_frame(1, 1, hh, ops) {
+      (fb, _fh) -> {
+        wal = loop i {
+          initial .out = hb;
+          while i < fb.len;
+          out' = out.push(fb[i] else #outOfBounds -> 0);
+        }.out;
+        match decode_wal(wal, false) {
+          (dec is WalReplayDecoded) -> replay_wal_to_live_rows(dec.frames).len == 1,
+          _ -> false,
+        }
+      },
+      _ -> false,
+    },
+    _ -> false,
+  };
+  merkle_ok && wal_ok
+}
+
+/// Runs every `#117` + `#122` parity test and returns `0` iff all pass.
+main() -> int {
+  ok = test_cancel_and_par_bool()
+    && test_heartbeat_deque_and_par()
+    && test_dbsp_fastpaths()
+    && test_memo_arena_fastpaths()
+    && test_codec_roundtrips();
+  if ok then 0 else 1
+}

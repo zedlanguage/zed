@@ -148,3 +148,46 @@ memo_arena_insert_with_digest(
     }
   },
 };
+
+/// Looks up [key] and updates `last_accessed_epoch` to [epoch] (`#122` `MemoArena::get_and_touch`).
+///
+/// When the entry already matches [epoch], takes the `O(1)` zero-allocation fast path without mutating
+/// `arena.entries`.
+///
+/// ## Params
+/// - [arena]: Owned [MemoArena].
+/// - [heap]: Runtime heap instance.
+/// - [key]: Content-addressed lookup key.
+/// - [epoch]: Current access epoch.
+///
+/// ## Returns
+/// `(updated_arena, (WordRef, MemoEntryMeta) | #none | MemoError)`.
+memo_arena_get_and_touch(arena: MemoArena, heap: RtHeap, key: FactAddr, epoch: int) -> (
+  MemoArena,
+  (WordRef, MemoEntryMeta) | #none | MemoError,
+) = match memo_arena_check_heap_binding(arena, heap) {
+  #memoErr(e) -> (arena, #memoErr(e)),
+  _ -> {
+    idx = memo_arena_find_entry_idx(arena, key);
+    if idx < 0 { (arena, #none) } else {
+      entry = arena.entries[idx] else #outOfBounds -> memo_entry_empty();
+      match owned_word_as_ref(heap, entry.value) {
+        #rtErr(e) -> (arena, memo_err_heap(e)),
+        wref -> if entry.last_accessed_epoch == epoch { (arena, (wref, memo_entry_meta(entry))) } else {
+          touched = entry with { last_accessed_epoch = epoch };
+          updated = match arena {
+            MemoArena(indices:, entries:, heap_id:, limits:, policy:, stats:) -> MemoArena(
+              indices:,
+              entries: entries.set(idx, touched) else #outOfBounds -> [],
+              heap_id:,
+              limits:,
+              policy:,
+              stats:,
+            ),
+          };
+          (updated, (wref, memo_entry_meta(touched)))
+        },
+      }
+    }
+  },
+};

@@ -45,46 +45,47 @@ local reclaim_entry_in_place(heap: RtHeap, entry: MemoEntry) -> (RtHeap, bool, M
 ///
 /// ## Returns
 /// [ReclaimOutcome].
-memo_arena_release_all(
-  arena: MemoArena,
-  heap: RtHeap,
-) -> ReclaimOutcome = match memo_arena_check_heap_binding(arena, heap) {
-  #memoErr(e) -> ReclaimOutcome(arena:, heap:, ok: false, count: 0, err: e),
-  _ -> {
-    st = loop i {
-      initial .h = heap;
-      initial .kept: [MemoEntry] = [];
-      initial .released = 0;
-      initial .has_err = false;
-      initial .err = empty_memo_err();
-      while i < arena.entries.len;
-      slot = arena.entries[i] else #outOfBounds -> memo_entry_empty();
-      if !has_err {
-        (h1, ok_r, er) = reclaim_entry_in_place(h, slot);
-        h' = h1;
-        if ok_r {
-          released' = released + 1;
+memo_arena_release_all(arena: MemoArena, heap: RtHeap) -> ReclaimOutcome = if arena.entries.len == 0 {
+  ReclaimOutcome(arena:, heap:, ok: true, count: 0, err: empty_memo_err())
+} else {
+  match memo_arena_check_heap_binding(arena, heap) {
+    #memoErr(e) -> ReclaimOutcome(arena:, heap:, ok: false, count: 0, err: e),
+    _ -> {
+      st = loop i {
+        initial .h = heap;
+        initial .kept: [MemoEntry] = [];
+        initial .released = 0;
+        initial .has_err = false;
+        initial .err = empty_memo_err();
+        while i < arena.entries.len;
+        slot = arena.entries[i] else #outOfBounds -> memo_entry_empty();
+        if !has_err {
+          (h1, ok_r, er) = reclaim_entry_in_place(h, slot);
+          h' = h1;
+          if ok_r {
+            released' = released + 1;
+          } else {
+            has_err' = true;
+            err' = er;
+          };
         } else {
-          has_err' = true;
-          err' = er;
+          kept' = kept.push(slot);
         };
-      } else {
-        kept' = kept.push(slot);
       };
-    };
-    if st.has_err {
-      a_reb = memo_arena_rebuild_indices_in_place(arena with { entries = st.kept });
-      hid = if a_reb.entries.len == 0 then 0 else a_reb.heap_id;
-      ReclaimOutcome(
-        arena: memo_arena_sync_usage_stats(a_reb with { heap_id = hid }),
-        heap: st.h,
-        ok: false,
-        count: st.released,
-        err: st.err,
-      )
-    } else {
-      a_done = memo_arena_sync_usage_stats(arena with { indices = [], entries = [], heap_id = 0 });
-      ReclaimOutcome(arena: a_done, heap: st.h, ok: true, count: st.released, err: empty_memo_err())
-    }
-  },
+      if st.has_err {
+        a_reb = memo_arena_rebuild_indices_in_place(arena with { entries = st.kept });
+        hid = if a_reb.entries.len == 0 then 0 else a_reb.heap_id;
+        ReclaimOutcome(
+          arena: memo_arena_sync_usage_stats(a_reb with { heap_id = hid }),
+          heap: st.h,
+          ok: false,
+          count: st.released,
+          err: st.err,
+        )
+      } else {
+        a_done = memo_arena_sync_usage_stats(arena with { indices = [], entries = [], heap_id = 0 });
+        ReclaimOutcome(arena: a_done, heap: st.h, ok: true, count: st.released, err: empty_memo_err())
+      }
+    },
+  }
 };

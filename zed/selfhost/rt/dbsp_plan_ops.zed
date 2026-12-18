@@ -145,12 +145,10 @@ local ring_init(n: int, window: bool) -> NodeState | DbspError = if n < 1 || n >
 node_commit(st: NodeState) -> NodeState = match st {
   #stateless -> #stateless,
   #distinctNode(s) -> #distinctNode(staged_commit(s)),
-  #ringNode(r) -> {
-    next_cur = if r.cursor + 1 == r.ring.len then 0 else r.cursor + 1;
-    slots = if r.cursor < r.ring.len { r.ring.set(r.cursor, r.pending) else #outOfBounds -> [] } else {
-      r.ring
-    };
-    #ringNode(RingState(ring: slots, cursor: next_cur, pending: zbatch_empty(), window: r.window))
+  #ringNode(RingState(ring:, cursor:, pending:, window:)) -> {
+    next_cur = if cursor + 1 == ring.len then 0 else cursor + 1;
+    slots = if cursor < ring.len { ring.set(cursor, pending) else #outOfBounds -> [] } else { ring };
+    #ringNode(RingState(ring: slots, cursor: next_cur, pending: zbatch_empty(), window:))
   },
   #reachNode(n) -> match n.staged {
     #none -> st,
@@ -195,14 +193,17 @@ local wi(e: ZEntry) -> (int, int) = (word_as_int(e.key) else #none -> 0, word_as
 /// Canonical mapped batch or [DbspError].
 eval_map(b: ZBatch, tag: int, param: int) -> ZBatch | DbspError = if tag == 5 && param <= 0
   || tag < 0
-  || tag > 5 { #invalidWaveOrder } else if b.entries.len == 0 { zbatch_empty() } else {
+  || tag > 5 { #invalidWaveOrder } else if b.entries.len == 0 { zbatch_empty() } else if tag == 0 {
+  // `#122` MAP_IDENTITY zero-alloc fast path (input batch is already canonical).
+  b
+} else {
   st = loop i {
     initial .out: [ZEntry] = [];
     initial .bad = false;
     while i < b.entries.len && !bad;
     e = zentry_at(b.entries, i);
     (k, v) = wi(e);
-    kv: (int, int) | #ovf = if tag == 0 { (k, v) } else if tag == 1 {
+    kv: (int, int) | #ovf = if tag == 1 {
       match checked_add_i64(v, param) { #zsetErr(_) -> #ovf, x -> (k, x) }
     } else if tag == 2 { match checked_mul_i64(v, param) { #zsetErr(_) -> #ovf, x -> (k, x) } } else if tag
       == 3 { match checked_add_i64(k, param) { #zsetErr(_) -> #ovf, x -> (x, v) } } else if tag == 4 {
@@ -218,7 +219,12 @@ eval_map(b: ZBatch, tag: int, param: int) -> ZBatch | DbspError = if tag == 5 &&
     };
   };
   if st.bad { #weightOverflow } else {
-    match zbatch_from_unsorted(st.out) { #zsetErr(_) -> #weightOverflow, z -> z }
+    // `#122` monotonic order-preserving bijections preserve canonical `(key, val)` sort order without an
+    // `O(n log n)` re-sort or weight-merge pass.
+    is_monotonic = tag == 1 || tag == 3 || (tag == 2 || tag == 4) && param > 0;
+    if is_monotonic { ZBatch(entries: st.out) } else {
+      match zbatch_from_unsorted(st.out) { #zsetErr(_) -> #weightOverflow, z -> z }
+    }
   }
 };
 
@@ -233,7 +239,7 @@ eval_map(b: ZBatch, tag: int, param: int) -> ZBatch | DbspError = if tag == 5 &&
 /// Filtered batch or [DbspError].
 eval_filter(b: ZBatch, tag: int, param: int) -> ZBatch | DbspError = if tag == 5 && param <= 0
   || tag < 0
-  || tag > 6 { #invalidWaveOrder } else if b.entries.len == 0 { zbatch_empty() } else {
+  || tag > 6 { #invalidWaveOrder } else if b.entries.len == 0 { zbatch_empty() } else if tag == 0 { b } else {
   out = loop i {
     initial .acc: [ZEntry] = [];
     while i < b.entries.len;
@@ -324,7 +330,9 @@ stage_ring(r: RingState, input: ZBatch) -> (NodeState, ZBatch) | DbspError {
   oldest = r.ring[r.cursor] else #outOfBounds -> zbatch_empty();
   next = #ringNode(r with { pending = input });
   if r.window {
-    match zbatch_sub(input, oldest) { #zsetErr(_) -> #weightOverflow, out -> (next, out) }
+    if input.entries.len == 0 && oldest.entries.len == 0 { (next, zbatch_empty()) } else {
+      match zbatch_sub(input, oldest) { #zsetErr(_) -> #weightOverflow, out -> (next, out) }
+    }
   } else { (next, oldest) }
 }
 

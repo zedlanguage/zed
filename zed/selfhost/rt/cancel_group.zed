@@ -104,14 +104,14 @@ local trigger_all_hooks(g: CancelGroup) -> CancelGroup = match g {
 ///
 /// ## Returns
 /// Cancelled [CancelGroup].
-cancel_group_cancel(g: CancelGroup) -> CancelGroup {
+cancel_group_cancel(g: CancelGroup) -> CancelGroup = if g.root_cancelled && g.hooks.len == 0 { g } else {
   all_true = loop i {
     initial .out: [bool] = [];
     while i < g.lane_cancelled.len;
     out' = out.push(true);
   }.out;
   trigger_all_hooks(g with { root_cancelled = true, lane_cancelled = all_true })
-}
+};
 
 /// Cancels a single lane [lane] in [g] without cancelling the root group (`CancelGroup::cancel_lane`).
 ///
@@ -121,17 +121,14 @@ cancel_group_cancel(g: CancelGroup) -> CancelGroup {
 ///
 /// ## Returns
 /// Updated [CancelGroup] with `lane_cancelled[lane] = true` if in bounds.
-cancel_group_cancel_lane(g: CancelGroup, lane: int) -> CancelGroup {
-  if lane < 0 || lane >= g.lane_cancelled.len { g } else {
-    next_lanes = loop i {
-      initial .out: [bool] = [];
-      while i < g.lane_cancelled.len;
-      cur = g.lane_cancelled[i] else #outOfBounds -> false;
-      out' = out.push(if i == lane then true else cur);
-    }.out;
-    g with { lane_cancelled = next_lanes }
-  }
-}
+cancel_group_cancel_lane(g: CancelGroup, lane: int) -> CancelGroup = match g {
+  CancelGroup(root_cancelled:, lane_cancelled:, winner_lane:, next_hook_id:, hooks:, fired_tags:) -> {
+    next_lanes = if lane < 0 || lane >= lane_cancelled.len { lane_cancelled } else {
+      lane_cancelled.set(lane, true) else #outOfBounds -> []
+    };
+    CancelGroup(root_cancelled:, lane_cancelled: next_lanes, winner_lane:, next_hook_id:, hooks:, fired_tags:)
+  },
+};
 
 /// Registers a strictly-once `on_interrupt` hook carrying [tag] (`CancelGroup::on_interrupt`).
 ///
@@ -189,7 +186,8 @@ cancel_group_on_interrupt(g: CancelGroup, tag: int) -> (CancelGroup, int) = matc
 /// ## Returns
 /// Pair `(updated_group, disarmed_now)`.
 cancel_group_disarm_hook(g: CancelGroup, hook_id: int) -> (CancelGroup, bool) = if g.root_cancelled
-  || hook_id <= 0 { (g, false) } else {
+  || hook_id <= 0
+  || g.hooks.len == 0 { (g, false) } else {
   st = loop i {
     initial .out: [InterruptHookEntry] = [];
     initial .found = false;
@@ -286,5 +284,93 @@ cancel_group_race_virtual(g: CancelGroup, clk: TestClockRt, results: [RaceBranch
       } else { clk };
       (g1, c1, #won(st.best_idx, st.best_val, st.best_ms))
     } else if st.errs.len > 0 { (g, clk, #allFailed(st.errs)) } else { (g, clk, #cancelled) }
+  }
+}
+
+/// Logical operator for `#117` serial short-circuit `ParBool` evaluation (`eval_par_bool_serial`).
+///
+/// ## Variants
+/// - [#parAnd]: Short-circuiting conjunction (absorbing value `false`, identity `true`).
+/// - [#parOr]: Short-circuiting disjunction (absorbing value `true`, identity `false`).
+type ParBoolOp = #parAnd | #parOr;
+
+/// Per-lane evaluation outcome for `eval_par_bool_serial`.
+///
+/// ## Variants
+/// - [#parBoolVal]: Lane evaluated cleanly to a boolean result.
+/// - [#parBoolFail]: Lane raised an error code (propagates fail-closed).
+type ParBoolLaneResult = #parBoolVal(bool) | #parBoolFail(int);
+
+/// Aggregate outcome of `eval_par_bool_serial`.
+///
+/// ## Variants
+/// - [#parBoolOk]: Combined boolean result.
+/// - [#parBoolFailed]: First observed lane error code.
+type ParBoolOutcome = #parBoolOk(bool) | #parBoolFailed(int);
+
+/// Evaluates `lanes` boolean lanes serially with zero `CancelGroup` allocation on `!full_scan` (mirror of
+/// `#117` `par_bool.rs` serial fast path).
+///
+/// When `full_scan` is `false`, short-circuits immediately upon observing the absorbing boolean (`false` for
+/// `#parAnd`, `true` for `#parOr`) or any `#parBoolFail(code)` without allocating a [CancelGroup]. When
+/// `full_scan` is `true`, evaluates all lanes and cancels remaining lanes on absorbing/failure hits.
+///
+/// ## Params
+/// - [op]: Logical operator (`#parAnd` or `#parOr`).
+/// - [lanes]: Number of lanes to evaluate (`0..lanes`).
+/// - [full_scan]: When `true`, evaluates all lanes; when `false`, takes the zero-alloc short-circuit path.
+/// - [eval_lane]: Lane evaluator taking 0-based lane index.
+///
+/// ## Returns
+/// [ParBoolOutcome] matching `eval_par_bool`.
+eval_par_bool_serial(
+  op: ParBoolOp,
+  lanes: int,
+  full_scan: bool,
+  eval_lane: int -> ParBoolLaneResult,
+) -> ParBoolOutcome {
+  absorbing = match op { #parAnd -> false, #parOr -> true };
+  identity = !absorbing;
+  if lanes <= 0 { #parBoolOk(identity) } else if !full_scan {
+    st = loop i {
+      initial .done = false;
+      initial .res: ParBoolOutcome = #parBoolOk(identity);
+      while i < lanes && !done;
+      match eval_lane(i) {
+        #parBoolFail(code) -> {
+          res' = #parBoolFailed(code);
+          done' = true;
+        },
+        #parBoolVal(v) -> if v == absorbing {
+          res' = #parBoolOk(absorbing);
+          done' = true;
+        },
+      };
+    };
+    st.res
+  } else {
+    st = loop i {
+      initial .g = cancel_group_new(lanes);
+      initial .has_err = false;
+      initial .err_code = 0;
+      initial .hit_absorb = false;
+      while i < lanes;
+      match eval_lane(i) {
+        #parBoolFail(code) -> {
+          if !has_err {
+            has_err' = true;
+            err_code' = code;
+          };
+          g' = cancel_group_cancel(g);
+        },
+        #parBoolVal(v) -> if v == absorbing {
+          hit_absorb' = true;
+          g' = cancel_group_cancel(g);
+        },
+      };
+    };
+    if st.has_err { #parBoolFailed(st.err_code) } else if st.hit_absorb { #parBoolOk(absorbing) } else {
+      #parBoolOk(identity)
+    }
   }
 }

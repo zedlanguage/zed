@@ -122,6 +122,18 @@ local REPLAY_TAG = {
   #hdrRootOff -> 80,
 };
 
+/// Pre-encoded ASCII domain prefix `"ZEDRLOG3:GENESIS:"`.
+local dom_genesis() -> [int] = [90, 69, 68, 82, 76, 79, 71, 51, 58, 71, 69, 78, 69, 83, 73, 83, 58];
+
+/// Pre-encoded ASCII domain prefix `"ZEDRLOG3:CHAIN:"`.
+local dom_chain() -> [int] = [90, 69, 68, 82, 76, 79, 71, 51, 58, 67, 72, 65, 73, 78, 58];
+
+/// Pre-encoded ASCII domain prefix `"ZEDRLOG3:LEAF:"`.
+local dom_leaf() -> [int] = [90, 69, 68, 82, 76, 79, 71, 51, 58, 76, 69, 65, 70, 58];
+
+/// Pre-encoded ASCII domain prefix `"ZEDRLOG3:NODE:"`.
+local dom_node() -> [int] = [90, 69, 68, 82, 76, 79, 71, 51, 58, 78, 79, 68, 69, 58];
+
 /// Hashes [msg] with unkeyed BLAKE3 or 32-byte keyed BLAKE3 when `key.len == DIGEST_BYTES`.
 local b3_hash_opt_key(msg: [int], key: [int]) -> [int] = if key.len == REPLAY_TAG[#digestBytes] {
   blake3_new_keyed(key).update(msg).finalize
@@ -168,7 +180,7 @@ local encode_event_canonical(ev: ReplayEvent) -> [int] = match ev {
 
 /// Computes the domain-separated `ZEDRLOG3` genesis digest (`compute_replay_genesis`).
 compute_replay_genesis(has_mono: bool, mono_ns: int, key: [int]) -> [int] {
-  dom = str_to_utf8_bytes("ZEDRLOG3:GENESIS:");
+  dom = dom_genesis();
   buf = if has_mono then push_le_bytes(dom.push(1), mono_ns, REPLAY_TAG[#u64Bytes]) else dom.push(0);
   b3_hash_opt_key(buf, key)
 }
@@ -176,26 +188,21 @@ compute_replay_genesis(has_mono: bool, mono_ns: int, key: [int]) -> [int] {
 /// Computes one chained step digest binding `prev_hash`, `seq`, and [ev] (`compute_step_digest`).
 local compute_step_digest(prev_hash: [int], seq: int, ev: ReplayEvent, key: [int]) -> [int] {
   frame = encode_event_canonical(ev);
-  b0 = append_bs(str_to_utf8_bytes("ZEDRLOG3:CHAIN:"), prev_hash);
+  b0 = append_bs(dom_chain(), prev_hash);
   b1 = push_le_bytes(push_le_bytes(b0, seq, REPLAY_TAG[#u64Bytes]), frame.len, REPLAY_TAG[#u64Bytes]);
   b3_hash_opt_key(append_bs(b1, frame), key)
 }
 
-/// Computes the iterative `O(N)` balanced binary BLAKE3 Merkle root over [leaves]
-/// (`compute_replay_merkle_root`).
-compute_replay_merkle_root(leaves: [[int]], key: [int]) -> [int] = if leaves.len == 0 {
+/// Hashes a single step digest leaf with the pre-encoded `ZEDRLOG3:LEAF:` domain prefix.
+local hash_merkle_leaf(leaf: [int], key: [int]) -> [int] = b3_hash_opt_key(append_bs(dom_leaf(), leaf), key);
+
+/// Folds pre-hashed Merkle leaves into a single balanced binary BLAKE3 root in `O(N)`.
+local fold_hashed_merkle_leaves(hashed: [[int]], key: [int]) -> [int] = if hashed.len == 0 {
   compute_replay_genesis(false, 0, key)
 } else {
-  dom_leaf = str_to_utf8_bytes("ZEDRLOG3:LEAF:");
-  dom_node = str_to_utf8_bytes("ZEDRLOG3:NODE:");
-  init_lvl = loop i {
-    initial .out: [[int]] = [];
-    while i < leaves.len;
-    lf = leaves[i] else #outOfBounds -> [];
-    out' = out.push(b3_hash_opt_key(append_bs(dom_leaf, lf), key));
-  }.out;
+  dnode = dom_node();
   final_lvl = loop {
-    initial .cur = init_lvl;
+    initial .cur = hashed;
     while cur.len > 1;
     nxt = loop {
       initial idx = 0;
@@ -203,13 +210,27 @@ compute_replay_merkle_root(leaves: [[int]], key: [int]) -> [int] = if leaves.len
       while idx < cur.len;
       left = cur[idx] else #outOfBounds -> [];
       right = if idx + 1 < cur.len { cur[idx + 1] else #outOfBounds -> left } else { left };
-      h = b3_hash_opt_key(append_bs(append_bs(dom_node, left), right), key);
+      h = b3_hash_opt_key(append_bs(append_bs(dnode, left), right), key);
       acc' = acc.push(h);
       idx' = idx + 2;
     }.acc;
     cur' = nxt;
   }.cur;
   final_lvl[0] else #outOfBounds -> []
+};
+
+/// Computes the iterative `O(N)` balanced binary BLAKE3 Merkle root over [leaves]
+/// (`compute_replay_merkle_root`).
+compute_replay_merkle_root(leaves: [[int]], key: [int]) -> [int] = if leaves.len == 0 {
+  compute_replay_genesis(false, 0, key)
+} else {
+  init_lvl = loop i {
+    initial .out: [[int]] = [];
+    while i < leaves.len;
+    lf = leaves[i] else #outOfBounds -> [];
+    out' = out.push(hash_merkle_leaf(lf, key));
+  }.out;
+  fold_hashed_merkle_leaves(init_lvl, key)
 };
 
 /// Builds a tamper-evident `ZEDRLOG3` BLAKE3 Merkle chain over [log] in `O(N)` (`ReplayMerkleChain::build`).
@@ -223,7 +244,7 @@ replay_merkle_build(log: ReplayLog, key: [int]) -> ReplayMerkleChain {
     ev = log.events[i] else #outOfBounds -> #stdoutWrite([]);
     step = compute_step_digest(prev, i, ev, key);
     entries' = entries.push(ReplayMerkleEntry(seq: i, prev_hash: prev, step_hash: step));
-    leaves' = leaves.push(step);
+    leaves' = leaves.push(hash_merkle_leaf(step, key));
     prev' = step;
   };
   ReplayMerkleChain(
@@ -231,7 +252,7 @@ replay_merkle_build(log: ReplayLog, key: [int]) -> ReplayMerkleChain {
     event_count: log.events.len,
     genesis_hash: genesis,
     chain_tip: st.prev,
-    merkle_root: compute_replay_merkle_root(st.leaves, key),
+    merkle_root: fold_hashed_merkle_leaves(st.leaves, key),
     entries: st.entries,
   )
 }
@@ -266,7 +287,7 @@ replay_merkle_verify(log: ReplayLog, chain: ReplayMerkleChain, key: [int]) -> bo
           err_idx' = i;
         } else {
           prev' = step;
-          leaves' = leaves.push(step);
+          leaves' = leaves.push(hash_merkle_leaf(step, key));
         };
       };
     };
@@ -275,7 +296,7 @@ replay_merkle_verify(log: ReplayLog, chain: ReplayMerkleChain, key: [int]) -> bo
       == REPLAY_TAG[#errStepMismatch] { #stepHashMismatch(st.err_idx) } else if !bytes_eq(
       st.prev,
       chain.chain_tip,
-    ) { #chainTipMismatch } else if !bytes_eq(compute_replay_merkle_root(st.leaves, key), chain.merkle_root) {
+    ) { #chainTipMismatch } else if !bytes_eq(fold_hashed_merkle_leaves(st.leaves, key), chain.merkle_root) {
       #merkleRootMismatch
     } else { true }
   }

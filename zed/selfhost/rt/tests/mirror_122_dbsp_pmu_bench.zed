@@ -1,0 +1,81 @@
+//! Core-0 Hardware-PMU `1x -> 8x` scaling benchmarks for the `#122` pure-Zed DBSP mirror (`dbsp_plan_ops`,
+//! `dbsp_plan_exec`).
+
+import rt.dbsp_plan.{
+  CompiledDbspPlan,
+  DbspPlanBuilder,
+  JoinOp,
+  JoinProjection,
+  TagOp,
+  plan_builder_build,
+  plan_builder_input,
+  plan_builder_new,
+  plan_builder_output,
+  plan_builder_push,
+};
+import rt.dbsp_plan_exec.{DbspPlanHandle, plan_handle_step, plan_instantiate};
+import rt.dbsp_plan_ops.{eval_map};
+import rt.word.{word_int};
+import rt.zset_types.{ZBatch, ZEntry, zbatch_empty};
+
+/// Constants for deterministic DBSP benchmark payloads.
+local DBSP_BENCH_CFG = { #emptySteps -> 32 };
+
+/// Builds a canonical `n`-entry integer [ZBatch] sorted ascending by `(key, val)`.
+local build_canonical_batch(n: int) -> ZBatch {
+  es = loop i {
+    initial .out: [ZEntry] = [];
+    while i < n;
+    out' = out.push(ZEntry(key: word_int(i), val: word_int(i + 1), weight: 1));
+  }.out;
+  ZBatch(entries: es)
+}
+
+/// Benchmarks `O(n)` monotonic `MAP_ADD_VAL` over a canonical [ZBatch] (no `O(n log n)` re-sort).
+bench_dbsp_map_monotonic(n: int) -> int {
+  b = build_canonical_batch(n);
+  match eval_map(b, 1, 7) { ZBatch(entries:) -> entries.len, _ -> -1 }
+}
+
+/// Benchmarks repeated empty-delta steps on a seeded [DbspPlanHandle].
+bench_dbsp_plan_empty_steps(n: int) -> int {
+  b0 = plan_builder_new();
+  (b1, in_l) = match plan_builder_input(b0, "left") { (nb, id) -> (nb, id), _ -> (b0, 0) };
+  (b2, in_r) = match plan_builder_input(b1, "right") { (nb, id) -> (nb, id), _ -> (b1, 0) };
+  (b3, ml) = match plan_builder_push(b2, #map(TagOp(src: in_l, tag: 1, param: 7))) {
+    (nb, id) -> (nb, id),
+    _ -> (b2, 0),
+  };
+  (b4, jn) = match plan_builder_push(
+    b3,
+    #join(JoinOp(left: ml, right: in_r, proj: JoinProjection(key: #colKey, val: #colLeft))),
+  ) {
+    (nb, id) -> (nb, id),
+    _ -> (b3, 0),
+  };
+  b5 = match plan_builder_output(b4, "out", jn) { (nb is DbspPlanBuilder) -> nb, _ -> b4 };
+  match plan_builder_build(b5) {
+    (plan is CompiledDbspPlan) -> match plan_instantiate(plan) {
+      (h0 is DbspPlanHandle) -> {
+        seed = build_canonical_batch(n);
+        (h1, _st) = plan_handle_step(h0, [seed, seed]);
+        empty_in = [zbatch_empty(), zbatch_empty()];
+        h_fin = loop i {
+          initial .h = h1;
+          while i < DBSP_BENCH_CFG[#emptySteps];
+          (hn, _s) = plan_handle_step(h, empty_in);
+          h' = hn;
+        }.h;
+        h_fin.epoch
+      },
+      _ -> -1,
+    },
+    _ -> -1,
+  }
+}
+
+/// Smoke-verifies every `#122` DBSP benchmark workload returns its exact expected checksum.
+main() -> int {
+  ok = bench_dbsp_map_monotonic(32) == 32 && bench_dbsp_plan_empty_steps(16) == 33;
+  if ok then 0 else 1
+}
