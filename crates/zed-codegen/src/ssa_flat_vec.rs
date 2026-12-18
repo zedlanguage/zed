@@ -218,6 +218,50 @@ fn emit_unhoisted_flat_get<M: Module>(
     emit_flat_get_load(&mut fl.builder, cp, idx_reg, obj_tag, out_repr)
 }
 
+fn emit_flat_get_fast_val<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    inputs: &[ValueId],
+    (ct, cp): (Value, Value),
+    (idx_ok, idx_reg, elide): (Option<Value>, Value, bool),
+    (hoisted, hoisted_arr, mut_h): (
+        Option<crate::ssa_flat_header_licm::HoistedFlatHeader>,
+        Option<crate::ssa_flat_licm::HoistedFlatArray>,
+        Option<crate::ssa_flat_mut_licm::HoistedMutFlat>,
+    ),
+    out_repr: ValRepr,
+    slow_blk: Block,
+) -> SsaVal {
+    let load_repr = if out_repr == ValRepr::BoxedWord {
+        hot_reach::static_flat_elem_repr(fl, inputs.first().copied()).unwrap_or(out_repr)
+    } else {
+        out_repr
+    };
+    let raw_fast = if let Some(h) = hoisted_arr {
+        crate::ssa_flat_licm::emit_hoisted_flat_get(fl, h, idx_ok, idx_reg, out_repr, slow_blk)
+    } else if let Some(mh) = mut_h {
+        let el = elide
+            || fl
+                .mctx
+                .ext
+                .hoisted_mut_flat_vecs
+                .proves_idx(inputs.get(1).copied(), mh);
+        crate::ssa_flat_mut_licm::guard_mut_flat_get(
+            fl, cp, mh, idx_ok, idx_reg, load_repr, el, slow_blk,
+        );
+        emit_flat_get_load(&mut fl.builder, mh.pre_ptr, idx_reg, mh.obj_tag, load_repr)
+    } else {
+        emit_unhoisted_flat_get(
+            fl,
+            (ct, cp),
+            (idx_ok, idx_reg, elide),
+            hoisted,
+            load_repr,
+            slow_blk,
+        )
+    };
+    hot_reach::box_if_needed(&mut fl.builder, raw_fast, out_repr)
+}
+
 /// Emits `PrimOp::ArrayGet` with an inline `FlatI64`/`FlatF64` fast path
 /// (eliding the bounds check when `elide_bounds == true`) and cold C-ABI fallback.
 pub(crate) fn emit_array_get_fast<M: Module>(
@@ -229,7 +273,7 @@ pub(crate) fn emit_array_get_fast<M: Module>(
     let coll_v = inputs.first().map_or(SsaVal::Unit, |&v| fl.val(v));
     let idx_v = inputs.get(1).map_or(SsaVal::Unit, |&v| fl.val(v));
     let (ct, cp) = box_to_word(&mut fl.builder, coll_v);
-    if !crate::ssa_flat_mut::in_hot_loop_or_small_module(fl) {
+    if !hot_reach::should_inline_flat_vec(fl) {
         return emit_array_get_slow(fl, ct, cp, idx_v, out_repr, elide_bounds);
     }
     let hoisted = fl.mctx.ext.hoisted_flat_vecs.get(cp);
@@ -239,20 +283,7 @@ pub(crate) fn emit_array_get_fast<M: Module>(
     if hoisted.is_none()
         && hoisted_arr.is_none()
         && let Some(v) =
-            crate::ssa_flat_field_load::try_emit_flat_field_get(fl, inputs, out_repr, elide_bounds)
-    {
-        return v;
-    }
-    if hoisted.is_none()
-        && hoisted_arr.is_none()
-        && out_repr == ValRepr::BoxedWord
-        && let Some(v) = crate::ssa_pvec_fast::try_emit_pvec_single_tail_get(
-            fl,
-            inputs,
-            (ct, cp),
-            idx_v,
-            elide_bounds,
-        )
+            hot_reach::try_emit_specialized_get(fl, inputs, (ct, cp), idx_v, out_repr, elide_bounds)
     {
         return v;
     }
@@ -283,34 +314,21 @@ pub(crate) fn emit_array_get_fast<M: Module>(
         );
     }
     let (slow_blk, merge_blk) = create_slow_merge(fl, out_repr);
-    let fast_val = if let Some(h) = hoisted_arr {
-        crate::ssa_flat_licm::emit_hoisted_flat_get(fl, h, idx_ok, idx_reg, out_repr, slow_blk)
-    } else if let Some(mh) = mut_h {
-        let el = elide
-            || fl
-                .mctx
-                .ext
-                .hoisted_mut_flat_vecs
-                .proves_idx(inputs.get(1).copied(), mh);
-        crate::ssa_flat_mut_licm::guard_mut_flat_get(
-            fl, cp, mh, idx_ok, idx_reg, out_repr, el, slow_blk,
-        );
-        emit_flat_get_load(&mut fl.builder, mh.pre_ptr, idx_reg, mh.obj_tag, out_repr)
-    } else {
-        emit_unhoisted_flat_get(
-            fl,
-            (ct, cp),
-            (idx_ok, idx_reg, elide),
-            hoisted,
-            out_repr,
-            slow_blk,
-        )
-    };
+    let fast_val = emit_flat_get_fast_val(
+        fl,
+        inputs,
+        (ct, cp),
+        (idx_ok, idx_reg, elide),
+        (hoisted, hoisted_arr, mut_h),
+        out_repr,
+        slow_blk,
+    );
     jump_ssa(&mut fl.builder, merge_blk, fast_val);
 
     fl.builder.switch_to_block(slow_blk);
     fl.builder.seal_block(slow_blk);
     let slow_val = emit_array_get_slow(fl, ct, cp, idx_v, out_repr, elide);
+    hot_reach::mark_cold_continuation(fl, slow_blk);
     jump_ssa(&mut fl.builder, merge_blk, slow_val);
     finish_merge_val(fl, merge_blk, out_repr)
 }
@@ -321,9 +339,7 @@ pub(crate) fn emit_array_len_fast<M: Module>(
     inputs: &[ValueId],
     out_repr: ValRepr,
 ) -> SsaVal {
-    if !matches!(out_repr, ValRepr::UnboxedI64 | ValRepr::BoxedWord)
-        || !crate::ssa_flat_mut::in_hot_loop_or_small_module(fl)
-    {
+    if !matches!(out_repr, ValRepr::UnboxedI64 | ValRepr::BoxedWord) {
         return emit_unary_rt_word(fl, inputs, fl.mctx.rt.len, out_repr);
     }
     let val = inputs.first().map_or(SsaVal::Unit, |&v| fl.val(v));
@@ -349,6 +365,8 @@ pub(crate) fn emit_array_len_fast<M: Module>(
             .icmp_imm_u(IntCC::UnsignedLessThanOrEqual, delta, 1);
         guard_step(&mut fl.builder, is_flat, slow_blk);
         h.len
+    } else if hot_reach::static_flat_elem_repr(fl, inputs.first().copied()).is_some() {
+        hot_reach::emit_flat_len_header_check(fl, mf, cp, obj_tag, slow_blk)
     } else {
         crate::ssa_pvec_fast::emit_inline_len_dispatch(fl, mf, cp, obj_tag, slow_blk)
     };
@@ -375,6 +393,7 @@ pub(crate) fn emit_array_len_fast<M: Module>(
         (r[0], r[1])
     };
     let slow_val = unbox_owned_word(fl, out_repr, rt, rp);
+    hot_reach::mark_cold_continuation(fl, slow_blk);
     jump_ssa(&mut fl.builder, merge_blk, slow_val);
     finish_merge_val(fl, merge_blk, out_repr)
 }
@@ -425,7 +444,7 @@ pub(crate) fn emit_array_set_fast<M: Module>(
     let idx_v = inputs.get(1).map_or(SsaVal::Unit, |&v| fl.val(v));
     let val_v = inputs.get(2).map_or(SsaVal::Unit, |&v| fl.val(v));
     let (at, ap) = box_to_word(&mut fl.builder, arr_v);
-    let idx_fast = crate::ssa_flat_mut::in_hot_loop_or_small_module(fl)
+    let idx_fast = hot_reach::should_inline_flat_vec(fl)
         .then(|| classify_index(&mut fl.builder, idx_v, elide_bounds))
         .flatten();
     let (Some((idx_ok, idx_reg, elide)), Some(elem)) = (idx_fast, FlatElemSsa::from_ssa(val_v))
@@ -467,6 +486,9 @@ pub(crate) fn emit_array_set_fast<M: Module>(
         .jump(merge_blk, &[BlockArg::Value(rt), BlockArg::Value(rp)]);
     finish_word_merge(fl, merge_blk, out_repr)
 }
+
+#[path = "ssa_flat_vec/hot_reach.rs"]
+mod hot_reach;
 
 #[path = "ssa_flat_chain.rs"]
 pub(crate) mod ssa_flat_chain;
