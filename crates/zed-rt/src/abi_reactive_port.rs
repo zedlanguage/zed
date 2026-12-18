@@ -2,8 +2,6 @@
 //! (`retain` / `patch` / `invoke` / `release` / `submit_imm`) backed by
 //! [`crate::retained_port::RetainedHandlePool`] with deterministic zero-leak teardown.
 
-use std::collections::BTreeMap;
-
 use crate::retained_port::{
     HandleId, PortId, PortRetentionAction, PortRetentionProfile, PortSafety, RetainedHandlePool,
     RetainedKey, RetainedPortAdapter, RetainedPortError, WaveDispatchKind, hash_port_payload,
@@ -162,8 +160,8 @@ impl RetainedPortAdapter for AbiRetainedAdapter {
 /// Explicit per-port retained-handle pool exposed across C-ABI (zero global state).
 pub struct RtRetainedPortPool {
     pool: RetainedHandlePool<AbiRetainedAdapter>,
-    by_handle: BTreeMap<u64, RetainedKey>,
-    next_id: u64,
+    /// Direct `O(1)` dense table indexed by `handle_token - 1` (zero tree allocations).
+    by_handle: Vec<Option<RetainedKey>>,
 }
 
 impl RtRetainedPortPool {
@@ -171,8 +169,7 @@ impl RtRetainedPortPool {
         let profile = PortRetentionProfile::custom(budget, mem_weight, max_untrusted);
         Self {
             pool: RetainedHandlePool::new(AbiRetainedAdapter::new(PortId(port_id)), profile),
-            by_handle: BTreeMap::new(),
-            next_id: 1,
+            by_handle: Vec::new(),
         }
     }
 }
@@ -227,10 +224,8 @@ pub unsafe extern "C" fn zed_rt_retained_port_retain(
     };
     match p.pool.retain_init_once(&payload, port_safety) {
         Ok(Some(key)) => {
-            let tok = p.next_id;
-            p.next_id = p.next_id.saturating_add(1);
-            p.by_handle.insert(tok, key);
-            tok
+            p.by_handle.push(Some(key));
+            p.by_handle.len() as u64
         }
         Ok(None) | Err(_) => 0,
     }
@@ -268,7 +263,10 @@ pub unsafe extern "C" fn zed_rt_retained_port_wave(
     let Some(p) = (unsafe { pool.as_mut() }) else {
         return 0;
     };
-    let Some(&key) = p.by_handle.get(&handle_token) else {
+    let Some(&Some(key)) = handle_token
+        .checked_sub(1)
+        .and_then(|i| p.by_handle.get(i as usize))
+    else {
         return 0;
     };
     let d = AbiDynPayload {
@@ -347,7 +345,11 @@ pub unsafe extern "C" fn zed_rt_retained_port_release(
     let Some(p) = (unsafe { pool.as_mut() }) else {
         return 0;
     };
-    let Some(key) = p.by_handle.remove(&handle_token) else {
+    let Some(key) = handle_token
+        .checked_sub(1)
+        .and_then(|i| p.by_handle.get_mut(i as usize))
+        .and_then(Option::take)
+    else {
         return 0;
     };
     u8::from(p.pool.invalidate_key(key).unwrap_or(false))

@@ -101,32 +101,40 @@ pub struct ArenaNode {
 
 impl ArenaNode {
     /// Appends this node as 24 little-endian bytes to `out`.
+    #[inline]
     pub fn write_le(self, out: &mut Vec<u8>) {
-        out.push(self.kind as u8);
-        out.push(self.flags);
-        out.extend_from_slice(&self.aux.to_le_bytes());
-        out.extend_from_slice(&self.meta.to_le_bytes());
-        out.extend_from_slice(&self.data_a.to_le_bytes());
-        out.extend_from_slice(&self.data_b.to_le_bytes());
+        let mut buf = [0u8; ARENA_NODE_BYTES];
+        buf[0] = self.kind as u8;
+        buf[1] = self.flags;
+        buf[2..4].copy_from_slice(&self.aux.to_le_bytes());
+        buf[4..8].copy_from_slice(&self.meta.to_le_bytes());
+        buf[8..16].copy_from_slice(&self.data_a.to_le_bytes());
+        buf[16..24].copy_from_slice(&self.data_b.to_le_bytes());
+        out.extend_from_slice(&buf);
     }
 
     /// Reads one 24-byte node record from `slice`, failing closed on unknown kind or non-zero reserved bits.
+    #[inline]
     pub fn read_le(slice: &[u8]) -> Result<Self, FfiArenaError> {
-        if slice.len() < ARENA_NODE_BYTES {
+        let Ok(raw): Result<&[u8; ARENA_NODE_BYTES], _> = slice
+            .get(..ARENA_NODE_BYTES)
+            .ok_or(())
+            .and_then(|s| s.try_into().map_err(|_| ()))
+        else {
             return Err(FfiArenaError::TruncatedBuffer {
                 needed: ARENA_NODE_BYTES,
                 actual: slice.len(),
             });
-        }
-        let kind = ArenaKind::from_u8(slice[0]).ok_or(FfiArenaError::InvalidNodeKind(slice[0]))?;
-        let flags = slice[1];
-        let aux = u16::from_le_bytes([slice[2], slice[3]]);
-        let meta = u32::from_le_bytes([slice[4], slice[5], slice[6], slice[7]]);
+        };
+        let kind = ArenaKind::from_u8(raw[0]).ok_or(FfiArenaError::InvalidNodeKind(raw[0]))?;
+        let flags = raw[1];
+        let aux = u16::from_le_bytes([raw[2], raw[3]]);
+        let meta = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
         let data_a = u64::from_le_bytes([
-            slice[8], slice[9], slice[10], slice[11], slice[12], slice[13], slice[14], slice[15],
+            raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15],
         ]);
         let data_b = u64::from_le_bytes([
-            slice[16], slice[17], slice[18], slice[19], slice[20], slice[21], slice[22], slice[23],
+            raw[16], raw[17], raw[18], raw[19], raw[20], raw[21], raw[22], raw[23],
         ]);
         if aux != 0 || data_b != 0 {
             return Err(FfiArenaError::NonZeroReservedField);

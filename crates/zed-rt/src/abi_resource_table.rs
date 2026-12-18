@@ -36,7 +36,9 @@ impl RtResourceStats {
 
 const IDX_BITS: u32 = 20;
 const IDX_MASK: u32 = (1 << IDX_BITS) - 1;
+const STALE_SLOT_REASON: &str = "stale or reclaimed resource slot token";
 const GEN_MASK: u32 = 0x0FFF;
+const RECLAIMED_BIT: u32 = 1 << 31;
 
 #[inline]
 const fn pack_slot_token(generation: u32, idx: u32) -> u32 {
@@ -54,8 +56,10 @@ pub(crate) struct RtResourceSlot {
     kind_tag: u64,
     user_payload: u64,
     on_error_closes: bool,
+    has_finalizer: bool,
+    has_managed: bool,
     closed: AtomicBool,
-    reclaimed: AtomicBool,
+    /// Low 12 bits hold generation (`0..=GEN_MASK`); bit 31 (`RECLAIMED_BIT`) marks reclaimed.
     generation: AtomicU32,
     on_error_count: AtomicU64,
     last_error_code: AtomicU32,
@@ -82,12 +86,15 @@ impl RtResourceSlot {
         finalizer: Option<CloseCallback>,
         managed: Option<ErasedManagedHandle>,
     ) -> Self {
+        let has_finalizer = finalizer.is_some();
+        let has_managed = managed.is_some();
         Self {
             kind_tag,
             user_payload,
             on_error_closes,
+            has_finalizer,
+            has_managed,
             closed: AtomicBool::new(false),
-            reclaimed: AtomicBool::new(false),
             generation: AtomicU32::new(0),
             on_error_count: AtomicU64::new(0),
             last_error_code: AtomicU32::new(0),
@@ -106,20 +113,22 @@ impl RtResourceSlot {
             table.noop_close_count.fetch_add(1, Ordering::AcqRel);
             return false;
         }
-        let cb = self
-            .finalizer
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        if let Some(f) = cb {
+        if self.has_finalizer
+            && let Some(f) = self
+                .finalizer
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take()
+        {
             f(self.user_payload);
         }
-        let handle = self
-            .managed
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        if let Some(h) = handle {
+        if self.has_managed
+            && let Some(h) = self
+                .managed
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take()
+        {
             let _ = h.close();
             drop(h);
         }
@@ -135,11 +144,12 @@ impl RtResourceSlot {
         self.on_error_count.fetch_add(1, Ordering::AcqRel);
         self.last_error_code.store(err_code, Ordering::Release);
         table.on_error_count.fetch_add(1, Ordering::AcqRel);
-        let guard = self.managed.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(h) = guard.as_ref() {
-            let _ = h.notify_error(FailureAtom::custom("error", err_code));
+        if self.has_managed {
+            let guard = self.managed.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(h) = guard.as_ref() {
+                let _ = h.notify_error(FailureAtom::custom("error", err_code));
+            }
         }
-        drop(guard);
         if self.on_error_closes {
             return self.close_once(table);
         }
@@ -168,22 +178,21 @@ impl RtResourceTable {
             .unwrap_or_else(PoisonError::into_inner)
             .pop();
         let token = if let Some(idx_u32) = reused {
-            let slot_gen = *self.slots[idx_u32 as usize].generation.get_mut();
+            let slot_gen = *self.slots[idx_u32 as usize].generation.get_mut() & GEN_MASK;
             *slot.generation.get_mut() = slot_gen;
             self.slots[idx_u32 as usize] = slot;
             pack_slot_token(slot_gen, idx_u32)
         } else {
-            if self.slots.len() > IDX_MASK as usize {
-                return Err(RtError::OutOfMemory {
-                    bytes: self.slots.len(),
-                });
+            let bytes = self.slots.len();
+            if bytes > IDX_MASK as usize {
+                return Err(RtError::OutOfMemory { bytes });
             }
             let idx_u32 = self.slots.len() as u32;
             self.slots.push(slot);
             pack_slot_token(0, idx_u32)
         };
-        self.init_count.fetch_add(1, Ordering::AcqRel);
-        self.open_resources.fetch_add(1, Ordering::AcqRel);
+        *self.init_count.get_mut() += 1;
+        *self.open_resources.get_mut() += 1;
         Ok(token)
     }
 
@@ -212,12 +221,10 @@ impl RtResourceTable {
             index: idx,
             len: self.slots.len(),
         })?;
-        if slot.reclaimed.load(Ordering::Acquire)
-            || slot.generation.load(Ordering::Acquire) != tok_gen
-        {
-            return Err(RtError::RefCount {
-                reason: "stale or reclaimed resource slot token",
-            });
+        // Single Acquire load checks both live (!RECLAIMED_BIT) and exact generation match.
+        let reason = STALE_SLOT_REASON;
+        if slot.generation.load(Ordering::Acquire) != tok_gen {
+            return Err(RtError::RefCount { reason });
         }
         Ok(slot)
     }
@@ -231,9 +238,12 @@ impl RtResourceTable {
             return;
         }
         let _ = slot.close_once(self);
-        if !slot.reclaimed.swap(true, Ordering::AcqRel) {
-            let next_gen = (tok_gen + 1) & GEN_MASK;
-            slot.generation.store(next_gen, Ordering::Release);
+        let next_state = RECLAIMED_BIT | ((tok_gen + 1) & GEN_MASK);
+        if slot
+            .generation
+            .compare_exchange(tok_gen, next_state, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
             self.free_list
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -245,9 +255,35 @@ impl RtResourceTable {
 impl Drop for RtResourceTable {
     fn drop(&mut self) {
         for slot in &self.slots {
-            if !slot.reclaimed.load(Ordering::Acquire) {
+            if (slot.generation.load(Ordering::Acquire) & RECLAIMED_BIT) == 0 {
                 let _ = slot.close_once(self);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn packed_generation_rejects_stale_and_oob_tokens_on_lookup_and_drop() -> Result<(), RtError> {
+        let mut tbl = RtResourceTable::default();
+        let slot = RtResourceSlot::new(1, 42, false, None, None);
+        let tok = tbl.push_slot(slot)?;
+        assert!(tbl.slot(tok).is_ok());
+
+        // First drop reclaims slot and bumps generation with RECLAIMED_BIT set.
+        tbl.close_slot_on_drop(tok);
+        assert!(matches!(tbl.slot(tok), Err(RtError::RefCount { .. })));
+
+        // Second drop on stale token and drop on out-of-bounds token are safe no-ops.
+        tbl.close_slot_on_drop(tok);
+        tbl.close_slot_on_drop(pack_slot_token(0, 999));
+        assert!(matches!(
+            tbl.slot(pack_slot_token(0, 999)),
+            Err(RtError::OutOfBounds { .. })
+        ));
+        Ok(())
     }
 }

@@ -242,11 +242,16 @@ impl FfiHandleRegistry {
             _ => None,
         };
         let mut unique_keeps = keeps;
+        if unique_keeps.is_empty() {
+            return Ok((held_holder, unique_keeps));
+        }
         if let Some(holder) = held_holder {
             unique_keeps.retain(|&dep| dep != holder);
         }
-        unique_keeps.sort_unstable();
-        unique_keeps.dedup();
+        if unique_keeps.len() > 1 {
+            unique_keeps.sort_unstable();
+            unique_keeps.dedup();
+        }
         for &dep in &unique_keeps {
             if !self.is_live(dep) {
                 return Err(FfiHandleError::InactiveDependency { dependency: dep });

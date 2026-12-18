@@ -5,7 +5,8 @@
 //! - Re-exports cross-port `RetainedPort` C-ABI from [`crate::abi_reactive_port`].
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{HashMap, VecDeque};
+use std::hash::{BuildHasher, Hasher};
 use std::marker::PhantomData;
 
 use crate::abi::{ctx_mut, slice_from_raw};
@@ -28,6 +29,45 @@ pub const REACTIVE_FLAG_UNTRUSTED: u32 = 1 << 0;
 /// Flag bit indicating a `@cryptosafe` / `#secret` node (memoization forbidden fail-closed).
 pub const REACTIVE_FLAG_SECRET: u32 = 1 << 1;
 
+/// Zero-overhead identity hasher for `(node_id, FactAddr)` keys (already BLAKE3-uniform).
+#[derive(Default)]
+struct FactKeyHasher(u64);
+
+impl Hasher for FactKeyHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        if let Some(chunk) = bytes.get(..8) {
+            let mut raw = [0u8; 8];
+            raw.copy_from_slice(chunk);
+            self.0 ^= u64::from_le_bytes(raw);
+        }
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.0 = self.0.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ u64::from(i);
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+#[derive(Default)]
+struct FactKeyBuildHasher;
+
+impl BuildHasher for FactKeyBuildHasher {
+    type Hasher = FactKeyHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        FactKeyHasher::default()
+    }
+}
+
+type MemoEntryMap = HashMap<(u32, FactAddr), AbiMemoEntry, FactKeyBuildHasher>;
+
 struct AbiMemoEntry {
     value: Word,
     bytes: u64,
@@ -42,7 +82,7 @@ pub struct RtReactiveMemo {
     bytes_used: u64,
     untrusted_entries: usize,
     next_stamp: u64,
-    entries: BTreeMap<(u32, FactAddr), AbiMemoEntry>,
+    entries: MemoEntryMap,
     trusted_fifo: VecDeque<(u32, FactAddr, u64)>,
     untrusted_fifo: VecDeque<(u32, FactAddr, u64)>,
 }
@@ -55,7 +95,7 @@ impl RtReactiveMemo {
             bytes_used: 0,
             untrusted_entries: 0,
             next_stamp: 0,
-            entries: BTreeMap::new(),
+            entries: HashMap::with_hasher(FactKeyBuildHasher),
             trusted_fifo: VecDeque::new(),
             untrusted_fifo: VecDeque::new(),
         }
@@ -79,7 +119,7 @@ impl RtReactiveMemo {
 
     fn evict_one_from(
         ctx: &mut RtContext,
-        entries: &mut BTreeMap<(u32, FactAddr), AbiMemoEntry>,
+        entries: &mut MemoEntryMap,
         queue: &mut VecDeque<(u32, FactAddr, u64)>,
         bytes_used: &mut u64,
         untrusted_entries: &mut usize,

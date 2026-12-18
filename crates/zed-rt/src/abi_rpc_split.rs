@@ -1,6 +1,8 @@
 //! C-ABI runtime wire framing and boundary dispatch for auto-split client/server
 //! RPC (`R7-03b/rpc-split`, `design/05-04 §4.6`, `design/05-05 §6.3`, Corpus `#30`).
 
+use std::sync::OnceLock;
+
 use crate::abi::{ctx_mut, error_atom};
 use crate::heap::{ObjTag, RtHeap};
 use crate::stack::RtContext;
@@ -33,11 +35,17 @@ pub const RT_RPC_KIND_ERROR: u8 = 3;
 /// `zed_hash::Hasher::with_domain(DOM_RPC_FRAME_WIRE).write_bytes(body)`.
 #[must_use]
 pub fn rt_rpc_frame_checksum(body: &[u8]) -> [u8; 32] {
-    let mut h = blake3::Hasher::new();
-    h.update(&[0x00]);
-    h.update(&(RT_RPC_FRAME_DOMAIN.len() as u64).to_le_bytes());
-    h.update(RT_RPC_FRAME_DOMAIN.as_bytes());
-    h.update(&[0x09]);
+    static DOMAIN_PREFIX: OnceLock<blake3::Hasher> = OnceLock::new();
+    let mut h = DOMAIN_PREFIX
+        .get_or_init(|| {
+            let mut base = blake3::Hasher::new();
+            base.update(&[0x00]);
+            base.update(&(RT_RPC_FRAME_DOMAIN.len() as u64).to_le_bytes());
+            base.update(RT_RPC_FRAME_DOMAIN.as_bytes());
+            base.update(&[0x09]);
+            base
+        })
+        .clone();
     h.update(&(body.len() as u64).to_le_bytes());
     h.update(body);
     *h.finalize().as_bytes()
@@ -78,14 +86,16 @@ pub fn rt_encode_rpc_frame(
         .saturating_add(rb.len())
         .saturating_add(payload.len())
         .saturating_add(RT_RPC_CHECKSUM_BYTES);
+    let mut hdr = [0u8; RT_RPC_HEADER_BYTES];
+    hdr[0..4].copy_from_slice(&RT_RPC_MAGIC);
+    hdr[4] = RT_RPC_VERSION;
+    hdr[5] = kind;
+    hdr[6..8].copy_from_slice(&(rb.len() as u16).to_be_bytes());
+    hdr[8..12].copy_from_slice(&(payload.len() as u32).to_be_bytes());
+    hdr[12..20].copy_from_slice(&nonce.to_be_bytes());
+    hdr[20..52].copy_from_slice(schema_digest);
     let mut out = Vec::with_capacity(total);
-    out.extend_from_slice(&RT_RPC_MAGIC);
-    out.push(RT_RPC_VERSION);
-    out.push(kind);
-    out.extend_from_slice(&(rb.len() as u16).to_be_bytes());
-    out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-    out.extend_from_slice(&nonce.to_be_bytes());
-    out.extend_from_slice(schema_digest);
+    out.extend_from_slice(&hdr);
     out.extend_from_slice(rb);
     out.extend_from_slice(payload);
     let csum = rt_rpc_frame_checksum(&out);
@@ -177,23 +187,26 @@ const fn decode_hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
-fn read_digest32(heap: &RtHeap, word: Word) -> Option<[u8; 32]> {
-    let raw = read_bytes_or_str(heap, word)?;
-    if raw.len() == 32 {
-        let mut out = [0u8; 32];
-        out.copy_from_slice(&raw);
-        return Some(out);
+fn parse_digest32_slice(raw: &[u8]) -> Option<[u8; 32]> {
+    if let Ok(arr) = <[u8; 32]>::try_from(raw) {
+        return Some(arr);
     }
     if raw.len() == 64 {
         let mut out = [0u8; 32];
         for (slot, &[hi_b, lo_b]) in out.iter_mut().zip(raw.as_chunks::<2>().0) {
-            let hi = decode_hex_nibble(hi_b)?;
-            let lo = decode_hex_nibble(lo_b)?;
-            *slot = (hi << 4) | lo;
+            *slot = (decode_hex_nibble(hi_b)? << 4) | decode_hex_nibble(lo_b)?;
         }
         return Some(out);
     }
     None
+}
+
+fn read_digest32(heap: &RtHeap, word: Word) -> Option<[u8; 32]> {
+    if let Ok(slice) = heap.bytes_as_slice_inner(word) {
+        return parse_digest32_slice(&slice);
+    }
+    let raw = read_bytes_or_str(heap, word)?;
+    parse_digest32_slice(&raw)
 }
 
 fn extract_route_and_digest(
