@@ -17,17 +17,19 @@ const MAX_IV_STEP: i128 = 1_000_000;
 const MAX_EXPR_DEPTH: usize = 8;
 
 /// Evaluates `PrimOp` bounds not covered by `theta_iv_eval::eval_prim_interval`
-/// (`ArrayLen`).
+/// (non-negative collection length queries).
 #[must_use]
 pub(crate) fn eval_extra_prim_interval(
     op: PrimOp,
     _inputs: &[ValueId],
     _bounds: &[Option<(i128, i128)>],
 ) -> Option<(i128, i128)> {
-    match op {
-        PrimOp::ArrayLen => Some((0, MAX_RUNTIME_COLL_LEN)),
-        _ => None,
-    }
+    use PrimOp as P;
+    matches!(
+        op,
+        P::ArrayLen | P::BytesLen | P::StrLen | P::StrByteLen | P::MapLen | P::SetLen | P::RangeLen
+    )
+    .then_some((0, MAX_RUNTIME_COLL_LEN))
 }
 
 /// Computes a sound upper bound on the trip count of a `Theta` loop from any
@@ -470,4 +472,28 @@ fn is_pure_int(module: &ZirModule, vid: ValueId) -> bool {
     module
         .edge_fact(vid)
         .is_some_and(|f| f.purity == Purity::Pure && f.ty == ZirType::Int)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn extra_prim_intervals_cover_all_collection_lens() {
+        use PrimOp as P;
+        for op in [
+            P::ArrayLen,
+            P::BytesLen,
+            P::StrLen,
+            P::StrByteLen,
+            P::MapLen,
+            P::SetLen,
+            P::RangeLen,
+        ] {
+            assert_eq!(
+                eval_extra_prim_interval(op, &[], &[]),
+                Some((0, MAX_RUNTIME_COLL_LEN))
+            );
+        }
+        assert_eq!(eval_extra_prim_interval(P::Div, &[], &[]), None);
+    }
 }
