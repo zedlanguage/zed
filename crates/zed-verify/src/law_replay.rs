@@ -11,6 +11,7 @@
 mod btree_seq;
 mod clone;
 pub(crate) mod compact;
+mod cryptosafe;
 mod error;
 mod group_a1;
 mod group_a2;
@@ -116,6 +117,7 @@ pub fn replay_law_step(
     if after_hash != step.after {
         return Err(LawReplayError::AfterHashMismatch { step: 0 });
     }
+    cryptosafe::check_preserved_side_tables(before, after, 0)?;
     check_after_unique_aliases(after, 0)?;
     let _ = replay_step_inner(before, step, 0, interner, ctx)?;
     Ok(Grade::Proved)
@@ -147,6 +149,7 @@ pub fn replay_law_cert(
             step: cert.steps.len(),
         });
     }
+    cryptosafe::check_preserved_side_tables(before, after, cert.steps.len())?;
     check_after_unique_aliases(after, cert.steps.len())?;
     if cert.steps.is_empty() {
         return Ok(Grade::Proved);
@@ -195,6 +198,7 @@ pub fn replay_law_trace(
         if after_hash != step.after {
             return Err(LawReplayError::AfterHashMismatch { step: idx });
         }
+        cryptosafe::check_preserved_side_tables(prev, after_state, idx)?;
         check_after_unique_aliases(after_state, idx)?;
         let _ = replay_step_inner(prev, step, idx, interner, ctx)?;
         prev = after_state;
@@ -220,6 +224,7 @@ pub(crate) fn replay_step_inner(
     let idx = ReplayIndex::build(before);
     let mut working = before.clone();
     let (m_compact, m_nodes, m_ranks) = order_raw_matched(before, &step.matched);
+    cryptosafe::reject_cryptosafe_matched(before, &m_compact, &m_nodes, step_idx, law)?;
     let mut batch = ReplayBatch::new(before, m_compact, m_nodes, m_ranks);
     dispatch_law(law, &mut working, &idx, interner, ctx, &mut batch);
 

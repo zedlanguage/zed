@@ -362,6 +362,13 @@ impl IncrementalReplayState {
             step_idx,
         )?;
 
+        super::cryptosafe::reject_cryptosafe_matched(
+            &self.module,
+            &m_compact,
+            &m_nodes,
+            step_idx,
+            law,
+        )?;
         let mut batch = ReplayBatch::new(&self.module, m_compact, m_nodes, m_ranks);
         dispatch_law(law, &mut self.module, &self.idx, interner, ctx, &mut batch);
         if let Some(uncovered) = batch.first_uncovered() {

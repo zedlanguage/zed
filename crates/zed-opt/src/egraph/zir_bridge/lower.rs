@@ -25,10 +25,57 @@ pub(super) enum ScalarTy {
     Rat,
 }
 
+const MAX_BRIDGE_CONST_INT_BITS: u64 = 4096;
+
 #[derive(Default)]
 pub(super) struct LowerEnv {
     pub(super) vals: FastHashMap<ValueId, (EClassId, ScalarTy)>,
     pub(super) const_ints: FastHashMap<ValueId, Int>,
+}
+
+/// Evaluates exact total integer `PrimOp`s on already-known constant inputs so
+/// public constant shift/divisor expressions (e.g. `32 - 16`) qualify as total
+/// RHS operands during ZIR <-> E-Graph lowering and sub-DAG scanning.
+pub(super) fn record_const_int_prim(
+    out_vid: ValueId,
+    out_ty: ScalarTy,
+    kind: NodeKind,
+    ins: &[ValueId],
+    env: &mut LowerEnv,
+) {
+    if out_ty == ScalarTy::Int
+        && let NodeKind::Prim(op) = kind
+        && let Some(val) = eval_const_int_prim(op, ins, &env.const_ints)
+    {
+        env.const_ints.insert(out_vid, val);
+    }
+}
+
+pub(super) fn eval_const_int_prim(
+    op: PrimOp,
+    ins: &[ValueId],
+    const_ints: &FastHashMap<ValueId, Int>,
+) -> Option<Int> {
+    match (op, ins) {
+        (PrimOp::Neg, &[a]) => Some(const_ints.get(&a)?.neg()),
+        (PrimOp::Abs, &[a]) => Some(const_ints.get(&a)?.abs()),
+        (PrimOp::Add, &[a, b]) => {
+            let (x, y) = (const_ints.get(&a)?, const_ints.get(&b)?);
+            (x.bit_len().max(y.bit_len()) < MAX_BRIDGE_CONST_INT_BITS).then(|| x.add(y))
+        }
+        (PrimOp::Sub, &[a, b]) => {
+            let (x, y) = (const_ints.get(&a)?, const_ints.get(&b)?);
+            (x.bit_len().max(y.bit_len()) < MAX_BRIDGE_CONST_INT_BITS).then(|| x.sub(y))
+        }
+        (PrimOp::Mul, &[a, b]) => {
+            let (x, y) = (const_ints.get(&a)?, const_ints.get(&b)?);
+            let ok = x.is_zero()
+                || y.is_zero()
+                || x.bit_len().saturating_add(y.bit_len()) <= MAX_BRIDGE_CONST_INT_BITS;
+            ok.then(|| x.mul(y))
+        }
+        _ => None,
+    }
 }
 
 type AcTreeAnalysis = (
@@ -132,6 +179,8 @@ pub fn lower_zir_func_to_egraph(
                 &env,
                 eg.limits().max_ac_arity,
             )?;
+            let ins = module.node_inputs(nid).unwrap_or(&[]);
+            record_const_int_prim(out_vid, out_ty, node.kind, ins, &mut env);
             let cls = eg.add(ENode::AcMulti(op, leaves))?;
             env.vals.insert(out_vid, (cls, out_ty));
             continue;
@@ -142,7 +191,9 @@ pub fn lower_zir_func_to_egraph(
             }
             NodeKind::Prim(op) => {
                 let ins = module.node_inputs(nid).unwrap_or(&[]);
-                lower_prim_node(op, ins, out_ty, &env)?
+                let en = lower_prim_node(op, ins, out_ty, &env)?;
+                record_const_int_prim(out_vid, out_ty, node.kind, ins, &mut env);
+                en
             }
             _ => {
                 return Err(ZirBridgeError::UnsupportedNode {

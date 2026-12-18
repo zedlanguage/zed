@@ -6,6 +6,9 @@
 
 use zed_num::Int;
 
+#[path = "fold_ac.rs"]
+mod fold_ac;
+
 const MAX_EGRAPH_CONST_INT_BITS: u64 = 4096;
 
 use super::analysis::{ConstLattice, MergeReason, RewriteSafety};
@@ -307,20 +310,32 @@ pub(crate) fn apply_nary_ac_reductions(
             let ENode::AcMulti(op, args) = node else {
                 continue;
             };
-            if args.len() < 3 {
-                continue;
-            }
             let is_secret = eg.is_secret_immutable(root)?;
             let has_wipe = taint.is_wipe(root);
-            let Some((reduced_node, reason)) = try_reduce_nary_ac(
-                eg,
-                *op,
-                args,
-                is_secret,
-                has_wipe,
-                taint,
-                config.active_flags,
-            ) else {
+            let reduced = if args.len() >= 3 {
+                try_reduce_nary_ac(
+                    eg,
+                    *op,
+                    args,
+                    is_secret,
+                    has_wipe,
+                    taint,
+                    config.active_flags,
+                )
+            } else {
+                None
+            }
+            .or_else(|| {
+                fold_ac::try_flatten_nested_idempotent_ac(
+                    eg,
+                    *op,
+                    args,
+                    has_wipe,
+                    config.active_flags,
+                )
+                .map(|(n, r)| (AcReduceTarget::NewNode(n), r))
+            });
+            let Some((reduced_node, reason)) = reduced else {
                 continue;
             };
             let target = match reduced_node {
@@ -355,10 +370,7 @@ pub(crate) fn apply_nary_ac_reductions(
     Ok(merges)
 }
 
-enum AcReduceTarget {
-    Existing(EClassId),
-    NewNode(ENode),
-}
+use self::fold_ac::{AcReduceTarget, dedup_idempotent_ac, filter_ac_identity};
 
 fn try_reduce_nary_ac(
     eg: &EGraph,
@@ -449,43 +461,6 @@ fn try_annihilate_nary_ac<'a>(
             safety: RewriteSafety::PublicOnly,
         },
     ))
-}
-
-fn filter_ac_identity(
-    op: EAcOp,
-    args: &[EClassId],
-    is_identity: impl Fn(EClassId) -> bool,
-) -> Option<(AcReduceTarget, MergeReason)> {
-    let kept: Vec<EClassId> = args.iter().copied().filter(|&c| !is_identity(c)).collect();
-    if kept.is_empty() && !args.is_empty() {
-        return Some((
-            AcReduceTarget::Existing(args[0]),
-            MergeReason::AcCanonicalize,
-        ));
-    }
-    if kept.len() < args.len() {
-        let target = if kept.len() == 1 {
-            AcReduceTarget::Existing(kept[0])
-        } else {
-            AcReduceTarget::NewNode(ENode::AcMulti(op, kept))
-        };
-        return Some((target, MergeReason::AcCanonicalize));
-    }
-    None
-}
-
-fn dedup_idempotent_ac(op: EAcOp, args: &[EClassId]) -> Option<(AcReduceTarget, MergeReason)> {
-    let mut deduped = args.to_vec();
-    deduped.dedup();
-    if deduped.len() < args.len() {
-        let target = if deduped.len() == 1 {
-            AcReduceTarget::Existing(deduped[0])
-        } else {
-            AcReduceTarget::NewNode(ENode::AcMulti(op, deduped))
-        };
-        return Some((target, MergeReason::AcCanonicalize));
-    }
-    None
 }
 
 pub(crate) fn map_limit_stop(err: EGraphError) -> Result<SaturationStopReason, SaturationError> {

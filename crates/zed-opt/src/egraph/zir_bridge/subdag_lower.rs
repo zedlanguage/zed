@@ -3,9 +3,9 @@
 
 #![forbid(unsafe_code)]
 
-use zed_hash::FastHashMap;
+use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::Interner;
-use zed_zir::{NodeId, NodeKind, RegionId, ValueId, ZirModule};
+use zed_zir::{NodeId, NodeKind, PrimOp, Purity, RegionId, ValueId, ZirModule};
 
 use crate::laws::compact::compact_module;
 use crate::laws::index::RewriteBatch;
@@ -14,9 +14,10 @@ use super::super::core::EGraph;
 use super::super::node::{EAcOp, EClassId, ENode};
 use super::ZirBridgeError;
 use super::emit::emit_extracted_nodes_for_region;
+use super::emit_facts::preserve_root_domain;
 use super::lower::{
     LowerEnv, ScalarTy, checked_scalar_ty, classify_pure_ac_op, collect_maximal_ac_leaves,
-    lower_const_node, lower_prim_node,
+    lower_const_node, lower_prim_node, record_const_int_prim,
 };
 use super::subdag::{PureSubdag, SubdagReplacement};
 
@@ -112,6 +113,8 @@ pub fn lower_pure_subdag_to_egraph(
                 &env,
                 eg.limits().max_ac_arity,
             )?;
+            let ins = module.node_inputs(nid).unwrap_or(&[]);
+            record_const_int_prim(out_vid, out_ty, kind, ins, &mut env);
             let cls = eg.add(ENode::AcMulti(op, leaves))?;
             env.vals.insert(out_vid, (cls, out_ty));
             continue;
@@ -120,7 +123,9 @@ pub fn lower_pure_subdag_to_egraph(
             NodeKind::Const(cid) => lower_const_node(module, cid, out_vid, out_ty, &mut env)?,
             NodeKind::Prim(op) => {
                 let ins = module.node_inputs(nid).unwrap_or(&[]);
-                lower_prim_node(op, ins, out_ty, &env)?
+                let en = lower_prim_node(op, ins, out_ty, &env)?;
+                record_const_int_prim(out_vid, out_ty, kind, ins, &mut env);
+                en
             }
             _ => {
                 return Err(ZirBridgeError::UnsupportedNode {
@@ -171,10 +176,14 @@ pub fn splice_extracted_subdags_into_module(
             .or_default()
             .insert(rep.root_node, new_nodes);
         if rep.root_value != new_root {
+            if !rep.var_values.contains(&new_root) {
+                preserve_root_domain(&mut working, rep.root_value, new_root);
+            }
             subst_pairs.push((rep.root_value, new_root));
         }
     }
 
+    let touched_regions: Vec<RegionId> = by_region.keys().copied().collect();
     for (rid, mut repl_map) in by_region {
         if let Some(reg) = working.regions.get_mut(rid) {
             let old_nodes = std::mem::take(&mut reg.nodes);
@@ -190,9 +199,13 @@ pub fn splice_extracted_subdags_into_module(
         }
     }
 
+    let subst_map: FastHashMap<ValueId, ValueId> = subst_pairs.iter().copied().collect();
     let mut batch = RewriteBatch::new(&working, subst_pairs.len().max(1));
     for (old_v, new_v) in subst_pairs {
         batch.substitute(old_v, new_v);
+    }
+    for rid in touched_regions {
+        mark_dead_pure_nodes_in_region(&working, rid, &subst_map, &mut batch);
     }
     let Ok(compacted) = compact_module(&mut working, &mut batch) else {
         return Err(ZirBridgeError::Reconstruct {
@@ -200,4 +213,86 @@ pub fn splice_extracted_subdags_into_module(
         });
     };
     Ok(compacted)
+}
+
+fn mark_dead_pure_nodes_in_region(
+    module: &ZirModule,
+    rid: RegionId,
+    subst: &FastHashMap<ValueId, ValueId>,
+    batch: &mut RewriteBatch,
+) {
+    let Some(reg) = module.regions.get(rid) else {
+        return;
+    };
+    let resolve = |v: ValueId| subst.get(&v).copied().unwrap_or(v);
+    let mut live: FastHashSet<ValueId> = reg.results.iter().map(|&v| resolve(v)).collect();
+    let mut nested = Vec::new();
+    for &nid in &reg.nodes {
+        if let Some(node) = module.nodes.get(nid) {
+            collect_child_regions(module, &node.kind, &mut nested);
+        }
+    }
+    while let Some(child_rid) = nested.pop() {
+        if let Some(creg) = module.regions.get(child_rid) {
+            live.extend(creg.results.iter().map(|&v| resolve(v)));
+            for &cnid in &creg.nodes {
+                for &iv in module.node_inputs(cnid).unwrap_or(&[]) {
+                    live.insert(resolve(iv));
+                }
+                if let Some(cnode) = module.nodes.get(cnid) {
+                    collect_child_regions(module, &cnode.kind, &mut nested);
+                }
+            }
+        }
+    }
+    for &nid in reg.nodes.iter().rev() {
+        let Some(node) = module.nodes.get(nid) else {
+            continue;
+        };
+        let outs = module.node_outputs(nid).unwrap_or(&[]);
+        let removable = is_pure_removable_node(module, &node.kind, outs);
+        if removable && outs.iter().all(|&o| !live.contains(&resolve(o))) {
+            batch.mark_dead(nid);
+        } else {
+            for &iv in module.node_inputs(nid).unwrap_or(&[]) {
+                live.insert(resolve(iv));
+            }
+        }
+    }
+}
+
+fn is_pure_removable_node(module: &ZirModule, kind: &NodeKind, outs: &[ValueId]) -> bool {
+    let kind_ok = match *kind {
+        NodeKind::Const(_) => true,
+        NodeKind::Prim(op) => !matches!(op, PrimOp::Div | PrimOp::Mod),
+        _ => false,
+    };
+    kind_ok
+        && !outs.is_empty()
+        && outs.iter().all(|&o| {
+            module
+                .edge_fact(o)
+                .is_some_and(|f| f.purity == Purity::Pure)
+        })
+}
+
+fn collect_child_regions(module: &ZirModule, kind: &NodeKind, out: &mut Vec<RegionId>) {
+    match *kind {
+        NodeKind::Gamma { branches } | NodeKind::ParBool { branches, .. } => {
+            out.extend_from_slice(module.gamma_branches(branches).unwrap_or(&[]));
+        }
+        NodeKind::Theta { body } | NodeKind::Lambda { body, .. } => out.push(body),
+        NodeKind::ElseHandle {
+            body,
+            arms,
+            default_arm,
+        } => {
+            out.push(body);
+            for arm in module.else_arms(arms).unwrap_or(&[]) {
+                out.push(arm.handler);
+            }
+            out.extend(default_arm);
+        }
+        _ => {}
+    }
 }

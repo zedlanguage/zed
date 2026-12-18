@@ -16,6 +16,7 @@
 #![forbid(unsafe_code)]
 
 mod emit;
+mod emit_facts;
 mod lower;
 pub mod subdag;
 mod subdag_lower;

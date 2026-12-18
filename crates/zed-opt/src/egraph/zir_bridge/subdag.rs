@@ -10,7 +10,7 @@ use zed_span::Span;
 use zed_zir::{ConstVal, NodeId, NodeKind, PrimOp, Region, RegionId, ValueId, ZirModule, ZirType};
 
 use super::super::extract::ExtractedDag;
-use super::lower::{ScalarTy, checked_scalar_ty, classify_pure_ac_op};
+use super::lower::{ScalarTy, checked_scalar_ty, classify_pure_ac_op, eval_const_int_prim};
 
 /// Bounds for pure scalar sub-DAG extraction inside `Theta`/`Gamma` regions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -133,6 +133,7 @@ struct RegionScan {
     node_pos: FastHashMap<NodeId, usize>,
     val_def: FastHashMap<ValueId, NodeId>,
     eligible_const: FastHashSet<NodeId>,
+    const_eval_prim: FastHashSet<NodeId>,
     eligible_prim: FastHashSet<NodeId>,
     total_uses: FastHashMap<ValueId, u32>,
     eligible_prim_uses: FastHashMap<ValueId, u32>,
@@ -208,6 +209,7 @@ fn scan_region_eligibility(module: &ZirModule, region: &Region) -> RegionScan {
         node_pos: FastHashMap::default(),
         val_def: FastHashMap::default(),
         eligible_const: FastHashSet::default(),
+        const_eval_prim: FastHashSet::default(),
         eligible_prim: FastHashSet::default(),
         total_uses: FastHashMap::default(),
         eligible_prim_uses: FastHashMap::default(),
@@ -256,6 +258,12 @@ fn scan_region_eligibility(module: &ZirModule, region: &Region) -> RegionScan {
                 }
                 let rhs_const = ins.get(1).and_then(|iv| const_ints.get(iv));
                 if all_ok && is_supported_scalar_prim(op, &in_tys, out_ty, rhs_const) {
+                    if out_ty == ScalarTy::Int
+                        && let Some(val) = eval_const_int_prim(op, ins, &const_ints)
+                    {
+                        const_ints.insert(out_vid, val);
+                        scan.const_eval_prim.insert(nid);
+                    }
                     scan.eligible_prim.insert(nid);
                     for &iv in ins {
                         *scan.eligible_prim_uses.entry(iv).or_insert(0) += 1;
@@ -331,7 +339,8 @@ fn build_subdag_from_root(
             let single_use = scan.total_uses.get(&iv).copied().unwrap_or(0) <= 1;
             let def_eligible = scan.val_def.get(&iv).copied().filter(|dn| {
                 ((scan.eligible_prim.contains(dn) && single_use)
-                    || scan.eligible_const.contains(dn))
+                    || scan.eligible_const.contains(dn)
+                    || scan.const_eval_prim.contains(dn))
                     && (visited.contains(dn)
                         || visited.len().saturating_add(stack.len()) < cfg.max_subdag_nodes)
             });
@@ -364,3 +373,7 @@ fn build_subdag_from_root(
         var_types,
     })
 }
+
+#[cfg(test)]
+#[path = "subdag_const_tests.rs"]
+mod tests;

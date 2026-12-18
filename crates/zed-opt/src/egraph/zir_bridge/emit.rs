@@ -4,6 +4,7 @@
 
 #![forbid(unsafe_code)]
 
+use super::emit_facts::{const_edge_fact, preserve_root_domain, prim_edge_fact};
 use zed_hash::{Digest, Domain, Hasher};
 use zed_intern::{Interner, SymId};
 use zed_span::Span;
@@ -162,6 +163,7 @@ pub fn splice_extracted_funcs_into_module(
             reg_mut.results = vec![new_root];
         }
         if old_result != new_root {
+            preserve_root_domain(&mut working, old_result, new_root);
             subst_pairs.push((old_result, new_root));
         }
     }
@@ -179,7 +181,7 @@ pub fn splice_extracted_funcs_into_module(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "shared region emitter threads target module, body, params, types, extracted DAG, interner, and span"
+    reason = "shared region emitter threads module, body, params, types, DAG, interner, span"
 )]
 fn emit_extracted_into_region(
     module: &mut ZirModule,
@@ -221,7 +223,7 @@ fn emit_extracted_into_region(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "shared sub-DAG emitter threads target module, region, var bindings, types, extracted DAG, interner, and span"
+    reason = "shared sub-DAG emitter threads module, region, bindings, types, DAG, interner, span"
 )]
 pub(super) fn emit_extracted_nodes_for_region(
     module: &mut ZirModule,
@@ -291,7 +293,8 @@ fn emit_extracted_node(
         let mut h = Hasher::new(Domain::Zir);
         h.write_tag(0xA2);
         hash_const(&mut h, &cv, ctx.interner);
-        let vid = ctx.emit_const(cv, EdgeFact::typed(ty.clone()));
+        let fact = const_edge_fact(&cv, ty.clone());
+        let vid = ctx.emit_const(cv, fact);
         return Ok((vid, ty, h.finish()));
     }
     if let ExtractedNode::AcMulti(op, args) = node {
@@ -309,7 +312,8 @@ fn emit_extracted_node(
         h.write_digest(ctx.hashes[id.0 as usize]);
     }
     let out_ty = derive_prim_output_type(pop, &in_tys, is_ieee)?;
-    let vid = ctx.emit_prim(pop, &ins, EdgeFact::typed(out_ty.clone()));
+    let fact = prim_edge_fact(ctx.module, pop, &ins, out_ty.clone());
+    let vid = ctx.emit_prim(pop, &ins, fact);
     Ok((vid, out_ty, h.finish()))
 }
 
@@ -460,10 +464,10 @@ fn emit_ac_chain(
     hash_prim_op(&mut h, pop, ctx.interner);
     h.write_slice(&ordered, |h, (d, _)| h.write_digest(*d));
 
-    let fact = EdgeFact::typed(expected_ty.clone());
     let mut acc = ordered[0].1;
     for &(_, rhs) in &ordered[1..] {
-        acc = ctx.emit_prim(pop, &[acc, rhs], fact.clone());
+        let fact = prim_edge_fact(ctx.module, pop, &[acc, rhs], expected_ty.clone());
+        acc = ctx.emit_prim(pop, &[acc, rhs], fact);
     }
     Ok((acc, expected_ty, h.finish()))
 }
