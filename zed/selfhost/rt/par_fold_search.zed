@@ -178,7 +178,7 @@ merge_chunk_results(mode: ParSearchMode, raw: [ParSearchOutcome]) -> ParSearchOu
   }.out,
 };
 
-/// Executes a witness search over `0..len` using inline serial scan below [PAR_SEARCH_THRESHOLD] and
+/// Executes a witness search over `0..len` using inline serial scan below `PAR_SEARCH_THRESHOLD` and
 /// `CancelGroup`-coordinated chunk lanes above threshold.
 par_search_exec(
   len: int,

@@ -1,0 +1,303 @@
+//! Mirrors: crates/zed-rt/src/dag_exec/par_fork.rs
+//!
+//! Runtime `ParFork` execution (`All`, `CancelOnFalse`, `CancelOnTrue`, `SpeculativeSelect`) over structured
+//! [CancelGroup] lanes (`design/05-05 §3.4–§3.5`), preserving `1-thread == N-thread` determinism and
+//! transactional speculative port commits/rollbacks.
+
+import rt.cancel_group.{CancelGroup, cancel_group_cancel_lane, cancel_group_new};
+
+/// Branch evaluation result for `JoinMode::All` and `JoinMode::SpeculativeSelect`.
+///
+/// ## Variants
+/// - [#ok]: Branch completed with value payload.
+/// - [#err]: Branch failed with error code.
+/// - [#cancelled]: Branch observed cancellation before completing.
+type SpecBranchResult = #ok(int) | #err(int) | #cancelled;
+
+/// Final outcome of a `ParFork` structured execution.
+///
+/// ## Variants
+/// - [#values]: All `JoinMode::All` branches succeeded in ascending index order.
+/// - [#selected]: `SpeculativeSelect` chose `(arm_idx, value)` and committed its port log.
+/// - [#failure]: Deterministic lowest-index failure error code.
+/// - [#cancelled]: Enclosing group or selected arm was cancelled.
+type ParForkOutcome = #values([int]) | #selected(int, int) | #failure(int) | #cancelled;
+
+/// Short-circuiting boolean reduction operator for `ParBool`.
+///
+/// ## Variants
+/// - [#parAnd]: Short-circuit `false` (`CancelOnFalse`).
+/// - [#parOr]: Short-circuit `true` (`CancelOnTrue`).
+type RtParBoolOp = #parAnd | #parOr;
+
+/// Per-lane result for `ParBool` (`CancelOnFalse` / `CancelOnTrue`).
+///
+/// ## Variants
+/// - [#boolVal]: Lane evaluated to a boolean truth value.
+/// - [#boolErr]: Lane failed with error code.
+/// - [#boolCancelled]: Lane observed cancellation.
+type ParBoolLaneResult = #boolVal(bool) | #boolErr(int) | #boolCancelled;
+
+/// Final outcome of `eval_par_fork_cancel`.
+///
+/// ## Variants
+/// - [#decided]: Short-circuited or full boolean result.
+/// - [#failed]: Lowest-index failure before any earlier short-circuit.
+/// - [#cancelled]: Enclosing cancellation before decision.
+type ParBoolOutcome = #decided(bool) | #failed(int) | #cancelled;
+
+/// Speculative port write transaction buffer (`SpecPortTx`).
+///
+/// ## Fields
+/// - [pending]: Buffered port writes staged by a speculative arm.
+/// - [rolled_back]: `true` once [spec_port_tx_rollback] has discarded staged writes.
+struct SpecPortTx { pending: [int], rolled_back: bool }
+
+/// Runtime policy controlling speculative arm execution.
+///
+/// ## Fields
+/// - [spec_arm_mask]: Bitmask of arms eligible for speculative execution (`bit i` = arm `i`).
+/// - [min_idle_workers]: Minimum idle workers required before speculating.
+struct SpecPolicyRuntime { spec_arm_mask: int, min_idle_workers: int }
+
+/// Telemetry counters returned by [eval_speculative_select].
+///
+/// ## Fields
+/// - [speculated_arms]: Number of speculative arms evaluated ahead of condition resolution.
+/// - [rolled_back_arms]: Number of non-selected speculative arms discarded/rolled back.
+/// - [committed_writes]: Number of staged port writes committed from the selected arm.
+struct SpecExecStats { speculated_arms: int, rolled_back_arms: int, committed_writes: int }
+
+/// Creates an empty [SpecPortTx].
+///
+/// ## Returns
+/// Empty uncommitted [SpecPortTx].
+spec_port_tx_new() -> SpecPortTx = SpecPortTx(pending: [], rolled_back: false);
+
+/// Appends one staged write [val] to [tx].
+///
+/// ## Params
+/// - [tx]: Active [SpecPortTx].
+/// - [val]: Staged write payload.
+///
+/// ## Returns
+/// Updated [SpecPortTx].
+spec_port_tx_stage(tx: SpecPortTx, val: int) -> SpecPortTx = tx with { pending = tx.pending.push(val) };
+
+/// Commits all staged writes in [tx] onto [port_sink] in FIFO order.
+///
+/// ## Params
+/// - [tx]: Transaction to commit.
+/// - [port_sink]: Committed port output log.
+///
+/// ## Returns
+/// `(updated_sink, committed_count)`.
+spec_port_tx_commit(tx: SpecPortTx, port_sink: [int]) -> ([int], int) {
+  if tx.rolled_back { (port_sink, 0) } else {
+    out = loop i {
+      initial .acc = port_sink;
+      while i < tx.pending.len;
+      acc' = acc.push(tx.pending[i] else #outOfBounds -> 0);
+    }.acc;
+    (out, tx.pending.len)
+  }
+}
+
+/// Rolls back [tx], discarding all staged writes.
+///
+/// ## Params
+/// - [tx]: Transaction to discard.
+///
+/// ## Returns
+/// Cleared [SpecPortTx] marked rolled back.
+spec_port_tx_rollback(tx: SpecPortTx) -> SpecPortTx = SpecPortTx(pending: [], rolled_back: true);
+
+/// Returns `true` iff [policy] allows speculation given [idle_workers].
+///
+/// ## Params
+/// - [policy]: Active [SpecPolicyRuntime].
+/// - [idle_workers]: Currently idle scheduler workers.
+///
+/// ## Returns
+/// `true` when `spec_arm_mask != 0` and `idle_workers >= min_idle_workers`.
+spec_policy_allows(policy: SpecPolicyRuntime, idle_workers: int) -> bool = policy.spec_arm_mask != 0
+  && idle_workers >= policy.min_idle_workers;
+
+/// Cancels all later lanes `j in (idx + 1)..limit` in [group].
+local cancel_later_lanes(group: CancelGroup, start: int, limit: int) -> CancelGroup = loop i {
+  initial .g = group;
+  while start + i < limit;
+  g' = cancel_group_cancel_lane(g, start + i);
+}.g;
+
+/// Evaluates `JoinMode::All` over pre-computed per-lane [results], cancelling strictly later siblings
+/// (`j > idx`) on the earliest failure so the lowest-index error is deterministic.
+///
+/// ## Params
+/// - [results]: Per-lane [SpecBranchResult] values in lane index order.
+/// - [parent_cancelled]: `true` when the enclosing parent token was already cancelled.
+///
+/// ## Returns
+/// `(outcome, final_cancel_group)` matching `crates/zed-rt/src/dag_exec/par_fork.rs`.
+eval_par_fork_all(results: [SpecBranchResult], parent_cancelled: bool) -> (ParForkOutcome, CancelGroup) {
+  n = results.len;
+  g0 = cancel_group_new(n);
+  if n == 0 { if parent_cancelled then (#cancelled, g0) else (#values([]), g0) } else if parent_cancelled {
+    (#cancelled, cancel_later_lanes(g0, 0, n))
+  } else {
+    st = loop i {
+      initial .vals: [int] = [];
+      initial .failed = false;
+      initial .err_code = 0;
+      initial .cancelled = false;
+      initial .g = g0;
+      while i < n && !failed && !cancelled;
+      r = results[i] else #outOfBounds -> #cancelled;
+      match r {
+        #ok(v) -> {
+          vals' = vals.push(v);
+        },
+        #err(e) -> {
+          failed' = true;
+          err_code' = e;
+          g' = cancel_later_lanes(g, i + 1, n);
+        },
+        #cancelled -> {
+          cancelled' = true;
+          g' = cancel_later_lanes(g, i + 1, n);
+        },
+      };
+    };
+    if st.failed { (#failure(st.err_code), st.g) } else if st.cancelled { (#cancelled, st.g) } else {
+      (#values(st.vals), st.g)
+    }
+  }
+}
+
+/// Evaluates `CancelOnFalse` (`#parAnd`) or `CancelOnTrue` (`#parOr`) deterministically across [results],
+/// returning the earliest short-circuit or lowest-index error.
+///
+/// ## Params
+/// - [op]: `#parAnd` (`CancelOnFalse`) or `#parOr` (`CancelOnTrue`).
+/// - [results]: Per-lane [ParBoolLaneResult] values in ascending lane order.
+/// - [parent_cancelled]: `true` when enclosing cancellation fired before evaluation.
+///
+/// ## Returns
+/// Deterministic [ParBoolOutcome].
+eval_par_fork_cancel(
+  op: RtParBoolOp,
+  results: [ParBoolLaneResult],
+  parent_cancelled: bool,
+) -> ParBoolOutcome {
+  if parent_cancelled { #cancelled } else {
+    short_val = match op { #parAnd -> false, #parOr -> true };
+    default_val = match op { #parAnd -> true, #parOr -> false };
+    st = loop i {
+      initial .done = false;
+      initial .out: ParBoolOutcome = #decided(default_val);
+      while i < results.len && !done;
+      r = results[i] else #outOfBounds -> #boolCancelled;
+      match r {
+        #boolVal(b) -> if b == short_val {
+          done' = true;
+          out' = #decided(short_val);
+        },
+        #boolErr(e) -> {
+          done' = true;
+          out' = #failed(e);
+        },
+        #boolCancelled -> {
+          done' = true;
+          out' = #cancelled;
+        },
+      };
+    };
+    st.out
+  }
+}
+
+/// Evaluates `JoinMode::SpeculativeSelect`: runs [cond_res], commits ONLY the selected arm's [SpecPortTx]
+/// onto [port_sink], and rolls back all non-selected speculative arm transactions.
+///
+/// ## Params
+/// - [arm_results]: Per-arm [SpecBranchResult] values (`len == arm_count`).
+/// - [arm_txs]: Per-arm staged [SpecPortTx] transactions (`len == arm_count`).
+/// - [cond_res]: Condition branch result selecting an arm index in `0..arm_count`.
+/// - [policy]: Active [SpecPolicyRuntime].
+/// - [idle_workers]: Currently idle scheduler workers.
+/// - [parent_cancelled]: `true` if parent cancellation token is active.
+/// - [port_sink]: Existing committed port sink log.
+///
+/// ## Returns
+/// `(outcome, updated_port_sink, stats)`.
+eval_speculative_select(
+  arm_results: [SpecBranchResult],
+  arm_txs: [SpecPortTx],
+  cond_res: SpecBranchResult,
+  policy: SpecPolicyRuntime,
+  idle_workers: int,
+  parent_cancelled: bool,
+  port_sink: [int],
+) -> (ParForkOutcome, [int], SpecExecStats) {
+  arm_count = arm_results.len;
+  zero_stats = SpecExecStats(speculated_arms: 0, rolled_back_arms: 0, committed_writes: 0);
+  if parent_cancelled || arm_count == 0 { (#cancelled, port_sink, zero_stats) } else {
+    spec_cnt = if spec_policy_allows(policy, idle_workers) {
+      lim = if arm_count < 32 then arm_count else 32;
+      loop i {
+        initial .cnt = 0;
+        while i < lim;
+        cnt' = if bitAnd(policy.spec_arm_mask, shl(1, i)) != 0 then cnt + 1 else cnt;
+      }.cnt
+    } else { 0 };
+    match cond_res {
+      #err(e) -> (
+        #failure(e),
+        port_sink,
+        SpecExecStats(speculated_arms: spec_cnt, rolled_back_arms: spec_cnt, committed_writes: 0),
+      ),
+      #cancelled -> (
+        #cancelled,
+        port_sink,
+        SpecExecStats(speculated_arms: spec_cnt, rolled_back_arms: spec_cnt, committed_writes: 0),
+      ),
+      #ok(idx) -> if idx < 0 || idx >= arm_count {
+        (
+          #cancelled,
+          port_sink,
+          SpecExecStats(speculated_arms: spec_cnt, rolled_back_arms: spec_cnt, committed_writes: 0),
+        )
+      } else {
+        chosen = arm_results[idx] else #outOfBounds -> #cancelled;
+        tx = arm_txs[idx] else #outOfBounds -> spec_port_tx_new();
+        rolled = if spec_cnt > 0 then spec_cnt - 1 else 0;
+        match chosen {
+          #ok(v) -> {
+            (sink2, nw) = spec_port_tx_commit(tx, port_sink);
+            (
+              #selected(idx, v),
+              sink2,
+              SpecExecStats(speculated_arms: spec_cnt, rolled_back_arms: rolled, committed_writes: nw),
+            )
+          },
+          #err(e) -> {
+            _rb = spec_port_tx_rollback(tx);
+            (
+              #failure(e),
+              port_sink,
+              SpecExecStats(speculated_arms: spec_cnt, rolled_back_arms: spec_cnt, committed_writes: 0),
+            )
+          },
+          #cancelled -> {
+            _rb = spec_port_tx_rollback(tx);
+            (
+              #cancelled,
+              port_sink,
+              SpecExecStats(speculated_arms: spec_cnt, rolled_back_arms: spec_cnt, committed_writes: 0),
+            )
+          },
+        }
+      },
+    }
+  }
+}

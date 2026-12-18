@@ -1,19 +1,7 @@
 //! Mirrors: crates/zed-rt/src/wavefront_affine/mod.rs
 
-/// Wavefront affine-planner error codes and maximum worker bound.
-local WF_ERR_INVALID = 1;
-
-/// Constant `WF_ERR_DIM` (3) for wf err dim.
-local WF_ERR_DIM = 3;
-
-/// Constant `WF_ERR_DEP` (4) for wf err dep.
-local WF_ERR_DEP = 4;
-
-/// Constant `WF_ERR_TILE` (5) for wf err tile.
-local WF_ERR_TILE = 5;
-
-/// Constant `WF_MAX_WORKERS` (256) for wf max workers.
-local WF_MAX_WORKERS = 256;
+/// Grouped integer constants for `wavefront_affine`.
+local WF_CFG = { #errInvalid -> 1, #errDim -> 3, #errDep -> 4, #errTile -> 5, #maxWorkers -> 256 };
 
 /// Reads `xs[i]`, or `0` when [i] is out of bounds.
 local vget(xs: [int], i: int) -> int = xs[i] else #outOfBounds -> 0;
@@ -90,13 +78,13 @@ affine_spec_new(dims: [int], normal: [int], deps: [[int]]) -> #ok(AffineSpec) | 
   dots = for dep in deps { vdot(normal, 0, dep, 0, d) };
   lens = for dep in deps { dep.len };
   codes = for k in 0..<deps.len {
-    if vget(lens, k) != d then WF_ERR_DIM else if vget(dots, k) <= 0 then WF_ERR_DEP else 0
+    if vget(lens, k) != d then WF_CFG[#errDim] else if vget(dots, k) <= 0 then WF_CFG[#errDep] else 0
   };
   fails = for c in codes where c != 0 { c };
   empty_axes = for x in dims where x < 1 { x };
   pre = if d == 0 then 1 else if deps.len == 0 then 2 else vget(fails, 0);
-  code = if pre != 0 then pre else if dims.len != d then WF_ERR_DIM else if empty_axes.len
-    > 0 then WF_ERR_INVALID else 0;
+  code = if pre != 0 then pre else if dims.len != d then WF_CFG[#errDim] else if empty_axes.len
+    > 0 then WF_CFG[#errInvalid] else 0;
   negs = for x in dots { -x };
   min_step = -vreduce(negs, vget(negs, 0), true);
   lag = vreduce(dots, 0, true);
@@ -141,7 +129,7 @@ skew_verify(s: Skew) -> bool = mat_is_inverse(s.u, s.inv, s.dim) && mat_is_inver
 skew_from_parts(dim: int, u: [int], inv: [int]) -> #ok(Skew) | #err(int) {
   s = Skew(dim:, u:, inv:);
   bad_len = dim < 1 || u.len != dim * dim || inv.len != dim * dim;
-  if bad_len { #err(WF_ERR_DIM) } else if skew_verify(s) { #ok(s) } else { #err(WF_ERR_INVALID) }
+  if bad_len { #err(WF_CFG[#errDim]) } else if skew_verify(s) { #ok(s) } else { #err(WF_CFG[#errInvalid]) }
 }
 
 /// Applies `row_r(U) += f row_src(U)` and mirrors `col_src(U^-1) -= f col_r(U^-1)`.
@@ -269,13 +257,13 @@ struct SimdStep { step: [int], linear_stride: int }
 /// Verifies `n . v == 0` with `v != 0` (`verify_step_in_kernel`): `0` ok, `3` length mismatch, else `1`.
 verify_step_in_kernel(normal: [int], step: [int]) -> int {
   zero = vdot(step, 0, step, 0, step.len) == 0;
-  if normal.len != step.len then WF_ERR_DIM else if zero
-    || vdot(normal, 0, step, 0, step.len) != 0 then WF_ERR_INVALID else 0
+  if normal.len != step.len then WF_CFG[#errDim] else if zero
+    || vdot(normal, 0, step, 0, step.len) != 0 then WF_CFG[#errInvalid] else 0
 }
 
 /// Exact signed linear stride `sum_r v_r stride_r` (`linear_stride_of`), or `#err(3)` on a length mismatch.
 linear_stride_of(step: [int], strides: [int]) -> #ok(int) | #err(int) {
-  if step.len != strides.len then #err(WF_ERR_DIM) else #ok(vdot(step, 0, strides, 0, step.len))
+  if step.len != strides.len then #err(WF_CFG[#errDim]) else #ok(vdot(step, 0, strides, 0, step.len))
 }
 
 /// Greatest common divisor of non-negative [a] and [b].
@@ -310,7 +298,7 @@ solve_simd_step(normal: [int], strides: [int]) -> #some(SimdStep) | #none | #err
   k = first_min_abs(lss);
   best: [int] = cands[k] else #outOfBounds -> [];
   found = SimdStep(step: best, linear_stride: vget(lss, k));
-  if strides.len != d { #err(WF_ERR_DIM) } else if cands.len == 0 { #none } else { #some(found) }
+  if strides.len != d { #err(WF_CFG[#errDim]) } else if cands.len == 0 { #none } else { #some(found) }
 }
 
 /// SIMD strip width `W = vector_bits / elem_bits` in `{2, 4, 8}`, else `1` (`AffineSimdTarget::lanes`).
@@ -409,7 +397,7 @@ struct TilePick { mode: DispatchMode, grid: TileGrid }
 
 /// Selects tile extents and dispatch mode (`choose_tile_grid`), halving the side until `P_max >= 2 workers`.
 choose_tile_grid(spec: AffineSpec, sk: Skew, workers: int, pol: AffinePolicy) -> #ok(TilePick) | #err(int) {
-  if pol.max_tile_cells < 1 { #err(WF_ERR_TILE) } else {
+  if pol.max_tile_cells < 1 { #err(WF_CFG[#errTile]) } else {
     (lo, ext) = skewed_box(spec, sk);
     par = workers > 1 && spec.volume >= pol.min_work_quantum;
     side0 = side_for_cells(ext.len, pol.max_tile_cells);
@@ -426,7 +414,7 @@ choose_tile_grid(spec: AffineSpec, sk: Skew, workers: int, pol: AffinePolicy) ->
       big' = too_many_tiles(ext, nt);
     };
     mode = if par && st.grid.p_max > 1 then #parallelTiled else #serial;
-    if st.big then #err(WF_ERR_TILE) else #ok(TilePick(mode:, grid: st.grid))
+    if st.big then #err(WF_CFG[#errTile]) else #ok(TilePick(mode:, grid: st.grid))
   }
 }
 
@@ -461,6 +449,10 @@ affine_tile_plan(spec: AffineSpec, pol: AffinePolicy) -> #ok(AffinePlan) | #err(
   workers = if pol.no_threads then 1 else pol.threads;
   match plan_unimodular_skew(spec.normal, spec.deps) {
     #err(e) -> #err(e),
-    #ok(sk) -> if workers > WF_MAX_WORKERS then #err(WF_ERR_INVALID) else finish_plan(spec, sk, pol),
+    #ok(sk) -> if workers > WF_CFG[#maxWorkers] then #err(WF_CFG[#errInvalid]) else finish_plan(
+      spec,
+      sk,
+      pol,
+    ),
   }
 }

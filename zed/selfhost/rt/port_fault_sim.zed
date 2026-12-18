@@ -15,17 +15,13 @@ import rt.port_fault_wal.{
   wal_vfs_simulate_crash,
 };
 
-/// Default virtual wall-clock epoch anchor (`1_000_000_000` ns).
-local DEFAULT_WALL_NS = 1000000000;
-
-/// Default maximum clock skew step in nanoseconds (`5_000_000` ns).
-local DEFAULT_CLOCK_SKEW_NS = 5000000;
-
-/// Parts-per-million probability denominator (`1_000_000`).
-local FAULT_PPM_SCALE = 1000000;
-
-/// Minimum granularity for Zeller's `ddmin` algorithm (`2`).
-local DDMIN_MIN_GRAN = 2;
+/// Grouped integer constants for `port_fault_sim`.
+local FAULT_SIM_CFG = {
+  #defaultWallNs -> 1000000000,
+  #defaultClockSkewNs -> 5000000,
+  #faultPpmScale -> 1000000,
+  #ddminMinGran -> 2,
+};
 
 /// Canonical list of all nine fault kinds in bit-index order.
 local ALL_FAULTS = [
@@ -106,7 +102,7 @@ fault_sim_config_new(seed: int, fault_mask: int, fault_ppm: int) -> FaultSimConf
   seed:,
   fault_mask:,
   fault_ppm:,
-  clock_skew_max_ns: DEFAULT_CLOCK_SKEW_NS,
+  clock_skew_max_ns: FAULT_SIM_CFG[#defaultClockSkewNs],
 );
 
 /// Initializes a deterministic [FaultSimState] from [config].
@@ -121,7 +117,7 @@ fault_sim_new(config: FaultSimConfig) -> FaultSimState = FaultSimState(
   prng_state: config.seed,
   step: 0,
   vfs: WalVfsFile(durable: [], pending: [], open_handles: 0),
-  wall_ns: DEFAULT_WALL_NS,
+  wall_ns: FAULT_SIM_CFG[#defaultWallNs],
   monotonic_ns: 0,
   crashed: false,
   injected: [],
@@ -142,7 +138,8 @@ fault_sim_decide(sim: FaultSimState, eligible: int) -> FaultDecision {
     FaultDecision(state: sim, fault: #none, param: 0)
   } else {
     s1 = splitmix64_step(sim.prng_state);
-    fire = sim.config.fault_ppm >= FAULT_PPM_SCALE || s1.value mod FAULT_PPM_SCALE < sim.config.fault_ppm;
+    fire = sim.config.fault_ppm >= FAULT_SIM_CFG[#faultPpmScale]
+      || s1.value mod FAULT_SIM_CFG[#faultPpmScale] < sim.config.fault_ppm;
     if !fire {
       ns = FaultSimState(
         config: sim.config,
@@ -228,9 +225,9 @@ ddmin_shrink(
   lp = loop step {
     initial .cur = schedule;
     initial .iters = 0;
-    initial .gran = DDMIN_MIN_GRAN;
+    initial .gran = FAULT_SIM_CFG[#ddminMinGran];
     initial .done = false;
-    while !done && cur.len() >= DDMIN_MIN_GRAN && iters < max_iters;
+    while !done && cur.len() >= FAULT_SIM_CFG[#ddminMinGran] && iters < max_iters;
     n = if gran < cur.len() then gran else cur.len();
     chunk = (cur.len() + n - 1) div n else #divByZero -> 1;
     scan = loop idx {
@@ -247,9 +244,9 @@ ddmin_shrink(
       found' = still_fails;
       next_cur' = if still_fails then comp else next_cur;
     };
-    next_gran = if scan.found { if n - 1 > DDMIN_MIN_GRAN then n - 1 else DDMIN_MIN_GRAN } else {
-      if n * 2 < cur.len() then n * 2 else cur.len()
-    };
+    next_gran = if scan.found {
+      if n - 1 > FAULT_SIM_CFG[#ddminMinGran] then n - 1 else FAULT_SIM_CFG[#ddminMinGran]
+    } else { if n * 2 < cur.len() then n * 2 else cur.len() };
     cur' = scan.next_cur;
     iters' = scan.used;
     gran' = next_gran;

@@ -16,17 +16,13 @@ import rt.heartbeat_pool.{
   pool_record_inline_joins,
 };
 
-/// Discriminant for `HeartbeatMode::Timed` (`1`).
-local MODE_TIMED = 1;
-
-/// Discriminant for `HeartbeatMode::DeterministicTicks` (`2`).
-local MODE_DETERMINISTIC_TICKS = 2;
-
-/// Discriminant for `HeartbeatMode::Manual` (`3`).
-local MODE_MANUAL = 3;
-
-/// Minimum `min_grain` threshold for coarse idle-worker promotion in timed mode (`64`).
-local COARSE_TIMED_MIN_GRAIN = 64;
+/// Grouped integer constants for `heartbeat`.
+local HEARTBEAT_CFG = {
+  #modeTimed -> 1,
+  #modeDeterministicTicks -> 2,
+  #modeManual -> 3,
+  #coarseTimedMinGrain -> 64,
+};
 
 /// Scheduling priority for promoted tasks on [HeartbeatScheduler].
 type TaskPriority = #mandatory | #speculative;
@@ -102,7 +98,7 @@ local bump_heartbeats_fired(ctx: WorkerCtx) -> WorkerCtx {
   ctx with { pool = ctx.pool with { stats = st with { heartbeats_fired = st.heartbeats_fired + 1 } } }
 }
 
-/// Evaluates whether a fork-join site should promote under the active [HeartbeatMode].
+/// Evaluates whether a fork-join site should promote under the active `HeartbeatMode`.
 ///
 /// Honors `worker_count > 1`, `unfolding_depth < max_unfolding_depth`, and exact promotion cadence for
 /// `Timed`, `DeterministicTicks`, and `Manual` modes.
@@ -110,18 +106,18 @@ worker_ctx_should_promote(ctx: WorkerCtx) -> (WorkerCtx, bool) {
   cfg = ctx.pool.config;
   if cfg.worker_count <= 1 || ctx.unfolding_depth >= cfg.max_unfolding_depth {
     (ctx, false)
-  } else if cfg.mode.kind == MODE_DETERMINISTIC_TICKS {
+  } else if cfg.mode.kind == HEARTBEAT_CFG[#modeDeterministicTicks] {
     next_ticks = ctx.local_ticks + 1;
     if next_ticks >= cfg.mode.ticks_per_pulse {
       (bump_heartbeats_fired(ctx with { local_ticks = 0 }), true)
     } else { (ctx with { local_ticks = next_ticks }, false) }
-  } else if cfg.mode.kind == MODE_MANUAL {
+  } else if cfg.mode.kind == HEARTBEAT_CFG[#modeManual] {
     clk = ctx.pool.clock;
     if clk.credits > 0 {
       c1 = ctx with { pool = ctx.pool with { clock = clk with { credits = clk.credits - 1 } } };
       (bump_heartbeats_fired(c1), true)
     } else { (ctx, false) }
-  } else if cfg.mode.kind == MODE_TIMED {
+  } else if cfg.mode.kind == HEARTBEAT_CFG[#modeTimed] {
     next_ticks = ctx.local_ticks + 1;
     if next_ticks < cfg.mode.check_stride { (ctx with { local_ticks = next_ticks }, false) } else {
       c0 = ctx with { local_ticks = 0 };
@@ -139,7 +135,8 @@ worker_ctx_should_promote_coarse(ctx: WorkerCtx, right_len: int) -> (WorkerCtx, 
   cfg = ctx.pool.config;
   if right_len < cfg.min_grain || cfg.worker_count <= 1 || ctx.unfolding_depth >= cfg.max_unfolding_depth {
     (ctx, false)
-  } else if cfg.mode.kind == MODE_TIMED && cfg.min_grain >= COARSE_TIMED_MIN_GRAIN {
+  } else if cfg.mode.kind == HEARTBEAT_CFG[#modeTimed]
+    && cfg.min_grain >= HEARTBEAT_CFG[#coarseTimedMinGrain] {
     if pool_idle_workers(ctx.pool) == 0 { (ctx, false) } else { (bump_heartbeats_fired(ctx), true) }
   } else { worker_ctx_should_promote(ctx) }
 }
@@ -167,7 +164,7 @@ worker_ctx_join(ctx: WorkerCtx, fa: WorkerCtx -> (WorkerCtx, int), fb: WorkerCtx
   }
 }
 
-/// Runs [fa] and [fb] with explicit [priority], mirroring `join_with_priority`.
+/// Runs [fa] and [fb] with explicit [_priority], mirroring `join_with_priority`.
 worker_ctx_join_with_priority(
   ctx: WorkerCtx,
   _priority: TaskPriority,

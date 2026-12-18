@@ -14,17 +14,13 @@ import rt.heap_tags.{
 };
 import rt.iter_drop_raw.{dealloc_dead_node, rc_is_atomic};
 
-/// Region-arena header flag bit (`RcHeader.flags`).
-local REGION_ARENA_FLAG = 2;
-
-/// Region-arena sentinel refcount word (`u64::MAX - 1`).
-local RC_REGION_ARENA_DELTA = 1;
-
-/// Upper margin below `RC_COUNT_MASK` for fast non-atomic increment.
-local FAST_INC_OVERFLOW_MARGIN = 2;
-
-/// Minimum non-atomic refcount for a fast decrement without teardown.
-local FAST_DEC_MIN_LIVE = 1;
+/// Grouped integer constants for `rc_fast`.
+local RC_FAST_CFG = {
+  #regionArenaFlag -> 2,
+  #rcRegionArenaDelta -> 1,
+  #fastIncOverflowMargin -> 2,
+  #fastDecMinLive -> 1,
+};
 
 /// Outcome of `try_inc_rc_fast`.
 type FastInc = #done(RtHeap) | #arena | #slow(int);
@@ -40,8 +36,8 @@ is_scalar_leaf_tag(tag: int) -> bool = tag == obj_tag_flat_i64()
 
 /// Returns `true` iff header flags or refcount mark a `RegionArena` object.
 local is_arena_header(flags: int, raw: int) -> bool {
-  arena_rc = rc_frame_immortal() - RC_REGION_ARENA_DELTA;
-  bitAnd(flags, REGION_ARENA_FLAG) != 0 || raw == arena_rc
+  arena_rc = rc_frame_immortal() - RC_FAST_CFG[#rcRegionArenaDelta];
+  bitAnd(flags, RC_FAST_CFG[#regionArenaFlag]) != 0 || raw == arena_rc
 }
 
 /// Single-header non-atomic RC increment fast path on slot [addr].
@@ -49,8 +45,8 @@ try_inc_rc_fast(heap: RtHeap, addr: int) -> FastInc | RtError = match heap_slot_
   #rtErr(e) -> #rtErr(e),
   slot -> {
     raw = slot.hdr.refcount;
-    if is_arena_header(slot.hdr.flags, raw) { #arena } else if raw >= FAST_DEC_MIN_LIVE
-      && raw < rc_count_mask() - FAST_INC_OVERFLOW_MARGIN {
+    if is_arena_header(slot.hdr.flags, raw) { #arena } else if raw >= RC_FAST_CFG[#fastDecMinLive]
+      && raw < rc_count_mask() - RC_FAST_CFG[#fastIncOverflowMargin] {
       nhdr = slot.hdr with { refcount = raw + 1 };
       #done(heap_slot_set(heap, addr, slot with { hdr = nhdr }))
     } else { #slow(raw) }
@@ -62,11 +58,11 @@ try_dec_rc_fast(heap: RtHeap, addr: int) -> FastDec | RtError = match heap_slot_
   #rtErr(e) -> #rtErr(e),
   slot -> {
     raw = slot.hdr.refcount;
-    if is_arena_header(slot.hdr.flags, raw) { #arena } else if raw > FAST_DEC_MIN_LIVE
+    if is_arena_header(slot.hdr.flags, raw) { #arena } else if raw > RC_FAST_CFG[#fastDecMinLive]
       && raw < rc_count_mask() {
       nhdr = slot.hdr with { refcount = raw - 1 };
       #done(heap_slot_set(heap, addr, slot with { hdr = nhdr }))
-    } else if raw == FAST_DEC_MIN_LIVE && is_scalar_leaf_tag(slot.hdr.tag) {
+    } else if raw == RC_FAST_CFG[#fastDecMinLive] && is_scalar_leaf_tag(slot.hdr.tag) {
       match object_layout(slot.hdr.tag, slot.hdr.cap) {
         #rtErr(e) -> #rtErr(e),
         bytes -> {
@@ -89,7 +85,7 @@ try_dec_rc_atomic_fast(heap: RtHeap, addr: int) -> (bool, RtHeap) | RtError = ma
   slot -> {
     raw = slot.hdr.refcount;
     if raw == rc_frame_immortal() { (true, heap) } else if !rc_is_atomic(raw)
-      && raw > FAST_DEC_MIN_LIVE
+      && raw > RC_FAST_CFG[#fastDecMinLive]
       && !is_arena_header(slot.hdr.flags, raw) {
       nhdr = slot.hdr with { refcount = raw - 1 };
       (true, heap_slot_set(heap, addr, slot with { hdr = nhdr }))

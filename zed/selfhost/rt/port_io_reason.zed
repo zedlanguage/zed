@@ -5,68 +5,30 @@ import rt.port_io_reason_errno.{errno_to_io_reason};
 import rt.word.{Word, word_atom};
 import rt.word_atoms.{atom_io_error, atom_not_found, u64_max};
 
-/// Built-in atom ID for `#timeout` (`10`).
-local ATOM_TIMEOUT = 10;
-
-/// Built-in atom ID for `#ok` (`15`).
-local ATOM_OK = 15;
-
-/// Built-in atom ID for `#full` (`16`).
-local ATOM_FULL = 16;
-
-/// Built-in atom ID for `#notAFile` (`20`).
-local ATOM_IO_NOT_A_FILE = 20;
-
-/// Built-in atom ID for `#notADirectory` (`21`).
-local ATOM_IO_NOT_A_DIRECTORY = 21;
-
-/// Built-in atom ID for `#denied` (`22`).
-local ATOM_IO_DENIED = 22;
-
-/// Built-in atom ID for `#exists` (`23`).
-local ATOM_IO_EXISTS = 23;
-
-/// Built-in atom ID for `#busy` (`24`).
-local ATOM_IO_BUSY = 24;
-
-/// Built-in atom ID for `#noSpace` (`25`).
-local ATOM_IO_NO_SPACE = 25;
-
-/// Built-in atom ID for `#limit` (`26`).
-local ATOM_IO_LIMIT = 26;
-
-/// Built-in atom ID for `#tooLarge` (`27`).
-local ATOM_IO_TOO_LARGE = 27;
-
-/// Built-in atom ID for `#badName` (`28`).
-local ATOM_IO_BAD_NAME = 28;
-
-/// Built-in atom ID for `#notExecutable` (`29`).
-local ATOM_IO_NOT_EXECUTABLE = 29;
-
-/// Built-in atom ID for `#refused` (`30`).
-local ATOM_IO_REFUSED = 30;
-
-/// Built-in atom ID for `#unreachable` (`31`).
-local ATOM_IO_UNREACHABLE = 31;
-
-/// Built-in atom ID for `#lost` (`32`).
-local ATOM_IO_LOST = 32;
-
-/// Built-in atom ID for `#deviceError` (`33`).
-local ATOM_IO_DEVICE_ERROR = 33;
-
-/// Built-in atom ID for `#unsupported` (`34`).
-local ATOM_IO_UNSUPPORTED = 34;
-
-/// Built-in atom ID for `#other` (`35`).
-local ATOM_IO_OTHER = 35;
-
-/// Exact cardinality of the closed `IoReason` union (`17`).
-local IO_REASON_CARDINALITY = 17;
-
-/// Sample unclassified errno code used in unit tests (`42`).
-local TEST_OTHER_CODE = 42;
+/// Grouped integer constants for `port_io_reason`.
+local IO_REASON_ATOM = {
+  #atomTimeout -> 10,
+  #atomOk -> 15,
+  #atomFull -> 16,
+  #atomIoNotAFile -> 20,
+  #atomIoNotADirectory -> 21,
+  #atomIoDenied -> 22,
+  #atomIoExists -> 23,
+  #atomIoBusy -> 24,
+  #atomIoNoSpace -> 25,
+  #atomIoLimit -> 26,
+  #atomIoTooLarge -> 27,
+  #atomIoBadName -> 28,
+  #atomIoNotExecutable -> 29,
+  #atomIoRefused -> 30,
+  #atomIoUnreachable -> 31,
+  #atomIoLost -> 32,
+  #atomIoDeviceError -> 33,
+  #atomIoUnsupported -> 34,
+  #atomIoOther -> 35,
+  #ioReasonCardinality -> 17,
+  #testOtherCode -> 42,
+};
 
 /// Internal OS-layer fault that must never escape as a user-visible [IoReason].
 type IoReasonFault = #interrupted | #badFileDescriptor | #badAddress;
@@ -139,7 +101,7 @@ type PortAck = #ok | #ioError(IoReason) | #timeout | #full;
 struct MonotonicDeadline { deadline_ns: int }
 
 /// Returns the exact cardinality (`17`) of the closed [IoReason] union.
-io_reason_variant_count() -> int = IO_REASON_CARDINALITY;
+io_reason_variant_count() -> int = IO_REASON_ATOM[#ioReasonCardinality];
 
 /// Returns all 16 payload-free [IoReason] variants in canonical declaration order.
 io_reason_unit_variants() -> [IoReason] = [
@@ -189,22 +151,22 @@ io_reason_is_retryable(r: IoReason) -> bool = match r {
 /// Returns the canonical built-in atom identifier (`u32`) for [r].
 io_reason_atom_id(r: IoReason) -> int = match r {
   #notFound -> atom_not_found(),
-  #notAFile -> ATOM_IO_NOT_A_FILE,
-  #notADirectory -> ATOM_IO_NOT_A_DIRECTORY,
-  #denied -> ATOM_IO_DENIED,
-  #exists -> ATOM_IO_EXISTS,
-  #busy -> ATOM_IO_BUSY,
-  #noSpace -> ATOM_IO_NO_SPACE,
-  #limit -> ATOM_IO_LIMIT,
-  #tooLarge -> ATOM_IO_TOO_LARGE,
-  #badName -> ATOM_IO_BAD_NAME,
-  #notExecutable -> ATOM_IO_NOT_EXECUTABLE,
-  #refused -> ATOM_IO_REFUSED,
-  #unreachable -> ATOM_IO_UNREACHABLE,
-  #lost -> ATOM_IO_LOST,
-  #deviceError -> ATOM_IO_DEVICE_ERROR,
-  #unsupported -> ATOM_IO_UNSUPPORTED,
-  #other(_) -> ATOM_IO_OTHER,
+  #notAFile -> IO_REASON_ATOM[#atomIoNotAFile],
+  #notADirectory -> IO_REASON_ATOM[#atomIoNotADirectory],
+  #denied -> IO_REASON_ATOM[#atomIoDenied],
+  #exists -> IO_REASON_ATOM[#atomIoExists],
+  #busy -> IO_REASON_ATOM[#atomIoBusy],
+  #noSpace -> IO_REASON_ATOM[#atomIoNoSpace],
+  #limit -> IO_REASON_ATOM[#atomIoLimit],
+  #tooLarge -> IO_REASON_ATOM[#atomIoTooLarge],
+  #badName -> IO_REASON_ATOM[#atomIoBadName],
+  #notExecutable -> IO_REASON_ATOM[#atomIoNotExecutable],
+  #refused -> IO_REASON_ATOM[#atomIoRefused],
+  #unreachable -> IO_REASON_ATOM[#atomIoUnreachable],
+  #lost -> IO_REASON_ATOM[#atomIoLost],
+  #deviceError -> IO_REASON_ATOM[#atomIoDeviceError],
+  #unsupported -> IO_REASON_ATOM[#atomIoUnsupported],
+  #other(_) -> IO_REASON_ATOM[#atomIoOther],
 };
 
 /// Returns the canonical surface Zed atom name (without leading `#`) for [r].
@@ -235,7 +197,7 @@ io_reason_to_atom_word(r: IoReason) -> Word = word_atom(io_reason_atom_id(r));
 io_reason_display(r: IoReason) -> Utf8String = match r {
   #other(code) -> "#other(" ++ int_dec_str(code) ++ ")",
   _ -> "#" ++ io_reason_atom_name(r),
-} test { #notFound -> "#notFound", #other(TEST_OTHER_CODE) -> "#other(42)" }
+} test { #notFound -> "#notFound", #other(IO_REASON_ATOM[#testOtherCode]) -> "#other(42)" }
 
 /// Maps a raw POSIX `errno` [code] into [IoReason], rejecting internal OS faults (`EINTR`, `EBADF`, `EFAULT`)
 /// that must never leak to user programs.
@@ -287,7 +249,12 @@ port_ack_is_retryable(ack: PortAck) -> bool = match ack {
 
 /// Packs the top-level acknowledgment atom discriminant of [ack] into an inline [Word].
 port_ack_to_atom_word(ack: PortAck) -> Word = word_atom(
-  match ack { #ok -> ATOM_OK, #ioError(_) -> atom_io_error(), #timeout -> ATOM_TIMEOUT, #full -> ATOM_FULL },
+  match ack {
+    #ok -> IO_REASON_ATOM[#atomOk],
+    #ioError(_) -> atom_io_error(),
+    #timeout -> IO_REASON_ATOM[#atomTimeout],
+    #full -> IO_REASON_ATOM[#atomFull],
+  },
 );
 
 /// Returns `true` iff leaving [ack] unread must bubble out of the enclosing block under [action].

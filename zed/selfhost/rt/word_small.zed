@@ -12,17 +12,8 @@ import rt.word_atoms.{
   tag_unit,
 };
 
-/// Inline small-string/small-bytes bit-packing layout constants.
-local SMALL_BYTE_MASK = 255;
-
-/// Constant `SMALL_BYTE_BITS` (8) for small byte bits.
-local SMALL_BYTE_BITS = 8;
-
-/// Constant `SMALL_HDR_BYTES` (2) for small hdr bytes.
-local SMALL_HDR_BYTES = 2;
-
-/// Constant `SMALL_TAG_DATA_BYTES` (6) for small tag data bytes.
-local SMALL_TAG_DATA_BYTES = 6;
+/// Grouped integer constants for `word_small`.
+local SMALL_LAYOUT = { #byteMask -> 255, #byteBits -> 8, #hdrBytes -> 2, #tagDataBytes -> 6 };
 
 /// Returns `true` iff [w] is an inline `SmallString` (`0..=14` UTF-8 bytes).
 ///
@@ -31,8 +22,8 @@ local SMALL_TAG_DATA_BYTES = 6;
 ///
 /// ## Returns
 /// `true` when byte 0 is [tag_small_str] and byte 1 is `<= 14`.
-word_is_small_str(w: Word) -> bool = bitAnd(w.tag, SMALL_BYTE_MASK) == tag_small_str()
-  && bitAnd(shr(w.tag, SMALL_BYTE_BITS), SMALL_BYTE_MASK) <= small_inline_cap();
+word_is_small_str(w: Word) -> bool = bitAnd(w.tag, SMALL_LAYOUT[#byteMask]) == tag_small_str()
+  && bitAnd(shr(w.tag, SMALL_LAYOUT[#byteBits]), SMALL_LAYOUT[#byteMask]) <= small_inline_cap();
 
 /// Returns `true` iff [w] is an inline `SmallBytes` (`0..=14` raw bytes).
 ///
@@ -41,8 +32,8 @@ word_is_small_str(w: Word) -> bool = bitAnd(w.tag, SMALL_BYTE_MASK) == tag_small
 ///
 /// ## Returns
 /// `true` when byte 0 is [tag_small_bytes] and byte 1 is `<= 14`.
-word_is_small_bytes(w: Word) -> bool = bitAnd(w.tag, SMALL_BYTE_MASK) == tag_small_bytes()
-  && bitAnd(shr(w.tag, SMALL_BYTE_BITS), SMALL_BYTE_MASK) <= small_inline_cap();
+word_is_small_bytes(w: Word) -> bool = bitAnd(w.tag, SMALL_LAYOUT[#byteMask]) == tag_small_bytes()
+  && bitAnd(shr(w.tag, SMALL_LAYOUT[#byteBits]), SMALL_LAYOUT[#byteMask]) <= small_inline_cap();
 
 /// Returns `true` iff [w] is a valid non-heap immediate scalar word.
 ///
@@ -66,7 +57,7 @@ word_is_valid_scalar(w: Word) -> bool = w.tag == tag_unit()
 ///
 /// ## Returns
 /// Byte length in `[0, 14]`.
-word_small_len(w: Word) -> int = bitAnd(shr(w.tag, SMALL_BYTE_BITS), SMALL_BYTE_MASK);
+word_small_len(w: Word) -> int = bitAnd(shr(w.tag, SMALL_LAYOUT[#byteBits]), SMALL_LAYOUT[#byteMask]);
 
 /// Packs `0..=14` bytes into a canonical zero-padded 16-byte inline [Word].
 ///
@@ -80,14 +71,15 @@ word_pack_small_inline(kind: int, bytes: [int]) -> Word | #none = if bytes.len >
   #none
 } else {
   packed = loop i {
-    initial .t = bitOr(bitAnd(kind, SMALL_BYTE_MASK), shl(bytes.len, SMALL_BYTE_BITS));
+    initial .t = bitOr(bitAnd(kind, SMALL_LAYOUT[#byteMask]), shl(bytes.len, SMALL_LAYOUT[#byteBits]));
     initial .p = 0;
     while i < bytes.len;
-    b = bitAnd(bytes[i] else #outOfBounds -> 0, SMALL_BYTE_MASK);
-    if i < SMALL_TAG_DATA_BYTES {
-      t' = bitOr(t, shl(b, (i + SMALL_HDR_BYTES) * SMALL_BYTE_BITS));
+    b = bitAnd(bytes[i] else #outOfBounds -> 0, SMALL_LAYOUT[#byteMask]);
+    tag_bytes = SMALL_LAYOUT[#tagDataBytes];
+    if i < tag_bytes {
+      t' = bitOr(t, shl(b, (i + SMALL_LAYOUT[#hdrBytes]) * SMALL_LAYOUT[#byteBits]));
     } else {
-      p' = bitOr(p, shl(b, (i - SMALL_TAG_DATA_BYTES) * SMALL_BYTE_BITS));
+      p' = bitOr(p, shl(b, (i - tag_bytes) * SMALL_LAYOUT[#byteBits]));
     };
   };
   Word(tag: packed.t, payload: packed.p)
@@ -124,10 +116,11 @@ word_unpack_small_bytes(w: Word) -> [int] {
   loop i {
     initial .out: [int] = [];
     while i < cap;
-    b = if i < SMALL_TAG_DATA_BYTES then bitAnd(
-      shr(w.tag, (i + SMALL_HDR_BYTES) * SMALL_BYTE_BITS),
-      SMALL_BYTE_MASK,
-    ) else bitAnd(shr(w.payload, (i - SMALL_TAG_DATA_BYTES) * SMALL_BYTE_BITS), SMALL_BYTE_MASK);
+    tag_bytes = SMALL_LAYOUT[#tagDataBytes];
+    b = if i < tag_bytes then bitAnd(
+      shr(w.tag, (i + SMALL_LAYOUT[#hdrBytes]) * SMALL_LAYOUT[#byteBits]),
+      SMALL_LAYOUT[#byteMask],
+    ) else bitAnd(shr(w.payload, (i - tag_bytes) * SMALL_LAYOUT[#byteBits]), SMALL_LAYOUT[#byteMask]);
     out' = out.push(b);
   }.out
 }
@@ -140,11 +133,14 @@ word_unpack_small_bytes(w: Word) -> [int] {
 ///
 /// ## Returns
 /// Byte value `0..=255`, or `#none` if out of bounds or not inline.
-word_small_byte_at(w: Word, idx: int) -> int | #none = if !(word_is_small_str(w) || word_is_small_bytes(w))
-  || idx < 0
-  || idx >= word_small_len(w) { #none } else if idx < SMALL_TAG_DATA_BYTES {
-  bitAnd(shr(w.tag, (idx + SMALL_HDR_BYTES) * SMALL_BYTE_BITS), SMALL_BYTE_MASK)
-} else {
-  sh = if idx >= SMALL_TAG_DATA_BYTES then (idx - SMALL_TAG_DATA_BYTES) * SMALL_BYTE_BITS else 0;
-  bitAnd(shr(w.payload, sh), SMALL_BYTE_MASK)
-};
+word_small_byte_at(w: Word, idx: int) -> int | #none {
+  tag_bytes = SMALL_LAYOUT[#tagDataBytes];
+  if !(word_is_small_str(w) || word_is_small_bytes(w)) || idx < 0 || idx >= word_small_len(w) {
+    #none
+  } else if idx < tag_bytes {
+    bitAnd(shr(w.tag, (idx + SMALL_LAYOUT[#hdrBytes]) * SMALL_LAYOUT[#byteBits]), SMALL_LAYOUT[#byteMask])
+  } else {
+    sh = (idx - tag_bytes) * SMALL_LAYOUT[#byteBits];
+    bitAnd(shr(w.payload, sh), SMALL_LAYOUT[#byteMask])
+  }
+}

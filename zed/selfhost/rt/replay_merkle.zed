@@ -101,66 +101,35 @@ bytes_eq(a: [int], b: [int]) -> bool = if a.len != b.len { false } else {
   }.eq
 };
 
-/// BLAKE3 digest length in bytes (`32`).
-local DIGEST_BYTES = 32;
-
-/// Number of bytes in a 64-bit little-endian wire integer and magic prefix (`8`).
-local U64_BYTES = 8;
-
-/// Number of bits per byte (`8`).
-local BITS_PER_BYTE = 8;
-
-/// Replay event wire tags: `fileRead` (`2`), `clockNow` (`3`), `stdoutWrite` (`4`), `stderrWrite` (`5`),
-/// `fileWrite` (`6`), `capCheck` (`10`).
-local EV_TAG_FILE_READ = 2;
-
-/// Replay event wire tag: `clockNow` (`3`).
-local EV_TAG_CLOCK_NOW = 3;
-
-/// Replay event wire tag: `stdoutWrite` (`4`).
-local EV_TAG_STDOUT_WRITE = 4;
-
-/// Replay event wire tag: `stderrWrite` (`5`).
-local EV_TAG_STDERR_WRITE = 5;
-
-/// Replay event wire tag: `fileWrite` (`6`).
-local EV_TAG_FILE_WRITE = 6;
-
-/// Replay event wire tag: `capCheck` (`10`).
-local EV_TAG_CAP_CHECK = 10;
-
-/// Merkle verification error kinds: sequence (`1`), prev-hash (`2`), step-hash (`3`).
-local ERR_PREV_MISMATCH = 2;
-
-/// Merkle verification error kind: step-hash mismatch (`3`).
-local ERR_STEP_MISMATCH = 3;
-
-/// Fixed wire header byte length (`8 + 8 + 32 + 32 + 32 = 112`) and per-entry length (`8 + 32 + 32 = 72`).
-local WIRE_HEADER_BYTES = 112;
-
-/// Wire byte length of one Merkle log entry (`72`).
-local WIRE_ENTRY_BYTES = 72;
-
-/// Entry byte offset of `step_hash` (`8 + 32 = 40`).
-local ENTRY_STEP_HASH_OFF = 40;
-
-/// Header byte offsets: `genesis_hash` (`16`), `chain_tip` (`48`), `merkle_root` (`80`).
-local HDR_GENESIS_OFF = 16;
-
-/// Header byte offset of `chain_tip` (`48`).
-local HDR_TIP_OFF = 48;
-
-/// Header byte offset of `merkle_root` (`80`).
-local HDR_ROOT_OFF = 80;
+/// Grouped integer constants for `replay_merkle`.
+local REPLAY_TAG = {
+  #digestBytes -> 32,
+  #u64Bytes -> 8,
+  #bitsPerByte -> 8,
+  #evTagFileRead -> 2,
+  #evTagClockNow -> 3,
+  #evTagStdoutWrite -> 4,
+  #evTagStderrWrite -> 5,
+  #evTagFileWrite -> 6,
+  #evTagCapCheck -> 10,
+  #errPrevMismatch -> 2,
+  #errStepMismatch -> 3,
+  #wireHeaderBytes -> 112,
+  #wireEntryBytes -> 72,
+  #entryStepHashOff -> 40,
+  #hdrGenesisOff -> 16,
+  #hdrTipOff -> 48,
+  #hdrRootOff -> 80,
+};
 
 /// Hashes [msg] with unkeyed BLAKE3 or 32-byte keyed BLAKE3 when `key.len == DIGEST_BYTES`.
-local b3_hash_opt_key(msg: [int], key: [int]) -> [int] = if key.len == DIGEST_BYTES {
+local b3_hash_opt_key(msg: [int], key: [int]) -> [int] = if key.len == REPLAY_TAG[#digestBytes] {
   blake3_new_keyed(key).update(msg).finalize
 } else { blake3_new().update(msg).finalize };
 
 /// Appends length-prefixed (`u64` LE) byte slice [data] onto [out] (`port_mock/wire.rs::push_bytes`).
 local push_len_bytes(out: [int], data: [int]) -> [int] = append_bs(
-  push_le_bytes(out, data.len, U64_BYTES),
+  push_le_bytes(out, data.len, REPLAY_TAG[#u64Bytes]),
   data,
 );
 
@@ -173,20 +142,26 @@ local push_opt_len_bytes(out: [int], present: bool, data: [int]) -> [int] = if p
 local encode_event_canonical(ev: ReplayEvent) -> [int] = match ev {
   #stdinRead(has_line, line) -> push_opt_len_bytes([1], has_line, str_to_utf8_bytes(line)),
   #fileRead(path, has_c, content) -> push_opt_len_bytes(
-    push_len_bytes([EV_TAG_FILE_READ], str_to_utf8_bytes(path)),
+    push_len_bytes([REPLAY_TAG[#evTagFileRead]], str_to_utf8_bytes(path)),
     has_c,
     content,
   ),
   #clockNow(r) -> push_le_bytes(
-    push_le_bytes([EV_TAG_CLOCK_NOW], r.wall_ns, U64_BYTES),
+    push_le_bytes([REPLAY_TAG[#evTagClockNow]], r.wall_ns, REPLAY_TAG[#u64Bytes]),
     r.monotonic_ns,
-    U64_BYTES,
+    REPLAY_TAG[#u64Bytes],
   ),
-  #stdoutWrite(bs) -> push_len_bytes([EV_TAG_STDOUT_WRITE], bs),
-  #stderrWrite(bs) -> push_len_bytes([EV_TAG_STDERR_WRITE], bs),
-  #fileWrite(path, bs) -> push_len_bytes(push_len_bytes([EV_TAG_FILE_WRITE], str_to_utf8_bytes(path)), bs),
+  #stdoutWrite(bs) -> push_len_bytes([REPLAY_TAG[#evTagStdoutWrite]], bs),
+  #stderrWrite(bs) -> push_len_bytes([REPLAY_TAG[#evTagStderrWrite]], bs),
+  #fileWrite(path, bs) -> push_len_bytes(
+    push_len_bytes([REPLAY_TAG[#evTagFileWrite]], str_to_utf8_bytes(path)),
+    bs,
+  ),
   #permissionError(op, cap, target) -> push_len_bytes(
-    push_len_bytes(push_len_bytes([EV_TAG_CAP_CHECK], str_to_utf8_bytes(op)), str_to_utf8_bytes(cap)),
+    push_len_bytes(
+      push_len_bytes([REPLAY_TAG[#evTagCapCheck]], str_to_utf8_bytes(op)),
+      str_to_utf8_bytes(cap),
+    ),
     str_to_utf8_bytes(target),
   ),
 };
@@ -194,7 +169,7 @@ local encode_event_canonical(ev: ReplayEvent) -> [int] = match ev {
 /// Computes the domain-separated `ZEDRLOG3` genesis digest (`compute_replay_genesis`).
 compute_replay_genesis(has_mono: bool, mono_ns: int, key: [int]) -> [int] {
   dom = str_to_utf8_bytes("ZEDRLOG3:GENESIS:");
-  buf = if has_mono then push_le_bytes(dom.push(1), mono_ns, U64_BYTES) else dom.push(0);
+  buf = if has_mono then push_le_bytes(dom.push(1), mono_ns, REPLAY_TAG[#u64Bytes]) else dom.push(0);
   b3_hash_opt_key(buf, key)
 }
 
@@ -202,7 +177,7 @@ compute_replay_genesis(has_mono: bool, mono_ns: int, key: [int]) -> [int] {
 local compute_step_digest(prev_hash: [int], seq: int, ev: ReplayEvent, key: [int]) -> [int] {
   frame = encode_event_canonical(ev);
   b0 = append_bs(str_to_utf8_bytes("ZEDRLOG3:CHAIN:"), prev_hash);
-  b1 = push_le_bytes(push_le_bytes(b0, seq, U64_BYTES), frame.len, U64_BYTES);
+  b1 = push_le_bytes(push_le_bytes(b0, seq, REPLAY_TAG[#u64Bytes]), frame.len, REPLAY_TAG[#u64Bytes]);
   b3_hash_opt_key(append_bs(b1, frame), key)
 }
 
@@ -282,12 +257,12 @@ replay_merkle_verify(log: ReplayLog, chain: ReplayMerkleChain, key: [int]) -> bo
         err_kind' = 1;
         err_idx' = i;
       } else if !bytes_eq(ent.prev_hash, prev) {
-        err_kind' = ERR_PREV_MISMATCH;
+        err_kind' = REPLAY_TAG[#errPrevMismatch];
         err_idx' = i;
       } else {
         step = compute_step_digest(prev, i, ev, key);
         if !bytes_eq(step, ent.step_hash) {
-          err_kind' = ERR_STEP_MISMATCH;
+          err_kind' = REPLAY_TAG[#errStepMismatch];
           err_idx' = i;
         } else {
           prev' = step;
@@ -295,9 +270,9 @@ replay_merkle_verify(log: ReplayLog, chain: ReplayMerkleChain, key: [int]) -> bo
         };
       };
     };
-    if st.err_kind == 1 { #sequenceMismatch(st.err_idx) } else if st.err_kind == ERR_PREV_MISMATCH {
-      #chainLinkBreak(st.err_idx)
-    } else if st.err_kind == ERR_STEP_MISMATCH { #stepHashMismatch(st.err_idx) } else if !bytes_eq(
+    if st.err_kind == 1 { #sequenceMismatch(st.err_idx) } else if st.err_kind
+      == REPLAY_TAG[#errPrevMismatch] { #chainLinkBreak(st.err_idx) } else if st.err_kind
+      == REPLAY_TAG[#errStepMismatch] { #stepHashMismatch(st.err_idx) } else if !bytes_eq(
       st.prev,
       chain.chain_tip,
     ) { #chainTipMismatch } else if !bytes_eq(compute_replay_merkle_root(st.leaves, key), chain.merkle_root) {
@@ -309,52 +284,51 @@ replay_merkle_verify(log: ReplayLog, chain: ReplayMerkleChain, key: [int]) -> bo
 /// Reads an unsigned little-endian `u64` from [bs] at [off].
 local read_u64_le(bs: [int], off: int) -> int = loop i {
   initial .acc = 0;
-  while i < U64_BYTES;
-  acc' = bitOr(acc, shl(bs[off + i] else #outOfBounds -> 0, i * BITS_PER_BYTE));
+  while i < REPLAY_TAG[#u64Bytes];
+  acc' = bitOr(acc, shl(bs[off + i] else #outOfBounds -> 0, i * REPLAY_TAG[#bitsPerByte]));
 }.acc;
 
 /// Serializes [chain] into its deterministic lossless binary wire bundle (`ReplayMerkleChain::encode`).
 replay_merkle_encode(chain: ReplayMerkleChain) -> [int] {
-  h0 = push_le_bytes(chain.magic, chain.event_count, U64_BYTES);
+  h0 = push_le_bytes(chain.magic, chain.event_count, REPLAY_TAG[#u64Bytes]);
   h1 = append_bs(append_bs(append_bs(h0, chain.genesis_hash), chain.chain_tip), chain.merkle_root);
   loop i {
     initial .out = h1;
     while i < chain.entries.len;
     e = chain.entries[i] else #outOfBounds -> ReplayMerkleEntry(seq: 0, prev_hash: [], step_hash: []);
-    out' = append_bs(append_bs(push_le_bytes(out, e.seq, U64_BYTES), e.prev_hash), e.step_hash);
+    out' = append_bs(append_bs(push_le_bytes(out, e.seq, REPLAY_TAG[#u64Bytes]), e.prev_hash), e.step_hash);
   }.out
 }
 
 /// Decodes a binary `ZEDRLOG3` Merkle chain with strict length and magic checks
 /// (`ReplayMerkleChain::decode`).
-replay_merkle_decode(bs: [int]) -> ReplayMerkleChain | ReplayMerkleError = if bs.len < WIRE_HEADER_BYTES {
-  #wireCorrupt(bs.len)
-} else {
-  magic = bs.slice(0, U64_BYTES);
+replay_merkle_decode(bs: [int]) -> ReplayMerkleChain | ReplayMerkleError = if bs.len
+  < REPLAY_TAG[#wireHeaderBytes] { #wireCorrupt(bs.len) } else {
+  magic = bs.slice(0, REPLAY_TAG[#u64Bytes]);
   if !bytes_eq(magic, replay_merkle_magic_v3()) { #invalidMagic } else {
-    cnt = read_u64_le(bs, U64_BYTES);
-    rem = bs.len - WIRE_HEADER_BYTES;
-    if cnt < 0 || cnt > rem div WIRE_ENTRY_BYTES || cnt * WIRE_ENTRY_BYTES != rem {
-      #wireCorrupt(WIRE_HEADER_BYTES)
+    cnt = read_u64_le(bs, REPLAY_TAG[#u64Bytes]);
+    rem = bs.len - REPLAY_TAG[#wireHeaderBytes];
+    if cnt < 0 || cnt > rem div REPLAY_TAG[#wireEntryBytes] || cnt * REPLAY_TAG[#wireEntryBytes] != rem {
+      #wireCorrupt(REPLAY_TAG[#wireHeaderBytes])
     } else {
       entries = loop i {
         initial .out: [ReplayMerkleEntry] = [];
         while i < cnt;
-        p = WIRE_HEADER_BYTES + i * WIRE_ENTRY_BYTES;
+        p = REPLAY_TAG[#wireHeaderBytes] + i * REPLAY_TAG[#wireEntryBytes];
         out' = out.push(
           ReplayMerkleEntry(
             seq: read_u64_le(bs, p),
-            prev_hash: bs.slice(p + U64_BYTES, p + ENTRY_STEP_HASH_OFF),
-            step_hash: bs.slice(p + ENTRY_STEP_HASH_OFF, p + WIRE_ENTRY_BYTES),
+            prev_hash: bs.slice(p + REPLAY_TAG[#u64Bytes], p + REPLAY_TAG[#entryStepHashOff]),
+            step_hash: bs.slice(p + REPLAY_TAG[#entryStepHashOff], p + REPLAY_TAG[#wireEntryBytes]),
           ),
         );
       }.out;
       ReplayMerkleChain(
         magic:,
         event_count: cnt,
-        genesis_hash: bs.slice(HDR_GENESIS_OFF, HDR_TIP_OFF),
-        chain_tip: bs.slice(HDR_TIP_OFF, HDR_ROOT_OFF),
-        merkle_root: bs.slice(HDR_ROOT_OFF, WIRE_HEADER_BYTES),
+        genesis_hash: bs.slice(REPLAY_TAG[#hdrGenesisOff], REPLAY_TAG[#hdrTipOff]),
+        chain_tip: bs.slice(REPLAY_TAG[#hdrTipOff], REPLAY_TAG[#hdrRootOff]),
+        merkle_root: bs.slice(REPLAY_TAG[#hdrRootOff], REPLAY_TAG[#wireHeaderBytes]),
         entries:,
       )
     }

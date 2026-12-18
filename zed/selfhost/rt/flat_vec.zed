@@ -41,14 +41,8 @@ flat_kind_i64() -> int = 0;
 /// Kind code `1`.
 flat_kind_f64() -> int = 1;
 
-/// IEEE-754 binary64 exponent bit shift (`52`).
-local F64_EXP_SHIFT = 52;
-
-/// IEEE-754 binary64 11-bit exponent field mask (`0x7FF`).
-local F64_EXP_MASK = 2047;
-
-/// IEEE-754 binary64 52-bit significand mask (`(1 << 52) - 1`).
-local F64_FRAC_MASK = 4503599627370495;
+/// Grouped integer constants for `flat_vec`.
+local F64_MASK = { #expShift -> 52, #expMask -> 2047, #fracMask -> 4503599627370495 };
 
 /// Canonicalizes raw IEEE-754 binary64 [bits], collapsing any NaN payload to [canon_nan_bits].
 ///
@@ -59,9 +53,9 @@ local F64_FRAC_MASK = 4503599627370495;
 /// Canonicalized unsigned 64-bit IEEE-754 payload bits.
 canon_f64_bits(bits: int) -> int {
   u = mask_u64(bits);
-  exp = bitAnd(shr(u, F64_EXP_SHIFT), F64_EXP_MASK);
-  frac = bitAnd(u, F64_FRAC_MASK);
-  if exp == F64_EXP_MASK && frac != 0 then canon_nan_bits() else u
+  exp = bitAnd(shr(u, F64_MASK[#expShift]), F64_MASK[#expMask]);
+  frac = bitAnd(u, F64_MASK[#fracMask]);
+  if exp == F64_MASK[#expMask] && frac != 0 then canon_nan_bits() else u
 }
 
 /// Maps a flat element kind code (`0` or `1`) to its `ObjTag` (`20` or `21`).

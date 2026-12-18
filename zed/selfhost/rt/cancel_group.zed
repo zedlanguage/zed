@@ -113,6 +113,26 @@ cancel_group_cancel(g: CancelGroup) -> CancelGroup {
   trigger_all_hooks(g with { root_cancelled = true, lane_cancelled = all_true })
 }
 
+/// Cancels a single lane [lane] in [g] without cancelling the root group (`CancelGroup::cancel_lane`).
+///
+/// ## Params
+/// - [g]: Owned [CancelGroup].
+/// - [lane]: 0-based lane index to cancel.
+///
+/// ## Returns
+/// Updated [CancelGroup] with `lane_cancelled[lane] = true` if in bounds.
+cancel_group_cancel_lane(g: CancelGroup, lane: int) -> CancelGroup {
+  if lane < 0 || lane >= g.lane_cancelled.len { g } else {
+    next_lanes = loop i {
+      initial .out: [bool] = [];
+      while i < g.lane_cancelled.len;
+      cur = g.lane_cancelled[i] else #outOfBounds -> false;
+      out' = out.push(if i == lane then true else cur);
+    }.out;
+    g with { lane_cancelled = next_lanes }
+  }
+}
+
 /// Registers a strictly-once `on_interrupt` hook carrying [tag] (`CancelGroup::on_interrupt`).
 ///
 /// If [g] is already cancelled, the hook executes immediately once and returns hook ID `0`.

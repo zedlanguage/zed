@@ -18,35 +18,31 @@ import rt.port_cap.{PortCaps, port_caps_deny_all};
 import rt.word.{Word, word_atom};
 import rt.word_atoms.{atom_alloc_failed, atom_stack_overflow, u32_max};
 
-/// Default maximum call-frame nesting depth (`4096`).
-local DEFAULT_STACK_LIMIT_VAL = 4096;
-
-/// Exact `#[repr(C)]` byte offset of `StackGuard::depth` (`0`).
-local STACK_DEPTH_OFF_VAL = 0;
-
-/// Exact `#[repr(C)]` byte offset of `StackGuard::fast_limit` (`4`).
-local STACK_FAST_LIMIT_OFF_VAL = 4;
-
-/// Exact `#[repr(C)]` byte offset of `StackGuard::peak` (`12`).
-local STACK_PEAK_OFF_VAL = 12;
-
-/// Built-in atom ID for `#timeout` (`10`) when wall-clock or step limit is exceeded.
-local ATOM_LIMIT_TIMEOUT = 10;
-
-/// Built-in atom ID for `#fuelExhausted` / step limit (`19`).
-local ATOM_STEP_LIMIT = 19;
+/// Grouped integer constants for `stack_guard`.
+local STACK_GUARD_CFG = {
+  #defaultStackLimitVal -> 4096,
+  #stackDepthOffVal -> 0,
+  #stackFastLimitOffVal -> 4,
+  #stackPeakOffVal -> 12,
+  #atomLimitTimeout -> 10,
+  #atomStepLimit -> 19,
+  #testWallLimit -> 500,
+  #testClkStart -> 1000,
+  #testClkMid -> 1350,
+  #testClkAfter -> 200,
+};
 
 /// Returns the default maximum call-frame nesting depth before returning `#stackOverflow` (`4096`).
-default_stack_limit() -> int = DEFAULT_STACK_LIMIT_VAL;
+default_stack_limit() -> int = STACK_GUARD_CFG[#defaultStackLimitVal];
 
 /// Byte offset of `StackGuard::depth` (`u32`) inside `RtContext`.
-stack_depth_off() -> int = STACK_DEPTH_OFF_VAL;
+stack_depth_off() -> int = STACK_GUARD_CFG[#stackDepthOffVal];
 
 /// Byte offset of `StackGuard::fast_limit` (`u32`) inside `RtContext`.
-stack_fast_limit_off() -> int = STACK_FAST_LIMIT_OFF_VAL;
+stack_fast_limit_off() -> int = STACK_GUARD_CFG[#stackFastLimitOffVal];
 
 /// Byte offset of `StackGuard::peak` (`u32`) inside `RtContext`.
-stack_peak_off() -> int = STACK_PEAK_OFF_VAL;
+stack_peak_off() -> int = STACK_GUARD_CFG[#stackPeakOffVal];
 
 /// Explicit recursion depth guard returning `#stackOverflow` instead of crashing.
 ///
@@ -261,8 +257,8 @@ rt_context_check_limits(ctx: RtContext, delta_steps: int, fallback_elapsed_ns: i
     #none -> false,
   };
   stack_hit = match ctx1.limits.limits.max_stack_depth { #some(m) -> ctx1.stack.depth > m, #none -> false };
-  if step_hit { (ctx1, #err(word_atom(ATOM_STEP_LIMIT))) } else if wall_hit {
-    (ctx1, #err(word_atom(ATOM_LIMIT_TIMEOUT)))
+  if step_hit { (ctx1, #err(word_atom(STACK_GUARD_CFG[#atomStepLimit]))) } else if wall_hit {
+    (ctx1, #err(word_atom(STACK_GUARD_CFG[#atomLimitTimeout])))
   } else if heap_hit { (ctx1, #err(word_atom(atom_alloc_failed()))) } else if stack_hit {
     (ctx1, #err(word_atom(atom_stack_overflow())))
   } else { (ctx1, #ok) }
@@ -324,18 +320,6 @@ rt_context_heap_live_objects(ctx: RtContext) -> int | PmuError = if !rt_context_
   #pmuUnavailable
 } else { heap_live_objects(ctx.heap) };
 
-/// Sample wall-clock limit for self-test (`500`).
-local TEST_WALL_LIMIT = 500;
-
-/// Sample port-host start clock (`1000`).
-local TEST_CLK_START = 1000;
-
-/// Sample port-host advanced clock (`1350`).
-local TEST_CLK_MID = 1350;
-
-/// Sample fallback elapsed time after detaching ports (`200`).
-local TEST_CLK_AFTER = 200;
-
 /// Verifies `StackGuard` frame nesting, fast-limit suppression, cancel token, clock reanchoring, and PMU
 /// gate.
 local stack_guard_self_test() -> bool {
@@ -354,18 +338,21 @@ local stack_guard_self_test() -> bool {
   (_g2, ov_w) = stack_guard_enter(g_over);
   over_ok = ov_w.payload == atom_stack_overflow();
   ctx0 = rt_context_with_main_limits(
-    rt_main_limits_unbounded() with { max_wall_ns = #some(TEST_WALL_LIMIT) },
+    rt_main_limits_unbounded() with { max_wall_ns = #some(STACK_GUARD_CFG[#testWallLimit]) },
   );
   cg0 = cancel_group_new(1);
   (ctx1, _prev_tok) = rt_context_set_cancel_token(ctx0, #some(cancel_group_cancel(cg0)));
   cancel_ok = rt_context_is_cancelled(ctx1) && ctx1.stack.fast_limit == 0;
   pmu_denied = match rt_context_pmu_open(ctx1) { #pmuUnavailable -> true, _ -> false };
   pmu_caps = port_caps_deny_all() with { pmu = true };
-  ctx2 = rt_context_set_ports(ctx1, RtPortState(caps: pmu_caps, monotonic_ns: TEST_CLK_START));
-  ctx3 = ctx2 with { ports = #some(RtPortState(caps: pmu_caps, monotonic_ns: TEST_CLK_MID)) };
+  ctx2 = rt_context_set_ports(
+    ctx1,
+    RtPortState(caps: pmu_caps, monotonic_ns: STACK_GUARD_CFG[#testClkStart]),
+  );
+  ctx3 = ctx2 with { ports = #some(RtPortState(caps: pmu_caps, monotonic_ns: STACK_GUARD_CFG[#testClkMid])) };
   (ctx4, _old_p) = rt_context_take_ports(ctx3);
-  (_ctx5, wall_res) = rt_context_check_limits(ctx4, 0, TEST_CLK_AFTER);
-  wall_ok = match wall_res { #err(w) -> w.payload == ATOM_LIMIT_TIMEOUT, _ -> false };
+  (_ctx5, wall_res) = rt_context_check_limits(ctx4, 0, STACK_GUARD_CFG[#testClkAfter]);
+  wall_ok = match wall_res { #err(w) -> w.payload == STACK_GUARD_CFG[#atomLimitTimeout], _ -> false };
   pmu_ok = match rt_context_heap_live_objects(ctx2) { 0 -> true, _ -> false };
   frame_ok && over_ok && cancel_ok && pmu_denied && wall_ok && pmu_ok
 } test { stack_guard_self_test() -> true }

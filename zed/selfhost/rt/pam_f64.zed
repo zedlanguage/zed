@@ -5,38 +5,20 @@ import rt.word.{Word, word_as_f64_bits, word_int};
 import rt.word_atoms.{canon_nan_bits, mask_u64, tag_f64};
 import rt.word_f64.{f64_to_bits};
 
-/// Number of 64-bit unsigned limbs in [ExactF64Acc] (`34` limbs = `2176` bits).
-local ACC_LIMBS = 34;
-
-/// Bit width of each unsigned limb (`64`).
-local LIMB_BITS = 64;
-
-/// Top bit shift inside a 64-bit IEEE-754 word or limb (`63`).
-local SIGN_BIT_SHIFT = 63;
-
-/// Exponent field bit shift in IEEE-754 `f64` (`52`).
-local EXP_BIT_SHIFT = 52;
-
-/// Biased exponent mask and infinity/NaN exponent sentinel (`2047`).
-local EXP_MASK = 2047;
-
-/// Implicit leading significand bit position (`52`).
-local FRAC_BITS = 52;
-
-/// Carry-out threshold shift after rounding a 53-bit significand (`53`).
-local SIG_CARRY_SHIFT = 53;
-
-/// Unsigned 64-bit bit pattern for `+Inf` (`0x7ff0_0000_0000_0000`).
-local POS_INF_BITS = 9218868437227405312;
-
-/// Unsigned 64-bit bit pattern for `-Inf` (`0xfff0_0000_0000_0000`).
-local NEG_INF_BITS = 18442240474082181120;
-
-/// Unsigned 64-bit bit pattern for `-0.0` (`0x8000_0000_0000_0000`).
-local NEG_ZERO_BITS = 9223372036854775808;
-
-/// Unsigned 64-bit bit pattern for `+0.0` (`0`).
-local POS_ZERO_BITS = 0;
+/// Grouped integer constants for `pam_f64`.
+local PAM_F64_CFG = {
+  #accLimbs -> 34,
+  #limbBits -> 64,
+  #signBitShift -> 63,
+  #expBitShift -> 52,
+  #expMask -> 2047,
+  #fracBits -> 52,
+  #sigCarryShift -> 53,
+  #posInfBits -> 9218868437227405312,
+  #negInfBits -> 18442240474082181120,
+  #negZeroBits -> 9223372036854775808,
+  #posZeroBits -> 0,
+};
 
 /// Error returned when a runtime `Word` does not match the numeric scalar type required by a checked PAM
 /// summation monoid.
@@ -70,36 +52,36 @@ struct ExactF64Acc { limbs: [int], kind: AccKind, has_pos_zero: bool }
 /// Allocates a zero-initialized 34-limb buffer (`[0; 34]`).
 local zero_limbs() -> [int] = loop i {
   initial .out: [int] = [];
-  while i < ACC_LIMBS;
+  while i < PAM_F64_CFG[#accLimbs];
   out' = out.push(0);
 }.out;
 
 /// Returns `2^64` (`1 << 64`) for unsigned 64-bit borrow arithmetic.
-local limb_radix() -> int = shl(1, LIMB_BITS);
+local limb_radix() -> int = shl(1, PAM_F64_CFG[#limbBits]);
 
 /// Returns the 52-bit IEEE-754 fraction mask (`(1 << 52) - 1`).
-local frac_mask() -> int = shl(1, FRAC_BITS) - 1;
+local frac_mask() -> int = shl(1, PAM_F64_CFG[#fracBits]) - 1;
 
 /// Exact IEEE additive identity (`-0.0`).
 exact_f64_acc_identity() -> ExactF64Acc = ExactF64Acc(limbs: zero_limbs(), kind: #empty, has_pos_zero: false);
 
 /// Adds or subtracts `mant * 2^shift` into the 34-limb little-endian two's-complement accumulator [limbs].
 local add_shifted_mantissa(limbs: [int], mant: int, shift: int, neg: bool) -> [int] {
-  word = shift div LIMB_BITS;
-  bit = shift mod LIMB_BITS;
+  word = shift div PAM_F64_CFG[#limbBits];
+  bit = shift mod PAM_F64_CFG[#limbBits];
   lo = mask_u64(shl(mant, bit));
-  hi = if bit == 0 then 0 else shr(mant, LIMB_BITS - bit);
+  hi = if bit == 0 then 0 else shr(mant, PAM_F64_CFG[#limbBits] - bit);
   if !neg {
     loop {
       initial .arr = limbs;
       initial idx = word;
       initial carry = lo;
-      while idx < ACC_LIMBS && (carry != 0 || idx <= word + 1);
+      while idx < PAM_F64_CFG[#accLimbs] && (carry != 0 || idx <= word + 1);
       addend = if idx == word + 1 then hi else 0;
       cur = arr[idx] else #outOfBounds -> 0;
       sum = cur + carry + addend;
       arr' = arr.set(idx, mask_u64(sum)) else #outOfBounds -> arr;
-      carry' = shr(sum, LIMB_BITS);
+      carry' = shr(sum, PAM_F64_CFG[#limbBits]);
       idx' = idx + 1;
     }.arr
   } else {
@@ -108,7 +90,7 @@ local add_shifted_mantissa(limbs: [int], mant: int, shift: int, neg: bool) -> [i
       initial .arr = limbs;
       initial idx = word;
       initial borrow = lo;
-      while idx < ACC_LIMBS && (borrow != 0 || idx <= word + 1);
+      while idx < PAM_F64_CFG[#accLimbs] && (borrow != 0 || idx <= word + 1);
       sub = borrow + (if idx == word + 1 then hi else 0);
       cur = arr[idx] else #outOfBounds -> 0;
       if cur >= sub {
@@ -126,17 +108,17 @@ local add_shifted_mantissa(limbs: [int], mant: int, shift: int, neg: bool) -> [i
 /// Constructs an [ExactF64Acc] from a raw unsigned 64-bit IEEE-754 bit pattern [raw_bits].
 exact_f64_acc_from_bits(raw_bits: int) -> ExactF64Acc {
   bits = mask_u64(raw_bits);
-  neg = shr(bits, SIGN_BIT_SHIFT) != 0;
-  exp_bits = bitAnd(shr(bits, EXP_BIT_SHIFT), EXP_MASK);
+  neg = shr(bits, PAM_F64_CFG[#signBitShift]) != 0;
+  exp_bits = bitAnd(shr(bits, PAM_F64_CFG[#expBitShift]), PAM_F64_CFG[#expMask]);
   frac = bitAnd(bits, frac_mask());
-  if exp_bits == EXP_MASK {
+  if exp_bits == PAM_F64_CFG[#expMask] {
     if frac != 0 { ExactF64Acc(limbs: zero_limbs(), kind: #nan, has_pos_zero: false) } else if neg {
       ExactF64Acc(limbs: zero_limbs(), kind: #negInf, has_pos_zero: false)
     } else { ExactF64Acc(limbs: zero_limbs(), kind: #posInf, has_pos_zero: false) }
   } else if exp_bits == 0 && frac == 0 {
     ExactF64Acc(limbs: zero_limbs(), kind: #finite, has_pos_zero: !neg)
   } else {
-    mant = if exp_bits == 0 then frac else bitOr(shl(1, FRAC_BITS), frac);
+    mant = if exp_bits == 0 then frac else bitOr(shl(1, PAM_F64_CFG[#fracBits]), frac);
     shift = if exp_bits == 0 then 0 else exp_bits - 1;
     ExactF64Acc(
       limbs: add_shifted_mantissa(zero_limbs(), mant, shift, neg),
@@ -172,12 +154,12 @@ exact_f64_acc_combine(a: ExactF64Acc, b: ExactF64Acc) -> ExactF64Acc = match a.k
       out = loop i {
         initial .arr: [int] = [];
         initial carry = 0;
-        while i < ACC_LIMBS;
+        while i < PAM_F64_CFG[#accLimbs];
         la = a.limbs[i] else #outOfBounds -> 0;
         lb = b.limbs[i] else #outOfBounds -> 0;
         sum = la + lb + carry;
         arr' = arr.push(mask_u64(sum));
-        carry' = shr(sum, LIMB_BITS);
+        carry' = shr(sum, PAM_F64_CFG[#limbBits]);
       }.arr;
       ExactF64Acc(limbs: out, kind: #finite, has_pos_zero: a.has_pos_zero || b.has_pos_zero)
     },
@@ -187,7 +169,7 @@ exact_f64_acc_combine(a: ExactF64Acc, b: ExactF64Acc) -> ExactF64Acc = match a.k
 /// Returns the 0-based index of the highest set bit in positive 64-bit unsigned integer [v].
 local msb_u64(v: int) -> int = loop {
   initial .lo = 0;
-  initial hi = LIMB_BITS;
+  initial hi = PAM_F64_CFG[#limbBits];
   while lo + 1 < hi;
   mid = lo + shr(hi - lo, 1);
   sh = if mid >= 0 then mid else 0;
@@ -203,8 +185,8 @@ local limb_at(xs: [int], idx: int) -> int = xs[idx] else #outOfBounds -> 0;
 
 /// Returns `true` iff any bit strictly below [bit_idx] is non-zero in unsigned magnitude [mag].
 local any_bit_below(mag: [int], bit_idx: int) -> bool {
-  w = bit_idx div LIMB_BITS;
-  b = bit_idx mod LIMB_BITS;
+  w = bit_idx div PAM_F64_CFG[#limbBits];
+  b = bit_idx mod PAM_F64_CFG[#limbBits];
   in_word = if b > 0 { bitAnd(limb_at(mag, w), shl(1, b) - 1) != 0 } else { false };
   if in_word { true } else {
     loop i {
@@ -223,22 +205,22 @@ local negate_limbs(limbs: [int]) -> [int] {
   loop i {
     initial .out: [int] = [];
     initial carry = 1;
-    while i < ACC_LIMBS;
+    while i < PAM_F64_CFG[#accLimbs];
     cur = limbs[i] else #outOfBounds -> 0;
     inv = bitXor(cur, u64_all);
     sum = inv + carry;
     out' = out.push(mask_u64(sum));
-    carry' = shr(sum, LIMB_BITS);
+    carry' = shr(sum, PAM_F64_CFG[#limbBits]);
   }.out
 }
 
 /// Rounds a finite 34-limb two's-complement accumulator to exact nearest-even IEEE-754 `f64` bits.
 local round_limbs_to_f64_bits(limbs: [int], has_pos_zero: bool) -> int {
-  top_raw = limbs[ACC_LIMBS - 1] else #outOfBounds -> 0;
-  is_neg = shr(top_raw, SIGN_BIT_SHIFT) != 0;
+  top_raw = limbs[PAM_F64_CFG[#accLimbs] - 1] else #outOfBounds -> 0;
+  is_neg = shr(top_raw, PAM_F64_CFG[#signBitShift]) != 0;
   mag = if is_neg then negate_limbs(limbs) else limbs;
   top = loop {
-    initial .idx = ACC_LIMBS - 1;
+    initial .idx = PAM_F64_CFG[#accLimbs] - 1;
     initial .found = false;
     while idx >= 0 && !found;
     if (mag[idx] else #outOfBounds -> 0) != 0 {
@@ -247,35 +229,35 @@ local round_limbs_to_f64_bits(limbs: [int], has_pos_zero: bool) -> int {
       idx' = idx - 1;
     };
   };
-  zero_bits = if has_pos_zero then POS_ZERO_BITS else NEG_ZERO_BITS;
+  zero_bits = if has_pos_zero then PAM_F64_CFG[#posZeroBits] else PAM_F64_CFG[#negZeroBits];
   if !top.found { zero_bits } else {
-    sign_bit = if is_neg then NEG_ZERO_BITS else POS_ZERO_BITS;
+    sign_bit = if is_neg then PAM_F64_CFG[#negZeroBits] else PAM_F64_CFG[#posZeroBits];
     top_val = mag[top.idx] else #outOfBounds -> 0;
-    msb = top.idx * LIMB_BITS + msb_u64(top_val);
-    if msb < FRAC_BITS { bitOr(sign_bit, limb_at(mag, 0)) } else {
-      lsb = msb - FRAC_BITS;
-      w = lsb div LIMB_BITS;
-      b = lsb mod LIMB_BITS;
+    msb = top.idx * PAM_F64_CFG[#limbBits] + msb_u64(top_val);
+    if msb < PAM_F64_CFG[#fracBits] { bitOr(sign_bit, limb_at(mag, 0)) } else {
+      lsb = msb - PAM_F64_CFG[#fracBits];
+      w = lsb div PAM_F64_CFG[#limbBits];
+      b = lsb mod PAM_F64_CFG[#limbBits];
       cur_w = mag[w] else #outOfBounds -> 0;
       raw_sig = if b == 0 { cur_w } else {
-        nxt = if w + 1 < ACC_LIMBS { limb_at(mag, w + 1) } else { 0 };
-        mask_u64(bitOr(shr(cur_w, b), shl(nxt, LIMB_BITS - b)))
+        nxt = if w + 1 < PAM_F64_CFG[#accLimbs] { limb_at(mag, w + 1) } else { 0 };
+        mask_u64(bitOr(shr(cur_w, b), shl(nxt, PAM_F64_CFG[#limbBits] - b)))
       };
-      sig0 = bitAnd(raw_sig, shl(1, SIG_CARRY_SHIFT) - 1);
+      sig0 = bitAnd(raw_sig, shl(1, PAM_F64_CFG[#sigCarryShift]) - 1);
       exp0 = lsb + 1;
       (sig1, exp1) = if lsb > 0 {
         r_idx = lsb - 1;
-        r_word = mag[r_idx div LIMB_BITS] else #outOfBounds -> 0;
-        round_bit = bitAnd(shr(r_word, r_idx mod LIMB_BITS), 1) != 0;
+        r_word = mag[r_idx div PAM_F64_CFG[#limbBits]] else #outOfBounds -> 0;
+        round_bit = bitAnd(shr(r_word, r_idx mod PAM_F64_CFG[#limbBits]), 1) != 0;
         sticky = any_bit_below(mag, r_idx);
         if round_bit && (sticky || bitAnd(sig0, 1) != 0) {
           s_inc = sig0 + 1;
-          if s_inc == shl(1, SIG_CARRY_SHIFT) then (shr(s_inc, 1), exp0 + 1) else (s_inc, exp0)
+          if s_inc == shl(1, PAM_F64_CFG[#sigCarryShift]) then (shr(s_inc, 1), exp0 + 1) else (s_inc, exp0)
         } else { (sig0, exp0) }
       } else { (sig0, exp0) };
-      inf_bits = if is_neg then NEG_INF_BITS else POS_INF_BITS;
-      if exp1 >= EXP_MASK { inf_bits } else {
-        bitOr(sign_bit, bitOr(shl(exp1, EXP_BIT_SHIFT), bitAnd(sig1, frac_mask())))
+      inf_bits = if is_neg then PAM_F64_CFG[#negInfBits] else PAM_F64_CFG[#posInfBits];
+      if exp1 >= PAM_F64_CFG[#expMask] { inf_bits } else {
+        bitOr(sign_bit, bitOr(shl(exp1, PAM_F64_CFG[#expBitShift]), bitAnd(sig1, frac_mask())))
       }
     }
   }
@@ -283,9 +265,9 @@ local round_limbs_to_f64_bits(limbs: [int], has_pos_zero: bool) -> int {
 
 /// Rounds [acc] to its exact nearest-even IEEE-754 `f64` 64-bit pattern.
 exact_f64_acc_to_bits(acc: ExactF64Acc) -> int = match acc.kind {
-  #empty -> NEG_ZERO_BITS,
-  #posInf -> POS_INF_BITS,
-  #negInf -> NEG_INF_BITS,
+  #empty -> PAM_F64_CFG[#negZeroBits],
+  #posInf -> PAM_F64_CFG[#posInfBits],
+  #negInf -> PAM_F64_CFG[#negInfBits],
   #nan -> canon_nan_bits(),
   #finite -> round_limbs_to_f64_bits(acc.limbs, acc.has_pos_zero),
 };
@@ -329,7 +311,7 @@ checked_exact_f64_sum_combine(
 /// Self-test verifying exact cancellation, subnormals, ties-to-even, signed zeros, infinities, and errors.
 local pam_f64_self_test() -> bool {
   id_acc = exact_f64_acc_identity();
-  ok_id = exact_f64_acc_to_bits(id_acc) == NEG_ZERO_BITS;
+  ok_id = exact_f64_acc_to_bits(id_acc) == PAM_F64_CFG[#negZeroBits];
   big = exact_f64_acc_from_f64(1.0e100);
   one = exact_f64_acc_from_f64(1.0);
   neg_big = exact_f64_acc_from_f64(-1.0e100);
@@ -339,17 +321,20 @@ local pam_f64_self_test() -> bool {
   sub1 = exact_f64_acc_from_bits(1);
   sub2 = exact_f64_acc_combine(sub1, sub1);
   ok_sub = exact_f64_acc_to_bits(sub2) == 2;
-  neg_z = exact_f64_acc_from_bits(NEG_ZERO_BITS);
-  pos_z = exact_f64_acc_from_bits(POS_ZERO_BITS);
-  ok_zero = exact_f64_acc_to_bits(exact_f64_acc_combine(neg_z, neg_z)) == NEG_ZERO_BITS
-    && exact_f64_acc_to_bits(exact_f64_acc_combine(neg_z, pos_z)) == POS_ZERO_BITS
-    && exact_f64_acc_to_bits(exact_f64_acc_combine(one, exact_f64_acc_from_f64(-1.0))) == POS_ZERO_BITS;
-  pinf = exact_f64_acc_from_bits(POS_INF_BITS);
-  ninf = exact_f64_acc_from_bits(NEG_INF_BITS);
+  neg_z = exact_f64_acc_from_bits(PAM_F64_CFG[#negZeroBits]);
+  pos_z = exact_f64_acc_from_bits(PAM_F64_CFG[#posZeroBits]);
+  ok_zero = exact_f64_acc_to_bits(exact_f64_acc_combine(neg_z, neg_z)) == PAM_F64_CFG[#negZeroBits]
+    && exact_f64_acc_to_bits(exact_f64_acc_combine(neg_z, pos_z)) == PAM_F64_CFG[#posZeroBits]
+    && exact_f64_acc_to_bits(exact_f64_acc_combine(one, exact_f64_acc_from_f64(-1.0)))
+      == PAM_F64_CFG[#posZeroBits];
+  pinf = exact_f64_acc_from_bits(PAM_F64_CFG[#posInfBits]);
+  ninf = exact_f64_acc_from_bits(PAM_F64_CFG[#negInfBits]);
   ok_inf = exact_f64_acc_to_bits(exact_f64_acc_combine(pinf, ninf)) == canon_nan_bits()
-    && exact_f64_acc_to_bits(exact_f64_acc_combine(pinf, one)) == POS_INF_BITS
-    && exact_f64_acc_to_bits(exact_f64_acc_combine(ninf, one)) == NEG_INF_BITS;
-  half_ulp = exact_f64_acc_from_bits(f64_to_bits(1.0) - shl(FRAC_BITS + 1, EXP_BIT_SHIFT));
+    && exact_f64_acc_to_bits(exact_f64_acc_combine(pinf, one)) == PAM_F64_CFG[#posInfBits]
+    && exact_f64_acc_to_bits(exact_f64_acc_combine(ninf, one)) == PAM_F64_CFG[#negInfBits];
+  half_ulp = exact_f64_acc_from_bits(
+    f64_to_bits(1.0) - shl(PAM_F64_CFG[#fracBits] + 1, PAM_F64_CFG[#expBitShift]),
+  );
   tie_even = exact_f64_acc_combine(one, half_ulp);
   tie_up = exact_f64_acc_combine(tie_even, sub1);
   ok_round = exact_f64_acc_to_bits(tie_even) == f64_to_bits(1.0)

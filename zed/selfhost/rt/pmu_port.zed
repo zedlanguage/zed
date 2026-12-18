@@ -10,26 +10,16 @@ import rt.word_atoms.{atom_pmu_multiplexed, atom_pmu_unavailable, mask_u32};
 ///
 max_open_pmu_handles() -> int = 64;
 
-/// Packed handle bit-shift, generation cap, and fixed-point scaling ratios (x10).
-local PMU_GEN_SHIFT = 32;
-
-/// Constant `PMU_MAX_GEN` (2_147_483_647) for pmu max gen.
-local PMU_MAX_GEN = 2_147_483_647;
-
-/// Constant `PMU_SCALE_DEN` (10) for pmu scale den.
-local PMU_SCALE_DEN = 10;
-
-/// Constant `PMU_O1_NUM` (15) for pmu o1 num.
-local PMU_O1_NUM = 15;
-
-/// Constant `PMU_OLOGN_NUM` (20) for pmu ologn num.
-local PMU_OLOGN_NUM = 20;
-
-/// Constant `PMU_LINEAR_PREF_NUM` (90) for pmu linear pref num.
-local PMU_LINEAR_PREF_NUM = 90;
-
-/// Constant `PMU_LINEAR_HARD_NUM` (105) for pmu linear hard num.
-local PMU_LINEAR_HARD_NUM = 105;
+/// Grouped integer constants for `pmu_port`.
+local PMU_CFG = {
+  #genShift -> 32,
+  #maxGen -> 2_147_483_647,
+  #scaleDen -> 10,
+  #o1Num -> 15,
+  #olognNum -> 20,
+  #linearPrefNum -> 90,
+  #linearHardNum -> 105,
+};
 
 /// Failure atoms raised by the capability-gated PMU and heap telemetry port.
 ///
@@ -111,12 +101,12 @@ pmu_validate_sample(sample: PmuSample) -> int[0..] | #pmuMultiplexed = if sample
 
 /// Packs `(slot_idx, generation)` into a positive 64-bit PMU handle (`pmu_port.rs::pack_handle`).
 ///
-pack_pmu_handle(idx: int, generation: int) -> int = bitOr(shl(generation, PMU_GEN_SHIFT), idx + 1);
+pack_pmu_handle(idx: int, generation: int) -> int = bitOr(shl(generation, PMU_CFG[#genShift]), idx + 1);
 
 /// Unpacks a positive handle into `(slot_idx, generation)` or `#none` (`pmu_port.rs::unpack_handle`).
 ///
 unpack_pmu_handle(handle: int) -> (int, int) | #none = if handle <= 0 { #none } else {
-  generation = mask_u32(shr(handle, PMU_GEN_SHIFT));
+  generation = mask_u32(shr(handle, PMU_CFG[#genShift]));
   slot_num = mask_u32(handle);
   if generation == 0 || slot_num == 0 { #none } else { (slot_num - 1, generation) }
 };
@@ -261,7 +251,7 @@ pmu_registry_close(reg: PmuRegistry, handle: int) -> PmuRegistry | PmuError = ma
     if req_gen > slot.generation { #pmuUnavailable } else if req_gen < slot.generation || !slot.is_open {
       reg
     } else {
-      next_gen = if slot.generation < PMU_MAX_GEN then slot.generation + 1 else slot.generation;
+      next_gen = if slot.generation < PMU_CFG[#maxGen] then slot.generation + 1 else slot.generation;
       ns = slot with {
         generation = next_gen,
         is_open = false,
@@ -272,7 +262,7 @@ pmu_registry_close(reg: PmuRegistry, handle: int) -> PmuRegistry | PmuError = ma
       match reg {
         PmuRegistry(slots:, free_list:, open_handles:, deny_open:, steps:, step_head:) -> PmuRegistry(
           slots: pmu_set_slot(slots, idx, ns),
-          free_list: if slot.generation < PMU_MAX_GEN then free_list.push(idx) else free_list,
+          free_list: if slot.generation < PMU_CFG[#maxGen] then free_list.push(idx) else free_list,
           open_handles: if open_handles > 0 then open_handles - 1 else 0,
           deny_open:,
           steps:,
@@ -303,13 +293,15 @@ local check_bytes_policy(small_bytes: int[0..], large_bytes: int[0..], policy: B
   | #failBytesRegression = match policy {
   #expectZero -> if small_bytes != 0 || large_bytes != 0 then #failUnexpectedAlloc else #ok,
   #mustAllocate -> if small_bytes == 0 || large_bytes == 0 { #failZeroAlloc } else if large_bytes
-    * PMU_SCALE_DEN
-    >= small_bytes * PMU_LINEAR_HARD_NUM { #failBytesRegression } else if large_bytes * PMU_SCALE_DEN
-    > small_bytes * PMU_LINEAR_PREF_NUM { #abovePreferred } else { #ok },
+    * PMU_CFG[#scaleDen]
+    >= small_bytes * PMU_CFG[#linearHardNum] { #failBytesRegression } else if large_bytes * PMU_CFG[#scaleDen]
+    > small_bytes * PMU_CFG[#linearPrefNum] { #abovePreferred } else { #ok },
   #anyBytes -> if small_bytes == 0 && large_bytes == 0 { #ok } else if small_bytes == 0
-    || large_bytes * PMU_SCALE_DEN >= small_bytes * PMU_LINEAR_HARD_NUM {
+    || large_bytes * PMU_CFG[#scaleDen] >= small_bytes * PMU_CFG[#linearHardNum] {
     #failBytesRegression
-  } else if large_bytes * PMU_SCALE_DEN > small_bytes * PMU_LINEAR_PREF_NUM { #abovePreferred } else { #ok },
+  } else if large_bytes * PMU_CFG[#scaleDen] > small_bytes * PMU_CFG[#linearPrefNum] {
+    #abovePreferred
+  } else { #ok },
 };
 
 /// Evaluates a `1x -> 8x` hardware-PMU and heap-allocation scaling verdict using exact cross-multiplication.
@@ -323,21 +315,26 @@ pmu_eval_scaling(inp: ScalingInput, cls: ScalingClass, bytes_policy: BytesPolicy
       #failZeroAlloc -> #failZeroAlloc,
       #failBytesRegression -> #failBytesRegression,
       #abovePreferred -> match cls {
-        #o1 -> if lw * PMU_SCALE_DEN <= sw * PMU_O1_NUM then #passPreferred else #failWorkRegression,
-        #ologn -> if lw * PMU_SCALE_DEN <= sw * PMU_OLOGN_NUM then #passPreferred else #failWorkRegression,
-        #linear -> if lw * PMU_SCALE_DEN
-          < sw * PMU_LINEAR_HARD_NUM then #passHardCap else #failWorkRegression,
-        #nlogn -> if lw * PMU_SCALE_DEN < sw * PMU_LINEAR_HARD_NUM then #passHardCap else #failWorkRegression,
+        #o1 -> if lw * PMU_CFG[#scaleDen]
+          <= sw * PMU_CFG[#o1Num] then #passPreferred else #failWorkRegression,
+        #ologn -> if lw * PMU_CFG[#scaleDen]
+          <= sw * PMU_CFG[#olognNum] then #passPreferred else #failWorkRegression,
+        #linear -> if lw * PMU_CFG[#scaleDen]
+          < sw * PMU_CFG[#linearHardNum] then #passHardCap else #failWorkRegression,
+        #nlogn -> if lw * PMU_CFG[#scaleDen]
+          < sw * PMU_CFG[#linearHardNum] then #passHardCap else #failWorkRegression,
       },
       #ok -> match cls {
-        #o1 -> if lw * PMU_SCALE_DEN <= sw * PMU_O1_NUM then #passPreferred else #failWorkRegression,
-        #ologn -> if lw * PMU_SCALE_DEN <= sw * PMU_OLOGN_NUM then #passPreferred else #failWorkRegression,
-        #linear -> if lw * PMU_SCALE_DEN <= sw * PMU_LINEAR_PREF_NUM { #passPreferred } else if lw
-          * PMU_SCALE_DEN
-          < sw * PMU_LINEAR_HARD_NUM { #passHardCap } else { #failWorkRegression },
-        #nlogn -> if lw * PMU_SCALE_DEN <= sw * PMU_LINEAR_PREF_NUM { #passPreferred } else if lw
-          * PMU_SCALE_DEN
-          < sw * PMU_LINEAR_HARD_NUM { #passHardCap } else { #failWorkRegression },
+        #o1 -> if lw * PMU_CFG[#scaleDen]
+          <= sw * PMU_CFG[#o1Num] then #passPreferred else #failWorkRegression,
+        #ologn -> if lw * PMU_CFG[#scaleDen]
+          <= sw * PMU_CFG[#olognNum] then #passPreferred else #failWorkRegression,
+        #linear -> if lw * PMU_CFG[#scaleDen] <= sw * PMU_CFG[#linearPrefNum] { #passPreferred } else if lw
+          * PMU_CFG[#scaleDen]
+          < sw * PMU_CFG[#linearHardNum] { #passHardCap } else { #failWorkRegression },
+        #nlogn -> if lw * PMU_CFG[#scaleDen] <= sw * PMU_CFG[#linearPrefNum] { #passPreferred } else if lw
+          * PMU_CFG[#scaleDen]
+          < sw * PMU_CFG[#linearHardNum] { #passHardCap } else { #failWorkRegression },
       },
     }
   }

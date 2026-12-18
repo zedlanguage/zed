@@ -6,35 +6,19 @@ import rt.word.{Word, word_as_f64_bits, word_as_int, word_atom, word_int};
 import rt.word_atoms.{tag_atom, tag_f64, tag_heap_ptr, tag_int, tag_small_bytes, tag_small_str, tag_unit};
 import rt.word_f64.{f64_to_bits};
 
-/// Bit width of signed `i128` wrapping summation (`128`).
-local I128_BITS = 128;
-
-/// Bit index of the signed `i128` sign bit (`127`).
-local I128_SIGN_BIT = 127;
-
-/// Maximum binary-decomposition tree depth (`64`).
-local CANON_F64_DEPTH = 64;
-
-/// IEEE-754 binary64 sign bit shift (`63`).
-local F64_SIGN_SHIFT = 63;
-
-/// IEEE-754 binary64 exponent shift (`52`).
-local F64_EXP_SHIFT = 52;
-
-/// IEEE-754 binary64 exponent bitmask (`0x7ff = 2047`).
-local F64_EXP_MASK = 2047;
-
-/// IEEE-754 binary64 exponent bias (`1023`).
-local F64_EXP_BIAS = 1023;
-
-/// IEEE-754 binary64 subnormal minimum exponent (`-1074`).
-local F64_SUBNORMAL_EXP = -1074;
-
-/// IEEE-754 binary64 mantissa implicit leading bit (`1 << 52`).
-local F64_IMPLICIT_BIT = 4503599627370496;
-
-/// IEEE-754 binary64 mantissa bitmask (`(1 << 52) - 1`).
-local F64_MANT_MASK = 4503599627370495;
+/// Grouped integer constants for `pam_monoid`.
+local PAM_MONOID_CFG = {
+  #i128Bits -> 128,
+  #i128SignBit -> 127,
+  #canonF64Depth -> 64,
+  #f64SignShift -> 63,
+  #f64ExpShift -> 52,
+  #f64ExpMask -> 2047,
+  #f64ExpBias -> 1023,
+  #f64SubnormalExp -> -1074,
+  #f64ImplicitBit -> 4503599627370496,
+  #f64MantMask -> 4503599627370495,
+};
 
 /// Universal associative summary value stored in every PAM node.
 ///
@@ -83,8 +67,8 @@ struct CanonicalF64Sum { blocks: [f64], mask: int }
 
 /// Wraps an arbitrary-precision integer [x] to signed two's-complement 128-bit range (`i128::wrapping_add`).
 local wrap_i128(x: int) -> int {
-  mod128 = shl(1, I128_BITS);
-  sign_bit = shl(1, I128_SIGN_BIT);
+  mod128 = shl(1, PAM_MONOID_CFG[#i128Bits]);
+  sign_bit = shl(1, PAM_MONOID_CFG[#i128SignBit]);
   u = bitAnd(x, mod128 - 1);
   if u >= sign_bit then u - mod128 else u
 }
@@ -119,26 +103,27 @@ local pow2_f64(e: int) -> f64 {
 
 /// Reconstructs an IEEE-754 `f64` from its unsigned 64-bit bit pattern [bits].
 local f64_from_bits(bits: int) -> f64 {
-  neg = bitAnd(shr(bits, F64_SIGN_SHIFT), 1) != 0;
-  exp = bitAnd(shr(bits, F64_EXP_SHIFT), F64_EXP_MASK);
-  mant = bitAnd(bits, F64_MANT_MASK);
-  mag = if exp == F64_EXP_MASK { if mant == 0 then 1.0 / 0.0 else 0.0 / 0.0 } else if exp == 0 {
+  neg = bitAnd(shr(bits, PAM_MONOID_CFG[#f64SignShift]), 1) != 0;
+  exp = bitAnd(shr(bits, PAM_MONOID_CFG[#f64ExpShift]), PAM_MONOID_CFG[#f64ExpMask]);
+  mant = bitAnd(bits, PAM_MONOID_CFG[#f64MantMask]);
+  mag = if exp == PAM_MONOID_CFG[#f64ExpMask] { if mant == 0 then 1.0 / 0.0 else 0.0 / 0.0 } else if exp
+    == 0 {
     if mant == 0 { 0.0 } else {
       loop k {
         initial .sum = 0.0;
         initial m = mant;
-        while k < F64_EXP_SHIFT && m > 0;
-        sum' = if bitAnd(m, 1) != 0 then sum + pow2_f64(F64_SUBNORMAL_EXP + k) else sum;
+        while k < PAM_MONOID_CFG[#f64ExpShift] && m > 0;
+        sum' = if bitAnd(m, 1) != 0 then sum + pow2_f64(PAM_MONOID_CFG[#f64SubnormalExp] + k) else sum;
         m' = shr(m, 1);
       }.sum
     }
   } else {
-    sig = bitOr(F64_IMPLICIT_BIT, mant);
-    unbiased = exp - F64_EXP_BIAS - F64_EXP_SHIFT;
+    sig = bitOr(PAM_MONOID_CFG[#f64ImplicitBit], mant);
+    unbiased = exp - PAM_MONOID_CFG[#f64ExpBias] - PAM_MONOID_CFG[#f64ExpShift];
     loop k {
       initial .sum = 0.0;
       initial m = sig;
-      while k <= F64_EXP_SHIFT && m > 0;
+      while k <= PAM_MONOID_CFG[#f64ExpShift] && m > 0;
       sum' = if bitAnd(m, 1) != 0 then sum + pow2_f64(unbiased + k) else sum;
       m' = shr(m, 1);
     }.sum
@@ -270,7 +255,7 @@ monoid_pair(a: PamMonoid, b: PamMonoid) -> PamMonoid {
 /// Creates a 64-entry zeroed block buffer for [CanonicalF64Sum].
 local make_zero_f64_blocks() -> [f64] = loop i {
   initial .out: [f64] = [];
-  while i < CANON_F64_DEPTH;
+  while i < PAM_MONOID_CFG[#canonF64Depth];
   out' = out.push(0.0);
 }.out;
 
@@ -299,13 +284,13 @@ canonical_f64_sum_push(acc: CanonicalF64Sum, value: f64) -> CanonicalF64Sum {
     initial .cur = canon_f64(value);
     initial .m = acc.mask;
     initial .h: int[0..] = 0;
-    while h < CANON_F64_DEPTH && bitAnd(shr(m, h), 1) != 0;
+    while h < PAM_MONOID_CFG[#canonF64Depth] && bitAnd(shr(m, h), 1) != 0;
     prev = acc.blocks[h] else #outOfBounds -> 0.0;
     m' = bitXor(m, shl(1, h));
     cur' = canon_f64(prev + cur);
     h' = h + 1;
   };
-  if st.h < CANON_F64_DEPTH {
+  if st.h < PAM_MONOID_CFG[#canonF64Depth] {
     next_blocks = acc.blocks.set(st.h, st.cur) else #outOfBounds -> acc.blocks;
     CanonicalF64Sum(blocks: next_blocks, mask: bitOr(st.m, shl(1, st.h)))
   } else { CanonicalF64Sum(blocks: acc.blocks, mask: st.m) }

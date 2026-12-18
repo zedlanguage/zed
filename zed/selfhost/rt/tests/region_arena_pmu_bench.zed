@@ -79,7 +79,7 @@ bench_region_arena_bump_alloc(n: int) -> int {
 /// Constant-time `O(1)` zero-allocation fast-path benchmark (`ExpectZero`, `<= 1.5x`, `0 -> 0 B`).
 ///
 /// Exercises [region_arena_leave_can_reset], [arena_align_up], and [is_region_arena_raw] across
-/// [O1_LEAVE_REPS] iterations with [n] logical objects (`n * 64` bytes), proving teardown checks and
+/// `O1_LEAVE_REPS` iterations with [n] logical objects (`n * 64` bytes), proving teardown checks and
 /// poisoned-heap sentinel detection are strictly `O(1)` with zero heap allocations.
 ///
 /// ## Params

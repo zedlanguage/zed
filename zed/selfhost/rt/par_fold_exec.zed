@@ -10,11 +10,18 @@ import rt.par_fold.{F64ReduceOp, par_fold_f64_bits, par_fold_f64_canonical, reso
 import rt.pvec_node.{pvec_branch};
 import rt.word.{Word, word_as_int, word_int};
 
-/// Maximum binary-decomposition tree depth (`64`).
-local MAX_CANON_DEPTH = 64;
-
-/// Sentinel returned by [fold_exec_f64_bits] for empty `#min`/`#max` reductions (`-1`).
-local EMPTY_F64_BITS_SENTINEL = -1;
+/// Grouped integer constants for `par_fold_exec`.
+local PAR_FOLD_CFG = {
+  #maxCanonDepth -> 64,
+  #emptyF64BitsSentinel -> -1,
+  #testGrain -> 8,
+  #testLen256 -> 256,
+  #testLen512 -> 512,
+  #testLimit30 -> 30,
+  #testRightOff -> 300,
+  #testRightVal -> 100,
+  #testRightCap -> 200,
+};
 
 /// Static executor-selection policy mirroring Rust `FoldBackend`.
 ///
@@ -55,13 +62,16 @@ fold_exec_serial_flag(exec: FoldExec) -> int = match exec { #serialFold -> 1, #h
 /// Reduces [values] with [op] on the canonical tree under [exec], returning exact result bits.
 fold_exec_f64_bits(exec: FoldExec, values: [f64], op: F64ReduceOp) -> int {
   _lanes = fold_exec_serial_flag(exec);
-  match par_fold_f64_canonical(values, op) { #none -> EMPTY_F64_BITS_SENTINEL, v -> par_fold_f64_bits(v) }
+  match par_fold_f64_canonical(values, op) {
+    #none -> PAR_FOLD_CFG[#emptyF64BitsSentinel],
+    v -> par_fold_f64_bits(v),
+  }
 }
 
 /// Creates a 64-slot integer block table for binary-carry canonical leaf reduction.
 local make_int_blocks() -> [int] = loop i {
   initial .out: [int] = [];
-  while i < MAX_CANON_DEPTH;
+  while i < PAR_FOLD_CFG[#maxCanonDepth];
   out' = out.push(0);
 }.out;
 
@@ -92,7 +102,7 @@ local carry_merge_step(
     initial .h: int[0..] = 0;
     initial .has_err = false;
     initial .err_val = 0;
-    while !has_err && h < MAX_CANON_DEPTH && bitAnd(shr(m, h), 1) != 0;
+    while !has_err && h < PAR_FOLD_CFG[#maxCanonDepth] && bitAnd(shr(m, h), 1) != 0;
     prev = blocks[h] else #outOfBounds -> 0;
     (nc, nerr, ne) = match combine(prev, cur) { #ok(v) -> (v, false, err_val), #err(e) -> (cur, true, e) };
     m' = bitXor(m, shl(1, h));
@@ -410,27 +420,6 @@ try_fold_range(
   #heartbeatPool(_) -> par_fold_range_ctx(start, step, len, min_grain, max(1, min_grain) * 2, leaf, combine),
 };
 
-/// Test grain size (`8`) matching Rust `par_fold_exec::tests`.
-local TEST_GRAIN = 8;
-
-/// Test range length (`256`) hitting `LeftReady` and promoted join combine errors.
-local TEST_LEN_256 = 256;
-
-/// Test range length (`512`) hitting promoted-join right-branch error.
-local TEST_LEN_512 = 512;
-
-/// Test threshold (`30`) for `LeftReady` combine failure.
-local TEST_LIMIT_30 = 30;
-
-/// Test right-branch offset (`300`) and value (`100`) / cap (`200`).
-local TEST_RIGHT_OFF = 300;
-
-/// Test right-branch leaf value (`100`).
-local TEST_RIGHT_VAL = 100;
-
-/// Test right-branch combine failure threshold (`200`).
-local TEST_RIGHT_CAP = 200;
-
 /// Non-associative combine helper verifying exact bit-identical canonical tree shape across executors.
 local tree_hash_combine(a: int, b: int) -> #ok(int) | #err(int) = #ok(a * 31 + b);
 
@@ -441,10 +430,10 @@ local par_fold_exec_self_test() -> bool {
     pool,
     0,
     1,
-    TEST_LEN_256,
-    TEST_GRAIN,
+    PAR_FOLD_CFG[#testLen256],
+    PAR_FOLD_CFG[#testGrain],
     (_x: int) -> 1,
-    (a: int, b: int) -> if a + b > TEST_LIMIT_30 then #err(1) else #ok(a + b),
+    (a: int, b: int) -> if a + b > PAR_FOLD_CFG[#testLimit30] then #err(1) else #ok(a + b),
   ) {
     #err(1) -> true,
     _ -> false,
@@ -453,16 +442,16 @@ local par_fold_exec_self_test() -> bool {
     pool,
     0,
     1,
-    TEST_LEN_512,
-    TEST_GRAIN,
-    (x: int) -> if x >= TEST_RIGHT_OFF then TEST_RIGHT_VAL else 0,
-    (a: int, b: int) -> if a + b >= TEST_RIGHT_CAP then #err(2) else #ok(a + b),
+    PAR_FOLD_CFG[#testLen512],
+    PAR_FOLD_CFG[#testGrain],
+    (x: int) -> if x >= PAR_FOLD_CFG[#testRightOff] then PAR_FOLD_CFG[#testRightVal] else 0,
+    (a: int, b: int) -> if a + b >= PAR_FOLD_CFG[#testRightCap] then #err(2) else #ok(a + b),
   ) {
     #err(2) -> true,
     _ -> false,
   };
-  r_ser = try_fold_range(#serialFold, 1, 2, 37, TEST_GRAIN, (x: int) -> x, tree_hash_combine);
-  r_pool = try_fold_range(pool, 1, 2, 37, TEST_GRAIN, (x: int) -> x, tree_hash_combine);
+  r_ser = try_fold_range(#serialFold, 1, 2, 37, PAR_FOLD_CFG[#testGrain], (x: int) -> x, tree_hash_combine);
+  r_pool = try_fold_range(pool, 1, 2, 37, PAR_FOLD_CFG[#testGrain], (x: int) -> x, tree_hash_combine);
   eq_range = match r_ser { #ok(a) -> match r_pool { #ok(b) -> a == b, _ -> false }, _ -> false };
   ws = loop i {
     initial .out: [Word] = [];

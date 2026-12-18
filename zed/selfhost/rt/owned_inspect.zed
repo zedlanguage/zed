@@ -143,7 +143,7 @@ inspect_obj_tag(heap: RtHeap, r: WordRef) -> int | RtError = match inspect_heade
   hdr -> hdr.tag,
 };
 
-/// Materializes a rope string referenced by [r] into a [Utf8String].
+/// Materializes a rope string referenced by [r] into a `Utf8String`.
 inspect_rope_to_string(heap: RtHeap, r: WordRef) -> Utf8String | RtError = match heap_check_ref(heap, r) {
   #rtErr(e) -> #rtErr(e),
   w -> heap_rope_to_string(heap, w),

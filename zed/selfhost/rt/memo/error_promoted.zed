@@ -7,26 +7,16 @@ import rt.heap_tags.{RtErr};
 import rt.owned_core.{OwnedWord, heap_check_owned};
 import rt.word.{Word, word_is_heap_ptr, word_is_scalar};
 
-/// `MemoErr` discriminant for `BudgetExceeded`.
-local MEMO_ERR_BUDGET_EXCEEDED = 1;
-
-/// `MemoErr` discriminant for `EntryLimitExceeded`.
-local MEMO_ERR_ENTRY_LIMIT = 2;
-
-/// `MemoErr` discriminant for `ClosureNotHashable`.
-local MEMO_ERR_CLOSURE_NOT_HASHABLE = 3;
-
-/// `MemoErr` discriminant for `HeapMismatch`.
-local MEMO_ERR_HEAP_MISMATCH = 4;
-
-/// `MemoErr` discriminant for `CapacityOverflow`.
-local MEMO_ERR_CAPACITY_OVERFLOW = 5;
-
-/// `MemoErr` discriminant for `Heap`.
-local MEMO_ERR_HEAP = 6;
-
-/// `MemoErr` discriminant for `InvalidHex`.
-local MEMO_ERR_INVALID_HEX = 7;
+/// Grouped integer constants for `error_promoted`.
+local MEMO_ERR_KIND = {
+  #budgetExceeded -> 1,
+  #entryLimit -> 2,
+  #closureNotHashable -> 3,
+  #heapMismatch -> 4,
+  #capacityOverflow -> 5,
+  #heap -> 6,
+  #invalidHex -> 7,
+};
 
 /// Structured payload for all 7 `zed_rt::memo::MemoError` variants.
 ///
@@ -65,7 +55,12 @@ empty_memo_err() -> MemoErr = MemoErr(kind: 0, requested_bytes: 0, limit_val: 0,
 /// ## Returns
 /// Tagged [#memoErr].
 memo_err_budget_exceeded(requested_bytes: int, limit_bytes: int) -> MemoError = #memoErr(
-  MemoErr(kind: MEMO_ERR_BUDGET_EXCEEDED, requested_bytes:, limit_val: limit_bytes, heap_err: empty_rt_err()),
+  MemoErr(
+    kind: MEMO_ERR_KIND[#budgetExceeded],
+    requested_bytes:,
+    limit_val: limit_bytes,
+    heap_err: empty_rt_err(),
+  ),
 );
 
 /// Constructs `MemoError::EntryLimitExceeded` (`kind = 2`).
@@ -76,7 +71,12 @@ memo_err_budget_exceeded(requested_bytes: int, limit_bytes: int) -> MemoError = 
 /// ## Returns
 /// Tagged [#memoErr].
 memo_err_entry_limit(limit_entries: int) -> MemoError = #memoErr(
-  MemoErr(kind: MEMO_ERR_ENTRY_LIMIT, requested_bytes: 0, limit_val: limit_entries, heap_err: empty_rt_err()),
+  MemoErr(
+    kind: MEMO_ERR_KIND[#entryLimit],
+    requested_bytes: 0,
+    limit_val: limit_entries,
+    heap_err: empty_rt_err(),
+  ),
 );
 
 /// Constructs `MemoError::ClosureNotHashable` (`kind = 3`).
@@ -84,7 +84,12 @@ memo_err_entry_limit(limit_entries: int) -> MemoError = #memoErr(
 /// ## Returns
 /// Tagged [#memoErr].
 memo_err_closure_not_hashable() -> MemoError = #memoErr(
-  MemoErr(kind: MEMO_ERR_CLOSURE_NOT_HASHABLE, requested_bytes: 0, limit_val: 0, heap_err: empty_rt_err()),
+  MemoErr(
+    kind: MEMO_ERR_KIND[#closureNotHashable],
+    requested_bytes: 0,
+    limit_val: 0,
+    heap_err: empty_rt_err(),
+  ),
 );
 
 /// Constructs `MemoError::HeapMismatch` (`kind = 4`).
@@ -92,7 +97,7 @@ memo_err_closure_not_hashable() -> MemoError = #memoErr(
 /// ## Returns
 /// Tagged [#memoErr].
 memo_err_heap_mismatch() -> MemoError = #memoErr(
-  MemoErr(kind: MEMO_ERR_HEAP_MISMATCH, requested_bytes: 0, limit_val: 0, heap_err: empty_rt_err()),
+  MemoErr(kind: MEMO_ERR_KIND[#heapMismatch], requested_bytes: 0, limit_val: 0, heap_err: empty_rt_err()),
 );
 
 /// Constructs `MemoError::CapacityOverflow` (`kind = 5`).
@@ -100,7 +105,7 @@ memo_err_heap_mismatch() -> MemoError = #memoErr(
 /// ## Returns
 /// Tagged [#memoErr].
 memo_err_capacity_overflow() -> MemoError = #memoErr(
-  MemoErr(kind: MEMO_ERR_CAPACITY_OVERFLOW, requested_bytes: 0, limit_val: 0, heap_err: empty_rt_err()),
+  MemoErr(kind: MEMO_ERR_KIND[#capacityOverflow], requested_bytes: 0, limit_val: 0, heap_err: empty_rt_err()),
 );
 
 /// Constructs `MemoError::Heap` wrapping [err] (`kind = 6`).
@@ -111,7 +116,7 @@ memo_err_capacity_overflow() -> MemoError = #memoErr(
 /// ## Returns
 /// Tagged [#memoErr].
 memo_err_heap(err: RtErr) -> MemoError = #memoErr(
-  MemoErr(kind: MEMO_ERR_HEAP, requested_bytes: 0, limit_val: 0, heap_err: err),
+  MemoErr(kind: MEMO_ERR_KIND[#heap], requested_bytes: 0, limit_val: 0, heap_err: err),
 );
 
 /// Constructs `MemoError::InvalidHex` (`kind = 7`).
@@ -119,7 +124,7 @@ memo_err_heap(err: RtErr) -> MemoError = #memoErr(
 /// ## Returns
 /// Tagged [#memoErr].
 memo_err_invalid_hex() -> MemoError = #memoErr(
-  MemoErr(kind: MEMO_ERR_INVALID_HEX, requested_bytes: 0, limit_val: 0, heap_err: empty_rt_err()),
+  MemoErr(kind: MEMO_ERR_KIND[#invalidHex], requested_bytes: 0, limit_val: 0, heap_err: empty_rt_err()),
 );
 
 /// Heap-owned value whose reachable subgraph has been transitively promoted to atomic-RC mode for safe

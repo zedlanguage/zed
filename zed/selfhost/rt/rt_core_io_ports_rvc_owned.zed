@@ -15,7 +15,7 @@ saturating_add_u64(a: int, b: int) -> int {
   if a >= lim || b >= lim - a then lim else a + b
 }
 
-/// Formats a signed or non-negative integer [n] as canonical base-10 text.
+/// Formats a signed or non-negative integer [n] as canonical base-10 text in `O(d)` steps.
 ///
 /// ## Params
 /// - [n]: Integer value.
@@ -25,13 +25,18 @@ saturating_add_u64(a: int, b: int) -> int {
 int_to_dec(n: int) -> Utf8String = if n == 0 { "0" } else {
   neg = n < 0;
   mag = if neg then -n else n;
-  body = loop {
+  rev_digits = loop {
     initial rem = mag;
-    initial .acc = "";
+    initial .ds: [Utf8String] = [];
     while rem > 0;
-    d = rem mod 10;
-    acc' = from_codepoint(48 + d) ++ acc;
+    ds' = ds.push(from_codepoint(48 + rem mod 10));
     rem' = rem div 10;
-  }.acc;
-  if neg then "-" ++ body else body
+  }.ds;
+  ordered = loop i {
+    initial .out: [Utf8String] = if neg then ["-"] else [];
+    while i < rev_digits.len;
+    idx = rev_digits.len - 1 - i;
+    out' = out.push(rev_digits[idx] else #outOfBounds -> "");
+  }.out;
+  ordered.concat("")
 };

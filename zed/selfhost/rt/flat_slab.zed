@@ -19,17 +19,22 @@ import rt.iter_drop_raw.{
   intrusive_queue_push_dead,
 };
 
-/// Maximum flat-array element capacity eligible for freelist pooling (`64`).
-FLAT_SLAB_MAX_CAP = 64;
+/// Grouped integer constants for `flat_slab`.
+local FLAT_SLAB_CFG = {
+  #flatSlabMaxCap -> 64,
+  #bucketCount -> 64,
+  #bucketPoolLimit -> 64,
+  #flatSlabWordBytes -> 8,
+};
 
-/// Number of exact-capacity buckets (`cap = 1..=64`).
-BUCKET_COUNT = 64;
+/// Compatibility constant alias for `FLAT_SLAB_CFG[#flatSlabMaxCap]`.
+FLAT_SLAB_MAX_CAP = FLAT_SLAB_CFG[#flatSlabMaxCap];
 
-/// Maximum number of dead blocks retained per exact capacity bucket (`64`).
-BUCKET_POOL_LIMIT = 64;
+/// Compatibility constant alias for `FLAT_SLAB_CFG[#bucketCount]`.
+BUCKET_COUNT = FLAT_SLAB_CFG[#bucketCount];
 
-/// Byte width of one runtime word slot in a flat slab payload.
-local FLAT_SLAB_WORD_BYTES = 8;
+/// Compatibility constant alias for `FLAT_SLAB_CFG[#bucketPoolLimit]`.
+BUCKET_POOL_LIMIT = FLAT_SLAB_CFG[#bucketPoolLimit];
 
 /// Returns the bucket index (`0..64`) for an exact flat-array capacity (`1 <= cap <= 64`), or `#none`.
 bucket_for_cap(cap: int) -> #none | #some(int) = if cap <= 0 || cap > FLAT_SLAB_MAX_CAP { #none } else {
@@ -40,8 +45,8 @@ bucket_for_cap(cap: int) -> #none | #some(int) = if cap <= 0 || cap > FLAT_SLAB_
 bucket_for_size(bytes: int) -> #none | #some(int) {
   if bytes <= header_size() { #none } else {
     payload = bytes - header_size();
-    if payload mod FLAT_SLAB_WORD_BYTES != 0 { #none } else {
-      cap = payload div FLAT_SLAB_WORD_BYTES;
+    if payload mod FLAT_SLAB_CFG[#flatSlabWordBytes] != 0 { #none } else {
+      cap = payload div FLAT_SLAB_CFG[#flatSlabWordBytes];
       if cap <= 0 || cap > BUCKET_COUNT { #none } else { #some(cap - 1) }
     }
   }
@@ -115,7 +120,7 @@ flat_slab_try_recycle(heap: RtHeap, slab: FlatSlab, addr: int, tag: int, layout_
   FlatSlab,
   bool,
 ) {
-  tuple2_size = header_size() + 2 * 2 * FLAT_SLAB_WORD_BYTES;
+  tuple2_size = header_size() + 2 * 2 * FLAT_SLAB_CFG[#flatSlabWordBytes];
   if addr <= 0
     || tag == obj_tag_pmap()
     || tag == obj_tag_pset()

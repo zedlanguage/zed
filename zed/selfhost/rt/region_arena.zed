@@ -11,41 +11,33 @@
 import rt.heap_raw.{RcHeader, object_layout};
 import rt.heap_tags.{RtError, obj_tag_flat_i64, obj_tag_tuple, rt_err_out_of_memory, rt_err_ref_count};
 
-/// Bit position (`62`) of the RegionArena sentinel high bit in `RcHeader.refcount`.
-local ARENA_RC_BIT_SHIFT = 62;
-
-/// Low 32-bit magic tag (`0xA2E4_A2E4`) identifying a RegionArena sentinel refcount.
-local ARENA_RC_MAGIC = 2732892900;
-
-/// Header `flags` bit (`0x4000`) marking an object as RegionArena-backed.
-local ARENA_FLAG_BIT = 16384;
-
-/// Default backing chunk capacity in bytes (`64 KiB`).
-local ARENA_DEFAULT_CHUNK_BYTES = 65536;
-
-/// Required byte alignment for every bump-allocated object (`8` bytes).
-local ARENA_ALIGN_BYTES = 8;
-
-/// Rounding addend `ARENA_ALIGN_BYTES - 1` (`7`) for 8-byte alignment rounding.
-local ARENA_ALIGN_MASK = 7;
+/// Grouped integer constants for `region_arena`.
+local ARENA_CFG = {
+  #rcBitShift -> 62,
+  #rcMagic -> 2732892900,
+  #flagBit -> 16384,
+  #defaultChunkBytes -> 65536,
+  #alignBytes -> 8,
+  #alignMask -> 7,
+};
 
 /// Sentinel `RcHeader.refcount` stamped on every RegionArena-backed object (`(1 << 62) | 0xA2E4_A2E4`).
 ///
 /// ## Returns
 /// Exact 64-bit RegionArena refcount sentinel.
-rc_region_arena() -> int = bitOr(shl(1, ARENA_RC_BIT_SHIFT), ARENA_RC_MAGIC);
+rc_region_arena() -> int = bitOr(shl(1, ARENA_CFG[#rcBitShift]), ARENA_CFG[#rcMagic]);
 
 /// Header `flags` bit (`0x4000`) stamped on every RegionArena-backed object.
 ///
 /// ## Returns
 /// Exact flag bitmask `16384`.
-region_arena_flag() -> int = ARENA_FLAG_BIT;
+region_arena_flag() -> int = ARENA_CFG[#flagBit];
 
 /// Default backing chunk size (`65536` bytes / `64 KiB`).
 ///
 /// ## Returns
 /// Default chunk byte capacity.
-default_arena_chunk_bytes() -> int = ARENA_DEFAULT_CHUNK_BYTES;
+default_arena_chunk_bytes() -> int = ARENA_CFG[#defaultChunkBytes];
 
 /// Rounds [n] upward to the nearest 8-byte alignment boundary.
 ///
@@ -55,7 +47,7 @@ default_arena_chunk_bytes() -> int = ARENA_DEFAULT_CHUNK_BYTES;
 /// ## Returns
 /// Smallest multiple of `8` greater than or equal to [n].
 arena_align_up(n: int) -> int = if n <= 0 { 0 } else {
-  (n + ARENA_ALIGN_MASK) div ARENA_ALIGN_BYTES * ARENA_ALIGN_BYTES
+  (n + ARENA_CFG[#alignMask]) div ARENA_CFG[#alignBytes] * ARENA_CFG[#alignBytes]
 };
 
 /// Backing chunk metadata inside a [RegionArena].
@@ -162,18 +154,7 @@ region_arena_enter(arena: RegionArena) -> (RegionArena, ArenaMark) {
   (arena with { depth = arena.depth + 1 }, mark)
 }
 
-/// Leaves a nested arena scope in O(1), bulk-reclaiming all allocations made since [mark].
-///
-/// Fails closed with `#rtErr` (`RefCount`) if [mark] does not match the current LIFO nesting depth or
-/// references a chunk/byte watermark beyond the active cursor.
-///
-/// ## Params
-/// - [arena]: Owned [RegionArena].
-/// - [mark]: Rollback watermark captured by [region_arena_enter].
-///
-/// ## Returns
-/// Reset [RegionArena], or [#rtErr] on invalid/out-of-order mark. Scalar `O(1)` validation predicate for
-/// [region_arena_leave] rollback watermarks.
+/// Scalar `O(1)` validation predicate for [region_arena_leave] rollback watermarks.
 ///
 /// ## Params
 /// - [depth]: Current arena nesting depth.
@@ -270,7 +251,8 @@ local arena_reserve_cursor(arena: RegionArena, aligned_size: int) -> (RegionAren
     if next_ci >= 0 && next_ci < arena.chunks.len && aligned_size <= next_cap {
       (arena with { cur_chunk = next_ci, cur_offset = aligned_size }, next_ci, 0)
     } else {
-      cap = if aligned_size > ARENA_DEFAULT_CHUNK_BYTES then aligned_size else ARENA_DEFAULT_CHUNK_BYTES;
+      cap = if aligned_size
+        > ARENA_CFG[#defaultChunkBytes] then aligned_size else ARENA_CFG[#defaultChunkBytes];
       new_ci = arena.chunks.len;
       a1 = arena with {
         chunks = arena.chunks.push(ArenaChunk(cap:)),
@@ -285,7 +267,7 @@ local arena_reserve_cursor(arena: RegionArena, aligned_size: int) -> (RegionAren
 /// Bump-allocates an object with layout `(tag, cap)` inside the active [RegionArena] scope.
 ///
 /// Stamps `refcount = RC_REGION_ARENA` and sets `REGION_ARENA_FLAG` in `RcHeader.flags`. Fails closed with
-/// `#rtErr` (`OutOfMemory`) if the allocation exceeds [max_live_bytes].
+/// `#rtErr` (`OutOfMemory`) if the allocation exceeds `max_live_bytes`.
 ///
 /// ## Params
 /// - [arena]: Owned [RegionArena].
@@ -318,7 +300,7 @@ region_arena_alloc_obj(
         refcount: rc_region_arena(),
         tag:,
         aux:,
-        flags: bitOr(flags, ARENA_FLAG_BIT),
+        flags: bitOr(flags, ARENA_CFG[#flagBit]),
         len:,
         cap:,
         reserved:,
@@ -356,14 +338,7 @@ region_arena_alloc_tuple(arena: RegionArena, arity: int) -> (RegionArena, ArenaH
   region_arena_alloc_obj(arena, obj_tag_tuple(), 0, 0, arity, arity, 0)
 };
 
-/// Returns `true` iff [hdr] carries the RegionArena sentinel refcount or flag bit.
-///
-/// ## Params
-/// - [hdr]: Object [RcHeader] to inspect.
-///
-/// ## Returns
-/// `true` iff arena-backed. Scalar `O(1)` zero-allocation check testing raw `(refcount, flags)` for
-/// RegionArena sentinels.
+/// Scalar `O(1)` zero-allocation check testing raw `(refcount, flags)` for RegionArena sentinels.
 ///
 /// ## Params
 /// - [refcount]: Raw 64-bit header refcount word.
@@ -372,7 +347,7 @@ region_arena_alloc_tuple(arena: RegionArena, arity: int) -> (RegionArena, ArenaH
 /// ## Returns
 /// `true` iff either `RC_REGION_ARENA` or `REGION_ARENA_FLAG` is set.
 is_region_arena_raw(refcount: int, flags: int) -> bool = refcount == rc_region_arena()
-  || bitAnd(flags, ARENA_FLAG_BIT) != 0;
+  || bitAnd(flags, ARENA_CFG[#flagBit]) != 0;
 
 /// Returns `true` iff [hdr] carries the RegionArena sentinel refcount or flag bit.
 is_region_arena_header(hdr: RcHeader) -> bool = is_region_arena_raw(hdr.refcount, hdr.flags);

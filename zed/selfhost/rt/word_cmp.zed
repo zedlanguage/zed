@@ -43,44 +43,22 @@ import rt.word_cmp_leaf.{
 import rt.word_f64.{f64_bits_total_cmp};
 import rt.word_small.{word_is_small_bytes, word_is_small_str, word_unpack_small_bytes};
 
-/// Type-rank codes and iterative comparison worklist task kinds.
-local CMP_RANK_F64 = 3;
-
-/// Constant `CMP_RANK_ATOM` (4) for cmp rank atom.
-local CMP_RANK_ATOM = 4;
-
-/// Constant `CMP_RANK_STR` (5) for cmp rank str.
-local CMP_RANK_STR = 5;
-
-/// Constant `CMP_RANK_BYTES` (6) for cmp rank bytes.
-local CMP_RANK_BYTES = 6;
-
-/// Constant `CMP_RANK_TUPLE` (7) for cmp rank tuple.
-local CMP_RANK_TUPLE = 7;
-
-/// Constant `CMP_RANK_SEQ` (8) for cmp rank seq.
-local CMP_RANK_SEQ = 8;
-
-/// Constant `CMP_RANK_RECORD` (9) for cmp rank record.
-local CMP_RANK_RECORD = 9;
-
-/// Constant `CMP_RANK_MAP` (10) for cmp rank map.
-local CMP_RANK_MAP = 10;
-
-/// Constant `CMP_RANK_ISET` (11) for cmp rank iset.
-local CMP_RANK_ISET = 11;
-
-/// Constant `CMP_RANK_OTHER` (12) for cmp rank other.
-local CMP_RANK_OTHER = 12;
-
-/// Constant `CMP_TASK_SEQ` (2) for cmp task seq.
-local CMP_TASK_SEQ = 2;
-
-/// Constant `CMP_TASK_RECORD` (3) for cmp task record.
-local CMP_TASK_RECORD = 3;
-
-/// Constant `CMP_TASK_TREE` (4) for cmp task tree.
-local CMP_TASK_TREE = 4;
+/// Grouped integer constants for `word_cmp`.
+local CMP_RANK = {
+  #rankF64 -> 3,
+  #rankAtom -> 4,
+  #rankStr -> 5,
+  #rankBytes -> 6,
+  #rankTuple -> 7,
+  #rankSeq -> 8,
+  #rankRecord -> 9,
+  #rankMap -> 10,
+  #rankIset -> 11,
+  #rankOther -> 12,
+  #taskSeq -> 2,
+  #taskRecord -> 3,
+  #taskTree -> 4,
+};
 
 /// Mutable state threaded through each iteration of the word-comparison worklist.
 ///
@@ -258,7 +236,7 @@ local step_cmp_compound(
   tb: int,
   wa: Word,
   wb: Word,
-) -> CmpState = if ra == CMP_RANK_TUPLE || ra == CMP_RANK_SEQ {
+) -> CmpState = if ra == CMP_RANK[#rankTuple] || ra == CMP_RANK[#rankSeq] {
   t_seq = CmpTask(
     kind: 2,
     wa: word_unit(),
@@ -274,11 +252,11 @@ local step_cmp_compound(
     set_b: false,
   );
   st with { work = rest.push(cmp_task_mark_equal(pa, pb)).push(t_seq) }
-} else if ra == CMP_RANK_RECORD {
+} else if ra == CMP_RANK[#rankRecord] {
   la = heap_slot_at_known_address(heap, pa).hdr.len;
   lb = heap_slot_at_known_address(heap, pb).hdr.len;
   t_rec = CmpTask(
-    kind: CMP_TASK_RECORD,
+    kind: CMP_RANK[#taskRecord],
     wa: word_unit(),
     wb: word_unit(),
     a: pa,
@@ -292,11 +270,11 @@ local step_cmp_compound(
     set_b: false,
   );
   st with { work = rest.push(cmp_task_mark_equal(pa, pb)).push(t_rec) }
-} else if ra == CMP_RANK_MAP {
+} else if ra == CMP_RANK[#rankMap] {
   ra_w = heap_slot_at_known_address(heap, pa).words[0] else #outOfBounds -> word_unit();
   rb_w = heap_slot_at_known_address(heap, pb).words[0] else #outOfBounds -> word_unit();
   t_tree = CmpTask(
-    kind: CMP_TASK_TREE,
+    kind: CMP_RANK[#taskTree],
     wa: word_unit(),
     wb: word_unit(),
     a: 0,
@@ -310,8 +288,8 @@ local step_cmp_compound(
     set_b: tb == obj_tag_pset(),
   );
   st with { work = rest.push(cmp_task_mark_equal(pa, pb)).push(t_tree) }
-} else if ra == CMP_RANK_ISET { finish_ord(st, heap_cmp_interval_sets(heap, pa, pb)) } else if ra
-  == CMP_RANK_OTHER {
+} else if ra == CMP_RANK[#rankIset] { finish_ord(st, heap_cmp_interval_sets(heap, pa, pb)) } else if ra
+  == CMP_RANK[#rankOther] {
   rba = slot_read_range(heap_slot_at_known_address(heap, pa));
   rbb = slot_read_range(heap_slot_at_known_address(heap, pb));
   finish_ord(st, cmp_range_bodies(rba, rbb))
@@ -354,8 +332,10 @@ local step_cmp_words_pair(
           && ptr_set_contains(st.eq_memo, norm_ptr_pair_key(pa, pb)) { st with { work = rest } } else if ra
           == 1 { finish_ord(st, cmp_int(wa.payload, wb.payload)) } else if ra == 2 {
           finish_ord(st, cmp_exact_ints(heap, wa, pa, wb, pb))
-        } else if ra == CMP_RANK_F64 { finish_ord(st, f64_bits_total_cmp(wa.payload, wb.payload)) } else if ra
-          == CMP_RANK_ATOM { step_cmp_atom(heap, st, rest, wa, pa, wb, pb) } else if ra == CMP_RANK_STR {
+        } else if ra == CMP_RANK[#rankF64] {
+          finish_ord(st, f64_bits_total_cmp(wa.payload, wb.payload))
+        } else if ra == CMP_RANK[#rankAtom] { step_cmp_atom(heap, st, rest, wa, pa, wb, pb) } else if ra
+          == CMP_RANK[#rankStr] {
           if word_is_small_str(wa) || word_is_small_str(wb) {
             sa = if word_is_small_str(wa) { word_unpack_small_bytes(wa) } else {
               match heap_rope_to_utf8_bytes(heap, wa) { #rtErr(_) -> [], bs -> bs }
@@ -365,7 +345,7 @@ local step_cmp_words_pair(
             };
             finish_ord(st, cmp_byte_slices(sa, sb))
           } else { finish_ord(st, cmp_ropes(heap, pa, pb)) }
-        } else if ra == CMP_RANK_BYTES {
+        } else if ra == CMP_RANK[#rankBytes] {
           sa = if word_is_small_bytes(wa) then word_unpack_small_bytes(wa) else heap_bytes_slice_from_ptr(
             heap,
             pa,
@@ -408,10 +388,11 @@ local cmp_words_worklist(heap: RtHeap, a: Word, b: Word) -> Ord | RtError {
     st' = if task.kind == 1 {
       (em2, _n) = ptr_set_insert(st0.eq_memo, norm_ptr_pair_key(task.a, task.b));
       st0 with { work = rest, eq_memo = em2 }
-    } else if task.kind == CMP_TASK_SEQ { step_cmp_seq(heap, st0, rest, task) } else if task.kind
-      == CMP_TASK_RECORD { step_cmp_rec(heap, st0, rest, task) } else if task.kind == CMP_TASK_TREE {
-      step_cmp_tree(heap, st0, rest, task)
-    } else { step_cmp_words_pair(heap, st0, rest, task.wa, task.wb) };
+    } else if task.kind == CMP_RANK[#taskSeq] { step_cmp_seq(heap, st0, rest, task) } else if task.kind
+      == CMP_RANK[#taskRecord] { step_cmp_rec(heap, st0, rest, task) } else if task.kind
+      == CMP_RANK[#taskTree] { step_cmp_tree(heap, st0, rest, task) } else {
+      step_cmp_words_pair(heap, st0, rest, task.wa, task.wb)
+    };
   }.st;
   if done.has_err then #rtErr(done.err_val) else done.ord
 }

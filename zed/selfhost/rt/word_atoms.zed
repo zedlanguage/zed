@@ -153,7 +153,7 @@ tag_small_str() -> int = 6;
 /// Tag constant `7`.
 tag_small_bytes() -> int = 7;
 
-/// Maximum byte length stored inline inside a 16-byte [Word] without heap allocation (`14`).
+/// Maximum byte length stored inline inside a 16-byte `Word` without heap allocation (`14`).
 ///
 /// ## Returns
 /// Capacity constant `14`.

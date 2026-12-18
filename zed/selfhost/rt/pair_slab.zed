@@ -3,23 +3,33 @@
 //! Compact 24-byte `NichedPairNode` slab allocator and 56-byte `Tuple2Slab` constants/model (`Wave O3-A` /
 //! `P0-5`).
 
-/// Exact byte size of a `#[repr(C)] NichedPairNode { refcount, left, right }`.
-NICHED_PAIR_NODE_BYTES = 24;
+/// Grouped integer constants for `pair_slab`.
+local PAIR_SLAB_CFG = {
+  #nichedPairNodeBytes -> 24,
+  #nichedPairNodeAlign -> 8,
+  #tuple2SlabSlotBytes -> 56,
+  #tuple2SlabFlag -> 32768,
+  #nichedChunkNodes -> 8192,
+  #tuple2ChunkSlots -> 2048,
+};
 
-/// Required byte alignment of a `NichedPairNode` (low 3 bits guaranteed zero).
-NICHED_PAIR_NODE_ALIGN = 8;
+/// Compatibility constant alias for `PAIR_SLAB_CFG[#nichedPairNodeBytes]`.
+NICHED_PAIR_NODE_BYTES = PAIR_SLAB_CFG[#nichedPairNodeBytes];
 
-/// Exact byte size of a slab-backed 2-tuple slot (`24 B RcHeader + 2 * 16 B Word`).
-TUPLE2_SLAB_SLOT_BYTES = 56;
+/// Compatibility constant alias for `PAIR_SLAB_CFG[#nichedPairNodeAlign]`.
+NICHED_PAIR_NODE_ALIGN = PAIR_SLAB_CFG[#nichedPairNodeAlign];
 
-/// `RcHeader::flags` bit marking a `Tuple2Slab`-allocated 2-tuple (`0x8000`).
-TUPLE2_SLAB_FLAG = 32768;
+/// Compatibility constant alias for `PAIR_SLAB_CFG[#tuple2SlabSlotBytes]`.
+TUPLE2_SLAB_SLOT_BYTES = PAIR_SLAB_CFG[#tuple2SlabSlotBytes];
 
-/// Nodes allocated per 24-byte `NichedPairNode` slab chunk (`8192 * 24 = 196608 B`, O(1) bump cursor).
-NICHED_CHUNK_NODES = 8192;
+/// Compatibility constant alias for `PAIR_SLAB_CFG[#tuple2SlabFlag]`.
+TUPLE2_SLAB_FLAG = PAIR_SLAB_CFG[#tuple2SlabFlag];
 
-/// Slots allocated per 56-byte `Tuple2Slab` chunk (`2048 * 56 = 114688 B`).
-TUPLE2_CHUNK_SLOTS = 2048;
+/// Compatibility constant alias for `PAIR_SLAB_CFG[#nichedChunkNodes]`.
+NICHED_CHUNK_NODES = PAIR_SLAB_CFG[#nichedChunkNodes];
+
+/// Compatibility constant alias for `PAIR_SLAB_CFG[#tuple2ChunkSlots]`.
+TUPLE2_CHUNK_SLOTS = PAIR_SLAB_CFG[#tuple2ChunkSlots];
 
 /// Returns `true` iff [raw] is a `#leaf` (`0`) or low-bit tagged sentinel (not a heap node).
 ///
