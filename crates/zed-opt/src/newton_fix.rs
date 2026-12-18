@@ -18,6 +18,9 @@
 //!   iteration ([`solve_newton`]), `O((V + E) log V)` Knuth–Dijkstra best-first
 //!   solving ([`solve_selective_superior`]), and reference Kleene iteration
 //!   ([`solve_kleene_naive`]).
+//! - [`workspace`]: reusable [`NewtonWorkspace`] scratch buffers for
+//!   zero-allocation repeated fixed-point solves ([`solve_newton_scc_into`],
+//!   [`kleene_star_matrix_into`]).
 
 #![forbid(unsafe_code)]
 
@@ -28,6 +31,8 @@ pub mod semiring;
 /// Tarjan-SCC Newtonian, Knuth–Dijkstra, and reference Kleene fixpoint solvers.
 pub mod solver;
 mod tropical_exact;
+/// Reusable scratch workspace for zero-allocation Newton fixed-point solves.
+pub mod workspace;
 
 pub use poly::{NewtonConfig, NewtonError, NewtonReport, PolyExpr, PolySystem, PolyTerm, PolyVar};
 pub use semiring::{
@@ -35,3 +40,4 @@ pub use semiring::{
     TropicalI64, TropicalU64, TropicalWeighted,
 };
 pub use solver::{kleene_star_matrix, solve_kleene_naive, solve_newton, solve_selective_superior};
+pub use workspace::{NewtonWorkspace, kleene_star_matrix_into, solve_newton_scc_into};

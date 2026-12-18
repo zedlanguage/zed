@@ -1,18 +1,24 @@
 //! Region-local algebraic, constant, CSE, and aggregate folding for AD ZIR
 //! cleanup (`optimize_ad_module`).
 //!
-//! Handles strict-IEEE and `#reals` zero/unit/neg-one identities,
-//! bit-exact constant deduplication and finite/checked constant folding,
-//! IEEE-754-safe pure CSE, `TupleGet(TupleMake)`, `RecordGet(RecordMake/RecordWith)`,
-//! and tuple/record eta-reduction in strictly `O(1)` per node.
+//! Handles strict-IEEE and `#reals` zero/unit/neg-one identities, bit-exact
+//! signed/doubling rewrites (via `cleanup_rewrite`), constant dedup and
+//! finite/checked constant folding, IEEE-754-safe pure CSE,
+//! `TupleGet(TupleMake)`, `RecordGet(RecordMake/RecordWith)`, and tuple/record
+//! eta-reduction in strictly `O(1)` per node.
 
 #![forbid(unsafe_code)]
+
+#[path = "cleanup_rewrite.rs"]
+mod cleanup_rewrite;
 
 use zed_ds::Id;
 use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::SymId;
 use zed_zir::{ConstVal, JvpMode, NodeId, NodeKind, PrimOp, ValueId, ZirModule, ZirType};
 
+pub(crate) use self::cleanup_rewrite::PrimRewrite;
+use self::cleanup_rewrite::try_rewrite_scalar_prim;
 use super::cleanup_cse::{ConstKey, CseKey, build_cse_key, can_reuse_val, try_fold_const_prim};
 use crate::ad_opt::cleanup_pred::{
     any_atom_union, extract_record_key_sym, has_atom_union, is_const_finite_nonneg,
@@ -69,12 +75,17 @@ impl RegionFoldState {
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "per-node folder tracking aliases, const overrides, and prim rewrites"
+)]
 pub(super) fn try_alias_node(
     src: &ZirModule,
     nid: NodeId,
     config: &AdOptConfig,
     aliases: &mut FastHashMap<ValueId, ValueId>,
     const_overrides: &mut FastHashMap<NodeId, ConstVal>,
+    prim_rewrites: &mut FastHashMap<NodeId, PrimRewrite>,
     st: &mut RegionFoldState,
     stats: &mut AdOptStats,
 ) {
@@ -106,6 +117,7 @@ pub(super) fn try_alias_node(
                 config,
                 aliases,
                 const_overrides,
+                prim_rewrites,
                 st,
                 stats,
             );
@@ -127,6 +139,7 @@ fn try_alias_prim(
     config: &AdOptConfig,
     aliases: &mut FastHashMap<ValueId, ValueId>,
     const_overrides: &mut FastHashMap<NodeId, ConstVal>,
+    prim_rewrites: &mut FastHashMap<NodeId, PrimRewrite>,
     st: &mut RegionFoldState,
     stats: &mut AdOptStats,
 ) {
@@ -154,6 +167,40 @@ fn try_alias_prim(
                 stats.tuple_projections_folded += 1;
             }
         }
+        PrimOp::RecordMake | PrimOp::RecordWith(_) | PrimOp::RecordGet(_) => {
+            try_alias_record(src, op, ins, out, config, aliases, st, stats);
+        }
+        _ => try_alias_scalar(
+            src,
+            nid,
+            op,
+            ins,
+            out,
+            config,
+            aliases,
+            const_overrides,
+            prim_rewrites,
+            st,
+            stats,
+        ),
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "tracks record construction, updates, and field projections"
+)]
+fn try_alias_record(
+    src: &ZirModule,
+    op: PrimOp,
+    ins: &[ValueId],
+    out: ValueId,
+    config: &AdOptConfig,
+    aliases: &mut FastHashMap<ValueId, ValueId>,
+    st: &mut RegionFoldState,
+    stats: &mut AdOptStats,
+) {
+    match op {
         PrimOp::RecordMake => {
             let mut fields = FastHashMap::default();
             for pair in ins.as_chunks::<2>().0 {
@@ -196,24 +243,13 @@ fn try_alias_prim(
                 stats.tuple_projections_folded += 1;
             }
         }
-        _ => try_alias_scalar(
-            src,
-            nid,
-            op,
-            ins,
-            out,
-            config,
-            aliases,
-            const_overrides,
-            st,
-            stats,
-        ),
+        _ => {}
     }
 }
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "applies scalar algebraic identity, exact constant fold, and pure CSE"
+    reason = "applies scalar identity, constant fold, bit-exact rewrite, and pure CSE"
 )]
 fn try_alias_scalar(
     src: &ZirModule,
@@ -224,6 +260,7 @@ fn try_alias_scalar(
     config: &AdOptConfig,
     aliases: &mut FastHashMap<ValueId, ValueId>,
     const_overrides: &mut FastHashMap<NodeId, ConstVal>,
+    prim_rewrites: &mut FastHashMap<NodeId, PrimRewrite>,
     st: &mut RegionFoldState,
     stats: &mut AdOptStats,
 ) {
@@ -247,15 +284,38 @@ fn try_alias_scalar(
         stats.identities_folded += 1;
         return;
     }
-    if let Some(key) = build_cse_key(src, op, &resolved, out, config.mode, &st.consts) {
-        if let Some(&prev) = st.cse.get(&key)
-            && can_reuse_val(src, &st.reg_vals, prev, out)
-        {
-            aliases.insert(out, prev);
-            stats.identities_folded += 1;
-        } else {
-            st.cse.insert(key, out);
+    let rewrite =
+        try_rewrite_scalar_prim(src, op, &resolved, out, &st.reg_vals, &st.consts, &st.negs);
+    let (eff_op, eff_ins_buf, eff_len) = match rewrite {
+        Some(rw) => {
+            if rw.op == PrimOp::Neg {
+                st.negs.insert(out, rw.lhs);
+            }
+            match rw.rhs {
+                Some(r) => (rw.op, [rw.lhs, r], 2usize),
+                None => (rw.op, [rw.lhs, rw.lhs], 1usize),
+            }
         }
+        None => (op, [ValueId(0), ValueId(0)], 0usize),
+    };
+    let eff_ins: &[ValueId] = if eff_len > 0 {
+        &eff_ins_buf[..eff_len]
+    } else {
+        &resolved
+    };
+    if let Some(key) = build_cse_key(src, eff_op, eff_ins, out, config.mode, &st.consts)
+        && let Some(&prev) = st.cse.get(&key)
+        && can_reuse_val(src, &st.reg_vals, prev, out)
+    {
+        aliases.insert(out, prev);
+        stats.identities_folded += 1;
+        return;
+    } else if let Some(key) = build_cse_key(src, eff_op, eff_ins, out, config.mode, &st.consts) {
+        st.cse.insert(key, out);
+    }
+    if let Some(rw) = rewrite {
+        prim_rewrites.insert(nid, rw);
+        stats.identities_folded += 1;
     }
 }
 

@@ -120,6 +120,17 @@ pub(super) fn is_const_neg_one(consts: &FastHashMap<ValueId, ConstVal>, v: Value
     }
 }
 
+/// Returns `true` iff `v` is exact `2.0`, `2.0f32`, or `2` (bit-exact `2*x == x+x`).
+pub(super) fn is_const_two(consts: &FastHashMap<ValueId, ConstVal>, v: ValueId) -> bool {
+    match consts.get(&v) {
+        Some(ConstVal::F64(f)) => f.get() == 2.0,
+        Some(ConstVal::F32(f)) => f.get() == 2.0,
+        Some(ConstVal::Int(i)) => i.to_i64() == Some(2),
+        Some(ConstVal::Rat(r)) => r.num().to_i64() == Some(2) && r.den().to_i64() == Some(1),
+        _ => false,
+    }
+}
+
 /// Returns `true` iff `cv` is provably not IEEE-754 `-0.0`.
 pub(super) fn is_const_non_neg_zero(cv: &ConstVal) -> bool {
     match cv {

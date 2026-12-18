@@ -13,6 +13,9 @@ use super::semiring::{IdempotentSemiring, SelectiveSuperiorSemiring};
 use super::tropical_exact::{
     kleene_star_matrix_tropical_i128, solve_kleene_naive_tropical_i128, solve_newton_tropical_i128,
 };
+use super::workspace::{
+    NewtonWorkspace, kleene_star_matrix_with_scratch, solve_newton_scc_with_workspace,
+};
 
 /// Computes the exact Kleene star closure `A* = I ⊕ A ⊕ A^2 ⊕ ...` of a flat
 /// row-major `dim × dim` matrix over any closed [`IdempotentSemiring`] in
@@ -32,45 +35,16 @@ pub fn kleene_star_matrix<S: IdempotentSemiring>(
     if S::from_tropical_signed_i128(None).is_some() {
         kleene_star_matrix_tropical_i128(mat, dim)?;
     } else {
-        kleene_star_matrix_valid(mat, dim);
+        let mut row_k = Vec::new();
+        let mut col_k = Vec::new();
+        kleene_star_matrix_with_scratch(mat, dim, &mut row_k, &mut col_k);
     }
     Ok(())
 }
 
 pub(super) fn kleene_star_matrix_valid<S: IdempotentSemiring>(mat: &mut [S], dim: usize) {
-    if dim == 0 {
-        return;
-    }
-    let mut row_k = vec![S::zero(); dim];
-    let mut col_k = vec![S::zero(); dim];
-
-    for k in 0..dim {
-        let star_kk = mat[k * dim + k].star();
-        for (j, slot) in row_k.iter_mut().enumerate() {
-            *slot = star_kk.mul(&mat[k * dim + j]);
-        }
-        for (i, slot) in col_k.iter_mut().enumerate() {
-            *slot = mat[i * dim + k].clone();
-        }
-        for (i, ci) in col_k.iter().enumerate() {
-            if ci.is_zero() {
-                continue;
-            }
-            let row_off = i * dim;
-            for (j, rj) in row_k.iter().enumerate() {
-                if rj.is_zero() {
-                    continue;
-                }
-                let contrib = ci.mul(rj);
-                mat[row_off + j] = mat[row_off + j].add(&contrib);
-            }
-        }
-    }
-    let one = S::one();
-    for i in 0..dim {
-        let diag = i * dim + i;
-        mat[diag] = mat[diag].add(&one);
-    }
+    let mut ws = NewtonWorkspace::new();
+    kleene_star_matrix_with_scratch(mat, dim, &mut ws.col_k, &mut ws.row_k);
 }
 
 /// Solves a polynomial equation system over any [`IdempotentSemiring`] using
@@ -107,6 +81,7 @@ pub fn solve_newton<S: IdempotentSemiring>(
     let scc = tarjan_scc(&graph);
     let mut values = vec![S::zero(); n];
     let mut global_to_local = vec![u32::MAX; n];
+    let mut ws = NewtonWorkspace::new();
     let mut max_rounds = 0usize;
     let mut max_scc_dim = 0usize;
     let mut converged = true;
@@ -120,24 +95,20 @@ pub fn solve_newton<S: IdempotentSemiring>(
                 limit: config.max_scc_dim,
             });
         }
-        if c == 1 {
+        if c == 1 && !has_self_loop[comp[0].index()] {
             let u = comp[0].index();
-            if !has_self_loop[u] {
-                values[u] = sys.eval_var_at(u, &values);
-                max_rounds = max_rounds.max(1);
-                continue;
-            }
+            values[u] = sys.eval_var_at(u, &values);
+            max_rounds = max_rounds.max(1);
+            continue;
         }
-        let mut comp_vars: Vec<usize> = comp.iter().map(|id| id.index()).collect();
-        comp_vars.sort_unstable();
-        for (local, &u) in comp_vars.iter().enumerate() {
-            global_to_local[u] = u32::try_from(local).unwrap_or(u32::MAX);
-        }
-        let (scc_rounds, scc_conv) =
-            solve_newton_scc(sys, &comp_vars, &global_to_local, &mut values, config);
-        for &u in &comp_vars {
-            global_to_local[u] = u32::MAX;
-        }
+        let (scc_rounds, scc_conv) = solve_cyclic_scc(
+            sys,
+            comp,
+            &mut global_to_local,
+            &mut values,
+            config,
+            &mut ws,
+        );
         max_rounds = max_rounds.max(scc_rounds);
         converged &= scc_conv;
     }
@@ -151,6 +122,29 @@ pub fn solve_newton<S: IdempotentSemiring>(
             converged,
         },
     ))
+}
+
+fn solve_cyclic_scc<S: IdempotentSemiring>(
+    sys: &PolySystem<S>,
+    comp: &[NodeId],
+    global_to_local: &mut [u32],
+    values: &mut [S],
+    config: NewtonConfig,
+    ws: &mut NewtonWorkspace<S>,
+) -> (usize, bool) {
+    ws.comp_vars.clear();
+    ws.comp_vars.extend(comp.iter().map(|id| id.index()));
+    ws.comp_vars.sort_unstable();
+    for (local, &u) in ws.comp_vars.iter().enumerate() {
+        global_to_local[u] = u32::try_from(local).unwrap_or(u32::MAX);
+    }
+    let comp_vars = std::mem::take(&mut ws.comp_vars);
+    let res = solve_newton_scc_with_workspace(sys, &comp_vars, global_to_local, values, config, ws);
+    for &u in &comp_vars {
+        global_to_local[u] = u32::MAX;
+    }
+    ws.comp_vars = comp_vars;
+    res
 }
 
 fn build_dep_graph<S: IdempotentSemiring>(sys: &PolySystem<S>) -> (zed_ds::DiGraph, Vec<bool>) {
@@ -173,57 +167,6 @@ fn build_dep_graph<S: IdempotentSemiring>(sys: &PolySystem<S>) -> (zed_ds::DiGra
         }
     }
     (gb.build(), has_self_loop)
-}
-
-fn solve_newton_scc<S: IdempotentSemiring>(
-    sys: &PolySystem<S>,
-    comp_vars: &[usize],
-    global_to_local: &[u32],
-    values: &mut [S],
-    config: NewtonConfig,
-) -> (usize, bool) {
-    let c = comp_vars.len();
-    let mut f_vals = vec![S::zero(); c];
-    let mut next_vals = vec![S::zero(); c];
-    let mut jac = vec![S::zero(); c * c];
-    let mut rounds = 0usize;
-
-    while rounds < config.max_rounds {
-        rounds += 1;
-        let mut at_fixpoint = true;
-        for (i, &u) in comp_vars.iter().enumerate() {
-            let fv = sys.eval_var_at(u, values);
-            if fv != values[u] {
-                at_fixpoint = false;
-            }
-            f_vals[i] = fv;
-        }
-        if at_fixpoint {
-            return (rounds, true);
-        }
-        sys.eval_jacobian_block(comp_vars, global_to_local, values, &mut jac);
-        kleene_star_matrix_valid(&mut jac, c);
-
-        for i in 0..c {
-            let mut acc = values[comp_vars[i]].clone();
-            let row_off = i * c;
-            for j in 0..c {
-                if jac[row_off + j].is_zero() || f_vals[j].is_zero() {
-                    continue;
-                }
-                let prod = jac[row_off + j].mul(&f_vals[j]);
-                acc = acc.add(&prod);
-            }
-            next_vals[i] = acc;
-        }
-        for (i, &u) in comp_vars.iter().enumerate() {
-            values[u] = next_vals[i].clone();
-        }
-    }
-    let at_fixpoint = comp_vars
-        .iter()
-        .all(|&u| sys.eval_var_at(u, values) == values[u]);
-    (rounds, at_fixpoint)
 }
 
 struct IndexedMinHeap {

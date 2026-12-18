@@ -293,20 +293,22 @@ impl<S: IdempotentSemiring> PolySystem<S> {
     }
 
     /// Evaluates the exact `c × c` symbolic Jacobian block `DF(values)` for
-    /// SCC variables `scc_vars` in `O(Σ degree(term))` time via prefix-suffix products.
-    pub(crate) fn eval_jacobian_block(
+    /// SCC variables `scc_vars` in `O(Σ degree(term))` time using caller-owned
+    /// `pref`/`suff` scratch buffers (`0 B` heap allocation when pre-sized or
+    /// when every term has degree `<= 2`).
+    pub(crate) fn eval_jacobian_block_with_scratch(
         &self,
         scc_vars: &[usize],
         global_to_local: &[u32],
         values: &[S],
         out: &mut [S],
+        pref: &mut Vec<S>,
+        suff: &mut Vec<S>,
     ) {
         let c = scc_vars.len();
         out.fill(S::zero());
-        let mut pref: Vec<S> = Vec::new();
-        let mut suff: Vec<S> = Vec::new();
-
         for (row, &u) in scc_vars.iter().enumerate() {
+            let row_off = row * c;
             for term in &self.equations[u].terms {
                 let d = term.vars.len();
                 if d == 0 || term.coeff.is_zero() {
@@ -315,34 +317,80 @@ impl<S: IdempotentSemiring> PolySystem<S> {
                 if d == 1 {
                     let loc = global_to_local[term.vars[0].0 as usize];
                     if loc != u32::MAX {
-                        let idx = row * c + loc as usize;
+                        let idx = row_off + loc as usize;
                         out[idx] = out[idx].add(&term.coeff);
                     }
                     continue;
                 }
-                pref.clear();
-                pref.resize(d, S::one());
-                for m in 1..d {
-                    pref[m] = pref[m - 1].mul(&values[term.vars[m - 1].0 as usize]);
+                if d == 2 {
+                    eval_quadratic_partial(term, global_to_local, values, out, row_off);
+                    continue;
                 }
-                suff.clear();
-                suff.resize(d, S::one());
-                for m in (0..d - 1).rev() {
-                    suff[m] = suff[m + 1].mul(&values[term.vars[m + 1].0 as usize]);
-                }
-                for m in 0..d {
-                    if m > 0 && term.vars[m] == term.vars[m - 1] {
-                        continue;
-                    }
-                    let loc = global_to_local[term.vars[m].0 as usize];
-                    if loc != u32::MAX {
-                        let partial = term.coeff.mul(&pref[m]).mul(&suff[m]);
-                        if !partial.is_zero() {
-                            let idx = row * c + loc as usize;
-                            out[idx] = out[idx].add(&partial);
-                        }
-                    }
-                }
+                eval_high_degree_partial(term, global_to_local, values, out, row_off, pref, suff);
+            }
+        }
+    }
+}
+
+fn eval_quadratic_partial<S: IdempotentSemiring>(
+    term: &PolyTerm<S>,
+    global_to_local: &[u32],
+    values: &[S],
+    out: &mut [S],
+    row_off: usize,
+) {
+    let v0 = term.vars[0];
+    let v1 = term.vars[1];
+    let loc0 = global_to_local[v0.0 as usize];
+    if loc0 != u32::MAX {
+        let partial = term.coeff.mul(&values[v1.0 as usize]);
+        if !partial.is_zero() {
+            let idx = row_off + loc0 as usize;
+            out[idx] = out[idx].add(&partial);
+        }
+    }
+    if v1 != v0 {
+        let loc1 = global_to_local[v1.0 as usize];
+        if loc1 != u32::MAX {
+            let partial = term.coeff.mul(&values[v0.0 as usize]);
+            if !partial.is_zero() {
+                let idx = row_off + loc1 as usize;
+                out[idx] = out[idx].add(&partial);
+            }
+        }
+    }
+}
+
+fn eval_high_degree_partial<S: IdempotentSemiring>(
+    term: &PolyTerm<S>,
+    global_to_local: &[u32],
+    values: &[S],
+    out: &mut [S],
+    row_off: usize,
+    pref: &mut Vec<S>,
+    suff: &mut Vec<S>,
+) {
+    let d = term.vars.len();
+    pref.clear();
+    pref.resize(d, S::one());
+    for m in 1..d {
+        pref[m] = pref[m - 1].mul(&values[term.vars[m - 1].0 as usize]);
+    }
+    suff.clear();
+    suff.resize(d, S::one());
+    for m in (0..d - 1).rev() {
+        suff[m] = suff[m + 1].mul(&values[term.vars[m + 1].0 as usize]);
+    }
+    for m in 0..d {
+        if m > 0 && term.vars[m] == term.vars[m - 1] {
+            continue;
+        }
+        let loc = global_to_local[term.vars[m].0 as usize];
+        if loc != u32::MAX {
+            let partial = term.coeff.mul(&pref[m]).mul(&suff[m]);
+            if !partial.is_zero() {
+                let idx = row_off + loc as usize;
+                out[idx] = out[idx].add(&partial);
             }
         }
     }

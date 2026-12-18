@@ -1,7 +1,7 @@
 //! Strictly iterative `ModuleBuilder` reconstruction for AD ZIR modules,
-//! applying region-local value aliases, constant-folded overrides, and
-//! dead-node filters while preserving all top-level [`zed_zir::FuncId`] indices
-//! 1-to-1 in `O(V + E)` time.
+//! applying region-local value aliases, constant-folded overrides, bit-exact
+//! primitive rewrites, and dead-node filters while preserving all top-level
+//! [`zed_zir::FuncId`] indices 1-to-1 in `O(V + E)` time.
 
 #![forbid(unsafe_code)]
 
@@ -13,6 +13,8 @@ use zed_zir::{
     ApplyTarget, ConstVal, EdgeFact, ElseArm, FuncId, ModuleBuilder, NodeId, NodeKind, ParamSpec,
     PortOp, PrimOp, RegionId, RegionKind, ValueId, ZirError, ZirModule,
 };
+
+use super::cleanup::PrimRewrite;
 
 pub(crate) struct CopyJob {
     pub(crate) orig_rid: RegionId,
@@ -222,6 +224,7 @@ struct CopyFilter<'a> {
     aliases: &'a FastHashMap<ValueId, ValueId>,
     dead_nodes: &'a FastHashSet<NodeId>,
     const_overrides: &'a FastHashMap<NodeId, ConstVal>,
+    prim_rewrites: &'a FastHashMap<NodeId, PrimRewrite>,
     topo_orders: &'a [Vec<NodeId>],
     crypto_regs: &'a [bool],
     par_fork_plan_idx: FastHashMap<NodeId, usize>,
@@ -232,6 +235,7 @@ pub(crate) fn copy_module_into_builder(src: &ZirModule) -> AdBuilder {
     let empty_aliases: FastHashMap<ValueId, ValueId> = FastHashMap::default();
     let empty_dead: FastHashSet<NodeId> = FastHashSet::default();
     let empty_overrides: FastHashMap<NodeId, ConstVal> = FastHashMap::default();
+    let empty_rewrites: FastHashMap<NodeId, PrimRewrite> = FastHashMap::default();
     let topo = super::cleanup::compute_region_topo_orders(src);
     let crypto_regs = crate::laws::cryptosafe::build_cryptosafe_regions(src);
     rebuild_module_into_builder(
@@ -239,18 +243,20 @@ pub(crate) fn copy_module_into_builder(src: &ZirModule) -> AdBuilder {
         &empty_aliases,
         &empty_dead,
         &empty_overrides,
+        &empty_rewrites,
         &topo,
         &crypto_regs,
     )
 }
 
 /// Rebuilds `src` into a fresh [`AdBuilder`] applying `aliases`, `const_overrides`,
-/// and skipping `dead_nodes`.
+/// `prim_rewrites`, and skipping `dead_nodes`.
 pub(crate) fn rebuild_module_into_builder(
     src: &ZirModule,
     aliases: &FastHashMap<ValueId, ValueId>,
     dead_nodes: &FastHashSet<NodeId>,
     const_overrides: &FastHashMap<NodeId, ConstVal>,
+    prim_rewrites: &FastHashMap<NodeId, PrimRewrite>,
     topo_orders: &[Vec<NodeId>],
     crypto_regs: &[bool],
 ) -> AdBuilder {
@@ -282,6 +288,7 @@ pub(crate) fn rebuild_module_into_builder(
         aliases,
         dead_nodes,
         const_overrides,
+        prim_rewrites,
         topo_orders,
         crypto_regs,
         par_fork_plan_idx: super::rebuild_par::build_par_fork_plan_index(src),
@@ -336,6 +343,14 @@ fn copy_region_filtered(
         let dst_outs = if let Some(cv) = filter.const_overrides.get(&nid) {
             let first = out_facts.first().cloned().unwrap_or_else(EdgeFact::unknown);
             vec![b.emit_const(job.dst_rid, cv.clone(), first, span)]
+        } else if let Some(rw) = filter.prim_rewrites.get(&nid) {
+            let first = out_facts.first().cloned().unwrap_or_else(EdgeFact::unknown);
+            let ml = lookup_mapped_val(b, val_map, filter.aliases, rw.lhs);
+            let ins: &[ValueId] = match rw.rhs {
+                Some(r) => &[ml, lookup_mapped_val(b, val_map, filter.aliases, r)],
+                None => &[ml],
+            };
+            vec![b.emit_prim(job.dst_rid, rw.op, ins, first, span)]
         } else {
             let mapped_in: Vec<ValueId> = orig_in
                 .iter()

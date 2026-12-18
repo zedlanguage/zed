@@ -1,11 +1,13 @@
 //! Strictly iterative `O(V + E)` `Theta` and `Gamma` tuple scalarization for
 //! reverse-mode AD ZIR (`optimize_ad_module`).
 //!
-//! Unboxes loop-carried `Tuple` slots in `Theta` (and branch-result `Tuple`
-//! slots in `Gamma`) into direct scalar parameters/results so differentiated
-//! loops keep primal and adjoint `f64` values in registers with zero
-//! per-iteration `TupleMake` heap allocations. Preserves all `FuncId`s,
-//! function signatures, strict IEEE-754 semantics, and `@cryptosafe` regions.
+//! Unboxes loop-carried `Tuple` slots in `Theta` (including write-only slots
+//! whose loop parameter is unused or only projected via `TupleGet`) and
+//! branch-result `Tuple` slots in `Gamma` into direct scalar parameters/results
+//! so differentiated loops keep primal and adjoint `f64` values in registers
+//! with zero per-iteration `TupleMake` heap allocations. Preserves all
+//! `FuncId`s, function signatures, strict IEEE-754 semantics, and `@cryptosafe`
+//! regions.
 
 #![forbid(unsafe_code)]
 
@@ -57,7 +59,26 @@ pub(super) fn scalarize_module_tuples(
     Some(out)
 }
 
-fn compute_tuple_get_only(src: &ZirModule) -> Vec<bool> {
+struct TupleUseProfile {
+    has_tuple_get: Vec<bool>,
+    has_other_use: Vec<bool>,
+}
+
+impl TupleUseProfile {
+    fn tg_only(&self, val: ValueId) -> bool {
+        self.has_tuple_get
+            .get(val.index())
+            .copied()
+            .unwrap_or(false)
+            && !self.has_other_use.get(val.index()).copied().unwrap_or(true)
+    }
+
+    fn no_other_use(&self, val: ValueId) -> bool {
+        !self.has_other_use.get(val.index()).copied().unwrap_or(true)
+    }
+}
+
+fn compute_tuple_use_profile(src: &ZirModule) -> TupleUseProfile {
     let mut has_tuple_get = vec![false; src.values.len()];
     let mut has_other_use = vec![false; src.values.len()];
     for (_, reg) in src.regions.iter_enumerated() {
@@ -84,11 +105,10 @@ fn compute_tuple_get_only(src: &ZirModule) -> Vec<bool> {
             }
         }
     }
-    has_tuple_get
-        .into_iter()
-        .zip(has_other_use)
-        .map(|(tg, other)| tg && !other)
-        .collect()
+    TupleUseProfile {
+        has_tuple_get,
+        has_other_use,
+    }
 }
 
 pub(super) fn tuple_make_inputs_matching<'a>(
@@ -123,7 +143,7 @@ pub(super) fn tuple_make_inputs_matching<'a>(
 }
 
 fn analyze_scalarizable_tuples(src: &ZirModule, crypto_regs: &[bool]) -> ScalarizePlan {
-    let tg_only = compute_tuple_get_only(src);
+    let uses = compute_tuple_use_profile(src);
     let mut plan = ScalarizePlan {
         theta_slots: FastHashMap::default(),
         theta_bodies: FastHashMap::default(),
@@ -141,10 +161,10 @@ fn analyze_scalarizable_tuples(src: &ZirModule, crypto_regs: &[bool]) -> Scalari
                 NodeKind::Theta { body }
                     if !crypto_regs.get(body.index()).copied().unwrap_or(false) =>
                 {
-                    analyze_theta(src, nid, body, &tg_only, &mut plan);
+                    analyze_theta(src, nid, body, &uses, &mut plan);
                 }
                 NodeKind::Gamma { branches } => {
-                    analyze_gamma(src, nid, branches, crypto_regs, &tg_only, &mut plan);
+                    analyze_gamma(src, nid, branches, crypto_regs, &uses, &mut plan);
                 }
                 _ => {}
             }
@@ -157,7 +177,7 @@ fn analyze_theta(
     src: &ZirModule,
     nid: NodeId,
     body: RegionId,
-    tg_only: &[bool],
+    uses: &TupleUseProfile,
     plan: &mut ScalarizePlan,
 ) {
     let breg = &src.regions.as_slice()[body.index()];
@@ -171,7 +191,7 @@ fn analyze_theta(
     let mut any = false;
     for s in 0..k {
         let p = breg.params[s];
-        if !tg_only.get(p.index()).copied().unwrap_or(false) {
+        if !uses.no_other_use(p) {
             continue;
         }
         let Some(ZirType::Tuple(elem_tys)) = src.edge_fact(p).map(|f| &f.ty) else {
@@ -203,7 +223,7 @@ fn analyze_gamma(
     nid: NodeId,
     branches: IdSpan,
     crypto_regs: &[bool],
-    tg_only: &[bool],
+    uses: &TupleUseProfile,
     plan: &mut ScalarizePlan,
 ) {
     let brs = src.gamma_branches(branches).unwrap_or(&[]);
@@ -218,7 +238,7 @@ fn analyze_gamma(
     let mut slot_specs: Vec<Option<Vec<ZirType>>> = vec![None; outs.len()];
     let mut any = false;
     for (s, &ov) in outs.iter().enumerate() {
-        if !tg_only.get(ov.index()).copied().unwrap_or(false) {
+        if !uses.tg_only(ov) {
             continue;
         }
         let Some(ZirType::Tuple(elem_tys)) = src.edge_fact(ov).map(|f| &f.ty) else {
