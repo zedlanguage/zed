@@ -21,7 +21,13 @@ import opt.interproc_sroa.analyze_cands.{
   fact_or_unknown,
   node_ins,
 };
-import opt.interproc_sroa.scan.{OptEdgeFact, merge_field_fact, repr_conflict, scan_module, val_repr};
+import opt.interproc_sroa.scan.{
+  OptEdgeFact,
+  merge_field_fact,
+  repr_conflict,
+  scan_module_with_mode,
+  val_repr,
+};
 import opt.interproc_sroa.shape.{
   MAX_INTERPROC_SROA_FIELDS,
   MAX_INTERPROC_SROA_MAP_KEYS,
@@ -326,8 +332,7 @@ local materialize_plans(m: ZirModule, pt: [[OptParamCand]], rt: [[OptReturnCand]
           #some(rc) -> #some(
             ReturnPlan(
               shape: rc.shape,
-              make_nid: rc.make_nid,
-              field_vals: rc.field_vals,
+              source: rc.source,
               field_facts: rc.field_facts,
               call_projs: rc.call_projs,
             ),
@@ -418,7 +423,7 @@ local build_sorted_entries(
 
 /// Runs `O(V + E)` inter-procedural SROA discovery and fixpoint planning on [m].
 analyze_interproc_sroa(m: ZirModule, cfg: InterprocSroaConfig) -> InterprocSroaPlan {
-  scan = scan_module(m);
+  scan = scan_module_with_mode(m, cfg.closed_world);
   max_fields = min_int(cfg.max_fields, MAX_INTERPROC_SROA_FIELDS);
   max_map_keys = min_int(cfg.max_map_keys, MAX_INTERPROC_SROA_MAP_KEYS);
   (rt0, rk0) = discover_return_cands(m, scan, max_fields);

@@ -1,0 +1,417 @@
+//! Pure-Zed parity & fail-closed verification suite for Wave P4A multi-branch return SROA, closed-world
+//! sibling isolation, `direct_field_drop_mask`, and the UMP-6 verification firewall.
+
+import codegen.ssa_ump_elide.{
+  ump_elide_ctx_empty,
+  ump_lower_state_build,
+  ump_lower_state_build_certified,
+  ump_lower_state_build_verified,
+};
+import codegen.ssa_ump_reuse.{direct_field_drop_mask, emit_drop_residual_ump_direct, ump_reuse_stats_zero};
+import hash.digest.{digest_from_bytes};
+import intern.interner.{StringInterner, interner_intern, interner_new};
+import opt.interproc_sroa.analyze_cands.{interproc_sroa_config_closed_world, interproc_sroa_config_release};
+import opt.interproc_sroa.pass.{sroa_interproc_aggregates};
+import span.types.{BytePos, FileId, Span, span_new};
+import verify.interproc_sroa_check.{verify_interproc_sroa_cert_with_mode};
+import verify.interproc_sroa_replay.{build_module_index_with_mode, value_matches_shape};
+import verify.memory_plan_check.{build_memory_plan_cert};
+import zir.builder.{
+  ModuleBuilder,
+  builder_begin_function,
+  builder_create_region,
+  builder_finish,
+  builder_new,
+  builder_set_entry,
+  builder_set_region_results,
+  param_spec_typed,
+};
+import zir.builder_emit.{
+  builder_emit_apply,
+  builder_emit_const,
+  builder_emit_else_handle,
+  builder_emit_gamma,
+  builder_emit_prim,
+};
+import zir.error.{ZirError};
+import zir.facts.{ZirRecordField, edge_fact_typed, edge_fact_unknown};
+import zir.ffi_meta.{ZirForeignImport};
+import zir.ffi_meta_mod.{builder_record_foreign_import};
+import zir.ir.{ValueDef, ZirModule, zir_module_new};
+import zir.ir_ids.{FuncId, RegionId, ValueId};
+import zir.ir_ops.{ElseArm};
+import zir.memory_plan.{node_elision_plan_empty};
+import zir.memory_plan_eval.{plan_static_memory};
+import zir.rc_insert.{plan_module_rc};
+
+local INVALID = -1;
+
+local sp0() -> Span = span_new(FileId(raw: 0), BytePos(raw: 0), BytePos(raw: 0));
+
+local uv(res: (ModuleBuilder, int, ValueId) | #err(ZirError), fb: ModuleBuilder) -> (
+  ModuleBuilder,
+  ValueId,
+) = match res { #err(_) -> (fb, INVALID), (b1, _, v) -> (b1, v) };
+
+local ufn(res: (ModuleBuilder, FuncId, RegionId, [ValueId]) | #err(ZirError), fb: ModuleBuilder) -> (
+  ModuleBuilder,
+  FuncId,
+  RegionId,
+  [ValueId],
+) = match res { #err(_) -> (fb, INVALID, INVALID, []), (b1, f, r, ps) -> (b1, f, r, ps) };
+
+local ureg(res: (ModuleBuilder, RegionId, [ValueId]) | #err(ZirError), fb: ModuleBuilder) -> (
+  ModuleBuilder,
+  RegionId,
+) = match res { #err(_) -> (fb, INVALID), (b1, r, _) -> (b1, r) };
+
+local uouts(res: (ModuleBuilder, int, [ValueId]) | #err(ZirError), fb: ModuleBuilder) -> (
+  ModuleBuilder,
+  [ValueId],
+) = match res { #err(_) -> (fb, []), (b1, _, vs) -> (b1, vs) };
+
+local set_res(
+  b: ModuleBuilder,
+  r: RegionId,
+  vs: [ValueId],
+) -> ModuleBuilder = match builder_set_region_results(b, r, vs) { #err(_) -> b, ok -> ok };
+
+/// Builds a 2-function module where `callee(cond)` returns a 2-branch `Gamma` tuple. `mode`: 0=valid 2-tuple,
+/// 1=mismatched arity (2 vs 3), 2=aliased gamma out, 3=outer pass-through.
+local build_gamma_ret_mod(mode: int) -> (ZirModule, StringInterner, ValueId) {
+  sp = sp0();
+  (it0, s_callee) = interner_intern(interner_new(), "callee");
+  (it1, s_main) = interner_intern(it0, "main");
+  fi = edge_fact_typed(#int);
+  fu = edge_fact_unknown();
+  b0 = builder_new();
+  (b1, fc, rc, psc) = ufn(
+    builder_begin_function(b0, s_callee, [param_spec_typed(#none, #bool)], false, sp),
+    b0,
+  );
+  cond = psc[0] else #outOfBounds -> INVALID;
+  (b2, c10) = uv(builder_emit_const(b1, rc, #int(10), fi, sp), b1);
+  (b3, c20) = uv(builder_emit_const(b2, rc, #int(20), fi, sp), b2);
+  (b4, outer_t) = uv(builder_emit_prim(b3, rc, #tupleMake, [c10, c20], fu, sp), b3);
+  (b5, r_t) = ureg(builder_create_region(b4, #gammaBranch, []), b4);
+  (b6, t1) = uv(builder_emit_const(b5, r_t, #int(1), fi, sp), b5);
+  (b7, t2) = uv(builder_emit_const(b6, r_t, #int(2), fi, sp), b6);
+  (b8, tup_t) = uv(builder_emit_prim(b7, r_t, #tupleMake, [t1, t2], fu, sp), b7);
+  b9 = set_res(b8, r_t, [if mode == 3 { outer_t } else { tup_t }]);
+  (b10, r_f) = ureg(builder_create_region(b9, #gammaBranch, []), b9);
+  (b11, f1) = uv(builder_emit_const(b10, r_f, #int(3), fi, sp), b10);
+  (b12, f2) = uv(builder_emit_const(b11, r_f, #int(4), fi, sp), b11);
+  (b13, f3) = uv(builder_emit_const(b12, r_f, #int(5), fi, sp), b12);
+  f_ins = if mode == 1 { [f1, f2, f3] } else { [f1, f2] };
+  (b14, tup_f) = uv(builder_emit_prim(b13, r_f, #tupleMake, f_ins, fu, sp), b13);
+  b15 = set_res(b14, r_f, [tup_f]);
+  (b16, g_outs) = uouts(builder_emit_gamma(b15, rc, cond, [], [r_t, r_f], [fu], sp), b15);
+  g_v = g_outs[0] else #outOfBounds -> INVALID;
+  b17 = if mode == 2 {
+    (bx, _) = uv(builder_emit_prim(b16, rc, #tupleGet(0), [g_v], fi, sp), b16);
+    bx
+  } else { b16 };
+  b18 = set_res(b17, rc, [g_v]);
+  (b19, fm, rm, _) = ufn(builder_begin_function(b18, s_main, [], true, sp), b18);
+  (b20, tr) = uv(builder_emit_const(b19, rm, #bool(true), edge_fact_typed(#bool), sp), b19);
+  (b21, call_vs) = uouts(builder_emit_apply(b20, rm, #direct(fc), [tr], [fu], sp), b20);
+  cv = call_vs[0] else #outOfBounds -> INVALID;
+  (b22, p0) = uv(builder_emit_prim(b21, rm, #tupleGet(0), [cv], fi, sp), b21);
+  (b23, p1) = uv(builder_emit_prim(b22, rm, #tupleGet(1), [cv], fi, sp), b22);
+  (b24, sum) = uv(builder_emit_prim(b23, rm, #add, [p0, p1], fi, sp), b23);
+  b25 = set_res(b24, rm, [sum]);
+  (builder_finish(builder_set_entry(b25, fm)), it1, g_v)
+}
+
+/// Builds a 2-function module where `callee()` returns a 2-tuple through an `ElseHandle` merge.
+local build_else_ret_mod() -> (ZirModule, StringInterner) {
+  sp = sp0();
+  (it0, s_callee) = interner_intern(interner_new(), "callee_e");
+  (it1, s_main) = interner_intern(it0, "main_e");
+  (it2, s_err) = interner_intern(it1, "err");
+  fi = edge_fact_typed(#int);
+  fu = edge_fact_unknown();
+  b0 = builder_new();
+  (b1, fc, rc, _) = ufn(builder_begin_function(b0, s_callee, [], false, sp), b0);
+  (b2, rb) = ureg(builder_create_region(b1, #elseBody, []), b1);
+  (b3, a1) = uv(builder_emit_const(b2, rb, #int(10), fi, sp), b2);
+  (b4, a2) = uv(builder_emit_const(b3, rb, #int(20), fi, sp), b3);
+  (b5, tb) = uv(builder_emit_prim(b4, rb, #tupleMake, [a1, a2], fu, sp), b4);
+  b6 = set_res(b5, rb, [tb]);
+  (b7, rh) = ureg(builder_create_region(b6, #elseHandler, [param_spec_typed(#none, #unknown)]), b6);
+  (b8, h1) = uv(builder_emit_const(b7, rh, #int(30), fi, sp), b7);
+  (b9, h2) = uv(builder_emit_const(b8, rh, #int(40), fi, sp), b8);
+  (b10, th) = uv(builder_emit_prim(b9, rh, #tupleMake, [h1, h2], fu, sp), b9);
+  b11 = set_res(b10, rh, [th]);
+  (b12, eouts) = uouts(
+    builder_emit_else_handle(b11, rc, rb, [ElseArm(atom: s_err, handler: rh)], #none, [], [fu], sp),
+    b11,
+  );
+  ev = eouts[0] else #outOfBounds -> INVALID;
+  b13 = set_res(b12, rc, [ev]);
+  (b14, fm, rm, _) = ufn(builder_begin_function(b13, s_main, [], true, sp), b13);
+  (b15, cvs) = uouts(builder_emit_apply(b14, rm, #direct(fc), [], [fu], sp), b14);
+  cv = cvs[0] else #outOfBounds -> INVALID;
+  (b16, p0) = uv(builder_emit_prim(b15, rm, #tupleGet(0), [cv], fi, sp), b15);
+  (b17, p1) = uv(builder_emit_prim(b16, rm, #tupleGet(1), [cv], fi, sp), b16);
+  (b18, sum) = uv(builder_emit_prim(b17, rm, #add, [p0, p1], fi, sp), b17);
+  b19 = set_res(b18, rm, [sum]);
+  (builder_finish(builder_set_entry(b19, fm)), it2)
+}
+
+/// Builds a 2-function module with an optionally exported / foreign-tagged helper for closed-world tests.
+local build_sibling_mod(exported: bool, set_entry: bool, foreign_tag: bool) -> (ZirModule, StringInterner) {
+  sp = sp0();
+  (it0, s_help) = interner_intern(interner_new(), "helper");
+  (it1, s_main) = interner_intern(it0, "main");
+  fi = edge_fact_typed(#int);
+  fu = edge_fact_unknown();
+  b0 = builder_new();
+  (b1, fh, rh, psh) = ufn(
+    builder_begin_function(b0, s_help, [param_spec_typed(#none, #unknown)], exported, sp),
+    b0,
+  );
+  p0 = psh[0] else #outOfBounds -> INVALID;
+  (b2, g0) = uv(builder_emit_prim(b1, rh, #tupleGet(0), [p0], fi, sp), b1);
+  (b3, g1) = uv(builder_emit_prim(b2, rh, #tupleGet(1), [p0], fi, sp), b2);
+  (b4, sm) = uv(builder_emit_prim(b3, rh, #add, [g0, g1], fi, sp), b3);
+  b5 = set_res(b4, rh, [sm]);
+  b6 = if foreign_tag {
+    builder_record_foreign_import(
+      b5,
+      ZirForeignImport(
+        func: fh,
+        library: "libm",
+        symbol: "helper_c",
+        isolated: true,
+        commutes_all: false,
+        params: [],
+        param_consumes: [],
+        ret: #i64,
+        ret_must_consume: false,
+        ret_refinement: #none,
+        release_symbol: #none,
+        exit_atom: 0,
+        lost_atom: 0,
+        none_atom: 0,
+        signal_atom: 0,
+      ),
+    )
+  } else { b5 };
+  (b7, fm, rm, _) = ufn(builder_begin_function(b6, s_main, [], true, sp), b6);
+  (b8, c1) = uv(builder_emit_const(b7, rm, #int(7), fi, sp), b7);
+  (b9, c2) = uv(builder_emit_const(b8, rm, #int(8), fi, sp), b8);
+  (b10, tup) = uv(builder_emit_prim(b9, rm, #tupleMake, [c1, c2], fu, sp), b9);
+  (b11, cvs) = uouts(builder_emit_apply(b10, rm, #direct(fh), [tup], [fi], sp), b10);
+  b12 = set_res(b11, rm, [cvs[0] else #outOfBounds -> INVALID]);
+  b13 = if set_entry { builder_set_entry(b12, fm) } else { b12 };
+  (builder_finish(b13), it1)
+}
+
+/// Verifies Wave P4A multi-branch `Gamma` return SROA + replay shape match.
+test_multiret_gamma_tuple() -> bool {
+  (m, it, g_v) = build_gamma_ret_mod(0);
+  idx = build_module_index_with_mode(m, false);
+  sh_ok = value_matches_shape(m, idx, g_v, #tupleShape(2), #none);
+  match sroa_interproc_aggregates(m, it, interproc_sroa_config_release()) {
+    #err(_) -> false,
+    #ok(out) -> {
+      cert_ok = match out.cert {
+        #none -> false,
+        #some(c) -> match verify_interproc_sroa_cert_with_mode(m, out.module, it, c, false) {
+          #ok(_) -> true,
+          #err(_) -> false,
+        },
+      };
+      sh_ok && out.stats.returns_scalarized == 1 && cert_ok
+    },
+  }
+}
+
+/// Verifies Wave P4A `ElseHandle` return SROA + replay certification.
+test_multiret_else_handle() -> bool {
+  (m, it) = build_else_ret_mod();
+  match sroa_interproc_aggregates(m, it, interproc_sroa_config_release()) {
+    #err(_) -> false,
+    #ok(out) -> {
+      cert_ok = match out.cert {
+        #none -> false,
+        #some(c) -> match verify_interproc_sroa_cert_with_mode(m, out.module, it, c, false) {
+          #ok(_) -> true,
+          #err(_) -> false,
+        },
+      };
+      out.stats.returns_scalarized == 1 && cert_ok
+    },
+  }
+}
+
+/// Verifies multi-branch return SROA fail-closed negative controls (arity mismatch, alias, pass-through).
+test_multiret_negative_controls() -> bool {
+  (m1, it1, v1) = build_gamma_ret_mod(1);
+  (m2, it2, v2) = build_gamma_ret_mod(2);
+  (m3, it3, v3) = build_gamma_ret_mod(3);
+  cfg = interproc_sroa_config_release();
+  r1 = match sroa_interproc_aggregates(m1, it1, cfg) {
+    #ok(o) -> o.stats.returns_scalarized == 0,
+    #err(_) -> false,
+  };
+  r2 = match sroa_interproc_aggregates(m2, it2, cfg) {
+    #ok(o) -> o.stats.returns_scalarized == 0,
+    #err(_) -> false,
+  };
+  r3 = match sroa_interproc_aggregates(m3, it3, cfg) {
+    #ok(o) -> o.stats.returns_scalarized == 0,
+    #err(_) -> false,
+  };
+  !value_matches_shape(m1, build_module_index_with_mode(m1, false), v1, #tupleShape(2), #none)
+    && !value_matches_shape(m2, build_module_index_with_mode(m2, false), v2, #tupleShape(2), #none)
+    && !value_matches_shape(m3, build_module_index_with_mode(m3, false), v3, #tupleShape(2), #none)
+    && r1
+    && r2
+    && r3
+}
+
+/// Verifies closed-world sibling SROA vs open-world isolation, missing entry, and foreign-import guard.
+test_closed_world_sibling_and_isolation() -> bool {
+  (m_exp, it_exp) = build_sibling_mod(true, true, false);
+  open_ok = match sroa_interproc_aggregates(m_exp, it_exp, interproc_sroa_config_release()) {
+    #ok(o) -> o.stats.params_scalarized == 0,
+    #err(_) -> false,
+  };
+  cw_ok = match sroa_interproc_aggregates(m_exp, it_exp, interproc_sroa_config_closed_world()) {
+    #err(_) -> false,
+    #ok(o_cw) -> match o_cw.cert {
+      #none -> false,
+      #some(c) -> o_cw.stats.params_scalarized == 1
+        && match verify_interproc_sroa_cert_with_mode(m_exp, o_cw.module, it_exp, c, true) {
+          #ok(_) -> true,
+          #err(_) -> false,
+        }
+        && match verify_interproc_sroa_cert_with_mode(m_exp, o_cw.module, it_exp, c, false) {
+          #err(#isolationViolation(_, _)) -> true,
+          _ -> false,
+        },
+    },
+  };
+  (m_no_entry, it_ne) = build_sibling_mod(true, false, false);
+  ne_ok = match sroa_interproc_aggregates(m_no_entry, it_ne, interproc_sroa_config_closed_world()) {
+    #ok(o) -> o.stats.params_scalarized == 0,
+    #err(_) -> false,
+  };
+  (m_ffi, it_ffi) = build_sibling_mod(false, true, true);
+  ffi_ok = match sroa_interproc_aggregates(m_ffi, it_ffi, interproc_sroa_config_closed_world()) {
+    #ok(o) -> o.stats.params_scalarized == 0,
+    #err(_) -> false,
+  };
+  open_ok && cw_ok && ne_ok && ffi_ok
+}
+
+/// Verifies `direct_field_drop_mask` and `emit_drop_residual_ump_direct` bit translation.
+test_direct_field_drop_mask() -> bool {
+  (it0, sa) = interner_intern(interner_new(), "a");
+  (_, sb) = interner_intern(it0, "b");
+  rec_ty = #record(
+    [ZirRecordField(field: sa, ty: #array(#int)), ZirRecordField(field: sb, ty: #array(#int))],
+  );
+  nested_ty = #tuple([rec_ty, #array(#int)]);
+  lead_scalar_ty = #tuple([#bool, #array(#int)]);
+  zir = zir_module_new() with {
+    values = [
+      ValueDef(name: #none, region: 0, origin: #regionParam(0, 0)),
+      ValueDef(name: #none, region: 0, origin: #regionParam(0, 1)),
+      ValueDef(name: #none, region: 0, origin: #regionParam(0, 2)),
+    ],
+    edge_facts = [edge_fact_typed(nested_ty), edge_fact_typed(lead_scalar_ty), edge_fact_typed(rec_ty)],
+  };
+  m0 = direct_field_drop_mask(zir, 0, 0) == 0;
+  m1 = direct_field_drop_mask(zir, 0, 4) == 2;
+  m2 = direct_field_drop_mask(zir, 0, 3) == 1;
+  m3 = direct_field_drop_mask(zir, 0, 7) == 3;
+  m4 = direct_field_drop_mask(zir, 1, 1) == 2;
+  m5 = direct_field_drop_mask(zir, 2, 1) == -1;
+  m6 = direct_field_drop_mask(zir, 99, 1) == -1;
+  st = ump_lower_state_build(zir, #none, Set(), false);
+  (_, act) = emit_drop_residual_ump_direct(
+    st,
+    ump_reuse_stats_zero(),
+    zir,
+    ump_elide_ctx_empty(),
+    Set(),
+    Set().insert(0),
+    0,
+    0,
+    4,
+  );
+  act_ok = match act.sym { #dropResidualUnique -> act.remaining_mask == 2, _ -> false };
+  m0 && m1 && m2 && m3 && m4 && m5 && m6 && act_ok
+}
+
+/// Verifies UMP-6 verification firewall (`ump_lower_state_build_certified` &
+/// `ump_lower_state_build_verified`).
+test_ump6_firewall() -> bool {
+  sp = sp0();
+  (it, s_m) = interner_intern(interner_new(), "ump_main");
+  b0 = builder_new();
+  (b1, fm, rm, _) = ufn(builder_begin_function(b0, s_m, [], true, sp), b0);
+  (b2, c0) = uv(builder_emit_const(b1, rm, #int(1), edge_fact_typed(#int), sp), b1);
+  zir = builder_finish(builder_set_entry(set_res(b2, rm, [c0]), fm));
+  ok_res = match plan_module_rc(zir) {
+    #err(_) -> false,
+    #ok(rc) -> match plan_static_memory(zir, rc) {
+      #err(_) -> false,
+      #ok(plan) -> match build_memory_plan_cert(zir, it, plan) {
+        #err(_) -> false,
+        #ok(cert) -> {
+          pass_ok = match ump_lower_state_build_certified(zir, it, rc, plan, cert, Set(), false) {
+            #ok(st) -> match st.plan { #some(_) -> true, #none -> false },
+            #err(_) -> false,
+          };
+          bad_cert = cert with { cert_digest = digest_from_bytes([1, 2, 3, 4]) };
+          forged_cert_fail = match ump_lower_state_build_certified(
+            zir,
+            it,
+            rc,
+            plan,
+            bad_cert,
+            Set(),
+            false,
+          ) {
+            #err(_) -> true,
+            #ok(_) -> false,
+          };
+          bad_plan = plan with {
+            node_elisions = [node_elision_plan_empty() with { elide_cow_check = true }],
+          };
+          tampered_plan_fail = match ump_lower_state_build_certified(
+            zir,
+            it,
+            rc,
+            bad_plan,
+            cert,
+            Set(),
+            false,
+          ) {
+            #err(_) -> true,
+            #ok(_) -> false,
+          };
+          ver_st = ump_lower_state_build_verified(zir, it, rc, Set(), false);
+          ver_ok = match ver_st.plan { #some(_) -> true, #none -> false };
+          pass_ok && forged_cert_fail && tampered_plan_fail && ver_ok
+        },
+      },
+    },
+  };
+  ok_res
+}
+
+/// Entry point executing all 6 parity suites for 4-way differential parity verification.
+main() -> int {
+  ok = test_multiret_gamma_tuple()
+    && test_multiret_else_handle()
+    && test_multiret_negative_controls()
+    && test_closed_world_sibling_and_isolation()
+    && test_direct_field_drop_mask()
+    && test_ump6_firewall();
+  if ok { 0 } else { 1 }
+}

@@ -1,0 +1,156 @@
+//! Core-0 Hardware-PMU Scaling Benchmarks (`1x -> 8x`, `zedc bench --require-pmu`) for Wave P4A multi-branch
+//! return SROA, `direct_field_drop_mask`, and the UMP-6 firewall.
+
+import codegen.ssa_ump_elide.{ump_lower_state_build_verified};
+import codegen.ssa_ump_reuse.{direct_field_drop_mask};
+import intern.interner.{interner_intern, interner_new};
+import opt.interproc_sroa.analyze_cands.{interproc_sroa_config_closed_world};
+import opt.interproc_sroa.pass.{sroa_interproc_aggregates};
+import span.types.{BytePos, FileId, Span, span_new};
+import verify.interproc_sroa_check.{sroa_shape_field_count};
+import zir.builder.{
+  ModuleBuilder,
+  builder_begin_function,
+  builder_create_region,
+  builder_finish,
+  builder_new,
+  builder_set_entry,
+  builder_set_region_results,
+  param_spec_typed,
+};
+import zir.builder_emit.{builder_emit_apply, builder_emit_const, builder_emit_gamma, builder_emit_prim};
+import zir.error.{ZirError};
+import zir.facts.{edge_fact_typed, edge_fact_unknown};
+import zir.ir.{ZirModule, zir_module_new};
+import zir.ir_ids.{FuncId, RegionId, ValueId};
+import zir.rc_insert.{plan_module_rc};
+
+local O1_REPS = 256;
+
+local INVALID = -1;
+
+local sp0() -> Span = span_new(FileId(raw: 0), BytePos(raw: 0), BytePos(raw: 0));
+
+local uv(res: (ModuleBuilder, int, ValueId) | #err(ZirError), fb: ModuleBuilder) -> (
+  ModuleBuilder,
+  ValueId,
+) = match res { #err(_) -> (fb, INVALID), (b1, _, v) -> (b1, v) };
+
+local ufn(res: (ModuleBuilder, FuncId, RegionId, [ValueId]) | #err(ZirError), fb: ModuleBuilder) -> (
+  ModuleBuilder,
+  FuncId,
+  RegionId,
+  [ValueId],
+) = match res { #err(_) -> (fb, INVALID, INVALID, []), (b1, f, r, ps) -> (b1, f, r, ps) };
+
+local ureg(res: (ModuleBuilder, RegionId, [ValueId]) | #err(ZirError), fb: ModuleBuilder) -> (
+  ModuleBuilder,
+  RegionId,
+) = match res { #err(_) -> (fb, INVALID), (b1, r, _) -> (b1, r) };
+
+local uouts(res: (ModuleBuilder, int, [ValueId]) | #err(ZirError), fb: ModuleBuilder) -> (
+  ModuleBuilder,
+  [ValueId],
+) = match res { #err(_) -> (fb, []), (b1, _, vs) -> (b1, vs) };
+
+local set_res(
+  b: ModuleBuilder,
+  r: RegionId,
+  vs: [ValueId],
+) -> ModuleBuilder = match builder_set_region_results(b, r, vs) { #err(_) -> b, ok -> ok };
+
+/// `O(1)` zero-allocation Core-0 PMU benchmark: closed-world config + `direct_field_drop_mask` zero
+/// fast-path.
+bench_o1_p4a_ump6_fastpath(n: int[0..=65536]) -> int {
+  zir = zir_module_new();
+  cfg = interproc_sroa_config_closed_world();
+  base = if cfg.closed_world { 1 } else { 0 };
+  loop i {
+    initial .acc = base;
+    while i < O1_REPS;
+    m0 = direct_field_drop_mask(zir, (n + i) mod 4, 0);
+    fc = sroa_shape_field_count(#tupleShape((n + i) mod 3 + 1));
+    acc' = acc + m0 + fc;
+  }.acc
+}
+
+/// `O(n)` Core-0 PMU benchmark: linear `ump_lower_state_build_verified` (UMP-6 firewall) over `n` ZIR nodes.
+bench_alloc_ump6_certified_linear(n: int[0..=65536]) -> int {
+  sp = sp0();
+  fi = edge_fact_typed(#int);
+  (it, sm) = interner_intern(interner_new(), "u");
+  b0 = builder_new();
+  (b1, fm, rm, _) = ufn(builder_begin_function(b0, sm, [], true, sp), b0);
+  (b2, c0) = uv(builder_emit_const(b1, rm, #int(1), fi, sp), b1);
+  st_b = loop i {
+    initial .b = b2;
+    initial .cur = c0;
+    while i < n;
+    (b', cur') = uv(builder_emit_prim(b, rm, #add, [cur, c0], fi, sp), b);
+  };
+  zir = builder_finish(builder_set_entry(set_res(st_b.b, rm, [st_b.cur]), fm));
+  match plan_module_rc(zir) {
+    #err(_) -> 0,
+    #ok(rc) -> {
+      st = ump_lower_state_build_verified(zir, it, rc, Set(), false);
+      match st.plan { #some(p) -> p.node_elisions.len, #none -> 0 }
+    },
+  }
+}
+
+/// `O(n)` Core-0 PMU benchmark: linear closed-world multi-branch `Gamma` return SROA over `n` helpers.
+bench_alloc_multiret_sroa_linear(n: int[0..=65536]) -> int {
+  sp = sp0();
+  fi = edge_fact_typed(#int);
+  fu = edge_fact_unknown();
+  (it0, s_h) = interner_intern(interner_new(), "h");
+  (it1, s_m) = interner_intern(it0, "m");
+  st = loop i {
+    initial .b = builder_new();
+    initial .fids: [FuncId] = [];
+    while i < n;
+    (b1, fc, rc, psc) = ufn(builder_begin_function(b, s_h, [param_spec_typed(#none, #bool)], true, sp), b);
+    cond = psc[0] else #outOfBounds -> INVALID;
+    (b2, rt) = ureg(builder_create_region(b1, #gammaBranch, []), b1);
+    (b3, t1) = uv(builder_emit_const(b2, rt, #int(1), fi, sp), b2);
+    (b4, t2) = uv(builder_emit_const(b3, rt, #int(2), fi, sp), b3);
+    (b5, tt) = uv(builder_emit_prim(b4, rt, #tupleMake, [t1, t2], fu, sp), b4);
+    b6 = set_res(b5, rt, [tt]);
+    (b7, rf) = ureg(builder_create_region(b6, #gammaBranch, []), b6);
+    (b8, f1) = uv(builder_emit_const(b7, rf, #int(3), fi, sp), b7);
+    (b9, f2) = uv(builder_emit_const(b8, rf, #int(4), fi, sp), b8);
+    (b10, tf) = uv(builder_emit_prim(b9, rf, #tupleMake, [f1, f2], fu, sp), b9);
+    b11 = set_res(b10, rf, [tf]);
+    (b12, go) = uouts(builder_emit_gamma(b11, rc, cond, [], [rt, rf], [fu], sp), b11);
+    b' = set_res(b12, rc, [go[0] else #outOfBounds -> INVALID]);
+    fids' = fids.push(fc);
+  };
+  (bm1, fm, rm, _) = ufn(builder_begin_function(st.b, s_m, [], true, sp), st.b);
+  (bm2, tr) = uv(builder_emit_const(bm1, rm, #bool(true), edge_fact_typed(#bool), sp), bm1);
+  (bm3, acc0) = uv(builder_emit_const(bm2, rm, #int(0), fi, sp), bm2);
+  cm = loop i {
+    initial .b = bm3;
+    initial .acc = acc0;
+    while i < st.fids.len;
+    fid = st.fids[i] else #outOfBounds -> 0;
+    (b1, cvs) = uouts(builder_emit_apply(b, rm, #direct(fid), [tr], [fu], sp), b);
+    cv = cvs[0] else #outOfBounds -> INVALID;
+    (b2, p0) = uv(builder_emit_prim(b1, rm, #tupleGet(0), [cv], fi, sp), b1);
+    (b3, p1) = uv(builder_emit_prim(b2, rm, #tupleGet(1), [cv], fi, sp), b2);
+    (b4, s1) = uv(builder_emit_prim(b3, rm, #add, [p0, p1], fi, sp), b3);
+    (b', acc') = uv(builder_emit_prim(b4, rm, #add, [acc, s1], fi, sp), b4);
+  };
+  m = builder_finish(builder_set_entry(set_res(cm.b, rm, [cm.acc]), fm));
+  match sroa_interproc_aggregates(m, it1, interproc_sroa_config_closed_world()) {
+    #ok(out) -> out.stats.returns_scalarized,
+    #err(_) -> 0,
+  }
+}
+
+/// Entry point verifying all 3 PMU benchmark kernels return expected outputs.
+main() -> int {
+  ok = bench_o1_p4a_ump6_fastpath(5) == 514
+    && bench_alloc_ump6_certified_linear(4) == 5
+    && bench_alloc_multiret_sroa_linear(3) == 3;
+  if ok { 0 } else { 1 }
+}

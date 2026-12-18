@@ -1,0 +1,365 @@
+//! Multi-branch return-source analysis and bottom-up RVSDG expansion for Wave P4A Inter-Procedural SROA
+//! (`zed/selfhost/opt/interproc_sroa/multiret.zed`).
+//!
+//! Mirrors: crates/zed-opt/src/interproc_sroa/multiret.rs
+
+import intern.interner.{SymId};
+import opt.interproc_sroa.scan.{ModuleScan, OptEdgeFact, ValUse, merge_field_fact};
+import opt.interproc_sroa.shape.{
+  OptSroaAggShape,
+  extract_canonical_field_vals,
+  extract_shape_from_make,
+  sroa_shape_eq,
+};
+import verify.interproc_sroa_check.{SroaAggShape, sroa_shape_field_count};
+import zir.facts.{EdgeFact, edge_fact_unknown};
+import zir.ir.{
+  ValueDef,
+  ValueOrigin,
+  ZirModule,
+  zir_edge_fact,
+  zir_else_arms,
+  zir_node_outputs,
+  zir_region_pool_slice,
+};
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+import zir.ir_ops.{ElseArm, IdSpan, id_span_new};
+
+/// Maximum nesting depth of `Gamma` / `ElseHandle` control merges eligible for multi-branch return SROA.
+MAX_RETURN_BRANCH_DEPTH = 16;
+
+/// File-local numeric constants.
+local K = { #invalidIdx -> -1, #soleUseLen -> 1 };
+
+/// Provenance tree of a scalarizable return value across direct constructors and `Gamma`/`ElseHandle` merges.
+type ReturnSource = #directMake(NodeId, [ValueId]) | #multiBranch(NodeId, int, [(RegionId, ReturnSource)]);
+
+/// Optional [ReturnSource].
+type OptReturnSource = #none | #some(ReturnSource);
+
+/// Analyzed multi-branch return source with unified aggregate shape and joined field edge facts.
+struct AnalyzedReturnSource { shape: SroaAggShape, source: ReturnSource, field_facts: [EdgeFact] }
+
+/// Optional [AnalyzedReturnSource].
+type OptAnalyzedReturnSource = #none | #some(AnalyzedReturnSource);
+
+/// Internal state threaded through recursive [walk_return_source] calls.
+local struct WalkState {
+  used_ctrls: Set(NodeId),
+  expected_shape: OptSroaAggShape,
+  field_facts: [OptEdgeFact],
+}
+
+local bool_at(arr: [bool], idx: int) -> bool = arr[idx] else #outOfBounds -> false;
+
+local fact_or_unk(m: ZirModule, vid: ValueId) -> EdgeFact = match zir_edge_fact(m, vid) {
+  #none -> edge_fact_unknown(),
+  #some(f) -> f,
+};
+
+local ctrl_outs(m: ZirModule, nid: NodeId) -> [ValueId] = match zir_node_outputs(m, nid) {
+  #none -> [],
+  #some(vs) -> vs,
+};
+
+local push_vpool(m: ZirModule, vals: [ValueId]) -> (ZirModule, IdSpan) {
+  start = m.value_pool.len;
+  pool = loop i {
+    initial .acc = m.value_pool;
+    while i < vals.len;
+    acc' = acc.push(vals[i] else #outOfBounds -> K[#invalidIdx]);
+  }.acc;
+  (m with { value_pool = pool }, id_span_new(start, vals.len))
+}
+
+local alloc_val(m: ZirModule, region: RegionId, origin: ValueOrigin, fact: EdgeFact) -> (ZirModule, ValueId) {
+  vid = m.values.len;
+  (
+    m with {
+      values = m.values.push(ValueDef(origin:, region:, name: #none)),
+      edge_facts = m.edge_facts.push(fact),
+    },
+    vid,
+  )
+}
+
+local set_val_origin(m: ZirModule, vid: ValueId, origin: ValueOrigin) -> ZirModule = match m.values[vid] {
+  #outOfBounds -> m,
+  vd -> m with { values = m.values.set(vid, vd with { origin = origin }) else #outOfBounds -> m.values },
+};
+
+local set_val_fact(m: ZirModule, vid: ValueId, fact: EdgeFact) -> ZirModule = if vid >= 0
+  && vid < m.edge_facts.len {
+  m with { edge_facts = m.edge_facts.set(vid, fact) else #outOfBounds -> m.edge_facts }
+} else { m };
+
+/// Returns `true` iff [vid] has exactly one use and it is `#regionResult`.
+local is_sole_region_result_use(scan: ModuleScan, vid: ValueId) -> bool {
+  empty_u: [ValUse] = [];
+  uses = scan.val_uses[vid] else #outOfBounds -> empty_u;
+  uses.len == K[#soleUseLen]
+    && match uses[0] else #outOfBounds -> #nodeInput(0, 0, 0) { #regionResult -> true, _ -> false }
+}
+
+/// Collects child region IDs for a `Gamma` or `ElseHandle` node; returns empty for non-merge nodes.
+local collect_merge_child_regions(m: ZirModule, ctrl_nid: NodeId) -> [RegionId] = match m.nodes[ctrl_nid] {
+  #outOfBounds -> [],
+  nd -> match nd.kind {
+    #gamma(branches) -> match zir_region_pool_slice(m, branches) { #none -> [], #some(rs) -> rs },
+    #elseHandle(body, arms, def_arm) -> {
+      r1: [RegionId] = [body];
+      r2: [RegionId] = match zir_else_arms(m, arms) {
+        #none -> r1,
+        #some(alist) -> loop i {
+          initial .acc = r1;
+          while i < alist.len;
+          arm = alist[i]
+            else #outOfBounds -> ElseArm(atom: SymId(raw: K[#invalidIdx]), handler: K[#invalidIdx]);
+          acc' = acc.push(arm.handler);
+        }.acc,
+      };
+      match def_arm { #none -> r2, #some(drid) -> r2.push(drid) }
+    },
+    _ -> [],
+  },
+};
+
+/// Merges constructor field facts from [field_vals] into [st], checking shape compatibility.
+local merge_leaf_shape_and_facts(m: ZirModule, shape: SroaAggShape, field_vals: [ValueId], st: WalkState) -> (
+  bool,
+  WalkState,
+) {
+  shape_ok = match st.expected_shape { #none -> true, #some(prev) -> sroa_shape_eq(prev, shape) };
+  if !shape_ok { (false, st) } else {
+    init_ff = if st.field_facts.len == field_vals.len { st.field_facts } else {
+      loop i {
+        initial .acc: [OptEdgeFact] = [];
+        while i < field_vals.len;
+        acc' = acc.push(#none);
+      }.acc
+    };
+    ms = loop fi {
+      initial .ok = true;
+      initial .ff = init_ff;
+      while fi < field_vals.len && ok;
+      fv = field_vals[fi] else #outOfBounds -> K[#invalidIdx];
+      cur = ff[fi] else #outOfBounds -> #none;
+      (ok1, ff1) = match merge_field_fact(cur, fact_or_unk(m, fv)) {
+        #none -> (false, ff),
+        #some(nf) -> (true, ff.set(fi, #some(nf)) else #outOfBounds -> ff),
+      };
+      ok' = ok1;
+      ff' = ff1;
+    };
+    (ms.ok, st with { expected_shape = #some(shape), field_facts = ms.ff })
+  }
+}
+
+/// Recursively walks [ret_vid] inside [parent_rid] to build a [ReturnSource] tree.
+local walk_return_source(
+  m: ZirModule,
+  scan: ModuleScan,
+  parent_rid: RegionId,
+  ret_vid: ValueId,
+  max_fields: int,
+  st: WalkState,
+  depth: int,
+) -> (OptReturnSource, WalkState) = if depth > MAX_RETURN_BRANCH_DEPTH
+  || bool_at(scan.in_crypto, parent_rid) { (#none, st) } else {
+  match m.values[ret_vid] {
+    #outOfBounds -> (#none, st),
+    vd -> match vd.origin {
+      #nodeOutput(nid, out_idx) -> match extract_shape_from_make(m, nid) {
+        #some(shape) -> match shape {
+          #mapShape(_) -> (#none, st),
+          _ -> if sroa_shape_field_count(shape) > max_fields { (#none, st) } else {
+            field_vals = extract_canonical_field_vals(m, nid, shape);
+            (ok, st1) = merge_leaf_shape_and_facts(m, shape, field_vals, st);
+            if ok { (#some(#directMake(nid, field_vals)), st1) } else { (#none, st) }
+          },
+        },
+        #none -> walk_merge_ctrl(
+          m,
+          scan,
+          parent_rid,
+          ret_vid,
+          vd.region,
+          nid,
+          out_idx,
+          max_fields,
+          st,
+          depth,
+        ),
+      },
+      _ -> (#none, st),
+    },
+  }
+};
+
+/// Validates and recursively walks a `Gamma` or `ElseHandle` merge node [ctrl_nid].
+local walk_merge_ctrl(
+  m: ZirModule,
+  scan: ModuleScan,
+  parent_rid: RegionId,
+  ret_vid: ValueId,
+  def_region: RegionId,
+  ctrl_nid: NodeId,
+  out_idx: int,
+  max_fields: int,
+  st: WalkState,
+  depth: int,
+) -> (OptReturnSource, WalkState) {
+  child_rids = collect_merge_child_regions(m, ctrl_nid);
+  eligible = def_region == parent_rid
+    && child_rids.len > 0
+    && !st.used_ctrls.contains(ctrl_nid)
+    && is_sole_region_result_use(scan, ret_vid);
+  if !eligible { (#none, st) } else {
+    st0 = st with { used_ctrls = st.used_ctrls.insert(ctrl_nid) };
+    cs = loop i {
+      initial .ok = true;
+      initial .cur = st0;
+      initial .kids: [(RegionId, ReturnSource)] = [];
+      while i < child_rids.len && ok;
+      crid = child_rids[i] else #outOfBounds -> K[#invalidIdx];
+      child_vid = match m.regions[crid] {
+        #outOfBounds -> K[#invalidIdx],
+        creg -> creg.results[out_idx] else #outOfBounds -> K[#invalidIdx],
+      };
+      in_child = match m.values[child_vid] { #outOfBounds -> false, cvd -> cvd.region == crid };
+      if !in_child {
+        ok' = false;
+      } else {
+        (csrc, st1) = walk_return_source(m, scan, crid, child_vid, max_fields, cur, depth + 1);
+        match csrc {
+          #none -> {
+            ok' = false;
+          },
+          #some(src) -> {
+            cur' = st1;
+            kids' = kids.push((crid, src));
+          },
+        }
+      }
+    };
+    if cs.ok { (#some(#multiBranch(ctrl_nid, out_idx, cs.kids)), cs.cur) } else { (#none, st) }
+  }
+}
+
+/// Analyzes [ret_vid] in [parent_rid] as either a direct constructor or multi-branch `Gamma`/`ElseHandle`
+/// return tree, committing used control nodes to [used_ctrls] only on success.
+analyze_return_source(
+  m: ZirModule,
+  scan: ModuleScan,
+  parent_rid: RegionId,
+  ret_vid: ValueId,
+  max_fields: int,
+  used_ctrls: Set(NodeId),
+) -> (OptAnalyzedReturnSource, Set(NodeId)) {
+  init_st = WalkState(used_ctrls:, expected_shape: #none, field_facts: []);
+  (src_opt, fin_st) = walk_return_source(m, scan, parent_rid, ret_vid, max_fields, init_st, 0);
+  match (src_opt, fin_st.expected_shape) {
+    (#some(source), #some(shape)) -> {
+      facts = loop i {
+        initial .acc: [EdgeFact] = [];
+        while i < fin_st.field_facts.len;
+        of = fin_st.field_facts[i] else #outOfBounds -> #none;
+        acc' = acc.push(match of { #none -> edge_fact_unknown(), #some(f) -> f });
+      }.acc;
+      (#some(AnalyzedReturnSource(shape:, source:, field_facts: facts)), fin_st.used_ctrls)
+    },
+    _ -> (#none, used_ctrls),
+  }
+}
+
+/// Replaces index [slot] of [orig] with all elements of [replacement].
+local splice_slot(orig: [ValueId], slot: int, replacement: [ValueId]) -> [ValueId] = loop i {
+  initial .out: [ValueId] = [];
+  while i < orig.len;
+  out' = if i == slot {
+    loop k {
+      initial .a = out;
+      while k < replacement.len;
+      a' = a.push(replacement[k] else #outOfBounds -> K[#invalidIdx]);
+    }.a
+  } else { out.push(orig[i] else #outOfBounds -> K[#invalidIdx]) };
+}.out;
+
+/// Expands output slot [out_idx] of control-flow node [ctrl_nid] into one scalar output per field fact.
+local expand_ctrl_outputs(m: ZirModule, ctrl_nid: NodeId, out_idx: int, field_facts: [EdgeFact]) -> (
+  ZirModule,
+  [ValueId],
+) {
+  ctrl_rid = match m.nodes[ctrl_nid] { #outOfBounds -> K[#invalidIdx], nd -> nd.region };
+  old_outs = ctrl_outs(m, ctrl_nid);
+  st = loop pos {
+    initial .cm = m;
+    initial .new_o: [ValueId] = [];
+    initial .exp: [ValueId] = [];
+    while pos < old_outs.len;
+    orig_out = old_outs[pos] else #outOfBounds -> K[#invalidIdx];
+    (cm1, no1, exp1) = if pos == out_idx {
+      fs = loop k {
+        initial .fm = cm;
+        initial .no = new_o;
+        initial .ev: [ValueId] = [];
+        while k < field_facts.len;
+        fact = field_facts[k] else #outOfBounds -> edge_fact_unknown();
+        origin = #nodeOutput(ctrl_nid, no.len);
+        (fm1, vid) = if k == 0 {
+          (set_val_fact(set_val_origin(fm, orig_out, origin), orig_out, fact), orig_out)
+        } else { alloc_val(fm, ctrl_rid, origin, fact) };
+        fm' = fm1;
+        no' = no.push(vid);
+        ev' = ev.push(vid);
+      };
+      (fs.fm, fs.no, fs.ev)
+    } else {
+      origin = #nodeOutput(ctrl_nid, new_o.len);
+      (set_val_origin(cm, orig_out, origin), new_o.push(orig_out), exp)
+    };
+    cm' = cm1;
+    new_o' = no1;
+    exp' = exp1;
+  };
+  (m1, out_sp) = push_vpool(st.cm, st.new_o);
+  m2 = match m1.nodes[ctrl_nid] {
+    #outOfBounds -> m1,
+    nd -> m1 with {
+      nodes = m1.nodes.set(ctrl_nid, nd with { outputs = out_sp }) else #outOfBounds -> m1.nodes,
+    },
+  };
+  (m2, st.exp)
+}
+
+/// Expands [src] bottom-up in [m], returning `(m_out, expanded_scalars, maybe_dead_makes)`.
+expand_return_source(
+  m: ZirModule,
+  src: ReturnSource,
+  field_facts: [EdgeFact],
+  maybe_dead_makes: [NodeId],
+) -> (ZirModule, [ValueId], [NodeId]) = match src {
+  #directMake(make_nid, field_vals) -> (m, field_vals, maybe_dead_makes.push(make_nid)),
+  #multiBranch(ctrl_nid, out_idx, children) -> {
+    st = loop i {
+      initial .cm = m;
+      initial .mk = maybe_dead_makes;
+      while i < children.len;
+      (crid, csrc) = children[i] else #outOfBounds -> (K[#invalidIdx], #directMake(K[#invalidIdx], []));
+      (cm1, cscalars, mk1) = expand_return_source(cm, csrc, field_facts, mk);
+      cm2 = match cm1.regions[crid] {
+        #outOfBounds -> cm1,
+        creg -> {
+          new_res = splice_slot(creg.results, out_idx, cscalars);
+          cm1 with {
+            regions = cm1.regions.set(crid, creg with { results = new_res }) else #outOfBounds -> cm1.regions,
+          }
+        },
+      };
+      cm' = cm2;
+      mk' = mk1;
+    };
+    (m_out, exp_vids) = expand_ctrl_outputs(st.cm, ctrl_nid, out_idx, field_facts);
+    (m_out, exp_vids, st.mk)
+  },
+};

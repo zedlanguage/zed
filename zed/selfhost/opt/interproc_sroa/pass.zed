@@ -14,7 +14,7 @@ import verify.interproc_sroa_check.{
   InterprocSroaCertError,
   InterprocSroaEntry,
   build_interproc_sroa_cert,
-  verify_interproc_sroa_cert,
+  verify_interproc_sroa_cert_with_mode,
 };
 import zir.ir.{ZirModule};
 import zir.error.{ZirError};
@@ -79,7 +79,7 @@ local certify_sroa_outcome(
 } else {
   match build_interproc_sroa_cert(before, after, interner, entries) {
     #err(ce) -> #err(#certFailed(ce)),
-    #ok(cert) -> match verify_interproc_sroa_cert(before, after, interner, cert) {
+    #ok(cert) -> match verify_interproc_sroa_cert_with_mode(before, after, interner, cert, cfg.closed_world) {
       #err(ve) -> #err(#certFailed(ve)),
       #ok(audit) -> #ok(InterprocSroaResult(module: after, stats:, cert: #some(cert), audit: #some(audit))),
     },

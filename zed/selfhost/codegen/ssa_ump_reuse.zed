@@ -8,10 +8,14 @@
 //! (`ZED_RT_ASSERT_UNIQUE=1`) is enabled.
 
 import codegen.ssa_ump_elide.{UmpElideCtx, UmpLowerState, restitute_guard_key, ump_is_stack_excluded};
-import zir.ir.{ZirModule};
+import zir.ir.{ZirModule, zir_edge_fact};
 import zir.ir_ids.{NodeId, RegionId, ValueId};
 import zir.memory_plan.{StaticMemoryPlan, node_elision_plan_empty};
+import zir.rc_dismantle_layout.{compute_ownership_layout, field_slot_info_empty};
 import zir.rc_model.{ModuleRcPlan, RcOp};
+
+/// File-local numeric constants for direct-field residual drop mask translation.
+local K = { #maxDirectFields -> 64, #allOnesMask -> -1 };
 
 /// Target runtime symbol selected by `UMP-1B-WIRE2` reuse, take, or drop-residual lowering.
 type UmpReuseSym = #tupleReuseUnique
@@ -60,6 +64,36 @@ ump_reuse_stats_zero() -> UmpReuseStats = UmpReuseStats(
   drop_residual_elided: 0,
   poison_asserts_emitted: 0,
 );
+
+/// Translates a flattened ownership-slot [remaining_mask] for [agg] into the runtime direct-field-index
+/// bitmask expected by `zed_jit_drop_residual_unique_owned` (`u8_2`).
+///
+/// Returns `0` when [remaining_mask] is `0`. Fails closed to all-ones (`-1` / `u64::MAX`) when the edge fact
+/// or ownership layout is unavailable, when [agg] is a record (runtime uses dynamic hash-bucket layout), or
+/// when the aggregate has more than 64 direct fields.
+direct_field_drop_mask(zir: ZirModule, agg: ValueId, remaining_mask: int) -> int = if remaining_mask == 0 {
+  0
+} else {
+  match zir_edge_fact(zir, agg) {
+    #none -> K[#allOnesMask],
+    #some(fact) -> match compute_ownership_layout(fact.ty) {
+      #none -> K[#allOnesMask],
+      #some(layout) -> if layout.is_record || layout.fields.len > K[#maxDirectFields] {
+        K[#allOnesMask]
+      } else {
+        loop i {
+          initial .direct = 0;
+          while i < layout.fields.len;
+          f = layout.fields[i] else #outOfBounds -> field_slot_info_empty();
+          fi = f.field_index;
+          direct' = if fi >= 0 && fi < K[#maxDirectFields] && bitAnd(remaining_mask, f.mask) != 0 {
+            bitOr(direct, shl(1, fi))
+          } else { direct };
+        }.direct
+      },
+    },
+  }
+};
 
 /// Inserts every `#dup(v)` target from [ops] into [dst].
 local collect_dups_in_ops(dst: Set(ValueId), ops: [RcOp]) -> Set(ValueId) = loop i {
@@ -352,3 +386,20 @@ emit_drop_residual_ump(
     UmpReuseAction(sym: #dropResidualUnique, vid: agg, poison_assert: st.poison_assert, remaining_mask:),
   )
 } else { (stats, UmpReuseAction(sym: #unconditionalDecRc, vid: agg, poison_assert: false, remaining_mask:)) };
+
+/// Lowers `RcOp::DropResidual` with `u8_2` flattened-to-direct field mask translation via
+/// [direct_field_drop_mask].
+emit_drop_residual_ump_direct(
+  st: UmpLowerState,
+  stats: UmpReuseStats,
+  zir: ZirModule,
+  ctx: UmpElideCtx,
+  arena_elided: Set(ValueId),
+  unique_dismantled: Set(ValueId),
+  rid: RegionId,
+  agg: ValueId,
+  remaining_mask: int,
+) -> (UmpReuseStats, UmpReuseAction) {
+  direct_mask = direct_field_drop_mask(zir, agg, remaining_mask);
+  emit_drop_residual_ump(st, stats, zir, ctx, arena_elided, unique_dismantled, rid, agg, direct_mask)
+}

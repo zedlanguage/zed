@@ -180,20 +180,20 @@ build_interproc_sroa_cert(
   },
 };
 
-/// Returns `true` iff [fid] is isolated (exported, entry, `@cryptosafe`, `@memoized`, tier, intrinsic, or C
-/// export).
-local is_isolated_func(m: ZirModule, fid: FuncId) -> bool = if fid < CONSTS[#zeroIdx] || fid >= m.funcs.len {
-  true
-} else {
-  is_exported = match m.funcs[fid] { #outOfBounds -> true, f -> f.exported };
+/// Returns `true` iff [fid] is isolated under [closed_world] (exported when open-world, entry, `@cryptosafe`,
+/// `@memoized`, tier, intrinsic, C export, foreign import, linalg tag, or AD site).
+is_isolated_func(m: ZirModule, fid: FuncId, closed_world: bool) -> bool = if fid < CONSTS[#zeroIdx]
+  || fid >= m.funcs.len { true } else {
+  cw = closed_world && match m.entry { #some(_) -> true, #none -> false };
+  is_exported = !cw && match m.funcs[fid] { #outOfBounds -> true, f -> f.exported };
   is_entry = match m.entry { #some(ef) -> ef == fid, #none -> false };
   if is_exported || is_entry || zir_is_cryptosafe_func(m, fid) || zir_is_memoized_func(m, fid) { true } else {
-    is_in_tier_or_intrinsic(m, fid)
+    is_in_abi_side_tables(m, fid) || is_in_ffi_linalg_ad_tables(m, fid)
   }
 };
 
 /// Checks tier-variant, intrinsic, and C-export side tables for [fid].
-local is_in_tier_or_intrinsic(m: ZirModule, fid: FuncId) -> bool {
+local is_in_abi_side_tables(m: ZirModule, fid: FuncId) -> bool {
   in_tv = loop i {
     initial .hit = false;
     while i < m.tier_variants.len && !hit;
@@ -218,6 +218,29 @@ local is_in_tier_or_intrinsic(m: ZirModule, fid: FuncId) -> bool {
   }
 }
 
+/// Checks foreign-import, linalg-tag, and AD-site side tables for [fid].
+local is_in_ffi_linalg_ad_tables(m: ZirModule, fid: FuncId) -> bool {
+  in_fi = loop i {
+    initial .hit = false;
+    while i < m.foreign_imports.len && !hit;
+    hit' = match m.foreign_imports[i] { #outOfBounds -> true, fi -> fi.func == fid };
+  }.hit;
+  if in_fi { true } else {
+    in_la = loop j {
+      initial .hit = false;
+      while j < m.linalg_tags.len && !hit;
+      hit' = match m.linalg_tags[j] { #outOfBounds -> true, lt -> lt.func == fid };
+    }.hit;
+    if in_la { true } else {
+      loop k {
+        initial .hit = false;
+        while k < m.ad_sites.len && !hit;
+        hit' = match m.ad_sites[k] { #outOfBounds -> true, ad -> ad.func == fid || ad.primal_func == fid };
+      }.hit
+    }
+  }
+}
+
 /// Checks entry table equality of `before.entry` and `after.entry`.
 local entries_match_module_entry(before: ZirModule, after: ZirModule) -> bool = match (
   before.entry,
@@ -228,17 +251,33 @@ local entries_match_module_entry(before: ZirModule, after: ZirModule) -> bool = 
   _ -> false,
 };
 
-/// Independently verifies [cert] against `(before, after)` in `O(V + E)` time.
+/// Independently verifies [cert] against `(before, after)` using default open-world (`closed_world: false`)
+/// isolation.
 verify_interproc_sroa_cert(
   before: ZirModule,
   after: ZirModule,
   interner: StringInterner,
   cert: InterprocSroaCert,
+) -> #ok(InterprocSroaAuditReport) | #err(InterprocSroaCertError) = verify_interproc_sroa_cert_with_mode(
+  before,
+  after,
+  interner,
+  cert,
+  false,
+);
+
+/// Independently verifies [cert] against `(before, after)` under explicit [closed_world] isolation mode.
+verify_interproc_sroa_cert_with_mode(
+  before: ZirModule,
+  after: ZirModule,
+  interner: StringInterner,
+  cert: InterprocSroaCert,
+  closed_world: bool,
 ) -> #ok(InterprocSroaAuditReport) | #err(InterprocSroaCertError) = match validate_module(before) {
   #err(e) -> #err(#invalidZir(e)),
   #ok -> match validate_module(after) {
     #err(e) -> #err(#invalidZir(e)),
-    #ok -> verify_commitments_and_entries(before, after, interner, cert),
+    #ok -> verify_commitments_and_entries(before, after, interner, cert, closed_world),
   },
 };
 
@@ -248,6 +287,7 @@ local verify_commitments_and_entries(
   after: ZirModule,
   interner: StringInterner,
   cert: InterprocSroaCert,
+  closed_world: bool,
 ) -> #ok(InterprocSroaAuditReport) | #err(InterprocSroaCertError) = match alpha_hash_module(
   before,
   interner,
@@ -267,7 +307,7 @@ local verify_commitments_and_entries(
         } else {
           if before.funcs.len != after.funcs.len || !entries_match_module_entry(before, after) {
             #err(#certMismatch("function table count or entry changed across inter-procedural SROA"))
-          } else { verify_entries_and_arities(before, after, cert.entries) }
+          } else { verify_entries_and_arities(before, after, cert.entries, closed_world) }
         }
       },
     }
@@ -275,10 +315,12 @@ local verify_commitments_and_entries(
 };
 
 /// Validates entry sort order, isolation, shape bounds, and per-function arity deltas.
-local verify_entries_and_arities(before: ZirModule, after: ZirModule, entries: [InterprocSroaEntry]) -> #ok(
-  InterprocSroaAuditReport,
-)
-  | #err(InterprocSroaCertError) {
+local verify_entries_and_arities(
+  before: ZirModule,
+  after: ZirModule,
+  entries: [InterprocSroaEntry],
+  closed_world: bool,
+) -> #ok(InterprocSroaAuditReport) | #err(InterprocSroaCertError) {
   nf = before.funcs.len;
   fallback = InterprocSroaEntry(
     func: CONSTS[#invalidIdx],
@@ -306,7 +348,7 @@ local verify_entries_and_arities(before: ZirModule, after: ZirModule, entries: [
     step_err: #none | #some(InterprocSroaCertError) = if fid < CONSTS[#zeroIdx] || fid >= nf {
       #some(#invalidEntry(fid, "function id out of bounds"))
     } else {
-      if is_isolated_func(before, fid) || is_isolated_func(after, fid) {
+      if is_isolated_func(before, fid, closed_world) || is_isolated_func(after, fid, closed_world) {
         #some(#isolationViolation(fid, "isolated function cannot be scalarized"))
       } else {
         if i > CONSTS[#zeroIdx] && not_gt {

@@ -8,6 +8,7 @@ import verify.interproc_sroa_check.{
   InterprocSroaEntry,
   SroaAggShape,
   SroaMapKey,
+  is_isolated_func,
   sroa_shape_field_count,
   sroa_shape_is_valid,
 };
@@ -15,7 +16,10 @@ import zir.ir.{Region, ZirModule, zir_else_arms, zir_node_inputs, zir_node_outpu
 import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
 import zir.ir_ops.{ElseArm, IdSpan, NodeKind};
 
-/// Map from packed `(FuncId, slot)` keys to certified [SroaAggShape].
+/// Maximum nesting depth of `Gamma` / `ElseHandle` control merges verified during return replay.
+local MAX_RETURN_BRANCH_DEPTH = 16;
+
+/// Map from packed `(FuncId, slot)` keys to certified `SroaAggShape`.
 type ShapeMap = Map(int, SroaAggShape);
 
 /// Single use site of a `ValueId` in a `ZirModule`.
@@ -37,73 +41,62 @@ type ReplayError = #isolationViolation(FuncId, Utf8String)
 /// Validated `(param_map, return_map, param_count, return_count)` indexed by packed `(FuncId, slot)` key.
 struct IndexedEntries { param_map: ShapeMap, return_map: ShapeMap, param_count: int, return_count: int }
 
-local type RStack = [(RegionId, FuncId)];
+local type M = ZirModule;
+
+local type Ix = ModuleIndex;
+
+local type Sh = SroaAggShape;
+
+local type En = InterprocSroaEntry;
+
+local type OptErr = #none | #some(ReplayError);
+
+local type ReplayRes = #ok | #err(ReplayError);
+
+local type OptShapeMap = #none | #some(ShapeMap);
 
 local at_i(xs: [int], i: int) -> int = xs[i] else #outOfBounds -> -1;
 
-local at_e(xs: [InterprocSroaEntry], i: int) -> InterprocSroaEntry = xs[i]
-  else #outOfBounds -> InterprocSroaEntry(func: -1, kind: #paramSroa(0, #tupleShape(1)));
+local nd_k(m: M, id: NodeId) -> NodeKind = match m.nodes[id] { #outOfBounds -> #returnNode, n -> n.kind };
 
-local nd_k(m: ZirModule, id: NodeId) -> NodeKind = match m.nodes[id] {
-  #outOfBounds -> #returnNode,
-  n -> n.kind,
-};
-
-local fn_r(m: ZirModule, f: FuncId) -> Region = match m.funcs[f] {
+local fn_r(m: M, f: FuncId) -> Region = match m.funcs[f] {
   #outOfBounds -> Region(kind: #function, params: [], nodes: [], results: []),
   x -> m.regions[x.body] else #outOfBounds -> Region(kind: #function, params: [], nodes: [], results: []),
 };
 
 local io_of(opt: #none | #some([ValueId])) -> [ValueId] = match opt { #none -> [], #some(x) -> x };
 
-local res_of(e: #none | #some(ReplayError)) -> #ok | #err(ReplayError) = match e {
-  #some(x) -> #err(x),
-  #none -> #ok,
-};
-
-local bit_add(bs: BitSet, f: FuncId, nf: int) -> BitSet = if f >= 0 && f < nf {
-  match bitset_insert(bs, f) { (b, _) -> b }
-} else { bs };
+local res_of(e: OptErr) -> ReplayRes = match e { #some(x) -> #err(x), #none -> #ok };
 
 local add_u(u: Map(int, [ValUse]), v: ValueId, x: ValUse) -> Map(int, [ValUse]) = match u[v] {
   #notFound -> u.set(v, [x]),
   xs -> u.set(v, xs.push(x)),
 };
 
-local push_sp(m: ZirModule, sp: IdSpan, f: FuncId, stk: RStack) -> RStack = match zir_region_pool_slice(
-  m,
-  sp,
-) {
-  #none -> stk,
-  #some(bs) -> loop i {
-    initial .a = stk;
-    while i < bs.len;
-    a' = a.push((at_i(bs, i), f));
-  }.a,
+local else_rids(m: M, b: RegionId, arms: IdSpan, da: #none | #some(RegionId)) -> [RegionId] {
+  r2: [RegionId] = match zir_else_arms(m, arms) {
+    #none -> [b],
+    #some(al) -> loop i {
+      initial .a: [RegionId] = [b];
+      while i < al.len;
+      a' = a.push((al[i] else #outOfBounds -> ElseArm(atom: sym_id(0), handler: -1)).handler);
+    }.a,
+  };
+  match da { #none -> r2, #some(dr) -> r2.push(dr) }
+}
+
+local kid_rids(m: M, k: NodeKind) -> [RegionId] = match k {
+  #theta(b) -> [b],
+  #lambda(b, _, _) -> [b],
+  #gamma(sp) -> io_of(zir_region_pool_slice(m, sp)),
+  #parBool(_, _, sp) -> io_of(zir_region_pool_slice(m, sp)),
+  #parFork(_, _, _, sp) -> io_of(zir_region_pool_slice(m, sp)),
+  #dagSchedule(_, sp, _) -> io_of(zir_region_pool_slice(m, sp)),
+  #elseHandle(b, arms, da) -> else_rids(m, b, arms, da),
+  _ -> [],
 };
 
-local push_kids(m: ZirModule, k: NodeKind, f: FuncId, stk: RStack) -> RStack = match k {
-  #theta(b) -> stk.push((b, f)),
-  #lambda(b, _, _) -> stk.push((b, f)),
-  #gamma(sp) -> push_sp(m, sp, f, stk),
-  #parBool(_, _, sp) -> push_sp(m, sp, f, stk),
-  #parFork(_, _, _, sp) -> push_sp(m, sp, f, stk),
-  #dagSchedule(_, sp, _) -> push_sp(m, sp, f, stk),
-  #elseHandle(b, arms, da) -> {
-    s1 = match da { #none -> stk.push((b, f)), #some(dr) -> stk.push((b, f)).push((dr, f)) };
-    match zir_else_arms(m, arms) {
-      #none -> s1,
-      #some(al) -> loop i {
-        initial .a = s1;
-        while i < al.len;
-        a' = a.push(((al[i] else #outOfBounds -> ElseArm(atom: sym_id(0), handler: 0)).handler, f));
-      }.a,
-    }
-  },
-  _ -> stk,
-};
-
-local region_owners(m: ZirModule) -> Map(int, FuncId) {
+local region_owners(m: M) -> Map(int, FuncId) {
   es: [(RegionId, FuncId)] = [];
   loop {
     initial .ow: Map(int, FuncId) = {};
@@ -121,38 +114,29 @@ local region_owners(m: ZirModule) -> Map(int, FuncId) {
       reg -> loop ni {
         initial .s = rest;
         while ni < reg.nodes.len;
-        s' = push_kids(m, nd_k(m, at_i(reg.nodes, ni)), fid, s);
+        rs = kid_rids(m, nd_k(m, at_i(reg.nodes, ni)));
+        s' = loop i {
+          initial .a = s;
+          while i < rs.len;
+          a' = a.push((at_i(rs, i), fid));
+        }.a;
       }.s,
     };
   }.ow
 }
 
-/// Computes the isolation `BitSet` over all functions in [m] in `O(F)`.
-compute_isolated_mask(m: ZirModule) -> BitSet {
-  nf = m.funcs.len;
-  nmax = nf
-    + m.cryptosafe_funcs.len
-    + m.memoized_funcs.len
-    + m.tier_variants.len
-    + m.intrinsics.len
-    + m.c_exports.len;
-  loop i {
-    initial .bs = bitset_with_capacity(nf);
-    while i < nmax;
-    b0 = if match m.funcs[i] { #outOfBounds -> false, f -> f.exported }
-      || match m.entry { #some(ef) -> ef == i, #none -> false } { bit_add(bs, i, nf) } else { bs };
-    b1 = bit_add(bit_add(b0, at_i(m.cryptosafe_funcs, i), nf), at_i(m.memoized_funcs, i), nf);
-    b2 = match m.tier_variants[i] {
-      #outOfBounds -> b1,
-      tv -> bit_add(bit_add(b1, tv.base_func, nf), tv.variant_func, nf),
-    };
-    b3 = match m.intrinsics[i] { #outOfBounds -> b2, t -> bit_add(b2, t.func, nf) };
-    bs' = match m.c_exports[i] { #outOfBounds -> b3, c -> bit_add(b3, c.func, nf) };
-  }.bs
-}
+/// Computes the isolation `BitSet` over all functions in [m] under explicit [cw] closed-world mode.
+compute_isolated_mask_with_mode(m: M, cw: bool) -> BitSet = loop fid {
+  initial .bs = bitset_with_capacity(m.funcs.len);
+  while fid < m.funcs.len;
+  bs' = if is_isolated_func(m, fid, cw) { match bitset_insert(bs, fid) { (b, _) -> b } } else { bs };
+}.bs;
 
-/// Builds a [ModuleIndex] over [m] in a single `O(V + E)` pass.
-build_module_index(m: ZirModule) -> ModuleIndex {
+/// Computes the isolation `BitSet` over all functions in [m] in default open-world mode.
+compute_isolated_mask(m: M) -> BitSet = compute_isolated_mask_with_mode(m, false);
+
+/// Builds a [ModuleIndex] over [m] in a single `O(V + E)` pass under explicit [closed_world] mode.
+build_module_index_with_mode(m: M, closed_world: bool) -> Ix {
   owners = region_owners(m);
   acc = loop rid {
     initial .uses: Map(int, [ValUse]) = {};
@@ -186,30 +170,32 @@ build_module_index(m: ZirModule) -> ModuleIndex {
     uses' = step.uu;
     calls' = step.cc;
   };
-  ModuleIndex(val_uses: acc.uses, calls_to: acc.calls, isolated: compute_isolated_mask(m))
+  ModuleIndex(
+    val_uses: acc.uses,
+    calls_to: acc.calls,
+    isolated: compute_isolated_mask_with_mode(m, closed_world),
+  )
 }
 
+/// Builds a [ModuleIndex] over [m] in default open-world mode.
+build_module_index(m: M) -> Ix = build_module_index_with_mode(m, false);
+
 /// Validates and indexes [es] against `(b, a, bi, ai)`.
-validate_and_index_entries(
-  b: ZirModule,
-  a: ZirModule,
-  bi: ModuleIndex,
-  ai: ModuleIndex,
-  es: [InterprocSroaEntry],
-) -> #ok(IndexedEntries) | #err(ReplayError) {
+validate_and_index_entries(b: M, a: M, bi: Ix, ai: Ix, es: [En]) -> #ok(IndexedEntries) | #err(ReplayError) {
+  fb = InterprocSroaEntry(func: -1, kind: #paramSroa(0, #tupleShape(1)));
   st = loop i {
     initial .pm: ShapeMap = {};
     initial .rm: ShapeMap = {};
     initial .pord = -1;
-    initial .err: #none | #some(ReplayError) = #none;
+    initial .err: OptErr = #none;
     while i < es.len && err == #none;
-    e = at_e(es, i);
+    e = es[i] else #outOfBounds -> fb;
     (dir, slot, shape, is_ret) = match e.kind {
       #paramSroa(s, sh) -> (0, s, sh, false),
       #returnSroa(s, sh) -> (1, s, sh, true),
     };
     ord = (e.func * 2 + dir) * 65536 + slot;
-    se: #none | #some(ReplayError) = if e.func < 0 || e.func >= b.funcs.len || e.func >= a.funcs.len {
+    se: OptErr = if e.func < 0 || e.func >= b.funcs.len || e.func >= a.funcs.len {
       #some(#invalidEntry(e.func, "bad func"))
     } else if bitset_contains(bi.isolated, e.func) || bitset_contains(ai.isolated, e.func) {
       #some(#isolationViolation(e.func, "isolated func"))
@@ -238,8 +224,8 @@ local key_eq(a: SroaMapKey, b: SroaMapKey) -> bool = match (a, b) {
   _ -> false,
 };
 
-/// Checks whether two [SroaAggShape] values are structurally identical.
-sroa_shape_eq(a: SroaAggShape, b: SroaAggShape) -> bool = match (a, b) {
+/// Checks whether two `SroaAggShape` values are structurally identical.
+sroa_shape_eq(a: Sh, b: Sh) -> bool = match (a, b) {
   (#tupleShape(x), #tupleShape(y)) -> x == y,
   (#recordShape(xs), #recordShape(ys)) -> xs.len == ys.len
     && loop i {
@@ -256,8 +242,8 @@ sroa_shape_eq(a: SroaAggShape, b: SroaAggShape) -> bool = match (a, b) {
   _ -> false,
 };
 
-/// Extracts a constant scalar [SroaMapKey] from [vid] in [m], or `#none`.
-extract_const_scalar_key(m: ZirModule, vid: ValueId) -> #none | #some(SroaMapKey) = match m.values[vid] {
+/// Extracts a constant scalar `SroaMapKey` from [vid] in [m], or `#none`.
+extract_const_scalar_key(m: M, vid: ValueId) -> #none | #some(SroaMapKey) = match m.values[vid] {
   #outOfBounds -> #none,
   vd -> match vd.origin {
     #nodeOutput(nid, _) -> match nd_k(m, nid) {
@@ -274,20 +260,17 @@ extract_const_scalar_key(m: ZirModule, vid: ValueId) -> #none | #some(SroaMapKey
   },
 };
 
-/// Returns `true` iff [kind] with [ins] is a valid scalar projection of [agg_vid] under [shape].
-is_valid_projection(
-  m: ZirModule,
-  kind: NodeKind,
-  ins: [ValueId],
-  agg_vid: ValueId,
-  shape: SroaAggShape,
-) -> bool = match (kind, shape) {
+/// Returns `true` iff [kind] with [ins] is a valid scalar projection of [agg] under [shape].
+is_valid_projection(m: M, kind: NodeKind, ins: [ValueId], agg: ValueId, shape: Sh) -> bool = match (
+  kind,
+  shape,
+) {
   (#prim(#recordGet(s)), #recordShape(fs)) -> ins.len == 1
-    && at_i(ins, 0) == agg_vid
+    && at_i(ins, 0) == agg
     && fs.where(x -> x.raw == s.raw).len > 0,
-  (#prim(#tupleGet(ix)), #tupleShape(ar)) -> ins.len == 1 && at_i(ins, 0) == agg_vid && ix >= 0 && ix < ar,
+  (#prim(#tupleGet(ix)), #tupleShape(ar)) -> ins.len == 1 && at_i(ins, 0) == agg && ix >= 0 && ix < ar,
   (#prim(#mapGet), #mapShape(ks)) -> ins.len == 2
-    && at_i(ins, 0) == agg_vid
+    && at_i(ins, 0) == agg
     && match extract_const_scalar_key(m, at_i(ins, 1)) {
       #none -> false,
       #some(k) -> ks.where(x -> key_eq(x, k)).len > 0,
@@ -296,33 +279,26 @@ is_valid_projection(
 };
 
 /// Verifies every use of [vid] in [m] is either a valid projection or a matching forward call.
-verify_value_only_projected(
-  m: ZirModule,
-  idx: ModuleIndex,
-  owner: FuncId,
-  vid: ValueId,
-  shape: SroaAggShape,
-  fwd: #none | #some(ShapeMap),
-) -> #ok | #err(ReplayError) {
+verify_value_only_projected(m: M, idx: Ix, ow: FuncId, vid: ValueId, sh: Sh, fwd: OptShapeMap) -> ReplayRes {
   eu: [ValUse] = [];
   uses = idx.val_uses[vid] else #notFound -> eu;
   res_of(
     loop i {
-      initial .cur: #none | #some(ReplayError) = #none;
+      initial .cur: OptErr = #none;
       while i < uses.len && cur == #none;
       cur' = match uses[i] else #outOfBounds -> #regionResult {
-        #regionResult -> #some(#leakedAggregateHandle(owner, "region escape")),
+        #regionResult -> #some(#leakedAggregateHandle(ow, "region escape")),
         #nodeInput(nid, ii) -> {
           k = nd_k(m, nid);
           is_fwd = match (fwd, k) {
             (#some(pm), #apply(#direct(c))) -> match pm[c * 65536 + ii] {
               #notFound -> false,
-              sh -> sroa_shape_eq(sh, shape),
+              s2 -> sroa_shape_eq(s2, sh),
             },
             _ -> false,
           };
-          if is_fwd || is_valid_projection(m, k, io_of(zir_node_inputs(m, nid)), vid, shape) { #none } else {
-            #some(#leakedAggregateHandle(owner, "non-proj escape"))
+          if is_fwd || is_valid_projection(m, k, io_of(zir_node_inputs(m, nid)), vid, sh) { #none } else {
+            #some(#leakedAggregateHandle(ow, "non-proj escape"))
           }
         },
       };
@@ -331,20 +307,20 @@ verify_value_only_projected(
 }
 
 /// Verifies that [after] function parameter/result arities match [before] + certified [es] deltas.
-verify_arities(before: ZirModule, after: ZirModule, es: [InterprocSroaEntry]) -> #ok | #err(ReplayError) {
+verify_arities(before: M, after: M, es: [En]) -> ReplayRes {
+  fb = InterprocSroaEntry(func: -1, kind: #paramSroa(0, #tupleShape(1)));
   dl = loop i {
     initial .pd: Map(int, int) = {};
     initial .rd: Map(int, int) = {};
-    initial .err: #none | #some(ReplayError) = #none;
+    initial .err: OptErr = #none;
     while i < es.len && err == #none;
-    e = at_e(es, i);
+    e = es[i] else #outOfBounds -> fb;
     br = fn_r(before, e.func);
     (is_ret, slot, shape) = match e.kind {
       #paramSroa(s, sh) -> (false, s, sh),
       #returnSroa(s, sh) -> (true, s, sh),
     };
-    lim = if is_ret { br.results.len } else { br.params.len };
-    se: #none | #some(ReplayError) = if slot < 0 || slot >= lim {
+    se: OptErr = if slot < 0 || slot >= if is_ret { br.results.len } else { br.params.len } {
       #some(#invalidEntry(e.func, "bad slot"))
     } else { #none };
     d = sroa_shape_field_count(shape) - 1;
@@ -356,7 +332,7 @@ verify_arities(before: ZirModule, after: ZirModule, es: [InterprocSroaEntry]) ->
     #some(e) -> #err(e),
     #none -> res_of(
       loop fid {
-        initial .cur: #none | #some(ReplayError) = #none;
+        initial .cur: OptErr = #none;
         while fid < before.funcs.len && cur == #none;
         br = fn_r(before, fid);
         ar = fn_r(after, fid);
@@ -372,8 +348,8 @@ verify_arities(before: ZirModule, after: ZirModule, es: [InterprocSroaEntry]) ->
   }
 }
 
-/// Extracts the static [SroaAggShape] from a `TupleMake` or `RecordMake` node, or `#none`.
-extract_shape_from_make(m: ZirModule, nid: NodeId) -> #none | #some(SroaAggShape) = match nd_k(m, nid) {
+/// Extracts the static `SroaAggShape` from a `TupleMake` or `RecordMake` node, or `#none`.
+extract_shape_from_make(m: M, nid: NodeId) -> #none | #some(Sh) = match nd_k(m, nid) {
   #prim(#tupleMake) -> match zir_node_inputs(m, nid) {
     #none -> #none,
     #some(ins) -> #some(#tupleShape(ins.len)),
@@ -396,74 +372,103 @@ extract_shape_from_make(m: ZirModule, nid: NodeId) -> #none | #some(SroaAggShape
   _ -> #none,
 };
 
-/// Returns `true` iff [vid] constructs or forwards an aggregate matching [expected].
-value_matches_shape(
-  m: ZirModule,
-  vid: ValueId,
-  expected: SroaAggShape,
-  rmap: #none | #some(ShapeMap),
-) -> bool = match m.values[vid] {
-  #outOfBounds -> false,
-  vd -> match vd.origin {
-    #nodeOutput(nid, oi) -> match (rmap, nd_k(m, nid)) {
-      (#some(rm), #apply(#direct(p))) -> match rm[p * 65536 + oi] {
-        #notFound -> false,
-        sh -> sroa_shape_eq(sh, expected),
+local all_regs(m: M, ix: Ix, rs: [RegionId], sl: int, e: Sh, d: int) -> bool = rs.len > 0
+  && loop i {
+    initial .ok = true;
+    while i < rs.len && ok;
+    rid = at_i(rs, i);
+    ok' = match m.regions[rid] {
+      #outOfBounds -> false,
+      r -> match m.values[at_i(r.results, sl)] {
+        #outOfBounds -> false,
+        vd -> vd.region == rid && md(m, ix, at_i(r.results, sl), e, #none, d),
       },
-      _ -> match extract_shape_from_make(m, nid) { #none -> false, #some(sh) -> sroa_shape_eq(sh, expected) },
+    };
+  }.ok;
+
+local md(m: M, idx: Ix, vid: ValueId, exp: Sh, rm: OptShapeMap, d: int) -> bool = if d
+  > MAX_RETURN_BRANCH_DEPTH { false } else {
+  match m.values[vid] {
+    #outOfBounds -> false,
+    vd -> match vd.origin {
+      #nodeOutput(nid, oi) -> match (rm, nd_k(m, nid)) {
+        (#some(mp), #apply(#direct(p))) -> match mp[p * 65536 + oi] {
+          #notFound -> false,
+          sh -> sroa_shape_eq(sh, exp),
+        },
+        _ -> match extract_shape_from_make(m, nid) {
+          #some(sh) -> sroa_shape_eq(sh, exp),
+          #none -> {
+            eu: [ValUse] = [];
+            us = idx.val_uses[vid] else #notFound -> eu;
+            k = nd_k(m, nid);
+            ok_ctrl = match (rm, exp, k) {
+              (#none, #tupleShape(_), #gamma(_)) -> true,
+              (#none, #recordShape(_), #gamma(_)) -> true,
+              (#none, #tupleShape(_), #elseHandle(_, _, _)) -> true,
+              (#none, #recordShape(_), #elseHandle(_, _, _)) -> true,
+              _ -> false,
+            };
+            ok_ctrl
+              && us.len == 1
+              && match us[0] else #outOfBounds -> #nodeInput(0, 0) {
+                #regionResult -> all_regs(m, idx, kid_rids(m, k), oi, exp, d + 1),
+                _ -> false,
+              }
+          },
+        },
+      },
+      _ -> false,
     },
-    _ -> false,
-  },
+  }
 };
 
-local check_entries(
-  m: ZirModule,
-  idx: ModuleIndex,
-  es: [InterprocSroaEntry],
-  omap: ShapeMap,
-  is_ret: bool,
-) -> #ok | #err(ReplayError) {
+/// Returns `true` iff [v] constructs, merges (`Gamma`/`ElseHandle`), or forwards an aggregate matching [e].
+value_matches_shape(m: M, ix: Ix, v: ValueId, e: Sh, rm: OptShapeMap) -> bool = md(m, ix, v, e, rm, 0);
+
+local check_entries(m: M, idx: Ix, es: [En], omap: ShapeMap, is_ret: bool) -> ReplayRes {
   ec: [CallSite] = [];
+  fb = InterprocSroaEntry(func: -1, kind: #paramSroa(0, #tupleShape(1)));
   res_of(
     loop i {
-      initial .cur: #none | #some(ReplayError) = #none;
+      initial .cur: OptErr = #none;
       while i < es.len && cur == #none;
-      e = at_e(es, i);
-      (run, slot, shape) = match (is_ret, e.kind) {
-        (false, #paramSroa(s, sh)) -> (true, s, sh),
-        (true, #returnSroa(s, sh)) -> (true, s, sh),
+      e = es[i] else #outOfBounds -> fb;
+      (run, sl, sh) = match (is_ret, e.kind) {
+        (false, #paramSroa(s, x)) -> (true, s, x),
+        (true, #returnSroa(s, x)) -> (true, s, x),
         _ -> (false, 0, #tupleShape(1)),
       };
       cur' = if !run { #none } else {
         reg = fn_r(m, e.func);
         cs_list = idx.calls_to[e.func] else #notFound -> ec;
-        pre: #none | #some(ReplayError) = if !is_ret {
-          match verify_value_only_projected(m, idx, e.func, at_i(reg.params, slot), shape, #none) {
+        pre: OptErr = if !is_ret {
+          match verify_value_only_projected(m, idx, e.func, at_i(reg.params, sl), sh, #none) {
             #err(err) -> #some(err),
-            #ok -> if reg.nodes.where(n -> match nd_k(m, n) { #loadParam(p) -> p == slot, _ -> false }).len
+            #ok -> if reg.nodes.where(n -> match nd_k(m, n) { #loadParam(p) -> p == sl, _ -> false }).len
               > 0 { #some(#leakedAggregateHandle(e.func, "loadParam leak")) } else { #none },
           }
-        } else if !value_matches_shape(m, at_i(reg.results, slot), shape, #none) {
+        } else if !value_matches_shape(m, idx, at_i(reg.results, sl), sh, #none) {
           #some(#callSiteMismatch(e.func, e.func, "ret mismatch"))
         } else { #none };
         if pre != #none { pre } else if cs_list.len == 0 {
           #some(#invalidEntry(e.func, "no call sites"))
         } else {
           loop ci {
-            initial .ce: #none | #some(ReplayError) = #none;
+            initial .ce: OptErr = #none;
             while ci < cs_list.len && ce == #none;
             cs = cs_list[ci] else #outOfBounds -> CallSite(caller: 0, call_node: 0);
             ce' = if !is_ret {
               ins = io_of(zir_node_inputs(m, cs.call_node));
-              if slot >= 0 && slot < ins.len && value_matches_shape(m, at_i(ins, slot), shape, #some(omap)) {
+              if sl >= 0 && sl < ins.len && value_matches_shape(m, idx, at_i(ins, sl), sh, #some(omap)) {
                 #none
               } else { #some(#callSiteMismatch(cs.caller, e.func, "arg mismatch")) }
             } else {
               outs = io_of(zir_node_outputs(m, cs.call_node));
-              if slot < 0 || slot >= outs.len {
+              if sl < 0 || sl >= outs.len {
                 #some(#callSiteMismatch(cs.caller, e.func, "no call result"))
               } else {
-                match verify_value_only_projected(m, idx, cs.caller, at_i(outs, slot), shape, #some(omap)) {
+                match verify_value_only_projected(m, idx, cs.caller, at_i(outs, sl), sh, #some(omap)) {
                   #err(err) -> #some(err),
                   #ok -> #none,
                 }
@@ -477,17 +482,7 @@ local check_entries(
 }
 
 /// Verifies every parameter-SROA entry: projection-only body uses, no `LoadParam`, and matching call args.
-verify_param_entries(
-  before: ZirModule,
-  idx: ModuleIndex,
-  entries: [InterprocSroaEntry],
-  rmap: ShapeMap,
-) -> #ok | #err(ReplayError) = check_entries(before, idx, entries, rmap, false);
+verify_param_entries(b: M, ix: Ix, es: [En], rm: ShapeMap) -> ReplayRes = check_entries(b, ix, es, rm, false);
 
-/// Verifies every return-SROA entry: matching constructed return value and projection-only call results.
-verify_return_entries(
-  before: ZirModule,
-  idx: ModuleIndex,
-  entries: [InterprocSroaEntry],
-  pmap: ShapeMap,
-) -> #ok | #err(ReplayError) = check_entries(before, idx, entries, pmap, true);
+/// Verifies every return-SROA entry: matching return value and projection-only call results.
+verify_return_entries(b: M, ix: Ix, es: [En], pm: ShapeMap) -> ReplayRes = check_entries(b, ix, es, pm, true);

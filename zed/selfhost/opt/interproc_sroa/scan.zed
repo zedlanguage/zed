@@ -155,23 +155,51 @@ local compute_in_crypto(m: ZirModule) -> [bool] {
   }.in_c
 }
 
+/// Marks [fid] as `true` in [mask] when in bounds.
+local mark_one(mask: [bool], fid: FuncId) -> [bool] = if fid >= 0 && fid < mask.len {
+  mask.set(fid, true) else #outOfBounds -> mask
+} else { mask };
+
 /// Marks every [FuncId] in [fids] as `true` in [mask].
 local mark_func_ids(mask: [bool], fids: [FuncId]) -> [bool] = loop i {
   initial .cur = mask;
   while i < fids.len;
   fid = fids[i] else #outOfBounds -> K[#invalidIdx];
-  cur' = if fid >= 0 && fid < cur.len { cur.set(fid, true) else #outOfBounds -> cur } else { cur };
+  cur' = mark_one(cur, fid);
 }.cur;
 
-/// Computes the per-function isolation bitmask in `O(F + T + I + C)` time.
-local compute_isolated(m: ZirModule) -> [bool] {
+/// Marks side-table ABI/FFI/linalg/AD functions as isolated in [mask].
+local mark_extra_isolated(m: ZirModule, mask_in: [bool]) -> [bool] {
+  m1 = loop i {
+    initial .mask = mask_in;
+    while i < m.foreign_imports.len;
+    mask' = match m.foreign_imports[i] { #outOfBounds -> mask, fi -> mark_one(mask, fi.func) };
+  }.mask;
+  m2 = loop i {
+    initial .mask = m1;
+    while i < m.linalg_tags.len;
+    mask' = match m.linalg_tags[i] { #outOfBounds -> mask, lt -> mark_one(mask, lt.func) };
+  }.mask;
+  loop i {
+    initial .mask = m2;
+    while i < m.ad_sites.len;
+    mask' = match m.ad_sites[i] {
+      #outOfBounds -> mask,
+      ad -> mark_one(mark_one(mask, ad.func), ad.primal_func),
+    };
+  }.mask
+}
+
+/// Computes the per-function isolation bitmask in `O(F + T + I + C + A)` time.
+compute_isolated_with_mode(m: ZirModule, closed_world: bool) -> [bool] {
   nf = m.funcs.len;
+  cw = closed_world && match m.entry { #some(_) -> true, #none -> false };
   m1 = loop fid {
     initial .mask = fill_false(nf);
     while fid < nf;
-    is_exp = match m.funcs[fid] { #outOfBounds -> true, f -> f.exported };
+    is_exp = !cw && match m.funcs[fid] { #outOfBounds -> true, f -> f.exported };
     is_ent = match m.entry { #some(ef) -> ef == fid, #none -> false };
-    mask' = if is_exp || is_ent { mask.set(fid, true) else #outOfBounds -> mask } else { mask };
+    mask' = if is_exp || is_ent { mark_one(mask, fid) } else { mask };
   }.mask;
   m2 = mark_func_ids(mark_func_ids(m1, m.cryptosafe_funcs), m.memoized_funcs);
   m3 = loop i {
@@ -179,34 +207,26 @@ local compute_isolated(m: ZirModule) -> [bool] {
     while i < m.tier_variants.len;
     mask' = match m.tier_variants[i] {
       #outOfBounds -> mask,
-      tv -> {
-        a = mask.set(tv.base_func, true) else #outOfBounds -> mask;
-        a.set(tv.variant_func, true) else #outOfBounds -> a
-      },
+      tv -> mark_one(mark_one(mask, tv.base_func), tv.variant_func),
     };
   }.mask;
   m4 = loop i {
     initial .mask = m3;
     while i < m.intrinsics.len;
-    mask' = match m.intrinsics[i] {
-      #outOfBounds -> mask,
-      t -> mask.set(t.func, true) else #outOfBounds -> mask,
-    };
+    mask' = match m.intrinsics[i] { #outOfBounds -> mask, t -> mark_one(mask, t.func) };
   }.mask;
-  loop i {
+  m5 = loop i {
     initial .mask = m4;
     while i < m.c_exports.len;
-    mask' = match m.c_exports[i] {
-      #outOfBounds -> mask,
-      ce -> mask.set(ce.func, true) else #outOfBounds -> mask,
-    };
-  }.mask
+    mask' = match m.c_exports[i] { #outOfBounds -> mask, ce -> mark_one(mask, ce.func) };
+  }.mask;
+  mark_extra_isolated(m, m5)
 }
 
-/// Scans [m] in a single `O(V + E)` pass to build [ModuleScan].
-scan_module(m: ZirModule) -> ModuleScan {
+/// Scans [m] in a single `O(V + E)` pass with explicit [closed_world] isolation mode.
+scan_module_with_mode(m: ZirModule, closed_world: bool) -> ModuleScan {
   in_crypto = compute_in_crypto(m);
-  isolated = compute_isolated(m);
+  isolated = compute_isolated_with_mode(m, closed_world);
   st = loop rid {
     initial .vu = fill_empty_uses(m.values.len);
     initial .ct = fill_empty_nodes(m.funcs.len);
@@ -247,6 +267,9 @@ scan_module(m: ZirModule) -> ModuleScan {
   };
   ModuleScan(in_crypto:, val_uses: st.vu, calls_to: st.ct, isolated:)
 }
+
+/// Scans [m] in a single `O(V + E)` pass using default open-world (`closed_world: false`) isolation.
+scan_module(m: ZirModule) -> ModuleScan = scan_module_with_mode(m, false);
 
 /// Returns `true` iff [a] and [b] have conflicting heap-RC vs unboxed-scalar representations.
 repr_conflict(a: ValueRepr, b: ValueRepr) -> bool = match (a, b) {

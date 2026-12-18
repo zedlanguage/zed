@@ -4,6 +4,7 @@
 //! Mirrors: crates/zed-opt/src/interproc_sroa/rewrite.rs
 
 import opt.interproc_sroa.analyze_cands.{InterprocSroaPlan, OptParamPlan, OptReturnPlan, node_ins, node_outs};
+import opt.interproc_sroa.multiret.{expand_return_source};
 import opt.interproc_sroa.rewrite_ops.{
   InterprocSroaStats,
   alloc_value,
@@ -161,7 +162,7 @@ local expand_func_params(m: ZirModule, plan: InterprocSroaPlan, stats: Interproc
   (st.cur, st.pscalars, stats with { params_scalarized = st.n_ps })
 }
 
-/// Expands scalarized function return lists and updates `Return` nodes.
+/// Expands scalarized function return lists, multi-branch merges, and updates `Return` nodes.
 local expand_func_returns(m: ZirModule, plan: InterprocSroaPlan, stats: InterprocSroaStats) -> (
   ZirModule,
   [NodeId],
@@ -177,25 +178,30 @@ local expand_func_returns(m: ZirModule, plan: InterprocSroaPlan, stats: Interpro
       body_rid = match cur.funcs[fid] { #outOfBounds -> INVALID_IDX, f -> f.body };
       old_res = match cur.regions[body_rid] { #outOfBounds -> empty_v, r -> r.results };
       er = loop slot {
+        initial .cm = cur;
         initial .new_r: [ValueId] = [];
         initial .mk = makes;
         initial .cnt = n_rs;
         while slot < old_res.len;
         orig_res = old_res[slot] else #outOfBounds -> INVALID_IDX;
-        (nr1, mk1, cnt1) = match get_rplan(plan.return_plans, fid, slot) {
-          #some(rp) -> (extend_vals(new_r, rp.field_vals), mk.push(rp.make_nid), cnt + 1),
-          #none -> (new_r.push(orig_res), mk, cnt),
+        (cm1, nr1, mk1, cnt1) = match get_rplan(plan.return_plans, fid, slot) {
+          #some(rp) -> {
+            (cm_exp, scalars, mk_exp) = expand_return_source(cm, rp.source, rp.field_facts, mk);
+            (cm_exp, extend_vals(new_r, scalars), mk_exp, cnt + 1)
+          },
+          #none -> (cm, new_r.push(orig_res), mk, cnt),
         };
+        cm' = cm1;
         new_r' = nr1;
         mk' = mk1;
         cnt' = cnt1;
       };
-      cur' = match cur.regions[body_rid] {
-        #outOfBounds -> cur,
+      cur' = match er.cm.regions[body_rid] {
+        #outOfBounds -> er.cm,
         reg -> {
-          m_r = cur with {
-            regions = cur.regions.set(body_rid, reg with { results = er.new_r })
-              else #outOfBounds -> cur.regions,
+          m_r = er.cm with {
+            regions = er.cm.regions.set(body_rid, reg with { results = er.new_r })
+              else #outOfBounds -> er.cm.regions,
           };
           loop ni {
             initial .mm = m_r;

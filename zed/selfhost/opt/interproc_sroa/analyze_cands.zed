@@ -3,12 +3,12 @@
 //!
 //! Mirrors: crates/zed-opt/src/interproc_sroa/analyze.rs
 
+import opt.interproc_sroa.multiret.{ReturnSource, analyze_return_source};
 import opt.interproc_sroa.scan.{ModuleScan, ValUse, repr_conflict, val_repr};
 import opt.interproc_sroa.shape.{
   MAX_INTERPROC_SROA_FIELDS,
   MAX_INTERPROC_SROA_MAP_KEYS,
   OptSroaAggShape,
-  extract_canonical_field_vals,
   extract_const_scalar_key,
   extract_shape_from_make,
   projection_field_index,
@@ -18,13 +18,19 @@ import verify.interproc_sroa_check.{InterprocSroaEntry, SroaAggShape, sroa_shape
 import zir.facts.{EdgeFact, edge_fact_unknown};
 import zir.facts_repr.{edge_fact_value_repr};
 import zir.ir.{ZirModule, zir_edge_fact, zir_node_inputs, zir_node_outputs};
-import zir.ir_ids.{FuncId, NodeId, ValueId};
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
 
 /// File-local numeric constants.
 local K = { #invalidIdx -> -1, #mapGetArity -> 2 };
 
 /// Configuration for `sroa_interproc_aggregates`.
-struct InterprocSroaConfig { enabled: bool, max_fields: int, max_map_keys: int, certify: bool }
+struct InterprocSroaConfig {
+  enabled: bool,
+  max_fields: int,
+  max_map_keys: int,
+  certify: bool,
+  closed_world: bool,
+}
 
 /// Standard release-mode configuration with independent certification enabled.
 interproc_sroa_config_release() -> InterprocSroaConfig = InterprocSroaConfig(
@@ -32,7 +38,13 @@ interproc_sroa_config_release() -> InterprocSroaConfig = InterprocSroaConfig(
   max_fields: MAX_INTERPROC_SROA_FIELDS,
   max_map_keys: MAX_INTERPROC_SROA_MAP_KEYS,
   certify: true,
+  closed_world: false,
 );
+
+/// Closed-world release-mode configuration allowing SROA on non-entry exported siblings.
+interproc_sroa_config_closed_world() -> InterprocSroaConfig = interproc_sroa_config_release() with {
+  closed_world = true,
+};
 
 /// Disabled no-op configuration.
 interproc_sroa_config_disabled() -> InterprocSroaConfig = InterprocSroaConfig(
@@ -40,6 +52,7 @@ interproc_sroa_config_disabled() -> InterprocSroaConfig = InterprocSroaConfig(
   max_fields: MAX_INTERPROC_SROA_FIELDS,
   max_map_keys: MAX_INTERPROC_SROA_MAP_KEYS,
   certify: false,
+  closed_world: false,
 );
 
 /// Function-slot coordinate `(func, slot)`.
@@ -60,8 +73,7 @@ type OptParamPlan = #none | #some(ParamPlan);
 /// Finalized return SROA plan for one `(func, result_slot)`.
 struct ReturnPlan {
   shape: SroaAggShape,
-  make_nid: NodeId,
-  field_vals: [ValueId],
+  source: ReturnSource,
   field_facts: [EdgeFact],
   call_projs: [[ProjSite]],
 }
@@ -86,8 +98,7 @@ type OptParamCand = #none | #some(ParamCand);
 /// Candidate return SROA slot before fixpoint chain pruning.
 struct ReturnCand {
   shape: SroaAggShape,
-  make_nid: NodeId,
-  field_vals: [ValueId],
+  source: ReturnSource,
   field_facts: [EdgeFact],
   forwarded_to: [FuncSlot],
   call_projs: [[ProjSite]],
@@ -172,65 +183,57 @@ local analyze_return_call_uses(
   (st.ok, st.fwd, st.projs)
 }
 
-/// Analyzes one return slot [slot] of function [fid] for Return SROA eligibility.
+/// Analyzes one return slot [slot] of function [fid] for Return SROA eligibility, including multi-branch
+/// `Gamma`/`ElseHandle` sources.
 local analyze_return_slot(
   m: ZirModule,
   scan: ModuleScan,
   fid: FuncId,
+  body_rid: RegionId,
   ret_vid: ValueId,
   slot: int,
   max_fields: int,
-) -> OptReturnCand = match m.values[ret_vid] {
-  #outOfBounds -> #none,
-  vd -> match vd.origin {
-    #nodeOutput(make_nid, _) -> match extract_shape_from_make(m, make_nid) {
-      #none -> #none,
-      #some(shape) -> match shape {
-        #mapShape(_) -> #none,
-        _ -> if sroa_shape_field_count(shape) > max_fields { #none } else {
-          field_vals = extract_canonical_field_vals(m, make_nid, shape);
-          field_facts = loop fi {
-            initial .acc: [EdgeFact] = [];
-            while fi < field_vals.len;
-            fv = field_vals[fi] else #outOfBounds -> K[#invalidIdx];
-            acc' = acc.push(fact_or_unknown(m, fv));
-          }.acc;
-          calls = calls_for(scan, fid);
-          st = loop ci {
-            initial .ok = true;
-            initial .fwd: [FuncSlot] = [];
-            initial .cprojs: [[ProjSite]] = [];
-            while ci < calls.len && ok;
-            call_nid = calls[ci] else #outOfBounds -> K[#invalidIdx];
-            outs = node_outs(m, call_nid);
-            res_vid = outs[slot] else #outOfBounds -> K[#invalidIdx];
-            if res_vid < 0 {
-              ok' = false;
-            } else {
-              (cok, fwd1, ps) = analyze_return_call_uses(m, scan, res_vid, shape, field_facts, fwd);
-              ok' = cok;
-              fwd' = fwd1;
-              cprojs' = cprojs.push(ps);
-            }
-          };
-          if st.ok {
-            #some(
-              ReturnCand(
-                shape:,
-                make_nid:,
-                field_vals:,
-                field_facts:,
-                forwarded_to: st.fwd,
-                call_projs: st.cprojs,
-              ),
-            )
-          } else { #none }
-        },
-      },
+  used_ctrls: Set(NodeId),
+) -> (OptReturnCand, Set(NodeId)) {
+  (ars_opt, next_used) = analyze_return_source(m, scan, body_rid, ret_vid, max_fields, used_ctrls);
+  match ars_opt {
+    #none -> (#none, used_ctrls),
+    #some(ars) -> {
+      calls = calls_for(scan, fid);
+      st = loop ci {
+        initial .ok = true;
+        initial .fwd: [FuncSlot] = [];
+        initial .cprojs: [[ProjSite]] = [];
+        while ci < calls.len && ok;
+        call_nid = calls[ci] else #outOfBounds -> K[#invalidIdx];
+        outs = node_outs(m, call_nid);
+        res_vid = outs[slot] else #outOfBounds -> K[#invalidIdx];
+        if res_vid < 0 {
+          ok' = false;
+        } else {
+          (cok, fwd1, ps) = analyze_return_call_uses(m, scan, res_vid, ars.shape, ars.field_facts, fwd);
+          ok' = cok;
+          fwd' = fwd1;
+          cprojs' = cprojs.push(ps);
+        }
+      };
+      if st.ok {
+        (
+          #some(
+            ReturnCand(
+              shape: ars.shape,
+              source: ars.source,
+              field_facts: ars.field_facts,
+              forwarded_to: st.fwd,
+              call_projs: st.cprojs,
+            ),
+          ),
+          next_used,
+        )
+      } else { (#none, used_ctrls) }
     },
-    _ -> #none,
-  },
-};
+  }
+}
 
 /// Discovers all Return SROA candidates across [m] in `O(V + E)` time.
 discover_return_cands(m: ZirModule, scan: ModuleScan, max_fields: int) -> ([[OptReturnCand]], [FuncSlot]) {
@@ -249,11 +252,22 @@ discover_return_cands(m: ZirModule, scan: ModuleScan, max_fields: int) -> ([[Opt
             rs = loop slot {
               initial .r: [OptReturnCand] = [];
               initial .k = keys;
+              initial .used_ctrls: Set(NodeId) = Set();
               while slot < body.results.len;
               rv = body.results[slot] else #outOfBounds -> K[#invalidIdx];
-              cand = analyze_return_slot(m, scan, fid, rv, slot, max_fields);
+              (cand, next_uc) = analyze_return_slot(
+                m,
+                scan,
+                fid,
+                func.body,
+                rv,
+                slot,
+                max_fields,
+                used_ctrls,
+              );
               r' = r.push(cand);
               k' = match cand { #some(_) -> k.push(FuncSlot(func: fid, slot:)), #none -> k };
+              used_ctrls' = next_uc;
             };
             (rs.r, rs.k)
           },
