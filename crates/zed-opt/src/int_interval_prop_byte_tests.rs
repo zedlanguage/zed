@@ -68,8 +68,8 @@ fn else_handle_byte_body_is_bounded_but_gamma_and_arm_bytes_are_not() -> Res {
     assert_eq!(zir_int_closed_i128(&m, ok[0]), Some((0, 255)));
     assert_eq!(zir_int_closed_i128(&m, arm_out[0]), None);
     assert_eq!(zir_int_closed_i128(&m, gouts[0]), None);
-    assert_eq!(else_body_byte_bounds(&m, eb, i, Some(eb)), None);
-    assert_eq!(else_body_byte_bounds(&m, eb, one, Some(eb)), None);
+    assert_eq!(hull_res(&m, &[eb], 0, None), None);
+    assert_eq!(hull_res(&m, &[br0], 0, None), None);
     Ok(())
 }
 
@@ -378,77 +378,121 @@ mod o3_f32_and_intrinsic_vec_tests {
                 fold_f32(&mk(MonoidOp::Add, FoldCarrier::F32, pol), &[], None)?.map(f32::to_bits),
                 Some((-0.0_f32).to_bits())
             );
+            let f = |op, xs: &[f32], init| fold_f32(&mk(op, FoldCarrier::F32, pol), xs, init);
+            assert_eq!(f(MonoidOp::Add, &[], Some(5.0))?, Some(5.0));
+            assert_eq!(f(MonoidOp::Mul, &[2.0, 3.0], None)?, Some(6.0));
+            assert_eq!(f(MonoidOp::Mul, &[], None)?, Some(1.0));
+            assert_eq!(f(MonoidOp::Min, &[], None)?, None);
+            assert_eq!(f(MonoidOp::Max, &[], None)?, None);
+            assert_eq!(f(MonoidOp::Min, &[0.0, -0.0, 2.0, -1.0], None)?, Some(-1.0));
             assert_eq!(
-                fold_f32(&mk(MonoidOp::Add, FoldCarrier::F32, pol), &[], Some(5.0))?,
-                Some(5.0)
-            );
-            assert_eq!(
-                fold_f32(&mk(MonoidOp::Mul, FoldCarrier::F32, pol), &[2.0, 3.0], None)?,
-                Some(6.0)
-            );
-            assert_eq!(
-                fold_f32(&mk(MonoidOp::Mul, FoldCarrier::F32, pol), &[], None)?,
-                Some(1.0)
-            );
-            assert_eq!(
-                fold_f32(&mk(MonoidOp::Min, FoldCarrier::F32, pol), &[], None)?,
-                None
-            );
-            assert_eq!(
-                fold_f32(&mk(MonoidOp::Max, FoldCarrier::F32, pol), &[], None)?,
-                None
-            );
-            assert_eq!(
-                fold_f32(
-                    &mk(MonoidOp::Min, FoldCarrier::F32, pol),
-                    &[0.0, -0.0, 2.0, -1.0],
-                    None
-                )?,
-                Some(-1.0)
-            );
-            assert_eq!(
-                fold_f32(
-                    &mk(MonoidOp::Min, FoldCarrier::F32, pol),
-                    &[0.0, -0.0],
-                    None
-                )?
-                .map(f32::to_bits),
+                f(MonoidOp::Min, &[0.0, -0.0], None)?.map(f32::to_bits),
                 Some((-0.0_f32).to_bits())
             );
-            assert!(
-                fold_f32(
-                    &mk(MonoidOp::Min, FoldCarrier::F32, pol),
-                    &[1.0, f32::NAN],
-                    None
-                )?
-                .is_some_and(f32::is_nan)
-            );
+            assert!(f(MonoidOp::Min, &[1.0, f32::NAN], None)?.is_some_and(f32::is_nan));
+            assert_eq!(f(MonoidOp::Max, &[-0.0, 0.0, -2.0, 3.0], None)?, Some(3.0));
             assert_eq!(
-                fold_f32(
-                    &mk(MonoidOp::Max, FoldCarrier::F32, pol),
-                    &[-0.0, 0.0, -2.0, 3.0],
-                    None
-                )?,
-                Some(3.0)
-            );
-            assert_eq!(
-                fold_f32(
-                    &mk(MonoidOp::Max, FoldCarrier::F32, pol),
-                    &[-0.0, 0.0],
-                    None
-                )?
-                .map(f32::to_bits),
+                f(MonoidOp::Max, &[-0.0, 0.0], None)?.map(f32::to_bits),
                 Some(0.0_f32.to_bits())
             );
-            assert!(
-                fold_f32(
-                    &mk(MonoidOp::Max, FoldCarrier::F32, pol),
-                    &[f32::NAN, 1.0],
-                    None
-                )?
-                .is_some_and(f32::is_nan)
-            );
+            assert!(f(MonoidOp::Max, &[f32::NAN, 1.0], None)?.is_some_and(f32::is_nan));
         }
         Ok(())
     }
+}
+
+#[test]
+fn bv_peephole_bit_bound_helpers_and_edges() {
+    use crate::bv_peephole as bv;
+    assert_eq!(bv::is_low_bit_mask(0), Some(0));
+    assert_eq!(bv::is_low_bit_mask(0x7f), Some(7));
+    assert_eq!(bv::is_low_bit_mask(i64::MAX), Some(63));
+    assert_eq!(bv::is_low_bit_mask(-1), None);
+    assert_eq!(bv::is_low_bit_mask(6), None);
+    assert_eq!(bv::pow2_shift_nonneg(1), Some(0));
+    assert_eq!(bv::pow2_shift_nonneg(1 << 62), Some(62));
+    assert_eq!(bv::pow2_shift_nonneg(0), None);
+    assert_eq!(bv::pow2_shift_nonneg(i64::MIN), None);
+    assert_eq!(bv::nonneg_interval_bit_bounds(8, 11), Some((8, 11)));
+    assert_eq!(bv::nonneg_interval_bit_bounds(5, 5), Some((5, 5)));
+    assert_eq!(bv::nonneg_interval_bit_bounds(-1, 5), None);
+    assert_eq!(bv::nonneg_interval_bit_bounds(5, 4), None);
+    assert!(bv::can_elide_nonneg_mask(0, 255, 0xff));
+    assert!(!bv::can_elide_nonneg_mask(0, 256, 0xff));
+    assert!(!bv::can_elide_nonneg_mask(-1, 7, 0xff));
+    assert!(!bv::can_elide_nonneg_mask(0, 7, -1));
+    assert_eq!(bv::combine_shift_amounts(3, 4), Some(7));
+    assert_eq!(bv::combine_shift_amounts(32, 32), None);
+    assert_eq!(bv::combine_shift_amounts(-1, 4), None);
+    assert_eq!(bv::bitand_zero_static(0, 0x7f, 0x80), Some(true));
+    assert_eq!(bv::bitand_zero_static(0x80, 0xff, 0x80), Some(false));
+    assert_eq!(bv::bitand_zero_static(0, 0xff, 0x80), None);
+    assert_eq!(bv::bitand_zero_static(0, 10, 0), Some(true));
+    assert_eq!(bv::bitand_zero_static(0, 10, -1), None);
+}
+
+#[test]
+fn bv_peephole_rewrites_and_negative_soundness() -> Res {
+    let (mut it, mut b) = (Interner::new(), ModuleBuilder::new());
+    let iv = |l: i64, h: i64| {
+        int_fact().with_domain(DomainSummary::from_interval(IntInterval::closed(
+            l.into(),
+            h.into(),
+        )))
+    };
+    let ps = [
+        ParamSpec::new(iv(0, 1000)),
+        ParamSpec::new(iv(-50, 50)),
+        ParamSpec::new(iv(0, 255)),
+        ParamSpec::new(iv(0, 0x7f)),
+    ];
+    let (fid, r, pv) = b.begin_function(it.intern("peep"), &ps, true, sp())?;
+    b.set_entry(fid);
+    let (x, neg, byte, lo7) = (pv[0], pv[1], pv[2], pv[3]);
+    let mut kc = |k: i64| {
+        b.emit_const(r, ConstVal::Int(k.into()), int_fact(), sp())
+            .map(|(_, v)| v)
+    };
+    let (c0, c1, c3, c4, c16) = (kc(0)?, kc(1)?, kc(3)?, kc(4)?, kc(16)?);
+    let (c55, cff, c0f, c80, c7f) = (kc(0x55)?, kc(0xff)?, kc(0x0f)?, kc(0x80)?, kc(0x7f)?);
+    let (n_mod, _) = b.emit_prim(r, PrimOp::Mod, &[x, c16], int_fact(), sp())?;
+    let (n_div, _) = b.emit_prim(r, PrimOp::Div, &[x, c16], int_fact(), sp())?;
+    let (n_nmod, _) = b.emit_prim(r, PrimOp::Mod, &[neg, c16], int_fact(), sp())?;
+    let (n_ndiv, _) = b.emit_prim(r, PrimOp::Div, &[neg, c16], int_fact(), sp())?;
+    let eff = int_fact().with_purity(Purity::Impure);
+    let (n_div0, _) = b.emit_prim(r, PrimOp::Div, &[x, c0], eff, sp())?;
+    let (_, v_dead) = b.emit_prim(r, PrimOp::BitAnd, &[byte, cff], int_fact(), sp())?;
+    let (_, v_m1) = b.emit_prim(r, PrimOp::BitAnd, &[x, cff], int_fact(), sp())?;
+    let (n_m2, _) = b.emit_prim(r, PrimOp::BitAnd, &[v_m1, c0f], int_fact(), sp())?;
+    let (_, v_x1) = b.emit_prim(r, PrimOp::BitXor, &[x, c55], int_fact(), sp())?;
+    let (_, v_x2) = b.emit_prim(r, PrimOp::BitXor, &[v_x1, c55], int_fact(), sp())?;
+    let (_, v_s1) = b.emit_prim(r, PrimOp::Shr, &[x, c3], int_fact(), sp())?;
+    let (n_s2, _) = b.emit_prim(r, PrimOp::Shr, &[v_s1, c4], int_fact(), sp())?;
+    let (_, v_disj) = b.emit_prim(r, PrimOp::BitAnd, &[byte, c7f], int_fact(), sp())?;
+    let (n_zero, _) = b.emit_prim(r, PrimOp::BitAnd, &[v_disj, c80], int_fact(), sp())?;
+    let (_, v_mask) = b.emit_prim(r, PrimOp::BitAnd, &[lo7, c80], int_fact(), sp())?;
+    let bf = EdgeFact::typed(ZirType::Bool);
+    let (n_eqz, _) = b.emit_prim(r, PrimOp::Eq, &[v_mask, c0], bf, sp())?;
+    let (_, v_not) = b.emit_prim(r, PrimOp::BitNot, &[byte], int_fact(), sp())?;
+    let (_, v_nshr) = b.emit_prim(r, PrimOp::Shr, &[neg, c1], int_fact(), sp())?;
+    b.set_region_results(r, &[v_dead, v_x2, v_not, v_nshr])?;
+    let mut m = b.finish();
+    assert!(propagate_int_intervals_validated(&mut m) >= 10);
+    let k = |nid| m.nodes.get(nid).map(|n| n.kind);
+    assert_eq!(k(n_mod), Some(NodeKind::Prim(PrimOp::BitAnd)));
+    assert_eq!(k(n_div), Some(NodeKind::Prim(PrimOp::Shr)));
+    assert_eq!(k(n_nmod), Some(NodeKind::Prim(PrimOp::Mod)));
+    assert_eq!(k(n_ndiv), Some(NodeKind::Prim(PrimOp::Div)));
+    assert_eq!(k(n_div0), Some(NodeKind::Prim(PrimOp::Div)));
+    assert_eq!(k(n_m2), Some(NodeKind::Prim(PrimOp::BitAnd)));
+    assert_eq!(k(n_s2), Some(NodeKind::Prim(PrimOp::Shr)));
+    assert!(matches!(k(n_zero), Some(NodeKind::Const(_))));
+    assert!(matches!(k(n_eqz), Some(NodeKind::Const(_))));
+    assert_eq!(
+        m.regions.get(r).map(|rg| (rg.results[0], rg.results[1])),
+        Some((byte, x))
+    );
+    assert_eq!(zir_int_closed_i128(&m, v_not), Some((-256, -1)));
+    assert_eq!(zir_int_closed_i128(&m, v_nshr), Some((-25, 25)));
+    Ok(())
 }

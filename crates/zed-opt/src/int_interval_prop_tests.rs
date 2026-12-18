@@ -30,8 +30,8 @@ fn int_interval_prop_covers_all_primops_const_and_edge_cases() -> Res {
     let big = Int::from(i128::from(i64::MAX) + 1);
     assert!(has_closed_i64(&int_const_fact(&Int::from(42))));
     assert!(!has_closed_i64(&int_const_fact(&big)));
-    assert_eq!(nonneg_bit_ceil_mask(0), 0);
-    assert_eq!(nonneg_bit_ceil_mask(5), 7);
+    assert_eq!(nonneg_interval_bit_bounds(0, 0), Some((0, 0)));
+    assert_eq!(nonneg_interval_bit_bounds(0, 5), Some((0, 7)));
 
     let mut interner = Interner::new();
     let mut b = ModuleBuilder::new();
@@ -141,7 +141,7 @@ fn int_interval_prop_covers_all_primops_const_and_edge_cases() -> Res {
     );
     assert_eq!(
         prim_int_bounds(&m, PrimOp::BitOr, &[p_pos, p_fs]),
-        Some((0, 15))
+        Some((2, 15))
     );
     assert_eq!(prim_int_bounds(&m, PrimOp::BitXor, &[p_neg, p_fs]), None);
     assert_eq!(
@@ -476,15 +476,12 @@ fn covers_non_i64_const_and_else_handle_default_arm_hull() {
     let mut m = b.finish();
     let changed = propagate_int_intervals_validated(&mut m);
     assert!(changed >= 1);
-    assert_eq!(
-        hull_child_results(&m, &[zed_zir::RegionId(999)], 0, None),
-        None
-    );
-    assert_eq!(hull_child_results(&m, &[eb], 9, None), None);
-    assert!(hull_child_results(&m, &[rid], 0, None).is_some());
-    // Also cover non-closed branch result in hull_child_results.
+    assert_eq!(hull_res(&m, &[zed_zir::RegionId(999)], 0, None), None);
+    assert_eq!(hull_res(&m, &[eb], 9, None), None);
+    assert!(hull_res(&m, &[rid], 0, None).is_some());
+    // Also cover non-closed branch result in hull_res.
     m.regions.get_mut(eb).expect("eb").results = vec![ps[0]];
-    assert_eq!(hull_child_results(&m, &[eb], 0, None), None);
+    assert_eq!(hull_res(&m, &[eb], 0, None), None);
 }
 
 #[test]

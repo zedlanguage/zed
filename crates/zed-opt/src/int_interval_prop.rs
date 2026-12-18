@@ -1,38 +1,37 @@
-//! Forward `O(V + E)` integer-interval tightening for [`ZirModule`] (`Wave O21`).
-//!
-//! Propagates sound closed `i64`-fitting [`IntInterval`] domains across pure
-//! integer `Const`, `Prim` (`Add`, `Sub`, `Mul`, `Div`, `Mod`, `Neg`, `Abs`,
-//! `BitAnd`, `BitOr`, `BitXor`, `Shl`, `Shr`, `ArrayLen`, `StrByteLen`,
-//! `BytesLen`), `Gamma` joins, and
-//! `ElseHandle` joins (including `StrByteAt` / `BytesGet` byte bodies). Keeping
-//! provably `i64`-bounded values in
-//! [`zed_zir::ValueRepr::UnboxedScalar`] eliminates redundant overflow checks,
-//! `Mixed` tag boxing, and Perceus `Drop` guards.
+//! Forward `O(V + E)` integer-interval tightening & verified bitwise/modulo strength reduction.
 
 #![forbid(unsafe_code)]
 
 use zed_ds::Id;
+use zed_hash::FastHashMap;
 use zed_num::Int;
+use zed_span::Span;
 use zed_zir::{
-    ConstVal, DomainSummary, EdgeFact, IntInterval, NodeKind, PrimOp, Purity, ValueId, ValueOrigin,
-    ZirModule, ZirType,
+    ConstVal, DomainSummary, EdgeFact, IdSpan, IntInterval, Node, NodeId, NodeKind, PrimOp, Purity,
+    RegionId, ValueId, ValueOrigin, ZirModule, ZirType,
 };
 
-use crate::wave_o8_util::compute_region_preorder_and_crypto;
+use crate::bv_peephole::{
+    bitand_zero_static, can_elide_nonneg_mask, combine_shift_amounts, nonneg_interval_bit_bounds,
+    pow2_shift_nonneg,
+};
+use crate::wave_o8_util::{
+    alloc_value, compute_region_preorder_and_crypto, push_value_pool,
+    rewrite_uses_map_in_region_tree,
+};
 
-/// Sound runtime upper bound for any in-memory collection length on 64-bit targets.
 const MAX_RUNTIME_COLL_LEN: i128 = 1i128 << 60;
 
 /// Returns a tight [`EdgeFact`] for an integer constant if `v` fits in `i64`.
 #[must_use]
 pub fn int_const_fact(v: &Int) -> EdgeFact {
-    let base = EdgeFact::typed(ZirType::Int);
+    intersect_const_int(EdgeFact::typed(ZirType::Int), v)
+}
+
+fn intersect_const_int(f: EdgeFact, v: &Int) -> EdgeFact {
     match v.to_i64() {
-        Some(n) => {
-            let iv = IntInterval::closed(Int::from(n), Int::from(n));
-            base.with_domain(DomainSummary::from_interval(iv))
-        }
-        None => base,
+        Some(n) => intersect_into_fact(f, n.into(), n.into()),
+        None => f,
     }
 }
 
@@ -43,30 +42,20 @@ pub fn zir_int_closed_i128(m: &ZirModule, vid: ValueId) -> Option<(i128, i128)> 
     if f.ty != ZirType::Int || f.purity != Purity::Pure {
         return None;
     }
-    if let Some(dom) = f.domain.as_ref() {
-        if let Some(iv) = dom.interval.as_ref()
-            && let (Some(lo), Some(hi)) = (iv.lo.as_ref()?.to_i64(), iv.hi.as_ref()?.to_i64())
-        {
-            return Some((i128::from(lo), i128::from(hi)));
-        }
-        if let Some(fs) = dom.finite_set.as_ref()
-            && let (Some(lo), Some(hi)) = (
-                fs.first().and_then(Int::to_i64),
-                fs.last().and_then(Int::to_i64),
-            )
-        {
-            return Some((i128::from(lo), i128::from(hi)));
-        }
+    if let Some((l, h)) = i64_iv(f) {
+        return Some((l.into(), h.into()));
     }
-    if let Some(def) = m.values.get(vid)
-        && let ValueOrigin::NodeOutput { node, .. } = def.origin
-        && let Some(n) = m.nodes.get(node)
-        && let NodeKind::Const(cid) = n.kind
-        && let Some(ConstVal::Int(v)) = m.const_val(cid)
-        && let Some(n64) = v.to_i64()
+    if let Some(fs) = f.domain.as_ref().and_then(|d| d.finite_set.as_ref())
+        && let (Some(l), Some(h)) = (fs.first()?.to_i64(), fs.last()?.to_i64())
     {
-        let k = i128::from(n64);
-        return Some((k, k));
+        return Some((l.into(), h.into()));
+    }
+    if let ValueOrigin::NodeOutput { node, .. } = m.values.get(vid)?.origin
+        && let NodeKind::Const(cid) = m.nodes.get(node)?.kind
+        && let ConstVal::Int(v) = m.const_val(cid)?
+    {
+        let n = i128::from(v.to_i64()?);
+        return Some((n, n));
     }
     None
 }
@@ -74,265 +63,404 @@ pub fn zir_int_closed_i128(m: &ZirModule, vid: ValueId) -> Option<(i128, i128)> 
 /// Computes a sound closed `i128` interval for a pure integer `PrimOp` from its operand intervals.
 #[must_use]
 pub fn prim_int_bounds(m: &ZirModule, op: PrimOp, args: &[ValueId]) -> Option<(i128, i128)> {
+    use PrimOp as P;
     match (op, args) {
-        (PrimOp::ArrayLen | PrimOp::StrByteLen | PrimOp::BytesLen, _) => {
-            Some((0, MAX_RUNTIME_COLL_LEN))
-        }
-        (PrimOp::Neg, [a]) => {
-            let (alo, ahi) = zir_int_closed_i128(m, *a)?;
-            ahi.checked_neg().zip(alo.checked_neg())
-        }
-        (PrimOp::Abs, [a]) => {
-            let (alo, ahi) = zir_int_closed_i128(m, *a)?;
-            if alo >= 0 {
-                Some((alo, ahi))
-            } else if ahi <= 0 {
-                ahi.checked_neg().zip(alo.checked_neg())
-            } else {
-                Some((0, (-alo).max(ahi)))
+        (P::ArrayLen | P::StrByteLen | P::BytesLen, _) => Some((0, MAX_RUNTIME_COLL_LEN)),
+        (P::Neg | P::BitNot | P::Abs, [a]) => {
+            let (l, h) = zir_int_closed_i128(m, *a)?;
+            match op {
+                P::Neg => h.checked_neg().zip(l.checked_neg()),
+                P::BitNot => h
+                    .checked_neg()?
+                    .checked_sub(1)
+                    .zip(l.checked_neg()?.checked_sub(1)),
+                _ if l >= 0 => Some((l, h)),
+                _ if h <= 0 => h.checked_neg().zip(l.checked_neg()),
+                _ => Some((0, (-l).max(h))),
             }
         }
-        (PrimOp::BitAnd, [a, b]) => {
-            match (zir_int_closed_i128(m, *a), zir_int_closed_i128(m, *b)) {
-                (Some((alo, ahi)), Some((blo, bhi))) if alo >= 0 && blo >= 0 => {
-                    Some((0, ahi.min(bhi)))
-                }
-                (_, Some((blo, bhi))) if blo >= 0 => Some((0, bhi)),
-                (Some((alo, ahi)), _) if alo >= 0 => Some((0, ahi)),
-                _ => None,
+        (P::BitAnd, [a, b]) => match (zir_int_closed_i128(m, *a), zir_int_closed_i128(m, *b)) {
+            (Some((al, ah)), Some((bl, bh))) if al >= 0 && bl >= 0 => {
+                let (ma, ya) = nonneg_interval_bit_bounds(al, ah)?;
+                let (mb, yb) = nonneg_interval_bit_bounds(bl, bh)?;
+                let lo = i128::from(ma & mb);
+                Some((lo, i128::from(ya & yb).min(ah).min(bh).max(lo)))
             }
-        }
-        (PrimOp::Mod, [a, b]) => {
-            let (blo, bhi) = zir_int_closed_i128(m, *b)?;
-            if blo < 1 {
-                return None;
-            }
-            let hi = match zir_int_closed_i128(m, *a) {
-                Some((alo, ahi)) if alo >= 0 => ahi.min(bhi - 1),
-                _ => bhi - 1,
-            };
-            Some((0, hi))
+            (_, Some((bl, bh))) if bl >= 0 => Some((0, bh)),
+            (Some((al, ah)), _) if al >= 0 => Some((0, ah)),
+            _ => None,
+        },
+        (P::Mod, [a, b]) => {
+            let (bl, bh) = zir_int_closed_i128(m, *b)?;
+            (bl >= 1).then(|| match zir_int_closed_i128(m, *a) {
+                Some((al, ah)) if al >= 0 && ah < bl => (al, ah),
+                Some((al, ah)) if al >= 0 => (0, ah.min(bh - 1)),
+                _ => (0, bh - 1),
+            })
         }
         (_, [a, b]) => {
-            let (alo, ahi) = zir_int_closed_i128(m, *a)?;
-            let (blo, bhi) = zir_int_closed_i128(m, *b)?;
-            prim_binop_bounds(op, alo, ahi, blo, bhi)
+            let ((al, ah), (bl, bh)) = (zir_int_closed_i128(m, *a)?, zir_int_closed_i128(m, *b)?);
+            prim_binop_bounds(op, al, ah, bl, bh)
         }
         _ => None,
     }
 }
 
-fn prim_binop_bounds(
-    op: PrimOp,
-    alo: i128,
-    ahi: i128,
-    blo: i128,
-    bhi: i128,
-) -> Option<(i128, i128)> {
+fn prim_binop_bounds(op: PrimOp, al: i128, ah: i128, bl: i128, bh: i128) -> Option<(i128, i128)> {
+    use PrimOp as P;
     match op {
-        PrimOp::Add => alo.checked_add(blo).zip(ahi.checked_add(bhi)),
-        PrimOp::Sub => alo.checked_sub(bhi).zip(ahi.checked_sub(blo)),
-        PrimOp::Mul => mul_bounds(alo, ahi, blo, bhi),
-        PrimOp::Div if blo >= 1 => {
-            let d_lo = if alo >= 0 { bhi } else { blo };
-            let d_hi = if ahi >= 0 { blo } else { bhi };
-            Some((alo.div_euclid(d_lo), ahi.div_euclid(d_hi)))
+        P::Add => al.checked_add(bl).zip(ah.checked_add(bh)),
+        P::Sub => al.checked_sub(bh).zip(ah.checked_sub(bl)),
+        P::Mul => mul_bounds(al, ah, bl, bh),
+        P::Div if bl >= 1 => Some((
+            al.div_euclid(if al >= 0 { bh } else { bl }),
+            ah.div_euclid(if ah >= 0 { bl } else { bh }),
+        )),
+        P::BitOr | P::BitXor if al >= 0 && bl >= 0 => {
+            let (ma, ya) = nonneg_interval_bit_bounds(al, ah)?;
+            let (mb, yb) = nonneg_interval_bit_bounds(bl, bh)?;
+            if op == P::BitOr {
+                Some((al.max(bl).max(i128::from(ma | mb)), i128::from(ya | yb)))
+            } else {
+                let lo = i128::from((ma & !yb) | (mb & !ya));
+                Some((lo, i128::from((ya & !mb) | (yb & !ma)).max(lo)))
+            }
         }
-        PrimOp::BitOr | PrimOp::BitXor if alo >= 0 && blo >= 0 => {
-            Some((0, nonneg_bit_ceil_mask(ahi | bhi)))
-        }
-        PrimOp::Shr if alo >= 0 && blo >= 0 && bhi <= 63 => Some((alo >> bhi, ahi >> blo)),
-        PrimOp::Shl => shl_bounds(alo, ahi, blo, bhi),
+        P::Shr if bl >= 0 && bh <= 63 => Some((
+            if al >= 0 { al >> bh } else { al >> bl },
+            if ah >= 0 { ah >> bl } else { ah >> bh },
+        )),
+        P::Shl if bl >= 0 && bh <= 62 => mul_bounds(al, ah, 1i128 << bl, 1i128 << bh),
         _ => None,
     }
 }
 
-fn mul_bounds(alo: i128, ahi: i128, blo: i128, bhi: i128) -> Option<(i128, i128)> {
-    let p1 = alo.checked_mul(blo)?;
-    let p2 = alo.checked_mul(bhi)?;
-    let p3 = ahi.checked_mul(blo)?;
-    let p4 = ahi.checked_mul(bhi)?;
+fn mul_bounds(al: i128, ah: i128, bl: i128, bh: i128) -> Option<(i128, i128)> {
+    let (p1, p2) = (al.checked_mul(bl)?, al.checked_mul(bh)?);
+    let (p3, p4) = (ah.checked_mul(bl)?, ah.checked_mul(bh)?);
     Some((p1.min(p2).min(p3).min(p4), p1.max(p2).max(p3).max(p4)))
 }
 
-fn shl_bounds(alo: i128, ahi: i128, blo: i128, bhi: i128) -> Option<(i128, i128)> {
-    if blo < 0 || bhi > 62 {
-        return None;
-    }
-    let s_lo = u32::try_from(blo).ok()?;
-    let s_hi = u32::try_from(bhi).ok()?;
-    let m_lo = 1i128.checked_shl(s_lo)?;
-    let m_hi = 1i128.checked_shl(s_hi)?;
-    mul_bounds(alo, ahi, m_lo, m_hi)
-}
-
-const fn nonneg_bit_ceil_mask(v: i128) -> i128 {
-    if v <= 0 {
-        0
-    } else {
-        let bits = 128 - v.leading_zeros();
-        (1i128 << bits) - 1
-    }
-}
-
-/// Tightens `fact` with a closed `i64` interval derived from `(op, args)` when `fact`
-/// is a pure `Int` lacking closed `i64` bounds.
+/// Tightens `f` with a closed `i64` interval from `(op, args)` when lacking closed bounds.
 #[must_use]
-pub fn tighten_prim_int_fact(
-    m: &ZirModule,
-    op: PrimOp,
-    args: &[ValueId],
-    fact: EdgeFact,
-) -> EdgeFact {
-    if fact.ty != ZirType::Int || fact.purity != Purity::Pure || has_closed_i64(&fact) {
-        return fact;
+pub fn tighten_prim_int_fact(m: &ZirModule, op: PrimOp, args: &[ValueId], f: EdgeFact) -> EdgeFact {
+    if f.ty != ZirType::Int || f.purity != Purity::Pure || has_closed_i64(&f) {
+        return f;
     }
-    let Some((lo, hi)) = prim_int_bounds(m, op, args) else {
-        return fact;
-    };
-    intersect_into_fact(fact, lo, hi)
+    match prim_int_bounds(m, op, args) {
+        Some((l, h)) => intersect_into_fact(f, l, h),
+        None => f,
+    }
 }
 
-fn has_closed_i64(fact: &EdgeFact) -> bool {
-    fact.domain
-        .as_ref()
-        .and_then(|d| d.interval.as_ref())
-        .is_some_and(|iv| {
-            iv.lo.as_ref().and_then(Int::to_i64).is_some()
-                && iv.hi.as_ref().and_then(Int::to_i64).is_some()
-        })
+fn i64_iv(f: &EdgeFact) -> Option<(i64, i64)> {
+    let iv = f.domain.as_ref()?.interval.as_ref()?;
+    Some((iv.lo.as_ref()?.to_i64()?, iv.hi.as_ref()?.to_i64()?))
+}
+
+fn has_closed_i64(f: &EdgeFact) -> bool {
+    i64_iv(f).is_some()
 }
 
 fn intersect_into_fact(fact: EdgeFact, mut lo: i128, mut hi: i128) -> EdgeFact {
     if let Some(iv) = fact.domain.as_ref().and_then(|d| d.interval.as_ref()) {
-        if let Some(el) = iv.lo.as_ref().and_then(Int::to_i64) {
-            lo = lo.max(i128::from(el));
+        if let Some(e) = iv.lo.as_ref().and_then(Int::to_i64) {
+            lo = lo.max(e.into());
         }
-        if let Some(eh) = iv.hi.as_ref().and_then(Int::to_i64) {
-            hi = hi.min(i128::from(eh));
+        if let Some(e) = iv.hi.as_ref().and_then(Int::to_i64) {
+            hi = hi.min(e.into());
         }
     }
     if lo <= hi
-        && let (Ok(lo64), Ok(hi64)) = (i64::try_from(lo), i64::try_from(hi))
+        && let (Ok(l), Ok(h)) = (i64::try_from(lo), i64::try_from(hi))
     {
-        fact.with_domain(DomainSummary::from_interval(IntInterval::closed(
-            Int::from(lo64),
-            Int::from(hi64),
-        )))
-    } else {
-        fact
+        let iv = IntInterval::closed(l.into(), h.into());
+        return fact.with_domain(DomainSummary::from_interval(iv));
     }
+    fact
 }
 
-/// Iterative `O(V + E)` forward integer-interval propagation over an already-validated
-/// [`ZirModule`]. Returns the number of `EdgeFact` entries tightened.
-pub(crate) fn propagate_int_intervals_validated(module: &mut ZirModule) -> usize {
-    let (preorder, _) = compute_region_preorder_and_crypto(module);
-    let mut tightened = 0usize;
-    for &rid in &preorder {
-        tightened += propagate_region_nodes(module, rid);
-    }
-    for &rid in preorder.iter().rev() {
-        tightened += propagate_region_joins(module, rid);
-    }
-    tightened
+fn pure_i64_const(m: &ZirModule, vid: ValueId) -> Option<i64> {
+    zir_int_closed_i128(m, vid).and_then(|(l, h)| (l == h).then(|| i64::try_from(l).ok())?)
 }
 
-fn propagate_region_nodes(module: &mut ZirModule, rid: zed_zir::RegionId) -> usize {
-    let nodes = module
-        .regions
-        .get(rid)
-        .map(|r| r.nodes.clone())
-        .unwrap_or_default();
-    let mut count = 0usize;
-    for nid in nodes {
-        let Some(kind) = module.nodes.get(nid).map(|n| n.kind) else {
-            continue;
+fn pure_prim_pair(m: &ZirModule, vid: ValueId, want: PrimOp) -> Option<(ValueId, i64)> {
+    let f = m.edge_fact(vid)?;
+    if f.ty == ZirType::Int
+        && f.purity == Purity::Pure
+        && let ValueOrigin::NodeOutput { node, index: 0 } = m.values.get(vid)?.origin
+        && m.nodes.get(node)?.kind == NodeKind::Prim(want)
+        && let [a, b] = *m.node_inputs(node)?
+    {
+        let comm = matches!(want, PrimOp::BitAnd | PrimOp::BitOr | PrimOp::BitXor);
+        return pure_i64_const(m, b)
+            .map(|c| (a, c))
+            .or_else(|| comm.then(|| pure_i64_const(m, a).map(|c| (b, c))).flatten());
+    }
+    None
+}
+
+enum Peep {
+    Alias(ValueId),
+    Const(ConstVal),
+    PrimConst(PrimOp, ValueId, i64),
+}
+
+fn plan_bv_peephole(m: &ZirModule, op: PrimOp, args: &[ValueId], t: &ZirType) -> Option<Peep> {
+    use {Peep as R, PrimOp as P};
+    let [a, b] = *args else { return None };
+    let cb = pure_i64_const(m, b);
+    if *t == ZirType::Bool && matches!(op, P::Eq | P::Ne) {
+        let other = match (pure_i64_const(m, a), cb) {
+            (_, Some(0)) => a,
+            (Some(0), _) => b,
+            _ => return None,
         };
-        let Some(out_v) = module.node_outputs(nid).and_then(|o| o.first()).copied() else {
-            continue;
-        };
-        let Some(cur_fact) = module.edge_fact(out_v).cloned() else {
-            continue;
-        };
-        if cur_fact.ty != ZirType::Int
-            || cur_fact.purity != Purity::Pure
-            || has_closed_i64(&cur_fact)
-        {
-            continue;
+        let (x, mask) = pure_prim_pair(m, other, P::BitAnd)?;
+        let (xl, xh) = zir_int_closed_i128(m, x)?;
+        let z = bitand_zero_static(xl, xh, mask)?;
+        return Some(R::Const(ConstVal::Bool(z == (op == P::Eq))));
+    }
+    if *t != ZirType::Int {
+        return None;
+    }
+    match op {
+        P::Mod => {
+            let (c, k, (al, ah)) = (cb?, pow2_shift_nonneg(cb?)?, zir_int_closed_i128(m, a)?);
+            (al >= 0).then(|| match (k == 0, ah < i128::from(c)) {
+                (true, _) => R::Const(ConstVal::Int(0.into())),
+                (_, true) => R::Alias(a),
+                _ => R::PrimConst(P::BitAnd, a, (1i64 << k) - 1),
+            })
         }
-        let next_fact = match kind {
-            NodeKind::Const(cid) => {
-                if let Some(ConstVal::Int(v)) = module.const_val(cid)
-                    && let Some(n64) = v.to_i64()
-                {
-                    let k = i128::from(n64);
-                    intersect_into_fact(cur_fact.clone(), k, k)
-                } else {
-                    continue;
+        P::Div => {
+            let (k, (al, _)) = (pow2_shift_nonneg(cb?)?, zir_int_closed_i128(m, a)?);
+            (al >= 0).then(|| match k {
+                0 => R::Alias(a),
+                _ => R::PrimConst(P::Shr, a, k.into()),
+            })
+        }
+        P::BitAnd | P::BitOr | P::BitXor => plan_bit_peep(m, op, a, b, cb),
+        P::Shr | P::Shl => {
+            let sh2 = cb?;
+            if sh2 == 0 {
+                return Some(R::Alias(a));
+            }
+            let (y, sh1) = pure_prim_pair(m, a, op)?;
+            let sum = combine_shift_amounts(sh1.into(), sh2.into())?;
+            let (yl, yh) = zir_int_closed_i128(m, y)?;
+            let ok = op != P::Shl
+                || yh
+                    .checked_shl(sum.into())
+                    .is_some_and(|v| v <= i64::MAX.into());
+            (yl >= 0 && ok).then(|| R::PrimConst(op, y, sum.into()))
+        }
+        _ => None,
+    }
+}
+
+fn plan_bit_peep(
+    m: &ZirModule,
+    op: PrimOp,
+    a: ValueId,
+    b: ValueId,
+    cb: Option<i64>,
+) -> Option<Peep> {
+    use {Peep as R, PrimOp as P};
+    if a == b {
+        return Some(match op {
+            P::BitXor => R::Const(ConstVal::Int(0.into())),
+            _ => R::Alias(a),
+        });
+    }
+    let (x, c) = cb
+        .map(|v| (a, v))
+        .or_else(|| pure_i64_const(m, a).map(|v| (b, v)))?;
+    match (op, c) {
+        (P::BitAnd, -1) | (P::BitOr | P::BitXor, 0) => return Some(R::Alias(x)),
+        (P::BitAnd, 0) => return Some(R::Const(ConstVal::Int(0.into()))),
+        (P::BitOr, -1) => return Some(R::Const(ConstVal::Int((-1i64).into()))),
+        (P::BitAnd, _)
+            if zir_int_closed_i128(m, x).is_some_and(|(l, h)| can_elide_nonneg_mask(l, h, c)) =>
+        {
+            return Some(R::Alias(x));
+        }
+        _ => {}
+    }
+    let (y, m1) = pure_prim_pair(m, x, op)?;
+    Some(match op {
+        P::BitAnd if m1 & c == 0 => R::Const(ConstVal::Int(0.into())),
+        P::BitAnd => R::PrimConst(op, y, m1 & c),
+        P::BitOr if m1 | c == -1 => R::Const(ConstVal::Int((-1i64).into())),
+        P::BitOr => R::PrimConst(op, y, m1 | c),
+        P::BitXor if m1 == c => R::Alias(y),
+        _ => R::PrimConst(op, y, m1 ^ c),
+    })
+}
+
+fn resolve_alias(repl: &FastHashMap<ValueId, ValueId>, mut v: ValueId) -> ValueId {
+    while let Some(&n) = repl.get(&v).filter(|&&n| n != v) {
+        v = n;
+    }
+    v
+}
+
+/// Forward `O(V + E)` integer-interval propagation & bitwise/modulo peephole pass.
+pub(crate) fn propagate_int_intervals_validated(m: &mut ZirModule) -> usize {
+    let (pre, cry) = compute_region_preorder_and_crypto(m);
+    let mut n = 0;
+    for &r in &pre {
+        n += propagate_region_nodes(m, r, cry[r.index()]);
+    }
+    for &r in pre.iter().rev() {
+        n += propagate_region_joins(m, r);
+    }
+    n
+}
+
+fn apply_peephole(m: &mut ZirModule, rid: RegionId, nid: NodeId, rw: Peep) -> Option<NodeId> {
+    match rw {
+        Peep::Const(cv) => {
+            let cid = m.consts.push(cv);
+            if let Some(n) = m.nodes.get_mut(nid) {
+                (n.kind, n.inputs) = (NodeKind::Const(cid), IdSpan::EMPTY);
+            }
+            None
+        }
+        Peep::PrimConst(op, lhs, cval) => {
+            let cid = m.consts.push(ConstVal::Int(cval.into()));
+            let span = m.node_span(nid).unwrap_or_else(Span::synthetic);
+            let cnid = m.nodes.push(Node {
+                region: rid,
+                kind: NodeKind::Const(cid),
+                inputs: IdSpan::EMPTY,
+                outputs: IdSpan::EMPTY,
+            });
+            m.node_spans.push(span);
+            let origin = ValueOrigin::NodeOutput {
+                node: cnid,
+                index: 0,
+            };
+            let cv = alloc_value(m, rid, origin, int_const_fact(&cval.into()));
+            let (outs, ins) = (push_value_pool(m, &[cv]), push_value_pool(m, &[lhs, cv]));
+            if let Some(n) = m.nodes.get_mut(cnid) {
+                n.outputs = outs;
+            }
+            if let Some(n) = m.nodes.get_mut(nid) {
+                (n.kind, n.inputs) = (NodeKind::Prim(op), ins);
+            }
+            Some(cnid)
+        }
+        Peep::Alias(_) => None,
+    }
+}
+
+fn propagate_region_nodes(m: &mut ZirModule, rid: RegionId, in_crypto: bool) -> usize {
+    let Some(nodes) = m.regions.get(rid).map(|r| r.nodes.clone()) else {
+        return 0;
+    };
+    let (orig_len, mut count, mut repl) = (nodes.len(), 0, FastHashMap::default());
+    let mut rebuilt = Vec::with_capacity(orig_len);
+    for nid in nodes {
+        let mut aliased = false;
+        if let Some(kind) = m.nodes.get(nid).map(|n| n.kind)
+            && let Some(out_v) = m.node_outputs(nid).and_then(|o| o.first()).copied()
+            && let Some(fact) = m
+                .edge_fact(out_v)
+                .cloned()
+                .filter(|f| f.purity == Purity::Pure)
+        {
+            let args = |m: &ZirModule, r: &_| -> Vec<_> {
+                m.node_inputs(nid)
+                    .unwrap_or(&[])
+                    .iter()
+                    .map(|&v| resolve_alias(r, v))
+                    .collect()
+            };
+            if !in_crypto
+                && let NodeKind::Prim(op) = kind
+                && let Some(rw) = plan_bv_peephole(m, op, &args(m, &repl), &fact.ty)
+            {
+                count += 1;
+                if let Peep::Alias(to) = rw {
+                    repl.insert(out_v, resolve_alias(&repl, to));
+                    aliased = true;
+                } else if let Some(cnid) = apply_peephole(m, rid, nid, rw) {
+                    rebuilt.push(cnid);
                 }
             }
-            NodeKind::Prim(op) => {
-                let args = module.node_inputs(nid).unwrap_or(&[]).to_vec();
-                tighten_prim_int_fact(module, op, &args, cur_fact.clone())
+            if !aliased && fact.ty == ZirType::Int && !has_closed_i64(&fact) {
+                let next = match m.nodes.get(nid).map_or(kind, |n| n.kind) {
+                    NodeKind::Const(cid) => match m.const_val(cid) {
+                        Some(ConstVal::Int(v)) => intersect_const_int(fact.clone(), v),
+                        _ => fact.clone(),
+                    },
+                    NodeKind::Prim(op) => {
+                        tighten_prim_int_fact(m, op, &args(m, &repl), fact.clone())
+                    }
+                    _ => fact.clone(),
+                };
+                if next != fact {
+                    m.edge_facts[out_v.index()] = next;
+                    count += 1;
+                }
             }
-            _ => continue,
-        };
-        if next_fact != cur_fact {
-            module.edge_facts[out_v.index()] = next_fact;
-            count += 1;
         }
+        rebuilt.push(nid);
+    }
+    if rebuilt.len() != orig_len
+        && let Some(reg) = m.regions.get_mut(rid)
+    {
+        reg.nodes = rebuilt;
+    }
+    if !repl.is_empty() {
+        rewrite_uses_map_in_region_tree(m, rid, &repl);
     }
     count
 }
 
-fn propagate_region_joins(module: &mut ZirModule, rid: zed_zir::RegionId) -> usize {
-    let nodes = module
-        .regions
-        .get(rid)
-        .map(|r| r.nodes.clone())
-        .unwrap_or_default();
-    let mut count = 0usize;
+fn propagate_region_joins(m: &mut ZirModule, rid: RegionId) -> usize {
+    let Some(nodes) = m.regions.get(rid).map(|r| r.nodes.clone()) else {
+        return 0;
+    };
+    let mut count = 0;
     for nid in nodes {
-        let Some(kind) = module.nodes.get(nid).map(|n| n.kind) else {
-            continue;
-        };
-        let (child_regions, else_body): (Vec<zed_zir::RegionId>, _) = match kind {
-            NodeKind::Gamma { branches } => (
-                module.gamma_branches(branches).unwrap_or(&[]).to_vec(),
-                None,
-            ),
-            NodeKind::ElseHandle {
+        let (regions, eb): (Vec<RegionId>, _) = match m.nodes.get(nid).map(|n| n.kind) {
+            Some(NodeKind::Gamma { branches }) => {
+                (m.gamma_branches(branches).unwrap_or(&[]).to_vec(), None)
+            }
+            Some(NodeKind::ElseHandle {
                 body,
                 arms,
                 default_arm,
-            } => {
+            }) => {
                 let mut rs = vec![body];
-                for a in module.else_arms(arms).unwrap_or(&[]) {
-                    rs.push(a.handler);
-                }
-                if let Some(d) = default_arm {
-                    rs.push(d);
-                }
+                rs.extend(
+                    m.else_arms(arms)
+                        .unwrap_or(&[])
+                        .iter()
+                        .map(|arm| arm.handler),
+                );
+                rs.extend(default_arm);
                 (rs, Some(body))
             }
             _ => continue,
         };
-        let outs = module.node_outputs(nid).unwrap_or(&[]).to_vec();
+        let Some(outs) = m.node_outputs(nid).map(<[ValueId]>::to_vec) else {
+            continue;
+        };
         for (slot, out_v) in outs.into_iter().enumerate() {
-            let Some(cur_fact) = module.edge_fact(out_v).cloned() else {
+            let Some(fact) = m
+                .edge_fact(out_v)
+                .cloned()
+                .filter(|f| f.ty == ZirType::Int && f.purity == Purity::Pure && !has_closed_i64(f))
+            else {
                 continue;
             };
-            if cur_fact.ty != ZirType::Int
-                || cur_fact.purity != Purity::Pure
-                || has_closed_i64(&cur_fact)
-            {
-                continue;
-            }
-            if let Some((lo, hi)) = hull_child_results(module, &child_regions, slot, else_body) {
-                let next_fact = intersect_into_fact(cur_fact.clone(), lo, hi);
-                if next_fact != cur_fact {
-                    module.edge_facts[out_v.index()] = next_fact;
+            if let Some((lo, hi)) = hull_res(m, &regions, slot, eb) {
+                let next = intersect_into_fact(fact.clone(), lo, hi);
+                if next != fact {
+                    m.edge_facts[out_v.index()] = next;
                     count += 1;
                 }
             }
@@ -341,50 +469,31 @@ fn propagate_region_joins(module: &mut ZirModule, rid: zed_zir::RegionId) -> usi
     count
 }
 
-fn hull_child_results(
-    module: &ZirModule,
-    regions: &[zed_zir::RegionId],
-    slot: usize,
-    else_body: Option<zed_zir::RegionId>,
+fn hull_res(
+    m: &ZirModule,
+    rs: &[RegionId],
+    s: usize,
+    eb: Option<RegionId>,
 ) -> Option<(i128, i128)> {
     let mut acc: Option<(i128, i128)> = None;
-    for &br in regions {
-        let rv = *module.regions.get(br)?.results.get(slot)?;
-        let (lo, hi) = zir_int_closed_i128(module, rv)
-            .or_else(|| else_body_byte_bounds(module, br, rv, else_body))?;
-        acc = Some(match acc {
-            None => (lo, hi),
-            Some((alo, ahi)) => (alo.min(lo), ahi.max(hi)),
-        });
+    for &br in rs {
+        let rv = *m.regions.get(br)?.results.get(s)?;
+        let (lo, hi) = zir_int_closed_i128(m, rv).or_else(|| {
+            let ValueOrigin::NodeOutput { node, index: 0 } = m.values.get(rv)?.origin else {
+                return None;
+            };
+            let k = m.nodes.get(node)?.kind;
+            (eb == Some(br) && matches!(k, NodeKind::Prim(PrimOp::StrByteAt | PrimOp::BytesGet)))
+                .then_some((0, 255))
+        })?;
+        acc = Some(acc.map_or((lo, hi), |(al, ah)| (al.min(lo), ah.max(hi))));
     }
     acc
 }
 
-/// `ElseHandle` body results produced directly by `StrByteAt` / `BytesGet` are either a
-/// failure atom (routed to an arm, since the `ElseHandle` output is `Int`-typed) or a
-/// single byte `0..=255`, so the success slot is bounded even though its fact is a union.
-fn else_body_byte_bounds(
-    module: &ZirModule,
-    br: zed_zir::RegionId,
-    rv: ValueId,
-    else_body: Option<zed_zir::RegionId>,
-) -> Option<(i128, i128)> {
-    if else_body != Some(br) {
-        return None;
-    }
-    let ValueOrigin::NodeOutput { node, index: 0 } = module.values.get(rv)?.origin else {
-        return None;
-    };
-    match module.nodes.get(node)?.kind {
-        NodeKind::Prim(PrimOp::StrByteAt | PrimOp::BytesGet) => Some((0, 255)),
-        _ => None,
-    }
-}
-
-#[cfg(test)]
-#[path = "int_interval_prop_tests.rs"]
-mod tests;
-
 #[cfg(test)]
 #[path = "int_interval_prop_byte_tests.rs"]
 mod byte_tests;
+#[cfg(test)]
+#[path = "int_interval_prop_tests.rs"]
+mod tests;

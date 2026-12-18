@@ -1,21 +1,12 @@
-//! Verified `i64` machine-word peephole / superoptimizer rewrite catalog
-//! (`Step 9C` + offline Z3/SMT rule mining, `docs/TODO.md` §6.2).
+//! Verified `i64` machine-word peephole / superoptimizer rewrite catalog (`Step 9C`, `docs/TODO.md` §6.2).
 //!
-//! Each [`BvPeepholeRule`] rewrites one source machine operation (left-hand
-//! side, possibly trapping like x86 `idiv`) into a cheaper, branch-free and
-//! division-free right-hand side. Soundness is a *refinement*: whenever the
-//! source returns `Some(v)` on operands admitted by [`BvPeepholeRule::admits`],
-//! the rewrite returns exactly `v`; where the source traps (`i64::MIN / -1`),
-//! the rewrite is total.
-//!
-//! Every rule names its machine-checked `BitVec 64` theorem in
-//! `verify/lean/ZedVerify.lean` ([`BvPeepholeRule::lean_theorem`]); the Lean
-//! proofs are kernel-checked under `--trust=0` without native-evaluation axioms.
+//! Each [`BvPeepholeRule`] rewrites a machine operation into a cheaper branch-free, division-free
+//! right-hand side backed by a `--trust=0` Lean theorem in `verify/lean/ZedVerify.lean`
+//! ([`BvPeepholeRule::lean_theorem`]). Soundness is a refinement on [`BvPeepholeRule::admits`].
 
 #![forbid(unsafe_code)]
 
-/// Operands of one peephole site (`x`, optional second operand `y`, and a
-/// condition bit for selects). Unused operands are ignored.
+/// Operands of one peephole site (`x`, optional `y`, and select condition `cond`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BvOperands {
     /// Primary operand (dividend / multiplicand / select `then` value).
@@ -30,11 +21,7 @@ impl BvOperands {
     /// Operands for a unary-on-`x` rule.
     #[must_use]
     pub const fn unary(x: i64) -> Self {
-        Self {
-            x,
-            y: 0,
-            cond: false,
-        }
+        Self::binary(x, 0)
     }
 
     /// Operands for a binary `(x, y)` rule.
@@ -60,12 +47,12 @@ pub enum BvDivKind {
 pub enum BvPeepholeRule {
     /// `x * (1 + 2^shift) -> x + (x << shift)` (`lea`), `shift ∈ {1, 2, 3}`.
     MulLea {
-        /// Scale exponent of the `lea` index (`1`, `2`, or `3`).
+        /// Scale exponent (`1`, `2`, or `3`).
         shift: u8,
     },
     /// `x * (2^shift - 1) -> (x << shift) - x`, `shift ∈ 2..=63`.
     MulPow2MinusOne {
-        /// Shift exponent (`2..=63`, covering `3, 7, 15, 31, 63, ...`).
+        /// Shift exponent (`2..=63`).
         shift: u8,
     },
     /// `x * 2^k -> x << k` (wrapping), `k <= 63`.
@@ -103,8 +90,7 @@ pub enum BvPeepholeRule {
         /// Power-of-two exponent.
         k: u8,
     },
-    /// Congruence-proved exact signed `x / 2^k -> x >> k` (arithmetic) for all signed `x`
-    /// satisfying `x ≡ 0 (mod 2^k)`, `k <= 62`.
+    /// Congruence-proved exact signed `x / 2^k -> x >> k` when `x ≡ 0 (mod 2^k)`, `k <= 62`.
     SDivPow2ExactSar {
         /// Power-of-two exponent.
         k: u8,
@@ -186,7 +172,6 @@ pub const BV_PEEPHOLE_LEAN_THEOREMS: &[&str] = &[
     "peep_sdiv_ne_sar_refuted",
 ];
 
-/// Returns `Some(k)` iff `c == 2^k` as an unsigned 64-bit word.
 const fn pow2_exponent(c: i64) -> Option<u8> {
     let u = c.cast_unsigned();
     if u != 0 && u & (u - 1) == 0 {
@@ -196,18 +181,15 @@ const fn pow2_exponent(c: i64) -> Option<u8> {
     }
 }
 
-/// Low-bit mask `2^k - 1` (`k <= 63`).
 const fn low_mask(k: u8) -> i64 {
     ((1u64 << k) - 1).cast_signed()
 }
 
-/// Overflow-free signed `<` mask: `-1` iff `x < y`, `0` iff `x >= y`.
 const fn ct_signed_lt_mask(x: i64, y: i64) -> i64 {
-    let diff = x.wrapping_sub(y);
-    (diff ^ ((x ^ y) & (diff ^ x))) >> 63
+    let d = x.wrapping_sub(y);
+    (d ^ ((x ^ y) & (d ^ x))) >> 63
 }
 
-/// Exact signed/unsigned average (`bias = 0` floor, `1` ceil) in 128-bit arithmetic.
 const fn exact_savg(x: i64, y: i64, bias: i128) -> i64 {
     ((x as i128 + y as i128 + bias) >> 1) as i64
 }
@@ -257,8 +239,8 @@ impl BvPeepholeRule {
     #[must_use]
     pub const fn is_well_formed(self) -> bool {
         match self {
-            Self::MulLea { shift } => shift >= 1 && shift <= 3,
-            Self::MulPow2MinusOne { shift } => shift >= 2 && shift <= 63,
+            Self::MulLea { shift } => matches!(shift, 1..=3),
+            Self::MulPow2MinusOne { shift } => matches!(shift, 2..=63),
             Self::MulPow2Shl { k } | Self::UDivPow2Shr { k } | Self::URemPow2Mask { k } => k <= 63,
             Self::DivEuclidPow2Sar { k }
             | Self::RemEuclidPow2Mask { k }
@@ -296,8 +278,8 @@ impl BvPeepholeRule {
             Self::MulLea { shift } => Some(x.wrapping_mul(1 + (1i64 << shift))),
             Self::MulPow2MinusOne { shift } => Some(x.wrapping_mul(low_mask(shift))),
             Self::MulPow2Shl { k } => Some(x.wrapping_mul((1u64 << k).cast_signed())),
-            Self::UDivPow2Shr { k } => Some((x.cast_unsigned() / (1u64 << k)).cast_signed()),
-            Self::URemPow2Mask { k } => Some((x.cast_unsigned() % (1u64 << k)).cast_signed()),
+            Self::UDivPow2Shr { k } => Some((ux / (1u64 << k)).cast_signed()),
+            Self::URemPow2Mask { k } => Some((ux % (1u64 << k)).cast_signed()),
             Self::DivEuclidPow2Sar { k } => Some(x.div_euclid(1i64 << k)),
             Self::RemEuclidPow2Mask { k } => Some(x.rem_euclid(1i64 << k)),
             Self::SDivPow2NonNeg { k } | Self::SDivPow2ExactSar { k } => x.checked_div(1i64 << k),
@@ -327,41 +309,28 @@ impl BvPeepholeRule {
             return None;
         }
         let (x, y, ux, uy) = (ops.x, ops.y, ops.x.cast_unsigned(), ops.y.cast_unsigned());
+        let (s, d) = (ux.wrapping_add(uy), ux.wrapping_sub(uy));
         Some(match self {
             Self::MulLea { shift } => x.wrapping_add(x << shift),
             Self::MulPow2MinusOne { shift } => (x << shift).wrapping_sub(x),
             Self::MulPow2Shl { k } => x << k,
-            Self::UDivPow2Shr { k } | Self::SDivPow2NonNeg { k } => {
-                (x.cast_unsigned() >> k).cast_signed()
-            }
+            Self::UDivPow2Shr { k } | Self::SDivPow2NonNeg { k } => (ux >> k).cast_signed(),
             Self::URemPow2Mask { k }
             | Self::RemEuclidPow2Mask { k }
             | Self::SRemPow2NonNeg { k } => x & low_mask(k),
             Self::DivEuclidPow2Sar { k } | Self::SDivPow2ExactSar { k } => x >> k,
             Self::SDivNegOne | Self::AbsNonPosNeg => x.wrapping_neg(),
             Self::RemBoundedId { .. } | Self::AbsNonNegId => x,
-            Self::CtSelectMask => {
-                let mask = 0i64.wrapping_sub(ops.cond as i64);
-                y ^ ((x ^ y) & mask)
-            }
-            Self::AbsBranchless => {
-                let s = x >> 63;
-                (x ^ s).wrapping_sub(s)
-            }
+            Self::CtSelectMask => y ^ ((x ^ y) & 0i64.wrapping_sub(ops.cond as i64)),
+            Self::AbsBranchless => (x ^ (x >> 63)).wrapping_sub(x >> 63),
             Self::CtMinBranchless => y ^ ((x ^ y) & ct_signed_lt_mask(x, y)),
             Self::CtMaxBranchless => x ^ ((x ^ y) & ct_signed_lt_mask(x, y)),
             Self::CtAvgFloorBranchless => (x & y).wrapping_add((x ^ y) >> 1),
             Self::CtAvgCeilBranchless => (x | y).wrapping_sub((x ^ y) >> 1),
             Self::UAvgFloorBranchless => ((ux & uy).wrapping_add((ux ^ uy) >> 1)).cast_signed(),
             Self::UAvgCeilBranchless => ((ux | uy).wrapping_sub((ux ^ uy) >> 1)).cast_signed(),
-            Self::UAddSatBranchless => {
-                let s = ux.wrapping_add(uy);
-                (s | 0u64.wrapping_sub((s < ux) as u64)).cast_signed()
-            }
-            Self::USubSatBranchless => {
-                let d = ux.wrapping_sub(uy);
-                (d & 0u64.wrapping_sub((d <= ux) as u64)).cast_signed()
-            }
+            Self::UAddSatBranchless => (s | 0u64.wrapping_sub((s < ux) as u64)).cast_signed(),
+            Self::USubSatBranchless => (d & 0u64.wrapping_sub((d <= ux) as u64)).cast_signed(),
             Self::SignumBranchless => {
                 (x >> 63) | (x.wrapping_neg().cast_unsigned() >> 63).cast_signed()
             }
@@ -371,44 +340,39 @@ impl BvPeepholeRule {
     }
 }
 
-/// Branchless single-compare fold of `lo <= x && x <= hi` into
-/// `(x - lo) <=u (hi - lo)`, returning `None` when `lo > hi`.
+/// Branchless single-compare fold of `lo <= x && x <= hi` into `(x - lo) <=u (hi - lo)`.
 #[must_use]
 pub const fn range_check_unsigned_fold(x: i64, lo: i64, hi: i64) -> Option<bool> {
     if lo > hi {
-        return None;
+        None
+    } else {
+        Some(x.wrapping_sub(lo).cast_unsigned() <= hi.wrapping_sub(lo).cast_unsigned())
     }
-    Some(x.wrapping_sub(lo).cast_unsigned() <= hi.wrapping_sub(lo).cast_unsigned())
 }
 
 /// Selects the strength-reduction rule for `x * c` (`lea` for `3`/`5`/`9`, shift for `2^k`).
 #[must_use]
 pub const fn select_mul_const(c: i64) -> Option<BvPeepholeRule> {
-    match c {
-        3 => Some(BvPeepholeRule::MulLea { shift: 1 }),
-        5 => Some(BvPeepholeRule::MulLea { shift: 2 }),
-        9 => Some(BvPeepholeRule::MulLea { shift: 3 }),
-        _ => match pow2_exponent(c) {
-            Some(k) => Some(BvPeepholeRule::MulPow2Shl { k }),
-            None => None,
-        },
+    use BvPeepholeRule as R;
+    match (c, pow2_exponent(c)) {
+        (3, _) => Some(R::MulLea { shift: 1 }),
+        (5, _) => Some(R::MulLea { shift: 2 }),
+        (9, _) => Some(R::MulLea { shift: 3 }),
+        (_, Some(k)) => Some(R::MulPow2Shl { k }),
+        _ => None,
     }
 }
 
 /// Extended multiplier selector adding `x * (2^k - 1) -> (x << k) - x` (`7, 15, 31, 63, ...`).
 #[must_use]
 pub const fn select_mul_const_shift_sub(c: i64) -> Option<BvPeepholeRule> {
-    if let Some(r) = select_mul_const(c) {
-        return Some(r);
+    match (select_mul_const(c), pow2_exponent(c.wrapping_add(1))) {
+        (Some(r), _) => Some(r),
+        (None, Some(k)) if c > 0 && k >= 2 && k <= 63 => {
+            Some(BvPeepholeRule::MulPow2MinusOne { shift: k })
+        }
+        _ => None,
     }
-    if c > 0
-        && let Some(k) = pow2_exponent(c.wrapping_add(1))
-        && k >= 2
-        && k <= 63
-    {
-        return Some(BvPeepholeRule::MulPow2MinusOne { shift: k });
-    }
-    None
 }
 
 /// Selects the division rewrite for `x / c` given `kind` and whether `x >= 0` is range-proved.
@@ -420,21 +384,18 @@ pub const fn select_div_const(kind: BvDivKind, c: i64, x_nonneg: bool) -> Option
 /// Refinement-aware division selector also exploiting congruence `x ≡ 0 (mod c)`.
 #[must_use]
 pub const fn select_div_const_refined(
-    kind: BvDivKind,
+    k: BvDivKind,
     c: i64,
-    x_nonneg: bool,
-    x_divisible_by_c: bool,
+    nonneg: bool,
+    div: bool,
 ) -> Option<BvPeepholeRule> {
-    match (kind, pow2_exponent(c)) {
-        (BvDivKind::Unsigned, Some(k)) => Some(BvPeepholeRule::UDivPow2Shr { k }),
-        (BvDivKind::Euclid, Some(k)) if k <= 62 => Some(BvPeepholeRule::DivEuclidPow2Sar { k }),
-        (BvDivKind::SignedTrunc, Some(k)) if k <= 62 && x_nonneg => {
-            Some(BvPeepholeRule::SDivPow2NonNeg { k })
-        }
-        (BvDivKind::SignedTrunc, Some(k)) if k <= 62 && x_divisible_by_c => {
-            Some(BvPeepholeRule::SDivPow2ExactSar { k })
-        }
-        (BvDivKind::SignedTrunc, _) if c == -1 => Some(BvPeepholeRule::SDivNegOne),
+    use {BvDivKind as D, BvPeepholeRule as R};
+    match (k, pow2_exponent(c)) {
+        (D::Unsigned, Some(p)) => Some(R::UDivPow2Shr { k: p }),
+        (D::Euclid, Some(p)) if p <= 62 => Some(R::DivEuclidPow2Sar { k: p }),
+        (D::SignedTrunc, Some(p)) if p <= 62 && nonneg => Some(R::SDivPow2NonNeg { k: p }),
+        (D::SignedTrunc, Some(p)) if p <= 62 && div => Some(R::SDivPow2ExactSar { k: p }),
+        (D::SignedTrunc, _) if c == -1 => Some(R::SDivNegOne),
         _ => None,
     }
 }
@@ -448,20 +409,17 @@ pub const fn select_rem_const(kind: BvDivKind, c: i64) -> Option<BvPeepholeRule>
 /// Refinement-aware remainder selector exploiting `x >= 0` and `0 <= x < c` proofs.
 #[must_use]
 pub const fn select_rem_const_refined(
-    kind: BvDivKind,
+    k: BvDivKind,
     c: i64,
-    x_nonneg: bool,
-    x_lt_c: bool,
+    nonneg: bool,
+    lt: bool,
 ) -> Option<BvPeepholeRule> {
-    if !matches!(kind, BvDivKind::Unsigned) && c > 0 && x_nonneg && x_lt_c {
-        return Some(BvPeepholeRule::RemBoundedId { d: c });
-    }
-    match (kind, pow2_exponent(c)) {
-        (BvDivKind::Unsigned, Some(k)) => Some(BvPeepholeRule::URemPow2Mask { k }),
-        (BvDivKind::Euclid, Some(k)) if k <= 62 => Some(BvPeepholeRule::RemEuclidPow2Mask { k }),
-        (BvDivKind::SignedTrunc, Some(k)) if k <= 62 && x_nonneg => {
-            Some(BvPeepholeRule::SRemPow2NonNeg { k })
-        }
+    use {BvDivKind as D, BvPeepholeRule as R};
+    match (k, pow2_exponent(c)) {
+        (D::Euclid | D::SignedTrunc, _) if c > 0 && nonneg && lt => Some(R::RemBoundedId { d: c }),
+        (D::Unsigned, Some(p)) => Some(R::URemPow2Mask { k: p }),
+        (D::Euclid, Some(p)) if p <= 62 => Some(R::RemEuclidPow2Mask { k: p }),
+        (D::SignedTrunc, Some(p)) if p <= 62 && nonneg => Some(R::SRemPow2NonNeg { k: p }),
         _ => None,
     }
 }
@@ -469,11 +427,69 @@ pub const fn select_rem_const_refined(
 /// Refinement-aware absolute-value selector exploiting proved sign bounds.
 #[must_use]
 pub const fn select_abs_refined(x_nonneg: bool, x_nonpos: bool) -> BvPeepholeRule {
-    if x_nonneg {
-        BvPeepholeRule::AbsNonNegId
-    } else if x_nonpos {
-        BvPeepholeRule::AbsNonPosNeg
+    match (x_nonneg, x_nonpos) {
+        (true, _) => BvPeepholeRule::AbsNonNegId,
+        (_, true) => BvPeepholeRule::AbsNonPosNeg,
+        _ => BvPeepholeRule::AbsBranchless,
+    }
+}
+
+/// Returns `Some(k)` iff `mask == 2^k - 1` for `k ∈ 0..=63` (`0, 1, 3, ..., 0xff, ..., i64::MAX`).
+#[must_use]
+pub const fn is_low_bit_mask(mask: i64) -> Option<u8> {
+    let u = mask.cast_unsigned();
+    if mask >= 0 && ((u + 1) & u) == 0 {
+        Some((u + 1).trailing_zeros() as u8)
     } else {
-        BvPeepholeRule::AbsBranchless
+        None
+    }
+}
+
+/// Returns `Some(k)` iff `d == 2^k` is a strictly positive `i64` power of two (`k ∈ 0..=62`).
+#[must_use]
+pub const fn pow2_shift_nonneg(d: i64) -> Option<u8> {
+    if d > 0 { pow2_exponent(d) } else { None }
+}
+
+/// Extracts exact `(must_one, may_one)` bit masks for `0 <= lo <= hi <= i64::MAX`.
+#[must_use]
+pub const fn nonneg_interval_bit_bounds(lo: i128, hi: i128) -> Option<(u64, u64)> {
+    if lo < 0 || hi < lo || hi > i64::MAX as i128 {
+        return None;
+    }
+    let (l, d) = (lo as u64, (lo ^ hi) as u64);
+    let v = match d {
+        0 => 0,
+        _ => u64::MAX >> d.leading_zeros(),
+    };
+    Some((l & !v, l | v))
+}
+
+/// Returns `true` iff `x & mask == x` for every `x ∈ [lo, hi]` (`lo >= 0`, `mask >= 0`).
+#[must_use]
+pub const fn can_elide_nonneg_mask(lo: i128, hi: i128, mask: i64) -> bool {
+    mask >= 0
+        && matches!(nonneg_interval_bit_bounds(lo, hi), Some((_, may)) if (may & !mask.cast_unsigned()) == 0)
+}
+
+/// Combines chained non-negative shift amounts `a + b` when `0 <= a, b` and `a + b <= 63`.
+#[must_use]
+pub const fn combine_shift_amounts(a: i128, b: i128) -> Option<u8> {
+    if a >= 0 && b >= 0 && a <= 63 && b <= 63 && a + b <= 63 {
+        Some((a + b) as u8)
+    } else {
+        None
+    }
+}
+
+/// Statically evaluates `(x & mask) == 0` for `x ∈ [lo, hi]` and `mask >= 0` when constant.
+#[must_use]
+pub const fn bitand_zero_static(lo: i128, hi: i128, mask: i64) -> Option<bool> {
+    match (mask, nonneg_interval_bit_bounds(lo, hi)) {
+        (m, _) if m < 0 => None,
+        (0, _) => Some(true),
+        (m, Some((_, may))) if (may & m.cast_unsigned()) == 0 => Some(true),
+        (m, Some((must, _))) if (must & m.cast_unsigned()) != 0 => Some(false),
+        _ => None,
     }
 }
