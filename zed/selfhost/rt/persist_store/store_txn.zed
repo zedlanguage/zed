@@ -1,0 +1,134 @@
+//! Linear [StoreTxn] and deterministic Step-2 `onAbort(rollback)` finalizer registry.
+//!
+//! Mirrors: crates/zed-rt/src/store_txn.rs
+
+import rt.persist_store.store_schema.{StoreRow};
+import rt.persist_store.store_snap.{SnapshotRoot};
+import rt.port_types.{ResourceConsumeContract};
+
+/// Pending mutation buffered inside an open [StoreTxn].
+type TxnWrite = #txnPut(StoreRow) | #txnDelete;
+
+/// One registered Step-2 `onAbort(rollback)` finalizer entry.
+struct TxnFinalizerEntry {
+  resource_id: int,
+  label: Utf8String,
+  store_id: int,
+  slot_idx: int,
+  txn_id: int,
+  deps: [int],
+  released: bool,
+}
+
+/// Deterministic explicit-resource finalizer registry for Step-2 `onAbort(rollback)`.
+struct TxnFinalizerRegistry { entries: [TxnFinalizerEntry], next_id: int }
+
+/// Linear transactional handle carrying `mustConsume(by: [commit, rollback])` metadata.
+struct StoreTxn {
+  store_id: int,
+  slot_idx: int,
+  txn_id: int,
+  base_gen: int,
+  snapshot_root: SnapshotRoot,
+  resource_id: int,
+  writes: Utf8String ->? TxnWrite,
+  write_keys: [Utf8String],
+  consumed: bool,
+}
+
+/// Empty placeholder entry for bounds-checked reads.
+local dummy_fin_entry() -> TxnFinalizerEntry = TxnFinalizerEntry(
+  resource_id: 0,
+  label: "",
+  store_id: 0,
+  slot_idx: -1,
+  txn_id: -1,
+  deps: [],
+  released: true,
+);
+
+/// Updates [entries] at [idx] in place at `RC=1`.
+local set_fin_entry(
+  entries: [TxnFinalizerEntry],
+  idx: int,
+  val: TxnFinalizerEntry,
+) -> [TxnFinalizerEntry] = if idx >= 0 && idx < entries.len {
+  entries.set(idx, val) else #outOfBounds -> []
+} else { entries };
+
+/// Creates an empty [TxnFinalizerRegistry].
+txn_finalizer_registry_new() -> TxnFinalizerRegistry = TxnFinalizerRegistry(entries: [], next_id: 1);
+
+/// Registers an `onAbort(rollback)` finalizer for `(store_id, slot_idx, txn_id)` with [deps].
+txn_finalizer_register(
+  reg: TxnFinalizerRegistry,
+  label: Utf8String,
+  store_id: int,
+  slot_idx: int,
+  txn_id: int,
+  deps: [int],
+) -> (TxnFinalizerRegistry, int) {
+  rid = reg.next_id;
+  entry = TxnFinalizerEntry(resource_id: rid, label:, store_id:, slot_idx:, txn_id:, deps:, released: false);
+  (TxnFinalizerRegistry(entries: reg.entries.push(entry), next_id: rid + 1), rid)
+}
+
+/// Returns `true` iff [resource_id] is registered and already released (`#none` if unknown).
+txn_finalizer_is_released(reg: TxnFinalizerRegistry, resource_id: int) -> bool | #none {
+  idx = resource_id - 1;
+  if idx < 0 || idx >= reg.entries.len { #none } else {
+    (reg.entries[idx] else #outOfBounds -> dummy_fin_entry()).released
+  }
+}
+
+/// Marks [resource_id] released without triggering abort (used after explicit commit/rollback).
+txn_finalizer_release_one(reg: TxnFinalizerRegistry, resource_id: int) -> TxnFinalizerRegistry {
+  idx = resource_id - 1;
+  if idx < 0 || idx >= reg.entries.len { reg } else {
+    e = reg.entries[idx] else #outOfBounds -> dummy_fin_entry();
+    reg with { entries = set_fin_entry(reg.entries, idx, e with { released = true }) }
+  }
+}
+
+/// Collects all unreleased finalizers in LIFO reverse-registration order and marks them released.
+txn_finalizer_drain_aborts(reg: TxnFinalizerRegistry) -> (TxnFinalizerRegistry, [(int, int, int)]) {
+  st = loop {
+    initial .i = reg.entries.len;
+    initial .entries = reg.entries;
+    initial .aborts: [(int, int, int)] = [];
+    while i > 0;
+    idx = i - 1;
+    e = entries[idx] else #outOfBounds -> dummy_fin_entry();
+    if !e.released {
+      aborts' = aborts.push((e.store_id, e.slot_idx, e.txn_id));
+      entries' = set_fin_entry(entries, idx, e with { released = true });
+    };
+    i' = idx;
+  };
+  (reg with { entries = st.entries }, st.aborts)
+}
+
+/// Returns the normative `mustConsume` / `onAbort` linear resource contract for [StoreTxn].
+store_txn_contract() -> ResourceConsumeContract = ResourceConsumeContract(
+  type_name: "StoreTxn",
+  consumers: ["commit", "rollback"],
+  else_msg: "StoreTxn must be explicitly consumed by `commit` or `rollback` before scope exit",
+  on_abort: "rollback",
+);
+
+/// Stages an insert/update for [key] inside [txn].
+store_txn_put(txn: StoreTxn, key: Utf8String, row: StoreRow) -> StoreTxn {
+  had = match txn.writes.get(key) { #notFound -> false, _ -> true };
+  next_keys = if had then txn.write_keys else txn.write_keys.push(key);
+  txn with { writes = txn.writes.set(key, #txnPut(row)), write_keys = next_keys }
+}
+
+/// Stages a delete for [key] inside [txn].
+store_txn_delete(txn: StoreTxn, key: Utf8String) -> StoreTxn {
+  had = match txn.writes.get(key) { #notFound -> false, _ -> true };
+  next_keys = if had then txn.write_keys else txn.write_keys.push(key);
+  txn with { writes = txn.writes.set(key, #txnDelete), write_keys = next_keys }
+}
+
+/// Number of staged key mutations currently buffered in [txn].
+store_txn_pending_write_count(txn: StoreTxn) -> int = txn.write_keys.len;

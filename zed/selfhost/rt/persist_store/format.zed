@@ -1,0 +1,344 @@
+//! Canonical binary framing and BLAKE3-256 verification for paged snapshots and hash-chained WAL frames.
+//!
+//! Mirrors: crates/zed-rt/src/persist_store/format.rs
+
+import hash.blake3.{blake3_hash};
+import rt.memo.framing.{push_le_bytes};
+import rt.persist_store.error.{PersistError};
+import rt.persist_store.format_codec.{
+  CodecCursor,
+  cursor_new,
+  cursor_read_string,
+  cursor_read_u32,
+  cursor_read_u64,
+  cursor_remaining,
+  cursor_take_slice,
+  decode_row,
+  decode_versioned_schema,
+  encode_row,
+  encode_str,
+  encode_versioned_schema,
+};
+import rt.persist_store.schema.{VersionedSchema};
+import rt.persist_store.store_schema.{StoreRow};
+import rt.persist_store.util.{ps_append_bytes, ps_eq_bytes, ps_slice_bytes};
+import rt.word_atoms.{mask_u32, mask_u64};
+
+/// `"ZEDPSNP1"` snapshot magic bytes.
+snapshot_magic() -> [int] = [90, 69, 68, 80, 83, 78, 80, 49];
+
+/// `"ZEDPWAL1"` WAL magic bytes.
+wal_magic() -> [int] = [90, 69, 68, 80, 87, 65, 76, 49];
+
+/// `"ZFRM"` WAL frame magic bytes.
+frame_magic() -> [int] = [90, 70, 82, 77];
+
+/// `"ZEDPAGE1"` snapshot page BLAKE3 domain prefix.
+page_domain() -> [int] = [90, 69, 68, 80, 65, 71, 69, 49];
+
+/// WAL commit frame kind byte.
+frame_kind_commit() -> int = 1;
+
+/// Fixed WAL header length in bytes (`8 + 8 + 8 + 32 + 32`).
+wal_header_len() -> int = 88;
+
+/// Fixed WAL commit frame header length in bytes (`4 + 1 + 8 + 8 + 32 + 4 + 4`).
+frame_fixed_header_len() -> int = 61;
+
+/// BLAKE3-256 digest length in bytes.
+blake3_len() -> int = 32;
+
+/// One committed mutation recorded inside a WAL frame.
+type WalOp = #walPut(StoreRow) | #walDelete;
+
+/// One row entry `(key, write_gen, row)` in canonical sorted order.
+struct SnapshotRowEntry { key: Utf8String, write_gen: int, row: StoreRow }
+
+/// Decoded snapshot metadata and live rows recovered from a verified snapshot blob.
+struct DecodedSnapshot { schema: VersionedSchema, generation: int, rows: [SnapshotRowEntry] }
+
+/// Decoded WAL header verified by BLAKE3-256.
+struct DecodedWalHeader { schema_version: int, base_generation: int, schema_hash: [int], header_hash: [int] }
+
+/// One `(key, op)` mutation entry inside a WAL commit frame.
+struct WalWriteEntry { key: Utf8String, op: WalOp }
+
+/// Decoded and BLAKE3-verified commit frame from the WAL.
+struct DecodedWalFrame { generation: int, schema_version: int, ops: [WalWriteEntry], frame_hash: [int] }
+
+/// Result of decoding WAL frames with optional torn-tail truncation.
+struct WalReplayDecoded {
+  header: DecodedWalHeader,
+  frames: [DecodedWalFrame],
+  valid_byte_len: int,
+  truncated_tail: bool,
+}
+
+/// Computes the 4-byte BLAKE3 checksum protecting the 57-byte WAL frame header prefix.
+compute_frame_hdr_check(hdr_prefix: [int]) -> [int] {
+  d = blake3_hash(hdr_prefix);
+  ps_slice_bytes(d, 0, 4)
+}
+
+/// Computes the domain-separated BLAKE3-256 hash for snapshot page [page_index].
+compute_page_hash(version: int, generation: int, page_index: int, payload: [int]) -> [int] {
+  b0 = push_le_bytes(page_domain(), mask_u64(version), 8);
+  b1 = push_le_bytes(b0, mask_u64(generation), 8);
+  b2 = push_le_bytes(b1, mask_u32(page_index), 4);
+  b3 = push_le_bytes(b2, mask_u32(payload.len), 4);
+  blake3_hash(ps_append_bytes(b3, payload))
+}
+
+/// Encodes a complete paged snapshot with header BLAKE3 and per-page domain-separated BLAKE3.
+encode_snapshot(schema: VersionedSchema, generation: int, rows: [SnapshotRowEntry], page_max_rows: int) -> (
+  [int],
+  int,
+) {
+  per_page = if page_max_rows < 1 then 1 else page_max_rows;
+  page_count = if rows.len == 0 then 0 else (rows.len + per_page - 1) / per_page;
+  schema_blob = encode_versioned_schema(schema, []);
+  h0 = push_le_bytes(snapshot_magic(), mask_u64(schema.version), 8);
+  h1 = push_le_bytes(h0, mask_u64(generation), 8);
+  h2 = ps_append_bytes(h1, schema.schema_hash);
+  h3 = push_le_bytes(h2, mask_u32(page_count), 4);
+  h4 = push_le_bytes(h3, mask_u64(rows.len), 8);
+  h5 = push_le_bytes(h4, mask_u32(schema_blob.len), 4);
+  h6 = ps_append_bytes(h5, schema_blob);
+  hdr_hash = blake3_hash(h6);
+  header = ps_append_bytes(h6, hdr_hash);
+  empty_row: Utf8String ->? StoreRow = Map();
+  _ = empty_row;
+  out = loop pid {
+    initial .acc = header;
+    while pid < page_count;
+    start = pid * per_page;
+    end = if start + per_page < rows.len then start + per_page else rows.len;
+    count = end - start;
+    pbuf0 = push_le_bytes([], mask_u32(count), 4);
+    pbuf = loop j {
+      initial .pb = pbuf0;
+      while start + j < end;
+      idx = start + j;
+      pb' = match rows[idx] {
+        #outOfBounds -> pb,
+        ent -> {
+          p1 = encode_str(ent.key, pb);
+          p2 = push_le_bytes(p1, mask_u64(ent.write_gen), 8);
+          encode_row(ent.row, p2)
+        },
+      };
+    }.pb;
+    digest = compute_page_hash(schema.version, generation, pid, pbuf);
+    a1 = push_le_bytes(acc, mask_u32(pid), 4);
+    a2 = push_le_bytes(a1, mask_u32(pbuf.len), 4);
+    a3 = ps_append_bytes(a2, pbuf);
+    acc' = ps_append_bytes(a3, digest);
+  }.acc;
+  (out, page_count)
+}
+
+/// Decodes rows from a single verified snapshot page payload.
+local decode_page_rows(payload: [int], existing: [SnapshotRowEntry]) -> [SnapshotRowEntry] | PersistError {
+  p0 = cursor_new(payload);
+  match cursor_read_u32(p0) {
+    (p1, count) -> if count > cursor_remaining(p1) {
+      #pCorruptHeader("snapshot page declares impossible row count")
+    } else {
+      st = loop i {
+        initial .cur = p1;
+        initial .out = existing;
+        initial .err: PersistError | #none = #none;
+        while i < count && err == #none;
+        match cursor_read_string(cur) {
+          (c2, key) -> match cursor_read_u64(c2) {
+            (c3, wgen) -> match decode_row(c3) {
+              (c4, row) -> {
+                cur' = c4;
+                out' = out.push(SnapshotRowEntry(key:, write_gen: wgen, row:));
+              },
+              e -> {
+                err' = e;
+              },
+            },
+            e -> {
+              err' = e;
+            },
+          },
+          e -> {
+            err' = e;
+          },
+        };
+      };
+      match st.err {
+        #none -> if cursor_remaining(st.cur) != 0 {
+          #pCorruptHeader("snapshot page has trailing unparsed bytes")
+        } else { st.out },
+        e -> e,
+      }
+    },
+    e -> e,
+  }
+}
+
+/// Decodes and verifies all [page_count] pages from [cur].
+local decode_snapshot_pages(
+  cur: CodecCursor,
+  version: int,
+  generation: int,
+  page_count: int,
+  expected_rows: int,
+) -> (CodecCursor, [SnapshotRowEntry]) | PersistError {
+  empty_rows: [SnapshotRowEntry] = [];
+  st = loop pid_exp {
+    initial .c = cur;
+    initial .rows = empty_rows;
+    initial .err: PersistError | #none = #none;
+    while pid_exp < page_count && err == #none;
+    match cursor_read_u32(c) {
+      (c1, pid) -> if pid != pid_exp {
+        err' = #pCorruptHeader("snapshot page index mismatch");
+      } else {
+        match cursor_read_u32(c1) {
+          (c2, plen) -> match cursor_take_slice(c2, plen) {
+            (c3, payload) -> match cursor_take_slice(c3, 32) {
+              (c4, stored_hash) -> {
+                actual_hash = compute_page_hash(version, generation, pid, payload);
+                if !ps_eq_bytes(stored_hash, actual_hash) {
+                  err' = #pCorruptPage(pid, stored_hash, actual_hash);
+                } else {
+                  match decode_page_rows(payload, rows) {
+                    (next_rows is [SnapshotRowEntry]) -> {
+                      c' = c4;
+                      rows' = next_rows;
+                    },
+                    e -> {
+                      err' = e;
+                    },
+                  };
+                };
+              },
+              e -> {
+                err' = e;
+              },
+            },
+            e -> {
+              err' = e;
+            },
+          },
+          e -> {
+            err' = e;
+          },
+        };
+      },
+      e -> {
+        err' = e;
+      },
+    };
+  };
+  match st.err {
+    #none -> if st.rows.len != expected_rows { #pCorruptHeader("snapshot row_count mismatch") } else {
+      (st.c, st.rows)
+    },
+    e -> e,
+  }
+}
+
+/// Decodes and cryptographically verifies a paged snapshot blob.
+decode_snapshot(bytes: [int]) -> DecodedSnapshot | PersistError {
+  c0 = cursor_new(bytes);
+  match cursor_take_slice(c0, 8) {
+    (c1, magic) -> if !ps_eq_bytes(magic, snapshot_magic()) {
+      #pCorruptHeader("invalid snapshot magic bytes")
+    } else {
+      match cursor_read_u64(c1) {
+        (c2, version) -> match cursor_read_u64(c2) {
+          (c3, generation) -> match cursor_take_slice(c3, 32) {
+            (c4, stored_sh) -> match cursor_read_u32(c4) {
+              (c5, page_count) -> match cursor_read_u64(c5) {
+                (c6, row_count) -> match cursor_read_u32(c6) {
+                  (c7, slen) -> match cursor_take_slice(c7, slen) {
+                    (c8, sbytes) -> {
+                      hdr_end = c8.pos;
+                      match cursor_take_slice(c8, 32) {
+                        (c9, stored_hh) -> {
+                          actual_hh = blake3_hash(ps_slice_bytes(bytes, 0, hdr_end));
+                          if !ps_eq_bytes(stored_hh, actual_hh) {
+                            #pCorruptHeader("snapshot header BLAKE3 checksum mismatch")
+                          } else {
+                            match decode_versioned_schema(sbytes) {
+                              (schema is VersionedSchema) -> if schema.version != version
+                                || !ps_eq_bytes(schema.schema_hash, stored_sh) {
+                                #pCorruptHeader("snapshot schema metadata disagrees with header digest")
+                              } else {
+                                match decode_snapshot_pages(c9, version, generation, page_count, row_count) {
+                                  (c10, rows) -> if cursor_remaining(c10) != 0 {
+                                    #pCorruptHeader("unexpected trailing bytes after snapshot pages")
+                                  } else { DecodedSnapshot(schema:, generation:, rows:) },
+                                  e -> e,
+                                }
+                              },
+                              e -> e,
+                            }
+                          }
+                        },
+                        e -> e,
+                      }
+                    },
+                    e -> e,
+                  },
+                  e -> e,
+                },
+                e -> e,
+              },
+              e -> e,
+            },
+            e -> e,
+          },
+          e -> e,
+        },
+        e -> e,
+      }
+    },
+    e -> e,
+  }
+}
+
+/// Encodes a fresh WAL header tied to `(schema_version, base_generation, schema_hash)`.
+encode_wal_header(schema_version: int, base_generation: int, schema_hash: [int]) -> ([int], [int]) {
+  b0 = push_le_bytes(wal_magic(), mask_u64(schema_version), 8);
+  b1 = push_le_bytes(b0, mask_u64(base_generation), 8);
+  b2 = ps_append_bytes(b1, schema_hash);
+  digest = blake3_hash(b2);
+  (ps_append_bytes(b2, digest), digest)
+}
+
+/// Encodes one hash-chained atomic commit batch frame (writes MUST be in sorted key order).
+encode_wal_commit_frame(
+  generation: int,
+  schema_version: int,
+  prev_frame_hash: [int],
+  writes: [WalWriteEntry],
+) -> ([int], [int]) {
+  p0 = push_le_bytes([], mask_u32(writes.len), 4);
+  payload = loop i {
+    initial .acc = p0;
+    while i < writes.len;
+    acc' = match writes[i] {
+      #outOfBounds -> acc,
+      w -> match w.op {
+        #walPut(row) -> encode_row(row, encode_str(w.key, acc.push(1))),
+        #walDelete -> encode_str(w.key, acc.push(2)),
+      },
+    };
+  }.acc;
+  h0 = frame_magic().push(frame_kind_commit());
+  h1 = push_le_bytes(h0, mask_u64(generation), 8);
+  h2 = push_le_bytes(h1, mask_u64(schema_version), 8);
+  h3 = ps_append_bytes(h2, prev_frame_hash);
+  h4 = push_le_bytes(h3, mask_u32(payload.len), 4);
+  hdr_check = compute_frame_hdr_check(h4);
+  hdr = ps_append_bytes(h4, hdr_check);
+  body = ps_append_bytes(hdr, payload);
+  frame_hash = blake3_hash(body);
+  (ps_append_bytes(body, frame_hash), frame_hash)
+}

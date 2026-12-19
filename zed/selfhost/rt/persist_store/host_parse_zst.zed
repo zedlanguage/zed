@@ -1,0 +1,149 @@
+//! `ZST1` binary symbol table decoder and integer string parsers for host dispatch.
+//!
+//! Mirrors: crates/zed-rt/src/persist_store_host/parse.rs (ZST1 + integer parsers)
+
+import rt.persist_store.util.{
+  ps_bytes_to_utf8_checked,
+  ps_eq_bytes,
+  ps_read_le_u,
+  ps_slice_bytes,
+  ps_str_trim,
+};
+import rt.rope_utf8.{utf8_bytes_to_string, utf8_string_to_bytes};
+
+/// Four-byte magic prefix `"ZST1"` for compiled record-column symbol maps.
+zst1_magic() -> [int] = [90, 83, 84, 49];
+
+/// One `(sym_id, name)` entry in a decoded [StoreSymTable].
+struct SymEntry { sym_id: int, name: Utf8String }
+
+/// Decoded bidirectional symbol map (`sym_id <-> col_name`) plus unit-interned atom IDs.
+struct StoreSymTable { ok_sym: int, contract_mismatch_sym: int, entries: [SymEntry] }
+
+/// Inserts [ent] into [xs] sorted ascending by `sym_id` (`O(n)` per entry, sorted for `O(log C)` lookup).
+local insert_sym_sorted(xs: [SymEntry], ent: SymEntry) -> [SymEntry] {
+  dummy = SymEntry(sym_id: 0, name: "");
+  pos = loop {
+    initial .lo = 0;
+    initial .hi = xs.len;
+    while lo < hi;
+    mid = lo + (hi - lo) / 2;
+    if (xs[mid] else #outOfBounds -> dummy).sym_id < ent.sym_id {
+      lo' = mid + 1;
+    } else {
+      hi' = mid;
+    };
+  }.lo;
+  pre = loop i {
+    initial .acc: [SymEntry] = [];
+    while i < pos;
+    acc' = acc.push(xs[i] else #outOfBounds -> dummy);
+  }.acc;
+  loop j {
+    initial .acc = pre.push(ent);
+    while pos + j < xs.len;
+    acc' = acc.push(xs[pos + j] else #outOfBounds -> dummy);
+  }.acc
+}
+
+/// Decodes a `ZST1` symbol table blob, returning `#none` on malformed bytes.
+store_sym_table_decode(blob: [int]) -> StoreSymTable | #none = if blob.len == 0 {
+  empty: [SymEntry] = [];
+  StoreSymTable(ok_sym: 0, contract_mismatch_sym: 0, entries: empty)
+} else if blob.len < 16 || !ps_eq_bytes(ps_slice_bytes(blob, 0, 4), zst1_magic()) { #none } else {
+  ok_sym = ps_read_le_u(blob, 4, 4);
+  cm_sym = ps_read_le_u(blob, 8, 4);
+  count = ps_read_le_u(blob, 12, 4);
+  empty: [SymEntry] = [];
+  st = loop i {
+    initial .pos = 16;
+    initial .entries = empty;
+    initial .ok = true;
+    while i < count && ok;
+    if pos + 6 > blob.len {
+      ok' = false;
+    } else {
+      sid = ps_read_le_u(blob, pos, 4);
+      slen = ps_read_le_u(blob, pos + 4, 2);
+      p1 = pos + 6;
+      if p1 + slen > blob.len {
+        ok' = false;
+      } else {
+        match ps_bytes_to_utf8_checked(ps_slice_bytes(blob, p1, p1 + slen)) {
+          #none -> {
+            ok' = false;
+          },
+          name -> {
+            entries' = insert_sym_sorted(entries, SymEntry(sym_id: sid, name:));
+            pos' = p1 + slen;
+          },
+        };
+      };
+    };
+  };
+  if !st.ok || st.pos != blob.len { #none } else {
+    StoreSymTable(ok_sym:, contract_mismatch_sym: cm_sym, entries: st.entries)
+  }
+};
+
+/// Resolves [sym_id] to its column name in `O(log C)` via binary search.
+store_sym_table_name_of(tbl: StoreSymTable, sym_id: int) -> Utf8String | #none {
+  dummy = SymEntry(sym_id: -1, name: "");
+  loop {
+    initial .lo = 0;
+    initial .hi = tbl.entries.len;
+    initial .found: Utf8String | #none = #none;
+    while lo < hi && found == #none;
+    mid = lo + (hi - lo) / 2;
+    ent = tbl.entries[mid] else #outOfBounds -> dummy;
+    if ent.sym_id == sym_id {
+      found' = ent.name;
+    } else if ent.sym_id < sym_id {
+      lo' = mid + 1;
+    } else {
+      hi' = mid;
+    };
+  }.found
+}
+
+/// Resolves column [name] to its interned `sym_id`.
+store_sym_table_sym_of(tbl: StoreSymTable, name: Utf8String) -> int | #none {
+  dummy = SymEntry(sym_id: -1, name: "");
+  loop i {
+    initial .found: int | #none = #none;
+    while i < tbl.entries.len && found == #none;
+    ent = tbl.entries[i] else #outOfBounds -> dummy;
+    if ent.name == name {
+      found' = ent.sym_id;
+    };
+  }.found
+}
+
+/// Parses an unsigned decimal integer from ASCII string [s], or `#none`.
+parse_uint(s: Utf8String) -> int | #none {
+  bs = utf8_string_to_bytes(ps_str_trim(s));
+  if bs.len == 0 { #none } else {
+    st = loop i {
+      initial .acc = 0;
+      initial .ok = true;
+      while i < bs.len && ok;
+      b = bs[i] else #outOfBounds -> 0;
+      if b < 48 || b > 57 {
+        ok' = false;
+      } else {
+        acc' = acc * 10 + (b - 48);
+      };
+    };
+    if st.ok then st.acc else #none
+  }
+}
+
+/// Parses a signed decimal integer from ASCII string [s], or `#none`.
+parse_int(s: Utf8String) -> int | #none {
+  t = ps_str_trim(s);
+  bs = utf8_string_to_bytes(t);
+  if bs.len == 0 { #none } else if (bs[0] else #outOfBounds -> 0) == 45 {
+    rest = utf8_bytes_to_string(ps_slice_bytes(bs, 1, bs.len));
+    match parse_uint(rest) { #none -> #none, u -> 0 - u }
+  } else { parse_uint(t) }
+}

@@ -1,0 +1,259 @@
+//! Arena-backed persistent AVL row map for `O(1)` snapshot-isolated reads.
+//!
+//! Mirrors: crates/zed-rt/src/store/snap.rs
+
+import hash.util.{fnv1a_64};
+import rt.persist_store.store_schema.{StoreRow, store_row_new};
+import rt.persist_store.util.{ps_str_cmp};
+import rt.rope_utf8.{utf8_string_to_bytes};
+
+/// Sentinel index denoting an absent child or empty tree root (`-1`).
+snap_empty_node() -> int = -1;
+
+/// Opaque `O(1)` copyable handle to an immutable snapshot root inside [PersistentRowMap].
+struct SnapshotRoot { root: int }
+
+/// Versioned row slot stored in [PersistentRowMap] (`#none` = deleted tombstone).
+struct RowEntry { row: StoreRow | #none, write_gen: int }
+
+/// Recorded root-to-key search path avoiding duplicate `O(log N)` traversals.
+struct SearchPath { steps: [(int, bool)], found: int, key_hash: int }
+
+/// Arena-allocated AVL node ordered by `(fnv1a64(key), key)`.
+struct SnapNode { key_hash: int, key: Utf8String, entry: RowEntry, height: int, left: int, right: int }
+
+/// Persistent arena-backed AVL map storing committed store rows and generation tombstones.
+struct PersistentRowMap { nodes: [SnapNode], root: int }
+
+/// Empty dummy node for safe bounds-checked array reads.
+local dummy_node() -> SnapNode = SnapNode(
+  key_hash: 0,
+  key: "",
+  entry: RowEntry(row: #none, write_gen: 0),
+  height: 0,
+  left: -1,
+  right: -1,
+);
+
+/// Computes FNV-1a 64-bit hash of UTF-8 [key].
+snap_hash_key(key: Utf8String) -> int = fnv1a_64(utf8_string_to_bytes(key));
+
+/// Compares `(key_hash, key)` against [node] (`-1`, `0`, `1`).
+local cmp_key_node(key_hash: int, key: Utf8String, node: SnapNode) -> int = if key_hash < node.key_hash {
+  -1
+} else if key_hash > node.key_hash { 1 } else { ps_str_cmp(key, node.key) };
+
+/// Sets [nodes] at [idx] to [val] in place at `RC=1`.
+local set_node(nodes: [SnapNode], idx: int, val: SnapNode) -> [SnapNode] = if idx >= 0 && idx < nodes.len {
+  nodes.set(idx, val) else #outOfBounds -> []
+} else { nodes };
+
+/// Returns the height of node [idx] (`0` for empty).
+local height_of(nodes: [SnapNode], idx: int) -> int = if idx < 0 { 0 } else {
+  (nodes[idx] else #outOfBounds -> dummy_node()).height
+};
+
+/// Returns AVL balance factor `height(left) - height(right)` of node [idx].
+local balance_factor(nodes: [SnapNode], idx: int) -> int {
+  n = nodes[idx] else #outOfBounds -> dummy_node();
+  height_of(nodes, n.left) - height_of(nodes, n.right)
+}
+
+/// Recomputes and stores node [idx]'s height in place.
+local refresh_height(nodes: [SnapNode], idx: int) -> [SnapNode] {
+  n = nodes[idx] else #outOfBounds -> dummy_node();
+  hl = height_of(nodes, n.left);
+  hr = height_of(nodes, n.right);
+  h = (if hl > hr then hl else hr) + 1;
+  set_node(nodes, idx, n with { height = h })
+}
+
+/// Clones node [idx] onto the arena tail if `!in_place`, else reuses [idx].
+local clone_or_reuse(nodes: [SnapNode], idx: int, in_place: bool) -> ([SnapNode], int) = if in_place {
+  (nodes, idx)
+} else {
+  copy = nodes[idx] else #outOfBounds -> dummy_node();
+  dst = nodes.len;
+  (nodes.push(copy), dst)
+};
+
+/// Left AVL rotation at [root], path-copying when `!in_place`.
+local rotate_left(nodes: [SnapNode], root: int, in_place: bool) -> ([SnapNode], int) {
+  pivot = (nodes[root] else #outOfBounds -> dummy_node()).right;
+  (n1, new_left) = clone_or_reuse(nodes, root, in_place);
+  (n2, new_pivot) = clone_or_reuse(n1, pivot, in_place);
+  p_left = (n2[new_pivot] else #outOfBounds -> dummy_node()).left;
+  nl_node = (n2[new_left] else #outOfBounds -> dummy_node()) with { right = p_left };
+  n3 = refresh_height(set_node(n2, new_left, nl_node), new_left);
+  np_node = (n3[new_pivot] else #outOfBounds -> dummy_node()) with { left = new_left };
+  n4 = refresh_height(set_node(n3, new_pivot, np_node), new_pivot);
+  (n4, new_pivot)
+}
+
+/// Right AVL rotation at [root], path-copying when `!in_place`.
+local rotate_right(nodes: [SnapNode], root: int, in_place: bool) -> ([SnapNode], int) {
+  pivot = (nodes[root] else #outOfBounds -> dummy_node()).left;
+  (n1, new_right) = clone_or_reuse(nodes, root, in_place);
+  (n2, new_pivot) = clone_or_reuse(n1, pivot, in_place);
+  p_right = (n2[new_pivot] else #outOfBounds -> dummy_node()).right;
+  nr_node = (n2[new_right] else #outOfBounds -> dummy_node()) with { left = p_right };
+  n3 = refresh_height(set_node(n2, new_right, nr_node), new_right);
+  np_node = (n3[new_pivot] else #outOfBounds -> dummy_node()) with { right = new_right };
+  n4 = refresh_height(set_node(n3, new_pivot, np_node), new_pivot);
+  (n4, new_pivot)
+}
+
+/// Rebalances AVL subtree [idx] after child update.
+local rebalance(nodes: [SnapNode], idx: int, in_place: bool) -> ([SnapNode], int) {
+  n1 = refresh_height(nodes, idx);
+  bf = balance_factor(n1, idx);
+  if bf > 1 {
+    left = (n1[idx] else #outOfBounds -> dummy_node()).left;
+    n2 = if balance_factor(n1, left) < 0 {
+      (na, new_left) = rotate_left(n1, left, in_place);
+      cur_n = (na[idx] else #outOfBounds -> dummy_node()) with { left = new_left };
+      set_node(na, idx, cur_n)
+    } else { n1 };
+    rotate_right(n2, idx, in_place)
+  } else if bf < -1 {
+    right = (n1[idx] else #outOfBounds -> dummy_node()).right;
+    n2 = if balance_factor(n1, right) > 0 {
+      (na, new_right) = rotate_right(n1, right, in_place);
+      cur_n = (na[idx] else #outOfBounds -> dummy_node()) with { right = new_right };
+      set_node(na, idx, cur_n)
+    } else { n1 };
+    rotate_left(n2, idx, in_place)
+  } else { (n1, idx) }
+}
+
+/// Creates an empty [PersistentRowMap].
+snap_map_new() -> PersistentRowMap = PersistentRowMap(nodes: [], root: -1);
+
+/// Returns the current committed [SnapshotRoot] in `O(1)` time.
+snap_map_current_root(m: PersistentRowMap) -> SnapshotRoot = SnapshotRoot(root: m.root);
+
+/// Returns total arena node slots allocated across live and pinned snapshots.
+snap_map_arena_node_count(m: PersistentRowMap) -> int = m.nodes.len;
+
+/// Returns the [RowEntry] at valid arena node index [idx].
+snap_map_entry_at(m: PersistentRowMap, idx: int) -> RowEntry = (m.nodes[idx]
+  else #outOfBounds -> dummy_node()).entry;
+
+/// Looks up [key] strictly inside immutable snapshot [snap_root] in `O(log N)` time.
+snap_map_get_at(m: PersistentRowMap, snap_root: SnapshotRoot, key: Utf8String) -> RowEntry | #none {
+  kh = snap_hash_key(key);
+  st = loop {
+    initial .cur = snap_root.root;
+    initial .found = -1;
+    while cur >= 0 && cur < m.nodes.len && found < 0;
+    node = m.nodes[cur] else #outOfBounds -> dummy_node();
+    c = cmp_key_node(kh, key, node);
+    if c < 0 {
+      cur' = node.left;
+    } else if c > 0 {
+      cur' = node.right;
+    } else {
+      found' = cur;
+    };
+  };
+  if st.found < 0 { #none } else { (m.nodes[st.found] else #outOfBounds -> dummy_node()).entry }
+}
+
+/// Looks up [key] in the latest committed root in `O(log N)` time.
+snap_map_get_latest(m: PersistentRowMap, key: Utf8String) -> RowEntry | #none = snap_map_get_at(
+  m,
+  SnapshotRoot(root: m.root),
+  key,
+);
+
+/// Walks the latest root to [key], capturing the root-to-key [SearchPath] in one traversal.
+snap_map_search_latest(m: PersistentRowMap, key: Utf8String) -> SearchPath {
+  kh = snap_hash_key(key);
+  st = loop {
+    initial .cur = m.root;
+    initial .steps: [(int, bool)] = [];
+    initial .found = -1;
+    while cur >= 0 && cur < m.nodes.len && found < 0;
+    node = m.nodes[cur] else #outOfBounds -> dummy_node();
+    c = cmp_key_node(kh, key, node);
+    if c < 0 {
+      steps' = steps.push((cur, true));
+      cur' = node.left;
+    } else if c > 0 {
+      steps' = steps.push((cur, false));
+      cur' = node.right;
+    } else {
+      found' = cur;
+    };
+  };
+  SearchPath(steps: st.steps, found: st.found, key_hash: kh)
+}
+
+/// Applies an insert or update along a precomputed [SearchPath].
+snap_map_apply_at_path(
+  m: PersistentRowMap,
+  path: SearchPath,
+  key: Utf8String,
+  row: StoreRow | #none,
+  write_gen: int,
+  in_place: bool,
+) -> PersistentRowMap {
+  new_entry = RowEntry(row:, write_gen:);
+  if path.found >= 0 && in_place {
+    old_n = m.nodes[path.found] else #outOfBounds -> dummy_node();
+    PersistentRowMap(nodes: set_node(m.nodes, path.found, old_n with { entry = new_entry }), root: m.root)
+  } else {
+    (n0, leaf_idx) = if path.found >= 0 {
+      (na, dst) = clone_or_reuse(m.nodes, path.found, false);
+      old_n = na[dst] else #outOfBounds -> dummy_node();
+      (set_node(na, dst, old_n with { entry = new_entry }), dst)
+    } else {
+      dst = m.nodes.len;
+      node = SnapNode(key_hash: path.key_hash, key:, entry: new_entry, height: 1, left: -1, right: -1);
+      (m.nodes.push(node), dst)
+    };
+    st = loop {
+      initial .nodes = n0;
+      initial .child = leaf_idx;
+      initial .depth = path.steps.len;
+      initial .early = false;
+      while depth > 0 && !early;
+      d = depth - 1;
+      step = path.steps[d] else #outOfBounds -> (-1, false);
+      anc = step[0];
+      went_left = step[1];
+      (n1, dst) = clone_or_reuse(nodes, anc, in_place);
+      old_node = n1[dst] else #outOfBounds -> dummy_node();
+      old_h = old_node.height;
+      upd = if went_left { old_node with { left = child } } else { old_node with { right = child } };
+      n2 = set_node(n1, dst, upd);
+      (n3, new_sub) = rebalance(n2, dst, in_place);
+      new_h = (n3[dst] else #outOfBounds -> dummy_node()).height;
+      if in_place && new_sub == dst && new_h == old_h {
+        nodes' = n3;
+        early' = true;
+      } else {
+        nodes' = n3;
+        child' = new_sub;
+        depth' = d;
+      };
+    };
+    final_root = if st.early then m.root else st.child;
+    PersistentRowMap(nodes: st.nodes, root: final_root)
+  }
+}
+
+/// Inserts or updates `(key, row, write_gen)` and advances `m.root`.
+snap_map_upsert(
+  m: PersistentRowMap,
+  key: Utf8String,
+  row: StoreRow | #none,
+  write_gen: int,
+  in_place: bool,
+) -> PersistentRowMap {
+  path = snap_map_search_latest(m, key);
+  snap_map_apply_at_path(m, path, key, row, write_gen, in_place)
+}
+
+/// Dummy empty row helper reference for callers.
+snap_empty_row_placeholder() -> StoreRow = store_row_new();

@@ -1,0 +1,180 @@
+//! Reduced hyperplane geometry (`g = gcd(a, b)`, `a' = a/g`, `b' = b/g`) for
+//! `O(log min(a, b))` occupied-wave jumping and zero-waste coordinate enumeration.
+//!
+//! Mirrors: crates/zed-rt/src/wavefront_grid/geom.rs
+
+import rt.wavefront_full.common.{
+  WfCellOutcome,
+  WfFail,
+  wf_ceil_div_pos,
+  wf_div,
+  wf_fail_none,
+  wf_fail_some,
+  wf_gcd,
+  wf_merge_first_fail,
+  wf_mod,
+  wf_mod_inv,
+  wf_set,
+};
+import rt.wavefront_full.core.{SkewSchedule2D};
+
+/// Reduced hyperplane geometry enabling occupied-wave jumping and zero-waste enumeration.
+struct WaveGeom {
+  rows: int,
+  cols: int,
+  g: int,
+  a: int,
+  b: int,
+  inv_a_mod_b: int,
+  max_w_prime: int,
+}
+
+/// Pair of parallel row/column coordinate arrays for one occupied wave.
+struct WaveCoords2D { rs: [int], cs: [int] }
+
+/// Computes `min_{0 <= x <= n} ((a * x + c) mod m)` in `O(log min(a, m - a))` time.
+min_mod_residue(n0: int, a0: int, c0: int, m0: int) -> int = loop {
+  initial .n = n0;
+  initial .a = a0;
+  initial .c = c0;
+  initial .m = m0;
+  initial .best = c0;
+  initial .done = false;
+  while !done && n > 0 && a > 0 && best > 0;
+  if 2 * a <= m {
+    x1 = wf_ceil_div_pos(m - c, a);
+    if n < x1 { done' = true; } else {
+      k = wf_div(n, m) * a + wf_div(wf_mod(n, m) * a + c, m);
+      a_next = wf_mod(a - wf_mod(m, a), a);
+      c_next = wf_mod(c + a_next, a);
+      best' = min(best, c_next);
+      n' = k - 1;
+      m' = a;
+      a' = a_next;
+      c' = c_next;
+    };
+  } else {
+    d = m - a;
+    if n <= wf_div(c, d) {
+      best' = min(best, c - n * d);
+      done' = true;
+    } else {
+      v_end = wf_mod(wf_mod(a * wf_mod(n, m), m) + c, m);
+      n1 = n + 1;
+      q = wf_div(n1, m);
+      r = wf_mod(n1, m);
+      rd = r * d;
+      j = if rd > c { q * d + wf_div(rd - 1 - c, m) } else {
+        (q - 1) * d + wf_div(m * d + rd - 1 - c, m)
+      };
+      c_next = wf_mod(c, d);
+      best' = min(min(best, v_end), c_next);
+      n' = j;
+      a' = wf_mod(m, d);
+      c' = c_next;
+      m' = d;
+    };
+  };
+}.best;
+
+/// Constructs reduced hyperplane geometry from `(rows, cols, schedule)`.
+wave_geom_new(rows: int, cols: int, schedule: SkewSchedule2D) -> WaveGeom {
+  g = wf_gcd(schedule.a, schedule.b);
+  a = wf_div(schedule.a, g);
+  b = wf_div(schedule.b, g);
+  inv_a = if b == 1 then 0 else wf_mod_inv(a, b);
+  max_wp = a * (rows - 1) + b * (cols - 1);
+  WaveGeom(rows:, cols:, g:, a:, b:, inv_a_mod_b: inv_a, max_w_prime: max_wp)
+}
+
+/// Computes inclusive row bounds `(r_min, r_max)` for reduced wave [w_prime].
+wave_geom_row_bounds(geom: WaveGeom, w_prime: int) -> (int, int) {
+  max_col = geom.b * (geom.cols - 1);
+  r_min = if w_prime > max_col then wf_ceil_div_pos(w_prime - max_col, geom.a) else 0;
+  r_max = min(wf_div(w_prime, geom.a), geom.rows - 1);
+  (r_min, r_max)
+}
+
+/// Computes inclusive column bounds `(c_min, c_max)` for reduced wave [w_prime].
+wave_geom_col_bounds(geom: WaveGeom, w_prime: int) -> (int, int) {
+  max_row = geom.a * (geom.rows - 1);
+  c_min = if w_prime > max_row then wf_ceil_div_pos(w_prime - max_row, geom.b) else 0;
+  c_max = min(wf_div(w_prime, geom.b), geom.cols - 1);
+  (c_min, c_max)
+}
+
+/// Finds the smallest `r >= r_min` satisfying `a * r === w_prime (mod b)`.
+wave_geom_first_matching_row(geom: WaveGeom, w_prime: int, r_min: int) -> int = if geom.b == 1 {
+  r_min
+} else {
+  target = wf_mod(wf_mod(w_prime, geom.b) * geom.inv_a_mod_b, geom.b);
+  cur = wf_mod(r_min, geom.b);
+  delta = wf_mod(target + geom.b - cur, geom.b);
+  r_min + delta
+};
+
+/// Returns the next occupied reduced wave `>= w_cand`, or `#none` when exhausted.
+wave_geom_next_occupied_wave(geom: WaveGeom, w_cand: int) -> #some(int) | #none = if w_cand
+  > geom.max_w_prime { #none } else {
+  (r_min, r_max) = wave_geom_row_bounds(geom, w_cand);
+  if r_min > r_max {
+    if r_min < geom.rows then #some(geom.a * r_min) else #none
+  } else if geom.b == 1 { #some(w_cand) } else {
+    (c_min, c_max) = wave_geom_col_bounds(geom, w_cand);
+    if c_min > c_max {
+      if c_min < geom.cols then #some(geom.b * c_min) else #none
+    } else if geom.a == 1 || wave_geom_first_matching_row(geom, w_cand, r_min) <= r_max {
+      #some(w_cand)
+    } else {
+      has_r = r_max + 1 < geom.rows;
+      cand_r = geom.a * (r_max + 1);
+      has_c = c_max + 1 < geom.cols;
+      cand_c = geom.b * (c_max + 1);
+      n = r_max - r_min;
+      a_mod = wf_mod(geom.a, geom.b);
+      c0 = wf_mod(wf_mod(a_mod * wf_mod(r_min, geom.b), geom.b) + geom.b - wf_mod(w_cand, geom.b), geom.b);
+      cand_m = w_cand + min_mod_residue(n, a_mod, c0, geom.b);
+      best1 = if has_r then min(cand_m, cand_r) else cand_m;
+      best2 = if has_c then min(best1, cand_c) else best1;
+      #some(best2)
+    }
+  }
+};
+
+/// Enumerates all `(r, c)` cells on occupied reduced wave [w_prime] in ascending `r` order.
+wave_geom_collect_wave_coords(geom: WaveGeom, w_prime: int) -> WaveCoords2D {
+  (r_min, r_max) = wave_geom_row_bounds(geom, w_prime);
+  if r_min > r_max { WaveCoords2D(rs: [], cs: []) } else {
+    r0 = wave_geom_first_matching_row(geom, w_prime, r_min);
+    st = loop {
+      initial .r = r0;
+      initial .rs: [int] = [];
+      initial .cs: [int] = [];
+      while r <= r_max;
+      c = wf_div(w_prime - geom.a * r, geom.b);
+      rs' = rs.push(r);
+      cs' = cs.push(c);
+      r' = r + geom.b;
+    };
+    WaveCoords2D(rs: st.rs, cs: st.cs)
+  }
+}
+
+/// Evaluates `f(base + off)` over `out[0..out.len]` returning `(updated_out, first_fail)`.
+wf_par_indexed_slice_mut(
+  base: int,
+  out: [int],
+  f: int -> WfCellOutcome,
+) -> ([int], WfFail) {
+  st = loop off {
+    initial .arr = out;
+    initial .fail = wf_fail_none();
+    while off < arr.len;
+    idx = base + off;
+    match f(idx) {
+      #ok(v) -> { arr' = wf_set(arr, off, v); },
+      #failAtom(a) -> { fail' = wf_merge_first_fail(fail, wf_fail_some(idx, a)); },
+    };
+  };
+  (st.arr, st.fail)
+}

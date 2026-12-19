@@ -1,0 +1,245 @@
+//! Pure-Zed unit tests for `util`, `store_schema`, `store_handshake`, `store_snap`, `store_slots`,
+//! `store_txn`, and `store` (in-memory MVCC store).
+
+import rt.persist_store.store.{
+  Store,
+  store_begin_txn,
+  store_get,
+  store_new,
+  store_txn_commit,
+  store_txn_get,
+  store_txn_rollback,
+};
+import rt.persist_store.store_handshake.{CatalogHandshakeReport, verify_catalog_handshake};
+import rt.persist_store.store_schema.{
+  StoreColType,
+  StoreColumn,
+  StoreRow,
+  StoreSchema,
+  StoreValue,
+  store_col_type_is_subtype_of,
+  store_column_new,
+  store_row_get,
+  store_row_new,
+  store_row_set,
+  store_schema_new,
+  store_schema_validate_row_for_write,
+};
+import rt.persist_store.store_slots.{
+  TxnSlotTable,
+  txn_slot_alloc,
+  txn_slot_finish_commit,
+  txn_slot_mark_rolled_back,
+  txn_slot_state_of,
+  txn_slot_table_new,
+};
+import rt.persist_store.store_snap.{
+  PersistentRowMap,
+  SnapshotRoot,
+  snap_map_current_root,
+  snap_map_get_at,
+  snap_map_get_latest,
+  snap_map_new,
+  snap_map_upsert,
+};
+import rt.persist_store.store_txn.{
+  TxnFinalizerRegistry,
+  store_txn_delete,
+  store_txn_put,
+  txn_finalizer_registry_new,
+};
+import rt.persist_store.util.{
+  ps_bytes_to_utf8_checked,
+  ps_read_le_u,
+  ps_sort_strings,
+  ps_split_byte,
+  ps_str_trim,
+};
+
+/// Helper: builds a 2-column `users` [StoreSchema] with `id` (PK) and `name`.
+local make_users_schema() -> StoreSchema {
+  c_id = StoreColumn(
+    name: "id",
+    col_type: #colInt,
+    nullable: false,
+    has_default: false,
+    primary_key: true,
+    unique: false,
+  );
+  c_name = store_column_new("name", #colUtf8(256));
+  match store_schema_new("users", #kv, #transactional, [c_id, c_name]) {
+    (sc is StoreSchema) -> sc,
+    _ -> StoreSchema(
+      name: "",
+      kind: #kv,
+      commit_strength: #transactional,
+      columns: [],
+      primary_key_cols: [],
+      unique_cols: [],
+      fingerprint: 0,
+    ),
+  }
+}
+
+/// Helper: builds a valid user row `(id, name)`.
+local make_user_row(id: int, name: Utf8String) -> StoreRow {
+  r0 = store_row_new();
+  r1 = store_row_set(r0, "id", #valInt(id));
+  store_row_set(r1, "name", #valUtf8(name))
+}
+
+/// Verifies LE integer decoding, UTF-8 validation, string trim/split, and O(n log n) merge sort.
+@test
+test_util_codecs_and_sort() -> bool {
+  v4 = ps_read_le_u([120, 86, 52, 18], 0, 4);
+  sorted = ps_sort_strings(["delta", "alpha", "charlie", "bravo", "alpha"]);
+  trimmed = ps_str_trim("  hello  ");
+  parts = ps_split_byte("a,b,c", 44);
+  bad_utf8 = ps_bytes_to_utf8_checked([255, 254]);
+  v4 == 305419896
+    && sorted.len == 5
+    && (sorted[0] else #outOfBounds -> "") == "alpha"
+    && (sorted[4] else #outOfBounds -> "") == "delta"
+    && trimmed == "hello"
+    && parts.len == 3
+    && bad_utf8 == #none
+}
+
+/// Verifies schema subtype rules and row validation (accept valid, reject missing/wrong type).
+@test
+test_store_schema_validation() -> bool {
+  sc = make_users_schema();
+  ok_row = make_user_row(1, "Ada");
+  bad_row = store_row_set(store_row_new(), "id", #valUtf8("not_int"));
+  missing_row = store_row_set(store_row_new(), "id", #valInt(1));
+  sub_ok = store_col_type_is_subtype_of(#colInt32, #colInt)
+    && !store_col_type_is_subtype_of(#colInt, #colInt32);
+  r1 = store_schema_validate_row_for_write(sc, ok_row) == #ok;
+  r2 = store_schema_validate_row_for_write(sc, bad_row) != #ok;
+  r3 = store_schema_validate_row_for_write(sc, missing_row) != #ok;
+  sub_ok && r1 && r2 && r3
+}
+
+/// Verifies deterministic splitmix64 schema fingerprint and catalog handshake modes.
+@test
+test_store_handshake_modes() -> bool {
+  s1 = make_users_schema();
+  s2 = make_users_schema();
+  c_extra = StoreColumn(
+    name: "bio",
+    col_type: #colUtf8(256),
+    nullable: true,
+    has_default: false,
+    primary_key: false,
+    unique: false,
+  );
+  s_wide = match store_schema_new(
+    "users",
+    #kv,
+    #transactional,
+    [s1.columns[0] else #outOfBounds -> c_extra, s1.columns[1] else #outOfBounds -> c_extra, c_extra],
+  ) {
+    (sc is StoreSchema) -> sc,
+    _ -> s1,
+  };
+  fp_eq = s1.fingerprint == s2.fingerprint && s1.fingerprint != s_wide.fingerprint;
+  used: [Utf8String] = ["id", "name"];
+  exact_ok = match verify_catalog_handshake(s1, s2, #readWrite, used) {
+    (rep is CatalogHandshakeReport) -> rep.checked_read_columns == 2,
+    _ -> false,
+  };
+  extra_ro_ok = match verify_catalog_handshake(s1, s_wide, #readOnly, used) {
+    (rep is CatalogHandshakeReport) -> rep.checked_read_columns == 2,
+    _ -> false,
+  };
+  missing_fail = match verify_catalog_handshake(s_wide, s1, #readOnly, ["bio"]) {
+    (rep is CatalogHandshakeReport) -> {
+      _ = rep;
+      false
+    },
+    _ -> true,
+  };
+  fp_eq && exact_ok && extra_ro_ok && missing_fail
+}
+
+/// Verifies persistent immutable AVL snapshot map upsert, structural sharing, and tombstone delete.
+@test
+test_snap_map_avl_persistence() -> bool {
+  m0 = snap_map_new();
+  m1 = snap_map_upsert(m0, "k1", make_user_row(1, "A"), 1, false);
+  m2 = snap_map_upsert(m1, "k2", make_user_row(2, "B"), 2, false);
+  root2 = snap_map_current_root(m2);
+  m3 = snap_map_upsert(m2, "k3", make_user_row(3, "C"), 3, false);
+  m4 = snap_map_upsert(m3, "k2", #none, 4, false);
+  // Old snapshot root2 still sees k2, latest m4 sees tombstone (#none) for k2 and sees k3
+  old_has_k2 = match snap_map_get_at(m4, root2, "k2") {
+    #none -> false,
+    ent -> match ent.row { #none -> false, r -> store_row_get(r, "id") == #valInt(2) },
+  };
+  new_k2_tomb = match snap_map_get_latest(m4, "k2") {
+    #none -> false,
+    ent -> match ent.row { #none -> true, _ -> false },
+  };
+  new_has_k3 = match snap_map_get_latest(m4, "k3") {
+    #none -> false,
+    ent -> match ent.row { #none -> false, r -> store_row_get(r, "id") == #valInt(3) },
+  };
+  old_has_k2 && new_k2_tomb && new_has_k3
+}
+
+/// Verifies [TxnSlotTable] allocation and lifecycle transitions (active -> committed / rolled back).
+@test
+test_txn_slots_lifecycle() -> bool {
+  t0 = txn_slot_table_new();
+  r0 = SnapshotRoot(root: -1);
+  (t1, idx1, tid1) = txn_slot_alloc(t0, r0);
+  (t2, idx2, tid2) = txn_slot_alloc(t1, r0);
+  t3 = txn_slot_finish_commit(t2, idx1, tid1);
+  t4 = match txn_slot_mark_rolled_back(t3, idx2, tid2) { (nt is TxnSlotTable) -> nt, _ -> t3 };
+  txn_slot_state_of(t4, tid1) == #txnCommitted && txn_slot_state_of(t4, tid2) == #txnRolledBack
+}
+
+/// Verifies in-memory MVCC [Store] snapshot isolation, write-write conflict, commit, and rollback.
+@test
+test_store_mvcc_isolation_and_conflict() -> bool {
+  st0 = store_new(make_users_schema(), 1);
+  reg0 = txn_finalizer_registry_new();
+  empty_deps: [int] = [];
+  (st1, reg1, tx1) = store_begin_txn(st0, reg0, empty_deps);
+  tx1b = store_txn_put(tx1, "u1", make_user_row(1, "Ada"));
+  (st2, reg2, res1) = store_txn_commit(st1, reg1, tx1b);
+  (st3, reg3, reader) = store_begin_txn(st2, reg2, empty_deps);
+  (st4, reg4, writer) = store_begin_txn(st3, reg3, empty_deps);
+  writer2 = store_txn_put(writer, "u1", make_user_row(1, "Grace"));
+  writer3 = store_txn_put(writer2, "u2", make_user_row(2, "Linus"));
+  (st5, reg5, res2) = store_txn_commit(st4, reg4, writer3);
+  r_u1 = match store_txn_get(st5, reader, "u1") {
+    (r is StoreRow) -> store_row_get(r, "name") == #valUtf8("Ada"),
+    _ -> false,
+  };
+  r_u2_missing = match store_txn_get(st5, reader, "u2") {
+    (r is StoreRow) -> {
+      _ = r;
+      false
+    },
+    _ -> true,
+  };
+  lat_u1 = match store_get(st5, "u1") {
+    (r is StoreRow) -> store_row_get(r, "name") == #valUtf8("Grace"),
+    _ -> false,
+  };
+  reader_conf = store_txn_delete(reader, "u1");
+  (st6, reg6, res_conf) = store_txn_commit(st5, reg5, reader_conf);
+  conflict_rejected = match res_conf {
+    (g is int) -> {
+      _ = g;
+      false
+    },
+    _ -> true,
+  };
+  (st7, reg7, tx_rb) = store_begin_txn(st6, reg6, empty_deps);
+  (st8, reg8, res_rb) = store_txn_rollback(st7, reg7, tx_rb);
+  _ = st8;
+  _ = reg8;
+  res1 == 1 && res2 == 2 && r_u1 && r_u2_missing && lat_u1 && conflict_rejected && res_rb == #ok
+}

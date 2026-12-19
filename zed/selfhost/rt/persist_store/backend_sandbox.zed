@@ -1,0 +1,109 @@
+//! PortCaps-confined path normalization, grant-prefix matching, and append rollback classification.
+//!
+//! Mirrors: crates/zed-rt/src/persist_store/backend_sandbox.rs
+
+import rt.persist_store.error.{PersistError};
+import rt.persist_store.util.{ps_split_byte, ps_str_starts_with};
+import rt.port_cap.{PortCaps};
+import rt.rope_utf8.{utf8_bytes_to_string, utf8_string_to_bytes};
+
+/// Returns the I/O operation tag after a failed WAL append attempt.
+rollback_append_op(rollback_ok: bool) -> Utf8String = if rollback_ok { "append_wal_frame" } else {
+  "append_wal_frame_rollback_failed"
+};
+
+/// Normalizes a POSIX-style path lexically, rejecting parent-directory `..` escapes above root.
+normalize_lexical_path(path: Utf8String) -> Utf8String | PersistError {
+  parts = ps_split_byte(path, 47);
+  is_abs = ps_str_starts_with(path, "/");
+  empty_stack: [Utf8String] = [];
+  st = loop i {
+    initial .stack = empty_stack;
+    initial .err: PersistError | #none = #none;
+    while i < parts.len && err == #none;
+    seg = parts[i] else #outOfBounds -> "";
+    if seg == ".." {
+      match stack.pop() {
+        (ns, _) -> {
+          stack' = ns;
+        },
+        #empty -> {
+          err' = #pIo("open_sandboxed", path, "path traversal '..' escapes sandbox root");
+        },
+      };
+    } else if seg != "" && seg != "." {
+      stack' = stack.push(seg);
+    };
+  };
+  match st.err {
+    #none -> {
+      joined = loop i {
+        initial .acc = if is_abs then "/" else "";
+        while i < st.stack.len;
+        seg = st.stack[i] else #outOfBounds -> "";
+        acc' = if i == 0 then acc ++ seg else acc ++ "/" ++ seg;
+      }.acc;
+      if joined == "" then "." else joined
+    },
+    e -> e,
+  }
+}
+
+/// Returns `true` iff [candidate] equals [grant] or is strictly inside directory [grant].
+matches_grant_prefix(candidate: Utf8String, grant: Utf8String) -> bool = if candidate == grant {
+  true
+} else if grant == "/" { ps_str_starts_with(candidate, "/") } else {
+  g_bytes = utf8_string_to_bytes(grant);
+  has_slash = g_bytes.len > 0 && (g_bytes[g_bytes.len - 1] else #outOfBounds -> 0) == 47;
+  prefix = if has_slash { grant } else { grant ++ "/" };
+  ps_str_starts_with(candidate, prefix)
+};
+
+/// Sandboxed directory descriptor holding a verified canonical path within [PortCaps].
+struct SandboxedStoreDir { canon_dir: Utf8String, grant_root: Utf8String }
+
+/// Verifies [dir] is lexically clean and confined within at least one `fs_write` grant in [caps].
+sandboxed_store_dir_open(dir: Utf8String, caps: PortCaps) -> SandboxedStoreDir
+  | PersistError = if caps.write_paths.len == 0 {
+  #pIo("open_sandboxed", dir, "PortCaps grants no filesystem write paths")
+} else {
+  match normalize_lexical_path(dir) {
+    (canon is Utf8String) -> {
+      matched = loop i {
+        initial .found: Utf8String | #none = #none;
+        while i < caps.write_paths.len && found == #none;
+        g = caps.write_paths[i] else #outOfBounds -> "";
+        found' = match normalize_lexical_path(g) {
+          (cg is Utf8String) -> if matches_grant_prefix(canon, cg) then cg else found,
+          _ -> found,
+        };
+      }.found;
+      match matched {
+        #none -> #pIo("open_sandboxed", canon, "store directory escapes granted PortCaps fs_write prefix"),
+        grant_root -> SandboxedStoreDir(canon_dir: canon, grant_root:),
+      }
+    },
+    e -> e,
+  }
+};
+
+/// Checks that no artifact filename in [dir] escapes [dir] or contains path separators.
+sandbox_validate_artifact_name(dir: SandboxedStoreDir, name: Utf8String) -> Utf8String | PersistError {
+  bs = utf8_string_to_bytes(name);
+  bad = bs.len == 0
+    || name == "."
+    || name == ".."
+    || loop i {
+      initial .hit = false;
+      while i < bs.len && !hit;
+      b = bs[i] else #outOfBounds -> 0;
+      if b == 47 || b == 92 || b == 0 {
+        hit' = true;
+      };
+    }.hit;
+  if bad { #pIo("validate_artifact", name, "invalid store artifact filename") } else {
+    joined = if dir.canon_dir == "/" { "/" ++ name } else { dir.canon_dir ++ "/" ++ name };
+    _ = utf8_bytes_to_string(bs);
+    joined
+  }
+}

@@ -1,0 +1,348 @@
+//! Cache-aware skewed `d`-D tile-box sizing, empty-tile pruning, tile-wave bucketing,
+//! and the translation-invariant intra-tile SIMD line template.
+//!
+//! Mirrors: crates/zed-rt/src/wavefront_affine/tiles.rs
+
+import rt.wavefront_full.affine_policy.{
+  AffineDispatchMode,
+  AffineTilePolicy,
+  AffineWavefrontSpec,
+};
+import rt.wavefront_full.affine_skew.{
+  UnimodularSkew,
+  unimodular_skew_apply,
+  unimodular_skew_apply_inverse,
+};
+import rt.wavefront_full.common.{
+  WF_AFFINE_MAX_TILES,
+  WF_AFFINE_MIN_TILE_SIDE,
+  WfError,
+  wf_ceil_div_pos,
+  wf_decode_mixed,
+  wf_div,
+  wf_get,
+  wf_set,
+  wf_slice,
+  wf_vec_dot,
+  wf_vec_prod,
+  wf_vec_sum,
+  wf_zeros,
+};
+
+/// Pruned skewed tile grid bucketed by tile wave `W = sum_r T_r`.
+struct AffineTileGrid {
+  lo: [int],
+  extents: [int],
+  counts: [int],
+  wave_offsets: [int],
+  tile_ids: [int],
+  p_max: int,
+}
+
+/// Translation-invariant set of maximal SIMD lines of one full tile, sorted by `w_rel`.
+struct AffineTileTemplate {
+  dim: int,
+  w_rel: [int],
+  starts: [int],
+  lens: [int],
+}
+
+/// Returns `true` iff `base^exp <= limit`.
+local wf_pow_le(base: int, exp: int, limit: int) -> bool = loop i {
+  initial .acc = 1;
+  initial .ok = true;
+  while i < exp && ok;
+  next = acc * base;
+  if next > limit { ok' = false; } else { acc' = next; };
+}.ok;
+
+/// Largest side `s >= 1` with `s^d <= max_cells`.
+affine_side_for_cells(d: int, max_cells: int) -> int = loop {
+  initial .s = 1;
+  while wf_pow_le(s + 1, d, max_cells);
+  s' = s + 1;
+}.s;
+
+/// Skewed bounding box `(lo, ext)` of `U * domain`.
+affine_skewed_box(spec: AffineWavefrontSpec, skew: UnimodularSkew) -> ([int], [int]) {
+  d = spec.dims.len;
+  st = loop r {
+    initial .lo: [int] = [];
+    initial .ext: [int] = [];
+    while r < d;
+    row_b = loop c {
+      initial .l = 0;
+      initial .h = 0;
+      while c < d;
+      t = wf_get(skew.u, r * d + c) * (wf_get(spec.dims, c) - 1);
+      l' = l + min(0, t);
+      h' = h + max(0, t);
+    };
+    lo' = lo.push(row_b.l);
+    ext' = ext.push(row_b.h - row_b.l + 1);
+  };
+  (st.lo, st.ext)
+}
+
+/// Conservative test whether tile [coords] can intersect the domain box.
+affine_tile_meets_domain(
+  spec: AffineWavefrontSpec,
+  skew: UnimodularSkew,
+  lo: [int],
+  tile: [int],
+  coords: [int],
+) -> bool {
+  d = spec.dims.len;
+  loop r {
+    initial .ok = true;
+    while r < d && ok;
+    n_r = wf_get(spec.dims, r);
+    bounds = loop c {
+      initial .pmin = 0;
+      initial .pmax = 0;
+      while c < d;
+      a = wf_get(skew.inv, r * d + c);
+      q0 = wf_get(lo, c) + wf_get(coords, c) * wf_get(tile, c);
+      q1 = q0 + wf_get(tile, c) - 1;
+      x = a * q0;
+      y = a * q1;
+      pmin' = pmin + min(x, y);
+      pmax' = pmax + max(x, y);
+    };
+    if bounds.pmax < 0 || bounds.pmin > n_r - 1 { ok' = false; };
+  }.ok
+}
+
+/// Stable `O(n log n)` bottom-up merge sort of index array `0..keys.len` by integer `keys[idx]`.
+wf_argsort_by_key(keys: [int]) -> [int] {
+  n = keys.len;
+  init_ord = loop i {
+    initial .out: [int] = [];
+    while i < n;
+    out' = out.push(i);
+  }.out;
+  if n <= 1 { init_ord } else {
+    loop {
+      initial .ord = init_ord;
+      initial .width = 1;
+      while width < n;
+      ord' = loop {
+        initial .dst = wf_zeros(n);
+        initial .left = 0;
+        while left < n;
+        mid = min(left + width, n);
+        right = min(left + 2 * width, n);
+        merged = loop {
+          initial .d = dst;
+          initial .i = left;
+          initial .j = mid;
+          initial .k = left;
+          while k < right;
+          take_left = if i >= mid { false } else if j >= right { true } else {
+            wf_get(keys, wf_get(ord, i)) <= wf_get(keys, wf_get(ord, j))
+          };
+          if take_left {
+            d' = wf_set(d, k, wf_get(ord, i));
+            i' = i + 1;
+            k' = k + 1;
+          } else {
+            d' = wf_set(d, k, wf_get(ord, j));
+            j' = j + 1;
+            k' = k + 1;
+          };
+        };
+        dst' = merged.d;
+        left' = right;
+      }.dst;
+      width' = width * 2;
+    }.ord
+  }
+}
+
+/// Builds the pruned tile grid for tile extents [tile] over skewed box `(lo, ext)`.
+affine_tile_grid_build(
+  spec: AffineWavefrontSpec,
+  skew: UnimodularSkew,
+  lo: [int],
+  ext: [int],
+  tile: [int],
+) -> #ok(AffineTileGrid) | #err(WfError) {
+  counts = loop i {
+    initial .out: [int] = [];
+    while i < ext.len;
+    out' = out.push(wf_ceil_div_pos(wf_get(ext, i), wf_get(tile, i)));
+  }.out;
+  total = wf_vec_prod(counts);
+  if total > WF_AFFINE_MAX_TILES { #err(#invalidTileSize(total)) } else {
+    tagged = loop id {
+      initial .tw: [int] = [];
+      initial .ti: [int] = [];
+      while id < total;
+      coords = wf_decode_mixed(id, counts);
+      if affine_tile_meets_domain(spec, skew, lo, tile, coords) {
+        tw' = tw.push(wf_vec_sum(coords));
+        ti' = ti.push(id);
+      };
+    };
+    ord = wf_argsort_by_key(tagged.tw);
+    sorted_w = loop i {
+      initial .out: [int] = [];
+      while i < ord.len;
+      out' = out.push(wf_get(tagged.tw, wf_get(ord, i)));
+    }.out;
+    tile_ids = loop i {
+      initial .out: [int] = [];
+      while i < ord.len;
+      out' = out.push(wf_get(tagged.ti, wf_get(ord, i)));
+    }.out;
+    offs0 = loop i {
+      initial .offs: [int] = [0];
+      while i + 1 < sorted_w.len;
+      if wf_get(sorted_w, i) != wf_get(sorted_w, i + 1) { offs' = offs.push(i + 1); };
+    }.offs;
+    wave_offsets = if tile_ids.len > 0 then offs0.push(tile_ids.len) else offs0;
+    p_max = loop i {
+      initial .pm = 0;
+      while i + 1 < wave_offsets.len;
+      pm' = max(pm, wf_get(wave_offsets, i + 1) - wf_get(wave_offsets, i));
+    }.pm;
+    #ok(AffineTileGrid(lo:, extents: tile, counts:, wave_offsets:, tile_ids:, p_max:))
+  }
+}
+
+/// Number of non-empty tile waves in [grid].
+affine_tile_grid_wave_count(grid: AffineTileGrid) -> int = max(0, grid.wave_offsets.len - 1);
+
+/// Tile IDs on non-empty tile wave [wave].
+affine_tile_grid_wave_tiles(grid: AffineTileGrid, wave: int) -> [int] = if wave < 0
+  || wave + 1 >= grid.wave_offsets.len { [] } else {
+  wf_slice(grid.tile_ids, wf_get(grid.wave_offsets, wave), wf_get(grid.wave_offsets, wave + 1))
+};
+
+/// Selects tile extents and dispatch mode under [policy] for [workers] workers.
+affine_choose_tile_grid(
+  spec: AffineWavefrontSpec,
+  skew: UnimodularSkew,
+  policy: AffineTilePolicy,
+  workers: int,
+) -> #ok((AffineTileGrid, AffineDispatchMode)) | #err(WfError) = if policy.max_tile_cells <= 0 {
+  #err(#invalidTileSize(0))
+} else {
+  (lo, ext) = affine_skewed_box(spec, skew);
+  parallel = workers > 1 && spec.volume >= policy.min_work_quantum;
+  side0 = affine_side_for_cells(ext.len, policy.max_tile_cells);
+  st = loop {
+    initial .side = side0;
+    initial .done = false;
+    initial .has_err = false;
+    initial .err: WfError = #invalidTileSize(0);
+    initial .grid = AffineTileGrid(
+      lo: [],
+      extents: [],
+      counts: [],
+      wave_offsets: [],
+      tile_ids: [],
+      p_max: 0,
+    );
+    initial .mode: AffineDispatchMode = #serial;
+    while !done && !has_err;
+    tile = loop i {
+      initial .out: [int] = [];
+      while i < ext.len;
+      out' = out.push(min(wf_get(ext, i), side));
+    }.out;
+    match affine_tile_grid_build(spec, skew, lo, ext, tile) {
+      #err(e) -> {
+        has_err' = true;
+        err' = e;
+      },
+      #ok(g) -> if !parallel {
+        grid' = g;
+        mode' = #serial;
+        done' = true;
+      } else if g.p_max >= 2 * workers || side <= WF_AFFINE_MIN_TILE_SIDE {
+        grid' = g;
+        mode' = if g.p_max > 1 then #parallelTiled else #serial;
+        done' = true;
+      } else { side' = max(wf_div(side, 2), WF_AFFINE_MIN_TILE_SIDE); },
+    };
+  };
+  if st.has_err { #err(st.err) } else { #ok((st.grid, st.mode)) }
+};
+
+/// Returns `true` iff `q + t * shift` lies in tile box `[0, tile)`.
+local wf_in_tile(q: [int], shift: [int], t: int, tile: [int]) -> bool = loop i {
+  initial .ok = true;
+  while i < tile.len && ok;
+  v = wf_get(q, i) + t * wf_get(shift, i);
+  if v < 0 || v >= wf_get(tile, i) { ok' = false; };
+}.ok;
+
+/// Number of consecutive cells `q, q + uv, ...` inside tile box `[0, tile)`.
+local wf_run_len(q: [int], uv: [int], tile: [int]) -> int = loop {
+  initial .len = 1;
+  while wf_in_tile(q, uv, len, tile);
+  len' = len + 1;
+}.len;
+
+/// Appends slice [xs] onto [dst] in `O(xs.len)`.
+local wf_push_all(dst: [int], xs: [int]) -> [int] = loop i {
+  initial .out = dst;
+  while i < xs.len;
+  out' = out.push(wf_get(xs, i));
+}.out;
+
+/// Enumerates one full tile box `[0, tile)` into maximal `v`-lines sorted by `w_rel`.
+affine_tile_template_build(
+  spec: AffineWavefrontSpec,
+  skew: UnimodularSkew,
+  has_step: bool,
+  step: [int],
+  tile: [int],
+) -> #ok(AffineTileTemplate) | #err(WfError) {
+  d = tile.len;
+  total = wf_vec_prod(tile);
+  uv_res: #ok([int]) | #err(WfError) = if has_step { unimodular_skew_apply(skew, step) } else {
+    #ok(wf_zeros(d))
+  };
+  match uv_res {
+    #err(e) -> #err(e),
+    #ok(uv) -> {
+      raw = loop id {
+        initial .ws: [int] = [];
+        initial .ls: [int] = [];
+        initial .starts: [int] = [];
+        while id < total;
+        q = wf_decode_mixed(id, tile);
+        skip = has_step && wf_in_tile(q, uv, -1, tile);
+        if !skip {
+          len = if has_step then wf_run_len(q, uv, tile) else 1;
+          p = match unimodular_skew_apply_inverse(skew, q) { #ok(v) -> v, #err(_) -> wf_zeros(d) };
+          w = wf_vec_dot(spec.normal, p);
+          ws' = ws.push(w);
+          ls' = ls.push(len);
+          starts' = wf_push_all(starts, p);
+        };
+      };
+      ord = wf_argsort_by_key(raw.ws);
+      out = loop i {
+        initial .w_rel: [int] = [];
+        initial .lens: [int] = [];
+        initial .starts: [int] = [];
+        while i < ord.len;
+        idx = wf_get(ord, i);
+        w_rel' = w_rel.push(wf_get(raw.ws, idx));
+        lens' = lens.push(wf_get(raw.ls, idx));
+        starts' = wf_push_all(starts, wf_slice(raw.starts, idx * d, (idx + 1) * d));
+      };
+      #ok(AffineTileTemplate(dim: d, w_rel: out.w_rel, starts: out.starts, lens: out.lens))
+    },
+  }
+}
+
+/// Relative start point of template line [i].
+affine_tile_template_start(tpl: AffineTileTemplate, i: int) -> [int] = wf_slice(
+  tpl.starts,
+  i * tpl.dim,
+  (i + 1) * tpl.dim,
+);

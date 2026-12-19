@@ -1,0 +1,349 @@
+//! Deterministic `O(1)` open-addressed lookup table for unique-index tuples.
+//!
+//! Mirrors: crates/zed-rt/src/persist_store/unique_index.rs
+
+import rt.persist_store.schema.{UniqueIndexDef};
+import rt.persist_store.store_schema.{StoreRow, StoreValue, store_row_get, store_value_is_null};
+import rt.persist_store.util.{ps_eq_bytes};
+import rt.rope_utf8.{utf8_string_to_bytes};
+
+/// Hash and table sizing constants matching `unique_index.rs`.
+local UI_CFG = {
+  #initialCap -> 16,
+  #u64Mask -> 0xFFFF_FFFF_FFFF_FFFF,
+  #tupleSeed -> 0x517c_c1b7_2722_0a95,
+  #fnvOffset -> 0xcbf2_9ce4_8422_2325,
+  #fnvPrime -> 0x0100_0000_01b3,
+  #mixMul1 -> 0xbf58_476d_1ce4_e5b9,
+  #mixMul2 -> 0x94d0_49bb_1331_11eb,
+  #tagNull -> 0x11,
+  #tagBool -> 0x21,
+  #tagInt -> 0x31,
+  #tagF64 -> 0x41,
+  #tagUtf8 -> 0x51,
+  #tagBytes -> 0x61,
+  #tagTs -> 0x71,
+  #loadNum -> 5,
+  #loadDen -> 8,
+};
+
+/// One occupied or vacant slot in [UniqueIndexMap].
+struct IndexSlot { occupied: bool, hash: int, key: [StoreValue], owner: Utf8String }
+
+/// Deterministic `O(1)` open-addressed map from unique-index value tuples to primary keys.
+struct UniqueIndexMap { slots: [IndexSlot], len: int }
+
+/// Creates an empty vacant [IndexSlot].
+local empty_slot() -> IndexSlot = IndexSlot(occupied: false, hash: 0, key: [], owner: "");
+
+/// Sets [slots] at [idx] in place at `RC=1`.
+local set_slot(slots: [IndexSlot], idx: int, val: IndexSlot) -> [IndexSlot] = if idx >= 0 && idx < slots.len {
+  slots.set(idx, val) else #outOfBounds -> []
+} else { slots };
+
+/// Wrapping 64-bit unsigned multiplication.
+local u64_mul(a: int, b: int) -> int = bitAnd(a * b, UI_CFG[#u64Mask]);
+
+/// SplitMix64 finalizer `mix64` (exact mirror of `unique_index.rs::mix64`).
+local mix64(x: int) -> int {
+  x0 = bitAnd(x, UI_CFG[#u64Mask]);
+  x1 = u64_mul(bitXor(x0, shr(x0, 30)), UI_CFG[#mixMul1]);
+  x2 = u64_mul(bitXor(x1, shr(x1, 27)), UI_CFG[#mixMul2]);
+  bitAnd(bitXor(x2, shr(x2, 31)), UI_CFG[#u64Mask])
+}
+
+/// FNV-1a + SplitMix64 byte-slice hash.
+local hash_bytes(tag: int, bytes: [int]) -> int {
+  h0 = bitXor(bitXor(UI_CFG[#fnvOffset], tag), bytes.len);
+  h1 = loop i {
+    initial .h = bitAnd(h0, UI_CFG[#u64Mask]);
+    while i < bytes.len;
+    b = bitAnd(bytes[i] else #outOfBounds -> 0, 255);
+    h' = u64_mul(bitXor(h, b), UI_CFG[#fnvPrime]);
+  }.h;
+  mix64(h1)
+}
+
+/// Deterministic 64-bit hash of one [StoreValue].
+local hash_value(val: StoreValue) -> int = match val {
+  #valNull -> UI_CFG[#tagNull],
+  #valBool(b) -> bitXor(UI_CFG[#tagBool], if b then 1 else 0),
+  #valInt(n) -> mix64(bitXor(UI_CFG[#tagInt], bitAnd(n, UI_CFG[#u64Mask]))),
+  #valF64(f) -> mix64(bitXor(UI_CFG[#tagF64], bitAnd(f, UI_CFG[#u64Mask]))),
+  #valUtf8(s) -> hash_bytes(UI_CFG[#tagUtf8], utf8_string_to_bytes(s)),
+  #valBytes(bs) -> hash_bytes(UI_CFG[#tagBytes], bs),
+  #valTimestamp(t) -> mix64(bitXor(UI_CFG[#tagTs], bitAnd(t, UI_CFG[#u64Mask]))),
+};
+
+/// Deterministic 64-bit hash over a [StoreValue] tuple.
+unique_index_hash_tuple(vals: [StoreValue]) -> int {
+  h0 = bitAnd(bitXor(UI_CFG[#tupleSeed], vals.len), UI_CFG[#u64Mask]);
+  loop i {
+    initial .h = h0;
+    while i < vals.len;
+    v = vals[i] else #outOfBounds -> #valNull;
+    h' = mix64(bitXor(h, hash_value(v)));
+  }.h
+}
+
+/// Exact structural equality for two [StoreValue]s.
+store_value_eq(a: StoreValue, b: StoreValue) -> bool = match a {
+  #valNull -> b == #valNull,
+  #valBool(ba) -> match b { #valBool(bb) -> ba == bb, _ -> false },
+  #valInt(na) -> match b { #valInt(nb) -> na == nb, _ -> false },
+  #valF64(fa) -> match b { #valF64(fb) -> fa == fb, _ -> false },
+  #valUtf8(sa) -> match b { #valUtf8(sb) -> sa == sb, _ -> false },
+  #valBytes(bsa) -> match b { #valBytes(bsb) -> ps_eq_bytes(bsa, bsb), _ -> false },
+  #valTimestamp(ta) -> match b { #valTimestamp(tb) -> ta == tb, _ -> false },
+};
+
+/// Exact structural equality for two `[StoreValue]` tuples.
+unique_tuple_eq(a: [StoreValue], b: [StoreValue]) -> bool = if a.len != b.len { false } else {
+  loop i {
+    initial .ok = true;
+    while i < a.len && ok;
+    va = a[i] else #outOfBounds -> #valNull;
+    vb = b[i] else #outOfBounds -> #valNull;
+    if !store_value_eq(va, vb) {
+      ok' = false;
+    };
+  }.ok
+};
+
+/// Creates an empty [UniqueIndexMap].
+unique_index_map_new() -> UniqueIndexMap = UniqueIndexMap(slots: [], len: 0);
+
+/// Allocates [cap] vacant slots.
+local alloc_vacant_slots(cap: int) -> [IndexSlot] = loop i {
+  initial .out: [IndexSlot] = [];
+  while i < cap;
+  out' = out.push(empty_slot());
+}.out;
+
+/// Grows and rehashes [m] when load exceeds `5/8`.
+local ensure_capacity_for_insert(m: UniqueIndexMap) -> UniqueIndexMap = if m.slots.len == 0 {
+  UniqueIndexMap(slots: alloc_vacant_slots(UI_CFG[#initialCap]), len: 0)
+} else if (m.len + 1) * UI_CFG[#loadDen] > m.slots.len * UI_CFG[#loadNum] {
+  new_cap = m.slots.len * 2;
+  mask = new_cap - 1;
+  next = loop i {
+    initial .arr = alloc_vacant_slots(new_cap);
+    while i < m.slots.len;
+    entry = m.slots[i] else #outOfBounds -> empty_slot();
+    if entry.occupied {
+      idx = loop {
+        initial .p = bitAnd(entry.hash, mask);
+        while (arr[p] else #outOfBounds -> empty_slot()).occupied;
+        p' = bitAnd(p + 1, mask);
+      }.p;
+      arr' = set_slot(arr, idx, entry);
+    };
+  }.arr;
+  UniqueIndexMap(slots: next, len: m.len)
+} else { m };
+
+/// Looks up the owning primary key for [key] in `O(1)` expected time.
+unique_index_get(m: UniqueIndexMap, key: [StoreValue]) -> Utf8String | #none = if m.len == 0 { #none } else {
+  h = unique_index_hash_tuple(key);
+  mask = m.slots.len - 1;
+  st = loop {
+    initial .idx = bitAnd(h, mask);
+    initial .done = false;
+    initial .found: Utf8String | #none = #none;
+    while !done;
+    s = m.slots[idx] else #outOfBounds -> empty_slot();
+    if !s.occupied {
+      done' = true;
+    } else if s.hash == h && unique_tuple_eq(s.key, key) {
+      found' = s.owner;
+      done' = true;
+    } else {
+      idx' = bitAnd(idx + 1, mask);
+    };
+  };
+  st.found
+};
+
+/// Inserts `(key, owner)` iff [key] is vacant; returns `#collision(existing_owner)` on collision.
+unique_index_insert_if_vacant(m: UniqueIndexMap, key: [StoreValue], owner: Utf8String) -> UniqueIndexMap
+  | #collision(Utf8String) {
+  m1 = ensure_capacity_for_insert(m);
+  h = unique_index_hash_tuple(key);
+  mask = m1.slots.len - 1;
+  st = loop {
+    initial .idx = bitAnd(h, mask);
+    initial .done = false;
+    initial .conflict: Utf8String | #none = #none;
+    while !done;
+    s = m1.slots[idx] else #outOfBounds -> empty_slot();
+    if !s.occupied {
+      done' = true;
+    } else if s.hash == h && unique_tuple_eq(s.key, key) {
+      conflict' = s.owner;
+      done' = true;
+    } else {
+      idx' = bitAnd(idx + 1, mask);
+    };
+  };
+  match st.conflict {
+    #none -> UniqueIndexMap(
+      slots: set_slot(m1.slots, st.idx, IndexSlot(occupied: true, hash: h, key:, owner:)),
+      len: m1.len + 1,
+    ),
+    existing -> #collision(existing),
+  }
+}
+
+/// Inserts or updates `(key, owner)` in `O(1)` amortized time.
+unique_index_insert(m: UniqueIndexMap, key: [StoreValue], owner: Utf8String) -> UniqueIndexMap {
+  m1 = ensure_capacity_for_insert(m);
+  h = unique_index_hash_tuple(key);
+  mask = m1.slots.len - 1;
+  st = loop {
+    initial .idx = bitAnd(h, mask);
+    initial .done = false;
+    initial .existed = false;
+    while !done;
+    s = m1.slots[idx] else #outOfBounds -> empty_slot();
+    if !s.occupied {
+      done' = true;
+    } else if s.hash == h && unique_tuple_eq(s.key, key) {
+      existed' = true;
+      done' = true;
+    } else {
+      idx' = bitAnd(idx + 1, mask);
+    };
+  };
+  next_len = if st.existed then m1.len else m1.len + 1;
+  UniqueIndexMap(
+    slots: set_slot(m1.slots, st.idx, IndexSlot(occupied: true, hash: h, key:, owner:)),
+    len: next_len,
+  )
+}
+
+/// Removes [key] using backward-shift deletion (zero tombstones, `O(1)` expected time).
+unique_index_remove(m: UniqueIndexMap, key: [StoreValue]) -> UniqueIndexMap = if m.len == 0 { m } else {
+  h = unique_index_hash_tuple(key);
+  mask = m.slots.len - 1;
+  f = loop {
+    initial .idx = bitAnd(h, mask);
+    initial .done = false;
+    initial .hit = false;
+    while !done;
+    s = m.slots[idx] else #outOfBounds -> empty_slot();
+    if !s.occupied {
+      done' = true;
+    } else if s.hash == h && unique_tuple_eq(s.key, key) {
+      hit' = true;
+      done' = true;
+    } else {
+      idx' = bitAnd(idx + 1, mask);
+    };
+  };
+  if !f.hit { m } else {
+    s0 = set_slot(m.slots, f.idx, empty_slot());
+    sh = loop {
+      initial .slots = s0;
+      initial .hole = f.idx;
+      initial .probe = bitAnd(f.idx + 1, mask);
+      initial .done = false;
+      while !done;
+      cur = slots[probe] else #outOfBounds -> empty_slot();
+      if !cur.occupied {
+        done' = true;
+      } else {
+        home = bitAnd(cur.hash, mask);
+        d_home = bitAnd(probe - home, mask);
+        d_hole = bitAnd(probe - hole, mask);
+        if d_home >= d_hole {
+          slots1 = set_slot(slots, hole, cur);
+          slots' = set_slot(slots1, probe, empty_slot());
+          hole' = probe;
+        };
+        probe' = bitAnd(probe + 1, mask);
+      };
+    };
+    UniqueIndexMap(slots: sh.slots, len: m.len - 1)
+  }
+};
+
+/// Extracts a non-null unique index key tuple from [row] (NULL-distinct semantics).
+extract_index_tuple(row: StoreRow, columns: [Utf8String]) -> [StoreValue] | #none {
+  st = loop i {
+    initial .out: [StoreValue] = [];
+    initial .ok = true;
+    while i < columns.len && ok;
+    c = columns[i] else #outOfBounds -> "";
+    match store_row_get(row, c) {
+      #none -> {
+        ok' = false;
+      },
+      v -> if store_value_is_null(v) {
+        ok' = false;
+      } else {
+        out' = out.push(v);
+      },
+    };
+  };
+  if st.ok then st.out else #none
+}
+
+/// Removes [row] from all [maps] corresponding to [indexes].
+remove_row_from_indexes(
+  indexes: [UniqueIndexDef],
+  maps: [UniqueIndexMap],
+  row: StoreRow,
+) -> [UniqueIndexMap] {
+  dummy = UniqueIndexDef(name: "", columns: []);
+  loop i {
+    initial .cur = maps;
+    while i < indexes.len;
+    def = indexes[i] else #outOfBounds -> dummy;
+    cur' = match extract_index_tuple(row, def.columns) {
+      #none -> cur,
+      tup -> {
+        m = cur[i] else #outOfBounds -> unique_index_map_new();
+        cur.set(i, unique_index_remove(m, tup)) else #outOfBounds -> []
+      },
+    };
+  }.cur
+}
+
+/// Inserts `(key, row)` into all [maps] corresponding to [indexes].
+insert_row_into_indexes(
+  indexes: [UniqueIndexDef],
+  maps: [UniqueIndexMap],
+  key: Utf8String,
+  row: StoreRow,
+) -> [UniqueIndexMap] {
+  dummy = UniqueIndexDef(name: "", columns: []);
+  loop i {
+    initial .cur = maps;
+    while i < indexes.len;
+    def = indexes[i] else #outOfBounds -> dummy;
+    cur' = match extract_index_tuple(row, def.columns) {
+      #none -> cur,
+      tup -> {
+        m = cur[i] else #outOfBounds -> unique_index_map_new();
+        cur.set(i, unique_index_insert(m, tup, key)) else #outOfBounds -> []
+      },
+    };
+  }.cur
+}
+
+/// Inserts pre-extracted optional index tuples for [key] into [maps].
+insert_pre_tuples(
+  maps: [UniqueIndexMap],
+  key: Utf8String,
+  tuples: [[StoreValue] | #none],
+) -> [UniqueIndexMap] = loop i {
+  initial .cur = maps;
+  while i < tuples.len;
+  cur' = match tuples[i] else #outOfBounds -> #none {
+    #none -> cur,
+    tup -> {
+      m = cur[i] else #outOfBounds -> unique_index_map_new();
+      cur.set(i, unique_index_insert(m, tup, key)) else #outOfBounds -> []
+    },
+  };
+}.cur;

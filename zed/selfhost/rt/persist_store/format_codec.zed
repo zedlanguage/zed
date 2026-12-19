@@ -1,0 +1,391 @@
+//! Bounds-checked binary encoders/decoders for [VersionedSchema], [StoreRow], and [StoreValue].
+//!
+//! Mirrors: crates/zed-rt/src/persist_store/format_codec.rs
+
+import rt.memo.framing.{push_le_bytes};
+import rt.persist_store.error.{PersistError};
+import rt.persist_store.schema.{UniqueIndexDef, VersionedSchema, unique_index_def_new, versioned_schema_new};
+import rt.persist_store.store_schema.{
+  StoreColType,
+  StoreColumn,
+  StoreKind,
+  StoreRow,
+  StoreSchema,
+  StoreValue,
+  store_column_new,
+  store_row_new,
+  store_row_set,
+  store_schema_new,
+};
+import rt.persist_store.util.{
+  ps_append_bytes,
+  ps_bytes_to_utf8_checked,
+  ps_canon_f64_bits,
+  ps_read_le_i64,
+  ps_read_le_u,
+  ps_slice_bytes,
+};
+import rt.port_types.{CommitStrength};
+import rt.rope_utf8.{utf8_string_to_bytes};
+import rt.word_atoms.{mask_u64};
+
+/// Bounds-checked immutable byte-slice cursor.
+struct CodecCursor { bytes: [int], pos: int }
+
+/// Creates a [CodecCursor] positioned at byte `0`.
+cursor_new(bytes: [int]) -> CodecCursor = CodecCursor(bytes:, pos: 0);
+
+/// Remaining unread byte count in [cur].
+cursor_remaining(cur: CodecCursor) -> int = if cur.bytes.len > cur.pos { cur.bytes.len - cur.pos } else { 0 };
+
+/// Reads [len] bytes from [cur], advancing `pos`.
+cursor_take_slice(cur: CodecCursor, len: int) -> (CodecCursor, [int]) | PersistError = if len < 0
+  || cur.pos + len > cur.bytes.len { #pCorruptHeader("unexpected EOF reading slice") } else {
+  (CodecCursor(bytes: cur.bytes, pos: cur.pos + len), ps_slice_bytes(cur.bytes, cur.pos, cur.pos + len))
+};
+
+/// Reads one unsigned byte from [cur].
+cursor_read_u8(cur: CodecCursor) -> (CodecCursor, int) | PersistError = if cur.pos + 1 > cur.bytes.len {
+  #pCorruptHeader("unexpected EOF reading u8")
+} else {
+  b = bitAnd(cur.bytes[cur.pos] else #outOfBounds -> 0, 255);
+  (CodecCursor(bytes: cur.bytes, pos: cur.pos + 1), b)
+};
+
+/// Reads one unsigned little-endian 32-bit integer from [cur].
+cursor_read_u32(cur: CodecCursor) -> (CodecCursor, int) | PersistError = if cur.pos + 4 > cur.bytes.len {
+  #pCorruptHeader("unexpected EOF reading u32")
+} else { (CodecCursor(bytes: cur.bytes, pos: cur.pos + 4), ps_read_le_u(cur.bytes, cur.pos, 4)) };
+
+/// Reads one unsigned little-endian 64-bit integer from [cur].
+cursor_read_u64(cur: CodecCursor) -> (CodecCursor, int) | PersistError = if cur.pos + 8 > cur.bytes.len {
+  #pCorruptHeader("unexpected EOF reading u64")
+} else { (CodecCursor(bytes: cur.bytes, pos: cur.pos + 8), ps_read_le_u(cur.bytes, cur.pos, 8)) };
+
+/// Reads one signed two's-complement 64-bit little-endian integer from [cur].
+cursor_read_i64(cur: CodecCursor) -> (CodecCursor, int) | PersistError = if cur.pos + 8 > cur.bytes.len {
+  #pCorruptHeader("unexpected EOF reading i64")
+} else { (CodecCursor(bytes: cur.bytes, pos: cur.pos + 8), ps_read_le_i64(cur.bytes, cur.pos)) };
+
+/// Reads a length-prefixed UTF-8 string from [cur].
+cursor_read_string(cur: CodecCursor) -> (CodecCursor, Utf8String) | PersistError = match cursor_read_u32(
+  cur,
+) {
+  (c1, slen) -> match cursor_take_slice(c1, slen) {
+    (c2, raw) -> match ps_bytes_to_utf8_checked(raw) {
+      #none -> #pCorruptHeader("invalid UTF-8 while reading string"),
+      txt -> (c2, txt),
+    },
+    e -> e,
+  },
+  e -> e,
+};
+
+/// Encodes a length-prefixed UTF-8 string onto [out].
+encode_str(s: Utf8String, out: [int]) -> [int] {
+  bs = utf8_string_to_bytes(s);
+  ps_append_bytes(push_le_bytes(out, bs.len, 4), bs)
+}
+
+/// Encodes a [StoreColType] tag (and optional `max_len`) onto [out].
+local encode_col_type(ty: StoreColType, out: [int]) -> [int] = match ty {
+  #colBool -> out.push(1),
+  #colInt -> out.push(2),
+  #colInt32 -> out.push(3),
+  #colInt64 -> out.push(4),
+  #colF64 -> out.push(5),
+  #colUtf8(lim) -> if lim < 0 then out.push(6) else push_le_bytes(out.push(7), lim, 4),
+  #colBytes(lim) -> if lim < 0 then out.push(8) else push_le_bytes(out.push(9), lim, 4),
+  #colTimestamp -> out.push(10),
+};
+
+/// Decodes a [StoreColType] from [cur].
+local decode_col_type(cur: CodecCursor) -> (CodecCursor, StoreColType) | PersistError = match cursor_read_u8(
+  cur,
+) {
+  (c1, tag) -> match tag {
+    1 -> (c1, #colBool),
+    2 -> (c1, #colInt),
+    3 -> (c1, #colInt32),
+    4 -> (c1, #colInt64),
+    5 -> (c1, #colF64),
+    6 -> (c1, #colUtf8(-1)),
+    7 -> match cursor_read_u32(c1) { (c2, n) -> (c2, #colUtf8(n)), e -> e },
+    8 -> (c1, #colBytes(-1)),
+    9 -> match cursor_read_u32(c1) { (c2, n) -> (c2, #colBytes(n)), e -> e },
+    10 -> (c1, #colTimestamp),
+    _ -> #pCorruptHeader("unknown column type tag"),
+  },
+  e -> e,
+};
+
+/// Encodes a [VersionedSchema] into [out].
+encode_versioned_schema(v: VersionedSchema, out: [int]) -> [int] {
+  s = v.schema;
+  b0 = push_le_bytes(out, mask_u64(v.version), 8);
+  b1 = encode_str(s.name, b0);
+  k_tag = match s.kind { #postgres -> 1, #file -> 2, #kv -> 3 };
+  c_tag = match s.commit_strength { #raw -> 0, #idempotent -> 1, #transactional -> 2 };
+  b2 = push_le_bytes(b1.push(k_tag).push(c_tag), s.columns.len, 4);
+  b3 = loop i {
+    initial .acc = b2;
+    while i < s.columns.len;
+    col = s.columns[i] else #outOfBounds -> store_column_new("", #colBool);
+    a1 = encode_str(col.name, acc);
+    a2 = encode_col_type(col.col_type, a1);
+    f0 = if col.nullable then 1 else 0;
+    f1 = if col.has_default then 2 else 0;
+    f2 = if col.primary_key then 4 else 0;
+    f3 = if col.unique then 8 else 0;
+    acc' = a2.push(bitOr(bitOr(f0, f1), bitOr(f2, f3)));
+  }.acc;
+  b4 = push_le_bytes(b3, v.composite_unique_indexes.len, 4);
+  empty_cols: [Utf8String] = [];
+  dummy = UniqueIndexDef(name: "", columns: empty_cols);
+  loop j {
+    initial .acc = b4;
+    while j < v.composite_unique_indexes.len;
+    idx = v.composite_unique_indexes[j] else #outOfBounds -> dummy;
+    a1 = push_le_bytes(encode_str(idx.name, acc), idx.columns.len, 4);
+    acc' = loop k {
+      initial .c = a1;
+      while k < idx.columns.len;
+      c' = encode_str(idx.columns[k] else #outOfBounds -> "", c);
+    }.c;
+  }.acc
+}
+
+/// Decodes schema columns from [cur].
+local decode_schema_columns(cur: CodecCursor) -> (CodecCursor, [StoreColumn])
+  | PersistError = match cursor_read_u32(cur) {
+  (c0, cnt) -> if cnt > cursor_remaining(c0) { #pCorruptHeader("impossible schema column count") } else {
+    st = loop i {
+      initial .c = c0;
+      initial .cols: [StoreColumn] = [];
+      initial .err: PersistError | #none = #none;
+      while i < cnt && err == #none;
+      match cursor_read_string(c) {
+        (c1, cname) -> match decode_col_type(c1) {
+          (c2, cty) -> match cursor_read_u8(c2) {
+            (c3, fl) -> {
+              col = StoreColumn(
+                name: cname,
+                col_type: cty,
+                nullable: bitAnd(fl, 1) != 0,
+                has_default: bitAnd(fl, 2) != 0,
+                primary_key: bitAnd(fl, 4) != 0,
+                unique: bitAnd(fl, 8) != 0,
+              );
+              c' = c3;
+              cols' = cols.push(col);
+            },
+            e -> {
+              err' = e;
+            },
+          },
+          e -> {
+            err' = e;
+          },
+        },
+        e -> {
+          err' = e;
+        },
+      };
+    };
+    match st.err { #none -> (st.c, st.cols), e -> e }
+  },
+  e -> e,
+};
+
+/// Decodes composite unique indexes from [cur].
+local decode_composite_indexes(cur: CodecCursor) -> (CodecCursor, [UniqueIndexDef])
+  | PersistError = match cursor_read_u32(cur) {
+  (c0, cnt) -> if cnt > cursor_remaining(c0) {
+    #pCorruptHeader("impossible schema unique index count")
+  } else {
+    st = loop i {
+      initial .c = c0;
+      initial .idxs: [UniqueIndexDef] = [];
+      initial .err: PersistError | #none = #none;
+      while i < cnt && err == #none;
+      match cursor_read_string(c) {
+        (c1, iname) -> match cursor_read_u32(c1) {
+          (c2, ccnt) -> if ccnt > cursor_remaining(c2) {
+            err' = #pCorruptHeader("impossible unique index column count");
+          } else {
+            cs = loop j {
+              initial .cc = c2;
+              initial .icols: [Utf8String] = [];
+              initial .ce: PersistError | #none = #none;
+              while j < ccnt && ce == #none;
+              match cursor_read_string(cc) {
+                (cc2, cn) -> {
+                  cc' = cc2;
+                  icols' = icols.push(cn);
+                },
+                e -> {
+                  ce' = e;
+                },
+              };
+            };
+            match cs.ce {
+              #none -> {
+                c' = cs.cc;
+                idxs' = idxs.push(unique_index_def_new(iname, cs.icols));
+              },
+              e -> {
+                err' = e;
+              },
+            };
+          },
+          e -> {
+            err' = e;
+          },
+        },
+        e -> {
+          err' = e;
+        },
+      };
+    };
+    match st.err { #none -> (st.c, st.idxs), e -> e }
+  },
+  e -> e,
+};
+
+/// Decodes a [VersionedSchema] from [bytes], rejecting trailing bytes.
+decode_versioned_schema(bytes: [int]) -> VersionedSchema | PersistError {
+  c0 = cursor_new(bytes);
+  match cursor_read_u64(c0) {
+    (c1, version) -> match cursor_read_string(c1) {
+      (c2, name) -> match cursor_read_u8(c2) {
+        (c3, ktag) -> {
+          k_res: StoreKind | PersistError = match ktag {
+            1 -> #postgres,
+            2 -> #file,
+            3 -> #kv,
+            _ -> #pCorruptHeader("unknown store kind tag"),
+          };
+          match k_res {
+            (kind is StoreKind) -> match cursor_read_u8(c3) {
+              (c4, ctag) -> {
+                cs_res: CommitStrength | PersistError = match ctag {
+                  0 -> #raw,
+                  1 -> #idempotent,
+                  2 -> #transactional,
+                  _ -> #pCorruptHeader("unknown commit strength tag"),
+                };
+                match cs_res {
+                  (commit is CommitStrength) -> match decode_schema_columns(c4) {
+                    (c5, cols) -> match decode_composite_indexes(c5) {
+                      (c6, comps) -> if cursor_remaining(c6) != 0 {
+                        #pCorruptHeader("trailing bytes in schema blob")
+                      } else {
+                        match store_schema_new(name, kind, commit, cols) {
+                          (base is StoreSchema) -> versioned_schema_new(version, base, comps),
+                          se -> #pStore(se),
+                        }
+                      },
+                      e -> e,
+                    },
+                    e -> e,
+                  },
+                  e -> e,
+                }
+              },
+              e -> e,
+            },
+            e -> e,
+          }
+        },
+        e -> e,
+      },
+      e -> e,
+    },
+    e -> e,
+  }
+}
+
+/// Exact encoded byte length of one [StoreValue].
+local encoded_value_len(val: StoreValue) -> int = match val {
+  #valNull -> 1,
+  #valBool(_) -> 2,
+  #valInt(_) -> 9,
+  #valF64(_) -> 9,
+  #valTimestamp(_) -> 9,
+  #valUtf8(s) -> 5 + s.byte_len,
+  #valBytes(bs) -> 5 + bs.len,
+};
+
+/// Exact encoded byte length of [row].
+encoded_row_len(row: StoreRow) -> int = loop i {
+  initial .n = 4;
+  while i < row.cols.len;
+  kv = row.cols[i] else #outOfBounds -> ("", #valNull);
+  n' = n + 4 + kv[0].byte_len + encoded_value_len(kv[1]);
+}.n;
+
+/// Encodes one [StoreValue] onto [out], canonicalizing NaN bit patterns.
+encode_value(val: StoreValue, out: [int]) -> [int] = match val {
+  #valNull -> out.push(0),
+  #valBool(b) -> out.push(1).push(if b then 1 else 0),
+  #valInt(n) -> push_le_bytes(out.push(2), mask_u64(n), 8),
+  #valF64(bits) -> push_le_bytes(out.push(3), ps_canon_f64_bits(bits), 8),
+  #valUtf8(s) -> encode_str(s, out.push(4)),
+  #valBytes(bs) -> ps_append_bytes(push_le_bytes(out.push(5), bs.len, 4), bs),
+  #valTimestamp(ts) -> push_le_bytes(out.push(6), mask_u64(ts), 8),
+};
+
+/// Decodes one [StoreValue] from [cur], canonicalizing NaN bit patterns.
+decode_value(cur: CodecCursor) -> (CodecCursor, StoreValue) | PersistError = match cursor_read_u8(cur) {
+  (c1, tag) -> match tag {
+    0 -> (c1, #valNull),
+    1 -> match cursor_read_u8(c1) { (c2, b) -> (c2, #valBool(b != 0)), e -> e },
+    2 -> match cursor_read_i64(c1) { (c2, n) -> (c2, #valInt(n)), e -> e },
+    3 -> match cursor_read_u64(c1) { (c2, bits) -> (c2, #valF64(ps_canon_f64_bits(bits))), e -> e },
+    4 -> match cursor_read_string(c1) { (c2, s) -> (c2, #valUtf8(s)), e -> e },
+    5 -> match cursor_read_u32(c1) {
+      (c2, blen) -> match cursor_take_slice(c2, blen) { (c3, bs) -> (c3, #valBytes(bs)), e -> e },
+      e -> e,
+    },
+    6 -> match cursor_read_i64(c1) { (c2, ts) -> (c2, #valTimestamp(ts)), e -> e },
+    _ -> #pCorruptHeader("unknown value tag"),
+  },
+  e -> e,
+};
+
+/// Encodes [row] onto [out].
+encode_row(row: StoreRow, out: [int]) -> [int] = loop i {
+  initial .acc = push_le_bytes(out, row.cols.len, 4);
+  while i < row.cols.len;
+  kv = row.cols[i] else #outOfBounds -> ("", #valNull);
+  a1 = encode_str(kv[0], acc);
+  acc' = encode_value(kv[1], a1);
+}.acc;
+
+/// Decodes a [StoreRow] from [cur].
+decode_row(cur: CodecCursor) -> (CodecCursor, StoreRow) | PersistError = match cursor_read_u32(cur) {
+  (c0, cnt) -> if cnt > cursor_remaining(c0) { #pCorruptHeader("impossible row column count") } else {
+    st = loop i {
+      initial .c = c0;
+      initial .row = store_row_new();
+      initial .err: PersistError | #none = #none;
+      while i < cnt && err == #none;
+      match cursor_read_string(c) {
+        (c1, cname) -> match decode_value(c1) {
+          (c2, val) -> {
+            c' = c2;
+            row' = store_row_set(row, cname, val);
+          },
+          e -> {
+            err' = e;
+          },
+        },
+        e -> {
+          err' = e;
+        },
+      };
+    };
+    match st.err { #none -> (st.c, st.row), e -> e }
+  },
+  e -> e,
+};

@@ -1,0 +1,235 @@
+//! Versioned runtime store schema with composite unique indexes and BLAKE3-256 schema hashing.
+//!
+//! Mirrors: crates/zed-rt/src/persist_store/schema.rs
+
+import hash.blake3.{blake3_hash};
+import rt.memo.framing.{push_le_bytes};
+import rt.persist_store.error.{PersistError};
+import rt.persist_store.store_schema.{
+  StoreColType,
+  StoreColumn,
+  StoreSchema,
+  store_column_new,
+  store_schema_get_col,
+};
+import rt.persist_store.util.{ps_append_bytes, ps_str_cmp, ps_str_is_blank};
+import rt.rope_utf8.{utf8_string_to_bytes};
+import rt.word_atoms.{mask_u64};
+
+/// Domain prefix `"ZEDPSCH1"` for versioned schema BLAKE3-256 hashing.
+local schema_hash_magic() -> [int] = [90, 69, 68, 80, 83, 67, 72, 49];
+
+/// Named single-column or composite unique index enforced on every commit and migration.
+struct UniqueIndexDef { name: Utf8String, columns: [Utf8String] }
+
+/// Versioned schema pinned to a [PersistStore] with monotonic `version >= 1` and BLAKE3-256 hash.
+struct VersionedSchema {
+  version: int,
+  schema: StoreSchema,
+  composite_unique_indexes: [UniqueIndexDef],
+  all_unique_indexes: [UniqueIndexDef],
+  schema_hash: [int],
+}
+
+/// Constructs a named [UniqueIndexDef] over [columns].
+unique_index_def_new(name: Utf8String, columns: [Utf8String]) -> UniqueIndexDef = UniqueIndexDef(
+  name:,
+  columns:,
+);
+
+/// Validates that no PK/unique column uses `F64` and no width limit is `0`.
+local validate_key_col_types(schema: StoreSchema) -> #ok | PersistError {
+  e = loop i {
+    initial .err: PersistError | #none = #none;
+    while i < schema.columns.len && err == #none;
+    col = schema.columns[i] else #outOfBounds -> store_column_new("", #colBool);
+    bad_f64 = (col.primary_key || col.unique) && col.col_type == #colF64;
+    bad_w = match col.col_type { #colUtf8(n) -> n == 0, #colBytes(n) -> n == 0, _ -> false };
+    if bad_f64 {
+      err' = #pInvalidSchema("key/unique column cannot use NaN-capable F64");
+    } else if bad_w {
+      err' = #pInvalidSchema("column width limit must be >= 1");
+    };
+  }.err;
+  match e { #none -> #ok, err -> err }
+}
+
+/// Inserts [idx] into sorted `[UniqueIndexDef]` by name, returning `#duplicate` on name collision.
+local insert_sorted_index(xs: [UniqueIndexDef], idx: UniqueIndexDef) -> [UniqueIndexDef] | #duplicate {
+  empty_cols: [Utf8String] = [];
+  dummy = UniqueIndexDef(name: "", columns: empty_cols);
+  pos = loop {
+    initial .lo = 0;
+    initial .hi = xs.len;
+    while lo < hi;
+    mid = lo + (hi - lo) / 2;
+    k = (xs[mid] else #outOfBounds -> dummy).name;
+    if ps_str_cmp(k, idx.name) < 0 {
+      lo' = mid + 1;
+    } else {
+      hi' = mid;
+    };
+  }.lo;
+  if pos < xs.len && ps_str_cmp((xs[pos] else #outOfBounds -> dummy).name, idx.name) == 0 {
+    #duplicate
+  } else {
+    pre = loop i {
+      initial .acc: [UniqueIndexDef] = [];
+      while i < pos;
+      acc' = acc.push(xs[i] else #outOfBounds -> dummy);
+    }.acc;
+    mid_arr = pre.push(idx);
+    loop j {
+      initial .acc = mid_arr;
+      while pos + j < xs.len;
+      acc' = acc.push(xs[pos + j] else #outOfBounds -> dummy);
+    }.acc
+  }
+}
+
+/// Validates and sorts composite unique indexes against [schema].
+local validate_and_sort_composites(schema: StoreSchema, indexes: [UniqueIndexDef]) -> [UniqueIndexDef]
+  | PersistError {
+  empty_cols: [Utf8String] = [];
+  dummy = UniqueIndexDef(name: "", columns: empty_cols);
+  st = loop i {
+    initial .sorted: [UniqueIndexDef] = [];
+    initial .err: PersistError | #none = #none;
+    while i < indexes.len && err == #none;
+    idx = indexes[i] else #outOfBounds -> dummy;
+    if ps_str_is_blank(idx.name) {
+      err' = #pInvalidSchema("composite unique index name cannot be empty");
+    } else if idx.columns.len == 0 {
+      err' = #pInvalidSchema("composite unique index must have >= 1 column");
+    } else {
+      empty_seen: Utf8String ->? bool = Map();
+      col_err = loop j {
+        initial .seen = empty_seen;
+        initial .ce: PersistError | #none = #none;
+        while j < idx.columns.len && ce == #none;
+        cname = idx.columns[j] else #outOfBounds -> "";
+        if seen.get(cname) else #notFound -> false {
+          ce' = #pInvalidSchema("composite unique index repeats column");
+        } else {
+          seen' = seen.set(cname, true);
+          ce' = match store_schema_get_col(schema, cname) {
+            #none -> #pInvalidSchema("composite unique index references unknown column"),
+            col -> if col.col_type == #colF64 {
+              #pInvalidSchema("composite unique index column cannot be F64")
+            } else { #none },
+          };
+        };
+      }.ce;
+      if col_err != #none {
+        err' = col_err;
+      } else {
+        match insert_sorted_index(sorted, idx) {
+          #duplicate -> {
+            err' = #pInvalidSchema("duplicate composite unique index");
+          },
+          next -> {
+            sorted' = next;
+          },
+        };
+      };
+    };
+  };
+  match st.err { #none -> st.sorted, e -> e }
+}
+
+/// Builds the unified list of all enforced unique indexes (PK + single-column + composite).
+local build_all_unique_indexes(schema: StoreSchema, composites: [UniqueIndexDef]) -> [UniqueIndexDef] {
+  pk = schema.primary_key_cols;
+  pk_already_unique = if pk.len != 1 { false } else {
+    pk0 = pk[0] else #outOfBounds -> "";
+    loop i {
+      initial .found = false;
+      while i < schema.unique_cols.len && !found;
+      if (schema.unique_cols[i] else #outOfBounds -> "") == pk0 {
+        found' = true;
+      };
+    }.found
+  };
+  base: [UniqueIndexDef] = if pk.len > 0 && !pk_already_unique {
+    [UniqueIndexDef(name: "pk", columns: pk)]
+  } else { [] };
+  with_singles = loop i {
+    initial .out = base;
+    while i < schema.unique_cols.len;
+    c = schema.unique_cols[i] else #outOfBounds -> "";
+    out' = out.push(UniqueIndexDef(name: "col:" ++ c, columns: [c]));
+  }.out;
+  empty_cols: [Utf8String] = [];
+  dummy = UniqueIndexDef(name: "", columns: empty_cols);
+  loop j {
+    initial .out = with_singles;
+    while j < composites.len;
+    out' = out.push(composites[j] else #outOfBounds -> dummy);
+  }.out
+}
+
+/// Computes the canonical BLAKE3-256 hash over version, name, fingerprint, commit strength, and composites.
+compute_versioned_schema_hash(version: int, schema: StoreSchema, composites: [UniqueIndexDef]) -> [int] {
+  b0 = push_le_bytes(schema_hash_magic(), mask_u64(version), 8);
+  name_bs = utf8_string_to_bytes(schema.name);
+  b1 = ps_append_bytes(push_le_bytes(b0, name_bs.len, 4), name_bs);
+  b2 = push_le_bytes(b1, mask_u64(schema.fingerprint), 8);
+  cs_byte = match schema.commit_strength { #raw -> 0, #idempotent -> 1, #transactional -> 2 };
+  b3 = push_le_bytes(b2.push(cs_byte), composites.len, 4);
+  empty_cols: [Utf8String] = [];
+  dummy = UniqueIndexDef(name: "", columns: empty_cols);
+  buf = loop i {
+    initial .acc = b3;
+    while i < composites.len;
+    idx = composites[i] else #outOfBounds -> dummy;
+    in_bs = utf8_string_to_bytes(idx.name);
+    a1 = ps_append_bytes(push_le_bytes(acc, in_bs.len, 4), in_bs);
+    a2 = push_le_bytes(a1, idx.columns.len, 4);
+    acc' = loop j {
+      initial .c = a2;
+      while j < idx.columns.len;
+      cbs = utf8_string_to_bytes(idx.columns[j] else #outOfBounds -> "");
+      c' = ps_append_bytes(push_le_bytes(c, cbs.len, 4), cbs);
+    }.c;
+  }.acc;
+  blake3_hash(buf)
+}
+
+/// Validates and constructs a [VersionedSchema] at `version >= 1`.
+versioned_schema_new(
+  version: int,
+  schema: StoreSchema,
+  composite_unique_indexes: [UniqueIndexDef],
+) -> VersionedSchema | PersistError = if version <= 0 {
+  #pInvalidSchema("versioned store schema version must be >= 1")
+} else {
+  match validate_key_col_types(schema) {
+    #ok -> match validate_and_sort_composites(schema, composite_unique_indexes) {
+      #pStore(e) -> #pStore(e),
+      #pInvalidSchema(d) -> #pInvalidSchema(d),
+      #pCorruptHeader(d) -> #pCorruptHeader(d),
+      #pCorruptPage(p, a, b) -> #pCorruptPage(p, a, b),
+      #pCorruptWalFrame(i, d) -> #pCorruptWalFrame(i, d),
+      #pTruncatedWalFrame(i, o) -> #pTruncatedWalFrame(i, o),
+      #pSchemaMismatch(a, b, d) -> #pSchemaMismatch(a, b, d),
+      #pUniqueCollision(a, b, d) -> #pUniqueCollision(a, b, d),
+      #pMigrationRejected(d) -> #pMigrationRejected(d),
+      #pActiveTxns(n) -> #pActiveTxns(n),
+      #pIo(a, b, d) -> #pIo(a, b, d),
+      #pPoisoned(a, d) -> #pPoisoned(a, d),
+      #pResourceRegistry(d) -> #pResourceRegistry(d),
+      sorted -> {
+        all_idx = build_all_unique_indexes(schema, sorted);
+        sh = compute_versioned_schema_hash(version, schema, sorted);
+        VersionedSchema(
+          version:,
+          schema:,
+          composite_unique_indexes: sorted,
+          all_unique_indexes: all_idx,
+          schema_hash: sh,
+        )
+      },
+    },
+    e -> e,
+  }
+};

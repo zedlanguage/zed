@@ -1,0 +1,323 @@
+//! Linear [PersistTxn] handle and bounded free-list slot table with zero-alloc rollback/onAbort.
+//!
+//! Mirrors: crates/zed-rt/src/persist_store/txn.rs
+
+import rt.persist_store.error.{PersistError};
+import rt.persist_store.format.{WalOp, WalWriteEntry};
+import rt.persist_store.store_schema.{StoreRow};
+import rt.persist_store.store_slots.{TxnLifecycleState};
+import rt.persist_store.util.{ps_sort_strings};
+import rt.port_types.{ResourceConsumeContract};
+
+/// One slot in the bounded [PersistTxnSlots] free-list table.
+struct PersistTxnSlot { txn_id: int, base_gen: int, state: TxnLifecycleState, resource_id: int | #none }
+
+/// Bounded free-list slot table keeping memory proportional to peak concurrent transactions.
+struct PersistTxnSlots {
+  slots: [PersistTxnSlot],
+  free_slots: [int],
+  next_txn_id: int,
+  active_count: int,
+  committed_count: int,
+  rolled_back_count: int,
+  aborted_count: int,
+}
+
+/// Linear transaction handle buffering writes locally until atomic `commit`, `rollback`, or `onAbort`.
+struct PersistTxn {
+  txn_id: int,
+  slot_idx: int,
+  base_gen: int,
+  resource_id: int | #none,
+  writes: Utf8String ->? WalOp,
+  write_keys: [Utf8String],
+  consumed: bool,
+}
+
+/// Returns the static [ResourceConsumeContract] for `PersistTxn`.
+persist_txn_contract() -> ResourceConsumeContract = ResourceConsumeContract(
+  type_name: "PersistTxn",
+  consumers: ["commit", "rollback"],
+  on_abort: "rollback",
+  else_msg: "PersistTxn must be consumed via commit or rollback",
+);
+
+/// Creates an empty [PersistTxnSlots] table.
+persist_txn_slots_new() -> PersistTxnSlots {
+  empty_s: [PersistTxnSlot] = [];
+  empty_f: [int] = [];
+  PersistTxnSlots(
+    slots: empty_s,
+    free_slots: empty_f,
+    next_txn_id: 0,
+    active_count: 0,
+    committed_count: 0,
+    rolled_back_count: 0,
+    aborted_count: 0,
+  )
+}
+
+/// Returns the smallest `base_gen` among all active transactions, or `#none`.
+persist_slots_oldest_active_base_gen(st: PersistTxnSlots) -> int | #none {
+  dummy = PersistTxnSlot(txn_id: -1, base_gen: 0, state: #txnAborted, resource_id: #none);
+  loop i {
+    initial .oldest: int | #none = #none;
+    while i < st.slots.len;
+    slot = st.slots[i] else #outOfBounds -> dummy;
+    if slot.state == #txnActive {
+      oldest' = match oldest {
+        #none -> slot.base_gen,
+        cur -> if slot.base_gen < cur then slot.base_gen else cur,
+      };
+    };
+  }.oldest
+}
+
+/// Looks up the lifecycle state of [txn_id], if still resident in a slot.
+persist_slots_state_of(st: PersistTxnSlots, txn_id: int) -> TxnLifecycleState | #none {
+  dummy = PersistTxnSlot(txn_id: -1, base_gen: 0, state: #txnAborted, resource_id: #none);
+  loop i {
+    initial .found: TxnLifecycleState | #none = #none;
+    while i < st.slots.len && found == #none;
+    slot = st.slots[i] else #outOfBounds -> dummy;
+    if slot.txn_id == txn_id {
+      found' = slot.state;
+    };
+  }.found
+}
+
+/// Returns `true` iff `(slot_idx, txn_id, base_gen)` matches an active slot.
+persist_slots_is_active(
+  st: PersistTxnSlots,
+  slot_idx: int,
+  txn_id: int,
+  base_gen: int,
+) -> bool = match st.slots[slot_idx] {
+  #outOfBounds -> false,
+  slot -> slot.txn_id == txn_id && slot.base_gen == base_gen && slot.state == #txnActive,
+};
+
+/// Checks that `(slot_idx, txn_id)` is currently active.
+persist_slots_check_active(st: PersistTxnSlots, slot_idx: int, txn_id: int) -> #ok
+  | PersistError = match st.slots[slot_idx] {
+  #outOfBounds -> #pStore(#txnAlreadyConsumed(txn_id)),
+  slot -> if slot.txn_id == txn_id && slot.state == #txnActive { #ok } else {
+    #pStore(#txnAlreadyConsumed(txn_id))
+  },
+};
+
+/// Allocates a new active slot at [base_gen], reusing a freed slot when available.
+persist_slots_alloc(st: PersistTxnSlots, base_gen: int) -> (PersistTxnSlots, int, int) {
+  tid = st.next_txn_id;
+  ns = PersistTxnSlot(txn_id: tid, base_gen:, state: #txnActive, resource_id: #none);
+  match st.free_slots.pop() {
+    (nf, fidx) -> {
+      slots = st.slots.set(fidx, ns) else #outOfBounds -> st.slots;
+      next = PersistTxnSlots(
+        slots:,
+        free_slots: nf,
+        next_txn_id: tid + 1,
+        active_count: st.active_count + 1,
+        committed_count: st.committed_count,
+        rolled_back_count: st.rolled_back_count,
+        aborted_count: st.aborted_count,
+      );
+      (next, fidx, tid)
+    },
+    #empty -> {
+      idx = st.slots.len;
+      next = PersistTxnSlots(
+        slots: st.slots.push(ns),
+        free_slots: st.free_slots,
+        next_txn_id: tid + 1,
+        active_count: st.active_count + 1,
+        committed_count: st.committed_count,
+        rolled_back_count: st.rolled_back_count,
+        aborted_count: st.aborted_count,
+      );
+      (next, idx, tid)
+    },
+  }
+}
+
+/// Binds a finalizer registry [resource_id] to [slot_idx].
+persist_slots_bind_resource(
+  st: PersistTxnSlots,
+  slot_idx: int,
+  resource_id: int,
+) -> PersistTxnSlots = match st.slots[slot_idx] {
+  #outOfBounds -> st,
+  slot -> {
+    slots = st.slots.set(
+      slot_idx,
+      PersistTxnSlot(txn_id: slot.txn_id, base_gen: slot.base_gen, state: slot.state, resource_id:),
+    )
+      else #outOfBounds -> st.slots;
+    PersistTxnSlots(
+      slots:,
+      free_slots: st.free_slots,
+      next_txn_id: st.next_txn_id,
+      active_count: st.active_count,
+      committed_count: st.committed_count,
+      rolled_back_count: st.rolled_back_count,
+      aborted_count: st.aborted_count,
+    )
+  },
+};
+
+/// Marks `(slot_idx, txn_id)` as rolled back and recycles its slot.
+persist_slots_mark_rolled_back(st: PersistTxnSlots, slot_idx: int, txn_id: int) -> PersistTxnSlots
+  | PersistError = match persist_slots_check_active(st, slot_idx, txn_id) {
+  #ok -> match st.slots[slot_idx] {
+    #outOfBounds -> #pStore(#txnAlreadyConsumed(txn_id)),
+    slot -> {
+      slots = st.slots.set(
+        slot_idx,
+        PersistTxnSlot(
+          txn_id: slot.txn_id,
+          base_gen: slot.base_gen,
+          state: #txnRolledBack,
+          resource_id: slot.resource_id,
+        ),
+      )
+        else #outOfBounds -> st.slots;
+      ac = if st.active_count > 0 then st.active_count - 1 else 0;
+      PersistTxnSlots(
+        slots:,
+        free_slots: st.free_slots.push(slot_idx),
+        next_txn_id: st.next_txn_id,
+        active_count: ac,
+        committed_count: st.committed_count,
+        rolled_back_count: st.rolled_back_count + 1,
+        aborted_count: st.aborted_count,
+      )
+    },
+  },
+  e -> e,
+};
+
+/// Marks `(slot_idx, txn_id)` as committed and recycles its slot.
+persist_slots_finish_commit(
+  st: PersistTxnSlots,
+  slot_idx: int,
+  txn_id: int,
+) -> PersistTxnSlots = match st.slots[slot_idx] {
+  #outOfBounds -> st,
+  slot -> if slot.txn_id == txn_id && slot.state == #txnActive {
+    slots = st.slots.set(
+      slot_idx,
+      PersistTxnSlot(
+        txn_id: slot.txn_id,
+        base_gen: slot.base_gen,
+        state: #txnCommitted,
+        resource_id: slot.resource_id,
+      ),
+    )
+      else #outOfBounds -> st.slots;
+    ac = if st.active_count > 0 then st.active_count - 1 else 0;
+    PersistTxnSlots(
+      slots:,
+      free_slots: st.free_slots.push(slot_idx),
+      next_txn_id: st.next_txn_id,
+      active_count: ac,
+      committed_count: st.committed_count + 1,
+      rolled_back_count: st.rolled_back_count,
+      aborted_count: st.aborted_count,
+    )
+  } else { st },
+};
+
+/// Marks `(slot_idx, txn_id)` as aborted via `onAbort(rollback)` and recycles its slot.
+persist_slots_mark_aborted(
+  st: PersistTxnSlots,
+  slot_idx: int,
+  txn_id: int,
+) -> PersistTxnSlots = match st.slots[slot_idx] {
+  #outOfBounds -> st,
+  slot -> if slot.txn_id == txn_id && slot.state == #txnActive {
+    slots = st.slots.set(
+      slot_idx,
+      PersistTxnSlot(
+        txn_id: slot.txn_id,
+        base_gen: slot.base_gen,
+        state: #txnAborted,
+        resource_id: slot.resource_id,
+      ),
+    )
+      else #outOfBounds -> st.slots;
+    ac = if st.active_count > 0 then st.active_count - 1 else 0;
+    PersistTxnSlots(
+      slots:,
+      free_slots: st.free_slots.push(slot_idx),
+      next_txn_id: st.next_txn_id,
+      active_count: ac,
+      committed_count: st.committed_count,
+      rolled_back_count: st.rolled_back_count,
+      aborted_count: st.aborted_count + 1,
+    )
+  } else { st },
+};
+
+/// Constructs a fresh unconsumed [PersistTxn].
+persist_txn_new(txn_id: int, slot_idx: int, base_gen: int, resource_id: int | #none) -> PersistTxn {
+  empty_w: Utf8String ->? WalOp = Map();
+  empty_k: [Utf8String] = [];
+  PersistTxn(
+    txn_id:,
+    slot_idx:,
+    base_gen:,
+    resource_id:,
+    writes: empty_w,
+    write_keys: empty_k,
+    consumed: false,
+  )
+}
+
+/// Buffers a `Put(key, row)` inside [txn].
+persist_txn_put(txn: PersistTxn, key: Utf8String, row: StoreRow) -> #txnOk(PersistTxn)
+  | PersistError = if txn.consumed { #pStore(#txnAlreadyConsumed(txn.txn_id)) } else {
+  exists = match txn.writes.get(key) { #notFound -> false, _ -> true };
+  wk = if exists then txn.write_keys else txn.write_keys.push(key);
+  #txnOk(
+    PersistTxn(
+      txn_id: txn.txn_id,
+      slot_idx: txn.slot_idx,
+      base_gen: txn.base_gen,
+      resource_id: txn.resource_id,
+      writes: txn.writes.set(key, #walPut(row)),
+      write_keys: wk,
+      consumed: txn.consumed,
+    ),
+  )
+};
+
+/// Buffers a `Delete(key)` inside [txn].
+persist_txn_delete(txn: PersistTxn, key: Utf8String) -> #txnOk(PersistTxn) | PersistError = if txn.consumed {
+  #pStore(#txnAlreadyConsumed(txn.txn_id))
+} else {
+  exists = match txn.writes.get(key) { #notFound -> false, _ -> true };
+  wk = if exists then txn.write_keys else txn.write_keys.push(key);
+  #txnOk(
+    PersistTxn(
+      txn_id: txn.txn_id,
+      slot_idx: txn.slot_idx,
+      base_gen: txn.base_gen,
+      resource_id: txn.resource_id,
+      writes: txn.writes.set(key, #walDelete),
+      write_keys: wk,
+      consumed: txn.consumed,
+    ),
+  )
+};
+
+/// Returns buffered writes of [txn] in canonical sorted key order.
+persist_txn_sorted_writes(txn: PersistTxn) -> [WalWriteEntry] {
+  sk = ps_sort_strings(txn.write_keys);
+  empty: [WalWriteEntry] = [];
+  loop i {
+    initial .out = empty;
+    while i < sk.len;
+    k = sk[i] else #outOfBounds -> "";
+    out' = match txn.writes.get(k) { #notFound -> out, op -> out.push(WalWriteEntry(key: k, op:)) };
+  }.out
+}

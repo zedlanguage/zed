@@ -1,0 +1,308 @@
+//! `O(frontier)` ring-memory point-level hyperplane execution over `L + 1` live
+//! wave slabs, splitting each wave into global `v`-lines evaluated as `W`-wide strips.
+//!
+//! Mirrors: crates/zed-rt/src/wavefront_affine/ring.rs
+
+import rt.wavefront_full.affine_exec.{
+  AffineFailState,
+  AffineGridView,
+  AffineRingLayout,
+  AffineTilePlan,
+  affine_fail_state_into_result,
+  affine_fail_state_new,
+  affine_grid_view_get,
+  affine_ring_layout_cells,
+  affine_ring_layout_lane_stride,
+  affine_ring_layout_new,
+  affine_run_line,
+};
+import rt.wavefront_full.affine_policy.{
+  AffineWavefrontSpec,
+  affine_spec_flat_index,
+  affine_spec_wave_in_domain,
+};
+import rt.wavefront_full.common.{
+  WF_NO_HORIZON,
+  WfCellOutcome,
+  WfError,
+  wf_abs,
+  wf_decode_mixed,
+  wf_div,
+  wf_get,
+  wf_set,
+  wf_slice,
+  wf_vec_prod,
+  wf_zeros,
+};
+
+/// Output of an `O(frontier)` ring-memory execution.
+struct AffineRingOutput {
+  corner: int,
+  ring_cells: int,
+  waves: int,
+  used_parallel: bool,
+}
+
+/// Every maximal `v`-line of the domain sorted by `(w, flat)`.
+struct AffineGlobalLines {
+  dim: int,
+  w: [int],
+  starts: [int],
+  lens: [int],
+}
+
+/// Entry slab `(lo, hi)` of axis `c` (cells with `p_c - v_c` outside `[0, n)`).
+local wf_entry_slab(n: int, v: int) -> (int, int) {
+  m = min(wf_abs(v), n);
+  if v > 0 then (0, m) else (n - m, n)
+}
+
+/// Maximal number of steps `p, p + v, ...` remaining inside `[0, dims)`.
+local wf_global_line_len(p: [int], v: [int], dims: [int]) -> int {
+  st = loop i {
+    initial .len = WF_NO_HORIZON;
+    while i < dims.len;
+    pc = wf_get(p, i);
+    vc = wf_get(v, i);
+    n = wf_get(dims, i);
+    if vc > 0 {
+      len' = min(len, wf_div(n - 1 - pc, vc) + 1);
+    } else if vc < 0 { len' = min(len, wf_div(pc, -vc) + 1); };
+  };
+  if st.len == WF_NO_HORIZON then 1 else st.len
+}
+
+/// Appends [xs] onto [dst] in `O(xs.len)`.
+local wf_ring_push_all(dst: [int], xs: [int]) -> [int] = loop i {
+  initial .out = dst;
+  while i < xs.len;
+  out' = out.push(wf_get(xs, i));
+}.out;
+
+/// Appends all start points in axis-aligned box `[los, his)` into parallel arrays.
+local wf_push_box_starts(
+  spec: AffineWavefrontSpec,
+  v: [int],
+  los: [int],
+  his: [int],
+  ws: [int],
+  flats: [int],
+  lens: [int],
+  starts: [int],
+) -> ([int], [int], [int], [int]) {
+  d = los.len;
+  widths = loop i {
+    initial .out: [int] = [];
+    while i < d;
+    out' = out.push(max(0, wf_get(his, i) - wf_get(los, i)));
+  }.out;
+  total = wf_vec_prod(widths);
+  st = loop id {
+    initial .ow = ws;
+    initial .of = flats;
+    initial .ol = lens;
+    initial .os = starts;
+    while id < total;
+    rel = wf_decode_mixed(id, widths);
+    p = loop i {
+      initial .out: [int] = [];
+      while i < d;
+      out' = out.push(wf_get(rel, i) + wf_get(los, i));
+    }.out;
+    flat = match affine_spec_flat_index(spec, p) { #some(f) -> f, #none -> 0 };
+    ow' = ow.push(affine_spec_wave_in_domain(spec, p));
+    of' = of.push(flat);
+    ol' = ol.push(wf_global_line_len(p, v, spec.dims));
+    os' = wf_ring_push_all(os, p);
+  };
+  (st.ow, st.of, st.ol, st.os)
+}
+
+/// Stable `O(n log n)` bottom-up merge sort of `0..n` by lexicographic `(k1[i], k2[i])`.
+local wf_argsort_pair(k1: [int], k2: [int]) -> [int] {
+  n = k1.len;
+  init_ord = loop i {
+    initial .out: [int] = [];
+    while i < n;
+    out' = out.push(i);
+  }.out;
+  if n <= 1 { init_ord } else {
+    loop {
+      initial .ord = init_ord;
+      initial .width = 1;
+      while width < n;
+      ord' = loop {
+        initial .dst = wf_zeros(n);
+        initial .left = 0;
+        while left < n;
+        mid = min(left + width, n);
+        right = min(left + 2 * width, n);
+        merged = loop {
+          initial .d = dst;
+          initial .i = left;
+          initial .j = mid;
+          initial .k = left;
+          while k < right;
+          take_left = if i >= mid { false } else if j >= right { true } else {
+            oi = wf_get(ord, i);
+            oj = wf_get(ord, j);
+            a1 = wf_get(k1, oi);
+            b1 = wf_get(k1, oj);
+            a1 < b1 || (a1 == b1 && wf_get(k2, oi) <= wf_get(k2, oj))
+          };
+          if take_left {
+            d' = wf_set(d, k, wf_get(ord, i));
+            i' = i + 1;
+            k' = k + 1;
+          } else {
+            d' = wf_set(d, k, wf_get(ord, j));
+            j' = j + 1;
+            k' = k + 1;
+          };
+        };
+        dst' = merged.d;
+        left' = right;
+      }.dst;
+      width' = width * 2;
+    }.ord
+  }
+}
+
+/// Builds every maximal `v`-line of [spec] sorted by `(w, flat)`.
+affine_global_lines_build(spec: AffineWavefrontSpec, step: [int]) -> AffineGlobalLines {
+  d = spec.dims.len;
+  all_zero = loop i {
+    initial .z = true;
+    while i < d && z;
+    if wf_get(step, i) != 0 { z' = false; };
+  }.z;
+  raw0 = if all_zero {
+    wf_push_box_starts(spec, step, wf_zeros(d), spec.dims, [], [], [], [])
+  } else { ([], [], [], []) };
+  (w0, f0, l0, s0) = raw0;
+  raw = loop b {
+    initial .rw = w0;
+    initial .rf = f0;
+    initial .rl = l0;
+    initial .rs = s0;
+    while b < d;
+    vb = wf_get(step, b);
+    if vb != 0 {
+      box = loop c {
+        initial .los = wf_zeros(d);
+        initial .his = spec.dims;
+        while c < b;
+        vc = wf_get(step, c);
+        if vc != 0 {
+          (elo, ehi) = wf_entry_slab(wf_get(spec.dims, c), vc);
+          if elo == 0 {
+            los' = wf_set(los, c, ehi);
+            his' = wf_set(his, c, wf_get(spec.dims, c));
+          } else {
+            los' = wf_set(los, c, 0);
+            his' = wf_set(his, c, elo);
+          };
+        };
+      };
+      (blo, bhi) = wf_entry_slab(wf_get(spec.dims, b), vb);
+      los_b = wf_set(box.los, b, blo);
+      his_b = wf_set(box.his, b, bhi);
+      (nw, nf, nl, ns) = wf_push_box_starts(spec, step, los_b, his_b, rw, rf, rl, rs);
+      rw' = nw;
+      rf' = nf;
+      rl' = nl;
+      rs' = ns;
+    };
+  };
+  ord = wf_argsort_pair(raw.rw, raw.rf);
+  out = loop i {
+    initial .ow: [int] = [];
+    initial .ol: [int] = [];
+    initial .os: [int] = [];
+    while i < ord.len;
+    idx = wf_get(ord, i);
+    ow' = ow.push(wf_get(raw.rw, idx));
+    ol' = ol.push(wf_get(raw.rl, idx));
+    os' = wf_ring_push_all(os, wf_slice(raw.rs, idx * d, (idx + 1) * d));
+  };
+  AffineGlobalLines(dim: d, w: out.ow, starts: out.os, lens: out.ol)
+}
+
+/// Executes [plan] over the `O(frontier)` ring of `L + 1` live wave slabs.
+affine_tile_plan_run_ring(
+  plan: AffineTilePlan,
+  eval_cell: ([int], int, AffineGridView) -> WfCellOutcome,
+) -> #ok(AffineRingOutput) | #err(WfError) = match affine_ring_layout_new(plan.spec) {
+  #err(e) -> #err(e),
+  #ok(layout) -> {
+    d = plan.spec.dims.len;
+    step = if plan.has_strip then plan.strip.step else wf_zeros(d);
+    lane_stride = if plan.has_strip then plan.strip.linear_stride else 0;
+    slot_stride = affine_ring_layout_lane_stride(layout, step);
+    lines = affine_global_lines_build(plan.spec, step);
+    corner_pt = loop i {
+      initial .out: [int] = [];
+      while i < d;
+      out' = out.push(wf_get(plan.spec.dims, i) - 1);
+    }.out;
+    corner_w = affine_spec_wave_in_domain(plan.spec, corner_pt);
+    st = loop {
+      initial .cs = wf_zeros(affine_ring_layout_cells(layout));
+      initial .fl = affine_fail_state_new();
+      initial .lo = 0;
+      initial .waves = 0;
+      initial .corner = 0;
+      while lo < lines.w.len && fl.horizon == WF_NO_HORIZON;
+      w = wf_get(lines.w, lo);
+      hi = loop {
+        initial .h = lo;
+        while h < lines.w.len && wf_get(lines.w, h) == w;
+        h' = h + 1;
+      }.h;
+      wave_res = loop k {
+        initial .ics = cs;
+        initial .ifl = fl;
+        while lo + k < hi;
+        idx = lo + k;
+        p = wf_slice(lines.starts, idx * d, (idx + 1) * d);
+        len = wf_get(lines.lens, idx);
+        (ncs, nfl) = affine_run_line(
+          plan,
+          true,
+          layout,
+          ics,
+          ifl,
+          w,
+          p,
+          0,
+          len - 1,
+          step,
+          lane_stride,
+          slot_stride,
+          eval_cell,
+        );
+        ics' = ncs;
+        ifl' = nfl;
+      };
+      cs' = wave_res.ics;
+      fl' = wave_res.ifl;
+      waves' = waves + 1;
+      if wave_res.ifl.horizon == WF_NO_HORIZON && w == corner_w {
+        view = AffineGridView(cells: wave_res.ics, spec: plan.spec, is_ring: true, ring: layout);
+        corner' = match affine_grid_view_get(view, corner_pt) { #some(v) -> v, #none -> 0 };
+      };
+      lo' = hi;
+    };
+    match affine_fail_state_into_result(st.fl, plan.spec.w_min) {
+      #err(e) -> #err(e),
+      #ok(_) -> #ok(
+        AffineRingOutput(
+          corner: st.corner,
+          ring_cells: affine_ring_layout_cells(layout),
+          waves: st.waves,
+          used_parallel: false,
+        ),
+      ),
+    }
+  },
+};

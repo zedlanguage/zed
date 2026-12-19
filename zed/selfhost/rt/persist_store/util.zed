@@ -1,0 +1,336 @@
+//! Shared byte, string, UTF-8, and sorting helpers for `rt.persist_store`.
+//!
+//! Mirrors: crates/zed-rt/src/persist_store/format_codec.rs
+
+import rt.rope_utf8.{utf8_bytes_to_string, utf8_string_to_bytes};
+import rt.text_ws.{trim_ws_bytes};
+import rt.word_atoms.{canon_nan_bits};
+
+/// Grouped byte, integer, and IEEE 754 constants for `rt.persist_store.util`.
+local U_CFG = {
+  #byteMask -> 255,
+  #bitsPerByte -> 8,
+  #u64Mask -> 0xFFFF_FFFF_FFFF_FFFF,
+  #u32Mask -> 0xFFFF_FFFF,
+  #i64SignBit -> 0x8000_0000_0000_0000,
+  #i64WrapMod -> 0x1_0000_0000_0000_0000,
+  #i32Min -> -2147483648,
+  #i32Max -> 2147483647,
+  #f64ExpMask -> 0x7FF0_0000_0000_0000,
+  #f64FracMask -> 0x000F_FFFF_FFFF_FFFF,
+  #asciiZero -> 48,
+  #asciiNine -> 57,
+  #asciiMinus -> 45,
+  #asciiPlus -> 43,
+  #decBase -> 10,
+};
+
+/// Returns `true` iff [b] is a UTF-8 continuation byte (`0x80..=0xBF`).
+local ps_is_utf8_cont(b: int) -> bool = b >= 128 && b <= 191;
+
+/// Returns RFC 3629 valid UTF-8 sequence byte width at [pos] in [bs], or `0` if invalid.
+ps_utf8_seq_width(bs: [int], pos: int) -> int = if pos >= bs.len { 0 } else {
+  b0 = bs[pos] else #outOfBounds -> -1;
+  if b0 >= 0 && b0 <= 127 { 1 } else if b0 >= 194 && b0 <= 223 {
+    b1 = bs[pos + 1] else #outOfBounds -> -1;
+    if pos + 2 <= bs.len && ps_is_utf8_cont(b1) then 2 else 0
+  } else if b0 >= 224 && b0 <= 239 {
+    b1 = bs[pos + 1] else #outOfBounds -> -1;
+    b2 = bs[pos + 2] else #outOfBounds -> -1;
+    ok1 = if b0 == 224 { b1 >= 160 && b1 <= 191 } else if b0 == 237 { b1 >= 128 && b1 <= 159 } else {
+      ps_is_utf8_cont(b1)
+    };
+    if pos + 3 <= bs.len && ok1 && ps_is_utf8_cont(b2) then 3 else 0
+  } else if b0 >= 240 && b0 <= 244 {
+    b1 = bs[pos + 1] else #outOfBounds -> -1;
+    b2 = bs[pos + 2] else #outOfBounds -> -1;
+    b3 = bs[pos + 3] else #outOfBounds -> -1;
+    ok1 = if b0 == 240 { b1 >= 144 && b1 <= 191 } else if b0 == 244 { b1 >= 128 && b1 <= 143 } else {
+      ps_is_utf8_cont(b1)
+    };
+    if pos + 4 <= bs.len && ok1 && ps_is_utf8_cont(b2) && ps_is_utf8_cont(b3) then 4 else 0
+  } else { 0 }
+};
+
+/// Compares two [Utf8String] values lexicographically by UTF-8 bytes (`-1`, `0`, `1`).
+ps_str_cmp(a: Utf8String, b: Utf8String) -> int {
+  n = if a.byte_len < b.byte_len then a.byte_len else b.byte_len;
+  st = loop i {
+    initial .res = 0;
+    while i < n && res == 0;
+    ba = a.byte_at(i) else #outOfBounds -> 0;
+    bb = b.byte_at(i) else #outOfBounds -> 0;
+    if ba < bb {
+      res' = -1;
+    } else if ba > bb {
+      res' = 1;
+    };
+  };
+  if st.res != 0 { st.res } else if a.byte_len < b.byte_len { -1 } else if a.byte_len > b.byte_len {
+    1
+  } else { 0 }
+}
+
+/// Trims leading and trailing Unicode whitespace from [s].
+ps_str_trim(s: Utf8String) -> Utf8String = utf8_bytes_to_string(trim_ws_bytes(utf8_string_to_bytes(s)));
+
+/// Returns `true` iff [s] contains zero non-whitespace characters.
+ps_str_is_blank(s: Utf8String) -> bool = ps_str_trim(s).byte_len == 0;
+
+/// Returns `true` iff [s] starts with [prefix].
+ps_str_starts_with(s: Utf8String, prefix: Utf8String) -> bool = if s.byte_len < prefix.byte_len {
+  false
+} else {
+  loop i {
+    initial .ok = true;
+    while i < prefix.byte_len && ok;
+    if (s.byte_at(i) else #outOfBounds -> -1) != (prefix.byte_at(i) else #outOfBounds -> -2) {
+      ok' = false;
+    };
+  }.ok
+};
+
+/// Returns `true` iff [s] ends with [suffix].
+ps_str_ends_with(s: Utf8String, suffix: Utf8String) -> bool = if s.byte_len < suffix.byte_len { false } else {
+  off = s.byte_len - suffix.byte_len;
+  loop i {
+    initial .ok = true;
+    while i < suffix.byte_len && ok;
+    if (s.byte_at(off + i) else #outOfBounds -> -1) != (suffix.byte_at(i) else #outOfBounds -> -2) {
+      ok' = false;
+    };
+  }.ok
+};
+
+/// Returns the first byte offset of single-byte [delim] in [s], or `-1`.
+ps_find_byte(s: Utf8String, delim: int) -> int = loop i {
+  initial .pos = -1;
+  while i < s.byte_len && pos < 0;
+  if (s.byte_at(i) else #outOfBounds -> -1) == delim {
+    pos' = i;
+  };
+}.pos;
+
+/// Splits [s] at the first occurrence of single-byte [delim].
+ps_split_once_byte(s: Utf8String, delim: int) -> (Utf8String, Utf8String) | #none {
+  p = ps_find_byte(s, delim);
+  if p < 0 { #none } else { (s.slice(0, p), s.slice(p + 1, s.byte_len)) }
+}
+
+/// Splits [s] at the first occurrence of 2-byte ASCII sequence `(b0, b1)`.
+ps_split_once_2bytes(s: Utf8String, b0: int, b1: int) -> (Utf8String, Utf8String) | #none {
+  p = loop i {
+    initial .found = -1;
+    while i + 1 < s.byte_len && found < 0;
+    if (s.byte_at(i) else #outOfBounds -> -1) == b0 && (s.byte_at(i + 1) else #outOfBounds -> -1) == b1 {
+      found' = i;
+    };
+  }.found;
+  if p < 0 { #none } else { (s.slice(0, p), s.slice(p + 2, s.byte_len)) }
+}
+
+/// Splits [s] on single-byte delimiter [delim] into all segments.
+ps_split_byte(s: Utf8String, delim: int) -> [Utf8String] = loop {
+  initial .pos = 0;
+  initial .start = 0;
+  initial .out: [Utf8String] = [];
+  while pos <= s.byte_len;
+  if pos == s.byte_len {
+    out' = out.push(s.slice(start, pos));
+    pos' = pos + 1;
+  } else if (s.byte_at(pos) else #outOfBounds -> -1) == delim {
+    out' = out.push(s.slice(start, pos));
+    start' = pos + 1;
+    pos' = pos + 1;
+  } else {
+    pos' = pos + 1;
+  };
+}.out;
+
+/// Counts Unicode scalar values in a valid UTF-8 [Utf8String].
+ps_utf8_char_count(s: Utf8String) -> int {
+  bs = utf8_string_to_bytes(s);
+  loop {
+    initial .pos = 0;
+    initial .cnt = 0;
+    while pos < bs.len;
+    w = ps_utf8_seq_width(bs, pos);
+    step = if w > 0 then w else 1;
+    pos' = pos + step;
+    cnt' = cnt + 1;
+  }.cnt
+}
+
+/// Truncates [s] to at most [max_chars] Unicode scalar values.
+ps_utf8_truncate_chars(s: Utf8String, max_chars: int) -> Utf8String = if max_chars <= 0 { "" } else {
+  bs = utf8_string_to_bytes(s);
+  end_pos = loop {
+    initial .pos = 0;
+    initial .cnt = 0;
+    while pos < bs.len && cnt < max_chars;
+    w = ps_utf8_seq_width(bs, pos);
+    step = if w > 0 then w else 1;
+    pos' = pos + step;
+    cnt' = cnt + 1;
+  }.pos;
+  s.slice(0, end_pos)
+};
+
+/// Returns `true` iff [bytes] is strictly valid UTF-8.
+ps_is_valid_utf8(bytes: [int]) -> bool = loop {
+  initial .pos = 0;
+  initial .ok = true;
+  while pos < bytes.len && ok;
+  w = ps_utf8_seq_width(bytes, pos);
+  if w == 0 {
+    ok' = false;
+  } else {
+    pos' = pos + w;
+  };
+}.ok;
+
+/// Decodes [bytes] into [Utf8String], returning `#none` if any UTF-8 sequence is invalid.
+ps_bytes_to_utf8_checked(bytes: [int]) -> Utf8String | #none = if ps_is_valid_utf8(bytes) {
+  utf8_bytes_to_string(bytes)
+} else { #none };
+
+/// Appends [src] bytes onto [dst] in `O(src.len)`.
+ps_append_bytes(dst: [int], src: [int]) -> [int] = loop i {
+  initial .out = dst;
+  while i < src.len;
+  out' = out.push(src[i] else #outOfBounds -> 0);
+}.out;
+
+/// Copies `[start, end)` from [buf].
+ps_slice_bytes(buf: [int], start: int, end: int) -> [int] = loop i {
+  initial .out: [int] = [];
+  while start + i < end;
+  out' = out.push(buf[start + i] else #outOfBounds -> 0);
+}.out;
+
+/// Byte-slice equality.
+ps_eq_bytes(a: [int], b: [int]) -> bool = if a.len != b.len { false } else {
+  loop i {
+    initial .ok = true;
+    while i < a.len && ok;
+    if (a[i] else #outOfBounds -> -1) != (b[i] else #outOfBounds -> -2) {
+      ok' = false;
+    };
+  }.ok
+};
+
+/// Reads an unsigned little-endian integer of width [n] bytes at [off].
+ps_read_le_u(buf: [int], off: int, n: int) -> int = loop i {
+  initial .acc = 0;
+  while i < n;
+  b = bitAnd(buf[off + i] else #outOfBounds -> 0, U_CFG[#byteMask]);
+  acc' = bitOr(acc, shl(b, i * U_CFG[#bitsPerByte]));
+}.acc;
+
+/// Reads a signed two's-complement 64-bit little-endian integer at [off].
+ps_read_le_i64(buf: [int], off: int) -> int {
+  u = ps_read_le_u(buf, off, 8);
+  if u >= U_CFG[#i64SignBit] then u - U_CFG[#i64WrapMod] else u
+}
+
+/// Returns `true` iff IEEE 754 `f64` bit pattern [bits] represents NaN.
+ps_is_f64_nan_bits(bits: int) -> bool {
+  u = bitAnd(bits, U_CFG[#u64Mask]);
+  bitAnd(u, U_CFG[#f64ExpMask]) == U_CFG[#f64ExpMask] && bitAnd(u, U_CFG[#f64FracMask]) != 0
+}
+
+/// Canonicalizes an IEEE 754 `f64` bit pattern, collapsing all NaNs to `CANON_NAN_BITS`.
+ps_canon_f64_bits(bits: int) -> int = if ps_is_f64_nan_bits(bits) { canon_nan_bits() } else {
+  bitAnd(bits, U_CFG[#u64Mask])
+};
+
+/// Clamps [n] to signed 32-bit range (`i32::MIN..=i32::MAX`).
+ps_clamp_i32(n: int) -> int = if n < U_CFG[#i32Min] { U_CFG[#i32Min] } else if n > U_CFG[#i32Max] {
+  U_CFG[#i32Max]
+} else { n };
+
+/// Returns `true` iff [n] fits in signed 32-bit integer range.
+ps_fits_i32(n: int) -> bool = n >= U_CFG[#i32Min] && n <= U_CFG[#i32Max];
+
+/// Parses an unsigned base-10 integer string, returning `#none` on invalid input.
+ps_parse_u64_dec(s: Utf8String) -> int | #none = if s.byte_len == 0 { #none } else {
+  st = loop i {
+    initial .acc = 0;
+    initial .ok = true;
+    while i < s.byte_len && ok;
+    b = s.byte_at(i) else #outOfBounds -> -1;
+    if b < U_CFG[#asciiZero] || b > U_CFG[#asciiNine] {
+      ok' = false;
+    } else {
+      acc' = acc * U_CFG[#decBase] + (b - U_CFG[#asciiZero]);
+      if acc' > U_CFG[#u64Mask] {
+        ok' = false;
+      };
+    };
+  };
+  if st.ok then st.acc else #none
+};
+
+/// Parses a signed base-10 64-bit integer string, returning `#none` on invalid input.
+ps_parse_i64_dec(s: Utf8String) -> int | #none = if s.byte_len == 0 { #none } else {
+  b0 = s.byte_at(0) else #outOfBounds -> -1;
+  neg = b0 == U_CFG[#asciiMinus];
+  start = if neg || b0 == U_CFG[#asciiPlus] then 1 else 0;
+  if start >= s.byte_len { #none } else {
+    match ps_parse_u64_dec(s.slice(start, s.byte_len)) {
+      #none -> #none,
+      mag -> if neg { if mag > U_CFG[#i64SignBit] then #none else -mag } else if mag >= U_CFG[#i64SignBit] {
+        #none
+      } else { mag },
+    }
+  }
+};
+
+/// Merges sorted runs `[lo, mid)` and `[mid, hi)` of [src] directly into [acc].
+local merge_sorted_run(
+  src: [Utf8String],
+  lo: int,
+  mid: int,
+  hi: int,
+  acc: [Utf8String],
+) -> [Utf8String] = loop {
+  initial .i = lo;
+  initial .j = mid;
+  initial .out = acc;
+  while i < mid || j < hi;
+  if i >= mid {
+    out' = out.push(src[j] else #outOfBounds -> "");
+    j' = j + 1;
+  } else if j >= hi {
+    out' = out.push(src[i] else #outOfBounds -> "");
+    i' = i + 1;
+  } else {
+    sa = src[i] else #outOfBounds -> "";
+    sb = src[j] else #outOfBounds -> "";
+    if ps_str_cmp(sa, sb) <= 0 {
+      out' = out.push(sa);
+      i' = i + 1;
+    } else {
+      out' = out.push(sb);
+      j' = j + 1;
+    };
+  };
+}.out;
+
+/// Sorts [xs] in lexicographical order using iterative bottom-up merge sort (`O(n log n)`).
+ps_sort_strings(xs: [Utf8String]) -> [Utf8String] = loop {
+  initial .cur = xs;
+  initial .width = 1;
+  while width < cur.len;
+  next = loop {
+    initial .pos = 0;
+    initial .acc: [Utf8String] = [];
+    while pos < cur.len;
+    mid = if pos + width < cur.len then pos + width else cur.len;
+    hi = if pos + width * 2 < cur.len then pos + width * 2 else cur.len;
+    acc' = merge_sorted_run(cur, pos, mid, hi, acc);
+    pos' = hi;
+  }.acc;
+  cur' = next;
+  width' = width * 2;
+}.cur;

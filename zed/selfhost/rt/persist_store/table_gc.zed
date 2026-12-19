@@ -1,0 +1,244 @@
+//! Iterative `O(H)` MVCC history pruning and amortized tombstone compaction.
+//!
+//! Mirrors: crates/zed-rt/src/persist_store/table/gc.rs
+
+import rt.persist_store.table.{
+  HistoryEntry,
+  RowSlot,
+  VersionedTable,
+  min_history_gc,
+  min_tombstone_gc,
+  no_prev,
+  table_tombstone_count,
+};
+
+/// Reclaims all MVCC undo-history entries once no concurrent transactions remain open.
+table_reclaim_history_zero_alloc(t: VersionedTable) -> VersionedTable = if t.history.len == 0 { t } else {
+  rows = loop i {
+    initial .m = t.rows;
+    while i < t.history_keys.len;
+    k = t.history_keys[i] else #outOfBounds -> "";
+    m' = match m.get(k) {
+      #notFound -> m,
+      slot -> m.set(k, RowSlot(current: slot.current, write_gen: slot.write_gen, prev_idx: no_prev())),
+    };
+  }.m;
+  empty_hist: [HistoryEntry] = [];
+  empty_hkeys: [Utf8String] = [];
+  VersionedTable(
+    rows:,
+    all_keys: t.all_keys,
+    history: empty_hist,
+    history_keys: empty_hkeys,
+    unique_indexes: t.unique_indexes,
+    live_row_count: t.live_row_count,
+    next_history_gc: t.next_history_gc,
+    next_tombstone_gc: t.next_tombstone_gc,
+  )
+};
+
+/// Removes unreferenced delete tombstones once MVCC history has been reclaimed.
+table_compact_tombstones(t: VersionedTable) -> VersionedTable {
+  empty_rows: Utf8String ->? RowSlot = Map();
+  empty_keys: [Utf8String] = [];
+  st = loop i {
+    initial .m = empty_rows;
+    initial .ks = empty_keys;
+    while i < t.all_keys.len;
+    k = t.all_keys[i] else #outOfBounds -> "";
+    step = match t.rows.get(k) {
+      #notFound -> (m, ks),
+      slot -> {
+        has_row = match slot.current { #none -> false, _ -> true };
+        if has_row || slot.prev_idx != no_prev() { (m.set(k, slot), ks.push(k)) } else { (m, ks) }
+      },
+    };
+    (nm, nks) = step;
+    m' = nm;
+    ks' = nks;
+  };
+  VersionedTable(
+    rows: st.m,
+    all_keys: st.ks,
+    history: t.history,
+    history_keys: t.history_keys,
+    unique_indexes: t.unique_indexes,
+    live_row_count: t.live_row_count,
+    next_history_gc: t.next_history_gc,
+    next_tombstone_gc: t.next_tombstone_gc,
+  )
+}
+
+/// Removes delete tombstones with zero retained history whose `write_gen <= oldest_base`.
+table_compact_tombstones_below(t: VersionedTable, oldest_base: int) -> VersionedTable {
+  empty_rows: Utf8String ->? RowSlot = Map();
+  empty_keys: [Utf8String] = [];
+  st = loop i {
+    initial .m = empty_rows;
+    initial .ks = empty_keys;
+    while i < t.all_keys.len;
+    k = t.all_keys[i] else #outOfBounds -> "";
+    step = match t.rows.get(k) {
+      #notFound -> (m, ks),
+      slot -> {
+        has_row = match slot.current { #none -> false, _ -> true };
+        if has_row || slot.prev_idx != no_prev() || slot.write_gen > oldest_base {
+          (m.set(k, slot), ks.push(k))
+        } else { (m, ks) }
+      },
+    };
+    (nm, nks) = step;
+    m' = nm;
+    ks' = nks;
+  };
+  t1 = VersionedTable(
+    rows: st.m,
+    all_keys: st.ks,
+    history: t.history,
+    history_keys: t.history_keys,
+    unique_indexes: t.unique_indexes,
+    live_row_count: t.live_row_count,
+    next_history_gc: t.next_history_gc,
+    next_tombstone_gc: t.next_tombstone_gc,
+  );
+  tc2 = table_tombstone_count(t1) * 2;
+  next_tgc = if tc2 > min_tombstone_gc() then tc2 else min_tombstone_gc();
+  VersionedTable(
+    rows: t1.rows,
+    all_keys: t1.all_keys,
+    history: t1.history,
+    history_keys: t1.history_keys,
+    unique_indexes: t1.unique_indexes,
+    live_row_count: t1.live_row_count,
+    next_history_gc: t1.next_history_gc,
+    next_tombstone_gc: next_tgc,
+  )
+}
+
+/// Iteratively prunes MVCC undo-history entries strictly unreachable by any active txn `>= oldest_base`.
+table_prune_history_below(t: VersionedTable, oldest_base: int) -> VersionedTable {
+  old_hist = t.history;
+  old_keys = t.history_keys;
+  empty_hist: [HistoryEntry] = [];
+  empty_hkeys: [Utf8String] = [];
+  st = loop i {
+    initial .rows = t.rows;
+    initial .hist = empty_hist;
+    initial .hkeys = empty_hkeys;
+    while i < old_keys.len;
+    k = old_keys[i] else #outOfBounds -> "";
+    step = match rows.get(k) {
+      #notFound -> (rows, hist, hkeys),
+      slot -> if slot.write_gen <= oldest_base {
+        (
+          rows.set(k, RowSlot(current: slot.current, write_gen: slot.write_gen, prev_idx: no_prev())),
+          hist,
+          hkeys,
+        )
+      } else {
+        empty_chain: [int] = [];
+        chain = loop {
+          initial .cur = slot.prev_idx;
+          initial .ch = empty_chain;
+          initial .done = false;
+          while cur != no_prev() && !done;
+          ch' = ch.push(cur);
+          match old_hist[cur] {
+            #outOfBounds -> {
+              done' = true;
+            },
+            ent -> if ent.write_gen <= oldest_base {
+              done' = true;
+            } else {
+              cur' = ent.prev_idx;
+            },
+          };
+        }.ch;
+        rebuilt = loop j {
+          initial .h = hist;
+          initial .prev = no_prev();
+          while j < chain.len;
+          old_idx = chain[chain.len - 1 - j] else #outOfBounds -> -1;
+          r = match old_hist[old_idx] {
+            #outOfBounds -> (h, prev),
+            ent -> (h.push(HistoryEntry(row: ent.row, write_gen: ent.write_gen, prev_idx: prev)), h.len),
+          };
+          (nh, np) = r;
+          h' = nh;
+          prev' = np;
+        };
+        (
+          rows.set(k, RowSlot(current: slot.current, write_gen: slot.write_gen, prev_idx: rebuilt.prev)),
+          rebuilt.h,
+          hkeys.push(k),
+        )
+      },
+    };
+    (nr, nh, nhk) = step;
+    rows' = nr;
+    hist' = nh;
+    hkeys' = nhk;
+  };
+  h2 = st.hist.len * 2;
+  next_hgc = if h2 > min_history_gc() then h2 else min_history_gc();
+  VersionedTable(
+    rows: st.rows,
+    all_keys: t.all_keys,
+    history: st.hist,
+    history_keys: st.hkeys,
+    unique_indexes: t.unique_indexes,
+    live_row_count: t.live_row_count,
+    next_history_gc: next_hgc,
+    next_tombstone_gc: t.next_tombstone_gc,
+  )
+}
+
+/// Tombstone compaction threshold for [t].
+local tombstone_gc_threshold(t: VersionedTable) -> int {
+  a = t.live_row_count + min_tombstone_gc();
+  if a > t.next_tombstone_gc then a else t.next_tombstone_gc
+}
+
+/// Runs idle history reclamation plus thresholded tombstone compaction when zero txns remain active.
+table_reclaim_idle(t: VersionedTable) -> VersionedTable {
+  t0 = table_reclaim_history_zero_alloc(t);
+  t1 = VersionedTable(
+    rows: t0.rows,
+    all_keys: t0.all_keys,
+    history: t0.history,
+    history_keys: t0.history_keys,
+    unique_indexes: t0.unique_indexes,
+    live_row_count: t0.live_row_count,
+    next_history_gc: min_history_gc(),
+    next_tombstone_gc: t0.next_tombstone_gc,
+  );
+  if table_tombstone_count(t1) > tombstone_gc_threshold(t1) {
+    t2 = table_compact_tombstones(t1);
+    tc2 = table_tombstone_count(t2) * 2;
+    next_tgc = if tc2 > min_tombstone_gc() then tc2 else min_tombstone_gc();
+    VersionedTable(
+      rows: t2.rows,
+      all_keys: t2.all_keys,
+      history: t2.history,
+      history_keys: t2.history_keys,
+      unique_indexes: t2.unique_indexes,
+      live_row_count: t2.live_row_count,
+      next_history_gc: t2.next_history_gc,
+      next_tombstone_gc: next_tgc,
+    )
+  } else { t1 }
+}
+
+/// Amortized post-commit GC: reclaims everything when idle, or prunes below [oldest_active_base].
+table_maybe_gc_after_commit(
+  t: VersionedTable,
+  oldest_active_base: int | #none,
+) -> VersionedTable = match oldest_active_base {
+  #none -> table_reclaim_idle(t),
+  oldest_base -> {
+    t1 = if t.history.len > t.next_history_gc { table_prune_history_below(t, oldest_base) } else { t };
+    if table_tombstone_count(t1) > tombstone_gc_threshold(t1) {
+      table_compact_tombstones_below(t1, oldest_base)
+    } else { t1 }
+  },
+};

@@ -1,0 +1,479 @@
+//! Affine strip descriptors, read-only grid/ring view, `AffineTilePlan`,
+//! tiled execution with SIMD-strip batching, and deterministic minimum-`(wave, flat)`
+//! fail-closed error ordering.
+//!
+//! Mirrors: crates/zed-rt/src/wavefront_affine/kernel.rs, exec.rs, mod.rs
+
+import rt.wavefront_full.affine_policy.{
+  AffineDispatchMode,
+  AffineExecMode,
+  AffineTilePolicy,
+  AffineWavefrontSpec,
+  WavefrontSimdStripPlan,
+  affine_simd_lanes,
+  affine_spec_flat_index,
+  affine_spec_frontier_ring_width,
+  affine_spec_wave_in_domain,
+  affine_wavefront_spec_new,
+  wavefront_simd_strip_plan_solve,
+};
+import rt.wavefront_full.affine_skew.{UnimodularSkew, plan_unimodular_skew};
+import rt.wavefront_full.affine_tiles.{
+  AffineTileGrid,
+  AffineTileTemplate,
+  affine_choose_tile_grid,
+  affine_tile_grid_wave_count,
+  affine_tile_grid_wave_tiles,
+  affine_tile_template_build,
+  affine_tile_template_start,
+};
+import rt.wavefront_full.common.{
+  WF_NO_HORIZON,
+  WfCellOutcome,
+  WfError,
+  wf_ceil_div,
+  wf_decode_mixed,
+  wf_decode_with_strides,
+  wf_floor_div,
+  wf_get,
+  wf_mod,
+  wf_set,
+  wf_vec_dot,
+  wf_zeros,
+};
+import rt.wavefront_full.tile_layout.{resolve_wavefront_workers};
+
+/// One `W`-wide strip of mutually independent cells `base + j * step` on wave [wave].
+struct AffineStrip {
+  wave: int,
+  base: [int],
+  step: [int],
+  base_flat: int,
+  lane_stride: int,
+  lanes: int,
+}
+
+/// Ring slot layout `((w - w_min) mod depth) * slab + flat_{-a}(p)`.
+struct AffineRingLayout {
+  depth: int,
+  slab: int,
+  sub_strides: [int],
+  w_min: int,
+}
+
+/// Read-only view of computed cells (full row-major grid or `O(frontier)` ring).
+struct AffineGridView {
+  cells: [int],
+  spec: AffineWavefrontSpec,
+  is_ring: bool,
+  ring: AffineRingLayout,
+}
+
+/// Fully planned `d`-D tiled affine wavefront.
+struct AffineTilePlan {
+  spec: AffineWavefrontSpec,
+  skew: UnimodularSkew,
+  has_strip: bool,
+  strip: WavefrontSimdStripPlan,
+  exec: AffineExecMode,
+  grid: AffineTileGrid,
+  template: AffineTileTemplate,
+  mode: AffineDispatchMode,
+  workers: int,
+}
+
+/// Output of a full-grid affine wavefront execution.
+struct AffineRunOutput {
+  grid: [int],
+  used_parallel: bool,
+  workers_used: int,
+  tile_waves: int,
+  tiles: int,
+}
+
+/// Deterministic minimum-`(wave, flat)` failure tracker.
+struct AffineFailState {
+  has_fail: bool,
+  horizon: int,
+  fail_wave: int,
+  fail_flat: int,
+  fail_atom: int,
+}
+
+/// Returns empty [AffineFailState] with `horizon = WF_NO_HORIZON`.
+affine_fail_state_new() -> AffineFailState = AffineFailState(
+  has_fail: false,
+  horizon: WF_NO_HORIZON,
+  fail_wave: 0,
+  fail_flat: 0,
+  fail_atom: 0,
+);
+
+/// Records a failing cell keeping the lexicographically smallest `(wave, flat)`.
+affine_fail_state_record(
+  st: AffineFailState,
+  wave: int,
+  flat: int,
+  atom_id: int,
+) -> AffineFailState {
+  replace = !st.has_fail || wave < st.fail_wave || (wave == st.fail_wave && flat < st.fail_flat);
+  if replace {
+    AffineFailState(
+      has_fail: true,
+      horizon: min(st.horizon, wave),
+      fail_wave: wave,
+      fail_flat: flat,
+      fail_atom: atom_id,
+    )
+  } else {
+    AffineFailState(
+      has_fail: st.has_fail,
+      horizon: min(st.horizon, wave),
+      fail_wave: st.fail_wave,
+      fail_flat: st.fail_flat,
+      fail_atom: st.fail_atom,
+    )
+  }
+}
+
+/// Converts [st] into `#ok(1)` or `#err(#failureAtom(wave - w_min, cell_idx, atom_id))`.
+affine_fail_state_into_result(st: AffineFailState, w_min: int) -> #ok(int) | #err(WfError)
+  = if !st.has_fail { #ok(1) } else {
+  #err(#failureAtom(st.fail_wave - w_min, st.fail_flat, st.fail_atom))
+};
+
+/// Returns the row-major flat index of lane `j < strip.lanes`.
+affine_strip_lane_flat(strip: AffineStrip, j: int) -> int = strip.base_flat + j * strip.lane_stride;
+
+/// Returns the coordinates of lane `j < strip.lanes`.
+affine_strip_lane_coords(strip: AffineStrip, j: int) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < strip.base.len;
+  out' = out.push(wf_get(strip.base, i) + j * wf_get(strip.step, i));
+}.out;
+
+/// Empty placeholder [AffineRingLayout] for non-ring grid views.
+affine_ring_layout_empty() -> AffineRingLayout = AffineRingLayout(
+  depth: 1,
+  slab: 1,
+  sub_strides: [],
+  w_min: 0,
+);
+
+/// Chooses projected axis `a` (`n_a != 0`, maximal `N_a`) minimizing `S = prod_{b != a} N_b`.
+affine_ring_layout_new(spec: AffineWavefrontSpec) -> #ok(AffineRingLayout) | #err(WfError) {
+  d = spec.dims.len;
+  pick = loop i {
+    initial .axis = -1;
+    initial .best_ext = -1;
+    while i < d;
+    ext = wf_get(spec.dims, i);
+    if wf_get(spec.normal, i) != 0 && ext > best_ext {
+      axis' = i;
+      best_ext' = ext;
+    };
+  };
+  if pick.axis < 0 { #err(#invalidHyperplane(20)) } else {
+    st = loop k {
+      initial .subs = wf_zeros(d);
+      initial .slab = 1;
+      while k < d;
+      i = d - 1 - k;
+      if i != pick.axis {
+        subs' = wf_set(subs, i, slab);
+        slab' = slab * wf_get(spec.dims, i);
+      };
+    };
+    #ok(
+      AffineRingLayout(
+        depth: affine_spec_frontier_ring_width(spec),
+        slab: st.slab,
+        sub_strides: st.subs,
+        w_min: spec.w_min,
+      ),
+    )
+  }
+}
+
+/// Total ring cells `depth * slab`.
+affine_ring_layout_cells(layout: AffineRingLayout) -> int = layout.depth * layout.slab;
+
+/// Ring slot of in-domain [coords].
+affine_ring_layout_slot(layout: AffineRingLayout, spec: AffineWavefrontSpec, coords: [int]) -> int {
+  k = wf_mod(affine_spec_wave_in_domain(spec, coords) - layout.w_min, layout.depth);
+  sub = wf_vec_dot(coords, layout.sub_strides);
+  k * layout.slab + sub
+}
+
+/// Signed ring-slot distance between adjacent strip lanes.
+affine_ring_layout_lane_stride(layout: AffineRingLayout, step: [int]) -> int = wf_vec_dot(
+  step,
+  layout.sub_strides,
+);
+
+/// Returns the stored value at in-domain [coords], or `#none` when out of domain.
+affine_grid_view_get(view: AffineGridView, coords: [int]) -> #some(int) | #none
+  = match affine_spec_flat_index(view.spec, coords) {
+  #none -> #none,
+  #some(flat) -> {
+    slot = if view.is_ring then affine_ring_layout_slot(view.ring, view.spec, coords) else flat;
+    if slot < 0 || slot >= view.cells.len then #none else #some(wf_get(view.cells, slot))
+  },
+};
+
+/// Returns the stored value at row-major flat index [flat], or `#none` when out of range.
+affine_grid_view_get_flat(view: AffineGridView, flat: int) -> #some(int) | #none = if flat < 0
+  || flat >= view.spec.volume { #none } else if !view.is_ring {
+  if flat >= view.cells.len then #none else #some(wf_get(view.cells, flat))
+} else {
+  coords = wf_decode_with_strides(flat, view.spec.strides);
+  affine_grid_view_get(view, coords)
+};
+
+/// Inclusive `t`-range `(lo, hi)` with `0 <= t < len` and `0 <= p + t * v < dims`.
+affine_clip_line(p: [int], v: [int], dims: [int], len: int) -> #some((int, int)) | #none {
+  st = loop i {
+    initial .lo = 0;
+    initial .hi = len - 1;
+    initial .empty = false;
+    while i < dims.len && !empty;
+    pb = wf_get(p, i);
+    vb = wf_get(v, i);
+    top = wf_get(dims, i) - 1;
+    if vb > 0 {
+      lo' = max(lo, wf_ceil_div(-pb, vb));
+      hi' = min(hi, wf_floor_div(top - pb, vb));
+    } else if vb < 0 {
+      lo' = max(lo, wf_ceil_div(pb - top, -vb));
+      hi' = min(hi, wf_floor_div(pb, -vb));
+    } else if pb < 0 || pb > top { empty' = true; };
+  };
+  if st.empty || st.lo > st.hi then #none else #some((st.lo, st.hi))
+}
+
+/// Plans skew `U`, SIMD step `v`, tile extents `B`, tile waves, and dispatch mode.
+affine_tile_plan_build(
+  spec: AffineWavefrontSpec,
+  policy: AffineTilePolicy,
+) -> #ok(AffineTilePlan) | #err(WfError) = match plan_unimodular_skew(spec.normal, spec.deps) {
+  #err(e) -> #err(e),
+  #ok(skew) -> {
+    lanes = affine_simd_lanes(policy.simd);
+    match wavefront_simd_strip_plan_solve(spec.normal, spec.strides, lanes) {
+      #err(e) -> #err(e),
+      #ok(strip_opt) -> {
+        (has_strip, strip) = match strip_opt {
+          #some(sp) -> (true, sp),
+          #none -> (false, WavefrontSimdStripPlan(step: wf_zeros(spec.dims.len), linear_stride: 0, lanes: 1)),
+        };
+        w_res: #ok(int) | #err(WfError) = if policy.no_threads { #ok(1) } else {
+          resolve_wavefront_workers(policy.threads, 0, 1)
+        };
+        match w_res {
+          #err(e) -> #err(e),
+          #ok(workers) -> match affine_choose_tile_grid(spec, skew, policy, workers) {
+            #err(e) -> #err(e),
+            #ok(gm) -> {
+              (grid, mode) = gm;
+              match affine_tile_template_build(spec, skew, has_strip, strip.step, grid.extents) {
+                #err(e) -> #err(e),
+                #ok(template) -> #ok(
+                  AffineTilePlan(
+                    spec:,
+                    skew:,
+                    has_strip:,
+                    strip:,
+                    exec: policy.exec,
+                    grid:,
+                    template:,
+                    mode:,
+                    workers:,
+                  ),
+                ),
+              }
+            },
+          },
+        }
+      },
+    }
+  },
+};
+
+/// One-shot planner validating `(dims, normal, deps)` and building an [AffineTilePlan].
+plan_affine_wavefront(
+  dims: [int],
+  normal: [int],
+  deps: [[int]],
+  policy: AffineTilePolicy,
+) -> #ok(AffineTilePlan) | #err(WfError) = match affine_wavefront_spec_new(dims, normal, deps) {
+  #err(e) -> #err(e),
+  #ok(spec) -> affine_tile_plan_build(spec, policy),
+};
+
+/// Returns effective strip width (`1` in `#scalar` mode or when `d == 1`).
+affine_tile_plan_lanes(plan: AffineTilePlan) -> int = match plan.exec {
+  #scalar -> 1,
+  #simdStrip -> if plan.has_strip then plan.strip.lanes else 1,
+};
+
+/// Evaluates cells `p + t * step` for `t in [t_lo, t_hi]` in `W`-wide strips + scalar tails.
+affine_run_line(
+  plan: AffineTilePlan,
+  is_ring: bool,
+  ring: AffineRingLayout,
+  cells: [int],
+  fail: AffineFailState,
+  wave: int,
+  p: [int],
+  t_lo: int,
+  t_hi: int,
+  step: [int],
+  lane_stride: int,
+  slot_stride: int,
+  eval_cell: ([int], int, AffineGridView) -> WfCellOutcome,
+) -> ([int], AffineFailState) {
+  w_lanes = affine_tile_plan_lanes(plan);
+  d = plan.spec.dims.len;
+  st = loop {
+    initial .cs = cells;
+    initial .fl = fail;
+    initial .t = t_lo;
+    while t <= t_hi;
+    lanes = if w_lanes > 1 && t_hi - t + 1 >= w_lanes then w_lanes else 1;
+    b_res = loop i {
+      initial .base: [int] = [];
+      initial .flat = 0;
+      while i < d;
+      coord = wf_get(p, i) + t * wf_get(step, i);
+      base' = base.push(coord);
+      flat' = flat + coord * wf_get(plan.spec.strides, i);
+    };
+    slot0 = if is_ring then affine_ring_layout_slot(ring, plan.spec, b_res.base) else b_res.flat;
+    view = AffineGridView(cells: cs, spec: plan.spec, is_ring:, ring:);
+    batch = loop j {
+      initial .ncs = cs;
+      initial .nfl = fl;
+      while j < lanes;
+      c_j = loop i {
+        initial .out: [int] = [];
+        while i < d;
+        out' = out.push(wf_get(b_res.base, i) + j * wf_get(step, i));
+      }.out;
+      flat_j = b_res.flat + j * lane_stride;
+      match eval_cell(c_j, flat_j, view) {
+        #ok(v) -> { ncs' = wf_set(ncs, slot0 + j * slot_stride, v); },
+        #failAtom(a) -> { nfl' = affine_fail_state_record(nfl, wave, flat_j, a); },
+      };
+    };
+    cs' = batch.ncs;
+    fl' = batch.nfl;
+    t' = t + lanes;
+  };
+  (st.cs, st.fl)
+}
+
+/// Executes every template line of [tile_id] in ascending wave order.
+local wf_run_affine_tile(
+  plan: AffineTilePlan,
+  cells: [int],
+  fail: AffineFailState,
+  tile_id: int,
+  step: [int],
+  lane_stride: int,
+  eval_cell: ([int], int, AffineGridView) -> WfCellOutcome,
+) -> ([int], AffineFailState) {
+  d = plan.spec.dims.len;
+  t_coords = wf_decode_mixed(tile_id, plan.grid.counts);
+  p0 = loop r {
+    initial .out: [int] = [];
+    while r < d;
+    acc = loop c {
+      initial .s = 0;
+      while c < d;
+      q0 = wf_get(plan.grid.lo, c) + wf_get(t_coords, c) * wf_get(plan.grid.extents, c);
+      s' = s + wf_get(plan.skew.inv, r * d + c) * q0;
+    }.s;
+    out' = out.push(acc);
+  }.out;
+  w0 = wf_vec_dot(plan.spec.normal, p0);
+  empty_ring = affine_ring_layout_empty();
+  st = loop i {
+    initial .cs = cells;
+    initial .fl = fail;
+    initial .stopped = false;
+    while i < plan.template.w_rel.len && !stopped;
+    wave = w0 + wf_get(plan.template.w_rel, i);
+    if wave > fl.horizon { stopped' = true; } else {
+      t_start = affine_tile_template_start(plan.template, i);
+      p = loop c {
+        initial .out: [int] = [];
+        while c < d;
+        out' = out.push(wf_get(p0, c) + wf_get(t_start, c));
+      }.out;
+      len = wf_get(plan.template.lens, i);
+      match affine_clip_line(p, step, plan.spec.dims, len) {
+        #none -> { cs' = cs; fl' = fl; },
+        #some(rng) -> {
+          (lo, hi) = rng;
+          (ncs, nfl) = affine_run_line(
+            plan,
+            false,
+            empty_ring,
+            cs,
+            fl,
+            wave,
+            p,
+            lo,
+            hi,
+            step,
+            lane_stride,
+            lane_stride,
+            eval_cell,
+          );
+          cs' = ncs;
+          fl' = nfl;
+        },
+      };
+    };
+  };
+  (st.cs, st.fl)
+}
+
+/// Executes [plan] into a full row-major grid.
+affine_tile_plan_run(
+  plan: AffineTilePlan,
+  eval_cell: ([int], int, AffineGridView) -> WfCellOutcome,
+) -> #ok(AffineRunOutput) | #err(WfError) {
+  d = plan.spec.dims.len;
+  step = if plan.has_strip then plan.strip.step else wf_zeros(d);
+  lane_stride = if plan.has_strip then plan.strip.linear_stride else 0;
+  waves = affine_tile_grid_wave_count(plan.grid);
+  st = loop w {
+    initial .cs = wf_zeros(plan.spec.volume);
+    initial .fl = affine_fail_state_new();
+    while w < waves;
+    tids = affine_tile_grid_wave_tiles(plan.grid, w);
+    inner = loop k {
+      initial .ics = cs;
+      initial .ifl = fl;
+      while k < tids.len;
+      (ncs, nfl) = wf_run_affine_tile(plan, ics, ifl, wf_get(tids, k), step, lane_stride, eval_cell);
+      ics' = ncs;
+      ifl' = nfl;
+    };
+    cs' = inner.ics;
+    fl' = inner.ifl;
+  };
+  match affine_fail_state_into_result(st.fl, plan.spec.w_min) {
+    #err(e) -> #err(e),
+    #ok(_) -> #ok(
+      AffineRunOutput(
+        grid: st.cs,
+        used_parallel: false,
+        workers_used: 1,
+        tile_waves: waves,
+        tiles: plan.grid.tile_ids.len,
+      ),
+    ),
+  }
+}

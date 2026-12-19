@@ -1,0 +1,241 @@
+//! Threading / tiling / SIMD policy types, certified SIMD strip plans,
+//! and validated `AffineWavefrontSpec` for the affine wavefront engine.
+//!
+//! Mirrors: crates/zed-rt/src/wavefront_affine/policy.rs, crates/zed-rt/src/wavefront_affine/mod.rs
+
+import rt.wavefront_full.affine_skew.{
+  SimdStepVec,
+  linear_stride_of,
+  solve_simd_step,
+  verify_step_in_kernel,
+};
+import rt.wavefront_full.common.{
+  WF_AFFINE_MAX_TILE_CELLS,
+  WF_MIN_WORK_QUANTUM,
+  WfError,
+  wf_compute_volume_and_strides,
+  wf_div,
+  wf_flat_index,
+  wf_get,
+  wf_mod,
+  wf_vec_dot,
+};
+import rt.wavefront_full.hyperplane.{
+  hyperplane_schedule_checked_wave_bounds,
+  hyperplane_schedule_plan,
+};
+
+/// Target SIMD register shape selecting strip width `W = vector_bits / elem_bits`.
+struct AffineSimdTarget { vector_bits: int, elem_bits: int }
+
+/// Intra-tile cell evaluation mode.
+type AffineExecMode = #scalar | #simdStrip;
+
+/// Execution strategy selected by affine tile planning.
+type AffineDispatchMode = #serial | #parallelTiled;
+
+/// Threading, tiling, and SIMD policy for [affine_tile_plan_build].
+struct AffineTilePolicy {
+  threads: int,
+  no_threads: bool,
+  min_work_quantum: int,
+  max_tile_cells: int,
+  simd: AffineSimdTarget,
+  exec: AffineExecMode,
+}
+
+/// Certified intra-hyperplane SIMD strip plan (`n . v == 0`, width `W`).
+struct WavefrontSimdStripPlan { step: [int], linear_stride: int, lanes: int }
+
+/// Validated `d`-D integer-affine hyperplane wavefront shape `w(p) = n . p`.
+struct AffineWavefrontSpec {
+  dims: [int],
+  normal: [int],
+  deps: [[int]],
+  strides: [int],
+  volume: int,
+  min_step: int,
+  lag: int,
+  w_min: int,
+  w_max: int,
+}
+
+/// Scalar-only target (`W = 1`).
+affine_simd_scalar() -> AffineSimdTarget = AffineSimdTarget(vector_bits: 64, elem_bits: 64);
+
+/// 128-bit `i64x2` (`W = 2`).
+affine_simd_i64x2() -> AffineSimdTarget = AffineSimdTarget(vector_bits: 128, elem_bits: 64);
+
+/// 128-bit `i32x4` (`W = 4`).
+affine_simd_i32x4() -> AffineSimdTarget = AffineSimdTarget(vector_bits: 128, elem_bits: 32);
+
+/// 256-bit AVX2 `i64x4` (`W = 4`).
+affine_simd_avx2_i64x4() -> AffineSimdTarget = AffineSimdTarget(vector_bits: 256, elem_bits: 64);
+
+/// 256-bit AVX2 `i32x8` (`W = 8`).
+affine_simd_avx2_i32x8() -> AffineSimdTarget = AffineSimdTarget(vector_bits: 256, elem_bits: 32);
+
+/// Returns strip width `W in {1, 2, 4, 8}` (`1` for unsupported shapes).
+affine_simd_lanes(target: AffineSimdTarget) -> int = if target.elem_bits <= 0 { 1 } else {
+  q = wf_div(target.vector_bits, target.elem_bits);
+  if q == 2 || q == 4 || q == 8 then q else 1
+};
+
+/// Default SIMD-strip (`i32x4`) policy for [threads] workers (`0` = auto).
+affine_tile_policy_for_threads(threads: int) -> AffineTilePolicy = AffineTilePolicy(
+  threads:,
+  no_threads: false,
+  min_work_quantum: WF_MIN_WORK_QUANTUM,
+  max_tile_cells: WF_AFFINE_MAX_TILE_CELLS,
+  simd: affine_simd_i32x4(),
+  exec: #simdStrip,
+);
+
+/// Single-core `--no-threads` policy (serial SIMD wavefront).
+affine_tile_policy_single_core() -> AffineTilePolicy = AffineTilePolicy(
+  threads: 1,
+  no_threads: true,
+  min_work_quantum: WF_MIN_WORK_QUANTUM,
+  max_tile_cells: WF_AFFINE_MAX_TILE_CELLS,
+  simd: affine_simd_i32x4(),
+  exec: #simdStrip,
+);
+
+/// Returns [p] with evaluation mode [exec].
+affine_tile_policy_with_exec(p: AffineTilePolicy, exec: AffineExecMode) -> AffineTilePolicy
+  = AffineTilePolicy(
+  threads: p.threads,
+  no_threads: p.no_threads,
+  min_work_quantum: p.min_work_quantum,
+  max_tile_cells: p.max_tile_cells,
+  simd: p.simd,
+  exec:,
+);
+
+/// Returns [p] with SIMD target [simd].
+affine_tile_policy_with_simd(p: AffineTilePolicy, simd: AffineSimdTarget) -> AffineTilePolicy
+  = AffineTilePolicy(
+  threads: p.threads,
+  no_threads: p.no_threads,
+  min_work_quantum: p.min_work_quantum,
+  max_tile_cells: p.max_tile_cells,
+  simd:,
+  exec: p.exec,
+);
+
+/// Returns [p] with parallel work quantum [min_work_quantum].
+affine_tile_policy_with_quantum(p: AffineTilePolicy, min_work_quantum: int) -> AffineTilePolicy
+  = AffineTilePolicy(
+  threads: p.threads,
+  no_threads: p.no_threads,
+  min_work_quantum:,
+  max_tile_cells: p.max_tile_cells,
+  simd: p.simd,
+  exec: p.exec,
+);
+
+/// Validates a caller-chosen [step] (`n . step == 0`) and `lanes in {1, 2, 4, 8}`.
+wavefront_simd_strip_plan_new(
+  normal: [int],
+  strides: [int],
+  step: [int],
+  lanes: int,
+) -> #ok(WavefrontSimdStripPlan) | #err(WfError) = if lanes != 1
+  && lanes != 2
+  && lanes != 4
+  && lanes != 8 { #err(#invalidTileSize(lanes)) } else {
+  match verify_step_in_kernel(normal, step) {
+    #err(e) -> #err(e),
+    #ok(_) -> match linear_stride_of(step, strides) {
+      #err(e) -> #err(e),
+      #ok(ls) -> #ok(WavefrontSimdStripPlan(step:, linear_stride: ls, lanes:)),
+    },
+  }
+};
+
+/// Solves minimal-stride step `v in ker(n)` (`#none` when `d == 1`).
+wavefront_simd_strip_plan_solve(
+  normal: [int],
+  strides: [int],
+  lanes: int,
+) -> #ok(#some(WavefrontSimdStripPlan) | #none) | #err(WfError) = match solve_simd_step(
+  normal,
+  strides,
+) {
+  #err(e) -> #err(e),
+  #ok(opt) -> match opt {
+    #none -> #ok(#none),
+    #some(v) -> match wavefront_simd_strip_plan_new(normal, strides, v.step, lanes) {
+      #err(e) -> #err(e),
+      #ok(pl) -> #ok(#some(pl)),
+    },
+  },
+};
+
+/// Splits a contiguous line of [len] cells into `(full W-wide strips, scalar tail)`.
+wavefront_simd_strip_partition_line(plan: WavefrontSimdStripPlan, len: int) -> (int, int) = (
+  wf_div(len, plan.lanes),
+  wf_mod(len, plan.lanes),
+);
+
+/// Validates fail-closed and constructs an [AffineWavefrontSpec].
+affine_wavefront_spec_new(
+  dims: [int],
+  normal: [int],
+  deps: [[int]],
+) -> #ok(AffineWavefrontSpec) | #err(WfError) = match hyperplane_schedule_plan(normal, deps) {
+  #err(e) -> #err(e),
+  #ok(sched) -> if dims.len != normal.len { #err(#dimensionMismatch(normal.len, dims.len)) } else {
+    match hyperplane_schedule_checked_wave_bounds(sched, dims) {
+      #err(e) -> #err(e),
+      #ok(bounds) -> {
+        (w_min, w_max) = bounds;
+        lag = loop i {
+          initial .lg = 0;
+          while i < deps.len;
+          dep: [int] = deps[i] else #outOfBounds -> [];
+          lg' = max(lg, wf_vec_dot(normal, dep));
+        }.lg;
+        (volume, strides) = wf_compute_volume_and_strides(dims);
+        #ok(
+          AffineWavefrontSpec(
+            dims:,
+            normal:,
+            deps:,
+            strides:,
+            volume:,
+            min_step: sched.min_wave_step,
+            lag:,
+            w_min:,
+            w_max:,
+          ),
+        )
+      },
+    }
+  },
+};
+
+/// Certified live frontier ring width `L + 1` waves.
+affine_spec_frontier_ring_width(spec: AffineWavefrontSpec) -> int = spec.lag + 1;
+
+/// Exact inclusive wave bounds `(w_min, w_max)`.
+affine_spec_wave_bounds(spec: AffineWavefrontSpec) -> (int, int) = (spec.w_min, spec.w_max);
+
+/// Row-major flat index of in-domain [coords], or `#none` otherwise.
+affine_spec_flat_index(spec: AffineWavefrontSpec, coords: [int]) -> #some(int) | #none {
+  idx = wf_flat_index(coords, spec.dims, spec.strides);
+  if idx < 0 then #none else #some(idx)
+}
+
+/// `w(p) = n . p` for coordinates already proven in-domain.
+affine_spec_wave_in_domain(spec: AffineWavefrontSpec, coords: [int]) -> int = wf_vec_dot(
+  spec.normal,
+  coords,
+);
+
+/// Returns `w(p) = n . p` for in-domain [coords], or `#none` otherwise.
+affine_spec_wave_of(spec: AffineWavefrontSpec, coords: [int]) -> #some(int) | #none
+  = match affine_spec_flat_index(spec, coords) {
+  #none -> #none,
+  #some(_) -> #some(affine_spec_wave_in_domain(spec, coords)),
+};

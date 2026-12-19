@@ -1,0 +1,298 @@
+//! `R x C` anti-diagonal tiled 2D wavefront executor (`O(m + n)` active frontier)
+//! and Levenshtein edit-distance kernels (tiled + `O(min(m, n))` serial fast path).
+//!
+//! Mirrors: crates/zed-rt/src/wavefront_tile/exec.rs, crates/zed-rt/src/wavefront_tile/edit.rs
+
+import rt.wavefront_full.common.{WfError, wf_get, wf_set, wf_zeros};
+import rt.wavefront_full.tile_layout.{
+  TileBounds,
+  TileGridLayout,
+  TileSpec,
+  TiledWavefrontResult,
+  tile_grid_layout_diag_tile_row_range,
+  tile_grid_layout_plan,
+  tile_grid_layout_should_parallelize,
+};
+
+/// Return payload from a tile kernel: updated bottom row (`len == w + 1`) and right column (`len == h`).
+struct TileEvalOut { row_buf: [int], right_out: [int] }
+
+/// Result of a single tile evaluation: `#ok(TileEvalOut)` or `#err((cell_idx, atom_id))`.
+type TileEvalRes = #ok(TileEvalOut) | #err((int, int));
+
+/// Extracts `row_buf[0..=w]` and `left_in[0..h]` from active-frontier buffers for tile `(ti, tj)`.
+local wf_load_tile_inputs(
+  r0: int,
+  c0: int,
+  w: int,
+  h: int,
+  tj: int,
+  left_col: [int],
+  hb: [int],
+  vb: [int],
+  corners: [int],
+) -> ([int], [int]) {
+  corner_v = if tj == 0 then wf_get(left_col, r0) else wf_get(corners, tj);
+  rb = loop j {
+    initial .out: [int] = [corner_v];
+    while j < w;
+    out' = out.push(wf_get(hb, c0 + 1 + j));
+  }.out;
+  li = loop i {
+    initial .out: [int] = [];
+    while i < h;
+    out' = out.push(wf_get(vb, r0 + 1 + i));
+  }.out;
+  (rb, li)
+}
+
+/// Copies `src[src_off..src_off+len]` into `dst[dst_off..dst_off+len]` in place (`RC == 1`).
+local wf_blit(dst: [int], dst_off: int, src: [int], src_off: int, len: int) -> [int] = loop i {
+  initial .out = dst;
+  while i < len;
+  out' = wf_set(out, dst_off + i, wf_get(src, src_off + i));
+}.out;
+
+/// Commits one completed anti-diagonal `diag` from staging buffers into `(hb, vb, corners)`.
+local wf_commit_antidiag(
+  lay: TileGridLayout,
+  diag: int,
+  hb: [int],
+  vb: [int],
+  corners: [int],
+  diag_h: [int],
+  diag_v: [int],
+) -> ([int], [int], [int]) {
+  (ti_lo, ti_hi) = tile_grid_layout_diag_tile_row_range(lay, diag);
+  st = loop k {
+    initial .h_cur = hb;
+    initial .v_cur = vb;
+    initial .c_cur = corners;
+    while ti_lo + k <= ti_hi;
+    ti = ti_lo + k;
+    tj = diag - ti;
+    r0 = ti * lay.tile_r;
+    r1 = min(r0 + lay.tile_r, lay.m);
+    c0 = tj * lay.tile_c;
+    c1 = min(c0 + lay.tile_c, lay.n);
+    if tj + 1 < lay.tj_count {
+      c_cur' = wf_set(c_cur, tj + 1, wf_get(h_cur, c1));
+    };
+    h_cur' = wf_blit(h_cur, c0 + 1, diag_h, c0, c1 - c0);
+    v_cur' = wf_blit(v_cur, r0 + 1, diag_v, r0, r1 - r0);
+  };
+  (st.h_cur, st.v_cur, st.c_cur)
+}
+
+/// Executes an `m x n` 2D `(1, 1)` hyperplane wavefront DP via `R x C` anti-diagonal active frontier.
+wavefront_tiled_2d_run(
+  m: int,
+  n: int,
+  tile: TileSpec,
+  workers: int,
+  top_row: [int],
+  left_col: [int],
+  eval_tile: (TileBounds, [int], [int]) -> TileEvalRes,
+) -> #ok(TiledWavefrontResult) | #err(WfError) = match tile_grid_layout_plan(m, n, tile) {
+  #err(e) -> #err(e),
+  #ok(lay) -> if top_row.len != n + 1 || left_col.len != m + 1 {
+    #err(#invalidGridDims(m + 1, n + 1))
+  } else if m == 0 {
+    #ok(
+      TiledWavefrontResult(
+        corner: wf_get(top_row, n),
+        last_row: top_row,
+        last_col: [wf_get(top_row, n)],
+        used_parallel: false,
+        workers_used: 1,
+        diagonals_executed: 0,
+      ),
+    )
+  } else if n == 0 {
+    #ok(
+      TiledWavefrontResult(
+        corner: wf_get(left_col, m),
+        last_row: [wf_get(left_col, m)],
+        last_col: left_col,
+        used_parallel: false,
+        workers_used: 1,
+        diagonals_executed: 0,
+      ),
+    )
+  } else {
+    used_par = tile_grid_layout_should_parallelize(lay, workers);
+    st = loop diag {
+      initial .hb = top_row;
+      initial .vb = left_col;
+      initial .diag_h = wf_zeros(n);
+      initial .diag_v = wf_zeros(m);
+      initial .corners = wf_zeros(lay.tj_count);
+      initial .failed = false;
+      initial .fail_wave = 0;
+      initial .fail_cell = 0;
+      initial .fail_atom = 0;
+      while diag < lay.diagonals && !failed;
+      (ti_lo, ti_hi) = tile_grid_layout_diag_tile_row_range(lay, diag);
+      inner = loop k {
+        initial .dh = diag_h;
+        initial .dv = diag_v;
+        initial .f_has = false;
+        initial .f_cell = 0;
+        initial .f_atom = 0;
+        while ti_lo + k <= ti_hi && !f_has;
+        ti = ti_lo + k;
+        tj = diag - ti;
+        r0 = ti * lay.tile_r;
+        r1 = min(r0 + lay.tile_r, m);
+        c0 = tj * lay.tile_c;
+        c1 = min(c0 + lay.tile_c, n);
+        w = c1 - c0;
+        h = r1 - r0;
+        (rb, li) = wf_load_tile_inputs(r0, c0, w, h, tj, left_col, hb, vb, corners);
+        b = TileBounds(r0:, r1:, c0:, c1:, ti:, tj:);
+        match eval_tile(b, rb, li) {
+          #err(pair) -> {
+            (fc, fa) = pair;
+            f_has' = true;
+            f_cell' = fc;
+            f_atom' = fa;
+          },
+          #ok(out) -> {
+            dh' = wf_blit(dh, c0, out.row_buf, 1, w);
+            dv' = wf_blit(dv, r0, out.right_out, 0, h);
+          },
+        };
+      };
+      if inner.f_has {
+        failed' = true;
+        fail_wave' = diag;
+        fail_cell' = inner.f_cell;
+        fail_atom' = inner.f_atom;
+      } else {
+        (nh, nv, nc) = wf_commit_antidiag(lay, diag, hb, vb, corners, inner.dh, inner.dv);
+        hb' = nh;
+        vb' = nv;
+        corners' = nc;
+        diag_h' = inner.dh;
+        diag_v' = inner.dv;
+      };
+    };
+    if st.failed { #err(#failureAtom(st.fail_wave, st.fail_cell, st.fail_atom)) } else {
+      last_row = wf_set(st.hb, 0, wf_get(left_col, m));
+      last_col = wf_set(st.vb, 0, wf_get(top_row, n));
+      #ok(
+        TiledWavefrontResult(
+          corner: wf_get(last_row, n),
+          last_row:,
+          last_col:,
+          used_parallel: used_par,
+          workers_used: if used_par then workers else 1,
+          diagonals_executed: if used_par then lay.diagonals else 0,
+        ),
+      )
+    }
+  },
+};
+
+/// Sweeps one Levenshtein DP row over `b[c0..c0+w]`, returning `(updated_row_buf, right_val)`.
+sweep_edit_row(ai: int, b: [int], c0: int, w: int, row_buf: [int], left_init: int) -> ([int], int) {
+  d0 = wf_get(row_buf, 0);
+  rb0 = wf_set(row_buf, 0, left_init);
+  st = loop j {
+    initial .rb = rb0;
+    initial .diag = d0;
+    initial .left = left_init;
+    while j < w;
+    up = wf_get(rb, j + 1);
+    cost = if ai != wf_get(b, c0 + j) then 1 else 0;
+    v = min(min(diag + cost, up + 1), left + 1);
+    rb' = wf_set(rb, j + 1, v);
+    diag' = up;
+    left' = v;
+  };
+  (st.rb, st.left)
+}
+
+/// Evaluates one Levenshtein edit-distance tile over `bounds`.
+run_edit_distance_tile(
+  a: [int],
+  b: [int],
+  bounds: TileBounds,
+  row_buf: [int],
+  left_in: [int],
+) -> TileEvalOut {
+  w = bounds.c1 - bounds.c0;
+  h = bounds.r1 - bounds.r0;
+  st = loop i {
+    initial .rb = row_buf;
+    initial .ro = wf_zeros(h);
+    while i < h;
+    ai = wf_get(a, bounds.r0 + i);
+    (nrb, right_v) = sweep_edit_row(ai, b, bounds.c0, w, rb, wf_get(left_in, i));
+    rb' = nrb;
+    ro' = wf_set(ro, i, right_v);
+  };
+  TileEvalOut(row_buf: st.rb, right_out: st.ro)
+}
+
+/// Exact serial `O(min(m, n))`-memory Levenshtein edit distance.
+edit_distance_serial_omin(a: [int], b: [int]) -> int = if a.len == 0 { b.len } else if b.len == 0 {
+  a.len
+} else {
+  (long_s, short_s) = if a.len >= b.len then (a, b) else (b, a);
+  n = short_s.len;
+  row0 = loop j {
+    initial .out: [int] = [];
+    while j <= n;
+    out' = out.push(j);
+  }.out;
+  final_row = loop i {
+    initial .rb = row0;
+    while i < long_s.len;
+    (nrb, _rv) = sweep_edit_row(wf_get(long_s, i), short_s, 0, n, rb, i + 1);
+    rb' = nrb;
+  }.rb;
+  wf_get(final_row, n)
+};
+
+/// Computes exact Levenshtein edit distance via tiled anti-diagonal wavefronts + both boundaries.
+edit_distance_tiled_boundaries(
+  a: [int],
+  b: [int],
+  tile: TileSpec,
+  workers: int,
+) -> #ok(TiledWavefrontResult) | #err(WfError) {
+  top_row = loop j {
+    initial .out: [int] = [];
+    while j <= b.len;
+    out' = out.push(j);
+  }.out;
+  left_col = loop i {
+    initial .out: [int] = [];
+    while i <= a.len;
+    out' = out.push(i);
+  }.out;
+  wavefront_tiled_2d_run(
+    a.len,
+    b.len,
+    tile,
+    workers,
+    top_row,
+    left_col,
+    (bounds: TileBounds, rb: [int], li: [int]) -> #ok(run_edit_distance_tile(a, b, bounds, rb, li)),
+  )
+}
+
+/// Computes exact Levenshtein edit distance via tiled wavefronts (serial `O(min)` below quantum).
+edit_distance_tiled(a: [int], b: [int], tile: TileSpec, workers: int) -> #ok(int) | #err(WfError)
+  = match tile_grid_layout_plan(a.len, b.len, tile) {
+  #err(e) -> #err(e),
+  #ok(lay) -> if !tile_grid_layout_should_parallelize(lay, workers) {
+    #ok(edit_distance_serial_omin(a, b))
+  } else {
+    match edit_distance_tiled_boundaries(a, b, tile, workers) {
+      #err(e) -> #err(e),
+      #ok(res) -> #ok(res.corner),
+    }
+  },
+};

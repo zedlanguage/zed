@@ -1,0 +1,269 @@
+//! Generalized `d`-dimensional hyperplane wavefront scheduler (`design/03-04 §4.2`).
+//!
+//! Mirrors: crates/zed-rt/src/wavefront/hyperplane.rs
+
+import rt.wavefront_full.common.{
+  WfCellOutcome,
+  WfError,
+  WfFail,
+  wf_compute_volume_and_strides,
+  wf_decode_with_strides,
+  wf_fail_none,
+  wf_fail_some,
+  wf_flat_index,
+  wf_get,
+  wf_merge_first_fail,
+  wf_set,
+  wf_slice,
+  wf_zeros,
+};
+import rt.wavefront_full.core.{SkewSchedule2D, skew_schedule_2d_validate};
+import rt.wavefront_full.hyperplane_sort.{OccupiedWaves, WaveSlice, wf_build_occupied_waves};
+
+/// Validated `d`-dimensional hyperplane wavefront schedule `w(p) = n . p`.
+struct HyperplaneSchedule { normal: [int], min_wave_step: int }
+
+/// Reusable scratch workspace for [hyperplane_plan_execute_with_workspace].
+struct HyperplaneWorkspace { wave_vals: [int] }
+
+/// Precomputed `O(volume)` occupied-only hyperplane schedule for a `d`-D lattice box.
+struct HyperplanePlan {
+  dims: [int],
+  strides: [int],
+  normal: [int],
+  min_wave_step: int,
+  volume: int,
+  max_wave_len: int,
+  waves: [WaveSlice],
+  order: [int],
+}
+
+/// Output of executing a [HyperplanePlan] over a grid and workspace.
+struct HyperplaneExecOut { grid: [int], workspace: HyperplaneWorkspace }
+
+/// Computes exact dot product `normal . dep`, failing closed on dimension mismatch.
+checked_hyperplane_dot(normal: [int], dep: [int]) -> #ok(int) | #err(WfError) = if normal.len
+  != dep.len { #err(#dimensionMismatch(normal.len, dep.len)) } else {
+  acc = loop i {
+    initial .s = 0;
+    while i < normal.len;
+    s' = s + wf_get(normal, i) * wf_get(dep, i);
+  }.s;
+  #ok(acc)
+};
+
+/// Validates [normal] against [deps] fail-closed (`n . d_k >= 1`).
+hyperplane_schedule_plan(normal: [int], deps: [[int]]) -> #ok(HyperplaneSchedule)
+  | #err(WfError) = if normal.len == 0 { #err(#invalidHyperplane(1)) } else if deps.len == 0 {
+  #err(#emptyDependenceSet)
+} else {
+  st = loop i {
+    initial .min_step = 9223372036854775807;
+    initial .has_err = false;
+    initial .err: WfError = #emptyDependenceSet;
+    while i < deps.len && !has_err;
+    dep: [int] = deps[i] else #outOfBounds -> [];
+    match checked_hyperplane_dot(normal, dep) {
+      #err(e) -> {
+        has_err' = true;
+        err' = e;
+      },
+      #ok(dot) -> if dot <= 0 {
+        has_err' = true;
+        err' = #nonPositiveHyperplaneStep(i, dot);
+      } else { min_step' = min(min_step, dot); },
+    };
+  };
+  if st.has_err { #err(st.err) } else {
+    #ok(HyperplaneSchedule(normal:, min_wave_step: st.min_step))
+  }
+};
+
+/// Convenience alias for [hyperplane_schedule_plan].
+plan_wavefront_hyperplane(normal: [int], deps: [[int]]) -> #ok(HyperplaneSchedule) | #err(WfError)
+  = hyperplane_schedule_plan(normal, deps);
+
+/// Lifts a validated [SkewSchedule2D] into a general [HyperplaneSchedule].
+skew_schedule_2d_to_hyperplane(s: SkewSchedule2D) -> #ok(HyperplaneSchedule) | #err(WfError)
+  = match skew_schedule_2d_validate(s) {
+  #err(e) -> #err(e),
+  #ok(_) -> #ok(HyperplaneSchedule(normal: [s.a, s.b], min_wave_step: s.min_wave_step)),
+};
+
+/// Evaluates checked hyperplane wave index `w(coords) = n . coords`.
+hyperplane_schedule_checked_wave_of(sched: HyperplaneSchedule, coords: [int]) -> #ok(int)
+  | #err(WfError) = checked_hyperplane_dot(sched.normal, coords);
+
+/// Computes exact `(w_min, w_max)` over bounded lattice box [dims].
+hyperplane_schedule_checked_wave_bounds(
+  sched: HyperplaneSchedule,
+  dims: [int],
+) -> #ok((int, int)) | #err(WfError) = if dims.len != sched.normal.len {
+  #err(#dimensionMismatch(sched.normal.len, dims.len))
+} else {
+  st = loop i {
+    initial .w_min = 0;
+    initial .w_max = 0;
+    initial .bad = false;
+    while i < dims.len && !bad;
+    len = wf_get(dims, i);
+    if len <= 0 { bad' = true; } else {
+      prod = wf_get(sched.normal, i) * (len - 1);
+      if prod >= 0 { w_max' = w_max + prod; } else { w_min' = w_min + prod; };
+    };
+  };
+  if st.bad { #err(#invalidHyperplane(2)) } else { #ok((st.w_min, st.w_max)) }
+};
+
+/// Allocates a workspace capable of executing slices up to [max_wave_len].
+hyperplane_workspace_new(max_wave_len: int) -> HyperplaneWorkspace = HyperplaneWorkspace(
+  wave_vals: wf_zeros(max_wave_len),
+);
+
+/// Allocates a workspace sized to `plan.max_wave_len`.
+hyperplane_workspace_for_plan(plan: HyperplanePlan) -> HyperplaneWorkspace
+  = hyperplane_workspace_new(plan.max_wave_len);
+
+/// Builds an occupied-only `O(volume)` [HyperplanePlan] for [dims] under [sched].
+hyperplane_plan_build(dims: [int], sched: HyperplaneSchedule) -> #ok(HyperplanePlan)
+  | #err(WfError) = match hyperplane_schedule_checked_wave_bounds(sched, dims) {
+  #err(e) -> #err(e),
+  #ok(bounds) -> {
+    (w_min, w_max) = bounds;
+    (volume, strides) = wf_compute_volume_and_strides(dims);
+    w_span = w_max - w_min;
+    occ = wf_build_occupied_waves(dims, sched.normal, volume, w_min, w_span);
+    max_wl = loop i {
+      initial .m = 0;
+      while i < occ.waves.len;
+      ws = occ.waves[i] else #outOfBounds -> WaveSlice(wave: 0, start: 0, end: 0);
+      m' = max(m, ws.end - ws.start);
+    }.m;
+    #ok(
+      HyperplanePlan(
+        dims:,
+        strides:,
+        normal: sched.normal,
+        min_wave_step: sched.min_wave_step,
+        volume:,
+        max_wave_len: max_wl,
+        waves: occ.waves,
+        order: occ.order,
+      ),
+    )
+  },
+};
+
+/// Returns `(wave_value, flat_cell_indices)` for occupied hyperplane [wave_idx].
+hyperplane_plan_wave_slice(plan: HyperplanePlan, wave_idx: int) -> #some((int, [int])) | #none
+  = if wave_idx < 0 || wave_idx >= plan.waves.len { #none } else {
+  ws = plan.waves[wave_idx] else #outOfBounds -> WaveSlice(wave: 0, start: 0, end: 0);
+  #some((ws.wave, wf_slice(plan.order, ws.start, ws.end)))
+};
+
+/// Computes flat row-major index of [coords], or `#none` if out of bounds.
+hyperplane_plan_flat_index(plan: HyperplanePlan, coords: [int]) -> #some(int) | #none {
+  idx = wf_flat_index(coords, plan.dims, plan.strides);
+  if idx < 0 then #none else #some(idx)
+}
+
+/// Decodes [flat_idx] into `d`-D coordinates, failing closed if out of bounds.
+hyperplane_plan_decode_coords(plan: HyperplanePlan, flat_idx: int) -> #ok([int]) | #err(WfError)
+  = if flat_idx < 0 || flat_idx >= plan.volume { #err(#invalidHyperplane(3)) } else {
+  #ok(wf_decode_with_strides(flat_idx, plan.strides))
+};
+
+/// Evaluates one occupied slice into `wave_vals` and returns `(wave_vals, first_fail)`.
+local wf_eval_hyperplane_slice(
+  order: [int],
+  start: int,
+  cnt: int,
+  grid: [int],
+  wave_vals: [int],
+  eval_cell: (int, [int]) -> WfCellOutcome,
+) -> ([int], WfFail) {
+  st = loop pos {
+    initial .vals = wave_vals;
+    initial .fail = wf_fail_none();
+    while pos < cnt;
+    flat_idx = wf_get(order, start + pos);
+    match eval_cell(flat_idx, grid) {
+      #ok(v) -> { vals' = wf_set(vals, pos, v); },
+      #failAtom(a) -> { fail' = wf_merge_first_fail(fail, wf_fail_some(pos, a)); },
+    };
+  };
+  (st.vals, st.fail)
+}
+
+/// Executes every occupied hyperplane in ascending `w = n . p` order over [grid].
+hyperplane_plan_execute_with_workspace(
+  plan: HyperplanePlan,
+  grid: [int],
+  ws: HyperplaneWorkspace,
+  eval_cell: (int, [int]) -> WfCellOutcome,
+) -> #ok(HyperplaneExecOut) | #err(WfError) = if grid.len != plan.volume {
+  #err(#invalidHyperplane(4))
+} else {
+  init_vals = if ws.wave_vals.len < plan.max_wave_len { wf_zeros(plan.max_wave_len) } else {
+    ws.wave_vals
+  };
+  st = loop wi {
+    initial .g = grid;
+    initial .vals = init_vals;
+    initial .failed = false;
+    initial .fail_wave = 0;
+    initial .fail_cell = 0;
+    initial .fail_atom = 0;
+    while wi < plan.waves.len && !failed;
+    sl = plan.waves[wi] else #outOfBounds -> WaveSlice(wave: 0, start: 0, end: 0);
+    cnt = sl.end - sl.start;
+    (next_vals, fl) = wf_eval_hyperplane_slice(plan.order, sl.start, cnt, g, vals, eval_cell);
+    vals' = next_vals;
+    if fl.has_fail {
+      failed' = true;
+      fail_wave' = wi;
+      fail_cell' = wf_get(plan.order, sl.start + fl.cell_idx);
+      fail_atom' = fl.atom_id;
+    } else {
+      g' = loop pos {
+        initial .gg = g;
+        while pos < cnt;
+        flat_idx = wf_get(plan.order, sl.start + pos);
+        gg' = wf_set(gg, flat_idx, wf_get(next_vals, pos));
+      }.gg;
+    };
+  };
+  if st.failed { #err(#failureAtom(st.fail_wave, st.fail_cell, st.fail_atom)) } else {
+    #ok(HyperplaneExecOut(grid: st.g, workspace: HyperplaneWorkspace(wave_vals: st.vals)))
+  }
+};
+
+/// Executes every occupied hyperplane passing decoded `d`-D coordinates to [eval_cell].
+hyperplane_plan_execute_coords_with_workspace(
+  plan: HyperplanePlan,
+  grid: [int],
+  ws: HyperplaneWorkspace,
+  eval_cell: ([int], int, [int]) -> WfCellOutcome,
+) -> #ok(HyperplaneExecOut) | #err(WfError) = hyperplane_plan_execute_with_workspace(
+  plan,
+  grid,
+  ws,
+  (flat_idx: int, g: [int]) -> eval_cell(wf_decode_with_strides(flat_idx, plan.strides), flat_idx, g),
+);
+
+/// One-shot convenience driver building a [HyperplanePlan] and executing every wave.
+wavefront_hyperplane_step(
+  dims: [int],
+  sched: HyperplaneSchedule,
+  grid: [int],
+  eval_cell: ([int], int, [int]) -> WfCellOutcome,
+) -> #ok([int]) | #err(WfError) = match hyperplane_plan_build(dims, sched) {
+  #err(e) -> #err(e),
+  #ok(plan) -> {
+    ws = hyperplane_workspace_for_plan(plan);
+    match hyperplane_plan_execute_coords_with_workspace(plan, grid, ws, eval_cell) {
+      #err(e) -> #err(e),
+      #ok(res) -> #ok(res.grid),
+    }
+  },
+};

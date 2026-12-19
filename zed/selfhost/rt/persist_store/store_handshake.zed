@@ -1,0 +1,204 @@
+//! `O(|pinned| + |live|)` startup catalog bidirectional-subtyping handshake.
+//!
+//! Mirrors: crates/zed-rt/src/store_handshake.rs
+
+import rt.persist_store.store_schema.{
+  StoreAccessMode,
+  StoreColumn,
+  StoreError,
+  StoreSchema,
+  compute_schema_fingerprint,
+  store_col_type_is_subtype_of,
+  store_column_is_required_for_write,
+  store_column_new,
+  store_schema_get_col,
+};
+import rt.persist_store.util.{ps_str_cmp};
+import rt.port_types.{CommitStrength};
+
+/// Verified outcome of [verify_catalog_handshake].
+struct CatalogHandshakeReport {
+  schema_name: Utf8String,
+  pinned_fingerprint: int,
+  live_fingerprint: int,
+  checked_read_columns: int,
+  checked_required_write_columns: int,
+}
+
+/// Numeric commit durability rank (`#raw < #idempotent < #transactional`).
+local commit_strength_rank(c: CommitStrength) -> int = match c {
+  #raw -> 0,
+  #idempotent -> 1,
+  #transactional -> 2,
+};
+
+/// Returns `true` iff two string arrays are elementwise equal.
+local str_vec_eq(a: [Utf8String], b: [Utf8String]) -> bool = if a.len != b.len { false } else {
+  loop i {
+    initial .ok = true;
+    while i < a.len && ok;
+    if (a[i] else #outOfBounds -> "") != (b[i] else #outOfBounds -> "") {
+      ok' = false;
+    };
+  }.ok
+};
+
+/// Checks `StoreRow <: ProgramRow` read compatibility on one matched column pair.
+local check_read_compat(pcol: StoreColumn, lcol: StoreColumn) -> #ok
+  | StoreError = if !store_col_type_is_subtype_of(lcol.col_type, pcol.col_type) {
+  #contractMismatch("read type mismatch: live is not a subtype of program")
+} else if lcol.nullable && !pcol.nullable {
+  #contractMismatch("nullability mismatch: live is NULLABLE but program requires NOT NULL")
+} else if pcol.unique && !lcol.unique {
+  #contractMismatch("unique constraint missing: program requires UNIQUE but live is non-unique")
+} else { #ok };
+
+/// Checks `ProgramRow <: StoreRequiredCols` write compatibility on one matched column pair.
+local check_write_compat(pcol: StoreColumn, lcol: StoreColumn) -> #ok
+  | StoreError = if !store_col_type_is_subtype_of(pcol.col_type, lcol.col_type) {
+  #contractMismatch("write type mismatch: program is not a subtype of live")
+} else if store_column_is_required_for_write(lcol) && !store_column_is_required_for_write(pcol) {
+  #contractMismatch("write requirement mismatch: live is NOT NULL without default")
+} else if pcol.nullable && !lcol.nullable {
+  #contractMismatch("write nullability mismatch: program allows NULL but live is NOT NULL")
+} else if pcol.unique && !lcol.unique {
+  #contractMismatch("write unique constraint missing on live catalog")
+} else if lcol.unique && !pcol.unique {
+  #contractMismatch("write unique constraint mismatch: live enforces UNIQUE but program omits it")
+} else { #ok };
+
+/// Builds the `used_columns` lookup map and verifies every named column exists in [pinned].
+local build_used_map(pinned: StoreSchema, used_columns: [Utf8String]) -> (Utf8String ->? bool) | StoreError {
+  empty_m: Utf8String ->? bool = Map();
+  st = loop i {
+    initial .m = empty_m;
+    initial .err: StoreError | #none = #none;
+    while i < used_columns.len && err == #none;
+    cname = used_columns[i] else #outOfBounds -> "";
+    match store_schema_get_col(pinned, cname) {
+      #none -> {
+        err' = #contractMismatch("used column missing from pinned program schema");
+      },
+      _ -> {
+        m' = m.set(cname, true);
+      },
+    };
+  };
+  match st.err { #none -> st.m, e -> e }
+}
+
+/// Single linear two-pointer sorted merge over [pinned] and [live] columns (`O(|pinned| + |live|)`).
+local merge_check_columns(
+  pinned: StoreSchema,
+  live: StoreSchema,
+  mode: StoreAccessMode,
+  use_filter: bool,
+  used_map: Utf8String ->? bool,
+) -> (int, int) | StoreError {
+  pcols = pinned.columns;
+  lcols = live.columns;
+  st = loop {
+    initial .pi = 0;
+    initial .li = 0;
+    initial .checked_read = 0;
+    initial .checked_req_write = 0;
+    initial .err: StoreError | #none = #none;
+    while (pi < pcols.len || li < lcols.len) && err == #none;
+    ord = if pi < pcols.len && li < lcols.len {
+      p0 = pcols[pi] else #outOfBounds -> store_column_new("", #colBool);
+      l0 = lcols[li] else #outOfBounds -> store_column_new("", #colBool);
+      ps_str_cmp(p0.name, l0.name)
+    } else if pi < pcols.len { -1 } else { 1 };
+    if ord == 0 {
+      pcol = pcols[pi] else #outOfBounds -> store_column_new("", #colBool);
+      lcol = lcols[li] else #outOfBounds -> store_column_new("", #colBool);
+      in_used = if !use_filter { true } else { used_map.get(pcol.name) else #notFound -> false };
+      r_ok = if in_used { check_read_compat(pcol, lcol) } else { #ok };
+      match r_ok {
+        #ok -> {
+          if in_used {
+            checked_read' = checked_read + 1;
+          };
+          if mode == #readWrite {
+            match check_write_compat(pcol, lcol) {
+              #ok -> if store_column_is_required_for_write(lcol) {
+                checked_req_write' = checked_req_write + 1;
+              },
+              e -> {
+                err' = e;
+              },
+            };
+          };
+          pi' = pi + 1;
+          li' = li + 1;
+        },
+        e -> {
+          err' = e;
+        },
+      };
+    } else if ord < 0 {
+      pcol = pcols[pi] else #outOfBounds -> store_column_new("", #colBool);
+      in_used = if !use_filter { true } else { used_map.get(pcol.name) else #notFound -> false };
+      if mode == #readWrite || in_used {
+        err' = #contractMismatch("program column missing from live catalog");
+      } else {
+        pi' = pi + 1;
+      };
+    } else {
+      lcol = lcols[li] else #outOfBounds -> store_column_new("", #colBool);
+      if mode == #readWrite && store_column_is_required_for_write(lcol) {
+        err' = #contractMismatch("live required NOT NULL column missing from program schema");
+      } else {
+        li' = li + 1;
+      };
+    };
+  };
+  match st.err { #none -> (st.checked_read, st.checked_req_write), e -> e }
+}
+
+/// Performs the `O(|pinned| + |live|)` startup catalog bidirectional-subtyping handshake.
+verify_catalog_handshake(
+  pinned_program: StoreSchema,
+  live_catalog: StoreSchema,
+  mode: StoreAccessMode,
+  used_columns: [Utf8String] | #none,
+) -> CatalogHandshakeReport | StoreError = if pinned_program.kind != live_catalog.kind {
+  #contractMismatch("store kind mismatch")
+} else if commit_strength_rank(live_catalog.commit_strength)
+  < commit_strength_rank(pinned_program.commit_strength) {
+  #contractMismatch("commit strength downgrade")
+} else if !str_vec_eq(pinned_program.primary_key_cols, live_catalog.primary_key_cols) {
+  #contractMismatch("primary key mismatch")
+} else {
+  empty_m: Utf8String ->? bool = Map();
+  um_res: (bool, Utf8String ->? bool) | StoreError = match used_columns {
+    #none -> (false, empty_m),
+    cols -> match build_used_map(pinned_program, cols) {
+      #contractMismatch(d) -> #contractMismatch(d),
+      #collision(k, d) -> #collision(k, d),
+      #notFound(k) -> #notFound(k),
+      #invalidSchema(d) -> #invalidSchema(d),
+      #invalidRow(d) -> #invalidRow(d),
+      #txnAlreadyConsumed(id) -> #txnAlreadyConsumed(id),
+      #generationOverflow -> #generationOverflow,
+      #resourceRegistry(d) -> #resourceRegistry(d),
+      m -> (true, m),
+    },
+  };
+  match um_res {
+    (use_f, umap) -> match merge_check_columns(pinned_program, live_catalog, mode, use_f, umap) {
+      (cr, cw) -> {
+        pfp = compute_schema_fingerprint(pinned_program.kind, pinned_program.columns, use_f, umap);
+        CatalogHandshakeReport(
+          schema_name: pinned_program.name,
+          pinned_fingerprint: pfp,
+          live_fingerprint: live_catalog.fingerprint,
+          checked_read_columns: cr,
+          checked_required_write_columns: cw,
+        )
+      },
+      e -> e,
+    },
+    e -> e,
+  }
+};

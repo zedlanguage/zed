@@ -1,0 +1,142 @@
+//! Wavefront skewing, dependence-vector validation, and three-region
+//! boundary-unswitched tiling (`design/05-03 §6.4(2)`).
+//!
+//! Mirrors: crates/zed-rt/src/wavefront.rs
+
+import rt.wavefront_full.common.{WfError, WfRange, wf_ceil_div_pos, wf_get};
+
+/// 1D temporal stencil dependence `(t, i) <- (t - dt, i + dx)`.
+struct StencilDep1D { dt: int, dx: int }
+
+/// Validated halo & temporal lookback summary for a 1D stencil.
+struct StencilHalo1D { max_lookback: int, left_halo: int, right_halo: int }
+
+/// 2D DP dependence `(i, j) <- (i - di, j - dj)`.
+struct DpDep2D { di: int, dj: int }
+
+/// Validated 2D hyperplane skewing schedule `w(i, j) = a * i + b * j`.
+struct SkewSchedule2D { a: int, b: int, min_wave_step: int, tile_rows: int, tile_cols: int }
+
+/// Three disjoint intervals partitioning `0..len` for boundary-unswitched tiling.
+struct UnswitchedRegions1D {
+  left: WfRange,
+  middle: WfRange,
+  right: WfRange,
+  len: int,
+  left_halo: int,
+  right_halo: int,
+}
+
+/// 2D separable boundary-unswitched region partition over `(rows, cols)`.
+struct UnswitchedRegions2D { rows: UnswitchedRegions1D, cols: UnswitchedRegions1D }
+
+/// Evaluates the hyperplane wave index `w(row, col) = a * row + b * col`.
+skew_schedule_2d_wave_of(s: SkewSchedule2D, row: int, col: int) -> int = s.a * row + s.b * col;
+
+/// Returns total hyperplanes `a * (rows - 1) + b * (cols - 1) + 1`, or `0` on empty/invalid inputs.
+skew_schedule_2d_total_waves(s: SkewSchedule2D, rows: int, cols: int) -> int = if rows <= 0
+  || cols <= 0
+  || s.a < 1
+  || s.b < 1 { 0 } else { s.a * (rows - 1) + s.b * (cols - 1) + 1 };
+
+/// Validates all public [SkewSchedule2D] invariants fail-closed.
+skew_schedule_2d_validate(s: SkewSchedule2D) -> #ok(int) | #err(WfError) = if s.tile_rows <= 0
+  || s.tile_cols <= 0 { #err(#invalidTileSize(0)) } else if s.a < 1
+  || s.b < 1
+  || s.min_wave_step < 1 { #err(#invalidSchedule(s.a, s.b, s.min_wave_step)) } else { #ok(1) };
+
+/// Validates [s] and computes exact hyperplane count for `rows x cols`.
+skew_schedule_2d_checked_total_waves(s: SkewSchedule2D, rows: int, cols: int) -> #ok(int)
+  | #err(WfError) = match skew_schedule_2d_validate(s) {
+  #err(e) -> #err(e),
+  #ok(_) -> if rows < 0 || cols < 0 { #err(#invalidGridDims(rows, cols)) } else if rows == 0
+    || cols == 0 { #ok(0) } else { #ok(s.a * (rows - 1) + s.b * (cols - 1) + 1) },
+};
+
+/// Validates 1D temporal stencil dependence vectors fail-closed (`dt >= 1` required).
+validate_stencil_deps_1d(deps: [StencilDep1D]) -> #ok(StencilHalo1D) | #err(WfError) = if deps.len
+  == 0 { #err(#emptyDependenceSet) } else {
+  st = loop i {
+    initial .max_lb = 0;
+    initial .left_h = 0;
+    initial .right_h = 0;
+    initial .bad = false;
+    initial .bad_dt = 0;
+    initial .bad_dx = 0;
+    while i < deps.len && !bad;
+    dep = deps[i] else #outOfBounds -> StencilDep1D(dt: 0, dx: 0);
+    if dep.dt <= 0 {
+      bad' = true;
+      bad_dt' = dep.dt;
+      bad_dx' = dep.dx;
+    } else {
+      max_lb' = max(max_lb, dep.dt);
+      if dep.dx < 0 { left_h' = max(left_h, -dep.dx); } else { right_h' = max(right_h, dep.dx); };
+    };
+  };
+  if st.bad { #err(#nonPositiveTimeDependence(st.bad_dt, st.bad_dx)) } else {
+    #ok(StencilHalo1D(max_lookback: st.max_lb, left_halo: st.left_h, right_halo: st.right_h))
+  }
+};
+
+/// Validates 2D DP dependence vectors and computes minimal positive skew `w(i, j) = a*i + j`.
+plan_wavefront_skew_2d(deps: [DpDep2D], tile_rows: int, tile_cols: int) -> #ok(SkewSchedule2D)
+  | #err(WfError) = if deps.len == 0 { #err(#emptyDependenceSet) } else if tile_rows <= 0
+  || tile_cols <= 0 { #err(#invalidTileSize(0)) } else {
+  st = loop i {
+    initial .a = 1;
+    initial .bad = false;
+    initial .bad_di = 0;
+    initial .bad_dj = 0;
+    while i < deps.len && !bad;
+    dep = deps[i] else #outOfBounds -> DpDep2D(di: 0, dj: 0);
+    if dep.di < 0 || (dep.di == 0 && dep.dj <= 0) {
+      bad' = true;
+      bad_di' = dep.di;
+      bad_dj' = dep.dj;
+    } else if dep.di > 0 && dep.dj < 1 {
+      min_a = wf_ceil_div_pos(1 - dep.dj, dep.di);
+      a' = max(a, min_a);
+    };
+  };
+  if st.bad { #err(#illegalDpDependence(st.bad_di, st.bad_dj)) } else {
+    min_step = loop i {
+      initial .ms = 9223372036854775807;
+      while i < deps.len;
+      dep = deps[i] else #outOfBounds -> DpDep2D(di: 1, dj: 0);
+      step = st.a * dep.di + dep.dj;
+      ms' = min(ms, step);
+    }.ms;
+    #ok(SkewSchedule2D(a: st.a, b: 1, min_wave_step: min_step, tile_rows:, tile_cols:))
+  }
+};
+
+/// Splits `0..len` into three disjoint intervals `(left, middle, right)` for boundary unswitching.
+tile_middle_unswitch_boundaries(len: int, left_halo: int, right_halo: int) -> UnswitchedRegions1D {
+  safe_len = max(0, len);
+  lh = max(0, left_halo);
+  rh = max(0, right_halo);
+  left_end = min(lh, safe_len);
+  right_start = max(max(0, safe_len - rh), left_end);
+  UnswitchedRegions1D(
+    left: WfRange(start: 0, end: left_end),
+    middle: WfRange(start: left_end, end: right_start),
+    right: WfRange(start: right_start, end: safe_len),
+    len: safe_len,
+    left_halo: lh,
+    right_halo: rh,
+  )
+}
+
+/// Splits a 2D `rows x cols` grid into separable row and column unswitched intervals.
+tile_middle_unswitch_boundaries_2d(
+  rows: int,
+  cols: int,
+  top_halo: int,
+  bottom_halo: int,
+  left_halo: int,
+  right_halo: int,
+) -> UnswitchedRegions2D = UnswitchedRegions2D(
+  rows: tile_middle_unswitch_boundaries(rows, top_halo, bottom_halo),
+  cols: tile_middle_unswitch_boundaries(cols, left_halo, right_halo),
+);

@@ -1,0 +1,385 @@
+//! Exact unimodular integer skewing `U in GL_d(Z)` with verified integer inverse
+//! `U^-1`, and intra-hyperplane SIMD step solver `v in ker(n) ∩ Z^d`.
+//!
+//! Mirrors: crates/zed-rt/src/wavefront_affine/skew.rs
+
+import rt.wavefront_full.common.{
+  WfError,
+  wf_abs,
+  wf_ceil_div_pos,
+  wf_div,
+  wf_floor_div,
+  wf_gcd,
+  wf_get,
+  wf_mod,
+  wf_set,
+  wf_zeros,
+};
+
+/// Exact unimodular skew pair `(U, U^-1)` stored row-major as `d x d` integer matrices.
+struct UnimodularSkew { dim: int, u: [int], inv: [int] }
+
+/// Certified intra-hyperplane SIMD step `v in ker(n)` with exact row-major linear stride.
+struct SimdStepVec { step: [int], linear_stride: int }
+
+/// Returns the identity skew `U = U^-1 = I_d`.
+unimodular_skew_identity(dim: int) -> UnimodularSkew {
+  m = loop i {
+    initial .out: [int] = [];
+    while i < dim * dim;
+    out' = out.push(if wf_mod(i, dim + 1) == 0 then 1 else 0);
+  }.out;
+  UnimodularSkew(dim:, u: m, inv: m)
+}
+
+/// Returns `true` iff `a * b == I_d` exactly.
+local wf_mat_is_identity_prod(a: [int], b: [int], d: int) -> bool = loop i {
+  initial .ok = true;
+  while i < d * d && ok;
+  r = wf_div(i, d);
+  c = i - r * d;
+  acc = loop k {
+    initial .s = 0;
+    while k < d;
+    s' = s + wf_get(a, r * d + k) * wf_get(b, k * d + c);
+  }.s;
+  want = if r == c then 1 else 0;
+  if acc != want { ok' = false; };
+}.ok;
+
+/// Re-verifies `U * U^-1 == I_d` and `U^-1 * U == I_d` exactly.
+unimodular_skew_verify(skew: UnimodularSkew) -> #ok(int) | #err(WfError) = if skew.dim <= 0 {
+  #err(#dimensionMismatch(1, 0))
+} else if wf_mat_is_identity_prod(skew.u, skew.inv, skew.dim)
+  && wf_mat_is_identity_prod(skew.inv, skew.u, skew.dim) { #ok(1) } else {
+  #err(#invalidHyperplane(10))
+};
+
+/// Validates a caller-supplied `(dim, u, inv)` pair fail-closed.
+unimodular_skew_from_parts(dim: int, u: [int], inv: [int]) -> #ok(UnimodularSkew) | #err(WfError) {
+  cells = dim * dim;
+  if dim <= 0 || u.len != cells || inv.len != cells {
+    #err(#dimensionMismatch(cells, min(u.len, inv.len)))
+  } else {
+    skew = UnimodularSkew(dim:, u:, inv:);
+    match unimodular_skew_verify(skew) {
+      #err(e) -> #err(e),
+      #ok(_) -> #ok(skew),
+    }
+  }
+}
+
+/// Returns `true` iff `U == I_d`.
+unimodular_skew_is_identity(skew: UnimodularSkew) -> bool = loop i {
+  initial .ok = true;
+  while i < skew.dim * skew.dim && ok;
+  want = if wf_mod(i, skew.dim + 1) == 0 then 1 else 0;
+  if wf_get(skew.u, i) != want { ok' = false; };
+}.ok;
+
+/// Computes `M * x` for `d x d` matrix [m] and length-`d` vector [x].
+local wf_mat_mul_vec(m: [int], d: int, x: [int]) -> #ok([int]) | #err(WfError) = if x.len != d {
+  #err(#dimensionMismatch(d, x.len))
+} else {
+  out = loop r {
+    initial .res: [int] = [];
+    while r < d;
+    acc = loop c {
+      initial .s = 0;
+      while c < d;
+      s' = s + wf_get(m, r * d + c) * wf_get(x, c);
+    }.s;
+    res' = res.push(acc);
+  }.res;
+  #ok(out)
+};
+
+/// Computes `U * x` fail-closed on dimension mismatch.
+unimodular_skew_apply(skew: UnimodularSkew, x: [int]) -> #ok([int]) | #err(WfError)
+  = wf_mat_mul_vec(skew.u, skew.dim, x);
+
+/// Computes `U^-1 * x` fail-closed on dimension mismatch.
+unimodular_skew_apply_inverse(skew: UnimodularSkew, x: [int]) -> #ok([int]) | #err(WfError)
+  = wf_mat_mul_vec(skew.inv, skew.dim, x);
+
+/// Applies `row_r(U) += f * row_s(U)` and mirrors `col_s(U^-1) -= f * col_r(U^-1)`.
+unimodular_skew_add_row_multiple(skew: UnimodularSkew, r: int, s: int, f: int) -> UnimodularSkew {
+  d = skew.dim;
+  nu = loop c {
+    initial .arr = skew.u;
+    while c < d;
+    idx = r * d + c;
+    arr' = wf_set(arr, idx, wf_get(arr, idx) + wf_get(arr, s * d + c) * f);
+  }.arr;
+  ninv = loop row {
+    initial .arr = skew.inv;
+    while row < d;
+    idx = row * d + s;
+    arr' = wf_set(arr, idx, wf_get(arr, idx) - wf_get(arr, row * d + r) * f);
+  }.arr;
+  UnimodularSkew(dim: d, u: nu, inv: ninv)
+}
+
+/// Swaps rows `r, s` of `U` and columns `r, s` of `U^-1`.
+unimodular_skew_swap_rows(skew: UnimodularSkew, r: int, s: int) -> UnimodularSkew {
+  d = skew.dim;
+  nu = loop c {
+    initial .arr = skew.u;
+    while c < d;
+    a = wf_get(arr, r * d + c);
+    b = wf_get(arr, s * d + c);
+    arr' = wf_set(wf_set(arr, r * d + c, b), s * d + c, a);
+  }.arr;
+  ninv = loop c {
+    initial .arr = skew.inv;
+    while c < d;
+    a = wf_get(arr, c * d + r);
+    b = wf_get(arr, c * d + s);
+    arr' = wf_set(wf_set(arr, c * d + r, b), c * d + s, a);
+  }.arr;
+  UnimodularSkew(dim: d, u: nu, inv: ninv)
+}
+
+/// Negates row `r` of `U` and column `r` of `U^-1`.
+unimodular_skew_negate_row(skew: UnimodularSkew, r: int) -> UnimodularSkew {
+  d = skew.dim;
+  nu = loop c {
+    initial .arr = skew.u;
+    while c < d;
+    idx = r * d + c;
+    arr' = wf_set(arr, idx, -wf_get(arr, idx));
+  }.arr;
+  ninv = loop c {
+    initial .arr = skew.inv;
+    while c < d;
+    idx = c * d + r;
+    arr' = wf_set(arr, idx, -wf_get(arr, idx));
+  }.arr;
+  UnimodularSkew(dim: d, u: nu, inv: ninv)
+}
+
+/// Returns `true` iff every component of every dependence vector is `>= 0`.
+deps_nonnegative(deps: [[int]]) -> bool = loop i {
+  initial .ok = true;
+  while i < deps.len && ok;
+  dep: [int] = deps[i] else #outOfBounds -> [];
+  row_ok = loop j {
+    initial .rok = true;
+    while j < dep.len && rok;
+    if wf_get(dep, j) < 0 { rok' = false; };
+  }.rok;
+  if !row_ok { ok' = false; };
+}.ok;
+
+/// Computes `U * d_k` for every dependence vector `d_k`.
+local wf_transform_deps(skew: UnimodularSkew, deps: [[int]]) -> [[int]] = loop i {
+  initial .out: [[int]] = [];
+  while i < deps.len;
+  dep: [int] = deps[i] else #outOfBounds -> [];
+  y = match unimodular_skew_apply(skew, dep) { #ok(v) -> v, #err(_) -> [] };
+  out' = out.push(y);
+}.out;
+
+/// Smallest `f >= 0` with `y[r] + f * y[s] >= 0` across all transformed dependences.
+local wf_min_shear_factor(tdeps: [[int]], r: int, s: int) -> int = loop i {
+  initial .f = 0;
+  while i < tdeps.len;
+  row: [int] = tdeps[i] else #outOfBounds -> [];
+  cur = wf_get(row, r);
+  piv = wf_get(row, s);
+  if cur < 0 && piv > 0 { f' = max(f, wf_ceil_div_pos(-cur, piv)); };
+}.f;
+
+/// Greedy lower-unitriangular shear `row_r += f_{r,s} * row_s` (`s < r`).
+local wf_greedy_shear(dim: int, deps: [[int]]) -> #some(UnimodularSkew) | #none {
+  st = loop r {
+    initial .sk = unimodular_skew_identity(dim);
+    initial .ok = true;
+    while r < dim && ok;
+    sk1 = loop s {
+      initial .cur = sk;
+      while s < r;
+      t = wf_transform_deps(cur, deps);
+      f = wf_min_shear_factor(t, r, s);
+      cur' = if f > 0 then unimodular_skew_add_row_multiple(cur, r, s, f) else cur;
+    }.cur;
+    t2 = wf_transform_deps(sk1, deps);
+    has_neg = loop k {
+      initial .neg = false;
+      while k < t2.len && !neg;
+      row: [int] = t2[k] else #outOfBounds -> [];
+      if wf_get(row, r) < 0 { neg' = true; };
+    }.neg;
+    sk' = sk1;
+    if has_neg { ok' = false; };
+  };
+  if st.ok then #some(st.sk) else #none
+}
+
+/// Finds `(nonzero_count, pivot_idx)` of minimal `|y[i]|` among non-zero entries of [y].
+local wf_find_min_nonzero(y: [int]) -> (int, int) {
+  st = loop i {
+    initial .cnt = 0;
+    initial .piv = -1;
+    initial .best = 9223372036854775807;
+    while i < y.len;
+    v = wf_get(y, i);
+    if v != 0 {
+      av = wf_abs(v);
+      cnt' = cnt + 1;
+      if av < best {
+        best' = av;
+        piv' = i;
+      };
+    };
+  };
+  (st.cnt, st.piv)
+}
+
+/// Completes primitive normal `n / gcd(n)` to unimodular `U` via extended-Euclid reduction.
+local wf_normal_row_skew(normal: [int], deps: [[int]]) -> #ok(UnimodularSkew) | #err(WfError) {
+  d = normal.len;
+  st = loop {
+    initial .sk = unimodular_skew_identity(d);
+    initial .y = normal;
+    initial .done = false;
+    initial .zero_err = false;
+    while !done && !zero_err;
+    (cnt, piv) = wf_find_min_nonzero(y);
+    if cnt == 0 { zero_err' = true; } else if cnt == 1 {
+      sk1 = if piv != 0 then unimodular_skew_swap_rows(sk, 0, piv) else sk;
+      y0 = wf_get(y, piv);
+      sk2 = if y0 < 0 then unimodular_skew_negate_row(sk1, 0) else sk1;
+      sk' = sk2;
+      done' = true;
+    } else {
+      piv_v = wf_get(y, piv);
+      red = loop a {
+        initial .rsk = sk;
+        initial .ry = y;
+        while a < d;
+        ya = wf_get(ry, a);
+        if a != piv && ya != 0 {
+          q = wf_floor_div(ya, piv_v);
+          ry' = wf_set(ry, a, ya - q * piv_v);
+          rsk' = unimodular_skew_add_row_multiple(rsk, piv, a, q);
+        };
+      };
+      sk' = red.rsk;
+      y' = red.ry;
+    };
+  };
+  if st.zero_err { #err(#invalidHyperplane(11)) } else {
+    final_sk = loop r {
+      initial .cur = st.sk;
+      while r < d;
+      if r > 0 {
+        t = wf_transform_deps(cur, deps);
+        f = wf_min_shear_factor(t, r, 0);
+        cur' = if f > 0 then unimodular_skew_add_row_multiple(cur, r, 0, f) else cur;
+      };
+    }.cur;
+    #ok(final_sk)
+  }
+}
+
+/// Constructs verified unimodular skew `U` making every skewed dependence `U d_k >= 0`.
+plan_unimodular_skew(normal: [int], deps: [[int]]) -> #ok(UnimodularSkew) | #err(WfError) {
+  d = normal.len;
+  cand: #ok(UnimodularSkew) | #err(WfError) = if deps_nonnegative(deps) {
+    #ok(unimodular_skew_identity(d))
+  } else {
+    match wf_greedy_shear(d, deps) {
+      #some(s) -> #ok(s),
+      #none -> wf_normal_row_skew(normal, deps),
+    }
+  };
+  match cand {
+    #err(e) -> #err(e),
+    #ok(skew) -> match unimodular_skew_verify(skew) {
+      #err(e) -> #err(e),
+      #ok(_) -> {
+        t = wf_transform_deps(skew, deps);
+        if deps_nonnegative(t) then #ok(skew) else #err(#invalidHyperplane(12))
+      },
+    },
+  }
+}
+
+/// Verifies `n . v == 0` and `v != 0`, failing closed on mismatch or violation.
+verify_step_in_kernel(normal: [int], step: [int]) -> #ok(int) | #err(WfError) = if normal.len
+  != step.len { #err(#dimensionMismatch(normal.len, step.len)) } else {
+  st = loop i {
+    initial .dot = 0;
+    initial .all_zero = true;
+    while i < normal.len;
+    v = wf_get(step, i);
+    dot' = dot + wf_get(normal, i) * v;
+    if v != 0 { all_zero' = false; };
+  };
+  if st.dot != 0 || st.all_zero { #err(#invalidHyperplane(13)) } else { #ok(1) }
+};
+
+/// Computes exact signed linear stride `sum_r step[r] * strides[r]`.
+linear_stride_of(step: [int], strides: [int]) -> #ok(int) | #err(WfError) = if step.len
+  != strides.len { #err(#dimensionMismatch(strides.len, step.len)) } else {
+  acc = loop i {
+    initial .s = 0;
+    while i < step.len;
+    s' = s + wf_get(step, i) * wf_get(strides, i);
+  }.s;
+  #ok(acc)
+};
+
+/// Pairwise kernel generator `(n_s e_r - n_r e_s) / gcd(n_r, n_s)` with `v_r > 0`.
+local wf_pair_step(normal: [int], r: int, s: int) -> [int] {
+  nr = wf_get(normal, r);
+  ns = wf_get(normal, s);
+  g = wf_gcd(nr, ns);
+  vr0 = wf_div(ns, g);
+  vs0 = -wf_div(nr, g);
+  (vr, vs) = if vr0 < 0 then (-vr0, -vs0) else (vr0, vs0);
+  wf_set(wf_set(wf_zeros(normal.len), r, vr), s, vs)
+}
+
+/// Solves for the primitive SIMD step `v in ker(n)` minimizing `|linear_stride|` (`#none` for `d == 1`).
+solve_simd_step(normal: [int], strides: [int]) -> #ok(#some(SimdStepVec) | #none) | #err(WfError) {
+  d = normal.len;
+  if strides.len != d { #err(#dimensionMismatch(d, strides.len)) } else {
+    cands0 = loop r {
+      initial .out: [[int]] = [];
+      while r < d;
+      if wf_get(normal, r) == 0 { out' = out.push(wf_set(wf_zeros(d), r, 1)); };
+    }.out;
+    cands = loop r {
+      initial .out = cands0;
+      while r < d;
+      nr = wf_get(normal, r);
+      out' = if nr == 0 { out } else {
+        loop s {
+          initial .inn = out;
+          while s < d;
+          if s > r && wf_get(normal, s) != 0 {
+            inn' = inn.push(wf_pair_step(normal, r, s));
+          };
+        }.inn
+      };
+    }.out;
+    best = loop i {
+      initial .has_b = false;
+      initial .b_step: [int] = [];
+      initial .b_stride = 0;
+      while i < cands.len;
+      cand: [int] = cands[i] else #outOfBounds -> [];
+      ls = match linear_stride_of(cand, strides) { #ok(v) -> v, #err(_) -> 0 };
+      if !has_b || wf_abs(ls) < wf_abs(b_stride) {
+        has_b' = true;
+        b_step' = cand;
+        b_stride' = ls;
+      };
+    };
+    if best.has_b { #ok(#some(SimdStepVec(step: best.b_step, linear_stride: best.b_stride))) } else {
+      #ok(#none)
+    }
+  }
+}

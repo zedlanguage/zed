@@ -1,0 +1,235 @@
+//! Shared constants, error atoms, and core integer/slice utilities for the
+//! pure-Zed `wavefront_full` runtime mirror.
+//!
+//! Mirrors: crates/zed-rt/src/wavefront.rs (common types and arithmetic helpers)
+
+/// Internal crossover below which an independent wave runs sequentially.
+WF_PAR_CELL_THRESHOLD = 64;
+
+/// Default tile row height `R` (`256`).
+WF_DEFAULT_TILE_ROWS = 256;
+
+/// Default tile column width `C` (`256`).
+WF_DEFAULT_TILE_COLS = 256;
+
+/// Minimum grid cell count (`65536`) required for parallel tiled dispatch.
+WF_MIN_WORK_QUANTUM = 65536;
+
+/// Default maximum automatic worker count (`16`).
+WF_DEFAULT_MAX_WORKERS = 16;
+
+/// Maximum supported heartbeat worker count (`256`).
+WF_MAX_HEARTBEAT_WORKERS = 256;
+
+/// Maximum cells per `d`-D affine tile box (`65536`).
+WF_AFFINE_MAX_TILE_CELLS = 65536;
+
+/// Maximum SIMD lanes per affine wavefront strip (`8`).
+WF_AFFINE_MAX_SIMD_LANES = 8;
+
+/// Smallest tile side considered while shrinking tiles to expose parallelism.
+WF_AFFINE_MIN_TILE_SIDE = 2;
+
+/// Hard cap on skewed tile-grid size (`1 << 24`).
+WF_AFFINE_MAX_TILES = 16777216;
+
+/// Minimum cells on one affine ring wave before parallel line splitting.
+WF_RING_PAR_CELLS = 4096;
+
+/// Maximum lines per sequential leaf of parallel ring bisection.
+WF_RING_LEAF_LINES = 8;
+
+/// Sentinel representing no failure wave horizon.
+WF_NO_HORIZON = 9223372036854775807;
+
+/// Outcome of computing one independent cell inside a wave.
+type WfCellOutcome = #ok(int) | #failAtom(int);
+
+/// Unified fail-closed error union mirroring `WavefrontError`.
+type WfError = #emptyDependenceSet
+  | #nonPositiveTimeDependence(int, int)
+  | #illegalDpDependence(int, int)
+  | #invalidTileSize(int)
+  | #invalidSchedule(int, int, int)
+  | #invalidGridDims(int, int)
+  | #insufficientLookback(int, int)
+  | #failureAtom(int, int, int)
+  | #invalidHyperplane(int)
+  | #dimensionMismatch(int, int)
+  | #nonPositiveHyperplaneStep(int, int)
+  | #hyperplaneOverflow
+  | #ringError(int)
+  | #patchError(int);
+
+/// Half-open index interval `[start, end)`.
+struct WfRange { start: int, end: int }
+
+/// Lexicographically smallest failure accumulator `(has_fail, cell_idx, atom_id)`.
+struct WfFail { has_fail: bool, cell_idx: int, atom_id: int }
+
+/// Returns an empty [WfFail] with no recorded failure.
+wf_fail_none() -> WfFail = WfFail(has_fail: false, cell_idx: 0, atom_id: 0);
+
+/// Returns a [WfFail] recording `(cell_idx, atom_id)`.
+wf_fail_some(cell_idx: int, atom_id: int) -> WfFail = WfFail(has_fail: true, cell_idx:, atom_id:);
+
+/// Associative monoid merge keeping the smaller `cell_idx` failure.
+wf_merge_first_fail(a: WfFail, b: WfFail) -> WfFail = if !a.has_fail { b } else if !b.has_fail {
+  a
+} else if a.cell_idx <= b.cell_idx { a } else { b };
+
+/// Reads `xs[i]`, or `0` when [i] is out of bounds.
+wf_get(xs: [int], i: int) -> int = xs[i] else #outOfBounds -> 0;
+
+/// Updates `xs[i] = v` in place when uniquely owned (`RC == 1`).
+wf_set(xs: [int], i: int, v: int) -> [int] = if i >= 0 && i < xs.len {
+  xs.set(i, v) else #outOfBounds -> []
+} else { xs };
+
+/// Allocates a zero-filled `[int]` of length [n] (`[]` when `n <= 0`).
+wf_zeros(n: int) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < n;
+  out' = out.push(0);
+}.out;
+
+/// Allocates a `[int]` of length [n] filled with [val].
+wf_fill(n: int, val: int) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < n;
+  out' = out.push(val);
+}.out;
+
+/// Safe integer division `a div b` (`0` when `b == 0`).
+wf_div(a: int, b: int) -> int = a div b else #divByZero -> 0;
+
+/// Safe integer modulo `a mod b` (`0` when `b == 0`).
+wf_mod(a: int, b: int) -> int = a mod b else #divByZero -> 0;
+
+/// Absolute value of [x].
+wf_abs(x: int) -> int = if x < 0 then -x else x;
+
+/// Exact Euclidean floor division `floor(a / b)` for `b > 0`.
+wf_floor_div(a: int, b: int) -> int {
+  q = wf_div(a, b);
+  r = a - q * b;
+  if r < 0 then q - 1 else q
+}
+
+/// Exact Euclidean ceiling division `ceil(a / b)` for `b > 0`.
+wf_ceil_div(a: int, b: int) -> int = -wf_floor_div(-a, b);
+
+/// Ceiling division `ceil(a / b)` for `a >= 0, b > 0`.
+wf_ceil_div_pos(a: int, b: int) -> int = if a <= 0 then 0 else wf_div(a + b - 1, b);
+
+/// Euclidean GCD of non-negative integers [x] and [y].
+wf_gcd(x: int, y: int) -> int = loop {
+  initial .a = wf_abs(x);
+  initial .b = wf_abs(y);
+  while b != 0;
+  a' = b;
+  b' = wf_mod(a, b);
+}.a;
+
+/// Modular inverse of [a] modulo `m >= 2` (assumes `gcd(a, m) == 1`).
+wf_mod_inv(a: int, m: int) -> int {
+  st = loop {
+    initial .t = 0;
+    initial .new_t = 1;
+    initial .r = m;
+    initial .new_r = wf_mod(a, m);
+    while new_r != 0;
+    q = wf_div(r, new_r);
+    t' = new_t;
+    new_t' = t - q * new_t;
+    r' = new_r;
+    new_r' = r - q * new_r;
+  };
+  if st.t < 0 then st.t + m else st.t
+}
+
+/// Exact dot product `sum_k a[k] * b[k]` over `0..<min(a.len, b.len)`.
+wf_vec_dot(a: [int], b: [int]) -> int {
+  n = min(a.len, b.len);
+  loop i {
+    initial .acc = 0;
+    while i < n;
+    acc' = acc + wf_get(a, i) * wf_get(b, i);
+  }.acc
+}
+
+/// Sum of all entries in [xs].
+wf_vec_sum(xs: [int]) -> int = loop i {
+  initial .acc = 0;
+  while i < xs.len;
+  acc' = acc + wf_get(xs, i);
+}.acc;
+
+/// Product of all entries in [xs] (`1` when empty).
+wf_vec_prod(xs: [int]) -> int = loop i {
+  initial .acc = 1;
+  while i < xs.len;
+  acc' = acc * wf_get(xs, i);
+}.acc;
+
+/// Computes `(volume, strides)` in row-major order for non-negative [dims].
+wf_compute_volume_and_strides(dims: [int]) -> (int, [int]) {
+  d = dims.len;
+  st = loop k {
+    initial .strides = wf_fill(d, 1);
+    initial .acc = 1;
+    while k < d;
+    axis = d - 1 - k;
+    strides' = wf_set(strides, axis, acc);
+    acc' = acc * wf_get(dims, axis);
+  };
+  (st.acc, st.strides)
+}
+
+/// Decodes flat row-major index [flat_idx] using precomputed [strides].
+wf_decode_with_strides(flat_idx: int, strides: [int]) -> [int] = loop i {
+  initial .rem = flat_idx;
+  initial .out: [int] = [];
+  while i < strides.len;
+  s = wf_get(strides, i);
+  q = wf_div(rem, s);
+  rem' = rem - q * s;
+  out' = out.push(q);
+}.out;
+
+/// Decodes mixed-radix [id] (last axis fastest) over [radix].
+wf_decode_mixed(id: int, radix: [int]) -> [int] {
+  d = radix.len;
+  loop k {
+    initial .rem = id;
+    initial .out = wf_zeros(d);
+    while k < d;
+    axis = d - 1 - k;
+    r = wf_get(radix, axis);
+    q = wf_div(rem, r);
+    out' = wf_set(out, axis, rem - q * r);
+    rem' = q;
+  }.out
+}
+
+/// Computes flat row-major index of [coords] in box [dims] with [strides], or `-1` if invalid.
+wf_flat_index(coords: [int], dims: [int], strides: [int]) -> int = if coords.len != dims.len {
+  -1
+} else {
+  st = loop i {
+    initial .acc = 0;
+    initial .bad = false;
+    while i < dims.len && !bad;
+    c = wf_get(coords, i);
+    dim = wf_get(dims, i);
+    if c < 0 || c >= dim { bad' = true; } else { acc' = acc + c * wf_get(strides, i); };
+  };
+  if st.bad then -1 else st.acc
+};
+
+/// Slices `xs[lo..hi]` into a fresh `[int]`.
+wf_slice(xs: [int], lo: int, hi: int) -> [int] = loop i {
+  initial .out: [int] = [];
+  while lo + i < hi;
+  out' = out.push(wf_get(xs, lo + i));
+}.out;

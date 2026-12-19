@@ -1,0 +1,180 @@
+//! Bounded free-list transaction slot table for [Store].
+//!
+//! Mirrors: crates/zed-rt/src/store/slots.rs
+
+import rt.persist_store.store_schema.{StoreError};
+import rt.persist_store.store_snap.{SnapshotRoot};
+
+/// Lifecycle state of one transaction allocated by a store.
+type TxnLifecycleState = #txnActive | #txnCommitted | #txnRolledBack | #txnAborted;
+
+/// Audit record reported when an open transaction was never consumed.
+struct UnconsumedTxnViolation { txn_id: int, resource_id: int, else_msg: Utf8String }
+
+/// Internal transaction slot stored inside [TxnSlotTable].
+struct TxnSlot {
+  txn_id: int,
+  state: TxnLifecycleState,
+  resource_id: int,
+  has_resource: bool,
+  snapshot_root: SnapshotRoot,
+}
+
+/// Bounded free-list transaction slot table.
+struct TxnSlotTable {
+  slots: [TxnSlot],
+  free_slots: [int],
+  next_txn_id: int,
+  active_count: int,
+  committed_count: int,
+  rolled_back_count: int,
+  aborted_count: int,
+}
+
+/// Empty placeholder slot for bounds-checked reads.
+local dummy_txn_slot() -> TxnSlot = TxnSlot(
+  txn_id: -1,
+  state: #txnAborted,
+  resource_id: 0,
+  has_resource: false,
+  snapshot_root: SnapshotRoot(root: -1),
+);
+
+/// Updates [slots] at [idx] in place at `RC=1`.
+local set_txn_slot(slots: [TxnSlot], idx: int, val: TxnSlot) -> [TxnSlot] = if idx >= 0 && idx < slots.len {
+  slots.set(idx, val) else #outOfBounds -> []
+} else { slots };
+
+/// Creates an empty [TxnSlotTable].
+txn_slot_table_new() -> TxnSlotTable = TxnSlotTable(
+  slots: [],
+  free_slots: [],
+  next_txn_id: 0,
+  active_count: 0,
+  committed_count: 0,
+  rolled_back_count: 0,
+  aborted_count: 0,
+);
+
+/// Returns the lifecycle state of [txn_id] if still retained in a slot.
+txn_slot_state_of(t: TxnSlotTable, txn_id: int) -> TxnLifecycleState | #none {
+  st = loop i {
+    initial .found = -1;
+    while i < t.slots.len && found < 0;
+    s = t.slots[i] else #outOfBounds -> dummy_txn_slot();
+    if s.txn_id == txn_id {
+      found' = i;
+    };
+  };
+  if st.found < 0 { #none } else { (t.slots[st.found] else #outOfBounds -> dummy_txn_slot()).state }
+}
+
+/// Returns `true` iff `(slot_idx, txn_id, snapshot_root)` matches an active transaction slot.
+txn_slot_is_active_snapshot(
+  t: TxnSlotTable,
+  slot_idx: int,
+  txn_id: int,
+  snapshot_root: SnapshotRoot,
+) -> bool = if slot_idx < 0 || slot_idx >= t.slots.len { false } else {
+  s = t.slots[slot_idx] else #outOfBounds -> dummy_txn_slot();
+  s.txn_id == txn_id && s.state == #txnActive && s.snapshot_root.root == snapshot_root.root
+};
+
+/// Allocates a bounded free-list slot for a new transaction at [snapshot_root].
+txn_slot_alloc(t: TxnSlotTable, snapshot_root: SnapshotRoot) -> (TxnSlotTable, int, int) {
+  tid = t.next_txn_id;
+  new_slot = TxnSlot(txn_id: tid, state: #txnActive, resource_id: 0, has_resource: false, snapshot_root:);
+  if t.free_slots.len > 0 {
+    last = t.free_slots.len - 1;
+    idx = t.free_slots[last] else #outOfBounds -> 0;
+    next_free = t.free_slots.slice(0, last);
+    next_slots = set_txn_slot(t.slots, idx, new_slot);
+    t2 = t with {
+      slots = next_slots,
+      free_slots = next_free,
+      next_txn_id = tid + 1,
+      active_count = t.active_count + 1,
+    };
+    (t2, idx, tid)
+  } else {
+    idx = t.slots.len;
+    t2 = t with { slots = t.slots.push(new_slot), next_txn_id = tid + 1, active_count = t.active_count + 1 };
+    (t2, idx, tid)
+  }
+}
+
+/// Binds a finalizer [resource_id] to slot [slot_idx].
+txn_slot_bind_resource(t: TxnSlotTable, slot_idx: int, resource_id: int) -> TxnSlotTable = if slot_idx >= 0
+  && slot_idx < t.slots.len {
+  s = t.slots[slot_idx] else #outOfBounds -> dummy_txn_slot();
+  t with {
+    slots = set_txn_slot(t.slots, slot_idx, s with { resource_id = resource_id, has_resource = true }),
+  }
+} else { t };
+
+/// Verifies `(slot_idx, txn_id)` is currently active.
+txn_slot_check_active(t: TxnSlotTable, slot_idx: int, txn_id: int) -> #ok | StoreError = if slot_idx >= 0
+  && slot_idx < t.slots.len {
+  s = t.slots[slot_idx] else #outOfBounds -> dummy_txn_slot();
+  if s.txn_id == txn_id && s.state == #txnActive then #ok else #txnAlreadyConsumed(txn_id)
+} else { #txnAlreadyConsumed(txn_id) };
+
+/// Marks `(slot_idx, txn_id)` rolled back and recycles its slot onto `free_slots`.
+txn_slot_mark_rolled_back(t: TxnSlotTable, slot_idx: int, txn_id: int) -> TxnSlotTable
+  | StoreError = match txn_slot_check_active(t, slot_idx, txn_id) {
+  #ok -> {
+    s = t.slots[slot_idx] else #outOfBounds -> dummy_txn_slot();
+    next_active = if t.active_count > 0 then t.active_count - 1 else 0;
+    t with {
+      slots = set_txn_slot(t.slots, slot_idx, s with { state = #txnRolledBack }),
+      free_slots = t.free_slots.push(slot_idx),
+      active_count = next_active,
+      rolled_back_count = t.rolled_back_count + 1,
+    }
+  },
+  e -> e,
+};
+
+/// Marks `(slot_idx, txn_id)` committed and recycles its slot onto `free_slots`.
+txn_slot_finish_commit(t: TxnSlotTable, slot_idx: int, txn_id: int) -> TxnSlotTable {
+  next_active = if t.active_count > 0 then t.active_count - 1 else 0;
+  if slot_idx >= 0 && slot_idx < t.slots.len {
+    s = t.slots[slot_idx] else #outOfBounds -> dummy_txn_slot();
+    if s.txn_id == txn_id && s.state == #txnActive {
+      t with {
+        slots = set_txn_slot(t.slots, slot_idx, s with { state = #txnCommitted }),
+        free_slots = t.free_slots.push(slot_idx),
+        active_count = next_active,
+        committed_count = t.committed_count + 1,
+      }
+    } else { t with { active_count = next_active, committed_count = t.committed_count + 1 } }
+  } else { t with { active_count = next_active, committed_count = t.committed_count + 1 } }
+}
+
+/// Aborts `(slot_idx, txn_id)` during Step-2 `onAbort(rollback)` unwinding.
+txn_slot_on_abort(t: TxnSlotTable, slot_idx: int, txn_id: int) -> TxnSlotTable = if slot_idx >= 0
+  && slot_idx < t.slots.len {
+  s = t.slots[slot_idx] else #outOfBounds -> dummy_txn_slot();
+  if s.txn_id == txn_id && s.state == #txnActive {
+    next_active = if t.active_count > 0 then t.active_count - 1 else 0;
+    t with {
+      slots = set_txn_slot(t.slots, slot_idx, s with { state = #txnAborted }),
+      free_slots = t.free_slots.push(slot_idx),
+      active_count = next_active,
+      aborted_count = t.aborted_count + 1,
+    }
+  } else { t }
+} else { t };
+
+/// Audits that zero active transactions remain unconsumed.
+txn_slot_audit_unconsumed(t: TxnSlotTable, else_msg: Utf8String) -> #ok
+  | [UnconsumedTxnViolation] = if t.active_count == 0 { #ok } else {
+  loop i {
+    initial .out: [UnconsumedTxnViolation] = [];
+    while i < t.slots.len;
+    s = t.slots[i] else #outOfBounds -> dummy_txn_slot();
+    if s.state == #txnActive && s.has_resource {
+      out' = out.push(UnconsumedTxnViolation(txn_id: s.txn_id, resource_id: s.resource_id, else_msg:));
+    };
+  }.out
+};

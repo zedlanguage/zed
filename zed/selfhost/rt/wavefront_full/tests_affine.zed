@@ -1,0 +1,166 @@
+//! Pure-Zed unit tests for `affine_skew`, `affine_policy`, `affine_tiles`,
+//! `affine_exec`, and `affine_ring`.
+//!
+//! Mirrors: crates/zed-rt/src/wavefront_affine/{tests,tests_exec}.rs
+
+import rt.wavefront_full.affine_exec.{
+  AffineGridView,
+  affine_clip_line,
+  affine_grid_view_get,
+  affine_tile_plan_lanes,
+  affine_tile_plan_run,
+  plan_affine_wavefront,
+};
+import rt.wavefront_full.affine_policy.{
+  affine_simd_avx2_i32x8,
+  affine_simd_lanes,
+  affine_spec_frontier_ring_width,
+  affine_tile_policy_for_threads,
+  affine_tile_policy_single_core,
+  affine_tile_policy_with_exec,
+  affine_tile_policy_with_quantum,
+  affine_tile_policy_with_simd,
+  affine_wavefront_spec_new,
+  wavefront_simd_strip_partition_line,
+  wavefront_simd_strip_plan_new,
+};
+import rt.wavefront_full.affine_ring.{affine_tile_plan_run_ring};
+import rt.wavefront_full.affine_skew.{
+  deps_nonnegative,
+  plan_unimodular_skew,
+  solve_simd_step,
+  unimodular_skew_apply,
+  unimodular_skew_from_parts,
+  unimodular_skew_is_identity,
+  unimodular_skew_verify,
+  verify_step_in_kernel,
+};
+import rt.wavefront_full.common.{WfCellOutcome, WfError, wf_get};
+
+/// Tests unimodular skewing (identity, greedy shear, normal-row fallback) and SIMD step solver.
+test_affine_skew_and_simd() -> int {
+  id_ok = match plan_unimodular_skew([1, 1], [[1, 0], [0, 1]]) {
+    #ok(sk) -> unimodular_skew_is_identity(sk),
+    _ -> false,
+  };
+  // Greedy shear: deps (1, 0) and (1, -1) -> U = [[1, 0], [1, 1]].
+  sh_ok = match plan_unimodular_skew([2, 1], [[1, 0], [1, -1]]) {
+    #ok(sk) -> match unimodular_skew_verify(sk) {
+      #ok(_) -> match unimodular_skew_apply(sk, [1, -1]) {
+        #ok(y) -> wf_get(y, 0) >= 0 && wf_get(y, 1) >= 0,
+        _ -> false,
+      },
+      _ -> false,
+    },
+    _ -> false,
+  };
+  // Normal-row completion: interval DP normal [-1, 1], deps [[0, 1], [-1, 0]].
+  nr_ok = match plan_unimodular_skew([-1, 1], [[0, 1], [-1, 0]]) {
+    #ok(sk) -> match unimodular_skew_verify(sk) {
+      #ok(_) -> match unimodular_skew_apply(sk, [-1, 0]) {
+        #ok(y) -> wf_get(y, 0) >= 0 && wf_get(y, 1) >= 0,
+        _ -> false,
+      },
+      _ -> false,
+    },
+    _ -> false,
+  };
+  // Reject non-unimodular matrix det = 2.
+  non_uni = match unimodular_skew_from_parts(2, [2, 0, 0, 1], [1, 0, 0, 1]) {
+    #err(#invalidHyperplane(10)) -> true,
+    _ -> false,
+  };
+  // SIMD step in 2D normal [1, 1] with strides [10, 1] -> step [1, -1], stride 9.
+  step_ok = match solve_simd_step([1, 1], [10, 1]) {
+    #ok(#some(v)) -> v.linear_stride == 9 && wf_get(v.step, 0) == 1 && wf_get(v.step, 1) == -1,
+    _ -> false,
+  };
+  bad_step = match verify_step_in_kernel([1, 1], [1, 1]) { #err(#invalidHyperplane(13)) -> true, _ -> false };
+  bad_lanes = match wavefront_simd_strip_plan_new([1, 1], [10, 1], [1, -1], 3) {
+    #err(#invalidTileSize(3)) -> true,
+    _ -> false,
+  };
+  if !id_ok { 1 } else if !sh_ok { 2 } else if !nr_ok { 3 } else if !non_uni {
+    4
+  } else if !step_ok { 5 } else if !bad_step { 6 } else if !bad_lanes { 7 } else { 0 }
+}
+
+/// Tests full-grid tiled execution vs O(frontier) ring execution parity on 2D skewed & 3D workloads.
+test_affine_exec_and_ring_parity() -> int {
+  pol_simd = affine_tile_policy_with_quantum(
+    affine_tile_policy_with_simd(affine_tile_policy_for_threads(4), affine_simd_avx2_i32x8()),
+    16,
+  );
+  pol_scalar = affine_tile_policy_with_exec(affine_tile_policy_single_core(), #scalar);
+  // 2D skewed cone: normal [2, 1], deps [[1, 0], [1, -1], [0, 1]], dims [6, 7].
+  plan_simd_res = plan_affine_wavefront([6, 7], [2, 1], [[1, 0], [1, -1], [0, 1]], pol_simd);
+  plan_sc_res = plan_affine_wavefront([6, 7], [2, 1], [[1, 0], [1, -1], [0, 1]], pol_scalar);
+  cone_ok = match (plan_simd_res, plan_sc_res) {
+    (#ok(p1), #ok(p2)) -> {
+      k_fn = (cs: [int], _fl: int, v: AffineGridView) -> {
+        i = wf_get(cs, 0);
+        j = wf_get(cs, 1);
+        if i == 0 && j == 0 { #ok(1) } else {
+          a = match affine_grid_view_get(v, [i - 1, j]) { #some(x) -> x, #none -> 0 };
+          b = match affine_grid_view_get(v, [i - 1, j + 1]) { #some(x) -> x, #none -> 0 };
+          c = match affine_grid_view_get(v, [i, j - 1]) { #some(x) -> x, #none -> 0 };
+          #ok(a + b + c)
+        }
+      };
+      r1 = affine_tile_plan_run(p1, k_fn);
+      r2 = affine_tile_plan_run(p2, k_fn);
+      rr = affine_tile_plan_run_ring(p1, k_fn);
+      match (r1, r2, rr) {
+        (#ok(o1), #ok(o2), #ok(oring)) -> wf_get(o1.grid, 41) == wf_get(o2.grid, 41)
+          && wf_get(o1.grid, 41) == oring.corner
+          && affine_tile_plan_lanes(p1) == 8
+          && affine_tile_plan_lanes(p2) == 1
+          && oring.ring_cells < 42,
+        _ -> false,
+      }
+    },
+    _ -> false,
+  };
+  // 3D lattice [4, 4, 4] full vs ring parity.
+  d3_ok = match plan_affine_wavefront([4, 4, 4], [1, 1, 1], [[1, 0, 0], [0, 1, 0], [0, 0, 1]], pol_simd) {
+    #ok(p3) -> {
+      k3 = (cs: [int], _fl: int, v: AffineGridView) -> {
+        i = wf_get(cs, 0);
+        j = wf_get(cs, 1);
+        k = wf_get(cs, 2);
+        if i == 0 && j == 0 && k == 0 { #ok(1) } else {
+          a = match affine_grid_view_get(v, [i - 1, j, k]) { #some(x) -> x, #none -> 0 };
+          b = match affine_grid_view_get(v, [i, j - 1, k]) { #some(x) -> x, #none -> 0 };
+          c = match affine_grid_view_get(v, [i, j, k - 1]) { #some(x) -> x, #none -> 0 };
+          #ok(a + b + c)
+        }
+      };
+      match (affine_tile_plan_run(p3, k3), affine_tile_plan_run_ring(p3, k3)) {
+        // 9! / (3!3!3!) = 1680
+        (#ok(ofull), #ok(oring)) -> wf_get(ofull.grid, 63) == 1680 && oring.corner == 1680,
+        _ -> false,
+      }
+    },
+    _ -> false,
+  };
+  // Deterministic failure horizon parity between full and ring execution.
+  fail_ok = match plan_affine_wavefront([4, 4], [1, 1], [[1, 0], [0, 1]], pol_simd) {
+    #ok(pf) -> {
+      kf = (cs: [int], fl: int, _v: AffineGridView) -> {
+        if wf_get(cs, 0) + wf_get(cs, 1) == 2 { #failAtom(50 + fl) } else { #ok(fl) }
+      };
+      // Wave 2 has cells (0,2)=2, (1,1)=5, (2,0)=8 -> smallest flat is 2, atom 52.
+      f_full = match affine_tile_plan_run(pf, kf) { #err(#failureAtom(2, 2, 52)) -> true, _ -> false };
+      f_ring = match affine_tile_plan_run_ring(pf, kf) { #err(#failureAtom(2, 2, 52)) -> true, _ -> false };
+      f_full && f_ring
+    },
+    _ -> false,
+  };
+  if !cone_ok { 10 } else if !d3_ok { 11 } else if !fail_ok { 12 } else { 0 }
+}
+
+/// Runs all affine unit tests, returning `0` on full pass.
+run_tests_affine() -> int {
+  r1 = test_affine_skew_and_simd();
+  if r1 != 0 { r1 } else { test_affine_exec_and_ring_parity() }
+}

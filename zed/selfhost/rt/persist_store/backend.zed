@@ -1,0 +1,209 @@
+//! Deterministic in-memory byte journal with fault injection and corruption testing hooks.
+//!
+//! Mirrors: crates/zed-rt/src/persist_store/backend.rs
+
+import rt.persist_store.error.{PersistError};
+import rt.persist_store.util.{ps_append_bytes, ps_slice_bytes};
+
+/// Canonical snapshot artifact filename.
+snapshot_file_name() -> Utf8String = "snapshot.zdb";
+
+/// Canonical WAL artifact filename.
+wal_file_name() -> Utf8String = "wal.zdb";
+
+/// Policy for handling an incomplete trailing WAL frame left by a crash during append.
+type RecoveryMode = #strict | #truncateTornTail;
+
+/// Deterministic in-memory byte journal exercising the exact same binary snapshot and WAL codecs.
+struct MemoryJournal {
+  snapshot_bytes: [int] | #none,
+  wal_bytes: [int],
+  sync_count: int,
+  fail_next_write: bool,
+  fail_wal_reset_after_snapshot: bool,
+}
+
+/// Creates an empty deterministic [MemoryJournal].
+memory_journal_new() -> MemoryJournal {
+  empty_wal: [int] = [];
+  MemoryJournal(
+    snapshot_bytes: #none,
+    wal_bytes: empty_wal,
+    sync_count: 0,
+    fail_next_write: false,
+    fail_wal_reset_after_snapshot: false,
+  )
+}
+
+/// Current snapshot byte length (`0` if no snapshot exists).
+memory_journal_snapshot_len(j: MemoryJournal) -> int = match j.snapshot_bytes { #none -> 0, bs -> bs.len };
+
+/// Current WAL byte length.
+memory_journal_wal_len(j: MemoryJournal) -> int = j.wal_bytes.len;
+
+/// Injects a single deterministic I/O failure on the next WAL or snapshot write.
+memory_journal_inject_next_write_failure(j: MemoryJournal) -> MemoryJournal = MemoryJournal(
+  snapshot_bytes: j.snapshot_bytes,
+  wal_bytes: j.wal_bytes,
+  sync_count: j.sync_count,
+  fail_next_write: true,
+  fail_wal_reset_after_snapshot: j.fail_wal_reset_after_snapshot,
+);
+
+/// Injects a deterministic I/O failure after writing snapshot bytes but before resetting the WAL.
+memory_journal_inject_wal_reset_failure_after_snapshot(j: MemoryJournal) -> MemoryJournal = MemoryJournal(
+  snapshot_bytes: j.snapshot_bytes,
+  wal_bytes: j.wal_bytes,
+  sync_count: j.sync_count,
+  fail_next_write: j.fail_next_write,
+  fail_wal_reset_after_snapshot: true,
+);
+
+/// Flips all bits of `snapshot_bytes[offset]` for negative corruption testing.
+memory_journal_corrupt_snapshot_byte(j: MemoryJournal, offset: int) -> (
+  MemoryJournal,
+  bool,
+) = match j.snapshot_bytes {
+  #none -> (j, false),
+  bs -> match bs[offset] {
+    #outOfBounds -> (j, false),
+    b -> {
+      nbs = bs.set(offset, bitXor(b, 255)) else #outOfBounds -> bs;
+      nj = MemoryJournal(
+        snapshot_bytes: nbs,
+        wal_bytes: j.wal_bytes,
+        sync_count: j.sync_count,
+        fail_next_write: j.fail_next_write,
+        fail_wal_reset_after_snapshot: j.fail_wal_reset_after_snapshot,
+      );
+      (nj, true)
+    },
+  },
+};
+
+/// Flips all bits of `wal_bytes[offset]` for negative corruption testing.
+memory_journal_corrupt_wal_byte(j: MemoryJournal, offset: int) -> (
+  MemoryJournal,
+  bool,
+) = match j.wal_bytes[offset] {
+  #outOfBounds -> (j, false),
+  b -> {
+    nwal = j.wal_bytes.set(offset, bitXor(b, 255)) else #outOfBounds -> j.wal_bytes;
+    nj = MemoryJournal(
+      snapshot_bytes: j.snapshot_bytes,
+      wal_bytes: nwal,
+      sync_count: j.sync_count,
+      fail_next_write: j.fail_next_write,
+      fail_wal_reset_after_snapshot: j.fail_wal_reset_after_snapshot,
+    );
+    (nj, true)
+  },
+};
+
+/// Truncates the WAL buffer to `new_len` bytes to simulate a mid-append crash.
+memory_journal_truncate_wal(j: MemoryJournal, new_len: int) -> MemoryJournal {
+  end = if new_len < 0 { 0 } else if new_len < j.wal_bytes.len { new_len } else { j.wal_bytes.len };
+  nwal = ps_slice_bytes(j.wal_bytes, 0, end);
+  MemoryJournal(
+    snapshot_bytes: j.snapshot_bytes,
+    wal_bytes: nwal,
+    sync_count: j.sync_count,
+    fail_next_write: j.fail_next_write,
+    fail_wal_reset_after_snapshot: j.fail_wal_reset_after_snapshot,
+  )
+}
+
+/// Appends arbitrary trailing bytes to simulate a torn append tail.
+memory_journal_append_raw_wal_bytes(j: MemoryJournal, tail: [int]) -> MemoryJournal = MemoryJournal(
+  snapshot_bytes: j.snapshot_bytes,
+  wal_bytes: ps_append_bytes(j.wal_bytes, tail),
+  sync_count: j.sync_count,
+  fail_next_write: j.fail_next_write,
+  fail_wal_reset_after_snapshot: j.fail_wal_reset_after_snapshot,
+);
+
+/// Consumes an injected write fault if armed.
+local take_injected_fault(j: MemoryJournal, op: Utf8String) -> MemoryJournal
+  | #ioErr(MemoryJournal, PersistError) = if j.fail_next_write {
+  nj = MemoryJournal(
+    snapshot_bytes: j.snapshot_bytes,
+    wal_bytes: j.wal_bytes,
+    sync_count: j.sync_count,
+    fail_next_write: false,
+    fail_wal_reset_after_snapshot: j.fail_wal_reset_after_snapshot,
+  );
+  #ioErr(nj, #pIo(op, "<memory>", "injected deterministic write failure"))
+} else { j };
+
+/// Reads snapshot bytes from [j], if present.
+backend_read_snapshot(j: MemoryJournal) -> [int] | #none = j.snapshot_bytes;
+
+/// Reads WAL bytes from [j], returning `#none` if empty.
+backend_read_wal(j: MemoryJournal) -> [int] | #none = if j.wal_bytes.len == 0 { #none } else { j.wal_bytes };
+
+/// Atomically writes a fresh WAL header buffer to [j].
+backend_write_wal_header(j: MemoryJournal, header: [int]) -> MemoryJournal
+  | #ioErr(MemoryJournal, PersistError) = match take_injected_fault(j, "write_wal_header") {
+  #ioErr(nj, err) -> #ioErr(nj, err),
+  j1 -> MemoryJournal(
+    snapshot_bytes: j1.snapshot_bytes,
+    wal_bytes: header,
+    sync_count: j1.sync_count + 1,
+    fail_next_write: j1.fail_next_write,
+    fail_wal_reset_after_snapshot: j1.fail_wal_reset_after_snapshot,
+  ),
+};
+
+/// Appends a single WAL commit frame atomically to [j].
+backend_append_wal_frame(j: MemoryJournal, frame: [int]) -> MemoryJournal
+  | #ioErr(MemoryJournal, PersistError) = match take_injected_fault(j, "append_wal_frame") {
+  #ioErr(nj, err) -> #ioErr(nj, err),
+  j1 -> MemoryJournal(
+    snapshot_bytes: j1.snapshot_bytes,
+    wal_bytes: ps_append_bytes(j1.wal_bytes, frame),
+    sync_count: j1.sync_count + 1,
+    fail_next_write: j1.fail_next_write,
+    fail_wal_reset_after_snapshot: j1.fail_wal_reset_after_snapshot,
+  ),
+};
+
+/// Atomically writes a snapshot and resets the WAL to [wal_header].
+backend_write_snapshot_and_reset_wal(j: MemoryJournal, snapshot: [int], wal_header: [int]) -> MemoryJournal
+  | #ioErr(MemoryJournal, PersistError) = match take_injected_fault(j, "write_snapshot") {
+  #ioErr(nj, err) -> #ioErr(nj, err),
+  j1 -> {
+    j2 = MemoryJournal(
+      snapshot_bytes: snapshot,
+      wal_bytes: j1.wal_bytes,
+      sync_count: j1.sync_count + 1,
+      fail_next_write: j1.fail_next_write,
+      fail_wal_reset_after_snapshot: false,
+    );
+    if j1.fail_wal_reset_after_snapshot {
+      #ioErr(
+        j2,
+        #pIo("write_wal_header", "<memory>", "injected failure after snapshot write before WAL reset"),
+      )
+    } else {
+      MemoryJournal(
+        snapshot_bytes: j2.snapshot_bytes,
+        wal_bytes: wal_header,
+        sync_count: j2.sync_count + 1,
+        fail_next_write: j2.fail_next_write,
+        fail_wal_reset_after_snapshot: false,
+      )
+    }
+  },
+};
+
+/// Truncates WAL to [valid_len] bytes during torn-tail recovery.
+backend_truncate_wal_to(j: MemoryJournal, valid_len: int) -> MemoryJournal {
+  j1 = memory_journal_truncate_wal(j, valid_len);
+  MemoryJournal(
+    snapshot_bytes: j1.snapshot_bytes,
+    wal_bytes: j1.wal_bytes,
+    sync_count: j1.sync_count + 1,
+    fail_next_write: j1.fail_next_write,
+    fail_wal_reset_after_snapshot: j1.fail_wal_reset_after_snapshot,
+  )
+}

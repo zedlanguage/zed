@@ -1,0 +1,341 @@
+//! Pure-Zed unit tests for `backend`, `backend_sandbox`, `recover`, `migrate`, `engine`, `engine_commit`,
+//! `host_parse_zst`, `host_parse`, and `host` (`PersistStoreRegistry`).
+
+import rt.persist_store.backend.{MemoryJournal};
+import rt.persist_store.backend_sandbox.{SandboxedStoreDir, sandboxed_store_dir_open};
+import rt.persist_store.error.{PersistError};
+import rt.persist_store.engine.{
+  PersistStore,
+  persist_config_default,
+  persist_store_begin_txn,
+  persist_store_close,
+  persist_store_get,
+  persist_store_open_memory,
+  persist_store_reopen_memory,
+  persist_store_stats,
+};
+import rt.persist_store.engine_commit.{
+  persist_store_apply_migration,
+  persist_store_checkpoint,
+  persist_store_commit_txn,
+};
+import rt.persist_store.host.{
+  PersistOpCode,
+  PersistStoreRegistry,
+  RtStoreVal,
+  persist_op_from_u8,
+  persist_op_to_u8,
+  persist_registry_active_store_count,
+  persist_registry_execute,
+  persist_registry_new,
+};
+import rt.persist_store.host_parse.{parse_migration_plan_spec, parse_versioned_schema_spec};
+import rt.persist_store.host_parse_zst.{
+  store_sym_table_decode,
+  store_sym_table_name_of,
+  store_sym_table_sym_of,
+  zst1_magic,
+};
+import rt.persist_store.migrate_checks.{RuntimeMigrationPlan, migration_plan_empty, migration_plan_with_step};
+import rt.persist_store.schema.{UniqueIndexDef, VersionedSchema, versioned_schema_new};
+import rt.persist_store.store_schema.{
+  StoreColumn,
+  StoreRow,
+  StoreSchema,
+  store_column_new,
+  store_row_get,
+  store_row_new,
+  store_row_set,
+  store_schema_new,
+};
+import rt.persist_store.txn.{persist_txn_delete, persist_txn_put};
+import rt.port_cap.{PortCaps, port_caps_deny_all};
+import rt.rope_utf8.{utf8_string_to_bytes};
+
+/// Helper: builds a v1 schema `(id!pk, name, score)`.
+local make_v1_schema() -> VersionedSchema {
+  c_id = StoreColumn(
+    name: "id",
+    col_type: #colInt,
+    nullable: false,
+    has_default: false,
+    primary_key: true,
+    unique: false,
+  );
+  c_name = store_column_new("name", #colUtf8(256));
+  c_score = store_column_new("score", #colInt);
+  no_idx: [UniqueIndexDef] = [];
+  sc = match store_schema_new("players", #file, #transactional, [c_id, c_name, c_score]) {
+    (s is StoreSchema) -> s,
+    _ -> StoreSchema(
+      name: "",
+      kind: #file,
+      commit_strength: #transactional,
+      columns: [],
+      primary_key_cols: [],
+      unique_cols: [],
+      fingerprint: 0,
+    ),
+  };
+  match versioned_schema_new(1, sc, no_idx) {
+    (vs is VersionedSchema) -> vs,
+    _ -> VersionedSchema(
+      version: 0,
+      schema: sc,
+      composite_unique_indexes: [],
+      all_unique_indexes: [],
+      schema_hash: [],
+    ),
+  }
+}
+
+/// Helper: builds a v2 schema `(id!pk, full_name, score_txt, tier)` for migration.
+local make_v2_schema() -> VersionedSchema {
+  c_id = StoreColumn(
+    name: "id",
+    col_type: #colInt,
+    nullable: false,
+    has_default: false,
+    primary_key: true,
+    unique: false,
+  );
+  c_full = store_column_new("full_name", #colUtf8(256));
+  c_stxt = store_column_new("score_txt", #colUtf8(256));
+  c_tier = store_column_new("tier", #colUtf8(256));
+  no_idx: [UniqueIndexDef] = [];
+  sc = match store_schema_new("players", #file, #transactional, [c_id, c_full, c_stxt, c_tier]) {
+    (s is StoreSchema) -> s,
+    _ -> StoreSchema(
+      name: "",
+      kind: #file,
+      commit_strength: #transactional,
+      columns: [],
+      primary_key_cols: [],
+      unique_cols: [],
+      fingerprint: 0,
+    ),
+  };
+  match versioned_schema_new(2, sc, no_idx) {
+    (vs is VersionedSchema) -> vs,
+    _ -> VersionedSchema(
+      version: 0,
+      schema: sc,
+      composite_unique_indexes: [],
+      all_unique_indexes: [],
+      schema_hash: [],
+    ),
+  }
+}
+
+/// Helper: builds a player row.
+local make_player(id: int, name: Utf8String, score: int) -> StoreRow {
+  r1 = store_row_set(store_row_new(), "id", #valInt(id));
+  r2 = store_row_set(r1, "name", #valUtf8(name));
+  store_row_set(r2, "score", #valInt(score))
+}
+
+/// Verifies `PersistStore` commit, checkpoint, delete, close, and reopen recovery.
+@test
+test_engine_commit_checkpoint_and_reopen() -> bool {
+  v1 = make_v1_schema();
+  match persist_store_open_memory(1, v1, persist_config_default()) {
+    #storeOk(st0) -> match persist_store_begin_txn(st0) {
+      (st1, tx1) -> match persist_txn_put(tx1, "p1", make_player(1, "Ada", 100)) {
+        #txnOk(tx1a) -> match persist_txn_put(tx1a, "p2", make_player(2, "Grace", 200)) {
+          #txnOk(tx1b) -> match persist_store_commit_txn(st1, tx1b) {
+            #psOk(st2, gen1) -> match persist_store_checkpoint(st2) {
+              #psOk(st3, pages) -> match persist_store_begin_txn(st3) {
+                (st4, tx2) -> match persist_txn_delete(tx2, "p2") {
+                  #txnOk(tx2b) -> match persist_store_commit_txn(st4, tx2b) {
+                    #psOk(st5, gen2) -> match persist_store_close(st5) {
+                      (journal is MemoryJournal) -> match persist_store_reopen_memory(
+                        2,
+                        journal,
+                        v1,
+                        persist_config_default(),
+                      ) {
+                        #storeOk(reopened) -> {
+                          p1_ok = match persist_store_get(reopened, "p1") {
+                            (r is StoreRow) -> store_row_get(r, "score") == #valInt(100),
+                            _ -> false,
+                          };
+                          p2_gone = match persist_store_get(reopened, "p2") {
+                            (r is StoreRow) -> {
+                              _ = r;
+                              false
+                            },
+                            _ -> true,
+                          };
+                          stats = persist_store_stats(reopened);
+                          gen1 == 1 && gen2 == 2 && pages >= 1 && p1_ok && p2_gone && stats.generation == 2
+                        },
+                        _ -> false,
+                      },
+                      _ -> false,
+                    },
+                    _ -> false,
+                  },
+                  _ -> false,
+                },
+                _ -> false,
+              },
+              _ -> false,
+            },
+            _ -> false,
+          },
+          _ -> false,
+        },
+        _ -> false,
+      },
+      _ -> false,
+    },
+    _ -> false,
+  }
+}
+
+/// Verifies transactional schema migration (rename + int_to_utf8 convert + backfill) and safety rejection.
+@test
+test_engine_migration_and_safety() -> bool {
+  v1 = make_v1_schema();
+  v2 = make_v2_schema();
+  match persist_store_open_memory(1, v1, persist_config_default()) {
+    #storeOk(st0) -> match persist_store_begin_txn(st0) {
+      (st1, tx1) -> match persist_txn_put(tx1, "p1", make_player(1, "Ada", 95)) {
+        #txnOk(tx1b) -> match persist_store_commit_txn(st1, tx1b) {
+          #psOk(st2, _) -> {
+            rej_ok = match persist_store_apply_migration(st2, v2, migration_plan_empty()) {
+              #psErr(_, _) -> true,
+              _ -> false,
+            };
+            plan = migration_plan_with_step(
+              migration_plan_with_step(
+                migration_plan_with_step(migration_plan_empty(), #stepRename("name", "full_name")),
+                #stepConvert("score", "score_txt", #vtIntToUtf8),
+              ),
+              #stepBackfill("tier", #valUtf8("gold")),
+            );
+            match persist_store_apply_migration(st2, v2, plan) {
+              #psMigOk(st3, rep) -> {
+                row_ok = match persist_store_get(st3, "p1") {
+                  (r is StoreRow) -> store_row_get(r, "full_name") == #valUtf8("Ada")
+                    && store_row_get(r, "score_txt") == #valUtf8("95")
+                    && store_row_get(r, "tier") == #valUtf8("gold"),
+                  _ -> false,
+                };
+                rej_ok && rep.from_version == 1 && rep.to_version == 2 && rep.migrated_rows == 1 && row_ok
+              },
+              _ -> false,
+            }
+          },
+          _ -> false,
+        },
+        _ -> false,
+      },
+      _ -> false,
+    },
+    _ -> false,
+  }
+}
+
+/// Verifies `PortCaps` sandbox confinement allows permitted directories and denies escapes.
+@test
+test_backend_sandbox_confinement() -> bool {
+  empty_caps = port_caps_deny_all();
+  caps = PortCaps(
+    write_paths: ["/var/data/stores"],
+    read_paths: empty_caps.read_paths,
+    clock: empty_caps.clock,
+    log: empty_caps.log,
+    pmu: empty_caps.pmu,
+    signal: empty_caps.signal,
+    stdin: empty_caps.stdin,
+    stdout: empty_caps.stdout,
+    stderr: empty_caps.stderr,
+  );
+  ok_in = match sandboxed_store_dir_open("/var/data/stores/db1", caps) {
+    (sb is SandboxedStoreDir) -> sb.canon_dir == "/var/data/stores/db1",
+    _ -> false,
+  };
+  deny_out = match sandboxed_store_dir_open("/etc/passwd", caps) {
+    (sb is SandboxedStoreDir) -> {
+      _ = sb;
+      false
+    },
+    _ -> true,
+  };
+  deny_dotdot = match sandboxed_store_dir_open("/var/data/stores/../../etc", caps) {
+    (sb is SandboxedStoreDir) -> {
+      _ = sb;
+      false
+    },
+    _ -> true,
+  };
+  ok_in && deny_out && deny_dotdot
+}
+
+/// Verifies `ZST1` symbol table decoding and schema/migration plan spec parsing.
+@test
+test_zst1_and_spec_parsers() -> bool {
+  id_b = utf8_string_to_bytes("id");
+  // ZST1 magic + ok_sym=10 (u32 LE) + cm_sym=11 (u32 LE) + count=1 (u32 LE) + sym=42 (u32 LE) + len=2 (u16
+  // LE) + "id"
+  blob = zst1_magic() ++ [10, 0, 0, 0, 11, 0, 0, 0, 1, 0, 0, 0, 42, 0, 0, 0, 2, 0] ++ id_b;
+  zst_ok = match store_sym_table_decode(blob) {
+    #none -> false,
+    tbl -> tbl.ok_sym == 10
+      && tbl.contract_mismatch_sym == 11
+      && store_sym_table_name_of(tbl, 42) == "id"
+      && store_sym_table_sym_of(tbl, "id") == 42,
+  };
+  sc_ok = match parse_versioned_schema_spec("v1:users:file:transactional:id=int!pk,name=str") {
+    (vs is VersionedSchema) -> vs.version == 1 && vs.schema.name == "users" && vs.schema.columns.len == 2,
+    _ -> false,
+  };
+  pl_ok = match parse_migration_plan_spec("rename:name->full_name;backfill:tier=str:gold;unique:email") {
+    (pl is RuntimeMigrationPlan) -> pl.steps.len == 3,
+    _ -> false,
+  };
+  zst_ok && sc_ok && pl_ok
+}
+
+/// Helper executing a single registry op and checking whether it returned `#rtInt`.
+local exec_expect_int(reg: PersistStoreRegistry, op: PersistOpCode, args: [RtStoreVal]) -> (
+  PersistStoreRegistry,
+  int,
+) {
+  (nr, rv) = persist_registry_execute(reg, op, args);
+  v = match rv { #rtInt(n) -> n, _ -> -1 };
+  (nr, v)
+}
+
+/// Verifies `PersistStoreRegistry` opcodes 1..11 end-to-end including commit, checkpoint, and close.
+@test
+test_host_registry_opcodes() -> bool {
+  ops_rt = persist_op_from_u8(1) == #opOpen
+    && persist_op_to_u8(#opClose) == 11
+    && persist_op_from_u8(99) == #none;
+  reg0 = persist_registry_new();
+  spec = "v1:items:kv:transactional:id=int!pk,label=str";
+  a_open: [RtStoreVal] = [#rtStr("/tmp/s"), #rtStr(spec)];
+  (reg1, sid) = exec_expect_int(reg0, #opOpen, a_open);
+  if sid < 0 { false } else {
+    a_beg: [RtStoreVal] = [#rtInt(sid)];
+    (reg2, tok) = exec_expect_int(reg1, #opBegin, a_beg);
+    if tok < 0 { false } else {
+      row = store_row_set(store_row_set(store_row_new(), "id", #valInt(9)), "label", #valUtf8("bolt"));
+      a_put: [RtStoreVal] = [#rtInt(tok), #rtStr("k9"), #rtRow(row)];
+      a_tget: [RtStoreVal] = [#rtInt(tok), #rtStr("k9")];
+      a_com: [RtStoreVal] = [#rtInt(tok)];
+      a_get: [RtStoreVal] = [#rtInt(sid), #rtStr("k9")];
+      a_sid: [RtStoreVal] = [#rtInt(sid)];
+      (reg3, _r_put) = persist_registry_execute(reg2, #opPut, a_put);
+      (reg4, _r_tget) = persist_registry_execute(reg3, #opTxnGet, a_tget);
+      (reg5, _r_com) = persist_registry_execute(reg4, #opCommit, a_com);
+      (reg6, r_get) = persist_registry_execute(reg5, #opGet, a_get);
+      (reg7, _r_chk) = persist_registry_execute(reg6, #opCheckpoint, a_sid);
+      (reg8, _r_cls) = persist_registry_execute(reg7, #opClose, a_sid);
+      got_ok = match r_get { #rtRow(r) -> store_row_get(r, "label") == #valUtf8("bolt"), _ -> false };
+      ops_rt && got_ok && persist_registry_active_store_count(reg8) == 0
+    }
+  }
+}

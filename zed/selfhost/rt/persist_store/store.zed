@@ -1,0 +1,437 @@
+//! Declarative generation-stamped transactional store with MVCC snapshot isolation.
+//!
+//! Mirrors: crates/zed-rt/src/store.rs
+
+import rt.persist_store.store_handshake.{CatalogHandshakeReport, verify_catalog_handshake};
+import rt.persist_store.store_schema.{
+  StoreAccessMode,
+  StoreError,
+  StoreRow,
+  StoreSchema,
+  StoreValue,
+  store_row_get,
+  store_schema_validate_row_for_write,
+  store_value_is_null,
+};
+import rt.persist_store.store_slots.{
+  TxnLifecycleState,
+  TxnSlotTable,
+  UnconsumedTxnViolation,
+  txn_slot_alloc,
+  txn_slot_audit_unconsumed,
+  txn_slot_bind_resource,
+  txn_slot_check_active,
+  txn_slot_finish_commit,
+  txn_slot_is_active_snapshot,
+  txn_slot_mark_rolled_back,
+  txn_slot_on_abort,
+  txn_slot_state_of,
+  txn_slot_table_new,
+};
+import rt.persist_store.store_snap.{
+  PersistentRowMap,
+  SnapshotRoot,
+  snap_map_apply_at_path,
+  snap_map_arena_node_count,
+  snap_map_current_root,
+  snap_map_entry_at,
+  snap_map_get_at,
+  snap_map_get_latest,
+  snap_map_new,
+  snap_map_search_latest,
+  snap_map_upsert,
+};
+import rt.persist_store.store_txn.{
+  StoreTxn,
+  TxnFinalizerRegistry,
+  TxnWrite,
+  store_txn_contract,
+  txn_finalizer_drain_aborts,
+  txn_finalizer_register,
+  txn_finalizer_release_one,
+};
+import rt.persist_store.util.{ps_sort_strings};
+
+/// Maximum unsigned 64-bit generation counter (`u64::MAX`).
+local STORE_U64_MAX = 0xFFFF_FFFF_FFFF_FFFF;
+
+/// Generation-stamped transactional store with MVCC snapshot isolation and unique indexes.
+struct Store {
+  store_id: int,
+  schema: StoreSchema,
+  generation: int,
+  rows: PersistentRowMap,
+  live_row_count: int,
+  unique_indexes: [StoreValue ->? Utf8String],
+  txns: TxnSlotTable,
+}
+
+/// Creates an empty [Store] governed by [schema] starting at [generation] and [store_id].
+store_with_initial_generation(schema: StoreSchema, generation: int, store_id: int) -> Store {
+  empty_u: StoreValue ->? Utf8String = Map();
+  uidxs = loop i {
+    initial .out: [StoreValue ->? Utf8String] = [];
+    while i < schema.unique_cols.len;
+    out' = out.push(empty_u);
+  }.out;
+  Store(
+    store_id:,
+    schema:,
+    generation:,
+    rows: snap_map_new(),
+    live_row_count: 0,
+    unique_indexes: uidxs,
+    txns: txn_slot_table_new(),
+  )
+}
+
+/// Creates an empty transactional [Store] governed by [schema] at generation `0`.
+store_new(schema: StoreSchema, store_id: int) -> Store = store_with_initial_generation(schema, 0, store_id);
+
+/// Creates a [Store] only after verifying the startup catalog handshake.
+store_with_catalog_handshake(
+  pinned_program: StoreSchema,
+  live_catalog: StoreSchema,
+  mode: StoreAccessMode,
+  used_columns: [Utf8String] | #none,
+  store_id: int,
+) -> (Store, CatalogHandshakeReport) | StoreError = match verify_catalog_handshake(
+  pinned_program,
+  live_catalog,
+  mode,
+  used_columns,
+) {
+  CatalogHandshakeReport(
+    schema_name:,
+    pinned_fingerprint:,
+    live_fingerprint:,
+    checked_read_columns:,
+    checked_required_write_columns:,
+  ) -> (
+    store_new(pinned_program, store_id),
+    CatalogHandshakeReport(
+      schema_name:,
+      pinned_fingerprint:,
+      live_fingerprint:,
+      checked_read_columns:,
+      checked_required_write_columns:,
+    ),
+  ),
+  e -> e,
+};
+
+/// Looks up [key] strictly inside immutable snapshot [snap_root].
+store_get_in_snapshot(s: Store, snap_root: SnapshotRoot, key: Utf8String) -> StoreRow
+  | StoreError = match snap_map_get_at(s.rows, snap_root, key) {
+  #none -> #notFound(key),
+  entry -> match entry.row { #none -> #notFound(key), r -> r },
+};
+
+/// Looks up live row [key] in the latest committed snapshot.
+store_get(s: Store, key: Utf8String) -> StoreRow | StoreError = store_get_in_snapshot(
+  s,
+  snap_map_current_root(s.rows),
+  key,
+);
+
+/// Returns total persistent snapshot arena nodes allocated.
+store_snapshot_arena_nodes(s: Store) -> int = snap_map_arena_node_count(s.rows);
+
+/// Returns lifecycle state of [txn_id], or `#none`.
+store_txn_state(s: Store, txn_id: int) -> TxnLifecycleState | #none = txn_slot_state_of(s.txns, txn_id);
+
+/// Audits that zero transactions remain unconsumed.
+store_audit_unconsumed_txns(s: Store) -> #ok | [UnconsumedTxnViolation] = txn_slot_audit_unconsumed(
+  s.txns,
+  store_txn_contract().else_msg,
+);
+
+/// Begins a new generation-stamped [StoreTxn] registered in [reg] with parent [deps].
+store_begin_txn(s: Store, reg: TxnFinalizerRegistry, deps: [int]) -> (Store, TxnFinalizerRegistry, StoreTxn) {
+  sroot = snap_map_current_root(s.rows);
+  (t1, slot_idx, txn_id) = txn_slot_alloc(s.txns, sroot);
+  (reg2, rid) = txn_finalizer_register(
+    reg,
+    "StoreTxn::onAbort(rollback)",
+    s.store_id,
+    slot_idx,
+    txn_id,
+    deps,
+  );
+  t2 = txn_slot_bind_resource(t1, slot_idx, rid);
+  empty_w: Utf8String ->? TxnWrite = Map();
+  txn = StoreTxn(
+    store_id: s.store_id,
+    slot_idx:,
+    txn_id:,
+    base_gen: s.generation,
+    snapshot_root: sroot,
+    resource_id: rid,
+    writes: empty_w,
+    write_keys: [],
+    consumed: false,
+  );
+  (s with { txns = t2 }, reg2, txn)
+}
+
+/// Reads [key] from [txn]'s staged writes overlaid on its pinned immutable snapshot.
+store_txn_get(s: Store, txn: StoreTxn, key: Utf8String) -> StoreRow | StoreError = if s.store_id
+  != txn.store_id
+  || !txn_slot_is_active_snapshot(s.txns, txn.slot_idx, txn.txn_id, txn.snapshot_root) {
+  #txnAlreadyConsumed(txn.txn_id)
+} else {
+  match txn.writes.get(key) {
+    #notFound -> store_get_in_snapshot(s, txn.snapshot_root, key),
+    #txnPut(r) -> r,
+    #txnDelete -> #notFound(key),
+  }
+};
+
+/// Updates unique-column indexes for [row] (insert when `has_key`, remove when `!has_key`).
+local update_unique_bindings(
+  unique_cols: [Utf8String],
+  uidxs: [StoreValue ->? Utf8String],
+  has_key: bool,
+  key: Utf8String,
+  row: StoreRow,
+) -> [StoreValue ->? Utf8String] {
+  empty_u: StoreValue ->? Utf8String = Map();
+  loop i {
+    initial .cur = uidxs;
+    while i < unique_cols.len;
+    col = unique_cols[i] else #outOfBounds -> "";
+    cur' = match store_row_get(row, col) {
+      #none -> cur,
+      v -> if store_value_is_null(v) { cur } else {
+        m = cur[i] else #outOfBounds -> empty_u;
+        m2 = if has_key then m.set(v, key) else m.remove(v);
+        cur.set(i, m2) else #outOfBounds -> []
+      },
+    };
+  }.cur
+}
+
+/// Validates unique constraints for a multi-key batch.
+local validate_unique_batch(s: Store, sorted_keys: [Utf8String], writes: Utf8String ->? TxnWrite) -> #ok
+  | StoreError {
+  empty_u: StoreValue ->? Utf8String = Map();
+  empty_seen: StoreValue ->? bool = Map();
+  res = loop ci {
+    initial .err: StoreError | #none = #none;
+    while ci < s.schema.unique_cols.len && err == #none;
+    ucol = s.schema.unique_cols[ci] else #outOfBounds -> "";
+    existing = s.unique_indexes[ci] else #outOfBounds -> empty_u;
+    step = loop ki {
+      initial .seen = empty_seen;
+      initial .e: StoreError | #none = #none;
+      while ki < sorted_keys.len && e == #none;
+      key = sorted_keys[ki] else #outOfBounds -> "";
+      op = writes.get(key) else #notFound -> #txnDelete;
+      (next_seen, next_e) = match op {
+        #txnDelete -> (seen, e),
+        #txnPut(row) -> match store_row_get(row, ucol) {
+          #none -> (seen, e),
+          v -> if store_value_is_null(v) { (seen, e) } else if seen.get(v) else #notFound -> false {
+            (seen, #collision(key, "duplicate unique value within transaction"))
+          } else {
+            s2 = seen.set(v, true);
+            owner = existing.get(v) else #notFound -> "";
+            owner_in_batch = match writes.get(owner) { #notFound -> false, _ -> true };
+            if owner != "" && owner != key && !owner_in_batch {
+              (s2, #collision(key, "unique column already owned by another key"))
+            } else { (s2, e) }
+          },
+        },
+      };
+      seen' = next_seen;
+      e' = next_e;
+    };
+    err' = step.e;
+  }.err;
+  match res { #none -> #ok, e -> e }
+}
+
+/// Validates write-write conflicts, schema conformance, and unique constraints for a batch.
+local validate_commit_batch(
+  s: Store,
+  base_gen: int,
+  sorted_keys: [Utf8String],
+  writes: Utf8String ->? TxnWrite,
+) -> #ok | StoreError {
+  r_err = loop i {
+    initial .err: StoreError | #none = #none;
+    while i < sorted_keys.len && err == #none;
+    key = sorted_keys[i] else #outOfBounds -> "";
+    e1: StoreError | #none = match snap_map_get_latest(s.rows, key) {
+      #none -> #none,
+      entry -> if entry.write_gen > base_gen { #collision(key, "optimistic write conflict") } else { #none },
+    };
+    err' = if e1 != #none { e1 } else {
+      op = writes.get(key) else #notFound -> #txnDelete;
+      match op {
+        #txnPut(row) -> match store_schema_validate_row_for_write(s.schema, row) { #ok -> #none, e -> e },
+        #txnDelete -> #none,
+      }
+    };
+  }.err;
+  match r_err { #none -> validate_unique_batch(s, sorted_keys, writes), e -> e }
+}
+
+/// Rolls back a transaction slot on [s], returning updated [Store].
+local rollback_slot_on_store(s: Store, slot_idx: int, txn_id: int) -> Store = match txn_slot_mark_rolled_back(
+  s.txns,
+  slot_idx,
+  txn_id,
+) {
+  TxnSlotTable(
+    slots:,
+    free_slots:,
+    next_txn_id:,
+    active_count:,
+    committed_count:,
+    rolled_back_count:,
+    aborted_count:,
+  ) -> s with {
+    txns = TxnSlotTable(
+      slots:,
+      free_slots:,
+      next_txn_id:,
+      active_count:,
+      committed_count:,
+      rolled_back_count:,
+      aborted_count:,
+    ),
+  },
+  _ -> s,
+};
+
+/// Commits [txn] atomically all-or-nothing, rolling back cleanly on any failure.
+store_txn_commit(s: Store, reg: TxnFinalizerRegistry, txn: StoreTxn) -> (
+  Store,
+  TxnFinalizerRegistry,
+  int | StoreError,
+) = if txn.store_id != s.store_id {
+  (s, reg, #contractMismatch("transaction belongs to a different store"))
+} else {
+  reg2 = txn_finalizer_release_one(reg, txn.resource_id);
+  match txn_slot_check_active(s.txns, txn.slot_idx, txn.txn_id) {
+    #ok -> if s.generation >= STORE_U64_MAX {
+      (rollback_slot_on_store(s, txn.slot_idx, txn.txn_id), reg2, #generationOverflow)
+    } else {
+      next_gen = s.generation + 1;
+      sorted_keys = ps_sort_strings(txn.write_keys);
+      match validate_commit_batch(s, txn.base_gen, sorted_keys, txn.writes) {
+        #ok -> {
+          in_place = s.txns.active_count == 1;
+          rm = loop i {
+            initial .uidxs = s.unique_indexes;
+            initial .live = s.live_row_count;
+            while i < sorted_keys.len;
+            k = sorted_keys[i] else #outOfBounds -> "";
+            (next_u, next_l) = match snap_map_get_latest(s.rows, k) {
+              #none -> (uidxs, live),
+              entry -> match entry.row {
+                #none -> (uidxs, live),
+                old_row -> (
+                  update_unique_bindings(s.schema.unique_cols, uidxs, false, "", old_row),
+                  if live > 0 then live - 1 else 0,
+                ),
+              },
+            };
+            uidxs' = next_u;
+            live' = next_l;
+          };
+          ap = loop j {
+            initial .rows = s.rows;
+            initial .uidxs = rm.uidxs;
+            initial .live = rm.live;
+            while j < sorted_keys.len;
+            k = sorted_keys[j] else #outOfBounds -> "";
+            op = txn.writes.get(k) else #notFound -> #txnDelete;
+            match op {
+              #txnPut(row) -> {
+                uidxs' = update_unique_bindings(s.schema.unique_cols, uidxs, true, k, row);
+                live' = live + 1;
+                rows' = snap_map_upsert(rows, k, row, next_gen, in_place);
+              },
+              #txnDelete -> {
+                rows' = snap_map_upsert(rows, k, #none, next_gen, in_place);
+              },
+            };
+          };
+          s_done = s with {
+            generation = next_gen,
+            rows = ap.rows,
+            live_row_count = ap.live,
+            unique_indexes = ap.uidxs,
+            txns = txn_slot_finish_commit(s.txns, txn.slot_idx, txn.txn_id),
+          };
+          (s_done, reg2, next_gen)
+        },
+        err -> (rollback_slot_on_store(s, txn.slot_idx, txn.txn_id), reg2, err),
+      }
+    },
+    err -> (s, reg2, err),
+  }
+};
+
+/// Explicitly rolls back [txn] and unregisters its finalizer handle.
+store_txn_rollback(s: Store, reg: TxnFinalizerRegistry, txn: StoreTxn) -> (
+  Store,
+  TxnFinalizerRegistry,
+  #ok | StoreError,
+) = if txn.store_id != s.store_id {
+  (s, reg, #contractMismatch("transaction belongs to a different store"))
+} else {
+  reg2 = txn_finalizer_release_one(reg, txn.resource_id);
+  match txn_slot_mark_rolled_back(s.txns, txn.slot_idx, txn.txn_id) {
+    TxnSlotTable(
+      slots:,
+      free_slots:,
+      next_txn_id:,
+      active_count:,
+      committed_count:,
+      rolled_back_count:,
+      aborted_count:,
+    ) -> (
+      s with {
+        txns = TxnSlotTable(
+          slots:,
+          free_slots:,
+          next_txn_id:,
+          active_count:,
+          committed_count:,
+          rolled_back_count:,
+          aborted_count:,
+        ),
+      },
+      reg2,
+      #ok,
+    ),
+    err -> (s, reg2, err),
+  }
+};
+
+/// Executes Step-2 `onAbort(rollback)` for all unreleased finalizers in [reg] belonging to [s].
+store_release_all_aborts(s: Store, reg: TxnFinalizerRegistry) -> (Store, TxnFinalizerRegistry) {
+  (reg2, aborts) = txn_finalizer_drain_aborts(reg);
+  t2 = loop i {
+    initial .tx = s.txns;
+    while i < aborts.len;
+    a = aborts[i] else #outOfBounds -> (0, -1, -1);
+    if a[0] == s.store_id {
+      tx' = txn_slot_on_abort(tx, a[1], a[2]);
+    };
+  }.tx;
+  (s with { txns = t2 }, reg2)
+}
+
+/// Fast single-key upsert path using precomputed [SearchPath].
+store_single_put_fast(s: Store, key: Utf8String, row: StoreRow, next_gen: int, in_place: bool) -> Store {
+  path = snap_map_search_latest(s.rows, key);
+  old_live_dec = if path.found >= 0 {
+    match snap_map_entry_at(s.rows, path.found).row { #none -> 0, _ -> 1 }
+  } else { 0 };
+  r2 = snap_map_apply_at_path(s.rows, path, key, row, next_gen, in_place);
+  s with { rows = r2, live_row_count = s.live_row_count - old_live_dec + 1, generation = next_gen }
+}

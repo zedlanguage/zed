@@ -1,0 +1,265 @@
+//! Persistent store atomic commit, checkpoint, and transactional schema migration.
+//!
+//! Mirrors: crates/zed-rt/src/persist_store.rs (commit/checkpoint/migration paths)
+
+import rt.persist_store.backend.{backend_append_wal_frame, backend_write_snapshot_and_reset_wal};
+import rt.persist_store.engine.{
+  PersistStore,
+  persist_store_check_not_poisoned,
+  persist_store_poison,
+  persist_store_rollback_txn,
+};
+import rt.persist_store.error.{PersistError};
+import rt.persist_store.format.{WalWriteEntry, encode_snapshot, encode_wal_commit_frame, encode_wal_header};
+import rt.persist_store.migrate.{execute_migration};
+import rt.persist_store.migrate_checks.{RuntimeMigrationPlan, RuntimeMigrationReport};
+import rt.persist_store.schema.{VersionedSchema};
+import rt.persist_store.store_schema.{StoreValue};
+import rt.persist_store.table.{table_apply_batch, table_live_rows_sorted, table_validate_batch};
+import rt.persist_store.table_gc.{
+  table_compact_tombstones,
+  table_maybe_gc_after_commit,
+  table_reclaim_history_zero_alloc,
+};
+import rt.persist_store.txn.{
+  PersistTxn,
+  persist_slots_check_active,
+  persist_slots_finish_commit,
+  persist_slots_oldest_active_base_gen,
+  persist_txn_sorted_writes,
+};
+
+/// Atomically validates, WAL-appends, and commits [txn] against [store].
+persist_store_commit_txn(store: PersistStore, txn: PersistTxn) -> #psOk(PersistStore, int)
+  | #psErr(PersistStore, PersistError) = match persist_store_check_not_poisoned(store) {
+  #ok -> if txn.consumed { #psErr(store, #pStore(#txnAlreadyConsumed(txn.txn_id))) } else {
+    match persist_slots_check_active(store.txns, txn.slot_idx, txn.txn_id) {
+      #ok -> {
+        writes: [WalWriteEntry] = persist_txn_sorted_writes(txn);
+        if writes.len == 0 {
+          ntxns = persist_slots_finish_commit(store.txns, txn.slot_idx, txn.txn_id);
+          ntable = table_maybe_gc_after_commit(store.table, persist_slots_oldest_active_base_gen(ntxns));
+          ns = PersistStore(
+            store_id: store.store_id,
+            schema: store.schema,
+            config: store.config,
+            journal: store.journal,
+            generation: store.generation,
+            wal_tail_hash: store.wal_tail_hash,
+            table: ntable,
+            txns: ntxns,
+            checkpoints: store.checkpoints,
+            wal_frames_replayed: store.wal_frames_replayed,
+            migrations_applied: store.migrations_applied,
+            poisoned: store.poisoned,
+          );
+          #psOk(ns, store.generation)
+        } else {
+          match table_validate_batch(store.table, store.schema, txn.base_gen, writes) {
+            #noPreTuples -> commit_validated_batch(store, txn, writes, #noPreTuples),
+            #preTuples(pts) -> commit_validated_batch(store, txn, writes, pts),
+            e -> {
+              ns = match persist_store_rollback_txn(store, txn) { #storeOk(r) -> r, _ -> store };
+              #psErr(ns, e)
+            },
+          }
+        }
+      },
+      e -> #psErr(store, e),
+    }
+  },
+  e -> #psErr(store, e),
+};
+
+/// Appends the WAL commit frame and applies a validated batch to [store].
+local commit_validated_batch(
+  store: PersistStore,
+  txn: PersistTxn,
+  writes: [WalWriteEntry],
+  pre_tuples: [[StoreValue] | #none] | #noPreTuples,
+) -> #psOk(PersistStore, int) | #psErr(PersistStore, PersistError) {
+  next_gen = store.generation + 1;
+  (frame_bytes, frame_hash) = encode_wal_commit_frame(
+    next_gen,
+    store.schema.version,
+    store.wal_tail_hash,
+    writes,
+  );
+  match backend_append_wal_frame(store.journal, frame_bytes) {
+    #ioErr(nj, err) -> {
+      s1 = PersistStore(
+        store_id: store.store_id,
+        schema: store.schema,
+        config: store.config,
+        journal: nj,
+        generation: store.generation,
+        wal_tail_hash: store.wal_tail_hash,
+        table: store.table,
+        txns: store.txns,
+        checkpoints: store.checkpoints,
+        wal_frames_replayed: store.wal_frames_replayed,
+        migrations_applied: store.migrations_applied,
+        poisoned: store.poisoned,
+      );
+      s2 = match persist_store_rollback_txn(s1, txn) { #storeOk(r) -> r, _ -> s1 };
+      #psErr(s2, err)
+    },
+    nj -> {
+      preserve_history = store.txns.active_count > 1;
+      t1 = table_apply_batch(
+        store.table,
+        store.schema.all_unique_indexes,
+        next_gen,
+        writes,
+        preserve_history,
+        pre_tuples,
+      );
+      ntxns = persist_slots_finish_commit(store.txns, txn.slot_idx, txn.txn_id);
+      t2 = table_maybe_gc_after_commit(t1, persist_slots_oldest_active_base_gen(ntxns));
+      ns = PersistStore(
+        store_id: store.store_id,
+        schema: store.schema,
+        config: store.config,
+        journal: nj,
+        generation: next_gen,
+        wal_tail_hash: frame_hash,
+        table: t2,
+        txns: ntxns,
+        checkpoints: store.checkpoints,
+        wal_frames_replayed: store.wal_frames_replayed,
+        migrations_applied: store.migrations_applied,
+        poisoned: store.poisoned,
+      );
+      #psOk(ns, next_gen)
+    },
+  }
+}
+
+/// Writes an atomic paged BLAKE3 snapshot and resets the WAL (requires 0 active txns).
+persist_store_checkpoint(store: PersistStore) -> #psOk(PersistStore, int)
+  | #psErr(PersistStore, PersistError) = match persist_store_check_not_poisoned(store) {
+  #ok -> if store.txns.active_count != 0 { #psErr(store, #pActiveTxns(store.txns.active_count)) } else {
+    t1 = table_compact_tombstones(table_reclaim_history_zero_alloc(store.table));
+    live = table_live_rows_sorted(t1);
+    (snap_bytes, page_count) = encode_snapshot(
+      store.schema,
+      store.generation,
+      live,
+      store.config.page_max_rows,
+    );
+    (wal_hdr, wal_hash) = encode_wal_header(store.schema.version, store.generation, store.schema.schema_hash);
+    match backend_write_snapshot_and_reset_wal(store.journal, snap_bytes, wal_hdr) {
+      #ioErr(nj, err) -> {
+        s1 = PersistStore(
+          store_id: store.store_id,
+          schema: store.schema,
+          config: store.config,
+          journal: nj,
+          generation: store.generation,
+          wal_tail_hash: store.wal_tail_hash,
+          table: t1,
+          txns: store.txns,
+          checkpoints: store.checkpoints,
+          wal_frames_replayed: store.wal_frames_replayed,
+          migrations_applied: store.migrations_applied,
+          poisoned: store.poisoned,
+        );
+        sp = match err {
+          #pIo(op, _, detail) -> if op == "write_wal_header" { persist_store_poison(s1, op, detail) } else {
+            s1
+          },
+          _ -> s1,
+        };
+        #psErr(sp, err)
+      },
+      nj -> {
+        ns = PersistStore(
+          store_id: store.store_id,
+          schema: store.schema,
+          config: store.config,
+          journal: nj,
+          generation: store.generation,
+          wal_tail_hash: wal_hash,
+          table: t1,
+          txns: store.txns,
+          checkpoints: store.checkpoints + 1,
+          wal_frames_replayed: store.wal_frames_replayed,
+          migrations_applied: store.migrations_applied,
+          poisoned: store.poisoned,
+        );
+        #psOk(ns, page_count)
+      },
+    }
+  },
+  e -> #psErr(store, e),
+};
+
+/// Transactionally migrates [store] to [target] using [plan] (all-or-nothing, requires 0 active txns).
+persist_store_apply_migration(
+  store: PersistStore,
+  target: VersionedSchema,
+  plan: RuntimeMigrationPlan,
+) -> #psMigOk(PersistStore, RuntimeMigrationReport)
+  | #psErr(PersistStore, PersistError) = match persist_store_check_not_poisoned(store) {
+  #ok -> if store.txns.active_count != 0 { #psErr(store, #pActiveTxns(store.txns.active_count)) } else {
+    new_gen = store.generation + 1;
+    match execute_migration(store.schema, target, store.table, plan, new_gen) {
+      (new_table, migrated_rows) -> {
+        live = table_live_rows_sorted(new_table);
+        (snap_bytes, page_count) = encode_snapshot(target, new_gen, live, store.config.page_max_rows);
+        (wal_hdr, wal_hash) = encode_wal_header(target.version, new_gen, target.schema_hash);
+        match backend_write_snapshot_and_reset_wal(store.journal, snap_bytes, wal_hdr) {
+          #ioErr(nj, err) -> {
+            s1 = PersistStore(
+              store_id: store.store_id,
+              schema: store.schema,
+              config: store.config,
+              journal: nj,
+              generation: store.generation,
+              wal_tail_hash: store.wal_tail_hash,
+              table: store.table,
+              txns: store.txns,
+              checkpoints: store.checkpoints,
+              wal_frames_replayed: store.wal_frames_replayed,
+              migrations_applied: store.migrations_applied,
+              poisoned: store.poisoned,
+            );
+            sp = match err {
+              #pIo(op, _, detail) -> if op == "write_wal_header" {
+                persist_store_poison(s1, op, detail)
+              } else { s1 },
+              _ -> s1,
+            };
+            #psErr(sp, err)
+          },
+          nj -> {
+            rep = RuntimeMigrationReport(
+              from_version: store.schema.version,
+              to_version: target.version,
+              new_generation: new_gen,
+              migrated_rows:,
+              snapshot_pages: page_count,
+            );
+            ns = PersistStore(
+              store_id: store.store_id,
+              schema: target,
+              config: store.config,
+              journal: nj,
+              generation: new_gen,
+              wal_tail_hash: wal_hash,
+              table: new_table,
+              txns: store.txns,
+              checkpoints: store.checkpoints + 1,
+              wal_frames_replayed: store.wal_frames_replayed,
+              migrations_applied: store.migrations_applied + 1,
+              poisoned: store.poisoned,
+            );
+            #psMigOk(ns, rep)
+          },
+        }
+      },
+      e -> #psErr(store, e),
+    }
+  },
+  e -> #psErr(store, e),
+};

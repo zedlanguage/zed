@@ -1,0 +1,481 @@
+//! Ordered MVCC table with flat-arena history chain and single/composite unique-index enforcement.
+//!
+//! Mirrors: crates/zed-rt/src/persist_store/table.rs
+
+import rt.persist_store.error.{PersistError};
+import rt.persist_store.format.{SnapshotRowEntry, WalOp, WalWriteEntry};
+import rt.persist_store.schema.{UniqueIndexDef, VersionedSchema};
+import rt.persist_store.store_schema.{StoreRow, StoreValue, store_schema_validate_row_for_write};
+import rt.persist_store.unique_index.{
+  UniqueIndexMap,
+  extract_index_tuple,
+  insert_pre_tuples,
+  insert_row_into_indexes,
+  remove_row_from_indexes,
+  unique_index_get,
+  unique_index_insert_if_vacant,
+  unique_index_map_new,
+};
+import rt.persist_store.util.{ps_sort_strings};
+
+/// Sentinel index for end of MVCC undo-history chain.
+no_prev() -> int = -1;
+
+/// Minimum history length before overlapping-txn pruning runs.
+min_history_gc() -> int = 4;
+
+/// Minimum tombstone count before compaction runs.
+min_tombstone_gc() -> int = 64;
+
+/// Latest committed version of one key plus head pointer into the flat history arena.
+struct RowSlot { current: StoreRow | #none, write_gen: int, prev_idx: int }
+
+/// One historical version node stored in the flat MVCC undo arena.
+struct HistoryEntry { row: StoreRow | #none, write_gen: int, prev_idx: int }
+
+/// MVCC versioned table with `O(1)` lookup/unique-index enforcement and `O(n log n)` sorted export.
+struct VersionedTable {
+  rows: Utf8String ->? RowSlot,
+  all_keys: [Utf8String],
+  history: [HistoryEntry],
+  history_keys: [Utf8String],
+  unique_indexes: [UniqueIndexMap],
+  live_row_count: int,
+  next_history_gc: int,
+  next_tombstone_gc: int,
+}
+
+/// Creates an empty [VersionedTable] sized for [unique_count] unique indexes.
+versioned_table_new(unique_count: int) -> VersionedTable {
+  empty_rows: Utf8String ->? RowSlot = Map();
+  empty_keys: [Utf8String] = [];
+  empty_hist: [HistoryEntry] = [];
+  empty_hkeys: [Utf8String] = [];
+  empty_u: [UniqueIndexMap] = [];
+  uidxs = loop i {
+    initial .acc = empty_u;
+    while i < unique_count;
+    acc' = acc.push(unique_index_map_new());
+  }.acc;
+  VersionedTable(
+    rows: empty_rows,
+    all_keys: empty_keys,
+    history: empty_hist,
+    history_keys: empty_hkeys,
+    unique_indexes: uidxs,
+    live_row_count: 0,
+    next_history_gc: min_history_gc(),
+    next_tombstone_gc: min_tombstone_gc(),
+  )
+}
+
+/// Number of delete tombstones currently retained in [t].
+table_tombstone_count(t: VersionedTable) -> int = if t.all_keys.len > t.live_row_count {
+  t.all_keys.len - t.live_row_count
+} else { 0 };
+
+/// Reads the latest committed version of [key].
+table_get_latest(t: VersionedTable, key: Utf8String) -> StoreRow | PersistError = match t.rows.get(key) {
+  #notFound -> #pStore(#notFound(key)),
+  slot -> match slot.current { #none -> #pStore(#notFound(key)), row -> row },
+};
+
+/// Reads [key] strictly as of [base_gen] with zero heap allocation.
+table_get_at(t: VersionedTable, key: Utf8String, base_gen: int) -> StoreRow | PersistError = match t.rows.get(
+  key,
+) {
+  #notFound -> #pStore(#notFound(key)),
+  slot -> if slot.write_gen <= base_gen {
+    match slot.current { #none -> #pStore(#notFound(key)), row -> row }
+  } else {
+    found = loop {
+      initial .cur = slot.prev_idx;
+      initial .done = false;
+      initial .res: StoreRow | #none = #none;
+      while cur != no_prev() && !done;
+      match t.history[cur] {
+        #outOfBounds -> {
+          done' = true;
+        },
+        ent -> if ent.write_gen <= base_gen {
+          res' = ent.row;
+          done' = true;
+        } else {
+          cur' = ent.prev_idx;
+        },
+      };
+    }.res;
+    match found { #none -> #pStore(#notFound(key)), row -> row }
+  },
+};
+
+/// Returns all live primary keys in canonical sorted order (`O(n log n)`).
+table_live_keys(t: VersionedTable) -> [Utf8String] {
+  empty: [Utf8String] = [];
+  raw = loop i {
+    initial .acc = empty;
+    while i < t.all_keys.len;
+    k = t.all_keys[i] else #outOfBounds -> "";
+    acc' = match t.rows.get(k) {
+      #notFound -> acc,
+      slot -> match slot.current { #none -> acc, _ -> acc.push(k) },
+    };
+  }.acc;
+  ps_sort_strings(raw)
+}
+
+/// Returns all currently live rows in canonical sorted key order (`O(n log n)`).
+table_live_rows_sorted(t: VersionedTable) -> [SnapshotRowEntry] {
+  keys = table_live_keys(t);
+  empty: [SnapshotRowEntry] = [];
+  loop i {
+    initial .out = empty;
+    while i < keys.len;
+    k = keys[i] else #outOfBounds -> "";
+    out' = match t.rows.get(k) {
+      #notFound -> out,
+      slot -> match slot.current {
+        #none -> out,
+        row -> out.push(SnapshotRowEntry(key: k, write_gen: slot.write_gen, row:)),
+      },
+    };
+  }.out
+}
+
+/// Fast path: validates unique constraints for a single-put batch and caches extracted tuples.
+local validate_unique_single_put(
+  t: VersionedTable,
+  indexes: [UniqueIndexDef],
+  key: Utf8String,
+  row: StoreRow,
+) -> #preTuples([[StoreValue] | #none]) | PersistError {
+  empty_cols: [Utf8String] = [];
+  dummy_idx = UniqueIndexDef(name: "", columns: empty_cols);
+  empty_ext: [[StoreValue] | #none] = [];
+  st = loop i {
+    initial .ext = empty_ext;
+    initial .err: PersistError | #none = #none;
+    while i < indexes.len && err == #none;
+    idef = indexes[i] else #outOfBounds -> dummy_idx;
+    match extract_index_tuple(row, idef.columns) {
+      #none -> {
+        ext' = ext.push(#none);
+      },
+      vs -> {
+        umap = t.unique_indexes[i] else #outOfBounds -> unique_index_map_new();
+        match unique_index_get(umap, vs) {
+          #none -> {
+            ext' = ext.push(vs);
+          },
+          owner -> if owner != key {
+            err' = #pUniqueCollision(idef.name, key, "unique index already owned");
+          } else {
+            ext' = ext.push(vs);
+          },
+        };
+      },
+    };
+  };
+  match st.err { #none -> #preTuples(st.ext), e -> e }
+}
+
+/// Validates unique constraints for one index across a multi-write batch.
+local validate_unique_index_multi(
+  idef: UniqueIndexDef,
+  existing: UniqueIndexMap,
+  writes: [WalWriteEntry],
+  write_keys: Utf8String ->? bool,
+) -> #ok | PersistError {
+  je = loop j {
+    initial .seen = unique_index_map_new();
+    initial .err: PersistError | #none = #none;
+    while j < writes.len && err == #none;
+    w = writes[j] else #outOfBounds -> WalWriteEntry(key: "", op: #walDelete);
+    (ns, ne) = match w.op {
+      #walDelete -> (seen, err),
+      #walPut(row) -> match extract_index_tuple(row, idef.columns) {
+        #none -> (seen, err),
+        tup -> {
+          owner_conflict = match unique_index_get(existing, tup) {
+            #none -> false,
+            owner -> owner != w.key && !(write_keys.get(owner) else #notFound -> false),
+          };
+          if owner_conflict {
+            (seen, #pUniqueCollision(idef.name, w.key, "unique index already owned"))
+          } else {
+            match unique_index_insert_if_vacant(seen, tup, w.key) {
+              #collision(_) -> (
+                seen,
+                #pUniqueCollision(
+                  idef.name,
+                  w.key,
+                  "duplicate key tuple for unique index inside transaction",
+                ),
+              ),
+              next_seen -> (next_seen, err),
+            }
+          }
+        },
+      },
+    };
+    seen' = ns;
+    err' = ne;
+  }.err;
+  match je { #none -> #ok, pe -> pe }
+}
+
+/// Validates unique constraints across [writes] before any WAL or state mutation.
+local validate_unique_batch(
+  t: VersionedTable,
+  indexes: [UniqueIndexDef],
+  writes: [WalWriteEntry],
+) -> #preTuples([[StoreValue] | #none]) | #noPreTuples | PersistError {
+  if writes.len == 1 {
+    w0 = writes[0] else #outOfBounds -> WalWriteEntry(key: "", op: #walDelete);
+    match w0.op {
+      #walPut(row) -> validate_unique_single_put(t, indexes, w0.key, row),
+      #walDelete -> #noPreTuples,
+    }
+  } else {
+    empty_cols: [Utf8String] = [];
+    dummy_idx = UniqueIndexDef(name: "", columns: empty_cols);
+    empty_wk: Utf8String ->? bool = Map();
+    write_keys = loop i {
+      initial .m = empty_wk;
+      while i < writes.len;
+      w = writes[i] else #outOfBounds -> WalWriteEntry(key: "", op: #walDelete);
+      m' = m.set(w.key, true);
+    }.m;
+    err = loop i {
+      initial .e: PersistError | #none = #none;
+      while i < indexes.len && e == #none;
+      idef = indexes[i] else #outOfBounds -> dummy_idx;
+      existing = t.unique_indexes[i] else #outOfBounds -> unique_index_map_new();
+      e' = match validate_unique_index_multi(idef, existing, writes, write_keys) { #ok -> #none, pe -> pe };
+    }.e;
+    match err { #none -> #noPreTuples, pe -> pe }
+  }
+}
+
+/// Validates an entire transaction batch BEFORE any WAL or state mutation.
+table_validate_batch(
+  t: VersionedTable,
+  schema: VersionedSchema,
+  base_gen: int,
+  writes: [WalWriteEntry],
+) -> #preTuples([[StoreValue] | #none]) | #noPreTuples | PersistError {
+  e = loop i {
+    initial .err: PersistError | #none = #none;
+    while i < writes.len && err == #none;
+    w = writes[i] else #outOfBounds -> WalWriteEntry(key: "", op: #walDelete);
+    conflict = match t.rows.get(w.key) { #notFound -> false, slot -> slot.write_gen > base_gen };
+    if conflict {
+      err' = #pStore(#collision(w.key, "optimistic write conflict"));
+    } else {
+      err' = match w.op {
+        #walDelete -> #none,
+        #walPut(row) -> match store_schema_validate_row_for_write(schema.schema, row) {
+          #ok -> #none,
+          se -> #pStore(se),
+        },
+      };
+    };
+  }.err;
+  match e { #none -> validate_unique_batch(t, schema.all_unique_indexes, writes), pe -> pe }
+}
+
+/// Upserts one slot at [next_gen], appending to flat MVCC history iff [preserve_history].
+local upsert_slot(
+  t: VersionedTable,
+  key: Utf8String,
+  new_row: StoreRow | #none,
+  next_gen: int,
+  preserve_history: bool,
+) -> VersionedTable = match t.rows.get(key) {
+  #notFound -> {
+    all_keys = t.all_keys.push(key);
+    if preserve_history {
+      hidx = t.history.len;
+      history = t.history.push(HistoryEntry(row: #none, write_gen: 0, prev_idx: no_prev()));
+      history_keys = t.history_keys.push(key);
+      rows = t.rows.set(key, RowSlot(current: new_row, write_gen: next_gen, prev_idx: hidx));
+      VersionedTable(
+        rows:,
+        all_keys:,
+        history:,
+        history_keys:,
+        unique_indexes: t.unique_indexes,
+        live_row_count: t.live_row_count,
+        next_history_gc: t.next_history_gc,
+        next_tombstone_gc: t.next_tombstone_gc,
+      )
+    } else {
+      rows = t.rows.set(key, RowSlot(current: new_row, write_gen: next_gen, prev_idx: no_prev()));
+      VersionedTable(
+        rows:,
+        all_keys:,
+        history: t.history,
+        history_keys: t.history_keys,
+        unique_indexes: t.unique_indexes,
+        live_row_count: t.live_row_count,
+        next_history_gc: t.next_history_gc,
+        next_tombstone_gc: t.next_tombstone_gc,
+      )
+    }
+  },
+  slot -> if preserve_history {
+    hidx = t.history.len;
+    history = t.history.push(
+      HistoryEntry(row: slot.current, write_gen: slot.write_gen, prev_idx: slot.prev_idx),
+    );
+    history_keys = if slot.prev_idx == no_prev() { t.history_keys.push(key) } else { t.history_keys };
+    rows = t.rows.set(key, RowSlot(current: new_row, write_gen: next_gen, prev_idx: hidx));
+    VersionedTable(
+      rows:,
+      all_keys: t.all_keys,
+      history:,
+      history_keys:,
+      unique_indexes: t.unique_indexes,
+      live_row_count: t.live_row_count,
+      next_history_gc: t.next_history_gc,
+      next_tombstone_gc: t.next_tombstone_gc,
+    )
+  } else {
+    rows = t.rows.set(key, RowSlot(current: new_row, write_gen: next_gen, prev_idx: slot.prev_idx));
+    VersionedTable(
+      rows:,
+      all_keys: t.all_keys,
+      history: t.history,
+      history_keys: t.history_keys,
+      unique_indexes: t.unique_indexes,
+      live_row_count: t.live_row_count,
+      next_history_gc: t.next_history_gc,
+      next_tombstone_gc: t.next_tombstone_gc,
+    )
+  },
+};
+
+/// Applies an already-validated batch at [next_gen], preserving MVCC history iff [preserve_history].
+table_apply_batch(
+  t: VersionedTable,
+  indexes: [UniqueIndexDef],
+  next_gen: int,
+  writes: [WalWriteEntry],
+  preserve_history: bool,
+  pre_tuples: [[StoreValue] | #none] | #noPreTuples,
+) -> VersionedTable {
+  t1 = loop i {
+    initial .cur = t;
+    while i < writes.len;
+    w = writes[i] else #outOfBounds -> WalWriteEntry(key: "", op: #walDelete);
+    cur' = match cur.rows.get(w.key) {
+      #notFound -> cur,
+      slot -> match slot.current {
+        #none -> cur,
+        old_row -> {
+          uidxs = remove_row_from_indexes(indexes, cur.unique_indexes, old_row);
+          lc = if cur.live_row_count > 0 then cur.live_row_count - 1 else 0;
+          VersionedTable(
+            rows: cur.rows,
+            all_keys: cur.all_keys,
+            history: cur.history,
+            history_keys: cur.history_keys,
+            unique_indexes: uidxs,
+            live_row_count: lc,
+            next_history_gc: cur.next_history_gc,
+            next_tombstone_gc: cur.next_tombstone_gc,
+          )
+        },
+      },
+    };
+  }.cur;
+  loop i {
+    initial .cur = t1;
+    while i < writes.len;
+    w = writes[i] else #outOfBounds -> WalWriteEntry(key: "", op: #walDelete);
+    cur' = match w.op {
+      #walPut(row) -> {
+        uidxs = if writes.len == 1 {
+          match pre_tuples {
+            #noPreTuples -> insert_row_into_indexes(indexes, cur.unique_indexes, w.key, row),
+            pts -> insert_pre_tuples(cur.unique_indexes, w.key, pts),
+          }
+        } else { insert_row_into_indexes(indexes, cur.unique_indexes, w.key, row) };
+        t_u = VersionedTable(
+          rows: cur.rows,
+          all_keys: cur.all_keys,
+          history: cur.history,
+          history_keys: cur.history_keys,
+          unique_indexes: uidxs,
+          live_row_count: cur.live_row_count + 1,
+          next_history_gc: cur.next_history_gc,
+          next_tombstone_gc: cur.next_tombstone_gc,
+        );
+        upsert_slot(t_u, w.key, row, next_gen, preserve_history)
+      },
+      #walDelete -> upsert_slot(cur, w.key, #none, next_gen, preserve_history),
+    };
+  }.cur
+}
+
+/// Inserts a recovered row from snapshot or migration directly without history.
+table_insert_recovered_row(
+  t: VersionedTable,
+  schema: VersionedSchema,
+  snapshot_generation: int,
+  key: Utf8String,
+  write_gen: int,
+  row: StoreRow,
+) -> #tblOk(VersionedTable) | PersistError = if write_gen > snapshot_generation {
+  #pCorruptHeader("snapshot row write_gen exceeds snapshot generation")
+} else {
+  dup = match t.rows.get(key) { #notFound -> false, _ -> true };
+  if dup { #pCorruptHeader("duplicate primary key in snapshot") } else {
+    match store_schema_validate_row_for_write(schema.schema, row) {
+      #ok -> {
+        empty_cols: [Utf8String] = [];
+        dummy_idx = UniqueIndexDef(name: "", columns: empty_cols);
+        indexes = schema.all_unique_indexes;
+        st = loop i {
+          initial .uidxs = t.unique_indexes;
+          initial .err: PersistError | #none = #none;
+          while i < indexes.len && err == #none;
+          idef = indexes[i] else #outOfBounds -> dummy_idx;
+          step = match extract_index_tuple(row, idef.columns) {
+            #none -> (uidxs, err),
+            tup -> {
+              umap = uidxs[i] else #outOfBounds -> unique_index_map_new();
+              match unique_index_insert_if_vacant(umap, tup, key) {
+                #collision(_) -> (uidxs, #pUniqueCollision(idef.name, key, "unique index already owned")),
+                next_u -> (uidxs.set(i, next_u) else #outOfBounds -> uidxs, err),
+              }
+            },
+          };
+          (nu, ne) = step;
+          uidxs' = nu;
+          err' = ne;
+        };
+        match st.err {
+          #none -> {
+            rows = t.rows.set(key, RowSlot(current: row, write_gen:, prev_idx: no_prev()));
+            all_keys = t.all_keys.push(key);
+            #tblOk(
+              VersionedTable(
+                rows:,
+                all_keys:,
+                history: t.history,
+                history_keys: t.history_keys,
+                unique_indexes: st.uidxs,
+                live_row_count: t.live_row_count + 1,
+                next_history_gc: t.next_history_gc,
+                next_tombstone_gc: t.next_tombstone_gc,
+              ),
+            )
+          },
+          e -> e,
+        }
+      },
+      se -> #pStore(se),
+    }
+  }
+};

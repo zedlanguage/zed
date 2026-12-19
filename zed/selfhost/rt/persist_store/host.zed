@@ -1,0 +1,443 @@
+//! Zero-unsafe runtime dispatch registry for compiled `persist_store` opcodes (`1..=11`).
+//!
+//! Mirrors: crates/zed-rt/src/persist_store_host.rs
+
+import rt.persist_store.backend_sandbox.{SandboxedStoreDir, sandboxed_store_dir_open};
+import rt.persist_store.engine.{
+  PersistStore,
+  persist_config_default,
+  persist_store_begin_txn,
+  persist_store_close,
+  persist_store_get,
+  persist_store_open_memory,
+  persist_store_rollback_txn,
+  persist_store_txn_get,
+};
+import rt.persist_store.engine_commit.{
+  persist_store_apply_migration,
+  persist_store_checkpoint,
+  persist_store_commit_txn,
+};
+import rt.persist_store.error.{PersistError, persist_error_detail};
+import rt.persist_store.host_parse.{parse_migration_plan_spec, parse_versioned_schema_spec};
+import rt.persist_store.host_parse_zst.{StoreSymTable, store_sym_table_decode};
+import rt.persist_store.migrate_checks.{RuntimeMigrationPlan};
+import rt.persist_store.schema.{VersionedSchema};
+import rt.persist_store.store_schema.{StoreRow};
+import rt.persist_store.txn.{PersistTxn, persist_txn_delete, persist_txn_put};
+import rt.port_cap.{PortCaps};
+import rt.word_atoms.{mask_u32};
+
+/// Typed operation codes shared across `zed-kernel`, Cranelift JIT, and AOT ELF host shims.
+type PersistOpCode = #opOpen
+  | #opBegin
+  | #opPut
+  | #opDelete
+  | #opTxnGet
+  | #opCommit
+  | #opRollback
+  | #opGet
+  | #opCheckpoint
+  | #opMigrate
+  | #opClose;
+
+/// Decodes raw integer opcode `1..=11` into [PersistOpCode].
+persist_op_from_u8(raw: int) -> PersistOpCode | #none = match raw {
+  1 -> #opOpen,
+  2 -> #opBegin,
+  3 -> #opPut,
+  4 -> #opDelete,
+  5 -> #opTxnGet,
+  6 -> #opCommit,
+  7 -> #opRollback,
+  8 -> #opGet,
+  9 -> #opCheckpoint,
+  10 -> #opMigrate,
+  11 -> #opClose,
+  _ -> #none,
+};
+
+/// Encodes [PersistOpCode] to its canonical integer code `1..=11`.
+persist_op_to_u8(op: PersistOpCode) -> int = match op {
+  #opOpen -> 1,
+  #opBegin -> 2,
+  #opPut -> 3,
+  #opDelete -> 4,
+  #opTxnGet -> 5,
+  #opCommit -> 6,
+  #opRollback -> 7,
+  #opGet -> 8,
+  #opCheckpoint -> 9,
+  #opMigrate -> 10,
+  #opClose -> 11,
+};
+
+/// Atom result kind returned by host-dispatched persistent store calls.
+type StoreAtomKind = #atomOk | #atomContractMismatch;
+
+/// Value interchange carrier for pure-Zed host dispatch.
+type RtStoreVal = #rtInt(int)
+  | #rtBool(bool)
+  | #rtStr(Utf8String)
+  | #rtRow(StoreRow)
+  | #rtAtom(StoreAtomKind, Utf8String)
+  | #rtNull;
+
+/// Packs `(store_idx, txn_idx)` into a single 64-bit transaction handle token.
+pack_txn_token(store_idx: int, txn_idx: int) -> int = mask_u32(store_idx) * 4294967296 + mask_u32(txn_idx);
+
+/// Unpacks a 64-bit transaction handle token into `(store_idx, txn_idx)`.
+unpack_txn_token(token: int) -> (int, int) = (mask_u32(token / 4294967296), mask_u32(token));
+
+/// One live store slot inside [PersistStoreRegistry].
+struct StoreSlot { active: bool, store: PersistStore | #none, txns: [PersistTxn | #none] }
+
+/// Multi-store host dispatch registry managing live [PersistStore] and [PersistTxn] slots.
+struct PersistStoreRegistry { stores: [StoreSlot], sym_table: StoreSymTable, next_store_id: int }
+
+/// Creates an empty [PersistStoreRegistry] with default empty [StoreSymTable].
+persist_registry_new() -> PersistStoreRegistry {
+  empty_stores: [StoreSlot] = [];
+  empty_sym = match store_sym_table_decode([]) {
+    #none -> StoreSymTable(ok_sym: 0, contract_mismatch_sym: 0, entries: []),
+    t -> t,
+  };
+  PersistStoreRegistry(stores: empty_stores, sym_table: empty_sym, next_store_id: 1)
+}
+
+/// Installs a decoded `ZST1` symbol table blob onto [reg].
+persist_registry_install_zst1(reg: PersistStoreRegistry, blob: [int]) -> PersistStoreRegistry
+  | #none = match store_sym_table_decode(blob) {
+  #none -> #none,
+  tbl -> PersistStoreRegistry(stores: reg.stores, sym_table: tbl, next_store_id: reg.next_store_id),
+};
+
+/// Returns the number of currently active stores in [reg].
+persist_registry_active_store_count(reg: PersistStoreRegistry) -> int = loop i {
+  initial .cnt = 0;
+  while i < reg.stores.len;
+  cnt' = match reg.stores[i] { #outOfBounds -> cnt, sl -> if sl.active then cnt + 1 else cnt };
+}.cnt;
+
+/// Maps a [PersistError] to `#rtAtom(#atomContractMismatch, atom_name)`.
+local err_val(e: PersistError) -> RtStoreVal = #rtAtom(#atomContractMismatch, persist_error_detail(e));
+
+/// Extracts a string argument at [idx] from [args].
+local arg_str(args: [RtStoreVal], idx: int) -> Utf8String | #none = match args[idx] {
+  #rtStr(s) -> s,
+  _ -> #none,
+};
+
+/// Extracts an int argument at [idx] from [args].
+local arg_int(args: [RtStoreVal], idx: int) -> int | #none = match args[idx] { #rtInt(n) -> n, _ -> #none };
+
+/// Extracts a row argument at [idx] from [args].
+local arg_row(args: [RtStoreVal], idx: int) -> StoreRow | #none = match args[idx] {
+  #rtRow(r) -> r,
+  _ -> #none,
+};
+
+/// Executes opcode `#opOpen(dir, schema_spec)` with optional [PortCaps] enforcement.
+local exec_open(reg: PersistStoreRegistry, args: [RtStoreVal], caps: PortCaps | #none) -> (
+  PersistStoreRegistry,
+  RtStoreVal,
+) = match arg_str(args, 0) {
+  #none -> (reg, #rtAtom(#atomContractMismatch, "invalidArgs")),
+  dir -> match arg_str(args, 1) {
+    #none -> (reg, #rtAtom(#atomContractMismatch, "invalidArgs")),
+    spec -> {
+      cap_ok: #ok | PersistError = match caps {
+        #none -> #ok,
+        c -> match sandboxed_store_dir_open(dir, c) {
+          (sb is SandboxedStoreDir) -> {
+            _ = sb;
+            #ok
+          },
+          e -> e,
+        },
+      };
+      match cap_ok {
+        #ok -> match parse_versioned_schema_spec(spec) {
+          (vs is VersionedSchema) -> match persist_store_open_memory(
+            reg.next_store_id,
+            vs,
+            persist_config_default(),
+          ) {
+            #storeOk(st) -> {
+              empty_t: [PersistTxn | #none] = [];
+              idx = reg.stores.len;
+              slot = StoreSlot(active: true, store: st, txns: empty_t);
+              nreg = PersistStoreRegistry(
+                stores: reg.stores.push(slot),
+                sym_table: reg.sym_table,
+                next_store_id: reg.next_store_id + 1,
+              );
+              (nreg, #rtInt(idx))
+            },
+            e -> (reg, err_val(e)),
+          },
+          e -> (reg, err_val(e)),
+        },
+        e -> (reg, err_val(e)),
+      }
+    },
+  },
+};
+
+/// Executes `#opBegin(store_idx)`.
+local exec_begin(reg: PersistStoreRegistry, args: [RtStoreVal]) -> (
+  PersistStoreRegistry,
+  RtStoreVal,
+) = match arg_int(args, 0) {
+  #none -> (reg, #rtAtom(#atomContractMismatch, "invalidArgs")),
+  sidx -> match reg.stores[sidx] {
+    #outOfBounds -> (reg, #rtAtom(#atomContractMismatch, "invalidStoreHandle")),
+    sl -> match sl.store {
+      #none -> (reg, #rtAtom(#atomContractMismatch, "invalidStoreHandle")),
+      st -> match persist_store_begin_txn(st) {
+        (nst, txn) -> {
+          tidx = sl.txns.len;
+          nsl = StoreSlot(active: sl.active, store: nst, txns: sl.txns.push(txn));
+          nreg = PersistStoreRegistry(
+            stores: reg.stores.set(sidx, nsl) else #outOfBounds -> reg.stores,
+            sym_table: reg.sym_table,
+            next_store_id: reg.next_store_id,
+          );
+          (nreg, #rtInt(pack_txn_token(sidx, tidx)))
+        },
+        e -> (reg, err_val(e)),
+      },
+    },
+  },
+};
+
+/// Executes `#opPut(tok, key, row)` or `#opDelete(tok, key)`.
+local exec_txn_write(reg: PersistStoreRegistry, args: [RtStoreVal], is_put: bool) -> (
+  PersistStoreRegistry,
+  RtStoreVal,
+) = match arg_int(args, 0) {
+  #none -> (reg, #rtAtom(#atomContractMismatch, "invalidArgs")),
+  tok -> match arg_str(args, 1) {
+    #none -> (reg, #rtAtom(#atomContractMismatch, "invalidArgs")),
+    key -> {
+      (sidx, tidx) = unpack_txn_token(tok);
+      match reg.stores[sidx] {
+        #outOfBounds -> (reg, #rtAtom(#atomContractMismatch, "invalidStoreHandle")),
+        sl -> match sl.txns[tidx] {
+          #outOfBounds -> (reg, #rtAtom(#atomContractMismatch, "invalidTxnHandle")),
+          #none -> (reg, #rtAtom(#atomContractMismatch, "txnAlreadyConsumed")),
+          txn -> {
+            upd: #txnOk(PersistTxn) | PersistError = if is_put {
+              match arg_row(args, 2) {
+                #none -> #pStore(#invalidRow("missing row argument")),
+                row -> persist_txn_put(txn, key, row),
+              }
+            } else { persist_txn_delete(txn, key) };
+            match upd {
+              #txnOk(ntxn) -> {
+                ntxns = sl.txns.set(tidx, ntxn) else #outOfBounds -> sl.txns;
+                nsl = StoreSlot(active: sl.active, store: sl.store, txns: ntxns);
+                nreg = PersistStoreRegistry(
+                  stores: reg.stores.set(sidx, nsl) else #outOfBounds -> reg.stores,
+                  sym_table: reg.sym_table,
+                  next_store_id: reg.next_store_id,
+                );
+                (nreg, #rtAtom(#atomOk, "ok"))
+              },
+              e -> (reg, err_val(e)),
+            }
+          },
+        },
+      }
+    },
+  },
+};
+
+/// Executes `#opTxnGet(tok, key)`.
+local exec_txn_get(reg: PersistStoreRegistry, args: [RtStoreVal]) -> (
+  PersistStoreRegistry,
+  RtStoreVal,
+) = match arg_int(args, 0) {
+  #none -> (reg, #rtAtom(#atomContractMismatch, "invalidArgs")),
+  tok -> match arg_str(args, 1) {
+    #none -> (reg, #rtAtom(#atomContractMismatch, "invalidArgs")),
+    key -> {
+      (sidx, tidx) = unpack_txn_token(tok);
+      match reg.stores[sidx] {
+        #outOfBounds -> (reg, #rtAtom(#atomContractMismatch, "invalidStoreHandle")),
+        sl -> match sl.store {
+          #none -> (reg, #rtAtom(#atomContractMismatch, "invalidStoreHandle")),
+          st -> match sl.txns[tidx] {
+            #outOfBounds -> (reg, #rtAtom(#atomContractMismatch, "invalidTxnHandle")),
+            #none -> (reg, #rtAtom(#atomContractMismatch, "txnAlreadyConsumed")),
+            txn -> match persist_store_txn_get(st, txn, key) {
+              (row is StoreRow) -> (reg, #rtRow(row)),
+              e -> (reg, err_val(e)),
+            },
+          },
+        },
+      }
+    },
+  },
+};
+
+/// Executes `#opCommit(tok)` or `#opRollback(tok)`.
+local exec_txn_finish(reg: PersistStoreRegistry, args: [RtStoreVal], is_commit: bool) -> (
+  PersistStoreRegistry,
+  RtStoreVal,
+) = match arg_int(args, 0) {
+  #none -> (reg, #rtAtom(#atomContractMismatch, "invalidArgs")),
+  tok -> {
+    (sidx, tidx) = unpack_txn_token(tok);
+    match reg.stores[sidx] {
+      #outOfBounds -> (reg, #rtAtom(#atomContractMismatch, "invalidStoreHandle")),
+      sl -> match sl.store {
+        #none -> (reg, #rtAtom(#atomContractMismatch, "invalidStoreHandle")),
+        st -> match sl.txns[tidx] {
+          #outOfBounds -> (reg, #rtAtom(#atomContractMismatch, "invalidTxnHandle")),
+          #none -> (reg, #rtAtom(#atomContractMismatch, "txnAlreadyConsumed")),
+          txn -> {
+            ntxns = sl.txns.set(tidx, #none) else #outOfBounds -> sl.txns;
+            if is_commit {
+              match persist_store_commit_txn(st, txn) {
+                #psOk(nst, gen) -> {
+                  nsl = StoreSlot(active: sl.active, store: nst, txns: ntxns);
+                  nreg = PersistStoreRegistry(
+                    stores: reg.stores.set(sidx, nsl) else #outOfBounds -> reg.stores,
+                    sym_table: reg.sym_table,
+                    next_store_id: reg.next_store_id,
+                  );
+                  (nreg, #rtInt(gen))
+                },
+                #psErr(nst, e) -> {
+                  nsl = StoreSlot(active: sl.active, store: nst, txns: ntxns);
+                  nreg = PersistStoreRegistry(
+                    stores: reg.stores.set(sidx, nsl) else #outOfBounds -> reg.stores,
+                    sym_table: reg.sym_table,
+                    next_store_id: reg.next_store_id,
+                  );
+                  (nreg, err_val(e))
+                },
+              }
+            } else {
+              match persist_store_rollback_txn(st, txn) {
+                #storeOk(nst) -> {
+                  nsl = StoreSlot(active: sl.active, store: nst, txns: ntxns);
+                  nreg = PersistStoreRegistry(
+                    stores: reg.stores.set(sidx, nsl) else #outOfBounds -> reg.stores,
+                    sym_table: reg.sym_table,
+                    next_store_id: reg.next_store_id,
+                  );
+                  (nreg, #rtAtom(#atomOk, "ok"))
+                },
+                e -> (reg, err_val(e)),
+              }
+            }
+          },
+        },
+      },
+    }
+  },
+};
+
+/// Replaces the store inside slot [sidx] while keeping its active flag and txn table.
+local reg_put_store(
+  reg: PersistStoreRegistry,
+  sidx: int,
+  sl: StoreSlot,
+  nst: PersistStore,
+) -> PersistStoreRegistry = PersistStoreRegistry(
+  stores: reg.stores.set(sidx, StoreSlot(active: sl.active, store: nst, txns: sl.txns))
+    else #outOfBounds -> reg.stores,
+  sym_table: reg.sym_table,
+  next_store_id: reg.next_store_id,
+);
+
+/// Executes `#opMigrate(store_idx, target_spec, plan_spec)` against an active slot.
+local exec_store_migrate(
+  reg: PersistStoreRegistry,
+  sidx: int,
+  sl: StoreSlot,
+  st: PersistStore,
+  args: [RtStoreVal],
+) -> (PersistStoreRegistry, RtStoreVal) = match arg_str(args, 1) {
+  #none -> (reg, #rtAtom(#atomContractMismatch, "invalidArgs")),
+  tspec -> match arg_str(args, 2) {
+    #none -> (reg, #rtAtom(#atomContractMismatch, "invalidArgs")),
+    pspec -> match parse_versioned_schema_spec(tspec) {
+      (tvs is VersionedSchema) -> match parse_migration_plan_spec(pspec) {
+        (plan is RuntimeMigrationPlan) -> match persist_store_apply_migration(st, tvs, plan) {
+          #psMigOk(nst, rep) -> (reg_put_store(reg, sidx, sl, nst), #rtInt(rep.migrated_rows)),
+          #psErr(nst, e) -> (reg_put_store(reg, sidx, sl, nst), err_val(e)),
+        },
+        e -> (reg, err_val(e)),
+      },
+      e -> (reg, err_val(e)),
+    },
+  },
+};
+
+/// Executes `#opGet`, `#opCheckpoint`, `#opMigrate`, or `#opClose` on an active store slot.
+local exec_store_op(reg: PersistStoreRegistry, op: PersistOpCode, args: [RtStoreVal]) -> (
+  PersistStoreRegistry,
+  RtStoreVal,
+) = match arg_int(args, 0) {
+  #none -> (reg, #rtAtom(#atomContractMismatch, "invalidArgs")),
+  sidx -> match reg.stores[sidx] {
+    #outOfBounds -> (reg, #rtAtom(#atomContractMismatch, "invalidStoreHandle")),
+    sl -> match sl.store {
+      #none -> (reg, #rtAtom(#atomContractMismatch, "invalidStoreHandle")),
+      st -> match op {
+        #opGet -> match arg_str(args, 1) {
+          #none -> (reg, #rtAtom(#atomContractMismatch, "invalidArgs")),
+          key -> match persist_store_get(st, key) {
+            (row is StoreRow) -> (reg, #rtRow(row)),
+            e -> (reg, err_val(e)),
+          },
+        },
+        #opCheckpoint -> match persist_store_checkpoint(st) {
+          #psOk(nst, pages) -> (reg_put_store(reg, sidx, sl, nst), #rtInt(pages)),
+          #psErr(nst, e) -> (reg_put_store(reg, sidx, sl, nst), err_val(e)),
+        },
+        #opMigrate -> exec_store_migrate(reg, sidx, sl, st, args),
+        #opClose -> match persist_store_close(st) {
+          (e is PersistError) -> (reg, err_val(e)),
+          _ -> {
+            empty_t: [PersistTxn | #none] = [];
+            nsl = StoreSlot(active: false, store: #none, txns: empty_t);
+            nreg = PersistStoreRegistry(
+              stores: reg.stores.set(sidx, nsl) else #outOfBounds -> reg.stores,
+              sym_table: reg.sym_table,
+              next_store_id: reg.next_store_id,
+            );
+            (nreg, #rtAtom(#atomOk, "ok"))
+          },
+        },
+        _ -> (reg, #rtAtom(#atomContractMismatch, "unsupportedOp")),
+      },
+    },
+  },
+};
+
+/// Dispatches [op] against [reg] with optional [PortCaps] confinement.
+persist_registry_execute_with_caps(
+  reg: PersistStoreRegistry,
+  op: PersistOpCode,
+  args: [RtStoreVal],
+  caps: PortCaps | #none,
+) -> (PersistStoreRegistry, RtStoreVal) = match op {
+  #opOpen -> exec_open(reg, args, caps),
+  #opBegin -> exec_begin(reg, args),
+  #opPut -> exec_txn_write(reg, args, true),
+  #opDelete -> exec_txn_write(reg, args, false),
+  #opTxnGet -> exec_txn_get(reg, args),
+  #opCommit -> exec_txn_finish(reg, args, true),
+  #opRollback -> exec_txn_finish(reg, args, false),
+  _ -> exec_store_op(reg, op, args),
+};
+
+/// Dispatches [op] against [reg] without additional [PortCaps] checks.
+persist_registry_execute(reg: PersistStoreRegistry, op: PersistOpCode, args: [RtStoreVal]) -> (
+  PersistStoreRegistry,
+  RtStoreVal,
+) = persist_registry_execute_with_caps(reg, op, args, #none);

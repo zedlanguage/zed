@@ -1,0 +1,183 @@
+//! Pure-Zed unit tests for `common`, `core`, `hyperplane_sort`, and `hyperplane`.
+//!
+//! Mirrors: crates/zed-rt/src/wavefront.rs, wavefront/hyperplane.rs, wavefront/hyperplane_sort.rs
+
+import rt.wavefront_full.common.{WfCellOutcome, WfError, wf_get, wf_zeros};
+import rt.wavefront_full.core.{
+  DpDep2D,
+  SkewSchedule2D,
+  StencilDep1D,
+  plan_wavefront_skew_2d,
+  skew_schedule_2d_checked_total_waves,
+  skew_schedule_2d_total_waves,
+  skew_schedule_2d_validate,
+  skew_schedule_2d_wave_of,
+  tile_middle_unswitch_boundaries,
+  tile_middle_unswitch_boundaries_2d,
+  validate_stencil_deps_1d,
+};
+import rt.wavefront_full.hyperplane.{
+  checked_hyperplane_dot,
+  hyperplane_plan_build,
+  hyperplane_plan_decode_coords,
+  hyperplane_plan_execute_coords_with_workspace,
+  hyperplane_plan_flat_index,
+  hyperplane_plan_wave_slice,
+  hyperplane_schedule_checked_wave_bounds,
+  hyperplane_schedule_checked_wave_of,
+  hyperplane_schedule_plan,
+  hyperplane_workspace_for_plan,
+  plan_wavefront_hyperplane,
+  skew_schedule_2d_to_hyperplane,
+  wavefront_hyperplane_step,
+};
+
+/// Tests 1D stencil dependence validation and error atoms.
+test_validate_stencil_deps_1d() -> int {
+  e_empty = match validate_stencil_deps_1d([]) { #err(#emptyDependenceSet) -> true, _ -> false };
+  e_zero = match validate_stencil_deps_1d([StencilDep1D(dt: 0, dx: 1)]) {
+    #err(#nonPositiveTimeDependence(0, 1)) -> true,
+    _ -> false,
+  };
+  e_neg = match validate_stencil_deps_1d([StencilDep1D(dt: -2, dx: -1)]) {
+    #err(#nonPositiveTimeDependence(-2, -1)) -> true,
+    _ -> false,
+  };
+  ok_h = match validate_stencil_deps_1d(
+    [StencilDep1D(dt: 1, dx: -2), StencilDep1D(dt: 3, dx: 4), StencilDep1D(dt: 2, dx: 0)],
+  ) {
+    #ok(h) -> h.max_lookback == 3 && h.left_halo == 2 && h.right_halo == 4,
+    _ -> false,
+  };
+  if !e_empty { 1 } else if !e_zero { 2 } else if !e_neg { 3 } else if !ok_h { 4 } else { 0 }
+}
+
+/// Tests 2D skew planning, negative `dj` skewing, and schedule validation.
+test_plan_skew_2d_and_unswitch() -> int {
+  e_empty = match plan_wavefront_skew_2d([], 4, 4) { #err(#emptyDependenceSet) -> true, _ -> false };
+  e_tile = match plan_wavefront_skew_2d([DpDep2D(di: 1, dj: 0)], 0, 4) {
+    #err(#invalidTileSize(0)) -> true,
+    _ -> false,
+  };
+  e_cyc = match plan_wavefront_skew_2d([DpDep2D(di: 0, dj: 0)], 4, 4) {
+    #err(#illegalDpDependence(0, 0)) -> true,
+    _ -> false,
+  };
+  e_neg = match plan_wavefront_skew_2d([DpDep2D(di: -1, dj: 2)], 4, 4) {
+    #err(#illegalDpDependence(-1, 2)) -> true,
+    _ -> false,
+  };
+  ok_skew = match plan_wavefront_skew_2d([DpDep2D(di: 1, dj: -2), DpDep2D(di: 0, dj: 1)], 8, 8) {
+    #ok(s) -> s.a == 3
+      && s.b == 1
+      && s.min_wave_step == 1
+      && skew_schedule_2d_wave_of(s, 2, 5) == 11
+      && skew_schedule_2d_total_waves(s, 4, 5) == 14,
+    _ -> false,
+  };
+  r1 = tile_middle_unswitch_boundaries(10, 2, 3);
+  r1_ok = r1.left.start == 0
+    && r1.left.end == 2
+    && r1.middle.start == 2
+    && r1.middle.end == 7
+    && r1.right.start == 7
+    && r1.right.end == 10;
+  r2 = tile_middle_unswitch_boundaries_2d(5, 6, 3, 4, 1, 1);
+  r2_ok = r2.rows.middle.start == r2.rows.middle.end && r2.cols.middle.end - r2.cols.middle.start == 4;
+  bad_s = SkewSchedule2D(a: 0, b: 1, min_wave_step: 1, tile_rows: 1, tile_cols: 1);
+  e_bad = match skew_schedule_2d_checked_total_waves(bad_s, 3, 3) {
+    #err(#invalidSchedule(0, 1, 1)) -> true,
+    _ -> false,
+  };
+  if !e_empty { 10 } else if !e_tile { 11 } else if !e_cyc { 12 } else if !e_neg {
+    13
+  } else if !ok_skew { 14 } else if !r1_ok { 15 } else if !r2_ok { 16 } else if !e_bad {
+    17
+  } else { 0 }
+}
+
+/// Tests generalized d-D hyperplane planning, negative normal weights, counting & radix sort, and execution.
+test_hyperplane_plan_and_exec() -> int {
+  e_empty_n = match hyperplane_schedule_plan([], [[1]]) { #err(#invalidHyperplane(1)) -> true, _ -> false };
+  e_dim = match checked_hyperplane_dot([1, 2], [1]) { #err(#dimensionMismatch(2, 1)) -> true, _ -> false };
+  e_nonpos = match plan_wavefront_hyperplane([1, -1], [[1, 1]]) {
+    #err(#nonPositiveHyperplaneStep(0, 0)) -> true,
+    _ -> false,
+  };
+  // Interval / CYK DP normal [-1, 1] with deps [0, 1] and [-1, 0].
+  sched_res = plan_wavefront_hyperplane([-1, 1], [[0, 1], [-1, 0]]);
+  ok_cyk = match sched_res {
+    #ok(sc) -> match hyperplane_schedule_checked_wave_bounds(sc, [4, 4]) {
+      #ok(b) -> {
+        (lo, hi) = b;
+        w_chk = match hyperplane_schedule_checked_wave_of(sc, [1, 3]) { #ok(w) -> w == 2, _ -> false };
+        lo == -3 && hi == 3 && w_chk
+      },
+      _ -> false,
+    },
+    _ -> false,
+  };
+  // Sparse normal [1000, 1] triggers LSD radix sort (w_span = 3003 > 2 * 16).
+  radix_ok = match plan_wavefront_hyperplane([1000, 1], [[1, 0], [0, 1]]) {
+    #ok(sc) -> match hyperplane_plan_build([4, 4], sc) {
+      #ok(pl) -> {
+        s0 = match hyperplane_plan_wave_slice(pl, 0) {
+          #some(p) -> {
+            (w, idxs) = p;
+            w == 0 && idxs.len == 1 && wf_get(idxs, 0) == 0
+          },
+          _ -> false,
+        };
+        fi = match hyperplane_plan_flat_index(pl, [2, 3]) { #some(x) -> x == 11, _ -> false };
+        dc = match hyperplane_plan_decode_coords(pl, 11) {
+          #ok(cs) -> wf_get(cs, 0) == 2 && wf_get(cs, 1) == 3,
+          _ -> false,
+        };
+        pl.volume == 16 && pl.waves.len == 16 && s0 && fi && dc
+      },
+      _ -> false,
+    },
+    _ -> false,
+  };
+  // 3D cumulative sum over [3, 3, 3] with normal [1, 1, 1].
+  exec_ok = match plan_wavefront_hyperplane([1, 1, 1], [[1, 0, 0], [0, 1, 0], [0, 0, 1]]) {
+    #ok(sc) -> match wavefront_hyperplane_step([3, 3, 3], sc, wf_zeros(27), (cs: [int], _fi: int, g: [int]) -> {
+      i = wf_get(cs, 0);
+      j = wf_get(cs, 1);
+      k = wf_get(cs, 2);
+      if i == 0 && j == 0 && k == 0 { #ok(1) } else {
+        a = if i > 0 then wf_get(g, (i - 1) * 9 + j * 3 + k) else 0;
+        b = if j > 0 then wf_get(g, i * 9 + (j - 1) * 3 + k) else 0;
+        c = if k > 0 then wf_get(g, i * 9 + j * 3 + (k - 1)) else 0;
+        #ok(a + b + c)
+      }
+    }) {
+      // Trinomial paths from (0,0,0) to (2,2,2): 6! / (2!2!2!) = 90.
+      #ok(g) -> wf_get(g, 26) == 90,
+      _ -> false,
+    },
+    _ -> false,
+  };
+  // Deterministic failure atom precedence on wave 1 (cells (0,1)=1 and (1,0)=3 both fail; cell 1 must win).
+  fail_ok = match plan_wavefront_hyperplane([1, 1], [[1, 0], [0, 1]]) {
+    #ok(sc) -> match wavefront_hyperplane_step([3, 3], sc, wf_zeros(9), (cs: [int], fi: int, _g: [int]) -> {
+      if wf_get(cs, 0) + wf_get(cs, 1) == 1 { #failAtom(100 + fi) } else { #ok(fi) }
+    }) {
+      #err(#failureAtom(1, 1, 101)) -> true,
+      _ -> false,
+    },
+    _ -> false,
+  };
+  if !e_empty_n { 20 } else if !e_dim { 21 } else if !e_nonpos { 22 } else if !ok_cyk {
+    23
+  } else if !radix_ok { 24 } else if !exec_ok { 25 } else if !fail_ok { 26 } else { 0 }
+}
+
+/// Runs all core + hyperplane unit tests, returning `0` on full pass.
+run_tests_core_hyperplane() -> int {
+  r1 = test_validate_stencil_deps_1d();
+  if r1 != 0 { r1 } else {
+    r2 = test_plan_skew_2d_and_unswitch();
+    if r2 != 0 { r2 } else { test_hyperplane_plan_and_exec() }
+  }
+}

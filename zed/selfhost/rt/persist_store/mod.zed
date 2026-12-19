@@ -1,0 +1,59 @@
+//! Self-contained pure-Zed selfhost runtime mirror package for `zed-rt` persistent store (`persist_store/**`,
+//! `persist_store_host/**`, `store/**`, `store_{handshake,schema,txn}.rs`, `store.rs`).
+//!
+//! Submodules in `zed/selfhost/rt/persist_store/`:
+//! - `util`: byte/UTF-8/string/merge-sort helpers
+//! - `store_schema`: typed columns, rows, schemas, validation
+//! - `store_handshake`: startup catalog handshake + splitmix64 fingerprinting
+//! - `store_snap`: persistent immutable AVL snapshot tree
+//! - `store_slots`: bounded free-list transaction slot table
+//! - `store_txn`: linear transaction handle + finalizer registry
+//! - `store`: in-memory MVCC snapshot-isolated transactional store
+//! - `error`: typed `PersistError` union + canonical atom names
+//! - `schema`: `VersionedSchema`, `UniqueIndexDef`, BLAKE3-256 schema hashing
+//! - `unique_index`: open-addressed hash table with backward-shift deletion
+//! - `format_codec`: bounds-checked binary codec for schema, rows, values
+//! - `format`: paged BLAKE3 snapshot & WAL commit frame encoding/decoding
+//! - `format_wal`: hash-chained WAL replay decoder with torn-tail detection
+//! - `table` / `table_gc`: MVCC flat-arena versioned table & amortized O(H) GC
+//! - `txn`: `PersistTxnSlots` & `PersistTxn`
+//! - `backend` / `backend_sandbox`: deterministic `MemoryJournal` & `PortCaps` confinement
+//! - `recover`: crash recovery (snapshot verification + WAL replay)
+//! - `migrate_checks` / `migrate`: static safety verification & transactional migration
+//! - `engine`: `PersistStore` engine, poison guard, stats/accessors
+//! - `host_parse` / `host`: `ZST1` symbol table, spec parsers, `PersistStoreRegistry`
+
+import rt.persist_store.engine.{
+  PersistStore,
+  PersistStoreStats,
+  persist_config_default,
+  persist_store_open_memory,
+  persist_store_stats,
+};
+import rt.persist_store.schema.{VersionedSchema};
+import rt.persist_store.host.{PersistStoreRegistry, persist_registry_new};
+import rt.persist_store.host_parse.{parse_migration_plan_spec, parse_versioned_schema_spec};
+import rt.persist_store.store.{Store, store_new};
+
+/// Package marker confirming all persist_store selfhost runtime modules link cleanly.
+persist_store_package_ready() -> bool = true;
+
+/// Convenience constructor returning a fresh [PersistStoreRegistry].
+persist_store_new_registry() -> PersistStoreRegistry = persist_registry_new();
+
+/// Convenience facade verifying schema spec parsing, store open, and telemetry stats.
+persist_store_smoke_stats(spec: Utf8String) -> PersistStoreStats | #err = match parse_versioned_schema_spec(
+  spec,
+) {
+  (vs is VersionedSchema) -> match persist_store_open_memory(1, vs, persist_config_default()) {
+    #storeOk(st) -> persist_store_stats(st),
+    _ -> #err,
+  },
+  _ -> #err,
+};
+
+/// Re-exports an empty in-memory [Store] smoke helper.
+persist_store_smoke_engine(spec: Utf8String) -> Store | #err = match parse_versioned_schema_spec(spec) {
+  (vs is VersionedSchema) -> match parse_migration_plan_spec("") { _ -> store_new(vs.schema, 1) },
+  _ -> #err,
+};

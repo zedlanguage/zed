@@ -1,0 +1,289 @@
+//! Runtime migration plan step indexing and conflict detection.
+//!
+//! Mirrors: crates/zed-rt/src/persist_store/migrate_checks.rs (plan indexing)
+
+import rt.persist_store.error.{PersistError};
+import rt.persist_store.migrate_checks.{
+  IndexedRuntimePlan,
+  RuntimeMigrationPlan,
+  RuntimeMigrationStep,
+  ValueTransform,
+  validate_backfill_value,
+  validate_column_compat,
+  validate_value_transform,
+};
+import rt.persist_store.schema.{VersionedSchema};
+import rt.persist_store.store_schema.{StoreValue, store_schema_get_col};
+
+/// Constructs an empty [IndexedRuntimePlan].
+local empty_indexed_plan() -> IndexedRuntimePlan {
+  m_ss: Utf8String ->? Utf8String = Map();
+  m_ss2: Utf8String ->? Utf8String = Map();
+  m_sv: Utf8String ->? StoreValue = Map();
+  m_cv: Utf8String ->? (Utf8String, ValueTransform) = Map();
+  m_b1: Utf8String ->? bool = Map();
+  m_dr: Utf8String ->? Utf8String | #none = Map();
+  dk: [Utf8String] = [];
+  m_ar: Utf8String ->? Utf8String = Map();
+  m_b2: Utf8String ->? bool = Map();
+  m_b3: Utf8String ->? bool = Map();
+  ow: [(Utf8String, Utf8String)] = [];
+  IndexedRuntimePlan(
+    renames_by_from: m_ss,
+    renames_by_to: m_ss2,
+    backfills_by_to: m_sv,
+    converts_by_to: m_cv,
+    converts_by_from: m_b1,
+    drops_by_from: m_dr,
+    dropped_keys: dk,
+    archive_sources: m_ar,
+    source_consumers: m_b2,
+    authorized_uniques: m_b3,
+    overwrites: ow,
+  )
+}
+
+/// Indexes a `#stepRename(from, to)` migration step.
+local index_step_rename(
+  current: VersionedSchema,
+  target: VersionedSchema,
+  idx: IndexedRuntimePlan,
+  tw: Utf8String ->? bool,
+  from: Utf8String,
+  to: Utf8String,
+) -> (IndexedRuntimePlan, Utf8String ->? bool) | PersistError = match store_schema_get_col(
+  current.schema,
+  from,
+) {
+  #none -> #pMigrationRejected("migration step references unknown source column"),
+  _ -> match store_schema_get_col(target.schema, to) {
+    #none -> #pMigrationRejected("migration step references unknown target column"),
+    _ -> if idx.source_consumers.get(from) else #notFound -> false {
+      #pMigrationRejected("conflicting migration steps both consume source column")
+    } else if tw.get(to) else #notFound -> false {
+      #pMigrationRejected("conflicting migration steps both write target column")
+    } else {
+      nidx = IndexedRuntimePlan(
+        renames_by_from: idx.renames_by_from.set(from, to),
+        renames_by_to: idx.renames_by_to.set(to, from),
+        backfills_by_to: idx.backfills_by_to,
+        converts_by_to: idx.converts_by_to,
+        converts_by_from: idx.converts_by_from,
+        drops_by_from: idx.drops_by_from,
+        dropped_keys: idx.dropped_keys,
+        archive_sources: idx.archive_sources,
+        source_consumers: idx.source_consumers.set(from, true),
+        authorized_uniques: idx.authorized_uniques,
+        overwrites: idx.overwrites.push((to, from)),
+      );
+      (nidx, tw.set(to, true))
+    },
+  },
+};
+
+/// Indexes a `#stepBackfill(to, dv)` migration step.
+local index_step_backfill(
+  current: VersionedSchema,
+  target: VersionedSchema,
+  idx: IndexedRuntimePlan,
+  tw: Utf8String ->? bool,
+  to: Utf8String,
+  dv: StoreValue,
+) -> (IndexedRuntimePlan, Utf8String ->? bool) | PersistError = match store_schema_get_col(
+  target.schema,
+  to,
+) {
+  #none -> #pMigrationRejected("migration step references unknown target column"),
+  tcol -> match store_schema_get_col(current.schema, to) {
+    #none -> match validate_backfill_value(tcol, dv) {
+      #ok -> if tw.get(to) else #notFound -> false {
+        #pMigrationRejected("conflicting migration steps both write target column")
+      } else {
+        nidx = IndexedRuntimePlan(
+          renames_by_from: idx.renames_by_from,
+          renames_by_to: idx.renames_by_to,
+          backfills_by_to: idx.backfills_by_to.set(to, dv),
+          converts_by_to: idx.converts_by_to,
+          converts_by_from: idx.converts_by_from,
+          drops_by_from: idx.drops_by_from,
+          dropped_keys: idx.dropped_keys,
+          archive_sources: idx.archive_sources,
+          source_consumers: idx.source_consumers,
+          authorized_uniques: idx.authorized_uniques,
+          overwrites: idx.overwrites,
+        );
+        (nidx, tw.set(to, true))
+      },
+      e -> e,
+    },
+    _ -> #pMigrationRejected("BackfillColumn cannot overwrite existing column"),
+  },
+};
+
+/// Indexes a `#stepConvert(from, to, tf)` migration step.
+local index_step_convert(
+  current: VersionedSchema,
+  target: VersionedSchema,
+  idx: IndexedRuntimePlan,
+  tw: Utf8String ->? bool,
+  from: Utf8String,
+  to: Utf8String,
+  tf: ValueTransform,
+) -> (IndexedRuntimePlan, Utf8String ->? bool) | PersistError = match store_schema_get_col(
+  current.schema,
+  from,
+) {
+  #none -> #pMigrationRejected("migration step references unknown source column"),
+  fcol -> match store_schema_get_col(target.schema, to) {
+    #none -> #pMigrationRejected("migration step references unknown target column"),
+    tcol -> if idx.source_consumers.get(from) else #notFound -> false {
+      #pMigrationRejected("conflicting migration steps both consume source column")
+    } else if tw.get(to) else #notFound -> false {
+      #pMigrationRejected("conflicting migration steps both write target column")
+    } else {
+      match validate_value_transform(fcol, tcol, tf) {
+        #ok -> {
+          nidx = IndexedRuntimePlan(
+            renames_by_from: idx.renames_by_from,
+            renames_by_to: idx.renames_by_to,
+            backfills_by_to: idx.backfills_by_to,
+            converts_by_to: idx.converts_by_to.set(to, (from, tf)),
+            converts_by_from: idx.converts_by_from.set(from, true),
+            drops_by_from: idx.drops_by_from,
+            dropped_keys: idx.dropped_keys,
+            archive_sources: idx.archive_sources,
+            source_consumers: idx.source_consumers.set(from, true),
+            authorized_uniques: idx.authorized_uniques,
+            overwrites: idx.overwrites.push((to, from)),
+          );
+          (nidx, tw.set(to, true))
+        },
+        e -> e,
+      }
+    },
+  },
+};
+
+/// Indexes a `#stepDrop(col, arch_opt)` migration step.
+local index_step_drop(
+  current: VersionedSchema,
+  target: VersionedSchema,
+  idx: IndexedRuntimePlan,
+  tw: Utf8String ->? bool,
+  col: Utf8String,
+  arch_opt: Utf8String | #none,
+) -> (IndexedRuntimePlan, Utf8String ->? bool) | PersistError = match store_schema_get_col(
+  current.schema,
+  col,
+) {
+  #none -> #pMigrationRejected("migration step references unknown source column"),
+  fcol -> if fcol.primary_key {
+    #pMigrationRejected("DropColumn cannot drop primary key column")
+  } else if idx.source_consumers.get(col) else #notFound -> false {
+    #pMigrationRejected("conflicting migration steps both consume source column")
+  } else {
+    match arch_opt {
+      #none -> {
+        nidx = IndexedRuntimePlan(
+          renames_by_from: idx.renames_by_from,
+          renames_by_to: idx.renames_by_to,
+          backfills_by_to: idx.backfills_by_to,
+          converts_by_to: idx.converts_by_to,
+          converts_by_from: idx.converts_by_from,
+          drops_by_from: idx.drops_by_from.set(col, #none),
+          dropped_keys: idx.dropped_keys.push(col),
+          archive_sources: idx.archive_sources,
+          source_consumers: idx.source_consumers.set(col, true),
+          authorized_uniques: idx.authorized_uniques,
+          overwrites: idx.overwrites,
+        );
+        (nidx, tw)
+      },
+      arch -> match store_schema_get_col(target.schema, arch) {
+        #none -> #pMigrationRejected("migration step references unknown target archive column"),
+        acol -> if tw.get(arch) else #notFound -> false {
+          #pMigrationRejected("conflicting migration steps both write target column")
+        } else {
+          match validate_column_compat(fcol, acol) {
+            #ok -> {
+              nidx = IndexedRuntimePlan(
+                renames_by_from: idx.renames_by_from,
+                renames_by_to: idx.renames_by_to,
+                backfills_by_to: idx.backfills_by_to,
+                converts_by_to: idx.converts_by_to,
+                converts_by_from: idx.converts_by_from,
+                drops_by_from: idx.drops_by_from.set(col, arch),
+                dropped_keys: idx.dropped_keys.push(col),
+                archive_sources: idx.archive_sources.set(arch, col),
+                source_consumers: idx.source_consumers.set(col, true),
+                authorized_uniques: idx.authorized_uniques,
+                overwrites: idx.overwrites.push((arch, col)),
+              );
+              (nidx, tw.set(arch, true))
+            },
+            e -> e,
+          }
+        },
+      },
+    }
+  },
+};
+
+/// Applies one [RuntimeMigrationStep] to `(idx, tw)`.
+local index_one_step(
+  current: VersionedSchema,
+  target: VersionedSchema,
+  idx: IndexedRuntimePlan,
+  tw: Utf8String ->? bool,
+  step: RuntimeMigrationStep,
+) -> (IndexedRuntimePlan, Utf8String ->? bool) | PersistError = match step {
+  #stepRename(from, to) -> index_step_rename(current, target, idx, tw, from, to),
+  #stepBackfill(to, dv) -> index_step_backfill(current, target, idx, tw, to, dv),
+  #stepConvert(from, to, tf) -> index_step_convert(current, target, idx, tw, from, to, tf),
+  #stepDrop(col, arch_opt) -> index_step_drop(current, target, idx, tw, col, arch_opt),
+  #stepAuthorizeUnique(name) -> {
+    nidx = IndexedRuntimePlan(
+      renames_by_from: idx.renames_by_from,
+      renames_by_to: idx.renames_by_to,
+      backfills_by_to: idx.backfills_by_to,
+      converts_by_to: idx.converts_by_to,
+      converts_by_from: idx.converts_by_from,
+      drops_by_from: idx.drops_by_from,
+      dropped_keys: idx.dropped_keys,
+      archive_sources: idx.archive_sources,
+      source_consumers: idx.source_consumers,
+      authorized_uniques: idx.authorized_uniques.set(name, true),
+      overwrites: idx.overwrites,
+    );
+    (nidx, tw)
+  },
+};
+
+/// Indexes and validates every step in [plan] against `(current, target)`.
+index_runtime_plan(current: VersionedSchema, target: VersionedSchema, plan: RuntimeMigrationPlan) -> #planOk(
+  IndexedRuntimePlan,
+)
+  | PersistError {
+  empty_tw: Utf8String ->? bool = Map();
+  st = loop i {
+    initial .idx = empty_indexed_plan();
+    initial .tw = empty_tw;
+    initial .err: PersistError | #none = #none;
+    while i < plan.steps.len && err == #none;
+    match plan.steps[i] {
+      #outOfBounds -> {
+        err' = #pMigrationRejected("step index out of bounds");
+      },
+      step -> match index_one_step(current, target, idx, tw, step) {
+        (nidx, ntw) -> {
+          idx' = nidx;
+          tw' = ntw;
+        },
+        pe -> {
+          err' = pe;
+        },
+      },
+    };
+  };
+  match st.err { #none -> #planOk(st.idx), pe -> pe }
+}

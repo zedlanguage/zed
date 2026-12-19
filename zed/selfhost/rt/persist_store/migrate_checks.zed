@@ -1,0 +1,307 @@
+//! Static migration plan indexing, overwrite/conflict guards, ValueTransform type/nullability checking, and
+//! unique-index authorization.
+//!
+//! Mirrors: crates/zed-rt/src/persist_store/migrate_checks.rs
+
+import rt.persist_store.error.{PersistError};
+import rt.persist_store.schema.{UniqueIndexDef, VersionedSchema};
+import rt.persist_store.store_schema.{
+  StoreColType,
+  StoreColumn,
+  StoreValue,
+  store_col_type_is_subtype_of,
+  store_col_type_matches_value,
+  store_column_is_required_for_write,
+  store_schema_get_col,
+};
+import rt.port_types.{CommitStrength};
+
+/// Deterministic value transformation executed on existing rows during migration.
+type ValueTransform = #vtIdentity
+  | #vtCoalesceNull(StoreValue)
+  | #vtIntToUtf8
+  | #vtBoolToInt
+  | #vtTruncateUtf8(int)
+  | #vtClampInt32;
+
+/// Explicit runtime step authorizing and describing how rows transform during migration.
+type RuntimeMigrationStep = #stepRename(Utf8String, Utf8String)
+  | #stepBackfill(Utf8String, StoreValue)
+  | #stepConvert(Utf8String, Utf8String, ValueTransform)
+  | #stepDrop(Utf8String, Utf8String | #none)
+  | #stepAuthorizeUnique(Utf8String);
+
+/// Ordered migration plan passed to `persist_store_apply_migration`.
+struct RuntimeMigrationPlan { steps: [RuntimeMigrationStep] }
+
+/// Verified outcome returned after a successful transactional migration.
+struct RuntimeMigrationReport {
+  from_version: int,
+  to_version: int,
+  new_generation: int,
+  migrated_rows: int,
+  snapshot_pages: int,
+}
+
+/// Indexed view of a validated [RuntimeMigrationPlan] for O(1) per-column lookup.
+struct IndexedRuntimePlan {
+  renames_by_from: Utf8String ->? Utf8String,
+  renames_by_to: Utf8String ->? Utf8String,
+  backfills_by_to: Utf8String ->? StoreValue,
+  converts_by_to: Utf8String ->? (Utf8String, ValueTransform),
+  converts_by_from: Utf8String ->? bool,
+  drops_by_from: Utf8String ->? Utf8String | #none,
+  dropped_keys: [Utf8String],
+  archive_sources: Utf8String ->? Utf8String,
+  source_consumers: Utf8String ->? bool,
+  authorized_uniques: Utf8String ->? bool,
+  overwrites: [(Utf8String, Utf8String)],
+}
+
+/// Creates an empty [RuntimeMigrationPlan].
+migration_plan_empty() -> RuntimeMigrationPlan {
+  empty: [RuntimeMigrationStep] = [];
+  RuntimeMigrationPlan(steps: empty)
+}
+
+/// Appends [step] to [plan].
+migration_plan_with_step(
+  plan: RuntimeMigrationPlan,
+  step: RuntimeMigrationStep,
+) -> RuntimeMigrationPlan = RuntimeMigrationPlan(steps: plan.steps.push(step));
+
+/// Monotonic commit-strength rank (`Raw=0 < Idempotent=1 < Transactional=2`).
+local commit_rank(c: CommitStrength) -> int = match c { #raw -> 0, #idempotent -> 1, #transactional -> 2 };
+
+/// Returns `true` iff two string arrays are elementwise identical.
+local str_arr_eq(a: [Utf8String], b: [Utf8String]) -> bool = if a.len != b.len { false } else {
+  loop i {
+    initial .ok = true;
+    while i < a.len && ok;
+    if (a[i] else #outOfBounds -> "") != (b[i] else #outOfBounds -> "") {
+      ok' = false;
+    };
+  }.ok
+};
+
+/// Checks version monotonicity, store kind preservation, commit strength non-downgrade, and PK stability.
+check_evolution_headers(current: VersionedSchema, target: VersionedSchema) -> #ok
+  | PersistError = if target.version <= current.version {
+  #pMigrationRejected("target schema version must exceed current version")
+} else if target.schema.kind != current.schema.kind {
+  #pMigrationRejected("cannot change store kind during migration")
+} else if commit_rank(target.schema.commit_strength) < commit_rank(current.schema.commit_strength) {
+  #pMigrationRejected("cannot downgrade store commit strength during migration")
+} else if !str_arr_eq(target.schema.primary_key_cols, current.schema.primary_key_cols) {
+  #pMigrationRejected("primary key columns cannot change silently")
+} else { #ok };
+
+/// Returns `true` iff [ty] is an integer column type.
+local is_int_col(ty: StoreColType) -> bool = ty == #colInt || ty == #colInt32 || ty == #colInt64;
+
+/// Validates a backfill or coalesce fallback value against [tcol].
+validate_backfill_value(tcol: StoreColumn, val: StoreValue) -> #ok | PersistError = if val == #valNull {
+  if !tcol.nullable {
+    #pMigrationRejected("BackfillColumn on NOT NULL column cannot use Null default")
+  } else { #ok }
+} else if !store_col_type_matches_value(tcol.col_type, val) {
+  #pMigrationRejected("BackfillColumn default value does not match target column type")
+} else { #ok };
+
+/// Checks non-lossy type widening and nullability preservation from [fcol] to [tcol].
+validate_column_compat(fcol: StoreColumn, tcol: StoreColumn) -> #ok
+  | PersistError = if !store_col_type_is_subtype_of(fcol.col_type, tcol.col_type) {
+  #pMigrationRejected("lossy narrowing requires explicit ConvertColumn")
+} else if fcol.nullable && !tcol.nullable {
+  #pMigrationRejected("tightening NULLABLE to NOT NULL requires explicit ConvertColumn (CoalesceNull)")
+} else { #ok };
+
+/// Rejects `NULLABLE -> NOT NULL` tightening on transforms other than `CoalesceNull`.
+local require_null_safe(fcol: StoreColumn, tcol: StoreColumn) -> #ok | PersistError = if fcol.nullable
+  && !tcol.nullable {
+  #pMigrationRejected("transform cannot tighten NULLABLE to NOT NULL without CoalesceNull")
+} else { #ok };
+
+/// Validates a [ValueTransform] between [fcol] and [tcol].
+validate_value_transform(fcol: StoreColumn, tcol: StoreColumn, tf: ValueTransform) -> #ok
+  | PersistError = match tf {
+  #vtIdentity -> validate_column_compat(fcol, tcol),
+  #vtCoalesceNull(fb) -> if !store_col_type_is_subtype_of(fcol.col_type, tcol.col_type) {
+    #pMigrationRejected("CoalesceNull cannot narrow source type")
+  } else { validate_backfill_value(tcol, fb) },
+  #vtIntToUtf8 -> match require_null_safe(fcol, tcol) {
+    #ok -> {
+      is_utf8 = match tcol.col_type { #colUtf8(_) -> true, _ -> false };
+      if !is_int_col(fcol.col_type) || !is_utf8 {
+        #pMigrationRejected("IntToUtf8 requires integer source and Utf8String target")
+      } else { #ok }
+    },
+    e -> e,
+  },
+  #vtBoolToInt -> match require_null_safe(fcol, tcol) {
+    #ok -> if fcol.col_type != #colBool || !is_int_col(tcol.col_type) {
+      #pMigrationRejected("BoolToInt requires Bool source and integer target")
+    } else { #ok },
+    e -> e,
+  },
+  #vtTruncateUtf8(max_chars) -> match require_null_safe(fcol, tcol) {
+    #ok -> {
+      src_ok = match fcol.col_type { #colUtf8(_) -> true, _ -> false };
+      tgt_ok = match tcol.col_type { #colUtf8(ml) -> ml < 0 || max_chars <= ml, _ -> false };
+      if !src_ok || !tgt_ok {
+        #pMigrationRejected("TruncateUtf8 incompatible with source/target column types")
+      } else { #ok }
+    },
+    e -> e,
+  },
+  #vtClampInt32 -> match require_null_safe(fcol, tcol) {
+    #ok -> if !is_int_col(fcol.col_type) || !is_int_col(tcol.col_type) {
+      #pMigrationRejected("ClampInt32 requires integer source and target")
+    } else { #ok },
+    e -> e,
+  },
+};
+
+/// Checks composite unique indexes added or modified in [target] are explicitly authorized.
+local check_new_composite_uniques(
+  current: VersionedSchema,
+  target: VersionedSchema,
+  idx: IndexedRuntimePlan,
+) -> #ok | PersistError {
+  empty_cols: [Utf8String] = [];
+  dummy_u = UniqueIndexDef(name: "", columns: empty_cols);
+  empty_m: Utf8String ->? [Utf8String] = Map();
+  cur_map = loop i {
+    initial .m = empty_m;
+    while i < current.composite_unique_indexes.len;
+    u = current.composite_unique_indexes[i] else #outOfBounds -> dummy_u;
+    m' = m.set(u.name, u.columns);
+  }.m;
+  e = loop i {
+    initial .err: PersistError | #none = #none;
+    while i < target.composite_unique_indexes.len && err == #none;
+    tu = target.composite_unique_indexes[i] else #outOfBounds -> dummy_u;
+    unchanged = match cur_map.get(tu.name) { #notFound -> false, ccols -> str_arr_eq(ccols, tu.columns) };
+    if !unchanged && !(idx.authorized_uniques.get(tu.name) else #notFound -> false) {
+      err' = #pMigrationRejected("new or modified composite unique index requires AuthorizeUniqueIndex");
+    };
+  }.err;
+  match e { #none -> #ok, pe -> pe }
+}
+
+/// Verifies no silent overwrites or unreplaced dropped columns remain in [target].
+local check_overwrites_and_drops(
+  current: VersionedSchema,
+  target: VersionedSchema,
+  idx: IndexedRuntimePlan,
+) -> #ok | PersistError {
+  ow_err = loop i {
+    initial .err: PersistError | #none = #none;
+    while i < idx.overwrites.len && err == #none;
+    (to, src) = idx.overwrites[i] else #outOfBounds -> ("", "");
+    in_cur = match store_schema_get_col(current.schema, to) { #none -> false, _ -> true };
+    if src != to && in_cur && !(idx.source_consumers.get(to) else #notFound -> false) {
+      err' = #pMigrationRejected("migration step overwrites existing column without explicit step");
+    };
+  }.err;
+  match ow_err {
+    #none -> {
+      drop_err = loop i {
+        initial .err: PersistError | #none = #none;
+        while i < idx.dropped_keys.len && err == #none;
+        d = idx.dropped_keys[i] else #outOfBounds -> "";
+        in_tgt = match store_schema_get_col(target.schema, d) { #none -> false, _ -> true };
+        has_rep = match idx.renames_by_to.get(d) { #notFound -> false, _ -> true }
+          || match idx.converts_by_to.get(d) { #notFound -> false, _ -> true }
+          || match idx.archive_sources.get(d) { #notFound -> false, _ -> true }
+          || match idx.backfills_by_to.get(d) { #notFound -> false, _ -> true };
+        if in_tgt && !has_rep {
+          err' = #pMigrationRejected("column marked DropColumn cannot remain in target without replacement");
+        };
+      }.err;
+      match drop_err { #none -> #ok, pe -> pe }
+    },
+    pe -> pe,
+  }
+}
+
+/// Verifies every column in [current] is retained in [target] or explicitly consumed.
+local check_current_columns_accounted(
+  current: VersionedSchema,
+  target: VersionedSchema,
+  idx: IndexedRuntimePlan,
+) -> #ok | PersistError {
+  cur_err = loop i {
+    initial .err: PersistError | #none = #none;
+    while i < current.schema.columns.len && err == #none;
+    match current.schema.columns[i] {
+      #outOfBounds -> {
+        err' = #pMigrationRejected("column index out of bounds");
+      },
+      c -> {
+        in_tgt = match store_schema_get_col(target.schema, c.name) { #none -> false, _ -> true };
+        if !in_tgt && !(idx.source_consumers.get(c.name) else #notFound -> false) {
+          err' = #pMigrationRejected("column dropped without explicit DropColumn or RenameColumn step");
+        };
+      },
+    };
+  }.err;
+  match cur_err { #none -> #ok, pe -> pe }
+}
+
+/// Verifies one target column [tcol] against [current] and [idx].
+local check_one_target_column(current: VersionedSchema, tcol: StoreColumn, idx: IndexedRuntimePlan) -> #ok
+  | PersistError {
+  k = tcol.name;
+  res: StoreColumn | #none | PersistError = match idx.converts_by_to.get(k) {
+    #notFound -> match idx.archive_sources.get(k) {
+      #notFound -> {
+        sname = idx.renames_by_to.get(k) else #notFound -> k;
+        match store_schema_get_col(current.schema, sname) {
+          #none -> if store_column_is_required_for_write(tcol)
+            && match idx.backfills_by_to.get(k) { #notFound -> true, _ -> false } {
+            #pMigrationRejected("new required NOT NULL column requires BackfillColumn step")
+          } else { #none },
+          fcol -> match validate_column_compat(fcol, tcol) { #ok -> fcol, e -> e },
+        }
+      },
+      src -> store_schema_get_col(current.schema, src),
+    },
+    (src, _) -> store_schema_get_col(current.schema, src),
+  };
+  match res {
+    (sc is StoreColumn) -> if !sc.unique
+      && tcol.unique
+      && !(idx.authorized_uniques.get(k) else #notFound -> false) {
+      #pMigrationRejected("adding UNIQUE requires explicit AuthorizeUniqueIndex")
+    } else { #ok },
+    #none -> if tcol.unique && !(idx.authorized_uniques.get(k) else #notFound -> false) {
+      #pMigrationRejected("adding UNIQUE requires explicit AuthorizeUniqueIndex")
+    } else { #ok },
+    e -> e,
+  }
+}
+
+/// Verifies no silent overwrites, silent drops, lossy narrowings, or unauthorized uniques occur.
+check_evolution_safety(current: VersionedSchema, target: VersionedSchema, idx: IndexedRuntimePlan) -> #ok
+  | PersistError = match check_overwrites_and_drops(current, target, idx) {
+  #ok -> match check_current_columns_accounted(current, target, idx) {
+    #ok -> {
+      tgt_err = loop i {
+        initial .err: PersistError | #none = #none;
+        while i < target.schema.columns.len && err == #none;
+        match target.schema.columns[i] {
+          #outOfBounds -> {
+            err' = #pMigrationRejected("target column index out of bounds");
+          },
+          tcol -> {
+            err' = match check_one_target_column(current, tcol, idx) { #ok -> #none, pe -> pe };
+          },
+        };
+      }.err;
+      match tgt_err { #none -> check_new_composite_uniques(current, target, idx), pe -> pe }
+    },
+    pe -> pe,
+  },
+  pe -> pe,
+};

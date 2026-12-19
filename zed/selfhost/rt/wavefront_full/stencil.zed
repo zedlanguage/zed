@@ -1,0 +1,236 @@
+//! 1D boundary-unswitched stencil execution, k-buffered circular `StencilRing1D`,
+//! and atomic parallel bulk sequence / vector patch updates.
+//!
+//! Mirrors: crates/zed-rt/src/wavefront_stencil.rs
+
+import rt.wavefront_full.common.{
+  WfCellOutcome,
+  WfError,
+  WfFail,
+  WfRange,
+  wf_fail_none,
+  wf_fail_some,
+  wf_get,
+  wf_merge_first_fail,
+  wf_mod,
+  wf_set,
+  wf_zeros,
+};
+import rt.wavefront_full.core.{StencilHalo1D, tile_middle_unswitch_boundaries};
+import rt.wavefront_full.grid_geom.{wf_par_indexed_slice_mut};
+
+/// Evaluates `f(i)` for every `i in 0..out.len` returning `(out, ok)` or deterministic failure.
+par_seq_update(
+  out: [int],
+  wave: int,
+  f: int -> WfCellOutcome,
+) -> #ok([int]) | #err(WfError) {
+  (arr, fl) = wf_par_indexed_slice_mut(0, out, f);
+  if fl.has_fail { #err(#failureAtom(wave, fl.cell_idx, fl.atom_id)) } else { #ok(arr) }
+}
+
+/// Evaluates `[range.start..range.end)` of [out] using [cell_fn].
+local wf_eval_1d_range(
+  out: [int],
+  range: WfRange,
+  first_fail: WfFail,
+  cell_fn: int -> WfCellOutcome,
+) -> ([int], WfFail) {
+  st = loop k {
+    initial .arr = out;
+    initial .fl = first_fail;
+    while range.start + k < range.end;
+    i = range.start + k;
+    match cell_fn(i) {
+      #ok(v) -> { arr' = wf_set(arr, i, v); },
+      #failAtom(a) -> { fl' = wf_merge_first_fail(fl, wf_fail_some(i, a)); },
+    };
+  };
+  (st.arr, st.fl)
+}
+
+/// Executes one 1D stencil step using three-region boundary-unswitched tiling.
+par_stencil_1d_step_unswitched(
+  out: [int],
+  halo: StencilHalo1D,
+  wave: int,
+  boundary_fn: int -> WfCellOutcome,
+  interior_fn: int -> WfCellOutcome,
+) -> #ok([int]) | #err(WfError) {
+  regs = tile_middle_unswitch_boundaries(out.len, halo.left_halo, halo.right_halo);
+  (a1, f1) = wf_eval_1d_range(out, regs.left, wf_fail_none(), boundary_fn);
+  (a2, f2) = wf_eval_1d_range(a1, regs.middle, f1, interior_fn);
+  (a3, f3) = wf_eval_1d_range(a2, regs.right, f2, boundary_fn);
+  if f3.has_fail { #err(#failureAtom(wave, f3.cell_idx, f3.atom_id)) } else { #ok(a3) }
+}
+
+/// Multi-frame 1D stencil driver backed by a fixed `k`-frame circular ring buffer.
+struct StencilRing1D {
+  width: int,
+  retain_frames: int,
+  halo: StencilHalo1D,
+  frames: [int],
+  sentinels: [int],
+  sentinel_count: int,
+  committed: int,
+  scratch: [int],
+}
+
+/// Creates a `k`-frame circular stencil ring for rows of [width] cells.
+stencil_ring_1d_new(
+  width: int,
+  retain_frames: int,
+  halo: StencilHalo1D,
+) -> #ok(StencilRing1D) | #err(WfError) = if width <= 0 {
+  #err(#invalidGridDims(1, 0))
+} else if retain_frames < halo.max_lookback || retain_frames <= 0 {
+  #err(#insufficientLookback(halo.max_lookback, retain_frames))
+} else {
+  #ok(
+    StencilRing1D(
+      width:,
+      retain_frames:,
+      halo:,
+      frames: wf_zeros(retain_frames * width),
+      sentinels: [],
+      sentinel_count: 0,
+      committed: 0,
+      scratch: wf_zeros(width),
+    ),
+  )
+};
+
+/// Copies [row] into `buf` starting at `offset` in place (`RC == 1`).
+local wf_copy_row_into(buf: [int], offset: int, row: [int]) -> [int] = loop i {
+  initial .dst = buf;
+  while i < row.len;
+  dst' = wf_set(dst, offset + i, wf_get(row, i));
+}.dst;
+
+/// Preloads a negative boundary sentinel row (`frames[-d]`) before step `0`.
+stencil_ring_1d_push_sentinel(
+  ring: StencilRing1D,
+  row: [int],
+) -> #ok(StencilRing1D) | #err(WfError) = if row.len != ring.width {
+  #err(#ringError(1))
+} else if ring.committed > 0 { #err(#ringError(2)) } else {
+  next_sent = loop i {
+    initial .out = ring.sentinels;
+    while i < row.len;
+    out' = out.push(wf_get(row, i));
+  }.out;
+  #ok(
+    StencilRing1D(
+      width: ring.width,
+      retain_frames: ring.retain_frames,
+      halo: ring.halo,
+      frames: ring.frames,
+      sentinels: next_sent,
+      sentinel_count: ring.sentinel_count + 1,
+      committed: ring.committed,
+      scratch: ring.scratch,
+    ),
+  )
+};
+
+/// Pushes a committed row into the circular frame ring.
+stencil_ring_1d_push_initial(
+  ring: StencilRing1D,
+  row: [int],
+) -> #ok(StencilRing1D) | #err(WfError) = if row.len != ring.width {
+  #err(#ringError(1))
+} else {
+  slot = wf_mod(ring.committed, ring.retain_frames);
+  next_frames = wf_copy_row_into(ring.frames, slot * ring.width, row);
+  #ok(
+    StencilRing1D(
+      width: ring.width,
+      retain_frames: ring.retain_frames,
+      halo: ring.halo,
+      frames: next_frames,
+      sentinels: ring.sentinels,
+      sentinel_count: ring.sentinel_count,
+      committed: ring.committed + 1,
+      scratch: ring.scratch,
+    ),
+  )
+};
+
+/// Reads cell `(t - lookback, col)` from the ring (`lookback >= 1`), or `#err(#ringError(_))`.
+stencil_ring_1d_read(
+  ring: StencilRing1D,
+  lookback: int,
+  col: int,
+) -> #ok(int) | #err(WfError) = if col < 0 || col >= ring.width {
+  #err(#ringError(3))
+} else if lookback <= 0 || lookback > ring.retain_frames { #err(#ringError(4)) } else {
+  target_gen = ring.committed - lookback;
+  if target_gen >= 0 {
+    slot = wf_mod(target_gen, ring.retain_frames);
+    #ok(wf_get(ring.frames, slot * ring.width + col))
+  } else {
+    sent_idx = -target_gen - 1;
+    if sent_idx >= ring.sentinel_count { #err(#ringError(5)) } else {
+      #ok(wf_get(ring.sentinels, sent_idx * ring.width + col))
+    }
+  }
+};
+
+/// Advances one generation using boundary-unswitched tiling; fails atomically without committing.
+stencil_ring_1d_step_unswitched(
+  ring: StencilRing1D,
+  boundary_fn: (int, StencilRing1D) -> WfCellOutcome,
+  interior_fn: (int, StencilRing1D) -> WfCellOutcome,
+) -> #ok(StencilRing1D) | #err(WfError) {
+  wave = ring.committed;
+  match par_stencil_1d_step_unswitched(
+    ring.scratch,
+    ring.halo,
+    wave,
+    (i: int) -> boundary_fn(i, ring),
+    (i: int) -> interior_fn(i, ring),
+  ) {
+    #err(e) -> #err(e),
+    #ok(next_row) -> {
+      slot = wf_mod(ring.committed, ring.retain_frames);
+      next_frames = wf_copy_row_into(ring.frames, slot * ring.width, next_row);
+      #ok(
+        StencilRing1D(
+          width: ring.width,
+          retain_frames: ring.retain_frames,
+          halo: ring.halo,
+          frames: next_frames,
+          sentinels: ring.sentinels,
+          sentinel_count: ring.sentinel_count,
+          committed: ring.committed + 1,
+          scratch: next_row,
+        ),
+      )
+    },
+  }
+}
+
+/// Computes independent updates across [indices] and commits them atomically into [vec].
+par_patch_pvec_owned(
+  vec: [int],
+  indices: [int],
+  wave: int,
+  compute_cell: (int, int) -> WfCellOutcome,
+) -> #ok([int]) | #err(WfError) {
+  vals0 = wf_zeros(indices.len);
+  match par_seq_update(vals0, wave, (pos: int) -> compute_cell(pos, wf_get(indices, pos))) {
+    #err(e) -> #err(e),
+    #ok(vals) -> {
+      st = loop i {
+        initial .out = vec;
+        initial .bad = false;
+        while i < indices.len && !bad;
+        idx = wf_get(indices, i);
+        if idx < 0 || idx >= out.len { bad' = true; } else {
+          out' = wf_set(out, idx, wf_get(vals, i));
+        };
+      };
+      if st.bad { #err(#patchError(1)) } else { #ok(st.out) }
+    },
+  }
+}

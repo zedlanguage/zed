@@ -1,0 +1,418 @@
+//! Declarative store schema, typed columns, values, rows, and errors.
+//!
+//! Mirrors: crates/zed-rt/src/store_schema.rs
+
+import rt.persist_store.util.{ps_fits_i32, ps_str_cmp, ps_str_is_blank, ps_utf8_char_count};
+import rt.port_policy.{policy_splitmix64};
+import rt.port_types.{CommitStrength, commit_strength_allows_collision_discharge};
+
+/// Backing store technology declared via `with store(...)`.
+type StoreKind = #postgres | #file | #kv;
+
+/// Access mode checked during the startup catalog handshake.
+type StoreAccessMode = #readOnly | #readWrite;
+
+/// Typed store column domain supporting structural width/range subtyping.
+///
+/// For `#colUtf8(max_len)` and `#colBytes(max_len)`, `max_len < 0` denotes unbounded (`None`).
+type StoreColType = #colBool
+  | #colInt
+  | #colInt32
+  | #colInt64
+  | #colF64
+  | #colUtf8(int)
+  | #colBytes(int)
+  | #colTimestamp;
+
+/// Column declaration inside a [StoreSchema].
+struct StoreColumn {
+  name: Utf8String,
+  col_type: StoreColType,
+  nullable: bool,
+  has_default: bool,
+  primary_key: bool,
+  unique: bool,
+}
+
+/// Typed value stored in one column of a [StoreRow].
+type StoreValue = #valNull
+  | #valBool(bool)
+  | #valInt(int)
+  | #valF64(int)
+  | #valUtf8(Utf8String)
+  | #valBytes([int])
+  | #valTimestamp(int);
+
+/// Structural row stored under a primary key, kept sorted by column name.
+struct StoreRow { cols: [(Utf8String, StoreValue)] }
+
+/// Typed failures raised by declarative store schemas, catalog handshakes, and transactions.
+type StoreError = #contractMismatch(Utf8String)
+  | #collision(Utf8String, Utf8String)
+  | #notFound(Utf8String)
+  | #invalidSchema(Utf8String)
+  | #invalidRow(Utf8String)
+  | #txnAlreadyConsumed(int)
+  | #generationOverflow
+  | #resourceRegistry(Utf8String);
+
+/// Canonical failure atom emitted for [StoreError].
+type StoreErrorAtom = #contractMismatch | #collision | #notFound | #typeMismatch | #intOverflow;
+
+/// Compile-time pinned declarative store schema.
+struct StoreSchema {
+  name: Utf8String,
+  kind: StoreKind,
+  commit_strength: CommitStrength,
+  columns: [StoreColumn],
+  primary_key_cols: [Utf8String],
+  unique_cols: [Utf8String],
+  fingerprint: int,
+}
+
+/// Grouped fingerprint & discriminant constants matching `store_schema.rs` & `store_handshake.rs`.
+local SCHEMA_CFG = {
+  #pgSeed -> 0x5047_5351_0001,
+  #fileSeed -> 0x4649_4C45_0002,
+  #kvSeed -> 0x4B56_5354_0003,
+  #tagBool -> 1,
+  #tagInt -> 2,
+  #tagInt32 -> 3,
+  #tagInt64 -> 4,
+  #tagF64 -> 5,
+  #tagUtf8 -> 6,
+  #tagBytes -> 7,
+  #tagTimestamp -> 8,
+  #shift32 -> 32,
+  #shift48 -> 48,
+  #u32Mask -> 0xFFFF_FFFF,
+  #u64Mask -> 0xFFFF_FFFF_FFFF_FFFF,
+};
+
+/// Returns `true` iff every value of [a] is a valid value of [b] (`a <: b`).
+store_col_type_is_subtype_of(a: StoreColType, b: StoreColType) -> bool = match a {
+  #colBool -> b == #colBool,
+  #colF64 -> b == #colF64,
+  #colTimestamp -> b == #colTimestamp,
+  #colInt -> b == #colInt,
+  #colInt64 -> b == #colInt64 || b == #colInt,
+  #colInt32 -> b == #colInt32 || b == #colInt64 || b == #colInt,
+  #colUtf8(la) -> match b {
+    #colUtf8(lb) -> if lb < 0 then true else if la < 0 then false else la <= lb,
+    _ -> false,
+  },
+  #colBytes(la) -> match b {
+    #colBytes(lb) -> if lb < 0 then true else if la < 0 then false else la <= lb,
+    _ -> false,
+  },
+};
+
+/// Checks whether non-null [val] conforms to [col_type] and its width constraint.
+store_col_type_matches_value(col_type: StoreColType, val: StoreValue) -> bool = match col_type {
+  #colBool -> match val { #valBool(_) -> true, _ -> false },
+  #colInt -> match val { #valInt(_) -> true, _ -> false },
+  #colInt64 -> match val { #valInt(_) -> true, _ -> false },
+  #colInt32 -> match val { #valInt(n) -> ps_fits_i32(n), _ -> false },
+  #colF64 -> match val { #valF64(_) -> true, _ -> false },
+  #colTimestamp -> match val { #valTimestamp(_) -> true, _ -> false },
+  #colUtf8(lim) -> match val {
+    #valUtf8(s) -> if lim < 0 { true } else { s.byte_len <= lim || ps_utf8_char_count(s) <= lim },
+    _ -> false,
+  },
+  #colBytes(lim) -> match val { #valBytes(bs) -> if lim < 0 then true else bs.len <= lim, _ -> false },
+};
+
+/// Computes the canonical 64-bit discriminant tag for [col_type].
+store_col_type_discriminant_tag(col_type: StoreColType) -> int = match col_type {
+  #colBool -> SCHEMA_CFG[#tagBool],
+  #colInt -> SCHEMA_CFG[#tagInt],
+  #colInt32 -> SCHEMA_CFG[#tagInt32],
+  #colInt64 -> SCHEMA_CFG[#tagInt64],
+  #colF64 -> SCHEMA_CFG[#tagF64],
+  #colUtf8(lim) -> if lim < 0 { SCHEMA_CFG[#tagUtf8] } else {
+    bitOr(shl(SCHEMA_CFG[#tagUtf8], SCHEMA_CFG[#shift32]), bitAnd(lim, SCHEMA_CFG[#u32Mask]))
+  },
+  #colBytes(lim) -> if lim < 0 { SCHEMA_CFG[#tagBytes] } else {
+    bitOr(shl(SCHEMA_CFG[#tagBytes], SCHEMA_CFG[#shift32]), bitAnd(lim, SCHEMA_CFG[#u32Mask]))
+  },
+  #colTimestamp -> SCHEMA_CFG[#tagTimestamp],
+};
+
+/// Creates a required (`NOT NULL`, no default, non-PK, non-unique) column.
+store_column_new(name: Utf8String, col_type: StoreColType) -> StoreColumn = StoreColumn(
+  name:,
+  col_type:,
+  nullable: false,
+  has_default: false,
+  primary_key: false,
+  unique: false,
+);
+
+/// Returns `true` iff writes must explicitly supply [col] (`NOT NULL` with no default).
+store_column_is_required_for_write(col: StoreColumn) -> bool = !col.nullable && !col.has_default;
+
+/// Returns `true` iff [val] is SQL `NULL`.
+store_value_is_null(val: StoreValue) -> bool = match val { #valNull -> true, _ -> false };
+
+/// Creates an empty [StoreRow].
+store_row_new() -> StoreRow = StoreRow(cols: []);
+
+/// Looks up column [name] in sorted [row] via `O(log C)` binary search.
+store_row_get(row: StoreRow, name: Utf8String) -> StoreValue | #none {
+  cols = row.cols;
+  st = loop {
+    initial .lo = 0;
+    initial .hi = cols.len;
+    initial .found = -1;
+    while lo < hi && found < 0;
+    mid = lo + (hi - lo) / 2;
+    k = (cols[mid] else #outOfBounds -> ("", #valNull))[0];
+    c = ps_str_cmp(name, k);
+    if c == 0 {
+      found' = mid;
+    } else if c < 0 {
+      hi' = mid;
+    } else {
+      lo' = mid + 1;
+    };
+  };
+  if st.found < 0 { #none } else { (cols[st.found] else #outOfBounds -> ("", #valNull))[1] }
+}
+
+/// Inserts or replaces `(name, val)` in [row], preserving canonical sorted column order.
+store_row_set(row: StoreRow, name: Utf8String, val: StoreValue) -> StoreRow {
+  cols = row.cols;
+  pos = loop {
+    initial .lo = 0;
+    initial .hi = cols.len;
+    while lo < hi;
+    mid = lo + (hi - lo) / 2;
+    k = (cols[mid] else #outOfBounds -> ("", #valNull))[0];
+    if ps_str_cmp(k, name) < 0 {
+      lo' = mid + 1;
+    } else {
+      hi' = mid;
+    };
+  }.lo;
+  if pos < cols.len && ps_str_cmp((cols[pos] else #outOfBounds -> ("", #valNull))[0], name) == 0 {
+    StoreRow(cols: cols.set(pos, (name, val)) else #outOfBounds -> [])
+  } else {
+    out = loop i {
+      initial .acc: [(Utf8String, StoreValue)] = [];
+      while i < pos;
+      acc' = acc.push(cols[i] else #outOfBounds -> ("", #valNull));
+    }.acc;
+    out2 = out.push((name, val));
+    out3 = loop j {
+      initial .acc = out2;
+      while pos + j < cols.len;
+      acc' = acc.push(cols[pos + j] else #outOfBounds -> ("", #valNull));
+    }.acc;
+    StoreRow(cols: out3)
+  }
+}
+
+/// Maps [StoreError] to its canonical failure atom.
+store_error_to_atom(err: StoreError) -> StoreErrorAtom = match err {
+  #contractMismatch(_) -> #contractMismatch,
+  #invalidSchema(_) -> #contractMismatch,
+  #txnAlreadyConsumed(_) -> #contractMismatch,
+  #resourceRegistry(_) -> #contractMismatch,
+  #collision(_, _) -> #collision,
+  #notFound(_) -> #notFound,
+  #invalidRow(_) -> #typeMismatch,
+  #generationOverflow -> #intOverflow,
+};
+
+/// Computes the canonical order-independent 64-bit SplitMix64 schema fingerprint.
+///
+/// When [use_filter] is `true`, only columns present in [used_map] are included.
+compute_schema_fingerprint(
+  kind: StoreKind,
+  sorted_cols: [StoreColumn],
+  use_filter: bool,
+  used_map: Utf8String ->? bool,
+) -> int {
+  seed = match kind {
+    #postgres -> SCHEMA_CFG[#pgSeed],
+    #file -> SCHEMA_CFG[#fileSeed],
+    #kv -> SCHEMA_CFG[#kvSeed],
+  };
+  loop i {
+    initial .h = policy_splitmix64(seed);
+    while i < sorted_cols.len;
+    col = sorted_cols[i] else #outOfBounds -> store_column_new("", #colBool);
+    include = if !use_filter { true } else { used_map.get(col.name) else #notFound -> false };
+    if include {
+      h1 = policy_splitmix64(bitXor(h, col.name.byte_len));
+      h2 = loop j {
+        initial .hb = h1;
+        while j < col.name.byte_len;
+        b = col.name.byte_at(j) else #outOfBounds -> 0;
+        hb' = policy_splitmix64(bitXor(hb, b));
+      }.hb;
+      f0 = if col.nullable then 1 else 0;
+      f1 = if col.has_default then 2 else 0;
+      f2 = if col.primary_key then 4 else 0;
+      f3 = if col.unique then 8 else 0;
+      flags = bitOr(bitOr(f0, f1), bitOr(f2, f3));
+      tag = store_col_type_discriminant_tag(col.col_type);
+      h' = policy_splitmix64(bitXor(bitXor(h2, tag), shl(flags, SCHEMA_CFG[#shift48])));
+    };
+  }.h
+}
+
+/// Inserts [col] into a sorted `[StoreColumn]` array, returning `#duplicate` on duplicate name.
+local insert_sorted_col(cols: [StoreColumn], col: StoreColumn) -> [StoreColumn] | #duplicate {
+  pos = loop {
+    initial .lo = 0;
+    initial .hi = cols.len;
+    while lo < hi;
+    mid = lo + (hi - lo) / 2;
+    k = (cols[mid] else #outOfBounds -> store_column_new("", #colBool)).name;
+    if ps_str_cmp(k, col.name) < 0 {
+      lo' = mid + 1;
+    } else {
+      hi' = mid;
+    };
+  }.lo;
+  if pos < cols.len
+    && ps_str_cmp((cols[pos] else #outOfBounds -> store_column_new("", #colBool)).name, col.name) == 0 {
+    #duplicate
+  } else {
+    pre = loop i {
+      initial .acc: [StoreColumn] = [];
+      while i < pos;
+      acc' = acc.push(cols[i] else #outOfBounds -> store_column_new("", #colBool));
+    }.acc;
+    mid_arr = pre.push(col);
+    loop j {
+      initial .acc = mid_arr;
+      while pos + j < cols.len;
+      acc' = acc.push(cols[pos + j] else #outOfBounds -> store_column_new("", #colBool));
+    }.acc
+  }
+}
+
+/// Validates and constructs a pinned [StoreSchema].
+store_schema_new(
+  name: Utf8String,
+  kind: StoreKind,
+  commit_strength: CommitStrength,
+  cols: [StoreColumn],
+) -> StoreSchema | StoreError = if ps_str_is_blank(name) {
+  #invalidSchema("store schema name cannot be empty")
+} else {
+  st = loop i {
+    initial .sorted: [StoreColumn] = [];
+    initial .err: StoreError | #none = #none;
+    while i < cols.len && err == #none;
+    c = cols[i] else #outOfBounds -> store_column_new("", #colBool);
+    if ps_str_is_blank(c.name) {
+      err' = #invalidSchema("column name cannot be empty");
+    } else if c.primary_key && c.nullable {
+      err' = #invalidSchema("primary key column must be NOT NULL");
+    } else {
+      match insert_sorted_col(sorted, c) {
+        #duplicate -> {
+          err' = #invalidSchema("duplicate column in schema");
+        },
+        next -> {
+          sorted' = next;
+        },
+      };
+    };
+  };
+  match st.err {
+    #none -> {
+      keys = loop j {
+        initial .pks: [Utf8String] = [];
+        initial .uniqs: [Utf8String] = [];
+        while j < st.sorted.len;
+        c = st.sorted[j] else #outOfBounds -> store_column_new("", #colBool);
+        if c.primary_key {
+          pks' = pks.push(c.name);
+        };
+        if c.unique {
+          uniqs' = uniqs.push(c.name);
+        };
+      };
+      if keys.pks.len == 0 { #invalidSchema("schema must declare a primary key") } else {
+        empty_m: Utf8String ->? bool = Map();
+        fp = compute_schema_fingerprint(kind, st.sorted, false, empty_m);
+        StoreSchema(
+          name:,
+          kind:,
+          commit_strength:,
+          columns: st.sorted,
+          primary_key_cols: keys.pks,
+          unique_cols: keys.uniqs,
+          fingerprint: fp,
+        )
+      }
+    },
+    e -> e,
+  }
+};
+
+/// Looks up column [name] in [schema] via `O(log C)` binary search.
+store_schema_get_col(schema: StoreSchema, name: Utf8String) -> StoreColumn | #none {
+  cols = schema.columns;
+  st = loop {
+    initial .lo = 0;
+    initial .hi = cols.len;
+    initial .found = -1;
+    while lo < hi && found < 0;
+    mid = lo + (hi - lo) / 2;
+    k = (cols[mid] else #outOfBounds -> store_column_new("", #colBool)).name;
+    c = ps_str_cmp(name, k);
+    if c == 0 {
+      found' = mid;
+    } else if c < 0 {
+      hi' = mid;
+    } else {
+      lo' = mid + 1;
+    };
+  };
+  if st.found < 0 { #none } else { cols[st.found] else #outOfBounds -> store_column_new("", #colBool) }
+}
+
+/// Returns `true` iff [schema]'s commit strength admits `#collision` discharge.
+store_schema_allows_collision_discharge(
+  schema: StoreSchema,
+) -> bool = commit_strength_allows_collision_discharge(schema.commit_strength);
+
+/// Validates that [row] satisfies every required column, type, nullability, and width constraint.
+store_schema_validate_row_for_write(schema: StoreSchema, row: StoreRow) -> #ok | StoreError {
+  c_err = loop i {
+    initial .err: StoreError | #none = #none;
+    while i < schema.columns.len && err == #none;
+    col = schema.columns[i] else #outOfBounds -> store_column_new("", #colBool);
+    match store_row_get(row, col.name) {
+      #none -> if store_column_is_required_for_write(col) {
+        err' = #invalidRow("missing required NOT NULL column");
+      },
+      #valNull -> if !col.nullable {
+        err' = #invalidRow("column is NOT NULL");
+      },
+      v -> if !store_col_type_matches_value(col.col_type, v) {
+        err' = #invalidRow("value violates column type or width constraint");
+      },
+    };
+  }.err;
+  match c_err {
+    #none -> {
+      u_err = loop j {
+        initial .err: StoreError | #none = #none;
+        while j < row.cols.len && err == #none;
+        cname = (row.cols[j] else #outOfBounds -> ("", #valNull))[0];
+        err' = match store_schema_get_col(schema, cname) {
+          #none -> #invalidRow("unknown column not in schema"),
+          _ -> err,
+        };
+      }.err;
+      match u_err { #none -> #ok, e -> e }
+    },
+    e -> e,
+  }
+}

@@ -1,0 +1,70 @@
+//! Typed error taxonomy for [PersistStore] with canonical Zed failure-atom mapping.
+//!
+//! Mirrors: crates/zed-rt/src/persist_store/error.rs
+
+import rt.persist_store.store_schema.{StoreError, store_error_to_atom};
+
+/// Typed errors raised by persistent transactional store operations, BLAKE3 page/WAL integrity checks, unique
+/// constraints, and schema migrations.
+type PersistError = #pStore(StoreError)
+  | #pInvalidSchema(Utf8String)
+  | #pCorruptHeader(Utf8String)
+  | #pCorruptPage(int, [int], [int])
+  | #pCorruptWalFrame(int, Utf8String)
+  | #pTruncatedWalFrame(int, int)
+  | #pSchemaMismatch(int, int, Utf8String)
+  | #pUniqueCollision(Utf8String, Utf8String, Utf8String)
+  | #pMigrationRejected(Utf8String)
+  | #pActiveTxns(int)
+  | #pIo(Utf8String, Utf8String, Utf8String)
+  | #pPoisoned(Utf8String, Utf8String)
+  | #pResourceRegistry(Utf8String);
+
+/// Canonical failure atom emitted for [PersistError].
+type PersistErrorAtom = #contractMismatch
+  | #collision
+  | #notFound
+  | #typeMismatch
+  | #intOverflow
+  | #ioDeviceError
+  | #ioError;
+
+/// Maps [PersistError] to its canonical built-in failure atom.
+persist_error_to_atom(err: PersistError) -> PersistErrorAtom = match err {
+  #pStore(se) -> match store_error_to_atom(se) {
+    #contractMismatch -> #contractMismatch,
+    #collision -> #collision,
+    #notFound -> #notFound,
+    #typeMismatch -> #typeMismatch,
+    #intOverflow -> #intOverflow,
+  },
+  #pUniqueCollision(_, _, _) -> #collision,
+  #pCorruptHeader(_) -> #ioDeviceError,
+  #pCorruptPage(_, _, _) -> #ioDeviceError,
+  #pCorruptWalFrame(_, _) -> #ioDeviceError,
+  #pTruncatedWalFrame(_, _) -> #ioDeviceError,
+  #pIo(_, _, _) -> #ioError,
+  #pPoisoned(_, _) -> #ioError,
+  #pInvalidSchema(_) -> #contractMismatch,
+  #pSchemaMismatch(_, _, _) -> #contractMismatch,
+  #pMigrationRejected(_) -> #contractMismatch,
+  #pActiveTxns(_) -> #contractMismatch,
+  #pResourceRegistry(_) -> #contractMismatch,
+};
+
+/// Returns a human-readable detail string for [err].
+persist_error_detail(err: PersistError) -> Utf8String = match err {
+  #pStore(_) -> "store error",
+  #pInvalidSchema(d) -> d,
+  #pCorruptHeader(d) -> d,
+  #pCorruptPage(_, _, _) -> "corrupt snapshot page checksum mismatch",
+  #pCorruptWalFrame(_, d) -> d,
+  #pTruncatedWalFrame(_, _) -> "truncated WAL frame",
+  #pSchemaMismatch(_, _, d) -> d,
+  #pUniqueCollision(_, _, d) -> d,
+  #pMigrationRejected(d) -> d,
+  #pActiveTxns(_) -> "operation refused while active transactions remain",
+  #pIo(_, _, d) -> d,
+  #pPoisoned(_, d) -> d,
+  #pResourceRegistry(d) -> d,
+};

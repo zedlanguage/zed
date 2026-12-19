@@ -1,0 +1,285 @@
+//! Persistent transactional key-value/table store engine: core struct, open/reopen, linear transaction
+//! lifecycle, reads, rollback/abort, poison guard, and telemetry.
+//!
+//! Mirrors: crates/zed-rt/src/persist_store.rs, poison.rs, accessors.rs
+
+import rt.persist_store.backend.{MemoryJournal, RecoveryMode, memory_journal_new};
+import rt.persist_store.error.{PersistError};
+import rt.persist_store.recover.{RecoveredState, recover_backend_state};
+import rt.persist_store.schema.{VersionedSchema};
+import rt.persist_store.store_handshake.{CatalogHandshakeReport, verify_catalog_handshake};
+import rt.persist_store.store_schema.{StoreAccessMode, StoreRow, StoreSchema};
+import rt.persist_store.store_slots.{TxnLifecycleState};
+import rt.persist_store.table_gc.{table_reclaim_history_zero_alloc};
+import rt.persist_store.table.{
+  VersionedTable,
+  table_get_at,
+  table_get_latest,
+  table_live_keys,
+  table_tombstone_count,
+};
+import rt.persist_store.txn.{
+  PersistTxn,
+  PersistTxnSlots,
+  persist_slots_alloc,
+  persist_slots_check_active,
+  persist_slots_mark_aborted,
+  persist_slots_mark_rolled_back,
+  persist_slots_state_of,
+  persist_txn_new,
+  persist_txn_slots_new,
+  persist_slots_is_active,
+};
+
+/// Default rows packed per BLAKE3-checksummed snapshot page.
+default_page_max_rows() -> int = 64;
+
+/// Configuration for opening a [PersistStore].
+struct PersistConfig { recovery_mode: RecoveryMode, page_max_rows: int }
+
+/// Default [PersistConfig] (`#strict`, `64` rows per page).
+persist_config_default() -> PersistConfig = PersistConfig(
+  recovery_mode: #strict,
+  page_max_rows: default_page_max_rows(),
+);
+
+/// Telemetry counters observed on a [PersistStore].
+struct PersistStoreStats {
+  schema_version: int,
+  generation: int,
+  live_rows: int,
+  active_txns: int,
+  committed_txns: int,
+  rolled_back_txns: int,
+  aborted_txns: int,
+  checkpoints: int,
+  wal_frames_replayed: int,
+  migrations_applied: int,
+  backend_syncs: int,
+  retained_mvcc_history: int,
+}
+
+/// Persistent transactional store engine backed by a deterministic [MemoryJournal].
+struct PersistStore {
+  store_id: int,
+  schema: VersionedSchema,
+  config: PersistConfig,
+  journal: MemoryJournal,
+  generation: int,
+  wal_tail_hash: [int],
+  table: VersionedTable,
+  txns: PersistTxnSlots,
+  checkpoints: int,
+  wal_frames_replayed: int,
+  migrations_applied: int,
+  poisoned: (Utf8String, Utf8String) | #none,
+}
+
+/// Checks whether [store] has been poisoned by an indeterminate durable write failure.
+persist_store_check_not_poisoned(store: PersistStore) -> #ok | PersistError = match store.poisoned {
+  #none -> #ok,
+  (op, detail) -> #pPoisoned(op, detail),
+};
+
+/// Returns `true` iff [store] is currently poisoned.
+persist_store_is_poisoned(store: PersistStore) -> bool = match store.poisoned { #none -> false, _ -> true };
+
+/// Returns a poisoned copy of [store] stamped with `(op, detail)`.
+persist_store_poison(store: PersistStore, op: Utf8String, detail: Utf8String) -> PersistStore = PersistStore(
+  store_id: store.store_id,
+  schema: store.schema,
+  config: store.config,
+  journal: store.journal,
+  generation: store.generation,
+  wal_tail_hash: store.wal_tail_hash,
+  table: store.table,
+  txns: store.txns,
+  checkpoints: store.checkpoints,
+  wal_frames_replayed: store.wal_frames_replayed,
+  migrations_applied: store.migrations_applied,
+  poisoned: (op, detail),
+);
+
+/// Opens or recovers a [PersistStore] from [journal] against [schema] and [config].
+persist_store_reopen_memory(
+  store_id: int,
+  journal: MemoryJournal,
+  schema: VersionedSchema,
+  config: PersistConfig,
+) -> #storeOk(PersistStore) | PersistError = match recover_backend_state(
+  journal,
+  schema,
+  config.recovery_mode,
+) {
+  #recOk(rec) -> #storeOk(
+    PersistStore(
+      store_id:,
+      schema: rec.schema,
+      config:,
+      journal: rec.journal,
+      generation: rec.generation,
+      wal_tail_hash: rec.wal_tail_hash,
+      table: rec.table,
+      txns: persist_txn_slots_new(),
+      checkpoints: 0,
+      wal_frames_replayed: rec.wal_frames_replayed,
+      migrations_applied: 0,
+      poisoned: #none,
+    ),
+  ),
+  e -> e,
+};
+
+/// Opens a fresh empty [PersistStore] backed by a new [MemoryJournal].
+persist_store_open_memory(store_id: int, schema: VersionedSchema, config: PersistConfig) -> #storeOk(
+  PersistStore,
+)
+  | PersistError = persist_store_reopen_memory(store_id, memory_journal_new(), schema, config);
+
+/// Opens a [PersistStore] after verifying a startup catalog handshake against [catalog].
+persist_store_open_memory_with_handshake(
+  store_id: int,
+  schema: VersionedSchema,
+  catalog: StoreSchema,
+  mode: StoreAccessMode,
+  used_columns: [Utf8String],
+  config: PersistConfig,
+) -> (PersistStore, CatalogHandshakeReport) | PersistError = match verify_catalog_handshake(
+  schema.schema,
+  catalog,
+  mode,
+  used_columns,
+) {
+  (rep is CatalogHandshakeReport) -> match persist_store_open_memory(store_id, schema, config) {
+    #storeOk(st) -> (st, rep),
+    e -> e,
+  },
+  se -> #pStore(se),
+};
+
+/// Begins a linear [PersistTxn] anchored at the current store generation.
+persist_store_begin_txn(store: PersistStore) -> (PersistStore, PersistTxn)
+  | PersistError = match persist_store_check_not_poisoned(store) {
+  #ok -> {
+    (ntxns, sidx, tid) = persist_slots_alloc(store.txns, store.generation);
+    txn = persist_txn_new(tid, sidx, store.generation, #none);
+    nstore = PersistStore(
+      store_id: store.store_id,
+      schema: store.schema,
+      config: store.config,
+      journal: store.journal,
+      generation: store.generation,
+      wal_tail_hash: store.wal_tail_hash,
+      table: store.table,
+      txns: ntxns,
+      checkpoints: store.checkpoints,
+      wal_frames_replayed: store.wal_frames_replayed,
+      migrations_applied: store.migrations_applied,
+      poisoned: store.poisoned,
+    );
+    (nstore, txn)
+  },
+  e -> e,
+};
+
+/// Reads [key] from [store] at latest committed state.
+persist_store_get(store: PersistStore, key: Utf8String) -> StoreRow
+  | PersistError = match persist_store_check_not_poisoned(store) {
+  #ok -> table_get_latest(store.table, key),
+  e -> e,
+};
+
+/// Reads [key] inside [txn] with read-your-own-writes overlay and MVCC snapshot isolation.
+persist_store_txn_get(store: PersistStore, txn: PersistTxn, key: Utf8String) -> StoreRow
+  | PersistError = match persist_store_check_not_poisoned(store) {
+  #ok -> if txn.consumed || !persist_slots_is_active(store.txns, txn.slot_idx, txn.txn_id, txn.base_gen) {
+    #pStore(#txnAlreadyConsumed(txn.txn_id))
+  } else {
+    match txn.writes.get(key) {
+      #notFound -> table_get_at(store.table, key, txn.base_gen),
+      #walPut(row) -> row,
+      #walDelete -> #pStore(#notFound(key)),
+    }
+  },
+  e -> e,
+};
+
+/// Rolls back [txn] explicitly, reclaiming MVCC history if no active txns remain.
+persist_store_rollback_txn(store: PersistStore, txn: PersistTxn) -> #storeOk(PersistStore)
+  | PersistError = if txn.consumed { #pStore(#txnAlreadyConsumed(txn.txn_id)) } else {
+  match persist_slots_mark_rolled_back(store.txns, txn.slot_idx, txn.txn_id) {
+    (ntxns is PersistTxnSlots) -> {
+      ntable = if ntxns.active_count == 0 { table_reclaim_history_zero_alloc(store.table) } else {
+        store.table
+      };
+      #storeOk(
+        PersistStore(
+          store_id: store.store_id,
+          schema: store.schema,
+          config: store.config,
+          journal: store.journal,
+          generation: store.generation,
+          wal_tail_hash: store.wal_tail_hash,
+          table: ntable,
+          txns: ntxns,
+          checkpoints: store.checkpoints,
+          wal_frames_replayed: store.wal_frames_replayed,
+          migrations_applied: store.migrations_applied,
+          poisoned: store.poisoned,
+        ),
+      )
+    },
+    e -> e,
+  }
+};
+
+/// Aborts [txn] via Step-2 `onAbort(rollback)` path.
+persist_store_abort_txn(store: PersistStore, slot_idx: int, txn_id: int) -> PersistStore {
+  ntxns = persist_slots_mark_aborted(store.txns, slot_idx, txn_id);
+  ntable = if ntxns.active_count == 0 { table_reclaim_history_zero_alloc(store.table) } else { store.table };
+  PersistStore(
+    store_id: store.store_id,
+    schema: store.schema,
+    config: store.config,
+    journal: store.journal,
+    generation: store.generation,
+    wal_tail_hash: store.wal_tail_hash,
+    table: ntable,
+    txns: ntxns,
+    checkpoints: store.checkpoints,
+    wal_frames_replayed: store.wal_frames_replayed,
+    migrations_applied: store.migrations_applied,
+    poisoned: store.poisoned,
+  )
+}
+
+/// Returns telemetry counters for [store].
+persist_store_stats(store: PersistStore) -> PersistStoreStats = PersistStoreStats(
+  schema_version: store.schema.version,
+  generation: store.generation,
+  live_rows: store.table.live_row_count,
+  active_txns: store.txns.active_count,
+  committed_txns: store.txns.committed_count,
+  rolled_back_txns: store.txns.rolled_back_count,
+  aborted_txns: store.txns.aborted_count,
+  checkpoints: store.checkpoints,
+  wal_frames_replayed: store.wal_frames_replayed,
+  migrations_applied: store.migrations_applied,
+  backend_syncs: store.journal.sync_count,
+  retained_mvcc_history: store.table.history.len,
+);
+
+/// Returns sorted live primary keys in [store].
+persist_store_live_keys(store: PersistStore) -> [Utf8String] = table_live_keys(store.table);
+
+/// Returns current tombstone count in [store].
+persist_store_tombstone_count(store: PersistStore) -> int = table_tombstone_count(store.table);
+
+/// Returns lifecycle state of [txn_id] if still resident in [store]'s slot table.
+persist_store_txn_state(store: PersistStore, txn_id: int) -> TxnLifecycleState
+  | #none = persist_slots_state_of(store.txns, txn_id);
+
+/// Extracts the underlying [MemoryJournal] for reopen/recovery testing (requires 0 active txns).
+persist_store_close(store: PersistStore) -> MemoryJournal | PersistError = if store.txns.active_count != 0 {
+  #pActiveTxns(store.txns.active_count)
+} else { store.journal };

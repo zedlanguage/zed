@@ -1,0 +1,203 @@
+//! Transactional all-or-nothing runtime schema migration runner for [PersistStore].
+//!
+//! Mirrors: crates/zed-rt/src/persist_store/migrate.rs
+
+import rt.persist_store.error.{PersistError};
+import rt.persist_store.migrate_plan.{index_runtime_plan};
+import rt.persist_store.migrate_checks.{
+  IndexedRuntimePlan,
+  RuntimeMigrationPlan,
+  ValueTransform,
+  check_evolution_headers,
+  check_evolution_safety,
+};
+import rt.persist_store.schema.{VersionedSchema};
+import rt.persist_store.store_schema.{StoreRow, StoreValue, store_row_get, store_row_new, store_row_set};
+import rt.persist_store.table.{
+  VersionedTable,
+  table_insert_recovered_row,
+  table_live_rows_sorted,
+  versioned_table_new,
+};
+import rt.persist_store.util.{ps_slice_bytes, ps_utf8_seq_width};
+import rt.rope_utf8.{utf8_bytes_to_string, utf8_string_to_bytes};
+
+/// Converts signed integer [n] to its canonical base-10 [Utf8String].
+local int_to_decimal_string(n: int) -> Utf8String = if n == 0 { "0" } else {
+  neg = n < 0;
+  abs_val = if neg then 0 - n else n;
+  empty_d: [int] = [];
+  rev = loop {
+    initial .v = abs_val;
+    initial .ds = empty_d;
+    while v > 0;
+    ds' = ds.push(48 + v mod 10);
+    v' = v / 10;
+  }.ds;
+  out0: [int] = if neg then [45] else [];
+  bytes = loop i {
+    initial .acc = out0;
+    while i < rev.len;
+    acc' = acc.push(rev[rev.len - 1 - i] else #outOfBounds -> 48);
+  }.acc;
+  utf8_bytes_to_string(bytes)
+};
+
+/// Truncates UTF-8 string [s] to at most [max_chars] Unicode scalar values.
+local truncate_utf8_chars(s: Utf8String, max_chars: int) -> Utf8String = if max_chars <= 0 { "" } else {
+  bs = utf8_string_to_bytes(s);
+  end = loop {
+    initial .pos = 0;
+    initial .chars = 0;
+    while pos < bs.len && chars < max_chars;
+    w = ps_utf8_seq_width(bs, pos);
+    step = if w <= 0 then 1 else w;
+    pos' = pos + step;
+    chars' = chars + 1;
+  }.pos;
+  utf8_bytes_to_string(ps_slice_bytes(bs, 0, end))
+};
+
+/// Applies a deterministic [ValueTransform] to an optional source value.
+apply_value_transform(tf: ValueTransform, input: StoreValue | #none) -> StoreValue | PersistError = match tf {
+  #vtIdentity -> match input { #none -> #valNull, v -> v },
+  #vtCoalesceNull(fb) -> match input { #none -> fb, #valNull -> fb, v -> v },
+  #vtIntToUtf8 -> match input {
+    #valInt(n) -> #valUtf8(int_to_decimal_string(n)),
+    #valNull -> #valNull,
+    #none -> #valNull,
+    _ -> #pMigrationRejected("IntToUtf8 expected Int or Null"),
+  },
+  #vtBoolToInt -> match input {
+    #valBool(b) -> #valInt(if b then 1 else 0),
+    #valNull -> #valNull,
+    #none -> #valNull,
+    _ -> #pMigrationRejected("BoolToInt expected Bool or Null"),
+  },
+  #vtTruncateUtf8(max_chars) -> match input {
+    #valUtf8(s) -> #valUtf8(truncate_utf8_chars(s, max_chars)),
+    #valNull -> #valNull,
+    #none -> #valNull,
+    _ -> #pMigrationRejected("TruncateUtf8 expected Utf8 or Null"),
+  },
+  #vtClampInt32 -> match input {
+    #valInt(n) -> {
+      lo = -2147483648;
+      hi = 2147483647;
+      clamped = if n < lo { lo } else if n > hi { hi } else { n };
+      #valInt(clamped)
+    },
+    #valNull -> #valNull,
+    #none -> #valNull,
+    _ -> #pMigrationRejected("ClampInt32 expected Int or Null"),
+  },
+};
+
+/// Transforms a single [StoreRow] according to [target] and [idx].
+transform_row(old_row: StoreRow, target: VersionedSchema, idx: IndexedRuntimePlan) -> StoreRow
+  | PersistError {
+  st = loop i {
+    initial .nr = store_row_new();
+    initial .err: PersistError | #none = #none;
+    while i < target.schema.columns.len && err == #none;
+    match target.schema.columns[i] {
+      #outOfBounds -> {
+        err' = #pMigrationRejected("target column index out of bounds");
+      },
+      tcol -> {
+        k = tcol.name;
+        step: (StoreRow, PersistError | #none) = match idx.converts_by_to.get(k) {
+          #notFound -> match idx.archive_sources.get(k) {
+            #notFound -> match idx.backfills_by_to.get(k) {
+              #notFound -> {
+                existing = match idx.renames_by_to.get(k) {
+                  #notFound -> if !(idx.source_consumers.get(k) else #notFound -> false) {
+                    store_row_get(old_row, k)
+                  } else { #none },
+                  rsrc -> store_row_get(old_row, rsrc),
+                };
+                match existing {
+                  #none -> if tcol.nullable { (store_row_set(nr, k, #valNull), err) } else { (nr, err) },
+                  v -> (store_row_set(nr, k, v), err),
+                }
+              },
+              dv -> (store_row_set(nr, k, dv), err),
+            },
+            src_col -> {
+              val = match store_row_get(old_row, src_col) { #none -> #valNull, v -> v };
+              (store_row_set(nr, k, val), err)
+            },
+          },
+          (src_col, tf) -> {
+            sval = store_row_get(old_row, src_col);
+            match apply_value_transform(tf, sval) {
+              (val is StoreValue) -> {
+                has_src = match sval { #none -> false, _ -> true };
+                is_null = match val { #valNull -> true, _ -> false };
+                if has_src || !is_null || tcol.nullable || !tcol.has_default {
+                  (store_row_set(nr, k, val), err)
+                } else { (nr, err) }
+              },
+              e -> (nr, e),
+            }
+          },
+        };
+        (next_r, next_e) = step;
+        nr' = next_r;
+        err' = next_e;
+      },
+    };
+  };
+  match st.err { #none -> st.nr, e -> e }
+}
+
+/// Validates schema evolution rules and builds a migrated [VersionedTable] without mutating [current_table].
+execute_migration(
+  current: VersionedSchema,
+  target: VersionedSchema,
+  current_table: VersionedTable,
+  plan: RuntimeMigrationPlan,
+  new_generation: int,
+) -> (VersionedTable, int) | PersistError = match check_evolution_headers(current, target) {
+  #ok -> match index_runtime_plan(current, target, plan) {
+    #planOk(indexed) -> match check_evolution_safety(current, target, indexed) {
+      #ok -> {
+        live = table_live_rows_sorted(current_table);
+        st = loop i {
+          initial .nt = versioned_table_new(target.all_unique_indexes.len);
+          initial .err: PersistError | #none = #none;
+          while i < live.len && err == #none;
+          match live[i] {
+            #outOfBounds -> {
+              err' = #pMigrationRejected("live row index out of bounds");
+            },
+            ent -> match transform_row(ent.row, target, indexed) {
+              (nrow is StoreRow) -> match table_insert_recovered_row(
+                nt,
+                target,
+                new_generation,
+                ent.key,
+                new_generation,
+                nrow,
+              ) {
+                #tblOk(next_t) -> {
+                  nt' = next_t;
+                },
+                e -> {
+                  err' = e;
+                },
+              },
+              e -> {
+                err' = e;
+              },
+            },
+          };
+        };
+        match st.err { #none -> (st.nt, live.len), e -> e }
+      },
+      e -> e,
+    },
+    e -> e,
+  },
+  e -> e,
+};

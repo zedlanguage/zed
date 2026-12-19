@@ -1,0 +1,369 @@
+//! Skewed 2D anti-diagonal wavefront DP scheduler, 2D boundary-unswitched stencil
+//! execution, and Levenshtein edit-distance parity drivers.
+//!
+//! Mirrors: crates/zed-rt/src/wavefront_grid.rs
+
+import rt.wavefront_full.common.{
+  WfCellOutcome,
+  WfError,
+  WfFail,
+  WfRange,
+  wf_div,
+  wf_fail_none,
+  wf_fail_some,
+  wf_fill,
+  wf_get,
+  wf_merge_first_fail,
+  wf_mod,
+  wf_set,
+  wf_zeros,
+};
+import rt.wavefront_full.core.{
+  DpDep2D,
+  SkewSchedule2D,
+  UnswitchedRegions1D,
+  UnswitchedRegions2D,
+  plan_wavefront_skew_2d,
+  skew_schedule_2d_checked_total_waves,
+  tile_middle_unswitch_boundaries_2d,
+};
+import rt.wavefront_full.grid_geom.{
+  WaveCoords2D,
+  WaveGeom,
+  wave_geom_collect_wave_coords,
+  wave_geom_new,
+  wave_geom_next_occupied_wave,
+};
+import rt.wavefront_full.hyperplane.{
+  HyperplaneSchedule,
+  hyperplane_plan_build,
+  hyperplane_plan_execute_with_workspace,
+  hyperplane_workspace_for_plan,
+};
+
+/// Contiguous slice `[start, end)` of wave coordinates sharing one tile.
+struct WaveTileSpan { start: int, end: int }
+
+/// Grid dimensions and boundary halo widths for [wavefront_stencil_2d_step].
+struct Stencil2DConfig {
+  rows: int,
+  cols: int,
+  top_halo: int,
+  bottom_halo: int,
+  left_halo: int,
+  right_halo: int,
+}
+
+/// Partitions wave coordinates into contiguous `(tile_r, tile_c)` spans.
+wf_partition_wave_tiles(
+  coords: WaveCoords2D,
+  tile_rows: int,
+  tile_cols: int,
+) -> [WaveTileSpan] = if coords.rs.len == 0 { [] } else {
+  r0 = wf_get(coords.rs, 0);
+  c0 = wf_get(coords.cs, 0);
+  st = loop idx {
+    initial .start = 0;
+    initial .cur_tr = wf_div(r0, tile_rows);
+    initial .cur_tc = wf_div(c0, tile_cols);
+    initial .spans: [WaveTileSpan] = [];
+    while idx < coords.rs.len;
+    if idx > 0 {
+      tr = wf_div(wf_get(coords.rs, idx), tile_rows);
+      tc = wf_div(wf_get(coords.cs, idx), tile_cols);
+      if tr != cur_tr || tc != cur_tc {
+        spans' = spans.push(WaveTileSpan(start:, end: idx));
+        start' = idx;
+        cur_tr' = tr;
+        cur_tc' = tc;
+      };
+    };
+  };
+  st.spans.push(WaveTileSpan(start: st.start, end: coords.rs.len))
+};
+
+/// Evaluates one tiled wave returning `(wave_vals, first_fail)`.
+local wf_eval_tiled_wave(
+  grid: [int],
+  coords: WaveCoords2D,
+  spans: [WaveTileSpan],
+  eval_cell: (int, int, [int]) -> WfCellOutcome,
+) -> ([int], WfFail) {
+  st = loop si {
+    initial .vals = wf_zeros(coords.rs.len);
+    initial .fail = wf_fail_none();
+    while si < spans.len;
+    sp = spans[si] else #outOfBounds -> WaveTileSpan(start: 0, end: 0);
+    inner = loop pos {
+      initial .vs = vals;
+      initial .fl = fail;
+      while sp.start + pos < sp.end;
+      idx = sp.start + pos;
+      r = wf_get(coords.rs, idx);
+      c = wf_get(coords.cs, idx);
+      match eval_cell(r, c, grid) {
+        #ok(v) -> { vs' = wf_set(vs, idx, v); },
+        #failAtom(a) -> { fl' = wf_merge_first_fail(fl, wf_fail_some(idx, a)); },
+      };
+    };
+    vals' = inner.vs;
+    fail' = inner.fl;
+  };
+  (st.vals, st.fail)
+}
+
+/// Executes a 2D `rows x cols` DP grid along validated skewed hyperplanes `w(r, c) = a*r + b*c`.
+wavefront_grid_step(
+  rows: int,
+  cols: int,
+  schedule: SkewSchedule2D,
+  grid: [int],
+  eval_cell: (int, int, [int]) -> WfCellOutcome,
+) -> #ok([int]) | #err(WfError) = if rows <= 0 || cols <= 0 || grid.len != rows * cols {
+  #err(#invalidGridDims(rows, cols))
+} else {
+  match skew_schedule_2d_checked_total_waves(schedule, rows, cols) {
+    #err(e) -> #err(e),
+    #ok(_) -> {
+      geom = wave_geom_new(rows, cols, schedule);
+      st = loop {
+        initial .g = grid;
+        initial .w_prime = 0;
+        initial .done = false;
+        initial .failed = false;
+        initial .fail_wave = 0;
+        initial .fail_cell = 0;
+        initial .fail_atom = 0;
+        while !done && !failed;
+        match wave_geom_next_occupied_wave(geom, w_prime) {
+          #none -> { done' = true; },
+          #some(occ_prime) -> {
+            wave = occ_prime * geom.g;
+            coords = wave_geom_collect_wave_coords(geom, occ_prime);
+            spans = wf_partition_wave_tiles(coords, schedule.tile_rows, schedule.tile_cols);
+            (vals, fl) = wf_eval_tiled_wave(g, coords, spans, eval_cell);
+            if fl.has_fail {
+              fr = wf_get(coords.rs, fl.cell_idx);
+              fc = wf_get(coords.cs, fl.cell_idx);
+              failed' = true;
+              fail_wave' = wave;
+              fail_cell' = fr * cols + fc;
+              fail_atom' = fl.atom_id;
+            } else {
+              g' = loop i {
+                initial .gg = g;
+                while i < coords.rs.len;
+                r = wf_get(coords.rs, i);
+                c = wf_get(coords.cs, i);
+                gg' = wf_set(gg, r * cols + c, wf_get(vals, i));
+              }.gg;
+              w_prime' = occ_prime + 1;
+            };
+          },
+        };
+      };
+      if st.failed { #err(#failureAtom(st.fail_wave, st.fail_cell, st.fail_atom)) } else {
+        #ok(st.g)
+      }
+    },
+  }
+};
+
+/// Executes a 2D `rows x cols` DP grid along any validated 2D [HyperplaneSchedule].
+wavefront_grid_step_general(
+  rows: int,
+  cols: int,
+  schedule: HyperplaneSchedule,
+  grid: [int],
+  eval_cell: (int, int, [int]) -> WfCellOutcome,
+) -> #ok([int]) | #err(WfError) = if schedule.normal.len != 2 {
+  #err(#dimensionMismatch(2, schedule.normal.len))
+} else if rows <= 0 || cols <= 0 || grid.len != rows * cols {
+  #err(#invalidGridDims(rows, cols))
+} else {
+  match hyperplane_plan_build([rows, cols], schedule) {
+    #err(e) -> #err(e),
+    #ok(plan) -> {
+      ws = hyperplane_workspace_for_plan(plan);
+      match hyperplane_plan_execute_with_workspace(
+        plan,
+        grid,
+        ws,
+        (flat_idx: int, g: [int]) -> eval_cell(wf_div(flat_idx, cols), wf_mod(flat_idx, cols), g),
+      ) {
+        #err(e) -> #err(e),
+        #ok(res) -> #ok(res.grid),
+      }
+    },
+  }
+};
+
+/// Evaluates columns `col_range` of row `r` with [cell_fn] updating `(next, first_fail)`.
+local wf_eval_stencil_cols(
+  r: int,
+  cols: int,
+  col_range: WfRange,
+  prev: [int],
+  next: [int],
+  first_fail: WfFail,
+  cell_fn: (int, int, [int]) -> WfCellOutcome,
+) -> ([int], WfFail) {
+  row_base = r * cols;
+  st = loop k {
+    initial .nx = next;
+    initial .fl = first_fail;
+    while col_range.start + k < col_range.end;
+    c = col_range.start + k;
+    match cell_fn(r, c, prev) {
+      #ok(v) -> { nx' = wf_set(nx, row_base + c, v); },
+      #failAtom(a) -> { fl' = wf_merge_first_fail(fl, wf_fail_some(row_base + c, a)); },
+    };
+  };
+  (st.nx, st.fl)
+}
+
+/// Evaluates all rows in [row_range] using [boundary_fn].
+local wf_eval_boundary_rows(
+  row_range: WfRange,
+  cols: int,
+  prev: [int],
+  next: [int],
+  first_fail: WfFail,
+  boundary_fn: (int, int, [int]) -> WfCellOutcome,
+) -> ([int], WfFail) {
+  full_cols = WfRange(start: 0, end: cols);
+  st = loop k {
+    initial .nx = next;
+    initial .fl = first_fail;
+    while row_range.start + k < row_range.end;
+    (nn, nf) = wf_eval_stencil_cols(row_range.start + k, cols, full_cols, prev, nx, fl, boundary_fn);
+    nx' = nn;
+    fl' = nf;
+  };
+  (st.nx, st.fl)
+}
+
+/// Executes one 2D stencil step using three-region boundary-unswitched tiling.
+wavefront_stencil_2d_step(
+  cfg: Stencil2DConfig,
+  wave: int,
+  prev: [int],
+  next: [int],
+  boundary_fn: (int, int, [int]) -> WfCellOutcome,
+  interior_fn: (int, int, [int]) -> WfCellOutcome,
+) -> #ok([int]) | #err(WfError) {
+  total = cfg.rows * cfg.cols;
+  if cfg.rows <= 0 || cfg.cols <= 0 || prev.len != total || next.len != total {
+    #err(#invalidGridDims(cfg.rows, cfg.cols))
+  } else {
+    regs = tile_middle_unswitch_boundaries_2d(
+      cfg.rows,
+      cfg.cols,
+      cfg.top_halo,
+      cfg.bottom_halo,
+      cfg.left_halo,
+      cfg.right_halo,
+    );
+    (n1, f1) = wf_eval_boundary_rows(regs.rows.left, cfg.cols, prev, next, wf_fail_none(), boundary_fn);
+    mid = loop k {
+      initial .nx = n1;
+      initial .fl = f1;
+      while regs.rows.middle.start + k < regs.rows.middle.end;
+      r = regs.rows.middle.start + k;
+      (na, fa) = wf_eval_stencil_cols(r, cfg.cols, regs.cols.left, prev, nx, fl, boundary_fn);
+      (nb, fb) = wf_eval_stencil_cols(r, cfg.cols, regs.cols.middle, prev, na, fa, interior_fn);
+      (nc, fc) = wf_eval_stencil_cols(r, cfg.cols, regs.cols.right, prev, nb, fb, boundary_fn);
+      nx' = nc;
+      fl' = fc;
+    };
+    (n3, f3) = wf_eval_boundary_rows(regs.rows.right, cfg.cols, prev, mid.nx, mid.fl, boundary_fn);
+    if f3.has_fail { #err(#failureAtom(wave, f3.cell_idx, f3.atom_id)) } else { #ok(n3) }
+  }
+}
+
+/// Iterative top-down memoized pull DP for Levenshtein edit distance.
+edit_distance_memo_pull(a: [int], b: [int]) -> int {
+  rows = a.len + 1;
+  cols = b.len + 1;
+  st = loop {
+    initial .memo = wf_fill(rows * cols, -1);
+    initial .si: [int] = [a.len];
+    initial .sj: [int] = [b.len];
+    initial .sexp: [int] = [0];
+    while si.len > 0;
+    (si1_raw, i) = si.pop() else #empty -> ([], 0);
+    (sj1_raw, j) = sj.pop() else #empty -> ([], 0);
+    (sexp1_raw, exp) = sexp.pop() else #empty -> ([], 0);
+    si1: [int] = si1_raw;
+    sj1: [int] = sj1_raw;
+    sexp1: [int] = sexp1_raw;
+    idx = i * cols + j;
+    if wf_get(memo, idx) >= 0 {
+      si' = si1;
+      sj' = sj1;
+      sexp' = sexp1;
+    } else if i == 0 {
+      memo' = wf_set(memo, idx, j);
+      si' = si1;
+      sj' = sj1;
+      sexp' = sexp1;
+    } else if j == 0 {
+      memo' = wf_set(memo, idx, i);
+      si' = si1;
+      sj' = sj1;
+      sexp' = sexp1;
+    } else if exp == 0 {
+      si2 = si1.push(i);
+      sj2 = sj1.push(j);
+      sexp2 = sexp1.push(1);
+      (si3, sj3, sexp3) = if wf_get(memo, (i - 1) * cols + j) < 0 {
+        (si2.push(i - 1), sj2.push(j), sexp2.push(0))
+      } else { (si2, sj2, sexp2) };
+      (si4, sj4, sexp4) = if wf_get(memo, i * cols + (j - 1)) < 0 {
+        (si3.push(i), sj3.push(j - 1), sexp3.push(0))
+      } else { (si3, sj3, sexp3) };
+      (si5, sj5, sexp5) = if wf_get(memo, (i - 1) * cols + (j - 1)) < 0 {
+        (si4.push(i - 1), sj4.push(j - 1), sexp4.push(0))
+      } else { (si4, sj4, sexp4) };
+      si' = si5;
+      sj' = sj5;
+      sexp' = sexp5;
+    } else {
+      del = wf_get(memo, (i - 1) * cols + j) + 1;
+      ins = wf_get(memo, i * cols + (j - 1)) + 1;
+      cost = if wf_get(a, i - 1) != wf_get(b, j - 1) then 1 else 0;
+      sub = wf_get(memo, (i - 1) * cols + (j - 1)) + cost;
+      memo' = wf_set(memo, idx, min(min(del, ins), sub));
+      si' = si1;
+      sj' = sj1;
+      sexp' = sexp1;
+    };
+  };
+  wf_get(st.memo, a.len * cols + b.len)
+}
+
+/// Bottom-up anti-diagonal wavefront-skewed Levenshtein edit distance.
+edit_distance_wavefront(a: [int], b: [int]) -> #ok(int) | #err(WfError) {
+  rows = a.len + 1;
+  cols = b.len + 1;
+  deps = [DpDep2D(di: 1, dj: 0), DpDep2D(di: 0, dj: 1), DpDep2D(di: 1, dj: 1)];
+  match plan_wavefront_skew_2d(deps, 16, 16) {
+    #err(e) -> #err(e),
+    #ok(schedule) -> {
+      grid = wf_zeros(rows * cols);
+      match wavefront_grid_step(rows, cols, schedule, grid, (r: int, c: int, g: [int]) -> {
+        val = if r == 0 { c } else if c == 0 { r } else {
+          del = wf_get(g, (r - 1) * cols + c) + 1;
+          ins = wf_get(g, r * cols + (c - 1)) + 1;
+          cost = if wf_get(a, r - 1) != wf_get(b, c - 1) then 1 else 0;
+          sub = wf_get(g, (r - 1) * cols + (c - 1)) + cost;
+          min(min(del, ins), sub)
+        };
+        #ok(val)
+      }) {
+        #err(e) -> #err(e),
+        #ok(out_grid) -> #ok(wf_get(out_grid, a.len * cols + b.len)),
+      }
+    },
+  }
+}

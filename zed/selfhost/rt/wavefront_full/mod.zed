@@ -1,0 +1,21 @@
+//! Self-contained pure-Zed selfhost runtime mirror package for the complete
+//! `wavefront/**`, `wavefront_grid/**`, `wavefront_stencil`, `wavefront_tile/**`,
+//! and `wavefront_affine/**` subsystem (15 Rust modules).
+//!
+//! Mirrors:
+//! - `crates/zed-rt/src/wavefront.rs` -> `common.zed`, `core.zed`
+//! - `crates/zed-rt/src/wavefront/hyperplane_sort.rs` -> `hyperplane_sort.zed`
+//! - `crates/zed-rt/src/wavefront/hyperplane.rs` -> `hyperplane.zed`
+//! - `crates/zed-rt/src/wavefront_grid/geom.rs` -> `grid_geom.zed`
+//! - `crates/zed-rt/src/wavefront_grid.rs` -> `grid.zed`
+//! - `crates/zed-rt/src/wavefront_stencil.rs` -> `stencil.zed`
+//! - `crates/zed-rt/src/wavefront_tile.rs` -> `tile_layout.zed`
+//! - `crates/zed-rt/src/wavefront_tile/{exec,edit}.rs` -> `tile_exec.zed`
+//! - `crates/zed-rt/src/wavefront_affine/skew.rs` -> `affine_skew.zed`
+//! - `crates/zed-rt/src/wavefront_affine/{policy,mod}.rs` -> `affine_policy.zed`
+//! - `crates/zed-rt/src/wavefront_affine/tiles.rs` -> `affine_tiles.zed`
+//! - `crates/zed-rt/src/wavefront_affine/{kernel,exec,mod}.rs` -> `affine_exec.zed`
+//! - `crates/zed-rt/src/wavefront_affine/ring.rs` -> `affine_ring.zed`
+
+/// Package version marker for `rt.wavefront_full` (`15` mirrored Rust modules).
+wavefront_full_mirrored_module_count() -> int = 15;

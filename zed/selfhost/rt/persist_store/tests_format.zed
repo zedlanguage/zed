@@ -1,0 +1,230 @@
+//! Pure-Zed unit tests for `error`, `schema`, `unique_index`, `format_codec`, `format`, and `format_wal`
+//! (paged BLAKE3 snapshots and hash-chained WAL).
+
+import rt.persist_store.error.{PersistError, persist_error_detail, persist_error_to_atom};
+import rt.persist_store.format.{
+  DecodedSnapshot,
+  SnapshotRowEntry,
+  WalReplayDecoded,
+  WalWriteEntry,
+  decode_snapshot,
+  encode_snapshot,
+  encode_wal_commit_frame,
+  encode_wal_header,
+};
+import rt.persist_store.format_codec.{
+  CodecCursor,
+  decode_row,
+  decode_value,
+  decode_versioned_schema,
+  encode_row,
+  encode_value,
+  encode_versioned_schema,
+};
+import rt.persist_store.format_wal.{decode_wal};
+import rt.persist_store.schema.{UniqueIndexDef, VersionedSchema, unique_index_def_new, versioned_schema_new};
+import rt.persist_store.store_schema.{
+  StoreColumn,
+  StoreRow,
+  StoreSchema,
+  StoreValue,
+  store_row_get,
+  store_row_new,
+  store_row_set,
+  store_schema_new,
+};
+import rt.persist_store.unique_index.{
+  unique_index_get,
+  unique_index_insert_if_vacant,
+  unique_index_map_new,
+  unique_index_remove,
+};
+import rt.persist_store.util.{ps_eq_bytes, ps_slice_bytes};
+
+/// Helper: builds a versioned schema with a unique `email` column.
+local make_vschema(ver: int, composites: [UniqueIndexDef]) -> VersionedSchema {
+  c_id = StoreColumn(
+    name: "id",
+    col_type: #colInt,
+    nullable: false,
+    has_default: false,
+    primary_key: true,
+    unique: false,
+  );
+  c_email = StoreColumn(
+    name: "email",
+    col_type: #colUtf8(256),
+    nullable: false,
+    has_default: false,
+    primary_key: false,
+    unique: true,
+  );
+  sc = match store_schema_new("accounts", #file, #transactional, [c_id, c_email]) {
+    (s is StoreSchema) -> s,
+    _ -> StoreSchema(
+      name: "",
+      kind: #file,
+      commit_strength: #transactional,
+      columns: [],
+      primary_key_cols: [],
+      unique_cols: [],
+      fingerprint: 0,
+    ),
+  };
+  match versioned_schema_new(ver, sc, composites) {
+    (vs is VersionedSchema) -> vs,
+    _ -> VersionedSchema(
+      version: 0,
+      schema: sc,
+      composite_unique_indexes: [],
+      all_unique_indexes: [],
+      schema_hash: [],
+    ),
+  }
+}
+
+/// Helper: builds an account row.
+local make_acct(id: int, email: Utf8String) -> StoreRow {
+  r1 = store_row_set(store_row_new(), "id", #valInt(id));
+  store_row_set(r1, "email", #valUtf8(email))
+}
+
+/// Verifies canonical `PersistError` atom mapping and detail formatting.
+@test
+test_error_atoms() -> bool = persist_error_to_atom(#pStore(#notFound("k"))) == #notFound
+  && persist_error_to_atom(#pStore(#collision("k", "d"))) == #collision
+  && persist_error_to_atom(#pPoisoned("op", "msg")) == #ioError
+  && persist_error_to_atom(#pCorruptPage(0, [], [])) == #ioDeviceError
+  && persist_error_to_atom(#pUniqueCollision("u", "k", "dup")) == #collision
+  && persist_error_detail(#pMigrationRejected("why")) == "why";
+
+/// Verifies VersionedSchema BLAKE3-256 hash determinism and version/index sensitivity.
+@test
+test_versioned_schema_blake3_hash() -> bool {
+  no_idx: [UniqueIndexDef] = [];
+  v1a = make_vschema(1, no_idx);
+  v1b = make_vschema(1, no_idx);
+  v2 = make_vschema(2, no_idx);
+  v1_idx = make_vschema(1, [unique_index_def_new("u_ie", ["id", "email"])]);
+  v1a.schema_hash.len == 32
+    && ps_eq_bytes(v1a.schema_hash, v1b.schema_hash)
+    && !ps_eq_bytes(v1a.schema_hash, v2.schema_hash)
+    && !ps_eq_bytes(v1a.schema_hash, v1_idx.schema_hash)
+}
+
+/// Verifies open-addressed [UniqueIndexMap] insert, collision, rehash, and backward-shift delete.
+@test
+test_unique_index_open_addressing() -> bool {
+  m0 = unique_index_map_new();
+  m1 = match unique_index_insert_if_vacant(m0, [#valUtf8("a@x")], "k1") { #collision(_) -> m0, m -> m };
+  m2 = match unique_index_insert_if_vacant(m1, [#valUtf8("b@x")], "k2") { #collision(_) -> m1, m -> m };
+  coll_ok = match unique_index_insert_if_vacant(m2, [#valUtf8("a@x")], "k3") {
+    #collision(owner) -> owner == "k1",
+    _ -> false,
+  };
+  m3 = unique_index_remove(m2, [#valUtf8("a@x")]);
+  gone = unique_index_get(m3, [#valUtf8("a@x")]) == #none;
+  still_b = unique_index_get(m3, [#valUtf8("b@x")]) == "k2";
+  reins_ok = match unique_index_insert_if_vacant(m3, [#valUtf8("a@x")], "k3") {
+    #collision(_) -> false,
+    m4 -> unique_index_get(m4, [#valUtf8("a@x")]) == "k3",
+  };
+  coll_ok && gone && still_b && reins_ok
+}
+
+/// Verifies bounds-checked binary round-trip for values, rows, and versioned schemas.
+@test
+test_format_codec_roundtrip() -> bool {
+  vals: [StoreValue] = [#valNull, #valBool(true), #valInt(-42), #valUtf8("hello"), #valBytes([1, 2, 3, 255])];
+  vals_ok = loop i {
+    initial .ok = true;
+    while i < vals.len && ok;
+    v = vals[i] else #outOfBounds -> #valNull;
+    b0: [int] = [];
+    enc = encode_value(v, b0);
+    ok' = match decode_value(CodecCursor(bytes: enc, pos: 0)) {
+      (nc, dv) -> dv == v && nc.pos == enc.len,
+      _ -> false,
+    };
+  }.ok;
+  row = make_acct(7, "ada@zed.dev");
+  r_enc = encode_row(row, []);
+  row_ok = match decode_row(CodecCursor(bytes: r_enc, pos: 0)) {
+    (nc, dr) -> nc.pos == r_enc.len
+      && store_row_get(dr, "id") == #valInt(7)
+      && store_row_get(dr, "email") == #valUtf8("ada@zed.dev"),
+    _ -> false,
+  };
+  no_idx: [UniqueIndexDef] = [];
+  vs = make_vschema(3, no_idx);
+  s_enc = encode_versioned_schema(vs, []);
+  sc_ok = match decode_versioned_schema(s_enc) {
+    (dvs is VersionedSchema) -> dvs.version == 3 && ps_eq_bytes(dvs.schema_hash, vs.schema_hash),
+    _ -> false,
+  };
+  trunc_err = match decode_row(CodecCursor(bytes: [1, 0, 0], pos: 0)) { (_, _) -> false, _ -> true };
+  vals_ok && row_ok && sc_ok && trunc_err
+}
+
+/// Verifies paged BLAKE3 snapshot round-trip and tamper detection.
+@test
+test_snapshot_roundtrip_and_tamper_detection() -> bool {
+  no_idx: [UniqueIndexDef] = [];
+  vs = make_vschema(1, no_idx);
+  rows = [
+    SnapshotRowEntry(key: "k1", row: make_acct(1, "a@z"), write_gen: 1),
+    SnapshotRowEntry(key: "k2", row: make_acct(2, "b@z"), write_gen: 2),
+    SnapshotRowEntry(key: "k3", row: make_acct(3, "c@z"), write_gen: 3),
+  ];
+  (snap_bytes, pages) = encode_snapshot(vs, 10, rows, 2);
+  round_ok = match decode_snapshot(snap_bytes) {
+    (dec is DecodedSnapshot) -> dec.generation == 10
+      && dec.rows.len == 3
+      && ps_eq_bytes(dec.schema.schema_hash, vs.schema_hash),
+    _ -> false,
+  };
+  last_idx = snap_bytes.len - 1;
+  cur_b = snap_bytes[last_idx] else #outOfBounds -> 0;
+  tampered = snap_bytes.set(last_idx, if cur_b == 0 then 1 else 0) else #outOfBounds -> snap_bytes;
+  tamper_err = match decode_snapshot(tampered) {
+    (dec is DecodedSnapshot) -> {
+      _ = dec;
+      false
+    },
+    _ -> true,
+  };
+  pages == 2 && round_ok && tamper_err
+}
+
+/// Verifies hash-chained WAL encode/decode and torn-tail strict vs truncate recovery.
+@test
+test_wal_hash_chain_and_torn_tail() -> bool {
+  no_idx: [UniqueIndexDef] = [];
+  vs = make_vschema(1, no_idx);
+  (hdr, h0) = encode_wal_header(vs.version, 0, vs.schema_hash);
+  w1 = [WalWriteEntry(key: "k1", op: #walPut(make_acct(1, "a@z")))];
+  (f1, h1) = encode_wal_commit_frame(1, vs.version, h0, w1);
+  w2 = [WalWriteEntry(key: "k2", op: #walPut(make_acct(2, "b@z")))];
+  (f2, h2) = encode_wal_commit_frame(2, vs.version, h1, w2);
+  _ = h2;
+  wal_all = hdr ++ f1 ++ f2;
+  full_ok = match decode_wal(wal_all, false) {
+    (dec is WalReplayDecoded) -> dec.frames.len == 2 && !dec.truncated_tail,
+    _ -> false,
+  };
+  torn = ps_slice_bytes(wal_all, 0, wal_all.len - 5);
+  strict_err = match decode_wal(torn, false) {
+    (dec is WalReplayDecoded) -> {
+      _ = dec;
+      false
+    },
+    _ -> true,
+  };
+  trunc_ok = match decode_wal(torn, true) {
+    (dec is WalReplayDecoded) -> dec.frames.len == 1
+      && dec.truncated_tail
+      && dec.valid_byte_len == hdr.len + f1.len,
+    _ -> false,
+  };
+  full_ok && strict_err && trunc_ok
+}

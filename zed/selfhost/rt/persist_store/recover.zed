@@ -1,0 +1,281 @@
+//! Snapshot verification and hash-chained WAL replay recovery for [PersistStore].
+//!
+//! Mirrors: crates/zed-rt/src/persist_store/recover.rs
+
+import rt.persist_store.backend.{
+  MemoryJournal,
+  RecoveryMode,
+  backend_read_snapshot,
+  backend_read_wal,
+  backend_truncate_wal_to,
+  backend_write_wal_header,
+};
+import rt.persist_store.error.{PersistError};
+import rt.persist_store.format.{
+  DecodedSnapshot,
+  SnapshotRowEntry,
+  WalReplayDecoded,
+  decode_snapshot,
+  encode_wal_header,
+};
+import rt.persist_store.format_wal.{decode_wal};
+import rt.persist_store.schema.{VersionedSchema};
+import rt.persist_store.store_schema.{StoreValue};
+import rt.persist_store.table.{
+  VersionedTable,
+  table_apply_batch,
+  table_insert_recovered_row,
+  table_validate_batch,
+  versioned_table_new,
+};
+import rt.persist_store.util.{ps_eq_bytes};
+
+/// Recovered table, schema, generation, WAL tail hash, and updated journal.
+struct RecoveredState {
+  journal: MemoryJournal,
+  schema: VersionedSchema,
+  generation: int,
+  wal_tail_hash: [int],
+  table: VersionedTable,
+  wal_frames_replayed: int,
+}
+
+/// Verifies [persisted] matches [expected] in version and BLAKE3 schema hash.
+check_schema_matches(expected: VersionedSchema, persisted: VersionedSchema) -> #ok
+  | PersistError = if expected.version != persisted.version
+  || !ps_eq_bytes(expected.schema_hash, persisted.schema_hash) {
+  #pSchemaMismatch(
+    expected.version,
+    persisted.version,
+    "persisted schema version or hash does not match expected schema",
+  )
+} else { #ok };
+
+/// Inserts all decoded snapshot rows into [table].
+local load_snapshot_rows(
+  table: VersionedTable,
+  schema: VersionedSchema,
+  generation: int,
+  rows: [SnapshotRowEntry],
+) -> #tblOk(VersionedTable) | PersistError {
+  st = loop i {
+    initial .cur = table;
+    initial .err: PersistError | #none = #none;
+    while i < rows.len && err == #none;
+    match rows[i] {
+      #outOfBounds -> {
+        err' = #pCorruptHeader("snapshot row index out of bounds");
+      },
+      ent -> match table_insert_recovered_row(cur, schema, generation, ent.key, ent.write_gen, ent.row) {
+        #tblOk(nt) -> {
+          cur' = nt;
+        },
+        e -> {
+          err' = e;
+        },
+      },
+    };
+  };
+  match st.err { #none -> #tblOk(st.cur), e -> e }
+}
+
+/// Replays decoded WAL frames onto `(table, generation)`.
+local replay_wal_frames(
+  table: VersionedTable,
+  active_schema: VersionedSchema,
+  start_gen: int,
+  start_hash: [int],
+  decoded: WalReplayDecoded,
+) -> #walReplayed(VersionedTable, int, [int], int) | PersistError {
+  st = loop i {
+    initial .cur = table;
+    initial .gen = start_gen;
+    initial .tail_hash = start_hash;
+    initial .replayed = 0;
+    initial .err: PersistError | #none = #none;
+    while i < decoded.frames.len && err == #none;
+    match decoded.frames[i] {
+      #outOfBounds -> {
+        err' = #pCorruptWalFrame(i, "frame index out of bounds");
+      },
+      frame -> if frame.schema_version != active_schema.version {
+        err' = #pSchemaMismatch(
+          active_schema.version,
+          frame.schema_version,
+          "WAL frame schema version mismatch during replay",
+        );
+      } else {
+        match table_validate_batch(cur, active_schema, gen, frame.ops) {
+          #noPreTuples -> {
+            cur' = table_apply_batch(
+              cur,
+              active_schema.all_unique_indexes,
+              frame.generation,
+              frame.ops,
+              false,
+              #noPreTuples,
+            );
+            gen' = frame.generation;
+            tail_hash' = frame.frame_hash;
+            replayed' = replayed + 1;
+          },
+          #preTuples(pts) -> {
+            cur' = table_apply_batch(
+              cur,
+              active_schema.all_unique_indexes,
+              frame.generation,
+              frame.ops,
+              false,
+              pts,
+            );
+            gen' = frame.generation;
+            tail_hash' = frame.frame_hash;
+            replayed' = replayed + 1;
+          },
+          e -> {
+            err' = e;
+          },
+        };
+      },
+    };
+  };
+  match st.err { #none -> #walReplayed(st.cur, st.gen, st.tail_hash, st.replayed), e -> e }
+}
+
+/// Resets WAL to snapshot and constructs a [RecoveredState].
+local reset_wal_recovered(
+  journal: MemoryJournal,
+  active_schema: VersionedSchema,
+  table: VersionedTable,
+  generation: int,
+) -> #recOk(RecoveredState) | PersistError {
+  (hdr_bytes, hdr_hash) = encode_wal_header(active_schema.version, generation, active_schema.schema_hash);
+  match backend_write_wal_header(journal, hdr_bytes) {
+    #ioErr(_, err) -> err,
+    nj -> #recOk(
+      RecoveredState(
+        journal: nj,
+        schema: active_schema,
+        generation:,
+        wal_tail_hash: hdr_hash,
+        table:,
+        wal_frames_replayed: 0,
+      ),
+    ),
+  }
+}
+
+/// Returns true iff every decoded WAL frame has `generation <= snapshot_gen`.
+local all_frames_covered(decoded: WalReplayDecoded, snapshot_gen: int) -> bool = loop i {
+  initial .ok = true;
+  while i < decoded.frames.len && ok;
+  match decoded.frames[i] {
+    #outOfBounds -> {
+      ok' = false;
+    },
+    f -> if f.generation > snapshot_gen {
+      ok' = false;
+    },
+  };
+}.ok;
+
+/// Reconciles a decoded WAL against `(active_schema, generation)` and replays uncovered frames.
+local replay_decoded_wal(
+  journal: MemoryJournal,
+  active_schema: VersionedSchema,
+  table: VersionedTable,
+  generation: int,
+  has_snapshot: bool,
+  decoded: WalReplayDecoded,
+) -> #recOk(RecoveredState) | PersistError {
+  same_schema = decoded.header.schema_version == active_schema.version
+    && ps_eq_bytes(decoded.header.schema_hash, active_schema.schema_hash);
+  all_covered = all_frames_covered(decoded, generation);
+  if !same_schema {
+    if has_snapshot
+      && decoded.header.schema_version < active_schema.version
+      && decoded.header.base_generation < generation
+      && all_covered { reset_wal_recovered(journal, active_schema, table, generation) } else {
+      #pSchemaMismatch(
+        active_schema.version,
+        decoded.header.schema_version,
+        "WAL header schema version/hash does not match active schema",
+      )
+    }
+  } else if decoded.header.base_generation != generation {
+    if has_snapshot && decoded.header.base_generation < generation && all_covered {
+      reset_wal_recovered(journal, active_schema, table, generation)
+    } else { #pCorruptHeader("WAL base_generation disagrees with snapshot generation") }
+  } else {
+    match replay_wal_frames(table, active_schema, generation, decoded.header.header_hash, decoded) {
+      #walReplayed(nt, ngen, th, rep) -> {
+        nj = if decoded.truncated_tail { backend_truncate_wal_to(journal, decoded.valid_byte_len) } else {
+          journal
+        };
+        #recOk(
+          RecoveredState(
+            journal: nj,
+            schema: active_schema,
+            generation: ngen,
+            wal_tail_hash: th,
+            table: nt,
+            wal_frames_replayed: rep,
+          ),
+        )
+      },
+      e -> e,
+    }
+  }
+}
+
+/// Replays an existing WAL or initializes a fresh WAL anchored at `(active_schema, generation)`.
+local replay_or_init_wal(
+  journal: MemoryJournal,
+  active_schema: VersionedSchema,
+  table: VersionedTable,
+  generation: int,
+  has_snapshot: bool,
+  recovery_mode: RecoveryMode,
+) -> #recOk(RecoveredState) | PersistError = match backend_read_wal(journal) {
+  #none -> reset_wal_recovered(journal, active_schema, table, generation),
+  wal_bytes -> match decode_wal(wal_bytes, recovery_mode == #truncateTornTail) {
+    (decoded is WalReplayDecoded) -> replay_decoded_wal(
+      journal,
+      active_schema,
+      table,
+      generation,
+      has_snapshot,
+      decoded,
+    ),
+    e -> e,
+  },
+};
+
+/// Recovers full store state (snapshot + WAL replay) from [journal] against [expected_schema].
+recover_backend_state(
+  journal: MemoryJournal,
+  expected_schema: VersionedSchema,
+  recovery_mode: RecoveryMode,
+) -> #recOk(RecoveredState) | PersistError {
+  base_table = versioned_table_new(expected_schema.all_unique_indexes.len);
+  match backend_read_snapshot(journal) {
+    #none -> replay_or_init_wal(journal, expected_schema, base_table, 0, false, recovery_mode),
+    snap_bytes -> match decode_snapshot(snap_bytes) {
+      (decoded is DecodedSnapshot) -> match check_schema_matches(expected_schema, decoded.schema) {
+        #ok -> match load_snapshot_rows(base_table, expected_schema, decoded.generation, decoded.rows) {
+          #tblOk(nt) -> replay_or_init_wal(
+            journal,
+            decoded.schema,
+            nt,
+            decoded.generation,
+            true,
+            recovery_mode,
+          ),
+          e -> e,
+        },
+        e -> e,
+      },
+      e -> e,
+    },
+  }
+}

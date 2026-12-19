@@ -1,0 +1,136 @@
+//! Cache-resident `R x C` anti-diagonal tiled 2D hyperplane wavefront planner,
+//! `O(m + n)` active-frontier boundary layout, and worker resolution.
+//!
+//! Mirrors: crates/zed-rt/src/wavefront_tile.rs
+
+import rt.wavefront_full.common.{
+  WF_DEFAULT_MAX_WORKERS,
+  WF_DEFAULT_TILE_COLS,
+  WF_DEFAULT_TILE_ROWS,
+  WF_MAX_HEARTBEAT_WORKERS,
+  WF_MIN_WORK_QUANTUM,
+  WfError,
+  wf_ceil_div_pos,
+};
+
+/// Tile dimensions `(tile_r, tile_c)` for `R x C` anti-diagonal wavefront tiling.
+struct TileSpec { tile_r: int, tile_c: int }
+
+/// Exclusive 0-based interior bounds `(r0..r1, c0..c1)` and tile coordinates `(ti, tj)`.
+struct TileBounds { r0: int, r1: int, c0: int, c1: int, ti: int, tj: int }
+
+/// Validated `R x C` tile-grid decomposition and boundary-storage accounting.
+struct TileGridLayout {
+  m: int,
+  n: int,
+  tile_r: int,
+  tile_c: int,
+  ti_count: int,
+  tj_count: int,
+  diagonals: int,
+}
+
+/// Complete output of a tiled 2D wavefront execution including both final boundaries.
+struct TiledWavefrontResult {
+  corner: int,
+  last_row: [int],
+  last_col: [int],
+  used_parallel: bool,
+  workers_used: int,
+  diagonals_executed: int,
+}
+
+/// Default cache-resident `256 x 256` [TileSpec].
+tile_spec_default() -> TileSpec = TileSpec(
+  tile_r: WF_DEFAULT_TILE_ROWS,
+  tile_c: WF_DEFAULT_TILE_COLS,
+);
+
+/// Validates and constructs a [TileSpec], rejecting non-positive dimensions fail-closed.
+tile_spec_new(tile_r: int, tile_c: int) -> #ok(TileSpec) | #err(WfError) = if tile_r <= 0
+  || tile_c <= 0 { #err(#invalidTileSize(0)) } else { #ok(TileSpec(tile_r:, tile_c:)) };
+
+/// Constructs a [TileSpec], substituting `256` whenever an argument is `<= 0`.
+tile_spec_or_default(tile_r: int, tile_c: int) -> TileSpec = TileSpec(
+  tile_r: if tile_r <= 0 then WF_DEFAULT_TILE_ROWS else tile_r,
+  tile_c: if tile_c <= 0 then WF_DEFAULT_TILE_COLS else tile_c,
+);
+
+/// Validates that both tile dimensions are `>= 1`.
+tile_spec_validate(spec: TileSpec) -> #ok(int) | #err(WfError) = if spec.tile_r <= 0
+  || spec.tile_c <= 0 { #err(#invalidTileSize(0)) } else { #ok(1) };
+
+/// Number of interior rows in [bounds] (`r1 - r0`).
+tile_bounds_rows(bounds: TileBounds) -> int = bounds.r1 - bounds.r0;
+
+/// Number of interior columns in [bounds] (`c1 - c0`).
+tile_bounds_cols(bounds: TileBounds) -> int = bounds.c1 - bounds.c0;
+
+/// Validates `(m, n, spec)` and computes exact tile-grid layout (`O(1)`).
+tile_grid_layout_plan(m: int, n: int, spec: TileSpec) -> #ok(TileGridLayout) | #err(WfError)
+  = match tile_spec_validate(spec) {
+  #err(e) -> #err(e),
+  #ok(_) -> if m < 0 || n < 0 { #err(#invalidGridDims(m, n)) } else if m == 0 || n == 0 {
+    #ok(
+      TileGridLayout(
+        m:,
+        n:,
+        tile_r: spec.tile_r,
+        tile_c: spec.tile_c,
+        ti_count: 0,
+        tj_count: 0,
+        diagonals: 0,
+      ),
+    )
+  } else {
+    ti_count = wf_ceil_div_pos(m, spec.tile_r);
+    tj_count = wf_ceil_div_pos(n, spec.tile_c);
+    #ok(
+      TileGridLayout(
+        m:,
+        n:,
+        tile_r: spec.tile_r,
+        tile_c: spec.tile_c,
+        ti_count:,
+        tj_count:,
+        diagonals: ti_count + tj_count - 1,
+      ),
+    )
+  },
+};
+
+/// Full tile-boundary cell count `(ceil(m/R) + 1) * (n + 1) + (ceil(n/C) + 1) * (m + 1)`.
+tile_grid_layout_full_boundary_cells(lay: TileGridLayout) -> int = (lay.ti_count + 1) * (lay.n + 1)
+  + (lay.tj_count + 1) * (lay.m + 1);
+
+/// Active anti-diagonal frontier cell count `2 * m + 2 * n + ceil(n/C) + 2`.
+tile_grid_layout_frontier_boundary_cells(lay: TileGridLayout) -> int = (lay.n + 1) + (lay.m + 1)
+  + lay.n + lay.m + lay.tj_count;
+
+/// Equivalent dense table cell count `(m + 1) * (n + 1)`.
+tile_grid_layout_dense_grid_cells(lay: TileGridLayout) -> int = (lay.m + 1) * (lay.n + 1);
+
+/// Returns `true` iff `workers > 1` and `m * n >= WF_MIN_WORK_QUANTUM`.
+tile_grid_layout_should_parallelize(lay: TileGridLayout, workers: int) -> bool = if workers <= 1
+  || lay.m <= 0
+  || lay.n <= 0 { false } else { lay.m * lay.n >= WF_MIN_WORK_QUANTUM };
+
+/// Inclusive tile-row range `(ti_lo, ti_hi)` active on anti-diagonal [diag].
+tile_grid_layout_diag_tile_row_range(lay: TileGridLayout, diag: int) -> (int, int) = if lay.ti_count
+  <= 0
+  || lay.tj_count <= 0 { (1, 0) } else {
+  ti_lo = max(0, diag - (lay.tj_count - 1));
+  ti_hi = min(diag, lay.ti_count - 1);
+  (ti_lo, ti_hi)
+};
+
+/// Resolves worker count: explicit `requested` (`1..=256`), or `env_workers` (`> 0`), else clamped `host_cores`.
+resolve_wavefront_workers(
+  requested: int,
+  env_workers: int,
+  host_cores: int,
+) -> #ok(int) | #err(WfError) = if requested < 0 || requested > WF_MAX_HEARTBEAT_WORKERS {
+  #err(#invalidHyperplane(5))
+} else if requested > 0 { #ok(requested) } else if env_workers > 0 {
+  #ok(min(env_workers, WF_MAX_HEARTBEAT_WORKERS))
+} else { #ok(min(max(1, host_cores), WF_DEFAULT_MAX_WORKERS)) };
