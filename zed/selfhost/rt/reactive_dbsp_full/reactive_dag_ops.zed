@@ -1,0 +1,220 @@
+/// Pure-Zed mirror of `crates/zed-rt/src/reactive_dag/ops.rs`: Pure deterministic execution of `RtOp` over
+/// `RtVal` operands and input slots.
+
+import rt.reactive_dbsp_full.reactive_dag_model.{
+  ReactiveDagErr,
+  RtOp,
+  RtVal,
+  rt_val_array,
+  rt_val_atom,
+  rt_val_bool,
+  rt_val_eq,
+  rt_val_int,
+  rt_val_tuple,
+};
+
+/// Builtin atom codes matching `crates/zed-rt/src/word.rs`.
+local ATOM_DIV_BY_ZERO = 1;
+
+local ATOM_OUT_OF_BOUNDS = 2;
+
+local ATOM_TYPE_MISMATCH = 3;
+
+/// Input slot entry `(slot_id, value)`.
+struct InputSlotEntry { slot: int, val: RtVal }
+
+/// Looks up [slot] in [entries] via linear scan (slots per DAG are small).
+input_slots_get(entries: [InputSlotEntry], slot: int) -> RtVal | ReactiveDagErr {
+  res = loop i {
+    initial .found = false;
+    initial .val = rt_val_int(0);
+    while i < entries.len && !found;
+    e = entries[i] else #outOfBounds -> InputSlotEntry(slot: -1, val: rt_val_int(0));
+    if e.slot == slot {
+      found' = true;
+      val' = e.val;
+    };
+  };
+  if res.found { res.val } else { #dagErr(#missingInputSlot) }
+}
+
+/// Upserts `(slot, val)` in [entries] in place when present.
+input_slots_set(entries: [InputSlotEntry], slot: int, val: RtVal) -> [InputSlotEntry] {
+  pos = loop i {
+    initial .idx = -1;
+    while i < entries.len && idx < 0;
+    e = entries[i] else #outOfBounds -> InputSlotEntry(slot: -1, val: rt_val_int(0));
+    if e.slot == slot {
+      idx' = i;
+    };
+  }.idx;
+  if pos >= 0 { entries.set(pos, InputSlotEntry(slot:, val:)) else #outOfBounds -> [] } else {
+    entries.push(InputSlotEntry(slot:, val:))
+  }
+}
+
+/// Euclidean modulo for positive modulus [m > 0].
+local rem_euclid_pos(x: int, m: int) -> int = if m <= 0 { 0 } else {
+  r = x mod m;
+  if r < 0 then r + m else r
+};
+
+/// Evaluates `StaticLutLookup` on [table] and [idx_val].
+local eval_lut(table: [int], idx_val: RtVal) -> RtVal = if idx_val.tag != 0 {
+  rt_val_atom(ATOM_TYPE_MISMATCH)
+} else if idx_val.i_val < 0 || idx_val.i_val >= table.len { rt_val_atom(ATOM_OUT_OF_BOUNDS) } else {
+  rt_val_int(table[idx_val.i_val] else #outOfBounds -> 0)
+};
+
+/// Evaluates checked binary integer arithmetic (`code`: 5..=9).
+local eval_int_bin(code: int, args: [RtVal]) -> RtVal | ReactiveDagErr = if args.len != 2 {
+  #dagErr(#arityMismatch)
+} else {
+  a = args[0] else #outOfBounds -> rt_val_int(0);
+  b = args[1] else #outOfBounds -> rt_val_int(0);
+  if a.tag == 2 { a } else if b.tag == 2 { b } else if a.tag != 0 || b.tag != 0 {
+    rt_val_atom(ATOM_TYPE_MISMATCH)
+  } else if code == 5 { rt_val_int(a.i_val + b.i_val) } else if code == 6 {
+    rt_val_int(a.i_val - b.i_val)
+  } else if code == 7 { rt_val_int(a.i_val * b.i_val) } else if code == 8 {
+    if b.i_val == 0 { rt_val_atom(ATOM_DIV_BY_ZERO) } else {
+      rt_val_int(a.i_val div b.i_val else #divByZero -> 0)
+    }
+  } else {
+    if b.i_val <= 0 { rt_val_atom(ATOM_DIV_BY_ZERO) } else { rt_val_int(rem_euclid_pos(a.i_val, b.i_val)) }
+  }
+};
+
+/// Evaluates unary integer `Neg` (10) or `Abs` (11).
+local eval_int_unary(is_neg: bool, args: [RtVal]) -> RtVal | ReactiveDagErr = if args.len != 1 {
+  #dagErr(#arityMismatch)
+} else {
+  a = args[0] else #outOfBounds -> rt_val_int(0);
+  if a.tag == 2 { a } else if a.tag != 0 { rt_val_atom(ATOM_TYPE_MISMATCH) } else if is_neg {
+    rt_val_int(-a.i_val)
+  } else { rt_val_int(if a.i_val < 0 then -a.i_val else a.i_val) }
+};
+
+/// Evaluates integer comparison (`14`=Lt, `15`=Le, `16`=Gt, `17`=Ge).
+local eval_int_cmp(code: int, args: [RtVal]) -> RtVal | ReactiveDagErr = if args.len != 2 {
+  #dagErr(#arityMismatch)
+} else {
+  a = args[0] else #outOfBounds -> rt_val_int(0);
+  b = args[1] else #outOfBounds -> rt_val_int(0);
+  if a.tag == 2 { a } else if b.tag == 2 { b } else if a.tag != 0 || b.tag != 0 {
+    rt_val_atom(ATOM_TYPE_MISMATCH)
+  } else if code == 14 { rt_val_bool(a.i_val < b.i_val) } else if code == 15 {
+    rt_val_bool(a.i_val <= b.i_val)
+  } else if code == 16 { rt_val_bool(a.i_val > b.i_val) } else { rt_val_bool(a.i_val >= b.i_val) }
+};
+
+/// Evaluates boolean binary `And` (`is_and = true`) or `Or` (`is_and = false`).
+local eval_bool_bin(is_and: bool, args: [RtVal]) -> RtVal | ReactiveDagErr = if args.len != 2 {
+  #dagErr(#arityMismatch)
+} else {
+  a = args[0] else #outOfBounds -> rt_val_bool(false);
+  b = args[1] else #outOfBounds -> rt_val_bool(false);
+  if a.tag != 1 || b.tag != 1 { rt_val_atom(ATOM_TYPE_MISMATCH) } else if is_and {
+    rt_val_bool(a.b_val && b.b_val)
+  } else { rt_val_bool(a.b_val || b.b_val) }
+};
+
+/// Evaluates `ExpensiveHashMix` over scalar integer arguments for [rounds] iterations.
+local eval_hash_mix(rounds: int, args: [RtVal]) -> RtVal | ReactiveDagErr = if args.len == 0 {
+  #dagErr(#arityMismatch)
+} else {
+  r_cnt = if rounds < 1 then 1 else rounds;
+  init_acc = loop i {
+    initial .acc = 0x9E3779B97F4A7C15;
+    initial .ok = true;
+    while i < args.len && ok;
+    a = args[i] else #outOfBounds -> rt_val_int(0);
+    if a.tag != 0 {
+      ok' = false;
+    } else {
+      acc' = bitXor(acc, a.i_val + 0x517CC1B727220A95);
+    };
+  };
+  if !init_acc.ok { rt_val_atom(ATOM_TYPE_MISMATCH) } else {
+    mixed = loop r {
+      initial .h = init_acc.acc;
+      while r < r_cnt;
+      h1 = bitXor(h, shr(h, 30));
+      h2 = h1 * 0xBF58476D1CE4E5B9;
+      h3 = bitXor(h2, shr(h2, 27));
+      h' = bitXor(h3, r + 1);
+    }.h;
+    rt_val_int(mixed)
+  }
+};
+
+/// Collects integer scalars from [args] for `HeapTupleMake` / `HeapArrayMake`.
+local collect_int_items(args: [RtVal]) -> [int] {
+  loop i {
+    initial .out: [int] = [];
+    while i < args.len;
+    a = args[i] else #outOfBounds -> rt_val_int(0);
+    v = if a.tag == 0 then a.i_val else if a.tag == 1 then if a.b_val then 1 else 0 else a.a_val;
+    out' = out.push(v);
+  }.out
+}
+
+/// Evaluates `op` on `args` and `input_slots`, returning a pure [RtVal] or [ReactiveDagErr].
+eval_rt_op(op: RtOp, args: [RtVal], input_slots: [InputSlotEntry]) -> RtVal | ReactiveDagErr = if op.code
+  == 0 { rt_val_int(op.param) } else if op.code == 1 { rt_val_bool(op.param != 0) } else if op.code == 2 {
+  rt_val_atom(op.param)
+} else if op.code == 3 { input_slots_get(input_slots, op.param) } else if op.code == 4 {
+  if args.len != 1 { #dagErr(#arityMismatch) } else {
+    eval_lut(op.table, args[0] else #outOfBounds -> rt_val_int(0))
+  }
+} else if op.code >= 5 && op.code <= 9 { eval_int_bin(op.code, args) } else if op.code == 10
+  || op.code == 11 { eval_int_unary(op.code == 10, args) } else if op.code == 12 || op.code == 13 {
+  if args.len != 2 { #dagErr(#arityMismatch) } else {
+    eq = rt_val_eq(args[0] else #outOfBounds -> rt_val_int(0), args[1] else #outOfBounds -> rt_val_int(0));
+    rt_val_bool(if op.code == 12 then eq else !eq)
+  }
+} else if op.code >= 14 && op.code <= 17 { eval_int_cmp(op.code, args) } else if op.code == 18
+  || op.code == 19 { eval_bool_bin(op.code == 18, args) } else if op.code == 20 {
+  if args.len != 1 { #dagErr(#arityMismatch) } else {
+    a = args[0] else #outOfBounds -> rt_val_bool(false);
+    if a.tag != 1 then rt_val_atom(ATOM_TYPE_MISMATCH) else rt_val_bool(!a.b_val)
+  }
+} else if op.code == 21 {
+  if args.len != 3 { #dagErr(#arityMismatch) } else {
+    c = args[0] else #outOfBounds -> rt_val_bool(false);
+    if c.tag != 1 { rt_val_atom(ATOM_TYPE_MISMATCH) } else if c.b_val {
+      args[1] else #outOfBounds -> rt_val_int(0)
+    } else { args[2] else #outOfBounds -> rt_val_int(0) }
+  }
+} else if op.code == 22 {
+  if args.len != 1 { #dagErr(#arityMismatch) } else {
+    a = args[0] else #outOfBounds -> rt_val_int(0);
+    if a.tag != 0 then rt_val_atom(ATOM_TYPE_MISMATCH) else rt_val_bool(a.i_val > op.param)
+  }
+} else if op.code == 23 {
+  if args.len != 1 { #dagErr(#arityMismatch) } else if op.param <= 0 { rt_val_atom(ATOM_DIV_BY_ZERO) } else {
+    a = args[0] else #outOfBounds -> rt_val_int(0);
+    if a.tag != 0 then rt_val_atom(ATOM_TYPE_MISMATCH) else rt_val_int(rem_euclid_pos(a.i_val, op.param))
+  }
+} else if op.code == 24 { eval_hash_mix(op.param, args) } else if op.code == 25 {
+  rt_val_tuple(collect_int_items(args))
+} else if op.code == 26 {
+  if args.len != 1 { #dagErr(#arityMismatch) } else {
+    a = args[0] else #outOfBounds -> rt_val_int(0);
+    if a.tag != 3 { rt_val_atom(ATOM_TYPE_MISMATCH) } else if op.param < 0 || op.param >= a.items.len {
+      rt_val_atom(ATOM_OUT_OF_BOUNDS)
+    } else { rt_val_int(a.items[op.param] else #outOfBounds -> 0) }
+  }
+} else if op.code == 27 { rt_val_array(collect_int_items(args)) } else {
+  if args.len != 1 { #dagErr(#arityMismatch) } else {
+    a = args[0] else #outOfBounds -> rt_val_int(0);
+    if a.tag != 4 { rt_val_atom(ATOM_TYPE_MISMATCH) } else {
+      s = loop i {
+        initial .tot = 0;
+        while i < a.items.len;
+        tot' = tot + (a.items[i] else #outOfBounds -> 0);
+      }.tot;
+      rt_val_int(s)
+    }
+  }
+};

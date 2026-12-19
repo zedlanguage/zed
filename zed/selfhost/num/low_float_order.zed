@@ -1,0 +1,123 @@
+//! Monotonic `totalOrder` key bijections and IEEE `nextUp` / `nextDown` stepping for low-precision (`tf32`,
+//! FP8, FP6, FP4, `e8m0`) formats.
+//!
+//! Mirrors `crates/zed-num/src/low_float/order.rs`.
+
+import num.consts.{U8_MASK};
+import num.low_float.{FloatFormat};
+import num.low_float_ocp_mx.{canonicalize_low_bits, format_bit_mask, format_sign_bit, is_low_nan};
+import num.low_float_spec.{float_format_is_fnuz};
+import num.low_float_spec_table.{full_format_spec};
+
+/// Named FNUZ and key-bound bit patterns for low-precision `totalOrder` bijections.
+ORDER_BITS = {
+  #fnuzNanKey -> 255,
+  #fnuzZeroKey -> 127,
+  #fnuzNanBits -> 128,
+  #fnuzMinNegBits -> 129,
+  #f8e4m3NegInf -> 248,
+  #f8e4m3PosInf -> 120,
+  #f8e4m3fnMinFinite -> 254,
+  #f8e4m3fnMaxFinite -> 126,
+  #f8e5m2NegInf -> 252,
+  #f8e5m2PosInf -> 124,
+  #f6MinFinite -> 63,
+  #f6MaxFinite -> 31,
+  #f4MinFinite -> 15,
+  #f4MaxFinite -> 7,
+  #tf32NegInf -> 523264,
+  #tf32PosInf -> 261120,
+};
+
+/// Monotonic `totalOrder` key for any low-bit / `tf32` / `e8m0` format.
+low_total_order_key(fmt: FloatFormat, raw: int) -> int {
+  b = canonicalize_low_bits(fmt, raw);
+  if fmt == #e8m0 { b } else if float_format_is_fnuz(fmt) {
+    if b == ORDER_BITS[#fnuzNanBits] { ORDER_BITS[#fnuzNanKey] } else if b == 0 {
+      ORDER_BITS[#fnuzZeroKey]
+    } else if b >= ORDER_BITS[#fnuzMinNegBits] { U8_MASK - b } else { ORDER_BITS[#fnuzZeroKey] + b }
+  } else {
+    sign_bit = format_sign_bit(fmt);
+    mask = format_bit_mask(fmt);
+    if bitAnd(b, sign_bit) != 0 then bitXor(b, mask) else bitOr(b, sign_bit)
+  }
+}
+
+/// Inverse of [low_total_order_key].
+low_key_to_bits(fmt: FloatFormat, key: int) -> int = if fmt == #e8m0 {
+  bitAnd(key, U8_MASK)
+} else if float_format_is_fnuz(fmt) {
+  k = bitAnd(key, U8_MASK);
+  if k == ORDER_BITS[#fnuzNanKey] { ORDER_BITS[#fnuzNanBits] } else if k == ORDER_BITS[#fnuzZeroKey] {
+    0
+  } else if k < ORDER_BITS[#fnuzZeroKey] { U8_MASK - k } else { k - ORDER_BITS[#fnuzZeroKey] }
+} else {
+  sign_bit = format_sign_bit(fmt);
+  mask = format_bit_mask(fmt);
+  k = bitAnd(key, mask);
+  raw = if bitAnd(k, sign_bit) != 0 then bitXor(k, sign_bit) else bitXor(k, mask);
+  canonicalize_low_bits(fmt, raw)
+};
+
+/// Returns `(min_non_nan_key, max_non_nan_key)` for a low-bit / `tf32` / `e8m0` format.
+low_non_nan_key_bounds(fmt: FloatFormat) -> (int, int) = match fmt {
+  #e8m0 -> (0, 254),
+  #f8e4m3fnuz -> (0, 254),
+  #f8e5m2fnuz -> (0, 254),
+  #f8e4m3 -> (
+    low_total_order_key(fmt, ORDER_BITS[#f8e4m3NegInf]),
+    low_total_order_key(fmt, ORDER_BITS[#f8e4m3PosInf]),
+  ),
+  #f8e4m3fn -> (
+    low_total_order_key(fmt, ORDER_BITS[#f8e4m3fnMinFinite]),
+    low_total_order_key(fmt, ORDER_BITS[#f8e4m3fnMaxFinite]),
+  ),
+  #f8e5m2 -> (
+    low_total_order_key(fmt, ORDER_BITS[#f8e5m2NegInf]),
+    low_total_order_key(fmt, ORDER_BITS[#f8e5m2PosInf]),
+  ),
+  #f6e2m3 -> (
+    low_total_order_key(fmt, ORDER_BITS[#f6MinFinite]),
+    low_total_order_key(fmt, ORDER_BITS[#f6MaxFinite]),
+  ),
+  #f6e3m2 -> (
+    low_total_order_key(fmt, ORDER_BITS[#f6MinFinite]),
+    low_total_order_key(fmt, ORDER_BITS[#f6MaxFinite]),
+  ),
+  #f4e2m1 -> (
+    low_total_order_key(fmt, ORDER_BITS[#f4MinFinite]),
+    low_total_order_key(fmt, ORDER_BITS[#f4MaxFinite]),
+  ),
+  _ -> (
+    low_total_order_key(#tf32, ORDER_BITS[#tf32NegInf]),
+    low_total_order_key(#tf32, ORDER_BITS[#tf32PosInf]),
+  ),
+};
+
+/// Returns the least representable value strictly greater than [raw] in [fmt] (IEEE `nextUp`).
+low_next_up(fmt: FloatFormat, raw: int) -> int {
+  b = canonicalize_low_bits(fmt, raw);
+  if is_low_nan(fmt, b) { b } else {
+    (_, max_k) = low_non_nan_key_bounds(fmt);
+    k = low_total_order_key(fmt, b);
+    if k >= max_k { b } else {
+      sign_bit = format_sign_bit(fmt);
+      if full_format_spec(fmt).has_signed_zero && b == sign_bit { 1 } else { low_key_to_bits(fmt, k + 1) }
+    }
+  }
+}
+
+/// Returns the greatest representable value strictly less than [raw] in [fmt] (IEEE `nextDown`).
+low_next_down(fmt: FloatFormat, raw: int) -> int {
+  b = canonicalize_low_bits(fmt, raw);
+  if is_low_nan(fmt, b) { b } else {
+    (min_k, _) = low_non_nan_key_bounds(fmt);
+    k = low_total_order_key(fmt, b);
+    if k <= min_k { b } else {
+      sign_bit = format_sign_bit(fmt);
+      if full_format_spec(fmt).has_signed_zero && b == 0 { bitOr(sign_bit, 1) } else {
+        low_key_to_bits(fmt, k - 1)
+      }
+    }
+  }
+}

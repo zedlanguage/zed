@@ -1,0 +1,395 @@
+//! Strictly iterative `O(N)` bounds-checked, cycle-rejecting flat-arena decoder reconstructing shared DAGs on
+//! [ArenaHeap] with zero-leak error rollback (`design/05-06 §§9.2–9.3`).
+//!
+//! Mirrors: crates/zed-rt/src/ffi_arena/decode.rs
+
+import rt.ffi_arena_rt.arena_dag.{
+  ArenaAlloc,
+  ArenaHeap,
+  arena_heap_alloc,
+  arena_heap_release_all,
+  arena_range_flag_inclusive,
+  arena_range_flag_open,
+};
+import rt.ffi_arena_rt.codec.{
+  ArenaNode,
+  FfiArenaError,
+  FfiArenaLimits,
+  arena_header_bytes,
+  arena_magic_bytes,
+  arena_node_bytes,
+  arena_node_read_le,
+  arena_u32_max,
+  arena_version,
+  compute_arena_digest,
+  read_u32_le,
+  read_u64_le,
+  u64_bits_to_i64,
+};
+import rt.ffi_arena_rt.decode_keyed.{
+  DecIdxRes,
+  DecNodeMeta,
+  DecNodeRes,
+  DecSeqRes,
+  KeyOrderBudget,
+  dec_check_child_budget,
+  dec_check_depth,
+  dec_check_payload_bounds,
+  dec_read_child_indices,
+  decode_pmap_node,
+  decode_pset_node,
+  decode_record_node,
+  key_order_budget_new,
+};
+import rt.ffi_arena_rt.validate.{is_valid_utf8_slice};
+
+/// Validated flat-arena header fields.
+struct DecodedArenaHeader { node_count: int, root_id: int, payload_offset: int }
+
+/// Result returned by [decode_dag_arena] (always returns the updated heap for zero-leak checks).
+type DecodeArenaResult = #ok(ArenaHeap, int) | #err(ArenaHeap, FfiArenaError);
+
+/// Slices `bytes[start..start + len]` into a fresh byte array.
+slice_bytes(bytes: [int], start: int, len: int) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < len;
+  out' = out.push(bytes[start + i] else #outOfBounds -> 0);
+}.out;
+
+/// Compares `bytes[off..off + target.len]` for exact equality with `target`.
+bytes_eq_at(bytes: [int], off: int, target: [int]) -> #ok | #mismatch {
+  if off < 0 || off + target.len > bytes.len { #mismatch } else {
+    eq = loop i {
+      initial .ok = true;
+      while ok && i < target.len;
+      ok' = (bytes[off + i] else #outOfBounds -> -1) == (target[i] else #outOfBounds -> -2);
+    }.ok;
+    if eq { #ok } else { #mismatch }
+  }
+}
+
+/// Estimates decoded byte charge for one [ArenaNode].
+estimate_node_decoded_bytes(node: ArenaNode) -> int {
+  pb = match node.kind {
+    5 -> node.meta + 1,
+    6 -> node.meta,
+    7 -> node.meta * 8,
+    8 -> 24,
+    9 -> node.meta * 4,
+    10 -> node.meta * 4,
+    11 -> node.meta * 4,
+    12 -> node.meta * 4,
+    13 -> node.meta * 8,
+    14 -> node.meta * 8,
+    _ -> 0,
+  };
+  24 + pb
+}
+
+/// Parses and verifies the 64-byte flat-arena header and BLAKE3 content digest.
+parse_and_verify_arena_header(bytes: [int], limits: FfiArenaLimits) -> DecodedArenaHeader | FfiArenaError {
+  if bytes.len > limits.max_bytes {
+    #limitExceeded("max_bytes", bytes.len, limits.max_bytes)
+  } else if bytes.len < arena_header_bytes() {
+    #truncatedBuffer(arena_header_bytes(), bytes.len)
+  } else if bytes_eq_at(bytes, 0, arena_magic_bytes()) != #ok { #invalidMagic } else {
+    version = read_u32_le(bytes, 8);
+    flags = read_u32_le(bytes, 12);
+    node_count = read_u32_le(bytes, 16);
+    root_id = read_u32_le(bytes, 20);
+    payload_off = read_u64_le(bytes, 24);
+    if version != arena_version() { #unsupportedVersion(version) } else if flags != 0 {
+      #invalidFlags(flags)
+    } else if node_count == 0 || root_id >= node_count {
+      #invalidRoot(root_id, node_count)
+    } else if node_count > limits.max_nodes {
+      #limitExceeded("max_nodes", node_count, limits.max_nodes)
+    } else {
+      expected_off = arena_header_bytes() + node_count * arena_node_bytes();
+      if payload_off != expected_off || expected_off > bytes.len {
+        #invalidPayloadOffset(payload_off, node_count, bytes.len)
+      } else {
+        hdr_prefix = slice_bytes(bytes, 0, 32);
+        body = slice_bytes(bytes, arena_header_bytes(), bytes.len - arena_header_bytes());
+        expected_hash = compute_arena_digest(hdr_prefix, body);
+        if bytes_eq_at(bytes, 32, expected_hash) != #ok { #digestMismatch } else {
+          DecodedArenaHeader(node_count:, root_id:, payload_offset: expected_off)
+        }
+      }
+    }
+  }
+}
+
+/// Decodes a `Str` node (verifying trailing NUL and strict UTF-8).
+decode_str_node(heap: ArenaHeap, cur_id: int, node: ArenaNode, payload: [int]) -> ArenaAlloc | FfiArenaError {
+  with_nul = node.meta + 1;
+  if !dec_check_payload_bounds(payload.len, node.data_a, with_nul) {
+    #payloadOutOfBounds(node.data_a, with_nul, payload.len)
+  } else {
+    nul_b = payload[node.data_a + node.meta] else #outOfBounds -> -1;
+    if nul_b != 0 || !is_valid_utf8_slice(payload, node.data_a, node.meta) {
+      #invalidUtf8OrNul(cur_id)
+    } else {
+      bs = slice_bytes(payload, node.data_a, node.meta);
+      arena_heap_alloc(heap, #str(bs))
+    }
+  }
+}
+
+/// Decodes a canonical `BigInt` node.
+decode_bigint_node(
+  heap: ArenaHeap,
+  cur_id: int,
+  node: ArenaNode,
+  payload: [int],
+  limits: FfiArenaLimits,
+) -> ArenaAlloc | FfiArenaError {
+  byte_len = node.meta * 8;
+  if !dec_check_child_budget(node.meta, limits) {
+    #limitExceeded("max_children_per_node", node.meta, limits.max_children_per_node)
+  } else if node.flags < 0 || node.flags > 2 {
+    #invalidNodePayload(cur_id, "bigint sign must be 0, 1, or 2")
+  } else if !dec_check_payload_bounds(payload.len, node.data_a, byte_len) {
+    #payloadOutOfBounds(node.data_a, byte_len, payload.len)
+  } else {
+    sign = if node.flags == 0 { 0 } else if node.flags == 1 { 1 } else { -1 };
+    limbs = loop i {
+      initial .out: [int] = [];
+      while i < node.meta;
+      out' = out.push(read_u64_le(payload, node.data_a + i * 8));
+    }.out;
+    last_zero = limbs.len == 0 || (limbs[limbs.len - 1] else #outOfBounds -> 0) == 0;
+    if sign == 0 && limbs.len > 0 || sign != 0 && last_zero {
+      #invalidNodePayload(cur_id, "non-canonical bigint sign or leading zero limb")
+    } else { arena_heap_alloc(heap, #bigint(sign, limbs)) }
+  }
+}
+
+/// Decodes a `Range` node (checking metadata, flag exclusivity, and non-zero step).
+decode_range_node(heap: ArenaHeap, cur_id: int, node: ArenaNode, payload: [int]) -> ArenaAlloc
+  | FfiArenaError {
+  inc = arena_range_flag_inclusive();
+  opn = arena_range_flag_open();
+  allowed = bitOr(inc, opn);
+  both = bitAnd(node.flags, opn) != 0 && bitAnd(node.flags, inc) != 0;
+  if node.meta != 24 || bitAnd(node.flags, allowed) != node.flags || both {
+    #invalidNodePayload(cur_id, "invalid range metadata or flags")
+  } else if !dec_check_payload_bounds(payload.len, node.data_a, 24) {
+    #payloadOutOfBounds(node.data_a, 24, payload.len)
+  } else {
+    start = u64_bits_to_i64(read_u64_le(payload, node.data_a));
+    end = u64_bits_to_i64(read_u64_le(payload, node.data_a + 8));
+    step = u64_bits_to_i64(read_u64_le(payload, node.data_a + 16));
+    if step == 0 { #invalidNodePayload(cur_id, "range step cannot be zero") } else {
+      arena_heap_alloc(heap, #range(start, end, step, node.flags))
+    }
+  }
+}
+
+/// Decodes a sequence node (`Tuple`, `Array`, `PVec`).
+decode_seq_node(
+  heap: ArenaHeap,
+  cur_id: int,
+  node: ArenaNode,
+  payload: [int],
+  nodes: [int],
+  meta: [DecNodeMeta],
+  limits: FfiArenaLimits,
+) -> DecSeqRes | FfiArenaError {
+  match dec_read_child_indices(cur_id, node, payload, meta, limits) {
+    DecIdxRes(indices:, depth:, weight: wt) -> {
+      handles = loop i {
+        initial .out: [int] = [];
+        while i < indices.len;
+        idx = indices[i] else #outOfBounds -> 0;
+        out' = out.push(nodes[idx] else #outOfBounds -> -1);
+      }.out;
+      val = if node.kind == 9 { #tuple(handles) } else if node.kind == 10 { #array(handles) } else {
+        #pvec(handles)
+      };
+      _al_hid = arena_heap_alloc(heap, val);
+      h1 = _al_hid.heap;
+      hid = _al_hid.id;
+      DecSeqRes(heap: h1, hid:, depth:, weight: wt)
+    },
+    e -> e,
+  }
+}
+
+/// Decodes one [ArenaNode] at `cur_id` into [ArenaHeap].
+decode_one_node(
+  heap: ArenaHeap,
+  cur_id: int,
+  node: ArenaNode,
+  leaf_weight: int,
+  payload: [int],
+  nodes: [int],
+  meta: [DecNodeMeta],
+  limits: FfiArenaLimits,
+  budget: KeyOrderBudget,
+) -> DecNodeRes | FfiArenaError = match node.kind {
+  0 -> {
+    _al_hid = arena_heap_alloc(heap, #unit);
+    h1 = _al_hid.heap;
+    hid = _al_hid.id;
+    DecNodeRes(heap: h1, budget:, hid:, depth: 0, weight: leaf_weight)
+  },
+  1 -> if node.flags == 0 || node.flags == 1 {
+    _al_hid = arena_heap_alloc(heap, #bool(node.flags == 1));
+    h1 = _al_hid.heap;
+    hid = _al_hid.id;
+    DecNodeRes(heap: h1, budget:, hid:, depth: 0, weight: leaf_weight)
+  } else { #invalidNodePayload(cur_id, "bool flags must be 0 or 1") },
+  2 -> {
+    _al_hid = arena_heap_alloc(heap, #int(u64_bits_to_i64(node.data_a)));
+    h1 = _al_hid.heap;
+    hid = _al_hid.id;
+    DecNodeRes(heap: h1, budget:, hid:, depth: 0, weight: leaf_weight)
+  },
+  3 -> {
+    _al_hid = arena_heap_alloc(heap, #f64(node.data_a));
+    h1 = _al_hid.heap;
+    hid = _al_hid.id;
+    DecNodeRes(heap: h1, budget:, hid:, depth: 0, weight: leaf_weight)
+  },
+  4 -> {
+    _al_hid = arena_heap_alloc(heap, #atom(node.meta));
+    h1 = _al_hid.heap;
+    hid = _al_hid.id;
+    DecNodeRes(heap: h1, budget:, hid:, depth: 0, weight: leaf_weight)
+  },
+  5 -> match decode_str_node(heap, cur_id, node, payload) {
+    ArenaAlloc(heap: h1, id: hid) -> DecNodeRes(heap: h1, budget:, hid:, depth: 0, weight: leaf_weight),
+    e -> e,
+  },
+  6 -> if !dec_check_payload_bounds(payload.len, node.data_a, node.meta) {
+    #payloadOutOfBounds(node.data_a, node.meta, payload.len)
+  } else {
+    al = arena_heap_alloc(heap, #bytes(slice_bytes(payload, node.data_a, node.meta)));
+    DecNodeRes(heap: al.heap, budget:, hid: al.id, depth: 0, weight: leaf_weight)
+  },
+  7 -> match decode_bigint_node(heap, cur_id, node, payload, limits) {
+    ArenaAlloc(heap: h1, id: hid) -> DecNodeRes(heap: h1, budget:, hid:, depth: 0, weight: leaf_weight),
+    e -> e,
+  },
+  8 -> match decode_range_node(heap, cur_id, node, payload) {
+    ArenaAlloc(heap: h1, id: hid) -> DecNodeRes(heap: h1, budget:, hid:, depth: 0, weight: leaf_weight),
+    e -> e,
+  },
+  9 -> match decode_seq_node(heap, cur_id, node, payload, nodes, meta, limits) {
+    DecSeqRes(heap: h1, hid:, depth: d, weight: wt) -> DecNodeRes(
+      heap: h1,
+      budget:,
+      hid:,
+      depth: d,
+      weight: wt,
+    ),
+    e -> e,
+  },
+  10 -> match decode_seq_node(heap, cur_id, node, payload, nodes, meta, limits) {
+    DecSeqRes(heap: h1, hid:, depth: d, weight: wt) -> DecNodeRes(
+      heap: h1,
+      budget:,
+      hid:,
+      depth: d,
+      weight: wt,
+    ),
+    e -> e,
+  },
+  11 -> match decode_seq_node(heap, cur_id, node, payload, nodes, meta, limits) {
+    DecSeqRes(heap: h1, hid:, depth: d, weight: wt) -> DecNodeRes(
+      heap: h1,
+      budget:,
+      hid:,
+      depth: d,
+      weight: wt,
+    ),
+    e -> e,
+  },
+  12 -> decode_pset_node(heap, cur_id, node, payload, nodes, meta, limits, budget),
+  13 -> decode_pmap_node(heap, cur_id, node, payload, nodes, meta, limits, budget),
+  14 -> match decode_record_node(heap, cur_id, node, payload, nodes, meta, limits) {
+    DecSeqRes(heap: h1, hid:, depth: d, weight: wt) -> DecNodeRes(
+      heap: h1,
+      budget:,
+      hid:,
+      depth: d,
+      weight: wt,
+    ),
+    e -> e,
+  },
+  15 -> if node.data_a >= cur_id {
+    cid = if node.data_a > arena_u32_max() { arena_u32_max() } else { node.data_a };
+    #cycleOrForwardRef(cid, cur_id)
+  } else {
+    idx = node.data_a;
+    m = meta[idx] else #outOfBounds -> DecNodeMeta(depth: 0, weight: 0);
+    if !dec_check_depth(m.depth + 1, limits) {
+      #limitExceeded("max_depth", m.depth + 1, limits.max_depth)
+    } else {
+      wt = arena_node_bytes() + m.weight;
+      al = arena_heap_alloc(heap, #atomPayload(node.meta, nodes[idx] else #outOfBounds -> -1));
+      DecNodeRes(heap: al.heap, budget:, hid: al.id, depth: m.depth + 1, weight: wt)
+    }
+  },
+  _ -> #invalidNodeKind(node.kind),
+};
+
+/// Validates and decodes a flat-arena wire buffer into a shared DAG on `heap` in a single iterative `O(N)`
+/// pass with zero-leak error rollback.
+decode_dag_arena(heap: ArenaHeap, bytes: [int], limits: FfiArenaLimits) -> DecodeArenaResult {
+  match parse_and_verify_arena_header(bytes, limits) {
+    (hdr is DecodedArenaHeader) -> {
+      payload = slice_bytes(bytes, hdr.payload_offset, bytes.len - hdr.payload_offset);
+      st = loop cur_id {
+        initial .h = heap;
+        initial .nodes: [int] = [];
+        initial .meta: [DecNodeMeta] = [];
+        initial .kb = key_order_budget_new(limits);
+        initial .dec_bytes = arena_header_bytes();
+        initial .err: FfiArenaError | #none = #none;
+        while err == #none && cur_id < hdr.node_count;
+        off = arena_header_bytes() + cur_id * arena_node_bytes();
+        match arena_node_read_le(bytes, off) {
+          (node is ArenaNode) -> {
+            charge = estimate_node_decoded_bytes(node);
+            next_b = dec_bytes + charge;
+            if next_b > limits.max_bytes {
+              err' = #limitExceeded("max_bytes", next_b, limits.max_bytes);
+            } else {
+              match decode_one_node(h, cur_id, node, charge, payload, nodes, meta, limits, kb) {
+                DecNodeRes(heap: h1, budget: kb1, hid:, depth: d, weight: wt) -> {
+                  h' = h1;
+                  nodes' = nodes.push(hid);
+                  meta' = meta.push(DecNodeMeta(depth: d, weight: wt));
+                  kb' = kb1;
+                  dec_bytes' = next_b;
+                },
+                e -> {
+                  err' = e;
+                },
+              }
+            }
+          },
+          e -> {
+            err' = e;
+          },
+        }
+      };
+      match st.err {
+        #none -> {
+          root_h = st.nodes[hdr.root_id] else #outOfBounds -> -1;
+          others = loop i {
+            initial .out: [int] = [];
+            while i < st.nodes.len;
+            out' = if i == hdr.root_id { out } else { out.push(st.nodes[i] else #outOfBounds -> -1) };
+          }.out;
+          h_clean = arena_heap_release_all(st.h, others);
+          #ok(h_clean, root_h)
+        },
+        e -> #err(arena_heap_release_all(st.h, st.nodes), e),
+      }
+    },
+    e -> #err(heap, e),
+  }
+}

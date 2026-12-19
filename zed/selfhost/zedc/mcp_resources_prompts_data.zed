@@ -1,0 +1,296 @@
+//! Shared URI constants, default document bundle, Markdown section utilities, and prompt/resource entry
+//! writers for `zedc.mcp_resources_prompts`.
+//!
+//! Mirrors: crates/zedc/src/mcp_resources_prompts.rs (constants, grammar concat, Markdown extraction, and
+//! schema descriptors).
+
+import diag.text_util.{str_trim};
+import driver.skills.{SkillTopic, embedded_skills};
+import syntax.format.text_util.{join_balanced, str_starts_with, str_strip_prefix};
+import syntax.lexer.scanner.{bytes_text};
+import zedc.commands.{zedc_version};
+import zedc.core.json_writer.{
+  JsonWriter,
+  jw_begin_field_arr,
+  jw_begin_field_obj,
+  jw_begin_obj,
+  jw_end_arr,
+  jw_end_obj,
+  jw_field_bool,
+  jw_field_str,
+};
+import zedc.core.text.{str_contains, str_to_ascii_lower};
+
+/// Canonical MCP resource URI for the embedded Zed authoring prompt.
+URI_AUTHORING_PROMPT = "zed://prompt/authoring";
+
+/// Canonical MCP resource URI for the complete `zedc` CLI switches reference (`docs/CLI_REFERENCE.md`).
+URI_CLI_REFERENCE = "zed://docs/cli-reference";
+
+/// Canonical MCP resource URI for the complete normative Zed PEG grammar.
+URI_GRAMMAR_FULL = "zed://grammar/full";
+
+/// Canonical MCP resource URI for the normative Zed PEG syntax grammar (`syntax.peg`).
+URI_GRAMMAR_SYNTAX = "zed://grammar/syntax";
+
+/// Canonical MCP resource URI for the normative Zed PEG lexical grammar (`lexical.peg`).
+URI_GRAMMAR_LEXICAL = "zed://grammar/lexical";
+
+/// Canonical MCP resource URI for the normative Zed PEG notation guide (`notation.peg`).
+URI_GRAMMAR_NOTATION = "zed://grammar/notation";
+
+/// Canonical MCP resource URI for the JSON index of embedded skill topics.
+URI_SKILLS_INDEX = "zed://skills/index";
+
+/// URI prefix for individual embedded skill topic Markdown documents.
+URI_SKILLS_PREFIX = "zed://skills/";
+
+/// JSON-RPC 2.0 invalid parameters error code (`-32602`).
+JSONRPC_INVALID_PARAMS = -32602;
+
+/// JSON-RPC 2.0 MCP resource-not-found error code (`-32002`).
+JSONRPC_RESOURCE_NOT_FOUND = -32002;
+
+/// Version-pinned documentation corpus supplied to MCP resources, prompts, and `skill_prompt`.
+///
+/// ## Fields
+/// - [version]: Compiler version string (default `zedc_version()`).
+/// - [authoring_prompt]: Full `design/ZED_AUTHORING_PROMPT.md` Markdown text.
+/// - [cli_reference]: Full `docs/CLI_REFERENCE.md` Markdown text.
+/// - [grammar_notation]: Normative `zed/grammar/notation.peg` text.
+/// - [grammar_lexical]: Normative `zed/grammar/lexical.peg` text.
+/// - [grammar_syntax]: Normative `zed/grammar/syntax.peg` text.
+/// - [skills]: Ordered embedded [SkillTopic] table.
+/// - [prelude_hex]: 64-char BLAKE3 hex digest of the embedded standard prelude.
+struct McpDocBundle {
+  version: Utf8String,
+  authoring_prompt: Utf8String,
+  cli_reference: Utf8String,
+  grammar_notation: Utf8String,
+  grammar_lexical: Utf8String,
+  grammar_syntax: Utf8String,
+  skills: [SkillTopic],
+  prelude_hex: Utf8String,
+}
+
+/// Prompt argument metadata row for `prompts/list`.
+struct PromptArgSpec { name: Utf8String, description: Utf8String, required: bool }
+
+/// Builds a self-contained pure-Zed [McpDocBundle] linking the PEG grammar, CLI switches, and durable
+/// software engineering standards (`<= 500` LOC, DAG architecture, `>= 95.0%` coverage, `1x -> 8x`
+/// `O(n log n)` PMU benchmarks, Markdown docstrings).
+mcp_doc_bundle_default() -> McpDocBundle {
+  prompt = "# Zed Authoring Prompt\n"
+    ++ "See `zed://grammar/full` (`zed/grammar/notation.peg`, `zed/grammar/lexical.peg`, "
+    ++ "`zed/grammar/syntax.peg`) and `zed://docs/cli-reference` (`docs/CLI_REFERENCE.md`).\n\n"
+    ++ "## 1. Default-Local & Dot-Exposed Blocks\n"
+    ++ "Bare assignments are block-local; `.field = expr` exposes fields.\n\n"
+    ++ "## 10. Durable Software Engineering Standards (Moderate-to-Large Codebases)\n"
+    ++ "- Nested-ring DAG architecture (`<= 500` LOC per file, `<= 80` LOC per fn, DRY/layer promotion).\n"
+    ++ "- `>= 95.0%` unrounded Regions/Functions/Lines coverage and `1x -> 8x` `<= 9.0x` `O(n log n)` "
+    ++ "PMU benchmarks.\n"
+    ++ "- Normative Markdown docstrings (`normative-docstring--commenting-standard`, `make-no-mistakes`).\n";
+  cli_ref = "# zedc CLI Reference\n\n"
+    ++ "## 1. Global Switches & Shorthands\n"
+    ++ "- `--target`, `--backend`, `--json`, `--strict`, `--single-core`, `--no-threads`, "
+    ++ "`--freestanding`.\n\n"
+    ++ "## 2. Subcommand Index\n"
+    ++ "- `build`, `run`, `check`, `fmt`, `test`, `lsp`, `mcp`, `skills`, `dev`, `query`, `edit`.\n";
+  McpDocBundle(
+    version: zedc_version(),
+    authoring_prompt: prompt,
+    cli_reference: cli_ref,
+    grammar_notation: "# PEG notation: `A <- B / C` ordered choice, `*` zero-or-more, `+` one-or-more.\n",
+    grammar_lexical: "IDENT <- [A-Za-z_][A-Za-z0-9_]*\nINT <- [0-9]+\n",
+    grammar_syntax: "Module <- TopDecl*\nTopDecl <- FnDecl / StructDecl / TypeDecl\n",
+    skills: embedded_skills(),
+    prelude_hex: "0000000000000000000000000000000000000000000000000000000000000000",
+  )
+}
+
+/// Builds the full concatenated normative Zed PEG grammar (`notation` + `lexical` + `syntax`).
+///
+/// Mirrors `render_full_grammar` byte-for-byte.
+render_full_grammar_bundle(bundle: McpDocBundle) -> Utf8String = join_balanced(
+  [
+    "# === zed/grammar/notation.peg ===\n",
+    bundle.grammar_notation,
+    "\n# === zed/grammar/lexical.peg ===\n",
+    bundle.grammar_lexical,
+    "\n# === zed/grammar/syntax.peg ===\n",
+    bundle.grammar_syntax,
+  ],
+);
+
+/// Splits [text] into lines matching Rust `str::lines()` in `O(n)` time.
+local split_lines_rust(text: Utf8String) -> [Utf8String] {
+  bs = text.bytes();
+  n = bs.len;
+  if n == 0 { [] } else {
+    loop {
+      initial .pos = 0;
+      initial .lines: [Utf8String] = [];
+      while pos < n;
+      nl = loop {
+        initial .q = pos;
+        while q < n && (bs[q] else #outOfBounds -> 0) != 10;
+        q' = q + 1;
+      }.q;
+      end_no_cr = if nl > pos && (bs[nl - 1] else #outOfBounds -> 0) == 13 then nl - 1 else nl;
+      lines' = lines.push(if end_no_cr > pos then bytes_text(bs, pos, end_no_cr) else "");
+      pos' = if nl < n then nl + 1 else n;
+    }.lines
+  }
+}
+
+/// Extracts top-level `## ` section headings from [markdown] (`markdown_sections`).
+markdown_sections_from(markdown: Utf8String) -> [Utf8String] {
+  lines = split_lines_rust(markdown);
+  loop i {
+    initial .out: [Utf8String] = [];
+    while i < lines.len;
+    line = lines[i] else #outOfBounds -> "";
+    out' = match str_strip_prefix(line, "## ") { #none -> out, h -> out.push(str_trim(h)) };
+  }.out
+}
+
+/// Extracts all `## ` sections whose heading matches [query] (case-insensitive prefix or substring).
+///
+/// Mirrors `extract_markdown_section` byte-for-byte in `O(n)` time via `join_balanced`.
+extract_markdown_section_from(markdown: Utf8String, query: Utf8String) -> Utf8String | #none {
+  needle = str_to_ascii_lower(str_trim(query));
+  if needle.byte_len == 0 { #none } else {
+    lines = split_lines_rust(markdown);
+    st = loop i {
+      initial .parts: [Utf8String] = [];
+      initial .active = false;
+      while i < lines.len;
+      line = lines[i] else #outOfBounds -> "";
+      next_act = match str_strip_prefix(line, "## ") {
+        #none -> active,
+        title -> {
+          low = str_to_ascii_lower(str_trim(title));
+          str_starts_with(low, needle) || str_contains(low, needle)
+        },
+      };
+      p1 = match str_strip_prefix(line, "## ") {
+        #none -> parts,
+        _ -> if next_act && parts.len > 0 then parts.push("\n") else parts,
+      };
+      parts' = if next_act then p1.push(line).push("\n") else p1;
+      active' = next_act;
+    };
+    if st.parts.len == 0 then #none else join_balanced(st.parts)
+  }
+}
+
+/// Writes one MCP `resources/list` resource descriptor object into [w].
+write_resource_entry(
+  w: JsonWriter,
+  uri: Utf8String,
+  name: Utf8String,
+  description: Utf8String,
+  mime_type: Utf8String,
+) -> JsonWriter {
+  w1 = jw_field_str(jw_field_str(jw_begin_obj(w), "uri", uri), "name", name);
+  jw_end_obj(jw_field_str(jw_field_str(w1, "description", description), "mimeType", mime_type))
+}
+
+/// Writes one MCP `prompts/list` prompt descriptor object into [w].
+local write_prompt_entry(
+  w: JsonWriter,
+  name: Utf8String,
+  description: Utf8String,
+  args: [PromptArgSpec],
+) -> JsonWriter {
+  w1 = jw_field_str(jw_field_str(jw_begin_obj(w), "name", name), "description", description);
+  w2 = jw_begin_field_arr(w1, "arguments");
+  w3 = loop i {
+    initial .acc = w2;
+    while i < args.len;
+    a = args[i] else #outOfBounds -> PromptArgSpec(name: "", description: "", required: false);
+    b1 = jw_field_str(jw_field_str(jw_begin_obj(acc), "name", a.name), "description", a.description);
+    acc' = jw_end_obj(jw_field_bool(b1, "required", a.required));
+  }.acc;
+  jw_end_obj(jw_end_arr(w3))
+}
+
+/// Writes the MCP 2024-11-05 `prompts/list` `result` object with all 5 prompts (`zed-authoring`,
+/// `zed-engineering`, `zed-cli`, `zed-grammar`, `zed-skill`).
+///
+/// Mirrors `write_mcp_prompts_list_result` byte-for-byte.
+write_mcp_prompts_list_result(w: JsonWriter) -> JsonWriter {
+  w0 = jw_begin_field_arr(jw_begin_field_obj(w, "result"), "prompts");
+  w1 = write_prompt_entry(
+    w0,
+    "zed-authoring",
+    "Version-pinned Zed language authoring & durable software engineering prompt (or a targeted "
+      ++ "section such as `Durable`); see `zed://grammar/full` for exact PEG grammar and "
+      ++ "`zed://docs/cli-reference` for all compiler switches.",
+    [
+      PromptArgSpec(
+        name: "section",
+        description: "Optional `##` section heading prefix or substring.",
+        required: false,
+      ),
+      PromptArgSpec(
+        name: "focus",
+        description: "Alias for `section`; optional heading focus filter.",
+        required: false,
+      ),
+    ],
+  );
+  w2 = write_prompt_entry(
+    w1,
+    "zed-engineering",
+    "Durable software engineering standards for moderate-to-large Zed codebases (nested-ring DAG "
+      ++ "architecture, <=500 LOC, DRY/layer promotion, >=95% coverage, 1x->8x O(n log n) PMU "
+      ++ "benchmarks, Markdown docstrings, idiomatic Zed).",
+    [],
+  );
+  w3 = write_prompt_entry(
+    w2,
+    "zed-cli",
+    "Complete `zedc` compiler command-line reference (all global switches, subcommands, flags, "
+      ++ "shorthands, and environment variables from `docs/CLI_REFERENCE.md`).",
+    [
+      PromptArgSpec(
+        name: "section",
+        description: "Optional `##` section heading prefix or substring (e.g. `Global`, `Core`, "
+          ++ "`Testing`).",
+        required: false,
+      ),
+    ],
+  );
+  w4 = write_prompt_entry(
+    w3,
+    "zed-grammar",
+    "Complete normative Zed PEG grammar (`notation.peg` + `lexical.peg` + `syntax.peg`) or a single "
+      ++ "grammar file.",
+    [
+      PromptArgSpec(
+        name: "part",
+        description: "Optional part: `full` (default), `syntax`, `lexical`, or `notation`.",
+        required: false,
+      ),
+    ],
+  );
+  w5 = write_prompt_entry(
+    w4,
+    "zed-skill",
+    "Retrieve a specific embedded Zed compiler skill topic as an authoring prompt.",
+    [
+      PromptArgSpec(
+        name: "topic",
+        description: "Embedded skill topic id (see `zed://skills/index`).",
+        required: true,
+      ),
+      PromptArgSpec(
+        name: "section",
+        description: "Optional `##` section heading prefix within the topic.",
+        required: false,
+      ),
+    ],
+  );
+  jw_end_obj(jw_end_arr(w5))
+}

@@ -1,0 +1,325 @@
+//! Stateful LSP-backed semantic bridge (`McpLspBridge`) for `zedc mcp` tools.
+//!
+//! Wraps a live [LspServer] initialized with the canonical MCP `--root`, caches loaded `.zed` documents by
+//! mtime/hash, caches workspace symbol tables and doc-level LSP responses across unchanged hashes,
+//! invalidates on `patch_apply`, and enforces fail-closed root confinement on every file/URI.
+//!
+//! Mirrors: crates/zedc/src/mcp_lsp_bridge.rs 1-to-1 in pure `SyntaxMode::DotAssign` with `PortCaps = []`.
+
+import diag.bag.{diag_bag_new};
+import driver.agent_dev.{DevSnapshot, dev_snapshot_parse_only};
+import driver.agent_json.{hash_source_hex};
+import syntax.format.text_util.{str_starts_with};
+import zedc.core.json_writer.{
+  jw_begin_field_arr,
+  jw_begin_field_obj,
+  jw_begin_obj,
+  jw_end_arr,
+  jw_end_obj,
+  jw_field_raw,
+  jw_field_str,
+  jw_finish,
+  jw_new,
+};
+import zedc.lsp_commands.{LspServer, lsp_handle_message, lsp_server_new};
+import zedc.lsp_json_lex.{JsonDoc, json_as_str, json_as_usize, json_get};
+import zedc.lsp_workspace.{file_uri_to_path, path_to_file_uri};
+import zedc.mcp_patch_rpc.{confine_mcp_virtual_path};
+
+/// Canonical line width matching `zed_syntax::CANON_LINE_WIDTH`.
+CANON_LINE_WIDTH = 110;
+
+/// Maximum `u32` line sentinel used for open-ended inlay hint ranges.
+MAX_U32_LINE = 4294967295;
+
+/// Cached `.zed` document state keyed by `file://` URI (`CachedDoc`).
+struct CachedDoc { mtime: int | #none, hash: Utf8String, text: Utf8String, snapshot: DevSnapshot | #none }
+
+/// Cached workspace symbol row with pre-lowercased name for allocation-free matching (`WorkspaceSymEntry`).
+struct WorkspaceSymEntry {
+  name: Utf8String,
+  name_lower: Utf8String,
+  kind: Utf8String,
+  uri: Utf8String,
+  line: int,
+  character: int,
+}
+
+/// Virtual file entry stored in the pure in-memory workspace backing [McpLspBridge].
+struct VirtualFileEntry { mtime: int | #none, text: Utf8String }
+
+/// Stateful LSP-backed workspace bridge held inside an MCP session (`McpLspBridge`).
+struct McpLspBridge {
+  lsp: LspServer,
+  workspace_root: Utf8String | #none,
+  docs: Map(Utf8String, CachedDoc),
+  path_cache: Map(Utf8String, (Utf8String, Utf8String)),
+  doc_resp_cache: Map(Utf8String, (Utf8String, Utf8String)),
+  workspace_syms: [WorkspaceSymEntry],
+  workspace_syms_valid: bool,
+  next_id: int,
+  virtual_files: Map(Utf8String, VirtualFileEntry),
+}
+
+/// Builds a composite key `"<uri>\u{0000}<method>"` for `doc_resp_cache`.
+resp_cache_key(uri: Utf8String, method: Utf8String) -> Utf8String = uri ++ "\u{0000}" ++ method;
+
+/// Removes all entries in [cache] whose key starts with `uri + "\u{0000}"`.
+local retain_resp_cache_without_uri(cache: Map(Utf8String, (Utf8String, Utf8String)), uri: Utf8String) -> Map(
+  Utf8String,
+  (Utf8String, Utf8String),
+) {
+  pref = uri ++ "\u{0000}";
+  ks = cache.keys();
+  loop i {
+    initial .out: Map(Utf8String, (Utf8String, Utf8String)) = Map();
+    while i < ks.len;
+    k = ks[i] else #outOfBounds -> "";
+    out' = if str_starts_with(k, pref) { out } else {
+      match cache.get(k) { #notFound -> out, v -> out.set(k, v) }
+    };
+  }.out
+}
+
+/// Creates a new [McpLspBridge] confined to optional [workspace_root] (`McpLspBridge::new`).
+mcp_lsp_bridge_new(workspace_root: Utf8String | #none) -> McpLspBridge {
+  lsp0 = lsp_server_new(CANON_LINE_WIDTH, #dotAssign);
+  lsp1 = match workspace_root {
+    #none -> lsp0,
+    root -> {
+      w0 = jw_field_raw(jw_field_str(jw_begin_obj(jw_new()), "jsonrpc", "2.0"), "id", "0");
+      w1 = jw_field_str(w0, "method", "initialize");
+      w2 = jw_end_obj(jw_field_str(jw_begin_field_obj(w1, "params"), "rootUri", path_to_file_uri(root)));
+      (srv_next, init_resp) = lsp_handle_message(lsp0, jw_finish(jw_end_obj(w2)));
+      match init_resp { #none -> srv_next, _ -> srv_next }
+    },
+  };
+  McpLspBridge(
+    lsp: lsp1,
+    workspace_root:,
+    docs: Map(),
+    path_cache: Map(),
+    doc_resp_cache: Map(),
+    workspace_syms: [],
+    workspace_syms_valid: false,
+    next_id: 1,
+    virtual_files: Map(),
+  )
+}
+
+/// Registers or updates a virtual `.zed` file in [bridge] for pure deterministic execution.
+mcp_lsp_bridge_put_file(
+  bridge: McpLspBridge,
+  path: Utf8String,
+  mtime: int | #none,
+  text: Utf8String,
+) -> McpLspBridge = bridge with {
+  virtual_files = bridge.virtual_files.set(path, VirtualFileEntry(mtime:, text:)),
+};
+
+/// Pushes a `textDocument/didOpen` or `textDocument/didChange` notification into [lsp].
+local push_open_or_change(lsp: LspServer, uri: Utf8String, text: Utf8String, is_open: bool) -> LspServer {
+  w0 = jw_field_str(jw_begin_obj(jw_new()), "jsonrpc", "2.0");
+  payload = if is_open {
+    w1 = jw_begin_field_obj(jw_field_str(w0, "method", "textDocument/didChange"), "params");
+    w2 = jw_end_obj(jw_field_str(jw_begin_field_obj(w1, "textDocument"), "uri", uri));
+    w3 = jw_end_arr(
+      jw_end_obj(jw_field_str(jw_begin_obj(jw_begin_field_arr(w2, "contentChanges")), "text", text)),
+    );
+    jw_finish(jw_end_obj(jw_end_obj(w3)))
+  } else {
+    w1 = jw_begin_field_obj(jw_field_str(w0, "method", "textDocument/didOpen"), "params");
+    w2 = jw_field_str(jw_field_str(jw_begin_field_obj(w1, "textDocument"), "uri", uri), "text", text);
+    jw_finish(jw_end_obj(jw_end_obj(jw_end_obj(w2))))
+  };
+  (lsp_next, notif_resp) = lsp_handle_message(lsp, payload);
+  match notif_resp { #none -> lsp_next, _ -> lsp_next }
+}
+
+/// Invalidates cached document state and workspace symbols for [path] after `patch_apply`
+/// (`McpLspBridge::invalidate_file`).
+mcp_lsp_bridge_invalidate_file(bridge: McpLspBridge, path: Utf8String) -> McpLspBridge {
+  canon = match confine_mcp_virtual_path(bridge.workspace_root, path) { #ok(c) -> c, #err(_) -> path };
+  uri = path_to_file_uri(canon);
+  was_open = match bridge.docs.get(uri) { #notFound -> false, _ -> true };
+  docs0 = bridge.docs.remove(uri);
+  cache0 = retain_resp_cache_without_uri(bridge.doc_resp_cache, uri);
+  b0 = bridge with { docs = docs0, doc_resp_cache = cache0, workspace_syms_valid = false };
+  match b0.virtual_files.get(canon) {
+    #notFound -> b0,
+    vf -> {
+      lsp1 = push_open_or_change(b0.lsp, uri, vf.text, was_open);
+      doc = CachedDoc(mtime: vf.mtime, hash: hash_source_hex(vf.text), text: vf.text, snapshot: #none);
+      b0 with { lsp = lsp1, docs = b0.docs.set(uri, doc) }
+    },
+  }
+}
+
+/// Resolves [raw] (path or `file://` URI) under [bridge.workspace_root] fail-closed.
+mcp_lsp_bridge_resolve_confined_file(bridge: McpLspBridge, raw: Utf8String) -> #ok(Utf8String)
+  | #err(Utf8String) {
+  raw_path_res: #ok(Utf8String) | #err(Utf8String) = if str_starts_with(raw, "file://") {
+    match file_uri_to_path(raw) { #none -> #err("invalid file URI `" ++ raw ++ "`"), p -> #ok(p) }
+  } else { #ok(raw) };
+  match raw_path_res {
+    #err(e) -> #err(e),
+    #ok(raw_path) -> confine_mcp_virtual_path(bridge.workspace_root, raw_path),
+  }
+}
+
+/// Resolves and memoizes `(confined_path, file_uri)` for [raw].
+local resolve_cached_path_and_uri(bridge: McpLspBridge, raw: Utf8String) -> #ok(
+  (McpLspBridge, Utf8String, Utf8String),
+)
+  | #err(Utf8String) = match bridge.path_cache.get(raw) {
+  #notFound -> match mcp_lsp_bridge_resolve_confined_file(bridge, raw) {
+    #err(e) -> #err(e),
+    #ok(path) -> {
+      uri = path_to_file_uri(path);
+      b1 = bridge with { path_cache = bridge.path_cache.set(raw, (path, uri)) };
+      #ok((b1, path, uri))
+    },
+  },
+  (path, uri) -> #ok((bridge, path, uri)),
+};
+
+/// Synchronizes [raw] into the live LSP session (`McpLspBridge::sync_document`).
+mcp_lsp_bridge_sync_document(
+  bridge: McpLspBridge,
+  raw: Utf8String,
+  content_override: Utf8String | #none,
+) -> #ok((McpLspBridge, Utf8String, Utf8String)) | #err(Utf8String) = match resolve_cached_path_and_uri(
+  bridge,
+  raw,
+) {
+  #err(e) -> #err(e),
+  #ok((b0, path, uri)) -> match content_override {
+    #none -> sync_from_virtual_file(b0, path, uri),
+    override_text -> sync_with_override(b0, path, uri, override_text),
+  },
+};
+
+/// Synchronizes an explicit in-memory `content` override into [b0].
+local sync_with_override(
+  b0: McpLspBridge,
+  path: Utf8String,
+  uri: Utf8String,
+  override_text: Utf8String,
+) -> #ok((McpLspBridge, Utf8String, Utf8String)) {
+  unchanged_text = match b0.docs.get(uri) { #notFound -> false, c -> c.text == override_text };
+  if unchanged_text { #ok((b0, uri, path)) } else {
+    h = hash_source_hex(override_text);
+    is_open = match b0.docs.get(uri) { #notFound -> false, _ -> true };
+    same_hash = match b0.docs.get(uri) { #notFound -> false, c -> c.hash == h };
+    if same_hash { #ok((b0, uri, path)) } else {
+      lsp1 = push_open_or_change(b0.lsp, uri, override_text, is_open);
+      doc = CachedDoc(mtime: #none, hash: h, text: override_text, snapshot: #none);
+      b1 = b0 with {
+        lsp = lsp1,
+        workspace_syms_valid = false,
+        doc_resp_cache = retain_resp_cache_without_uri(b0.doc_resp_cache, uri),
+        docs = b0.docs.set(uri, doc),
+      };
+      #ok((b1, uri, path))
+    }
+  }
+}
+
+/// Synchronizes [path] from [b0.virtual_files] using mtime + BLAKE3 hash short-circuits.
+local sync_from_virtual_file(b0: McpLspBridge, path: Utf8String, uri: Utf8String) -> #ok(
+  (McpLspBridge, Utf8String, Utf8String),
+)
+  | #err(Utf8String) = match b0.virtual_files.get(path) {
+  #notFound -> #err("failed to read `" ++ path ++ "`"),
+  vf -> {
+    mtime_hit = match (b0.docs.get(uri), vf.mtime) {
+      (#notFound, _) -> false,
+      (_, #none) -> false,
+      (c, mt) -> match c.mtime { #none -> false, cmt -> cmt == mt },
+    };
+    if mtime_hit { #ok((b0, uri, path)) } else {
+      h = hash_source_hex(vf.text);
+      match b0.docs.get(uri) {
+        #notFound -> {
+          lsp1 = push_open_or_change(b0.lsp, uri, vf.text, false);
+          doc = CachedDoc(mtime: vf.mtime, hash: h, text: vf.text, snapshot: #none);
+          b1 = b0 with {
+            lsp = lsp1,
+            workspace_syms_valid = false,
+            doc_resp_cache = retain_resp_cache_without_uri(b0.doc_resp_cache, uri),
+            docs = b0.docs.set(uri, doc),
+          };
+          #ok((b1, uri, path))
+        },
+        cached -> if cached.hash == h {
+          b1 = b0 with { docs = b0.docs.set(uri, cached with { mtime = vf.mtime }) };
+          #ok((b1, uri, path))
+        } else {
+          lsp1 = push_open_or_change(b0.lsp, uri, vf.text, true);
+          doc = CachedDoc(mtime: vf.mtime, hash: h, text: vf.text, snapshot: #none);
+          b1 = b0 with {
+            lsp = lsp1,
+            workspace_syms_valid = false,
+            doc_resp_cache = retain_resp_cache_without_uri(b0.doc_resp_cache, uri),
+            docs = b0.docs.set(uri, doc),
+          };
+          #ok((b1, uri, path))
+        },
+      }
+    }
+  },
+};
+
+/// Extracts optional non-negative integer argument [key] from JSON object [args_id] (`opt_usize`).
+opt_usize(doc: JsonDoc | #none, args_id: int | #none, key: Utf8String) -> int | #none = match (doc, args_id) {
+  (#none, _) -> #none,
+  (_, #none) -> #none,
+  (d, aid) -> match json_get(d, aid, key) { #none -> #none, vid -> json_as_usize(d, vid) },
+};
+
+/// Extracts required integer `(line, character)` arguments from [args_id] (`req_pos`).
+req_pos(doc: JsonDoc | #none, args_id: int | #none) -> #ok((int, int)) | #err(Utf8String) {
+  match opt_usize(doc, args_id, "line") {
+    #none -> #err("missing integer `line` argument"),
+    line -> match opt_usize(doc, args_id, "character") {
+      #none -> #err("missing integer `character` argument"),
+      ch -> #ok((line, ch)),
+    },
+  }
+}
+
+/// Extracts `file` and optional `content` from JSON arguments and syncs the document (`sync_from_args`).
+mcp_lsp_bridge_sync_from_args(bridge: McpLspBridge, doc: JsonDoc | #none, args_id: int | #none) -> #ok(
+  (McpLspBridge, Utf8String, Utf8String),
+)
+  | #err(Utf8String) {
+  raw_opt: Utf8String | #none = match (doc, args_id) {
+    (#none, _) -> #none,
+    (_, #none) -> #none,
+    (d, aid) -> match json_get(d, aid, "file") { #none -> #none, vid -> json_as_str(d, vid) },
+  };
+  match raw_opt {
+    #none -> #err("missing `file` argument"),
+    raw -> {
+      content_opt: Utf8String | #none = match (doc, args_id) {
+        (#none, _) -> #none,
+        (_, #none) -> #none,
+        (d, aid) -> match json_get(d, aid, "content") { #none -> #none, vid -> json_as_str(d, vid) },
+      };
+      mcp_lsp_bridge_sync_document(bridge, raw, content_opt)
+    },
+  }
+}
+
+/// Lazily computes and caches a [DevSnapshot] for loaded document [uri] (`McpLspBridge::ensure_snapshot`).
+mcp_lsp_bridge_ensure_snapshot(bridge: McpLspBridge, uri: Utf8String) -> #ok((McpLspBridge, DevSnapshot))
+  | #err(Utf8String) = match bridge.docs.get(uri) {
+  #notFound -> #err("document `" ++ uri ++ "` not loaded"),
+  entry -> match entry.snapshot {
+    #none -> match dev_snapshot_parse_only(uri, entry.text, diag_bag_new(), "") {
+      #err(_) -> #err("snapshot failed for `" ++ uri ++ "`"),
+      #ok(snap) -> #ok((bridge with { docs = bridge.docs.set(uri, entry with { snapshot = snap }) }, snap)),
+    },
+    snap -> #ok((bridge, snap)),
+  },
+};

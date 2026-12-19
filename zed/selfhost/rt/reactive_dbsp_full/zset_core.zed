@@ -1,0 +1,495 @@
+//! Mirrors: crates/zed-rt/src/zset.rs, crates/zed-rt/src/zset_ops.rs
+
+/// Error cases returned by checked Z-set batch and arrangement operations.
+type ZSetErr = #weightOverflow | #invalidFloatDelta(Utf8String) | #invalidCanonicalBatch(Utf8String);
+
+/// Wrapped error tag for Z-set operations.
+type ZSetError = #zsetErr(ZSetErr);
+
+/// Total-order comparison result.
+type Ord = #lt | #eq | #gt;
+
+/// Signed 64-bit integer maximum (`2^63 - 1`).
+i64_max() -> int = shl(1, 62) - 1 + shl(1, 62);
+
+/// Signed 64-bit integer minimum (`-2^63`).
+i64_min() -> int = -i64_max() - 1;
+
+/// Returns the canonical `#weightOverflow` Z-set error.
+zset_err_weight_overflow() -> ZSetError = #zsetErr(#weightOverflow);
+
+/// Compares two integers under total order.
+cmp_int(a: int, b: int) -> Ord = if a < b then #lt else if a > b then #gt else #eq;
+
+/// Compares two integer arrays lexicographically.
+cmp_int_vec(a: [int], b: [int]) -> Ord {
+  n = if a.len < b.len then a.len else b.len;
+  res = loop i {
+    initial .ord: Ord = #eq;
+    while i < n && ord == #eq;
+    ai = a[i] else #outOfBounds -> 0;
+    bi = b[i] else #outOfBounds -> 0;
+    if ai < bi {
+      ord' = #lt;
+    } else if ai > bi {
+      ord' = #gt;
+    };
+  }.ord;
+  if res != #eq then res else cmp_int(a.len, b.len)
+}
+
+/// Checked signed 64-bit addition failing with [zset_err_weight_overflow] outside `i64`.
+checked_add_i64(a: int, b: int) -> int | ZSetError = if a + b < i64_min()
+  || a + b > i64_max() then zset_err_weight_overflow() else a + b;
+
+/// Checked signed 64-bit subtraction failing with [zset_err_weight_overflow] outside `i64`.
+checked_sub_i64(a: int, b: int) -> int | ZSetError = if a - b < i64_min()
+  || a - b > i64_max() then zset_err_weight_overflow() else a - b;
+
+/// Checked signed 64-bit multiplication failing with [zset_err_weight_overflow] outside `i64`.
+checked_mul_i64(a: int, b: int) -> int | ZSetError = if a * b < i64_min()
+  || a * b > i64_max() then zset_err_weight_overflow() else a * b;
+
+/// Checked signed 64-bit negation failing on [i64_min].
+checked_neg_i64(a: int) -> int | ZSetError = if a == i64_min() then zset_err_weight_overflow() else -a;
+
+/// Single weighted entry `(key, val, weight)` inside a canonical [ZBatch].
+struct ZEntry { key: int, val: int, weight: int }
+
+/// Canonical sorted signed `i64`-weight Z-set delta batch.
+struct ZBatch { entries: [ZEntry] }
+
+/// Single weighted tuple-valued entry `(key, vals, weight)` for k-way joins.
+struct ZKEntry { key: int, vals: [int], weight: int }
+
+/// Canonical sorted Z-set delta batch with tuple-valued payloads.
+struct ZKBatch { entries: [ZKEntry] }
+
+/// Creates an empty [ZBatch] (additive identity `0`).
+zbatch_empty() -> ZBatch = ZBatch(entries: []);
+
+/// Creates an empty [ZKBatch] (additive identity `0`).
+zkbatch_empty() -> ZKBatch = ZKBatch(entries: []);
+
+/// Reads entry [idx] from [entries] with a zero-weight fallback.
+zentry_at(entries: [ZEntry], idx: int) -> ZEntry = entries[idx]
+  else #outOfBounds -> ZEntry(key: 0, val: 0, weight: 0);
+
+/// Reads tuple entry [idx] from [entries] with a zero-weight fallback.
+zkentry_at(entries: [ZKEntry], idx: int) -> ZKEntry = entries[idx]
+  else #outOfBounds -> ZKEntry(key: 0, vals: [], weight: 0);
+
+/// Compares two [ZEntry] records by `(key, val)`.
+zentry_cmp(a: ZEntry, b: ZEntry) -> Ord {
+  ck = cmp_int(a.key, b.key);
+  if ck != #eq then ck else cmp_int(a.val, b.val)
+}
+
+/// Compares two [ZKEntry] records by `(key, vals)`.
+zkentry_cmp(a: ZKEntry, b: ZKEntry) -> Ord {
+  ck = cmp_int(a.key, b.key);
+  if ck != #eq then ck else cmp_int_vec(a.vals, b.vals)
+}
+
+/// Advances [start] past all contiguous entries sharing `entries[start].key`.
+advance_key_group(entries: [ZEntry], start: int) -> int {
+  k = zentry_at(entries, start).key;
+  loop {
+    initial .idx = start + 1;
+    while idx < entries.len && zentry_at(entries, idx).key == k;
+    idx' = idx + 1;
+  }.idx
+}
+
+/// Bottom-up `O(n log n)` merge sort of [ZEntry] by `(key, val)`.
+local sort_entries(xs: [ZEntry]) -> [ZEntry] {
+  n = xs.len;
+  if n <= 1 { xs } else {
+    loop {
+      initial .cur = xs;
+      initial width = 1;
+      while width < n;
+      next = merge_pass(cur, width, n);
+      cur' = next;
+      width' = width * 2;
+    }.cur
+  }
+}
+
+/// Executes one merge-sort pass of run width [width] over [src] of length [n].
+local merge_pass(src: [ZEntry], width: int, n: int) -> [ZEntry] {
+  loop {
+    initial left = 0;
+    initial .out: [ZEntry] = [];
+    while left < n;
+    mid = if left + width < n then left + width else n;
+    right = if left + width * 2 < n then left + width * 2 else n;
+    out' = merge_run(src, left, mid, right, out);
+    left' = right;
+  }.out
+}
+
+/// Merges sorted runs `[left, mid)` and `[mid, right)` of [src] into [acc].
+local merge_run(src: [ZEntry], left: int, mid: int, right: int, acc: [ZEntry]) -> [ZEntry] {
+  loop {
+    initial i = left;
+    initial j = mid;
+    initial .out = acc;
+    while i < mid || j < right;
+    if i < mid && j < right {
+      ei = zentry_at(src, i);
+      ej = zentry_at(src, j);
+      if zentry_cmp(ei, ej) != #gt {
+        out' = out.push(ei);
+        i' = i + 1;
+      } else {
+        out' = out.push(ej);
+        j' = j + 1;
+      };
+    } else if i < mid {
+      out' = out.push(zentry_at(src, i));
+      i' = i + 1;
+    } else {
+      out' = out.push(zentry_at(src, j));
+      j' = j + 1;
+    };
+  }.out
+}
+
+/// Consolidates sorted [ZEntry] records in `O(n)` with checked `i64` addition, dropping zero weights.
+local consolidate_sorted(sorted: [ZEntry]) -> ZBatch | ZSetError {
+  if sorted.len == 0 { zbatch_empty() } else {
+    res = loop {
+      initial .cur = zentry_at(sorted, 0);
+      initial .out: [ZEntry] = [];
+      initial .failed = false;
+      initial idx = 1;
+      while idx < sorted.len && !failed;
+      e = zentry_at(sorted, idx);
+      if zentry_cmp(cur, e) == #eq {
+        match checked_add_i64(cur.weight, e.weight) {
+          #zsetErr(_) -> {
+            failed' = true;
+          },
+          s -> {
+            cur' = cur with { weight = s };
+            idx' = idx + 1;
+          },
+        };
+      } else {
+        out' = if cur.weight != 0 then out.push(cur) else out;
+        cur' = e;
+        idx' = idx + 1;
+      };
+    };
+    if res.failed { zset_err_weight_overflow() } else {
+      final_out = if res.cur.weight != 0 then res.out.push(res.cur) else res.out;
+      ZBatch(entries: final_out)
+    }
+  }
+}
+
+/// Builds a canonical [ZBatch] from unsorted entries in `O(n log n)` time.
+zbatch_from_unsorted(raw: [ZEntry]) -> ZBatch | ZSetError = consolidate_sorted(sort_entries(raw));
+
+/// Validates and wraps already-canonical sorted non-zero entries.
+zbatch_from_canonical(entries: [ZEntry]) -> ZBatch | ZSetError {
+  res = loop i {
+    initial .ok = true;
+    while i < entries.len && ok;
+    e = zentry_at(entries, i);
+    if e.weight == 0 {
+      ok' = false;
+    } else if i > 0 {
+      prev = zentry_at(entries, i - 1);
+      if zentry_cmp(prev, e) != #lt {
+        ok' = false;
+      };
+    };
+  }.ok;
+  if res then ZBatch(entries:) else #zsetErr(
+    #invalidCanonicalBatch("entries not strictly sorted or zero weight"),
+  )
+}
+
+/// Returns additive inverse `-b` (`weight -> -weight`) with checked `i64` negation.
+zbatch_negate(b: ZBatch) -> ZBatch | ZSetError {
+  res = loop i {
+    initial .out: [ZEntry] = [];
+    initial .failed = false;
+    while i < b.entries.len && !failed;
+    e = zentry_at(b.entries, i);
+    match checked_neg_i64(e.weight) {
+      #zsetErr(_) -> {
+        failed' = true;
+      },
+      nw -> {
+        out' = out.push(e with { weight = nw });
+      },
+    };
+  };
+  if res.failed then zset_err_weight_overflow() else ZBatch(entries: res.out)
+}
+
+/// Merges two canonical [ZEntry] arrays (`a + b` or `a - b`) in `O(|a| + |b|)`.
+local merge_batches(a: [ZEntry], b: [ZEntry], subtract: bool) -> ZBatch | ZSetError {
+  res = loop {
+    initial i = 0;
+    initial j = 0;
+    initial .out: [ZEntry] = [];
+    initial .failed = false;
+    while (i < a.len || j < b.len) && !failed;
+    if i < a.len && j < b.len {
+      ea = zentry_at(a, i);
+      eb = zentry_at(b, j);
+      c = zentry_cmp(ea, eb);
+      if c == #lt {
+        out' = out.push(ea);
+        i' = i + 1;
+      } else if c == #gt {
+        match if subtract then checked_neg_i64(eb.weight) else eb.weight {
+          #zsetErr(_) -> {
+            failed' = true;
+          },
+          w -> {
+            out' = out.push(eb with { weight = w });
+            j' = j + 1;
+          },
+        };
+      } else {
+        sum_r = if subtract then checked_sub_i64(ea.weight, eb.weight) else checked_add_i64(
+          ea.weight,
+          eb.weight,
+        );
+        match sum_r {
+          #zsetErr(_) -> {
+            failed' = true;
+          },
+          s -> {
+            out' = if s != 0 then out.push(ea with { weight = s }) else out;
+            i' = i + 1;
+            j' = j + 1;
+          },
+        };
+      };
+    } else if i < a.len {
+      out' = out.push(zentry_at(a, i));
+      i' = i + 1;
+    } else {
+      eb = zentry_at(b, j);
+      match if subtract then checked_neg_i64(eb.weight) else eb.weight {
+        #zsetErr(_) -> {
+          failed' = true;
+        },
+        w -> {
+          out' = out.push(eb with { weight = w });
+          j' = j + 1;
+        },
+      };
+    };
+  };
+  if res.failed then zset_err_weight_overflow() else ZBatch(entries: res.out)
+}
+
+/// Adds two Z-set batches (`a + b`) in `O(|a| + |b|)`.
+zbatch_add(a: ZBatch, b: ZBatch) -> ZBatch | ZSetError = merge_batches(a.entries, b.entries, false);
+
+/// Subtracts two Z-set batches (`a - b`) in `O(|a| + |b|)`.
+zbatch_sub(a: ZBatch, b: ZBatch) -> ZBatch | ZSetError = merge_batches(a.entries, b.entries, true);
+
+/// Scales every weight in [b] by [factor] with checked `i64` multiplication.
+zbatch_scale(b: ZBatch, factor: int) -> ZBatch | ZSetError = if factor == 0 || b.entries.len == 0 {
+  zbatch_empty()
+} else {
+  res = loop i {
+    initial .out: [ZEntry] = [];
+    initial .failed = false;
+    while i < b.entries.len && !failed;
+    e = zentry_at(b.entries, i);
+    match checked_mul_i64(e.weight, factor) {
+      #zsetErr(_) -> {
+        failed' = true;
+      },
+      w -> {
+        out' = out.push(e with { weight = w });
+      },
+    };
+  };
+  if res.failed then zset_err_weight_overflow() else ZBatch(entries: res.out)
+};
+
+/// Linearly retains entries of [b] where [pred] holds (`L^Δ = L`) in `O(|b|)`.
+zbatch_where(b: ZBatch, pred: (int, int) -> bool) -> ZBatch {
+  out = loop i {
+    initial .acc: [ZEntry] = [];
+    while i < b.entries.len;
+    e = zentry_at(b.entries, i);
+    acc' = if pred(e.key, e.val) then acc.push(e) else acc;
+  }.acc;
+  ZBatch(entries: out)
+}
+
+/// Retains only entries with strictly positive weights (`w > 0`).
+zbatch_positive_part(b: ZBatch) -> ZBatch {
+  out = loop i {
+    initial .acc: [ZEntry] = [];
+    while i < b.entries.len;
+    e = zentry_at(b.entries, i);
+    acc' = if e.weight > 0 then acc.push(e) else acc;
+  }.acc;
+  ZBatch(entries: out)
+}
+
+/// Projects [b] onto its exact set semantics (`w > 0 -> +1`, `w <= 0 -> 0`).
+zbatch_distinct(b: ZBatch) -> ZBatch {
+  out = loop i {
+    initial .acc: [ZEntry] = [];
+    while i < b.entries.len;
+    e = zentry_at(b.entries, i);
+    acc' = if e.weight > 0 then acc.push(e with { weight = 1 }) else acc;
+  }.acc;
+  ZBatch(entries: out)
+}
+
+/// Adds two tuple-valued [ZKBatch]es (`a + b`) in `O(|a| + |b|)`.
+zkbatch_add(a: ZKBatch, b: ZKBatch) -> ZKBatch | ZSetError {
+  res = loop {
+    initial i = 0;
+    initial j = 0;
+    initial .out: [ZKEntry] = [];
+    initial .failed = false;
+    while (i < a.entries.len || j < b.entries.len) && !failed;
+    if i < a.entries.len && j < b.entries.len {
+      ea = zkentry_at(a.entries, i);
+      eb = zkentry_at(b.entries, j);
+      c = zkentry_cmp(ea, eb);
+      if c == #lt {
+        out' = out.push(ea);
+        i' = i + 1;
+      } else if c == #gt {
+        out' = out.push(eb);
+        j' = j + 1;
+      } else {
+        match checked_add_i64(ea.weight, eb.weight) {
+          #zsetErr(_) -> {
+            failed' = true;
+          },
+          s -> {
+            out' = if s != 0 then out.push(ea with { weight = s }) else out;
+            i' = i + 1;
+            j' = j + 1;
+          },
+        };
+      };
+    } else if i < a.entries.len {
+      out' = out.push(zkentry_at(a.entries, i));
+      i' = i + 1;
+    } else {
+      out' = out.push(zkentry_at(b.entries, j));
+      j' = j + 1;
+    };
+  };
+  if res.failed then zset_err_weight_overflow() else ZKBatch(entries: res.out)
+}
+
+/// Bilinear equijoin `a ⋈ b` on `key`, emitting `(key, [va, vb], wa * wb)` in `O(|a| + |b| + |out|)`.
+zbatch_bilinear_join(a: ZBatch, b: ZBatch) -> ZKBatch | ZSetError {
+  res = loop {
+    initial i = 0;
+    initial j = 0;
+    initial .out: [ZKEntry] = [];
+    initial .failed = false;
+    while i < a.entries.len && j < b.entries.len && !failed;
+    ka = zentry_at(a.entries, i).key;
+    kb = zentry_at(b.entries, j).key;
+    if ka < kb {
+      i' = i + 1;
+    } else if ka > kb {
+      j' = j + 1;
+    } else {
+      i_end = advance_key_group(a.entries, i);
+      j_end = advance_key_group(b.entries, j);
+      step = emit_join_group(a.entries, i, i_end, b.entries, j, j_end, out);
+      match step {
+        #zsetErr(_) -> {
+          failed' = true;
+        },
+        next_out -> {
+          out' = next_out;
+          i' = i_end;
+          j' = j_end;
+        },
+      };
+    };
+  };
+  if res.failed then zset_err_weight_overflow() else ZKBatch(entries: res.out)
+}
+
+/// Emits Cartesian join product for one matching key group in canonical order.
+local emit_join_group(
+  a: [ZEntry],
+  i0: int,
+  i1: int,
+  b: [ZEntry],
+  j0: int,
+  j1: int,
+  acc: [ZKEntry],
+) -> [ZKEntry] | ZSetError {
+  res = loop {
+    initial i = i0;
+    initial .out = acc;
+    initial .failed = false;
+    while i < i1 && !failed;
+    ea = zentry_at(a, i);
+    inner = loop {
+      initial j = j0;
+      initial .o2 = out;
+      initial .f2 = false;
+      while j < j1 && !f2;
+      eb = zentry_at(b, j);
+      match checked_mul_i64(ea.weight, eb.weight) {
+        #zsetErr(_) -> {
+          f2' = true;
+        },
+        w -> {
+          o2' = o2.push(ZKEntry(key: ea.key, vals: [ea.val, eb.val], weight: w));
+          j' = j + 1;
+        },
+      };
+    };
+    out' = inner.o2;
+    failed' = inner.f2;
+    i' = i + 1;
+  };
+  if res.failed then zset_err_weight_overflow() else res.out
+}
+
+/// Semijoin retaining entries of [a] whose key appears in [b] in `O(|a| + |b|)`.
+zbatch_semijoin(a: ZBatch, b: ZBatch) -> ZBatch {
+  out = loop {
+    initial i = 0;
+    initial j = 0;
+    initial .acc: [ZEntry] = [];
+    while i < a.entries.len && j < b.entries.len;
+    ka = zentry_at(a.entries, i).key;
+    kb = zentry_at(b.entries, j).key;
+    if ka < kb {
+      i' = i + 1;
+    } else if ka > kb {
+      j' = j + 1;
+    } else {
+      i_end = advance_key_group(a.entries, i);
+      j_end = advance_key_group(b.entries, j);
+      acc' = loop k {
+        initial .a2 = acc;
+        initial p = i;
+        while p < i_end;
+        a2' = a2.push(zentry_at(a.entries, p));
+        p' = p + 1;
+      }.a2;
+      i' = i_end;
+      j' = j_end;
+    };
+  }.acc;
+  ZBatch(entries: out)
+}

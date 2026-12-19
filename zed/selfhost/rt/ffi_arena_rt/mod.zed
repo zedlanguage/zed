@@ -1,0 +1,129 @@
+//! Self-contained package entry point for the pure-Zed `ffi_arena_rt` selfhost runtime mirror
+//! (`crates/zed-rt/src/ffi_arena/*.rs` and
+//! `ffi_{arena,handle, isolate,runtime,runtime_audit,runtime_desc,runtime_dl,runtime_iso}.rs`).
+
+import rt.ffi_arena_rt.validate.{
+  LentSliceDesc,
+  LentStrDesc,
+  validate_lent_slice,
+  validate_lent_str,
+  validate_ascending_keys_int,
+  validate_ascending_keys_bytes,
+  validate_union_tag,
+};
+import rt.ffi_arena_rt.holder_map.{
+  HolderEntry,
+  HolderMap,
+  holder_map_new,
+  holder_map_get,
+  holder_map_insert,
+  holder_map_remove,
+};
+import rt.ffi_arena_rt.codec.{
+  FfiArenaLimits,
+  FfiArenaBuf,
+  FfiArenaStats,
+  ffi_arena_limits_default,
+  arena_buf_content_hash,
+};
+import rt.ffi_arena_rt.arena_dag.{
+  ArenaHeap,
+  arena_heap_new,
+  arena_heap_alloc,
+  arena_heap_release,
+  arena_heap_release_all,
+  arena_val_cmp,
+};
+import rt.ffi_arena_rt.encode.{encode_dag_arena};
+import rt.ffi_arena_rt.decode.{decode_dag_arena};
+import rt.ffi_arena_rt.dlpack.{
+  DLDataType,
+  DLDevice,
+  compute_checked_tensor_span,
+  dl_device_cpu,
+  dl_dtype_f64,
+};
+import rt.ffi_arena_rt.dlpack_registry.{
+  HeldTensorRegistry,
+  held_tensor_registry_new,
+  held_tensor_live_count,
+  export_tensor_readonly,
+  release_capsule,
+  release_holder,
+  import_tensor,
+};
+import rt.ffi_arena_rt.runtime_desc.{
+  decode_ffi_desc,
+  check_ffi_ret_refinement,
+  is_valid_foreign_library_spec,
+  candidate_library_paths_with,
+  logical_library_token,
+};
+import rt.ffi_arena_rt.runtime_audit.{audit_elf64_no_user_ctors};
+import rt.ffi_arena_rt.runtime_dl.{
+  ExportInvokeArg,
+  pack_c_call_registers,
+  validate_export_invoke_args,
+  export_invoke_status_code,
+};
+import rt.ffi_arena_rt.runtime_iso.{
+  encode_release_payload,
+  decode_release_payload,
+  encode_ipc_frame,
+  decode_ipc_frame,
+  map_isolate_failure_to_atom,
+  marshal_raw_to_word,
+};
+import rt.ffi_arena_rt.runtime_state.{
+  FfiHandleRegistry,
+  ffi_handle_registry_new,
+  register_ffi_handle,
+  consume_ffi_handle,
+  evict_dead_worker,
+  validate_and_translate_isolated_params,
+  teardown_ffi_handles,
+};
+
+/// Returns the number of Rust `zed-rt` source modules mirrored by this package (`17`).
+ffi_arena_rt_mirrored_module_count() -> int = 17;
+
+/// Smoke-checks every mirrored subsystem end-to-end and returns `0` iff all invariants hold.
+ffi_arena_rt_selfcheck() -> int {
+  h0 = arena_heap_new(1);
+  _al_leaf_a = arena_heap_alloc(h0, #int(42));
+  h1 = _al_leaf_a.heap;
+  leaf_a = _al_leaf_a.id;
+  _al_leaf_b = arena_heap_alloc(h1, #str([104, 105]));
+  h2 = _al_leaf_b.heap;
+  leaf_b = _al_leaf_b.id;
+  _al_tup = arena_heap_alloc(h2, #tuple([leaf_a, leaf_b, leaf_a]));
+  h3 = _al_tup.heap;
+  tup = _al_tup.id;
+  enc_ok = match encode_dag_arena(h3, tup, ffi_arena_limits_default()) {
+    FfiArenaBuf(bytes:, stats:) -> match arena_buf_content_hash(FfiArenaBuf(bytes:, stats:)) {
+      #none -> 0,
+      _ -> match decode_dag_arena(h3, bytes, ffi_arena_limits_default()) {
+        #ok(h4, dec_root) -> {
+          cmp_ok = arena_val_cmp(h4, tup, dec_root).ord == 0;
+          h5 = arena_heap_release_all(h4, [dec_root, tup, leaf_b]);
+          if cmp_ok && h5.live_objects == 0 { 1 } else { 0 }
+        },
+        _ -> 0,
+      },
+    },
+    _ -> 0,
+  };
+  reg0 = ffi_handle_registry_new();
+  handle_ok = match register_ffi_handle(reg0, 7, 999, true, true) {
+    (reg1, hid) -> match validate_and_translate_isolated_params(reg1, 7, [hid], [true]) {
+      (reg2, trans) -> if reg2.live_count == 0 && (trans[0] else #outOfBounds -> 0) == 999 { 1 } else { 0 },
+      _ -> 0,
+    },
+    _ -> 0,
+  };
+  if enc_ok == 1 && handle_ok == 1 && !audit_elf64_no_user_ctors([0, 1, 2]) { 0 } else { 1 }
+}
+
+@test
+test_ffi_arena_rt_mod_selfcheck() -> bool = ffi_arena_rt_mirrored_module_count() == 17
+  && ffi_arena_rt_selfcheck() == 0;

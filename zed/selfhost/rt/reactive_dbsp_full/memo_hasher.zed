@@ -1,0 +1,346 @@
+/// Pure-Zed mirror of `crates/zed-rt/src/memo/hasher.rs` and `word_hash.rs`: Domain-separated framed
+/// structured hasher (`FactHasher`), 256-bit `FactAddr`, `canonical_f64_key_bits` (`-0.0 != +0.0`, canonical
+/// NaN), iterative post-order DAG hashing with `PtrDigestTable` cycle/sharing memoization, and factored
+/// SCC-invariant memo keys (`factor_context`, `factored_key`, `keypath_addr`).
+
+/// 256-bit content-addressed fact digest represented as 4 64-bit lanes.
+struct FactAddr { w0: int, w1: int, w2: int, w3: int }
+
+/// Zero [FactAddr] sentinel.
+fact_addr_zero() -> FactAddr = FactAddr(w0: 0, w1: 0, w2: 0, w3: 0);
+
+/// Exact structural equality on two 256-bit [FactAddr] digests.
+fact_addr_eq(a: FactAddr, b: FactAddr) -> bool = a.w0 == b.w0 && a.w1 == b.w1 && a.w2 == b.w2 && a.w3 == b.w3;
+
+/// Returns the primary 64-bit hash bucket index word of [a].
+fact_addr_hash64(a: FactAddr) -> int = bitXor(a.w0, bitXor(a.w1, bitXor(a.w2, a.w3)));
+
+/// Typed domain-separation context for [FactHasher].
+type FactDomain = #value | #factAddr | #memoContext | #custom(int);
+
+/// Exact `zed-hash` framing kind tags.
+local KIND_CUSTOM_DOMAIN = 0;
+
+local KIND_TAG = 1;
+
+local KIND_BOOL = 2;
+
+local KIND_U8 = 3;
+
+local KIND_U32 = 4;
+
+local KIND_U64 = 5;
+
+local KIND_I64 = 6;
+
+local KIND_DIGEST = 11;
+
+local KIND_SLICE = 12;
+
+local KIND_END = 15;
+
+/// Canonical value discriminants matching `memo/hasher.rs`.
+local VAL_UNIT = 1;
+
+local VAL_BOOL = 2;
+
+local VAL_INT = 3;
+
+local VAL_F64 = 4;
+
+local VAL_ATOM = 5;
+
+local VAL_TUPLE = 8;
+
+local VAL_SEQ = 9;
+
+/// Keypath coordinate discriminants.
+local FACT_KIND_FACTORED = 1;
+
+local FACT_KIND_KEYPATH = 2;
+
+local COORD_VALUE = 1;
+
+local COORD_STEP = 2;
+
+local COORD_WAVE = 3;
+
+local COORD_FIELD = 4;
+
+local COORD_TUPLE_INDEX = 5;
+
+local COORD_SEQ_ORIGIN = 6;
+
+/// Canonical quiet NaN bit pattern (`0x7ff8_0000_0000_0000`).
+local CANON_NAN_BITS = 0x7FF8000000000000;
+
+/// Canonicalizes IEEE-754 `f64` bit pattern [bits]:
+/// - Any NaN payload maps to `CANON_NAN_BITS`.
+/// - `-0.0` and `+0.0` remain distinct bit keys.
+canonical_f64_key_bits(bits: int) -> int {
+  exp_mask = 0x7FF0000000000000;
+  mant_mask = 0x000FFFFFFFFFFFFF;
+  is_nan = bitAnd(bits, exp_mask) == exp_mask && bitAnd(bits, mant_mask) != 0;
+  if is_nan then CANON_NAN_BITS else bits
+}
+
+/// 4-lane sponge-like framed structured hasher producing 256-bit [FactAddr].
+struct FactHasher { s0: int, s1: int, s2: int, s3: int, absorbed: int }
+
+/// Permutes one 64-bit word [x] into the 4-lane sponge state.
+local mix_word(h: FactHasher, x: int) -> FactHasher {
+  c = h.absorbed + 1;
+  a0 = bitXor(h.s0, x + 0x9E3779B97F4A7C15 + c) * 0xBF58476D1CE4E5B9;
+  a1 = bitXor(h.s1, bitXor(a0, shr(a0, 30))) * 0x94D049BB133111EB;
+  a2 = bitXor(h.s2, bitXor(a1, shr(a1, 27))) * 0x517CC1B727220A95;
+  a3 = bitXor(h.s3, bitXor(a2, shr(a2, 31))) + a0;
+  FactHasher(s0: bitXor(a0, a3), s1: a1, s2: a2, s3: bitXor(a3, a1), absorbed: c)
+}
+
+/// Initializes a framed [FactHasher] under domain-separated [domain].
+fact_hasher_new(domain: FactDomain) -> FactHasher {
+  base = FactHasher(
+    s0: 0x6A09E667F3BCC908,
+    s1: 0xBB67AE8584CAA73B,
+    s2: 0x3C6EF372FE94F82B,
+    s3: 0xA54FF53A5F1D36F1,
+    absorbed: 0,
+  );
+  match domain {
+    #value -> mix_word(base, 0x0101010101010101),
+    #factAddr -> mix_word(base, 0x0202020202020202),
+    #memoContext -> mix_word(base, 0x0303030303030303),
+    #custom(tag_id) -> mix_word(mix_word(base, KIND_CUSTOM_DOMAIN), tag_id),
+  }
+}
+
+/// Writes a discriminant tag byte into [h].
+fact_hasher_write_tag(h: FactHasher, tag_byte: int) -> FactHasher = mix_word(mix_word(h, KIND_TAG), tag_byte);
+
+/// Writes a boolean flag into [h].
+fact_hasher_write_bool(h: FactHasher, v: bool) -> FactHasher = mix_word(
+  mix_word(h, KIND_BOOL),
+  if v then 1 else 0,
+);
+
+/// Writes a byte [v] into [h].
+fact_hasher_write_u8(h: FactHasher, v: int) -> FactHasher = mix_word(mix_word(h, KIND_U8), v);
+
+/// Writes a 32-bit unsigned integer [v] into [h].
+fact_hasher_write_u32(h: FactHasher, v: int) -> FactHasher = mix_word(mix_word(h, KIND_U32), v);
+
+/// Writes a 64-bit unsigned integer [v] into [h].
+fact_hasher_write_u64(h: FactHasher, v: int) -> FactHasher = mix_word(mix_word(h, KIND_U64), v);
+
+/// Writes a 64-bit signed integer [v] into [h].
+fact_hasher_write_i64(h: FactHasher, v: int) -> FactHasher = mix_word(mix_word(h, KIND_I64), v);
+
+/// Writes a 256-bit [FactAddr] digest into [h].
+fact_hasher_write_digest(h: FactHasher, d: FactAddr) -> FactHasher {
+  h0 = mix_word(h, KIND_DIGEST);
+  h1 = mix_word(h0, d.w0);
+  h2 = mix_word(h1, d.w1);
+  h3 = mix_word(h2, d.w2);
+  mix_word(h3, d.w3)
+}
+
+/// Writes a slice header with [len] into [h].
+fact_hasher_write_slice_len(h: FactHasher, len: int) -> FactHasher = mix_word(mix_word(h, KIND_SLICE), len);
+
+/// Finalizes [h] into a 256-bit [FactAddr].
+fact_hasher_finish(h: FactHasher) -> FactAddr {
+  f = mix_word(mix_word(h, KIND_END), h.absorbed);
+  FactAddr(w0: f.s0, w1: f.s1, w2: f.s2, w3: f.s3)
+}
+
+/// Dynamic keypath coordinate (`design/03-02 §2.2`). `kind`: `1` = Value(`digest`), `2` = Step(`num`), `3` =
+/// Wave(`num`), `4` = Field(`num`), `5` = TupleIndex(`num`), `6` = SeqOrigin(`num`).
+struct KeyCoordinate { kind: int, num: int, digest: FactAddr }
+
+/// Constructs a value-digest [KeyCoordinate].
+key_coord_value(digest: FactAddr) -> KeyCoordinate = KeyCoordinate(kind: COORD_VALUE, num: 0, digest:);
+
+/// Constructs a loop-step [KeyCoordinate].
+key_coord_step(step: int) -> KeyCoordinate = KeyCoordinate(
+  kind: COORD_STEP,
+  num: step,
+  digest: fact_addr_zero(),
+);
+
+/// Constructs a wave-epoch [KeyCoordinate].
+key_coord_wave(wave: int) -> KeyCoordinate = KeyCoordinate(
+  kind: COORD_WAVE,
+  num: wave,
+  digest: fact_addr_zero(),
+);
+
+/// Constructs a field-ID [KeyCoordinate].
+key_coord_field(field_id: int) -> KeyCoordinate = KeyCoordinate(
+  kind: COORD_FIELD,
+  num: field_id,
+  digest: fact_addr_zero(),
+);
+
+/// Constructs a tuple-index [KeyCoordinate].
+key_coord_tuple_index(idx: int) -> KeyCoordinate = KeyCoordinate(
+  kind: COORD_TUPLE_INDEX,
+  num: idx,
+  digest: fact_addr_zero(),
+);
+
+/// Constructs a sequence-origin [KeyCoordinate].
+key_coord_seq_origin(origin: int) -> KeyCoordinate = KeyCoordinate(
+  kind: COORD_SEQ_ORIGIN,
+  num: origin,
+  digest: fact_addr_zero(),
+);
+
+/// Computes an SCC-invariant factored memoization context digest.
+factor_context(parent_ctx: FactAddr, invariant_digests: [FactAddr]) -> FactAddr {
+  h0 = fact_hasher_write_digest(fact_hasher_new(#memoContext), parent_ctx);
+  h1 = fact_hasher_write_slice_len(h0, invariant_digests.len);
+  h2 = loop i {
+    initial .h = h1;
+    while i < invariant_digests.len;
+    d = invariant_digests[i] else #outOfBounds -> fact_addr_zero();
+    h' = fact_hasher_write_digest(h, d);
+  }.h;
+  fact_hasher_finish(h2)
+}
+
+/// Computes a factored `@memoized` key `(fn_id, ctx_id, dynamic_args)`.
+factored_key(fn_id: int, ctx_id: FactAddr, dynamic_args: [FactAddr]) -> FactAddr {
+  h0 = fact_hasher_write_tag(fact_hasher_new(#factAddr), FACT_KIND_FACTORED);
+  h1 = fact_hasher_write_u64(h0, fn_id);
+  h2 = fact_hasher_write_digest(h1, ctx_id);
+  h3 = fact_hasher_write_slice_len(h2, dynamic_args.len);
+  h4 = loop i {
+    initial .h = h3;
+    while i < dynamic_args.len;
+    d = dynamic_args[i] else #outOfBounds -> fact_addr_zero();
+    h' = fact_hasher_write_digest(h, d);
+  }.h;
+  fact_hasher_finish(h4)
+}
+
+/// Computes a keypath-addressed [FactAddr] from `(static_node_addr, coords)`.
+keypath_addr(static_node_addr: FactAddr, coords: [KeyCoordinate]) -> FactAddr {
+  h0 = fact_hasher_write_tag(fact_hasher_new(#factAddr), FACT_KIND_KEYPATH);
+  h1 = fact_hasher_write_digest(h0, static_node_addr);
+  h2 = fact_hasher_write_slice_len(h1, coords.len);
+  h3 = loop i {
+    initial .h = h2;
+    while i < coords.len;
+    c = coords[i] else #outOfBounds -> key_coord_step(0);
+    ht = fact_hasher_write_tag(h, c.kind);
+    h' = if c.kind == COORD_VALUE then fact_hasher_write_digest(ht, c.digest) else fact_hasher_write_u64(
+      ht,
+      c.num,
+    );
+  }.h;
+  fact_hasher_finish(h3)
+}
+
+/// Node in a pure-Zed immutable value DAG (`word_hash.rs` mirror). `kind`: `1` = Unit, `2` = Bool, `3` = Int,
+/// `4` = F64Bits, `5` = Atom, `8` = Tuple(`children`), `9` = Seq(`children`), `10` = Closure(rejected
+/// `#closureNotHashable`).
+struct DagNode { kind: int, payload: int, children: [int] }
+
+/// Cached `(node_id -> digest)` entry for `O(V + E)` DAG deduplication.
+struct PtrDigestEntry { done: bool, digest: FactAddr }
+
+/// Updates index [i] of [xs] in place when in bounds.
+local set_pde_at(xs: [PtrDigestEntry], i: int, v: PtrDigestEntry) -> [PtrDigestEntry] = if i >= 0
+  && i < xs.len { xs.set(i, v) else #outOfBounds -> [] } else { xs };
+
+/// Computes the domain-separated [FactAddr] digest for one post-order [DagNode].
+local hash_dag_node_digest(nd: DagNode, tbl: [PtrDigestEntry]) -> FactAddr {
+  h0 = fact_hasher_write_tag(fact_hasher_new(#value), nd.kind);
+  h1 = if nd.kind == VAL_UNIT { h0 } else if nd.kind == VAL_BOOL {
+    fact_hasher_write_bool(h0, nd.payload != 0)
+  } else if nd.kind == VAL_INT { fact_hasher_write_i64(h0, nd.payload) } else if nd.kind == VAL_F64 {
+    fact_hasher_write_u64(h0, canonical_f64_key_bits(nd.payload))
+  } else if nd.kind == VAL_ATOM { fact_hasher_write_u32(h0, nd.payload) } else {
+    hs = fact_hasher_write_slice_len(h0, nd.children.len);
+    loop ci {
+      initial .hh = hs;
+      while ci < nd.children.len;
+      ch = nd.children[ci] else #outOfBounds -> 0;
+      cd = (tbl[ch] else #outOfBounds -> PtrDigestEntry(done: false, digest: fact_addr_zero())).digest;
+      hh' = fact_hasher_write_digest(hh, cd);
+    }.hh
+  };
+  fact_hasher_finish(h1)
+}
+
+/// Iterative post-order DAG hasher mirroring `memo/word_hash.rs` (`O(V + E)` even on shared diamonds).
+/// Rejects closures (`kind == 10`) fail-closed with `#closureNotHashable`.
+hash_dag_root(nodes: [DagNode], root: int) -> FactAddr | #closureNotHashable | #nodeOutOfBounds {
+  n = nodes.len;
+  if root < 0 || root >= n { #nodeOutOfBounds } else {
+    init_tbl = loop i {
+      initial .acc: [PtrDigestEntry] = [];
+      while i < n;
+      acc' = acc.push(PtrDigestEntry(done: false, digest: fact_addr_zero()));
+    }.acc;
+    empty_ch: [int] = [];
+    empty_dn = DagNode(kind: VAL_UNIT, payload: 0, children: empty_ch);
+    res = loop {
+      initial .tbl = init_tbl;
+      initial .stack_id: [int] = [root];
+      initial .stack_exp: [bool] = [false];
+      initial .err: #ok | #closureNotHashable | #nodeOutOfBounds = #ok;
+      while stack_id.len > 0 && err == #ok;
+      top = stack_id.len - 1;
+      nid = stack_id[top] else #outOfBounds -> 0;
+      exp = stack_exp[top] else #outOfBounds -> false;
+      sid_pop = stack_id.slice(0, top);
+      sex_pop = stack_exp.slice(0, top);
+      entry = tbl[nid] else #outOfBounds -> PtrDigestEntry(done: false, digest: fact_addr_zero());
+      if entry.done {
+        stack_id' = sid_pop;
+        stack_exp' = sex_pop;
+      } else {
+        nd = nodes[nid] else #outOfBounds -> empty_dn;
+        if nd.kind == 10 {
+          err' = #closureNotHashable;
+        } else if !exp && (nd.kind == VAL_TUPLE || nd.kind == VAL_SEQ) {
+          pushed = loop ci {
+            initial .si = sid_pop.push(nid);
+            initial .se = sex_pop.push(true);
+            initial .ce: #ok | #nodeOutOfBounds = #ok;
+            while ci < nd.children.len && ce == #ok;
+            ch = nd.children[ci] else #outOfBounds -> -1;
+            if ch < 0 || ch >= n {
+              ce' = #nodeOutOfBounds;
+            } else if !(tbl[ch]
+              else #outOfBounds -> PtrDigestEntry(done: false, digest: fact_addr_zero())).done {
+              si' = si.push(ch);
+              se' = se.push(false);
+            };
+          };
+          match pushed.ce {
+            #nodeOutOfBounds -> {
+              err' = #nodeOutOfBounds;
+            },
+            #ok -> {
+              stack_id' = pushed.si;
+              stack_exp' = pushed.se;
+            },
+          };
+        } else {
+          dg = hash_dag_node_digest(nd, tbl);
+          tbl' = set_pde_at(tbl, nid, PtrDigestEntry(done: true, digest: dg));
+          stack_id' = sid_pop;
+          stack_exp' = sex_pop;
+        };
+      };
+    };
+    match res.err {
+      #closureNotHashable -> #closureNotHashable,
+      #nodeOutOfBounds -> #nodeOutOfBounds,
+      #ok -> (res.tbl[root]
+        else #outOfBounds -> PtrDigestEntry(done: false, digest: fact_addr_zero())).digest,
+    }
+  }
+}

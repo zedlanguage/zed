@@ -1,0 +1,206 @@
+//! Mirrors: crates/zed-rt/src/dag_exec.rs, crates/zed-rt/src/dag_exec/par_fork.rs
+//!
+//! Speculative policy runtime, transactional port write staging (`SpecPortTx`), structured `ParForkAll` /
+//! `ParForkCancel` / `SpeculativeSelect` execution.
+
+import rt.par_cancel_dag.cancel_group.{
+  CancelGroup,
+  cancel_group_cancel_lane,
+  cancel_group_is_lane_cancelled,
+  cancel_group_new,
+};
+import rt.par_cancel_dag.cancel_group_par.{
+  ParBoolLaneResult,
+  ParBoolOutcome,
+  RtParBoolOp,
+  eval_par_bool_serial,
+};
+
+/// Runtime speculation policy mirroring `dag_exec.rs::SpecPolicyRuntime`.
+struct SpecPolicyRuntime { spec_arm_mask: int, min_idle_workers: int }
+
+/// Transactional staging buffer for speculative port writes (`SpecPortTx`).
+struct SpecPortTx { staged: [int] }
+
+/// Outcome of a single `ParFork` or `SpeculativeSelect` branch (`SpecBranchResult`).
+type SpecBranchResult = #ok(int) | #err(int) | #cancelled;
+
+/// Execution telemetry for `eval_speculative_select` (`SpecExecStats`).
+struct SpecExecStats { speculated: bool, committed_writes: int, rolled_back_writes: int, discarded_arms: int }
+
+/// Terminal outcome of `ParFork` / `SpeculativeSelect` (`ParForkOutcome`).
+type ParForkOutcome = #values([int]) | #selected(int, int) | #failure(int) | #cancelled;
+
+/// Validation error returned when constructing a [DagExecPlan] (`DagExecError`).
+type DagExecError = #emptySchedule | #lengthMismatch | #invalidEdge | #invalidOutput | #cyclicSchedule;
+
+/// Returns `true` iff [pol] allows speculation with [idle_workers] idle workers.
+spec_policy_allows_speculation(pol: SpecPolicyRuntime, idle_workers: int) -> bool = pol.spec_arm_mask != 0
+  && idle_workers >= pol.min_idle_workers;
+
+/// Creates an empty [SpecPortTx].
+spec_port_tx_new() -> SpecPortTx = SpecPortTx(staged: []);
+
+/// Stages one write [entry] into [tx].
+spec_port_tx_stage(tx: SpecPortTx, entry: int) -> SpecPortTx = match tx {
+  SpecPortTx(staged:) -> SpecPortTx(staged: staged.push(entry)),
+};
+
+/// Commits all staged writes from [tx] into [sink] in order.
+spec_port_tx_commit(tx: SpecPortTx, sink: [int]) -> ([int], int) {
+  n = tx.staged.len;
+  out = loop i {
+    initial .s = sink;
+    while i < n;
+    s' = s.push(tx.staged[i] else #outOfBounds -> 0);
+  }.s;
+  (out, n)
+}
+
+/// Evaluates `ParForkAll`: collects all branch values or returns deterministic leftmost failure, cancelling
+/// higher-index sibling lanes when `!full_scan`.
+eval_par_fork_all(branches: [SpecBranchResult], full_scan: bool) -> (ParForkOutcome, CancelGroup) {
+  n = branches.len;
+  g0 = cancel_group_new(n);
+  if n == 0 { (#values([]), g0) } else {
+    st = loop i {
+      initial .g = g0;
+      initial .vals: [int] = [];
+      initial .has_err = false;
+      initial .first_err = 0;
+      initial .saw_cancel = false;
+      while i < n;
+      if !cancel_group_is_lane_cancelled(g, i) {
+        b = branches[i] else #outOfBounds -> #cancelled;
+        match b {
+          #ok(v) -> {
+            vals' = vals.push(v);
+          },
+          #err(e) -> {
+            if !has_err {
+              has_err' = true;
+              first_err' = e;
+              if !full_scan {
+                g' = loop j {
+                  initial .gg = g;
+                  while j < n;
+                  if j > i {
+                    gg' = cancel_group_cancel_lane(gg, j);
+                  };
+                }.gg;
+              };
+            };
+          },
+          #cancelled -> {
+            saw_cancel' = true;
+          },
+        };
+      };
+    };
+    if st.has_err { (#failure(st.first_err), st.g) } else if st.saw_cancel || st.vals.len < n {
+      (#cancelled, st.g)
+    } else { (#values(st.vals), st.g) }
+  }
+}
+
+/// Evaluates `ParForkCancel` (`#parAnd` / `#parOr`) over boolean lanes.
+eval_par_fork_cancel(
+  op: RtParBoolOp,
+  lanes: [ParBoolLaneResult],
+  full_scan: bool,
+) -> ParBoolOutcome = eval_par_bool_serial(op, full_scan, lanes);
+
+/// Counts `(rolled_back_writes, discarded_arms)` across all arms except [skip_idx].
+local count_discarded_arms(arm_txs: [SpecPortTx], arm_count: int, skip_idx: int, speculated: bool) -> (
+  int,
+  int,
+) = if !speculated { (0, 0) } else {
+  st = loop i {
+    initial .rb = 0;
+    initial .disc = 0;
+    while i < arm_count;
+    if i != skip_idx {
+      tx = arm_txs[i] else #outOfBounds -> spec_port_tx_new();
+      rb' = rb + tx.staged.len;
+      disc' = disc + 1;
+    };
+  };
+  (st.rb, st.disc)
+};
+
+/// Evaluates `SpeculativeSelect`: runs condition and speculative arms, commits only the chosen arm's
+/// `SpecPortTx` into [sink], and rolls back all non-taken speculative arms.
+eval_speculative_select(
+  arm_results: [SpecBranchResult],
+  arm_txs: [SpecPortTx],
+  cond_result: SpecBranchResult,
+  pol: SpecPolicyRuntime,
+  idle_workers: int,
+  sink: [int],
+) -> (ParForkOutcome, [int], SpecExecStats) {
+  speculated = spec_policy_allows_speculation(pol, idle_workers);
+  match cond_result {
+    #err(e) -> {
+      (rb, disc) = count_discarded_arms(arm_txs, arm_results.len, -1, speculated);
+      (
+        #failure(e),
+        sink,
+        SpecExecStats(speculated:, committed_writes: 0, rolled_back_writes: rb, discarded_arms: disc),
+      )
+    },
+    #cancelled -> {
+      (rb, disc) = count_discarded_arms(arm_txs, arm_results.len, -1, speculated);
+      (
+        #cancelled,
+        sink,
+        SpecExecStats(speculated:, committed_writes: 0, rolled_back_writes: rb, discarded_arms: disc),
+      )
+    },
+    #ok(chosen) -> if chosen < 0 || chosen >= arm_results.len {
+      (
+        #cancelled,
+        sink,
+        SpecExecStats(speculated:, committed_writes: 0, rolled_back_writes: 0, discarded_arms: 0),
+      )
+    } else {
+      (rb_other, disc_other) = count_discarded_arms(arm_txs, arm_results.len, chosen, speculated);
+      arm_res = arm_results[chosen] else #outOfBounds -> #cancelled;
+      chosen_tx = arm_txs[chosen] else #outOfBounds -> spec_port_tx_new();
+      match arm_res {
+        #ok(v) -> {
+          (next_sink, committed) = spec_port_tx_commit(chosen_tx, sink);
+          (
+            #selected(chosen, v),
+            next_sink,
+            SpecExecStats(
+              speculated:,
+              committed_writes: committed,
+              rolled_back_writes: rb_other,
+              discarded_arms: disc_other,
+            ),
+          )
+        },
+        #err(e) -> (
+          #failure(e),
+          sink,
+          SpecExecStats(
+            speculated:,
+            committed_writes: 0,
+            rolled_back_writes: rb_other + chosen_tx.staged.len,
+            discarded_arms: disc_other,
+          ),
+        ),
+        #cancelled -> (
+          #cancelled,
+          sink,
+          SpecExecStats(
+            speculated:,
+            committed_writes: 0,
+            rolled_back_writes: rb_other + chosen_tx.staged.len,
+            discarded_arms: disc_other,
+          ),
+        ),
+      }
+    },
+  }
+}

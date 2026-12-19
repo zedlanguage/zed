@@ -377,12 +377,18 @@ inv(o: OctF64) -> OctF64 {
 alg_div(x: ComplexF64, y: ComplexF64) -> ComplexF64 {
   m = if fabs(y.c_re) >= fabs(y.c_im) then fabs(y.c_re) else fabs(y.c_im);
   if m > 0.0 && m < ALG_INF {
-    u, v = (y.c_re / m, y.c_im / m);
+    u = y.c_re / m;
+    v = y.c_im / m;
     d = (u * u + v * v) * m;
     complex((x.c_re * u + x.c_im * v) / d, (x.c_im * u - x.c_re * v) / d)
   } else if m == ALG_INF && x.c_re == 1.0 && x.c_im == 0.0 {
     complex(if alg_is_neg(y.c_re) then -0.0 else 0.0, if alg_is_neg(-y.c_im) then -0.0 else 0.0)
-  } else { alg_mul(x, alg_scale(conj(y), 1.0 / normSq(y))) }
+  } else {
+    s = 1.0 / (y.c_re * y.c_re + y.c_im * y.c_im);
+    sr = y.c_re * s;
+    si = -y.c_im * s;
+    complex(x.c_re * sr - x.c_im * si, x.c_re * si + x.c_im * sr)
+  }
 }
 
 /// Norm magnitude `|x|` on `f64` and floating division algebras.

@@ -1,0 +1,128 @@
+//! Pure-Zed selfhost runtime mirror of `crates/zed-rt/src/ffi_runtime_iso.rs` and wire/failure-mapping
+//! helpers from `crates/zed-rt/src/ffi_isolate.rs`.
+//!
+//! Isolated-worker IPC framing (`OPCODE_CALL`, `OPCODE_RELEASE`), release payload encoding/decoding,
+//! failure-to-atom mapping, and word marshaling.
+
+import rt.ffi_arena_rt.codec.{push_u32_le, push_u64_le, read_u32_le, read_u64_le};
+import rt.ffi_arena_rt.runtime_desc.{
+  BUILTIN_ATOM_TYPE_MISMATCH,
+  DecodedFfiDesc,
+  U32_MAX_SENTINEL,
+  check_ffi_ret_refinement,
+};
+
+ISO_HANDLE_TAG_BIT: int = 4611686018427387904;
+
+OPCODE_CALL: int = 1;
+
+OPCODE_RELEASE: int = 2;
+
+ZED_ISOLATE_WORKER_ARG: Utf8String = "--zed-isolate-worker";
+
+type IsolateFailure = #signal(int)
+  | #exit(int)
+  | #lost
+  | #timeout
+  | #channelClosed
+  | #sandboxError(Utf8String);
+
+struct ReleasePayload { library: [int], symbol: [int], child_ptr: int }
+
+type MarshalRetResult = #ok(int) | #refinementFailed(int) | #noneVal(int);
+
+/// Returns `true` iff `raw_handle` carries `ISO_HANDLE_TAG_BIT` (`1 << 62`).
+is_isolated_handle_tag(raw_handle: int) -> bool = bitAnd(raw_handle, ISO_HANDLE_TAG_BIT) != 0;
+
+/// Tags a raw isolated handle ID with `ISO_HANDLE_TAG_BIT`.
+tag_isolated_handle(raw_id: int) -> int = bitOr(raw_id, ISO_HANDLE_TAG_BIT);
+
+/// Strips `ISO_HANDLE_TAG_BIT` from a tagged isolated handle ID.
+untag_isolated_handle(tagged_id: int) -> int = bitAnd(tagged_id, ISO_HANDLE_TAG_BIT - 1);
+
+/// Appends byte slice `src` onto `dst`.
+append_bytes(dst: [int], src: [int]) -> [int] = loop i {
+  initial .out = dst;
+  while i < src.len;
+  out' = out.push(src[i] else #outOfBounds -> 0);
+}.out;
+
+/// Slices `src[start..start + len]`.
+slice_bytes(src: [int], start: int, len: int) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < len;
+  out' = out.push(src[start + i] else #outOfBounds -> 0);
+}.out;
+
+/// Encodes an isolated `OPCODE_RELEASE` payload:
+/// `[lib_len: u32-LE][lib][sym_len: u32-LE][sym][child_ptr: u64-LE]`.
+encode_release_payload(library: [int], symbol: [int], child_ptr: int) -> [int] {
+  b0: [int] = [];
+  b1 = push_u32_le(b0, library.len);
+  b2 = append_bytes(b1, library);
+  b3 = push_u32_le(b2, symbol.len);
+  b4 = append_bytes(b3, symbol);
+  push_u64_le(b4, child_ptr)
+}
+
+/// Decodes an isolated `OPCODE_RELEASE` payload, returning `#truncated` on malformed input.
+decode_release_payload(bytes: [int]) -> ReleasePayload | #truncated {
+  if bytes.len < 16 { #truncated } else {
+    lib_len = read_u32_le(bytes, 0);
+    if lib_len < 0 || 4 + lib_len + 4 > bytes.len { #truncated } else {
+      library = slice_bytes(bytes, 4, lib_len);
+      sym_off = 4 + lib_len;
+      sym_len = read_u32_le(bytes, sym_off);
+      ptr_off = sym_off + 4 + sym_len;
+      if sym_len < 0 || ptr_off + 8 > bytes.len { #truncated } else {
+        symbol = slice_bytes(bytes, sym_off + 4, sym_len);
+        child_ptr = read_u64_le(bytes, ptr_off);
+        ReleasePayload(library:, symbol:, child_ptr:)
+      }
+    }
+  }
+}
+
+/// Encodes a length-prefixed IPC frame `[opcode: u8][payload_len: u32-LE][payload]`.
+encode_ipc_frame(opcode: int, payload: [int]) -> [int] {
+  b0: [int] = [bitAnd(opcode, 255)];
+  b1 = push_u32_le(b0, payload.len);
+  append_bytes(b1, payload)
+}
+
+/// Decodes a length-prefixed IPC frame into `(opcode, payload)` or `#truncated`.
+decode_ipc_frame(frame: [int]) -> (int, [int]) | #truncated {
+  if frame.len < 5 { #truncated } else {
+    opcode = frame[0] else #outOfBounds -> 0;
+    plen = read_u32_le(frame, 1);
+    if plen < 0 || 5 + plen > frame.len { #truncated } else { (opcode, slice_bytes(frame, 5, plen)) }
+  }
+}
+
+/// Resolves an atom ID falling back to `fdesc.lost_atom` and then `TYPE_MISMATCH`.
+resolve_fallback_atom(primary: int, lost_atom: int) -> int {
+  if primary != U32_MAX_SENTINEL { primary } else if lost_atom != U32_MAX_SENTINEL { lost_atom } else {
+    BUILTIN_ATOM_TYPE_MISMATCH
+  }
+}
+
+/// Maps an [IsolateFailure] to `(atom_id, payload_code)` using `fdesc`'s interned atoms.
+map_isolate_failure_to_atom(fdesc: DecodedFfiDesc, failure: IsolateFailure) -> (int, int) = match failure {
+  #signal(sig) -> (resolve_fallback_atom(fdesc.signal_atom, fdesc.lost_atom), sig),
+  #exit(code) -> (resolve_fallback_atom(fdesc.exit_atom, fdesc.lost_atom), code),
+  #lost -> (resolve_fallback_atom(fdesc.lost_atom, fdesc.lost_atom), 0),
+  #timeout -> (resolve_fallback_atom(fdesc.lost_atom, fdesc.lost_atom), 0),
+  #channelClosed -> (resolve_fallback_atom(fdesc.lost_atom, fdesc.lost_atom), 0),
+  #sandboxError(_) -> (resolve_fallback_atom(fdesc.lost_atom, fdesc.lost_atom), 0),
+};
+
+/// Marshals raw foreign return `bits` into a validated Zed return result, enforcing post-condition return
+/// refinements and nullable pointer `#none` conversion.
+marshal_raw_to_word(fdesc: DecodedFfiDesc, raw_bits: int) -> MarshalRetResult {
+  match check_ffi_ret_refinement(fdesc, raw_bits) {
+    #none -> if (fdesc.ret_prim == 14 || fdesc.ret_prim == 15)
+      && raw_bits == 0
+      && fdesc.none_atom != U32_MAX_SENTINEL { #noneVal(fdesc.none_atom) } else { #ok(raw_bits) },
+    fail_atom -> #refinementFailed(fail_atom),
+  }
+}

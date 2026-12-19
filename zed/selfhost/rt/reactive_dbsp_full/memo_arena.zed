@@ -1,0 +1,400 @@
+/// Pure-Zed mirror of `crates/zed-rt/src/memo.rs`, `memo/arena.rs`, `memo/arena_ops.rs`, and `memo/scope.rs`:
+/// Open-addressed power-of-two `MemoArena`, Adapton early-cutoff `cutoff_update`, `evict_older_than`,
+/// `@cryptosafe` wipe-on-drop scrubbing, and nested `MemoScopeStack`.
+
+import rt.reactive_dbsp_full.memo_hasher.{
+  FactAddr,
+  fact_addr_eq,
+  fact_addr_hash64,
+  fact_addr_zero,
+  fact_hasher_finish,
+  fact_hasher_new,
+  fact_hasher_write_i64,
+};
+
+/// Minimum power-of-two hash table capacity.
+local MIN_TABLE_CAP = 16;
+
+/// Empty open-addressed bucket sentinel.
+local EMPTY_SLOT = -1;
+
+/// Arena teardown policy (`#standard` vs `#cryptoWipeOnDrop`).
+type ArenaPolicy = #standard | #cryptoWipeOnDrop;
+
+/// Bounded resource limits for `MemoArena` and `ConcurrentMemoArena`.
+struct MemoLimits { max_entries: int, max_bytes: int }
+
+/// Unbounded [MemoLimits] (`-1` means unbounded).
+memo_limits_unbounded() -> MemoLimits = MemoLimits(max_entries: -1, max_bytes: -1);
+
+/// Cumulative telemetry counters for [MemoArena].
+struct MemoStats {
+  entries: int,
+  capacity: int,
+  hits: int,
+  misses: int,
+  inserts: int,
+  cutoff_hits: int,
+  cutoff_updates: int,
+  evictions: int,
+  bytes_used: int,
+  resizes: int,
+}
+
+/// Zeroed [MemoStats].
+memo_stats_zero() -> MemoStats = MemoStats(
+  entries: 0,
+  capacity: 0,
+  hits: 0,
+  misses: 0,
+  inserts: 0,
+  cutoff_hits: 0,
+  cutoff_updates: 0,
+  evictions: 0,
+  bytes_used: 0,
+  resizes: 0,
+);
+
+/// Single cached entry inside [MemoArena].
+struct MemoEntry { key: FactAddr, value: int, value_digest: FactAddr, epoch: int, last_accessed_epoch: int }
+
+/// Empty scrubbed [MemoEntry] sentinel.
+local empty_memo_entry() -> MemoEntry = MemoEntry(
+  key: fact_addr_zero(),
+  value: 0,
+  value_digest: fact_addr_zero(),
+  epoch: 0,
+  last_accessed_epoch: 0,
+);
+
+/// Result of Adapton early-cutoff update (`#unchanged` vs `#updated`).
+struct CutoffResult { changed: bool, epoch: int, has_prev: bool, prev_digest: FactAddr, new_digest: FactAddr }
+
+/// Failure atoms for [MemoArena] operations.
+type MemoErr = #budgetExceeded | #invalidCapacity;
+
+/// Open-addressed power-of-two `@memoizationArena` with O(1) lookup, Adapton early cutoff, epoch eviction,
+/// and `@cryptosafe` scrubbing.
+struct MemoArena {
+  entries: [MemoEntry],
+  buckets: [int],
+  limits: MemoLimits,
+  policy: ArenaPolicy,
+  stats: MemoStats,
+  scrubbed_count: int,
+}
+
+/// Creates a fresh zero-allocation [MemoArena] with unbounded limits.
+memo_arena_new() -> MemoArena = memo_arena_with_config(memo_limits_unbounded(), #standard);
+
+/// Creates a [MemoArena] with explicit [limits] and [policy].
+memo_arena_with_config(limits: MemoLimits, policy: ArenaPolicy) -> MemoArena = MemoArena(
+  entries: [],
+  buckets: [],
+  limits:,
+  policy:,
+  stats: memo_stats_zero(),
+  scrubbed_count: 0,
+);
+
+/// Computes deterministic value digest for scalar integer [v].
+memo_hash_int_val(v: int) -> FactAddr = fact_hasher_finish(fact_hasher_write_i64(fact_hasher_new(#value), v));
+
+/// Updates index [i] of [xs] in place when in bounds.
+local memo_set_int_at(xs: [int], i: int, v: int) -> [int] = if i >= 0 && i < xs.len {
+  xs.set(i, v) else #outOfBounds -> []
+} else { xs };
+
+/// Updates index [i] of [xs] in place when in bounds.
+local set_entry_at(xs: [MemoEntry], i: int, v: MemoEntry) -> [MemoEntry] = if i >= 0 && i < xs.len {
+  xs.set(i, v) else #outOfBounds -> []
+} else { xs };
+
+/// Rebuilds the power-of-two open-addressed bucket array of size [cap] from [entries].
+local rebuild_buckets(entries: [MemoEntry], cap: int) -> [int] {
+  b0 = loop i {
+    initial .acc: [int] = [];
+    while i < cap;
+    acc' = acc.push(EMPTY_SLOT);
+  }.acc;
+  mask = cap - 1;
+  loop idx {
+    initial .b = b0;
+    while idx < entries.len;
+    e = entries[idx] else #outOfBounds -> empty_memo_entry();
+    start = bitAnd(fact_addr_hash64(e.key), mask);
+    slot = loop step {
+      initial .pos = start;
+      initial placed = false;
+      while step < cap && !placed;
+      cur = b[pos] else #outOfBounds -> EMPTY_SLOT;
+      if cur == EMPTY_SLOT {
+        placed' = true;
+      } else {
+        pos' = bitAnd(pos + 1, mask);
+      };
+    }.pos;
+    b' = memo_set_int_at(b, slot, idx);
+  }.b
+}
+
+/// Probes [buckets] for [key], returning entry index `>= 0` or `-1` on miss.
+local probe_entry_idx(entries: [MemoEntry], buckets: [int], key: FactAddr) -> int {
+  cap = buckets.len;
+  if cap == 0 { -1 } else {
+    mask = cap - 1;
+    start = bitAnd(fact_addr_hash64(key), mask);
+    loop step {
+      initial pos = start;
+      initial .found = -1;
+      initial stop = false;
+      while step < cap && !stop;
+      ei = buckets[pos] else #outOfBounds -> EMPTY_SLOT;
+      if ei == EMPTY_SLOT {
+        stop' = true;
+      } else {
+        e = entries[ei] else #outOfBounds -> empty_memo_entry();
+        if fact_addr_eq(e.key, key) {
+          found' = ei;
+          stop' = true;
+        } else {
+          pos' = bitAnd(pos + 1, mask);
+        };
+      };
+    }.found
+  }
+}
+
+/// Looks up [key] in [arena], updating `last_accessed_epoch` and hit/miss stats.
+memo_arena_get(arena: MemoArena, key: FactAddr, access_epoch: int) -> (MemoArena, int | #miss) {
+  ei = probe_entry_idx(arena.entries, arena.buckets, key);
+  if ei < 0 { (arena with { stats = arena.stats with { misses = arena.stats.misses + 1 } }, #miss) } else {
+    e = arena.entries[ei] else #outOfBounds -> empty_memo_entry();
+    e2 = e with { last_accessed_epoch = access_epoch };
+    a2 = arena with {
+      entries = set_entry_at(arena.entries, ei, e2),
+      stats = arena.stats with { hits = arena.stats.hits + 1 },
+    };
+    (a2, e.value)
+  }
+}
+
+/// Computes next power-of-two capacity `>= max(MIN_TABLE_CAP, need)`.
+local next_pow2_cap(need: int) -> int {
+  loop {
+    initial .c = MIN_TABLE_CAP;
+    while c < need;
+    c' = c * 2;
+  }.c
+}
+
+/// Internal insert with precomputed [val_digest], enforcing budget limits and 70% load factor.
+local insert_with_digest(
+  arena: MemoArena,
+  key: FactAddr,
+  value: int,
+  val_digest: FactAddr,
+  epoch: int,
+) -> MemoArena | MemoErr {
+  ei = probe_entry_idx(arena.entries, arena.buckets, key);
+  if ei >= 0 {
+    e = arena.entries[ei] else #outOfBounds -> empty_memo_entry();
+    e2 = e with { value = value, value_digest = val_digest, epoch = epoch, last_accessed_epoch = epoch };
+    arena with {
+      entries = set_entry_at(arena.entries, ei, e2),
+      stats = arena.stats with { inserts = arena.stats.inserts + 1 },
+    }
+  } else {
+    next_n = arena.entries.len + 1;
+    next_bytes = next_n * 80;
+    if arena.limits.max_entries >= 0 && next_n > arena.limits.max_entries
+      || arena.limits.max_bytes >= 0 && next_bytes > arena.limits.max_bytes { #budgetExceeded } else {
+      entries2 = arena.entries.push(
+        MemoEntry(key:, value:, value_digest: val_digest, epoch:, last_accessed_epoch: epoch),
+      );
+      need_rehash = arena.buckets.len == 0 || next_n * 10 > arena.buckets.len * 7;
+      (buckets2, resizes2, scrub2) = if need_rehash {
+        new_cap = next_pow2_cap(if arena.buckets.len == 0 then MIN_TABLE_CAP else arena.buckets.len * 2);
+        sc = if arena.policy == #cryptoWipeOnDrop then arena.scrubbed_count
+          + arena.entries.len else arena.scrubbed_count;
+        (rebuild_buckets(entries2, new_cap), arena.stats.resizes + 1, sc)
+      } else {
+        cap = arena.buckets.len;
+        mask = cap - 1;
+        start = bitAnd(fact_addr_hash64(key), mask);
+        slot = loop step {
+          initial .pos = start;
+          initial placed = false;
+          while step < cap && !placed;
+          if (arena.buckets[pos] else #outOfBounds -> EMPTY_SLOT) == EMPTY_SLOT {
+            placed' = true;
+          } else {
+            pos' = bitAnd(pos + 1, mask);
+          };
+        }.pos;
+        (memo_set_int_at(arena.buckets, slot, entries2.len - 1), arena.stats.resizes, arena.scrubbed_count)
+      };
+      arena with {
+        entries = entries2,
+        buckets = buckets2,
+        scrubbed_count = scrub2,
+        stats = arena.stats with {
+          entries = entries2.len,
+          capacity = buckets2.len,
+          inserts = arena.stats.inserts + 1,
+          bytes_used = next_bytes,
+          resizes = resizes2,
+        },
+      }
+    }
+  }
+}
+
+/// Inserts `(key, value)` at [epoch] into [arena], returning updated arena or `#budgetExceeded`.
+memo_arena_insert(arena: MemoArena, key: FactAddr, value: int, epoch: int) -> MemoArena
+  | MemoErr = insert_with_digest(arena, key, value, memo_hash_int_val(value), epoch);
+
+/// Adapton / BSalaC early-cutoff update: Returns `(arena2, CutoffResult)` with `changed == false` when both
+/// digest and value match.
+memo_arena_cutoff_update(arena: MemoArena, key: FactAddr, new_value: int, new_epoch: int) -> (
+  MemoArena,
+  CutoffResult,
+)
+  | MemoErr {
+  new_dg = memo_hash_int_val(new_value);
+  ei = probe_entry_idx(arena.entries, arena.buckets, key);
+  if ei >= 0 {
+    e = arena.entries[ei] else #outOfBounds -> empty_memo_entry();
+    if fact_addr_eq(e.value_digest, new_dg) && e.value == new_value {
+      e2 = e with { epoch = new_epoch, last_accessed_epoch = new_epoch };
+      a2 = arena with {
+        entries = set_entry_at(arena.entries, ei, e2),
+        stats = arena.stats with { cutoff_hits = arena.stats.cutoff_hits + 1 },
+      };
+      (
+        a2,
+        CutoffResult(
+          changed: false,
+          epoch: new_epoch,
+          has_prev: true,
+          prev_digest: e.value_digest,
+          new_digest: new_dg,
+        ),
+      )
+    } else {
+      e2 = e with {
+        value = new_value,
+        value_digest = new_dg,
+        epoch = new_epoch,
+        last_accessed_epoch = new_epoch,
+      };
+      a2 = arena with {
+        entries = set_entry_at(arena.entries, ei, e2),
+        stats = arena.stats with { cutoff_updates = arena.stats.cutoff_updates + 1 },
+      };
+      (
+        a2,
+        CutoffResult(
+          changed: true,
+          epoch: new_epoch,
+          has_prev: true,
+          prev_digest: e.value_digest,
+          new_digest: new_dg,
+        ),
+      )
+    }
+  } else {
+    match insert_with_digest(arena, key, new_value, new_dg, new_epoch) {
+      #budgetExceeded -> #budgetExceeded,
+      #invalidCapacity -> #invalidCapacity,
+      a2 -> (
+        a2 with { stats = a2.stats with { cutoff_updates = a2.stats.cutoff_updates + 1 } },
+        CutoffResult(
+          changed: true,
+          epoch: new_epoch,
+          has_prev: false,
+          prev_digest: fact_addr_zero(),
+          new_digest: new_dg,
+        ),
+      ),
+    }
+  }
+}
+
+/// Reclaims every entry with `last_accessed_epoch < min_epoch`, rebuilding indices. Returns
+/// `(arena2, evicted_count)`.
+memo_arena_evict_older_than(arena: MemoArena, min_epoch: int) -> (MemoArena, int) {
+  if arena.entries.len == 0 { (arena, 0) } else {
+    part = loop i {
+      initial .kept: [MemoEntry] = [];
+      initial .ev = 0;
+      while i < arena.entries.len;
+      e = arena.entries[i] else #outOfBounds -> empty_memo_entry();
+      if e.last_accessed_epoch < min_epoch {
+        ev' = ev + 1;
+      } else {
+        kept' = kept.push(e);
+      };
+    };
+    if part.ev == 0 { (arena, 0) } else {
+      b2 = if part.kept.len == 0 { [] } else { rebuild_buckets(part.kept, arena.buckets.len) };
+      sc2 = if arena.policy == #cryptoWipeOnDrop { arena.scrubbed_count + arena.entries.len } else {
+        arena.scrubbed_count
+      };
+      a2 = arena with {
+        entries = part.kept,
+        buckets = b2,
+        scrubbed_count = sc2,
+        stats = arena.stats with {
+          entries = part.kept.len,
+          capacity = b2.len,
+          evictions = arena.stats.evictions + part.ev,
+          bytes_used = part.kept.len * 80,
+        },
+      };
+      (a2, part.ev)
+    }
+  }
+}
+
+/// Releases all cached entries (scrubbing under `#cryptoWipeOnDrop`), returning `(arena2, released)`.
+memo_arena_release_all(arena: MemoArena) -> (MemoArena, int) {
+  rel = arena.entries.len;
+  sc2 = if arena.policy == #cryptoWipeOnDrop then arena.scrubbed_count + rel else arena.scrubbed_count;
+  a2 = arena with {
+    entries = [],
+    buckets = [],
+    scrubbed_count = sc2,
+    stats = arena.stats with { entries = 0, capacity = 0, bytes_used = 0 },
+  };
+  (a2, rel)
+}
+
+/// Scoped `@memoizationArena` lifecycle manager supporting nested scopes.
+struct MemoScopeStack { arena: MemoArena, depth: int, epoch: int }
+
+/// Creates an inactive, zero-allocation [MemoScopeStack].
+memo_scope_new() -> MemoScopeStack = MemoScopeStack(arena: memo_arena_new(), depth: 0, epoch: 0);
+
+/// Creates an inactive [MemoScopeStack] with explicit [limits] and [policy].
+memo_scope_with_config(limits: MemoLimits, policy: ArenaPolicy) -> MemoScopeStack = MemoScopeStack(
+  arena: memo_arena_with_config(limits, policy),
+  depth: 0,
+  epoch: 0,
+);
+
+/// Enters one `@memoizationArena` scope (`depth += 1`).
+memo_scope_enter(st: MemoScopeStack) -> MemoScopeStack = st with { depth = st.depth + 1 };
+
+/// Exits one `@memoizationArena` scope, reclaiming all entries when `depth` reaches `0`.
+memo_scope_exit(st: MemoScopeStack) -> (MemoScopeStack, int) = if st.depth <= 0 { (st, 0) } else if st.depth
+  == 1 {
+  (a2, rel) = memo_arena_release_all(st.arena);
+  (MemoScopeStack(arena: a2, depth: 0, epoch: st.epoch + 1), rel)
+} else { (st with { depth = st.depth - 1 }, 0) };
+
+/// Unconditionally clears all cached entries and resets nesting depth to `0`.
+memo_scope_release_all(st: MemoScopeStack) -> (MemoScopeStack, int) {
+  (a2, rel) = memo_arena_release_all(st.arena);
+  (MemoScopeStack(arena: a2, depth: 0, epoch: st.epoch + 1), rel)
+}

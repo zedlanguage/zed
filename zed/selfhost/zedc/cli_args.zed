@@ -1,0 +1,116 @@
+//! CLI argument groups for `zedc build` and the target-specialization flags (`--single-core`, `--no-threads`,
+//! `--freestanding`) shared by `build` and `run`.
+//!
+//! Mirrors: crates/zedc/src/cli_args.rs 1-to-1 in pure `SyntaxMode::DotAssign` with `PortCaps = []`.
+
+import codegen.strategy.target_spec.{
+  TargetSpec,
+  target_kind_host,
+  target_spec_freestanding,
+  target_spec_new,
+  target_spec_no_threads,
+  target_spec_single_core,
+};
+import zedc.commands.{CliOptLevel, CliOutputMode, default_stack_limit};
+
+/// Target-specialization flags collapsing the host profile onto `SchedulerModel::#serialCooperative` (zero
+/// scheduler / thread-pool code).
+///
+/// Mirrors `TargetSpecArgs`.
+///
+/// ## Fields
+/// - [single_core]: Restrict execution to one core (`--single-core`).
+/// - [no_threads]: Forbid OS threads (`--no-threads`).
+/// - [freestanding]: Target a freestanding environment (`--freestanding`, implies no OS threads).
+struct TargetSpecArgs { single_core: bool = false, no_threads: bool = false, freestanding: bool = false }
+
+/// Returns default unrestricted [TargetSpecArgs] (`all false`).
+///
+/// Mirrors `TargetSpecArgs::default`.
+///
+/// ## Returns
+/// Default [TargetSpecArgs].
+target_spec_args_default() -> TargetSpecArgs = TargetSpecArgs();
+
+/// Resolves [args] onto the host [TargetSpec] (`TargetSpecArgs::spec`).
+///
+/// ## Params
+/// - [args]: Parsed target-specialization flags.
+///
+/// ## Returns
+/// Specialized host [TargetSpec].
+target_spec_args_resolve(args: TargetSpecArgs) -> TargetSpec {
+  s0 = target_spec_new(target_kind_host());
+  s1 = if args.single_core then target_spec_single_core(s0) else s0;
+  s2 = if args.no_threads then target_spec_no_threads(s1) else s1;
+  if args.freestanding then target_spec_freestanding(s2) else s2
+}
+
+/// Parses an optional `-o` / `--output` path value (`pure_zed_cmd::parse_opt_output`).
+///
+/// ## Params
+/// - [raw]: Raw CLI output path argument.
+///
+/// ## Returns
+/// `#ok(raw)` verbatim.
+parse_opt_output(raw: Utf8String) -> #ok(Utf8String) = #ok(raw);
+
+/// Full CLI argument group for `zedc build` (`BuildCliArgs`).
+///
+/// Mirrors `BuildCliArgs` 1-to-1.
+///
+/// ## Fields
+/// - [file]: Entry `.zed` source path.
+/// - [output]: Destination executable/library path (`-o` / `--output`, default `""`).
+/// - [strip]: Strip symbols from ELF output (`--strip`).
+/// - [no_dwarf]: Suppress DWARF 5 debug sections (`--no-dwarf`).
+/// - [opt]: Optimization level (`--opt`, default `#release`).
+/// - [stack_limit]: Recursion stack frame cap (`--stack-limit`, default `4096`).
+/// - [output_mode]: Executable result presentation mode (`--output-mode`, default `#print`).
+/// - [target]: Optional global `--target` triple or alias.
+/// - [backend]: Optional global `--backend` override.
+/// - [json]: Emit machine-readable JSON output (`--json`).
+/// - [verify_pins]: Enforce `zed.pins` verification (`--verify-pins`).
+/// - [remarks]: Optional optimization remarks filter (`--remarks`).
+/// - [deny_warnings]: Promote warnings to hard errors (`--deny-warnings`).
+/// - [cpu_tiers]: Optional multi-tier CPU dispatch spec (`--cpu-tiers`).
+/// - [dot_assign]: Legacy surface-mode compatibility flag (`--dot-assign`).
+/// - [c_library]: Emit C11 shared/static library (`--c-library`).
+/// - [debug]: Build in debug profile (`--debug`).
+/// - [debug_info]: Emit debug metadata (`--debug-info`).
+/// - [strict]: Strict diagnostics & verification mode (`--strict`).
+/// - [target_spec]: Flattened [TargetSpecArgs].
+struct BuildCliArgs {
+  file: Utf8String,
+  output: Utf8String = "",
+  strip: bool = false,
+  no_dwarf: bool = false,
+  opt: CliOptLevel = #release,
+  stack_limit: int = 4096,
+  output_mode: CliOutputMode = #print,
+  target: Utf8String | #none = #none,
+  backend: Utf8String | #none = #none,
+  json: bool = false,
+  verify_pins: bool = false,
+  remarks: Utf8String | #none = #none,
+  deny_warnings: bool = false,
+  cpu_tiers: Utf8String | #none = #none,
+  dot_assign: bool = false,
+  c_library: bool = false,
+  debug: bool = false,
+  debug_info: bool = false,
+  strict: bool = false,
+  target_spec: TargetSpecArgs = TargetSpecArgs(),
+}
+
+/// Constructs [BuildCliArgs] with canonical defaults for [file].
+///
+/// ## Params
+/// - [file]: Entry `.zed` source path.
+///
+/// ## Returns
+/// Defaulted [BuildCliArgs] with `stack_limit == default_stack_limit()`.
+build_cli_args_default(file: Utf8String) -> BuildCliArgs = BuildCliArgs(
+  file:,
+  stack_limit: default_stack_limit(),
+);

@@ -1,0 +1,98 @@
+//! Pure-Zed selfhost runtime mirror of `crates/zed-rt/src/ffi_runtime_dl.rs`.
+//!
+//! Non-ABI SysV/AAPCS64 register-file packing (`6` GPRs + `4` FPRs) and `@export` boundary argument
+//! validation and exit-code mapping.
+
+import rt.ffi_arena_rt.validate.{is_valid_utf8_slice};
+
+MAX_C_GPRS: int = 6;
+
+MAX_C_FPRS: int = 4;
+
+FFI_PRIM_F32: int = 12;
+
+FFI_PRIM_F64: int = 13;
+
+EXPORT_ARG_SCALAR: int = 0;
+
+EXPORT_ARG_LENT_STR: int = 1;
+
+struct CRegisterPack { gprs: [int], fprs: [int], gpr_count: int, fpr_count: int }
+
+struct ExportInvokeArg { kind: int, a: int, b: int }
+
+type RegisterPackError = #arityMismatch | #tooManyGprs | #tooManyFprs;
+
+type ExportArgError = #invalidArg(int) | #invalidUtf8(int);
+
+type ExportOutcome = #ok | #invalidArg | #leak | #arenaError;
+
+/// Returns `true` iff `prim` is an IEEE-754 floating-point FFI wire tag (`f32`/`f64`).
+is_fp_ffi_prim(prim: int) -> bool = prim == FFI_PRIM_F32 || prim == FFI_PRIM_F64;
+
+/// Packs `raw_args` according to `param_prims` into at most `6` GPRs and `4` FPRs, matching
+/// `invoke_c_symbol_isolated_fp` register routing.
+pack_c_call_registers(param_prims: [int], raw_args: [int]) -> CRegisterPack | RegisterPackError {
+  if param_prims.len != raw_args.len { #arityMismatch } else {
+    st = loop i {
+      initial .gprs: [int] = [];
+      initial .fprs: [int] = [];
+      initial .err: RegisterPackError | #none = #none;
+      while err == #none && i < param_prims.len;
+      prim = param_prims[i] else #outOfBounds -> 0;
+      val = raw_args[i] else #outOfBounds -> 0;
+      if is_fp_ffi_prim(prim) {
+        if fprs.len >= MAX_C_FPRS {
+          err' = #tooManyFprs;
+        } else {
+          fprs' = fprs.push(val);
+        }
+      } else {
+        if gprs.len >= MAX_C_GPRS {
+          err' = #tooManyGprs;
+        } else {
+          gprs' = gprs.push(val);
+        }
+      }
+    };
+    match st.err {
+      #none -> CRegisterPack(gprs: st.gprs, fprs: st.fprs, gpr_count: st.gprs.len, fpr_count: st.fprs.len),
+      e -> e,
+    }
+  }
+}
+
+/// Validates a slice of `@export` invocation arguments (`kind == 0` scalar, `kind == 1` lent UTF-8 string
+/// whose buffer index is `a` and length is `b`).
+validate_export_invoke_args(args: [ExportInvokeArg], buffers: [[int]]) -> #ok | ExportArgError {
+  st = loop i {
+    initial .err: ExportArgError | #none = #none;
+    while err == #none && i < args.len;
+    arg = args[i] else #outOfBounds -> ExportInvokeArg(kind: -1, a: 0, b: 0);
+    if arg.kind != EXPORT_ARG_SCALAR {
+      if arg.kind == EXPORT_ARG_LENT_STR {
+        if arg.a < 0 || arg.a >= buffers.len || arg.b < 0 {
+          err' = #invalidArg(i);
+        } else {
+          buf = buffers[arg.a] else #outOfBounds -> [];
+          if arg.b > buf.len {
+            err' = #invalidArg(i);
+          } else if !is_valid_utf8_slice(buf, 0, arg.b) {
+            err' = #invalidUtf8(i);
+          }
+        }
+      } else {
+        err' = #invalidArg(i);
+      }
+    }
+  };
+  match st.err { #none -> #ok, e -> e }
+}
+
+/// Maps a `zed_rt_export_invoke` outcome to its C ABI status code (`0`, `1`, `2`).
+export_invoke_status_code(outcome: ExportOutcome) -> int = match outcome {
+  #ok -> 0,
+  #invalidArg -> 1,
+  #leak -> 1,
+  #arenaError -> 2,
+};

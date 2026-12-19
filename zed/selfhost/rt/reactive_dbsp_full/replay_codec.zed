@@ -1,0 +1,386 @@
+/// Pure-Zed mirror of `crates/zed-rt/src/replay_codec.rs`, `replay_err.rs`, and `replay_ext_rec.rs`: Lossless
+/// versioned binary wire encoding (`ZEDRLOG1`, `ZEDRLOG2`, `ZEDRLOG3`), checksum verification, anti-OOM
+/// bounds-checked decoding, and `PortError` classification for deterministic replay logs.
+
+/// Replay log binary format version.
+type ReplayFormatVersion = #v1 | #v2 | #v3;
+
+/// Wire event tag constants matching `crates/zed-rt/src/replay_codec.rs`.
+local TAG_STDIN_READ = 1;
+
+local TAG_FILE_READ = 2;
+
+local TAG_CLOCK_NOW = 3;
+
+local TAG_STDOUT_WRITE = 4;
+
+local TAG_STDERR_WRITE = 5;
+
+local TAG_FILE_WRITE = 6;
+
+local TAG_PORT_ERROR = 7;
+
+local TAG_BUDGET_EXCEEDED = 8;
+
+local TAG_WRITE_ERROR = 9;
+
+local TAG_PERMISSION_ERROR = 10;
+
+local TAG_WAVE_BOUNDARY = 11;
+
+TAG_FS_DIR = 12;
+
+TAG_NET = 13;
+
+TAG_PROC = 14;
+
+TAG_STORE = 15;
+
+TAG_LOG = 16;
+
+TAG_RANDOM = 17;
+
+local TAG_POLICY = 18;
+
+/// Port error kind discriminants matching `replay_codec.rs`.
+local PORT_ERR_IO = 1;
+
+local PORT_ERR_PERMISSION_DENIED = 2;
+
+PORT_ERR_NOT_FOUND = 3;
+
+local PORT_ERR_BUDGET_EXCEEDED = 4;
+
+PORT_ERR_INVALID_PATH = 5;
+
+local PORT_ERR_REPLAY_MISMATCH = 6;
+
+/// Deterministic wave boundary stamp `(wave_epoch, arrival_seq)`.
+struct ReplayWaveStamp { wave_epoch: int, arrival_seq: int }
+
+/// Unified recorded R1 + R5 (`ZEDRLOG3`) port interaction event. `tag`: `1..=18` corresponding to `TAG_*`
+/// above. `arg0`/`arg1`: numeric fields (clock ns, budget bytes/limit, wave epoch/seq, err kind, etc.).
+/// `present`: optionality flag (`StdinRead` EOF, `FileRead` missing, etc.). `target_id`: normalized path /
+/// operation / capability integer ID. `payload`: byte payload (`0..=255` per element).
+struct ReplayEvent { tag: int, arg0: int, arg1: int, present: bool, target_id: int, payload: [int] }
+
+/// Ordered sequence of [ReplayEvent]s with optional `initial_monotonic_ns`.
+struct ReplayLog { has_initial_mono: bool, initial_monotonic_ns: int, events: [ReplayEvent] }
+
+/// Failure atoms for replay codec and replay host verification.
+type ReplayErr = #corruptReplayLog | #replayMismatch | #permissionDenied | #budgetExceeded | #ioError;
+
+/// Creates an empty [ReplayLog].
+replay_log_new() -> ReplayLog = ReplayLog(has_initial_mono: false, initial_monotonic_ns: 0, events: []);
+
+/// Creates an empty [ReplayLog] anchored at [initial_monotonic_ns] (`ZEDRLOG2`/`ZEDRLOG3`).
+replay_log_with_mono(initial_monotonic_ns: int) -> ReplayLog = ReplayLog(
+  has_initial_mono: true,
+  initial_monotonic_ns:,
+  events: [],
+);
+
+/// Appends [ev] to [log].
+replay_log_push(log: ReplayLog, ev: ReplayEvent) -> ReplayLog = log with { events = log.events.push(ev) };
+
+/// Returns `true` iff [ev] uses a `ZEDRLOG3` extension tag (`>= 11`).
+replay_event_is_v3(ev: ReplayEvent) -> bool = ev.tag >= TAG_WAVE_BOUNDARY;
+
+/// Returns the minimum wire format version required to encode [log].
+replay_log_format_version(log: ReplayLog) -> ReplayFormatVersion {
+  has_v3 = loop i {
+    initial .v3 = false;
+    while i < log.events.len && !v3;
+    ev = log.events[i] else #outOfBounds -> replay_ev_stdin(false, []);
+    if replay_event_is_v3(ev) {
+      v3' = true;
+    };
+  }.v3;
+  if has_v3 { #v3 } else if log.has_initial_mono { #v2 } else { #v1 }
+}
+
+/// Constructs a `StdinRead` event.
+replay_ev_stdin(present: bool, payload: [int]) -> ReplayEvent = ReplayEvent(
+  tag: TAG_STDIN_READ,
+  arg0: 0,
+  arg1: 0,
+  present:,
+  target_id: 0,
+  payload:,
+);
+
+/// Constructs a `FileRead` event.
+replay_ev_file_read(target_id: int, present: bool, payload: [int]) -> ReplayEvent = ReplayEvent(
+  tag: TAG_FILE_READ,
+  arg0: 0,
+  arg1: 0,
+  present:,
+  target_id:,
+  payload:,
+);
+
+/// Constructs a `ClockNow` event `(monotonic_ns, wall_ns)`.
+replay_ev_clock_now(monotonic_ns: int, wall_ns: int) -> ReplayEvent = ReplayEvent(
+  tag: TAG_CLOCK_NOW,
+  arg0: monotonic_ns,
+  arg1: wall_ns,
+  present: true,
+  target_id: 0,
+  payload: [],
+);
+
+/// Constructs a `StdoutWrite` event.
+replay_ev_stdout(payload: [int]) -> ReplayEvent = ReplayEvent(
+  tag: TAG_STDOUT_WRITE,
+  arg0: 0,
+  arg1: 0,
+  present: true,
+  target_id: 0,
+  payload:,
+);
+
+/// Constructs a `StderrWrite` event.
+replay_ev_stderr(payload: [int]) -> ReplayEvent = ReplayEvent(
+  tag: TAG_STDERR_WRITE,
+  arg0: 0,
+  arg1: 0,
+  present: true,
+  target_id: 0,
+  payload:,
+);
+
+/// Constructs a `FileWrite` event.
+replay_ev_file_write(target_id: int, payload: [int]) -> ReplayEvent = ReplayEvent(
+  tag: TAG_FILE_WRITE,
+  arg0: 0,
+  arg1: 0,
+  present: true,
+  target_id:,
+  payload:,
+);
+
+/// Constructs a `PortError` event (`kind`: `PORT_ERR_*`).
+replay_ev_port_error(op_id: int, target_id: int, kind: int) -> ReplayEvent = ReplayEvent(
+  tag: TAG_PORT_ERROR,
+  arg0: op_id,
+  arg1: kind,
+  present: false,
+  target_id:,
+  payload: [],
+);
+
+/// Constructs a `BudgetExceeded` event preserving exact `(bytes, limit)`.
+replay_ev_budget_exceeded(target_id: int, bytes: int, limit: int) -> ReplayEvent = ReplayEvent(
+  tag: TAG_BUDGET_EXCEEDED,
+  arg0: bytes,
+  arg1: limit,
+  present: false,
+  target_id:,
+  payload: [],
+);
+
+/// Constructs a `WriteError` event capturing attempted payload bytes.
+replay_ev_write_error(target_id: int, kind: int, payload: [int]) -> ReplayEvent = ReplayEvent(
+  tag: TAG_WRITE_ERROR,
+  arg0: kind,
+  arg1: 0,
+  present: false,
+  target_id:,
+  payload:,
+);
+
+/// Constructs a `PermissionError` event.
+replay_ev_permission_error(cap_id: int, target_id: int) -> ReplayEvent = ReplayEvent(
+  tag: TAG_PERMISSION_ERROR,
+  arg0: cap_id,
+  arg1: 0,
+  present: false,
+  target_id:,
+  payload: [],
+);
+
+/// Constructs a `WaveBoundary` event (`ZEDRLOG3`).
+replay_ev_wave_boundary(stamp: ReplayWaveStamp, input_digest: int) -> ReplayEvent = ReplayEvent(
+  tag: TAG_WAVE_BOUNDARY,
+  arg0: stamp.wave_epoch,
+  arg1: stamp.arrival_seq,
+  present: true,
+  target_id: input_digest,
+  payload: [],
+);
+
+/// Constructs an R5 extension event (`tag` in `12..=18`: FsDir/Net/Proc/Store/Log/Random/Policy).
+replay_ev_ext(tag: int, target_id: int, arg0: int, arg1: int, payload: [int]) -> ReplayEvent = ReplayEvent(
+  tag:,
+  arg0:,
+  arg1:,
+  present: true,
+  target_id:,
+  payload:,
+);
+
+/// Classifies a [ReplayErr] into its wire `PORT_ERR_*` discriminant.
+classify_replay_err(err: ReplayErr) -> int = match err {
+  #permissionDenied -> PORT_ERR_PERMISSION_DENIED,
+  #budgetExceeded -> PORT_ERR_BUDGET_EXCEEDED,
+  #replayMismatch -> PORT_ERR_REPLAY_MISMATCH,
+  #corruptReplayLog -> PORT_ERR_IO,
+  #ioError -> PORT_ERR_IO,
+};
+
+/// Structural equality on two byte slices `[int]`.
+bytes_eq(a: [int], b: [int]) -> bool = if a.len != b.len { false } else {
+  loop i {
+    initial .eq = true;
+    while i < a.len && eq;
+    if (a[i] else #outOfBounds -> 0) != (b[i] else #outOfBounds -> 0) {
+      eq' = false;
+    };
+  }.eq
+};
+
+/// Structural equality on two [ReplayEvent]s.
+replay_event_eq(a: ReplayEvent, b: ReplayEvent) -> bool = a.tag == b.tag
+  && a.arg0 == b.arg0
+  && a.arg1 == b.arg1
+  && a.present == b.present
+  && a.target_id == b.target_id
+  && bytes_eq(a.payload, b.payload);
+
+/// Appends 8 little-endian bytes of 64-bit integer [v] to [buf].
+local push_u64_le(buf: [int], v: int) -> [int] {
+  loop i {
+    initial .out = buf;
+    initial cur = v;
+    while i < 8;
+    out' = out.push(bitAnd(cur, 255));
+    cur' = shr(cur, 8);
+  }.out
+}
+
+/// Reads 8 little-endian bytes starting at [off] from [buf].
+local read_u64_le(buf: [int], off: int) -> int {
+  loop i {
+    initial .acc = 0;
+    while i < 8;
+    b = bitAnd(buf[off + i] else #outOfBounds -> 0, 255);
+    acc' = bitOr(acc, shl(b, i * 8));
+  }.acc
+}
+
+/// Computes deterministic 64-bit FNV-1a integrity checksum over [buf[0..end]].
+replay_checksum_slice(buf: [int], end: int) -> int {
+  mask = 0x7FFFFFFFFFFFFFFF;
+  loop i {
+    initial .h = bitAnd(0x4BF29CE484222325, mask);
+    while i < end;
+    b = bitAnd(buf[i] else #outOfBounds -> 0, 255);
+    h' = bitAnd(bitXor(h, b) * 0x100000001B3, mask);
+  }.h
+}
+
+/// Magic header prefix bytes for `"ZEDRLOG"` (`[90, 69, 68, 82, 76, 79, 71]`).
+local push_magic_header(ver: ReplayFormatVersion) -> [int] {
+  vbyte = match ver { #v1 -> 49, #v2 -> 50, #v3 -> 51 };
+  [90, 69, 68, 82, 76, 79, 71, vbyte]
+}
+
+/// Encodes [log] into a lossless versioned binary byte vector (`ZEDRLOG1`/`2`/`3`).
+replay_log_encode(log: ReplayLog) -> [int] {
+  ver = replay_log_format_version(log);
+  b0 = push_magic_header(ver);
+  b1 = if ver == #v1 { b0 } else {
+    push_u64_le(b0.push(if log.has_initial_mono then 1 else 0), log.initial_monotonic_ns)
+  };
+  b2 = push_u64_le(b1, log.events.len);
+  body = loop i {
+    initial .buf = b2;
+    while i < log.events.len;
+    ev = log.events[i] else #outOfBounds -> replay_ev_stdin(false, []);
+    e0 = buf.push(ev.tag).push(if ev.present then 1 else 0);
+    e1 = push_u64_le(push_u64_le(push_u64_le(e0, ev.arg0), ev.arg1), ev.target_id);
+    e2 = push_u64_le(e1, ev.payload.len);
+    buf' = loop k {
+      initial .o = e2;
+      while k < ev.payload.len;
+      o' = o.push(bitAnd(ev.payload[k] else #outOfBounds -> 0, 255));
+    }.o;
+  }.buf;
+  if ver == #v3 { push_u64_le(body, replay_checksum_slice(body, body.len)) } else { body }
+}
+
+/// Validates `"ZEDRLOG"` magic prefix and returns `(version, body_end)` or `#corruptReplayLog`.
+local parse_header(buf: [int]) -> (ReplayFormatVersion, int) | #corruptReplayLog = if buf.len < 16 {
+  #corruptReplayLog
+} else {
+  ok_pfx = (buf[0] else #outOfBounds -> 0) == 90
+    && (buf[1] else #outOfBounds -> 0) == 69
+    && (buf[2] else #outOfBounds -> 0) == 68
+    && (buf[3] else #outOfBounds -> 0) == 82
+    && (buf[4] else #outOfBounds -> 0) == 76
+    && (buf[5] else #outOfBounds -> 0) == 79
+    && (buf[6] else #outOfBounds -> 0) == 71;
+  vb = buf[7] else #outOfBounds -> 0;
+  if !ok_pfx { #corruptReplayLog } else if vb == 49 { (#v1, buf.len) } else if vb == 50 {
+    (#v2, buf.len)
+  } else if vb == 51 {
+    if buf.len < 25 { #corruptReplayLog } else {
+      body_end = buf.len - 8;
+      expected = read_u64_le(buf, body_end);
+      actual = replay_checksum_slice(buf, body_end);
+      if expected == actual then (#v3, body_end) else #corruptReplayLog
+    }
+  } else { #corruptReplayLog }
+};
+
+/// Bounds-checked, anti-OOM decoder for `ZEDRLOG1`/`2`/`3` binary replay logs.
+replay_log_decode(buf: [int]) -> ReplayLog | #corruptReplayLog = match parse_header(buf) {
+  #corruptReplayLog -> #corruptReplayLog,
+  (ver, body_end) -> {
+    (off0, has_m, init_m) = if ver == #v1 { (8, false, 0) } else if 17 > body_end { (-1, false, 0) } else {
+      (17, (buf[8] else #outOfBounds -> 0) != 0, read_u64_le(buf, 9))
+    };
+    if off0 < 0 || off0 + 8 > body_end { #corruptReplayLog } else {
+      ev_count = read_u64_le(buf, off0);
+      if ev_count < 0 || ev_count * 34 > body_end - (off0 + 8) { #corruptReplayLog } else {
+        dec = loop i {
+          initial .off = off0 + 8;
+          initial .evs: [ReplayEvent] = [];
+          initial .bad = false;
+          while i < ev_count && !bad;
+          if off + 34 > body_end {
+            bad' = true;
+          } else {
+            tag = buf[off] else #outOfBounds -> 0;
+            pres = (buf[off + 1] else #outOfBounds -> 0) != 0;
+            a0 = read_u64_le(buf, off + 2);
+            a1 = read_u64_le(buf, off + 10);
+            tid = read_u64_le(buf, off + 18);
+            plen = read_u64_le(buf, off + 26);
+            p_start = off + 34;
+            if tag < 1
+              || tag > TAG_POLICY
+              || ver != #v3 && tag >= TAG_WAVE_BOUNDARY
+              || plen < 0
+              || plen > body_end - p_start {
+              bad' = true;
+            } else {
+              pay = loop k {
+                initial .p: [int] = [];
+                while k < plen;
+                p' = p.push(buf[p_start + k] else #outOfBounds -> 0);
+              }.p;
+              evs' = evs.push(
+                ReplayEvent(tag:, arg0: a0, arg1: a1, present: pres, target_id: tid, payload: pay),
+              );
+              off' = p_start + plen;
+            };
+          };
+        };
+        if dec.bad || dec.off != body_end { #corruptReplayLog } else {
+          ReplayLog(has_initial_mono: has_m, initial_monotonic_ns: init_m, events: dec.evs)
+        }
+      }
+    }
+  },
+};

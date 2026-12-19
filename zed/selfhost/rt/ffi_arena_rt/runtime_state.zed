@@ -1,0 +1,306 @@
+//! Pure-Zed selfhost runtime mirror of `crates/zed-rt/src/ffi_handle.rs` and
+//! `crates/zed-rt/src/ffi_runtime.rs` handle lifecycle & isolated parameter translation.
+//!
+//! `O(1)` generational linear-handle registry (`mustConsume`, `with consumes()`), 2-pass atomic
+//! isolated-parameter validation/translation, dead-worker eviction, and leak-accounting teardown.
+
+import rt.ffi_arena_rt.runtime_iso.{is_isolated_handle_tag, tag_isolated_handle, untag_isolated_handle};
+
+HANDLE_U32_MASK: int = 4294967295;
+
+HANDLE_MAX_SLOTS: int = 4294967294;
+
+type HandleState = #live | #consumed | #evicted | #released;
+
+struct FfiHandleSlot {
+  generation: int,
+  state: HandleState,
+  worker_id: int,
+  child_ptr: int,
+  must_consume: bool,
+  has_finalizer: bool,
+}
+
+struct FfiHandleRegistry {
+  slots: [FfiHandleSlot],
+  free_slots: [int],
+  live_count: int,
+  must_consume_live: int,
+}
+
+type HandleError = #unknownHandle(int)
+  | #alreadyConsumed(int)
+  | #workerEvicted(int)
+  | #workerMismatch((int, int))
+  | #duplicateConsume(int)
+  | #handleTableFull
+  | #arityMismatch;
+
+/// Creates an empty [FfiHandleRegistry].
+ffi_handle_registry_new() -> FfiHandleRegistry = FfiHandleRegistry(
+  slots: [],
+  free_slots: [],
+  live_count: 0,
+  must_consume_live: 0,
+);
+
+/// Encodes `(generation, slot_idx)` into a non-zero generational handle ID.
+encode_handle_id(generation: int, slot_idx: int) -> int = bitOr(shl(generation, 32), slot_idx + 1);
+
+/// Decodes a generational handle ID into `(generation, slot_idx)` or `#none`.
+decode_handle_id(handle_id: int) -> (int, int) | #none {
+  raw = untag_isolated_handle(handle_id);
+  low = bitAnd(raw, HANDLE_U32_MASK);
+  if low == 0 { #none } else { (shr(raw, 32), low - 1) }
+}
+
+/// Registers a new direct (`worker_id == 0`) or isolated (`worker_id > 0`) handle in `O(1)`.
+register_ffi_handle(
+  reg: FfiHandleRegistry,
+  worker_id: int,
+  child_ptr: int,
+  must_consume: bool,
+  has_finalizer: bool,
+) -> (FfiHandleRegistry, int) | HandleError {
+  if reg.free_slots.len > 0 {
+    empty_fs: [int] = [];
+    (fs1, idx) = reg.free_slots.pop() else #empty -> (empty_fs, 0);
+    old = reg.slots[idx]
+      else #outOfBounds -> FfiHandleSlot(
+        generation: 1,
+        state: #released,
+        worker_id: 0,
+        child_ptr: 0,
+        must_consume: false,
+        has_finalizer: false,
+      );
+    gen = old.generation;
+    ns = FfiHandleSlot(generation: gen, state: #live, worker_id:, child_ptr:, must_consume:, has_finalizer:);
+    slots1 = reg.slots.set(idx, ns) else #outOfBounds -> reg.slots;
+    reg1 = FfiHandleRegistry(
+      slots: slots1,
+      free_slots: fs1,
+      live_count: reg.live_count + 1,
+      must_consume_live: reg.must_consume_live + if must_consume { 1 } else { 0 },
+    );
+    raw_id = encode_handle_id(gen, idx);
+    hid = if worker_id > 0 { tag_isolated_handle(raw_id) } else { raw_id };
+    (reg1, hid)
+  } else if reg.slots.len >= HANDLE_MAX_SLOTS { #handleTableFull } else {
+    idx = reg.slots.len;
+    ns = FfiHandleSlot(generation: 1, state: #live, worker_id:, child_ptr:, must_consume:, has_finalizer:);
+    reg1 = FfiHandleRegistry(
+      slots: reg.slots.push(ns),
+      free_slots: reg.free_slots,
+      live_count: reg.live_count + 1,
+      must_consume_live: reg.must_consume_live + if must_consume { 1 } else { 0 },
+    );
+    raw_id = encode_handle_id(1, idx);
+    hid = if worker_id > 0 { tag_isolated_handle(raw_id) } else { raw_id };
+    (reg1, hid)
+  }
+}
+
+/// Resolves and validates a live handle, returning `(slot_idx, slot)` or a [HandleError].
+lookup_live_handle(reg: FfiHandleRegistry, handle_id: int) -> (int, FfiHandleSlot) | HandleError {
+  match decode_handle_id(handle_id) {
+    #none -> #unknownHandle(handle_id),
+    (gen, idx) -> if idx < 0 || idx >= reg.slots.len { #unknownHandle(handle_id) } else {
+      slot = reg.slots[idx]
+        else #outOfBounds -> FfiHandleSlot(
+          generation: 0,
+          state: #released,
+          worker_id: 0,
+          child_ptr: 0,
+          must_consume: false,
+          has_finalizer: false,
+        );
+      if slot.generation != gen {
+        match slot.state {
+          #evicted -> #workerEvicted(handle_id),
+          #consumed -> #alreadyConsumed(handle_id),
+          _ -> #unknownHandle(handle_id),
+        }
+      } else {
+        match slot.state {
+          #live -> (idx, slot),
+          #consumed -> #alreadyConsumed(handle_id),
+          #evicted -> #workerEvicted(handle_id),
+          #released -> #unknownHandle(handle_id),
+        }
+      }
+    },
+  }
+}
+
+/// Consumes a live handle in `O(1)`, recycling its slot with bumped generation.
+consume_ffi_handle(reg: FfiHandleRegistry, handle_id: int) -> (FfiHandleRegistry, int) | HandleError {
+  match lookup_live_handle(reg, handle_id) {
+    (idx, slot) -> {
+      next_gen = if slot.generation >= HANDLE_U32_MASK { 1 } else { slot.generation + 1 };
+      dead = FfiHandleSlot(
+        generation: next_gen,
+        state: #consumed,
+        worker_id: 0,
+        child_ptr: 0,
+        must_consume: false,
+        has_finalizer: false,
+      );
+      slots1 = reg.slots.set(idx, dead) else #outOfBounds -> reg.slots;
+      mc1 = reg.must_consume_live - if slot.must_consume { 1 } else { 0 };
+      reg1 = FfiHandleRegistry(
+        slots: slots1,
+        free_slots: reg.free_slots.push(idx),
+        live_count: reg.live_count - 1,
+        must_consume_live: mc1,
+      );
+      (reg1, slot.child_ptr)
+    },
+    err -> err,
+  }
+}
+
+/// Evicts every live handle belonging to crashed `worker_id`, returning `(reg1, evicted_count)`.
+evict_dead_worker(reg: FfiHandleRegistry, worker_id: int) -> (FfiHandleRegistry, int) {
+  st = loop i {
+    initial .slots = reg.slots;
+    initial .free = reg.free_slots;
+    initial .live = reg.live_count;
+    initial .mc = reg.must_consume_live;
+    initial .evicted = 0;
+    while i < slots.len;
+    slot = slots[i]
+      else #outOfBounds -> FfiHandleSlot(
+        generation: 0,
+        state: #released,
+        worker_id: 0,
+        child_ptr: 0,
+        must_consume: false,
+        has_finalizer: false,
+      );
+    if slot.worker_id == worker_id && slot.state == #live {
+      next_gen = if slot.generation >= HANDLE_U32_MASK { 1 } else { slot.generation + 1 };
+      ev = FfiHandleSlot(
+        generation: next_gen,
+        state: #evicted,
+        worker_id: 0,
+        child_ptr: 0,
+        must_consume: false,
+        has_finalizer: false,
+      );
+      slots' = slots.set(i, ev) else #outOfBounds -> slots;
+      free' = free.push(i);
+      live' = live - 1;
+      mc' = mc - if slot.must_consume { 1 } else { 0 };
+      evicted' = evicted + 1;
+    }
+  };
+  reg1 = FfiHandleRegistry(
+    slots: st.slots,
+    free_slots: st.free,
+    live_count: st.live,
+    must_consume_live: st.mc,
+  );
+  (reg1, st.evicted)
+}
+
+/// Checks if `idx` already appears in `seen_indices`.
+contains_int(xs: [int], target: int) -> bool = loop i {
+  initial .found = false;
+  while !found && i < xs.len;
+  if (xs[i] else #outOfBounds -> -1) == target {
+    found' = true;
+  }
+}.found;
+
+/// Two-pass atomic isolated-parameter validator & translator: Pass 1 validates every isolated handle belongs
+/// to `worker_id`, is live, and is not consumed twice in the same call; Pass 2 commits consumptions only if
+/// all pass.
+validate_and_translate_isolated_params(
+  reg: FfiHandleRegistry,
+  worker_id: int,
+  raw_args: [int],
+  param_consumes: [bool],
+) -> (FfiHandleRegistry, [int]) | HandleError {
+  if raw_args.len != param_consumes.len { #arityMismatch } else {
+    // Pass 1: validate all handles & record translated child pointers without mutating `reg`.
+    p1 = loop i {
+      initial .translated: [int] = [];
+      initial .to_consume: [int] = [];
+      initial .err: HandleError | #none = #none;
+      while err == #none && i < raw_args.len;
+      arg = raw_args[i] else #outOfBounds -> 0;
+      cons = param_consumes[i] else #outOfBounds -> false;
+      if is_isolated_handle_tag(arg) || cons {
+        match lookup_live_handle(reg, arg) {
+          (slot_idx, slot) -> if slot.worker_id != worker_id {
+            err' = #workerMismatch((worker_id, slot.worker_id));
+          } else if cons && contains_int(to_consume, slot_idx) {
+            err' = #duplicateConsume(arg);
+          } else {
+            translated' = translated.push(slot.child_ptr);
+            to_consume' = if cons { to_consume.push(slot_idx) } else { to_consume };
+          },
+          e -> {
+            err' = e;
+          },
+        }
+      } else {
+        translated' = translated.push(arg);
+      }
+    };
+    match p1.err {
+      #none -> {
+        // Pass 2: commit all validated consumptions atomically.
+        reg_final = loop i {
+          initial .r = reg;
+          while i < raw_args.len;
+          cons = param_consumes[i] else #outOfBounds -> false;
+          if cons {
+            arg = raw_args[i] else #outOfBounds -> 0;
+            r' = match consume_ffi_handle(r, arg) { (r1, _) -> r1, _ -> r };
+          }
+        }.r;
+        (reg_final, p1.translated)
+      },
+      e -> e,
+    }
+  }
+}
+
+/// Tears down all remaining live handles, returning `(reg_empty, finalized_count, leaked_must_consume)`.
+teardown_ffi_handles(reg: FfiHandleRegistry) -> (FfiHandleRegistry, int, int) {
+  st = loop i {
+    initial .slots = reg.slots;
+    initial .free = reg.free_slots;
+    initial .finalized = 0;
+    initial .leaked_mc = 0;
+    while i < slots.len;
+    slot = slots[i]
+      else #outOfBounds -> FfiHandleSlot(
+        generation: 0,
+        state: #released,
+        worker_id: 0,
+        child_ptr: 0,
+        must_consume: false,
+        has_finalizer: false,
+      );
+    if slot.state == #live {
+      next_gen = if slot.generation >= HANDLE_U32_MASK { 1 } else { slot.generation + 1 };
+      rel = FfiHandleSlot(
+        generation: next_gen,
+        state: #released,
+        worker_id: 0,
+        child_ptr: 0,
+        must_consume: false,
+        has_finalizer: false,
+      );
+      slots' = slots.set(i, rel) else #outOfBounds -> slots;
+      free' = free.push(i);
+      finalized' = finalized + if slot.has_finalizer { 1 } else { 0 };
+      leaked_mc' = leaked_mc + if slot.must_consume { 1 } else { 0 };
+    }
+  };
+  reg1 = FfiHandleRegistry(slots: st.slots, free_slots: st.free, live_count: 0, must_consume_live: 0);
+  (reg1, st.finalized, st.leaked_mc)
+}

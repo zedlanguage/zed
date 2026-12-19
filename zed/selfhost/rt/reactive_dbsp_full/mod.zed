@@ -1,0 +1,10 @@
+/// Self-contained pure-Zed selfhost runtime mirror package for:
+/// - Z-Sets (`zset_core`, `zset_trace`, `zset_altneu`, `zset_float_forest`, `zset_float`)
+/// - DBSP Delay / Wave / Scoped / Scheduler (`dbsp_delay`, `dbsp_wave_stamp`, `dbsp_wave_frontier`,
+///   `dbsp_wave_scoped_cycles`, `dbsp_wave_scoped_summary`, `dbsp_wave_scoped`, `dbsp_sched`)
+/// - Reactive DAG (`reactive_dag_model`, `reactive_dag_ops`, `reactive_dag_memo`, `reactive_dag_engine`)
+/// - Memoization (`memo_hasher`, `memo_arena`, `memo_concurrent`)
+/// - Deterministic Replay (`replay_codec`, `replay_host`)
+
+/// Returns the total count of pure-Zed mirror modules in `rt.reactive_dbsp_full`.
+reactive_dbsp_full_module_count() -> int = 21;

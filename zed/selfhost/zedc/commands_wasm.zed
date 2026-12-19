@@ -1,0 +1,165 @@
+//! WebAssembly (`--target wasm`) build and WASI run helpers for `zedc`.
+//!
+//! Mirrors: crates/zedc/src/commands_wasm.rs 1-to-1 in pure `SyntaxMode::DotAssign` with `PortCaps = []`.
+
+import syntax.ast.dot_assign.{SyntaxMode};
+import zedc.cli_args.{BuildCliArgs};
+import zedc.commands.{CliExitCode, RunArgs, default_stack_limit};
+import zedc.inspect_commands.{render_target_blocker_str, validate_target_request};
+
+/// WebAssembly execution host target (`zed_codegen::wasm::WasmHost`).
+///
+/// ## Variants
+/// - [#standalone]: Freestanding WebAssembly module without WASI imports.
+/// - [#wasi]: WASI Preview 1 command host module.
+type WasmHost = #standalone | #wasi;
+
+/// Maps the `--standalone` boolean flag onto [WasmHost].
+///
+/// ## Params
+/// - [standalone]: `true` for standalone Wasm, `false` for WASI command host.
+///
+/// ## Returns
+/// Matching [WasmHost].
+wasm_host_for_flag(standalone: bool) -> WasmHost = if standalone then #standalone else #wasi;
+
+/// Resolves the surface [SyntaxMode] for CLI `--dot-assign` (`syntax_mode_flag`).
+///
+/// ## Params
+/// - [dot_assign]: Legacy compatibility flag (always resolves to `#dotAssign`).
+///
+/// ## Returns
+/// `#dotAssign`.
+wasm_syntax_mode_flag(dot_assign: bool) -> SyntaxMode {
+  _ = dot_assign;
+  #dotAssign
+}
+
+/// Maps a process exit status onto a non-zero 8-bit [CliExitCode] (`nonzero_exit_u8`).
+///
+/// ## Params
+/// - [code]: Raw process exit status.
+///
+/// ## Returns
+/// [CliExitCode] in `1..=255` (`1` if low byte is `0`).
+wasm_nonzero_exit_code(code: int) -> CliExitCode {
+  low = bitAnd(code, 255);
+  clamped: int[0..=255] = if low is int[1..=255] then low else 1;
+  CliExitCode(code: clamped)
+}
+
+/// Validates `--target wasm` request, required `-o <output>` path, and build flags (`build_wasm` guards).
+///
+/// ## Params
+/// - [b]: Parsed [BuildCliArgs].
+///
+/// ## Returns
+/// `#ok` when valid, or `#err(reason)` matching Rust `build_wasm` error text byte-for-byte.
+validate_build_wasm_cli(b: BuildCliArgs) -> #ok | #err(Utf8String) = match validate_target_request(
+  "wasm",
+  b.backend,
+) {
+  #err(blocker) -> #err(render_target_blocker_str(blocker, b.json)),
+  #ok(_) -> if b.output.byte_len == 0 { #err("missing required `-o <output>` path") } else {
+    no_tiers = match b.cpu_tiers { #none -> true, _ -> false };
+    no_rem = match b.remarks { #none -> true, _ -> false };
+    ok = !b.c_library
+      && no_tiers
+      && !b.debug
+      && !b.debug_info
+      && no_rem
+      && b.stack_limit == default_stack_limit()
+      && b.output_mode == #print;
+    if ok then #ok else #err("unsupported build option for --target wasm")
+  },
+};
+
+/// Validates WASI command-host options for `zedc run --target wasm` (`run_wasm` guard).
+///
+/// ## Params
+/// - [args]: Parsed [RunArgs].
+/// - [port_has_any]: `true` when any `RunPortArgs` override flag was supplied.
+///
+/// ## Returns
+/// `#ok` when supported, or `#err("unsupported run option for the WASI command host")`.
+validate_run_wasm_cli(args: RunArgs, port_has_any: bool) -> #ok | #err(Utf8String) {
+  no_rec = match args.replay_record { #none -> true, _ -> false };
+  no_rem = match args.remarks { #none -> true, _ -> false };
+  ok = !args.interp
+    && !args.diff_interp
+    && no_rec
+    && !port_has_any
+    && no_rem
+    && !args.debug_nan_origin
+    && args.enable_proof_opts
+    && args.stack_limit == default_stack_limit();
+  if ok then #ok else #err("unsupported run option for the WASI command host")
+}
+
+/// Pure `build_wasm` pipeline: validates CLI flags, invokes [compile_fn], and returns the output message and
+/// WebAssembly binary bytes.
+///
+/// Mirrors `build_wasm` 1-to-1.
+///
+/// ## Params
+/// - [b]: Parsed [BuildCliArgs].
+/// - [standalone]: `true` for `--standalone`, `false` for WASI.
+/// - [compile_fn]: Pure Wasm compiler callback `(file, verify_pins, mode, deny_warnings, host)`.
+///
+/// ## Returns
+/// `#ok(("built " ++ b.output, wasm_bytes))` or `#err(reason)`.
+build_wasm_pure(
+  b: BuildCliArgs,
+  standalone: bool,
+  compile_fn: (Utf8String, bool, SyntaxMode, bool, WasmHost) -> #ok([int]) | #err(Utf8String),
+) -> #ok((Utf8String, [int])) | #err(Utf8String) = match validate_build_wasm_cli(b) {
+  #err(msg) -> #err(msg),
+  #ok -> {
+    mode = wasm_syntax_mode_flag(b.dot_assign);
+    deny = b.deny_warnings || b.strict;
+    host = wasm_host_for_flag(standalone);
+    match compile_fn(b.file, b.verify_pins, mode, deny, host) {
+      #err(msg) -> #err(msg),
+      #ok(bytes) -> #ok(("built " ++ b.output, bytes)),
+    }
+  },
+};
+
+/// Outcome of pure WASI execution (`run_wasm_pure`).
+///
+/// ## Variants
+/// - [#ok]: Successful zero-exit WASI execution (empty stdout summary string).
+/// - [#exitCode]: Non-zero process exit status mapped via [wasm_nonzero_exit_code].
+/// - [#err]: Option validation, compilation, or runtime error message.
+type WasmRunOutcome = #ok(Utf8String) | #exitCode(CliExitCode) | #err(Utf8String);
+
+/// Pure `run_wasm` pipeline: validates WASI run flags, compiles Wasm via [compile_fn], and runs it via
+/// [exec_fn].
+///
+/// Mirrors `run_wasm` 1-to-1.
+///
+/// ## Params
+/// - [args]: Parsed [RunArgs].
+/// - [verify_pins]: Whether `--verify-pins` is active.
+/// - [port_has_any]: Whether any `RunPortArgs` flag is active.
+/// - [compile_fn]: Pure Wasm compiler callback `(file, verify_pins, mode, deny_warnings, host)`.
+/// - [exec_fn]: Pure WASI runner callback `(wasm_bytes, file, cli_args) -> #ok(exit_status) | #err(msg)`.
+///
+/// ## Returns
+/// [WasmRunOutcome].
+run_wasm_pure(
+  args: RunArgs,
+  verify_pins: bool,
+  port_has_any: bool,
+  compile_fn: (Utf8String, bool, SyntaxMode, bool, WasmHost) -> #ok([int]) | #err(Utf8String),
+  exec_fn: ([int], Utf8String, [Utf8String]) -> #ok(int) | #err(Utf8String),
+) -> WasmRunOutcome = match validate_run_wasm_cli(args, port_has_any) {
+  #err(msg) -> #err(msg),
+  #ok -> match compile_fn(args.file, verify_pins, args.syntax_mode, args.deny_warnings, #wasi) {
+    #err(msg) -> #err(msg),
+    #ok(bytes) -> match exec_fn(bytes, args.file, args.cli_args) {
+      #err(msg) -> #err(msg),
+      #ok(status) -> if status == 0 then #ok("") else #exitCode(wasm_nonzero_exit_code(status)),
+    },
+  },
+};

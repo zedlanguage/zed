@@ -1,0 +1,194 @@
+//! Pure-Zed unit tests for `runtime_desc.zed`, `runtime_audit.zed`, `runtime_dl.zed`, `runtime_iso.zed`,
+//! `runtime_state.zed`, and `mod.zed`.
+
+import rt.ffi_arena_rt.codec.{push_u16_le, push_u32_le, push_u64_le};
+import rt.ffi_arena_rt.runtime_desc.{
+  bytes_eq,
+  candidate_library_paths_with,
+  check_ffi_ret_refinement,
+  decode_ffi_desc,
+  is_valid_foreign_library_spec,
+  logical_library_token,
+};
+import rt.ffi_arena_rt.runtime_audit.{audit_elf64_no_user_ctors};
+import rt.ffi_arena_rt.runtime_dl.{
+  ExportInvokeArg,
+  export_invoke_status_code,
+  pack_c_call_registers,
+  validate_export_invoke_args,
+};
+import rt.ffi_arena_rt.runtime_iso.{
+  OPCODE_RELEASE,
+  decode_ipc_frame,
+  decode_release_payload,
+  encode_ipc_frame,
+  encode_release_payload,
+  map_isolate_failure_to_atom,
+  marshal_raw_to_word,
+};
+import rt.ffi_arena_rt.runtime_state.{
+  consume_ffi_handle,
+  evict_dead_worker,
+  ffi_handle_registry_new,
+  register_ffi_handle,
+  teardown_ffi_handles,
+  validate_and_translate_isolated_params,
+};
+
+/// Builds a valid `ZFFI` binary descriptor with optional return refinement.
+make_zffi_desc(with_rr: bool) -> [int] {
+  flags = if with_rr { 11 } else { 3 };
+  b0 = [90, 70, 70, 73, flags, 6, 1, 0];
+  b1 = push_u32_le(push_u32_le(push_u32_le(push_u32_le(b0, 100), 101), 102), 103);
+  // 1 param: prim=6 (i32), consumes=1
+  b2 = b1.push(6).push(1);
+  // library="c", symbol="abs", release=""
+  b3 = push_u16_le(b2, 1).push(99);
+  b4 = push_u16_le(b3, 3).push(97).push(98).push(115);
+  b5 = push_u16_le(b4, 0);
+  if with_rr {
+    // rflags = 1|2|4 (min=1, max=100, non_empty=true), fail_atom=200
+    push_u32_le(push_u64_le(push_u64_le(b5.push(7), 1), 100), 200)
+  } else { b5 }
+}
+
+@test
+test_runtime_desc_decode_refinement_and_paths() -> bool {
+  raw = make_zffi_desc(true);
+  desc_ok = match decode_ffi_desc(raw) {
+    #none -> false,
+    fd -> {
+      ok_val = match check_ffi_ret_refinement(fd, 50) { #none -> true, _ -> false };
+      bad_lo = match check_ffi_ret_refinement(fd, 0) { 200 -> true, _ -> false };
+      bad_hi = match check_ffi_ret_refinement(fd, 101) { 200 -> true, _ -> false };
+      sig_ok = match map_isolate_failure_to_atom(fd, #signal(11)) { (101, 11) -> true, _ -> false };
+      m_ok = match marshal_raw_to_word(fd, 50) { #ok(50) -> true, _ -> false };
+      m_fail = match marshal_raw_to_word(fd, 0) { #refinementFailed(200) -> true, _ -> false };
+      fd.isolated && fd.ret_must_consume && ok_val && bad_lo && bad_hi && sig_ok && m_ok && m_fail
+    },
+  };
+  // Candidate library paths & spec validation
+  c_paths = candidate_library_paths_with([99], #none);
+  c_ok = c_paths.len == 1
+    && bytes_eq(c_paths[0] else #outOfBounds -> [], [108, 105, 98, 99, 46, 115, 111, 46, 54]);
+  bad_spec = !is_valid_foreign_library_spec([46, 46, 47, 120]);
+  tok = logical_library_token([47, 117, 115, 114, 47, 108, 105, 98, 47, 102, 111, 111, 32, 98, 97, 114]);
+  tok_ok = bytes_eq(tok, [102, 111, 111, 95, 98, 97, 114]);
+  desc_ok && c_ok && bad_spec && tok_ok
+}
+
+@test
+test_runtime_audit_elf64_ctor_checks() -> bool {
+  // Minimal clean 64-byte ELF64 little-endian header (no sections, no phdrs).
+  clean = loop i {
+    initial .b: [int] = [];
+    while i < 64;
+    v = if i == 0 { 127 } else if i == 1 { 69 } else if i == 2 { 76 } else if i == 3 { 70 } else if i == 4 {
+      2
+    } else if i == 5 { 1 } else { 0 };
+    b' = b.push(v);
+  }.b;
+  // Add one SHT_PREINIT_ARRAY (type=16) section with size=8 at offset 64 -> must be rejected.
+  with_preinit = loop i {
+    initial .b = clean;
+    while i < 64;
+    b' = b.push(0);
+  }.b;
+  // e_shoff=64 at [40..48], e_shentsize=64 at [58..60], e_shnum=1 at [60..62]
+  p1 = with_preinit.set(40, 64) else #outOfBounds -> with_preinit;
+  p2 = p1.set(58, 64) else #outOfBounds -> p1;
+  p3 = p2.set(60, 1) else #outOfBounds -> p2;
+  // sh_type=16 at 64+4=68, sh_size=8 at 64+32=96
+  p4 = p3.set(68, 16) else #outOfBounds -> p3;
+  p5 = p4.set(96, 8) else #outOfBounds -> p4;
+  audit_elf64_no_user_ctors(clean)
+    && !audit_elf64_no_user_ctors(p5)
+    && !audit_elf64_no_user_ctors([127, 69, 76])
+}
+
+@test
+test_runtime_dl_and_iso_codecs() -> bool {
+  pack_ok = match pack_c_call_registers([6, 12, 8, 13], [1, 2, 3, 4]) {
+    #arityMismatch -> false,
+    #tooManyGprs -> false,
+    #tooManyFprs -> false,
+    pk -> pk.gpr_count == 2 && pk.fpr_count == 2,
+  };
+  pack_ovf = match pack_c_call_registers([12, 12, 12, 12, 12], [1, 2, 3, 4, 5]) {
+    #tooManyFprs -> true,
+    _ -> false,
+  };
+  exp_ok = match validate_export_invoke_args(
+    [ExportInvokeArg(kind: 0, a: 42, b: 0), ExportInvokeArg(kind: 1, a: 0, b: 2)],
+    [[104, 105]],
+  ) {
+    #ok -> true,
+    _ -> false,
+  };
+  exp_bad = match validate_export_invoke_args([ExportInvokeArg(kind: 1, a: 0, b: 2)], [[255, 255]]) {
+    #invalidUtf8(0) -> true,
+    _ -> false,
+  };
+  rel_bytes = encode_release_payload([108, 105, 98], [102, 114, 101, 101], 123456789);
+  frame = encode_ipc_frame(OPCODE_RELEASE, rel_bytes);
+  ipc_ok = match decode_ipc_frame(frame) {
+    (op, pay) -> match decode_release_payload(pay) {
+      #truncated -> false,
+      rp -> op == OPCODE_RELEASE && rp.child_ptr == 123456789 && bytes_eq(rp.library, [108, 105, 98]),
+    },
+    #truncated -> false,
+  };
+  pack_ok
+    && pack_ovf
+    && exp_ok
+    && exp_bad
+    && ipc_ok
+    && export_invoke_status_code(#ok) == 0
+    && export_invoke_status_code(#arenaError) == 2
+}
+
+@test
+test_runtime_state_atomic_consume_evict_teardown() -> bool {
+  r0 = ffi_handle_registry_new();
+  match register_ffi_handle(r0, 1, 111, true, true) {
+    (r1, h1) -> match register_ffi_handle(r1, 1, 222, true, false) {
+      (r2, h2) -> match register_ffi_handle(r2, 2, 333, true, true) {
+        (r3, h3) -> {
+          // Duplicate consume in same call must fail atomically without consuming h1.
+          dup_rej = match validate_and_translate_isolated_params(r3, 1, [h1, h1], [true, true]) {
+            #duplicateConsume(_) -> true,
+            _ -> false,
+          };
+          // Worker mismatch on arg 1 must not consume arg 0.
+          mis_rej = match validate_and_translate_isolated_params(r3, 1, [h1, h3], [true, true]) {
+            #workerMismatch((1, 2)) -> true,
+            _ -> false,
+          };
+          // Valid atomic consume of h1 + borrow of h2.
+          match validate_and_translate_isolated_params(r3, 1, [h1, h2], [true, false]) {
+            (r4, trans) -> {
+              // Consuming h1 again must fail with #alreadyConsumed.
+              dbl_cons = match consume_ffi_handle(r4, h1) { #alreadyConsumed(_) -> true, _ -> false };
+              // Evict dead worker 1 (should evict h2 only, leaving worker 2's h3 live).
+              (r5, evicted) = evict_dead_worker(r4, 1);
+              (r6, finalized, leaked_mc) = teardown_ffi_handles(r5);
+              dup_rej
+                && mis_rej
+                && dbl_cons
+                && (trans[0] else #outOfBounds -> 0) == 111
+                && (trans[1] else #outOfBounds -> 0) == 222
+                && evicted == 1
+                && finalized == 1
+                && leaked_mc == 1
+                && r6.live_count == 0
+            },
+            _ -> false,
+          }
+        },
+        _ -> false,
+      },
+      _ -> false,
+    },
+    _ -> false,
+  }
+}

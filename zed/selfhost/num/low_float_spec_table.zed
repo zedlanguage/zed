@@ -1,0 +1,437 @@
+//! Static 15-entry lookup table of [FullFloatFormatSpec] descriptors plus rational error-bound and ULP
+//! spacing helpers for all 15 modern CPU/GPU floating-point formats (`f128`..`f4e2m1` + `e8m0`).
+//!
+//! Mirrors `crates/zed-num/src/low_float/spec_table.rs` and the spec-dependent methods of `spec.rs`.
+
+import num.bfloat16.{CANON_BF16_NAN_BITS};
+import num.consts.{F64_EMIN, F64_EXP_BIAS, F64_EXP_MASK, F64_FRAC_BITS};
+import num.f128.{CANON_F128_NAN_BITS, F128_NEG_INF_BITS, F128_POS_INF_BITS};
+import num.float.{
+  CANON_F32_NAN_BITS,
+  CANON_F64_NAN_BITS,
+  F32_POS_INF_BITS,
+  F64_ABS_MASK,
+  F64_FRAC_MASK,
+  F64_POS_INF_BITS,
+  F64_SIGN_MASK,
+  f32_bits_to_f64,
+  f64_scale_pow2,
+  f64_to_bits,
+};
+import num.float16.{CANON_F16_NAN_BITS};
+import num.low_float.{FloatFormat};
+import num.low_float_spec.{
+  CANON_E8M0_NAN_BITS,
+  CANON_F8E4M3FNUZ_NAN_BITS,
+  CANON_F8E4M3FN_NAN_BITS,
+  CANON_F8E4M3_NAN_BITS,
+  CANON_F8E5M2FNUZ_NAN_BITS,
+  CANON_F8E5M2_NAN_BITS,
+  CANON_TF32_NAN_BITS,
+  FullFloatFormatSpec,
+  NanPolicy,
+  rat_inv_pow2,
+};
+import num.rat.{Rat};
+
+/// Named infinity and boundary bit-pattern table for formats with signed infinities.
+INF_BITS = {
+  #f64NegInf -> bitOr(F64_SIGN_MASK, F64_POS_INF_BITS),
+  #f32NegInf -> 4286578688,
+  #tf32PosInf -> 261120,
+  #tf32NegInf -> 523264,
+  #f16PosInf -> 31744,
+  #f16NegInf -> 64512,
+  #bf16PosInf -> 32640,
+  #bf16NegInf -> 65408,
+  #f8e4m3PosInf -> 120,
+  #f8e4m3NegInf -> 248,
+  #f8e5m2PosInf -> 124,
+  #f8e5m2NegInf -> 252,
+  #tf32MaxF32Bits -> 2139086848,
+  #bf16MaxF32Bits -> 2139029504,
+};
+
+/// Compact builder for standard IEEE-style formats with Inf, NaN, and signed zero.
+local mk_ieee(
+  fmt: FloatFormat,
+  name: Utf8String,
+  tot: int[0..],
+  stor: int[0..],
+  eb: int[0..],
+  mb: int[0..],
+  bias: int,
+  nan_b: int,
+  pinf: int,
+  ninf: int,
+  max_f: f64,
+) -> FullFloatFormatSpec {
+  emin = 1 - bias;
+  p: int[1..] = mb + 1;
+  eta = max(bias + mb, 0);
+  FullFloatFormatSpec(
+    format: fmt,
+    canonical_name: name,
+    total_bits: tot,
+    storage_bits: stor,
+    sign_bits: 1,
+    exp_bits: eb,
+    mant_bits: mb,
+    bias:,
+    emin:,
+    emax: bias,
+    precision: p,
+    has_inf: true,
+    has_nan: true,
+    has_signed_zero: true,
+    is_fnuz: false,
+    storage_only: false,
+    nan_policy: #ieeeExpAllOnes,
+    canon_nan_bits: nan_b,
+    pos_inf_bits: pinf,
+    neg_inf_bits: ninf,
+    unit_roundoff_neg_exp2: p,
+    subnormal_eta_neg_exp2: eta,
+    min_pos_subnormal_exp: emin - mb,
+    max_finite_f64: max_f,
+  )
+}
+
+/// Compact builder for non-Inf formats (`fn`, `fnuz`, `f6*`, `f4*`, `e8m0`).
+local mk_noinf(
+  fmt: FloatFormat,
+  name: Utf8String,
+  bits: int[0..],
+  sb: int[0..],
+  eb: int[0..],
+  mb: int[0..],
+  bias: int,
+  emin: int,
+  emax: int,
+  has_nan: bool,
+  sz: bool,
+  fnuz: bool,
+  stor_only: bool,
+  np: NanPolicy,
+  nan_b: int,
+  eta: int[0..],
+  min_sub: int,
+  max_f: f64,
+) -> FullFloatFormatSpec {
+  p: int[1..] = mb + 1;
+  FullFloatFormatSpec(
+    format: fmt,
+    canonical_name: name,
+    total_bits: bits,
+    storage_bits: bits,
+    sign_bits: sb,
+    exp_bits: eb,
+    mant_bits: mb,
+    bias:,
+    emin:,
+    emax:,
+    precision: p,
+    has_inf: false,
+    has_nan:,
+    has_signed_zero: sz,
+    is_fnuz: fnuz,
+    storage_only: stor_only,
+    nan_policy: np,
+    canon_nan_bits: nan_b,
+    pos_inf_bits: #none,
+    neg_inf_bits: #none,
+    unit_roundoff_neg_exp2: p,
+    subnormal_eta_neg_exp2: eta,
+    min_pos_subnormal_exp: min_sub,
+    max_finite_f64: max_f,
+  )
+}
+
+/// Spec rows for wide IEEE formats (`f128`, `f64`, `f32`, `tf32`).
+local spec_ieee_hi(fmt: #f128 | #f64 | #f32 | #tf32) -> FullFloatFormatSpec = match fmt {
+  #f128 -> mk_ieee(
+    #f128,
+    "f128",
+    128,
+    128,
+    15,
+    112,
+    16383,
+    CANON_F128_NAN_BITS,
+    F128_POS_INF_BITS,
+    F128_NEG_INF_BITS,
+    1.0 / 0.0,
+  ),
+  #f64 -> mk_ieee(
+    #f64,
+    "f64",
+    64,
+    64,
+    11,
+    52,
+    1023,
+    CANON_F64_NAN_BITS,
+    F64_POS_INF_BITS,
+    INF_BITS[#f64NegInf],
+    1.7976931348623157e308,
+  ),
+  #f32 -> mk_ieee(
+    #f32,
+    "f32",
+    32,
+    32,
+    8,
+    23,
+    127,
+    CANON_F32_NAN_BITS,
+    F32_POS_INF_BITS,
+    INF_BITS[#f32NegInf],
+    3.4028234663852886e38,
+  ),
+  #tf32 -> mk_ieee(
+    #tf32,
+    "tf32",
+    19,
+    32,
+    8,
+    10,
+    127,
+    CANON_TF32_NAN_BITS,
+    INF_BITS[#tf32PosInf],
+    INF_BITS[#tf32NegInf],
+    f32_bits_to_f64(INF_BITS[#tf32MaxF32Bits]),
+  ),
+};
+
+/// Spec rows for 16-bit and IEEE-style 8-bit formats (`f16`, `bf16`, `f8e4m3`, `f8e5m2`).
+local spec_ieee_lo(fmt: #f16 | #bf16 | #f8e4m3 | #f8e5m2) -> FullFloatFormatSpec = match fmt {
+  #f16 -> mk_ieee(
+    #f16,
+    "f16",
+    16,
+    16,
+    5,
+    10,
+    15,
+    CANON_F16_NAN_BITS,
+    INF_BITS[#f16PosInf],
+    INF_BITS[#f16NegInf],
+    65504.0,
+  ),
+  #bf16 -> mk_ieee(
+    #bf16,
+    "bf16",
+    16,
+    16,
+    8,
+    7,
+    127,
+    CANON_BF16_NAN_BITS,
+    INF_BITS[#bf16PosInf],
+    INF_BITS[#bf16NegInf],
+    f32_bits_to_f64(INF_BITS[#bf16MaxF32Bits]),
+  ),
+  #f8e4m3 -> mk_ieee(
+    #f8e4m3,
+    "f8e4m3",
+    8,
+    8,
+    4,
+    3,
+    7,
+    CANON_F8E4M3_NAN_BITS,
+    INF_BITS[#f8e4m3PosInf],
+    INF_BITS[#f8e4m3NegInf],
+    240.0,
+  ),
+  #f8e5m2 -> mk_ieee(
+    #f8e5m2,
+    "f8e5m2",
+    8,
+    8,
+    5,
+    2,
+    15,
+    CANON_F8E5M2_NAN_BITS,
+    INF_BITS[#f8e5m2PosInf],
+    INF_BITS[#f8e5m2NegInf],
+    57344.0,
+  ),
+};
+
+/// Spec rows for finite-only FP8 formats (`f8e4m3fn`, `f8e4m3fnuz`, `f8e5m2fnuz`).
+local spec_fp8_fn(fmt: #f8e4m3fn | #f8e4m3fnuz | #f8e5m2fnuz) -> FullFloatFormatSpec = match fmt {
+  #f8e4m3fn -> mk_noinf(
+    #f8e4m3fn,
+    "f8e4m3fn",
+    8,
+    1,
+    4,
+    3,
+    7,
+    -6,
+    8,
+    true,
+    true,
+    false,
+    false,
+    #allOnesPayload,
+    CANON_F8E4M3FN_NAN_BITS,
+    10,
+    -9,
+    448.0,
+  ),
+  #f8e4m3fnuz -> mk_noinf(
+    #f8e4m3fnuz,
+    "f8e4m3fnuz",
+    8,
+    1,
+    4,
+    3,
+    8,
+    -7,
+    7,
+    true,
+    false,
+    true,
+    false,
+    #negativeZero0x80,
+    CANON_F8E4M3FNUZ_NAN_BITS,
+    11,
+    -10,
+    240.0,
+  ),
+  #f8e5m2fnuz -> mk_noinf(
+    #f8e5m2fnuz,
+    "f8e5m2fnuz",
+    8,
+    1,
+    5,
+    2,
+    16,
+    -15,
+    15,
+    true,
+    false,
+    true,
+    false,
+    #negativeZero0x80,
+    CANON_F8E5M2FNUZ_NAN_BITS,
+    18,
+    -17,
+    57344.0,
+  ),
+};
+
+/// Spec rows for sub-byte OCP-MX formats (`f6e2m3`, `f6e3m2`, `f4e2m1`, `e8m0`).
+local spec_subbyte_mx(fmt: #f6e2m3 | #f6e3m2 | #f4e2m1 | #e8m0) -> FullFloatFormatSpec = match fmt {
+  #f6e2m3 -> mk_noinf(#f6e2m3, "f6e2m3", 6, 1, 2, 3, 1, 0, 2, false, true, false, true, #none, 0, 4, -3, 7.5),
+  #f6e3m2 -> mk_noinf(
+    #f6e3m2,
+    "f6e3m2",
+    6,
+    1,
+    3,
+    2,
+    3,
+    -2,
+    4,
+    false,
+    true,
+    false,
+    true,
+    #none,
+    0,
+    5,
+    -4,
+    28.0,
+  ),
+  #f4e2m1 -> mk_noinf(#f4e2m1, "f4e2m1", 4, 1, 2, 1, 1, 0, 2, false, true, false, true, #none, 0, 2, -1, 6.0),
+  #e8m0 -> mk_noinf(
+    #e8m0,
+    "e8m0",
+    8,
+    0,
+    8,
+    0,
+    127,
+    -127,
+    127,
+    true,
+    false,
+    false,
+    true,
+    #scaleAllOnes0xFF,
+    CANON_E8M0_NAN_BITS,
+    128,
+    -127,
+    1.7014118346046923e38,
+  ),
+};
+
+/// Returns the authoritative 24-field [FullFloatFormatSpec] for [fmt] (`O(1)` dispatch).
+full_format_spec(fmt: FloatFormat) -> FullFloatFormatSpec = match fmt {
+  #f128 -> spec_ieee_hi(#f128),
+  #f64 -> spec_ieee_hi(#f64),
+  #f32 -> spec_ieee_hi(#f32),
+  #tf32 -> spec_ieee_hi(#tf32),
+  #f16 -> spec_ieee_lo(#f16),
+  #bf16 -> spec_ieee_lo(#bf16),
+  #f8e4m3 -> spec_ieee_lo(#f8e4m3),
+  #f8e5m2 -> spec_ieee_lo(#f8e5m2),
+  #f8e4m3fn -> spec_fp8_fn(#f8e4m3fn),
+  #f8e4m3fnuz -> spec_fp8_fn(#f8e4m3fnuz),
+  #f8e5m2fnuz -> spec_fp8_fn(#f8e5m2fnuz),
+  #f6e2m3 -> spec_subbyte_mx(#f6e2m3),
+  #f6e3m2 -> spec_subbyte_mx(#f6e3m2),
+  #f4e2m1 -> spec_subbyte_mx(#f4e2m1),
+  #e8m0 -> spec_subbyte_mx(#e8m0),
+};
+
+/// Returns the canonical Zed surface type name for [fmt].
+float_format_canonical_name(fmt: FloatFormat) -> Utf8String = full_format_spec(fmt).canonical_name;
+
+/// Exact rational unit roundoff `u = 2^-p` for `FPTaylor` error-bound proofs.
+float_format_unit_roundoff_rat(fmt: FloatFormat) -> Rat = rat_inv_pow2(
+  full_format_spec(fmt).unit_roundoff_neg_exp2,
+);
+
+/// Exact rational machine epsilon `eps = 2^-(p-1) = 2*u`.
+float_format_machine_epsilon_rat(fmt: FloatFormat) -> Rat = rat_inv_pow2(full_format_spec(fmt).mant_bits);
+
+/// Exact rational subnormal underflow half-ULP floor `eta`.
+float_format_abs_floor_rat(fmt: FloatFormat) -> Rat = rat_inv_pow2(
+  full_format_spec(fmt).subnormal_eta_neg_exp2,
+);
+
+/// Counts significant bits of non-negative integer [x].
+local bit_len_u(x: int) -> int[0..] = loop {
+  initial cur = x;
+  initial .len: int[0..] = 0;
+  while cur > 0;
+  cur' = shr(cur, 1);
+  len' = len + 1;
+}.len;
+
+/// Returns the exact unbiased binary exponent `e` of `ulp(value)` (`ulp = 2^e`), or `#none` for non-finite.
+float_format_ulp_exp_at(fmt: FloatFormat, value: f64) -> int | #none {
+  bits = f64_to_bits(value);
+  abs_bits = bitAnd(bits, F64_ABS_MASK);
+  if abs_bits >= F64_POS_INF_BITS { #none } else {
+    s = full_format_spec(fmt);
+    exact_exp = if abs_bits == 0 { s.emin } else {
+      exp_raw = bitAnd(shr(abs_bits, F64_FRAC_BITS), F64_EXP_MASK);
+      if exp_raw != 0 { exp_raw - F64_EXP_BIAS } else {
+        frac = bitAnd(abs_bits, F64_FRAC_MASK);
+        F64_EMIN - (53 - bit_len_u(frac))
+      }
+    };
+    if fmt == #e8m0 { max(s.emin, min(s.emax, exact_exp)) } else { max(exact_exp, s.emin) - s.mant_bits }
+  }
+}
+
+/// Returns the ULP spacing at [value] as `f64`, or `#none` for non-finite inputs.
+float_format_ulp_at(fmt: FloatFormat, value: f64) -> f64 | #none = match float_format_ulp_exp_at(fmt, value) {
+  #none -> #none,
+  e -> f64_scale_pow2(1.0, e),
+};

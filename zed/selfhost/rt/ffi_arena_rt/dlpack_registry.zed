@@ -1,0 +1,433 @@
+//! Pure-Zed selfhost runtime mirror of `crates/zed-rt/src/ffi_arena/dlpack_registry.rs`.
+//!
+//! `O(1)` generational slab registry for `held(by:)` refcount-pinned `DLPack` v1.0 capsules with zero-leak
+//! cascading release and double-delete rejection.
+
+import rt.ffi_arena_rt.arena_dag.{
+  ArenaHeap,
+  arena_heap_alloc,
+  arena_heap_get,
+  arena_heap_retain,
+  arena_heap_release,
+};
+import rt.ffi_arena_rt.dlpack.{
+  DLPACK_MAJOR_VERSION,
+  DLPACK_FLAG_READ_ONLY,
+  DLPACK_FLAG_IS_COPIED,
+  DLDataType,
+  DLDevice,
+  DLManagedTensorVersioned,
+  DLTensorDescriptor,
+  DlPackError,
+  DlPackImportMode,
+  compute_checked_tensor_span,
+  dlpack_v1_0,
+};
+import rt.ffi_arena_rt.holder_map.{
+  HolderEntry,
+  HolderMap,
+  holder_map_new,
+  holder_map_get,
+  holder_map_insert,
+  holder_map_remove,
+};
+
+NO_SLOT: int = 4294967295;
+
+U32_MASK: int = 4294967295;
+
+MAX_CAPSULE_SLOTS: int = 4294967294;
+
+struct CapsuleSlot {
+  generation: int,
+  live: bool,
+  heap_id: int,
+  backing_handle: int,
+  holder_id: int,
+  flags: int,
+  required_bytes: int,
+  prev_holder_slot: int,
+  next_holder_slot: int,
+}
+
+struct HeldTensorRegistry {
+  slots: [CapsuleSlot],
+  free_slots: [int],
+  holder_heads: HolderMap,
+  live_count: int,
+}
+
+/// Creates an empty [HeldTensorRegistry].
+held_tensor_registry_new() -> HeldTensorRegistry = HeldTensorRegistry(
+  slots: [],
+  free_slots: [],
+  holder_heads: holder_map_new(),
+  live_count: 0,
+);
+
+/// Returns the number of live `held(by:)` capsules currently pinned.
+held_tensor_live_count(reg: HeldTensorRegistry) -> int = reg.live_count;
+
+/// Encodes `(generation, slot_idx)` into a non-zero 64-bit generational capsule ID.
+encode_capsule_id(generation: int, slot_idx: int) -> int = bitOr(shl(generation, 32), slot_idx + 1);
+
+/// Decodes a 64-bit generational capsule ID into `(generation, slot_idx)`, or `#none`.
+decode_capsule_id(capsule_id: int) -> (int, int) | #none {
+  low = bitAnd(capsule_id, U32_MASK);
+  if low == 0 { #none } else { (shr(capsule_id, 32), low - 1) }
+}
+
+/// Allocates or reuses a slot index from `reg`, returning `(reg1, slot_idx, gen)`.
+alloc_capsule_slot(reg: HeldTensorRegistry) -> (HeldTensorRegistry, int, int) | DlPackError {
+  if reg.free_slots.len > 0 {
+    empty_fs: [int] = [];
+    (fs1, idx) = reg.free_slots.pop() else #empty -> (empty_fs, 0);
+    old = reg.slots[idx]
+      else #outOfBounds -> CapsuleSlot(
+        generation: 1,
+        live: false,
+        heap_id: 0,
+        backing_handle: -1,
+        holder_id: 0,
+        flags: 0,
+        required_bytes: 0,
+        prev_holder_slot: NO_SLOT,
+        next_holder_slot: NO_SLOT,
+      );
+    reg1 = HeldTensorRegistry(
+      slots: reg.slots,
+      free_slots: fs1,
+      holder_heads: reg.holder_heads,
+      live_count: reg.live_count,
+    );
+    (reg1, idx, old.generation)
+  } else if reg.slots.len >= MAX_CAPSULE_SLOTS { #capsuleTableFull } else {
+    idx = reg.slots.len;
+    blank = CapsuleSlot(
+      generation: 1,
+      live: false,
+      heap_id: 0,
+      backing_handle: -1,
+      holder_id: 0,
+      flags: 0,
+      required_bytes: 0,
+      prev_holder_slot: NO_SLOT,
+      next_holder_slot: NO_SLOT,
+    );
+    reg1 = HeldTensorRegistry(
+      slots: reg.slots.push(blank),
+      free_slots: reg.free_slots,
+      holder_heads: reg.holder_heads,
+      live_count: reg.live_count,
+    );
+    (reg1, idx, 1)
+  }
+}
+
+/// Exports a read-only `DLPack` v1.0 tensor capsule pinned to `holder_id` in `O(1)`.
+export_tensor_readonly(
+  reg: HeldTensorRegistry,
+  heap: ArenaHeap,
+  backing_handle: int,
+  holder_id: int,
+  device: DLDevice,
+  dtype: DLDataType,
+  shape: [int],
+  strides: [int] | #none,
+  byte_offset: int,
+) -> (HeldTensorRegistry, ArenaHeap, DLManagedTensorVersioned) | DlPackError {
+  match arena_heap_get(heap, backing_handle) {
+    #bytes(buf) -> match compute_checked_tensor_span(dtype, shape, strides, byte_offset) {
+      (resolved_strides, required_bytes) -> if buf.len < required_bytes {
+        #bufferTooSmall((required_bytes, buf.len))
+      } else {
+        match alloc_capsule_slot(reg) {
+          (reg1, slot_idx, generation) -> {
+            heap1 = arena_heap_retain(heap, backing_handle);
+            (hm1, prev_head) = match holder_map_get(reg1.holder_heads, holder_id) {
+              #none -> (
+                holder_map_insert(reg1.holder_heads, holder_id, HolderEntry(head: slot_idx, count: 1)),
+                NO_SLOT,
+              ),
+              ent -> (
+                holder_map_insert(
+                  reg1.holder_heads,
+                  holder_id,
+                  HolderEntry(head: slot_idx, count: ent.count + 1),
+                ),
+                ent.head,
+              ),
+            };
+            slots1: [CapsuleSlot] = if prev_head != NO_SLOT {
+              old_h = reg1.slots[prev_head]
+                else #outOfBounds -> CapsuleSlot(
+                  generation: 1,
+                  live: false,
+                  heap_id: 0,
+                  backing_handle: -1,
+                  holder_id: 0,
+                  flags: 0,
+                  required_bytes: 0,
+                  prev_holder_slot: NO_SLOT,
+                  next_holder_slot: NO_SLOT,
+                );
+              upd_h = CapsuleSlot(
+                generation: old_h.generation,
+                live: old_h.live,
+                heap_id: old_h.heap_id,
+                backing_handle: old_h.backing_handle,
+                holder_id: old_h.holder_id,
+                flags: old_h.flags,
+                required_bytes: old_h.required_bytes,
+                prev_holder_slot: slot_idx,
+                next_holder_slot: old_h.next_holder_slot,
+              );
+              reg1.slots.set(prev_head, upd_h) else #outOfBounds -> reg1.slots
+            } else { reg1.slots };
+            new_slot = CapsuleSlot(
+              generation:,
+              live: true,
+              heap_id: heap1.heap_id,
+              backing_handle:,
+              holder_id:,
+              flags: DLPACK_FLAG_READ_ONLY,
+              required_bytes:,
+              prev_holder_slot: NO_SLOT,
+              next_holder_slot: prev_head,
+            );
+            slots2 = slots1.set(slot_idx, new_slot) else #outOfBounds -> slots1;
+            reg2 = HeldTensorRegistry(
+              slots: slots2,
+              free_slots: reg1.free_slots,
+              holder_heads: hm1,
+              live_count: reg1.live_count + 1,
+            );
+            cap_id = encode_capsule_id(generation, slot_idx);
+            tensor = DLTensorDescriptor(
+              byte_offset:,
+              device:,
+              ndim: shape.len,
+              dtype:,
+              shape:,
+              strides: resolved_strides,
+              required_bytes:,
+            );
+            cap = DLManagedTensorVersioned(
+              version: dlpack_v1_0(),
+              capsule_id: cap_id,
+              holder_id:,
+              flags: DLPACK_FLAG_READ_ONLY,
+              tensor:,
+            );
+            (reg2, heap1, cap)
+          },
+          err -> err,
+        }
+      },
+      err -> err,
+    },
+    _ -> #unsupportedBackingTag("non-BytesSlice"),
+  }
+}
+
+/// Unlinks `slot_idx` from its `holder_id` intrusive doubly-linked list and recycles the slot.
+unlink_and_free_slot(reg: HeldTensorRegistry, slot_idx: int, slot: CapsuleSlot) -> HeldTensorRegistry {
+  prev = slot.prev_holder_slot;
+  next = slot.next_holder_slot;
+  slots1: [CapsuleSlot] = if prev != NO_SLOT {
+    ps = reg.slots[prev] else #outOfBounds -> slot;
+    ps1 = CapsuleSlot(
+      generation: ps.generation,
+      live: ps.live,
+      heap_id: ps.heap_id,
+      backing_handle: ps.backing_handle,
+      holder_id: ps.holder_id,
+      flags: ps.flags,
+      required_bytes: ps.required_bytes,
+      prev_holder_slot: ps.prev_holder_slot,
+      next_holder_slot: next,
+    );
+    reg.slots.set(prev, ps1) else #outOfBounds -> reg.slots
+  } else { reg.slots };
+  slots2: [CapsuleSlot] = if next != NO_SLOT {
+    ns = slots1[next] else #outOfBounds -> slot;
+    ns1 = CapsuleSlot(
+      generation: ns.generation,
+      live: ns.live,
+      heap_id: ns.heap_id,
+      backing_handle: ns.backing_handle,
+      holder_id: ns.holder_id,
+      flags: ns.flags,
+      required_bytes: ns.required_bytes,
+      prev_holder_slot: prev,
+      next_holder_slot: ns.next_holder_slot,
+    );
+    slots1.set(next, ns1) else #outOfBounds -> slots1
+  } else { slots1 };
+  hm1 = match holder_map_get(reg.holder_heads, slot.holder_id) {
+    #none -> reg.holder_heads,
+    ent -> if ent.count <= 1 || prev == NO_SLOT && next == NO_SLOT {
+      match holder_map_remove(reg.holder_heads, slot.holder_id) {
+        (hm_del, #none) -> hm_del,
+        (hm_del, _) -> hm_del,
+      }
+    } else {
+      new_head = if prev == NO_SLOT { next } else { ent.head };
+      holder_map_insert(reg.holder_heads, slot.holder_id, HolderEntry(head: new_head, count: ent.count - 1))
+    },
+  };
+  next_gen = if slot.generation >= 4294967295 { 1 } else { slot.generation + 1 };
+  dead_slot = CapsuleSlot(
+    generation: next_gen,
+    live: false,
+    heap_id: 0,
+    backing_handle: -1,
+    holder_id: 0,
+    flags: 0,
+    required_bytes: 0,
+    prev_holder_slot: NO_SLOT,
+    next_holder_slot: NO_SLOT,
+  );
+  slots3 = slots2.set(slot_idx, dead_slot) else #outOfBounds -> slots2;
+  HeldTensorRegistry(
+    slots: slots3,
+    free_slots: reg.free_slots.push(slot_idx),
+    holder_heads: hm1,
+    live_count: reg.live_count - 1,
+  )
+}
+
+/// Releases a single `DLPack` capsule in `O(1)`, rejecting unknown IDs, double-deletes, and cross-heap
+/// releases.
+release_capsule(reg: HeldTensorRegistry, heap: ArenaHeap, capsule_id: int) -> (HeldTensorRegistry, ArenaHeap)
+  | DlPackError {
+  match decode_capsule_id(capsule_id) {
+    #none -> #unknownCapsule(capsule_id),
+    (gen, slot_idx) -> if slot_idx < 0 || slot_idx >= reg.slots.len { #unknownCapsule(capsule_id) } else {
+      slot = reg.slots[slot_idx]
+        else #outOfBounds -> CapsuleSlot(
+          generation: 0,
+          live: false,
+          heap_id: 0,
+          backing_handle: -1,
+          holder_id: 0,
+          flags: 0,
+          required_bytes: 0,
+          prev_holder_slot: NO_SLOT,
+          next_holder_slot: NO_SLOT,
+        );
+      if !slot.live { #doubleDelete(capsule_id) } else if slot.generation != gen {
+        #unknownCapsule(capsule_id)
+      } else if slot.heap_id != heap.heap_id { #heapMismatch(capsule_id) } else {
+        heap1 = arena_heap_release(heap, slot.backing_handle);
+        reg1 = unlink_and_free_slot(reg, slot_idx, slot);
+        (reg1, heap1)
+      }
+    },
+  }
+}
+
+/// Releases every live capsule pinned to `holder_id` in `O(k)` time.
+release_holder(reg: HeldTensorRegistry, heap: ArenaHeap, holder_id: int) -> (
+  HeldTensorRegistry,
+  ArenaHeap,
+  int,
+)
+  | DlPackError {
+  st = loop {
+    initial .r = reg;
+    initial .h = heap;
+    initial .released = 0;
+    initial .err: DlPackError | #none = #none;
+    initial .done = false;
+    while err == #none && !done;
+    head = match holder_map_get(r.holder_heads, holder_id) { #none -> NO_SLOT, ent -> ent.head };
+    if head == NO_SLOT {
+      done' = true;
+    } else {
+      slot = r.slots[head]
+        else #outOfBounds -> CapsuleSlot(
+          generation: 0,
+          live: false,
+          heap_id: 0,
+          backing_handle: -1,
+          holder_id: 0,
+          flags: 0,
+          required_bytes: 0,
+          prev_holder_slot: NO_SLOT,
+          next_holder_slot: NO_SLOT,
+        );
+      if slot.heap_id != h.heap_id {
+        err' = #heapMismatch(encode_capsule_id(slot.generation, head));
+      } else {
+        h' = arena_heap_release(h, slot.backing_handle);
+        r' = unlink_and_free_slot(r, head, slot);
+        released' = released + 1;
+      }
+    }
+  };
+  match st.err { #none -> (st.r, st.h, st.released), e -> e }
+}
+
+/// Rejects mutable view requests over read-only/shared capsules (fail-closed `O(1)`).
+request_mutable_view(reg: HeldTensorRegistry, capsule_id: int) -> DlPackError {
+  match decode_capsule_id(capsule_id) {
+    #none -> #unknownCapsule(capsule_id),
+    (gen, slot_idx) -> if slot_idx < 0 || slot_idx >= reg.slots.len { #unknownCapsule(capsule_id) } else {
+      slot = reg.slots[slot_idx]
+        else #outOfBounds -> CapsuleSlot(
+          generation: 0,
+          live: false,
+          heap_id: 0,
+          backing_handle: -1,
+          holder_id: 0,
+          flags: 0,
+          required_bytes: 0,
+          prev_holder_slot: NO_SLOT,
+          next_holder_slot: NO_SLOT,
+        );
+      if !slot.live { #doubleDelete(capsule_id) } else if slot.generation != gen {
+        #unknownCapsule(capsule_id)
+      } else { #mutableAliasRejected(capsule_id) }
+    },
+  }
+}
+
+/// Validates and imports a foreign `DLPack` v1.0 tensor into a fresh immutable Zed `#bytes` backing buffer on
+/// `heap`.
+import_tensor(heap: ArenaHeap, capsule: DLManagedTensorVersioned, raw_bytes: [int]) -> (
+  ArenaHeap,
+  int,
+  DlPackImportMode,
+)
+  | DlPackError {
+  if capsule.version.major != DLPACK_MAJOR_VERSION {
+    #unsupportedVersion((capsule.version.major, capsule.version.minor))
+  } else if capsule.tensor.ndim != capsule.tensor.shape.len {
+    #invalidGeometry("tensor ndim does not match shape length")
+  } else {
+    match compute_checked_tensor_span(
+      capsule.tensor.dtype,
+      capsule.tensor.shape,
+      capsule.tensor.strides,
+      capsule.tensor.byte_offset,
+    ) {
+      (_, required) -> if required != capsule.tensor.required_bytes {
+        #invalidGeometry("tensor required_bytes mismatch")
+      } else if raw_bytes.len < required { #bufferTooSmall((required, raw_bytes.len)) } else {
+        copied = loop i {
+          initial .buf: [int] = [];
+          while i < required;
+          buf' = buf.push(raw_bytes[i] else #outOfBounds -> 0);
+        }.buf;
+        _al_h = arena_heap_alloc(heap, #bytes(copied));
+        heap1 = _al_h.heap;
+        h = _al_h.id;
+        mode: DlPackImportMode = if bitAnd(capsule.flags, DLPACK_FLAG_READ_ONLY) != 0
+          && bitAnd(capsule.flags, DLPACK_FLAG_IS_COPIED) == 0 { #copiedImmutable } else { #copiedImmutable };
+        (heap1, h, mode)
+      },
+      err -> err,
+    }
+  }
+}

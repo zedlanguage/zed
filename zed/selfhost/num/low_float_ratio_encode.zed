@@ -1,0 +1,183 @@
+//! Single-step exact RNE encoding of exact ratios (`Int` / `Rat`) directly into any [FloatFormat] up to 64
+//! bits (avoiding intermediate `f64` double rounding) and full-spectrum signed `max_finite_bits_u128`
+//! saturation helpers.
+//!
+//! Mirrors `crates/zed-num/src/low_float/ratio_encode.rs`.
+
+import num.consts.{F32_EMAX, F32_EXP_BIAS, I64_SIGN_SHIFT};
+import num.error.{Ord, ord_is_lt};
+import num.f128.{F128_FRAC_MASK, F128_SIGN_BIT};
+import num.float.{F32_SIGN_MASK, F64_SIGN_MASK};
+import num.int.{Int, int_add, int_bit_len, int_cmp, int_from_zed, int_is_zero, int_mul, int_sub, int_to_zed};
+import num.int.ops.{int_shl, int_shr_mag};
+import num.low_float.{FloatFormat, OverflowMode};
+import num.low_float_ocp_mx.{format_sign_bit, max_finite_fields};
+import num.low_float_spec.{CANON_E8M0_NAN_BITS, overflow_is_saturate};
+import num.low_float_spec_table.{full_format_spec};
+
+/// Named wide-format bit masks and `e8m0` bounds for exact ratio encoding.
+RATIO_ENCODE_BITS = {
+  #f16Sign -> 32768,
+  #f64MaxExp -> 2046,
+  #f64MaxMant -> shl(1, 52) - 1,
+  #f32MaxExp -> 254,
+  #f32MaxMant -> shl(1, 23) - 1,
+  #f16MaxExp -> 30,
+  #f16MaxMant -> 1023,
+  #bf16MaxExp -> 254,
+  #bf16MaxMant -> 127,
+  #f128MaxExp -> 32766,
+  #e8m0Max -> 254,
+};
+
+/// Returns the sign bit mask (up to 128 bits) for any [FloatFormat] (`0` for `#e8m0`).
+format_sign_bit_u128(fmt: FloatFormat) -> int = match fmt {
+  #f128 -> F128_SIGN_BIT,
+  #f64 -> F64_SIGN_MASK,
+  #f32 -> F32_SIGN_MASK,
+  #f16 -> RATIO_ENCODE_BITS[#f16Sign],
+  #bf16 -> RATIO_ENCODE_BITS[#f16Sign],
+  _ -> format_sign_bit(fmt),
+};
+
+/// Returns `(max_biased_exp, max_mant_at_max_exp)` for any format up to 64 bits.
+max_finite_fields_u64(fmt: FloatFormat) -> (int, int) = match fmt {
+  #f64 -> (RATIO_ENCODE_BITS[#f64MaxExp], RATIO_ENCODE_BITS[#f64MaxMant]),
+  #f32 -> (RATIO_ENCODE_BITS[#f32MaxExp], RATIO_ENCODE_BITS[#f32MaxMant]),
+  #f16 -> (RATIO_ENCODE_BITS[#f16MaxExp], RATIO_ENCODE_BITS[#f16MaxMant]),
+  #bf16 -> (RATIO_ENCODE_BITS[#bf16MaxExp], RATIO_ENCODE_BITS[#bf16MaxMant]),
+  _ -> max_finite_fields(fmt),
+};
+
+/// Returns the signed maximum finite canonical bit pattern (`+max` or `-max`) for any [FloatFormat]
+/// (including `f128`..`f4e2m1` and `e8m0`).
+max_finite_bits_u128(fmt: FloatFormat, neg: bool) -> int {
+  sign = if neg then format_sign_bit_u128(fmt) else 0;
+  match fmt {
+    #f128 -> bitOr(sign, bitOr(shl(RATIO_ENCODE_BITS[#f128MaxExp], 112), F128_FRAC_MASK)),
+    #e8m0 -> RATIO_ENCODE_BITS[#e8m0Max],
+    _ -> {
+      (max_e, max_m) = max_finite_fields_u64(fmt);
+      m_bits = full_format_spec(fmt).mant_bits;
+      bitOr(sign, bitOr(shl(max_e, m_bits), max_m))
+    },
+  }
+}
+
+/// Encodes infinity or finite overflow for any [FloatFormat] up to 128 bits.
+local encode_inf_overflow_u128(fmt: FloatFormat, neg: bool, overflow: OverflowMode) -> int {
+  spec = full_format_spec(fmt);
+  if overflow_is_saturate(overflow) || !spec.has_inf && !spec.has_nan {
+    max_finite_bits_u128(fmt, neg)
+  } else if spec.has_inf {
+    if neg { match spec.neg_inf_bits { #none -> 0, v -> v } } else {
+      match spec.pos_inf_bits { #none -> 0, v -> v }
+    }
+  } else { spec.canon_nan_bits }
+}
+
+/// Returns `e8m0` overflow encoding for [overflow].
+local encode_e8m0_overflow(overflow: OverflowMode) -> int = if overflow_is_saturate(overflow) {
+  RATIO_ENCODE_BITS[#e8m0Max]
+} else { CANON_E8M0_NAN_BITS };
+
+/// Compares positive [num] against `den * 2^e` exactly using bit shifts.
+local ratio_cmp_shifted(num: Int, den: Int, e: int) -> Ord = if e >= 0 then int_cmp(
+  num,
+  int_shl(den, e),
+) else int_cmp(int_shl(num, -e), den);
+
+/// Computes exact `(q, rem, denom)` for `num / (den * 2^shift)` with `0 <= q < 2^54`.
+local ratio_div_rem_shifted(num: Int, den: Int, shift: int) -> { q: int, rem: Int, denom: Int } {
+  pair = if shift >= 0 {
+    .n = num;
+    .d = int_shl(den, shift);
+  } else {
+    .n = int_shl(num, -shift);
+    .d = den;
+  };
+  s = max(int_bit_len(pair.d) - I64_SIGN_SHIFT, 0);
+  d_hi = max(int_to_zed(int_shr_mag(pair.d, s)), 1);
+  n_hi = int_to_zed(int_shr_mag(pair.n, s));
+  q0 = n_hi div d_hi;
+  prod0 = int_mul(pair.d, int_from_zed(q0));
+  fixed = if ord_is_lt(int_cmp(pair.n, prod0)) {
+    .q = q0 - 1;
+    .prod = int_sub(prod0, pair.d);
+  } else {
+    .q = q0;
+    .prod = prod0;
+  };
+  .q = fixed.q;
+  .rem = int_sub(pair.n, fixed.prod);
+  .denom = pair.d;
+}
+
+/// Exact single-step RNE encoding of `(-1)^neg * (num / den)` to OCP MX `e8m0` bits.
+local encode_ratio_to_e8m0(num: Int, den: Int, neg: bool, overflow: OverflowMode) -> int {
+  if int_is_zero(num) { if overflow_is_saturate(overflow) then 0 else CANON_E8M0_NAN_BITS } else if neg {
+    CANON_E8M0_NAN_BITS
+  } else {
+    diff = int_bit_len(num) - int_bit_len(den);
+    if diff < -F32_EXP_BIAS - 1 { 0 } else if diff > F32_EMAX + 1 { encode_e8m0_overflow(overflow) } else {
+      e0 = if ord_is_lt(ratio_cmp_shifted(num, den, diff)) then diff - 1 else diff;
+      three_den = int_mul(den, int_from_zed(3));
+      e1 = match ratio_cmp_shifted(num, three_den, e0 - 1) {
+        #gt -> e0 + 1,
+        #eq -> if bitAnd(e0 + F32_EXP_BIAS, 1) != 0 then e0 + 1 else e0,
+        #lt -> e0,
+      };
+      if e1 < -F32_EXP_BIAS { 0 } else if e1 > F32_EMAX { encode_e8m0_overflow(overflow) } else {
+        e1 + F32_EXP_BIAS
+      }
+    }
+  }
+}
+
+/// Exact single-step RNE encoding of `(-1)^neg * (num / den)` (`num >= 0`, `den > 0`) directly into any
+/// [FloatFormat] up to 64 bits with zero intermediate double rounding.
+encode_ratio_to_format(
+  fmt: FloatFormat,
+  num: Int,
+  den: Int,
+  neg: bool,
+  overflow: OverflowMode,
+) -> int = if fmt == #e8m0 { encode_ratio_to_e8m0(num, den, neg, overflow) } else {
+  spec = full_format_spec(fmt);
+  sign_bit = if neg then format_sign_bit_u128(fmt) else 0;
+  zero_out = if neg && spec.has_signed_zero then sign_bit else 0;
+  if int_is_zero(num) { zero_out } else {
+    m_bits = spec.mant_bits;
+    prec = m_bits + 1;
+    diff = int_bit_len(num) - int_bit_len(den);
+    if diff > spec.emax + 1 { encode_inf_overflow_u128(fmt, neg, overflow) } else if diff < spec.emin - prec {
+      zero_out
+    } else {
+      e = if ord_is_lt(ratio_cmp_shifted(num, den, diff)) then diff - 1 else diff;
+      if e > spec.emax { encode_inf_overflow_u128(fmt, neg, overflow) } else if e < spec.emin - prec {
+        zero_out
+      } else {
+        subnormal = e < spec.emin;
+        shift = if subnormal then spec.emin - m_bits else e - m_bits;
+        dr = ratio_div_rem_shifted(num, den, shift);
+        two_rem = int_add(dr.rem, dr.rem);
+        round_up = match int_cmp(two_rem, dr.denom) {
+          #gt -> true,
+          #eq -> bitAnd(dr.q, 1) == 1,
+          #lt -> false,
+        };
+        sig = if round_up then dr.q + 1 else dr.q;
+        if subnormal && sig == 0 { zero_out } else {
+          (biased_exp, mant) = if subnormal { if sig >= shl(1, m_bits) then (1, 0) else (0, sig) } else if sig
+            >= shl(1, prec) { (e + spec.bias + 1, bitAnd(shr(sig, 1), shl(1, m_bits) - 1)) } else {
+            (e + spec.bias, bitAnd(sig, shl(1, m_bits) - 1))
+          };
+          (max_e, max_m) = max_finite_fields_u64(fmt);
+          if biased_exp > max_e || biased_exp == max_e && mant > max_m {
+            encode_inf_overflow_u128(fmt, neg, overflow)
+          } else { bitOr(sign_bit, bitOr(shl(biased_exp, m_bits), mant)) }
+        }
+      }
+    }
+  }
+};

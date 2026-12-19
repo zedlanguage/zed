@@ -1,0 +1,256 @@
+//! Strictly iterative `O(N)` DAG-preserving serializer from [ArenaHeap] values into a single contiguous
+//! [FfiArenaBuf] (`design/05-06 §9.3`).
+//!
+//! Mirrors: crates/zed-rt/src/ffi_arena/encode.rs
+
+import rt.ffi_arena_rt.arena_dag.{ArenaHeap, arena_heap_get, arena_heap_key, arena_obj_tag_closure};
+import rt.ffi_arena_rt.codec.{
+  ArenaNode,
+  FfiArenaBuf,
+  FfiArenaError,
+  FfiArenaLimits,
+  FfiArenaStats,
+  arena_header_bytes,
+  arena_magic_bytes,
+  arena_node_bytes,
+  arena_node_write_le,
+  arena_version,
+  compute_arena_digest,
+  i64_to_u64_bits,
+  push_u32_le,
+  push_u64_le,
+  u64_node_map_get,
+  u64_node_map_with_capacity,
+};
+import rt.ffi_arena_rt.encode_payload.{
+  ArenaEncState,
+  EncTask,
+  append_bytes,
+  enc_emit_bigint,
+  enc_emit_container,
+  enc_emit_leaf_bytes,
+  enc_emit_range,
+  enc_push_node,
+  enc_schedule_pmap,
+  enc_schedule_record,
+  enc_schedule_seq,
+};
+
+/// Structural kind discriminants used during encoding.
+local E_KIND = {
+  #unit -> 0,
+  #bool -> 1,
+  #int -> 2,
+  #f64 -> 3,
+  #atom -> 4,
+  #str -> 5,
+  #bytes -> 6,
+  #tuple -> 9,
+  #array -> 10,
+  #pvec -> 11,
+  #pset -> 12,
+  #atomPayload -> 15,
+};
+
+/// Pushes an immediate scalar node onto `st.nodes` and its ID onto `emitted`.
+enc_push_scalar(st: ArenaEncState, kind: int, flags: int, meta: int, data_a: int, emitted: [int]) -> (
+  ArenaEncState,
+  [int],
+)
+  | FfiArenaError {
+  node = ArenaNode(kind:, flags:, aux: 0, meta:, data_a:, data_b: 0);
+  match enc_push_node(st, node, 0) { (st1, id) -> (st1, emitted.push(id)), err -> err }
+}
+
+/// Visits one heap-allocated or scalar value during iterative DAG encoding.
+enc_visit_handle(
+  heap: ArenaHeap,
+  st: ArenaEncState,
+  handle: int,
+  depth: int,
+  stack: [EncTask],
+  emitted: [int],
+) -> (ArenaEncState, [EncTask], [int]) | FfiArenaError {
+  if depth > st.limits.max_depth { #limitExceeded("max_depth", depth, st.limits.max_depth) } else if handle
+    < 0
+    || handle >= heap.slots.len { #runtimeError("handle does not belong to this ArenaHeap") } else {
+    heap_key = arena_heap_key(heap, handle);
+    if heap_key != 0 {
+      match u64_node_map_get(st.memo, heap_key) {
+        (existing is int) -> {
+          st1 = ArenaEncState(
+            limits: st.limits,
+            memo: st.memo,
+            nodes: st.nodes,
+            payload: st.payload,
+            unique_heap_nodes: st.unique_heap_nodes,
+            shared_edges: st.shared_edges + 1,
+          );
+          (st1, stack, emitted.push(existing))
+        },
+        #none -> enc_visit_uncached(heap, st, handle, heap_key, depth, stack, emitted),
+      }
+    } else { enc_visit_uncached(heap, st, handle, 0, depth, stack, emitted) }
+  }
+}
+
+/// Dispatches an uncached [ArenaVal] to leaf emission or child scheduling.
+enc_visit_uncached(
+  heap: ArenaHeap,
+  st: ArenaEncState,
+  handle: int,
+  heap_key: int,
+  depth: int,
+  stack: [EncTask],
+  emitted: [int],
+) -> (ArenaEncState, [EncTask], [int]) | FfiArenaError {
+  v = arena_heap_get(heap, handle);
+  match v {
+    #unit -> match enc_push_scalar(st, E_KIND[#unit], 0, 0, 0, emitted) {
+      (st1, em1) -> (st1, stack, em1),
+      err -> err,
+    },
+    #bool(b) -> match enc_push_scalar(st, E_KIND[#bool], if b { 1 } else { 0 }, 0, 0, emitted) {
+      (st1, em1) -> (st1, stack, em1),
+      err -> err,
+    },
+    #int(n) -> match enc_push_scalar(st, E_KIND[#int], 0, 0, i64_to_u64_bits(n), emitted) {
+      (st1, em1) -> (st1, stack, em1),
+      err -> err,
+    },
+    #f64(bits) -> match enc_push_scalar(st, E_KIND[#f64], 0, 0, bits, emitted) {
+      (st1, em1) -> (st1, stack, em1),
+      err -> err,
+    },
+    #atom(aid) -> match enc_push_scalar(st, E_KIND[#atom], 0, aid, 0, emitted) {
+      (st1, em1) -> (st1, stack, em1),
+      err -> err,
+    },
+    #str(bs) -> match enc_emit_leaf_bytes(st, heap_key, E_KIND[#str], 0, bs.len, bs, emitted) {
+      (st1, em1) -> (st1, stack, em1),
+      err -> err,
+    },
+    #bytes(bs) -> match enc_emit_leaf_bytes(st, heap_key, E_KIND[#bytes], 0, bs.len, bs, emitted) {
+      (st1, em1) -> (st1, stack, em1),
+      err -> err,
+    },
+    #bigint(sign, limbs) -> match enc_emit_bigint(st, heap_key, sign, limbs, emitted) {
+      (st1, em1) -> (st1, stack, em1),
+      err -> err,
+    },
+    #range(s, e, step, fl) -> match enc_emit_range(st, heap_key, s, e, step, fl, emitted) {
+      (st1, em1) -> (st1, stack, em1),
+      err -> err,
+    },
+    #tuple(items) -> match enc_schedule_seq(st, heap_key, E_KIND[#tuple], items, depth, stack) {
+      (s1 is [EncTask]) -> (st, s1, emitted),
+      err -> err,
+    },
+    #array(items) -> match enc_schedule_seq(st, heap_key, E_KIND[#array], items, depth, stack) {
+      (s1 is [EncTask]) -> (st, s1, emitted),
+      err -> err,
+    },
+    #pvec(items) -> match enc_schedule_seq(st, heap_key, E_KIND[#pvec], items, depth, stack) {
+      (s1 is [EncTask]) -> (st, s1, emitted),
+      err -> err,
+    },
+    #pset(items) -> match enc_schedule_seq(st, heap_key, E_KIND[#pset], items, depth, stack) {
+      (s1 is [EncTask]) -> (st, s1, emitted),
+      err -> err,
+    },
+    #pmap(entries) -> match enc_schedule_pmap(st, heap_key, entries, depth, stack) {
+      (s1 is [EncTask]) -> (st, s1, emitted),
+      err -> err,
+    },
+    #record(fields) -> match enc_schedule_record(st, heap_key, fields, depth, stack) {
+      (s1 is [EncTask]) -> (st, s1, emitted),
+      err -> err,
+    },
+    #atomPayload(aid, child) -> {
+      s1 = stack.push(#emitContainer(heap_key, E_KIND[#atomPayload], 1, aid, []));
+      (st, s1.push(#visit(child, depth + 1)), emitted)
+    },
+    #closure(_) -> #unsupportedObjectTag(arena_obj_tag_closure()),
+  }
+}
+
+/// Finalizes the contiguous [FfiArenaBuf] with 64-byte header, node table, payload, and BLAKE3 digest.
+enc_finish(st: ArenaEncState, root_id: int) -> FfiArenaBuf {
+  node_count = st.nodes.len;
+  payload_offset = arena_header_bytes() + node_count * arena_node_bytes();
+  total_bytes = payload_offset + st.payload.len;
+  hdr0 = arena_magic_bytes();
+  hdr1 = push_u32_le(hdr0, arena_version());
+  hdr2 = push_u32_le(hdr1, 0);
+  hdr3 = push_u32_le(hdr2, node_count);
+  hdr4 = push_u32_le(hdr3, root_id);
+  hdr_prefix = push_u64_le(hdr4, payload_offset);
+  body0 = loop i {
+    initial .acc: [int] = [];
+    while i < node_count;
+    n = st.nodes[i] else #outOfBounds -> ArenaNode(kind: 0, flags: 0, aux: 0, meta: 0, data_a: 0, data_b: 0);
+    acc' = arena_node_write_le(n, acc);
+  }.acc;
+  body = append_bytes(body0, st.payload);
+  digest = compute_arena_digest(hdr_prefix, body);
+  bytes1 = append_bytes(hdr_prefix, digest);
+  bytes2 = append_bytes(bytes1, body);
+  stats = FfiArenaStats(
+    node_count:,
+    unique_heap_nodes: st.unique_heap_nodes,
+    shared_edges: st.shared_edges,
+    total_bytes:,
+    payload_bytes: st.payload.len,
+  );
+  FfiArenaBuf(bytes: bytes2, stats:)
+}
+
+/// Serializes `root` from `heap` into a single contiguous, DAG-preserving [FfiArenaBuf] in strictly iterative
+/// `O(N)` time and `O(N)` space.
+encode_dag_arena(heap: ArenaHeap, root: int, limits: FfiArenaLimits) -> FfiArenaBuf | FfiArenaError {
+  if root < 0 || root >= heap.slots.len {
+    #runtimeError("heap word reference does not belong to this ArenaHeap")
+  } else {
+    st0 = ArenaEncState(
+      limits:,
+      memo: u64_node_map_with_capacity(64),
+      nodes: [],
+      payload: [],
+      unique_heap_nodes: 0,
+      shared_edges: 0,
+    );
+    res = loop {
+      initial .st = st0;
+      initial .stack: [EncTask] = [#visit(root, 0)];
+      initial .emitted: [int] = [];
+      initial .err: FfiArenaError | #none = #none;
+      while err == #none && stack.len > 0;
+      (s1, task) = stack.pop() else #empty -> ([], #visit(-1, 0));
+      step = match task {
+        #visit(h, d) -> enc_visit_handle(heap, st, h, d, s1, emitted),
+        #emitContainer(hk, k, cc, aid, syms) -> match enc_emit_container(st, hk, k, cc, aid, syms, emitted) {
+          (st1, em1) -> (st1, s1, em1),
+          e -> e,
+        },
+      };
+      match step {
+        (st_n, s_n, em_n) -> {
+          st' = st_n;
+          stack' = s_n;
+          emitted' = em_n;
+        },
+        e -> {
+          err' = e;
+          stack' = s1;
+        },
+      }
+    };
+    match res.err {
+      #none -> {
+        root_id = res.emitted[res.emitted.len - 1] else #outOfBounds -> 0;
+        enc_finish(res.st, root_id)
+      },
+      e -> e,
+    }
+  }
+}

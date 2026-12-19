@@ -1,0 +1,308 @@
+//! Mirrors: crates/zed-rt/src/zset_float_forest.rs
+
+/// Sentinel child index identifying a leaf node inside [CanonForest].
+local LEAF_SENTINEL = -1;
+
+/// Number of power-of-two forest height slots (`0..63`).
+local MAX_FOREST_HEIGHT = 64;
+
+/// Floating-point reduction operator supported by [CanonForest].
+type F64ReduceOp = #opAdd | #opMul | #opMin | #opMax;
+
+/// Neumaier compensated summation pair `(sum, comp)`.
+struct NeumaierPair { sum: f64, comp: f64 }
+
+/// Constructs a single-element [NeumaierPair].
+neumaier_from_f64(x: f64) -> NeumaierPair = NeumaierPair(sum: x, comp: 0.0);
+
+/// Returns absolute value of [x] without mutating sign of zero.
+local abs_f64(x: f64) -> f64 = if x < 0.0 then -x else x;
+
+/// Combines two [NeumaierPair] values in exact Neumaier order.
+neumaier_combine(a: NeumaierPair, b: NeumaierPair) -> NeumaierPair {
+  t = a.sum + b.sum;
+  c = if abs_f64(a.sum) >= abs_f64(b.sum) { a.sum - t + b.sum } else { b.sum - t + a.sum };
+  NeumaierPair(sum: t, comp: a.comp + b.comp + c)
+}
+
+/// Finalizes a [NeumaierPair] into its compensated `f64` sum.
+neumaier_finish(p: NeumaierPair) -> f64 = p.sum + p.comp;
+
+/// Applies IEEE-754 reduction [op] to [a] and [b].
+f64_reduce_apply(op: F64ReduceOp, a: f64, b: f64) -> f64 = match op {
+  #opAdd -> a + b,
+  #opMul -> a * b,
+  #opMin -> if a < b then a else b,
+  #opMax -> if a > b then a else b,
+};
+
+/// Returns the empty identity for [op], or [#none] for min/max.
+f64_reduce_empty(op: F64ReduceOp) -> f64 | #none = match op {
+  #opAdd -> -0.0,
+  #opMul -> 1.0,
+  #opMin -> #none,
+  #opMax -> #none,
+};
+
+/// Segment summary combining canonical-tree `Add`/`Mul`/`Min`/`Max` and Neumaier sum.
+struct SegSummary { add: f64, mul: f64, min_v: f64, max_v: f64, neumaier: NeumaierPair }
+
+/// Constructs a leaf [SegSummary] from [x].
+seg_summary_from_f64(x: f64) -> SegSummary = SegSummary(
+  add: x,
+  mul: x,
+  min_v: x,
+  max_v: x,
+  neumaier: neumaier_from_f64(x),
+);
+
+/// Combines left and right [SegSummary] nodes.
+seg_summary_combine(left: SegSummary, right: SegSummary) -> SegSummary = SegSummary(
+  add: f64_reduce_apply(#opAdd, left.add, right.add),
+  mul: f64_reduce_apply(#opMul, left.mul, right.mul),
+  min_v: f64_reduce_apply(#opMin, left.min_v, right.min_v),
+  max_v: f64_reduce_apply(#opMax, left.max_v, right.max_v),
+  neumaier: neumaier_combine(left.neumaier, right.neumaier),
+);
+
+/// Extracts the canonical reduction for [op] from [s].
+seg_summary_reduce(s: SegSummary, op: F64ReduceOp) -> f64 = match op {
+  #opAdd -> s.add,
+  #opMul -> s.mul,
+  #opMin -> s.min_v,
+  #opMax -> s.max_v,
+};
+
+/// Node inside [CanonForest]'s flat arena.
+struct CanonNode { summary: SegSummary, left: int, right: int }
+
+/// Iterative power-of-two segment forest matching `reduce_tree(x[0..n])` in `O(log n)`.
+struct CanonForest { len: int, roots: [int], arena: [CanonNode], free_list: [int] }
+
+/// Default empty [CanonNode] fallback.
+local empty_canon_node() -> CanonNode = CanonNode(
+  summary: seg_summary_from_f64(0.0),
+  left: LEAF_SENTINEL,
+  right: LEAF_SENTINEL,
+);
+
+/// Sets integer slot [idx] in [xs] without `RC=2` fallback aliasing.
+local set_int_at(xs: [int], idx: int, v: int) -> [int] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, v) else #outOfBounds -> []
+} else { xs };
+
+/// Sets [CanonNode] slot [idx] in [xs] without `RC=2` fallback aliasing.
+local set_node_at(xs: [CanonNode], idx: int, v: CanonNode) -> [CanonNode] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, v) else #outOfBounds -> []
+} else { xs };
+
+/// Creates an empty [CanonForest].
+forest_new() -> CanonForest {
+  rs = loop i {
+    initial .out: [int] = [];
+    while i < MAX_FOREST_HEIGHT;
+    out' = out.push(0);
+  }.out;
+  CanonForest(len: 0, roots: rs, arena: [], free_list: [])
+}
+
+/// Allocates [node] in [f], reusing from `free_list` when non-empty.
+local forest_alloc(f: CanonForest, node: CanonNode) -> (CanonForest, int) = if f.free_list.len > 0 {
+  top = f.free_list.len - 1;
+  idx = f.free_list[top] else #outOfBounds -> 0;
+  fl = loop i {
+    initial .out: [int] = [];
+    while i < top;
+    out' = out.push(f.free_list[i] else #outOfBounds -> 0);
+  }.out;
+  f2 = match f {
+    CanonForest(len:, roots:, arena:, free_list: _) -> CanonForest(
+      len:,
+      roots:,
+      arena: set_node_at(arena, idx, node),
+      free_list: fl,
+    ),
+  };
+  (f2, idx)
+} else {
+  idx = f.arena.len;
+  f2 = match f {
+    CanonForest(len:, roots:, arena:, free_list:) -> CanonForest(
+      len:,
+      roots:,
+      arena: arena.push(node),
+      free_list:,
+    ),
+  };
+  (f2, idx)
+};
+
+/// Appends [val] to the tail of [f] in amortized `O(1)` / worst-case `O(log n)`.
+forest_push_tail(f: CanonForest, val: f64) -> CanonForest {
+  leaf = CanonNode(summary: seg_summary_from_f64(val), left: LEAF_SENTINEL, right: LEAF_SENTINEL);
+  (f0, cur0) = forest_alloc(f, leaf);
+  res = loop {
+    initial .st = f0;
+    initial .cur = cur0;
+    initial .h: int[0..] = 0;
+    while bitAnd(shr(st.len, h), 1) != 0;
+    left_idx = st.roots[h] else #outOfBounds -> 0;
+    ln = st.arena[left_idx] else #outOfBounds -> empty_canon_node();
+    cn = st.arena[cur] else #outOfBounds -> empty_canon_node();
+    comb = seg_summary_combine(ln.summary, cn.summary);
+    (st2, next_cur) = forest_alloc(st, CanonNode(summary: comb, left: left_idx, right: cur));
+    st' = st2;
+    cur' = next_cur;
+    h' = h + 1;
+  };
+  match res.st {
+    CanonForest(len:, roots:, arena:, free_list:) -> CanonForest(
+      len: len + 1,
+      roots: set_int_at(roots, res.h, res.cur),
+      arena:,
+      free_list:,
+    ),
+  }
+}
+
+/// Counts trailing zero bits of positive integer [x].
+local ctz_pos(x: int) -> int {
+  loop {
+    initial v = x;
+    initial .cnt = 0;
+    while v > 0 && bitAnd(v, 1) == 0;
+    v' = shr(v, 1);
+    cnt' = cnt + 1;
+  }.cnt
+}
+
+/// Returns highest set bit index (`floor(log2(x))`) of positive integer [x].
+local highest_bit(x: int) -> int[0..] {
+  loop {
+    initial v = x;
+    initial .h: int[0..] = 0;
+    while v > 1;
+    v' = shr(v, 1);
+    h' = h + 1;
+  }.h
+}
+
+/// Pops the tail leaf of non-empty [f] in `O(log n)`.
+forest_pop_tail(f: CanonForest) -> CanonForest = if f.len <= 0 { f } else {
+  low = ctz_pos(f.len);
+  cur0 = f.roots[low] else #outOfBounds -> 0;
+  res = loop {
+    initial h = low - 1;
+    initial .cur = cur0;
+    initial .roots = f.roots;
+    initial .fl = f.free_list;
+    while h >= 0;
+    node = f.arena[cur] else #outOfBounds -> empty_canon_node();
+    fl' = fl.push(cur);
+    roots' = set_int_at(roots, h, node.left);
+    cur' = node.right;
+    h' = h - 1;
+  };
+  CanonForest(len: f.len - 1, roots: res.roots, arena: f.arena, free_list: res.fl.push(res.cur))
+};
+
+/// Updates the leaf at [rank] in [f] to [val] in `O(log n)`.
+forest_update_rank(f: CanonForest, rank: int, val: f64) -> CanonForest = if rank < 0 || rank >= f.len {
+  f
+} else {
+  h = highest_bit(bitXor(rank, f.len));
+  root = f.roots[h] else #outOfBounds -> 0;
+  offset = bitAnd(rank, shl(1, h) - 1);
+  down = loop step {
+    initial .cur = root;
+    initial .path: [int] = [];
+    while step < h;
+    path' = path.push(cur);
+    sh = h - 1 - step;
+    bit = if sh >= 0 then bitAnd(shr(offset, sh), 1) else 0;
+    node = f.arena[cur] else #outOfBounds -> empty_canon_node();
+    cur' = if bit == 0 then node.left else node.right;
+  };
+  leaf_node = f.arena[down.cur] else #outOfBounds -> empty_canon_node();
+  arena1 = set_node_at(f.arena, down.cur, leaf_node with { summary = seg_summary_from_f64(val) });
+  arena2 = loop {
+    initial k = down.path.len - 1;
+    initial .ar = arena1;
+    while k >= 0;
+    idx = down.path[k] else #outOfBounds -> 0;
+    nd = ar[idx] else #outOfBounds -> empty_canon_node();
+    ls = (ar[nd.left] else #outOfBounds -> empty_canon_node()).summary;
+    rs = (ar[nd.right] else #outOfBounds -> empty_canon_node()).summary;
+    ar' = set_node_at(ar, idx, nd with { summary = seg_summary_combine(ls, rs) });
+    k' = k - 1;
+  }.ar;
+  CanonForest(len: f.len, roots: f.roots, arena: arena2, free_list: f.free_list)
+};
+
+/// Computes the count of complete power-of-two prefix leaves strictly below [min_rank].
+forest_kept_prefix_len(f: CanonForest, min_rank: int) -> int {
+  loop {
+    initial mask = f.len;
+    initial .kept = 0;
+    initial stop = false;
+    while mask > 0 && !stop;
+    h = highest_bit(mask);
+    span = shl(1, h);
+    mask' = mask - span;
+    if kept + span <= min_rank {
+      kept' = kept + span;
+    } else {
+      stop' = true;
+    };
+  }.kept
+}
+
+/// Frees all nodes in the subtree rooted at [root] into [fl].
+local free_subtree(arena: [CanonNode], root: int, fl0: [int]) -> [int] {
+  loop {
+    initial scan = fl0.len;
+    initial .fl = fl0.push(root);
+    while scan < fl.len;
+    idx = fl[scan] else #outOfBounds -> 0;
+    nd = arena[idx] else #outOfBounds -> empty_canon_node();
+    fl' = if nd.left != LEAF_SENTINEL then fl.push(nd.left).push(nd.right) else fl;
+    scan' = scan + 1;
+  }.fl
+}
+
+/// Truncates [f] to its maximal complete power-of-two prefix below [min_rank], returning `(f2, kept)`.
+forest_truncate_before(f: CanonForest, min_rank: int) -> (CanonForest, int) {
+  res = loop {
+    initial mask = f.len;
+    initial .kept = 0;
+    initial trunc = false;
+    initial .fl = f.free_list;
+    while mask > 0;
+    h = highest_bit(mask);
+    span = shl(1, h);
+    mask' = mask - span;
+    if !trunc && kept + span <= min_rank {
+      kept' = kept + span;
+    } else {
+      trunc' = true;
+      fl' = free_subtree(f.arena, f.roots[h] else #outOfBounds -> 0, fl);
+    };
+  };
+  (CanonForest(len: res.kept, roots: f.roots, arena: f.arena, free_list: res.fl), res.kept)
+}
+
+/// Queries the combined root [SegSummary] of [f] in `O(log n)` time.
+forest_query_summary(f: CanonForest) -> SegSummary | #none = if f.len == 0 { #none } else {
+  low = ctz_pos(f.len);
+  mask0 = bitAnd(f.len, f.len - 1);
+  acc0 = (f.arena[f.roots[low] else #outOfBounds -> 0] else #outOfBounds -> empty_canon_node()).summary;
+  loop {
+    initial mask = mask0;
+    initial .acc = acc0;
+    while mask > 0;
+    h = ctz_pos(mask);
+    mask' = bitAnd(mask, mask - 1);
+    hs = (f.arena[f.roots[h] else #outOfBounds -> 0] else #outOfBounds -> empty_canon_node()).summary;
+    acc' = seg_summary_combine(hs, acc);
+  }.acc
+};

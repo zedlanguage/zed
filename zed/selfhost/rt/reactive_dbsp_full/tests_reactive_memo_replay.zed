@@ -1,0 +1,363 @@
+/// Comprehensive pure-Zed unit tests for Reactive DAG (`reactive_dag_*`), Memoization (`memo_*`), and Replay
+/// (`replay_*`) in `rt.reactive_dbsp_full`.
+
+import rt.reactive_dbsp_full.reactive_dag_model.{
+  RtNodeSpec,
+  reactive_config_balanced,
+  reactive_config_throughput,
+  reactive_config_tiny,
+  rt_action_fold_static,
+  rt_action_hoist_init_once,
+  rt_action_inline_recompute,
+  rt_action_memo_checkpoint,
+  rt_action_static_lut,
+  rt_op,
+  rt_op_lut,
+  rt_val_int,
+  validate_dag_specs,
+};
+import rt.reactive_dbsp_full.reactive_dag_ops.{InputSlotEntry};
+import rt.reactive_dbsp_full.reactive_dag_engine.{
+  reactive_dag_compile,
+  reactive_dag_eval_wave,
+  reactive_dag_memo_bytes_used,
+  reactive_dag_memo_queue_stats,
+  reactive_dag_read_init_once,
+  reactive_dag_read_static,
+  reactive_dag_release_all,
+  reactive_dag_set_input,
+};
+import rt.reactive_dbsp_full.memo_hasher.{
+  DagNode,
+  canonical_f64_key_bits,
+  fact_addr_eq,
+  fact_addr_zero,
+  fact_hasher_finish,
+  fact_hasher_new,
+  fact_hasher_write_i64,
+  factor_context,
+  factored_key,
+  hash_dag_root,
+  key_coord_step,
+  key_coord_value,
+  key_coord_wave,
+  keypath_addr,
+};
+import rt.reactive_dbsp_full.memo_arena.{
+  MemoLimits,
+  memo_arena_cutoff_update,
+  memo_arena_evict_older_than,
+  memo_arena_get,
+  memo_arena_insert,
+  memo_arena_release_all,
+  memo_arena_with_config,
+  memo_scope_enter,
+  memo_scope_exit,
+  memo_scope_new,
+  memo_scope_release_all,
+};
+import rt.reactive_dbsp_full.memo_concurrent.{
+  concurrent_memo_get,
+  concurrent_memo_insert,
+  concurrent_memo_release_all,
+  concurrent_memo_stats,
+  concurrent_memo_with_initial_capacity,
+};
+import rt.reactive_dbsp_full.replay_codec.{
+  ReplayWaveStamp,
+  TAG_STORE,
+  classify_replay_err,
+  replay_event_eq,
+  replay_log_decode,
+  replay_log_encode,
+  replay_log_format_version,
+};
+import rt.reactive_dbsp_full.replay_host.{
+  recording_host_new,
+  recording_host_record_clock,
+  recording_host_record_ext,
+  recording_host_record_file_read,
+  recording_host_record_file_write,
+  recording_host_record_stderr,
+  recording_host_record_stdin,
+  recording_host_record_stdout,
+  recording_host_record_wave_boundary,
+  replay_host_clock_now,
+  replay_host_finish,
+  replay_host_finish_at_boundary,
+  replay_host_new,
+  replay_host_read_file,
+  replay_host_read_stdin,
+  replay_host_verify_ext,
+  replay_host_verify_wave_boundary,
+  replay_host_write_file,
+  replay_host_write_stderr,
+  replay_host_write_stdout,
+};
+
+@test
+test_reactive_dag_strata_memo_cutoff_and_security() -> bool {
+  specs = [
+    RtNodeSpec(
+      id: 0,
+      stratum: #static,
+      action: rt_action_fold_static(),
+      op: rt_op(0, 10),
+      inputs: [],
+      is_untrusted: false,
+      is_secret: false,
+    ),
+    RtNodeSpec(
+      id: 1,
+      stratum: #initOnce,
+      action: rt_action_hoist_init_once(),
+      op: rt_op(3, 0),
+      inputs: [],
+      is_untrusted: false,
+      is_secret: false,
+    ),
+    RtNodeSpec(
+      id: 2,
+      stratum: #waveReactive,
+      action: rt_action_inline_recompute(),
+      op: rt_op(3, 1),
+      inputs: [],
+      is_untrusted: false,
+      is_secret: false,
+    ),
+    RtNodeSpec(
+      id: 3,
+      stratum: #waveReactive,
+      action: rt_action_inline_recompute(),
+      op: rt_op(22, 5),
+      inputs: [2],
+      is_untrusted: false,
+      is_secret: false,
+    ),
+    RtNodeSpec(
+      id: 4,
+      stratum: #waveReactive,
+      action: rt_action_memo_checkpoint(16),
+      op: rt_op(24, 4),
+      inputs: [0, 1],
+      is_untrusted: false,
+      is_secret: false,
+    ),
+    RtNodeSpec(
+      id: 5,
+      stratum: #waveReactive,
+      action: rt_action_inline_recompute(),
+      op: rt_op(21, 0),
+      inputs: [3, 4, 0],
+      is_untrusted: false,
+      is_secret: false,
+    ),
+  ];
+  bad_sec = validate_dag_specs(
+    [
+      RtNodeSpec(
+        id: 0,
+        stratum: #waveReactive,
+        action: rt_action_static_lut(),
+        op: rt_op_lut([1, 2, 3]),
+        inputs: [],
+        is_untrusted: false,
+        is_secret: true,
+      ),
+    ],
+    [0],
+  )
+    == #dagErr(#securityViolation);
+  cfg_ok = reactive_config_tiny().memo_budget_bytes == 0
+    && reactive_config_throughput().max_untrusted_entries == 16384;
+  run_ok = match reactive_dag_compile(specs, [5], reactive_config_balanced()) {
+    #dagErr(_) -> false,
+    dag0 -> {
+      st_ok = match reactive_dag_read_static(dag0, 0) { #none -> false, v -> v.i_val == 10 };
+      match reactive_dag_set_input(dag0, 0, rt_val_int(7)) {
+        #dagErr(_) -> false,
+        dag1 -> match reactive_dag_eval_wave(dag1, [InputSlotEntry(slot: 1, val: rt_val_int(2))]) {
+          #dagErr(_) -> false,
+          (dag2, outs0, tel0) -> {
+            io_ok = match reactive_dag_read_init_once(dag2, 1) { #none -> false, v -> v.i_val == 7 };
+            match reactive_dag_eval_wave(dag2, [InputSlotEntry(slot: 1, val: rt_val_int(3))]) {
+              #dagErr(_) -> false,
+              (dag3, outs1, tel1) -> {
+                io_rej = match reactive_dag_eval_wave(dag3, [InputSlotEntry(slot: 0, val: rt_val_int(99))]) {
+                  #dagErr(k) -> k == #initOnceAlreadyBound,
+                  _ -> false,
+                };
+                qs = reactive_dag_memo_queue_stats(dag3);
+                bytes = reactive_dag_memo_bytes_used(dag3);
+                dag_rel = reactive_dag_release_all(dag3);
+                rel_rej = match reactive_dag_eval_wave(dag_rel, []) {
+                  #dagErr(k) -> k == #dagReleased,
+                  _ -> false,
+                };
+                o0 = (outs0[0] else #outOfBounds -> rt_val_int(-1)).i_val;
+                o1 = (outs1[0] else #outOfBounds -> rt_val_int(-1)).i_val;
+                st_ok
+                  && io_ok
+                  && o0 == 10
+                  && o1 == 10
+                  && tel0.wave_id == 0
+                  && tel1.early_cutoffs >= 1
+                  && io_rej
+                  && qs.live == 1
+                  && bytes > 0
+                  && rel_rej
+              },
+            }
+          },
+        },
+      }
+    },
+  };
+  bad_sec && cfg_ok && run_ok
+}
+
+@test
+test_memo_hasher_arena_scope_and_concurrent() -> bool {
+  pos0 = canonical_f64_key_bits(0);
+  neg0 = canonical_f64_key_bits(shl(1, 63));
+  nan1 = canonical_f64_key_bits(0x7FF8000000000001);
+  nan2 = canonical_f64_key_bits(0x7FF80000000000FF);
+  f64_ok = pos0 != neg0 && nan1 == nan2;
+  nodes = [
+    DagNode(kind: 3, payload: 42, children: []),
+    DagNode(kind: 8, payload: 0, children: [0, 0]),
+    DagNode(kind: 10, payload: 0, children: []),
+  ];
+  dag_h = match hash_dag_root(nodes, 1) {
+    #closureNotHashable -> fact_addr_zero(),
+    #nodeOutOfBounds -> fact_addr_zero(),
+    d -> d,
+  };
+  clo_rej = match hash_dag_root(nodes, 2) { #closureNotHashable -> true, _ -> false };
+  ctx = factor_context(fact_addr_zero(), [dag_h]);
+  k1 = factored_key(101, ctx, [dag_h]);
+  k2 = keypath_addr(dag_h, [key_coord_wave(1), key_coord_step(2), key_coord_value(dag_h)]);
+  keys_distinct = !fact_addr_eq(k1, k2);
+  a0 = memo_arena_with_config(MemoLimits(max_entries: 4, max_bytes: -1), #cryptoWipeOnDrop);
+  arena_ok = match memo_arena_insert(a0, k1, 555, 1) {
+    #budgetExceeded -> false,
+    #invalidCapacity -> false,
+    a1 -> {
+      (a2, hit_v) = memo_arena_get(a1, k1, 2);
+      hit_ok = match hit_v { #miss -> false, v -> v == 555 };
+      match memo_arena_cutoff_update(a2, k1, 555, 3) {
+        #budgetExceeded -> false,
+        #invalidCapacity -> false,
+        (a3, cut1) -> match memo_arena_cutoff_update(a3, k1, 777, 4) {
+          #budgetExceeded -> false,
+          #invalidCapacity -> false,
+          (a4, cut2) -> {
+            (a5, ev_cnt) = memo_arena_evict_older_than(a4, 5);
+            (_, rel_cnt) = memo_arena_release_all(a5);
+            hit_ok && !cut1.changed && cut2.changed && ev_cnt == 1 && rel_cnt == 0
+          },
+        },
+      }
+    },
+  };
+  sc0 = memo_scope_enter(memo_scope_enter(memo_scope_new()));
+  (sc1, rel1) = memo_scope_exit(sc0);
+  (sc2, _) = memo_scope_exit(sc1);
+  (sc3, _) = memo_scope_release_all(sc2);
+  cm = loop i {
+    initial .c = concurrent_memo_with_initial_capacity(
+      16,
+      MemoLimits(max_entries: 64, max_bytes: -1),
+      #cryptoWipeOnDrop,
+    );
+    initial .ok = true;
+    while i < 24 && ok;
+    ki = fact_hasher_finish(fact_hasher_write_i64(fact_hasher_new(#factAddr), i));
+    match concurrent_memo_insert(c, ki, i * 10, 1) {
+      #budgetExceeded -> {
+        ok' = false;
+      },
+      #invalidCapacity -> {
+        ok' = false;
+      },
+      (c2, _) -> {
+        c' = c2;
+      },
+    };
+  };
+  k15 = fact_hasher_finish(fact_hasher_write_i64(fact_hasher_new(#factAddr), 15));
+  (cm2, cm_hit) = concurrent_memo_get(cm.c, k15);
+  cm_stats = concurrent_memo_stats(cm2);
+  (cm3, cm_rel) = concurrent_memo_release_all(cm2);
+  cm_ok = cm.ok && cm_hit == 150 && cm_stats.resizes >= 1 && cm_rel == 24 && cm3.scrubbed_count == 24;
+  f64_ok && clo_rej && keys_distinct && arena_ok && rel1 == 0 && sc3.depth == 0 && cm_ok
+}
+
+@test
+test_replay_codec_v3_and_host_divergence() -> bool {
+  r0 = recording_host_new(1000);
+  r1 = recording_host_record_stdin(r0, true, [65, 66]);
+  r2 = recording_host_record_file_read(r1, 7, true, [1, 2, 3]);
+  r3 = recording_host_record_clock(r2, 1500, 9999);
+  r4 = recording_host_record_stdout(r3, [79, 75]);
+  r5 = recording_host_record_stderr(r4, [69]);
+  r6 = recording_host_record_file_write(r5, 9, [4, 5]);
+  ws = ReplayWaveStamp(wave_epoch: 1, arrival_seq: 0);
+  r7 = recording_host_record_wave_boundary(r6, ws, 12345);
+  r8 = recording_host_record_ext(r7, TAG_STORE, 42, 1, 2, [9, 8]);
+  ver_ok = replay_log_format_version(r8.log) == #v3;
+  encoded = replay_log_encode(r8.log);
+  bad_enc = encoded.set(encoded.len - 1, bitXor(encoded[encoded.len - 1] else #outOfBounds -> 0, 1))
+    else #outOfBounds -> [];
+  corrupt_rej = match replay_log_decode(bad_enc) { #corruptReplayLog -> true, _ -> false };
+  dec_ok = match replay_log_decode(encoded) {
+    #corruptReplayLog -> false,
+    decoded -> {
+      ev0_eq = match decoded.events[0] {
+        #outOfBounds -> false,
+        e0 -> match r8.log.events[0] { #outOfBounds -> false, e1 -> replay_event_eq(e0, e1) },
+      };
+      rt_eq = decoded.events.len == 8 && ev0_eq;
+      h0 = replay_host_new(decoded);
+      play_ok = match replay_host_read_stdin(h0) {
+        #replayFail(_, _) -> false,
+        (h1, p_in, d_in) -> match replay_host_read_file(h1, 7) {
+          #replayFail(_, _) -> false,
+          (h2, _, _) -> match replay_host_clock_now(h2) {
+            #replayFail(_, _) -> false,
+            (h3, m_ns, _) -> match replay_host_write_stdout(h3, [79, 75]) {
+              #replayFail(_, _) -> false,
+              h4 -> match replay_host_write_stderr(h4, [69]) {
+                #replayFail(_, _) -> false,
+                h5 -> match replay_host_write_file(h5, 9, [4, 5]) {
+                  #replayFail(_, _) -> false,
+                  h6 -> match replay_host_verify_wave_boundary(h6, ws, 12345) {
+                    #replayFail(_, _) -> false,
+                    h7 -> match replay_host_verify_ext(h7, TAG_STORE, 42) {
+                      #replayFail(_, _) -> false,
+                      (h8, a0, _, _) -> {
+                        fin_ok = replay_host_finish(h8) == #ok
+                          && replay_host_finish_at_boundary(h7, 7) == #ok;
+                        p_in && d_in.len == 2 && m_ns == 1500 && a0 == 1 && fin_ok
+                      },
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+      };
+      hd = replay_host_new(decoded);
+      div_ok = match replay_host_write_stdout(hd, [0]) {
+        #replayFail(hx, err) -> hx.diverged
+          && hx.diverged_at == 0
+          && classify_replay_err(err) == 6
+          && replay_host_finish(hx) == #replayMismatch,
+        _ -> false,
+      };
+      rt_eq && play_ok && div_ok
+    },
+  };
+  ver_ok && corrupt_rej && dec_ok
+}

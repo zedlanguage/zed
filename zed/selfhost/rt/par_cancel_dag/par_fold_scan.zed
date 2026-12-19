@@ -1,0 +1,175 @@
+//! Mirrors: crates/zed-rt/src/par_fold_scan.rs
+//!
+//! Work-efficient `O(n)` Blelloch up-sweep / down-sweep prefix scan (`#inclusive` and `#exclusive`) on Zed's
+//! canonical binary-decomposition tree (`p = max 2^k < n`), with strictly `<= 2n` combines and leftmost error
+//! precedence.
+
+import rt.par_cancel_dag.par_fold_core.{canonical_tree_split};
+
+/// Prefix-scan inclusion mode (`ScanKind`).
+type ScanKind = #inclusive | #exclusive;
+
+/// Explicit stack frame for iterative Blelloch up-sweep (`O(log n)` stack depth).
+type UpFrame = #visit(int, int) | #join(int);
+
+/// Explicit stack frame for iterative Blelloch down-sweep (`O(log n)` stack depth).
+type DownFrame = #span(int, int, bool, int);
+
+/// Creates an array of [n] copies of [v].
+local repeat_int(n: int, v: int) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < n;
+  out' = out.push(v);
+}.out;
+
+/// Iterative `O(n)` Blelloch up-sweep filling `left_totals[lo + p - 1]` with each internal node's canonical
+/// left-subtree total, returning `(left_totals, total)`.
+local blelloch_upsweep(xs: [int], identity: int, map_fn: int -> int, combine: (int, int) -> int) -> (
+  [int],
+  int,
+) {
+  n = xs.len;
+  lt0 = repeat_int(if n > 0 then n - 1 else 0, identity);
+  st = loop {
+    initial .work: [UpFrame] = [#visit(0, n)];
+    initial .vals: [int] = [];
+    initial .lt = lt0;
+    while work.len > 0;
+    empty_w: [UpFrame] = [];
+    (w1, top) = work.pop() else #empty -> (empty_w, #join(0));
+    match top {
+      #visit(lo, len) -> if len <= 1 {
+        work' = w1;
+        vals' = vals.push(map_fn(xs[lo] else #outOfBounds -> identity));
+      } else {
+        p = canonical_tree_split(len);
+        w2 = w1.push(#join(lo + p - 1));
+        w3 = w2.push(#visit(lo + p, len - p));
+        work' = w3.push(#visit(lo, p));
+      },
+      #join(slot_idx) -> {
+        empty_v: [int] = [];
+        (v1, rt) = vals.pop() else #empty -> (empty_v, identity);
+        (v2, ltot) = v1.pop() else #empty -> (empty_v, identity);
+        lt' = lt.set(slot_idx, ltot) else #outOfBounds -> [];
+        vals' = v2.push(combine(ltot, rt));
+        work' = w1;
+      },
+    };
+  };
+  total = if st.vals.len > 0 { st.vals[st.vals.len - 1] else #outOfBounds -> identity } else { identity };
+  (st.lt, total)
+}
+
+/// Iterative `O(n)` Blelloch down-sweep propagating exclusive prefixes into `out`.
+local blelloch_downsweep(left_totals: [int], n: int, identity: int, combine: (int, int) -> int) -> [int] {
+  out0 = repeat_int(n, identity);
+  loop {
+    initial .work: [DownFrame] = [#span(0, n, false, identity)];
+    initial .out = out0;
+    while work.len > 0;
+    empty_w: [DownFrame] = [];
+    (w1, top) = work.pop() else #empty -> (empty_w, #span(0, 0, false, identity));
+    match top {
+      #span(lo, len, has_pref, pref) -> if len <= 1 {
+        out' = out.set(lo, if has_pref then pref else identity) else #outOfBounds -> [];
+        work' = w1;
+      } else {
+        p = canonical_tree_split(len);
+        ltot = left_totals[lo + p - 1] else #outOfBounds -> identity;
+        right_pref = if has_pref then combine(pref, ltot) else ltot;
+        w2 = w1.push(#span(lo + p, len - p, true, right_pref));
+        work' = w2.push(#span(lo, p, has_pref, pref));
+      },
+    };
+  }.out
+}
+
+/// Converts exclusive scan array [excl] + [total] into inclusive scan in `O(n)`.
+local excl_to_incl(excl: [int], total: int) -> [int] {
+  n = excl.len;
+  if n == 0 { [] } else {
+    out = loop i {
+      initial .acc: [int] = [];
+      while i < n - 1;
+      acc' = acc.push(excl[i + 1] else #outOfBounds -> 0);
+    }.acc;
+    out.push(total)
+  }
+}
+
+/// Work-efficient `O(n)` Blelloch canonical prefix scan returning `(prefixes, total)`.
+par_scan_canonical_with_total(
+  xs: [int],
+  kind: ScanKind,
+  identity: int,
+  map_fn: int -> int,
+  combine: (int, int) -> int,
+) -> ([int], int) {
+  if xs.len == 0 { ([], identity) } else {
+    (left_totals, total) = blelloch_upsweep(xs, identity, map_fn, combine);
+    excl = blelloch_downsweep(left_totals, xs.len, identity, combine);
+    prefixes = match kind { #exclusive -> excl, #inclusive -> excl_to_incl(excl, total) };
+    (prefixes, total)
+  }
+}
+
+/// Work-efficient `O(n)` Blelloch canonical prefix scan returning `prefixes`.
+par_scan_canonical(
+  xs: [int],
+  kind: ScanKind,
+  identity: int,
+  map_fn: int -> int,
+  combine: (int, int) -> int,
+) -> [int] {
+  (prefixes, _tot) = par_scan_canonical_with_total(xs, kind, identity, map_fn, combine);
+  prefixes
+}
+
+/// Fallible `O(n)` canonical prefix scan returning `#ok(prefixes, total)` or strictly leftmost `#err(e)`.
+try_par_scan_canonical(
+  xs: [int],
+  kind: ScanKind,
+  identity: int,
+  map_fn: int -> #ok(int) | #err(int),
+  combine: (int, int) -> #ok(int) | #err(int),
+) -> #ok([int], int) | #err(int) {
+  if xs.len == 0 { #ok([], identity) } else {
+    st = loop i {
+      initial .excl: [int] = [];
+      initial .has_acc = false;
+      initial .acc = identity;
+      initial .has_err = false;
+      initial .err_val = 0;
+      while i < xs.len && !has_err;
+      elem = xs[i] else #outOfBounds -> identity;
+      match map_fn(elem) {
+        #err(e) -> {
+          has_err' = true;
+          err_val' = e;
+        },
+        #ok(mv) -> {
+          excl' = excl.push(if has_acc then acc else identity);
+          if !has_acc {
+            has_acc' = true;
+            acc' = mv;
+          } else {
+            match combine(acc, mv) {
+              #err(e) -> {
+                has_err' = true;
+                err_val' = e;
+              },
+              #ok(next_acc) -> {
+                acc' = next_acc;
+              },
+            };
+          };
+        },
+      };
+    };
+    if st.has_err { #err(st.err_val) } else {
+      prefixes = match kind { #exclusive -> st.excl, #inclusive -> excl_to_incl(st.excl, st.acc) };
+      #ok(prefixes, st.acc)
+    }
+  }
+}

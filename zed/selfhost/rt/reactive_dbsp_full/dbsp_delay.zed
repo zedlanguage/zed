@@ -1,0 +1,238 @@
+//! Mirrors: crates/zed-rt/src/dbsp_delay.rs
+
+import rt.reactive_dbsp_full.zset_altneu.{
+  AltNeu,
+  altneu_commit,
+  altneu_join_k_delta,
+  altneu_new,
+  altneu_rollback,
+  altneu_stage_delta,
+};
+import rt.reactive_dbsp_full.zset_core.{ZBatch, ZKBatch, ZSetErr, zbatch_empty, zbatch_sub, zkbatch_empty};
+import rt.reactive_dbsp_full.zset_trace.{
+  ZArrangement,
+  ZKArrangement,
+  zarr_diff_distinct,
+  zarr_integrate,
+  zarr_new,
+  zarr_to_batch,
+  zkarr_integrate,
+  zkarr_new,
+};
+
+/// Maximum supported bounded lookback depth for `z^{-k}` DBSP delay rings.
+max_delay_depth() -> int = 65536;
+
+/// Error cases returned by DBSP delay, differentiator, integrator, and wave-scheduler operators.
+type DbspErr = #invalidDelayDepth(int) | #invalidWaveOrder(Utf8String) | #zset(ZSetErr);
+
+/// Wrapped DBSP error tag.
+type DbspError = #dbspErr(DbspErr);
+
+/// Bounded `z^{-k}` DBSP delay operator (`1 <= k <= 65536`) backed by a fixed-size ring.
+struct ZDelay { ring: [ZBatch], cursor: int, step_count: int }
+
+/// Sets [ZBatch] slot [idx] without `RC=2` fallback aliasing.
+local set_batch_at(xs: [ZBatch], idx: int, v: ZBatch) -> [ZBatch] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, v) else #outOfBounds -> []
+} else { xs };
+
+/// Sets [AltNeu] slot [idx] without `RC=2` fallback aliasing.
+local set_altneu_at(xs: [AltNeu], idx: int, v: AltNeu) -> [AltNeu] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, v) else #outOfBounds -> []
+} else { xs };
+
+/// Creates a bounded `z^{-depth}` delay ring (`1 <= depth <= max_delay_depth()`).
+zdelay_new(depth: int) -> ZDelay | DbspError = if depth <= 0 || depth > max_delay_depth() {
+  #dbspErr(#invalidDelayDepth(depth))
+} else {
+  ring = loop i {
+    initial .out: [ZBatch] = [];
+    while i < depth;
+    out' = out.push(zbatch_empty());
+  }.out;
+  ZDelay(ring:, cursor: 0, step_count: 0)
+};
+
+/// Returns the configured fixed lookback depth `k`.
+zdelay_depth(d: ZDelay) -> int = d.ring.len;
+
+/// Borrows the slot that will be emitted on the next [zdelay_step] (`s[t - k]`).
+zdelay_peek_oldest(d: ZDelay) -> ZBatch = d.ring[d.cursor] else #outOfBounds -> zbatch_empty();
+
+/// Advances [d] by one wave in `O(1)`, returning `(updated_delay, expired_batch)`.
+zdelay_step(d: ZDelay, input: ZBatch) -> (ZDelay, ZBatch) {
+  out = d.ring[d.cursor] else #outOfBounds -> zbatch_empty();
+  next_cur = if d.cursor + 1 == d.ring.len then 0 else d.cursor + 1;
+  d2 = match d {
+    ZDelay(ring:, cursor:, step_count:) -> ZDelay(
+      ring: set_batch_at(ring, cursor, input),
+      cursor: next_cur,
+      step_count: step_count + 1,
+    ),
+  };
+  (d2, out)
+}
+
+/// Materializes the retained ring slots oldest-first (`s[t - k], ..., s[t - 1]`).
+zdelay_slots_oldest_first(d: ZDelay) -> [ZBatch] {
+  n = d.ring.len;
+  loop i {
+    initial .out: [ZBatch] = [];
+    while i < n;
+    raw = d.cursor + i;
+    idx = if raw >= n then raw - n else raw;
+    out' = out.push(d.ring[idx] else #outOfBounds -> zbatch_empty());
+  }.out
+}
+
+/// DBSP stream differentiator `D(s)[t] = s[t] - z^{-1}(s)[t]`.
+struct ZDifferentiator { prev: ZDelay }
+
+/// Creates a differentiator initialized to `z^{-1} = 0`.
+zdiff_new() -> ZDifferentiator = ZDifferentiator(
+  prev: ZDelay(ring: [zbatch_empty()], cursor: 0, step_count: 0),
+);
+
+/// Returns the most recently committed wave snapshot (`z^{-1}`).
+zdiff_previous(d: ZDifferentiator) -> ZBatch = zdelay_peek_oldest(d.prev);
+
+/// Computes `D(s)[t] = current - prev` with checked `i64` arithmetic.
+zdiff_step(d: ZDifferentiator, current: ZBatch) -> (ZDifferentiator, ZBatch) | DbspError {
+  prev_b = zdelay_peek_oldest(d.prev);
+  if current.entries.len == 0 && prev_b.entries.len == 0 {
+    (p2, _) = zdelay_step(d.prev, current);
+    (ZDifferentiator(prev: p2), zbatch_empty())
+  } else {
+    match zbatch_sub(current, prev_b) {
+      #zsetErr(e) -> #dbspErr(#zset(e)),
+      delta -> {
+        (p2, _) = zdelay_step(d.prev, current);
+        (ZDifferentiator(prev: p2), delta)
+      },
+    }
+  }
+}
+
+/// DBSP stream integrator `I(Δ)[t] = Σ_{i <= t} Δ[i]` backed by [ZArrangement].
+struct ZIntegrator { state: ZArrangement }
+
+/// Creates an empty integrator (`I = 0`).
+zinteg_new() -> ZIntegrator = ZIntegrator(state: zarr_new());
+
+/// Integrates [delta] into [integ] with strong exception safety.
+zinteg_step(integ: ZIntegrator, delta: ZBatch) -> ZIntegrator | DbspError = if delta.entries.len == 0 {
+  integ
+} else {
+  match zarr_integrate(integ.state, delta) { #zsetErr(e) -> #dbspErr(#zset(e)), st -> ZIntegrator(state: st) }
+};
+
+/// Materializes the current integrated Z-set as a canonical [ZBatch].
+zinteg_to_batch(integ: ZIntegrator) -> ZBatch = zarr_to_batch(integ.state);
+
+/// End-to-end incremental distinct circuit `I(diff_distinct(D(s)))`.
+struct DbspDistinctPipeline { diff: ZDifferentiator, distinct_trace: ZArrangement, output: ZIntegrator }
+
+/// Creates a fresh `D -> diff_distinct -> I` pipeline.
+distinct_pipe_new() -> DbspDistinctPipeline = DbspDistinctPipeline(
+  diff: zdiff_new(),
+  distinct_trace: zarr_new(),
+  output: zinteg_new(),
+);
+
+/// Steps a pre-differentiated [delta] through `diff_distinct -> I`.
+distinct_pipe_step_delta(p: DbspDistinctPipeline, delta: ZBatch) -> (DbspDistinctPipeline, ZBatch)
+  | DbspError = if delta.entries.len == 0 { (p, zbatch_empty()) } else {
+  match zarr_diff_distinct(p.distinct_trace, delta) {
+    #zsetErr(e) -> #dbspErr(#zset(e)),
+    (next_trace, out_delta) -> match zinteg_step(p.output, out_delta) {
+      #dbspErr(e) -> #dbspErr(e),
+      next_out -> (
+        DbspDistinctPipeline(diff: p.diff, distinct_trace: next_trace, output: next_out),
+        out_delta,
+      ),
+    },
+  }
+};
+
+/// Steps a raw wave [snapshot] through `D -> diff_distinct -> I`.
+distinct_pipe_step_snapshot(p: DbspDistinctPipeline, snapshot: ZBatch) -> (DbspDistinctPipeline, ZBatch)
+  | DbspError = match zbatch_sub(snapshot, zdiff_previous(p.diff)) {
+  #zsetErr(e) -> #dbspErr(#zset(e)),
+  in_delta -> match distinct_pipe_step_delta(p, in_delta) {
+    #dbspErr(e) -> #dbspErr(e),
+    (p2, out_delta) -> {
+      (prev2, _) = zdelay_step(p2.diff.prev, snapshot);
+      (p2 with { diff = ZDifferentiator(prev: prev2) }, out_delta)
+    },
+  },
+};
+
+/// Transactional linear `k`-way incremental equijoin circuit backed by `k` [AltNeu] relations.
+struct DbspKWayJoinCircuit { rels: [AltNeu], output: ZKArrangement }
+
+/// Creates a `k`-way incremental join circuit (`arity >= 1`).
+kway_join_new(arity: int) -> DbspKWayJoinCircuit | DbspError = if arity <= 0 {
+  #dbspErr(#invalidWaveOrder("k-way join circuit requires arity >= 1"))
+} else {
+  rels = loop i {
+    initial .out: [AltNeu] = [];
+    while i < arity;
+    out' = out.push(altneu_new());
+  }.out;
+  DbspKWayJoinCircuit(rels:, output: zkarr_new())
+};
+
+/// Atomically stages [deltas], evaluates the linear `k`-term `AltNeu` join delta, integrates into `output`,
+/// and commits all `k` relations.
+kway_join_step_deltas(c: DbspKWayJoinCircuit, deltas: [ZBatch]) -> (DbspKWayJoinCircuit, ZKBatch)
+  | DbspError = if deltas.len != c.rels.len {
+  #dbspErr(#invalidWaveOrder("k-way join delta slice length does not match circuit arity"))
+} else {
+  all_empty = loop i {
+    initial .e = true;
+    while i < deltas.len && e;
+    d = deltas[i] else #outOfBounds -> zbatch_empty();
+    if d.entries.len > 0 {
+      e' = false;
+    };
+  }.e;
+  if all_empty { (c, zkbatch_empty()) } else {
+    staged = loop i {
+      initial .rs = c.rels;
+      initial .err: ZSetErr | #none = #none;
+      while i < deltas.len && err == #none;
+      rel = rs[i] else #outOfBounds -> altneu_new();
+      di = deltas[i] else #outOfBounds -> zbatch_empty();
+      match altneu_stage_delta(rel, di) {
+        #zsetErr(ze) -> {
+          err' = ze;
+        },
+        nr -> {
+          rs' = set_altneu_at(rs, i, nr);
+        },
+      };
+    };
+    match staged.err {
+      #none -> match altneu_join_k_delta(staged.rs, deltas) {
+        #zsetErr(ze) -> #dbspErr(#zset(ze)),
+        delta_out -> match zkarr_integrate(c.output, delta_out) {
+          #zsetErr(ze) -> #dbspErr(#zset(ze)),
+          next_out -> {
+            committed = loop i {
+              initial .rs = staged.rs;
+              while i < rs.len;
+              r = rs[i] else #outOfBounds -> altneu_new();
+              rs' = set_altneu_at(rs, i, altneu_commit(r));
+            }.rs;
+            (DbspKWayJoinCircuit(rels: committed, output: next_out), delta_out)
+          },
+        },
+      },
+      ze -> {
+        _ = altneu_rollback(altneu_new());
+        #dbspErr(#zset(ze))
+      },
+    }
+  }
+};

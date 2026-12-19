@@ -1,0 +1,397 @@
+//! Wire format definitions, deterministic `O(1)` address-to-node indexing, anti-OOM limits, BLAKE3 integrity,
+//! and contiguous [FfiArenaBuf] storage (`design/05-06 §9.3`).
+//!
+//! Mirrors: crates/zed-rt/src/ffi_arena/codec.rs
+
+import hash.blake3.{blake3_hash};
+
+/// Flat-arena wire format constants.
+local ARENA_WIRE = {
+  #version -> 1,
+  #headerBytes -> 64,
+  #nodeBytes -> 24,
+  #defaultMaxNodes -> 1048576,
+  #defaultMaxBytes -> 67108864,
+  #defaultMaxChildren -> 262144,
+  #defaultMaxDepth -> 65536,
+  #fibMul -> 0x9E37_79B9_7F4A_7C15,
+  #u32Mask -> 0xFFFF_FFFF,
+  #u16Mask -> 0xFFFF,
+  #byteMask -> 0xFF,
+  #u64Shift -> 64,
+  #i64SignBit -> 63,
+  #loadNum -> 10,
+  #loadDen -> 7,
+};
+
+/// Structural kind discriminants matching `ArenaKind` (`0..=15`).
+local ARENA_KIND = {
+  #unit -> 0,
+  #bool -> 1,
+  #int -> 2,
+  #f64 -> 3,
+  #atom -> 4,
+  #str -> 5,
+  #bytes -> 6,
+  #bigint -> 7,
+  #range -> 8,
+  #tuple -> 9,
+  #array -> 10,
+  #pvec -> 11,
+  #pset -> 12,
+  #pmap -> 13,
+  #record -> 14,
+  #atomPayload -> 15,
+};
+
+/// Returns the 8-byte magic header `"ZEDARNA1"`.
+arena_magic_bytes() -> [int] = [90, 69, 68, 65, 82, 78, 65, 49];
+
+/// Returns current flat-arena wire format version (`1`).
+arena_version() -> int = ARENA_WIRE[#version];
+
+/// Returns fixed header size in bytes (`64`).
+arena_header_bytes() -> int = ARENA_WIRE[#headerBytes];
+
+/// Returns fixed node record size in bytes (`24`).
+arena_node_bytes() -> int = ARENA_WIRE[#nodeBytes];
+
+/// Returns domain separation prefix bytes for flat-arena BLAKE3 digests (`"zed.rt.ffi_arena.v1"`).
+arena_hash_domain_bytes() -> [int] = [
+  122,
+  101,
+  100,
+  46,
+  114,
+  116,
+  46,
+  102,
+  102,
+  105,
+  95,
+  97,
+  114,
+  101,
+  110,
+  97,
+  46,
+  118,
+  49,
+];
+
+/// Returns `u64` bitmask `0xFFFF_FFFF_FFFF_FFFF`.
+arena_u64_mask() -> int = shl(1, 64) - 1;
+
+/// Returns `u32::MAX` (`4294967295`).
+arena_u32_max() -> int = 4294967295;
+
+/// Converts a signed 64-bit integer into unsigned 64-bit two's-complement bits.
+i64_to_u64_bits(v: int) -> int = bitAnd(v, shl(1, 64) - 1);
+
+/// Converts unsigned 64-bit two's-complement bits into a signed 64-bit integer.
+u64_bits_to_i64(bits: int) -> int {
+  u = bitAnd(bits, shl(1, 64) - 1);
+  sign = shl(1, 63);
+  if u >= sign { u - shl(1, 64) } else { u }
+}
+
+/// Appends a 16-bit little-endian integer to `out`.
+push_u16_le(out: [int], v: int) -> [int] = out
+  .push(bitAnd(v, ARENA_WIRE[#byteMask]))
+  .push(bitAnd(shr(v, 8), ARENA_WIRE[#byteMask]));
+
+/// Appends a 32-bit little-endian integer to `out`.
+push_u32_le(out: [int], v: int) -> [int] = out
+  .push(bitAnd(v, ARENA_WIRE[#byteMask]))
+  .push(bitAnd(shr(v, 8), ARENA_WIRE[#byteMask]))
+  .push(bitAnd(shr(v, 16), ARENA_WIRE[#byteMask]))
+  .push(bitAnd(shr(v, 24), ARENA_WIRE[#byteMask]));
+
+/// Appends a 64-bit little-endian integer to `out`.
+push_u64_le(out: [int], v: int) -> [int] {
+  u = bitAnd(v, arena_u64_mask());
+  o1 = push_u32_le(out, bitAnd(u, ARENA_WIRE[#u32Mask]));
+  push_u32_le(o1, bitAnd(shr(u, 32), ARENA_WIRE[#u32Mask]))
+}
+
+/// Reads an unsigned 16-bit little-endian integer at `off`, or `-1` if out of bounds.
+read_u16_le(bytes: [int], off: int) -> int {
+  if off < 0 || off + 2 > bytes.len { -1 } else {
+    b0 = bytes[off] else #outOfBounds -> 0;
+    b1 = bytes[off + 1] else #outOfBounds -> 0;
+    bitOr(b0, shl(b1, 8))
+  }
+}
+
+/// Reads an unsigned 32-bit little-endian integer at `off`, or `-1` if out of bounds.
+read_u32_le(bytes: [int], off: int) -> int {
+  if off < 0 || off + 4 > bytes.len { -1 } else {
+    b0 = bytes[off] else #outOfBounds -> 0;
+    b1 = bytes[off + 1] else #outOfBounds -> 0;
+    b2 = bytes[off + 2] else #outOfBounds -> 0;
+    b3 = bytes[off + 3] else #outOfBounds -> 0;
+    bitOr(bitOr(b0, shl(b1, 8)), bitOr(shl(b2, 16), shl(b3, 24)))
+  }
+}
+
+/// Reads an unsigned 64-bit little-endian integer at `off`, or `-1` if out of bounds.
+read_u64_le(bytes: [int], off: int) -> int {
+  if off < 0 || off + 8 > bytes.len { -1 } else {
+    b0 = bytes[off] else #outOfBounds -> 0;
+    b1 = bytes[off + 1] else #outOfBounds -> 0;
+    b2 = bytes[off + 2] else #outOfBounds -> 0;
+    b3 = bytes[off + 3] else #outOfBounds -> 0;
+    b4 = bytes[off + 4] else #outOfBounds -> 0;
+    b5 = bytes[off + 5] else #outOfBounds -> 0;
+    b6 = bytes[off + 6] else #outOfBounds -> 0;
+    b7 = bytes[off + 7] else #outOfBounds -> 0;
+    lo = bitOr(bitOr(b0, shl(b1, 8)), bitOr(shl(b2, 16), shl(b3, 24)));
+    hi = bitOr(bitOr(b4, shl(b5, 8)), bitOr(shl(b6, 16), shl(b7, 24)));
+    bitOr(lo, shl(hi, 32))
+  }
+}
+
+/// Decodes a wire byte into an `ArenaKind` discriminant (`0..=15`), or `#none`.
+arena_kind_from_u8(raw: int) -> int | #none = if raw >= 0 && raw <= ARENA_KIND[#atomPayload] { raw } else {
+  #none
+};
+
+/// Decoded 24-byte node entry inside [FfiArenaBuf].
+struct ArenaNode { kind: int, flags: int, aux: int, meta: int, data_a: int, data_b: int }
+
+/// Explicit anti-OOM and anti-DoS bounds enforced during flat-arena encoding and decoding.
+struct FfiArenaLimits { max_nodes: int, max_bytes: int, max_children_per_node: int, max_depth: int }
+
+/// Returns default conservative anti-OOM limits (`1M` nodes, `64 MiB`, `256K` children, depth `65536`).
+ffi_arena_limits_default() -> FfiArenaLimits = FfiArenaLimits(
+  max_nodes: ARENA_WIRE[#defaultMaxNodes],
+  max_bytes: ARENA_WIRE[#defaultMaxBytes],
+  max_children_per_node: ARENA_WIRE[#defaultMaxChildren],
+  max_depth: ARENA_WIRE[#defaultMaxDepth],
+);
+
+/// Summary telemetry produced alongside an encoded [FfiArenaBuf].
+struct FfiArenaStats {
+  node_count: int,
+  unique_heap_nodes: int,
+  shared_edges: int,
+  total_bytes: int,
+  payload_bytes: int,
+}
+
+/// Returns zeroed [FfiArenaStats].
+ffi_arena_stats_zero() -> FfiArenaStats = FfiArenaStats(
+  node_count: 0,
+  unique_heap_nodes: 0,
+  shared_edges: 0,
+  total_bytes: 0,
+  payload_bytes: 0,
+);
+
+/// Fail-closed error returned by flat-arena serialization, validation, or decoding.
+type FfiArenaError = #truncatedBuffer(int, int)
+  | #invalidMagic
+  | #unsupportedVersion(int)
+  | #invalidFlags(int)
+  | #invalidRoot(int, int)
+  | #invalidPayloadOffset(int, int, int)
+  | #digestMismatch
+  | #invalidNodeKind(int)
+  | #nonZeroReservedField
+  | #cycleOrForwardRef(int, int)
+  | #payloadOutOfBounds(int, int, int)
+  | #invalidUtf8OrNul(int)
+  | #invalidNodePayload(int, Utf8String)
+  | #unsortedOrDuplicateKey(int)
+  | #unsupportedObjectTag(int)
+  | #limitExceeded(Utf8String, int, int)
+  | #runtimeError(Utf8String);
+
+/// Appends [node] as 24 little-endian bytes to `out`.
+arena_node_write_le(node: ArenaNode, out: [int]) -> [int] {
+  o1 = out.push(bitAnd(node.kind, ARENA_WIRE[#byteMask])).push(bitAnd(node.flags, ARENA_WIRE[#byteMask]));
+  o2 = push_u16_le(o1, node.aux);
+  o3 = push_u32_le(o2, node.meta);
+  o4 = push_u64_le(o3, node.data_a);
+  push_u64_le(o4, node.data_b)
+}
+
+/// Reads one 24-byte node record from `bytes[off..off + 24]`.
+arena_node_read_le(bytes: [int], off: int) -> ArenaNode | FfiArenaError {
+  if off < 0 || off + ARENA_WIRE[#nodeBytes] > bytes.len {
+    #truncatedBuffer(off + ARENA_WIRE[#nodeBytes], bytes.len)
+  } else {
+    raw_kind = bytes[off] else #outOfBounds -> 255;
+    match arena_kind_from_u8(raw_kind) {
+      #none -> #invalidNodeKind(raw_kind),
+      kind -> {
+        flags = bytes[off + 1] else #outOfBounds -> 0;
+        aux = read_u16_le(bytes, off + 2);
+        meta = read_u32_le(bytes, off + 4);
+        data_a = read_u64_le(bytes, off + 8);
+        data_b = read_u64_le(bytes, off + 16);
+        if aux != 0 || data_b != 0 { #nonZeroReservedField } else {
+          ArenaNode(kind:, flags:, aux:, meta:, data_a:, data_b:)
+        }
+      },
+    }
+  }
+}
+
+/// Deterministic `O(1)` open-addressed table mapping non-zero `u64` keys to `u32` node IDs.
+struct U64NodeMap { keys: [int], vals: [int], len: int }
+
+/// Computes smallest power of two `>= n` (minimum 16).
+next_pow2_min16(n: int) -> int {
+  target = if n < 16 { 16 } else { n };
+  loop {
+    initial .p = 16;
+    while p < target;
+    p' = p * 2;
+  }.p
+}
+
+/// Allocates a zero-filled integer array of length `n`.
+alloc_zeros(n: int) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < n;
+  out' = out.push(0);
+}.out;
+
+/// Creates an empty [U64NodeMap] sized for `cap` entries.
+u64_node_map_with_capacity(cap: int) -> U64NodeMap {
+  slots = next_pow2_min16(cap * 2);
+  U64NodeMap(keys: alloc_zeros(slots), vals: alloc_zeros(slots), len: 0)
+}
+
+/// Computes Fibonacci probe slot for [U64NodeMap].
+u64_node_map_slot(key: int, mask: int) -> int {
+  m = shl(1, 64) - 1;
+  ukey = bitAnd(key, m);
+  prod = bitAnd(ukey * 11400714819323198485, m);
+  bitAnd(shr(prod, 32), mask)
+}
+
+/// Looks up non-zero `key` in [m].
+u64_node_map_get(m: U64NodeMap, key: int) -> int | #none {
+  ukey = bitAnd(key, arena_u64_mask());
+  mask = m.keys.len - 1;
+  st = loop {
+    initial .idx = u64_node_map_slot(ukey, mask);
+    initial .done = false;
+    initial .found = false;
+    initial .val = 0;
+    while !done;
+    k = m.keys[idx] else #outOfBounds -> 0;
+    if k == ukey {
+      done' = true;
+      found' = true;
+      val' = m.vals[idx] else #outOfBounds -> 0;
+    } else if k == 0 {
+      done' = true;
+      found' = false;
+      val' = 0;
+    } else {
+      done' = false;
+      found' = false;
+      val' = 0;
+      idx' = bitAnd(idx + 1, mask);
+    }
+  };
+  if st.found { st.val } else { #none }
+}
+
+/// Grows [U64NodeMap] to `new_cap` slots.
+u64_node_map_grow(old_keys: [int], old_vals: [int], new_cap: int) -> U64NodeMap {
+  mask = new_cap - 1;
+  st = loop i {
+    initial .ks = alloc_zeros(new_cap);
+    initial .vs = alloc_zeros(new_cap);
+    while i < old_keys.len;
+    k = old_keys[i] else #outOfBounds -> 0;
+    v = old_vals[i] else #outOfBounds -> 0;
+    if k != 0 {
+      slot_idx = loop {
+        initial .idx = u64_node_map_slot(k, mask);
+        initial .hit = false;
+        while !hit;
+        cur = ks[idx] else #outOfBounds -> 0;
+        hit' = cur == 0;
+        idx' = if cur == 0 { idx } else { bitAnd(idx + 1, mask) };
+      }.idx;
+      ks' = ks.set(slot_idx, k) else #outOfBounds -> ks;
+      vs' = vs.set(slot_idx, v) else #outOfBounds -> vs;
+    }
+  };
+  U64NodeMap(keys: st.ks, vals: st.vs, len: 0)
+}
+
+/// Inserts non-zero `key -> val` into [m] with `RC=1` in-place updates.
+u64_node_map_insert(m: U64NodeMap, key: int, val: int) -> U64NodeMap {
+  ukey = bitAnd(key, arena_u64_mask());
+  grown = if (m.len + 1) * ARENA_WIRE[#loadNum] >= m.keys.len * ARENA_WIRE[#loadDen] {
+    u64_node_map_grow(m.keys, m.vals, m.keys.len * 2)
+  } else { m };
+  ks0 = grown.keys;
+  vs0 = grown.vals;
+  mask = ks0.len - 1;
+  slot_idx = loop {
+    initial .idx = u64_node_map_slot(ukey, mask);
+    initial .hit = false;
+    while !hit;
+    cur = ks0[idx] else #outOfBounds -> 0;
+    hit' = cur == 0;
+    idx' = if cur == 0 { idx } else { bitAnd(idx + 1, mask) };
+  }.idx;
+  ks1 = ks0.set(slot_idx, ukey) else #outOfBounds -> ks0;
+  vs1 = vs0.set(slot_idx, val) else #outOfBounds -> vs0;
+  U64NodeMap(keys: ks1, vals: vs1, len: m.len + 1)
+}
+
+/// Computes the canonical framed BLAKE3 content digest of a flat arena buffer.
+compute_arena_digest(header_prefix: [int], body: [int]) -> [int] {
+  dom = arena_hash_domain_bytes();
+  buf1 = dom.push(0);
+  buf2 = loop i {
+    initial .acc = buf1;
+    while i < header_prefix.len;
+    acc' = acc.push(header_prefix[i] else #outOfBounds -> 0);
+  }.acc;
+  buf3 = loop i {
+    initial .acc = buf2;
+    while i < body.len;
+    acc' = acc.push(body[i] else #outOfBounds -> 0);
+  }.acc;
+  blake3_hash(buf3)
+}
+
+/// Single contiguous flat-arena allocation carrying a DAG-preserving serialized Zed value.
+struct FfiArenaBuf { bytes: [int], stats: FfiArenaStats }
+
+/// Returns the declared root node ID, or `#none` if freed/empty.
+arena_buf_root_id(buf: FfiArenaBuf) -> int | #none = if buf.bytes.len < ARENA_WIRE[#headerBytes] {
+  #none
+} else { read_u32_le(buf.bytes, 20) };
+
+/// Returns the 32-byte BLAKE3 content hash stored in the header, or `#none` if freed/empty.
+arena_buf_content_hash(buf: FfiArenaBuf) -> [int] | #none {
+  if buf.bytes.len < ARENA_WIRE[#headerBytes] { #none } else {
+    loop i {
+      initial .out: [int] = [];
+      while i < 32;
+      out' = out.push(buf.bytes[32 + i] else #outOfBounds -> 0);
+    }.out
+  }
+}
+
+/// Reads node `id` directly from the contiguous node table without copying.
+arena_buf_node(buf: FfiArenaBuf, id: int) -> ArenaNode | FfiArenaError {
+  off = ARENA_WIRE[#headerBytes] + id * ARENA_WIRE[#nodeBytes];
+  arena_node_read_le(buf.bytes, off)
+}
+
+/// Idempotent `O(1)` release mirroring C `<prefix>_free(root)`.
+arena_buf_clear_and_free(_buf: FfiArenaBuf) -> FfiArenaBuf = FfiArenaBuf(
+  bytes: [],
+  stats: ffi_arena_stats_zero(),
+);

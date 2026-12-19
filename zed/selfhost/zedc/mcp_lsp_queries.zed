@@ -1,0 +1,331 @@
+//! Symbol, reference, code-action, and rename-preview handlers for [McpLspBridge].
+//!
+//! Mirrors: crates/zedc/src/mcp_lsp_queries.rs 1-to-1 in pure `SyntaxMode::DotAssign` with `PortCaps = []`.
+
+import diag.model.{DiagDoc};
+import diag.text_util.{diag_int_dec, str_trim};
+import driver.agent_edit.{EditOptions, edit_source_standalone};
+import driver.agent_edit_ws.{RenameOp};
+import driver.agent_query.{query_source_parsed};
+import syntax.format.text_util.{str_ends_with};
+import zedc.core.json_writer.{
+  jw_begin_field_arr,
+  jw_begin_obj,
+  jw_end_arr,
+  jw_end_obj,
+  jw_field_bool,
+  jw_field_int,
+  jw_field_str,
+  jw_finish,
+  jw_new,
+};
+import zedc.core.text.{str_contains, str_to_ascii_lower};
+import zedc.lsp_json.{lsp_pos_to_byte_offset};
+import zedc.lsp_json_lex.{JsonDoc, json_as_str, json_get, json_node};
+import zedc.mcp_lsp_bridge.{
+  McpLspBridge,
+  WorkspaceSymEntry,
+  mcp_lsp_bridge_ensure_snapshot,
+  mcp_lsp_bridge_sync_document,
+  mcp_lsp_bridge_sync_from_args,
+  opt_usize,
+  req_pos,
+};
+import zedc.mcp_lsp_bridge_rpc.{
+  mcp_lsp_bridge_tool_doc_lsp,
+  mcp_lsp_bridge_tool_format,
+  mcp_lsp_bridge_tool_inlay_hints,
+  mcp_lsp_bridge_tool_pos_lsp,
+};
+import zedc.mcp_lsp_queries_util.{ident_at_lsp_pos, insert_sorted_unique, render_code_actions_for_diags};
+
+/// Implements `lsp_document_symbols` returning `{uri, symbols: [...]}` (`tool_document_symbols`).
+tool_document_symbols(bridge: McpLspBridge, doc: JsonDoc | #none, args_id: int | #none) -> #ok(
+  (McpLspBridge, Utf8String),
+)
+  | #err(Utf8String) = match mcp_lsp_bridge_sync_from_args(bridge, doc, args_id) {
+  #err(e) -> #err(e),
+  #ok((b0, uri, _)) -> match mcp_lsp_bridge_ensure_snapshot(b0, uri) {
+    #err(e) -> #err(e),
+    #ok((b1, snap)) -> {
+      w0 = jw_begin_field_arr(jw_field_str(jw_begin_obj(jw_new()), "uri", uri), "symbols");
+      w1 = loop i {
+        initial .acc = w0;
+        while i < snap.symbols.len;
+        acc' = match snap.symbols[i] {
+          #outOfBounds -> acc,
+          sym -> {
+            s0 = jw_field_bool(
+              jw_field_str(jw_field_str(jw_begin_obj(acc), "name", sym.name), "kind", sym.kind),
+              "exported",
+              sym.exported,
+            );
+            s1 = match sym.inferred_type { #none -> s0, ty -> jw_field_str(s0, "type", ty) };
+            ln = if sym.line > 0 then sym.line - 1 else 0;
+            ch = if sym.col > 0 then sym.col - 1 else 0;
+            jw_end_obj(jw_field_int(jw_field_int(s1, "line", ln), "character", ch))
+          },
+        };
+      }.acc;
+      #ok((b1, jw_finish(jw_end_obj(jw_end_arr(w1)))))
+    },
+  },
+};
+
+/// Populates [bridge.workspace_syms] across all virtual/loaded `.zed` files when invalidated
+/// (`ensure_workspace_symbols`).
+ensure_workspace_symbols(bridge: McpLspBridge) -> McpLspBridge {
+  if bridge.workspace_syms_valid { bridge } else {
+    vkeys = bridge.virtual_files.keys();
+    step1 = loop i {
+      initial .b = bridge;
+      initial .uris: [Utf8String] = [];
+      while i < vkeys.len;
+      p = vkeys[i] else #outOfBounds -> "";
+      (b', uris') = if str_ends_with(p, ".zed") {
+        match mcp_lsp_bridge_sync_document(b, p, #none) {
+          #err(_) -> (b, uris),
+          #ok((b_next, u, _)) -> (b_next, insert_sorted_unique(uris, u)),
+        }
+      } else { (b, uris) };
+    };
+    uris_all = if step1.uris.len > 0 { step1.uris } else {
+      dkeys = step1.b.docs.keys();
+      loop i {
+        initial .us: [Utf8String] = [];
+        while i < dkeys.len;
+        us' = insert_sorted_unique(us, dkeys[i] else #outOfBounds -> "");
+      }.us
+    };
+    step2 = loop i {
+      initial .b = step1.b;
+      initial .entries: [WorkspaceSymEntry] = [];
+      while i < uris_all.len;
+      uri = uris_all[i] else #outOfBounds -> "";
+      (b', entries') = match mcp_lsp_bridge_ensure_snapshot(b, uri) {
+        #err(_) -> (b, entries),
+        #ok((b_next, snap)) -> {
+          es = loop si {
+            initial .acc = entries;
+            while si < snap.symbols.len;
+            acc' = match snap.symbols[si] {
+              #outOfBounds -> acc,
+              sym -> acc.push(
+                WorkspaceSymEntry(
+                  name: sym.name,
+                  name_lower: str_to_ascii_lower(sym.name),
+                  kind: sym.kind,
+                  uri:,
+                  line: if sym.line > 0 then sym.line - 1 else 0,
+                  character: if sym.col > 0 then sym.col - 1 else 0,
+                ),
+              ),
+            };
+          }.acc;
+          (b_next, es)
+        },
+      };
+    };
+    step2.b with { workspace_syms = step2.entries, workspace_syms_valid = true }
+  }
+}
+
+/// Implements `lsp_workspace_symbols` returning `{query, symbols: [...]}` (`tool_workspace_symbols`).
+tool_workspace_symbols(bridge: McpLspBridge, doc: JsonDoc | #none, args_id: int | #none) -> #ok(
+  (McpLspBridge, Utf8String),
+)
+  | #err(Utf8String) {
+  q_opt: Utf8String | #none = match (doc, args_id) {
+    (#none, _) -> #none,
+    (_, #none) -> #none,
+    (d, aid) -> match json_get(d, aid, "query") { #none -> #none, vid -> json_as_str(d, vid) },
+  };
+  match q_opt {
+    #none -> #err("missing `query` argument"),
+    query -> {
+      needle = str_to_ascii_lower(str_trim(query));
+      b1 = ensure_workspace_symbols(bridge);
+      w0 = jw_begin_field_arr(jw_field_str(jw_begin_obj(jw_new()), "query", query), "symbols");
+      w1 = loop i {
+        initial .acc = w0;
+        while i < b1.workspace_syms.len;
+        acc' = match b1.workspace_syms[i] {
+          #outOfBounds -> acc,
+          sym -> if needle.byte_len == 0 || str_contains(sym.name_lower, needle) {
+            s0 = jw_field_str(jw_field_str(jw_begin_obj(acc), "name", sym.name), "kind", sym.kind);
+            s1 = jw_field_int(jw_field_str(s0, "uri", sym.uri), "line", sym.line);
+            jw_end_obj(jw_field_int(s1, "character", sym.character))
+          } else { acc },
+        };
+      }.acc;
+      #ok((b1, jw_finish(jw_end_obj(jw_end_arr(w1)))))
+    },
+  }
+}
+
+/// Reads an optional boolean argument [key] from JSON object [args_id], defaulting to [default_val].
+local opt_bool_arg(
+  doc: JsonDoc | #none,
+  args_id: int | #none,
+  key: Utf8String,
+  default_val: bool,
+) -> bool = match (doc, args_id) {
+  (#none, _) -> default_val,
+  (_, #none) -> default_val,
+  (d, aid) -> match json_get(d, aid, key) {
+    #none -> default_val,
+    vid -> match json_node(d, vid) { #jBool(b) -> b, _ -> default_val },
+  },
+};
+
+/// Implements `lsp_references` returning `{symbol, uri, references: [...]}` (`tool_references`).
+tool_references(bridge: McpLspBridge, doc: JsonDoc | #none, args_id: int | #none) -> #ok(
+  (McpLspBridge, Utf8String),
+)
+  | #err(Utf8String) = match mcp_lsp_bridge_sync_from_args(bridge, doc, args_id) {
+  #err(e) -> #err(e),
+  #ok((b0, uri, _)) -> match req_pos(doc, args_id) {
+    #err(e) -> #err(e),
+    #ok((line, ch)) -> {
+      include_decl = opt_bool_arg(doc, args_id, "include_declaration", true);
+      text = match b0.docs.get(uri) { #notFound -> "", c -> c.text };
+      match ident_at_lsp_pos(text, line, ch) {
+        #none -> #err("no identifier at " ++ diag_int_dec(line) ++ ":" ++ diag_int_dec(ch)),
+        ident -> match query_source_parsed(uri, text, #refs(ident)) {
+          #err(_) -> #err("query failed for `" ++ ident ++ "`"),
+          #ok(out) -> {
+            w0 = jw_field_str(jw_field_str(jw_begin_obj(jw_new()), "symbol", ident), "uri", uri);
+            w1 = loop i {
+              initial .acc = jw_begin_field_arr(w0, "references");
+              while i < out.hits.len;
+              acc' = match out.hits[i] {
+                #outOfBounds -> acc,
+                hit -> if !include_decl && hit.kind == "def" { acc } else {
+                  r0 = jw_field_str(jw_field_str(jw_begin_obj(acc), "uri", uri), "kind", hit.kind);
+                  ln = if hit.line > 0 then hit.line - 1 else 0;
+                  co = if hit.col > 0 then hit.col - 1 else 0;
+                  r1 = jw_field_int(jw_field_int(r0, "line", ln), "character", co);
+                  jw_end_obj(
+                    jw_field_int(jw_field_int(r1, "span_start", hit.span_start), "span_end", hit.span_end),
+                  )
+                },
+              };
+            }.acc;
+            #ok((b0, jw_finish(jw_end_obj(jw_end_arr(w1)))))
+          },
+        },
+      }
+    },
+  },
+};
+
+/// Implements `lsp_code_actions` for [bridge] with supplied unit diagnostics [diags] (`tool_code_actions`).
+tool_code_actions_with_diags(
+  bridge: McpLspBridge,
+  doc: JsonDoc | #none,
+  args_id: int | #none,
+  diags: [DiagDoc],
+) -> #ok((McpLspBridge, Utf8String)) | #err(Utf8String) = match mcp_lsp_bridge_sync_from_args(
+  bridge,
+  doc,
+  args_id,
+) {
+  #err(e) -> #err(e),
+  #ok((b0, uri, _)) -> match req_pos(doc, args_id) {
+    #err(e) -> #err(e),
+    #ok((line, ch)) -> {
+      end_line = match opt_usize(doc, args_id, "end_line") { #none -> line, v -> v };
+      end_char = match opt_usize(doc, args_id, "end_character") { #none -> ch, v -> v };
+      text = match b0.docs.get(uri) { #notFound -> "", c -> c.text };
+      start_b = lsp_pos_to_byte_offset(text, line, ch);
+      end_raw = lsp_pos_to_byte_offset(text, end_line, end_char);
+      end_b = if end_raw > start_b then end_raw else start_b;
+      #ok((b0, render_code_actions_for_diags(uri, diags, start_b, end_b)))
+    },
+  },
+};
+
+/// Implements `lsp_rename_preview` returning dry-run rename preview JSON (`tool_rename_preview`).
+tool_rename_preview(bridge: McpLspBridge, doc: JsonDoc | #none, args_id: int | #none) -> #ok(
+  (McpLspBridge, Utf8String),
+)
+  | #err(Utf8String) = match mcp_lsp_bridge_sync_from_args(bridge, doc, args_id) {
+  #err(e) -> #err(e),
+  #ok((b0, uri, _)) -> match req_pos(doc, args_id) {
+    #err(e) -> #err(e),
+    #ok((line, ch)) -> {
+      new_opt: Utf8String | #none = match (doc, args_id) {
+        (#none, _) -> #none,
+        (_, #none) -> #none,
+        (d, aid) -> match json_get(d, aid, "new_name") {
+          #none -> #none,
+          vid -> match json_as_str(d, vid) {
+            #none -> #none,
+            s -> {
+              t = str_trim(s);
+              if t.byte_len == 0 then #none else t
+            },
+          },
+        },
+      };
+      match new_opt {
+        #none -> #err("missing `new_name` argument"),
+        new_name -> match b0.docs.get(uri) {
+          #notFound -> #err("document `" ++ uri ++ "` not loaded"),
+          cached -> match ident_at_lsp_pos(cached.text, line, ch) {
+            #none -> #err("no identifier at " ++ diag_int_dec(line) ++ ":" ++ diag_int_dec(ch)),
+            old_name -> {
+              opts = EditOptions(
+                expect_hash: cached.hash,
+                op: #rename(RenameOp(old: old_name, new_name:)),
+                dry_run: true,
+                force: false,
+              );
+              match edit_source_standalone(uri, cached.text, opts, #dotAssign) {
+                #err(_) -> #err("rename preview failed for `" ++ old_name ++ "`"),
+                #ok(out) -> {
+                  w0 = jw_field_str(jw_field_str(jw_begin_obj(jw_new()), "uri", uri), "old_name", old_name);
+                  w1 = jw_field_bool(jw_field_str(w0, "new_name", new_name), "dry_run", true);
+                  w2 = jw_field_int(
+                    jw_field_int(w1, "edits_applied", out.edits_applied),
+                    "error_count",
+                    out.error_count,
+                  );
+                  w3 = jw_field_str(jw_field_str(w2, "old_hash", out.old_hash), "new_hash", out.new_hash);
+                  #ok((b0, jw_finish(jw_end_obj(jw_field_str(w3, "formatted", out.formatted)))))
+                },
+              }
+            },
+          },
+        },
+      }
+    },
+  },
+};
+
+/// Dispatches any of the 12 `lsp_*` MCP tools against [bridge] (`McpLspBridge::dispatch_tool`).
+mcp_lsp_dispatch_tool(
+  bridge: McpLspBridge,
+  tool: Utf8String,
+  doc: JsonDoc | #none,
+  args_id: int | #none,
+) -> #ok((McpLspBridge, Utf8String)) | #err(Utf8String) = match tool {
+  "lsp_diagnostics" -> mcp_lsp_bridge_tool_doc_lsp(bridge, "textDocument/diagnostic", doc, args_id),
+  "lsp_hover" -> mcp_lsp_bridge_tool_pos_lsp(bridge, "textDocument/hover", doc, args_id),
+  "lsp_definition" -> mcp_lsp_bridge_tool_pos_lsp(bridge, "textDocument/definition", doc, args_id),
+  "lsp_completions" -> mcp_lsp_bridge_tool_pos_lsp(bridge, "textDocument/completion", doc, args_id),
+  "lsp_inlay_hints" -> mcp_lsp_bridge_tool_inlay_hints(bridge, doc, args_id),
+  "lsp_format" -> mcp_lsp_bridge_tool_format(bridge, doc, args_id),
+  "lsp_semantic_tokens" -> mcp_lsp_bridge_tool_doc_lsp(
+    bridge,
+    "textDocument/semanticTokens/full",
+    doc,
+    args_id,
+  ),
+  "lsp_document_symbols" -> tool_document_symbols(bridge, doc, args_id),
+  "lsp_workspace_symbols" -> tool_workspace_symbols(bridge, doc, args_id),
+  "lsp_references" -> tool_references(bridge, doc, args_id),
+  "lsp_code_actions" -> tool_code_actions_with_diags(bridge, doc, args_id, []),
+  "lsp_rename_preview" -> tool_rename_preview(bridge, doc, args_id),
+  _ -> #err("unknown MCP tool `" ++ tool ++ "`"),
+};

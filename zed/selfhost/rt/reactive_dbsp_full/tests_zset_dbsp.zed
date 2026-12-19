@@ -1,0 +1,409 @@
+/// Comprehensive pure-Zed unit tests for Z-Sets (`zset_*`) and DBSP Delay / Wave / Scoped / Scheduler
+/// (`dbsp_*`) in `rt.reactive_dbsp_full`.
+
+import rt.reactive_dbsp_full.zset_core.{
+  ZEntry,
+  zbatch_add,
+  zbatch_bilinear_join,
+  zbatch_distinct,
+  zbatch_empty,
+  zbatch_from_canonical,
+  zbatch_from_unsorted,
+  zbatch_negate,
+  zbatch_scale,
+  zbatch_semijoin,
+  zbatch_sub,
+};
+import rt.reactive_dbsp_full.zset_trace.{
+  zarr_diff_distinct,
+  zarr_from_batch,
+  zarr_has_key,
+  zarr_integrate,
+  zarr_key_weight_sum,
+  zarr_len,
+  zarr_new,
+  zarr_stream_join,
+  zarr_stream_semijoin,
+  zarr_total_weight,
+  zarr_weight_of,
+};
+import rt.reactive_dbsp_full.zset_altneu.{
+  altneu_commit,
+  altneu_join2_delta,
+  altneu_join_k_delta,
+  altneu_new,
+  altneu_rollback,
+  altneu_stage_delta,
+};
+import rt.reactive_dbsp_full.zset_float.{
+  FloatDeltaEntry,
+  zfloat_apply_delta,
+  zfloat_canonical_sum,
+  zfloat_compensated_sum,
+  zfloat_fold,
+  zfloat_get,
+  zfloat_insert_or_update,
+  zfloat_len,
+  zfloat_new,
+  zfloat_retract,
+};
+import rt.reactive_dbsp_full.dbsp_delay.{
+  distinct_pipe_new,
+  distinct_pipe_step_delta,
+  kway_join_new,
+  kway_join_step_deltas,
+  zdelay_new,
+  zdelay_slots_oldest_first,
+  zdelay_step,
+  zdiff_new,
+  zdiff_step,
+  zinteg_new,
+  zinteg_step,
+  zinteg_to_batch,
+};
+import rt.reactive_dbsp_full.dbsp_wave_stamp.{
+  PathSummary,
+  WaveStamp,
+  path_graph_add_edge,
+  path_graph_compute_all_pairs,
+  path_graph_new,
+  path_summary_apply,
+  path_summary_compose,
+  wave_stamp_cmp_lex,
+  wave_stamp_enter_scope,
+  wave_stamp_le_product,
+  wave_stamp_leave_scope,
+  wave_stamp_root,
+};
+import rt.reactive_dbsp_full.dbsp_wave_frontier.{
+  frontier_add_inflight,
+  frontier_complete_inflight,
+  frontier_min_active_in_epoch,
+  frontier_new,
+};
+import rt.reactive_dbsp_full.dbsp_wave_scoped_cycles.{
+  scoped_edge_advance,
+  scoped_edge_enter,
+  scoped_edge_leave,
+  scoped_edge_zero,
+};
+import rt.reactive_dbsp_full.dbsp_wave_scoped_summary.{
+  scoped_summary_advance,
+  scoped_summary_apply,
+  scoped_summary_compose,
+  scoped_summary_dominates,
+  scoped_summary_enter_scope,
+  scoped_summary_identity,
+  scoped_summary_is_strictly_positive_cycle,
+  scoped_summary_leave_scope,
+};
+import rt.reactive_dbsp_full.dbsp_wave_scoped.{
+  scoped_graph_add_edge,
+  scoped_graph_compute_all_pairs,
+  scoped_graph_from_fixed_depth,
+  scoped_graph_new,
+  scoped_graph_validate_cycles,
+};
+import rt.reactive_dbsp_full.dbsp_sched.{
+  latest_signal_commit,
+  latest_signal_get,
+  latest_signal_get_for_wave,
+  latest_signal_new,
+  merge_stream_drain_events,
+  merge_stream_new,
+  merge_stream_push_left,
+  merge_stream_push_right,
+  wave_scheduler_buffer_output,
+  wave_scheduler_drain_ready,
+  wave_scheduler_from_graph,
+  wave_scheduler_is_sink_stamp_ready,
+  wave_scheduler_mark_complete,
+  wave_scheduler_mark_inflight,
+};
+
+@test
+test_zbatch_ring_distinct_and_joins() -> bool {
+  a = match zbatch_from_unsorted(
+    [
+      ZEntry(key: 2, val: 20, weight: 3),
+      ZEntry(key: 1, val: 10, weight: 2),
+      ZEntry(key: 2, val: 20, weight: -1),
+    ],
+  ) {
+    #zsetErr(_) -> zbatch_empty(),
+    b -> b,
+  };
+  b = match zbatch_from_unsorted([ZEntry(key: 1, val: 10, weight: -2), ZEntry(key: 3, val: 30, weight: 5)]) {
+    #zsetErr(_) -> zbatch_empty(),
+    x -> x,
+  };
+  sum = match zbatch_add(a, b) { #zsetErr(_) -> zbatch_empty(), x -> x };
+  diff = match zbatch_sub(sum, b) { #zsetErr(_) -> zbatch_empty(), x -> x };
+  neg = match zbatch_negate(a) { #zsetErr(_) -> zbatch_empty(), x -> x };
+  scaled = match zbatch_scale(a, 3) { #zsetErr(_) -> zbatch_empty(), x -> x };
+  dist = zbatch_distinct(a);
+  joined = match zbatch_bilinear_join(a, b) { #zsetErr(_) -> 0, kb -> kb.entries.len };
+  semi = zbatch_semijoin(a, b);
+  bad_unsorted = match zbatch_from_canonical(
+    [ZEntry(key: 2, val: 0, weight: 1), ZEntry(key: 1, val: 0, weight: 1)],
+  ) {
+    #zsetErr(_) -> true,
+    _ -> false,
+  };
+  aa = zarr_from_batch(a);
+  asum = zarr_from_batch(sum);
+  adiff = zarr_from_batch(diff);
+  aneg = zarr_from_batch(neg);
+  ascaled = zarr_from_batch(scaled);
+  adist = zarr_from_batch(dist);
+  zarr_weight_of(aa, 2, 20) == 2
+    && zarr_weight_of(asum, 1, 10) == 0
+    && zarr_weight_of(asum, 3, 30) == 5
+    && zarr_weight_of(adiff, 2, 20) == 2
+    && zarr_weight_of(aneg, 1, 10) == -2
+    && zarr_weight_of(ascaled, 2, 20) == 6
+    && zarr_weight_of(adist, 2, 20) == 1
+    && joined == 1
+    && semi.entries.len == 1
+    && bad_unsorted
+}
+
+@test
+test_zarr_integrate_distinct_and_altneu() -> bool {
+  b1 = match zbatch_from_unsorted([ZEntry(key: 1, val: 10, weight: 2), ZEntry(key: 2, val: 20, weight: 1)]) {
+    #zsetErr(_) -> zbatch_empty(),
+    x -> x,
+  };
+  b2 = match zbatch_from_unsorted([ZEntry(key: 1, val: 10, weight: 3)]) {
+    #zsetErr(_) -> zbatch_empty(),
+    x -> x,
+  };
+  a1 = match zarr_integrate(zarr_new(), b1) { #zsetErr(_) -> zarr_new(), t -> t };
+  a2 = match zarr_integrate(a1, b2) { #zsetErr(_) -> zarr_new(), t -> t };
+  delta = match zbatch_from_unsorted([ZEntry(key: 1, val: 100, weight: 2)]) {
+    #zsetErr(_) -> zbatch_empty(),
+    x -> x,
+  };
+  j_len = match zarr_stream_join(a2, delta) { #zsetErr(_) -> 0, kb -> kb.entries.len };
+  semi = zarr_stream_semijoin(a2, delta);
+  dd_ok = match zarr_diff_distinct(a1, b2) { #zsetErr(_) -> false, (_, d_out) -> d_out.entries.len == 0 };
+  // AltNeu staging, join2 delta, commit, rollback
+  an_a0 = altneu_new();
+  an_a1 = match altneu_stage_delta(an_a0, b1) { #zsetErr(_) -> an_a0, x -> x };
+  an_b0 = altneu_new();
+  an_b1 = match altneu_stage_delta(an_b0, delta) { #zsetErr(_) -> an_b0, x -> x };
+  j2_len = match altneu_join2_delta(an_a1, b1, an_b1, delta) { #zsetErr(_) -> 0, kb -> kb.entries.len };
+  jk_len = match altneu_join_k_delta([an_a1, an_b1], [b1, delta]) { #zsetErr(_) -> 0, kb -> kb.entries.len };
+  an_com = altneu_commit(an_a1);
+  an_rb = altneu_rollback(an_a1);
+  zarr_len(a2) == 2
+    && zarr_total_weight(a2) == 6
+    && zarr_has_key(a2, 1)
+    && zarr_key_weight_sum(a2, 1) == 5
+    && j_len == 1
+    && semi.entries.len == 1
+    && dd_ok
+    && j2_len == 1
+    && jk_len == 1
+    && zarr_len(an_com.old) == 2
+    && zarr_len(an_rb.new_state) == 0
+}
+
+@test
+test_zfloat_tree_sum_retract_and_delta() -> bool {
+  (t1, p1) = zfloat_insert_or_update(zfloat_new(), 1, 1.5);
+  (t2, p2) = zfloat_insert_or_update(t1, 2, 2.25);
+  (t3, p3) = zfloat_insert_or_update(t2, 3, -0.75);
+  p_ok = (p1 else #none -> 0.0) == 0.0 && (p2 else #none -> 0.0) == 0.0 && (p3 else #none -> 0.0) == 0.0;
+  s_can = zfloat_canonical_sum(t3);
+  s_comp = zfloat_compensated_sum(t3);
+  s_exact = zfloat_fold(t3, #exact);
+  g2 = zfloat_get(t3, 2) else #none -> 0.0;
+  (t4, p4) = zfloat_retract(t3, 2);
+  p4_ok = (p4 else #none -> 0.0) == 2.25;
+  t5 = match zfloat_apply_delta(t4, [FloatDeltaEntry(key: 4, val: 1.25, weight: 1)]) {
+    #zsetErr(_) -> zfloat_new(),
+    x -> x,
+  };
+  p_ok
+    && p4_ok
+    && zfloat_len(t3) == 3
+    && s_can == 3.0
+    && s_comp == 3.0
+    && s_exact == 3.0
+    && g2 == 2.25
+    && zfloat_len(t4) == 2
+    && zfloat_canonical_sum(t4) == 0.75
+    && zfloat_len(t5) == 3
+    && zfloat_canonical_sum(t5) == 2.0
+}
+
+@test
+test_dbsp_delay_diff_integrator_and_circuits() -> bool {
+  bad_depth = match zdelay_new(0) { #dbspErr(_) -> true, _ -> false };
+  d0_res = zdelay_new(2);
+  delay_ok = match d0_res {
+    #dbspErr(_) -> false,
+    d0 -> {
+      b1 = match zbatch_from_unsorted([ZEntry(key: 1, val: 10, weight: 1)]) {
+        #zsetErr(_) -> zbatch_empty(),
+        x -> x,
+      };
+      b2 = match zbatch_from_unsorted([ZEntry(key: 1, val: 10, weight: 3)]) {
+        #zsetErr(_) -> zbatch_empty(),
+        x -> x,
+      };
+      (d1, out1) = zdelay_step(d0, b1);
+      (d2, out2) = zdelay_step(d1, b2);
+      (d3, out3) = zdelay_step(d2, zbatch_empty());
+      slots = zdelay_slots_oldest_first(d3);
+      // Fundamental theorem: I(D(s)) == s
+      (df1, delta1) = match zdiff_step(zdiff_new(), b1) {
+        #dbspErr(_) -> (zdiff_new(), zbatch_empty()),
+        p -> p,
+      };
+      (_, delta2) = match zdiff_step(df1, b2) { #dbspErr(_) -> (zdiff_new(), zbatch_empty()), p -> p };
+      i1 = match zinteg_step(zinteg_new(), delta1) { #dbspErr(_) -> zinteg_new(), x -> x };
+      i2 = match zinteg_step(i1, delta2) { #dbspErr(_) -> zinteg_new(), x -> x };
+      acc1 = zarr_from_batch(zinteg_to_batch(i1));
+      acc2 = zarr_from_batch(zinteg_to_batch(i2));
+      dp_ok = match distinct_pipe_step_delta(distinct_pipe_new(), b1) {
+        #dbspErr(_) -> false,
+        (_, dout) -> dout.entries.len == 1,
+      };
+      kw_ok = match kway_join_new(2) {
+        #dbspErr(_) -> false,
+        kw0 -> match kway_join_step_deltas(kw0, [b1, b2]) {
+          #dbspErr(_) -> false,
+          (_, kout) -> kout.entries.len == 1,
+        },
+      };
+      out1.entries.len == 0
+        && out2.entries.len == 0
+        && zarr_weight_of(zarr_from_batch(out3), 1, 10) == 1
+        && slots.len == 2
+        && zarr_weight_of(acc1, 1, 10) == 1
+        && zarr_weight_of(acc2, 1, 10) == 3
+        && dp_ok
+        && kw_ok
+    },
+  };
+  bad_depth && delay_ok
+}
+
+@test
+test_dbsp_wave_stamp_frontier_and_scoped_cycles() -> bool {
+  s0 = wave_stamp_root(1);
+  s1 = wave_stamp_enter_scope(s0, 0);
+  s2 = WaveStamp(epoch: 1, coords: [2]);
+  ok_ord = wave_stamp_cmp_lex(s1, s2) == #lt && wave_stamp_le_product(s1, s2);
+  ok_leave = match wave_stamp_leave_scope(s1) { #none -> false, w -> w.epoch == 1 && w.coords.len == 0 };
+  f1 = match frontier_add_inflight(frontier_new(), s2) { #dbspErr(_) -> frontier_new(), f -> f };
+  f2 = match frontier_add_inflight(f1, s1) { #dbspErr(_) -> frontier_new(), f -> f };
+  min_ep = match frontier_min_active_in_epoch(f2, 1) { #none -> false, w -> w.coords.len == 1 };
+  f3 = match frontier_complete_inflight(f2, s1) { #dbspErr(_) -> frontier_new(), f -> f };
+  e_in = scoped_summary_enter_scope(0);
+  e_adv = match scoped_summary_advance(1, 1, 1) { #invalidWaveOrder -> scoped_summary_identity(1), x -> x };
+  e_out = match scoped_summary_leave_scope(1) { #invalidWaveOrder -> scoped_summary_identity(0), x -> x };
+  c1 = match scoped_summary_compose(e_in, e_adv) { #invalidWaveOrder -> scoped_summary_identity(0), x -> x };
+  c2 = match scoped_summary_compose(c1, e_out) { #invalidWaveOrder -> scoped_summary_identity(0), x -> x };
+  not_pos = !scoped_summary_is_strictly_positive_cycle(c2);
+  applied = match scoped_summary_apply(c2, wave_stamp_root(5)) {
+    #invalidWaveOrder -> wave_stamp_root(0),
+    w -> w,
+  };
+  dom_self = scoped_summary_dominates(scoped_summary_identity(0), c2);
+  sg0 = scoped_graph_new([0, 1]);
+  sg1 = match scoped_graph_add_edge(sg0, 0, 1, scoped_edge_enter()) { #invalidWaveOrder -> sg0, g -> g };
+  sg2 = match scoped_graph_add_edge(sg1, 1, 1, scoped_edge_advance(1, 1)) {
+    #invalidWaveOrder -> sg1,
+    g -> g,
+  };
+  sg3 = match scoped_graph_add_edge(sg2, 1, 0, scoped_edge_leave()) { #invalidWaveOrder -> sg2, g -> g };
+  cycle_rejected = scoped_graph_validate_cycles(sg3) == #invalidWaveOrder;
+  vg0 = scoped_graph_new([0, 0]);
+  vg1 = match scoped_graph_add_edge(vg0, 0, 1, scoped_edge_zero()) { #invalidWaveOrder -> vg0, g -> g };
+  vg2 = match scoped_graph_add_edge(vg1, 1, 0, scoped_edge_advance(0, 1)) {
+    #invalidWaveOrder -> vg1,
+    g -> g,
+  };
+  ap_ok = match scoped_graph_compute_all_pairs(vg2) { #invalidWaveOrder -> false, tbl -> tbl.len == 2 };
+  ok_ord
+    && ok_leave
+    && min_ep
+    && f3.frontier.len == 1
+    && not_pos
+    && applied.epoch == 5
+    && dom_self
+    && cycle_rejected
+    && ap_ok
+}
+
+@test
+test_dbsp_scheduler_merge_and_latest_signal() -> bool {
+  pg0 = path_graph_new(2, 0);
+  pg1 = match path_graph_add_edge(pg0, 0, 1, PathSummary(epoch_delta: 0, coord_deltas: [])) {
+    #dbspErr(_) -> pg0,
+    g -> g,
+  };
+  conv_ok = match scoped_graph_from_fixed_depth(pg1) {
+    #invalidWaveOrder -> false,
+    sg -> sg.node_depths.len == 2,
+  };
+  ap_pg = match path_graph_compute_all_pairs(pg1) { #dbspErr(_) -> false, tbl -> tbl.len == 2 };
+  sum_comp = match path_summary_compose(
+    PathSummary(epoch_delta: 1, coord_deltas: []),
+    PathSummary(epoch_delta: 2, coord_deltas: []),
+  ) {
+    #dbspErr(_) -> false,
+    s -> match path_summary_apply(s, wave_stamp_root(10)) { #dbspErr(_) -> false, w -> w.epoch == 13 },
+  };
+  sched_ok = match wave_scheduler_from_graph(pg1, #lex) {
+    #invalidWaveOrder -> false,
+    sc0 -> match wave_scheduler_mark_inflight(sc0, 0, wave_stamp_root(1)) {
+      #invalidWaveOrder -> false,
+      sc1 -> match wave_scheduler_buffer_output(sc1, 1, wave_stamp_root(1), 42) {
+        #invalidWaveOrder -> false,
+        sc2 -> {
+          blocked = wave_scheduler_is_sink_stamp_ready(sc2, 1, wave_stamp_root(1)) == #notReady;
+          drained_ok = match wave_scheduler_mark_complete(sc2, 0, wave_stamp_root(1)) {
+            #invalidWaveOrder -> false,
+            sc3 -> match wave_scheduler_drain_ready(sc3, 1) {
+              #invalidWaveOrder -> false,
+              (_, outs) -> outs.len == 1,
+            },
+          };
+          blocked && drained_ok
+        },
+      },
+    },
+  };
+  (m1, seq0) = merge_stream_push_left(merge_stream_new(), wave_stamp_root(1), 10);
+  (m2, seq1) = merge_stream_push_right(m1, wave_stamp_root(1), 20);
+  (_, evs) = merge_stream_drain_events(m2);
+  ls1 = match latest_signal_commit(latest_signal_new(), wave_stamp_root(1), 100) {
+    #invalidWaveOrder -> latest_signal_new(),
+    s -> s,
+  };
+  ls2 = match latest_signal_commit(ls1, wave_stamp_root(2), 200) { #invalidWaveOrder -> ls1, s -> s };
+  ls_regress = match latest_signal_commit(ls2, wave_stamp_root(1), 99) {
+    #invalidWaveOrder -> true,
+    _ -> false,
+  };
+  cur_ok = match latest_signal_get(ls2) { #none -> false, sn -> sn.value == 200 };
+  prev_ok = match latest_signal_get_for_wave(ls2, wave_stamp_root(2)) {
+    #none -> false,
+    #invalidWaveOrder -> false,
+    sn -> sn.value == 100,
+  };
+  conv_ok
+    && ap_pg
+    && sum_comp
+    && sched_ok
+    && seq0 == 0
+    && seq1 == 1
+    && evs.len == 2
+    && ls_regress
+    && cur_ok
+    && prev_ok
+}

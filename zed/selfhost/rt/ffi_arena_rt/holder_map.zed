@@ -1,0 +1,195 @@
+//! Deterministic `O(1)` open-addressed holder-index map with backward-shift deletion for
+//! `HeldTensorRegistry`.
+//!
+//! Mirrors: crates/zed-rt/src/ffi_arena/holder_map.rs
+
+/// Head pointer and active count for one holder's intrusive LIFO capsule list.
+struct HolderEntry { head: int, count: int }
+
+/// Single bucket in the open-addressed [HolderMap].
+struct HolderBucket { occupied: bool, key: int, val: HolderEntry }
+
+/// Deterministic `O(1)` linear-probing table mapping `holder_id: u64` to [HolderEntry].
+struct HolderMap { buckets: [HolderBucket], len: int }
+
+/// Hash and table sizing constants for [HolderMap].
+local HMAP_CFG = {
+  #fibMul -> 0x9E37_79B9_7F4A_7C15,
+  #initCap -> 16,
+  #loadNum -> 10,
+  #loadDen -> 7,
+  #u64Shift -> 64,
+  #hashShift -> 32,
+};
+
+/// Returns an empty unoccupied [HolderBucket].
+holder_bucket_empty() -> HolderBucket = HolderBucket(
+  occupied: false,
+  key: 0,
+  val: HolderEntry(head: 0, count: 0),
+);
+
+/// Creates an empty [HolderMap] with zero initial allocations.
+holder_map_new() -> HolderMap = HolderMap(buckets: [], len: 0);
+
+/// Returns `u64` bitmask `0xFFFF_FFFF_FFFF_FFFF`.
+hmap_u64_mask() -> int = shl(1, HMAP_CFG[#u64Shift]) - 1;
+
+/// Computes deterministic Fibonacci multiplicative probe slot `((key * FIB) >> 32) & mask`.
+holder_map_slot(key: int, mask: int) -> int {
+  ukey = bitAnd(key, hmap_u64_mask());
+  prod = bitAnd(ukey * HMAP_CFG[#fibMul], hmap_u64_mask());
+  bitAnd(shr(prod, HMAP_CFG[#hashShift]), mask)
+}
+
+/// Allocates `cap` empty [HolderBucket] slots.
+holder_map_alloc_buckets(cap: int) -> [HolderBucket] {
+  empty = holder_bucket_empty();
+  loop i {
+    initial .out: [HolderBucket] = [];
+    while i < cap;
+    out' = out.push(empty);
+  }.out
+}
+
+/// Looks up `key` in [m] in `O(1)` expected time.
+holder_map_get(m: HolderMap, key: int) -> HolderEntry | #none {
+  cap = m.buckets.len;
+  if cap == 0 { #none } else {
+    ukey = bitAnd(key, hmap_u64_mask());
+    mask = cap - 1;
+    st = loop {
+      initial .idx = holder_map_slot(ukey, mask);
+      initial .done = false;
+      initial .found = false;
+      initial .val = HolderEntry(head: 0, count: 0);
+      while !done;
+      b = m.buckets[idx] else #outOfBounds -> holder_bucket_empty();
+      if !b.occupied {
+        done' = true;
+        found' = false;
+      } else if b.key == ukey {
+        done' = true;
+        found' = true;
+        val' = b.val;
+      } else {
+        done' = false;
+        found' = false;
+        idx' = bitAnd(idx + 1, mask);
+      }
+    };
+    if st.found { st.val } else { #none }
+  }
+}
+
+/// Rehashes `old_buckets` into a fresh power-of-two table of size `new_cap`.
+holder_map_grow_buckets(old_buckets: [HolderBucket], new_cap: int) -> [HolderBucket] {
+  mask = new_cap - 1;
+  fresh = holder_map_alloc_buckets(new_cap);
+  loop i {
+    initial .bs = fresh;
+    while i < old_buckets.len;
+    b = old_buckets[i] else #outOfBounds -> holder_bucket_empty();
+    bs' = if !b.occupied { bs } else {
+      slot_idx = loop {
+        initial .idx = holder_map_slot(b.key, mask);
+        initial .hit = false;
+        while !hit;
+        cur = bs[idx] else #outOfBounds -> holder_bucket_empty();
+        hit' = !cur.occupied;
+        idx' = if !cur.occupied { idx } else { bitAnd(idx + 1, mask) };
+      }.idx;
+      bs.set(slot_idx, b) else #outOfBounds -> bs
+    };
+  }.bs
+}
+
+/// Inserts or overwrites `key -> val` in [m] with `RC=1` in-place bucket updates.
+holder_map_insert(m: HolderMap, key: int, val: HolderEntry) -> HolderMap {
+  ukey = bitAnd(key, hmap_u64_mask());
+  cap0 = m.buckets.len;
+  bs0 = if cap0 == 0 { holder_map_alloc_buckets(HMAP_CFG[#initCap]) } else if (m.len + 1) * HMAP_CFG[#loadNum]
+    >= cap0 * HMAP_CFG[#loadDen] { holder_map_grow_buckets(m.buckets, cap0 * 2) } else { m.buckets };
+  mask = bs0.len - 1;
+  st = loop {
+    initial .idx = holder_map_slot(ukey, mask);
+    initial .done = false;
+    initial .is_new = false;
+    while !done;
+    b = bs0[idx] else #outOfBounds -> holder_bucket_empty();
+    if !b.occupied {
+      done' = true;
+      is_new' = true;
+    } else if b.key == ukey {
+      done' = true;
+      is_new' = false;
+    } else {
+      done' = false;
+      is_new' = false;
+      idx' = bitAnd(idx + 1, mask);
+    }
+  };
+  nb = HolderBucket(occupied: true, key: ukey, val:);
+  bs1 = bs0.set(st.idx, nb) else #outOfBounds -> bs0;
+  new_len = if st.is_new { m.len + 1 } else { m.len };
+  HolderMap(buckets: bs1, len: new_len)
+}
+
+/// Backward-shift deletion preserving linear-probing invariants with zero tombstones.
+holder_map_backward_shift(buckets: [HolderBucket], hole0: int, mask: int) -> [HolderBucket] {
+  st = loop {
+    initial .bs = buckets;
+    initial .hole = hole0;
+    initial .cur = bitAnd(hole0 + 1, mask);
+    initial .done = false;
+    while !done;
+    cb = bs[cur] else #outOfBounds -> holder_bucket_empty();
+    if !cb.occupied {
+      done' = true;
+      bs' = bs.set(hole, holder_bucket_empty()) else #outOfBounds -> bs;
+    } else {
+      ideal = holder_map_slot(cb.key, mask);
+      dist_cur = bitAnd(cur - ideal, mask);
+      dist_hole = bitAnd(cur - hole, mask);
+      shift = dist_cur >= dist_hole;
+      bs' = if shift { bs.set(hole, cb) else #outOfBounds -> bs } else { bs };
+      hole' = if shift { cur } else { hole };
+      cur' = bitAnd(cur + 1, mask);
+      done' = false;
+    }
+  };
+  st.bs
+}
+
+/// Removes `key` from [m], returning `(updated_map, removed_entry | #none)`.
+holder_map_remove(m: HolderMap, key: int) -> (HolderMap, HolderEntry | #none) {
+  cap = m.buckets.len;
+  if cap == 0 { (m, #none) } else {
+    ukey = bitAnd(key, hmap_u64_mask());
+    mask = cap - 1;
+    st = loop {
+      initial .idx = holder_map_slot(ukey, mask);
+      initial .done = false;
+      initial .found = false;
+      initial .val = HolderEntry(head: 0, count: 0);
+      while !done;
+      b = m.buckets[idx] else #outOfBounds -> holder_bucket_empty();
+      if !b.occupied {
+        done' = true;
+        found' = false;
+      } else if b.key == ukey {
+        done' = true;
+        found' = true;
+        val' = b.val;
+      } else {
+        done' = false;
+        found' = false;
+        idx' = bitAnd(idx + 1, mask);
+      }
+    };
+    if !st.found { (m, #none) } else {
+      bs1 = holder_map_backward_shift(m.buckets, st.idx, mask);
+      (HolderMap(buckets: bs1, len: m.len - 1), st.val)
+    }
+  }
+}

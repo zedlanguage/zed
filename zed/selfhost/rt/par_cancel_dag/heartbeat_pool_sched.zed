@@ -1,0 +1,258 @@
+//! Mirrors: crates/zed-rt/src/heartbeat_job.rs, crates/zed-rt/src/heartbeat_ctx.rs,
+//! crates/zed-rt/src/heartbeat_pool.rs, crates/zed-rt/src/shared_pool.rs, crates/zed-rt/src/scheduler.rs
+//!
+//! Job header lifecycle (`queued -> completed -> consumed`), heartbeat worker pool state (`PoolState`,
+//! mandatory/speculative injectors, `should_promote`, `idle_workers`, `steal_any`), process-wide shared pool
+//! nesting guard, and `SerialScheduler`.
+
+import rt.par_cancel_dag.cancel_group.{TaskPriority};
+import rt.par_cancel_dag.heartbeat_clock_deque.{
+  HeartbeatConfig,
+  HeartbeatError,
+  HeartbeatStats,
+  RawWorkDeque,
+  SharedClock,
+  StealOutcome,
+  heartbeat_config_validate,
+  heartbeat_stats_zero,
+  raw_work_deque_new,
+  raw_work_deque_steal,
+  shared_clock_new,
+};
+
+/// Grouped constants for `heartbeat_pool_sched`.
+local POOL_CFG = { #maxWorkers -> 256, #minParallelWorkers -> 2 };
+
+/// State machine for a promoted work-stealing job (`JOB_QUEUED`/`JOB_COMPLETED`/`JOB_CONSUMED`).
+type JobState = #queued | #completed | #consumed;
+
+/// Promoted job descriptor (`JobHeader`).
+struct JobHeader { id: int, state: JobState, result: int }
+
+/// Shared runtime state owned by one [HeartbeatScheduler] instance (`PoolState`).
+struct PoolState {
+  config: HeartbeatConfig,
+  clock: SharedClock,
+  stats: HeartbeatStats,
+  worker_deques: [RawWorkDeque],
+  injector: [int],
+  inj_head: int,
+  speculative_injector: [int],
+  spec_head: int,
+  pending_tasks: int,
+  busy_workers: int,
+  sleeping_workers: int,
+  shutdown: bool,
+}
+
+/// Process-wide shared pool nesting state (`shared_pool.rs::SHARED_POOL_DEPTH`).
+struct SharedPoolGuard { depth: int, on_hb_worker: bool }
+
+/// Creates a queued [JobHeader] with [id].
+job_header_new(id: int) -> JobHeader = JobHeader(id:, state: #queued, result: 0);
+
+/// Executes [job] with [result_val] transitioning `#queued -> #completed`.
+job_header_complete(job: JobHeader, result_val: int) -> JobHeader = match job.state {
+  #queued -> job with { state = #completed, result = result_val },
+  _ -> job,
+};
+
+/// Consumes a completed [job] transitioning `#completed -> #consumed`.
+job_header_consume(job: JobHeader) -> (JobHeader, int | #none) = match job.state {
+  #completed -> (job with { state = #consumed }, job.result),
+  _ -> (job, #none),
+};
+
+/// Initializes a validated [PoolState] with `worker_count - 1` background worker deques.
+pool_state_new(config: HeartbeatConfig) -> PoolState | HeartbeatError {
+  match heartbeat_config_validate(config) {
+    (e is HeartbeatError) -> e,
+    #ok -> {
+      bg = if config.worker_count > 1 then config.worker_count - 1 else 0;
+      res = loop i {
+        initial .deques: [RawWorkDeque] = [];
+        initial .failed = false;
+        initial .err: HeartbeatError = #invalidInterval;
+        while i < bg && !failed;
+        match raw_work_deque_new(config.initial_deque_cap, config.max_deque_cap) {
+          (e is HeartbeatError) -> {
+            failed' = true;
+            err' = e;
+          },
+          dq -> {
+            deques' = deques.push(dq);
+          },
+        };
+      };
+      if res.failed { res.err } else {
+        PoolState(
+          config:,
+          clock: shared_clock_new(config.mode),
+          stats: heartbeat_stats_zero(),
+          worker_deques: res.deques,
+          injector: [],
+          inj_head: 0,
+          speculative_injector: [],
+          spec_head: 0,
+          pending_tasks: 0,
+          busy_workers: 0,
+          sleeping_workers: 0,
+          shutdown: false,
+        )
+      }
+    },
+  }
+}
+
+/// Records [count] inline fork-join sites into [pool] stats (`record_inline_joins`).
+pool_record_inline_joins(pool: PoolState, count: int) -> PoolState = if count <= 0 { pool } else {
+  pool with {
+    stats = pool.stats with {
+      total_joins = pool.stats.total_joins + count,
+      inline_joins = pool.stats.inline_joins + count,
+    },
+  }
+};
+
+/// Returns `O(1)` count of spare idle background workers in [pool] (`PoolState::idle_workers`).
+pool_idle_workers(pool: PoolState) -> int {
+  bg = if pool.config.worker_count > 1 then pool.config.worker_count - 1 else 0;
+  if bg == 0 || pool.shutdown { 0 } else {
+    pending = if pool.pending_tasks > 0 then pool.pending_tasks else 0;
+    busy = if pool.busy_workers > 0 then pool.busy_workers else 0;
+    rem = bg - (busy + pending);
+    if rem > 0 then rem else 0
+  }
+}
+
+/// Decides whether a coarse split of [right_len] elements at [depth] should promote.
+pool_should_promote(pool: PoolState, right_len: int, depth: int) -> bool = !pool.shutdown
+  && right_len >= pool.config.min_grain
+  && depth < pool.config.max_unfolding_depth
+  && pool_idle_workers(pool) > 0;
+
+/// Enqueues [job_id] onto either the mandatory or speculative injector queue.
+pool_push_injector(pool: PoolState, job_id: int, prio: TaskPriority) -> PoolState = match pool {
+  PoolState(
+    config:,
+    clock:,
+    stats:,
+    worker_deques:,
+    injector:,
+    inj_head:,
+    speculative_injector:,
+    spec_head:,
+    pending_tasks:,
+    busy_workers:,
+    sleeping_workers:,
+    shutdown:,
+  ) -> match prio {
+    #mandatory -> PoolState(
+      config:,
+      clock:,
+      stats: stats with { total_joins = stats.total_joins + 1, promoted_joins = stats.promoted_joins + 1 },
+      worker_deques:,
+      injector: injector.push(job_id),
+      inj_head:,
+      speculative_injector:,
+      spec_head:,
+      pending_tasks: pending_tasks + 1,
+      busy_workers:,
+      sleeping_workers:,
+      shutdown:,
+    ),
+    #speculative -> PoolState(
+      config:,
+      clock:,
+      stats: stats with { total_joins = stats.total_joins + 1, promoted_joins = stats.promoted_joins + 1 },
+      worker_deques:,
+      injector:,
+      inj_head:,
+      speculative_injector: speculative_injector.push(job_id),
+      spec_head:,
+      pending_tasks: pending_tasks + 1,
+      busy_workers:,
+      sleeping_workers:,
+      shutdown:,
+    ),
+  },
+};
+
+/// Steals one job from [pool], draining mandatory injector, then worker deques, then speculative injector.
+pool_steal_any(pool: PoolState) -> (PoolState, int | #none) {
+  if pool.inj_head < pool.injector.len {
+    jid = pool.injector[pool.inj_head] else #outOfBounds -> 0;
+    p1 = pool with {
+      inj_head = pool.inj_head + 1,
+      pending_tasks = if pool.pending_tasks > 0 then pool.pending_tasks - 1 else 0,
+      stats = pool.stats with { steals = pool.stats.steals + 1 },
+    };
+    (p1, jid)
+  } else {
+    st = loop i {
+      initial .deques = pool.worker_deques;
+      initial .found = false;
+      initial .jid = 0;
+      while i < deques.len && !found;
+      dq = deques[i] else #outOfBounds -> RawWorkDeque(buf: [], cap: 0, max_cap: 0, top: 0, bottom: 0);
+      (dq1, out) = raw_work_deque_steal(dq);
+      (ndq, nf, nj) = match out {
+        #success(v) -> (deques.set(i, dq1) else #outOfBounds -> [], true, v),
+        #empty -> (deques, found, jid),
+        #retry -> (deques, found, jid),
+      };
+      deques' = ndq;
+      found' = nf;
+      jid' = nj;
+    };
+    if st.found {
+      p1 = pool with {
+        worker_deques = st.deques,
+        stats = pool.stats with { steals = pool.stats.steals + 1 },
+      };
+      (p1, st.jid)
+    } else if pool.spec_head < pool.speculative_injector.len {
+      jid = pool.speculative_injector[pool.spec_head] else #outOfBounds -> 0;
+      p1 = pool with {
+        spec_head = pool.spec_head + 1,
+        pending_tasks = if pool.pending_tasks > 0 then pool.pending_tasks - 1 else 0,
+        stats = pool.stats with { steals = pool.stats.steals + 1 },
+      };
+      (p1, jid)
+    } else { (pool, #none) }
+  }
+}
+
+/// Signals pool shutdown (`PoolState::signal_shutdown`).
+pool_signal_shutdown(pool: PoolState) -> PoolState = pool with { shutdown = true };
+
+/// Creates an outer (non-nested) [SharedPoolGuard].
+shared_pool_guard_new() -> SharedPoolGuard = SharedPoolGuard(depth: 0, on_hb_worker: false);
+
+/// Returns `true` iff currently inside a nested parallel context (`is_nested_parallel_context`).
+is_nested_parallel_context(g: SharedPoolGuard) -> bool = g.depth > 0 || g.on_hb_worker;
+
+/// Enters one shared-pool nesting level (`DepthGuard::enter`).
+shared_pool_enter(g: SharedPoolGuard) -> SharedPoolGuard = g with { depth = g.depth + 1 };
+
+/// Exits one shared-pool nesting level (`DepthGuard::drop`).
+shared_pool_exit(g: SharedPoolGuard) -> SharedPoolGuard = g with {
+  depth = if g.depth > 0 then g.depth - 1 else 0,
+};
+
+/// Resolves shared-pool worker count clamped to `[2..=256]` (`resolve_shared_workers`).
+resolve_shared_workers(env_workers: int, hw_parallelism: int) -> int {
+  raw = if env_workers > 0 then env_workers else hw_parallelism;
+  if raw < POOL_CFG[#minParallelWorkers] { POOL_CFG[#minParallelWorkers] } else if raw
+    > POOL_CFG[#maxWorkers] { POOL_CFG[#maxWorkers] } else { raw }
+}
+
+/// Decides whether `with_shared_pool` uses the shared pool (`true`) or inline serial (`false`).
+with_shared_pool_uses_pool(requested_workers: int, g: SharedPoolGuard) -> bool = requested_workers > 1
+  && !is_nested_parallel_context(g);
+
+/// `SerialScheduler::join`: executes `fa` then `fb` deterministically in left-to-right order.
+serial_scheduler_join(fa: () -> int, fb: () -> int) -> (int, int) = (fa(), fb());
+
+/// `SerialScheduler::idle_workers`: always `0`.
+serial_scheduler_idle_workers() -> int = 0;

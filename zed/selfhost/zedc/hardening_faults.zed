@@ -1,0 +1,373 @@
+//! Real `ElseHandle` fault-handling analysis for `zedc test --fault-all`.
+//!
+//! Mirrors: crates/zedc/src/info_and_test/hardening_faults.rs 1-to-1 in pure `SyntaxMode::DotAssign` with
+//! `PortCaps = []`.
+
+import intern.interner.{StringInterner, SymId, interner_get};
+import zedc.cover_and_ports.{port_op_label};
+import zedc.info_and_test.hardening_render.{FaultSiteInfo};
+import zir.facts.{ZirType};
+import zir.ir.{ZirModule, zir_edge_fact, zir_else_arms, zir_node_outputs, zir_region_pool_slice};
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+import zir.ir_ops.{ElseArm, IdSpan, NodeKind, OptRegionId};
+
+/// Enclosing or sibling `#elseHandle` fault-coverage context (`HandlerCtx`).
+///
+/// ## Fields
+/// - [catches_all]: `true` when a wildcard default arm is in scope.
+/// - [atoms]: Specific failure atom `SymId`s explicitly caught by `#elseHandle` arms.
+struct HandlerCtx { catches_all: bool, atoms: Set(int) }
+
+/// Returns an empty [HandlerCtx] catching nothing.
+handler_ctx_default() -> HandlerCtx = HandlerCtx(catches_all: false, atoms: Set());
+
+/// Merges [sibling] coverage onto [base] (`HandlerCtx::merged_with`).
+///
+/// ## Params
+/// - [base]: Enclosing handler context.
+/// - [sibling]: Sibling or nested handler context.
+///
+/// ## Returns
+/// Unioned [HandlerCtx].
+handler_ctx_merged_with(base: HandlerCtx, sibling: HandlerCtx) -> HandlerCtx {
+  merged_atoms = base.atoms.union(sibling.atoms);
+  HandlerCtx(catches_all: base.catches_all || sibling.catches_all, atoms: merged_atoms)
+}
+
+/// Returns `true` iff [ctx] covers all [required] failure atom symbols (`HandlerCtx::covers`).
+///
+/// ## Params
+/// - [ctx]: Effective handler context.
+/// - [required]: Required failure atom symbols (empty means any handled atom suffices).
+///
+/// ## Returns
+/// `true` when every required atom is covered.
+handler_ctx_covers(ctx: HandlerCtx, required: [SymId]) -> bool {
+  if ctx.catches_all { true } else if required.len == 0 { ctx.atoms.len > 0 } else {
+    loop i {
+      initial .ok = true;
+      while i < required.len && ok;
+      ok' = match required[i] { #outOfBounds -> true, a -> ctx.atoms.contains(a.raw) };
+    }.ok
+  }
+}
+
+/// Builds a [HandlerCtx] from an `#elseHandle` node's [arms] and optional [default_arm].
+local else_handle_ctx(m: ZirModule, arms: IdSpan, default_arm: OptRegionId) -> HandlerCtx {
+  catches_all = match default_arm { #none -> false, #some(_) -> true };
+  slice: [ElseArm] = match zir_else_arms(m, arms) { #none -> [], #some(xs) -> xs };
+  atoms = loop i {
+    initial .s: Set(int) = Set();
+    while i < slice.len;
+    s' = match slice[i] { #outOfBounds -> s, arm -> s.insert(arm.atom.raw) };
+  }.s;
+  HandlerCtx(catches_all:, atoms:)
+}
+
+/// Collects sibling `#elseHandle` handlers keyed by each handled body result `ValueId`.
+local collect_sibling_else_handlers(m: ZirModule, nodes: [NodeId]) -> Map(ValueId, HandlerCtx) {
+  loop ni {
+    initial .tbl: Map(ValueId, HandlerCtx) = Map();
+    while ni < nodes.len;
+    nid = nodes[ni] else #outOfBounds -> -1;
+    tbl' = match m.nodes[nid] {
+      #outOfBounds -> tbl,
+      nd -> match nd.kind {
+        #elseHandle(body, arms, default_arm) -> match m.regions[body] {
+          #outOfBounds -> tbl,
+          body_reg -> {
+            h = else_handle_ctx(m, arms, default_arm);
+            loop ri {
+              initial .t = tbl;
+              while ri < body_reg.results.len;
+              t' = match body_reg.results[ri] {
+                #outOfBounds -> t,
+                rv -> match t.get(rv) {
+                  #notFound -> t.set(rv, h),
+                  cur -> t.set(rv, handler_ctx_merged_with(cur, h)),
+                },
+              };
+            }.t
+          },
+        },
+        _ -> tbl,
+      },
+    };
+  }.tbl
+}
+
+/// Computes the effective [HandlerCtx] for [nid] by merging [enclosing] with any matching [siblings].
+local effective_handler_for_node(
+  m: ZirModule,
+  nid: NodeId,
+  enclosing: HandlerCtx,
+  siblings: Map(ValueId, HandlerCtx),
+) -> HandlerCtx {
+  outs: [ValueId] = match zir_node_outputs(m, nid) { #none -> [], #some(xs) -> xs };
+  loop i {
+    initial .eff = enclosing;
+    while i < outs.len;
+    eff' = match outs[i] {
+      #outOfBounds -> eff,
+      out_v -> match siblings.get(out_v) { #notFound -> eff, sib -> handler_ctx_merged_with(eff, sib) },
+    };
+  }.eff
+}
+
+/// Appends every statically named atom symbol occurring in [ty] onto [out] (`collect_type_atoms`).
+///
+/// ## Params
+/// - [ty]: ZIR edge type.
+/// - [out]: Accumulator array of atom `SymId`s.
+///
+/// ## Returns
+/// Extended atom symbol array.
+collect_type_atoms(ty: ZirType, out: [SymId]) -> [SymId] = match ty {
+  #atomSym(sym) -> out.push(sym),
+  #union(members) -> loop i {
+    initial .acc = out;
+    while i < members.len;
+    acc' = match members[i] { #outOfBounds -> acc, #atomSym(sym) -> acc.push(sym), _ -> acc };
+  }.acc,
+  _ -> out,
+};
+
+/// Collects all named atom symbols across the outputs of [nid].
+local output_atom_syms(m: ZirModule, nid: NodeId) -> [SymId] {
+  outs: [ValueId] = match zir_node_outputs(m, nid) { #none -> [], #some(xs) -> xs };
+  loop i {
+    initial .acc: [SymId] = [];
+    while i < outs.len;
+    acc' = match outs[i] {
+      #outOfBounds -> acc,
+      v -> match zir_edge_fact(m, v) { #none -> acc, #some(fact) -> collect_type_atoms(fact.ty, acc) },
+    };
+  }.acc
+}
+
+/// Returns `true` when any output edge of [nid] may emit a failure atom (`any_output_may_emit_atom`).
+///
+/// ## Params
+/// - [m]: ZIR module.
+/// - [nid]: Target node id.
+///
+/// ## Returns
+/// `true` if outputs are empty, untyped, `#unknown`, `#atomAny`/`#atomSym`, or a `#union` containing one.
+any_output_may_emit_atom(m: ZirModule, nid: NodeId) -> bool {
+  outs: [ValueId] = match zir_node_outputs(m, nid) { #none -> [], #some(xs) -> xs };
+  if outs.len == 0 { true } else {
+    loop i {
+      initial .may = false;
+      while i < outs.len && !may;
+      may' = match outs[i] {
+        #outOfBounds -> false,
+        v -> match zir_edge_fact(m, v) {
+          #none -> true,
+          #some(fact) -> match fact.ty {
+            #unknown -> true,
+            #atomAny -> true,
+            #atomSym(_) -> true,
+            #union(members) -> loop mi {
+              initial .u = false;
+              while mi < members.len && !u;
+              u' = match members[mi] {
+                #outOfBounds -> false,
+                #unknown -> true,
+                #atomAny -> true,
+                #atomSym(_) -> true,
+                _ -> false,
+              };
+            }.u,
+            _ -> false,
+          },
+        },
+      };
+    }.may
+  }
+}
+
+/// Returns `true` when the primary output of [nid] may emit failure [atom] (`output_may_emit_atom`).
+///
+/// ## Params
+/// - [m]: ZIR module.
+/// - [nid]: Target node id.
+/// - [atom]: Optional specific failure atom `SymId`.
+///
+/// ## Returns
+/// `true` if the primary output is missing, untyped, `#unknown`, `#atomAny`, or matches [atom].
+output_may_emit_atom(m: ZirModule, nid: NodeId, atom: SymId | #none) -> bool {
+  outs: [ValueId] = match zir_node_outputs(m, nid) { #none -> [], #some(xs) -> xs };
+  match outs[0] {
+    #outOfBounds -> true,
+    v0 -> match zir_edge_fact(m, v0) { #none -> true, #some(fact) -> type_may_emit_atom(fact.ty, atom) },
+  }
+}
+
+/// Checks whether a single [ZirType] may inhabit failure [atom].
+local type_may_emit_atom(ty: ZirType, atom: SymId | #none) -> bool = match ty {
+  #unknown -> true,
+  #atomAny -> true,
+  #atomSym(s) -> match atom { #none -> true, a -> s.raw == a.raw },
+  #union(members) -> loop i {
+    initial .hit = false;
+    while i < members.len && !hit;
+    hit' = match members[i] {
+      #outOfBounds -> false,
+      #unknown -> true,
+      #atomAny -> true,
+      #atomSym(s) -> match atom { #none -> true, a -> s.raw == a.raw },
+      _ -> false,
+    };
+  }.hit,
+  _ -> false,
+};
+
+/// Pushes all child regions of [kind] onto [stack] with their propagated [HandlerCtx].
+local push_child_regions_with_ctx(
+  m: ZirModule,
+  kind: NodeKind,
+  ctx: HandlerCtx,
+  stack: [(RegionId, HandlerCtx)],
+) -> [(RegionId, HandlerCtx)] = match kind {
+  #elseHandle(body, arms, default_arm) -> {
+    inner = handler_ctx_merged_with(ctx, else_handle_ctx(m, arms, default_arm));
+    s1 = stack.push((body, inner));
+    slice: [ElseArm] = match zir_else_arms(m, arms) { #none -> [], #some(xs) -> xs };
+    s2 = loop i {
+      initial .st = s1;
+      while i < slice.len;
+      st' = match slice[i] { #outOfBounds -> st, arm -> st.push((arm.handler, ctx)) };
+    }.st;
+    match default_arm { #none -> s2, #some(def_r) -> s2.push((def_r, ctx)) }
+  },
+  #lambda(body, _, _) -> stack.push((body, handler_ctx_default())),
+  #theta(body) -> stack.push((body, ctx)),
+  #gamma(branches) -> push_region_span_with_ctx(m, branches, ctx, stack),
+  #parBool(_, _, branches) -> push_region_span_with_ctx(m, branches, ctx, stack),
+  #parFork(_, _, _, branches) -> push_region_span_with_ctx(m, branches, ctx, stack),
+  #dagSchedule(_, branches, _) -> push_region_span_with_ctx(m, branches, ctx, stack),
+  _ -> stack,
+};
+
+/// Pushes every region in [span] onto [stack] carrying [ctx].
+local push_region_span_with_ctx(
+  m: ZirModule,
+  span: IdSpan,
+  ctx: HandlerCtx,
+  stack: [(RegionId, HandlerCtx)],
+) -> [(RegionId, HandlerCtx)] {
+  brs: [RegionId] = match zir_region_pool_slice(m, span) { #none -> [], #some(xs) -> xs };
+  loop i {
+    initial .st = stack;
+    while i < brs.len;
+    st' = match brs[i] { #outOfBounds -> st, br -> st.push((br, ctx)) };
+  }.st
+}
+
+/// Evaluates whether a single node [nid] of [kind] is a fault site and whether it is handled.
+local eval_fault_node(
+  m: ZirModule,
+  nid: NodeId,
+  kind: NodeKind,
+  ctx: HandlerCtx,
+  siblings: Map(ValueId, HandlerCtx),
+  div_by_zero: SymId | #none,
+  out_of_bounds: SymId | #none,
+) -> FaultSiteInfo | #none = match kind {
+  #portCall(_, op) -> {
+    _lbl = port_op_label(op);
+    is_sync = match op { #sync -> true, _ -> false };
+    handled = if is_sync && !any_output_may_emit_atom(m, nid) { true } else {
+      eff = effective_handler_for_node(m, nid, ctx, siblings);
+      req = output_atom_syms(m, nid);
+      handler_ctx_covers(eff, req)
+    };
+    FaultSiteInfo(handled:)
+  },
+  #prim(#div) -> eval_prim_fault(m, nid, ctx, siblings, div_by_zero),
+  #prim(#mod) -> eval_prim_fault(m, nid, ctx, siblings, div_by_zero),
+  #prim(#arrayGet) -> eval_prim_fault(m, nid, ctx, siblings, out_of_bounds),
+  _ -> #none,
+};
+
+/// Evaluates fault coverage for `Div`, `Mod`, or `ArrayGet` primitive node [nid].
+local eval_prim_fault(
+  m: ZirModule,
+  nid: NodeId,
+  ctx: HandlerCtx,
+  siblings: Map(ValueId, HandlerCtx),
+  req_atom: SymId | #none,
+) -> FaultSiteInfo {
+  handled = if !output_may_emit_atom(m, nid, req_atom) { true } else {
+    eff = effective_handler_for_node(m, nid, ctx, siblings);
+    match req_atom { #none -> eff.catches_all, sym -> handler_ctx_covers(eff, [sym]) }
+  };
+  FaultSiteInfo(handled:)
+}
+
+/// Scans all ZIR functions iteratively, tracking enclosing and sibling `#elseHandle` coverage for every
+/// `#portCall`, `#div`, `#mod`, and `#arrayGet` fault site.
+///
+/// Mirrors `collect_fault_sites` 1-to-1.
+///
+/// ## Params
+/// - [m]: Checked `ZirModule`.
+/// - [interner]: String interner containing `"divByZero"` and `"outOfBounds"` symbols.
+///
+/// ## Returns
+/// Ordered array of [FaultSiteInfo] records.
+collect_fault_sites(m: ZirModule, interner: StringInterner) -> [FaultSiteInfo] {
+  div_by_zero = interner_get(interner, "divByZero");
+  out_of_bounds = interner_get(interner, "outOfBounds");
+  loop fi {
+    initial .sites: [FaultSiteInfo] = [];
+    while fi < m.funcs.len;
+    sites' = match m.funcs[fi] {
+      #outOfBounds -> sites,
+      fdef -> scan_func_fault_sites(m, fdef.body, div_by_zero, out_of_bounds, sites),
+    };
+  }.sites
+}
+
+/// Walks one function's region tree iteratively to append all [FaultSiteInfo] entries onto [sites0].
+local scan_func_fault_sites(
+  m: ZirModule,
+  entry_body: RegionId,
+  div_by_zero: SymId | #none,
+  out_of_bounds: SymId | #none,
+  sites0: [FaultSiteInfo],
+) -> [FaultSiteInfo] {
+  loop {
+    initial stk: [(RegionId, HandlerCtx)] = [(entry_body, handler_ctx_default())];
+    initial .acc = sites0;
+    while stk.len > 0;
+    empty_stk: [(RegionId, HandlerCtx)] = [];
+    (stk', acc') = match stk.pop() {
+      #empty -> (empty_stk, acc),
+      (rest, (rid, ctx)) -> match m.regions[rid] {
+        #outOfBounds -> (rest, acc),
+        reg -> {
+          siblings = collect_sibling_else_handlers(m, reg.nodes);
+          step = loop ni {
+            initial .s = rest;
+            initial .a = acc;
+            while ni < reg.nodes.len;
+            nid = reg.nodes[ni] else #outOfBounds -> -1;
+            (s', a') = match m.nodes[nid] {
+              #outOfBounds -> (s, a),
+              nd -> {
+                a2 = match eval_fault_node(m, nid, nd.kind, ctx, siblings, div_by_zero, out_of_bounds) {
+                  #none -> a,
+                  info -> a.push(info),
+                };
+                s2 = push_child_regions_with_ctx(m, nd.kind, ctx, s);
+                (s2, a2)
+              },
+            };
+          };
+          (step.s, step.a)
+        },
+      },
+    };
+  }.acc
+}

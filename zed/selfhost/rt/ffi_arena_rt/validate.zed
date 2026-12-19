@@ -1,0 +1,182 @@
+//! Symmetric lent-argument boundary validators for exported C functions (`design/05-06 §9.2`): validates NULL
+//! non-empty slices, UTF-8 + trailing NUL strings, strictly ascending keys, and valid union discriminants.
+//!
+//! Mirrors: crates/zed-rt/src/ffi_arena/validate.rs
+
+/// Exact boundary violation kind reported in `<fn>_result_invalidArgument`.
+type InvalidArgReason = #nullPointerWithNonZeroLen
+  | #invalidUtf8
+  | #missingTrailingNul
+  | #unsortedOrDuplicateKeys
+  | #invalidUnionTag;
+
+/// Structured diagnostic returned on C entry boundary validation failure.
+struct InvalidArgReport { param_index: int, reason: InvalidArgReason }
+
+/// Safe descriptor of a lent C slice `{ size_t len; const T *items; }`.
+struct LentSliceDesc { len: int, is_null: bool }
+
+/// Safe descriptor of a lent C string `{ size_t len; const char *ptr; }`.
+struct LentStrDesc { len: int, is_null: bool, raw_with_nul: [int] }
+
+/// Result type for unit boundary validations.
+type ValidateUnitResult = #ok | #err(InvalidArgReport);
+
+/// Result type for validated lent UTF-8 byte slices.
+type ValidateStrResult = #ok([int]) | #err(InvalidArgReport);
+
+/// UTF-8 byte range constants for RFC-3629 validation.
+local UTF8_CFG = {
+  #asciiMax -> 0x7F,
+  #contMin -> 0x80,
+  #contMax -> 0xBF,
+  #lead2Min -> 0xC2,
+  #lead2Max -> 0xDF,
+  #lead3Min -> 0xE0,
+  #lead3Max -> 0xEF,
+  #lead4Min -> 0xF0,
+  #lead4Max -> 0xF4,
+  #e0ContMin -> 0xA0,
+  #edContMax -> 0x9F,
+  #f0ContMin -> 0x90,
+  #f4ContMax -> 0x8F,
+};
+
+/// Returns `true` iff byte `b` is a valid UTF-8 continuation byte (`0x80..=0xBF`).
+is_utf8_cont(b: int) -> bool = b >= UTF8_CFG[#contMin] && b <= UTF8_CFG[#contMax];
+
+/// Validates one multi-byte UTF-8 sequence starting at `pos` inside `bytes[..end]`. Returns the next byte
+/// offset on success, or `-1` on any RFC-3629 violation.
+utf8_step(bytes: [int], pos: int, end: int) -> int {
+  b0 = bytes[pos] else #outOfBounds -> -1;
+  if b0 < 0 || b0 > 255 { -1 } else if b0 <= UTF8_CFG[#asciiMax] { pos + 1 } else if b0 >= UTF8_CFG[#lead2Min]
+    && b0 <= UTF8_CFG[#lead2Max] {
+    if pos + 2 > end { -1 } else {
+      b1 = bytes[pos + 1] else #outOfBounds -> -1;
+      if is_utf8_cont(b1) { pos + 2 } else { -1 }
+    }
+  } else if b0 >= UTF8_CFG[#lead3Min] && b0 <= UTF8_CFG[#lead3Max] {
+    utf8_step_3(bytes, pos, end, b0)
+  } else if b0 >= UTF8_CFG[#lead4Min] && b0 <= UTF8_CFG[#lead4Max] { utf8_step_4(bytes, pos, end, b0) } else {
+    -1
+  }
+}
+
+/// Validates a 3-byte UTF-8 sequence (rejecting overlongs and UTF-16 surrogates).
+utf8_step_3(bytes: [int], pos: int, end: int, b0: int) -> int {
+  if pos + 3 > end { -1 } else {
+    b1 = bytes[pos + 1] else #outOfBounds -> -1;
+    b2 = bytes[pos + 2] else #outOfBounds -> -1;
+    ok1 = if b0 == UTF8_CFG[#lead3Min] { b1 >= UTF8_CFG[#e0ContMin] && b1 <= UTF8_CFG[#contMax] } else if b0
+      == 0xED { b1 >= UTF8_CFG[#contMin] && b1 <= UTF8_CFG[#edContMax] } else { is_utf8_cont(b1) };
+    if ok1 && is_utf8_cont(b2) { pos + 3 } else { -1 }
+  }
+}
+
+/// Validates a 4-byte UTF-8 sequence (rejecting overlongs and > U+10FFFF).
+utf8_step_4(bytes: [int], pos: int, end: int, b0: int) -> int {
+  if pos + 4 > end { -1 } else {
+    b1 = bytes[pos + 1] else #outOfBounds -> -1;
+    b2 = bytes[pos + 2] else #outOfBounds -> -1;
+    b3 = bytes[pos + 3] else #outOfBounds -> -1;
+    ok1 = if b0 == UTF8_CFG[#lead4Min] { b1 >= UTF8_CFG[#f0ContMin] && b1 <= UTF8_CFG[#contMax] } else if b0
+      == UTF8_CFG[#lead4Max] { b1 >= UTF8_CFG[#contMin] && b1 <= UTF8_CFG[#f4ContMax] } else {
+      is_utf8_cont(b1)
+    };
+    if ok1 && is_utf8_cont(b2) && is_utf8_cont(b3) { pos + 4 } else { -1 }
+  }
+}
+
+/// Returns `true` iff `bytes[start..start + len]` is strictly valid RFC-3629 UTF-8. Embedded U+0000 bytes are
+/// permitted (matching Rust `std::str::from_utf8`).
+is_valid_utf8_slice(bytes: [int], start: int, len: int) -> bool {
+  if start < 0 || len < 0 || start + len > bytes.len { false } else {
+    end = start + len;
+    res = loop {
+      initial .pos = start;
+      initial .ok = true;
+      while ok && pos < end;
+      nxt = utf8_step(bytes, pos, end);
+      pos' = if nxt < 0 { end } else { nxt };
+      ok' = nxt >= 0;
+    };
+    res.ok
+  }
+}
+
+/// Validates that a lent C slice never carries `len > 0` with a `NULL` pointer.
+validate_lent_slice(param_index: int, slice: LentSliceDesc) -> ValidateUnitResult = if slice.len > 0
+  && slice.is_null { #err(InvalidArgReport(param_index:, reason: #nullPointerWithNonZeroLen)) } else { #ok };
+
+/// Validates a lent `<prefix>_str`: non-NULL when `len > 0`, trailing NUL at `ptr[len]`, and valid UTF-8
+/// across `ptr[0..len]` (embedded U+0000 permitted).
+validate_lent_str(param_index: int, sdesc: LentStrDesc) -> ValidateStrResult {
+  if sdesc.len == 0 && sdesc.is_null { #ok([]) } else if sdesc.is_null {
+    #err(InvalidArgReport(param_index:, reason: #nullPointerWithNonZeroLen))
+  } else if sdesc.len < 0 || sdesc.len >= sdesc.raw_with_nul.len {
+    #err(InvalidArgReport(param_index:, reason: #missingTrailingNul))
+  } else {
+    nul_byte = sdesc.raw_with_nul[sdesc.len] else #outOfBounds -> -1;
+    if nul_byte != 0 {
+      #err(InvalidArgReport(param_index:, reason: #missingTrailingNul))
+    } else if !is_valid_utf8_slice(sdesc.raw_with_nul, 0, sdesc.len) {
+      #err(InvalidArgReport(param_index:, reason: #invalidUtf8))
+    } else {
+      out = loop i {
+        initial .acc: [int] = [];
+        while i < sdesc.len;
+        b = sdesc.raw_with_nul[i] else #outOfBounds -> 0;
+        acc' = acc.push(b);
+      }.acc;
+      #ok(out)
+    }
+  }
+}
+
+/// Validates that integer `keys` are strictly ascending (zero duplicates, zero inversions).
+validate_ascending_keys_int(param_index: int, keys: [int]) -> ValidateUnitResult {
+  res = loop i {
+    initial .ok = true;
+    while ok && i + 1 < keys.len;
+    a = keys[i] else #outOfBounds -> 0;
+    b = keys[i + 1] else #outOfBounds -> 0;
+    ok' = a < b;
+  };
+  if res.ok { #ok } else { #err(InvalidArgReport(param_index:, reason: #unsortedOrDuplicateKeys)) }
+}
+
+/// Lexicographical comparison of two byte sequences (`-1` if `a < b`, `0` if equal, `1` if `a > b`).
+cmp_byte_slices(a: [int], b: [int]) -> int {
+  n = if a.len < b.len { a.len } else { b.len };
+  st = loop i {
+    initial .ord = 0;
+    while ord == 0 && i < n;
+    ba = a[i] else #outOfBounds -> 0;
+    bb = b[i] else #outOfBounds -> 0;
+    ord' = if ba < bb { -1 } else if ba > bb { 1 } else { 0 };
+  };
+  if st.ord != 0 { st.ord } else if a.len < b.len { -1 } else if a.len > b.len { 1 } else { 0 }
+}
+
+/// Validates that byte-slice `keys` are strictly ascending lexicographically.
+validate_ascending_keys_bytes(param_index: int, keys: [[int]]) -> ValidateUnitResult {
+  res = loop i {
+    initial .ok = true;
+    while ok && i + 1 < keys.len;
+    a = keys[i] else #outOfBounds -> [];
+    b = keys[i + 1] else #outOfBounds -> [];
+    ok' = cmp_byte_slices(a, b) < 0;
+  };
+  if res.ok { #ok } else { #err(InvalidArgReport(param_index:, reason: #unsortedOrDuplicateKeys)) }
+}
+
+/// Validates that an incoming C tagged-union discriminant `tag` belongs to `valid_tags`.
+validate_union_tag(param_index: int, tag: int, valid_tags: [int]) -> ValidateUnitResult {
+  found = loop i {
+    initial .hit = false;
+    while !hit && i < valid_tags.len;
+    t = valid_tags[i] else #outOfBounds -> 0;
+    hit' = t == tag;
+  }.hit;
+  if found { #ok } else { #err(InvalidArgReport(param_index:, reason: #invalidUnionTag)) }
+}

@@ -1,0 +1,413 @@
+/// Pure-Zed mirror of `crates/zed-rt/src/reactive_dag/memo.rs`: Bounded deterministic memoization store with
+/// `#untrusted` isolation, per-node entry caps, byte budget enforcement, and generation-tagged
+/// amortized-`O(1)` FIFO eviction queues.
+
+import rt.reactive_dbsp_full.reactive_dag_model.{
+  MemoQueueStats,
+  ReactiveDagConfig,
+  RtVal,
+  rt_val_int,
+  rt_val_payload_bytes,
+};
+
+/// One cached memo entry keyed by 64-bit deterministic input digest `key`.
+struct ReactiveMemoSlot { key: int, val: RtVal, bytes: int, is_untrusted: bool, stamp: int }
+
+/// Generation-tagged FIFO queue entry `(nid, key, stamp)` for amortized-`O(1)` eviction.
+struct MemoQueueEntry { nid: int, key: int, stamp: int }
+
+/// Bounded per-node memo store enforcing `memo_budget_bytes` and `max_untrusted_entries`.
+struct ReactiveMemoStore {
+  tables: [[ReactiveMemoSlot]],
+  node_queues: [[MemoQueueEntry]],
+  node_heads: [int],
+  trusted_queue: [MemoQueueEntry],
+  trusted_head: int,
+  untrusted_queue: [MemoQueueEntry],
+  untrusted_head: int,
+  bytes_used: int,
+  total_entries: int,
+  untrusted_entries: int,
+  next_stamp: int,
+}
+
+/// Creates a fresh [ReactiveMemoStore] sized for [node_count] DAG nodes.
+reactive_memo_new(node_count: int) -> ReactiveMemoStore {
+  tables = loop i {
+    initial .out: [[ReactiveMemoSlot]] = [];
+    while i < node_count;
+    empty_s: [ReactiveMemoSlot] = [];
+    out' = out.push(empty_s);
+  }.out;
+  nqs = loop i {
+    initial .out: [[MemoQueueEntry]] = [];
+    while i < node_count;
+    empty_q: [MemoQueueEntry] = [];
+    out' = out.push(empty_q);
+  }.out;
+  heads = loop i {
+    initial .out: [int] = [];
+    while i < node_count;
+    out' = out.push(0);
+  }.out;
+  ReactiveMemoStore(
+    tables:,
+    node_queues: nqs,
+    node_heads: heads,
+    trusted_queue: [],
+    trusted_head: 0,
+    untrusted_queue: [],
+    untrusted_head: 0,
+    bytes_used: 0,
+    total_entries: 0,
+    untrusted_entries: 0,
+    next_stamp: 0,
+  )
+}
+
+/// Deterministic domain-separated 64-bit input digest for `(nid, op_code, args)`.
+reactive_compute_input_key(nid: int, op_code: int, args: [RtVal]) -> int {
+  h0 = bitXor(0x517CC1B727220A95, nid * 0x9E3779B97F4A7C15 + op_code);
+  loop i {
+    initial .h = h0;
+    while i < args.len;
+    a = args[i] else #outOfBounds -> rt_val_int(0);
+    h1 = bitXor(h * 0x100000001B3, a.tag + 1);
+    h2 = if a.tag == 0 { bitXor(h1 * 0x100000001B3, a.i_val) } else if a.tag == 1 {
+      bitXor(h1 * 0x100000001B3, if a.b_val then 1 else 0)
+    } else if a.tag == 2 { bitXor(h1 * 0x100000001B3, a.a_val) } else {
+      loop k {
+        initial .hi = bitXor(h1 * 0x100000001B3, a.items.len);
+        while k < a.items.len;
+        hi' = bitXor(hi * 0x100000001B3, a.items[k] else #outOfBounds -> 0);
+      }.hi
+    };
+    h' = bitXor(h2, shr(h2, 29));
+  }.h
+}
+
+/// Returns diagnostic live-entry and FIFO eviction queue length statistics.
+reactive_memo_queue_stats(store: ReactiveMemoStore) -> MemoQueueStats {
+  empty_q: [MemoQueueEntry] = [];
+  nmax = loop i {
+    initial .m = 0;
+    while i < store.node_queues.len;
+    qlen = (store.node_queues[i] else #outOfBounds -> empty_q).len
+      - (store.node_heads[i] else #outOfBounds -> 0);
+    m' = if qlen > m then qlen else m;
+  }.m;
+  MemoQueueStats(
+    node_max: nmax,
+    trusted: store.trusted_queue.len - store.trusted_head,
+    untrusted: store.untrusted_queue.len - store.untrusted_head,
+    live: store.total_entries,
+  )
+}
+
+/// Finds index of [key] in sorted/unsorted node table [tbl], or `-1`.
+local find_slot_idx(tbl: [ReactiveMemoSlot], key: int) -> int {
+  z = ReactiveMemoSlot(key: 0, val: rt_val_int(0), bytes: 0, is_untrusted: false, stamp: 0);
+  loop i {
+    initial .pos = -1;
+    while i < tbl.len && pos < 0;
+    s = tbl[i] else #outOfBounds -> z;
+    if s.key == key {
+      pos' = i;
+    };
+  }.pos
+}
+
+/// Updates index [i] of [xs] in place when in bounds.
+local set_slot_at(xs: [ReactiveMemoSlot], i: int, v: ReactiveMemoSlot) -> [ReactiveMemoSlot] = if i >= 0
+  && i < xs.len { xs.set(i, v) else #outOfBounds -> [] } else { xs };
+
+/// Updates index [i] of [xs] in place when in bounds.
+local set_tbl_at(xs: [[ReactiveMemoSlot]], i: int, v: [ReactiveMemoSlot]) -> [[ReactiveMemoSlot]] = if i >= 0
+  && i < xs.len { xs.set(i, v) else #outOfBounds -> [] } else { xs };
+
+/// Removes entry at [pos] from [tbl] in `O(1)` via swap-remove.
+local swap_remove_slot(tbl: [ReactiveMemoSlot], pos: int) -> [ReactiveMemoSlot] {
+  last = tbl.len - 1;
+  if pos < 0 || pos > last { tbl } else if pos == last { tbl.slice(0, last) } else {
+    z = ReactiveMemoSlot(key: 0, val: rt_val_int(0), bytes: 0, is_untrusted: false, stamp: 0);
+    tail = tbl[last] else #outOfBounds -> z;
+    set_slot_at(tbl, pos, tail).slice(0, last)
+  }
+}
+
+/// Compacts a queue slice when its head offset exceeds half its length (`>= 64`).
+local compact_queue(q: [MemoQueueEntry], head: int) -> ([MemoQueueEntry], int) = if head >= 64
+  && head * 2 >= q.len { (q.slice(head, q.len), 0) } else { (q, head) };
+
+/// Looks up `(nid, key)` in [store], refreshing its LRU/FIFO stamp on hit.
+reactive_memo_get(store: ReactiveMemoStore, nid: int, key: int) -> (ReactiveMemoStore, RtVal | #miss) {
+  empty_s: [ReactiveMemoSlot] = [];
+  tbl = store.tables[nid] else #outOfBounds -> empty_s;
+  pos = find_slot_idx(tbl, key);
+  if pos < 0 { (store, #miss) } else {
+    z = ReactiveMemoSlot(key: 0, val: rt_val_int(0), bytes: 0, is_untrusted: false, stamp: 0);
+    slot = tbl[pos] else #outOfBounds -> z;
+    st = store.next_stamp + 1;
+    updated_slot = slot with { stamp = st };
+    tbl2 = tbl.set(pos, updated_slot) else #outOfBounds -> [];
+    tables2 = store.tables.set(nid, tbl2) else #outOfBounds -> [];
+    empty_q: [MemoQueueEntry] = [];
+    nq = (store.node_queues[nid] else #outOfBounds -> empty_q).push(MemoQueueEntry(nid:, key:, stamp: st));
+    nh = store.node_heads[nid] else #outOfBounds -> 0;
+    (nq2, nh2) = compact_queue(nq, nh);
+    nqs2 = store.node_queues.set(nid, nq2) else #outOfBounds -> [];
+    nhs2 = store.node_heads.set(nid, nh2) else #outOfBounds -> [];
+    qe = MemoQueueEntry(nid:, key:, stamp: st);
+    s2 = if slot.is_untrusted {
+      (uq2, uh2) = compact_queue(store.untrusted_queue.push(qe), store.untrusted_head);
+      store with {
+        tables = tables2,
+        node_queues = nqs2,
+        node_heads = nhs2,
+        untrusted_queue = uq2,
+        untrusted_head = uh2,
+        next_stamp = st,
+      }
+    } else {
+      (tq2, th2) = compact_queue(store.trusted_queue.push(qe), store.trusted_head);
+      store with {
+        tables = tables2,
+        node_queues = nqs2,
+        node_heads = nhs2,
+        trusted_queue = tq2,
+        trusted_head = th2,
+        next_stamp = st,
+      }
+    };
+    (s2, slot.val)
+  }
+}
+
+/// Evicts one live matching entry from node [nid]'s queue, returning `(store2, evicted)`.
+local evict_one_from_node(store: ReactiveMemoStore, nid: int) -> (ReactiveMemoStore, bool) {
+  empty_q: [MemoQueueEntry] = [];
+  empty_s: [ReactiveMemoSlot] = [];
+  z = ReactiveMemoSlot(key: 0, val: rt_val_int(0), bytes: 0, is_untrusted: false, stamp: 0);
+  nq = store.node_queues[nid] else #outOfBounds -> empty_q;
+  res = loop {
+    initial .hd = store.node_heads[nid] else #outOfBounds -> 0;
+    initial .tbl = store.tables[nid] else #outOfBounds -> empty_s;
+    initial .evicted = false;
+    initial .bytes = store.bytes_used;
+    initial .tot = store.total_entries;
+    initial .unt = store.untrusted_entries;
+    while hd < nq.len && !evicted;
+    qe = nq[hd] else #outOfBounds -> MemoQueueEntry(nid: 0, key: 0, stamp: 0);
+    hd' = hd + 1;
+    pos = find_slot_idx(tbl, qe.key);
+    if pos >= 0 {
+      sl = tbl[pos] else #outOfBounds -> z;
+      if sl.stamp == qe.stamp {
+        tbl' = swap_remove_slot(tbl, pos);
+        bytes' = bytes - sl.bytes;
+        tot' = tot - 1;
+        unt' = if sl.is_untrusted then unt - 1 else unt;
+        evicted' = true;
+      };
+    };
+  };
+  (nq2, nh2) = compact_queue(nq, res.hd);
+  s2 = store with {
+    tables = store.tables.set(nid, res.tbl) else #outOfBounds -> [],
+    node_queues = store.node_queues.set(nid, nq2) else #outOfBounds -> [],
+    node_heads = store.node_heads.set(nid, nh2) else #outOfBounds -> [],
+    bytes_used = res.bytes,
+    total_entries = res.tot,
+    untrusted_entries = res.unt,
+  };
+  (s2, res.evicted)
+}
+
+/// Evicts one live matching entry from either the untrusted (`is_unt = true`) or trusted global queue.
+local evict_one_global(store: ReactiveMemoStore, is_unt: bool) -> (ReactiveMemoStore, bool) {
+  q = if is_unt then store.untrusted_queue else store.trusted_queue;
+  hd0 = if is_unt then store.untrusted_head else store.trusted_head;
+  empty_s: [ReactiveMemoSlot] = [];
+  z = ReactiveMemoSlot(key: 0, val: rt_val_int(0), bytes: 0, is_untrusted: false, stamp: 0);
+  res = loop {
+    initial .hd = hd0;
+    initial .tables = store.tables;
+    initial .evicted = false;
+    initial .bytes = store.bytes_used;
+    initial .tot = store.total_entries;
+    initial .unt = store.untrusted_entries;
+    while hd < q.len && !evicted;
+    qe = q[hd] else #outOfBounds -> MemoQueueEntry(nid: 0, key: 0, stamp: 0);
+    hd' = hd + 1;
+    tbl = tables[qe.nid] else #outOfBounds -> empty_s;
+    pos = find_slot_idx(tbl, qe.key);
+    if pos >= 0 {
+      sl = tbl[pos] else #outOfBounds -> z;
+      if sl.stamp == qe.stamp {
+        tables' = tables.set(qe.nid, swap_remove_slot(tbl, pos)) else #outOfBounds -> [];
+        bytes' = bytes - sl.bytes;
+        tot' = tot - 1;
+        unt' = if sl.is_untrusted then unt - 1 else unt;
+        evicted' = true;
+      };
+    };
+  };
+  (q2, h2) = compact_queue(q, res.hd);
+  s2 = if is_unt {
+    store with {
+      tables = res.tables,
+      untrusted_queue = q2,
+      untrusted_head = h2,
+      bytes_used = res.bytes,
+      total_entries = res.tot,
+      untrusted_entries = res.unt,
+    }
+  } else {
+    store with {
+      tables = res.tables,
+      trusted_queue = q2,
+      trusted_head = h2,
+      bytes_used = res.bytes,
+      total_entries = res.tot,
+      untrusted_entries = res.unt,
+    }
+  };
+  (s2, res.evicted)
+}
+
+/// Evicts per-node, untrusted, and global-budget entries before inserting [entry_bytes].
+local evict_for_insert(
+  s0: ReactiveMemoStore,
+  config: ReactiveDagConfig,
+  nid: int,
+  entry_bytes: int,
+  node_max_entries: int,
+  is_untrusted: bool,
+) -> (ReactiveMemoStore, int) {
+  empty_s: [ReactiveMemoSlot] = [];
+  ev_node = loop {
+    initial .st = s0;
+    initial .ev = 0;
+    initial stuck = false;
+    while !stuck && (st.tables[nid] else #outOfBounds -> empty_s).len >= node_max_entries;
+    (st2, ok) = evict_one_from_node(st, nid);
+    st' = st2;
+    if ok {
+      ev' = ev + 1;
+    } else {
+      stuck' = true;
+    };
+  };
+  ev_unt = loop {
+    initial .st = ev_node.st;
+    initial .ev = ev_node.ev;
+    initial stuck = false;
+    while !stuck && is_untrusted && st.untrusted_entries >= config.max_untrusted_entries;
+    (st2, ok) = evict_one_global(st, true);
+    st' = st2;
+    if ok {
+      ev' = ev + 1;
+    } else {
+      stuck' = true;
+    };
+  };
+  ev_bud = loop {
+    initial .st = ev_unt.st;
+    initial .ev = ev_unt.ev;
+    initial stuck = false;
+    while !stuck && st.bytes_used + entry_bytes > config.memo_budget_bytes;
+    (st2, ok_u) = evict_one_global(st, true);
+    if ok_u {
+      st' = st2;
+      ev' = ev + 1;
+    } else if !is_untrusted {
+      (st3, ok_t) = evict_one_global(st2, false);
+      st' = st3;
+      if ok_t {
+        ev' = ev + 1;
+      } else {
+        stuck' = true;
+      };
+    } else {
+      st' = st2;
+      stuck' = true;
+    };
+  };
+  (ev_bud.st, ev_bud.ev)
+}
+
+/// Inserts `(nid, key, val)` while enforcing untrusted isolation, per-node cap, and byte budget. Returns
+/// `(store2, evictions_performed)`.
+reactive_memo_insert_bounded(
+  store: ReactiveMemoStore,
+  config: ReactiveDagConfig,
+  nid: int,
+  key: int,
+  val: RtVal,
+  node_max_entries: int,
+  is_untrusted: bool,
+) -> (ReactiveMemoStore, int) {
+  ovh = if config.entry_overhead_bytes < 1 then 1 else config.entry_overhead_bytes;
+  entry_bytes = ovh + rt_val_payload_bytes(val);
+  if config.memo_budget_bytes < entry_bytes
+    || node_max_entries <= 0
+    || is_untrusted && config.max_untrusted_entries <= 0 { (store, 0) } else {
+    empty_s: [ReactiveMemoSlot] = [];
+    z = ReactiveMemoSlot(key: 0, val: rt_val_int(0), bytes: 0, is_untrusted: false, stamp: 0);
+    tbl0 = store.tables[nid] else #outOfBounds -> empty_s;
+    prev_pos = find_slot_idx(tbl0, key);
+    s0 = if prev_pos >= 0 {
+      sl = tbl0[prev_pos] else #outOfBounds -> z;
+      store with {
+        tables = set_tbl_at(store.tables, nid, swap_remove_slot(tbl0, prev_pos)),
+        bytes_used = store.bytes_used - sl.bytes,
+        total_entries = store.total_entries - 1,
+        untrusted_entries = if sl.is_untrusted then store.untrusted_entries - 1 else store.untrusted_entries,
+      }
+    } else { store };
+    (s1, ev_cnt) = evict_for_insert(s0, config, nid, entry_bytes, node_max_entries, is_untrusted);
+    if s1.bytes_used + entry_bytes > config.memo_budget_bytes { (s1, ev_cnt) } else {
+      stamp = s1.next_stamp + 1;
+      new_slot = ReactiveMemoSlot(key:, val:, bytes: entry_bytes, is_untrusted:, stamp:);
+      tbl_cur = (s1.tables[nid] else #outOfBounds -> empty_s).push(new_slot);
+      tables_f = set_tbl_at(s1.tables, nid, tbl_cur);
+      empty_q: [MemoQueueEntry] = [];
+      nq = (s1.node_queues[nid] else #outOfBounds -> empty_q).push(MemoQueueEntry(nid:, key:, stamp:));
+      nh = s1.node_heads[nid] else #outOfBounds -> 0;
+      (nq2, nh2) = compact_queue(nq, nh);
+      qe = MemoQueueEntry(nid:, key:, stamp:);
+      s2 = if is_untrusted {
+        (uq2, uh2) = compact_queue(s1.untrusted_queue.push(qe), s1.untrusted_head);
+        s1 with {
+          tables = tables_f,
+          node_queues = s1.node_queues.set(nid, nq2) else #outOfBounds -> [],
+          node_heads = s1.node_heads.set(nid, nh2) else #outOfBounds -> [],
+          untrusted_queue = uq2,
+          untrusted_head = uh2,
+          bytes_used = s1.bytes_used + entry_bytes,
+          total_entries = s1.total_entries + 1,
+          untrusted_entries = s1.untrusted_entries + 1,
+          next_stamp = stamp,
+        }
+      } else {
+        (tq2, th2) = compact_queue(s1.trusted_queue.push(qe), s1.trusted_head);
+        s1 with {
+          tables = tables_f,
+          node_queues = s1.node_queues.set(nid, nq2) else #outOfBounds -> [],
+          node_heads = s1.node_heads.set(nid, nh2) else #outOfBounds -> [],
+          trusted_queue = tq2,
+          trusted_head = th2,
+          bytes_used = s1.bytes_used + entry_bytes,
+          total_entries = s1.total_entries + 1,
+          next_stamp = stamp,
+        }
+      };
+      (s2, ev_cnt)
+    }
+  }
+}
+
+/// Clears all cached entries and resets accounting to zero.
+reactive_memo_release_all(store: ReactiveMemoStore) -> ReactiveMemoStore = reactive_memo_new(
+  store.tables.len,
+);

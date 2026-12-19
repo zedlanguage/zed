@@ -1,0 +1,269 @@
+//! Pure-Zed selfhost runtime mirror of `crates/zed-rt/src/ffi_arena/dlpack.rs`.
+//!
+//! Safe `DLPack` v1.0 (`DLManagedTensorVersioned`) read-only tensor descriptor, element stride validation,
+//! and checked affine byte-span arithmetic.
+
+DLPACK_MAJOR_VERSION: int = 1;
+
+DLPACK_MINOR_VERSION: int = 0;
+
+DLPACK_FLAG_READ_ONLY: int = 1;
+
+DLPACK_FLAG_IS_COPIED: int = 2;
+
+DLPACK_FLAG_IS_SUBBYTE_TYPE_PADDED: int = 4;
+
+MAX_DLPACK_RANK: int = 32;
+
+I64_MAX_BOUND: int = 9223372036854775807;
+
+DL_DEVICE_CPU: int = 1;
+
+DL_DEVICE_CUDA: int = 2;
+
+DL_DEVICE_CUDA_HOST: int = 3;
+
+DL_DEVICE_OPENCL: int = 4;
+
+DL_DEVICE_VULKAN: int = 7;
+
+DL_DEVICE_METAL: int = 8;
+
+DL_DEVICE_ROCM: int = 10;
+
+DL_DEVICE_WEBGPU: int = 15;
+
+DL_DTYPE_INT: int = 0;
+
+DL_DTYPE_UINT: int = 1;
+
+DL_DTYPE_FLOAT: int = 2;
+
+DL_DTYPE_OPAQUE: int = 3;
+
+DL_DTYPE_BFLOAT: int = 4;
+
+DL_DTYPE_COMPLEX: int = 5;
+
+DL_DTYPE_BOOL: int = 6;
+
+struct DLPackVersion { major: int, minor: int }
+
+struct DLDevice { device_type: int, device_id: int }
+
+struct DLDataType { code: int, bits: int, lanes: int }
+
+struct DLTensorDescriptor {
+  byte_offset: int,
+  device: DLDevice,
+  ndim: int,
+  dtype: DLDataType,
+  shape: [int],
+  strides: [int],
+  required_bytes: int,
+}
+
+struct DLManagedTensorVersioned {
+  version: DLPackVersion,
+  capsule_id: int,
+  holder_id: int,
+  flags: int,
+  tensor: DLTensorDescriptor,
+}
+
+type DlPackImportMode = #zeroCopyReadOnlyTransfer | #copiedImmutable;
+
+type DlPackError = #unsupportedVersion((int, int))
+  | #invalidDataType((int, int))
+  | #invalidGeometry(Utf8String)
+  | #bufferTooSmall((int, int))
+  | #unsupportedBackingTag(Utf8String)
+  | #unknownCapsule(int)
+  | #capsuleTableFull
+  | #doubleDelete(int)
+  | #heapMismatch(int)
+  | #mutableAliasRejected(int)
+  | #runtimeError(Utf8String);
+
+/// Standard DLPack v1.0 version descriptor.
+dlpack_v1_0() -> DLPackVersion = DLPackVersion(major: DLPACK_MAJOR_VERSION, minor: DLPACK_MINOR_VERSION);
+
+/// Default host CPU device `(kDLCPU, 0)`.
+dl_device_cpu() -> DLDevice = DLDevice(device_type: DL_DEVICE_CPU, device_id: 0);
+
+/// Standard scalar IEEE-754 `f32` dtype.
+dl_dtype_f32() -> DLDataType = DLDataType(code: DL_DTYPE_FLOAT, bits: 32, lanes: 1);
+
+/// Standard scalar IEEE-754 `f64` dtype.
+dl_dtype_f64() -> DLDataType = DLDataType(code: DL_DTYPE_FLOAT, bits: 64, lanes: 1);
+
+/// Standard scalar signed `i32` dtype.
+dl_dtype_i32() -> DLDataType = DLDataType(code: DL_DTYPE_INT, bits: 32, lanes: 1);
+
+/// Standard scalar signed `i64` dtype.
+dl_dtype_i64() -> DLDataType = DLDataType(code: DL_DTYPE_INT, bits: 64, lanes: 1);
+
+/// Standard scalar unsigned `u8` dtype.
+dl_dtype_u8() -> DLDataType = DLDataType(code: DL_DTYPE_UINT, bits: 8, lanes: 1);
+
+/// Returns `true` iff `DLPACK_FLAG_READ_ONLY` is set on `capsule`.
+dlpack_is_read_only(capsule: DLManagedTensorVersioned) -> bool = bitAnd(capsule.flags, DLPACK_FLAG_READ_ONLY)
+  != 0;
+
+/// Returns exact element stride size in bytes, failing closed on zero or non-byte-aligned bit widths.
+dlpack_item_bytes(dtype: DLDataType) -> int | #invalidDataType((int, int)) {
+  if dtype.bits <= 0
+    || dtype.bits > 255
+    || dtype.lanes <= 0
+    || dtype.lanes > 65535
+    || bitAnd(dtype.bits, 7) != 0 { #invalidDataType((dtype.bits, dtype.lanes)) } else {
+    dtype.bits * dtype.lanes / 8
+  }
+}
+
+/// Checked non-negative `a * b` against `I64_MAX_BOUND`.
+checked_mul_nonneg(a: int, b: int) -> int | #overflow {
+  if a < 0 || b < 0 { #overflow } else if a == 0 || b == 0 { 0 } else if a
+    > (I64_MAX_BOUND / b else #divByZero -> 0) { #overflow } else { a * b }
+}
+
+/// Checked non-negative `a + b` against `I64_MAX_BOUND`.
+checked_add_nonneg(a: int, b: int) -> int | #overflow {
+  if a < 0 || b < 0 || a > I64_MAX_BOUND - b { #overflow } else { a + b }
+}
+
+/// Validates every dimension in `shape` is non-negative and returns whether any dimension is `0`.
+check_shape_nonneg(shape: [int]) -> bool | #invalidGeometry(Utf8String) {
+  st = loop i {
+    initial .has_zero = false;
+    initial .bad = false;
+    while !bad && i < shape.len;
+    d = shape[i] else #outOfBounds -> -1;
+    if d < 0 {
+      bad' = true;
+    } else if d == 0 {
+      has_zero' = true;
+    }
+  };
+  if st.bad { #invalidGeometry("negative tensor dimension") } else { st.has_zero }
+}
+
+/// Computes canonical C row-major strides for `shape` with checked overflow.
+compute_row_major_strides(shape: [int]) -> [int] | #invalidGeometry(Utf8String) {
+  n = shape.len;
+  zeros = loop i {
+    initial .buf: [int] = [];
+    while i < n;
+    buf' = buf.push(0);
+  }.buf;
+  st = loop i {
+    initial .out = zeros;
+    initial .stride = 1;
+    initial .err: #invalidGeometry(Utf8String) | #none = #none;
+    while err == #none && i < n;
+    idx = n - 1 - i;
+    out' = out.set(idx, stride) else #outOfBounds -> out;
+    if idx > 0 {
+      raw_d = shape[idx] else #outOfBounds -> 1;
+      dim = if raw_d > 1 { raw_d } else { 1 };
+      match checked_mul_nonneg(stride, dim) {
+        #overflow -> {
+          err' = #invalidGeometry("row-major stride overflow");
+        },
+        next -> {
+          stride' = next;
+        },
+      }
+    }
+  };
+  match st.err { #none -> st.out, e -> e }
+}
+
+/// Validates explicit `strides` match `shape.len` and are all non-negative.
+validate_explicit_strides(shape_len: int, strides: [int]) -> [int] | #invalidGeometry(Utf8String) {
+  if strides.len != shape_len { #invalidGeometry("strides length does not match shape rank") } else {
+    bad = loop i {
+      initial .neg = false;
+      while !neg && i < strides.len;
+      s = strides[i] else #outOfBounds -> -1;
+      if s < 0 {
+        neg' = true;
+      }
+    }.neg;
+    if bad { #invalidGeometry("negative stride not supported for immutable zero-copy slice") } else {
+      strides
+    }
+  }
+}
+
+/// Computes checked affine required byte span for non-empty `shape` and `resolved_strides`.
+compute_nonempty_span(shape: [int], resolved_strides: [int], item_bytes: int, byte_offset: int) -> int
+  | #invalidGeometry(Utf8String) {
+  st = loop i {
+    initial .max_idx = 0;
+    initial .err: #invalidGeometry(Utf8String) | #none = #none;
+    while err == #none && i < shape.len;
+    dim = shape[i] else #outOfBounds -> 1;
+    sv = resolved_strides[i] else #outOfBounds -> 0;
+    match checked_mul_nonneg(dim - 1, sv) {
+      #overflow -> {
+        err' = #invalidGeometry("tensor index span overflow");
+      },
+      span -> match checked_add_nonneg(max_idx, span) {
+        #overflow -> {
+          err' = #invalidGeometry("tensor index span overflow");
+        },
+        next -> {
+          max_idx' = next;
+        },
+      },
+    }
+  };
+  match st.err {
+    #none -> match checked_add_nonneg(st.max_idx, 1) {
+      #overflow -> #invalidGeometry("tensor byte span overflow"),
+      count -> match checked_mul_nonneg(count, item_bytes) {
+        #overflow -> #invalidGeometry("tensor byte span overflow"),
+        elem_end -> match checked_add_nonneg(byte_offset, elem_end) {
+          #overflow -> #invalidGeometry("tensor byte offset overflow"),
+          total -> total,
+        },
+      },
+    },
+    e -> e,
+  }
+}
+
+/// Computes canonical row-major strides (when `strides` is `#none`) and the exact checked minimum byte length
+/// required to cover every element of the tensor layout.
+compute_checked_tensor_span(dtype: DLDataType, shape: [int], strides: [int] | #none, byte_offset: int) -> (
+  [int],
+  int,
+)
+  | DlPackError {
+  if shape.len > MAX_DLPACK_RANK {
+    #invalidGeometry("tensor rank exceeds MAX_DLPACK_RANK")
+  } else if byte_offset < 0 { #invalidGeometry("negative byte offset") } else {
+    match dlpack_item_bytes(dtype) {
+      #invalidDataType(x) -> #invalidDataType(x),
+      item_bytes -> match check_shape_nonneg(shape) {
+        #invalidGeometry(msg) -> #invalidGeometry(msg),
+        has_zero -> {
+          resolved = match strides {
+            #none -> compute_row_major_strides(shape),
+            st -> validate_explicit_strides(shape.len, st),
+          };
+          match resolved {
+            #invalidGeometry(msg) -> #invalidGeometry(msg),
+            rs -> if has_zero { (rs, byte_offset) } else {
+              match compute_nonempty_span(shape, rs, item_bytes, byte_offset) {
+                #invalidGeometry(msg) -> #invalidGeometry(msg),
+                req -> (rs, req),
+              }
+            },
+          }
+        },
+      },
+    }
+  }
+}

@@ -1,0 +1,259 @@
+//! Mirrors: crates/zed-rt/src/cancel_group_par.rs
+//!
+//! Priority lane dispatch (`Mandatory` before `Speculative`, dynamic promotion) and N-ary `ParBool`
+//! short-circuit + full-scan reduction engines.
+
+import rt.par_cancel_dag.cancel_group.{
+  CancelGroup,
+  TaskPriority,
+  cancel_group_cancel_lane,
+  cancel_group_claim_winner,
+  cancel_group_is_lane_cancelled,
+  cancel_group_new,
+};
+
+/// Grouped lane-state constants mirroring `LANE_QUEUED`/`LANE_CLAIMED`/`LANE_DONE`.
+local LANE_STATE = { #queued -> 0, #claimed -> 1, #done -> 2 };
+
+/// Active priority queue shared by workers executing a [CancelGroup].
+struct LaneDispatchState {
+  lane_states: [int],
+  mandatory: [int],
+  mand_head: int,
+  speculative: [int],
+  spec_head: int,
+}
+
+/// N-ary parallel boolean operator (`RtParBoolOp`).
+type RtParBoolOp = #parAnd | #parOr;
+
+/// Outcome of evaluating a single `ParBool` lane (`ParBoolLaneResult`).
+type ParBoolLaneResult = #boolVal(bool) | #failure(int) | #cancelled;
+
+/// Final outcome of an N-ary `ParBool` evaluation (`ParBoolOutcome`).
+type ParBoolOutcome = #boolVal(bool) | #failure(int) | #cancelled;
+
+/// Returns the identity element for [op] (`true` for `#parAnd`, `false` for `#parOr`).
+par_bool_identity(op: RtParBoolOp) -> bool = match op { #parAnd -> true, #parOr -> false };
+
+/// Returns the absorbing short-circuit element for [op] (`false` for `#parAnd`, `true` for `#parOr`).
+par_bool_absorbing(op: RtParBoolOp) -> bool = match op { #parAnd -> false, #parOr -> true };
+
+/// Initializes [LaneDispatchState] partitioning lanes into `mandatory` and `speculative` FIFOs.
+lane_dispatch_new(priorities: [TaskPriority]) -> LaneDispatchState {
+  st = loop i {
+    initial .states: [int] = [];
+    initial .mand: [int] = [];
+    initial .spec: [int] = [];
+    while i < priorities.len;
+    states' = states.push(LANE_STATE[#queued]);
+    p = priorities[i] else #outOfBounds -> #mandatory;
+    match p {
+      #mandatory -> {
+        mand' = mand.push(i);
+      },
+      #speculative -> {
+        spec' = spec.push(i);
+      },
+    };
+  };
+  LaneDispatchState(
+    lane_states: st.states,
+    mandatory: st.mand,
+    mand_head: 0,
+    speculative: st.spec,
+    spec_head: 0,
+  )
+}
+
+/// Pops the next unclaimed lane, strictly draining every `#mandatory` lane before `#speculative`.
+lane_dispatch_pop_next(d: LaneDispatchState) -> (LaneDispatchState, int | #none) = match d {
+  LaneDispatchState(lane_states:, mandatory:, mand_head:, speculative:, spec_head:) -> {
+    res = loop {
+      initial .ls = lane_states;
+      initial .mh = mand_head;
+      initial .sh = spec_head;
+      initial .found = -1;
+      initial .done = false;
+      while !done;
+      if mh < mandatory.len {
+        idx = mandatory[mh] else #outOfBounds -> -1;
+        mh' = mh + 1;
+        if idx >= 0 && idx < ls.len && (ls[idx] else #outOfBounds -> 2) == LANE_STATE[#queued] {
+          ls' = ls.set(idx, LANE_STATE[#claimed]) else #outOfBounds -> [];
+          found' = idx;
+          done' = true;
+        };
+      } else if sh < speculative.len {
+        idx = speculative[sh] else #outOfBounds -> -1;
+        sh' = sh + 1;
+        if idx >= 0 && idx < ls.len && (ls[idx] else #outOfBounds -> 2) == LANE_STATE[#queued] {
+          ls' = ls.set(idx, LANE_STATE[#claimed]) else #outOfBounds -> [];
+          found' = idx;
+          done' = true;
+        };
+      } else {
+        done' = true;
+      };
+    };
+    nd = LaneDispatchState(
+      lane_states: res.ls,
+      mandatory:,
+      mand_head: res.mh,
+      speculative:,
+      spec_head: res.sh,
+    );
+    if res.found >= 0 { (nd, res.found) } else { (nd, #none) }
+  },
+};
+
+/// Marks [lane] finished (`LANE_DONE`).
+lane_dispatch_finish(d: LaneDispatchState, lane: int) -> LaneDispatchState {
+  if lane < 0 || lane >= d.lane_states.len { d } else {
+    match d {
+      LaneDispatchState(lane_states:, mandatory:, mand_head:, speculative:, spec_head:) -> {
+        ls = lane_states.set(lane, LANE_STATE[#done]) else #outOfBounds -> [];
+        LaneDispatchState(lane_states: ls, mandatory:, mand_head:, speculative:, spec_head:)
+      },
+    }
+  }
+}
+
+/// Promotes a queued [lane] into the mandatory queue so it runs ahead of remaining speculative lanes.
+lane_dispatch_promote(d: LaneDispatchState, lane: int) -> LaneDispatchState {
+  if lane < 0 || lane >= d.lane_states.len { d } else if (d.lane_states[lane] else #outOfBounds -> 2)
+    != LANE_STATE[#queued] { d } else {
+    match d {
+      LaneDispatchState(lane_states:, mandatory:, mand_head:, speculative:, spec_head:) -> LaneDispatchState(
+        lane_states:,
+        mandatory: mandatory.push(lane),
+        mand_head:,
+        speculative:,
+        spec_head:,
+      ),
+    }
+  }
+}
+
+/// Computes the deterministic execution order of uncancelled lanes under [LaneDispatchState].
+cancel_group_dispatch_order(g: CancelGroup) -> [int] {
+  d0 = lane_dispatch_new(g.lane_priorities);
+  loop {
+    initial .d = d0;
+    initial .order: [int] = [];
+    initial .active = true;
+    while active;
+    (d1, next_idx) = lane_dispatch_pop_next(d);
+    match next_idx {
+      #none -> {
+        d' = d1;
+        active' = false;
+      },
+      idx -> {
+        d' = lane_dispatch_finish(d1, idx);
+        if !cancel_group_is_lane_cancelled(g, idx) {
+          order' = order.push(idx);
+        };
+      },
+    };
+  }.order
+}
+
+/// Reduces per-lane `ParBool` outcomes in deterministic left-to-right order (`reduce_par_bool_results`).
+reduce_par_bool_results(
+  op: RtParBoolOp,
+  full_scan: bool,
+  g: CancelGroup,
+  lanes: [ParBoolLaneResult | #none],
+) -> ParBoolOutcome {
+  absorbing = par_bool_absorbing(op);
+  st = loop i {
+    initial .acc = par_bool_identity(op);
+    initial .has_err = false;
+    initial .first_err = 0;
+    initial .saw_cancelled = false;
+    initial .saw_none = false;
+    initial .decided = false;
+    initial .decided_out: ParBoolOutcome = #cancelled;
+    while i < lanes.len && !decided;
+    slot = lanes[i] else #outOfBounds -> #none;
+    match slot {
+      #none -> {
+        saw_none' = true;
+      },
+      #boolVal(b) -> if !full_scan && b == absorbing {
+        decided' = true;
+        decided_out' = #boolVal(b);
+      } else {
+        acc' = match op { #parAnd -> acc && b, #parOr -> acc || b };
+      },
+      #failure(e) -> if !full_scan {
+        decided' = true;
+        decided_out' = #failure(e);
+      } else if !has_err {
+        has_err' = true;
+        first_err' = e;
+      },
+      #cancelled -> {
+        saw_cancelled' = true;
+      },
+    };
+  };
+  if st.decided { st.decided_out } else if st.has_err { #failure(st.first_err) } else if st.saw_cancelled
+    || st.saw_none && (g.root_cancelled || g.winner_lane < 0) { #cancelled } else { #boolVal(st.acc) }
+}
+
+/// Evaluates N-ary `ParBool` with [g], applying absorbing short-circuit and tail-cancel on failure.
+eval_par_bool_with_group(op: RtParBoolOp, full_scan: bool, g: CancelGroup, results: [ParBoolLaneResult]) -> (
+  ParBoolOutcome,
+  CancelGroup,
+) {
+  n = results.len;
+  if n == 0 { (#boolVal(par_bool_identity(op)), g) } else {
+    absorbing = par_bool_absorbing(op);
+    init_slots = loop i {
+      initial .out: [ParBoolLaneResult | #none] = [];
+      while i < n;
+      out' = out.push(#none);
+    }.out;
+    st = loop i {
+      initial .grp = g;
+      initial .slots = init_slots;
+      initial .earliest_err = n;
+      while i < n;
+      if !cancel_group_is_lane_cancelled(grp, i) {
+        r = results[i] else #outOfBounds -> #cancelled;
+        slots' = slots.set(i, r) else #outOfBounds -> [];
+        if !full_scan {
+          (ng, ne) = match r {
+            #boolVal(b) -> if b == absorbing {
+              (g1, _ok) = cancel_group_claim_winner(grp, i);
+              (g1, earliest_err)
+            } else { (grp, earliest_err) },
+            #failure(_) -> if i < earliest_err {
+              g1 = loop j {
+                initial .gg = grp;
+                while j < earliest_err;
+                if j > i {
+                  gg' = cancel_group_cancel_lane(gg, j);
+                };
+              }.gg;
+              (g1, i)
+            } else { (grp, earliest_err) },
+            #cancelled -> (grp, earliest_err),
+          };
+          grp' = ng;
+          earliest_err' = ne;
+        };
+      };
+    };
+    (reduce_par_bool_results(op, full_scan, st.grp, st.slots), st.grp)
+  }
+}
+
+/// Evaluates N-ary `ParBool` serially with a fresh [CancelGroup].
+eval_par_bool_serial(op: RtParBoolOp, full_scan: bool, results: [ParBoolLaneResult]) -> ParBoolOutcome {
+  g = cancel_group_new(results.len);
+  (out, _g1) = eval_par_bool_with_group(op, full_scan, g, results);
+  out
+}

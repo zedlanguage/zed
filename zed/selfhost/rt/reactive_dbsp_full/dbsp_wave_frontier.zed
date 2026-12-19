@@ -1,0 +1,207 @@
+//! Mirrors: crates/zed-rt/src/dbsp_wave/frontier.rs
+
+import rt.reactive_dbsp_full.dbsp_delay.{DbspError};
+import rt.reactive_dbsp_full.dbsp_wave_stamp.{
+  WaveStamp,
+  wave_stamp_cmp_lex,
+  wave_stamp_le_product,
+  wave_stamp_root,
+};
+import rt.reactive_dbsp_full.zset_core.{i64_max};
+
+/// Active in-flight wave stamp with reference count.
+struct ActiveStamp { stamp: WaveStamp, count: int }
+
+/// Live Naiad frontier antichain of minimal incomparable active [WaveStamp]s under `<=p`.
+///
+/// Maintains `active` sorted in canonical `<=lex` order so `is_complete_lex` is `O(1)` and
+/// `min_active_in_epoch` is `O(log |active|)`.
+struct FrontierAntichain { active: [ActiveStamp], frontier: [WaveStamp] }
+
+/// Empty [ActiveStamp] fallback.
+local empty_as() -> ActiveStamp = ActiveStamp(stamp: wave_stamp_root(0), count: 0);
+
+/// Sets [ActiveStamp] slot [idx] without `RC=2` fallback aliasing.
+local set_as_at(xs: [ActiveStamp], idx: int, v: ActiveStamp) -> [ActiveStamp] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, v) else #outOfBounds -> []
+} else { xs };
+
+/// Creates an empty [FrontierAntichain].
+frontier_new() -> FrontierAntichain = FrontierAntichain(active: [], frontier: []);
+
+/// Returns the number of distinct active in-flight stamps.
+frontier_active_len(f: FrontierAntichain) -> int = f.active.len;
+
+/// Binary-searches the lower bound of [target] in sorted [active] (`O(log |active|)`).
+local find_active_idx(active: [ActiveStamp], target: WaveStamp) -> int {
+  loop {
+    initial .lo = 0;
+    initial hi = active.len;
+    while lo < hi;
+    mid = lo + shr(hi - lo, 1);
+    s = (active[mid] else #outOfBounds -> empty_as()).stamp;
+    if wave_stamp_cmp_lex(s, target) == #lt {
+      lo' = mid + 1;
+    } else {
+      hi' = mid;
+    };
+  }.lo
+}
+
+/// Inserts [entry] at sorted index [pos] in [active].
+local insert_active_at(active: [ActiveStamp], pos: int, entry: ActiveStamp) -> [ActiveStamp] {
+  loop i {
+    initial .out: [ActiveStamp] = [];
+    while i <= active.len;
+    out' = if i < pos { out.push(active[i] else #outOfBounds -> empty_as()) } else if i == pos {
+      out.push(entry)
+    } else { out.push(active[i - 1] else #outOfBounds -> empty_as()) };
+  }.out
+}
+
+/// Removes element at [pos] from [active].
+local remove_active_at(active: [ActiveStamp], pos: int) -> [ActiveStamp] {
+  loop i {
+    initial .out: [ActiveStamp] = [];
+    while i < active.len;
+    out' = if i == pos then out else out.push(active[i] else #outOfBounds -> empty_as());
+  }.out
+}
+
+/// Inserts [stamp] into sorted frontier antichain [fr] if not dominated.
+local insert_frontier_sorted(fr: [WaveStamp], stamp: WaveStamp) -> [WaveStamp] {
+  dom = loop i {
+    initial .d = false;
+    while i < fr.len && !d;
+    if wave_stamp_le_product(fr[i] else #outOfBounds -> wave_stamp_root(0), stamp) {
+      d' = true;
+    };
+  }.d;
+  if dom { fr } else {
+    loop i {
+      initial .out: [WaveStamp] = [];
+      initial inserted = false;
+      while i <= fr.len;
+      if i == fr.len {
+        out' = if inserted then out else out.push(stamp);
+      } else {
+        cur = fr[i] else #outOfBounds -> wave_stamp_root(0);
+        if !wave_stamp_le_product(stamp, cur) {
+          if !inserted && wave_stamp_cmp_lex(stamp, cur) == #lt {
+            out' = out.push(stamp).push(cur);
+            inserted' = true;
+          } else {
+            out' = out.push(cur);
+          };
+        };
+      };
+    }.out
+  }
+}
+
+/// Records one in-flight occurrence of [stamp] with checked counter arithmetic.
+frontier_add_inflight(f: FrontierAntichain, stamp: WaveStamp) -> FrontierAntichain | DbspError {
+  idx = find_active_idx(f.active, stamp);
+  hit = idx < f.active.len
+    && wave_stamp_cmp_lex((f.active[idx] else #outOfBounds -> empty_as()).stamp, stamp) == #eq;
+  if hit {
+    cur = f.active[idx] else #outOfBounds -> empty_as();
+    if cur.count >= i64_max() {
+      #dbspErr(#invalidWaveOrder("in-flight wave stamp refcount overflowed"))
+    } else {
+      FrontierAntichain(
+        active: set_as_at(f.active, idx, cur with { count = cur.count + 1 }),
+        frontier: f.frontier,
+      )
+    }
+  } else {
+    next_active = insert_active_at(f.active, idx, ActiveStamp(stamp:, count: 1));
+    next_fr = insert_frontier_sorted(f.frontier, stamp);
+    FrontierAntichain(active: next_active, frontier: next_fr)
+  }
+}
+
+/// Incrementally repairs [fr] after removing frontier element [removed] at position [start_idx].
+local rebuild_after_remove(
+  active: [ActiveStamp],
+  fr0: [WaveStamp],
+  removed: WaveStamp,
+  start_idx: int,
+) -> [WaveStamp] {
+  fr1 = loop i {
+    initial .out: [WaveStamp] = [];
+    while i < fr0.len;
+    s = fr0[i] else #outOfBounds -> wave_stamp_root(0);
+    out' = if wave_stamp_cmp_lex(s, removed) == #eq then out else out.push(s);
+  }.out;
+  loop {
+    initial i = start_idx;
+    initial .fr = fr1;
+    initial stop = false;
+    while i < active.len && !stop;
+    cand = (active[i] else #outOfBounds -> empty_as()).stamp;
+    if wave_stamp_le_product(removed, cand) {
+      fr' = insert_frontier_sorted(fr, cand);
+      if cand.coords == removed.coords {
+        stop' = true;
+      };
+    };
+    i' = i + 1;
+  }.fr
+}
+
+/// Completes one in-flight occurrence of [stamp] with strong exception safety.
+frontier_complete_inflight(f: FrontierAntichain, stamp: WaveStamp) -> FrontierAntichain | DbspError {
+  idx = find_active_idx(f.active, stamp);
+  hit = idx < f.active.len
+    && wave_stamp_cmp_lex((f.active[idx] else #outOfBounds -> empty_as()).stamp, stamp) == #eq;
+  if !hit { #dbspErr(#invalidWaveOrder("attempted to complete wave stamp that is not active")) } else {
+    cur = f.active[idx] else #outOfBounds -> empty_as();
+    if cur.count > 1 {
+      FrontierAntichain(
+        active: set_as_at(f.active, idx, cur with { count = cur.count - 1 }),
+        frontier: f.frontier,
+      )
+    } else {
+      next_active = remove_active_at(f.active, idx);
+      in_fr = loop i {
+        initial .found = false;
+        while i < f.frontier.len && !found;
+        s = f.frontier[i] else #outOfBounds -> wave_stamp_root(0);
+        if wave_stamp_cmp_lex(s, stamp) == #eq {
+          found' = true;
+        };
+      }.found;
+      next_fr = if in_fr then rebuild_after_remove(next_active, f.frontier, stamp, idx) else f.frontier;
+      FrontierAntichain(active: next_active, frontier: next_fr)
+    }
+  }
+}
+
+/// Returns `true` iff no active stamp `s` satisfies `s <=p target`.
+frontier_is_complete_product(f: FrontierAntichain, target: WaveStamp) -> bool {
+  loop i {
+    initial .ok = true;
+    while i < f.frontier.len && ok;
+    if wave_stamp_le_product(f.frontier[i] else #outOfBounds -> wave_stamp_root(0), target) {
+      ok' = false;
+    };
+  }.ok
+}
+
+/// Returns `true` iff no active stamp `s` satisfies `s <=lex target` (`O(1)`).
+frontier_is_complete_lex(f: FrontierAntichain, target: WaveStamp) -> bool = if f.active.len == 0 {
+  true
+} else {
+  min_s = (f.active[0] else #outOfBounds -> empty_as()).stamp;
+  wave_stamp_cmp_lex(min_s, target) == #gt
+};
+
+/// Returns the lexicographically smallest active stamp whose `epoch == epoch` (`O(log |active|)`).
+frontier_min_active_in_epoch(f: FrontierAntichain, epoch: int) -> WaveStamp | #none {
+  idx = find_active_idx(f.active, wave_stamp_root(epoch));
+  if idx < f.active.len {
+    s = (f.active[idx] else #outOfBounds -> empty_as()).stamp;
+    if s.epoch == epoch then s else #none
+  } else { #none }
+}

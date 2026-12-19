@@ -1,0 +1,217 @@
+/// Pure-Zed mirror of `crates/zed-rt/src/dbsp_wave/scoped.rs`: Scoped `EnterScope`/`LeaveScope` Naiad path
+/// summaries, dominance, and all-pairs minimal summary tables on `ScopedPathGraph`.
+
+import rt.reactive_dbsp_full.dbsp_wave_stamp.{WaveStamp, wave_stamp_enter_scope, wave_stamp_leave_scope};
+import rt.reactive_dbsp_full.dbsp_wave_scoped_cycles.{ScopedEdgeSummary};
+
+/// Composed Naiad path summary mapping stamps from `in_depth` to `out_depth` through minimum intermediate
+/// scope depth `min_depth <= min(in_depth, out_depth)`.
+struct ScopedPathSummary {
+  in_depth: int,
+  out_depth: int,
+  min_depth: int,
+  prefix_deltas: [int],
+  suffix_values: [int],
+}
+
+/// Helper: builds a zero-filled integer vector of length [n].
+local zeros_vec(n: int) -> [int] {
+  loop i {
+    initial .out: [int] = [];
+    while i < n;
+    out' = out.push(0);
+  }.out
+}
+
+/// Helper: updates index [idx] of [xs] in place when in bounds.
+local sum_set_int_at(xs: [int], idx: int, v: int) -> [int] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, v) else #outOfBounds -> []
+} else { xs };
+
+/// Applies a single-edge [ScopedEdgeSummary] to [stamp].
+scoped_edge_apply(edge: ScopedEdgeSummary, stamp: WaveStamp) -> WaveStamp | #invalidWaveOrder = if edge.kind
+  == 0 { stamp } else if edge.kind == 2 { wave_stamp_enter_scope(stamp, 0) } else if edge.kind == 3 {
+  match wave_stamp_leave_scope(stamp) { #none -> #invalidWaveOrder, w -> w }
+} else {
+  if edge.scope_level < 0 || edge.scope_level > stamp.coords.len || edge.delta < 0 {
+    #invalidWaveOrder
+  } else if edge.scope_level == 0 { WaveStamp(epoch: stamp.epoch + edge.delta, coords: stamp.coords) } else {
+    idx = edge.scope_level - 1;
+    cur = stamp.coords[idx] else #outOfBounds -> 0;
+    WaveStamp(epoch: stamp.epoch, coords: sum_set_int_at(stamp.coords, idx, cur + edge.delta))
+  }
+};
+
+/// Identity [ScopedPathSummary] at nesting depth [depth].
+scoped_summary_identity(depth: int) -> ScopedPathSummary = ScopedPathSummary(
+  in_depth: depth,
+  out_depth: depth,
+  min_depth: depth,
+  prefix_deltas: zeros_vec(depth + 1),
+  suffix_values: [],
+);
+
+/// Single-edge `Advance` summary at nesting depth [depth].
+scoped_summary_advance(depth: int, scope_level: int, delta: int) -> ScopedPathSummary
+  | #invalidWaveOrder = if scope_level < 0 || scope_level > depth || delta < 0 { #invalidWaveOrder } else {
+  ScopedPathSummary(
+    in_depth: depth,
+    out_depth: depth,
+    min_depth: depth,
+    prefix_deltas: sum_set_int_at(zeros_vec(depth + 1), scope_level, delta),
+    suffix_values: [],
+  )
+};
+
+/// Single-edge `EnterScope` summary pushing inner coordinate `0`.
+scoped_summary_enter_scope(in_depth: int) -> ScopedPathSummary = ScopedPathSummary(
+  in_depth:,
+  out_depth: in_depth + 1,
+  min_depth: in_depth,
+  prefix_deltas: zeros_vec(in_depth + 1),
+  suffix_values: [0],
+);
+
+/// Single-edge `LeaveScope` summary popping the innermost coordinate.
+scoped_summary_leave_scope(in_depth: int) -> ScopedPathSummary | #invalidWaveOrder = if in_depth <= 0 {
+  #invalidWaveOrder
+} else {
+  ScopedPathSummary(
+    in_depth:,
+    out_depth: in_depth - 1,
+    min_depth: in_depth - 1,
+    prefix_deltas: zeros_vec(in_depth),
+    suffix_values: [],
+  )
+};
+
+/// Builds a single-edge [ScopedPathSummary] from [in_depth] and [edge].
+scoped_summary_from_edge(in_depth: int, edge: ScopedEdgeSummary) -> ScopedPathSummary
+  | #invalidWaveOrder = if edge.kind == 0 { scoped_summary_identity(in_depth) } else if edge.kind == 1 {
+  scoped_summary_advance(in_depth, edge.scope_level, edge.delta)
+} else if edge.kind == 2 { scoped_summary_enter_scope(in_depth) } else if edge.kind == 3 {
+  scoped_summary_leave_scope(in_depth)
+} else { #invalidWaveOrder };
+
+/// Returns `true` iff [s] closes a cycle with strictly positive progress.
+scoped_summary_is_strictly_positive_cycle(s: ScopedPathSummary) -> bool = if s.in_depth != s.out_depth {
+  false
+} else {
+  loop i {
+    initial .pos = false;
+    while i < s.prefix_deltas.len && !pos;
+    if (s.prefix_deltas[i] else #outOfBounds -> 0) > 0 {
+      pos' = true;
+    };
+  }.pos
+};
+
+/// Composes [a] followed by [b] (`a.out_depth == b.in_depth`).
+scoped_summary_compose(a: ScopedPathSummary, b: ScopedPathSummary) -> ScopedPathSummary
+  | #invalidWaveOrder = if a.out_depth != b.in_depth { #invalidWaveOrder } else {
+  new_min = if a.min_depth < b.min_depth then a.min_depth else b.min_depth;
+  prefix = loop j {
+    initial .out: [int] = [];
+    while j <= new_min;
+    pa = a.prefix_deltas[j] else #outOfBounds -> 0;
+    pb = b.prefix_deltas[j] else #outOfBounds -> 0;
+    out' = out.push(pa + pb);
+  }.out;
+  suffix = loop {
+    initial j = new_min + 1;
+    initial .out: [int] = [];
+    while j <= b.out_depth;
+    val = if j <= b.min_depth {
+      base = a.suffix_values[j - a.min_depth - 1] else #outOfBounds -> 0;
+      base + (b.prefix_deltas[j] else #outOfBounds -> 0)
+    } else { b.suffix_values[j - b.min_depth - 1] else #outOfBounds -> 0 };
+    out' = out.push(val);
+    j' = j + 1;
+  }.out;
+  ScopedPathSummary(
+    in_depth: a.in_depth,
+    out_depth: b.out_depth,
+    min_depth: new_min,
+    prefix_deltas: prefix,
+    suffix_values: suffix,
+  )
+};
+
+/// Applies composed summary [s] to [stamp].
+scoped_summary_apply(s: ScopedPathSummary, stamp: WaveStamp) -> WaveStamp
+  | #invalidWaveOrder = if stamp.coords.len != s.in_depth { #invalidWaveOrder } else {
+  ep = stamp.epoch + (s.prefix_deltas[0] else #outOfBounds -> 0);
+  c1 = loop {
+    initial j = 1;
+    initial .out: [int] = [];
+    while j <= s.min_depth;
+    v = (stamp.coords[j - 1] else #outOfBounds -> 0) + (s.prefix_deltas[j] else #outOfBounds -> 0);
+    out' = out.push(v);
+    j' = j + 1;
+  }.out;
+  c2 = loop k {
+    initial .out = c1;
+    while k < s.suffix_values.len;
+    out' = out.push(s.suffix_values[k] else #outOfBounds -> 0);
+  }.out;
+  WaveStamp(epoch: ep, coords: c2)
+};
+
+/// Returns `true` iff `a.apply(s) <=p b.apply(s)` for every valid input stamp `s`.
+scoped_summary_dominates(a: ScopedPathSummary, b: ScopedPathSummary) -> bool = if a.in_depth != b.in_depth
+  || a.out_depth != b.out_depth
+  || a.min_depth > b.min_depth { false } else {
+  pref_ok = loop j {
+    initial .ok = true;
+    while j <= a.min_depth && ok;
+    if (a.prefix_deltas[j] else #outOfBounds -> 0) > (b.prefix_deltas[j] else #outOfBounds -> 0) {
+      ok' = false;
+    };
+  }.ok;
+  if !pref_ok { false } else {
+    loop {
+      initial j = a.min_depth + 1;
+      initial .ok = true;
+      while j <= a.out_depth && ok;
+      lhs = a.suffix_values[j - a.min_depth - 1] else #outOfBounds -> 0;
+      rhs = if j <= b.min_depth { b.prefix_deltas[j] else #outOfBounds -> 0 } else {
+        b.suffix_values[j - b.min_depth - 1] else #outOfBounds -> 0
+      };
+      if lhs > rhs {
+        ok' = false;
+      };
+      j' = j + 1;
+    }.ok
+  }
+};
+
+/// Total lexicographic comparison on [ScopedPathSummary] for canonical sorting.
+scoped_summary_cmp(a: ScopedPathSummary, b: ScopedPathSummary) -> #lt | #eq | #gt = if a.in_depth
+  != b.in_depth { if a.in_depth < b.in_depth then #lt else #gt } else if a.out_depth != b.out_depth {
+  if a.out_depth < b.out_depth then #lt else #gt
+} else if a.min_depth != b.min_depth { if a.min_depth < b.min_depth then #lt else #gt } else {
+  cmp_int_vecs(a.prefix_deltas, b.prefix_deltas, a.suffix_values, b.suffix_values)
+};
+
+/// Lexicographically compares `(pa, sa)` against `(pb, sb)`.
+local cmp_int_vecs(pa: [int], pb: [int], sa: [int], sb: [int]) -> #lt | #eq | #gt {
+  c1 = cmp_one_vec(pa, pb);
+  if c1 != #eq { c1 } else { cmp_one_vec(sa, sb) }
+}
+
+/// Lexicographically compares two integer slices.
+local cmp_one_vec(a: [int], b: [int]) -> #lt | #eq | #gt {
+  n = if a.len < b.len then a.len else b.len;
+  res = loop i {
+    initial .ord: #lt | #eq | #gt = #eq;
+    while i < n && ord == #eq;
+    xa = a[i] else #outOfBounds -> 0;
+    xb = b[i] else #outOfBounds -> 0;
+    if xa < xb {
+      ord' = #lt;
+    } else if xa > xb {
+      ord' = #gt;
+    };
+  }.ord;
+  if res != #eq { res } else if a.len < b.len { #lt } else if a.len > b.len { #gt } else { #eq }
+}

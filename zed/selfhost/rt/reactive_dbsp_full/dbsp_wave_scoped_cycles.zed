@@ -1,0 +1,301 @@
+/// Pure-Zed mirror of `crates/zed-rt/src/dbsp_wave/scoped_cycles.rs`: Exact iterative top-down Tarjan SCC
+/// peeling validating strict positive cycle progress (`Delta(C) > 0` at every cycle's outermost active scope
+/// `m(C)`).
+
+/// Directed edge summary in a scoped Naiad streaming dataflow graph. `kind`: `0` = Zero, `1` =
+/// Advance(`scope_level`, `delta`), `2` = EnterScope, `3` = LeaveScope.
+struct ScopedEdgeSummary { kind: int, scope_level: int, delta: int }
+
+/// Directed adjacency entry `(to, edge)` in a scoped operator graph.
+struct ScopedAdjEdge { to: int, edge: ScopedEdgeSummary }
+
+/// Constructs a `Zero` scoped edge summary.
+scoped_edge_zero() -> ScopedEdgeSummary = ScopedEdgeSummary(kind: 0, scope_level: 0, delta: 0);
+
+/// Constructs an `Advance` scoped edge summary.
+scoped_edge_advance(scope_level: int, delta: int) -> ScopedEdgeSummary = ScopedEdgeSummary(
+  kind: 1,
+  scope_level:,
+  delta:,
+);
+
+/// Constructs an `EnterScope` scoped edge summary.
+scoped_edge_enter() -> ScopedEdgeSummary = ScopedEdgeSummary(kind: 2, scope_level: 0, delta: 0);
+
+/// Constructs a `LeaveScope` scoped edge summary.
+scoped_edge_leave() -> ScopedEdgeSummary = ScopedEdgeSummary(kind: 3, scope_level: 0, delta: 0);
+
+/// Returns `true` iff [edge] survives the strict-progress filter at [min_depth].
+local edge_survives_filter(edge: ScopedEdgeSummary, min_depth: int) -> bool = !(edge.kind == 1
+  && edge.delta >= 1
+  && edge.scope_level <= min_depth);
+
+/// Builds an integer vector of length [n] filled with [val].
+local fill_int_vec(n: int, val: int) -> [int] {
+  loop i {
+    initial .out: [int] = [];
+    while i < n;
+    out' = out.push(val);
+  }.out
+}
+
+/// Updates index [idx] of [xs] in place when in bounds.
+local set_int_at(xs: [int], idx: int, v: int) -> [int] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, v) else #outOfBounds -> []
+} else { xs };
+
+/// Returns the minimum depth across all node IDs in [nodes].
+local min_node_depth(depths: [int], nodes: [int]) -> int = if nodes.len == 0 { 0 } else {
+  first_id = nodes[0] else #outOfBounds -> 0;
+  first_d = depths[first_id] else #outOfBounds -> 0;
+  loop i {
+    initial .best = first_d;
+    while i < nodes.len;
+    u = nodes[i] else #outOfBounds -> 0;
+    d = depths[u] else #outOfBounds -> 0;
+    best' = if d < best then d else best;
+  }.best
+};
+
+/// Reusable epoch-stamped scratch state for iterative Tarjan SCC peeling.
+struct TarjanScratch {
+  epoch: int,
+  member_epoch: [int],
+  visit_epoch: [int],
+  index: [int],
+  lowlink: [int],
+  on_stack: [int],
+  tarjan_stack: [int],
+  dfs_nodes: [int],
+  dfs_pos: [int],
+  next_idx: int,
+}
+
+/// Creates a fresh [TarjanScratch] sized for [n] nodes.
+local tarjan_new(n: int) -> TarjanScratch = TarjanScratch(
+  epoch: 0,
+  member_epoch: fill_int_vec(n, 0),
+  visit_epoch: fill_int_vec(n, 0),
+  index: fill_int_vec(n, 0),
+  lowlink: fill_int_vec(n, 0),
+  on_stack: fill_int_vec(n, 0),
+  tarjan_stack: [],
+  dfs_nodes: [],
+  dfs_pos: [],
+  next_idx: 0,
+);
+
+/// Visits node [u] at epoch [ep], pushing it onto the Tarjan and DFS stacks.
+local tarjan_visit(sc: TarjanScratch, u: int, ep: int) -> TarjanScratch = match sc {
+  TarjanScratch(
+    epoch:,
+    member_epoch:,
+    visit_epoch:,
+    index:,
+    lowlink:,
+    on_stack:,
+    tarjan_stack:,
+    dfs_nodes:,
+    dfs_pos:,
+    next_idx:,
+  ) -> TarjanScratch(
+    epoch:,
+    member_epoch:,
+    visit_epoch: set_int_at(visit_epoch, u, ep),
+    index: set_int_at(index, u, next_idx),
+    lowlink: set_int_at(lowlink, u, next_idx),
+    on_stack: set_int_at(on_stack, u, ep),
+    tarjan_stack: tarjan_stack.push(u),
+    dfs_nodes: dfs_nodes.push(u),
+    dfs_pos: dfs_pos.push(0),
+    next_idx: next_idx + 1,
+  ),
+};
+
+/// Checks if [root] has a surviving self-loop at [min_depth].
+local has_surviving_self_loop(edges: [[ScopedAdjEdge]], root: int, min_depth: int) -> bool {
+  empty_e: [ScopedAdjEdge] = [];
+  adj = edges[root] else #outOfBounds -> empty_e;
+  loop i {
+    initial .found = false;
+    while i < adj.len && !found;
+    e = adj[i] else #outOfBounds -> ScopedAdjEdge(to: -1, edge: scoped_edge_zero());
+    if e.to == root && edge_survives_filter(e.edge, min_depth) {
+      found' = true;
+    };
+  }.found
+}
+
+/// Pops an SCC rooted at [root] from `tarjan_stack`, checking strict progress.
+local pop_scc(
+  sc: TarjanScratch,
+  depths: [int],
+  edges: [[ScopedAdjEdge]],
+  root: int,
+  min_depth: int,
+  worklist: [[int]],
+) -> (TarjanScratch, [[int]]) | #invalidWaveOrder {
+  popped = loop {
+    initial .ts = sc.tarjan_stack;
+    initial .os = sc.on_stack;
+    initial .scc: [int] = [];
+    initial done = false;
+    while !done && ts.len > 0;
+    last_idx = ts.len - 1;
+    w = ts[last_idx] else #outOfBounds -> 0;
+    ts' = ts.slice(0, last_idx);
+    os' = set_int_at(os, w, 0);
+    scc' = scc.push(w);
+    if w == root {
+      done' = true;
+    };
+  };
+  sc2 = sc with { tarjan_stack = popped.ts, on_stack = popped.os };
+  nontrivial = popped.scc.len >= 2 || popped.scc.len == 1 && has_surviving_self_loop(edges, root, min_depth);
+  if !nontrivial { (sc2, worklist) } else {
+    scc_min = min_node_depth(depths, popped.scc);
+    if scc_min == min_depth { #invalidWaveOrder } else { (sc2, worklist.push(popped.scc)) }
+  }
+}
+
+/// Runs iterative Tarjan DFS from [start] at epoch [ep].
+local run_iterative_tarjan(
+  sc0: TarjanScratch,
+  depths: [int],
+  edges: [[ScopedAdjEdge]],
+  start: int,
+  ep: int,
+  min_depth: int,
+  wl0: [[int]],
+) -> (TarjanScratch, [[int]]) | #invalidWaveOrder {
+  empty_e: [ScopedAdjEdge] = [];
+  sc_init = tarjan_visit(sc0 with { tarjan_stack = [], dfs_nodes = [], dfs_pos = [] }, start, ep);
+  res = loop {
+    initial .sc = sc_init;
+    initial .wl = wl0;
+    initial .err = false;
+    while !err && sc.dfs_nodes.len > 0;
+    top = sc.dfs_nodes.len - 1;
+    u = sc.dfs_nodes[top] else #outOfBounds -> 0;
+    pos = sc.dfs_pos[top] else #outOfBounds -> 0;
+    out_edges = edges[u] else #outOfBounds -> empty_e;
+    if pos < out_edges.len {
+      sc_adv = sc with { dfs_pos = set_int_at(sc.dfs_pos, top, pos + 1) };
+      e = out_edges[pos] else #outOfBounds -> ScopedAdjEdge(to: -1, edge: scoped_edge_zero());
+      v = e.to;
+      mem_v = sc_adv.member_epoch[v] else #outOfBounds -> 0;
+      if mem_v == ep && edge_survives_filter(e.edge, min_depth) {
+        vis_v = sc_adv.visit_epoch[v] else #outOfBounds -> 0;
+        if vis_v != ep {
+          sc' = tarjan_visit(sc_adv, v, ep);
+        } else if (sc_adv.on_stack[v] else #outOfBounds -> 0) == ep {
+          lu = sc_adv.lowlink[u] else #outOfBounds -> 0;
+          iv = sc_adv.index[v] else #outOfBounds -> 0;
+          nl = if iv < lu then iv else lu;
+          sc' = sc_adv with { lowlink = set_int_at(sc_adv.lowlink, u, nl) };
+        } else {
+          sc' = sc_adv;
+        };
+      } else {
+        sc' = sc_adv;
+      };
+    } else {
+      sc_pop = sc with { dfs_nodes = sc.dfs_nodes.slice(0, top), dfs_pos = sc.dfs_pos.slice(0, top) };
+      sc_par = if sc_pop.dfs_nodes.len > 0 {
+        parent = sc_pop.dfs_nodes[sc_pop.dfs_nodes.len - 1] else #outOfBounds -> 0;
+        lp = sc_pop.lowlink[parent] else #outOfBounds -> 0;
+        lu = sc_pop.lowlink[u] else #outOfBounds -> 0;
+        nl = if lu < lp then lu else lp;
+        sc_pop with { lowlink = set_int_at(sc_pop.lowlink, parent, nl) }
+      } else { sc_pop };
+      lu2 = sc_par.lowlink[u] else #outOfBounds -> 0;
+      iu2 = sc_par.index[u] else #outOfBounds -> 0;
+      if lu2 == iu2 {
+        match pop_scc(sc_par, depths, edges, u, min_depth, wl) {
+          #invalidWaveOrder -> {
+            err' = true;
+          },
+          (sc_next, wl_next) -> {
+            sc' = sc_next;
+            wl' = wl_next;
+          },
+        };
+      } else {
+        sc' = sc_par;
+      };
+    };
+  };
+  if res.err { #invalidWaveOrder } else { (res.sc, res.wl) }
+}
+
+/// Processes one worklist partition [nodes] at [min_depth].
+local find_nontrivial_sccs(
+  sc0: TarjanScratch,
+  depths: [int],
+  edges: [[ScopedAdjEdge]],
+  nodes: [int],
+  min_depth: int,
+  wl0: [[int]],
+) -> (TarjanScratch, [[int]]) | #invalidWaveOrder {
+  ep = sc0.epoch + 1;
+  mem = loop i {
+    initial .m = sc0.member_epoch;
+    while i < nodes.len;
+    u = nodes[i] else #outOfBounds -> 0;
+    m' = set_int_at(m, u, ep);
+  }.m;
+  sc1 = sc0 with { epoch = ep, member_epoch = mem, next_idx = 0 };
+  res = loop i {
+    initial .sc = sc1;
+    initial .wl = wl0;
+    initial .err = false;
+    while i < nodes.len && !err;
+    start = nodes[i] else #outOfBounds -> 0;
+    if (sc.visit_epoch[start] else #outOfBounds -> 0) != ep {
+      match run_iterative_tarjan(sc, depths, edges, start, ep, min_depth, wl) {
+        #invalidWaveOrder -> {
+          err' = true;
+        },
+        (sc_next, wl_next) -> {
+          sc' = sc_next;
+          wl' = wl_next;
+        },
+      };
+    };
+  };
+  if res.err { #invalidWaveOrder } else { (res.sc, res.wl) }
+}
+
+/// Validates via reusable epoch-stamped iterative Tarjan SCC peeling that every directed cycle `C` advances
+/// at least one preserved coordinate `<= m(C)`.
+validate_scoped_cycles(node_depths: [int], edges: [[ScopedAdjEdge]]) -> #ok | #invalidWaveOrder {
+  n = node_depths.len;
+  if n == 0 { #ok } else {
+    init_nodes = loop i {
+      initial .xs: [int] = [];
+      while i < n;
+      xs' = xs.push(i);
+    }.xs;
+    empty_ns: [int] = [];
+    res = loop {
+      initial .sc = tarjan_new(n);
+      initial .wl: [[int]] = [init_nodes];
+      initial .err = false;
+      while !err && wl.len > 0;
+      last = wl.len - 1;
+      nodes = wl[last] else #outOfBounds -> empty_ns;
+      wl_rest = wl.slice(0, last);
+      md = min_node_depth(node_depths, nodes);
+      match find_nontrivial_sccs(sc, node_depths, edges, nodes, md, wl_rest) {
+        #invalidWaveOrder -> {
+          err' = true;
+        },
+        (sc_next, wl_next) -> {
+          sc' = sc_next;
+          wl' = wl_next;
+        },
+      };
+    };
+    if res.err { #invalidWaveOrder } else { #ok }
+  }
+}

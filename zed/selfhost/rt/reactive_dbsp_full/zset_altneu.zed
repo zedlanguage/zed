@@ -1,0 +1,239 @@
+//! Mirrors: crates/zed-rt/src/zset_altneu.rs
+
+import rt.reactive_dbsp_full.zset_core.{
+  ZBatch,
+  ZEntry,
+  ZKBatch,
+  ZKEntry,
+  ZSetError,
+  advance_key_group,
+  checked_mul_i64,
+  zentry_at,
+  zkbatch_add,
+  zkbatch_empty,
+  zset_err_weight_overflow,
+};
+import rt.reactive_dbsp_full.zset_trace.{
+  ZArrangement,
+  zarr_collect_key_matches,
+  zarr_has_key,
+  zarr_integrate,
+  zarr_new,
+  zarr_stream_join,
+  zarr_stream_join_right,
+};
+
+/// Dual-version persistent arrangement tracking `old` (previous wave) and `new` (current wave) states for
+/// linear `k`-term incremental equijoins.
+struct AltNeu { old: ZArrangement, new_state: ZArrangement }
+
+/// Creates an empty [AltNeu] pair.
+altneu_new() -> AltNeu = AltNeu(old: zarr_new(), new_state: zarr_new());
+
+/// Wraps an existing arrangement as both `old` and `new_state`.
+altneu_from_arrangement(arr: ZArrangement) -> AltNeu = AltNeu(old: arr, new_state: arr);
+
+/// Integrates [delta] into `new_state` while keeping `old` unmodified.
+altneu_stage_delta(rel: AltNeu, delta: ZBatch) -> AltNeu | ZSetError = match zarr_integrate(
+  rel.new_state,
+  delta,
+) {
+  #zsetErr(e) -> #zsetErr(e),
+  next_new -> AltNeu(old: rel.old, new_state: next_new),
+};
+
+/// Advances `old` to match `new_state` in `O(1)` via structural sharing.
+altneu_commit(rel: AltNeu) -> AltNeu = AltNeu(old: rel.new_state, new_state: rel.new_state);
+
+/// Reverts any staged delta by resetting `new_state` to `old` in `O(1)`.
+altneu_rollback(rel: AltNeu) -> AltNeu = AltNeu(old: rel.old, new_state: rel.old);
+
+/// Linear 2-term incremental 2-way equijoin delta: `(ΔA ⋈ B^{old}) + (A^{new} ⋈ ΔB)`.
+altneu_join2_delta(a: AltNeu, da: ZBatch, b: AltNeu, db: ZBatch) -> ZKBatch | ZSetError {
+  t0_r = if da.entries.len == 0 then zkbatch_empty() else zarr_stream_join(b.old, da);
+  match t0_r {
+    #zsetErr(e) -> #zsetErr(e),
+    t0 -> {
+      t1_r = if db.entries.len == 0 then zkbatch_empty() else zarr_stream_join_right(a.new_state, db);
+      match t1_r { #zsetErr(e) -> #zsetErr(e), t1 -> zkbatch_add(t0, t1) }
+    },
+  }
+}
+
+/// Linear 3-term incremental 3-way equijoin delta over staged `(a, da), (b, db), (c, dc)`.
+altneu_join3_delta(a: AltNeu, da: ZBatch, b: AltNeu, db: ZBatch, c: AltNeu, dc: ZBatch) -> ZKBatch
+  | ZSetError = altneu_join_k_delta([a, b, c], [da, db, dc]);
+
+/// Checks whether all relations other than [term_idx] contain [key].
+local all_others_have_key(rels: [AltNeu], term_idx: int, key: int) -> bool {
+  loop j {
+    initial .ok = true;
+    while j < rels.len && ok;
+    if j != term_idx {
+      rel = rels[j] else #outOfBounds -> altneu_new();
+      arr = if j < term_idx then rel.new_state else rel.old;
+      if !zarr_has_key(arr, key) {
+        ok' = false;
+      };
+    };
+  }.ok
+}
+
+/// Collects per-relation value/weight slots for [key] across `0..rels.len`.
+local fill_slots(rels: [AltNeu], term_idx: int, key: int, entries: [ZEntry], i0: int, i1: int) -> [[(
+  int,
+  int,
+)]] {
+  loop j {
+    initial .slots: [[(int, int)]] = [];
+    while j < rels.len;
+    slot = if j == term_idx {
+      loop {
+        initial p = i0;
+        initial .s: [(int, int)] = [];
+        while p < i1;
+        e = zentry_at(entries, p);
+        s' = s.push((e.val, e.weight));
+        p' = p + 1;
+      }.s
+    } else {
+      rel = rels[j] else #outOfBounds -> altneu_new();
+      arr = if j < term_idx then rel.new_state else rel.old;
+      zarr_collect_key_matches(arr, key)
+    };
+    slots' = slots.push(slot);
+  }.slots
+}
+
+/// Sets integer element [idx] in [xs] without `RC=2` fallback aliasing.
+local set_idx(xs: [int], idx: int, v: int) -> [int] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, v) else #outOfBounds -> []
+} else { xs };
+
+/// Iteratively emits the Cartesian product across `slots[0..k]` in lexicographic order.
+local emit_k_product(key: int, slots: [[(int, int)]], acc: [ZKEntry]) -> [ZKEntry] | ZSetError {
+  k = slots.len;
+  init_idx = loop i {
+    initial .xs: [int] = [];
+    while i < k;
+    xs' = xs.push(0);
+  }.xs;
+  res = loop {
+    initial indices = init_idx;
+    initial .out = acc;
+    initial .done = false;
+    initial .failed = false;
+    while !done && !failed;
+    step = loop j {
+      initial .tup: [int] = [];
+      initial .w = 1;
+      initial .err = false;
+      while j < k && !err;
+      empty_sl: [(int, int)] = [];
+      sl = slots[j] else #outOfBounds -> empty_sl;
+      idx = indices[j] else #outOfBounds -> 0;
+      (v, sw) = sl[idx] else #outOfBounds -> (0, 0);
+      match checked_mul_i64(w, sw) {
+        #zsetErr(_) -> {
+          err' = true;
+        },
+        nw -> {
+          w' = nw;
+          tup' = tup.push(v);
+        },
+      };
+    };
+    if step.err {
+      failed' = true;
+    } else {
+      out' = out.push(ZKEntry(key:, vals: step.tup, weight: step.w));
+      adv = loop {
+        initial pos = k;
+        initial .ix = indices;
+        initial .finished = false;
+        initial .broke = false;
+        while pos > 0 && !broke && !finished;
+        p = pos - 1;
+        cur_v = (ix[p] else #outOfBounds -> 0) + 1;
+        empty_sl2: [(int, int)] = [];
+        sl_len = (slots[p] else #outOfBounds -> empty_sl2).len;
+        if cur_v < sl_len {
+          ix' = set_idx(ix, p, cur_v);
+          broke' = true;
+        } else if p == 0 {
+          finished' = true;
+        } else {
+          ix' = set_idx(ix, p, 0);
+          pos' = p;
+        };
+      };
+      indices' = adv.ix;
+      done' = adv.finished;
+    };
+  };
+  if res.failed then zset_err_weight_overflow() else res.out
+}
+
+/// Evaluates one linear term `term_idx` of a `k`-way `AltNeu` equijoin.
+local eval_k_term(rels: [AltNeu], term_idx: int, delta_i: ZBatch) -> ZKBatch | ZSetError {
+  entries = delta_i.entries;
+  res = loop {
+    initial i = 0;
+    initial .out: [ZKEntry] = [];
+    initial .failed = false;
+    while i < entries.len && !failed;
+    end = advance_key_group(entries, i);
+    key = zentry_at(entries, i).key;
+    if all_others_have_key(rels, term_idx, key) {
+      slots = fill_slots(rels, term_idx, key, entries, i, end);
+      match emit_k_product(key, slots, out) {
+        #zsetErr(_) -> {
+          failed' = true;
+        },
+        next_out -> {
+          out' = next_out;
+        },
+      };
+    };
+    i' = end;
+  };
+  if res.failed then zset_err_weight_overflow() else ZKBatch(entries: res.out)
+}
+
+/// General linear `k`-term incremental `k`-way equijoin delta over `rels` and `deltas`.
+altneu_join_k_delta(rels: [AltNeu], deltas: [ZBatch]) -> ZKBatch | ZSetError {
+  k = rels.len;
+  if k == 0 || k != deltas.len { zkbatch_empty() } else if k == 1 {
+    d0 = deltas[0] else #outOfBounds -> ZBatch(entries: []);
+    out = loop i {
+      initial .acc: [ZKEntry] = [];
+      while i < d0.entries.len;
+      e = zentry_at(d0.entries, i);
+      acc' = acc.push(ZKEntry(key: e.key, vals: [e.val], weight: e.weight));
+    }.acc;
+    ZKBatch(entries: out)
+  } else {
+    res = loop t {
+      initial .total = zkbatch_empty();
+      initial .failed = false;
+      while t < k && !failed;
+      di = deltas[t] else #outOfBounds -> ZBatch(entries: []);
+      if di.entries.len > 0 {
+        match eval_k_term(rels, t, di) {
+          #zsetErr(_) -> {
+            failed' = true;
+          },
+          term -> match zkbatch_add(total, term) {
+            #zsetErr(_) -> {
+              failed' = true;
+            },
+            sum -> {
+              total' = sum;
+            },
+          },
+        };
+      };
+    };
+    if res.failed then zset_err_weight_overflow() else res.total
+  }
+}

@@ -1,0 +1,393 @@
+/// Pure-Zed mirror of `crates/zed-rt/src/dbsp_sched.rs`: Glitch-free Naiad frontier `WaveScheduler`,
+/// arrival-order `MergeStream`, and slowly changing `LatestSignal`.
+
+import rt.reactive_dbsp_full.dbsp_wave_stamp.{
+  PathGraph,
+  PathSummary,
+  WaveStamp,
+  path_graph_compute_all_pairs,
+  path_summary_apply,
+  wave_stamp_cmp_lex,
+  wave_stamp_le_product,
+  wave_stamp_root,
+};
+import rt.reactive_dbsp_full.dbsp_wave_frontier.{
+  FrontierAntichain,
+  frontier_add_inflight,
+  frontier_complete_inflight,
+  frontier_min_active_in_epoch,
+  frontier_new,
+};
+
+/// Output ordering mode for a reactive sink or scheduler.
+type OrderMode = #lex | #wave | #arrival;
+
+/// Buffered output entry awaiting frontier readiness.
+struct PendingOutput { stamp: WaveStamp, arrival_seq: int, item: int }
+
+/// Emitted `(stamp, item)` pair from `WaveScheduler`.
+struct ReadyOutput { stamp: WaveStamp, item: int }
+
+/// Glitch-free Naiad frontier scheduler coordinating pending outputs across an operator DAG under `#lex`,
+/// `#wave`, or `#arrival`.
+struct WaveScheduler {
+  summaries: [[[PathSummary]]],
+  node_frontiers: [FrontierAntichain],
+  pending: [[PendingOutput]],
+  order: OrderMode,
+  next_arrival: int,
+}
+
+/// Builds a [WaveScheduler] from a validated [PathGraph] and [order].
+wave_scheduler_from_graph(g: PathGraph, order: OrderMode) -> WaveScheduler
+  | #invalidWaveOrder = match path_graph_compute_all_pairs(g) {
+  #dbspErr(_) -> #invalidWaveOrder,
+  summaries -> {
+    n = g.node_count;
+    frontiers = loop i {
+      initial .out: [FrontierAntichain] = [];
+      while i < n;
+      out' = out.push(frontier_new());
+    }.out;
+    pending = loop i {
+      initial .out: [[PendingOutput]] = [];
+      while i < n;
+      empty_p: [PendingOutput] = [];
+      out' = out.push(empty_p);
+    }.out;
+    WaveScheduler(summaries:, node_frontiers: frontiers, pending:, order:, next_arrival: 0)
+  },
+};
+
+/// Marks `(node, stamp)` as active in-flight work.
+wave_scheduler_mark_inflight(sched: WaveScheduler, node: int, stamp: WaveStamp) -> WaveScheduler
+  | #invalidWaveOrder = if node < 0 || node >= sched.node_frontiers.len { #invalidWaveOrder } else {
+  cur = sched.node_frontiers[node] else #outOfBounds -> frontier_new();
+  match frontier_add_inflight(cur, stamp) {
+    #dbspErr(_) -> #invalidWaveOrder,
+    updated -> {
+      nfs = sched.node_frontiers.set(node, updated) else #outOfBounds -> [];
+      sched with { node_frontiers = nfs }
+    },
+  }
+};
+
+/// Marks one in-flight occurrence of `(node, stamp)` as completed.
+wave_scheduler_mark_complete(sched: WaveScheduler, node: int, stamp: WaveStamp) -> WaveScheduler
+  | #invalidWaveOrder = if node < 0 || node >= sched.node_frontiers.len { #invalidWaveOrder } else {
+  cur = sched.node_frontiers[node] else #outOfBounds -> frontier_new();
+  match frontier_complete_inflight(cur, stamp) {
+    #dbspErr(_) -> #invalidWaveOrder,
+    updated -> {
+      nfs = sched.node_frontiers.set(node, updated) else #outOfBounds -> [];
+      sched with { node_frontiers = nfs }
+    },
+  }
+};
+
+/// Buffers an output [item] produced at `(node, stamp)` awaiting frontier completion.
+wave_scheduler_buffer_output(sched: WaveScheduler, node: int, stamp: WaveStamp, item: int) -> WaveScheduler
+  | #invalidWaveOrder = if node < 0 || node >= sched.pending.len { #invalidWaveOrder } else {
+  empty_p: [PendingOutput] = [];
+  slot = (sched.pending[node] else #outOfBounds -> empty_p).push(
+    PendingOutput(stamp:, arrival_seq: sched.next_arrival, item:),
+  );
+  pend2 = sched.pending.set(node, slot) else #outOfBounds -> [];
+  sched with { pending = pend2, next_arrival = sched.next_arrival + 1 }
+};
+
+/// Checks if any active work at [frontier] blocks [target] within the same outermost wave. Returns `0` (not
+/// blocked), `1` (blocked), or `2` (`#invalidWaveOrder`).
+local blocks_same_wave_code(frontier: FrontierAntichain, paths: [PathSummary], target: WaveStamp) -> int {
+  res = loop i {
+    initial .blocked = false;
+    initial .err = false;
+    while i < paths.len && !blocked && !err;
+    p = paths[i] else #outOfBounds -> PathSummary(epoch_delta: 0, coord_deltas: []);
+    if target.epoch >= p.epoch_delta {
+      need_epoch = target.epoch - p.epoch_delta;
+      (b_next, e_next) = match frontier_min_active_in_epoch(frontier, need_epoch) {
+        #none -> (blocked, err),
+        min_s -> match path_summary_apply(p, min_s) {
+          #dbspErr(_) -> (blocked, true),
+          reached -> if reached.epoch == target.epoch && wave_stamp_cmp_lex(reached, target) != #gt {
+            (true, err)
+          } else { (blocked, err) },
+        },
+      };
+      blocked' = b_next;
+      err' = e_next;
+    };
+  };
+  if res.err { 2 } else if res.blocked { 1 } else { 0 }
+}
+
+/// Returns `true` iff no active in-flight work anywhere in the DAG can still deliver a message to [sink] at a
+/// stamp blocking [target].
+wave_scheduler_is_sink_stamp_ready(sched: WaveScheduler, sink: int, target: WaveStamp) -> #ready
+  | #notReady
+  | #invalidWaveOrder = if sink < 0 || sink >= sched.summaries.len { #invalidWaveOrder } else if sched.order
+  == #arrival { #ready } else {
+  check_lex = sched.order == #lex;
+  empty_row: [[PathSummary]] = [];
+  empty_ps: [PathSummary] = [];
+  res = loop u {
+    initial .ready = true;
+    initial .err = false;
+    while u < sched.node_frontiers.len && ready && !err;
+    fr = sched.node_frontiers[u] else #outOfBounds -> frontier_new();
+    u_row = sched.summaries[u] else #outOfBounds -> empty_row;
+    paths = u_row[sink] else #outOfBounds -> empty_ps;
+    if paths.len > 0 {
+      same_code = if !check_lex { blocks_same_wave_code(fr, paths, target) } else { 0 };
+      if same_code == 2 {
+        err' = true;
+      } else if same_code == 1 {
+        ready' = false;
+      } else {
+        chk = loop fi {
+          initial .ok = true;
+          initial .ce = false;
+          while fi < fr.frontier.len && ok && !ce;
+          act = fr.frontier[fi] else #outOfBounds -> wave_stamp_root(0);
+          inner = loop pi {
+            initial .ok2 = true;
+            initial .ce2 = false;
+            while pi < paths.len && ok2 && !ce2;
+            p = paths[pi] else #outOfBounds -> PathSummary(epoch_delta: 0, coord_deltas: []);
+            match path_summary_apply(p, act) {
+              #dbspErr(_) -> {
+                ce2' = true;
+              },
+              reached -> {
+                blk = if check_lex { wave_stamp_cmp_lex(reached, target) != #gt } else {
+                  wave_stamp_le_product(reached, target)
+                };
+                if blk {
+                  ok2' = false;
+                };
+              },
+            };
+          };
+          if inner.ce2 {
+            ce' = true;
+          } else if !inner.ok2 {
+            ok' = false;
+          };
+        };
+        if chk.ce {
+          err' = true;
+        } else if !chk.ok {
+          ready' = false;
+        };
+      };
+    };
+  };
+  if res.err { #invalidWaveOrder } else if res.ready { #ready } else { #notReady }
+};
+
+/// Compares two [PendingOutput] items by `(stamp <=lex, arrival_seq)`.
+local pending_le(a: PendingOutput, b: PendingOutput) -> bool {
+  c = wave_stamp_cmp_lex(a.stamp, b.stamp);
+  if c == #lt { true } else if c == #gt { false } else { a.arrival_seq <= b.arrival_seq }
+}
+
+/// Merges two sorted [PendingOutput] slices in `O(n)`.
+local merge_pending(a: [PendingOutput], b: [PendingOutput]) -> [PendingOutput] {
+  z = PendingOutput(stamp: wave_stamp_root(0), arrival_seq: 0, item: 0);
+  loop {
+    initial i = 0;
+    initial j = 0;
+    initial .out: [PendingOutput] = [];
+    while i < a.len || j < b.len;
+    if i < a.len && j < b.len {
+      pa = a[i] else #outOfBounds -> z;
+      pb = b[j] else #outOfBounds -> z;
+      if pending_le(pa, pb) {
+        out' = out.push(pa);
+        i' = i + 1;
+      } else {
+        out' = out.push(pb);
+        j' = j + 1;
+      };
+    } else if i < a.len {
+      out' = out.push(a[i] else #outOfBounds -> z);
+      i' = i + 1;
+    } else {
+      out' = out.push(b[j] else #outOfBounds -> z);
+      j' = j + 1;
+    };
+  }.out
+}
+
+/// Appends [src] onto [dst] in `O(src.len)`.
+local append_pending(dst: [PendingOutput], src: [PendingOutput]) -> [PendingOutput] {
+  z = PendingOutput(stamp: wave_stamp_root(0), arrival_seq: 0, item: 0);
+  loop k {
+    initial .o = dst;
+    while k < src.len;
+    o' = o.push(src[k] else #outOfBounds -> z);
+  }.o
+}
+
+/// Copies slice `[lo, hi)` of [xs] into a fresh `[PendingOutput]`.
+local slice_pending(xs: [PendingOutput], lo: int, hi: int) -> [PendingOutput] {
+  z = PendingOutput(stamp: wave_stamp_root(0), arrival_seq: 0, item: 0);
+  loop {
+    initial i = lo;
+    initial .out: [PendingOutput] = [];
+    while i < hi;
+    out' = out.push(xs[i] else #outOfBounds -> z);
+    i' = i + 1;
+  }.out
+}
+
+/// Sorts [PendingOutput] items in `O(n log n)` bottom-up merge sort.
+local sort_pending(xs: [PendingOutput]) -> [PendingOutput] {
+  if xs.len <= 1 { xs } else {
+    loop {
+      initial width = 1;
+      initial .cur = xs;
+      while width < cur.len;
+      cur' = loop {
+        initial start = 0;
+        initial .acc: [PendingOutput] = [];
+        while start < cur.len;
+        mid = if start + width < cur.len then start + width else cur.len;
+        end = if start + width * 2 < cur.len then start + width * 2 else cur.len;
+        merged = merge_pending(slice_pending(cur, start, mid), slice_pending(cur, mid, end));
+        acc' = append_pending(acc, merged);
+        start' = end;
+      }.acc;
+      width' = width * 2;
+    }.cur
+  }
+}
+
+local collect_ready_outputs(items: [PendingOutput]) -> [ReadyOutput] {
+  loop i {
+    initial .acc: [ReadyOutput] = [];
+    while i < items.len;
+    p = items[i] else #outOfBounds -> PendingOutput(stamp: wave_stamp_root(0), arrival_seq: 0, item: 0);
+    acc' = acc.push(ReadyOutput(stamp: p.stamp, item: p.item));
+  }.acc
+}
+
+wave_scheduler_drain_ready(sched: WaveScheduler, sink: int) -> (WaveScheduler, [ReadyOutput])
+  | #invalidWaveOrder {
+  empty_r: [ReadyOutput] = [];
+  empty_p: [PendingOutput] = [];
+  (err, next_sched, out) = if sink < 0 || sink >= sched.pending.len {
+    (true, sched, empty_r)
+  } else if sched.order == #arrival {
+    items = sched.pending[sink] else #outOfBounds -> empty_p;
+    ready = collect_ready_outputs(items);
+    pend2 = sched.pending.set(sink, empty_p) else #outOfBounds -> [];
+    (false, sched with { pending = pend2 }, ready)
+  } else {
+    items = sched.pending[sink] else #outOfBounds -> empty_p;
+    part = loop i {
+      initial .ready: [PendingOutput] = [];
+      initial .held: [PendingOutput] = [];
+      initial .failed = false;
+      while i < items.len && !failed;
+      p = items[i] else #outOfBounds -> PendingOutput(stamp: wave_stamp_root(0), arrival_seq: 0, item: 0);
+      match wave_scheduler_is_sink_stamp_ready(sched, sink, p.stamp) {
+        #invalidWaveOrder -> {
+          failed' = true;
+        },
+        #ready -> {
+          ready' = ready.push(p);
+        },
+        #notReady -> {
+          held' = held.push(p);
+        },
+      };
+    };
+    if part.failed { (true, sched, empty_r) } else {
+      ready = collect_ready_outputs(sort_pending(part.ready));
+      pend2 = sched.pending.set(sink, part.held) else #outOfBounds -> [];
+      (false, sched with { pending = pend2 }, ready)
+    }
+  };
+  if err { #invalidWaveOrder } else { (next_sched, out) }
+}
+
+/// Arrival-tagged event emitted by [MergeStream]. `side`: `#left` or `#right`.
+struct TaggedEvent { arrival_seq: int, stamp: WaveStamp, side: #left | #right, value: int }
+
+/// Arrival-order binary stream merger (`s1.merge(s2)`).
+struct MergeStream { next_seq: int, events: [TaggedEvent] }
+
+/// Creates an empty [MergeStream].
+merge_stream_new() -> MergeStream = MergeStream(next_seq: 0, events: []);
+
+/// Records a left-stream arrival, returning `(updated, arrival_seq)`.
+merge_stream_push_left(m: MergeStream, stamp: WaveStamp, value: int) -> (MergeStream, int) {
+  seq = m.next_seq;
+  ev = TaggedEvent(arrival_seq: seq, stamp:, side: #left, value:);
+  (MergeStream(next_seq: seq + 1, events: m.events.push(ev)), seq)
+}
+
+/// Records a right-stream arrival, returning `(updated, arrival_seq)`.
+merge_stream_push_right(m: MergeStream, stamp: WaveStamp, value: int) -> (MergeStream, int) {
+  seq = m.next_seq;
+  ev = TaggedEvent(arrival_seq: seq, stamp:, side: #right, value:);
+  (MergeStream(next_seq: seq + 1, events: m.events.push(ev)), seq)
+}
+
+/// Drains recorded tagged events in exact arrival order.
+merge_stream_drain_events(m: MergeStream) -> (MergeStream, [TaggedEvent]) = (
+  MergeStream(next_seq: m.next_seq, events: []),
+  m.events,
+);
+
+/// Committed `(stamp, value)` snapshot in [LatestSignal].
+struct LatestSnapshot { stamp: WaveStamp, value: int }
+
+/// Slowly changing state signal (`s.latest`) retaining current and immediate prior wave slot.
+struct LatestSignal {
+  has_current: bool,
+  current: LatestSnapshot,
+  has_previous: bool,
+  previous: LatestSnapshot,
+  evicted: bool,
+}
+
+/// Creates an uninitialized [LatestSignal].
+latest_signal_new() -> LatestSignal {
+  z = LatestSnapshot(stamp: wave_stamp_root(0), value: 0);
+  LatestSignal(has_current: false, current: z, has_previous: false, previous: z, evicted: false)
+}
+
+/// Commits a new value at [stamp], rejecting out-of-order regressions under `<=lex`.
+latest_signal_commit(sig: LatestSignal, stamp: WaveStamp, value: int) -> LatestSignal
+  | #invalidWaveOrder = if !sig.has_current {
+  sig with { has_current = true, current = LatestSnapshot(stamp:, value:) }
+} else {
+  ord = wave_stamp_cmp_lex(stamp, sig.current.stamp);
+  if ord == #lt { #invalidWaveOrder } else if ord == #eq {
+    sig with { current = LatestSnapshot(stamp:, value:) }
+  } else {
+    sig with {
+      current = LatestSnapshot(stamp:, value:),
+      has_previous = true,
+      previous = sig.current,
+      evicted = sig.evicted || sig.has_previous,
+    }
+  }
+};
+
+/// Returns the most recent committed snapshot if initialized.
+latest_signal_get(sig: LatestSignal) -> LatestSnapshot | #none = if sig.has_current { sig.current } else {
+  #none
+};
+
+/// Returns the newest committed snapshot strictly before [wave] under `<=lex`.
+latest_signal_get_for_wave(sig: LatestSignal, wave: WaveStamp) -> LatestSnapshot
+  | #none
+  | #invalidWaveOrder = if sig.has_current && wave_stamp_cmp_lex(sig.current.stamp, wave) == #lt {
+  sig.current
+} else if sig.has_previous && wave_stamp_cmp_lex(sig.previous.stamp, wave) == #lt {
+  sig.previous
+} else if sig.evicted { #invalidWaveOrder } else { #none };

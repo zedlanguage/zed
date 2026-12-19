@@ -1,0 +1,301 @@
+//! Leaf payload and container emitters for the iterative flat-arena encoder (`design/05-06 §9.3`).
+//!
+//! Mirrors: crates/zed-rt/src/ffi_arena/encode_payload.rs
+
+import rt.ffi_arena_rt.arena_dag.{ArenaEntry, ArenaField};
+import rt.ffi_arena_rt.codec.{
+  ArenaNode,
+  FfiArenaError,
+  FfiArenaLimits,
+  U64NodeMap,
+  arena_header_bytes,
+  arena_node_bytes,
+  arena_u32_max,
+  push_u32_le,
+  push_u64_le,
+  u64_node_map_insert,
+};
+
+/// Structural kind discriminants for payload emitters.
+local ENC_KIND = {
+  #str -> 5,
+  #bytes -> 6,
+  #bigint -> 7,
+  #range -> 8,
+  #pmap -> 13,
+  #record -> 14,
+  #atomPayload -> 15,
+};
+
+/// Worklist task for strictly iterative postorder DAG encoding.
+type EncTask = #visit(int, int) | #emitContainer(int, int, int, int, [int]);
+
+/// Mutable state threaded through the iterative flat-arena encoder.
+struct ArenaEncState {
+  limits: FfiArenaLimits,
+  memo: U64NodeMap,
+  nodes: [ArenaNode],
+  payload: [int],
+  unique_heap_nodes: int,
+  shared_edges: int,
+}
+
+/// Checks whether adding one more node fits within `limits.max_nodes`.
+enc_check_node_budget(st: ArenaEncState) -> int | FfiArenaError {
+  next = st.nodes.len;
+  if next >= st.limits.max_nodes { #limitExceeded("max_nodes", next + 1, st.limits.max_nodes) } else { next }
+}
+
+/// Checks whether adding `extra_payload` bytes + 1 node fits within `limits.max_bytes`.
+enc_check_byte_budget(st: ArenaEncState, extra_payload: int) -> #ok | FfiArenaError {
+  eff_limit = if st.limits.max_bytes < arena_u32_max() { st.limits.max_bytes } else { arena_u32_max() };
+  node_bytes = (st.nodes.len + 1) * arena_node_bytes();
+  total = arena_header_bytes() + node_bytes + st.payload.len + extra_payload;
+  if total > eff_limit { #limitExceeded("max_bytes", total, eff_limit) } else { #ok }
+}
+
+/// Checks whether `count` direct children fits within `limits.max_children_per_node`.
+enc_check_children_budget(st: ArenaEncState, count: int) -> #ok | FfiArenaError = if count
+  > st.limits.max_children_per_node {
+  #limitExceeded("max_children_per_node", count, st.limits.max_children_per_node)
+} else { #ok };
+
+/// Appends [node] to `st.nodes`, memoizing `heap_key` when non-zero.
+enc_push_node(st: ArenaEncState, node: ArenaNode, heap_key: int) -> (ArenaEncState, int) | FfiArenaError {
+  match enc_check_node_budget(st) {
+    (id is int) -> match enc_check_byte_budget(st, 0) {
+      #ok -> {
+        nodes1 = st.nodes.push(node);
+        (memo1, uniq1) = if heap_key != 0 {
+          (u64_node_map_insert(st.memo, heap_key, id), st.unique_heap_nodes + 1)
+        } else { (st.memo, st.unique_heap_nodes) };
+        (
+          ArenaEncState(
+            limits: st.limits,
+            memo: memo1,
+            nodes: nodes1,
+            payload: st.payload,
+            unique_heap_nodes: uniq1,
+            shared_edges: st.shared_edges,
+          ),
+          id,
+        )
+      },
+      err -> err,
+    },
+    err -> err,
+  }
+}
+
+/// Appends all bytes from `src` onto `dst`.
+append_bytes(dst: [int], src: [int]) -> [int] = loop i {
+  initial .out = dst;
+  while i < src.len;
+  out' = out.push(src[i] else #outOfBounds -> 0);
+}.out;
+
+/// Emits a leaf payload node (`Str`, `Bytes`, `BigInt`, or `Range`) and pushes its ID onto `emitted`.
+enc_emit_leaf_bytes(
+  st: ArenaEncState,
+  heap_key: int,
+  kind: int,
+  flags: int,
+  meta: int,
+  bytes: [int],
+  emitted: [int],
+) -> (ArenaEncState, [int]) | FfiArenaError {
+  trailing_nul = kind == ENC_KIND[#str];
+  extra = bytes.len + if trailing_nul { 1 } else { 0 };
+  match enc_check_byte_budget(st, extra) {
+    #ok -> {
+      off = st.payload.len;
+      p1 = append_bytes(st.payload, bytes);
+      p2 = if trailing_nul { p1.push(0) } else { p1 };
+      st1 = ArenaEncState(
+        limits: st.limits,
+        memo: st.memo,
+        nodes: st.nodes,
+        payload: p2,
+        unique_heap_nodes: st.unique_heap_nodes,
+        shared_edges: st.shared_edges,
+      );
+      node = ArenaNode(kind:, flags:, aux: 0, meta:, data_a: off, data_b: 0);
+      match enc_push_node(st1, node, heap_key) { (st2, id) -> (st2, emitted.push(id)), err -> err }
+    },
+    err -> err,
+  }
+}
+
+/// Emits a `BigInt` leaf node.
+enc_emit_bigint(st: ArenaEncState, heap_key: int, sign: int, limbs: [int], emitted: [int]) -> (
+  ArenaEncState,
+  [int],
+)
+  | FfiArenaError {
+  match enc_check_children_budget(st, limbs.len) {
+    #ok -> {
+      flags = if sign == 0 { 0 } else if sign > 0 { 1 } else { 2 };
+      raw = loop i {
+        initial .buf: [int] = [];
+        while i < limbs.len;
+        buf' = push_u64_le(buf, limbs[i] else #outOfBounds -> 0);
+      }.buf;
+      enc_emit_leaf_bytes(st, heap_key, ENC_KIND[#bigint], flags, limbs.len, raw, emitted)
+    },
+    err -> err,
+  }
+}
+
+/// Emits a 24-byte `Range` leaf node.
+enc_emit_range(
+  st: ArenaEncState,
+  heap_key: int,
+  start: int,
+  end: int,
+  step: int,
+  flags: int,
+  emitted: [int],
+) -> (ArenaEncState, [int]) | FfiArenaError {
+  r1 = push_u64_le([], start);
+  r2 = push_u64_le(r1, end);
+  r3 = push_u64_le(r2, step);
+  enc_emit_leaf_bytes(st, heap_key, ENC_KIND[#range], flags, 24, r3, emitted)
+}
+
+/// Schedules a sequence container (`Tuple`, `Array`, `PVec`, `PSet`) in reverse onto `stack`.
+enc_schedule_seq(
+  st: ArenaEncState,
+  heap_key: int,
+  kind: int,
+  items: [int],
+  depth: int,
+  stack: [EncTask],
+) -> [EncTask] | FfiArenaError {
+  match enc_check_children_budget(st, items.len) {
+    #ok -> {
+      s1 = stack.push(#emitContainer(heap_key, kind, items.len, 0, []));
+      loop i {
+        initial .acc = s1;
+        while i < items.len;
+        cid = items[items.len - 1 - i] else #outOfBounds -> -1;
+        acc' = acc.push(#visit(cid, depth + 1));
+      }.acc
+    },
+    err -> err,
+  }
+}
+
+/// Schedules a `PMap` container onto `stack` (key visited before value).
+enc_schedule_pmap(
+  st: ArenaEncState,
+  heap_key: int,
+  entries: [ArenaEntry],
+  depth: int,
+  stack: [EncTask],
+) -> [EncTask] | FfiArenaError {
+  match enc_check_children_budget(st, entries.len) {
+    #ok -> {
+      s1 = stack.push(#emitContainer(heap_key, ENC_KIND[#pmap], entries.len * 2, 0, []));
+      loop i {
+        initial .acc = s1;
+        while i < entries.len;
+        e = entries[entries.len - 1 - i] else #outOfBounds -> ArenaEntry(key: -1, val: -1);
+        acc' = acc.push(#visit(e.val, depth + 1)).push(#visit(e.key, depth + 1));
+      }.acc
+    },
+    err -> err,
+  }
+}
+
+/// Schedules a `Record` container onto `stack`.
+enc_schedule_record(
+  st: ArenaEncState,
+  heap_key: int,
+  fields: [ArenaField],
+  depth: int,
+  stack: [EncTask],
+) -> [EncTask] | FfiArenaError {
+  match enc_check_children_budget(st, fields.len) {
+    #ok -> {
+      syms = loop i {
+        initial .out: [int] = [];
+        while i < fields.len;
+        f = fields[i] else #outOfBounds -> ArenaField(sym: 0, val: -1);
+        out' = out.push(f.sym);
+      }.out;
+      s1 = stack.push(#emitContainer(heap_key, ENC_KIND[#record], fields.len, 0, syms));
+      loop i {
+        initial .acc = s1;
+        while i < fields.len;
+        f = fields[fields.len - 1 - i] else #outOfBounds -> ArenaField(sym: 0, val: -1);
+        acc' = acc.push(#visit(f.val, depth + 1));
+      }.acc
+    },
+    err -> err,
+  }
+}
+
+/// Truncates `emitted` back to `new_len` using in-place `.pop()`.
+truncate_ints(xs: [int], new_len: int) -> [int] = loop {
+  initial .cur = xs;
+  while cur.len > new_len;
+  (c1, _) = cur.pop() else #empty -> ([], 0);
+  cur' = c1;
+}.cur;
+
+/// Emits a finished container node after all its children have been emitted.
+enc_emit_container(
+  st: ArenaEncState,
+  heap_key: int,
+  kind: int,
+  child_count: int,
+  atom_id: int,
+  record_syms: [int],
+  emitted: [int],
+) -> (ArenaEncState, [int]) | FfiArenaError {
+  if kind == ENC_KIND[#atomPayload] {
+    empty_em: [int] = [];
+    (em1, child_id) = emitted.pop() else #empty -> (empty_em, 0);
+    node = ArenaNode(kind:, flags: 0, aux: 0, meta: atom_id, data_a: child_id, data_b: 0);
+    match enc_push_node(st, node, heap_key) { (st1, id) -> (st1, em1.push(id)), err -> err }
+  } else {
+    start = if emitted.len >= child_count { emitted.len - child_count } else { 0 };
+    extra = if kind == ENC_KIND[#record] { record_syms.len * 8 } else { child_count * 4 };
+    match enc_check_byte_budget(st, extra) {
+      #ok -> {
+        off = st.payload.len;
+        p1 = if kind == ENC_KIND[#record] {
+          loop i {
+            initial .buf = st.payload;
+            while i < record_syms.len;
+            sym = record_syms[i] else #outOfBounds -> 0;
+            cid = emitted[start + i] else #outOfBounds -> 0;
+            buf' = push_u32_le(push_u32_le(buf, sym), cid);
+          }.buf
+        } else {
+          loop i {
+            initial .buf = st.payload;
+            while i < child_count;
+            cid = emitted[start + i] else #outOfBounds -> 0;
+            buf' = push_u32_le(buf, cid);
+          }.buf
+        };
+        meta = if kind == ENC_KIND[#record] { record_syms.len } else if kind == ENC_KIND[#pmap] {
+          child_count div 2
+        } else { child_count };
+        em1 = truncate_ints(emitted, start);
+        st1 = ArenaEncState(
+          limits: st.limits,
+          memo: st.memo,
+          nodes: st.nodes,
+          payload: p1,
+          unique_heap_nodes: st.unique_heap_nodes,
+          shared_edges: st.shared_edges,
+        );
+        node = ArenaNode(kind:, flags: 0, aux: 0, meta:, data_a: off, data_b: 0);
+        match enc_push_node(st1, node, heap_key) { (st2, id) -> (st2, em1.push(id)), err -> err }
+      },
+      err -> err,
+    }
+  }
+}

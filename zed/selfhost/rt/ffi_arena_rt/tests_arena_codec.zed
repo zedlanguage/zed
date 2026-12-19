@@ -1,0 +1,148 @@
+//! Pure-Zed unit tests for `codec.zed`, `arena_dag.zed`, `encode*.zed`, and `decode*.zed`.
+
+import rt.ffi_arena_rt.codec.{FfiArenaBuf, FfiArenaLimits, arena_buf_content_hash, ffi_arena_limits_default};
+import rt.ffi_arena_rt.arena_dag.{
+  ArenaField,
+  ArenaEntry,
+  arena_heap_new,
+  arena_heap_alloc,
+  arena_heap_release,
+  arena_heap_release_all,
+  arena_val_cmp,
+};
+import rt.ffi_arena_rt.encode.{encode_dag_arena};
+import rt.ffi_arena_rt.decode.{decode_dag_arena};
+
+@test
+test_arena_roundtrip_all_kinds_and_dag_sharing() -> bool {
+  h0 = arena_heap_new(1);
+  _al_v_unit = arena_heap_alloc(h0, #unit);
+  h1 = _al_v_unit.heap;
+  v_unit = _al_v_unit.id;
+  _al_v_bool = arena_heap_alloc(h1, #bool(true));
+  h2 = _al_v_bool.heap;
+  v_bool = _al_v_bool.id;
+  _al_v_int = arena_heap_alloc(h2, #int(-123456));
+  h3 = _al_v_int.heap;
+  v_int = _al_v_int.id;
+  _al_v_f64 = arena_heap_alloc(h3, #f64(4614256656552045848));
+  h4 = _al_v_f64.heap;
+  v_f64 = _al_v_f64.id;
+  _al_v_atom = arena_heap_alloc(h4, #atom(77));
+  h5 = _al_v_atom.heap;
+  v_atom = _al_v_atom.id;
+  _al_v_str = arena_heap_alloc(h5, #str([122, 101, 100]));
+  h6 = _al_v_str.heap;
+  v_str = _al_v_str.id;
+  _al_v_bytes = arena_heap_alloc(h6, #bytes([1, 2, 3, 4]));
+  h7 = _al_v_bytes.heap;
+  v_bytes = _al_v_bytes.id;
+  _al_v_big = arena_heap_alloc(h7, #bigint((-1, [99, 1])));
+  h8 = _al_v_big.heap;
+  v_big = _al_v_big.id;
+  _al_v_rng = arena_heap_alloc(h8, #range((0, 10, 2, 1)));
+  h9 = _al_v_rng.heap;
+  v_rng = _al_v_rng.id;
+  _al_v_arr = arena_heap_alloc(h9, #array([v_int, v_str, v_int]));
+  h10 = _al_v_arr.heap;
+  v_arr = _al_v_arr.id;
+  _al_v_pvec = arena_heap_alloc(h10, #pvec([v_bool, v_f64]));
+  h11 = _al_v_pvec.heap;
+  v_pvec = _al_v_pvec.id;
+  _al_v_pset = arena_heap_alloc(h11, #pset([v_int, v_atom]));
+  h12 = _al_v_pset.heap;
+  v_pset = _al_v_pset.id;
+  _al_v_pmap = arena_heap_alloc(h12, #pmap([ArenaEntry(key: v_int, val: v_str)]));
+  h13 = _al_v_pmap.heap;
+  v_pmap = _al_v_pmap.id;
+  _al_v_rec = arena_heap_alloc(
+    h13,
+    #record([ArenaField(sym: 10, val: v_bytes), ArenaField(sym: 20, val: v_big)]),
+  );
+  h14 = _al_v_rec.heap;
+  v_rec = _al_v_rec.id;
+  _al_v_ap = arena_heap_alloc(h14, #atomPayload((5, v_rng)));
+  h15 = _al_v_ap.heap;
+  v_ap = _al_v_ap.id;
+  _al_root = arena_heap_alloc(h15, #tuple([v_unit, v_arr, v_pvec, v_pset, v_pmap, v_rec, v_ap, v_arr]));
+  h16 = _al_root.heap;
+  root = _al_root.id;
+  match encode_dag_arena(h16, root, ffi_arena_limits_default()) {
+    FfiArenaBuf(bytes:, stats:) -> {
+      has_hash = match arena_buf_content_hash(FfiArenaBuf(bytes:, stats:)) {
+        #none -> false,
+        dig -> dig.len == 32,
+      };
+      match decode_dag_arena(h16, bytes, ffi_arena_limits_default()) {
+        #ok(h17, dec_root) -> {
+          eq = arena_val_cmp(h17, root, dec_root).ord == 0;
+          h18 = arena_heap_release(h17, dec_root);
+          no_dec_leak = h18.live_objects == h16.live_objects;
+          h19 = arena_heap_release_all(
+            h18,
+            [root, v_ap, v_rec, v_pmap, v_pset, v_pvec, v_arr, v_rng, v_big, v_bytes, v_str],
+          );
+          has_hash && stats.shared_edges > 0 && eq && no_dec_leak && h19.live_objects == 0
+        },
+        _ -> false,
+      }
+    },
+    _ -> false,
+  }
+}
+
+@test
+test_arena_rejects_closure_and_tampered_hash() -> bool {
+  h0 = arena_heap_new(2);
+  _al_clos = arena_heap_alloc(h0, #closure(99));
+  h1 = _al_clos.heap;
+  clos = _al_clos.id;
+  clos_rejected = match encode_dag_arena(h1, clos, ffi_arena_limits_default()) {
+    #unsupportedObjectTag(_) -> true,
+    _ -> false,
+  };
+  _al_ok_v = arena_heap_alloc(h1, #str([97, 98, 99]));
+  h2 = _al_ok_v.heap;
+  ok_v = _al_ok_v.id;
+  tamper_rejected = match encode_dag_arena(h2, ok_v, ffi_arena_limits_default()) {
+    FfiArenaBuf(bytes:, stats: _) -> {
+      bad_b = bytes.set(bytes.len - 1, bitXor(bytes[bytes.len - 1] else #outOfBounds -> 0, 1))
+        else #outOfBounds -> bytes;
+      match decode_dag_arena(h2, bad_b, ffi_arena_limits_default()) {
+        #err(h3, #digestMismatch) -> h3.live_objects == h2.live_objects,
+        _ -> false,
+      }
+    },
+    _ -> false,
+  };
+  trunc_rejected = match decode_dag_arena(h2, [1, 2, 3], ffi_arena_limits_default()) {
+    #err(_, #truncatedBuffer(_, _)) -> true,
+    _ -> false,
+  };
+  clos_rejected && tamper_rejected && trunc_rejected
+}
+
+@test
+test_arena_enforces_limits_and_unsorted_keys() -> bool {
+  h0 = arena_heap_new(3);
+  _al_k1 = arena_heap_alloc(h0, #int(10));
+  h1 = _al_k1.heap;
+  k1 = _al_k1.id;
+  _al_k2 = arena_heap_alloc(h1, #int(20));
+  h2 = _al_k2.heap;
+  k2 = _al_k2.id;
+  _al_bad_set = arena_heap_alloc(h2, #pset([k2, k1]));
+  h3 = _al_bad_set.heap;
+  bad_set = _al_bad_set.id;
+  tight = FfiArenaLimits(max_nodes: 1, max_bytes: 1024, max_children_per_node: 8, max_depth: 8);
+  node_lim = match encode_dag_arena(h3, bad_set, tight) { #limitExceeded(_, _, _) -> true, _ -> false };
+  // Encode unsorted pset, then verify decoder rejects it with zero heap leaks.
+  unsorted_rejected = match encode_dag_arena(h3, bad_set, ffi_arena_limits_default()) {
+    FfiArenaBuf(bytes:, stats: _) -> match decode_dag_arena(h3, bytes, ffi_arena_limits_default()) {
+      #err(h4, #unsortedOrDuplicateKey(_)) -> h4.live_objects == h3.live_objects,
+      _ -> false,
+    },
+    _ -> false,
+  };
+  node_lim && unsorted_rejected
+}

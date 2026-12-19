@@ -1,0 +1,414 @@
+//! Pure-Zed selfhost runtime mirror of `crates/zed-rt/src/ffi_runtime_desc.rs`.
+//!
+//! Binary `ZFFI` call descriptor decoder, post-condition return refinement validator, library spec sanitizer,
+//! candidate shared-library path resolver, and logical library token sanitizer.
+
+import rt.ffi_arena_rt.codec.{read_u16_le, read_u32_le, read_u64_le};
+import rt.ffi_arena_rt.validate.{is_valid_utf8_slice};
+
+U32_MAX_SENTINEL: int = 4294967295;
+
+BUILTIN_ATOM_TYPE_MISMATCH: int = 3;
+
+struct DecodedFfiRetRefinement {
+  has_min: bool,
+  min_val: int,
+  has_max: bool,
+  max_val: int,
+  non_empty: bool,
+  fail_atom: int,
+}
+
+struct DecodedFfiDesc {
+  isolated: bool,
+  ret_must_consume: bool,
+  ret_prim: int,
+  lost_atom: int,
+  signal_atom: int,
+  exit_atom: int,
+  none_atom: int,
+  param_prims: [int],
+  param_consumes: [bool],
+  library: [int],
+  symbol: [int],
+  has_release_symbol: bool,
+  release_symbol: [int],
+  ret_refinement: DecodedFfiRetRefinement | #none,
+}
+
+/// Reads a `u16`-LE length-prefixed UTF-8 byte sequence from `bytes` at `pos`.
+read_u16_utf8(bytes: [int], pos: int) -> ([int], int) | #none {
+  if pos < 0 || pos + 2 > bytes.len { #none } else {
+    len = read_u16_le(bytes, pos);
+    start = pos + 2;
+    end = start + len;
+    if end > bytes.len { #none } else {
+      slice = loop i {
+        initial .buf: [int] = [];
+        while i < len;
+        buf' = buf.push(bytes[start + i] else #outOfBounds -> 0);
+      }.buf;
+      if is_valid_utf8_slice(slice, 0, slice.len) { (slice, end) } else { #none }
+    }
+  }
+}
+
+/// Decodes a 21-byte post-condition return refinement block at `pos`.
+decode_ret_refinement(bytes: [int], pos: int) -> (DecodedFfiRetRefinement, int) | #none {
+  if pos < 0 || pos + 21 > bytes.len { #none } else {
+    rflags = bytes[pos] else #outOfBounds -> 0;
+    min_raw = read_u64_le(bytes, pos + 1);
+    max_raw = read_u64_le(bytes, pos + 9);
+    fail_atom = read_u32_le(bytes, pos + 17);
+    rr = DecodedFfiRetRefinement(
+      has_min: bitAnd(rflags, 1) != 0,
+      min_val: min_raw,
+      has_max: bitAnd(rflags, 2) != 0,
+      max_val: max_raw,
+      non_empty: bitAnd(rflags, 4) != 0,
+      fail_atom:,
+    );
+    (rr, pos + 21)
+  }
+}
+
+/// Parses a binary `ZFFI` call descriptor emitted by `zed-codegen`.
+decode_ffi_desc(bytes: [int]) -> DecodedFfiDesc | #none {
+  if bytes.len < 24 { #none } else {
+    b0 = bytes[0] else #outOfBounds -> 0;
+    b1 = bytes[1] else #outOfBounds -> 0;
+    b2 = bytes[2] else #outOfBounds -> 0;
+    b3 = bytes[3] else #outOfBounds -> 0;
+    if b0 != 90 || b1 != 70 || b2 != 70 || b3 != 73 { #none } else {
+      flags = bytes[4] else #outOfBounds -> 0;
+      ret_prim = bytes[5] else #outOfBounds -> 0;
+      arity = bytes[6] else #outOfBounds -> 0;
+      lost_atom = read_u32_le(bytes, 8);
+      signal_atom = read_u32_le(bytes, 12);
+      exit_atom = read_u32_le(bytes, 16);
+      none_atom = read_u32_le(bytes, 20);
+      if 24 + arity * 2 > bytes.len { #none } else {
+        param_prims = loop i {
+          initial .ps: [int] = [];
+          while i < arity;
+          ps' = ps.push(bytes[24 + i] else #outOfBounds -> 0);
+        }.ps;
+        param_consumes = loop i {
+          initial .cs: [bool] = [];
+          while i < arity;
+          cs' = cs.push((bytes[24 + arity + i] else #outOfBounds -> 0) != 0);
+        }.cs;
+        p0 = 24 + arity * 2;
+        match read_u16_utf8(bytes, p0) {
+          #none -> #none,
+          (library, p1) -> match read_u16_utf8(bytes, p1) {
+            #none -> #none,
+            (symbol, p2) -> match read_u16_utf8(bytes, p2) {
+              #none -> #none,
+              (rel, p3) -> {
+                rr_res = if bitAnd(flags, 8) != 0 {
+                  match decode_ret_refinement(bytes, p3) { #none -> #bad, (rr, _) -> rr }
+                } else { #none };
+                match rr_res {
+                  #bad -> #none,
+                  ret_refinement -> DecodedFfiDesc(
+                    isolated: bitAnd(flags, 1) != 0,
+                    ret_must_consume: bitAnd(flags, 2) != 0,
+                    ret_prim:,
+                    lost_atom:,
+                    signal_atom:,
+                    exit_atom:,
+                    none_atom:,
+                    param_prims:,
+                    param_consumes:,
+                    library:,
+                    symbol:,
+                    has_release_symbol: rel.len > 0,
+                    release_symbol: rel,
+                    ret_refinement:,
+                  ),
+                }
+              },
+            },
+          },
+        }
+      }
+    }
+  }
+}
+
+/// Sign-extends low `width` bits (`8`, `16`, `32`) of `bits` to a signed `int`.
+sign_extend_low(bits: int, width: int[1..]) -> int {
+  mask = shl(1, width) - 1;
+  sign_bit = shl(1, width - 1);
+  low = bitAnd(bits, mask);
+  if bitAnd(low, sign_bit) != 0 { low - shl(1, width) } else { low }
+}
+
+/// Checks raw foreign return `bits` against any post-condition refinement on `fdesc`. Returns the failure
+/// atom ID on violation, or `#none` when valid.
+check_ffi_ret_refinement(fdesc: DecodedFfiDesc, bits: int) -> int | #none {
+  match fdesc.ret_refinement {
+    #none -> #none,
+    rr -> {
+      fail = if rr.fail_atom != U32_MAX_SENTINEL { rr.fail_atom } else if fdesc.lost_atom
+        != U32_MAX_SENTINEL { fdesc.lost_atom } else { BUILTIN_ATOM_TYPE_MISMATCH };
+      rp = fdesc.ret_prim;
+      if rp >= 2 && rp <= 11 {
+        if rp == 9 || rp == 11 {
+          // Unsigned 64-bit integer: handle negative two's complement bit patterns (`>= 2^63`).
+          viol_min = if rr.has_min { if bits < 0 { false } else { bits < rr.min_val } } else { false };
+          viol_max = if rr.has_max {
+            if rr.max_val < 0 { true } else if bits < 0 { true } else { bits > rr.max_val }
+          } else { false };
+          if viol_min || viol_max || rr.non_empty && bits == 0 { fail } else { #none }
+        } else {
+          val = if rp == 2 { sign_extend_low(bits, 8) } else if rp == 3 { bitAnd(bits, 255) } else if rp
+            == 4 { sign_extend_low(bits, 16) } else if rp == 5 { bitAnd(bits, 65535) } else if rp == 6 {
+            sign_extend_low(bits, 32)
+          } else if rp == 7 { bitAnd(bits, 4294967295) } else { bits };
+          viol = rr.has_min && val < rr.min_val || rr.has_max && val > rr.max_val || rr.non_empty && val == 0;
+          if viol { fail } else { #none }
+        }
+      } else if rp >= 14 && rp <= 17 && rr.non_empty && bits == 0 { fail } else { #none }
+    },
+  }
+}
+
+/// Returns `true` iff ASCII byte slice `a` equals `b`.
+bytes_eq(a: [int], b: [int]) -> bool {
+  if a.len != b.len { false } else {
+    loop i {
+      initial .ok = true;
+      while ok && i < a.len;
+      if (a[i] else #outOfBounds -> -1) != (b[i] else #outOfBounds -> -2) {
+        ok' = false;
+      }
+    }.ok
+  }
+}
+
+/// Returns `true` iff `hay` contains `needle` starting at some index.
+bytes_contains(hay: [int], needle: [int]) -> bool {
+  if needle.len == 0 { true } else if needle.len > hay.len { false } else {
+    limit = hay.len - needle.len + 1;
+    loop i {
+      initial .found = false;
+      while !found && i < limit;
+      m = loop j {
+        initial .ok = true;
+        while ok && j < needle.len;
+        if (hay[i + j] else #outOfBounds -> -1) != (needle[j] else #outOfBounds -> -2) {
+          ok' = false;
+        }
+      }.ok;
+      if m {
+        found' = true;
+      }
+    }.found
+  }
+}
+
+/// Returns `true` iff `hay` starts with `prefix`.
+bytes_starts_with(hay: [int], prefix: [int]) -> bool {
+  if prefix.len > hay.len { false } else {
+    loop i {
+      initial .ok = true;
+      while ok && i < prefix.len;
+      if (hay[i] else #outOfBounds -> -1) != (prefix[i] else #outOfBounds -> -2) {
+        ok' = false;
+      }
+    }.ok
+  }
+}
+
+/// Returns `true` iff `hay` ends with `suffix`.
+bytes_ends_with(hay: [int], suffix: [int]) -> bool {
+  if suffix.len > hay.len { false } else {
+    off = hay.len - suffix.len;
+    loop i {
+      initial .ok = true;
+      while ok && i < suffix.len;
+      if (hay[off + i] else #outOfBounds -> -1) != (suffix[i] else #outOfBounds -> -2) {
+        ok' = false;
+      }
+    }.ok
+  }
+}
+
+/// Concatenates byte slices `a` and `b`.
+bytes_concat(a: [int], b: [int]) -> [int] = loop i {
+  initial .out = a;
+  while i < b.len;
+  out' = out.push(b[i] else #outOfBounds -> 0);
+}.out;
+
+/// Validates `/` path segments after leading `/` (no empty, `.`, or `..` segments).
+has_valid_abs_segments(path: [int], start_idx: int) -> bool {
+  st = loop i {
+    initial .seg_len = 0;
+    initial .dots = 0;
+    initial .ok = true;
+    while ok && i <= path.len;
+    is_sep = if i == path.len { true } else { (path[i] else #outOfBounds -> 0) == 47 };
+    if is_sep {
+      if seg_len == 0 || seg_len == 1 && dots == 1 || seg_len == 2 && dots == 2 {
+        ok' = false;
+      } else {
+        seg_len' = 0;
+        dots' = 0;
+      }
+    } else {
+      b = path[i] else #outOfBounds -> 0;
+      seg_len' = seg_len + 1;
+      dots' = if b == 46 { dots + 1 } else { dots };
+    }
+  };
+  st.ok
+}
+
+/// Returns `true` when `library` is a safe bare library name/soname or normalized absolute POSIX path.
+is_valid_foreign_library_spec(library: [int]) -> bool {
+  if library.len == 0 || bytes_eq(library, [46]) || bytes_eq(library, [46, 46]) { false } else {
+    scan = loop i {
+      initial .bad_ctrl = false;
+      initial .has_slash = false;
+      initial .has_colon = false;
+      while !bad_ctrl && i < library.len;
+      b = library[i] else #outOfBounds -> 0;
+      if b < 32 || b == 127 || b == 92 {
+        bad_ctrl' = true;
+      } else if b == 47 {
+        has_slash' = true;
+      } else if b == 58 {
+        has_colon' = true;
+      }
+    };
+    if scan.bad_ctrl { false } else if scan.has_slash {
+      first = library[0] else #outOfBounds -> 0;
+      last = library[library.len - 1] else #outOfBounds -> 0;
+      first == 47 && last != 47 && has_valid_abs_segments(library, 1)
+    } else { !scan.has_colon }
+  }
+}
+
+/// Normalizes and validates a single `ZED_FFI_LIB_PATH` directory entry.
+normalize_valid_ffi_search_dir(raw: [int]) -> [int] | #none {
+  end = if raw.len > 0 && (raw[raw.len - 1] else #outOfBounds -> 0) == 47 { raw.len - 1 } else { raw.len };
+  if end == 0 || (raw[0] else #outOfBounds -> 0) != 47 { #none } else {
+    dir = loop i {
+      initial .out: [int] = [];
+      while i < end;
+      out' = out.push(raw[i] else #outOfBounds -> 0);
+    }.out;
+    bad = loop i {
+      initial .f = false;
+      while !f && i < dir.len;
+      b = dir[i] else #outOfBounds -> 0;
+      if b < 32 || b == 127 || b == 92 {
+        f' = true;
+      }
+    }.f;
+    if bad || !has_valid_abs_segments(dir, 1) { #none } else { dir }
+  }
+}
+
+/// Splits `bytes` on `:` (ASCII 58) into sub-slices.
+split_colon(bytes: [int]) -> [[int]] {
+  st = loop i {
+    initial .parts: [[int]] = [];
+    initial .cur: [int] = [];
+    while i <= bytes.len;
+    is_sep = if i == bytes.len { true } else { (bytes[i] else #outOfBounds -> 0) == 58 };
+    if is_sep {
+      parts' = parts.push(cur);
+      cur' = [];
+    } else {
+      cur' = cur.push(bytes[i] else #outOfBounds -> 0);
+    }
+  };
+  st.parts
+}
+
+/// Resolves candidate shared-library file paths for `library` using an optional colon-delimited `extra_dirs`
+/// search path.
+candidate_library_paths_with(library: [int], extra_dirs: [int] | #none) -> [[int]] {
+  if !is_valid_foreign_library_spec(library) { [] } else if (library[0] else #outOfBounds -> 0) == 47 {
+    [library]
+  } else if bytes_eq(library, [99]) || bytes_eq(library, [108, 105, 98, 99]) {
+    [[108, 105, 98, 99, 46, 115, 111, 46, 54]]
+  } else if bytes_eq(library, [109]) || bytes_eq(library, [108, 105, 98, 109]) {
+    [[108, 105, 98, 109, 46, 115, 111, 46, 54]]
+  } else {
+    dot_so = [46, 115, 111];
+    dot_so_dot = [46, 115, 111, 46];
+    lib_pfx = [108, 105, 98];
+    names0: [[int]] = [library];
+    names = if !bytes_ends_with(library, dot_so) && !bytes_contains(library, dot_so_dot) {
+      n1 = if !bytes_starts_with(library, lib_pfx) {
+        names0.push(bytes_concat(bytes_concat(lib_pfx, library), dot_so))
+      } else { names0 };
+      n1.push(bytes_concat(library, dot_so))
+    } else { names0 };
+    prefixed: [[int]] = match extra_dirs {
+      #none -> {
+        empty_p: [[int]] = [];
+        empty_p
+      },
+      ed -> {
+        raw_dirs = split_colon(ed);
+        loop i {
+          initial .out: [[int]] = [];
+          while i < raw_dirs.len;
+          raw = raw_dirs[i] else #outOfBounds -> [];
+          out' = match normalize_valid_ffi_search_dir(raw) {
+            #none -> out,
+            dir -> loop j {
+              initial .acc = out;
+              while j < names.len;
+              nm = names[j] else #outOfBounds -> [];
+              acc' = acc.push(bytes_concat(dir.push(47), nm));
+            }.acc,
+          };
+        }.out
+      },
+    };
+    loop i {
+      initial .out = prefixed;
+      while i < names.len;
+      out' = out.push(names[i] else #outOfBounds -> []);
+    }.out
+  }
+}
+
+/// Derives a safe path-free identifier token for `IsolateConfig::library`.
+logical_library_token(library: [int]) -> [int] {
+  // Trim trailing slashes, then take basename after final '/'.
+  end = loop {
+    initial .e = library.len;
+    while e > 0 && (library[e - 1] else #outOfBounds -> 0) == 47;
+    e' = e - 1;
+  }.e;
+  start = loop {
+    initial .s = end;
+    while s > 0 && (library[s - 1] else #outOfBounds -> 0) != 47;
+    s' = s - 1;
+  }.s;
+  base_len = end - start;
+  tok = loop i {
+    initial .out: [int] = [];
+    while i < base_len;
+    b = library[start + i] else #outOfBounds -> 0;
+    is_ok = b >= 48 && b <= 57
+      || b >= 65 && b <= 90
+      || b >= 97 && b <= 122
+      || b == 95
+      || b == 45
+      || b == 46
+      || b == 43;
+    out' = out.push(if is_ok { b } else { 95 });
+  }.out;
+  if tok.len == 0 || bytes_eq(tok, [46]) || bytes_contains(tok, [46, 46]) {
+    [102, 111, 114, 101, 105, 103, 110, 95, 108, 105, 98]
+  } else { tok }
+}

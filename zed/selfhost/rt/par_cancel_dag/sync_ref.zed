@@ -1,0 +1,269 @@
+//! Mirrors: crates/zed-rt/src/cancel_group/sync_ref.rs, crates/zed-rt/src/cancel_group/sync_ref_handle.rs
+//!
+//! Capability-scoped `PureRef` and `SyncRefHandle` enforcing strict separation between pure lock-free CAS
+//! updates (`!readsExternal && !writesExternal`) and strictly serialized single-execution effectful updates.
+
+/// Static/runtime effect contract carried by a state-update closure.
+struct UpdaterEffectContract { reads_external: bool, writes_external: bool }
+
+/// Capability grant controlling access to a scoped `PureRef` or `SyncRefHandle`.
+struct RefCapabilityGrant { scope: Utf8String, granted: bool }
+
+/// Fail-closed error returned by `PureRef` and `SyncRefHandle` operations.
+///
+/// ## Variants
+/// - [#effectfulUpdaterForbiddenInCas]: `(reads_external, writes_external)` rejected by CAS.
+/// - [#capabilityDenied]: Access attempted without an active grant for `scope`.
+type EopRefError = #effectfulUpdaterForbiddenInCas(bool, bool) | #capabilityDenied(Utf8String);
+
+/// Failure returned by fallible serialized effectful updaters.
+///
+/// ## Variants
+/// - [#refErr]: Capability or contract check failed before invoking the updater.
+/// - [#updaterFailed]: Serialized updater returned error code; state remains unchanged.
+type EopEffectUpdateError = #refErr(EopRefError) | #updaterFailed(int);
+
+/// Cumulative CAS and serialized-effect telemetry counters.
+struct RefTelemetry { cas_commits: int, cas_retries: int, effect_commits: int, effect_invocations: int }
+
+/// Outcome of a linearizable pure CAS update.
+struct CasUpdateOutcome { previous: int, current: int, retries: int }
+
+/// Outcome of a linearizable pure CAS modify returning `(new_state, output)`.
+struct CasModifyOutcome { previous: int, current: int, output: int, retries: int }
+
+/// Outcome of a serialized single-execution `update_effect`.
+struct EffectUpdateOutcome { previous: int, current: int }
+
+/// Outcome of a serialized single-execution `modify_effect`.
+struct EffectModifyOutcome { previous: int, current: int, output: int }
+
+/// Lock-free scalar `PureRef` model strictly gated on pure updaters.
+struct PureRef { value: int, cas_commits: int, cas_retries: int, cap: RefCapabilityGrant }
+
+/// General versioned capability-scoped `SyncRefHandle` model.
+struct SyncRefHandle {
+  version: int,
+  value: int,
+  cas_commits: int,
+  cas_retries: int,
+  effect_commits: int,
+  effect_invocations: int,
+  cap: RefCapabilityGrant,
+}
+
+/// Constructs a pure updater contract (`!reads_external && !writes_external`).
+effect_contract_pure() -> UpdaterEffectContract = UpdaterEffectContract(
+  reads_external: false,
+  writes_external: false,
+);
+
+/// Constructs an updater contract with explicit `(reads_external, writes_external)`.
+effect_contract_new(
+  reads_external: bool,
+  writes_external: bool,
+) -> UpdaterEffectContract = UpdaterEffectContract(reads_external:, writes_external:);
+
+/// Returns `true` iff [c] is strictly pure (`!reads_external && !writes_external`).
+effect_contract_is_pure(c: UpdaterEffectContract) -> bool = !c.reads_external && !c.writes_external;
+
+/// Fails closed with `#effectfulUpdaterForbiddenInCas` when [c] is not pure.
+effect_contract_require_pure(c: UpdaterEffectContract) -> #ok | EopRefError = if effect_contract_is_pure(c) {
+  #ok
+} else { #effectfulUpdaterForbiddenInCas(c.reads_external, c.writes_external) };
+
+/// Constructs a granted capability token for [scope].
+ref_cap_granted(scope: Utf8String) -> RefCapabilityGrant = RefCapabilityGrant(scope:, granted: true);
+
+/// Constructs a denied capability token for [scope].
+ref_cap_denied(scope: Utf8String) -> RefCapabilityGrant = RefCapabilityGrant(scope:, granted: false);
+
+/// Checks [cap], failing closed with `#capabilityDenied` if revoked.
+ref_cap_check(cap: RefCapabilityGrant) -> #ok | EopRefError = if cap.granted { #ok } else {
+  #capabilityDenied(cap.scope)
+};
+
+/// Creates a granted [PureRef] initialized to [initial].
+pure_ref_new(init_val: int) -> PureRef = PureRef(
+  value: init_val,
+  cas_commits: 0,
+  cas_retries: 0,
+  cap: ref_cap_granted("pure_ref"),
+);
+
+/// Creates a capability-scoped [PureRef] initialized to [initial].
+pure_ref_with_capability(init_val: int, cap: RefCapabilityGrant) -> PureRef = PureRef(
+  value: init_val,
+  cas_commits: 0,
+  cas_retries: 0,
+  cap:,
+);
+
+/// `O(1)` snapshot read of [r].
+pure_ref_get_snapshot(r: PureRef) -> int | EopRefError = match ref_cap_check(r.cap) {
+  #ok -> r.value,
+  (e is EopRefError) -> e,
+};
+
+/// Pure CAS update on [r] with explicit [simulated_retries] contention telemetry.
+pure_ref_update_pure(r: PureRef, contract: UpdaterEffectContract, simulated_retries: int, f: int -> int) -> (
+  PureRef,
+  CasUpdateOutcome,
+)
+  | EopRefError {
+  match ref_cap_check(r.cap) {
+    (e is EopRefError) -> e,
+    #ok -> match effect_contract_require_pure(contract) {
+      (e is EopRefError) -> e,
+      #ok -> {
+        retries = if simulated_retries > 0 then simulated_retries else 0;
+        prev = r.value;
+        next_val = f(prev);
+        r1 = r with {
+          value = next_val,
+          cas_commits = r.cas_commits + 1,
+          cas_retries = r.cas_retries + retries,
+        };
+        (r1, CasUpdateOutcome(previous: prev, current: next_val, retries:))
+      },
+    },
+  }
+}
+
+/// Returns cumulative telemetry for [r].
+pure_ref_telemetry(r: PureRef) -> RefTelemetry = RefTelemetry(
+  cas_commits: r.cas_commits,
+  cas_retries: r.cas_retries,
+  effect_commits: 0,
+  effect_invocations: 0,
+);
+
+/// Creates a granted [SyncRefHandle] initialized to [initial].
+sync_ref_new(init_val: int) -> SyncRefHandle = SyncRefHandle(
+  version: 0,
+  value: init_val,
+  cas_commits: 0,
+  cas_retries: 0,
+  effect_commits: 0,
+  effect_invocations: 0,
+  cap: ref_cap_granted("sync_ref"),
+);
+
+/// Creates a capability-scoped [SyncRefHandle] initialized to [initial].
+sync_ref_with_capability(init_val: int, cap: RefCapabilityGrant) -> SyncRefHandle = SyncRefHandle(
+  version: 0,
+  value: init_val,
+  cas_commits: 0,
+  cas_retries: 0,
+  effect_commits: 0,
+  effect_invocations: 0,
+  cap:,
+);
+
+/// `O(1)` snapshot read of [h].
+sync_ref_get_snapshot(h: SyncRefHandle) -> int | EopRefError = match ref_cap_check(h.cap) {
+  #ok -> h.value,
+  (e is EopRefError) -> e,
+};
+
+/// Returns monotonically increasing committed state version of [h].
+sync_ref_version(h: SyncRefHandle) -> int = h.version;
+
+/// Optimistic pure CAS modify on [h] returning `(updated_handle, CasModifyOutcome)` or error.
+sync_ref_modify_pure(
+  h: SyncRefHandle,
+  contract: UpdaterEffectContract,
+  simulated_retries: int,
+  f: int -> (int, int),
+) -> (SyncRefHandle, CasModifyOutcome) | EopRefError {
+  match ref_cap_check(h.cap) {
+    (e is EopRefError) -> e,
+    #ok -> match effect_contract_require_pure(contract) {
+      (e is EopRefError) -> e,
+      #ok -> {
+        retries = if simulated_retries > 0 then simulated_retries else 0;
+        prev = h.value;
+        (next_val, output) = f(prev);
+        h1 = h with {
+          version = h.version + 1,
+          value = next_val,
+          cas_commits = h.cas_commits + 1,
+          cas_retries = h.cas_retries + retries,
+        };
+        (h1, CasModifyOutcome(previous: prev, current: next_val, output:, retries:))
+      },
+    },
+  }
+}
+
+/// Optimistic pure CAS update on [h].
+sync_ref_update_pure(
+  h: SyncRefHandle,
+  contract: UpdaterEffectContract,
+  simulated_retries: int,
+  f: int -> int,
+) -> (SyncRefHandle, CasUpdateOutcome) | EopRefError = match sync_ref_modify_pure(
+  h,
+  contract,
+  simulated_retries,
+  (cur: int) -> (f(cur), 0),
+) {
+  (e is EopRefError) -> e,
+  (h1, out) -> (h1, CasUpdateOutcome(previous: out.previous, current: out.current, retries: out.retries)),
+};
+
+/// Strictly serialized single-execution effectful modify on [h] (zero CAS retries).
+sync_ref_modify_effect(h: SyncRefHandle, f: int -> (int, int)) -> (SyncRefHandle, EffectModifyOutcome)
+  | EopRefError = match ref_cap_check(h.cap) {
+  (e is EopRefError) -> e,
+  #ok -> {
+    prev = h.value;
+    (next_val, output) = f(prev);
+    h1 = h with {
+      version = h.version + 1,
+      value = next_val,
+      effect_commits = h.effect_commits + 1,
+      effect_invocations = h.effect_invocations + 1,
+    };
+    (h1, EffectModifyOutcome(previous: prev, current: next_val, output:))
+  },
+};
+
+/// Strictly serialized single-execution effectful update on [h].
+sync_ref_update_effect(h: SyncRefHandle, f: int -> int) -> (SyncRefHandle, EffectUpdateOutcome)
+  | EopRefError = match sync_ref_modify_effect(h, (cur: int) -> (f(cur), 0)) {
+  (e is EopRefError) -> e,
+  (h1, out) -> (h1, EffectUpdateOutcome(previous: out.previous, current: out.current)),
+};
+
+/// Fallible serialized effectful modify; leaves state and version unchanged on `#err(code)`.
+sync_ref_try_modify_effect(h: SyncRefHandle, f: int -> #ok(int, int) | #err(int)) -> (
+  SyncRefHandle,
+  EffectModifyOutcome,
+)
+  | (SyncRefHandle, EopEffectUpdateError) = match ref_cap_check(h.cap) {
+  (e is EopRefError) -> (h, #refErr(e)),
+  #ok -> {
+    prev = h.value;
+    h_inv = h with { effect_invocations = h.effect_invocations + 1 };
+    match f(prev) {
+      #err(code) -> (h_inv, #updaterFailed(code)),
+      #ok(next_val, output) -> {
+        h1 = h_inv with {
+          version = h_inv.version + 1,
+          value = next_val,
+          effect_commits = h_inv.effect_commits + 1,
+        };
+        (h1, EffectModifyOutcome(previous: prev, current: next_val, output:))
+      },
+    }
+  },
+};
+
+/// Returns cumulative CAS and serialized-effect telemetry for [h].
+sync_ref_telemetry(h: SyncRefHandle) -> RefTelemetry = RefTelemetry(
+  cas_commits: h.cas_commits,
+  cas_retries: h.cas_retries,
+  effect_commits: h.effect_commits,
+  effect_invocations: h.effect_invocations,
+);

@@ -1,0 +1,273 @@
+//! Canonical [CanonTf32] wrapper, [CanonE8M0] block-scale carrier, full-spectrum 15-format bit encode/decode
+//! dispatch, and OCP MX v1.0 32-element block quantization.
+//!
+//! Mirrors `crates/zed-num/src/low_float/tf32_mx.rs`.
+
+import num.bfloat16.{canon_bf16_from_bits, canon_bf16_from_f64, canon_bf16_to_bits, canon_bf16_to_f64};
+import num.consts.{F32_EMAX, F32_EXP_BIAS, U8_MASK};
+import num.error.{Ord, ord_cmp_int};
+import num.f128.{
+  canon_f128_from_bits,
+  canon_f128_from_f64,
+  canon_f128_is_infinite,
+  canon_f128_to_bits,
+  canon_f128_to_f32_bits,
+  canon_f128_to_f64,
+};
+import num.float.{
+  CANON_F64_NAN_BITS,
+  F32_ABS_MASK,
+  F32_POS_INF_BITS,
+  F64_ABS_MASK,
+  F64_POS_INF_BITS,
+  FloatClass,
+  canon_f64_from_bits,
+  canon_f64_get,
+  canon_f64_is_infinite,
+  canon_f64_new,
+  canon_f64_to_bits,
+  f32_bits_to_f64,
+  f64_from_bits,
+  f64_to_bits,
+};
+import num.float16.{canon_f16_from_bits, canon_f16_from_f64, canon_f16_to_bits, canon_f16_to_f64};
+import num.float32.{canon_f32_from_bits, canon_f32_to_f64};
+import num.low_float.{FloatFormat, OverflowMode};
+import num.low_float_ocp_mx.{
+  canonicalize_low_bits,
+  classify_low_bits,
+  decode_low_to_f64,
+  e8m0_from_max_abs_ocp_mx,
+  is_low_inf,
+  is_low_nan,
+  try_encode_f64_to_low,
+};
+import num.low_float_order.{low_next_down, low_next_up, low_total_order_key};
+import num.low_float_ratio_encode.{max_finite_bits_u128};
+import num.low_float_spec.{CANON_E8M0_NAN_BITS, CANON_TF32_NAN_BITS, overflow_is_saturate};
+import num.low_float_spec_table.{full_format_spec};
+
+/// Named bit masks for NVIDIA TensorFloat-32 (`tf32`, 19 active bits).
+TF32_BITS = { #signBit -> 262144, #absMask -> 262143, #f32Shift -> 13 };
+
+/// Canonical NVIDIA TensorFloat-32 (`tf32`: 1-8-10, 19 active bits) with IEEE NaN canonicalization.
+struct CanonTf32 { bits: int }
+
+/// Constructs a [CanonTf32] from raw 19-bit pattern [bits], masking high bits and canonicalizing NaNs.
+canon_tf32_from_bits(bits: int) -> CanonTf32 = CanonTf32(bits: canonicalize_low_bits(#tf32, bits));
+
+/// Returns the canonical 19-bit `tf32` bit pattern (`0..=0x7_FFFF`).
+canon_tf32_to_bits(x: CanonTf32) -> int = x.bits;
+
+/// Returns the IEEE `f32`-aligned 32-bit storage pattern (`x.bits << 13`).
+canon_tf32_to_f32_bits(x: CanonTf32) -> int = shl(x.bits, TF32_BITS[#f32Shift]);
+
+/// Converts an `f64` directly to [CanonTf32] in a single RNE step (no double rounding).
+canon_tf32_from_f64(value: f64) -> CanonTf32 = match try_encode_f64_to_low(#tf32, value, #nonSaturate) {
+  #none -> CanonTf32(bits: CANON_TF32_NAN_BITS),
+  raw -> CanonTf32(bits: raw),
+};
+
+/// Converts raw 32-bit `f32` pattern [bits32] to [CanonTf32] using single-step RNE.
+canon_tf32_from_f32_bits(bits32: int) -> CanonTf32 = canon_tf32_from_f64(f32_bits_to_f64(bits32));
+
+/// Exact lossless widening conversion from [CanonTf32] to `f64`.
+canon_tf32_to_f64(x: CanonTf32) -> f64 = f32_bits_to_f64(canon_tf32_to_f32_bits(x));
+
+/// Returns the IEEE 754 classification of [x].
+canon_tf32_classify(x: CanonTf32) -> FloatClass = classify_low_bits(#tf32, x.bits);
+
+/// Returns `true` when [x] is canonical NaN.
+canon_tf32_is_nan(x: CanonTf32) -> bool = is_low_nan(#tf32, x.bits);
+
+/// Returns `true` when [x] is `+Inf` or `-Inf`.
+canon_tf32_is_infinite(x: CanonTf32) -> bool = is_low_inf(#tf32, x.bits);
+
+/// Returns `true` when [x] is finite.
+canon_tf32_is_finite(x: CanonTf32) -> bool = !canon_tf32_is_nan(x) && !canon_tf32_is_infinite(x);
+
+/// Returns `true` when [x] is `-0.0`.
+canon_tf32_is_neg_zero(x: CanonTf32) -> bool = x.bits == TF32_BITS[#signBit];
+
+/// Exact negation preserving signed zeros and infinities.
+canon_tf32_neg(x: CanonTf32) -> CanonTf32 = if canon_tf32_is_nan(x) then x else CanonTf32(
+  bits: bitXor(x.bits, TF32_BITS[#signBit]),
+);
+
+/// Exact absolute value.
+canon_tf32_abs(x: CanonTf32) -> CanonTf32 = if canon_tf32_is_nan(x) then x else CanonTf32(
+  bits: bitAnd(x.bits, TF32_BITS[#absMask]),
+);
+
+/// Least [CanonTf32] strictly greater than [x] (IEEE `nextUp`).
+canon_tf32_next_up(x: CanonTf32) -> CanonTf32 = CanonTf32(bits: low_next_up(#tf32, x.bits));
+
+/// Greatest [CanonTf32] strictly less than [x] (IEEE `nextDown`).
+canon_tf32_next_down(x: CanonTf32) -> CanonTf32 = CanonTf32(bits: low_next_down(#tf32, x.bits));
+
+/// Monotonic `totalOrder` unsigned key for [x].
+canon_tf32_total_order_key(x: CanonTf32) -> int = low_total_order_key(#tf32, x.bits);
+
+/// Total IEEE 754 `totalOrder` comparison between [a] and [b].
+canon_tf32_cmp(a: CanonTf32, b: CanonTf32) -> Ord = ord_cmp_int(
+  canon_tf32_total_order_key(a),
+  canon_tf32_total_order_key(b),
+);
+
+/// OCP MX v1.0 pure-exponent shared block scale (`e8m0`, 0-8-0, bias 127, `0xFF`=NaN).
+struct CanonE8M0 { bits: int }
+
+/// Constructs a [CanonE8M0] from raw 8-bit pattern [bits].
+canon_e8m0_from_bits(bits: int) -> CanonE8M0 = CanonE8M0(bits: bitAnd(bits, U8_MASK));
+
+/// Returns the canonical 8-bit `e8m0` pattern.
+canon_e8m0_to_bits(x: CanonE8M0) -> int = x.bits;
+
+/// Returns `true` when [x] is `e8m0` NaN (`0xFF`).
+canon_e8m0_is_nan(x: CanonE8M0) -> bool = x.bits == CANON_E8M0_NAN_BITS;
+
+/// Constructs an `e8m0` scale for exact power of two `2^exp` (`exp in -127..=127`).
+canon_e8m0_from_exponent(exp: int) -> CanonE8M0 | #none = if exp < -F32_EXP_BIAS || exp > F32_EMAX {
+  #none
+} else { CanonE8M0(bits: exp + F32_EXP_BIAS) };
+
+/// Returns the signed unbiased exponent (`-127..=127`), or `#none` for NaN (`0xFF`).
+canon_e8m0_to_exponent(x: CanonE8M0) -> int | #none = if x.bits == CANON_E8M0_NAN_BITS { #none } else {
+  x.bits - F32_EXP_BIAS
+};
+
+/// Decodes [x] to exact `f64` (`2^(bits - 127)`, or canonical NaN for `0xFF`).
+canon_e8m0_to_f64(x: CanonE8M0) -> f64 = decode_low_to_f64(#e8m0, x.bits);
+
+/// Computes the OCP MX v1.0 §6.3 shared block scale from [max_abs] and [elem_fmt] `emax`.
+canon_e8m0_from_max_abs_ocp_mx(max_abs: f64, elem_fmt: FloatFormat) -> CanonE8M0 = CanonE8M0(
+  bits: e8m0_from_max_abs_ocp_mx(max_abs, full_format_spec(elem_fmt).emax),
+);
+
+/// Decodes a canonical or raw bit pattern of any of the 15 [FloatFormat]s to `f64` (narrowing `f128` RNE).
+float_format_decode_bits_to_f64(fmt: FloatFormat, bits: int) -> f64 = match fmt {
+  #f128 -> canon_f128_to_f64(canon_f128_from_bits(bits)),
+  #f64 -> canon_f64_get(canon_f64_from_bits(bits)),
+  #f32 -> canon_f32_to_f64(canon_f32_from_bits(bits)),
+  #f16 -> canon_f16_to_f64(canon_f16_from_bits(bits)),
+  #bf16 -> canon_bf16_to_f64(canon_bf16_from_bits(bits)),
+  _ -> decode_low_to_f64(fmt, bits),
+};
+
+/// Encodes `f64` [value] to canonical bits of any of the 15 [FloatFormat]s in a single RNE step.
+float_format_encode_f64_bits(fmt: FloatFormat, value: f64, overflow: OverflowMode) -> int {
+  neg = shr(f64_to_bits(value), 63) != 0;
+  match fmt {
+    #f128 -> {
+      c = canon_f128_from_f64(value);
+      if overflow_is_saturate(overflow) && canon_f128_is_infinite(c) { max_finite_bits_u128(fmt, neg) } else {
+        canon_f128_to_bits(c)
+      }
+    },
+    #f64 -> {
+      c = canon_f64_new(value);
+      if overflow_is_saturate(overflow) && canon_f64_is_infinite(c) { max_finite_bits_u128(fmt, neg) } else {
+        canon_f64_to_bits(c)
+      }
+    },
+    #f32 -> {
+      b = canon_f128_to_f32_bits(canon_f128_from_f64(value));
+      is_inf = bitAnd(b, F32_ABS_MASK) == F32_POS_INF_BITS;
+      if overflow_is_saturate(overflow) && is_inf then max_finite_bits_u128(fmt, neg) else b
+    },
+    #f16 -> {
+      b = canon_f16_to_bits(canon_f16_from_f64(value));
+      is_inf = bitAnd(b, 32767) == 31744;
+      if overflow_is_saturate(overflow) && is_inf then max_finite_bits_u128(fmt, neg) else b
+    },
+    #bf16 -> {
+      b = canon_bf16_to_bits(canon_bf16_from_f64(value));
+      is_inf = bitAnd(b, 32767) == 32640;
+      if overflow_is_saturate(overflow) && is_inf then max_finite_bits_u128(fmt, neg) else b
+    },
+    _ -> match try_encode_f64_to_low(fmt, value, overflow) { #none -> 0, b -> b },
+  }
+}
+
+/// OCP MX v1.0 32-element microscaling block (`E8M0` shared exponent + unpacked element codes).
+struct MxBlock { elem_format: FloatFormat, scale: CanonE8M0, codes: [int] }
+
+/// Returns `true` iff [fmt] is a valid `<= 8`-bit non-scale OCP MX element format.
+local is_valid_mx_elem_format(fmt: FloatFormat) -> bool = full_format_spec(fmt).storage_bits <= 8
+  && fmt != #e8m0;
+
+/// Helper creating a zero-code vector of length [n].
+local zero_codes(n: int) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < n;
+  out' = out.push(0);
+}.out;
+
+/// Fallibly quantizes [values] into an OCP MX v1.0 block using a shared `e8m0` scale and saturating RNE.
+///
+/// Rejects formats wider than 8 bits (`f16`, `bf16`, `tf32`, `f32`, `f64`, `f128`) and scale-only `e8m0` with
+/// `#outOfRange`.
+try_quantize_mx_block(elem_format: FloatFormat, values: [f64]) -> MxBlock | #outOfRange {
+  if !is_valid_mx_elem_format(elem_format) { #outOfRange } else {
+    scan = loop i {
+      initial .max_abs = 0.0;
+      initial .any_nonfinite = false;
+      while i < values.len && !any_nonfinite;
+      v = values[i] else #outOfBounds -> 0.0;
+      ab = bitAnd(f64_to_bits(v), F64_ABS_MASK);
+      if ab >= F64_POS_INF_BITS {
+        any_nonfinite' = true;
+      } else {
+        ax = if v < 0.0 then -v else v;
+        if ax > max_abs {
+          max_abs' = ax;
+        };
+      };
+    };
+    if scan.any_nonfinite {
+      MxBlock(elem_format:, scale: canon_e8m0_from_bits(CANON_E8M0_NAN_BITS), codes: zero_codes(values.len))
+    } else {
+      scale = canon_e8m0_from_max_abs_ocp_mx(scan.max_abs, elem_format);
+      inv_scale = 1.0 / canon_e8m0_to_f64(scale);
+      codes = loop i {
+        initial .out: [int] = [];
+        while i < values.len;
+        v = values[i] else #outOfBounds -> 0.0;
+        c = float_format_encode_f64_bits(elem_format, v * inv_scale, #saturate);
+        out' = out.push(bitAnd(c, U8_MASK));
+      }.out;
+      MxBlock(elem_format:, scale:, codes:)
+    }
+  }
+}
+
+/// Quantizes [values] into an OCP MX v1.0 block, failing closed with `scale = 0xFF` NaN on invalid formats.
+quantize_mx_block(elem_format: FloatFormat, values: [f64]) -> MxBlock = match try_quantize_mx_block(
+  elem_format,
+  values,
+) {
+  #outOfRange -> MxBlock(
+    elem_format:,
+    scale: canon_e8m0_from_bits(CANON_E8M0_NAN_BITS),
+    codes: zero_codes(values.len),
+  ),
+  blk -> blk,
+};
+
+/// Dequantizes an [MxBlock] back into exact `f64` values (`elem * 2^scale_exp`).
+dequantize_mx_block(block: MxBlock) -> [f64] = if canon_e8m0_is_nan(block.scale) {
+  nan_val = f64_from_bits(CANON_F64_NAN_BITS);
+  loop i {
+    initial .out: [f64] = [];
+    while i < block.codes.len;
+    out' = out.push(nan_val);
+  }.out
+} else {
+  s = canon_e8m0_to_f64(block.scale);
+  loop i {
+    initial .out: [f64] = [];
+    while i < block.codes.len;
+    c = block.codes[i] else #outOfBounds -> 0;
+    out' = out.push(float_format_decode_bits_to_f64(block.elem_format, c) * s);
+  }.out
+};

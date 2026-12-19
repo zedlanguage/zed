@@ -1,0 +1,392 @@
+//! Mirrors: crates/zed-rt/src/dag_exec/schedule.rs, crates/zed-rt/src/dag_exec/schedule_par.rs
+//!
+//! CSR partial-order DAG plan with `O(V + E)` Kahn cycle validation, HEFT-priority binary max-heap, exact
+//! postorder output reclamation, and deterministic serial/parallel earliest-error selection.
+
+import rt.par_cancel_dag.dag_exec.{DagExecError};
+
+/// Outcome of executing a single DAG chunk (`DagChunkOutcome`).
+type DagChunkOutcome = #ok | #err(int) | #cancelled;
+
+/// Terminal non-success outcome of a DAG schedule (`DagExecFailure`).
+type DagExecFailure = #chunk(int) | #cancelled;
+
+/// Directed edge `(src, dst)` between chunk indices.
+struct DagEdge { src: int, dst: int }
+
+/// Pre-compiled CSR partial-order DAG execution plan (`DagExecPlan`).
+struct DagExecPlan {
+  chunk_count: int,
+  heft_ranks: [int],
+  succ_offsets: [int],
+  succ_flat: [int],
+  pred_offsets: [int],
+  pred_flat: [int],
+  init_in_degree: [int],
+  init_consumers: [int],
+  initial_ready: [int],
+  output_chunks: [int],
+}
+
+/// Execution trace returned by serial or parallel-model DAG execution.
+struct DagRunTrace { executed: [int], reclaimed: [int], outcome: #ok | DagExecFailure }
+
+/// Priority comparator: `(heft_ranks[a] DESC, a ASC)`.
+local chunk_higher_prio(a: int, b: int, ranks: [int]) -> bool {
+  ra = ranks[a] else #outOfBounds -> 0;
+  rb = ranks[b] else #outOfBounds -> 0;
+  ra > rb || ra == rb && a < b
+}
+
+/// Binary max-heap push ordered by `(heft_ranks[u] DESC, u ASC)` in `O(log V)`.
+dag_heap_push(heap: [int], item: int, ranks: [int]) -> [int] {
+  idx0 = heap.len;
+  h0 = heap.push(item);
+  loop {
+    initial .h = h0;
+    initial .idx = idx0;
+    while idx > 0;
+    parent = shr(idx - 1, 1);
+    cur_v = h[idx] else #outOfBounds -> 0;
+    par_v = h[parent] else #outOfBounds -> 0;
+    if chunk_higher_prio(cur_v, par_v, ranks) {
+      h1: [int] = h.set(idx, par_v) else #outOfBounds -> [];
+      h' = h1.set(parent, cur_v) else #outOfBounds -> [];
+      idx' = parent;
+    } else {
+      idx' = 0;
+    };
+  }.h
+}
+
+/// Binary max-heap pop ordered by `(heft_ranks[u] DESC, u ASC)` in `O(log V)`.
+dag_heap_pop(heap: [int], ranks: [int]) -> ([int], int | #none) {
+  if heap.len == 0 { (heap, #none) } else {
+    top = heap[0] else #outOfBounds -> 0;
+    empty_h: [int] = [];
+    (h_popped, last_v) = heap.pop() else #empty -> (empty_h, 0);
+    if h_popped.len == 0 { (h_popped, top) } else {
+      h0: [int] = h_popped.set(0, last_v) else #outOfBounds -> [];
+      len = h0.len;
+      h_final = loop {
+        initial .h = h0;
+        initial .idx = 0;
+        initial .active = true;
+        while active;
+        left = shl(idx, 1) + 1;
+        if left >= len {
+          active' = false;
+        } else {
+          right = left + 1;
+          lv = h[left] else #outOfBounds -> 0;
+          best = if right < len {
+            rv = h[right] else #outOfBounds -> 0;
+            if chunk_higher_prio(rv, lv, ranks) then right else left
+          } else { left };
+          iv = h[idx] else #outOfBounds -> 0;
+          bv = h[best] else #outOfBounds -> 0;
+          if !chunk_higher_prio(bv, iv, ranks) {
+            active' = false;
+          } else {
+            h1: [int] = h.set(idx, bv) else #outOfBounds -> [];
+            h' = h1.set(best, iv) else #outOfBounds -> [];
+            idx' = best;
+          };
+        };
+      }.h;
+      (h_final, top)
+    }
+  }
+}
+
+/// Builds CSR `(offsets, flat)` in `O(V + E)` (forward when `!reverse`, reversed when `reverse`).
+local build_csr(n: int, counts: [int], edges: [DagEdge], reverse: bool) -> ([int], [int]) {
+  off_st = loop i {
+    initial .offs: [int] = [];
+    initial .acc = 0;
+    while i < n;
+    offs' = offs.push(acc);
+    acc' = acc + (counts[i] else #outOfBounds -> 0);
+  };
+  offsets = off_st.offs.push(off_st.acc);
+  flat0 = loop i {
+    initial .out: [int] = [];
+    while i < off_st.acc;
+    out' = out.push(0);
+  }.out;
+  cursor0 = loop i {
+    initial .out: [int] = [];
+    while i < n;
+    out' = out.push(offsets[i] else #outOfBounds -> 0);
+  }.out;
+  filled = loop i {
+    initial .flat = flat0;
+    initial .cur = cursor0;
+    while i < edges.len;
+    e = edges[i] else #outOfBounds -> DagEdge(src: 0, dst: 0);
+    (s, d) = if reverse then (e.dst, e.src) else (e.src, e.dst);
+    pos = cur[s] else #outOfBounds -> 0;
+    flat' = flat.set(pos, d) else #outOfBounds -> [];
+    cur' = cur.set(s, pos + 1) else #outOfBounds -> [];
+  }.flat;
+  (offsets, filled)
+}
+
+/// Verifies strict acyclicity via Kahn's `O(V + E)` algorithm.
+local verify_acyclic(n: int, succ_offsets: [int], succ_flat: [int], init_in: [int]) -> bool {
+  indeg0 = loop i {
+    initial .out: [int] = [];
+    while i < n;
+    out' = out.push(init_in[i] else #outOfBounds -> 0);
+  }.out;
+  q0 = loop i {
+    initial .q: [int] = [];
+    while i < n;
+    if (indeg0[i] else #outOfBounds -> 1) == 0 {
+      q' = q.push(i);
+    };
+  }.q;
+  res = loop {
+    initial .indeg = indeg0;
+    initial .q = q0;
+    initial .head = 0;
+    while head < q.len;
+    u = q[head] else #outOfBounds -> 0;
+    head' = head + 1;
+    lo = succ_offsets[u] else #outOfBounds -> 0;
+    hi = succ_offsets[u + 1] else #outOfBounds -> 0;
+    step = loop {
+      initial .idg = indeg;
+      initial .qq = q;
+      initial .p = lo;
+      while p < hi;
+      v = succ_flat[p] else #outOfBounds -> 0;
+      nv = (idg[v] else #outOfBounds -> 1) - 1;
+      idg' = idg.set(v, nv) else #outOfBounds -> [];
+      if nv == 0 {
+        qq' = qq.push(v);
+      };
+      p' = p + 1;
+    };
+    indeg' = step.idg;
+    q' = step.qq;
+  };
+  res.q.len == n
+}
+
+/// Validates and builds a CSR partial-order [DagExecPlan] in `O(V + E)`.
+dag_plan_new(chunk_count: int, heft_ranks: [int], edges: [DagEdge], output_chunks: [int]) -> DagExecPlan
+  | DagExecError {
+  if chunk_count <= 0 { #emptySchedule } else if heft_ranks.len != chunk_count { #lengthMismatch } else {
+    bad_out = loop i {
+      initial .bad = false;
+      while i < output_chunks.len && !bad;
+      oc = output_chunks[i] else #outOfBounds -> -1;
+      if oc < 0 || oc >= chunk_count {
+        bad' = true;
+      };
+    }.bad;
+    if bad_out { #invalidOutput } else {
+      zeros = loop i {
+        initial .out: [int] = [];
+        while i < chunk_count;
+        out' = out.push(0);
+      }.out;
+      deg_st = loop i {
+        initial .od = zeros;
+        initial .id = zeros;
+        initial .bad = false;
+        while i < edges.len && !bad;
+        e = edges[i] else #outOfBounds -> DagEdge(src: 0, dst: 0);
+        if e.src < 0 || e.src >= chunk_count || e.dst < 0 || e.dst >= chunk_count || e.src == e.dst {
+          bad' = true;
+        } else {
+          od' = od.set(e.src, (od[e.src] else #outOfBounds -> 0) + 1) else #outOfBounds -> [];
+          id' = id.set(e.dst, (id[e.dst] else #outOfBounds -> 0) + 1) else #outOfBounds -> [];
+        };
+      };
+      if deg_st.bad { #invalidEdge } else {
+        (succ_offsets, succ_flat) = build_csr(chunk_count, deg_st.od, edges, false);
+        (pred_offsets, pred_flat) = build_csr(chunk_count, deg_st.id, edges, true);
+        if !verify_acyclic(chunk_count, succ_offsets, succ_flat, deg_st.id) { #cyclicSchedule } else {
+          init_consumers = loop i {
+            initial .ic = deg_st.od;
+            while i < output_chunks.len;
+            oc = output_chunks[i] else #outOfBounds -> 0;
+            ic' = ic.set(oc, (ic[oc] else #outOfBounds -> 0) + 1) else #outOfBounds -> [];
+          }.ic;
+          init_ready = loop i {
+            initial .r: [int] = [];
+            while i < chunk_count;
+            if (deg_st.id[i] else #outOfBounds -> 1) == 0 {
+              r' = dag_heap_push(r, i, heft_ranks);
+            };
+          }.r;
+          DagExecPlan(
+            chunk_count:,
+            heft_ranks:,
+            succ_offsets:,
+            succ_flat:,
+            pred_offsets:,
+            pred_flat:,
+            init_in_degree: deg_st.id,
+            init_consumers:,
+            initial_ready: init_ready,
+            output_chunks:,
+          )
+        }
+      }
+    }
+  }
+}
+
+/// Computes deterministic HEFT serial order `(order, pos_by_chunk)` in `O((V + E) log V)`.
+dag_compute_serial_order(plan: DagExecPlan) -> ([int], [int]) {
+  n = plan.chunk_count;
+  pos0 = loop i {
+    initial .out: [int] = [];
+    while i < n;
+    out' = out.push(0);
+  }.out;
+  st = loop {
+    initial .rem = plan.init_in_degree;
+    initial .heap = plan.initial_ready;
+    initial .order: [int] = [];
+    initial .pos = pos0;
+    initial .active = true;
+    while active;
+    (h1, popped) = dag_heap_pop(heap, plan.heft_ranks);
+    match popped {
+      #none -> {
+        heap' = h1;
+        active' = false;
+      },
+      u -> {
+        pos' = pos.set(u, order.len) else #outOfBounds -> [];
+        order' = order.push(u);
+        lo = plan.succ_offsets[u] else #outOfBounds -> 0;
+        hi = plan.succ_offsets[u + 1] else #outOfBounds -> 0;
+        step = loop {
+          initial .rr = rem;
+          initial .hh = h1;
+          initial .p = lo;
+          while p < hi;
+          v = plan.succ_flat[p] else #outOfBounds -> 0;
+          nv = (rr[v] else #outOfBounds -> 1) - 1;
+          rr' = rr.set(v, nv) else #outOfBounds -> [];
+          if nv == 0 {
+            hh' = dag_heap_push(hh, v, plan.heft_ranks);
+          };
+          p' = p + 1;
+        };
+        rem' = step.rr;
+        heap' = step.hh;
+      },
+    };
+  };
+  (st.order, st.pos)
+}
+
+/// Executes [plan] serially in HEFT priority order with exact postorder output reclamation.
+execute_dag_serial(plan: DagExecPlan, chunk_outcomes: [DagChunkOutcome]) -> DagRunTrace {
+  st = loop {
+    initial .rem_preds = plan.init_in_degree;
+    initial .rem_cons = plan.init_consumers;
+    initial .heap = plan.initial_ready;
+    initial .executed: [int] = [];
+    initial .reclaimed: [int] = [];
+    initial .done = false;
+    initial .outcome: #ok | DagExecFailure = #ok;
+    while !done;
+    (h1, popped) = dag_heap_pop(heap, plan.heft_ranks);
+    match popped {
+      #none -> {
+        heap' = h1;
+        done' = true;
+      },
+      u -> {
+        executed' = executed.push(u);
+        co = chunk_outcomes[u] else #outOfBounds -> #ok;
+        match co {
+          #err(e) -> {
+            heap' = h1;
+            outcome' = #chunk(e);
+            done' = true;
+          },
+          #cancelled -> {
+            heap' = h1;
+            outcome' = #cancelled;
+            done' = true;
+          },
+          #ok -> {
+            plo = plan.pred_offsets[u] else #outOfBounds -> 0;
+            phi = plan.pred_offsets[u + 1] else #outOfBounds -> 0;
+            p_step = loop {
+              initial .rc = rem_cons;
+              initial .rec = reclaimed;
+              initial .k = plo;
+              while k < phi;
+              p = plan.pred_flat[k] else #outOfBounds -> 0;
+              prev = rc[p] else #outOfBounds -> 0;
+              rc' = rc.set(p, if prev > 0 then prev - 1 else 0) else #outOfBounds -> [];
+              if prev == 1 {
+                rec' = rec.push(p);
+              };
+              k' = k + 1;
+            };
+            rec1 = if (plan.init_consumers[u] else #outOfBounds -> 1) == 0 { p_step.rec.push(u) } else {
+              p_step.rec
+            };
+            slo = plan.succ_offsets[u] else #outOfBounds -> 0;
+            shi = plan.succ_offsets[u + 1] else #outOfBounds -> 0;
+            s_step = loop {
+              initial .rp = rem_preds;
+              initial .hh = h1;
+              initial .k = slo;
+              while k < shi;
+              v = plan.succ_flat[k] else #outOfBounds -> 0;
+              prev = rp[v] else #outOfBounds -> 1;
+              rp' = rp.set(v, prev - 1) else #outOfBounds -> [];
+              if prev == 1 {
+                hh' = dag_heap_push(hh, v, plan.heft_ranks);
+              };
+              k' = k + 1;
+            };
+            rem_cons' = p_step.rc;
+            reclaimed' = rec1;
+            rem_preds' = s_step.rp;
+            heap' = s_step.hh;
+          },
+        };
+      },
+    };
+  };
+  DagRunTrace(executed: st.executed, reclaimed: st.reclaimed, outcome: st.outcome)
+}
+
+/// Deterministic parallel-model DAG execution matching `schedule_par.rs`: selects the earliest failing chunk
+/// in HEFT serial order (`serial_pos`) and halts cleanly on cancellation.
+execute_dag_parallel_model(
+  plan: DagExecPlan,
+  chunk_outcomes: [DagChunkOutcome],
+  parent_cancelled: bool,
+) -> #ok | DagExecFailure {
+  if parent_cancelled { #cancelled } else {
+    (serial_order, _serial_pos) = dag_compute_serial_order(plan);
+    st = loop i {
+      initial .failed = false;
+      initial .out: #ok | DagExecFailure = #ok;
+      while i < serial_order.len && !failed;
+      u = serial_order[i] else #outOfBounds -> 0;
+      co = chunk_outcomes[u] else #outOfBounds -> #ok;
+      (nf, no) = match co {
+        #ok -> (failed, out),
+        #err(e) -> (true, #chunk(e)),
+        #cancelled -> (true, #cancelled),
+      };
+      failed' = nf;
+      out' = no;
+    };
+    st.out
+  }
+}

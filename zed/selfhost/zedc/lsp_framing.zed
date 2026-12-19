@@ -1,0 +1,249 @@
+//! Bounded UTF-8 line and `Content-Length`-framed LSP transport readers (`R9-04c`).
+//!
+//! Mirrors: crates/zedc/src/lsp_framing.rs 1-to-1 in pure `SyntaxMode::DotAssign` with `PortCaps = []`.
+
+import diag.text_util.{diag_int_dec, str_trim};
+import syntax.lexer.scanner.{bytes_text};
+import zedc.core.text.{eq_ascii_ci, parse_uint_dec, str_split_once, str_trim_end_crlf};
+
+/// Maximum single LSP header line length in bytes (`16 KiB`).
+MAX_LSP_HEADER_LINE_BYTES = 16384;
+
+/// Maximum header lines permitted in a single LSP frame (`64`).
+MAX_LSP_HEADER_LINES = 64;
+
+/// Maximum LSP JSON-RPC body length in bytes (`64 MiB`).
+MAX_LSP_FRAME_BYTES = 67108864;
+
+/// Validates that byte slice `bs[start..end)` is strict RFC-3629 UTF-8 (no overlong encodings, no UTF-16
+/// surrogates `U+D800..=U+DFFF`, no values above `U+10FFFF`, and no truncated sequences) in `O(n)` time.
+///
+/// ## Params
+/// - [bs]: Raw byte buffer.
+/// - [start]: Inclusive start offset.
+/// - [end]: Exclusive end offset.
+///
+/// ## Returns
+/// `true` iff `bs[start..end)` is valid UTF-8.
+is_valid_utf8_bytes(bs: Bytes, start: int, end: int) -> bool {
+  lo = if start < 0 then 0 else start;
+  hi = if end > bs.len then bs.len else end;
+  st = loop {
+    initial .i = lo;
+    initial .ok = true;
+    while i < hi && ok;
+    b0 = bs[i] else #outOfBounds -> -1;
+    if b0 < 0 || b0 > 255 {
+      ok' = false;
+    } else if b0 < 0x80 {
+      i' = i + 1;
+    } else if b0 >= 0xC2 && b0 <= 0xDF {
+      b1 = if i + 1 < hi then (bs[i + 1] else #outOfBounds -> -1) else -1;
+      if b1 >= 0x80 && b1 <= 0xBF {
+        i' = i + 2;
+      } else {
+        ok' = false;
+      };
+    } else if b0 >= 0xE0 && b0 <= 0xEF {
+      b1 = if i + 1 < hi then (bs[i + 1] else #outOfBounds -> -1) else -1;
+      b2 = if i + 2 < hi then (bs[i + 2] else #outOfBounds -> -1) else -1;
+      v1 = if b0 == 0xE0 { b1 >= 0xA0 && b1 <= 0xBF } else if b0 == 0xED { b1 >= 0x80 && b1 <= 0x9F } else {
+        b1 >= 0x80 && b1 <= 0xBF
+      };
+      if v1 && b2 >= 0x80 && b2 <= 0xBF {
+        i' = i + 3;
+      } else {
+        ok' = false;
+      };
+    } else if b0 >= 0xF0 && b0 <= 0xF4 {
+      b1 = if i + 1 < hi then (bs[i + 1] else #outOfBounds -> -1) else -1;
+      b2 = if i + 2 < hi then (bs[i + 2] else #outOfBounds -> -1) else -1;
+      b3 = if i + 3 < hi then (bs[i + 3] else #outOfBounds -> -1) else -1;
+      v1 = if b0 == 0xF0 { b1 >= 0x90 && b1 <= 0xBF } else if b0 == 0xF4 { b1 >= 0x80 && b1 <= 0x8F } else {
+        b1 >= 0x80 && b1 <= 0xBF
+      };
+      if v1 && b2 >= 0x80 && b2 <= 0xBF && b3 >= 0x80 && b3 <= 0xBF {
+        i' = i + 4;
+      } else {
+        ok' = false;
+      };
+    } else {
+      ok' = false;
+    };
+  };
+  st.ok
+}
+
+/// Reads a single `\n`-terminated UTF-8 line starting at [offset] up to [max_bytes], failing closed on
+/// overflow or invalid UTF-8.
+///
+/// Mirrors `read_bounded_line` 1-to-1.
+///
+/// ## Params
+/// - [bs]: Raw input byte stream.
+/// - [offset]: Starting byte offset in [bs].
+/// - [max_bytes]: Maximum permitted line length in bytes (including trailing `\n`).
+///
+/// ## Returns
+/// `#eof` at clean EOF, `#ok((line, next_offset))`, or `#err(reason)`.
+read_bounded_line_bytes(bs: Bytes, offset: int, max_bytes: int) -> #eof
+  | #ok((Utf8String, int))
+  | #err(Utf8String) {
+  n = bs.len;
+  if offset >= n { #eof } else {
+    cap = if max_bytes < 0 then 0 else max_bytes;
+    scan_limit = if offset + cap + 1 < n then offset + cap + 1 else n;
+    end = loop {
+      initial .p = offset;
+      initial .done = false;
+      while p < scan_limit && !done;
+      b = bs[p] else #outOfBounds -> 0;
+      p' = p + 1;
+      if b == 10 {
+        done' = true;
+      };
+    }.p;
+    line_len = end - offset;
+    if line_len > cap {
+      #err("input line exceeds maximum allowed size (" ++ diag_int_dec(cap) ++ " bytes)")
+    } else if !is_valid_utf8_bytes(bs, offset, end) { #err("non-utf8 input line") } else {
+      #ok((bytes_text(bs, offset, end), end))
+    }
+  }
+}
+
+/// Reads a single LSP `Content-Length`-framed UTF-8 JSON message starting at [offset] in [bs].
+///
+/// Mirrors `read_lsp_frame` 1-to-1 (including all bounds and error strings).
+///
+/// ## Params
+/// - [bs]: Raw input byte stream.
+/// - [offset]: Starting byte offset in [bs].
+///
+/// ## Returns
+/// `#eof` on clean EOF before headers, `#ok((body, next_offset))`, or `#err(reason)`.
+read_lsp_frame_bytes(bs: Bytes, offset: int) -> #eof | #ok((Utf8String, int)) | #err(Utf8String) {
+  hdr = read_lsp_headers_bytes(bs, offset);
+  match hdr {
+    #eof -> #eof,
+    #err(msg) -> #err(msg),
+    #ok((content_len, body_start)) -> {
+      if content_len > MAX_LSP_FRAME_BYTES {
+        #err("Content-Length exceeds maximum frame size")
+      } else if body_start + content_len > bs.len { #err("unexpected eof in lsp body") } else {
+        body_end = body_start + content_len;
+        if !is_valid_utf8_bytes(bs, body_start, body_end) { #err("non-utf8 lsp body") } else {
+          #ok((bytes_text(bs, body_start, body_end), body_end))
+        }
+      }
+    },
+  }
+}
+
+/// Parses one non-empty LSP header line, updating `(content_len, err)`.
+local parse_lsp_header_line(trimmed: Utf8String, cur_len: int | #none) -> (
+  int | #none,
+  Utf8String | #none,
+) = match str_split_once(trimmed, ":") {
+  #none -> (cur_len, #none),
+  (name, val) -> if !eq_ascii_ci(str_trim(name), "Content-Length") { (cur_len, #none) } else {
+    match cur_len {
+      #none -> match parse_uint_dec(str_trim(val)) {
+        #none -> (cur_len, "invalid Content-Length"),
+        parsed -> (parsed, #none),
+      },
+      _ -> (cur_len, "duplicate Content-Length header"),
+    }
+  },
+};
+
+/// Parses bounded LSP header lines until the blank separator line, returning `(content_length, body_start)`.
+local read_lsp_headers_bytes(bs: Bytes, offset: int) -> #eof | #ok((int, int)) | #err(Utf8String) {
+  st = loop {
+    initial .pos = offset;
+    initial .saw_any = false;
+    initial .lines_seen = 0;
+    initial .content_len: int | #none = #none;
+    initial .done = false;
+    initial .eof = false;
+    initial .err: Utf8String | #none = #none;
+    while !done;
+    step = read_bounded_line_bytes(bs, pos, MAX_LSP_HEADER_LINE_BYTES);
+    match step {
+      #eof -> {
+        if saw_any {
+          err' = "unexpected eof in lsp headers";
+        } else {
+          eof' = true;
+        };
+        done' = true;
+      },
+      #err(e) -> {
+        err' = e;
+        done' = true;
+      },
+      #ok((line, next_pos)) -> {
+        pos' = next_pos;
+        next_lines = lines_seen + 1;
+        lines_seen' = next_lines;
+        if next_lines > MAX_LSP_HEADER_LINES {
+          err' = "too many lsp header lines";
+          done' = true;
+        } else {
+          trimmed = str_trim_end_crlf(line);
+          if trimmed.byte_len == 0 {
+            if saw_any {
+              done' = true;
+            };
+          } else {
+            saw_any' = true;
+            (cl_next, herr) = parse_lsp_header_line(trimmed, content_len);
+            content_len' = cl_next;
+            err' = match herr { #none -> err, msg -> msg };
+            done' = match herr { #none -> done, _ -> true };
+          };
+        };
+      },
+    };
+  };
+  if st.eof { #eof } else {
+    match st.err {
+      #none -> match st.content_len {
+        #none -> #err("missing Content-Length header"),
+        len -> #ok((len, st.pos)),
+      },
+      e -> #err(e),
+    }
+  }
+}
+
+/// Validates a regular-file byte payload against [max_bytes] and strict UTF-8 encoding.
+///
+/// Mirrors `read_bounded_utf8_file` 1-to-1.
+///
+/// ## Params
+/// - [is_regular_file]: `true` iff metadata confirmed a regular file (not directory/FIFO/device).
+/// - [bs]: Raw file bytes (read up to `max_bytes + 1`).
+/// - [max_bytes]: Maximum allowed file size in bytes.
+///
+/// ## Returns
+/// `#ok(text)` or `#err(reason)` matching Rust `read_bounded_utf8_file` error strings.
+read_bounded_utf8_file_pure(is_regular_file: bool, bs: Bytes, max_bytes: int) -> #ok(Utf8String)
+  | #err(Utf8String) {
+  if !is_regular_file { #err("path is not a regular file") } else if bs.len > max_bytes {
+    #err("file exceeds maximum allowed size")
+  } else if !is_valid_utf8_bytes(bs, 0, bs.len) { #err("file is not valid utf-8") } else {
+    #ok(bytes_text(bs, 0, bs.len))
+  }
+}
+
+/// Formats one LSP `Content-Length` framed UTF-8 JSON message.
+///
+/// ## Params
+/// - [body]: UTF-8 JSON payload string.
+///
+/// ## Returns
+/// Framed `"Content-Length: <bytes>\r\n\r\n<body>"` message.
+write_lsp_frame_bytes(body: Utf8String) -> Utf8String {
+  "Content-Length: " ++ diag_int_dec(body.byte_len) ++ "\r\n\r\n" ++ body
+}

@@ -1,0 +1,188 @@
+//! LSP JSON-RPC request dispatchers (`call_lsp`, `tool_doc_lsp`, `tool_pos_lsp`, `tool_inlay_hints`,
+//! `tool_format`) for [McpLspBridge].
+//!
+//! Mirrors: crates/zedc/src/mcp_lsp_bridge.rs (RPC dispatch methods).
+
+import diag.text_util.{diag_int_dec};
+import span.types.{file_id_new};
+import syntax.format.canon.{format_source_canonical_with_mode};
+import syntax.format.text_util.{str_starts_with};
+import zedc.core.json_writer.{
+  JsonWriter,
+  jw_begin_field_obj,
+  jw_begin_obj,
+  jw_end_obj,
+  jw_field_int,
+  jw_field_raw,
+  jw_field_str,
+  jw_finish,
+  jw_new,
+};
+import zedc.core.text.{str_contains};
+import zedc.lsp_commands.{lsp_handle_message};
+import zedc.lsp_json_lex.{JsonDoc, json_as_str, json_get};
+import zedc.lsp_json_parse.{parse_json};
+import zedc.mcp_lsp_bridge.{
+  MAX_U32_LINE,
+  McpLspBridge,
+  mcp_lsp_bridge_sync_from_args,
+  opt_usize,
+  req_pos,
+  resp_cache_key,
+};
+
+/// Sends a JSON-RPC request [method] with params written by [write_params] to [bridge.lsp] (`call_lsp`).
+mcp_lsp_bridge_call_lsp(
+  bridge: McpLspBridge,
+  method: Utf8String,
+  write_params: JsonWriter -> JsonWriter,
+) -> #ok((McpLspBridge, Utf8String)) | #err(Utf8String) {
+  id = bridge.next_id;
+  w0 = jw_field_raw(jw_field_str(jw_begin_obj(jw_new()), "jsonrpc", "2.0"), "id", diag_int_dec(id));
+  w1 = jw_begin_field_obj(jw_field_str(w0, "method", method), "params");
+  payload = jw_finish(jw_end_obj(jw_end_obj(write_params(w1))));
+  (lsp1, resp_opt) = lsp_handle_message(bridge.lsp, payload);
+  b1 = bridge with { lsp = lsp1, next_id = id + 1 };
+  match resp_opt {
+    #none -> #err("LSP `" ++ method ++ "` produced no response"),
+    raw_resp -> if str_starts_with(raw_resp, "{") && !str_contains(raw_resp, "\"error\"") {
+      #ok((b1, raw_resp))
+    } else {
+      match parse_json(raw_resp) {
+        #err(_) -> #err("malformed LSP response for `" ++ method ++ "`"),
+        #ok(jdoc) -> match json_get(jdoc, jdoc.root, "error") {
+          #none -> #ok((b1, raw_resp)),
+          eid -> {
+            msg = match json_get(jdoc, eid, "message") {
+              #none -> "LSP error",
+              mid -> match json_as_str(jdoc, mid) { #none -> "LSP error", s -> s },
+            };
+            #err(msg)
+          },
+        },
+      }
+    },
+  }
+}
+
+/// Executes a hash-cached document-level LSP RPC (`textDocument/diagnostic`, `semanticTokens/full`).
+mcp_lsp_bridge_tool_doc_lsp(
+  bridge: McpLspBridge,
+  method: Utf8String,
+  doc: JsonDoc | #none,
+  args_id: int | #none,
+) -> #ok((McpLspBridge, Utf8String)) | #err(Utf8String) = match mcp_lsp_bridge_sync_from_args(
+  bridge,
+  doc,
+  args_id,
+) {
+  #err(e) -> #err(e),
+  #ok((b0, uri, _)) -> {
+    doc_hash = match b0.docs.get(uri) { #notFound -> "", c -> c.hash };
+    ckey = resp_cache_key(uri, method);
+    match b0.doc_resp_cache.get(ckey) {
+      #notFound -> run_and_cache_doc_lsp(b0, uri, method, doc_hash, ckey),
+      (cached_h, cached_r) -> if cached_h == doc_hash { #ok((b0, cached_r)) } else {
+        run_and_cache_doc_lsp(b0, uri, method, doc_hash, ckey)
+      },
+    }
+  },
+};
+
+local run_and_cache_doc_lsp(
+  b0: McpLspBridge,
+  uri: Utf8String,
+  method: Utf8String,
+  doc_hash: Utf8String,
+  ckey: Utf8String,
+) -> #ok((McpLspBridge, Utf8String)) | #err(Utf8String) = match mcp_lsp_bridge_call_lsp(
+  b0,
+  method,
+  w -> jw_end_obj(jw_field_str(jw_begin_field_obj(w, "textDocument"), "uri", uri)),
+) {
+  #err(e) -> #err(e),
+  #ok((b1, resp)) -> #ok((b1 with { doc_resp_cache = b1.doc_resp_cache.set(ckey, (doc_hash, resp)) }, resp)),
+};
+
+/// Executes a position-based LSP RPC (`hover`, `definition`, `completion`).
+mcp_lsp_bridge_tool_pos_lsp(
+  bridge: McpLspBridge,
+  method: Utf8String,
+  doc: JsonDoc | #none,
+  args_id: int | #none,
+) -> #ok((McpLspBridge, Utf8String)) | #err(Utf8String) = match mcp_lsp_bridge_sync_from_args(
+  bridge,
+  doc,
+  args_id,
+) {
+  #err(e) -> #err(e),
+  #ok((b0, uri, _)) -> match req_pos(doc, args_id) {
+    #err(e) -> #err(e),
+    #ok((line, ch)) -> mcp_lsp_bridge_call_lsp(
+      b0,
+      method,
+      w -> {
+        w1 = jw_end_obj(jw_field_str(jw_begin_field_obj(w, "textDocument"), "uri", uri));
+        w2 = jw_field_int(jw_field_int(jw_begin_field_obj(w1, "position"), "line", line), "character", ch);
+        jw_end_obj(w2)
+      },
+    ),
+  },
+};
+
+/// Executes `lsp_inlay_hints` (`textDocument/inlayHint`) with optional `start_line` / `end_line`.
+mcp_lsp_bridge_tool_inlay_hints(bridge: McpLspBridge, doc: JsonDoc | #none, args_id: int | #none) -> #ok(
+  (McpLspBridge, Utf8String),
+)
+  | #err(Utf8String) = match mcp_lsp_bridge_sync_from_args(bridge, doc, args_id) {
+  #err(e) -> #err(e),
+  #ok((b0, uri, _)) -> {
+    sl = opt_usize(doc, args_id, "start_line");
+    el = opt_usize(doc, args_id, "end_line");
+    has_range = match (sl, el) { (#none, #none) -> false, _ -> true };
+    s_val = match sl { #none -> 0, v -> v };
+    e_val = match el { #none -> MAX_U32_LINE, v -> v };
+    mcp_lsp_bridge_call_lsp(
+      b0,
+      "textDocument/inlayHint",
+      w -> {
+        w1 = jw_end_obj(jw_field_str(jw_begin_field_obj(w, "textDocument"), "uri", uri));
+        if !has_range { w1 } else {
+          r0 = jw_begin_field_obj(w1, "range");
+          r1 = jw_end_obj(
+            jw_field_int(jw_field_int(jw_begin_field_obj(r0, "start"), "line", s_val), "character", 0),
+          );
+          r2 = jw_end_obj(
+            jw_field_int(jw_field_int(jw_begin_field_obj(r1, "end"), "line", e_val), "character", 0),
+          );
+          jw_end_obj(r2)
+        }
+      },
+    )
+  },
+};
+
+/// Executes `lsp_format` returning `{uri, formatted, lsp_response}`.
+mcp_lsp_bridge_tool_format(bridge: McpLspBridge, doc: JsonDoc | #none, args_id: int | #none) -> #ok(
+  (McpLspBridge, Utf8String),
+)
+  | #err(Utf8String) = match mcp_lsp_bridge_sync_from_args(bridge, doc, args_id) {
+  #err(e) -> #err(e),
+  #ok((b0, uri, _)) -> match mcp_lsp_bridge_call_lsp(
+    b0,
+    "textDocument/formatting",
+    w -> jw_end_obj(jw_field_str(jw_begin_field_obj(w, "textDocument"), "uri", uri)),
+  ) {
+    #err(e) -> #err(e),
+    #ok((b1, formatted_rpc)) -> {
+      text = match b1.docs.get(uri) { #notFound -> "", c -> c.text };
+      formatted = match format_source_canonical_with_mode(file_id_new(0), text, #dotAssign) {
+        { changed: _, formatted: } -> formatted,
+        _ -> text,
+      };
+      w0 = jw_field_str(jw_begin_obj(jw_new()), "uri", uri);
+      w1 = jw_field_raw(jw_field_str(w0, "formatted", formatted), "lsp_response", formatted_rpc);
+      #ok((b1, jw_finish(jw_end_obj(w1))))
+    },
+  },
+};

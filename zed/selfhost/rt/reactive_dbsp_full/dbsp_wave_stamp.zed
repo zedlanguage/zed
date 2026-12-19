@@ -1,0 +1,334 @@
+//! Mirrors: crates/zed-rt/src/dbsp_wave.rs
+
+import rt.reactive_dbsp_full.dbsp_delay.{DbspError};
+import rt.reactive_dbsp_full.zset_core.{Ord, cmp_int, cmp_int_vec, i64_max};
+
+/// Hierarchical reactive wave stamp `(epoch, c_1, ..., c_k)`.
+struct WaveStamp { epoch: int, coords: [int] }
+
+/// Creates a root-level wave stamp `(epoch)` with no nested coordinates.
+wave_stamp_root(epoch: int) -> WaveStamp = WaveStamp(epoch:, coords: []);
+
+/// Creates a wave stamp with explicit [epoch] and nested [coords].
+wave_stamp_new(epoch: int, coords: [int]) -> WaveStamp = WaveStamp(epoch:, coords:);
+
+/// Returns total coordinate depth (`1 + coords.len`).
+wave_stamp_depth(s: WaveStamp) -> int = 1 + s.coords.len;
+
+/// Enters a nested scope by appending inner coordinate [inner].
+wave_stamp_enter_scope(s: WaveStamp, inner: int) -> WaveStamp = WaveStamp(
+  epoch: s.epoch,
+  coords: s.coords.push(inner),
+);
+
+/// Leaves the innermost nested scope, returning [#none] if already at root depth.
+wave_stamp_leave_scope(s: WaveStamp) -> WaveStamp | #none = if s.coords.len == 0 { #none } else {
+  n = s.coords.len - 1;
+  cs = loop i {
+    initial .out: [int] = [];
+    while i < n;
+    out' = out.push(s.coords[i] else #outOfBounds -> 0);
+  }.out;
+  WaveStamp(epoch: s.epoch, coords: cs)
+};
+
+/// Advances the innermost coordinate of [s] by [delta] with checked addition.
+wave_stamp_advance_inner(s: WaveStamp, delta: int) -> WaveStamp | DbspError = if s.coords.len == 0 {
+  if delta < 0 || s.epoch > i64_max() - delta {
+    #dbspErr(#invalidWaveOrder("root wave epoch overflowed"))
+  } else { WaveStamp(epoch: s.epoch + delta, coords: []) }
+} else {
+  last = s.coords.len - 1;
+  cur = s.coords[last] else #outOfBounds -> 0;
+  if delta < 0 || cur > i64_max() - delta {
+    #dbspErr(#invalidWaveOrder("inner wave coordinate overflowed"))
+  } else {
+    cs = s.coords.set(last, cur + delta) else #outOfBounds -> [];
+    WaveStamp(epoch: s.epoch, coords: cs)
+  }
+};
+
+/// Compares two wave stamps under canonical lexicographic total order (`<=lex`).
+wave_stamp_cmp_lex(a: WaveStamp, b: WaveStamp) -> Ord {
+  ce = cmp_int(a.epoch, b.epoch);
+  if ce != #eq then ce else cmp_int_vec(a.coords, b.coords)
+}
+
+/// Compares two wave stamps under the causal product partial order (`<=p`).
+wave_stamp_partial_cmp_product(a: WaveStamp, b: WaveStamp) -> Ord | #none = if a.coords.len != b.coords.len {
+  #none
+} else {
+  res = loop i {
+    initial .has_lt = a.epoch < b.epoch;
+    initial .has_gt = a.epoch > b.epoch;
+    while i < a.coords.len;
+    ca = a.coords[i] else #outOfBounds -> 0;
+    cb = b.coords[i] else #outOfBounds -> 0;
+    if ca < cb {
+      has_lt' = true;
+    } else if ca > cb {
+      has_gt' = true;
+    };
+  };
+  if !res.has_lt && !res.has_gt { #eq } else if res.has_lt && !res.has_gt { #lt } else if !res.has_lt
+    && res.has_gt { #gt } else { #none }
+};
+
+/// Returns `true` iff `a <=p b` under the causal product partial order.
+wave_stamp_le_product(a: WaveStamp, b: WaveStamp) -> bool = match wave_stamp_partial_cmp_product(a, b) {
+  #lt -> true,
+  #eq -> true,
+  _ -> false,
+};
+
+/// Compile-time Naiad path summary representing minimum coordinate increments along a path.
+struct PathSummary { epoch_delta: int, coord_deltas: [int] }
+
+/// Zero-increment summary for acyclic pure stages.
+path_summary_zero(inner_depth: int) -> PathSummary {
+  ds = loop i {
+    initial .out: [int] = [];
+    while i < inner_depth;
+    out' = out.push(0);
+  }.out;
+  PathSummary(epoch_delta: 0, coord_deltas: ds)
+}
+
+/// Delay summary advancing root `epoch` by [delta].
+path_summary_epoch_step(delta: int, inner_depth: int) -> PathSummary = path_summary_zero(inner_depth) with {
+  epoch_delta = delta,
+};
+
+/// Feedback summary advancing inner coordinate [axis] by [delta].
+path_summary_inner_step(inner_depth: int, axis: int, delta: int) -> PathSummary | DbspError = if axis < 0
+  || axis >= inner_depth {
+  #dbspErr(#invalidWaveOrder("path summary axis out of bounds for inner depth"))
+} else {
+  z = path_summary_zero(inner_depth);
+  ds = z.coord_deltas.set(axis, delta) else #outOfBounds -> [];
+  PathSummary(epoch_delta: 0, coord_deltas: ds)
+};
+
+/// Returns `true` iff every increment coordinate in [p] is zero.
+path_summary_is_zero(p: PathSummary) -> bool = if p.epoch_delta != 0 { false } else {
+  loop i {
+    initial .z = true;
+    while i < p.coord_deltas.len && z;
+    if (p.coord_deltas[i] else #outOfBounds -> 0) != 0 {
+      z' = false;
+    };
+  }.z
+};
+
+/// Composes two path summaries (`a + b`) with checked addition.
+path_summary_compose(a: PathSummary, b: PathSummary) -> PathSummary | DbspError = if a.coord_deltas.len
+  != b.coord_deltas.len {
+  #dbspErr(#invalidWaveOrder("path summary inner depth mismatch during composition"))
+} else if a.epoch_delta > i64_max() - b.epoch_delta {
+  #dbspErr(#invalidWaveOrder("path summary epoch delta overflowed"))
+} else {
+  res = loop i {
+    initial .out: [int] = [];
+    initial .ov = false;
+    while i < a.coord_deltas.len && !ov;
+    da = a.coord_deltas[i] else #outOfBounds -> 0;
+    db = b.coord_deltas[i] else #outOfBounds -> 0;
+    if da > i64_max() - db {
+      ov' = true;
+    } else {
+      out' = out.push(da + db);
+    };
+  };
+  if res.ov { #dbspErr(#invalidWaveOrder("path summary coord delta overflowed")) } else {
+    PathSummary(epoch_delta: a.epoch_delta + b.epoch_delta, coord_deltas: res.out)
+  }
+};
+
+/// Returns `true` iff `a <=p b` coordinate-wise.
+path_summary_dominates(a: PathSummary, b: PathSummary) -> bool = if a.coord_deltas.len != b.coord_deltas.len
+  || a.epoch_delta > b.epoch_delta { false } else {
+  loop i {
+    initial .ok = true;
+    while i < a.coord_deltas.len && ok;
+    da = a.coord_deltas[i] else #outOfBounds -> 0;
+    db = b.coord_deltas[i] else #outOfBounds -> 0;
+    if da > db {
+      ok' = false;
+    };
+  }.ok
+};
+
+/// Advances [stamp] by [p] with checked addition.
+path_summary_apply(p: PathSummary, stamp: WaveStamp) -> WaveStamp | DbspError = if p.coord_deltas.len
+  != stamp.coords.len {
+  #dbspErr(#invalidWaveOrder("path summary depth does not match wave stamp depth"))
+} else if stamp.epoch > i64_max() - p.epoch_delta {
+  #dbspErr(#invalidWaveOrder("stamp epoch overflowed when applying path summary"))
+} else {
+  res = loop i {
+    initial .out: [int] = [];
+    initial .ov = false;
+    while i < stamp.coords.len && !ov;
+    c = stamp.coords[i] else #outOfBounds -> 0;
+    d = p.coord_deltas[i] else #outOfBounds -> 0;
+    if c > i64_max() - d {
+      ov' = true;
+    } else {
+      out' = out.push(c + d);
+    };
+  };
+  if res.ov { #dbspErr(#invalidWaveOrder("stamp coord overflowed when applying path summary")) } else {
+    WaveStamp(epoch: stamp.epoch + p.epoch_delta, coords: res.out)
+  }
+};
+
+/// Directed edge in a fixed-depth [PathGraph].
+struct PathEdge { to: int, summary: PathSummary }
+
+/// Static streaming operator graph computing compile-time all-pairs minimal path summaries.
+struct PathGraph { node_count: int, inner_depth: int, edges: [[PathEdge]] }
+
+/// Creates an operator graph with [node_count] nodes at fixed [inner_depth].
+path_graph_new(node_count: int, inner_depth: int) -> PathGraph {
+  es = loop i {
+    initial .out: [[PathEdge]] = [];
+    while i < node_count;
+    empty_row: [PathEdge] = [];
+    out' = out.push(empty_row);
+  }.out;
+  PathGraph(node_count:, inner_depth:, edges: es)
+}
+
+/// Adds a directed edge `from -> to` carrying [summary].
+path_graph_add_edge(g: PathGraph, from: int, to: int, summary: PathSummary) -> PathGraph | DbspError = if from
+  < 0
+  || from >= g.node_count
+  || to < 0
+  || to >= g.node_count {
+  #dbspErr(#invalidWaveOrder("path graph edge node id out of bounds"))
+} else if summary.coord_deltas.len != g.inner_depth {
+  #dbspErr(#invalidWaveOrder("path graph edge summary depth mismatch"))
+} else {
+  empty_row: [PathEdge] = [];
+  row = (g.edges[from] else #outOfBounds -> empty_row).push(PathEdge(to:, summary:));
+  next_edges = g.edges.set(from, row) else #outOfBounds -> [];
+  PathGraph(node_count: g.node_count, inner_depth: g.inner_depth, edges: next_edges)
+};
+
+/// Inserts [cand] into minimal incomparable antichain [ac], returning `(next_ac, changed)`.
+local insert_minimal_summary(ac: [PathSummary], cand: PathSummary) -> ([PathSummary], bool) {
+  dom_by_existing = loop i {
+    initial .d = false;
+    while i < ac.len && !d;
+    ex = ac[i] else #outOfBounds -> path_summary_zero(0);
+    if path_summary_dominates(ex, cand) {
+      d' = true;
+    };
+  }.d;
+  if dom_by_existing { (ac, false) } else {
+    kept = loop i {
+      initial .out: [PathSummary] = [];
+      while i < ac.len;
+      ex = ac[i] else #outOfBounds -> path_summary_zero(0);
+      out' = if path_summary_dominates(cand, ex) then out else out.push(ex);
+    }.out;
+    (kept.push(cand), true)
+  }
+}
+
+/// Computes minimal incomparable all-pairs path summaries `P(u, v)`, rejecting zero-delay cycles.
+path_graph_compute_all_pairs(g: PathGraph) -> [[[PathSummary]]] | DbspError {
+  n = g.node_count;
+  init_tbl = loop u {
+    initial .rows: [[[PathSummary]]] = [];
+    while u < n;
+    row = loop v {
+      initial .cols: [[PathSummary]] = [];
+      while v < n;
+      cell: [PathSummary] = if u == v then [path_summary_zero(g.inner_depth)] else [];
+      cols' = cols.push(cell);
+    }.cols;
+    rows' = rows.push(row);
+  }.rows;
+  res = loop {
+    initial .tbl = init_tbl;
+    initial changed = true;
+    initial .err: DbspError | #none = #none;
+    while changed && err == #none;
+    pass = relax_fixed_pass(g, tbl);
+    tbl' = pass.tbl;
+    changed' = pass.changed;
+    err' = pass.err;
+  };
+  match res.err { #none -> res.tbl, e -> e }
+}
+
+/// Result of one fixed-depth all-pairs relaxation pass.
+local struct RelaxPassRes { tbl: [[[PathSummary]]], changed: bool, err: DbspError | #none }
+
+/// Runs one Bellman-Ford relaxation pass over [g].
+local relax_fixed_pass(g: PathGraph, tbl0: [[[PathSummary]]]) -> RelaxPassRes {
+  n = g.node_count;
+  empty_pe: [PathEdge] = [];
+  empty_row: [[PathSummary]] = [];
+  empty_cell: [PathSummary] = [];
+  res = loop u {
+    initial .tbl = tbl0;
+    initial .changed = false;
+    initial .err: DbspError | #none = #none;
+    while u < n && err == #none;
+    u_edges = g.edges[u] else #outOfBounds -> empty_pe;
+    e_step = loop ei {
+      initial .t1 = tbl;
+      initial .c1 = changed;
+      initial .er1: DbspError | #none = #none;
+      while ei < u_edges.len && er1 == #none;
+      pe = u_edges[ei] else #outOfBounds -> PathEdge(to: 0, summary: path_summary_zero(0));
+      mid_row = t1[pe.to] else #outOfBounds -> empty_row;
+      v_step = loop v {
+        initial .t2 = t1;
+        initial .c2 = c1;
+        initial .er2: DbspError | #none = #none;
+        while v < n && er2 == #none;
+        tails = mid_row[v] else #outOfBounds -> empty_cell;
+        u_row = t2[u] else #outOfBounds -> empty_row;
+        cur_ac = u_row[v] else #outOfBounds -> empty_cell;
+        c_step = loop ti {
+          initial .ac = cur_ac;
+          initial .ch = false;
+          initial .er3: DbspError | #none = #none;
+          while ti < tails.len && er3 == #none;
+          tail_s = tails[ti] else #outOfBounds -> path_summary_zero(0);
+          match path_summary_compose(pe.summary, tail_s) {
+            #dbspErr(de) -> {
+              er3' = #dbspErr(de);
+            },
+            comp -> if u == v && path_summary_is_zero(comp) {
+              er3' = #dbspErr(#invalidWaveOrder("zero-increment cycle forbidden in streaming path graph"));
+            } else {
+              (ac2, did) = insert_minimal_summary(ac, comp);
+              ac' = ac2;
+              if did {
+                ch' = true;
+              };
+            },
+          };
+        };
+        if c_step.er3 != #none {
+          er2' = c_step.er3;
+        } else if c_step.ch {
+          nr = u_row.set(v, c_step.ac) else #outOfBounds -> [];
+          t2' = t2.set(u, nr) else #outOfBounds -> [];
+          c2' = true;
+        };
+      };
+      t1' = v_step.t2;
+      c1' = v_step.c2;
+      er1' = v_step.er2;
+    };
+    tbl' = e_step.t1;
+    changed' = e_step.c1;
+    err' = e_step.er1;
+  };
+  RelaxPassRes(tbl: res.tbl, changed: res.changed, err: res.err)
+}

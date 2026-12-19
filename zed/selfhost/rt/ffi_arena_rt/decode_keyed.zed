@@ -1,0 +1,305 @@
+//! Keyed-container (`PSet`, `PMap`, `Record`) arena decoding with memoized, byte-budgeted key-order
+//! verification (`design/05-06 §§7.1, 9.2–9.3`).
+//!
+//! Mirrors: crates/zed-rt/src/ffi_arena/decode_keyed.rs
+
+import rt.ffi_arena_rt.arena_dag.{ArenaEntry, ArenaField, ArenaHeap, arena_heap_alloc, arena_val_cmp};
+import rt.ffi_arena_rt.codec.{
+  ArenaNode,
+  FfiArenaError,
+  FfiArenaLimits,
+  U64NodeMap,
+  arena_node_bytes,
+  read_u32_le,
+  u64_node_map_get,
+  u64_node_map_insert,
+  u64_node_map_with_capacity,
+};
+
+/// Metadata tracked per decoded node: tree depth and cumulative byte weight.
+struct DecNodeMeta { depth: int, weight: int }
+
+/// Boxed child-index decode result.
+struct DecIdxRes { indices: [int], depth: int, weight: int }
+
+/// Boxed sequence/record decode result.
+struct DecSeqRes { heap: ArenaHeap, hid: int, depth: int, weight: int }
+
+/// Boxed full node decode result.
+struct DecNodeRes { heap: ArenaHeap, budget: KeyOrderBudget, hid: int, depth: int, weight: int }
+
+/// Tracks per-decode key comparison byte budget and memoizes proven `a < b` pairs so aliased DAGs decode in
+/// `O(N)` while distinct-pair adversarial arenas fail closed.
+struct KeyOrderBudget { remaining: int, limit: int, proven: U64NodeMap }
+
+/// Creates a fresh [KeyOrderBudget] with `limit = limits.max_bytes * 4`.
+key_order_budget_new(limits: FfiArenaLimits) -> KeyOrderBudget {
+  lim = limits.max_bytes * 4;
+  KeyOrderBudget(remaining: lim, limit: lim, proven: u64_node_map_with_capacity(64))
+}
+
+/// Checks `depth <= limits.max_depth`.
+dec_check_depth(depth: int, limits: FfiArenaLimits) -> bool = depth <= limits.max_depth;
+
+/// Checks `count <= limits.max_children_per_node`.
+dec_check_child_budget(count: int, limits: FfiArenaLimits) -> bool = count <= limits.max_children_per_node;
+
+/// Enforces strict postorder acyclicity (`0 <= child_id < cur_id`).
+dec_check_child_id(cur_id: int, child_id: int) -> bool = child_id >= 0 && child_id < cur_id;
+
+/// Validates that `[offset..offset + len)` lies inside `payload_len`.
+dec_check_payload_bounds(payload_len: int, offset: int, len: int) -> bool = offset >= 0
+  && len >= 0
+  && offset + len <= payload_len;
+
+/// Reads `node.meta` child indices from `payload` at `node.data_a`, verifying acyclicity, depth budget, and
+/// computing cumulative weight.
+dec_read_child_indices(
+  cur_id: int,
+  node: ArenaNode,
+  payload: [int],
+  meta: [DecNodeMeta],
+  limits: FfiArenaLimits,
+) -> DecIdxRes | FfiArenaError {
+  byte_len = node.meta * 4;
+  if !dec_check_child_budget(node.meta, limits) {
+    #limitExceeded("max_children_per_node", node.meta, limits.max_children_per_node)
+  } else if !dec_check_payload_bounds(payload.len, node.data_a, byte_len) {
+    #payloadOutOfBounds(node.data_a, byte_len, payload.len)
+  } else {
+    st = loop i {
+      initial .out: [int] = [];
+      initial .max_d = 0;
+      initial .wt = arena_node_bytes();
+      initial .err: FfiArenaError | #none = #none;
+      while err == #none && i < node.meta;
+      cid = read_u32_le(payload, node.data_a + i * 4);
+      if !dec_check_child_id(cur_id, cid) {
+        err' = #cycleOrForwardRef(cid, cur_id);
+      } else {
+        m = meta[cid] else #outOfBounds -> DecNodeMeta(depth: 0, weight: 0);
+        out' = out.push(cid);
+        max_d' = if m.depth > max_d { m.depth } else { max_d };
+        wt' = wt + m.weight;
+      }
+    };
+    match st.err {
+      #none -> if st.out.len == 0 {
+        DecIdxRes(indices: st.out, depth: 0, weight: st.wt)
+      } else if !dec_check_depth(st.max_d + 1, limits) {
+        #limitExceeded("max_depth", st.max_d + 1, limits.max_depth)
+      } else { DecIdxRes(indices: st.out, depth: st.max_d + 1, weight: st.wt) },
+      e -> e,
+    }
+  }
+}
+
+/// Verifies `nodes[a_idx] < nodes[b_idx]` under [KeyOrderBudget] with pair memoization.
+key_budget_check_less(
+  budget: KeyOrderBudget,
+  heap: ArenaHeap,
+  nodes: [int],
+  meta: [DecNodeMeta],
+  a_idx: int,
+  b_idx: int,
+  cur_id: int,
+) -> KeyOrderBudget | FfiArenaError {
+  if a_idx == b_idx { #unsortedOrDuplicateKey(cur_id) } else {
+    key = bitOr(shl(a_idx, 32), b_idx);
+    match u64_node_map_get(budget.proven, key) {
+      #none -> {
+        ma = meta[a_idx] else #outOfBounds -> DecNodeMeta(depth: 0, weight: 0);
+        mb = meta[b_idx] else #outOfBounds -> DecNodeMeta(depth: 0, weight: 0);
+        min_w = if ma.weight < mb.weight { ma.weight } else { mb.weight };
+        cost = min_w + 1;
+        if cost > budget.remaining { #limitExceeded("max_compare_bytes", cost, budget.limit) } else {
+          ha = nodes[a_idx] else #outOfBounds -> -1;
+          hb = nodes[b_idx] else #outOfBounds -> -1;
+          if arena_val_cmp(heap, ha, hb).ord != -1 { #unsortedOrDuplicateKey(cur_id) } else {
+            proven1 = u64_node_map_insert(budget.proven, key, 1);
+            KeyOrderBudget(remaining: budget.remaining - cost, limit: budget.limit, proven: proven1)
+          }
+        }
+      },
+      _ -> budget,
+    }
+  }
+}
+
+/// Verifies strictly ascending order over adjacent index pairs in `indices`.
+check_indices_strictly_asc(
+  budget: KeyOrderBudget,
+  heap: ArenaHeap,
+  nodes: [int],
+  meta: [DecNodeMeta],
+  indices: [int],
+  cur_id: int,
+) -> KeyOrderBudget | FfiArenaError {
+  st = loop i {
+    initial .b = budget;
+    initial .err: FfiArenaError | #none = #none;
+    while err == #none && i + 1 < indices.len;
+    a_idx = indices[i] else #outOfBounds -> 0;
+    b_idx = indices[i + 1] else #outOfBounds -> 0;
+    match key_budget_check_less(b, heap, nodes, meta, a_idx, b_idx, cur_id) {
+      (b1 is KeyOrderBudget) -> {
+        b' = b1;
+      },
+      e -> {
+        err' = e;
+      },
+    }
+  };
+  match st.err { #none -> st.b, e -> e }
+}
+
+/// Decodes a `PSet` node with strictly ascending key verification.
+decode_pset_node(
+  heap: ArenaHeap,
+  cur_id: int,
+  node: ArenaNode,
+  payload: [int],
+  nodes: [int],
+  meta: [DecNodeMeta],
+  limits: FfiArenaLimits,
+  budget: KeyOrderBudget,
+) -> DecNodeRes | FfiArenaError {
+  match dec_read_child_indices(cur_id, node, payload, meta, limits) {
+    DecIdxRes(indices:, depth:, weight:) -> match check_indices_strictly_asc(
+      budget,
+      heap,
+      nodes,
+      meta,
+      indices,
+      cur_id,
+    ) {
+      (b1 is KeyOrderBudget) -> {
+        handles = loop i {
+          initial .out: [int] = [];
+          while i < indices.len;
+          idx = indices[i] else #outOfBounds -> 0;
+          out' = out.push(nodes[idx] else #outOfBounds -> -1);
+        }.out;
+        al = arena_heap_alloc(heap, #pset(handles));
+        DecNodeRes(heap: al.heap, budget: b1, hid: al.id, depth:, weight:)
+      },
+      e -> e,
+    },
+    e -> e,
+  }
+}
+
+/// Decodes a `PMap` node with strictly ascending key verification.
+decode_pmap_node(
+  heap: ArenaHeap,
+  cur_id: int,
+  node: ArenaNode,
+  payload: [int],
+  nodes: [int],
+  meta: [DecNodeMeta],
+  limits: FfiArenaLimits,
+  budget: KeyOrderBudget,
+) -> DecNodeRes | FfiArenaError {
+  byte_len = node.meta * 8;
+  if !dec_check_child_budget(node.meta, limits) {
+    #limitExceeded("max_children_per_node", node.meta, limits.max_children_per_node)
+  } else if !dec_check_payload_bounds(payload.len, node.data_a, byte_len) {
+    #payloadOutOfBounds(node.data_a, byte_len, payload.len)
+  } else {
+    st = loop i {
+      initial .kidxs: [int] = [];
+      initial .entries: [ArenaEntry] = [];
+      initial .max_d = 0;
+      initial .wt = arena_node_bytes();
+      initial .err: FfiArenaError | #none = #none;
+      while err == #none && i < node.meta;
+      off = node.data_a + i * 8;
+      kid = read_u32_le(payload, off);
+      vid = read_u32_le(payload, off + 4);
+      if !dec_check_child_id(cur_id, kid) {
+        err' = #cycleOrForwardRef(kid, cur_id);
+      } else if !dec_check_child_id(cur_id, vid) {
+        err' = #cycleOrForwardRef(vid, cur_id);
+      } else {
+        mk = meta[kid] else #outOfBounds -> DecNodeMeta(depth: 0, weight: 0);
+        mv = meta[vid] else #outOfBounds -> DecNodeMeta(depth: 0, weight: 0);
+        d1 = if mk.depth > max_d { mk.depth } else { max_d };
+        d2 = if mv.depth > d1 { mv.depth } else { d1 };
+        kidxs' = kidxs.push(kid);
+        entries' = entries.push(
+          ArenaEntry(key: nodes[kid] else #outOfBounds -> -1, val: nodes[vid] else #outOfBounds -> -1),
+        );
+        max_d' = d2;
+        wt' = wt + mk.weight + mv.weight;
+      }
+    };
+    match st.err {
+      #none -> {
+        depth = if st.entries.len == 0 { 0 } else { st.max_d + 1 };
+        if !dec_check_depth(depth, limits) { #limitExceeded("max_depth", depth, limits.max_depth) } else {
+          match check_indices_strictly_asc(budget, heap, nodes, meta, st.kidxs, cur_id) {
+            (b1 is KeyOrderBudget) -> {
+              al = arena_heap_alloc(heap, #pmap(st.entries));
+              DecNodeRes(heap: al.heap, budget: b1, hid: al.id, depth:, weight: st.wt)
+            },
+            e -> e,
+          }
+        }
+      },
+      e -> e,
+    }
+  }
+}
+
+/// Decodes a `Record` node enforcing strictly ascending field symbols.
+decode_record_node(
+  heap: ArenaHeap,
+  cur_id: int,
+  node: ArenaNode,
+  payload: [int],
+  nodes: [int],
+  meta: [DecNodeMeta],
+  limits: FfiArenaLimits,
+) -> DecSeqRes | FfiArenaError {
+  byte_len = node.meta * 8;
+  if !dec_check_child_budget(node.meta, limits) {
+    #limitExceeded("max_children_per_node", node.meta, limits.max_children_per_node)
+  } else if !dec_check_payload_bounds(payload.len, node.data_a, byte_len) {
+    #payloadOutOfBounds(node.data_a, byte_len, payload.len)
+  } else {
+    st = loop i {
+      initial .fields: [ArenaField] = [];
+      initial .has_prev = false;
+      initial .prev_sym = 0;
+      initial .max_d = 0;
+      initial .wt = arena_node_bytes();
+      initial .err: FfiArenaError | #none = #none;
+      while err == #none && i < node.meta;
+      off = node.data_a + i * 8;
+      sym = read_u32_le(payload, off);
+      vid = read_u32_le(payload, off + 4);
+      if has_prev && sym <= prev_sym {
+        err' = #unsortedOrDuplicateKey(cur_id);
+      } else if !dec_check_child_id(cur_id, vid) {
+        err' = #cycleOrForwardRef(vid, cur_id);
+      } else {
+        mv = meta[vid] else #outOfBounds -> DecNodeMeta(depth: 0, weight: 0);
+        fields' = fields.push(ArenaField(sym:, val: nodes[vid] else #outOfBounds -> -1));
+        has_prev' = true;
+        prev_sym' = sym;
+        max_d' = if mv.depth > max_d { mv.depth } else { max_d };
+        wt' = wt + mv.weight;
+      }
+    };
+    match st.err {
+      #none -> {
+        depth = if st.fields.len == 0 { 0 } else { st.max_d + 1 };
+        if !dec_check_depth(depth, limits) { #limitExceeded("max_depth", depth, limits.max_depth) } else {
+          al = arena_heap_alloc(heap, #record(st.fields));
+          DecSeqRes(heap: al.heap, hid: al.id, depth:, weight: st.wt)
+        }
+      },
+      e -> e,
+    }
+  }
+}

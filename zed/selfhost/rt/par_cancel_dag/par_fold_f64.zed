@@ -1,0 +1,180 @@
+//! Mirrors: crates/zed-rt/src/par_fold_f64.rs
+//!
+//! Bit-identical IEEE-754 `f64` canonical-tree reductions (`Add`, `Mul`, `Min`, `Max`) and Neumaier
+//! compensated canonical-tree summation (`NeumaierPair`).
+
+/// Grouped constants for `par_fold_f64`.
+local F64_CFG = { #maxCanonDepth -> 64 };
+
+/// Built-in IEEE-754 `f64` reduction operators (`F64ReduceOp`).
+type F64ReduceOp = #add | #mul | #min | #max;
+
+/// Unrounded `(sum, comp)` carrier for Neumaier compensated canonical-tree summation.
+struct NeumaierPair { sum: f64, comp: f64 }
+
+/// Returns exact empty-sequence identity (`-0.0` for `#add`, `1.0` for `#mul`, `#none` for `#min`/`#max`).
+f64_op_empty_identity(op: F64ReduceOp) -> f64 | #none = match op {
+  #add -> -0.0,
+  #mul -> 1.0,
+  #min -> #none,
+  #max -> #none,
+};
+
+/// Returns `true` iff [x] is NaN (`x != x`).
+local f64_is_nan(x: f64) -> bool = x != x;
+
+/// Returns `true` iff [x] is finite (neither NaN nor infinite).
+local f64_is_finite(x: f64) -> bool = !f64_is_nan(x) && x - x == 0.0;
+
+/// Returns absolute value of [x].
+local f64_abs(x: f64) -> f64 = if x < 0.0 then -x else x;
+
+/// Returns `true` iff [x] is negative zero (`x == 0.0 && 1.0 / x < 0.0`).
+local f64_is_neg_zero(x: f64) -> bool = x == 0.0 && 1.0 / x < 0.0;
+
+/// IEEE 754-2019 `minimum`: propagates NaN and orders `-0.0 < +0.0`.
+f64_min_ieee(a: f64, b: f64) -> f64 = if f64_is_nan(a) || f64_is_nan(b) { 0.0 / 0.0 } else if a < b
+  || a == b && (a < 0.0 || f64_is_neg_zero(a)) { a } else { b };
+
+/// IEEE 754-2019 `maximum`: propagates NaN and orders `-0.0 < +0.0`.
+f64_max_ieee(a: f64, b: f64) -> f64 = if f64_is_nan(a) || f64_is_nan(b) { 0.0 / 0.0 } else if a > b
+  || a == b && !(a < 0.0 || f64_is_neg_zero(a)) { a } else { b };
+
+/// Combines two `f64` values under [op].
+f64_op_apply(op: F64ReduceOp, a: f64, b: f64) -> f64 = match op {
+  #add -> a + b,
+  #mul -> a * b,
+  #min -> f64_min_ieee(a, b),
+  #max -> f64_max_ieee(a, b),
+};
+
+/// Constructs a Neumaier leaf carrier `(value, 0.0)`.
+neumaier_from_f64(value: f64) -> NeumaierPair = NeumaierPair(sum: value, comp: 0.0);
+
+/// Combines two [NeumaierPair] carriers using Neumaier's compensated rule.
+neumaier_combine(a: NeumaierPair, b: NeumaierPair) -> NeumaierPair {
+  s = a.sum + b.sum;
+  err = if f64_abs(a.sum) >= f64_abs(b.sum) { a.sum - s + b.sum } else { b.sum - s + a.sum };
+  NeumaierPair(sum: s, comp: a.comp + b.comp + err)
+}
+
+/// Applies final compensation term, preserving `-0.0` when `comp == 0.0`.
+neumaier_finish(p: NeumaierPair) -> f64 = if f64_is_finite(p.sum) && p.comp != 0.0 { p.sum + p.comp } else {
+  p.sum
+};
+
+/// Creates a 64-slot `f64` block table for binary-carry canonical reduction.
+local make_f64_blocks() -> [f64] = loop i {
+  initial .out: [f64] = [];
+  while i < F64_CFG[#maxCanonDepth];
+  out' = out.push(0.0);
+}.out;
+
+/// Creates a 64-slot [NeumaierPair] block table for binary-carry compensated reduction.
+local make_neumaier_blocks() -> [NeumaierPair] = loop i {
+  initial .out: [NeumaierPair] = [];
+  while i < F64_CFG[#maxCanonDepth];
+  out' = out.push(neumaier_from_f64(0.0));
+}.out;
+
+/// Canonical binary-decomposition `f64` reduction over [values] (`par_fold_f64_canonical`).
+par_fold_f64_canonical(values: [f64], op: F64ReduceOp) -> f64 | #none {
+  if values.len == 0 { f64_op_empty_identity(op) } else {
+    st = loop i {
+      initial .blocks = make_f64_blocks();
+      initial .mask = 0;
+      while i < values.len;
+      v0 = values[i] else #outOfBounds -> 0.0;
+      step = loop {
+        initial .cur = v0;
+        initial .m = mask;
+        initial .h: int[0..] = 0;
+        while h < F64_CFG[#maxCanonDepth] && bitAnd(shr(m, h), 1) != 0;
+        prev = blocks[h] else #outOfBounds -> 0.0;
+        cur' = f64_op_apply(op, prev, cur);
+        m' = bitXor(m, shl(1, h));
+        h' = h + 1;
+      };
+      blocks' = blocks.set(step.h, step.cur) else #outOfBounds -> [];
+      mask' = bitOr(step.m, shl(1, step.h));
+    };
+    fin = loop {
+      initial .m = st.mask;
+      initial .has_acc = false;
+      initial .acc = 0.0;
+      initial .h: int[0..] = 0;
+      while h < F64_CFG[#maxCanonDepth] && m != 0;
+      if bitAnd(shr(m, h), 1) != 0 {
+        v = st.blocks[h] else #outOfBounds -> 0.0;
+        m' = bitXor(m, shl(1, h));
+        if !has_acc {
+          has_acc' = true;
+          acc' = v;
+        } else {
+          acc' = f64_op_apply(op, v, acc);
+        };
+      };
+      h' = h + 1;
+    };
+    fin.acc
+  }
+}
+
+/// Canonical `f64` reduction with explicit initial accumulator [init_val].
+par_fold_f64_canonical_with_init(values: [f64], op: F64ReduceOp, init_val: f64) -> f64 {
+  if values.len == 0 { init_val } else {
+    match par_fold_f64_canonical(values, op) { #none -> init_val, r -> f64_op_apply(op, init_val, r) }
+  }
+}
+
+/// Neumaier compensated canonical-tree summation over [values] (`par_fold_f64_compensated`).
+par_fold_f64_compensated(values: [f64]) -> f64 {
+  if values.len == 0 { -0.0 } else {
+    st = loop i {
+      initial .blocks = make_neumaier_blocks();
+      initial .mask = 0;
+      while i < values.len;
+      p0 = neumaier_from_f64(values[i] else #outOfBounds -> 0.0);
+      step = loop {
+        initial .cur = p0;
+        initial .m = mask;
+        initial .h: int[0..] = 0;
+        while h < F64_CFG[#maxCanonDepth] && bitAnd(shr(m, h), 1) != 0;
+        prev = blocks[h] else #outOfBounds -> neumaier_from_f64(0.0);
+        cur' = neumaier_combine(prev, cur);
+        m' = bitXor(m, shl(1, h));
+        h' = h + 1;
+      };
+      blocks' = blocks.set(step.h, step.cur) else #outOfBounds -> [];
+      mask' = bitOr(step.m, shl(1, step.h));
+    };
+    fin = loop {
+      initial .m = st.mask;
+      initial .has_acc = false;
+      initial .acc = neumaier_from_f64(0.0);
+      initial .h: int[0..] = 0;
+      while h < F64_CFG[#maxCanonDepth] && m != 0;
+      if bitAnd(shr(m, h), 1) != 0 {
+        v = st.blocks[h] else #outOfBounds -> neumaier_from_f64(0.0);
+        m' = bitXor(m, shl(1, h));
+        if !has_acc {
+          has_acc' = true;
+          acc' = v;
+        } else {
+          acc' = neumaier_combine(v, acc);
+        };
+      };
+      h' = h + 1;
+    };
+    neumaier_finish(fin.acc)
+  }
+}
+
+/// Neumaier compensated canonical-tree summation with explicit [init_val].
+par_fold_f64_compensated_with_init(values: [f64], init_val: f64) -> f64 {
+  if values.len == 0 { init_val } else {
+    neumaier_finish(
+      neumaier_combine(neumaier_from_f64(init_val), neumaier_from_f64(par_fold_f64_compensated(values))),
+    )
+  }
+}

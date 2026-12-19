@@ -1,0 +1,375 @@
+//! MCP 2024-11-05 `resources/list`, `resources/read`, `prompts/list`, `prompts/get`, and `skill_prompt` tool
+//! backing `zedc mcp` with the version-pinned authoring prompt (`design/ZED_AUTHORING_PROMPT.md`),
+//! `docs/CLI_REFERENCE.md`, normative PEG grammars, and embedded `driver.skills`.
+//!
+//! Mirrors: crates/zedc/src/mcp_resources_prompts.rs 1-to-1 in pure `SyntaxMode::DotAssign` with
+//! `PortCaps = []`.
+
+import diag.text_util.{diag_int_dec, str_trim};
+import driver.agent_json.{hash_source_hex};
+import driver.skills.{SkillTopic, get_skill_topic, render_skill_slice, render_skills_list};
+import syntax.format.text_util.{str_strip_prefix};
+import zedc.core.json_writer.{
+  JsonWriter,
+  jw_begin_field_arr,
+  jw_begin_field_obj,
+  jw_begin_obj,
+  jw_end_arr,
+  jw_end_obj,
+  jw_field_bool,
+  jw_field_int,
+  jw_field_str,
+  jw_finish,
+  jw_new,
+  jw_str_val,
+};
+import zedc.core.text.{str_join, str_slice_bytes_safe, str_to_ascii_lower};
+import zedc.lsp_json_lex.{JsonDoc, json_as_str, json_get};
+import zedc.mcp_resources_prompts_data.{
+  JSONRPC_INVALID_PARAMS,
+  JSONRPC_RESOURCE_NOT_FOUND,
+  McpDocBundle,
+  URI_AUTHORING_PROMPT,
+  URI_CLI_REFERENCE,
+  URI_GRAMMAR_FULL,
+  URI_GRAMMAR_LEXICAL,
+  URI_GRAMMAR_NOTATION,
+  URI_GRAMMAR_SYNTAX,
+  URI_SKILLS_INDEX,
+  URI_SKILLS_PREFIX,
+  extract_markdown_section_from,
+  markdown_sections_from,
+  mcp_doc_bundle_default,
+  render_full_grammar_bundle,
+  write_mcp_prompts_list_result,
+  write_resource_entry,
+};
+
+/// Builds the full concatenated normative Zed PEG grammar (`notation` + `lexical` + `syntax`).
+render_full_grammar(bundle: McpDocBundle) -> Utf8String = render_full_grammar_bundle(bundle);
+
+/// Extracts top-level `## ` section headings from [markdown] (`markdown_sections`).
+markdown_sections(markdown: Utf8String) -> [Utf8String] = markdown_sections_from(markdown);
+
+/// Extracts all `## ` sections whose heading matches [query] (case-insensitive prefix or substring).
+extract_markdown_section(markdown: Utf8String, query: Utf8String) -> Utf8String
+  | #none = extract_markdown_section_from(markdown, query);
+
+/// Normalizes an optional string argument by trimming whitespace and collapsing empty strings to `#none`.
+local trim_opt_nonempty(opt: Utf8String | #none) -> Utf8String | #none = match opt {
+  #none -> #none,
+  s -> {
+    t = str_trim(s);
+    if t.byte_len == 0 then #none else t
+  },
+};
+
+/// Executes the `skill_prompt` MCP tool (`handle_skill_prompt_tool`).
+handle_skill_prompt_tool(
+  bundle: McpDocBundle,
+  topic: Utf8String | #none,
+  section: Utf8String | #none,
+  full: bool | #none,
+) -> #ok(Utf8String) | #err(Utf8String) = match trim_opt_nonempty(topic) {
+  #none -> handle_authoring_skill_prompt(bundle, trim_opt_nonempty(section), full),
+  topic_id -> {
+    sec: #none | #some(Utf8String) = match trim_opt_nonempty(section) { #none -> #none, s -> #some(s) };
+    match get_skill_topic(topic_id, sec) {
+      #ok(slice) -> #ok(render_skill_slice(slice, bundle.version, bundle.prelude_hex, true)),
+      #err(#errRuntime(msg)) -> #err(msg),
+      #err(_) -> #err("unknown skill topic `" ++ topic_id ++ "`"),
+    }
+  },
+};
+
+/// Builds the `zedc.skill_prompt.v1` JSON payload for the authoring prompt branch of `skill_prompt`.
+local handle_authoring_skill_prompt(
+  bundle: McpDocBundle,
+  sec_filter: Utf8String | #none,
+  full: bool | #none,
+) -> #ok(Utf8String) | #err(Utf8String) {
+  digest = hash_source_hex(bundle.authoring_prompt);
+  sections = markdown_sections(bundle.authoring_prompt);
+  want_full = match full { #none -> true, b -> b };
+  content_res: #ok(Utf8String) | #err(Utf8String) = match sec_filter {
+    #none -> if want_full { #ok(bundle.authoring_prompt) } else {
+      #ok(
+        "zedc "
+          ++ bundle.version
+          ++ " authoring prompt (blake3="
+          ++ digest
+          ++ ", sections="
+          ++ diag_int_dec(sections.len)
+          ++ ")",
+      )
+    },
+    q -> match extract_markdown_section(bundle.authoring_prompt, q) {
+      #none -> #err(
+        "no section matching `"
+          ++ q
+          ++ "` in authoring prompt; available sections: "
+          ++ str_join(sections, ", "),
+      ),
+      found -> #ok(found),
+    },
+  };
+  match content_res {
+    #err(e) -> #err(e),
+    #ok(content) -> {
+      is_full = want_full && match sec_filter { #none -> true, _ -> false };
+      bytes = bundle.authoring_prompt.byte_len;
+      approx = (bytes + 3) div 4;
+      w0 = jw_field_str(jw_begin_obj(jw_new()), "schema", "zedc.skill_prompt.v1");
+      w1 = jw_field_str(jw_field_str(w0, "version", bundle.version), "prompt_blake3", digest);
+      w2 = jw_field_str(
+        jw_field_str(w1, "grammar_uri", URI_GRAMMAR_FULL),
+        "cli_reference_uri",
+        URI_CLI_REFERENCE,
+      );
+      w3 = jw_field_int(
+        jw_field_int(jw_field_bool(w2, "full", is_full), "bytes", bytes),
+        "approx_tokens",
+        approx,
+      );
+      w4 = match sec_filter { #none -> w3, s -> jw_field_str(w3, "section", s) };
+      w5 = loop i {
+        initial .acc = jw_begin_field_arr(w4, "sections");
+        while i < sections.len;
+        acc' = jw_str_val(acc, sections[i] else #outOfBounds -> "");
+      }.acc;
+      w6 = jw_field_str(jw_end_arr(w5), "content", content);
+      #ok(jw_finish(jw_end_obj(w6)))
+    },
+  }
+}
+
+/// Writes the MCP 2024-11-05 `resources/list` `result` object into [w] (`write_mcp_resources_list_result`).
+write_mcp_resources_list_result(w: JsonWriter, bundle: McpDocBundle) -> JsonWriter {
+  short_p = str_slice_bytes_safe(hash_source_hex(bundle.authoring_prompt), 0, 12);
+  prompt_desc = "Version-pinned Zed authoring & durable software engineering prompt (zedc "
+    ++ bundle.version
+    ++ ", blake3:"
+    ++ short_p
+    ++ "; DAG architecture, <=500 LOC, DRY, >=95% coverage, 1x->8x O(n log n) PMU benchmarks, "
+    ++ "Markdown docstrings; full PEG grammar at "
+    ++ URI_GRAMMAR_FULL
+    ++ "; all CLI switches at "
+    ++ URI_CLI_REFERENCE
+    ++ ").";
+  short_c = str_slice_bytes_safe(hash_source_hex(bundle.cli_reference), 0, 12);
+  cli_desc = "Complete zedc compiler CLI reference covering all global switches, subcommands, flags, "
+    ++ "and environment variables (docs/CLI_REFERENCE.md, blake3:"
+    ++ short_c
+    ++ ").";
+  short_g = str_slice_bytes_safe(hash_source_hex(render_full_grammar(bundle)), 0, 12);
+  gram_desc = "Complete normative Zed PEG grammar (notation.peg + lexical.peg + syntax.peg, blake3:"
+    ++ short_g
+    ++ ").";
+  w0 = jw_begin_field_arr(jw_begin_field_obj(w, "result"), "resources");
+  w1 = write_resource_entry(w0, URI_AUTHORING_PROMPT, "Zed Authoring Prompt", prompt_desc, "text/markdown");
+  w2 = write_resource_entry(
+    w1,
+    URI_CLI_REFERENCE,
+    "Zed Compiler CLI Reference (All Switches)",
+    cli_desc,
+    "text/markdown",
+  );
+  w3 = write_resource_entry(
+    w2,
+    URI_GRAMMAR_FULL,
+    "Zed Full Normative Grammar (PEG)",
+    gram_desc,
+    "text/plain",
+  );
+  w4 = write_resource_entry(
+    w3,
+    URI_GRAMMAR_SYNTAX,
+    "Zed Syntax Grammar (zed/grammar/syntax.peg)",
+    "Normative Zed PEG syntax productions (`zed/grammar/syntax.peg`).",
+    "text/plain",
+  );
+  w5 = write_resource_entry(
+    w4,
+    URI_GRAMMAR_LEXICAL,
+    "Zed Lexical Grammar (zed/grammar/lexical.peg)",
+    "Normative Zed PEG lexical tokens and literals (`zed/grammar/lexical.peg`).",
+    "text/plain",
+  );
+  w6 = write_resource_entry(
+    w5,
+    URI_GRAMMAR_NOTATION,
+    "Zed Grammar Notation (zed/grammar/notation.peg)",
+    "PEG operator notation conventions (`zed/grammar/notation.peg`).",
+    "text/plain",
+  );
+  w7 = write_resource_entry(
+    w6,
+    URI_SKILLS_INDEX,
+    "Zed Skills Index",
+    "Deterministic JSON index of all embedded Zed compiler skill topics and prelude digest.",
+    "application/json",
+  );
+  w8 = loop i {
+    initial .acc = w7;
+    while i < bundle.skills.len;
+    acc' = match bundle.skills[i] {
+      #outOfBounds -> acc,
+      t -> write_resource_entry(acc, URI_SKILLS_PREFIX ++ t.id, t.title, t.summary, "text/markdown"),
+    };
+  }.acc;
+  jw_end_obj(jw_end_arr(w8))
+}
+
+/// Finds a skill topic inside [skills] by case-insensitive exact slug match.
+local find_bundle_skill(skills: [SkillTopic], topic_id: Utf8String) -> SkillTopic | #none {
+  needle = str_to_ascii_lower(topic_id);
+  loop i {
+    initial .hit: SkillTopic | #none = #none;
+    while i < skills.len && match hit { #none -> true, _ -> false };
+    hit' = match skills[i] {
+      #outOfBounds -> hit,
+      t -> if str_to_ascii_lower(t.id) == needle then t else hit,
+    };
+  }.hit
+}
+
+/// Resolves an MCP `resources/read` URI into `#ok((mime_type, text))` or `#err((code, message))`.
+read_mcp_resource(bundle: McpDocBundle, uri: Utf8String) -> #ok((Utf8String, Utf8String))
+  | #err((int, Utf8String)) = if uri == URI_AUTHORING_PROMPT {
+  #ok(("text/markdown", bundle.authoring_prompt))
+} else if uri == URI_CLI_REFERENCE { #ok(("text/markdown", bundle.cli_reference)) } else if uri
+  == URI_GRAMMAR_FULL { #ok(("text/plain", render_full_grammar(bundle))) } else if uri == URI_GRAMMAR_SYNTAX {
+  #ok(("text/plain", bundle.grammar_syntax))
+} else if uri == URI_GRAMMAR_LEXICAL { #ok(("text/plain", bundle.grammar_lexical)) } else if uri
+  == URI_GRAMMAR_NOTATION { #ok(("text/plain", bundle.grammar_notation)) } else if uri == URI_SKILLS_INDEX {
+  #ok(("application/json", render_skills_list(bundle.version, bundle.prelude_hex, true)))
+} else {
+  match str_strip_prefix(uri, URI_SKILLS_PREFIX) {
+    #none -> #err((JSONRPC_RESOURCE_NOT_FOUND, "resource not found: `" ++ uri ++ "`")),
+    topic_id -> match find_bundle_skill(bundle.skills, topic_id) {
+      #none -> #err((JSONRPC_RESOURCE_NOT_FOUND, "resource not found: `" ++ uri ++ "`")),
+      t -> #ok(("text/markdown", t.content)),
+    },
+  }
+};
+
+/// Writes the MCP 2024-11-05 `resources/read` `result` object into [w] (`write_mcp_resource_read_result`).
+write_mcp_resource_read_result(
+  w: JsonWriter,
+  uri: Utf8String,
+  mime_type: Utf8String,
+  text: Utf8String,
+) -> JsonWriter {
+  w1 = jw_begin_obj(jw_begin_field_arr(jw_begin_field_obj(w, "result"), "contents"));
+  w2 = jw_field_str(jw_field_str(jw_field_str(w1, "uri", uri), "mimeType", mime_type), "text", text);
+  jw_end_obj(jw_end_arr(jw_end_obj(w2)))
+}
+
+/// Extracts a trimmed non-empty string field [key] from optional JSON object [args_id] in [doc].
+local arg_str_from_json(doc: JsonDoc | #none, args_id: int | #none, key: Utf8String) -> Utf8String
+  | #none = match (doc, args_id) {
+  (#none, _) -> #none,
+  (_, #none) -> #none,
+  (d, aid) -> match json_get(d, aid, key) {
+    #none -> #none,
+    vid -> match json_as_str(d, vid) { #none -> #none, s -> trim_opt_nonempty(s) },
+  },
+};
+
+/// Resolves the `zed-grammar` prompt part (`full`, `syntax`, `lexical`, or `notation`).
+resolve_grammar_prompt(bundle: McpDocBundle, part: Utf8String) -> #ok((Utf8String, Utf8String))
+  | #err((int, Utf8String)) = match part {
+  "full" -> #ok(
+    ("Full normative Zed PEG grammar (notation + lexical + syntax)", render_full_grammar(bundle)),
+  ),
+  "syntax" -> #ok(("Normative Zed PEG syntax grammar (zed/grammar/syntax.peg)", bundle.grammar_syntax)),
+  "lexical" -> #ok(("Normative Zed PEG lexical grammar (zed/grammar/lexical.peg)", bundle.grammar_lexical)),
+  "notation" -> #ok(("Normative Zed PEG notation guide (zed/grammar/notation.peg)", bundle.grammar_notation)),
+  other -> #err(
+    (
+      JSONRPC_INVALID_PARAMS,
+      "unknown `part` `"
+        ++ other
+        ++ "` for `zed-grammar`; expected `full`, `syntax`, `lexical`, or `notation`",
+    ),
+  ),
+};
+
+/// Resolves an MCP `prompts/get` request into `#ok((description, message_text))` or `#err((code, message))`.
+get_mcp_prompt(bundle: McpDocBundle, name: Utf8String, doc: JsonDoc | #none, args_id: int | #none) -> #ok(
+  (Utf8String, Utf8String),
+)
+  | #err((int, Utf8String)) = match name {
+  "zed-authoring" -> {
+    filt = match arg_str_from_json(doc, args_id, "section") {
+      #none -> arg_str_from_json(doc, args_id, "focus"),
+      s -> s,
+    };
+    prompt_desc = "Version-pinned Zed authoring prompt (zedc " ++ bundle.version ++ ")";
+    match filt {
+      #none -> #ok((prompt_desc, bundle.authoring_prompt)),
+      q -> match extract_markdown_section(bundle.authoring_prompt, q) {
+        #none -> #err((JSONRPC_INVALID_PARAMS, "no authoring prompt section matching `" ++ q ++ "`")),
+        found -> #ok((prompt_desc, found)),
+      },
+    }
+  },
+  "zed-engineering" -> {
+    text = match extract_markdown_section(bundle.authoring_prompt, "10. Durable") {
+      #none -> bundle.authoring_prompt,
+      s -> s,
+    };
+    prompt_desc = "Durable software engineering standards for moderate-to-large Zed codebases (zedc "
+      ++ bundle.version
+      ++ ")";
+    #ok((prompt_desc, text))
+  },
+  "zed-cli" -> {
+    prompt_desc = "Complete zedc CLI reference (zedc " ++ bundle.version ++ ")";
+    match arg_str_from_json(doc, args_id, "section") {
+      #none -> #ok((prompt_desc, bundle.cli_reference)),
+      q -> match extract_markdown_section(bundle.cli_reference, q) {
+        #none -> #err((JSONRPC_INVALID_PARAMS, "no CLI reference section matching `" ++ q ++ "`")),
+        found -> #ok((prompt_desc, found)),
+      },
+    }
+  },
+  "zed-grammar" -> {
+    part = match arg_str_from_json(doc, args_id, "part") { #none -> "full", p -> p };
+    resolve_grammar_prompt(bundle, part)
+  },
+  "zed-skill" -> match arg_str_from_json(doc, args_id, "topic") {
+    #none -> #err((JSONRPC_INVALID_PARAMS, "missing required `topic` argument for `zed-skill`")),
+    topic -> {
+      sec: #none | #some(Utf8String) = match arg_str_from_json(doc, args_id, "section") {
+        #none -> #none,
+        s -> #some(s),
+      };
+      match get_skill_topic(topic, sec) {
+        #ok(slice) -> #ok((slice.title, slice.content)),
+        #err(#errRuntime(msg)) -> #err((JSONRPC_INVALID_PARAMS, msg)),
+        #err(_) -> #err((JSONRPC_INVALID_PARAMS, "unknown skill topic `" ++ topic ++ "`")),
+      }
+    },
+  },
+  _ -> #err((JSONRPC_INVALID_PARAMS, "unknown prompt `" ++ name ++ "`")),
+};
+
+/// Writes the MCP 2024-11-05 `prompts/get` `result` object into [w] (`write_mcp_prompt_get_result`).
+write_mcp_prompt_get_result(w: JsonWriter, description: Utf8String, text: Utf8String) -> JsonWriter {
+  w1 = jw_begin_field_arr(
+    jw_field_str(jw_begin_field_obj(w, "result"), "description", description),
+    "messages",
+  );
+  w2 = jw_field_str(jw_begin_obj(w1), "role", "user");
+  w3 = jw_end_obj(
+    jw_field_str(jw_field_str(jw_begin_field_obj(w2, "content"), "type", "text"), "text", text),
+  );
+  jw_end_obj(jw_end_arr(jw_end_obj(w3)))
+}
+
+/// Convenience helper returning the default [McpDocBundle] from `mcp_resources_prompts_data`.
+default_mcp_doc_bundle() -> McpDocBundle = mcp_doc_bundle_default();
+
+/// Re-exports `write_mcp_prompts_list_result` from `mcp_resources_prompts_data`.
+write_mcp_prompts_list(w: JsonWriter) -> JsonWriter = write_mcp_prompts_list_result(w);

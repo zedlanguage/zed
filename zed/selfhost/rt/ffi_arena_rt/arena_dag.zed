@@ -1,0 +1,320 @@
+//! Self-contained refcount-tracked DAG heap model for pure-Zed flat-arena serialization and decoding
+//! (`encode_dag_arena` / `decode_dag_arena`).
+//!
+//! Mirrors: crates/zed-rt/src/ffi_arena.rs
+
+import rt.ffi_arena_rt.validate.{cmp_byte_slices};
+
+/// Range flag constants matching `crates/zed-rt/src/heap_coll.rs`.
+local RANGE_FLAGS = { #inclusive -> 1, #open -> 2 };
+
+/// Returns `RANGE_FLAG_INCLUSIVE` (`1`).
+arena_range_flag_inclusive() -> int = RANGE_FLAGS[#inclusive];
+
+/// Returns `RANGE_FLAG_OPEN` (`2`).
+arena_range_flag_open() -> int = RANGE_FLAGS[#open];
+
+/// Unsupported runtime object tag for fail-closed FFI export tests (`ObjTag::Closure = 7`).
+local UNSUPPORTED_TAG_CLOSURE = 7;
+
+/// Returns `ObjTag::Closure` (`7`).
+arena_obj_tag_closure() -> int = UNSUPPORTED_TAG_CLOSURE;
+
+/// Record field `(field_sym, val_handle)` inside an [ArenaVal].
+struct ArenaField { sym: int, val: int }
+
+/// Map entry `(key_handle, val_handle)` inside an [ArenaVal].
+struct ArenaEntry { key: int, val: int }
+
+/// Structured value stored in an [ArenaHeap] slot (all 16 `ArenaKind`s + `#closure`).
+type ArenaVal = #unit
+  | #bool(bool)
+  | #int(int)
+  | #f64(int)
+  | #atom(int)
+  | #str([int])
+  | #bytes([int])
+  | #bigint(int, [int])
+  | #range(int, int, int, int)
+  | #tuple([int])
+  | #array([int])
+  | #pvec([int])
+  | #pset([int])
+  | #pmap([ArenaEntry])
+  | #record([ArenaField])
+  | #atomPayload(int, int)
+  | #closure(int);
+
+/// One refcount-tracked slot in an [ArenaHeap].
+struct ArenaSlot { rc: int, val: ArenaVal, is_heap: bool }
+
+/// Self-contained DAG heap with explicit refcounts and `live_objects` tracking.
+struct ArenaHeap { heap_id: int, slots: [ArenaSlot], live_objects: int }
+
+/// Boxed allocation result returned by [arena_heap_alloc].
+struct ArenaAlloc { heap: ArenaHeap, id: int }
+
+/// Boxed comparison step returned by [cmp_step_same_rank].
+struct CmpStep { ord: int, wa: [int], wb: [int] }
+
+/// Boxed ordering result returned by [arena_val_cmp].
+struct ArenaOrd { ord: int }
+
+/// Creates an empty [ArenaHeap] with the given `heap_id`.
+arena_heap_new(heap_id: int) -> ArenaHeap = ArenaHeap(heap_id:, slots: [], live_objects: 0);
+
+/// Returns whether an [ArenaVal] is heap-allocated (deduplicated by address in DAG export).
+arena_val_is_heap(v: ArenaVal) -> bool = match v {
+  #unit -> false,
+  #bool(_) -> false,
+  #int(_) -> false,
+  #f64(_) -> false,
+  #atom(_) -> false,
+  _ -> true,
+};
+
+/// Returns the 1-based heap key for a heap-allocated handle (`0` for scalars).
+arena_heap_key(heap: ArenaHeap, handle: int) -> int {
+  slot = heap.slots[handle] else #outOfBounds -> ArenaSlot(rc: 0, val: #unit, is_heap: false);
+  if slot.is_heap { handle + 1 } else { 0 }
+}
+
+/// Returns the value stored at `handle`, or `#unit` if out of bounds.
+arena_heap_get(heap: ArenaHeap, handle: int) -> ArenaVal {
+  slot = heap.slots[handle] else #outOfBounds -> ArenaSlot(rc: 0, val: #unit, is_heap: false);
+  slot.val
+}
+
+/// Allocates a new value on [heap], retaining any direct child handles.
+arena_heap_alloc(heap: ArenaHeap, val: ArenaVal) -> ArenaAlloc {
+  is_h = arena_val_is_heap(val);
+  h1 = arena_heap_retain_children(heap, val);
+  id = h1.slots.len;
+  slots1 = h1.slots.push(ArenaSlot(rc: 1, val:, is_heap: is_h));
+  live1 = if is_h { h1.live_objects + 1 } else { h1.live_objects };
+  ArenaAlloc(heap: ArenaHeap(heap_id: h1.heap_id, slots: slots1, live_objects: live1), id:)
+}
+
+/// Increments the refcount of `handle` if it is a live heap object.
+arena_heap_retain(heap: ArenaHeap, handle: int) -> ArenaHeap {
+  if handle < 0 || handle >= heap.slots.len { heap } else {
+    slot = heap.slots[handle] else #outOfBounds -> ArenaSlot(rc: 0, val: #unit, is_heap: false);
+    if !slot.is_heap || slot.rc <= 0 { heap } else {
+      ns = ArenaSlot(rc: slot.rc + 1, val: slot.val, is_heap: true);
+      slots1 = heap.slots.set(handle, ns) else #outOfBounds -> heap.slots;
+      ArenaHeap(heap_id: heap.heap_id, slots: slots1, live_objects: heap.live_objects)
+    }
+  }
+}
+
+/// Retains all direct child handles referenced by `val`.
+arena_heap_retain_children(heap: ArenaHeap, val: ArenaVal) -> ArenaHeap = match val {
+  #tuple(cs) -> arena_heap_retain_many(heap, cs),
+  #array(cs) -> arena_heap_retain_many(heap, cs),
+  #pvec(cs) -> arena_heap_retain_many(heap, cs),
+  #pset(cs) -> arena_heap_retain_many(heap, cs),
+  #pmap(es) -> loop i {
+    initial .h = heap;
+    while i < es.len;
+    e = es[i] else #outOfBounds -> ArenaEntry(key: -1, val: -1);
+    h' = arena_heap_retain(arena_heap_retain(h, e.key), e.val);
+  }.h,
+  #record(fs) -> loop i {
+    initial .h = heap;
+    while i < fs.len;
+    f = fs[i] else #outOfBounds -> ArenaField(sym: 0, val: -1);
+    h' = arena_heap_retain(h, f.val);
+  }.h,
+  #atomPayload(_, child) -> arena_heap_retain(heap, child),
+  _ -> heap,
+};
+
+/// Retains every handle in `handles`.
+arena_heap_retain_many(heap: ArenaHeap, handles: [int]) -> ArenaHeap = loop i {
+  initial .h = heap;
+  while i < handles.len;
+  cid = handles[i] else #outOfBounds -> -1;
+  h' = arena_heap_retain(h, cid);
+}.h;
+
+/// Pushes direct child handles of `val` onto an iterative release worklist.
+arena_push_children(stack: [int], val: ArenaVal) -> [int] = match val {
+  #tuple(cs) -> arena_push_all(stack, cs),
+  #array(cs) -> arena_push_all(stack, cs),
+  #pvec(cs) -> arena_push_all(stack, cs),
+  #pset(cs) -> arena_push_all(stack, cs),
+  #pmap(es) -> loop i {
+    initial .st = stack;
+    while i < es.len;
+    e = es[i] else #outOfBounds -> ArenaEntry(key: -1, val: -1);
+    st' = st.push(e.key).push(e.val);
+  }.st,
+  #record(fs) -> loop i {
+    initial .st = stack;
+    while i < fs.len;
+    f = fs[i] else #outOfBounds -> ArenaField(sym: 0, val: -1);
+    st' = st.push(f.val);
+  }.st,
+  #atomPayload(_, child) -> stack.push(child),
+  _ -> stack,
+};
+
+/// Appends all integers from `items` to `stack`.
+arena_push_all(stack: [int], items: [int]) -> [int] = loop i {
+  initial .st = stack;
+  while i < items.len;
+  st' = st.push(items[i] else #outOfBounds -> -1);
+}.st;
+
+/// Strictly iterative refcount decrement and cascading release of `handle`.
+arena_heap_release(heap: ArenaHeap, handle: int) -> ArenaHeap {
+  st = loop {
+    initial .h = heap;
+    initial .work = [handle];
+    while work.len > 0;
+    (w1, cur) = work.pop() else #empty -> ([], -1);
+    if cur >= 0 && cur < h.slots.len {
+      slot = h.slots[cur] else #outOfBounds -> ArenaSlot(rc: 0, val: #unit, is_heap: false);
+      if slot.is_heap && slot.rc > 0 {
+        new_rc = slot.rc - 1;
+        ns = ArenaSlot(rc: new_rc, val: slot.val, is_heap: true);
+        slots1 = h.slots.set(cur, ns) else #outOfBounds -> h.slots;
+        live1 = if new_rc == 0 { h.live_objects - 1 } else { h.live_objects };
+        h' = ArenaHeap(heap_id: h.heap_id, slots: slots1, live_objects: live1);
+        work' = if new_rc == 0 { arena_push_children(w1, slot.val) } else { w1 };
+      } else {
+        work' = w1;
+      }
+    } else {
+      work' = w1;
+    }
+  };
+  st.h
+}
+
+/// Releases every handle in `handles` (used for zero-leak error rollback).
+arena_heap_release_all(heap: ArenaHeap, handles: [int]) -> ArenaHeap = loop i {
+  initial .h = heap;
+  while i < handles.len;
+  cid = handles[i] else #outOfBounds -> -1;
+  h' = arena_heap_release(h, cid);
+}.h;
+
+/// Returns canonical ordering rank for an [ArenaVal] variant.
+arena_val_rank(v: ArenaVal) -> int = match v {
+  #unit -> 0,
+  #bool(_) -> 1,
+  #int(_) -> 2,
+  #f64(_) -> 3,
+  #atom(_) -> 4,
+  #str(_) -> 5,
+  #bytes(_) -> 6,
+  #bigint(_, _) -> 7,
+  #range(_, _, _, _) -> 8,
+  #tuple(_) -> 9,
+  #array(_) -> 10,
+  #pvec(_) -> 11,
+  #pset(_) -> 12,
+  #pmap(_) -> 13,
+  #record(_) -> 14,
+  #atomPayload(_, _) -> 15,
+  #closure(_) -> 16,
+};
+
+/// Compares two integer slices lexicographically.
+cmp_int_slices(a: [int], b: [int]) -> int {
+  n = if a.len < b.len { a.len } else { b.len };
+  st = loop i {
+    initial .ord = 0;
+    while ord == 0 && i < n;
+    va = a[i] else #outOfBounds -> 0;
+    vb = b[i] else #outOfBounds -> 0;
+    ord' = if va < vb { -1 } else if va > vb { 1 } else { 0 };
+  };
+  if st.ord != 0 { st.ord } else if a.len < b.len { -1 } else if a.len > b.len { 1 } else { 0 }
+}
+
+/// Compares two scalar/leaf [ArenaVal]s of identical rank (`-1`, `0`, `1`).
+cmp_leaf_same_rank(va: ArenaVal, vb: ArenaVal, wa: [int], wb: [int]) -> CmpStep = match (va, vb) {
+  (#unit, #unit) -> CmpStep(ord: 0, wa:, wb:),
+  (#bool(a), #bool(b)) -> CmpStep(ord: if a == b { 0 } else if b { -1 } else { 1 }, wa:, wb:),
+  (#int(a), #int(b)) -> CmpStep(ord: if a < b { -1 } else if a > b { 1 } else { 0 }, wa:, wb:),
+  (#f64(a), #f64(b)) -> CmpStep(ord: if a < b { -1 } else if a > b { 1 } else { 0 }, wa:, wb:),
+  (#atom(a), #atom(b)) -> CmpStep(ord: if a < b { -1 } else if a > b { 1 } else { 0 }, wa:, wb:),
+  (#str(a), #str(b)) -> CmpStep(ord: cmp_byte_slices(a, b), wa:, wb:),
+  (#bytes(a), #bytes(b)) -> CmpStep(ord: cmp_byte_slices(a, b), wa:, wb:),
+  (#bigint(sa, la), #bigint(sb, lb)) -> if sa < sb { CmpStep(ord: -1, wa:, wb:) } else if sa > sb {
+    CmpStep(ord: 1, wa:, wb:)
+  } else {
+    raw = cmp_int_slices(la, lb);
+    CmpStep(ord: if sa < 0 { -raw } else { raw }, wa:, wb:)
+  },
+  (#range(s1, e1, st1, f1), #range(s2, e2, st2, f2)) -> CmpStep(
+    ord: cmp_int_slices([s1, e1, st1, f1], [s2, e2, st2, f2]),
+    wa:,
+    wb:,
+  ),
+  _ -> CmpStep(ord: 0, wa:, wb:),
+};
+
+/// Strictly iterative total order over [ArenaHeap] handles (`-1` if `a < b`, `0` if eq, `1` if `a > b`).
+arena_val_cmp(heap: ArenaHeap, a_id: int, b_id: int) -> ArenaOrd {
+  st = loop {
+    initial .work_a = [a_id];
+    initial .work_b = [b_id];
+    initial .ord = 0;
+    while ord == 0 && work_a.len > 0;
+    (wa1, ca) = work_a.pop() else #empty -> ([], -1);
+    (wb1, cb) = work_b.pop() else #empty -> ([], -1);
+    if ca == cb {
+      work_a' = wa1;
+      work_b' = wb1;
+    } else {
+      va = arena_heap_get(heap, ca);
+      vb = arena_heap_get(heap, cb);
+      ra = arena_val_rank(va);
+      rb = arena_val_rank(vb);
+      if ra != rb {
+        ord' = if ra < rb { -1 } else { 1 };
+        work_a' = wa1;
+        work_b' = wb1;
+      } else {
+        step = cmp_step_same_rank(va, vb, wa1, wb1);
+        next_ord = step.ord;
+        wa2 = step.wa;
+        wb2 = step.wb;
+        ord' = next_ord;
+        work_a' = wa2;
+        work_b' = wb2;
+      }
+    }
+  };
+  ArenaOrd(ord: st.ord)
+}
+
+/// Helper pushing child handle pairs in reverse order for iterative comparison.
+push_pair_list_rev(wa: [int], wb: [int], a_cs: [int], b_cs: [int]) -> CmpStep {
+  if a_cs.len != b_cs.len { CmpStep(ord: if a_cs.len < b_cs.len { -1 } else { 1 }, wa:, wb:) } else {
+    st = loop i {
+      initial .qa = wa;
+      initial .qb = wb;
+      while i < a_cs.len;
+      idx = a_cs.len - 1 - i;
+      qa' = qa.push(a_cs[idx] else #outOfBounds -> -1);
+      qb' = qb.push(b_cs[idx] else #outOfBounds -> -1);
+    };
+    CmpStep(ord: 0, wa: st.qa, wb: st.qb)
+  }
+}
+
+/// One comparison step for two [ArenaVal]s of identical rank.
+cmp_step_same_rank(va: ArenaVal, vb: ArenaVal, wa: [int], wb: [int]) -> CmpStep = match (va, vb) {
+  (#tuple(a), #tuple(b)) -> push_pair_list_rev(wa, wb, a, b),
+  (#array(a), #array(b)) -> push_pair_list_rev(wa, wb, a, b),
+  (#pvec(a), #pvec(b)) -> push_pair_list_rev(wa, wb, a, b),
+  (#pset(a), #pset(b)) -> push_pair_list_rev(wa, wb, a, b),
+  (#atomPayload(aa, ca), #atomPayload(ab, cb)) -> if aa != ab {
+    CmpStep(ord: if aa < ab { -1 } else { 1 }, wa:, wb:)
+  } else { CmpStep(ord: 0, wa: wa.push(ca), wb: wb.push(cb)) },
+  _ -> cmp_leaf_same_rank(va, vb, wa, wb),
+};

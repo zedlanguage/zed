@@ -1,0 +1,203 @@
+//! Mirrors: crates/zed-rt/src/heartbeat_clock.rs, crates/zed-rt/src/heartbeat_deque.rs
+//!
+//! Heartbeat scheduler configuration validation, deterministic/manual/timed pulse clock, cumulative stats,
+//! and Chase-Lev power-of-two ring-buffer work-stealing deque (`O(1)` amortized push/pop/steal/grow).
+
+/// Grouped configuration constants mirroring `heartbeat_clock.rs` and `heartbeat_deque.rs`.
+local HB_CFG = {
+  #maxWorkers -> 256,
+  #defaultIntervalUs -> 100,
+  #defaultTimedStride -> 64,
+  #defaultMaxDepth -> 64,
+  #defaultInitDequeCap -> 64,
+  #defaultMaxDequeCap -> 65536,
+  #defaultMinGrain -> 4096,
+  #minDequeCap -> 4,
+};
+
+/// Heartbeat clock pulse mode (`HeartbeatMode`).
+type HeartbeatMode = #timed(int, int) | #deterministic(int) | #manual(int);
+
+/// Validated configuration for [HeartbeatScheduler] (`HeartbeatConfig`).
+struct HeartbeatConfig {
+  worker_count: int,
+  mode: HeartbeatMode,
+  max_unfolding_depth: int,
+  initial_deque_cap: int,
+  max_deque_cap: int,
+  min_grain: int,
+}
+
+/// Fail-closed configuration or deque error (`HeartbeatError`).
+type HeartbeatError = #invalidWorkerCount(int)
+  | #invalidInterval
+  | #invalidTicksPerPulse
+  | #invalidDequeCapacity(int, int)
+  | #dequeFull(int);
+
+/// Cumulative heartbeat scheduler telemetry (`HeartbeatStats`).
+struct HeartbeatStats {
+  total_joins: int,
+  inline_joins: int,
+  promoted_joins: int,
+  steals: int,
+  heartbeats: int,
+}
+
+/// Instance-scoped heartbeat pulse clock (`SharedClock`).
+struct SharedClock { mode: HeartbeatMode, ticks: int, pulses: int }
+
+/// Outcome of a thief steal attempt on [RawWorkDeque] (`Steal<T>`).
+type StealOutcome = #empty | #success(int) | #retry;
+
+/// Chase-Lev circular ring-buffer work-stealing deque (`RawWorkDeque`).
+struct RawWorkDeque { buf: [int], cap: int, max_cap: int, top: int, bottom: int }
+
+/// Returns `true` iff [n] is a positive power of two.
+local is_pow2(n: int) -> bool = n > 0 && bitAnd(n, n - 1) == 0;
+
+/// Returns zeroed [HeartbeatStats].
+heartbeat_stats_zero() -> HeartbeatStats = HeartbeatStats(
+  total_joins: 0,
+  inline_joins: 0,
+  promoted_joins: 0,
+  steals: 0,
+  heartbeats: 0,
+);
+
+/// Creates a deterministic [HeartbeatConfig] with [worker_count] and [ticks_per_pulse].
+heartbeat_config_deterministic(worker_count: int, ticks_per_pulse: int) -> HeartbeatConfig = HeartbeatConfig(
+  worker_count:,
+  mode: #deterministic(ticks_per_pulse),
+  max_unfolding_depth: HB_CFG[#defaultMaxDepth],
+  initial_deque_cap: HB_CFG[#defaultInitDequeCap],
+  max_deque_cap: HB_CFG[#defaultMaxDequeCap],
+  min_grain: HB_CFG[#defaultMinGrain],
+);
+
+/// Creates a manual [HeartbeatConfig] with [worker_count] and [interval_us].
+heartbeat_config_manual(worker_count: int, interval_us: int) -> HeartbeatConfig = HeartbeatConfig(
+  worker_count:,
+  mode: #manual(interval_us),
+  max_unfolding_depth: HB_CFG[#defaultMaxDepth],
+  initial_deque_cap: HB_CFG[#defaultInitDequeCap],
+  max_deque_cap: HB_CFG[#defaultMaxDequeCap],
+  min_grain: HB_CFG[#defaultMinGrain],
+);
+
+/// Validates [cfg], failing closed with a typed [HeartbeatError] on invalid fields.
+heartbeat_config_validate(cfg: HeartbeatConfig) -> #ok | HeartbeatError {
+  if cfg.worker_count <= 0 || cfg.worker_count > HB_CFG[#maxWorkers] {
+    #invalidWorkerCount(cfg.worker_count)
+  } else if cfg.initial_deque_cap < HB_CFG[#minDequeCap]
+    || !is_pow2(cfg.initial_deque_cap)
+    || cfg.max_deque_cap < cfg.initial_deque_cap
+    || !is_pow2(cfg.max_deque_cap) { #invalidDequeCapacity(cfg.initial_deque_cap, cfg.max_deque_cap) } else {
+    match cfg.mode {
+      #deterministic(tpp) -> if tpp <= 0 then #invalidTicksPerPulse else #ok,
+      #manual(us) -> if us <= 0 then #invalidInterval else #ok,
+      #timed(us, stride) -> if us <= 0 || stride <= 0 then #invalidInterval else #ok,
+    }
+  }
+}
+
+/// Initializes a [SharedClock] in [mode].
+shared_clock_new(mode: HeartbeatMode) -> SharedClock = SharedClock(mode:, ticks: 0, pulses: 0);
+
+/// Advances [clk] by one tick and returns `(updated_clock, pulsed)`.
+shared_clock_tick(clk: SharedClock) -> (SharedClock, bool) {
+  next_ticks = clk.ticks + 1;
+  pulsed = match clk.mode {
+    #deterministic(tpp) -> tpp > 0 && next_ticks - next_ticks / tpp * tpp == 0,
+    #timed(_us, stride) -> stride > 0 && next_ticks - next_ticks / stride * stride == 0,
+    #manual(_) -> false,
+  };
+  next_pulses = if pulsed then clk.pulses + 1 else clk.pulses;
+  (clk with { ticks = next_ticks, pulses = next_pulses }, pulsed)
+}
+
+/// Manually emits one heartbeat pulse on [clk].
+shared_clock_pulse(clk: SharedClock) -> SharedClock = clk with { pulses = clk.pulses + 1 };
+
+/// Validates deque capacity bounds `(initial_cap, max_cap)`.
+deque_validate_capacity(initial_cap: int, max_cap: int) -> #ok | HeartbeatError = if initial_cap
+  < HB_CFG[#minDequeCap]
+  || !is_pow2(initial_cap)
+  || max_cap < initial_cap
+  || !is_pow2(max_cap) { #invalidDequeCapacity(initial_cap, max_cap) } else { #ok };
+
+/// Creates a power-of-two [RawWorkDeque] with `(initial_cap, max_cap)`.
+raw_work_deque_new(initial_cap: int, max_cap: int) -> RawWorkDeque | HeartbeatError {
+  match deque_validate_capacity(initial_cap, max_cap) {
+    (e is HeartbeatError) -> e,
+    #ok -> {
+      buf0 = loop i {
+        initial .out: [int] = [];
+        while i < initial_cap;
+        out' = out.push(0);
+      }.out;
+      RawWorkDeque(buf: buf0, cap: initial_cap, max_cap:, top: 0, bottom: 0)
+    },
+  }
+}
+
+/// Returns current element count in [d] in `O(1)`.
+raw_work_deque_len(d: RawWorkDeque) -> int {
+  diff = d.bottom - d.top;
+  if diff > 0 then diff else 0
+}
+
+/// Doubles the ring buffer of [d] preserving `[top, bottom)` order (`RawWorkWorker::grow`).
+local deque_grow(d: RawWorkDeque) -> RawWorkDeque | HeartbeatError {
+  new_cap = d.cap * 2;
+  if new_cap > d.max_cap { #dequeFull(d.max_cap) } else {
+    nbuf0 = loop i {
+      initial .out: [int] = [];
+      while i < new_cap;
+      out' = out.push(0);
+    }.out;
+    old_mask = d.cap - 1;
+    new_mask = new_cap - 1;
+    nbuf1 = loop {
+      initial .nb = nbuf0;
+      initial .k = d.top;
+      while k < d.bottom;
+      v = d.buf[bitAnd(k, old_mask)] else #outOfBounds -> 0;
+      nb' = nb.set(bitAnd(k, new_mask), v) else #outOfBounds -> [];
+      k' = k + 1;
+    }.nb;
+    d with { buf = nbuf1, cap = new_cap }
+  }
+}
+
+/// Owner LIFO push onto the bottom of [d] (`O(1)` amortized, grows up to `max_cap`).
+raw_work_deque_push(d: RawWorkDeque, item: int) -> RawWorkDeque | HeartbeatError {
+  grown = if d.bottom - d.top >= d.cap { deque_grow(d) } else { d };
+  match grown {
+    (e is HeartbeatError) -> e,
+    d1 -> match d1 {
+      RawWorkDeque(buf:, cap:, max_cap:, top:, bottom:) -> {
+        slot = bitAnd(bottom, cap - 1);
+        nb: [int] = buf.set(slot, item) else #outOfBounds -> [];
+        RawWorkDeque(buf: nb, cap:, max_cap:, top:, bottom: bottom + 1)
+      },
+    },
+  }
+}
+
+/// Owner LIFO pop from the bottom of [d] (`O(1)`).
+raw_work_deque_pop(d: RawWorkDeque) -> (RawWorkDeque, int | #none) {
+  if d.bottom <= d.top { (d, #none) } else {
+    nb = d.bottom - 1;
+    val = d.buf[bitAnd(nb, d.cap - 1)] else #outOfBounds -> 0;
+    (d with { bottom = nb }, val)
+  }
+}
+
+/// Thief FIFO steal from the top of [d] (`O(1)`).
+raw_work_deque_steal(d: RawWorkDeque) -> (RawWorkDeque, StealOutcome) {
+  if d.top >= d.bottom { (d, #empty) } else {
+    val = d.buf[bitAnd(d.top, d.cap - 1)] else #outOfBounds -> 0;
+    (d with { top = d.top + 1 }, #success(val))
+  }
+}

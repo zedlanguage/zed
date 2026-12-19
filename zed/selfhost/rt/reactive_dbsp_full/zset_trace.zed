@@ -1,0 +1,353 @@
+//! Mirrors: crates/zed-rt/src/zset_trace.rs
+
+import rt.reactive_dbsp_full.zset_core.{
+  ZBatch,
+  ZEntry,
+  ZKBatch,
+  ZKEntry,
+  ZSetError,
+  advance_key_group,
+  checked_add_i64,
+  checked_mul_i64,
+  zbatch_add,
+  zbatch_distinct,
+  zbatch_empty,
+  zentry_at,
+  zentry_cmp,
+  zkbatch_add,
+  zkbatch_empty,
+  zset_err_weight_overflow,
+};
+
+/// Persistent indexed Z-set trace over canonical sorted `(key, val) -> weight` entries.
+///
+/// Supports `O(log n)` binary-search point lookup, key existence, and key-range queries, `O(n + |Δ|)` checked
+/// trace integration and single-arrangement `diff_distinct`, and `O(|Δ| log n + |out|)` one-sided indexed
+/// stream joins and semijoins.
+struct ZArrangement { entries: [ZEntry], total_weight: int }
+
+/// Persistent indexed trace for tuple-valued `k`-way join outputs.
+struct ZKArrangement { entries: [ZKEntry], total_weight: int }
+
+/// Creates an empty [ZArrangement].
+zarr_new() -> ZArrangement = ZArrangement(entries: [], total_weight: 0);
+
+/// Creates an empty [ZKArrangement].
+zkarr_new() -> ZKArrangement = ZKArrangement(entries: [], total_weight: 0);
+
+/// Sums all weights in a [ZBatch] in `O(n)`.
+local sum_weights(entries: [ZEntry]) -> int {
+  loop i {
+    initial .acc = 0;
+    while i < entries.len;
+    acc' = acc + zentry_at(entries, i).weight;
+  }.acc
+}
+
+/// Constructs a [ZArrangement] from a canonical [ZBatch] in `O(n)` time.
+zarr_from_batch(batch: ZBatch) -> ZArrangement = ZArrangement(
+  entries: batch.entries,
+  total_weight: sum_weights(batch.entries),
+);
+
+/// Returns the number of distinct non-zero entries in `O(1)`.
+zarr_len(arr: ZArrangement) -> int = arr.entries.len;
+
+/// Returns `true` iff [arr] contains zero entries.
+zarr_is_empty(arr: ZArrangement) -> bool = arr.entries.len == 0;
+
+/// Returns the exact total signed weight across all entries in `O(1)`.
+zarr_total_weight(arr: ZArrangement) -> int = arr.total_weight;
+
+/// Lower-bound binary search for the first index with `entries[idx].key >= key` in `O(log n)`.
+zarr_key_lower_bound(entries: [ZEntry], key: int) -> int {
+  loop {
+    initial .lo = 0;
+    initial hi = entries.len;
+    while lo < hi;
+    mid = lo + shr(hi - lo, 1);
+    if zentry_at(entries, mid).key < key {
+      lo' = mid + 1;
+    } else {
+      hi' = mid;
+    };
+  }.lo
+}
+
+/// Upper-bound binary search for the first index with `entries[idx].key > key` in `O(log n)`.
+zarr_key_upper_bound(entries: [ZEntry], key: int) -> int {
+  loop {
+    initial .lo = 0;
+    initial hi = entries.len;
+    while lo < hi;
+    mid = lo + shr(hi - lo, 1);
+    if zentry_at(entries, mid).key <= key {
+      lo' = mid + 1;
+    } else {
+      hi' = mid;
+    };
+  }.lo
+}
+
+/// Looks up the exact signed weight of `(key, val)` in `O(log n)` time (`0` if absent).
+zarr_weight_of(arr: ZArrangement, key: int, val: int) -> int {
+  target = ZEntry(key:, val:, weight: 0);
+  idx = loop {
+    initial .lo = 0;
+    initial hi = arr.entries.len;
+    while lo < hi;
+    mid = lo + shr(hi - lo, 1);
+    if zentry_cmp(zentry_at(arr.entries, mid), target) == #lt {
+      lo' = mid + 1;
+    } else {
+      hi' = mid;
+    };
+  }.lo;
+  if idx < arr.entries.len {
+    e = zentry_at(arr.entries, idx);
+    if e.key == key && e.val == val then e.weight else 0
+  } else { 0 }
+}
+
+/// Returns `true` iff at least one non-zero entry with [key] exists in `O(log n)`.
+zarr_has_key(arr: ZArrangement, key: int) -> bool {
+  lo = zarr_key_lower_bound(arr.entries, key);
+  lo < arr.entries.len && zentry_at(arr.entries, lo).key == key
+}
+
+/// Returns the exact sum of signed weights for all entries with [key].
+zarr_key_weight_sum(arr: ZArrangement, key: int) -> int {
+  lo = zarr_key_lower_bound(arr.entries, key);
+  hi = zarr_key_upper_bound(arr.entries, key);
+  loop {
+    initial i = lo;
+    initial .acc = 0;
+    while i < hi;
+    acc' = acc + zentry_at(arr.entries, i).weight;
+    i' = i + 1;
+  }.acc
+}
+
+/// Integrates [delta] into [arr] (`arr <- arr + delta`) with checked `i64` arithmetic.
+zarr_integrate(arr: ZArrangement, delta: ZBatch) -> ZArrangement | ZSetError {
+  if delta.entries.len == 0 { arr } else {
+    match zbatch_add(ZBatch(entries: arr.entries), delta) {
+      #zsetErr(e) -> #zsetErr(e),
+      merged -> zarr_from_batch(merged),
+    }
+  }
+}
+
+/// Integrates a tuple-valued [delta] into [arr].
+zkarr_integrate(arr: ZKArrangement, delta: ZKBatch) -> ZKArrangement | ZSetError {
+  if delta.entries.len == 0 { arr } else {
+    match zkbatch_add(ZKBatch(entries: arr.entries), delta) {
+      #zsetErr(e) -> #zsetErr(e),
+      merged -> {
+        tw = loop i {
+          initial .acc = 0;
+          while i < merged.entries.len;
+          e = merged.entries[i] else #outOfBounds -> ZKEntry(key: 0, vals: [], weight: 0);
+          acc' = acc + e.weight;
+        }.acc;
+        ZKArrangement(entries: merged.entries, total_weight: tw)
+      },
+    }
+  }
+}
+
+/// Single-arrangement DBSP `diff_distinct` returning `(updated_arr, distinct_delta)`.
+///
+/// Emits `+1` on `<= 0 -> > 0` transitions and `-1` on `> 0 -> <= 0` transitions.
+zarr_diff_distinct(arr: ZArrangement, delta: ZBatch) -> (ZArrangement, ZBatch) | ZSetError {
+  if delta.entries.len == 0 { (arr, zbatch_empty()) } else {
+    plan = loop i {
+      initial .d_out: [ZEntry] = [];
+      initial .failed = false;
+      while i < delta.entries.len && !failed;
+      e = zentry_at(delta.entries, i);
+      old_w = zarr_weight_of(arr, e.key, e.val);
+      match checked_add_i64(old_w, e.weight) {
+        #zsetErr(_) -> {
+          failed' = true;
+        },
+        new_w -> {
+          was_pos = if old_w > 0 then 1 else 0;
+          is_pos = if new_w > 0 then 1 else 0;
+          dd = is_pos - was_pos;
+          d_out' = if dd != 0 then d_out.push(ZEntry(key: e.key, val: e.val, weight: dd)) else d_out;
+        },
+      };
+    };
+    if plan.failed { zset_err_weight_overflow() } else {
+      match zarr_integrate(arr, delta) {
+        #zsetErr(e) -> #zsetErr(e),
+        next_arr -> (next_arr, ZBatch(entries: plan.d_out)),
+      }
+    }
+  }
+}
+
+/// Materializes [arr] as a canonical [ZBatch] in `O(1)`.
+zarr_to_batch(arr: ZArrangement) -> ZBatch = ZBatch(entries: arr.entries);
+
+/// Materializes `distinct(arr)` (`weight > 0 -> +1`) as a canonical [ZBatch].
+zarr_to_distinct_batch(arr: ZArrangement) -> ZBatch = zbatch_distinct(ZBatch(entries: arr.entries));
+
+/// Collects all `(val, weight)` entries matching [key] from [arr] in `O(log n + k)`.
+zarr_collect_key_matches(arr: ZArrangement, key: int) -> [(int, int)] {
+  lo = zarr_key_lower_bound(arr.entries, key);
+  hi = zarr_key_upper_bound(arr.entries, key);
+  loop {
+    initial i = lo;
+    initial .out: [(int, int)] = [];
+    while i < hi;
+    e = zentry_at(arr.entries, i);
+    out' = out.push((e.val, e.weight));
+    i' = i + 1;
+  }.out
+}
+
+/// One-sided indexed join `left_delta ⋈ arr`, emitting `(key, [v_left, v_arr], w_l * w_a)`.
+zarr_stream_join(arr: ZArrangement, left_delta: ZBatch) -> ZKBatch | ZSetError {
+  entries = left_delta.entries;
+  res = loop {
+    initial i = 0;
+    initial .out: [ZKEntry] = [];
+    initial .failed = false;
+    while i < entries.len && !failed;
+    end = advance_key_group(entries, i);
+    matches = zarr_collect_key_matches(arr, zentry_at(entries, i).key);
+    if matches.len > 0 {
+      step = emit_left_matches(entries, i, end, matches, out);
+      match step {
+        #zsetErr(_) -> {
+          failed' = true;
+        },
+        next_out -> {
+          out' = next_out;
+        },
+      };
+    };
+    i' = end;
+  };
+  if res.failed then zset_err_weight_overflow() else ZKBatch(entries: res.out)
+}
+
+/// Emits `(key, [v_left, v_right], w_l * w_r)` for one key group.
+local emit_left_matches(
+  entries: [ZEntry],
+  i0: int,
+  i1: int,
+  matches: [(int, int)],
+  acc: [ZKEntry],
+) -> [ZKEntry] | ZSetError {
+  res = loop {
+    initial i = i0;
+    initial .out = acc;
+    initial .failed = false;
+    while i < i1 && !failed;
+    ea = zentry_at(entries, i);
+    inner = loop m {
+      initial .o2 = out;
+      initial .f2 = false;
+      while m < matches.len && !f2;
+      (vb, wb) = matches[m] else #outOfBounds -> (0, 0);
+      match checked_mul_i64(ea.weight, wb) {
+        #zsetErr(_) -> {
+          f2' = true;
+        },
+        w -> {
+          o2' = o2.push(ZKEntry(key: ea.key, vals: [ea.val, vb], weight: w));
+        },
+      };
+    };
+    out' = inner.o2;
+    failed' = inner.f2;
+    i' = i + 1;
+  };
+  if res.failed then zset_err_weight_overflow() else res.out
+}
+
+/// One-sided indexed join `arr ⋈ right_delta`, emitting `(key, [v_arr, v_right], w_a * w_r)`.
+zarr_stream_join_right(arr: ZArrangement, right_delta: ZBatch) -> ZKBatch | ZSetError {
+  entries = right_delta.entries;
+  res = loop {
+    initial i = 0;
+    initial .out: [ZKEntry] = [];
+    initial .failed = false;
+    while i < entries.len && !failed;
+    end = advance_key_group(entries, i);
+    matches = zarr_collect_key_matches(arr, zentry_at(entries, i).key);
+    if matches.len > 0 {
+      step = emit_right_matches(matches, entries, i, end, out);
+      match step {
+        #zsetErr(_) -> {
+          failed' = true;
+        },
+        next_out -> {
+          out' = next_out;
+        },
+      };
+    };
+    i' = end;
+  };
+  if res.failed then zset_err_weight_overflow() else ZKBatch(entries: res.out)
+}
+
+/// Emits `(key, [v_left, v_right], w_l * w_r)` for right-delta matches.
+local emit_right_matches(
+  matches: [(int, int)],
+  entries: [ZEntry],
+  i0: int,
+  i1: int,
+  acc: [ZKEntry],
+) -> [ZKEntry] | ZSetError {
+  res = loop m {
+    initial .out = acc;
+    initial .failed = false;
+    while m < matches.len && !failed;
+    (va, wa) = matches[m] else #outOfBounds -> (0, 0);
+    inner = loop {
+      initial i = i0;
+      initial .o2 = out;
+      initial .f2 = false;
+      while i < i1 && !f2;
+      eb = zentry_at(entries, i);
+      match checked_mul_i64(wa, eb.weight) {
+        #zsetErr(_) -> {
+          f2' = true;
+        },
+        w -> {
+          o2' = o2.push(ZKEntry(key: eb.key, vals: [va, eb.val], weight: w));
+          i' = i + 1;
+        },
+      };
+    };
+    out' = inner.o2;
+    failed' = inner.f2;
+  };
+  if res.failed then zset_err_weight_overflow() else res.out
+}
+
+/// One-sided indexed semijoin retaining entries of [delta] whose key appears in [arr].
+zarr_stream_semijoin(arr: ZArrangement, delta: ZBatch) -> ZBatch {
+  entries = delta.entries;
+  out = loop {
+    initial i = 0;
+    initial .acc: [ZEntry] = [];
+    while i < entries.len;
+    end = advance_key_group(entries, i);
+    acc' = if zarr_has_key(arr, zentry_at(entries, i).key) {
+      loop {
+        initial p = i;
+        initial .a2 = acc;
+        while p < end;
+        a2' = a2.push(zentry_at(entries, p));
+        p' = p + 1;
+      }.a2
+    } else { acc };
+    i' = end;
+  }.acc;
+  ZBatch(entries: out)
+}

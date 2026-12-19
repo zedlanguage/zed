@@ -1,0 +1,381 @@
+/// Pure-Zed mirror of `crates/zed-rt/src/reactive_dag/model.rs` and `validate.rs`: `RtStratum`, `RtAction`,
+/// `RtOp`, `RtNodeSpec`, `ReactiveDagConfig`, `WaveTelemetry`, structural values (`RtVal`), fail-closed
+/// Axis-4 security & stratum validation, and iterative `O(V + E)` Kahn topological sort.
+
+/// Runtime variability stratum (`Static < InitOnce < WaveReactive < HotTransient`). Encoded as `0 = Static`,
+/// `1 = InitOnce`, `2 = WaveReactive`, `3 = HotTransient`.
+type RtStratum = #static | #initOnce | #waveReactive | #hotTransient;
+
+/// Returns numeric rank of [s] (`0..=3`) for stratum monotonicity checks.
+stratum_rank(s: RtStratum) -> int = match s {
+  #static -> 0,
+  #initOnce -> 1,
+  #waveReactive -> 2,
+  #hotTransient -> 3,
+};
+
+/// Runtime execution strategy selected by the reactivity planner. `kind`: `0` = FoldStatic, `1` = StaticLut,
+/// `2` = HoistInitOnce, `3` = MemoCheckpoint(`max_entries`), `4` = InlineRecompute.
+struct RtAction { kind: int, max_entries: int }
+
+/// Constructs a `FoldStatic` action.
+rt_action_fold_static() -> RtAction = RtAction(kind: 0, max_entries: 0);
+
+/// Constructs a `StaticLut` action.
+rt_action_static_lut() -> RtAction = RtAction(kind: 1, max_entries: 0);
+
+/// Constructs a `HoistInitOnce` action.
+rt_action_hoist_init_once() -> RtAction = RtAction(kind: 2, max_entries: 0);
+
+/// Constructs a `MemoCheckpoint` action with deterministic per-node cap [max_entries].
+rt_action_memo_checkpoint(max_entries: int) -> RtAction = RtAction(kind: 3, max_entries:);
+
+/// Constructs an `InlineRecompute` action.
+rt_action_inline_recompute() -> RtAction = RtAction(kind: 4, max_entries: 0);
+
+/// Pure tagged runtime value for `ReactiveDag` nodes. `tag`: `0` = Int(`i_val`), `1` = Bool(`b_val`), `2` =
+/// Atom(`a_val`), `3` = Tuple(`items`), `4` = Array(`items`).
+struct RtVal { tag: int, i_val: int, b_val: bool, a_val: int, items: [int] }
+
+/// Constructs an integer [RtVal].
+rt_val_int(v: int) -> RtVal = RtVal(tag: 0, i_val: v, b_val: false, a_val: 0, items: []);
+
+/// Constructs a boolean [RtVal].
+rt_val_bool(b: bool) -> RtVal = RtVal(tag: 1, i_val: 0, b_val: b, a_val: 0, items: []);
+
+/// Constructs a bare atom [RtVal].
+rt_val_atom(a: int) -> RtVal = RtVal(tag: 2, i_val: 0, b_val: false, a_val: a, items: []);
+
+/// Constructs a flat tuple [RtVal] over scalar integer elements.
+rt_val_tuple(items: [int]) -> RtVal = RtVal(tag: 3, i_val: 0, b_val: false, a_val: 0, items:);
+
+/// Constructs a flat array [RtVal] over scalar integer elements.
+rt_val_array(items: [int]) -> RtVal = RtVal(tag: 4, i_val: 0, b_val: false, a_val: 0, items:);
+
+/// Structural equality on two [RtVal] instances.
+rt_val_eq(a: RtVal, b: RtVal) -> bool = if a.tag != b.tag { false } else if a.tag == 0 {
+  a.i_val == b.i_val
+} else if a.tag == 1 { a.b_val == b.b_val } else if a.tag == 2 { a.a_val == b.a_val } else if a.items.len
+  != b.items.len { false } else {
+  loop i {
+    initial .eq = true;
+    while i < a.items.len && eq;
+    if (a.items[i] else #outOfBounds -> 0) != (b.items[i] else #outOfBounds -> 0) {
+      eq' = false;
+    };
+  }.eq
+};
+
+/// Estimates heap payload footprint in bytes for [v] (`0` for immediate scalars).
+rt_val_payload_bytes(v: RtVal) -> int = if v.tag == 3 || v.tag == 4 { 16 + v.items.len * 8 } else { 0 };
+
+/// Pure executable node operation for `ReactiveDag`. `code`: `0` = ConstInt(`param`), `1` =
+/// ConstBool(`param != 0`), `2` = ConstAtom(`param`), `3` = InputSlot(`param`), `4` =
+/// StaticLutLookup(`table`), `5` = Add, `6` = Sub, `7` = Mul, `8` = Div, `9` = Mod, `10` = Neg, `11` = Abs,
+/// `12` = Eq, `13` = Ne, `14` = Lt, `15` = Le, `16` = Gt, `17` = Ge, `18` = And, `19` = Or, `20` = Not,
+/// `21` = Select, `22` = ThresholdGt(`param`), `23` = BucketMod(`param`), `24` = ExpensiveHashMix(`param` =
+/// rounds), `25` = HeapTupleMake, `26` = HeapTupleGetScalar(`param` = idx), `27` = HeapArrayMake, `28` =
+/// HeapArraySum.
+struct RtOp { code: int, param: int, table: [int] }
+
+/// Constructs a simple [RtOp] with [code] and [param].
+rt_op(code: int, param: int) -> RtOp = RtOp(code:, param:, table: []);
+
+/// Constructs a `StaticLutLookup` [RtOp] over [table].
+rt_op_lut(table: [int]) -> RtOp = RtOp(code: 4, param: 0, table:);
+
+/// Complete specification of one node in a `ReactiveDag`.
+struct RtNodeSpec {
+  id: int,
+  stratum: RtStratum,
+  action: RtAction,
+  op: RtOp,
+  inputs: [int],
+  is_untrusted: bool,
+  is_secret: bool,
+}
+
+/// Runtime memory and untrusted-entry caps mirroring `ReactivityProfile` Axis 3.
+struct ReactiveDagConfig { memo_budget_bytes: int, max_untrusted_entries: int, entry_overhead_bytes: int }
+
+/// Runtime config for `#tiny` (`0 B` memo, zero untrusted entries).
+reactive_config_tiny() -> ReactiveDagConfig = ReactiveDagConfig(
+  memo_budget_bytes: 0,
+  max_untrusted_entries: 0,
+  entry_overhead_bytes: 80,
+);
+
+/// Runtime config for `#balanced` (`4 MiB` memo, `1,024` untrusted entries).
+reactive_config_balanced() -> ReactiveDagConfig = ReactiveDagConfig(
+  memo_budget_bytes: 4194304,
+  max_untrusted_entries: 1024,
+  entry_overhead_bytes: 80,
+);
+
+/// Runtime config for `#throughput` (`64 MiB` memo, `16,384` untrusted entries).
+reactive_config_throughput() -> ReactiveDagConfig = ReactiveDagConfig(
+  memo_budget_bytes: 67108864,
+  max_untrusted_entries: 16384,
+  entry_overhead_bytes: 80,
+);
+
+/// Diagnostic live-entry and FIFO eviction queue length statistics.
+struct MemoQueueStats { node_max: int, trusted: int, untrusted: int, live: int }
+
+/// Per-wave execution telemetry counters.
+struct WaveTelemetry {
+  wave_id: int,
+  nodes_total: int,
+  static_folded: int,
+  init_once_reused: int,
+  hot_path_visited: int,
+  nodes_evaluated: int,
+  memo_hits: int,
+  memo_misses: int,
+  early_cutoffs: int,
+  memo_evictions: int,
+  memo_bytes_used: int,
+}
+
+/// Constructs zeroed [WaveTelemetry] for [wave_id].
+wave_telemetry_zero(wave_id: int, nodes_total: int) -> WaveTelemetry = WaveTelemetry(
+  wave_id:,
+  nodes_total:,
+  static_folded: 0,
+  init_once_reused: 0,
+  hot_path_visited: 0,
+  nodes_evaluated: 0,
+  memo_hits: 0,
+  memo_misses: 0,
+  early_cutoffs: 0,
+  memo_evictions: 0,
+  memo_bytes_used: 0,
+);
+
+/// Failure detail atoms for `ReactiveDag` validation and execution.
+type ReactiveDagErrKind = #emptyDag
+  | #nonDenseNodeId
+  | #nodeOutOfBounds
+  | #cycleDetected
+  | #stratumViolation
+  | #securityViolation
+  | #arityMismatch
+  | #missingInputSlot
+  | #initOnceAlreadyBound
+  | #inputMutationAfterInit
+  | #dagPoisoned
+  | #dagReleased;
+
+/// Tagged failure atom for `ReactiveDag` operations.
+type ReactiveDagErr = #dagErr(ReactiveDagErrKind);
+
+/// Topological sort output: `(topo_order, topo_rank, dependents)`.
+struct TopoBuild { topo_order: [int], topo_rank: [int], dependents: [[int]] }
+
+/// Dummy empty [RtNodeSpec] fallback.
+local empty_spec() -> RtNodeSpec = RtNodeSpec(
+  id: 0,
+  stratum: #static,
+  action: rt_action_fold_static(),
+  op: rt_op(0, 0),
+  inputs: [],
+  is_untrusted: false,
+  is_secret: false,
+);
+
+/// Validates dense node IDs, bounds, Axis-4 security ceilings, and stratum monotonicity.
+validate_dag_specs(specs: [RtNodeSpec], outputs: [int]) -> #ok | ReactiveDagErr {
+  n = specs.len;
+  if n == 0 { #dagErr(#emptyDag) } else {
+    res = loop idx {
+      initial .err: #ok | ReactiveDagErr = #ok;
+      while idx < n && err == #ok;
+      s = specs[idx] else #outOfBounds -> empty_spec();
+      if s.id != idx {
+        err' = #dagErr(#nonDenseNodeId);
+      } else if s.is_secret && (s.action.kind == 1 || s.action.kind == 3 || s.op.code == 4) {
+        err' = #dagErr(#securityViolation);
+      } else if s.op.code == 3 && s.action.kind == 3 {
+        err' = #dagErr(#stratumViolation);
+      } else if s.stratum == #static && s.op.code == 3 {
+        err' = #dagErr(#stratumViolation);
+      } else {
+        dep_err = loop di {
+          initial .de: #ok | ReactiveDagErr = #ok;
+          while di < s.inputs.len && de == #ok;
+          inp = s.inputs[di] else #outOfBounds -> -1;
+          if inp < 0 || inp >= n {
+            de' = #dagErr(#nodeOutOfBounds);
+          } else {
+            dep = specs[inp] else #outOfBounds -> empty_spec();
+            if stratum_rank(dep.stratum) > stratum_rank(s.stratum) {
+              de' = #dagErr(#stratumViolation);
+            } else if dep.is_secret && !s.is_secret {
+              de' = #dagErr(#securityViolation);
+            } else if dep.is_untrusted && !s.is_untrusted {
+              de' = #dagErr(#securityViolation);
+            };
+          };
+        }.de;
+        if dep_err != #ok {
+          err' = dep_err;
+        };
+      };
+    }.err;
+    if res != #ok { res } else {
+      loop oi {
+        initial .oe: #ok | ReactiveDagErr = #ok;
+        while oi < outputs.len && oe == #ok;
+        oid = outputs[oi] else #outOfBounds -> -1;
+        if oid < 0 || oid >= n {
+          oe' = #dagErr(#nodeOutOfBounds);
+        };
+      }.oe
+    }
+  }
+}
+
+/// Updates index [idx] of [xs] in place when in bounds.
+local set_int_at(xs: [int], idx: int, v: int) -> [int] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, v) else #outOfBounds -> []
+} else { xs };
+
+/// Computes iterative `O(V + E)` Kahn topological order, node ranks, and dependent lists.
+build_topo_and_dependents(specs: [RtNodeSpec]) -> TopoBuild | ReactiveDagErr {
+  n = specs.len;
+  init_indeg = loop i {
+    initial .acc: [int] = [];
+    while i < n;
+    acc' = acc.push(0);
+  }.acc;
+  init_deps = loop i {
+    initial .acc: [[int]] = [];
+    while i < n;
+    empty_r: [int] = [];
+    acc' = acc.push(empty_r);
+  }.acc;
+  built = loop i {
+    initial .indeg = init_indeg;
+    initial .deps = init_deps;
+    while i < n;
+    s = specs[i] else #outOfBounds -> empty_spec();
+    indeg' = set_int_at(indeg, s.id, s.inputs.len);
+    deps' = loop di {
+      initial .d = deps;
+      while di < s.inputs.len;
+      inp = s.inputs[di] else #outOfBounds -> 0;
+      empty_r: [int] = [];
+      row = (d[inp] else #outOfBounds -> empty_r).push(s.id);
+      d' = d.set(inp, row) else #outOfBounds -> [];
+    }.d;
+  };
+  q0 = loop i {
+    initial .q: [int] = [];
+    while i < n;
+    if (built.indeg[i] else #outOfBounds -> 0) == 0 {
+      q' = q.push(i);
+    };
+  }.q;
+  init_rank = loop i {
+    initial .r: [int] = [];
+    while i < n;
+    r' = r.push(0);
+  }.r;
+  kahn = loop {
+    initial head = 0;
+    initial .q = q0;
+    initial .indeg = built.indeg;
+    initial .order: [int] = [];
+    initial .rank = init_rank;
+    while head < q.len;
+    u = q[head] else #outOfBounds -> 0;
+    head' = head + 1;
+    rank' = set_int_at(rank, u, order.len);
+    order' = order.push(u);
+    empty_r: [int] = [];
+    adj = built.deps[u] else #outOfBounds -> empty_r;
+    step = loop ai {
+      initial .ind = indeg;
+      initial .qq = q;
+      while ai < adj.len;
+      v = adj[ai] else #outOfBounds -> 0;
+      nv = (ind[v] else #outOfBounds -> 0) - 1;
+      ind' = set_int_at(ind, v, nv);
+      if nv == 0 {
+        qq' = qq.push(v);
+      };
+    };
+    indeg' = step.ind;
+    q' = step.qq;
+  };
+  if kahn.order.len != n { #dagErr(#cycleDetected) } else {
+    TopoBuild(topo_order: kahn.order, topo_rank: kahn.rank, dependents: built.deps)
+  }
+}
+
+/// Min-heap item `(topo_rank, node_id)` for topological dirty-cone evaluation.
+struct HeapItem { rank: int, nid: int }
+
+/// Updates index [i] of [xs] in place when in bounds.
+local set_heap_at(xs: [HeapItem], i: int, v: HeapItem) -> [HeapItem] = if i >= 0 && i < xs.len {
+  xs.set(i, v) else #outOfBounds -> []
+} else { xs };
+
+/// Binary min-heap push of [item] ordered by `(rank, nid)`.
+dag_heap_push(h: [HeapItem], item: HeapItem) -> [HeapItem] {
+  h1 = h.push(item);
+  z = HeapItem(rank: 0, nid: 0);
+  loop {
+    initial .arr = h1;
+    initial idx = h1.len - 1;
+    while idx > 0;
+    par = (idx - 1) div 2;
+    cur = arr[idx] else #outOfBounds -> z;
+    p = arr[par] else #outOfBounds -> z;
+    if cur.rank < p.rank || cur.rank == p.rank && cur.nid < p.nid {
+      arr' = set_heap_at(set_heap_at(arr, idx, p), par, cur);
+      idx' = par;
+    } else {
+      idx' = 0;
+    };
+  }.arr
+}
+
+/// Binary min-heap pop returning `(min_item, remaining_heap)`.
+dag_heap_pop(h: [HeapItem]) -> (HeapItem, [HeapItem]) {
+  z = HeapItem(rank: 0, nid: 0);
+  top = h[0] else #outOfBounds -> z;
+  last_idx = h.len - 1;
+  if last_idx <= 0 { (top, []) } else {
+    last = h[last_idx] else #outOfBounds -> z;
+    h0 = set_heap_at(h, 0, last).slice(0, last_idx);
+    n = h0.len;
+    fixed = loop {
+      initial .arr = h0;
+      initial idx = 0;
+      initial done = false;
+      while !done;
+      l = idx * 2 + 1;
+      r = idx * 2 + 2;
+      best0 = if l < n {
+        cl = arr[l] else #outOfBounds -> z;
+        ci = arr[idx] else #outOfBounds -> z;
+        if cl.rank < ci.rank || cl.rank == ci.rank && cl.nid < ci.nid then l else idx
+      } else { idx };
+      best = if r < n {
+        cr = arr[r] else #outOfBounds -> z;
+        cb = arr[best0] else #outOfBounds -> z;
+        if cr.rank < cb.rank || cr.rank == cb.rank && cr.nid < cb.nid then r else best0
+      } else { best0 };
+      if best != idx {
+        ci = arr[idx] else #outOfBounds -> z;
+        cb = arr[best] else #outOfBounds -> z;
+        arr' = set_heap_at(set_heap_at(arr, idx, cb), best, ci);
+        idx' = best;
+      } else {
+        done' = true;
+      };
+    }.arr;
+    (top, fixed)
+  }
+}

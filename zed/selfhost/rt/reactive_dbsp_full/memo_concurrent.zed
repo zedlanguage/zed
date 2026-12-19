@@ -1,0 +1,355 @@
+/// Pure-Zed mirror of `crates/zed-rt/src/memo/concurrent.rs`, `concurrent_table.rs`, and
+/// `concurrent_grow.rs`: Multi-level power-of-two `ConcurrentMemoArena` (`ConcurrentHashGrow`) with the
+/// 6-state slot protocol (`EMPTY`, `WRITING`, `PUBLISHED`, `MIGRATING`, `MIGRATED`, `FROZEN_EMPTY`),
+/// cooperative chunk migration, budget limits, and deterministic single-point boundary reclamation.
+
+import rt.reactive_dbsp_full.memo_hasher.{FactAddr, fact_addr_eq, fact_addr_hash64, fact_addr_zero};
+import rt.reactive_dbsp_full.memo_arena.{
+  ArenaPolicy,
+  MemoErr,
+  MemoLimits,
+  MemoStats,
+  memo_hash_int_val,
+  memo_limits_unbounded,
+  memo_stats_zero,
+};
+
+/// 6-state linearizable slot protocol constants matching `concurrent_table.rs`.
+local SLOT_EMPTY = 0;
+
+local SLOT_WRITING = 1;
+
+local SLOT_PUBLISHED = 2;
+
+local SLOT_MIGRATING = 3;
+
+local SLOT_MIGRATED = 4;
+
+local SLOT_FROZEN_EMPTY = 5;
+
+/// Base power-of-two level capacity (`16` slots) and cooperative migration chunk size.
+local BASE_LEVEL_CAP = 16;
+
+local MIGRATE_CHUNK = 16;
+
+local SLOT_BYTES = 96;
+
+/// Single slot in a [TableLevel] following the 6-state protocol.
+struct ConcurrentSlot { state: int, key: FactAddr, value: int, value_digest: FactAddr, epoch: int }
+
+/// Empty [ConcurrentSlot].
+local empty_cslot() -> ConcurrentSlot = ConcurrentSlot(
+  state: SLOT_EMPTY,
+  key: fact_addr_zero(),
+  value: 0,
+  value_digest: fact_addr_zero(),
+  epoch: 0,
+);
+
+/// One power-of-two level in `ConcurrentHashGrow`.
+struct TableLevel {
+  cap: int,
+  slots: [ConcurrentSlot],
+  next_migrate_idx: int,
+  migrated_count: int,
+  occupied: int,
+}
+
+/// Creates a fresh [TableLevel] with [cap] empty slots.
+local table_level_new(cap: int) -> TableLevel {
+  slots = loop i {
+    initial .acc: [ConcurrentSlot] = [];
+    while i < cap;
+    acc' = acc.push(empty_cslot());
+  }.acc;
+  TableLevel(cap:, slots:, next_migrate_idx: 0, migrated_count: 0, occupied: 0)
+}
+
+/// Multi-level CAS-style growing `@memoizationArena` (`ConcurrentHashGrow`).
+struct ConcurrentMemoArena {
+  levels: [TableLevel],
+  active_level: int,
+  base_cap: int,
+  entries: int,
+  bytes_used: int,
+  hits: int,
+  misses: int,
+  inserts: int,
+  resizes: int,
+  limits: MemoLimits,
+  policy: ArenaPolicy,
+  scrubbed_count: int,
+}
+
+/// Outcome of a concurrent insert (`#inserted` vs `#duplicate`).
+type ConcurrentInsertOutcome = #inserted | #duplicate;
+
+/// Computes next power-of-two capacity `>= max(BASE_LEVEL_CAP, initial_cap)`.
+local clamp_pow2_cap(initial_cap: int) -> int {
+  target = if initial_cap < BASE_LEVEL_CAP then BASE_LEVEL_CAP else initial_cap;
+  loop {
+    initial .c = BASE_LEVEL_CAP;
+    while c < target;
+    c' = c * 2;
+  }.c
+}
+
+/// Creates an unbounded [ConcurrentMemoArena] under `#standard` policy.
+concurrent_memo_new() -> ConcurrentMemoArena = concurrent_memo_with_config(
+  memo_limits_unbounded(),
+  #standard,
+);
+
+/// Creates a [ConcurrentMemoArena] with explicit [limits] and [policy].
+concurrent_memo_with_config(
+  limits: MemoLimits,
+  policy: ArenaPolicy,
+) -> ConcurrentMemoArena = concurrent_memo_with_initial_capacity(BASE_LEVEL_CAP, limits, policy);
+
+/// Creates a [ConcurrentMemoArena] starting at power-of-two capacity `>= 16`.
+concurrent_memo_with_initial_capacity(
+  initial_cap: int,
+  limits: MemoLimits,
+  policy: ArenaPolicy,
+) -> ConcurrentMemoArena = ConcurrentMemoArena(
+  levels: [],
+  active_level: 0,
+  base_cap: clamp_pow2_cap(initial_cap),
+  entries: 0,
+  bytes_used: 0,
+  hits: 0,
+  misses: 0,
+  inserts: 0,
+  resizes: 0,
+  limits:,
+  policy:,
+  scrubbed_count: 0,
+);
+
+/// Returns a snapshot of [ConcurrentMemoArena] telemetry counters.
+concurrent_memo_stats(arena: ConcurrentMemoArena) -> MemoStats {
+  cap = if arena.levels.len == 0 { 0 } else {
+    (arena.levels[arena.active_level] else #outOfBounds -> table_level_new(0)).cap
+  };
+  MemoStats(
+    entries: arena.entries,
+    capacity: cap,
+    hits: arena.hits,
+    misses: arena.misses,
+    inserts: arena.inserts,
+    cutoff_hits: 0,
+    cutoff_updates: 0,
+    evictions: 0,
+    bytes_used: arena.bytes_used,
+    resizes: arena.resizes,
+  )
+}
+
+/// Updates slot [i] of [xs] in place when in bounds.
+local set_cslot_at(xs: [ConcurrentSlot], i: int, v: ConcurrentSlot) -> [ConcurrentSlot] = if i >= 0
+  && i < xs.len { xs.set(i, v) else #outOfBounds -> [] } else { xs };
+
+/// Updates level [i] of [xs] in place when in bounds.
+local set_level_at(xs: [TableLevel], i: int, v: TableLevel) -> [TableLevel] = if i >= 0 && i < xs.len {
+  xs.set(i, v) else #outOfBounds -> []
+} else { xs };
+
+/// Probes a single [TableLevel] for [key], returning `(found, value, saw_migrated)`.
+local probe_level(lvl: TableLevel, key: FactAddr) -> (bool, int, bool) {
+  cap = lvl.cap;
+  if cap == 0 { (false, 0, false) } else {
+    mask = cap - 1;
+    start = bitAnd(fact_addr_hash64(key), mask);
+    res = loop step {
+      initial pos = start;
+      initial .found = false;
+      initial .val = 0;
+      initial .migrated = false;
+      initial stop = false;
+      while step < cap && !stop;
+      sl = lvl.slots[pos] else #outOfBounds -> empty_cslot();
+      if sl.state == SLOT_EMPTY {
+        stop' = true;
+      } else if sl.state == SLOT_PUBLISHED {
+        if fact_addr_eq(sl.key, key) {
+          found' = true;
+          val' = sl.value;
+          stop' = true;
+        } else {
+          pos' = bitAnd(pos + 1, mask);
+        };
+      } else if sl.state == SLOT_MIGRATED || sl.state == SLOT_MIGRATING {
+        migrated' = true;
+        if fact_addr_eq(sl.key, key) {
+          stop' = true;
+        } else {
+          pos' = bitAnd(pos + 1, mask);
+        };
+      } else if sl.state == SLOT_FROZEN_EMPTY || sl.state == SLOT_WRITING {
+        migrated' = true;
+        pos' = bitAnd(pos + 1, mask);
+      } else {
+        pos' = bitAnd(pos + 1, mask);
+      };
+    };
+    (res.found, res.val, res.migrated)
+  }
+}
+
+/// Inserts a slot directly into [dst] level, returning `(dst2, inserted_new)`.
+local insert_into_level(dst: TableLevel, key: FactAddr, value: int, val_digest: FactAddr, epoch: int) -> (
+  TableLevel,
+  bool,
+) {
+  cap = dst.cap;
+  mask = cap - 1;
+  start = bitAnd(fact_addr_hash64(key), mask);
+  res = loop step {
+    initial pos = start;
+    initial .slots = dst.slots;
+    initial .occ = dst.occupied;
+    initial .ins = false;
+    initial done = false;
+    while step < cap && !done;
+    sl = slots[pos] else #outOfBounds -> empty_cslot();
+    if sl.state == SLOT_EMPTY {
+      pub_sl = ConcurrentSlot(state: SLOT_PUBLISHED, key:, value:, value_digest: val_digest, epoch:);
+      slots' = set_cslot_at(slots, pos, pub_sl);
+      occ' = occ + 1;
+      ins' = true;
+      done' = true;
+    } else if sl.state == SLOT_PUBLISHED && fact_addr_eq(sl.key, key) {
+      done' = true;
+    } else {
+      pos' = bitAnd(pos + 1, mask);
+    };
+  };
+  (dst with { slots = res.slots, occupied = res.occ }, res.ins)
+}
+
+/// Cooperatively migrates up to [MIGRATE_CHUNK] slots from level [src_idx] into [src_idx + 1].
+local help_migrate_chunk(levels: [TableLevel], src_idx: int) -> [TableLevel] {
+  dst_idx = src_idx + 1;
+  if dst_idx >= levels.len { levels } else {
+    src = levels[src_idx] else #outOfBounds -> table_level_new(0);
+    dst = levels[dst_idx] else #outOfBounds -> table_level_new(0);
+    start = src.next_migrate_idx;
+    end = if start + MIGRATE_CHUNK < src.cap then start + MIGRATE_CHUNK else src.cap;
+    if start >= src.cap { levels } else {
+      step = loop {
+        initial i = start;
+        initial .s_slots = src.slots;
+        initial .d_lvl = dst;
+        initial .mig = src.migrated_count;
+        while i < end;
+        sl = s_slots[i] else #outOfBounds -> empty_cslot();
+        if sl.state == SLOT_EMPTY {
+          s_slots' = set_cslot_at(s_slots, i, sl with { state = SLOT_FROZEN_EMPTY });
+          mig' = mig + 1;
+        } else if sl.state == SLOT_PUBLISHED {
+          (d2, _) = insert_into_level(d_lvl, sl.key, sl.value, sl.value_digest, sl.epoch);
+          d_lvl' = d2;
+          s_slots' = set_cslot_at(s_slots, i, sl with { state = SLOT_MIGRATED });
+          mig' = mig + 1;
+        };
+        i' = i + 1;
+      };
+      src2 = src with { slots = step.s_slots, next_migrate_idx = end, migrated_count = step.mig };
+      set_level_at(set_level_at(levels, src_idx, src2), dst_idx, step.d_lvl)
+    }
+  }
+}
+
+/// Zero-lock multi-level read probe across active and older unmigrated levels.
+concurrent_memo_get(arena: ConcurrentMemoArena, key: FactAddr) -> (ConcurrentMemoArena, int | #miss) {
+  if arena.levels.len == 0 { (arena with { misses = arena.misses + 1 }, #miss) } else {
+    res = loop {
+      initial idx = arena.active_level;
+      initial .found = false;
+      initial .val = 0;
+      initial done = false;
+      while idx >= 0 && !done;
+      lvl = arena.levels[idx] else #outOfBounds -> table_level_new(0);
+      (ok, v, _) = probe_level(lvl, key);
+      if ok {
+        found' = true;
+        val' = v;
+        done' = true;
+      } else {
+        idx' = idx - 1;
+      };
+    };
+    if res.found { (arena with { hits = arena.hits + 1 }, res.val) } else {
+      (arena with { misses = arena.misses + 1 }, #miss)
+    }
+  }
+}
+
+/// Inserts `(key, value)` at [epoch] into [arena], cooperatively growing and migrating when the active level
+/// exceeds 70% load factor.
+concurrent_memo_insert(arena: ConcurrentMemoArena, key: FactAddr, value: int, epoch: int) -> (
+  ConcurrentMemoArena,
+  ConcurrentInsertOutcome,
+)
+  | MemoErr {
+  // Check existing first across levels so duplicates never breach budgets.
+  existing = if arena.levels.len == 0 { false } else {
+    loop {
+      initial idx = arena.active_level;
+      initial .hit = false;
+      while idx >= 0 && !hit;
+      lvl = arena.levels[idx] else #outOfBounds -> table_level_new(0);
+      (ok, _, _) = probe_level(lvl, key);
+      if ok {
+        hit' = true;
+      } else {
+        idx' = idx - 1;
+      };
+    }.hit
+  };
+  if existing { (arena, #duplicate) } else {
+    next_n = arena.entries + 1;
+    next_bytes = next_n * SLOT_BYTES;
+    if arena.limits.max_entries >= 0 && next_n > arena.limits.max_entries
+      || arena.limits.max_bytes >= 0 && next_bytes > arena.limits.max_bytes { #budgetExceeded } else {
+      lvls0: [TableLevel] = if arena.levels.len == 0 { [table_level_new(arena.base_cap)] } else {
+        arena.levels
+      };
+      act0 = if arena.levels.len == 0 then 0 else arena.active_level;
+      cur_lvl = lvls0[act0] else #outOfBounds -> table_level_new(arena.base_cap);
+      (lvls1, act1, resizes1) = if (cur_lvl.occupied + 1) * 10 > cur_lvl.cap * 7 {
+        new_lvl = table_level_new(cur_lvl.cap * 2);
+        pushed = lvls0.push(new_lvl);
+        // Cooperatively migrate first chunk immediately
+        (help_migrate_chunk(pushed, act0), act0 + 1, arena.resizes + 1)
+      } else {
+        // Help migrate previous level if any slots remain unmigrated
+        migrated = if act0 > 0 then help_migrate_chunk(lvls0, act0 - 1) else lvls0;
+        (migrated, act0, arena.resizes)
+      };
+      dst = lvls1[act1] else #outOfBounds -> table_level_new(arena.base_cap);
+      (dst2, ins) = insert_into_level(dst, key, value, memo_hash_int_val(value), epoch);
+      lvls2 = set_level_at(lvls1, act1, dst2);
+      if ins {
+        a2 = arena with {
+          levels = lvls2,
+          active_level = act1,
+          entries = next_n,
+          bytes_used = next_bytes,
+          inserts = arena.inserts + 1,
+          resizes = resizes1,
+        };
+        (a2, #inserted)
+      } else { (arena with { levels = lvls2, active_level = act1, resizes = resizes1 }, #duplicate) }
+    }
+  }
+}
+
+/// Deterministically releases all levels and entries (`live_objects() == 0`), scrubbing under
+/// `#cryptoWipeOnDrop`. Returns `(arena2, released_count)`.
+concurrent_memo_release_all(arena: ConcurrentMemoArena) -> (ConcurrentMemoArena, int) {
+  rel = arena.entries;
+  sc2 = if arena.policy == #cryptoWipeOnDrop then arena.scrubbed_count + rel else arena.scrubbed_count;
+  a2 = arena with { levels = [], active_level = 0, entries = 0, bytes_used = 0, scrubbed_count = sc2 };
+  (a2, rel)
+}

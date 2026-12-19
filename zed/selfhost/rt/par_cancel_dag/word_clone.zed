@@ -1,0 +1,161 @@
+//! Mirrors: crates/zed-rt/src/cancel_group_clone.rs, crates/zed-rt/src/cancel_group_clone_mat.rs,
+//! crates/zed-rt/src/dag_exec_clone.rs
+//!
+//! Iterative (explicit-stack, stack-safe `O(n)`) deep snapshot, materialization, and structural duplication
+//! of cross-worker `ClonedWord` value trees.
+
+/// Grouped kind tags for flat iterative value trees (`ClonedWord`).
+local CLONE_KIND = {
+  #scalarInt -> 0,
+  #scalarBool -> 1,
+  #scalarAtom -> 2,
+  #bytes -> 3,
+  #rope -> 4,
+  #tuple -> 5,
+  #array -> 6,
+  #record -> 7,
+  #pvec -> 8,
+  #pmap -> 9,
+};
+
+/// Flat arena node representing a heap-allocated or scalar runtime value.
+///
+/// ## Fields
+/// - [kind]: Tag from `CLONE_KIND`.
+/// - [scalar]: Immediate payload (int value, bool `0/1`, atom id, or byte/rope length).
+/// - [children]: Child node indices in the owning [ValueArena] (empty for leaves).
+struct ArenaNode { kind: int, scalar: int, children: [int] }
+
+/// Arena-backed runtime heap model for iterative snapshot/materialize/dup verification.
+struct ValueArena { nodes: [ArenaNode] }
+
+/// Detached cross-worker snapshot node (`ClonedWord` flat representation).
+struct ClonedNode { kind: int, scalar: int, child_count: int }
+
+/// Detached post-order snapshot buffer (`ClonedWord` tree serialized iteratively).
+struct ClonedSnapshot { nodes: [ClonedNode] }
+
+/// Creates an empty [ValueArena].
+value_arena_new() -> ValueArena = ValueArena(nodes: []);
+
+/// Pushes a scalar int leaf into [arena], returning `(arena, node_id)`.
+arena_push_int(arena: ValueArena, v: int) -> (ValueArena, int) {
+  id = arena.nodes.len;
+  node = ArenaNode(kind: CLONE_KIND[#scalarInt], scalar: v, children: []);
+  (match arena { ValueArena(nodes:) -> ValueArena(nodes: nodes.push(node)) }, id)
+}
+
+/// Pushes a scalar atom leaf into [arena], returning `(arena, node_id)`.
+arena_push_atom(arena: ValueArena, atom_id: int) -> (ValueArena, int) {
+  id = arena.nodes.len;
+  node = ArenaNode(kind: CLONE_KIND[#scalarAtom], scalar: atom_id, children: []);
+  (match arena { ValueArena(nodes:) -> ValueArena(nodes: nodes.push(node)) }, id)
+}
+
+/// Pushes a compound container node (`tuple`/`array`/`record`/`pvec`/`pmap`) into [arena].
+arena_push_compound(arena: ValueArena, kind: int, tag_meta: int, children: [int]) -> (ValueArena, int) {
+  id = arena.nodes.len;
+  node = ArenaNode(kind:, scalar: tag_meta, children:);
+  (match arena { ValueArena(nodes:) -> ValueArena(nodes: nodes.push(node)) }, id)
+}
+
+/// Explicit stack instruction for iterative `snapshot_word` (`SnapStep`).
+type SnapStep = #visit(int) | #emit(int, int, int);
+
+/// Iteratively snapshots [root_id] from [arena] into a detached post-order [ClonedSnapshot] in `O(n)`.
+snapshot_word_iterative(arena: ValueArena, root_id: int) -> ClonedSnapshot {
+  if root_id < 0 || root_id >= arena.nodes.len { ClonedSnapshot(nodes: []) } else {
+    st = loop {
+      initial .work: [SnapStep] = [#visit(root_id)];
+      initial .out: [ClonedNode] = [];
+      while work.len > 0;
+      empty_w: [SnapStep] = [];
+      (w1, top) = work.pop() else #empty -> (empty_w, #emit(0, 0, 0));
+      match top {
+        #emit(kind, scalar, child_count) -> {
+          work' = w1;
+          out' = out.push(ClonedNode(kind:, scalar:, child_count:));
+        },
+        #visit(nid) -> {
+          empty_c: [int] = [];
+          nd = arena.nodes[nid] else #outOfBounds -> ArenaNode(kind: 0, scalar: 0, children: empty_c);
+          nch = nd.children.len;
+          if nch == 0 {
+            work' = w1;
+            out' = out.push(ClonedNode(kind: nd.kind, scalar: nd.scalar, child_count: 0));
+          } else {
+            w2 = w1.push(#emit(nd.kind, nd.scalar, nch));
+            w3 = loop {
+              initial .ws = w2;
+              initial .k = nch - 1;
+              while k >= 0;
+              ch = nd.children[k] else #outOfBounds -> 0;
+              ws' = ws.push(#visit(ch));
+              k' = k - 1;
+            }.ws;
+            work' = w3;
+          };
+        },
+      };
+    };
+    ClonedSnapshot(nodes: st.out)
+  }
+}
+
+/// Iteratively materializes a post-order [snap] into [dst_arena] in `O(n)` (`materialize_word`).
+materialize_word_iterative(dst_arena: ValueArena, snap: ClonedSnapshot) -> (ValueArena, int) {
+  if snap.nodes.len == 0 { (dst_arena, -1) } else {
+    st = loop i {
+      initial .ar = dst_arena;
+      initial .vals: [int] = [];
+      while i < snap.nodes.len;
+      cn = snap.nodes[i] else #outOfBounds -> ClonedNode(kind: 0, scalar: 0, child_count: 0);
+      if cn.child_count == 0 {
+        (ar1, nid) = arena_push_compound(ar, cn.kind, cn.scalar, []);
+        ar' = ar1;
+        vals' = vals.push(nid);
+      } else {
+        base = vals.len - cn.child_count;
+        ch = loop j {
+          initial .cs: [int] = [];
+          while j < cn.child_count;
+          cs' = cs.push(vals[base + j] else #outOfBounds -> 0);
+        }.cs;
+        v_trimmed = loop j {
+          initial .vs = vals;
+          while j < cn.child_count;
+          empty_v: [int] = [];
+          (vs1, _popped) = vs.pop() else #empty -> (empty_v, 0);
+          vs' = vs1;
+        }.vs;
+        (ar1, nid) = arena_push_compound(ar, cn.kind, cn.scalar, ch);
+        ar' = ar1;
+        vals' = v_trimmed.push(nid);
+      };
+    };
+    root = if st.vals.len > 0 { st.vals[st.vals.len - 1] else #outOfBounds -> -1 } else { -1 };
+    (st.ar, root)
+  }
+}
+
+/// Iteratively duplicates a [ClonedSnapshot] in `O(n)` (`dag_exec_clone.rs::dup_cloned_word`).
+dup_cloned_snapshot(snap: ClonedSnapshot) -> ClonedSnapshot {
+  copied = loop i {
+    initial .out: [ClonedNode] = [];
+    while i < snap.nodes.len;
+    cn = snap.nodes[i] else #outOfBounds -> ClonedNode(kind: 0, scalar: 0, child_count: 0);
+    out' = out.push(ClonedNode(kind: cn.kind, scalar: cn.scalar, child_count: cn.child_count));
+  }.out;
+  ClonedSnapshot(nodes: copied)
+}
+
+/// Computes a deterministic structural checksum of [root_id] in [arena] iteratively in `O(n)`.
+arena_tree_checksum(arena: ValueArena, root_id: int) -> int {
+  snap = snapshot_word_iterative(arena, root_id);
+  loop i {
+    initial .acc = 17;
+    while i < snap.nodes.len;
+    cn = snap.nodes[i] else #outOfBounds -> ClonedNode(kind: 0, scalar: 0, child_count: 0);
+    acc' = acc * 31 + cn.kind * 7 + cn.scalar * 13 + cn.child_count * 3;
+  }.acc
+}

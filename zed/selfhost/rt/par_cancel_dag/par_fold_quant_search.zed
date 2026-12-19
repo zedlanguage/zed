@@ -1,0 +1,224 @@
+//! Mirrors: crates/zed-rt/src/par_fold_quant.rs, crates/zed-rt/src/par_fold/par_search.rs,
+//! crates/zed-rt/src/par_fold_seq.rs
+//!
+//! Short-circuiting chunked quantifiers (`par_quant_slice`), exponential-doubling unbounded frontier search
+//! (`unbounded_frontier_quant`), chunked parallel search (`par_search_chunks`), and `O(1)`/`O(log n)`
+//! augmented sequence reductions.
+
+/// Grouped constants mirroring `par_fold_quant.rs` and `par_search.rs`.
+local QUANT_CFG = {
+  #parQuantForkElems -> 4096,
+  #parQuantChunkElems -> 1024,
+  #unboundedInitChunk -> 64,
+  #unboundedMaxChunk -> 4096,
+  #defaultSearchChunks -> 8,
+  #minSearchChunk -> 64,
+};
+
+/// Search scheduling mode (`ParSearchMode`).
+type ParSearchMode = #leftmostMatch | #fullScan;
+
+/// Outcome of `par_search_chunks` (`ParSearchOutcome`).
+type ParSearchOutcome = #found(int, int) | #notFound | #cancelled;
+
+/// Chunked short-circuiting quantifier over [xs] (`par_quant_slice`).
+///
+/// When `absorbing == false`, implements `forall` (short-circuits on first `false`). When
+/// `absorbing == true`, implements `exists` (short-circuits on first `true`).
+par_quant_slice(xs: [int], absorbing: bool, pred: int -> bool) -> bool {
+  n = xs.len;
+  st = loop i {
+    initial .hit = false;
+    while i < n && !hit;
+    if pred(xs[i] else #outOfBounds -> 0) == absorbing {
+      hit' = true;
+    };
+  };
+  if st.hit { absorbing } else { !absorbing }
+}
+
+/// Exponential-doubling unbounded frontier quantifier (`unbounded_frontier_quant`).
+///
+/// Scans `[0, max_steps)` in doubling chunks (`64 -> 128 -> ... -> 4096`), returning the smallest witness
+/// index matching [pred] or `#none` when exhausted.
+unbounded_frontier_quant(max_steps: int, pred: int -> bool) -> int | #none {
+  limit = if max_steps > 0 then max_steps else 0;
+  st = loop {
+    initial .base = 0;
+    initial .chunk = QUANT_CFG[#unboundedInitChunk];
+    initial .found = false;
+    initial .witness = 0;
+    while base < limit && !found;
+    end = if base + chunk < limit then base + chunk else limit;
+    scan = loop {
+      initial .idx = base;
+      initial .hit = false;
+      initial .w = 0;
+      while idx < end && !hit;
+      if pred(idx) {
+        hit' = true;
+        w' = idx;
+      };
+      idx' = idx + 1;
+    };
+    if scan.hit {
+      found' = true;
+      witness' = scan.w;
+    } else {
+      base' = end;
+      next_c = chunk * 2;
+      chunk' = if next_c > QUANT_CFG[#unboundedMaxChunk] then QUANT_CFG[#unboundedMaxChunk] else next_c;
+    };
+  };
+  if st.found { st.witness } else { #none }
+}
+
+/// Computes `[lo, hi)` bounds for chunk [chunk_idx] out of [num_chunks] over [len] elements.
+par_search_chunk_bounds(len: int, num_chunks: int, chunk_idx: int) -> (int, int) {
+  if len <= 0 || num_chunks <= 0 || chunk_idx < 0 || chunk_idx >= num_chunks { (0, 0) } else {
+    base = len / num_chunks;
+    rem = len - base * num_chunks;
+    lo = chunk_idx * base + (if chunk_idx < rem then chunk_idx else rem);
+    sz = base + (if chunk_idx < rem then 1 else 0);
+    (lo, lo + sz)
+  }
+}
+
+/// Chunked deterministic search over `[0, len)` (`par_search_chunks`), guaranteeing leftmost matching index
+/// across both `#leftmostMatch` and `#fullScan` modes.
+par_search_chunks(
+  len: int,
+  num_chunks: int,
+  mode: ParSearchMode,
+  cancelled: bool,
+  probe: int -> int | #none,
+) -> ParSearchOutcome {
+  if cancelled { #cancelled } else if len <= 0 { #notFound } else {
+    chunks = if num_chunks > 0 then num_chunks else QUANT_CFG[#defaultSearchChunks];
+    stop_early = match mode { #leftmostMatch -> true, #fullScan -> false };
+    st = loop c {
+      initial .found = false;
+      initial .best_idx = len;
+      initial .best_val = 0;
+      while c < chunks && !(stop_early && found);
+      (lo, hi) = par_search_chunk_bounds(len, chunks, c);
+      inner = loop {
+        initial .i = lo;
+        initial .hit = false;
+        initial .hi_idx = len;
+        initial .hi_val = 0;
+        while i < hi && !(stop_early && hit);
+        (nh, ni, nv) = match probe(i) {
+          #none -> (hit, hi_idx, hi_val),
+          v -> if !hit || i < hi_idx then (true, i, v) else (hit, hi_idx, hi_val),
+        };
+        hit' = nh;
+        hi_idx' = ni;
+        hi_val' = nv;
+        i' = i + 1;
+      };
+      if inner.hit && (!found || inner.hi_idx < best_idx) {
+        found' = true;
+        best_idx' = inner.hi_idx;
+        best_val' = inner.hi_val;
+      };
+    };
+    if st.found { #found(st.best_idx, st.best_val) } else { #notFound }
+  }
+}
+
+/// Balanced augmented sequence tree node mirroring `par_fold_seq.rs` (`Seq<V, M>`).
+///
+/// Stores `size` and cached monoidal `summary` at every node so root queries are `O(1)` and range summaries /
+/// pruned folds skip entire subtrees in `O(log n)`.
+struct AugSeqNode { size: int, summary: int, value: int, left: int, right: int }
+
+/// Arena-backed augmented sequence tree (`Seq<int, SumMonoid>`).
+struct AugSeqTree { nodes: [AugSeqNode], root: int }
+
+/// Builds a balanced [AugSeqTree] from [xs] in `O(n)` with cached sum summaries.
+aug_seq_from_slice(xs: [int]) -> AugSeqTree {
+  n = xs.len;
+  if n == 0 { AugSeqTree(nodes: [], root: -1) } else {
+    // Bottom-up iterative segment-tree construction in O(n) (zero recursion).
+    pow2 = loop {
+      initial .p = 1;
+      while p < n;
+      p' = p * 2;
+    }.p;
+    total = pow2 * 2 - 1;
+    empty_nd = AugSeqNode(size: 0, summary: 0, value: 0, left: -1, right: -1);
+    nodes0 = loop i {
+      initial .out: [AugSeqNode] = [];
+      while i < total;
+      out' = out.push(empty_nd);
+    }.out;
+    leaf_base = pow2 - 1;
+    nodes1 = loop i {
+      initial .ns = nodes0;
+      while i < n;
+      v = xs[i] else #outOfBounds -> 0;
+      ns' = ns.set(leaf_base + i, AugSeqNode(size: 1, summary: v, value: v, left: -1, right: -1))
+        else #outOfBounds -> [];
+    }.ns;
+    nodes2 = loop {
+      initial .ns = nodes1;
+      initial .k = leaf_base - 1;
+      while k >= 0;
+      l = k * 2 + 1;
+      r = k * 2 + 2;
+      ln = ns[l] else #outOfBounds -> empty_nd;
+      rn = ns[r] else #outOfBounds -> empty_nd;
+      ns' = ns.set(
+        k,
+        AugSeqNode(size: ln.size + rn.size, summary: ln.summary + rn.summary, value: 0, left: l, right: r),
+      )
+        else #outOfBounds -> [];
+      k' = k - 1;
+    }.ns;
+    AugSeqTree(nodes: nodes2, root: 0)
+  }
+}
+
+/// `O(1)` cached root monoidal summary (`par_fold_seq_cached`).
+par_fold_seq_cached(tree: AugSeqTree) -> int {
+  if tree.root < 0 || tree.root >= tree.nodes.len { 0 } else {
+    nd = tree.nodes[tree.root]
+      else #outOfBounds -> AugSeqNode(size: 0, summary: 0, value: 0, left: -1, right: -1);
+    nd.summary
+  }
+}
+
+/// `O(log n)` cached monoidal range summary over `[lo, hi)` (`par_fold_seq_range_summary`).
+par_fold_seq_range_summary(tree: AugSeqTree, lo: int, hi: int) -> int {
+  if tree.root < 0 || lo >= hi { 0 } else {
+    empty_nd = AugSeqNode(size: 0, summary: 0, value: 0, left: -1, right: -1);
+    root_nd = tree.nodes[tree.root] else #outOfBounds -> empty_nd;
+    qlo = if lo < 0 then 0 else lo;
+    qhi = if hi > root_nd.size then root_nd.size else hi;
+    if qlo >= qhi { 0 } else {
+      // Iterative stack traversal of covering segments in O(log n).
+      loop {
+        initial .work: [(int, int, int)] = [(tree.root, 0, root_nd.size)];
+        initial .acc = 0;
+        while work.len > 0;
+        empty_w: [(int, int, int)] = [];
+        (w1, frame) = work.pop() else #empty -> (empty_w, (-1, 0, 0));
+        (nid, nlo, nhi) = frame;
+        if nid < 0 || qhi <= nlo || qlo >= nhi {
+          work' = w1;
+        } else if qlo <= nlo && nhi <= qhi {
+          nd = tree.nodes[nid] else #outOfBounds -> empty_nd;
+          acc' = acc + nd.summary;
+          work' = w1;
+        } else {
+          nd = tree.nodes[nid] else #outOfBounds -> empty_nd;
+          ln = tree.nodes[nd.left] else #outOfBounds -> empty_nd;
+          mid = nlo + ln.size;
+          w2 = w1.push((nd.right, mid, nhi));
+          work' = w2.push((nd.left, nlo, mid));
+        };
+      }.acc
+    }
+  }
+}

@@ -1,0 +1,111 @@
+//! Mirrors:
+//! crates/zed-rt/src/{cancel_group/**,cancel_group_{clone,clone_mat,par}.rs,dag_exec.rs,dag_exec/**,dag_exec_clone.rs,par_fold_*.rs,par_fold/par_search.rs,heartbeat_*.rs,shared_pool.rs,scheduler.rs}
+//!
+//! Self-contained package entrypoint for the pure-Zed parallel, cancellation, DAG-scheduling, parallel-fold,
+//! and heartbeat-scheduler runtime mirror.
+
+import rt.par_cancel_dag.cancel_group.{cancel_group_new, race_serial};
+import rt.par_cancel_dag.cancel_group_par.{eval_par_bool_serial};
+import rt.par_cancel_dag.dag_exec.{eval_par_fork_all};
+import rt.par_cancel_dag.dag_schedule.{DagEdge, DagExecPlan, dag_plan_new, execute_dag_serial};
+import rt.par_cancel_dag.heartbeat_clock_deque.{
+  RawWorkDeque,
+  heartbeat_config_deterministic,
+  raw_work_deque_new,
+  raw_work_deque_pop,
+  raw_work_deque_push,
+};
+import rt.par_cancel_dag.heartbeat_pool_sched.{
+  PoolState,
+  pool_idle_workers,
+  pool_state_new,
+  resolve_shared_workers,
+  serial_scheduler_idle_workers,
+};
+import rt.par_cancel_dag.par_fold_core.{par_fold_canonical_i64_op};
+import rt.par_cancel_dag.par_fold_f64.{par_fold_f64_compensated};
+import rt.par_cancel_dag.par_fold_quant_search.{aug_seq_from_slice, par_fold_seq_cached, par_search_chunks};
+import rt.par_cancel_dag.par_fold_scan.{par_scan_canonical_with_total};
+import rt.par_cancel_dag.sync_ref.{effect_contract_pure, sync_ref_new, sync_ref_update_pure};
+import rt.par_cancel_dag.test_aspect.{splitmix64};
+import rt.par_cancel_dag.test_clock.{test_clock_adjust_ms, test_clock_new, test_clock_schedule_after};
+import rt.par_cancel_dag.word_clone.{
+  arena_push_int,
+  arena_tree_checksum,
+  materialize_word_iterative,
+  snapshot_word_iterative,
+  value_arena_new,
+};
+
+/// End-to-end smoke checksum exercising every submodule in `par_cancel_dag`.
+par_cancel_dag_smoke_checksum() -> int {
+  (c1, _tid) = test_clock_schedule_after(test_clock_new(), 25);
+  (c2, fired) = test_clock_adjust_ms(c1, 30);
+  (r_out, _g1) = race_serial(cancel_group_new(2), [#err(1), #ok(42, 10)]);
+  r_val = match r_out { #won(idx, v, _ts) -> idx * 100 + v, _ -> -1 };
+  pb_val = match eval_par_bool_serial(#parAnd, false, [#boolVal(true), #boolVal(false)]) {
+    #boolVal(false) -> 1,
+    _ -> 0,
+  };
+  sr_val = match sync_ref_update_pure(sync_ref_new(10), effect_contract_pure(), 0, (x: int) -> x + 5) {
+    (_h1, out) -> out.current,
+    _ -> -1,
+  };
+  (a1, n0) = arena_push_int(value_arena_new(), 7);
+  snap = snapshot_word_iterative(a1, n0);
+  (a2, m0) = materialize_word_iterative(value_arena_new(), snap);
+  clone_ok = if arena_tree_checksum(a1, n0) == arena_tree_checksum(a2, m0) then 1 else 0;
+  (pf_out, _g2) = eval_par_fork_all([#ok(3), #ok(4)], false);
+  pf_val = match pf_out { #values(vs) -> vs.len, _ -> -1 };
+  dag_val = match dag_plan_new(2, [20, 10], [DagEdge(src: 0, dst: 1)], [1]) {
+    (plan is DagExecPlan) -> execute_dag_serial(plan, [#ok, #ok]).executed.len,
+    _ -> -1,
+  };
+  fold_val = match par_fold_canonical_i64_op([1, 2, 3, 4], 1) { (v is int) -> v, #empty -> -1 };
+  (_pref, scan_tot) = par_scan_canonical_with_total(
+    [1, 2, 3],
+    #inclusive,
+    0,
+    (x: int) -> x,
+    (a: int, b: int) -> a + b,
+  );
+  f64_ok = if par_fold_f64_compensated([1.0, 2.0, 3.0]) == 6.0 then 1 else 0;
+  seq_sum = par_fold_seq_cached(aug_seq_from_slice([5, 6, 7]));
+  srch = match par_search_chunks(16, 4, #leftmostMatch, false, (i: int) -> if i == 9 then 99 else #none) {
+    #found(idx, _v) -> idx,
+    _ -> -1,
+  };
+  dq_val = match raw_work_deque_new(4, 16) {
+    (dq is RawWorkDeque) -> match raw_work_deque_push(dq, 77) {
+      (dq1 is RawWorkDeque) -> {
+        (_dq2, v_opt) = raw_work_deque_pop(dq1);
+        match v_opt { (v is int) -> v, #none -> -1 }
+      },
+      _ -> -1,
+    },
+    _ -> -1,
+  };
+  pool_val = match pool_state_new(heartbeat_config_deterministic(4, 1)) {
+    (ps is PoolState) -> pool_idle_workers(ps),
+    _ -> -1,
+  };
+  sm_ok = if splitmix64(1) != 0 then 1 else 0;
+  c2.now_ms
+    + fired.len
+    + r_val
+    + pb_val
+    + sr_val
+    + clone_ok
+    + pf_val
+    + dag_val
+    + fold_val
+    + scan_tot
+    + f64_ok
+    + seq_sum
+    + srch
+    + dq_val
+    + pool_val
+    + resolve_shared_workers(4, 8)
+    + serial_scheduler_idle_workers()
+    + sm_ok
+}

@@ -1,0 +1,279 @@
+/// Pure-Zed mirror of `crates/zed-rt/src/replay_record.rs`, `replay.rs`, and `replay_ext.rs`: Deterministic
+/// `RecordingHost` and offline `ReplayHost` verifying bit-identical reproduction of recorded R1 + R5
+/// (`ZEDRLOG3`) port executions with permanent divergence latching and `finish`/`finish_at_boundary`
+/// enforcement.
+
+import rt.reactive_dbsp_full.replay_codec.{
+  ReplayErr,
+  ReplayEvent,
+  ReplayLog,
+  ReplayWaveStamp,
+  bytes_eq,
+  replay_ev_clock_now,
+  replay_ev_ext,
+  replay_ev_file_read,
+  replay_ev_file_write,
+  replay_ev_stderr,
+  replay_ev_stdin,
+  replay_ev_stdout,
+  replay_ev_wave_boundary,
+  replay_log_push,
+  replay_log_with_mono,
+};
+
+/// Wire event tag constants.
+local HOST_TAG_STDIN_READ = 1;
+
+local HOST_TAG_FILE_READ = 2;
+
+local HOST_TAG_CLOCK_NOW = 3;
+
+local HOST_TAG_STDOUT_WRITE = 4;
+
+local HOST_TAG_STDERR_WRITE = 5;
+
+local HOST_TAG_FILE_WRITE = 6;
+
+local HOST_TAG_WAVE_BOUNDARY = 11;
+
+/// Recorded file entry `(target_id, bytes)` captured during recording or replay.
+struct RecordedFile { target_id: int, bytes: [int] }
+
+/// Deterministic port-interaction recorder producing a lossless [ReplayLog].
+struct RecordingHost {
+  log: ReplayLog,
+  last_monotonic_ns: int,
+  stdout: [int],
+  stderr: [int],
+  files: [RecordedFile],
+}
+
+/// Creates a [RecordingHost] anchored at [initial_monotonic_ns].
+recording_host_new(initial_monotonic_ns: int) -> RecordingHost = RecordingHost(
+  log: replay_log_with_mono(initial_monotonic_ns),
+  last_monotonic_ns: initial_monotonic_ns,
+  stdout: [],
+  stderr: [],
+  files: [],
+);
+
+/// Appends [src] bytes onto [dst].
+local append_bytes(dst: [int], src: [int]) -> [int] {
+  loop i {
+    initial .out = dst;
+    while i < src.len;
+    out' = out.push(src[i] else #outOfBounds -> 0);
+  }.out
+}
+
+/// Upserts `(target_id, bytes)` in [files].
+local upsert_file(files: [RecordedFile], target_id: int, bytes: [int]) -> [RecordedFile] {
+  pos = loop i {
+    initial .idx = -1;
+    while i < files.len && idx < 0;
+    f = files[i] else #outOfBounds -> RecordedFile(target_id: -1, bytes: []);
+    if f.target_id == target_id {
+      idx' = i;
+    };
+  }.idx;
+  if pos >= 0 { files.set(pos, RecordedFile(target_id:, bytes:)) else #outOfBounds -> [] } else {
+    files.push(RecordedFile(target_id:, bytes:))
+  }
+}
+
+/// Records a `StdinRead` event.
+recording_host_record_stdin(h: RecordingHost, present: bool, line: [int]) -> RecordingHost = h with {
+  log = replay_log_push(h.log, replay_ev_stdin(present, line)),
+};
+
+/// Records a `FileRead` event.
+recording_host_record_file_read(
+  h: RecordingHost,
+  target_id: int,
+  present: bool,
+  content: [int],
+) -> RecordingHost = h with {
+  log = replay_log_push(h.log, replay_ev_file_read(target_id, present, content)),
+};
+
+/// Records a monotonic `ClockNow` reading.
+recording_host_record_clock(h: RecordingHost, monotonic_ns: int, wall_ns: int) -> RecordingHost {
+  clamped = if monotonic_ns < h.last_monotonic_ns then h.last_monotonic_ns else monotonic_ns;
+  h with { log = replay_log_push(h.log, replay_ev_clock_now(clamped, wall_ns)), last_monotonic_ns = clamped }
+}
+
+/// Records a `StdoutWrite` event and appends to recorded stdout buffer.
+recording_host_record_stdout(h: RecordingHost, bytes: [int]) -> RecordingHost = h with {
+  log = replay_log_push(h.log, replay_ev_stdout(bytes)),
+  stdout = append_bytes(h.stdout, bytes),
+};
+
+/// Records a `StderrWrite` event and appends to recorded stderr buffer.
+recording_host_record_stderr(h: RecordingHost, bytes: [int]) -> RecordingHost = h with {
+  log = replay_log_push(h.log, replay_ev_stderr(bytes)),
+  stderr = append_bytes(h.stderr, bytes),
+};
+
+/// Records a `FileWrite` event and updates the recorded virtual filesystem.
+recording_host_record_file_write(h: RecordingHost, target_id: int, bytes: [int]) -> RecordingHost = h with {
+  log = replay_log_push(h.log, replay_ev_file_write(target_id, bytes)),
+  files = upsert_file(h.files, target_id, bytes),
+};
+
+/// Records a `WaveBoundary` event (`ZEDRLOG3`).
+recording_host_record_wave_boundary(
+  h: RecordingHost,
+  stamp: ReplayWaveStamp,
+  input_digest: int,
+) -> RecordingHost = h with { log = replay_log_push(h.log, replay_ev_wave_boundary(stamp, input_digest)) };
+
+/// Records an R5 extension event (`tag` in `12..=18`).
+recording_host_record_ext(
+  h: RecordingHost,
+  tag: int,
+  target_id: int,
+  arg0: int,
+  arg1: int,
+  payload: [int],
+) -> RecordingHost = h with {
+  log = replay_log_push(h.log, replay_ev_ext(tag, target_id, arg0, arg1, payload)),
+};
+
+/// Deterministic offline replay host verifying bit-identical reproduction of [ReplayLog].
+struct ReplayHost {
+  log: ReplayLog,
+  cursor: int,
+  diverged: bool,
+  diverged_at: int,
+  has_wave: bool,
+  current_wave: ReplayWaveStamp,
+  last_monotonic_ns: int,
+  stdout: [int],
+  stderr: [int],
+  files: [RecordedFile],
+}
+
+/// Creates a [ReplayHost] anchored to [log]'s initial monotonic timestamp.
+replay_host_new(log: ReplayLog) -> ReplayHost {
+  init_m = if log.has_initial_mono { log.initial_monotonic_ns } else {
+    loop i {
+      initial .m = 0;
+      initial found = false;
+      while i < log.events.len && !found;
+      ev = log.events[i] else #outOfBounds -> replay_ev_stdin(false, []);
+      if ev.tag == HOST_TAG_CLOCK_NOW {
+        m' = ev.arg0;
+        found' = true;
+      };
+    }.m
+  };
+  ReplayHost(
+    log:,
+    cursor: 0,
+    diverged: false,
+    diverged_at: -1,
+    has_wave: false,
+    current_wave: ReplayWaveStamp(wave_epoch: 0, arrival_seq: 0),
+    last_monotonic_ns: init_m,
+    stdout: [],
+    stderr: [],
+    files: [],
+  )
+}
+
+/// Permanently latches divergence at [idx] (preserving the first divergence index).
+local latch_div(h: ReplayHost, idx: int) -> ReplayHost = if h.diverged { h } else {
+  h with { diverged = true, diverged_at = idx }
+};
+
+/// Replays one `StdinRead` event, returning `(host2, present, payload)` or `(host2, #replayMismatch)`.
+replay_host_read_stdin(h: ReplayHost) -> (ReplayHost, bool, [int])
+  | #replayFail(ReplayHost, ReplayErr) = if h.diverged { #replayFail(h, #replayMismatch) } else if h.cursor
+  >= h.log.events.len { #replayFail(latch_div(h, h.cursor), #replayMismatch) } else {
+  ev = h.log.events[h.cursor] else #outOfBounds -> replay_ev_stdin(false, []);
+  if ev.tag != HOST_TAG_STDIN_READ { #replayFail(latch_div(h, h.cursor), #replayMismatch) } else {
+    (h with { cursor = h.cursor + 1 }, ev.present, ev.payload)
+  }
+};
+
+/// Replays one `FileRead` event for [target_id].
+replay_host_read_file(h: ReplayHost, target_id: int) -> (ReplayHost, bool, [int])
+  | #replayFail(ReplayHost, ReplayErr) = if h.diverged { #replayFail(h, #replayMismatch) } else if h.cursor
+  >= h.log.events.len { #replayFail(latch_div(h, h.cursor), #replayMismatch) } else {
+  ev = h.log.events[h.cursor] else #outOfBounds -> replay_ev_stdin(false, []);
+  if ev.tag != HOST_TAG_FILE_READ || ev.target_id != target_id {
+    #replayFail(latch_div(h, h.cursor), #replayMismatch)
+  } else { (h with { cursor = h.cursor + 1 }, ev.present, ev.payload) }
+};
+
+/// Replays one `ClockNow` event, returning `(host2, monotonic_ns, wall_ns)`.
+replay_host_clock_now(h: ReplayHost) -> (ReplayHost, int, int)
+  | #replayFail(ReplayHost, ReplayErr) = if h.diverged { #replayFail(h, #replayMismatch) } else if h.cursor
+  >= h.log.events.len { #replayFail(latch_div(h, h.cursor), #replayMismatch) } else {
+  ev = h.log.events[h.cursor] else #outOfBounds -> replay_ev_stdin(false, []);
+  if ev.tag != HOST_TAG_CLOCK_NOW || ev.arg0 < h.last_monotonic_ns {
+    #replayFail(latch_div(h, h.cursor), #replayMismatch)
+  } else { (h with { cursor = h.cursor + 1, last_monotonic_ns = ev.arg0 }, ev.arg0, ev.arg1) }
+};
+
+/// Verifies a `StdoutWrite` payload bit-for-bit against the recorded log.
+replay_host_write_stdout(h: ReplayHost, bytes: [int]) -> ReplayHost
+  | #replayFail(ReplayHost, ReplayErr) = if h.diverged { #replayFail(h, #replayMismatch) } else if h.cursor
+  >= h.log.events.len { #replayFail(latch_div(h, h.cursor), #replayMismatch) } else {
+  ev = h.log.events[h.cursor] else #outOfBounds -> replay_ev_stdin(false, []);
+  if ev.tag != HOST_TAG_STDOUT_WRITE || !bytes_eq(ev.payload, bytes) {
+    #replayFail(latch_div(h, h.cursor), #replayMismatch)
+  } else { h with { cursor = h.cursor + 1, stdout = append_bytes(h.stdout, bytes) } }
+};
+
+/// Verifies a `StderrWrite` payload bit-for-bit against the recorded log.
+replay_host_write_stderr(h: ReplayHost, bytes: [int]) -> ReplayHost
+  | #replayFail(ReplayHost, ReplayErr) = if h.diverged { #replayFail(h, #replayMismatch) } else if h.cursor
+  >= h.log.events.len { #replayFail(latch_div(h, h.cursor), #replayMismatch) } else {
+  ev = h.log.events[h.cursor] else #outOfBounds -> replay_ev_stdin(false, []);
+  if ev.tag != HOST_TAG_STDERR_WRITE || !bytes_eq(ev.payload, bytes) {
+    #replayFail(latch_div(h, h.cursor), #replayMismatch)
+  } else { h with { cursor = h.cursor + 1, stderr = append_bytes(h.stderr, bytes) } }
+};
+
+/// Verifies a `FileWrite` target and payload bit-for-bit against the recorded log.
+replay_host_write_file(h: ReplayHost, target_id: int, bytes: [int]) -> ReplayHost
+  | #replayFail(ReplayHost, ReplayErr) = if h.diverged { #replayFail(h, #replayMismatch) } else if h.cursor
+  >= h.log.events.len { #replayFail(latch_div(h, h.cursor), #replayMismatch) } else {
+  ev = h.log.events[h.cursor] else #outOfBounds -> replay_ev_stdin(false, []);
+  if ev.tag != HOST_TAG_FILE_WRITE || ev.target_id != target_id || !bytes_eq(ev.payload, bytes) {
+    #replayFail(latch_div(h, h.cursor), #replayMismatch)
+  } else { h with { cursor = h.cursor + 1, files = upsert_file(h.files, target_id, bytes) } }
+};
+
+/// Verifies a `WaveBoundary` marker `(stamp, input_digest)` (`ZEDRLOG3`).
+replay_host_verify_wave_boundary(h: ReplayHost, stamp: ReplayWaveStamp, input_digest: int) -> ReplayHost
+  | #replayFail(ReplayHost, ReplayErr) = if h.diverged { #replayFail(h, #replayMismatch) } else if h.cursor
+  >= h.log.events.len { #replayFail(latch_div(h, h.cursor), #replayMismatch) } else {
+  ev = h.log.events[h.cursor] else #outOfBounds -> replay_ev_stdin(false, []);
+  if ev.tag != HOST_TAG_WAVE_BOUNDARY
+    || ev.arg0 != stamp.wave_epoch
+    || ev.arg1 != stamp.arrival_seq
+    || ev.target_id != input_digest { #replayFail(latch_div(h, h.cursor), #replayMismatch) } else {
+    h with { cursor = h.cursor + 1, has_wave = true, current_wave = stamp }
+  }
+};
+
+/// Verifies an R5 extension event (`tag` in `12..=18`), returning `(host2, arg0, arg1, payload)`.
+replay_host_verify_ext(h: ReplayHost, tag: int, target_id: int) -> (ReplayHost, int, int, [int])
+  | #replayFail(ReplayHost, ReplayErr) = if h.diverged { #replayFail(h, #replayMismatch) } else if h.cursor
+  >= h.log.events.len { #replayFail(latch_div(h, h.cursor), #replayMismatch) } else {
+  ev = h.log.events[h.cursor] else #outOfBounds -> replay_ev_stdin(false, []);
+  if ev.tag != tag || ev.target_id != target_id {
+    #replayFail(latch_div(h, h.cursor), #replayMismatch)
+  } else { (h with { cursor = h.cursor + 1 }, ev.arg0, ev.arg1, ev.payload) }
+};
+
+/// Verifies that replay never diverged and consumed every recorded event.
+replay_host_finish(h: ReplayHost) -> #ok | #replayMismatch = if h.diverged || h.cursor != h.log.events.len {
+  #replayMismatch
+} else { #ok };
+
+/// Verifies that replay never diverged and stopped at explicit boundary [expected_cursor].
+replay_host_finish_at_boundary(h: ReplayHost, expected_cursor: int) -> #ok | #replayMismatch = if h.diverged
+  || h.cursor != expected_cursor { #replayMismatch } else { #ok };

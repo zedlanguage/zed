@@ -1,0 +1,171 @@
+//! Pure-Zed selfhost runtime mirror of `crates/zed-rt/src/ffi_runtime_audit.rs`.
+//!
+//! Runtime ELF64 little-endian static-constructor auditor blocking user `.init_array` / `.preinit_array` /
+//! `.ctors` / `.dtors` entries before `dlopen`.
+
+import rt.ffi_arena_rt.codec.{read_u16_le, read_u32_le, read_u64_le};
+import rt.ffi_arena_rt.runtime_desc.{bytes_contains, bytes_eq, bytes_starts_with};
+
+SHT_INIT_ARRAY: int = 14;
+
+SHT_PREINIT_ARRAY: int = 16;
+
+PT_DYNAMIC: int = 2;
+
+DT_INIT_ARRAYSZ: int = 27;
+
+DT_PREINIT_ARRAYSZ: int = 33;
+
+/// Returns `true` iff `bytes` contains the CRT `frame_dummy\0` symbol.
+has_crt_frame_dummy(bytes: [int]) -> bool = bytes_contains(
+  bytes,
+  [102, 114, 97, 109, 101, 95, 100, 117, 109, 109, 121, 0],
+);
+
+/// Returns `true` iff an init-array byte size is allowed (`0`, or `8` with `frame_dummy\0`).
+init_array_size_allowed(bytes: [int], size: int) -> bool = size == 0
+  || size == 8 && has_crt_frame_dummy(bytes);
+
+/// Extracts a NUL-terminated section name slice from `shstrtab`.
+elf_section_name(bytes: [int], str_off: int, str_len: int, name_off: int) -> [int] {
+  start = str_off + name_off;
+  raw_end = str_off + str_len;
+  end = if raw_end < bytes.len { raw_end } else { bytes.len };
+  if start < 0 || start >= end { [] } else {
+    loop {
+      initial .p = start;
+      initial .out: [int] = [];
+      initial .done = false;
+      while !done && p < end;
+      b = bytes[p] else #outOfBounds -> 0;
+      if b == 0 {
+        done' = true;
+      } else {
+        out' = out.push(b);
+        p' = p + 1;
+      }
+    }.out
+  }
+}
+
+/// Returns `true` iff `name` is a banned static constructor/destructor section name.
+is_banned_ctor_section_name(name: [int]) -> bool {
+  bytes_eq(name, [46, 112, 114, 101, 105, 110, 105, 116, 95, 97, 114, 114, 97, 121])
+    || bytes_eq(name, [46, 99, 116, 111, 114, 115])
+    || bytes_starts_with(name, [46, 99, 116, 111, 114, 115, 46])
+    || bytes_eq(name, [46, 100, 116, 111, 114, 115])
+    || bytes_starts_with(name, [46, 100, 116, 111, 114, 115, 46])
+}
+
+/// Returns `true` iff `name` is `.init_array` or `.init_array.*`.
+is_init_array_section_name(name: [int]) -> bool {
+  bytes_eq(name, [46, 105, 110, 105, 116, 95, 97, 114, 114, 97, 121])
+    || bytes_starts_with(name, [46, 105, 110, 105, 116, 95, 97, 114, 114, 97, 121, 46])
+}
+
+/// Audits ELF64 section headers for banned constructor sections.
+audit_elf64_sections(bytes: [int]) -> bool {
+  shoff = read_u64_le(bytes, 40);
+  shentsize = read_u16_le(bytes, 58);
+  shnum = read_u16_le(bytes, 60);
+  shstrndx = read_u16_le(bytes, 62);
+  if shoff == 0 || shnum == 0 { true } else if shoff < 0 || shentsize < 64 { false } else {
+    str_ok = if shstrndx < shnum {
+      sbase = shoff + shstrndx * shentsize;
+      if sbase < 0 || sbase + 40 > bytes.len { (-1, -1) } else {
+        (read_u64_le(bytes, sbase + 24), read_u64_le(bytes, sbase + 32))
+      }
+    } else { (0, 0) };
+    (str_off, str_len) = str_ok;
+    if str_off < 0 || str_len < 0 { false } else {
+      loop idx {
+        initial .ok = true;
+        while ok && idx < shnum;
+        base = shoff + idx * shentsize;
+        if base < 0 || base + 40 > bytes.len {
+          ok' = false;
+        } else {
+          name_off = read_u32_le(bytes, base);
+          sh_type = read_u32_le(bytes, base + 4);
+          sh_size = read_u64_le(bytes, base + 32);
+          if sh_type == SHT_PREINIT_ARRAY && sh_size > 0 {
+            ok' = false;
+          } else if sh_type == SHT_INIT_ARRAY && !init_array_size_allowed(bytes, sh_size) {
+            ok' = false;
+          } else {
+            name = elf_section_name(bytes, str_off, str_len, name_off);
+            if sh_size > 0 && is_banned_ctor_section_name(name) {
+              ok' = false;
+            } else if is_init_array_section_name(name) && !init_array_size_allowed(bytes, sh_size) {
+              ok' = false;
+            }
+          }
+        }
+      }.ok
+    }
+  }
+}
+
+/// Audits ELF64 `PT_DYNAMIC` program headers for `DT_INIT_ARRAYSZ` / `DT_PREINIT_ARRAYSZ`.
+audit_elf64_dynamic(bytes: [int]) -> bool {
+  phoff = read_u64_le(bytes, 32);
+  phentsize = read_u16_le(bytes, 54);
+  phnum = read_u16_le(bytes, 56);
+  if phoff == 0 || phnum == 0 { true } else if phoff < 0 || phentsize < 56 { false } else {
+    loop idx {
+      initial .ok = true;
+      while ok && idx < phnum;
+      base = phoff + idx * phentsize;
+      if base < 0 || base + 40 > bytes.len {
+        ok' = false;
+      } else {
+        p_type = read_u32_le(bytes, base);
+        if p_type == PT_DYNAMIC {
+          off = read_u64_le(bytes, base + 8);
+          filesz = read_u64_le(bytes, base + 32);
+          end = off + filesz;
+          if off < 0 || filesz < 0 || end > bytes.len {
+            ok' = false;
+          } else {
+            dyn_ok = loop {
+              initial .pos = off;
+              initial .d_ok = true;
+              initial .stop = false;
+              while d_ok && !stop && pos + 16 <= end;
+              tag = read_u64_le(bytes, pos);
+              val = read_u64_le(bytes, pos + 8);
+              if tag == 0 {
+                stop' = true;
+              } else if tag == DT_PREINIT_ARRAYSZ && val > 0 {
+                d_ok' = false;
+              } else if tag == DT_INIT_ARRAYSZ && !init_array_size_allowed(bytes, val) {
+                d_ok' = false;
+              } else {
+                pos' = pos + 16;
+              }
+            }.d_ok;
+            if !dyn_ok {
+              ok' = false;
+            }
+          }
+        }
+      }
+    }.ok
+  }
+}
+
+/// Returns `true` iff `bytes` is a valid ELF64 little-endian shared object with no user static constructors
+/// or `.preinit_array`/`.ctors`/`.dtors` entries.
+audit_elf64_no_user_ctors(bytes: [int]) -> bool {
+  if bytes.len < 64 { false } else {
+    b0 = bytes[0] else #outOfBounds -> 0;
+    b1 = bytes[1] else #outOfBounds -> 0;
+    b2 = bytes[2] else #outOfBounds -> 0;
+    b3 = bytes[3] else #outOfBounds -> 0;
+    b4 = bytes[4] else #outOfBounds -> 0;
+    b5 = bytes[5] else #outOfBounds -> 0;
+    if b0 != 127 || b1 != 69 || b2 != 76 || b3 != 70 || b4 != 2 || b5 != 1 { false } else {
+      audit_elf64_sections(bytes) && audit_elf64_dynamic(bytes)
+    }
+  }
+}

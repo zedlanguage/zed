@@ -1,0 +1,224 @@
+//! Mirrors: crates/zed-rt/src/par_fold_rt.rs, crates/zed-rt/src/par_fold_rt_ops.rs,
+//! crates/zed-rt/src/par_fold_exec.rs
+//!
+//! Canonical-tree parallel fold configuration decoding, worker resolution, backend/executor selection, and
+//! `O(n)` binary-carry canonical tree reduction (`p = max 2^k < n`) guaranteeing bit-identical
+//! `serial(x) == pooled(x)` and strict leftmost error precedence.
+
+/// Grouped constants mirroring `par_fold_rt.rs` and `par_fold_exec.rs`.
+local PF_CFG = {
+  #minParallelElems -> 16384,
+  #maxWorkers -> 256,
+  #maxCanonDepth -> 64,
+  #flagEmptyAtom -> 256,
+  #opAdd -> 1,
+  #opMul -> 2,
+  #opMin -> 3,
+  #opMax -> 4,
+  #opAnd -> 5,
+  #opOr -> 6,
+  #opBitAnd -> 7,
+  #opBitOr -> 8,
+  #opBitXor -> 9,
+  #opParAnd -> 10,
+  #opParOr -> 11,
+  #polCanonTree -> 0,
+  #polCompF64 -> 1,
+  #polExactF64 -> 2,
+  #carAuto -> 0,
+  #carInt -> 1,
+  #carF64 -> 2,
+  #carBool -> 3,
+};
+
+/// Decoded fold configuration (`ParFoldCfg`).
+struct ParFoldCfg {
+  op: int,
+  policy: int,
+  carrier: int,
+  has_empty_atom: bool,
+  empty_atom: int,
+  type_err_atom: int,
+}
+
+/// Static executor-selection policy (`FoldBackend`).
+type FoldBackend = #pooled | #serial;
+
+/// Selected executor for one canonical-tree reduction (`FoldExec`).
+type FoldExec = #serialFold | #heartbeatPool(int[2..=256]);
+
+/// Fast element kind inferred from carrier or first element (`ElemKind`).
+type ElemKind = #intKind | #f64Kind | #boolKind;
+
+/// Computes `p = max 2^k < n` for canonical binary-tree decomposition (`canonical_tree_split`).
+canonical_tree_split(n: int) -> int {
+  if n <= 1 { 0 } else {
+    loop {
+      initial .p = 1;
+      while p * 2 < n;
+      p' = p * 2;
+    }.p
+  }
+}
+
+/// Decodes raw `(op, flags, empty_atom, type_err_atom)` into [ParFoldCfg] or `#none`.
+par_fold_cfg_decode(op: int, flags: int, empty_atom: int, type_err_atom: int) -> ParFoldCfg | #none {
+  if op < PF_CFG[#opAdd] || op > PF_CFG[#opParOr] { #none } else {
+    policy = bitAnd(flags, 15);
+    carrier = bitAnd(shr(flags, 4), 15);
+    if policy > PF_CFG[#polExactF64] || carrier > PF_CFG[#carBool] { #none } else {
+      ParFoldCfg(
+        op:,
+        policy:,
+        carrier:,
+        has_empty_atom: bitAnd(flags, PF_CFG[#flagEmptyAtom]) != 0,
+        empty_atom:,
+        type_err_atom:,
+      )
+    }
+  }
+}
+
+/// Resolves effective worker count (`1` = inline serial, `2..=256` = pooled).
+resolve_par_fold_workers(ctx_override: int, requested: int, len: int, avail: int) -> int {
+  if len < PF_CFG[#minParallelElems] { 1 } else {
+    raw = if ctx_override > 0 { ctx_override } else if requested > 0 { requested } else { avail };
+    if raw <= 1 { 1 } else if raw > PF_CFG[#maxWorkers] { PF_CFG[#maxWorkers] } else { raw }
+  }
+}
+
+/// Selects `#serialFold` or `#heartbeatPool(workers)` for [len] elements under [backend].
+select_fold_exec(backend: FoldBackend, ctx_override: int, requested: int, len: int, avail: int) -> FoldExec {
+  workers = resolve_par_fold_workers(ctx_override, requested, len, avail);
+  match backend {
+    #serial -> #serialFold,
+    #pooled -> if workers is int[2..=256] then #heartbeatPool(workers) else #serialFold,
+  }
+}
+
+/// Validates whether `(op, policy)` is legal for [kind] (`op_valid_for_kind`).
+op_valid_for_kind(op: int, policy: int, kind: ElemKind) -> bool = match kind {
+  #intKind -> policy == PF_CFG[#polCanonTree]
+    && (op >= PF_CFG[#opAdd] && op <= PF_CFG[#opMax] || op >= PF_CFG[#opBitAnd] && op <= PF_CFG[#opBitXor]),
+  #f64Kind -> if op == PF_CFG[#opAdd] {
+    policy >= PF_CFG[#polCanonTree] && policy <= PF_CFG[#polExactF64]
+  } else { policy == PF_CFG[#polCanonTree] && op >= PF_CFG[#opMul] && op <= PF_CFG[#opMax] },
+  #boolKind -> policy == PF_CFG[#polCanonTree]
+    && (op == PF_CFG[#opAnd] || op == PF_CFG[#opOr] || op == PF_CFG[#opParAnd] || op == PF_CFG[#opParOr]),
+};
+
+/// Applies an infallible `i64` fold operator (`apply_i64_infallible`).
+apply_i64_infallible(op: int, a: int, b: int) -> int = if op == PF_CFG[#opAdd] { a + b } else if op
+  == PF_CFG[#opMul] { a * b } else if op == PF_CFG[#opMin] { if a < b then a else b } else if op
+  == PF_CFG[#opMax] { if a > b then a else b } else if op == PF_CFG[#opBitAnd] { bitAnd(a, b) } else if op
+  == PF_CFG[#opBitOr] { bitOr(a, b) } else if op == PF_CFG[#opBitXor] { bitXor(a, b) } else { a };
+
+/// Creates a 64-slot integer block table for `O(n)` binary-carry canonical tree reduction.
+local make_int_blocks() -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < PF_CFG[#maxCanonDepth];
+  out' = out.push(0);
+}.out;
+
+/// Merges one leaf [init_val] into binary-carry `(blocks, mask)` using fallible [combine].
+local carry_merge_step(
+  blocks: [int],
+  mask: int,
+  init_val: int,
+  combine: (int, int) -> #ok(int) | #err(int),
+) -> #ok([int], int) | #err(int) {
+  st = loop {
+    initial .cur = init_val;
+    initial .m = mask;
+    initial .h: int[0..] = 0;
+    initial .has_err = false;
+    initial .err_val = 0;
+    while !has_err && h < PF_CFG[#maxCanonDepth] && bitAnd(shr(m, h), 1) != 0;
+    prev = blocks[h] else #outOfBounds -> 0;
+    (nc, nerr, ne) = match combine(prev, cur) { #ok(v) -> (v, false, err_val), #err(e) -> (cur, true, e) };
+    m' = bitXor(m, shl(1, h));
+    cur' = nc;
+    has_err' = nerr;
+    err_val' = ne;
+    h' = h + 1;
+  };
+  if st.has_err { #err(st.err_val) } else {
+    b1: [int] = blocks.set(st.h, st.cur) else #outOfBounds -> [];
+    #ok(b1, bitOr(st.m, shl(1, st.h)))
+  }
+}
+
+/// Folds residual active blocks in `(blocks, mask)` right-to-left (exact canonical tree).
+local carry_finish(blocks: [int], mask: int, combine: (int, int) -> #ok(int) | #err(int)) -> #ok(int)
+  | #err(int) {
+  st = loop {
+    initial .m = mask;
+    initial .has_acc = false;
+    initial .acc = 0;
+    initial .has_err = false;
+    initial .err_val = 0;
+    initial .h: int[0..] = 0;
+    while !has_err && h < PF_CFG[#maxCanonDepth] && m != 0;
+    if bitAnd(shr(m, h), 1) != 0 {
+      v = blocks[h] else #outOfBounds -> 0;
+      m' = bitXor(m, shl(1, h));
+      if !has_acc {
+        has_acc' = true;
+        acc' = v;
+      } else {
+        (na, nerr, ne) = match combine(v, acc) { #ok(r) -> (r, false, err_val), #err(e) -> (acc, true, e) };
+        acc' = na;
+        has_err' = nerr;
+        err_val' = ne;
+      };
+    };
+    h' = h + 1;
+  };
+  if st.has_err { #err(st.err_val) } else { #ok(st.acc) }
+}
+
+/// Fallible `O(n)` canonical-tree reduction over [xs] with strict leftmost error precedence.
+try_par_fold_canonical_int(
+  xs: [int],
+  map_fn: int -> #ok(int) | #err(int),
+  combine: (int, int) -> #ok(int) | #err(int),
+) -> #ok(int) | #err(int) | #empty {
+  if xs.len == 0 { #empty } else {
+    st = loop i {
+      initial .blocks = make_int_blocks();
+      initial .mask = 0;
+      initial .has_err = false;
+      initial .err_val = 0;
+      while i < xs.len && !has_err;
+      elem = xs[i] else #outOfBounds -> 0;
+      match map_fn(elem) {
+        #err(e) -> {
+          has_err' = true;
+          err_val' = e;
+        },
+        #ok(mv) -> match carry_merge_step(blocks, mask, mv, combine) {
+          #err(e) -> {
+            has_err' = true;
+            err_val' = e;
+          },
+          #ok(b1, m1) -> {
+            blocks' = b1;
+            mask' = m1;
+          },
+        },
+      };
+    };
+    if st.has_err { #err(st.err_val) } else { carry_finish(st.blocks, st.mask, combine) }
+  }
+}
+
+/// Infallible `O(n)` canonical-tree reduction over [xs] using built-in `i64` operator [op].
+par_fold_canonical_i64_op(xs: [int], op: int) -> int | #empty = match try_par_fold_canonical_int(
+  xs,
+  (x: int) -> #ok(x),
+  (a: int, b: int) -> #ok(apply_i64_infallible(op, a, b)),
+) {
+  #empty -> #empty,
+  #ok(v) -> v,
+  #err(_) -> #empty,
+};

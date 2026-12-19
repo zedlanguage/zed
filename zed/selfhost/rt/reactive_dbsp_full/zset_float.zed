@@ -1,0 +1,236 @@
+//! Mirrors: crates/zed-rt/src/zset_float.rs
+
+import rt.reactive_dbsp_full.zset_core.{ZSetError};
+import rt.reactive_dbsp_full.zset_float_forest.{
+  CanonForest,
+  F64ReduceOp,
+  f64_reduce_empty,
+  forest_new,
+  forest_pop_tail,
+  forest_push_tail,
+  forest_query_summary,
+  forest_truncate_before,
+  forest_update_rank,
+  neumaier_finish,
+  seg_summary_reduce,
+};
+
+/// Floating-point aggregation policy supported by [ZFloatTree].
+type FloatFoldPolicy = #canonicalTree | #compensated | #exact;
+
+/// Single keyed `f64` entry inside [ZFloatTree].
+struct FloatEntry { key: int, val: f64 }
+
+/// Single weighted delta entry `(key, val, weight)` for [zfloat_apply_delta].
+struct FloatDeltaEntry { key: int, val: f64, weight: int }
+
+/// Keyed incremental float accumulator guaranteeing bit-identical results against batch `CanonicalTree`,
+/// `Compensated`, and `Exact` reductions.
+struct ZFloatTree { entries: [FloatEntry], forest: CanonForest }
+
+/// Empty [FloatEntry] fallback.
+local empty_fe() -> FloatEntry = FloatEntry(key: 0, val: 0.0);
+
+/// Sets [FloatEntry] slot [idx] without `RC=2` fallback aliasing.
+local set_fe_at(xs: [FloatEntry], idx: int, v: FloatEntry) -> [FloatEntry] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, v) else #outOfBounds -> []
+} else { xs };
+
+/// Creates an empty [ZFloatTree].
+zfloat_new() -> ZFloatTree = ZFloatTree(entries: [], forest: forest_new());
+
+/// Returns the number of active keyed entries in `O(1)`.
+zfloat_len(t: ZFloatTree) -> int = t.forest.len;
+
+/// Returns `true` iff no keys are active.
+zfloat_is_empty(t: ZFloatTree) -> bool = t.forest.len == 0;
+
+/// Builds a [ZFloatTree] in `O(n)` from strictly ascending `(key, f64)` entries.
+zfloat_from_sorted(entries: [FloatEntry]) -> ZFloatTree {
+  f = loop i {
+    initial .acc = forest_new();
+    while i < entries.len;
+    e = entries[i] else #outOfBounds -> empty_fe();
+    acc' = forest_push_tail(acc, e.val);
+  }.acc;
+  ZFloatTree(entries:, forest: f)
+}
+
+/// Binary-searches the lower-bound rank of [key] in [entries] (`O(log n)`).
+local find_rank(entries: [FloatEntry], key: int) -> int {
+  loop {
+    initial .lo = 0;
+    initial hi = entries.len;
+    while lo < hi;
+    mid = lo + shr(hi - lo, 1);
+    if (entries[mid] else #outOfBounds -> empty_fe()).key < key {
+      lo' = mid + 1;
+    } else {
+      hi' = mid;
+    };
+  }.lo
+}
+
+/// Looks up the active `f64` value for [key] in `O(log n)`.
+zfloat_get(t: ZFloatTree, key: int) -> f64 | #none {
+  r = find_rank(t.entries, key);
+  if r < t.entries.len {
+    e = t.entries[r] else #outOfBounds -> empty_fe();
+    if e.key == key then e.val else #none
+  } else { #none }
+}
+
+/// Returns the exact canonical-tree reduction for [op] in `O(log n)`.
+zfloat_canonical_reduce(t: ZFloatTree, op: F64ReduceOp) -> f64 | #none = match forest_query_summary(
+  t.forest,
+) {
+  #none -> f64_reduce_empty(op),
+  s -> seg_summary_reduce(s, op),
+};
+
+/// Returns the exact canonical-tree IEEE-754 `f64` sum in `O(log n)` (`-0.0` on empty).
+zfloat_canonical_sum(t: ZFloatTree) -> f64 = match zfloat_canonical_reduce(t, #opAdd) {
+  #none -> -0.0,
+  v -> v,
+};
+
+/// Returns the exact Neumaier compensated canonical-tree sum in `O(log n)` (`-0.0` on empty).
+zfloat_compensated_sum(t: ZFloatTree) -> f64 = match forest_query_summary(t.forest) {
+  #none -> -0.0,
+  s -> neumaier_finish(s.neumaier),
+};
+
+/// Evaluates the active reduction under [policy].
+zfloat_fold(t: ZFloatTree, policy: FloatFoldPolicy) -> f64 = match policy {
+  #canonicalTree -> zfloat_canonical_sum(t),
+  #compensated -> zfloat_compensated_sum(t),
+  #exact -> zfloat_compensated_sum(t),
+};
+
+/// Rebuilds the forest suffix from [kept] onward using [entries].
+local rebuild_forest_suffix(f: CanonForest, entries: [FloatEntry], min_rank: int) -> CanonForest {
+  (f1, kept) = forest_truncate_before(f, min_rank);
+  loop {
+    initial i = kept;
+    initial .acc = f1;
+    while i < entries.len;
+    e = entries[i] else #outOfBounds -> empty_fe();
+    acc' = forest_push_tail(acc, e.val);
+    i' = i + 1;
+  }.acc
+}
+
+/// Inserts [entry] at sorted position [rank] in [entries].
+local insert_entry_at(entries: [FloatEntry], rank: int, entry: FloatEntry) -> [FloatEntry] {
+  loop i {
+    initial .out: [FloatEntry] = [];
+    while i <= entries.len;
+    out' = if i < rank { out.push(entries[i] else #outOfBounds -> empty_fe()) } else if i == rank {
+      out.push(entry)
+    } else { out.push(entries[i - 1] else #outOfBounds -> empty_fe()) };
+  }.out
+}
+
+/// Removes entry at [rank] from [entries].
+local remove_entry_at(entries: [FloatEntry], rank: int) -> [FloatEntry] {
+  loop i {
+    initial .out: [FloatEntry] = [];
+    while i < entries.len;
+    out' = if i == rank then out else out.push(entries[i] else #outOfBounds -> empty_fe());
+  }.out
+}
+
+/// Inserts or replaces [key] with [val], returning `(updated_tree, prev_or_none)`.
+zfloat_insert_or_update(t: ZFloatTree, key: int, val: f64) -> (ZFloatTree, f64 | #none) {
+  r = find_rank(t.entries, key);
+  old_len = t.entries.len;
+  is_hit = r < old_len && (t.entries[r] else #outOfBounds -> empty_fe()).key == key;
+  if is_hit {
+    prev = (t.entries[r] else #outOfBounds -> empty_fe()).val;
+    next_entries = set_fe_at(t.entries, r, FloatEntry(key:, val:));
+    next_forest = forest_update_rank(t.forest, r, val);
+    (ZFloatTree(entries: next_entries, forest: next_forest), prev)
+  } else if r == old_len {
+    next_entries = t.entries.push(FloatEntry(key:, val:));
+    next_forest = forest_push_tail(t.forest, val);
+    (ZFloatTree(entries: next_entries, forest: next_forest), #none)
+  } else {
+    next_entries = insert_entry_at(t.entries, r, FloatEntry(key:, val:));
+    next_forest = rebuild_forest_suffix(t.forest, next_entries, r);
+    (ZFloatTree(entries: next_entries, forest: next_forest), #none)
+  }
+}
+
+/// Retracts [key], returning `(updated_tree, removed_or_none)`.
+zfloat_retract(t: ZFloatTree, key: int) -> (ZFloatTree, f64 | #none) {
+  r = find_rank(t.entries, key);
+  if r >= t.entries.len || (t.entries[r] else #outOfBounds -> empty_fe()).key != key { (t, #none) } else {
+    removed = (t.entries[r] else #outOfBounds -> empty_fe()).val;
+    next_entries = remove_entry_at(t.entries, r);
+    next_forest = if r == next_entries.len { forest_pop_tail(t.forest) } else {
+      rebuild_forest_suffix(t.forest, next_entries, r)
+    };
+    (ZFloatTree(entries: next_entries, forest: next_forest), removed)
+  }
+}
+
+/// Applies a unit `+/-1` keyed float delta batch with strong exception safety.
+zfloat_apply_delta(t: ZFloatTree, delta: [FloatDeltaEntry]) -> ZFloatTree | ZSetError {
+  res = loop {
+    initial i = 0;
+    initial .cur = t;
+    initial .err_msg = "";
+    while i < delta.len && err_msg == "";
+    e0 = delta[i] else #outOfBounds -> FloatDeltaEntry(key: 0, val: 0.0, weight: 0);
+    end = loop {
+      initial .j = i + 1;
+      while j < delta.len && (delta[j] else #outOfBounds -> e0).key == e0.key;
+      j' = j + 1;
+    }.j;
+    cnt = end - i;
+    existing = zfloat_get(cur, e0.key);
+    if cnt == 1 && e0.weight == 1 {
+      match existing {
+        #none -> {
+          (nt, _) = zfloat_insert_or_update(cur, e0.key, e0.val);
+          cur' = nt;
+        },
+        _ -> {
+          err_msg' = "cannot insert key already present with weight +1";
+        },
+      };
+    } else if cnt == 1 && e0.weight == -1 {
+      match existing {
+        #none -> {
+          err_msg' = "retraction must match active (key, value) pair";
+        },
+        v -> if v == e0.val {
+          (nt, _) = zfloat_retract(cur, e0.key);
+          cur' = nt;
+        } else {
+          err_msg' = "retraction must match active (key, value) pair";
+        },
+      };
+    } else if cnt == 2 {
+      e1 = delta[i + 1] else #outOfBounds -> e0;
+      match existing {
+        #none -> {
+          err_msg' = "two-entry key delta must retract active value (-1) and insert new value (+1)";
+        },
+        v -> if e0.weight == -1 && e1.weight == 1 && v == e0.val {
+          (nt, _) = zfloat_insert_or_update(cur, e0.key, e1.val);
+          cur' = nt;
+        } else if e0.weight == 1 && e1.weight == -1 && v == e1.val {
+          (nt, _) = zfloat_insert_or_update(cur, e0.key, e0.val);
+          cur' = nt;
+        } else {
+          err_msg' = "two-entry key delta must retract active value (-1) and insert new value (+1)";
+        },
+      };
+    } else {
+      err_msg' = "keyed float delta must use unit +/-1 weights per key";
+    };
+    i' = end;
+  };
+  if res.err_msg != "" then #zsetErr(#invalidFloatDelta(res.err_msg)) else res.cur
+}

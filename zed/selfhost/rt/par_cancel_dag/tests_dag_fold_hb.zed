@@ -1,0 +1,304 @@
+//! Mirrors:
+//! crates/zed-rt/src/{dag_exec.rs,dag_exec/**,par_fold_*.rs,par_fold/par_search.rs,heartbeat_*.rs,shared_pool.rs,scheduler.rs}
+//!
+//! Pure-Zed unit tests covering `dag_exec`, `dag_schedule`, `par_fold_core`, `par_fold_f64`, `par_fold_scan`,
+//! `par_fold_quant_search`, `heartbeat_clock_deque`, and `heartbeat_pool_sched` (including boundary cases and
+//! failure atoms).
+
+import rt.par_cancel_dag.dag_exec.{
+  SpecPolicyRuntime,
+  eval_par_fork_all,
+  eval_par_fork_cancel,
+  eval_speculative_select,
+  spec_port_tx_new,
+  spec_port_tx_stage,
+};
+import rt.par_cancel_dag.dag_schedule.{
+  DagEdge,
+  DagExecPlan,
+  dag_compute_serial_order,
+  dag_plan_new,
+  execute_dag_parallel_model,
+  execute_dag_serial,
+};
+import rt.par_cancel_dag.heartbeat_clock_deque.{
+  HeartbeatConfig,
+  RawWorkDeque,
+  heartbeat_config_deterministic,
+  heartbeat_config_manual,
+  heartbeat_config_validate,
+  raw_work_deque_len,
+  raw_work_deque_new,
+  raw_work_deque_pop,
+  raw_work_deque_push,
+  raw_work_deque_steal,
+  shared_clock_new,
+  shared_clock_pulse,
+  shared_clock_tick,
+};
+import rt.par_cancel_dag.heartbeat_pool_sched.{
+  PoolState,
+  is_nested_parallel_context,
+  job_header_complete,
+  job_header_consume,
+  job_header_new,
+  pool_idle_workers,
+  pool_push_injector,
+  pool_record_inline_joins,
+  pool_should_promote,
+  pool_signal_shutdown,
+  pool_state_new,
+  pool_steal_any,
+  resolve_shared_workers,
+  serial_scheduler_idle_workers,
+  serial_scheduler_join,
+  shared_pool_enter,
+  shared_pool_exit,
+  shared_pool_guard_new,
+  with_shared_pool_uses_pool,
+};
+import rt.par_cancel_dag.par_fold_core.{
+  ParFoldCfg,
+  canonical_tree_split,
+  op_valid_for_kind,
+  par_fold_canonical_i64_op,
+  par_fold_cfg_decode,
+  resolve_par_fold_workers,
+  select_fold_exec,
+  try_par_fold_canonical_int,
+};
+import rt.par_cancel_dag.par_fold_f64.{
+  f64_max_ieee,
+  f64_min_ieee,
+  par_fold_f64_canonical,
+  par_fold_f64_canonical_with_init,
+  par_fold_f64_compensated,
+  par_fold_f64_compensated_with_init,
+};
+import rt.par_cancel_dag.par_fold_quant_search.{
+  aug_seq_from_slice,
+  par_fold_seq_cached,
+  par_fold_seq_range_summary,
+  par_quant_slice,
+  par_search_chunks,
+  unbounded_frontier_quant,
+};
+import rt.par_cancel_dag.par_fold_scan.{
+  par_scan_canonical,
+  par_scan_canonical_with_total,
+  try_par_scan_canonical,
+};
+
+/// Tests `ParForkAll`, `ParForkCancel`, and `SpeculativeSelect` tx commit/rollback.
+test_dag_exec_par_fork_and_spec_select_test() -> bool {
+  (all_ok, _g1) = eval_par_fork_all([#ok(10), #ok(20), #ok(30)], false);
+  (all_err, g2) = eval_par_fork_all([#ok(1), #err(7), #err(9)], false);
+  tx0 = spec_port_tx_stage(spec_port_tx_new(), 100);
+  tx1 = spec_port_tx_stage(spec_port_tx_new(), 200);
+  pol = SpecPolicyRuntime(spec_arm_mask: 3, min_idle_workers: 1);
+  (sel, sink, stats) = eval_speculative_select([#ok(11), #ok(22)], [tx0, tx1], #ok(1), pol, 2, []);
+  (sel_err, sink_e, stats_e) = eval_speculative_select([#ok(11), #ok(22)], [tx0, tx1], #err(5), pol, 2, []);
+  can_ok = match eval_par_fork_cancel(#parAnd, [#boolVal(true), #boolVal(false)], false) {
+    #boolVal(false) -> true,
+    _ -> false,
+  };
+  match all_ok { #values(vs) -> vs.len == 3, _ -> false }
+    && match all_err { #failure(7) -> true, _ -> false }
+    && (g2.lane_cancelled[2] else #outOfBounds -> false)
+    && match sel { #selected(1, 22) -> true, _ -> false }
+    && sink.len == 1
+    && (sink[0] else #outOfBounds -> 0) == 200
+    && stats.committed_writes == 1
+    && stats.rolled_back_writes == 1
+    && match sel_err { #failure(5) -> true, _ -> false }
+    && sink_e.len == 0
+    && stats_e.rolled_back_writes == 2
+    && can_ok
+}
+
+/// Tests `DagExecPlan` validation errors, HEFT order, postorder reclamation, and parallel error selection.
+test_dag_schedule_csr_heft_and_reclaim_test() -> bool {
+  err_empty = match dag_plan_new(0, [], [], []) { #emptySchedule -> true, _ -> false };
+  err_cyc = match dag_plan_new(2, [10, 10], [DagEdge(src: 0, dst: 1), DagEdge(src: 1, dst: 0)], [1]) {
+    #cyclicSchedule -> true,
+    _ -> false,
+  };
+  err_edge = match dag_plan_new(2, [10, 10], [DagEdge(src: 0, dst: 0)], [1]) {
+    #invalidEdge -> true,
+    _ -> false,
+  };
+  // Diamond: 0 -> 1 (rank 30), 0 -> 2 (rank 50), 1 -> 3, 2 -> 3; output=[3]
+  plan_ok = match dag_plan_new(
+    4,
+    [100, 30, 50, 10],
+    [DagEdge(src: 0, dst: 1), DagEdge(src: 0, dst: 2), DagEdge(src: 1, dst: 3), DagEdge(src: 2, dst: 3)],
+    [3],
+  ) {
+    (plan is DagExecPlan) -> {
+      (ord, _pos) = dag_compute_serial_order(plan);
+      tr = execute_dag_serial(plan, [#ok, #ok, #ok, #ok]);
+      par_err = execute_dag_parallel_model(plan, [#ok, #err(11), #err(22), #ok], false);
+      par_can = execute_dag_parallel_model(plan, [#ok, #ok, #ok, #ok], true);
+      // HEFT order must run 0, then 2 (rank 50), then 1 (rank 30), then 3. Thus chunk 2's error (22) precedes
+      // chunk 1's error (11) in serial HEFT order.
+      ord.len == 4
+        && (ord[1] else #outOfBounds -> -1) == 2
+        && (ord[2] else #outOfBounds -> -1) == 1
+        && tr.executed.len == 4
+        && tr.reclaimed.len == 3
+        && match par_err { #chunk(22) -> true, _ -> false }
+        && match par_can { #cancelled -> true, _ -> false }
+    },
+    _ -> false,
+  };
+  err_empty && err_cyc && err_edge && plan_ok
+}
+
+/// Tests `par_fold_core`, `par_fold_f64`, and `par_fold_scan` canonical tree & error precedence.
+test_par_fold_core_f64_and_scan_test() -> bool {
+  split_ok = canonical_tree_split(10) == 8 && canonical_tree_split(8) == 4 && canonical_tree_split(1) == 0;
+  cfg_ok = match par_fold_cfg_decode(1, 256, 9, 10) {
+    (c is ParFoldCfg) -> c.op == 1 && c.has_empty_atom && op_valid_for_kind(1, 0, #intKind),
+    #none -> false,
+  };
+  exec_ok = resolve_par_fold_workers(0, 4, 100, 8) == 1
+    && match select_fold_exec(#pooled, 0, 4, 20000, 8) { #heartbeatPool(4) -> true, _ -> false };
+  sum_ok = match par_fold_canonical_i64_op([1, 2, 3, 4, 5, 6, 7], 1) {
+    (v is int) -> v == 28,
+    #empty -> false,
+  };
+  err_ok = match try_par_fold_canonical_int(
+    [1, 2, -3, -4],
+    (x: int) -> if x < 0 then #err(-x) else #ok(x),
+    (a: int, b: int) -> #ok(a + b),
+  ) {
+    #err(3) -> true,
+    _ -> false,
+  };
+  // Neumaier compensated sum recovers 1.0 even with large cancellation: [1e16, 1.0, -1e16]
+  f64_ok = par_fold_f64_compensated([1.0e16, 1.0, -1.0e16]) == 1.0
+    && par_fold_f64_compensated_with_init([2.0, 3.0], 5.0) == 10.0
+    && match par_fold_f64_canonical([2.0, 3.0, 4.0], #mul) { (v is f64) -> v == 24.0, #none -> false }
+    && par_fold_f64_canonical_with_init([2.0, 3.0], #add, 10.0) == 15.0
+    && f64_min_ieee(3.0, 1.0) == 1.0
+    && f64_max_ieee(3.0, 1.0) == 3.0;
+  (incl, tot) = par_scan_canonical_with_total(
+    [1, 2, 3, 4, 5],
+    #inclusive,
+    0,
+    (x: int) -> x,
+    (a: int, b: int) -> a + b,
+  );
+  excl = par_scan_canonical([1, 2, 3, 4, 5], #exclusive, 0, (x: int) -> x, (a: int, b: int) -> a + b);
+  scan_err = try_par_scan_canonical(
+    [1, -2, -3],
+    #inclusive,
+    0,
+    (x: int) -> if x < 0 then #err(-x) else #ok(x),
+    (a: int, b: int) -> #ok(a + b),
+  );
+  scan_ok = tot == 15
+    && (incl[4] else #outOfBounds -> 0) == 15
+    && (excl[0] else #outOfBounds -> -1) == 0
+    && (excl[4] else #outOfBounds -> 0) == 10
+    && match scan_err { #err(2) -> true, _ -> false };
+  split_ok && cfg_ok && exec_ok && sum_ok && err_ok && f64_ok && scan_ok
+}
+
+/// Tests `par_quant_slice`, `unbounded_frontier_quant`, `par_search_chunks`, and `AugSeqTree`.
+test_par_fold_quant_search_and_seq_test() -> bool {
+  q_all = par_quant_slice([2, 4, 6, 8], false, (x: int) -> x - x / 2 * 2 == 0);
+  q_ex = par_quant_slice([1, 3, 5, 8], true, (x: int) -> x == 8);
+  uf = unbounded_frontier_quant(500, (i: int) -> i == 137);
+  s_left = par_search_chunks(
+    100,
+    4,
+    #leftmostMatch,
+    false,
+    (i: int) -> if i == 33 || i == 77 then i * 10 else #none,
+  );
+  s_can = par_search_chunks(100, 4, #fullScan, true, (i: int) -> i);
+  tree = aug_seq_from_slice([1, 2, 3, 4, 5, 6, 7, 8]);
+  seq_ok = par_fold_seq_cached(tree) == 36
+    && par_fold_seq_range_summary(tree, 2, 6) == 18
+    && par_fold_seq_range_summary(tree, 0, 8) == 36;
+  q_all
+    && q_ex
+    && match uf { (w is int) -> w == 137, #none -> false }
+    && match s_left { #found(33, 330) -> true, _ -> false }
+    && match s_can { #cancelled -> true, _ -> false }
+    && seq_ok
+}
+
+/// Tests `HeartbeatConfig`, `SharedClock`, `RawWorkDeque`, `PoolState`, `SharedPoolGuard`, `SerialScheduler`.
+test_heartbeat_deque_pool_and_shared_test() -> bool {
+  bad_cfg = heartbeat_config_validate(heartbeat_config_deterministic(0, 1));
+  bad_manual = heartbeat_config_validate(heartbeat_config_manual(2, 0));
+  (clk1, p1) = shared_clock_tick(shared_clock_new(#deterministic(2)));
+  (clk2, p2) = shared_clock_tick(clk1);
+  clk3 = shared_clock_pulse(clk2);
+  clk_ok = !p1 && p2 && clk3.pulses == 2;
+  dq_ok = match raw_work_deque_new(4, 8) {
+    (d0 is RawWorkDeque) -> {
+      // Push 5 items to trigger grow 4 -> 8, steal FIFO from top (10), pop LIFO from bottom (50).
+      res = loop i {
+        initial .d = d0;
+        initial .ok = true;
+        while i < 5 && ok;
+        match raw_work_deque_push(d, (i + 1) * 10) {
+          (d1 is RawWorkDeque) -> {
+            d' = d1;
+          },
+          _ -> {
+            ok' = false;
+          },
+        };
+      };
+      (d_after_steal, st_out) = raw_work_deque_steal(res.d);
+      (d_after_pop, pop_out) = raw_work_deque_pop(d_after_steal);
+      res.ok
+        && res.d.cap == 8
+        && raw_work_deque_len(d_after_pop) == 3
+        && match st_out { #success(10) -> true, _ -> false }
+        && match pop_out { (v is int) -> v == 50, #none -> false }
+    },
+    _ -> false,
+  };
+  j0 = job_header_complete(job_header_new(1), 99);
+  (_j1, j_res) = job_header_consume(j0);
+  pool_ok = match pool_state_new(heartbeat_config_deterministic(4, 1)) {
+    (ps0 is PoolState) -> {
+      ps1 = pool_record_inline_joins(ps0, 3);
+      prom = pool_should_promote(ps1, 4096, 0);
+      ps2 = pool_push_injector(ps1, 500, #speculative);
+      ps3 = pool_push_injector(ps2, 100, #mandatory);
+      (ps4, first_job) = pool_steal_any(ps3);
+      (ps5, second_job) = pool_steal_any(ps4);
+      ps6 = pool_signal_shutdown(ps5);
+      prom
+        && pool_idle_workers(ps1) == 3
+        && match first_job { (v is int) -> v == 100, #none -> false }
+        && match second_job { (v is int) -> v == 500, #none -> false }
+        && pool_idle_workers(ps6) == 0
+    },
+    _ -> false,
+  };
+  g0 = shared_pool_guard_new();
+  g1 = shared_pool_enter(g0);
+  g2 = shared_pool_exit(g1);
+  (ja, jb) = serial_scheduler_join(() -> 7, () -> 8);
+  match bad_cfg { #invalidWorkerCount(0) -> true, _ -> false }
+    && match bad_manual { #invalidInterval -> true, _ -> false }
+    && clk_ok
+    && dq_ok
+    && match j_res { (v is int) -> v == 99, #none -> false }
+    && pool_ok
+    && with_shared_pool_uses_pool(4, g0)
+    && is_nested_parallel_context(g1)
+    && !with_shared_pool_uses_pool(4, g1)
+    && !is_nested_parallel_context(g2)
+    && resolve_shared_workers(0, 1) == 2
+    && resolve_shared_workers(999, 8) == 256
+    && serial_scheduler_idle_workers() == 0
+    && ja + jb == 15
+}
