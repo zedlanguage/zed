@@ -1,0 +1,431 @@
+//! Mirrors: crates/zed-rt/src/codec_text/csv.rs
+
+import rt.codec_text_bin.swar.{swar_ascii_span_excluding3, swar_ascii_span_excluding4};
+import rt.codec_text_bin.text_core.{
+  NewlineMode,
+  PosTracker,
+  TextCodecError,
+  TextPosition,
+  ct_bytes_slice_to_utf8,
+  ct_bytes_to_utf8,
+  ct_check_budget,
+  ct_decode_utf8_scalar_at,
+  ct_extend_slice,
+  ct_push_scalar_utf8,
+  ct_sat_add,
+  ct_utf8_to_bytes,
+  pos_tracker_advance_ascii_plain,
+  pos_tracker_advance_char,
+  pos_tracker_current,
+  pos_tracker_new,
+  text_err_budget,
+  text_err_invalid_config,
+  text_err_malformed_csv,
+  text_pos_start,
+};
+
+/// Static configuration for RFC-4180 CSV encoding and bounded streaming decoding.
+struct CsvConfig { separator: int, quote: int, newline: NewlineMode, max_record_bytes: int, max_fields: int }
+
+/// Expected CSV/TSV header column names (`T::names`).
+struct CsvHeaderSchema { expected_names: [Utf8String] }
+
+/// Decoded CSV/TSV record with exact starting base-byte offset and 1-based line number.
+struct CsvRow { base_offset: int, line: int, fields: [Utf8String] }
+
+/// Internal FSM state for [CsvStreamDecoder].
+type CsvState = #csvRecordStart
+  | #csvFieldStart
+  | #csvInUnquoted
+  | #csvInQuoted(TextPosition)
+  | #csvAfterQuote(TextPosition);
+
+/// Chunk-invariant, bounded-memory RFC-4180 streaming CSV decoder.
+struct CsvStreamDecoder {
+  cfg: CsvConfig,
+  pos: PosTracker,
+  state: CsvState,
+  swallow_lf: bool,
+  row_start: TextPosition,
+  cur_field: [int],
+  cur_fields: [Utf8String],
+  record_bytes: int,
+  failed: bool,
+}
+
+/// Output of pushing a chunk or finishing [CsvStreamDecoder].
+struct CsvStreamOut { dec: CsvStreamDecoder, out: [CsvRow], emitted: int }
+
+/// Default RFC-4180 constants.
+local CSV_SEP_DEFAULT = 44;
+
+local CSV_QUOTE_DEFAULT = 34;
+
+local CSV_MAX_REC_DEFAULT = 16777216;
+
+local CSV_MAX_FIELDS_DEFAULT = 65536;
+
+local CSV_LF = 10;
+
+local CSV_CR = 13;
+
+/// Returns standard RFC-4180 [CsvConfig] (`,`, `"`, CRLF, 16 MiB / 65,536 fields).
+csv_config_rfc4180() -> CsvConfig = CsvConfig(
+  separator: CSV_SEP_DEFAULT,
+  quote: CSV_QUOTE_DEFAULT,
+  newline: #crlf,
+  max_record_bytes: CSV_MAX_REC_DEFAULT,
+  max_fields: CSV_MAX_FIELDS_DEFAULT,
+);
+
+/// Validates [cfg] ensuring separator, quote, CR, and LF are pairwise distinct and limits > 0.
+csv_config_validate(cfg: CsvConfig) -> #ok | TextCodecError = if cfg.separator == cfg.quote {
+  text_err_invalid_config("csv", "CSV separator and quote characters must be distinct")
+} else if cfg.separator == CSV_LF || cfg.separator == CSV_CR || cfg.quote == CSV_LF || cfg.quote == CSV_CR {
+  text_err_invalid_config("csv", "CSV separator and quote cannot be CR or LF")
+} else if cfg.max_record_bytes <= 0 || cfg.max_fields <= 0 {
+  text_err_invalid_config("csv", "CSV max_record_bytes and max_fields must be positive")
+} else { #ok };
+
+/// Creates a validated streaming CSV decoder starting at [base_offset].
+csv_stream_new(cfg: CsvConfig, base_offset: int) -> CsvStreamDecoder
+  | TextCodecError = match csv_config_validate(cfg) {
+  (e is TextCodecError) -> e,
+  #ok -> CsvStreamDecoder(
+    cfg:,
+    pos: pos_tracker_new(base_offset),
+    state: #csvRecordStart,
+    swallow_lf: false,
+    row_start: text_pos_start(base_offset),
+    cur_field: [],
+    cur_fields: [],
+    record_bytes: 0,
+    failed: false,
+  ),
+};
+
+/// Appends one decoded scalar [cp] of UTF-8 width [w] to `dec.cur_field` with budget checks.
+local csv_push_field_char(
+  dec: CsvStreamDecoder,
+  cp: int,
+  pos: TextPosition,
+  w: int,
+  budget_limit: int,
+) -> CsvStreamDecoder | TextCodecError {
+  next = ct_sat_add(dec.record_bytes, w);
+  if next > dec.cfg.max_record_bytes { text_err_budget(pos, "csv", next) } else {
+    match ct_check_budget(budget_limit, next, pos, "csv") {
+      (e is TextCodecError) -> e,
+      #ok -> dec with { record_bytes = next, cur_field = ct_push_scalar_utf8(dec.cur_field, cp) },
+    }
+  }
+}
+
+/// Pushes a completed field string into `dec.cur_fields`, enforcing `max_fields`.
+local csv_push_owned_field(dec: CsvStreamDecoder, field: Utf8String) -> CsvStreamDecoder
+  | TextCodecError = if dec.cur_fields.len >= dec.cfg.max_fields {
+  text_err_budget(pos_tracker_current(dec.pos), "csv", ct_sat_add(dec.cur_fields.len, 1))
+} else { dec with { cur_fields = dec.cur_fields.push(field) } };
+
+/// Finalizes `dec.cur_field` into `dec.cur_fields`.
+local csv_finish_field(dec: CsvStreamDecoder) -> CsvStreamDecoder | TextCodecError {
+  f = ct_bytes_to_utf8(dec.cur_field);
+  csv_push_owned_field(dec with { cur_field = [] }, f)
+}
+
+/// Emits the active row into [out] and resets [dec] to `#csvRecordStart`.
+local csv_emit_row(dec: CsvStreamDecoder, out: [CsvRow]) -> (CsvStreamDecoder, [CsvRow]) {
+  next_out = out.push(
+    CsvRow(base_offset: dec.row_start.byte_offset, line: dec.row_start.line, fields: dec.cur_fields),
+  );
+  next_dec = dec with { cur_fields = [], record_bytes = 0, state = #csvRecordStart };
+  (next_dec, next_out)
+}
+
+/// Handles one scalar when at field start (`#csvRecordStart` or `#csvFieldStart`).
+local csv_step_field_start(
+  dec: CsvStreamDecoder,
+  cp: int,
+  ch_pos: TextPosition,
+  w: int,
+  budget_limit: int,
+  out: [CsvRow],
+) -> (CsvStreamDecoder, [CsvRow]) | TextCodecError = if cp == dec.cfg.quote {
+  (dec with { state = #csvInQuoted(ch_pos) }, out)
+} else if cp == dec.cfg.separator {
+  match csv_finish_field(dec) {
+    (e is TextCodecError) -> e,
+    (d1 is CsvStreamDecoder) -> (d1 with { state = #csvFieldStart }, out),
+  }
+} else if cp == CSV_CR || cp == CSV_LF {
+  match csv_finish_field(dec) {
+    (e is TextCodecError) -> e,
+    (d1 is CsvStreamDecoder) -> {
+      (d2, o2) = csv_emit_row(d1, out);
+      (d2 with { swallow_lf = cp == CSV_CR }, o2)
+    },
+  }
+} else {
+  match csv_push_field_char(dec, cp, ch_pos, w, budget_limit) {
+    (e is TextCodecError) -> e,
+    (d1 is CsvStreamDecoder) -> (d1 with { state = #csvInUnquoted }, out),
+  }
+};
+
+/// Handles separator, CR/LF, or ordinary char in unquoted / after-quote states.
+local csv_step_unquoted_or_term(
+  dec: CsvStreamDecoder,
+  cp: int,
+  ch_pos: TextPosition,
+  w: int,
+  budget_limit: int,
+  out: [CsvRow],
+) -> (CsvStreamDecoder, [CsvRow]) | TextCodecError = if cp == dec.cfg.separator {
+  match csv_finish_field(dec) {
+    (e is TextCodecError) -> e,
+    (d1 is CsvStreamDecoder) -> (d1 with { state = #csvFieldStart }, out),
+  }
+} else if cp == CSV_CR || cp == CSV_LF {
+  match csv_finish_field(dec) {
+    (e is TextCodecError) -> e,
+    (d1 is CsvStreamDecoder) -> {
+      (d2, o2) = csv_emit_row(d1, out);
+      (d2 with { swallow_lf = cp == CSV_CR }, o2)
+    },
+  }
+} else {
+  match csv_push_field_char(dec, cp, ch_pos, w, budget_limit) {
+    (e is TextCodecError) -> e,
+    (d1 is CsvStreamDecoder) -> (d1, out),
+  }
+};
+
+/// Advances [dec] by one Unicode scalar [cp] of UTF-8 width [w].
+local csv_step_char(dec: CsvStreamDecoder, cp: int, w: int, budget_limit: int, out: [CsvRow]) -> (
+  CsvStreamDecoder,
+  [CsvRow],
+)
+  | TextCodecError {
+  ch_pos = pos_tracker_current(dec.pos);
+  is_rec_start = match dec.state { #csvRecordStart -> true, _ -> false };
+  if is_rec_start && dec.swallow_lf && cp == CSV_LF {
+    (dec with { swallow_lf = false, pos = pos_tracker_advance_char(dec.pos, CSV_LF, 1) }, out)
+  } else {
+    d0 = if is_rec_start && dec.swallow_lf then dec with { swallow_lf = false } else dec;
+    step_res = match d0.state {
+      #csvRecordStart -> csv_step_field_start(
+        d0 with { row_start = ch_pos },
+        cp,
+        ch_pos,
+        w,
+        budget_limit,
+        out,
+      ),
+      #csvFieldStart -> csv_step_field_start(d0, cp, ch_pos, w, budget_limit, out),
+      #csvInUnquoted -> if cp == d0.cfg.quote {
+        text_err_malformed_csv(ch_pos, "csv", "unescaped quote inside unquoted CSV field")
+      } else { csv_step_unquoted_or_term(d0, cp, ch_pos, w, budget_limit, out) },
+      #csvInQuoted(op) -> if cp == d0.cfg.quote { (d0 with { state = #csvAfterQuote(op) }, out) } else {
+        match csv_push_field_char(d0, cp, ch_pos, w, budget_limit) {
+          (e is TextCodecError) -> e,
+          (d1 is CsvStreamDecoder) -> (d1, out),
+        }
+      },
+      #csvAfterQuote(op) -> if cp == d0.cfg.quote {
+        match csv_push_field_char(d0, d0.cfg.quote, ch_pos, w, budget_limit) {
+          (e is TextCodecError) -> e,
+          (d1 is CsvStreamDecoder) -> (d1 with { state = #csvInQuoted(op) }, out),
+        }
+      } else if cp == d0.cfg.separator || cp == CSV_CR || cp == CSV_LF {
+        csv_step_unquoted_or_term(d0, cp, ch_pos, w, budget_limit, out)
+      } else { text_err_malformed_csv(ch_pos, "csv", "unexpected character after closing CSV quote") },
+    };
+    match step_res {
+      (e is TextCodecError) -> e,
+      (d1, o1) -> (d1 with { pos = pos_tracker_advance_char(d1.pos, cp, w) }, o1),
+    }
+  }
+}
+
+/// Consumes `\r`, `\r\n`, or `\n` at `src[end_pos]` in CSV fast-path.
+local csv_consume_fast_nl(c3: CsvStreamDecoder, o3: [CsvRow], src: [int], end_pos: int, nb: int) -> (
+  CsvStreamDecoder,
+  [CsvRow],
+  int,
+) = if nb == CSV_CR {
+  c4 = c3 with { pos = pos_tracker_advance_char(c3.pos, CSV_CR, 1) };
+  if end_pos + 1 < src.len && (src[end_pos + 1] else #outOfBounds -> 0) == CSV_LF {
+    (c4 with { pos = pos_tracker_advance_char(c4.pos, CSV_LF, 1) }, o3, end_pos + 2)
+  } else { (c4 with { swallow_lf = true }, o3, end_pos + 1) }
+} else { (c3 with { pos = pos_tracker_advance_char(c3.pos, CSV_LF, 1) }, o3, end_pos + 1) };
+
+/// Attempts SWAR ASCII fast-path advance inside `csv_stream_push_chunk`, returning `-1` if slow path needed.
+local csv_try_fast_span(cur: CsvStreamDecoder, src: [int], pos: int, budget_limit: int, out: [CsvRow]) -> (
+  CsvStreamDecoder,
+  [CsvRow],
+  int,
+)
+  | TextCodecError {
+  if cur.cfg.separator >= 128 || cur.cfg.quote >= 128 { (cur, out, -1) } else {
+    match cur.state {
+      (#csvRecordStart | #csvFieldStart | #csvInUnquoted) -> {
+        span = swar_ascii_span_excluding4(src, pos, cur.cfg.separator, cur.cfg.quote, CSV_CR, CSV_LF);
+        next_rec = ct_sat_add(cur.record_bytes, span);
+        ok_budget = span > 0
+          && next_rec <= cur.cfg.max_record_bytes
+          && (budget_limit < 0 || next_rec <= budget_limit);
+        if !ok_budget { (cur, out, -1) } else {
+          is_rs = match cur.state { #csvRecordStart -> true, _ -> false };
+          c0 = if is_rs then cur with { row_start = pos_tracker_current(cur.pos) } else cur;
+          c1 = c0 with { record_bytes = next_rec, pos = pos_tracker_advance_ascii_plain(c0.pos, span) };
+          if c1.cur_field.len == 0 && pos + span < src.len {
+            nb = src[pos + span] else #outOfBounds -> 0;
+            if nb == c1.cfg.separator {
+              match csv_push_owned_field(c1, ct_bytes_slice_to_utf8(src, pos, pos + span)) {
+                (e is TextCodecError) -> e,
+                (c2 is CsvStreamDecoder) -> (
+                  c2 with { pos = pos_tracker_advance_ascii_plain(c2.pos, 1), state = #csvFieldStart },
+                  out,
+                  pos + span + 1,
+                ),
+              }
+            } else if nb == CSV_LF || nb == CSV_CR {
+              match csv_push_owned_field(c1, ct_bytes_slice_to_utf8(src, pos, pos + span)) {
+                (e is TextCodecError) -> e,
+                (c2 is CsvStreamDecoder) -> {
+                  (c3, o3) = csv_emit_row(c2, out);
+                  csv_consume_fast_nl(c3, o3, src, pos + span, nb)
+                },
+              }
+            } else {
+              (
+                c1 with {
+                  cur_field = ct_extend_slice(c1.cur_field, src, pos, pos + span),
+                  state = #csvInUnquoted,
+                },
+                out,
+                pos + span,
+              )
+            }
+          } else {
+            (
+              c1 with {
+                cur_field = ct_extend_slice(c1.cur_field, src, pos, pos + span),
+                state = #csvInUnquoted,
+              },
+              out,
+              pos + span,
+            )
+          }
+        }
+      },
+      #csvInQuoted(_) -> {
+        span = swar_ascii_span_excluding3(src, pos, cur.cfg.quote, CSV_CR, CSV_LF);
+        next_rec = ct_sat_add(cur.record_bytes, span);
+        if span <= 0 || next_rec > cur.cfg.max_record_bytes || budget_limit >= 0 && next_rec > budget_limit {
+          (cur, out, -1)
+        } else {
+          (
+            cur with {
+              record_bytes = next_rec,
+              cur_field = ct_extend_slice(cur.cur_field, src, pos, pos + span),
+              pos = pos_tracker_advance_ascii_plain(cur.pos, span),
+            },
+            out,
+            pos + span,
+          )
+        }
+      },
+      #csvAfterQuote(_) -> (cur, out, -1),
+    }
+  }
+}
+
+/// Feeds one UTF-8 [chunk] into [dec], emitting complete [CsvRow] records to [out].
+csv_stream_push_chunk(
+  dec: CsvStreamDecoder,
+  chunk: Utf8String,
+  budget_limit: int,
+  out: [CsvRow],
+) -> CsvStreamOut | TextCodecError {
+  if dec.failed {
+    text_err_malformed_csv(pos_tracker_current(dec.pos), "csv", "CSV decoder already latched an error")
+  } else {
+    src = ct_utf8_to_bytes(chunk);
+    before = out.len;
+    res = loop {
+      initial pos = 0;
+      initial .cur = dec;
+      initial .acc = out;
+      initial .err: TextCodecError | #none = #none;
+      while pos < src.len && err is #none;
+      is_rs = match cur.state { #csvRecordStart -> true, _ -> false };
+      if is_rs && cur.swallow_lf && (src[pos] else #outOfBounds -> 0) == CSV_LF {
+        cur' = cur with { swallow_lf = false, pos = pos_tracker_advance_char(cur.pos, CSV_LF, 1) };
+        pos' = pos + 1;
+      } else {
+        c0 = if is_rs && cur.swallow_lf then cur with { swallow_lf = false } else cur;
+        match csv_try_fast_span(c0, src, pos, budget_limit, acc) {
+          (e is TextCodecError) -> {
+            err' = e;
+          },
+          (nd, no, next_p) -> if next_p >= 0 {
+            cur' = nd;
+            acc' = no;
+            pos' = next_p;
+          } else {
+            d = ct_decode_utf8_scalar_at(src, pos);
+            if d.width == 0 {
+              pos' = src.len;
+            } else {
+              match csv_step_char(nd, d.cp, d.width, budget_limit, no) {
+                (e is TextCodecError) -> {
+                  err' = e;
+                },
+                (nd2, no2) -> {
+                  cur' = nd2;
+                  acc' = no2;
+                  pos' = pos + d.width;
+                },
+              };
+            };
+          },
+        };
+      };
+    };
+    match res.err {
+      (e is TextCodecError) -> e,
+      #none -> CsvStreamOut(dec: res.cur, out: res.acc, emitted: res.acc.len - before),
+    }
+  }
+}
+
+/// Finalizes [dec], rejecting unterminated quoted fields at their opening quote position.
+csv_stream_finish(dec: CsvStreamDecoder, out: [CsvRow]) -> CsvStreamOut | TextCodecError = if dec.failed {
+  text_err_malformed_csv(pos_tracker_current(dec.pos), "csv", "CSV decoder already latched an error")
+} else {
+  match dec.state {
+    #csvRecordStart -> CsvStreamOut(dec:, out:, emitted: 0),
+    #csvInQuoted(op) -> text_err_malformed_csv(op, "csv", "unterminated quoted CSV field at end of input"),
+    _ -> match csv_finish_field(dec) {
+      (e is TextCodecError) -> e,
+      (d1 is CsvStreamDecoder) -> {
+        (d2, o2) = csv_emit_row(d1, out);
+        CsvStreamOut(dec: d2, out: o2, emitted: 1)
+      },
+    },
+  }
+};
+
+/// Decodes whole-buffer RFC-4180 CSV text via [CsvStreamDecoder].
+decode_csv(input: Utf8String, cfg: CsvConfig, base_offset: int, budget_limit: int) -> [CsvRow]
+  | TextCodecError = match csv_stream_new(cfg, base_offset) {
+  (e is TextCodecError) -> e,
+  (d0 is CsvStreamDecoder) -> match csv_stream_push_chunk(d0, input, budget_limit, []) {
+    (e is TextCodecError) -> e,
+    (o1 is CsvStreamOut) -> match csv_stream_finish(o1.dec, o1.out) {
+      (e is TextCodecError) -> e,
+      (o2 is CsvStreamOut) -> o2.out,
+    },
+  },
+};

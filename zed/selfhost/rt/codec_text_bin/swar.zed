@@ -1,0 +1,347 @@
+//! Mirrors: crates/zed-rt/src/codec_text/swar.rs
+
+/// Broadcast mask `0x0101_0101_0101_0101` for 8-byte SWAR lane operations.
+local SWAR_LO = 72340172838076673;
+
+/// High-bit lane mask `0x8080_8080_8080_8080` (`-9187201950435737472` as signed i64).
+local SWAR_HI = shl(128, 56)
+  + shl(128, 48)
+  + shl(128, 40)
+  + shl(128, 32)
+  + shl(128, 24)
+  + shl(128, 16)
+  + shl(128, 8)
+  + 128;
+
+/// ASCII space (`0x20`).
+local SWAR_SPACE = 32;
+
+/// ASCII DEL (`0x7F`).
+local SWAR_DEL = 127;
+
+/// ASCII backslash (`'\\'`).
+local SWAR_BS = 92;
+
+/// Non-ASCII threshold (`0x80`).
+local SWAR_NON_ASCII = 128;
+
+/// Broadcasts byte [b] into all 8 lanes of a 64-bit word.
+swar_splat(b: int) -> int = bitAnd(b, 255) * SWAR_LO;
+
+/// Evaluates `has_zero(x) = (x - LO) & ~x & HI` using wrapping 64-bit arithmetic.
+swar_has_zero(x: int) -> int = bitAnd(bitAnd(x - SWAR_LO, bitXor(x, -1)), SWAR_HI);
+
+/// Returns the lowest lane index (`0..=7`) with its high bit set in [mask].
+swar_first_hit(mask: int) -> int = loop lane {
+  initial .found = 8;
+  while lane < 8 && found == 8;
+  byte_val = bitAnd(shr(mask, lane * 8), 255);
+  if bitAnd(byte_val, 128) != 0 {
+    found' = lane;
+  };
+}.found;
+
+/// Loads 8 bytes at `hay[off..off+8]` in little-endian order into a 64-bit word.
+local swar_load_le8(hay: [int], off: int) -> int = loop k {
+  initial .w = 0;
+  while k < 8;
+  b = bitAnd(hay[off + k] else #outOfBounds -> 0, 255);
+  w' = bitOr(w, shl(b, k * 8));
+}.w;
+
+/// Finds the first index `>= start` where `hay[i] == b0`, or `-1` if absent.
+swar_find_byte_from(hay: [int], start: int, b0: int) -> int {
+  m0 = swar_splat(b0);
+  n = hay.len;
+  res = loop {
+    initial .i = start;
+    initial .hit_idx = -1;
+    while i + 8 <= n && hit_idx == -1;
+    w = swar_load_le8(hay, i);
+    hit = swar_has_zero(bitXor(w, m0));
+    if hit != 0 {
+      hit_idx' = i + swar_first_hit(hit);
+    } else {
+      i' = i + 8;
+    };
+  };
+  if res.hit_idx != -1 { res.hit_idx } else {
+    loop {
+      initial .j = res.i;
+      initial .ans = -1;
+      while j < n && ans == -1;
+      if (hay[j] else #outOfBounds -> -1) == b0 {
+        ans' = j;
+      } else {
+        j' = j + 1;
+      };
+    }.ans
+  }
+}
+
+/// Finds the first occurrence of [b0] in [hay], or `-1` if absent.
+swar_find_byte(hay: [int], b0: int) -> int = swar_find_byte_from(hay, 0, b0);
+
+/// Finds the first index `>= start` where `hay[i]` is [b0] or [b1], or `-1` if absent.
+swar_find_byte2_from(hay: [int], start: int, b0: int, b1: int) -> int {
+  m0 = swar_splat(b0);
+  m1 = swar_splat(b1);
+  n = hay.len;
+  res = loop {
+    initial .i = start;
+    initial .hit_idx = -1;
+    while i + 8 <= n && hit_idx == -1;
+    w = swar_load_le8(hay, i);
+    hit = bitOr(swar_has_zero(bitXor(w, m0)), swar_has_zero(bitXor(w, m1)));
+    if hit != 0 {
+      hit_idx' = i + swar_first_hit(hit);
+    } else {
+      i' = i + 8;
+    };
+  };
+  if res.hit_idx != -1 { res.hit_idx } else {
+    loop {
+      initial .j = res.i;
+      initial .ans = -1;
+      while j < n && ans == -1;
+      b = hay[j] else #outOfBounds -> -1;
+      if b == b0 || b == b1 {
+        ans' = j;
+      } else {
+        j' = j + 1;
+      };
+    }.ans
+  }
+}
+
+/// Finds the first occurrence of [b0] or [b1] in [hay], or `-1` if absent.
+swar_find_byte2(hay: [int], b0: int, b1: int) -> int = swar_find_byte2_from(hay, 0, b0, b1);
+
+/// Finds the first index `>= start` where `hay[i]` is [b0], [b1], or [b2], or `-1` if absent.
+swar_find_byte3_from(hay: [int], start: int, b0: int, b1: int, b2: int) -> int {
+  m0 = swar_splat(b0);
+  m1 = swar_splat(b1);
+  m2 = swar_splat(b2);
+  n = hay.len;
+  res = loop {
+    initial .i = start;
+    initial .hit_idx = -1;
+    while i + 8 <= n && hit_idx == -1;
+    w = swar_load_le8(hay, i);
+    hit = bitOr(
+      swar_has_zero(bitXor(w, m0)),
+      bitOr(swar_has_zero(bitXor(w, m1)), swar_has_zero(bitXor(w, m2))),
+    );
+    if hit != 0 {
+      hit_idx' = i + swar_first_hit(hit);
+    } else {
+      i' = i + 8;
+    };
+  };
+  if res.hit_idx != -1 { res.hit_idx } else {
+    loop {
+      initial .j = res.i;
+      initial .ans = -1;
+      while j < n && ans == -1;
+      b = hay[j] else #outOfBounds -> -1;
+      if b == b0 || b == b1 || b == b2 {
+        ans' = j;
+      } else {
+        j' = j + 1;
+      };
+    }.ans
+  }
+}
+
+/// Finds the first occurrence of [b0], [b1], or [b2] in [hay], or `-1` if absent.
+swar_find_byte3(hay: [int], b0: int, b1: int, b2: int) -> int = swar_find_byte3_from(hay, 0, b0, b1, b2);
+
+/// Finds the first index `>= start` where `hay[i]` is [b0], [b1], [b2], or [b3], or `-1`.
+swar_find_byte4_from(hay: [int], start: int, b0: int, b1: int, b2: int, b3: int) -> int {
+  m0 = swar_splat(b0);
+  m1 = swar_splat(b1);
+  m2 = swar_splat(b2);
+  m3 = swar_splat(b3);
+  n = hay.len;
+  res = loop {
+    initial .i = start;
+    initial .hit_idx = -1;
+    while i + 8 <= n && hit_idx == -1;
+    w = swar_load_le8(hay, i);
+    hit = bitOr(
+      bitOr(swar_has_zero(bitXor(w, m0)), swar_has_zero(bitXor(w, m1))),
+      bitOr(swar_has_zero(bitXor(w, m2)), swar_has_zero(bitXor(w, m3))),
+    );
+    if hit != 0 {
+      hit_idx' = i + swar_first_hit(hit);
+    } else {
+      i' = i + 8;
+    };
+  };
+  if res.hit_idx != -1 { res.hit_idx } else {
+    loop {
+      initial .j = res.i;
+      initial .ans = -1;
+      while j < n && ans == -1;
+      b = hay[j] else #outOfBounds -> -1;
+      if b == b0 || b == b1 || b == b2 || b == b3 {
+        ans' = j;
+      } else {
+        j' = j + 1;
+      };
+    }.ans
+  }
+}
+
+/// Finds the first occurrence of [b0], [b1], [b2], or [b3] in [hay], or `-1` if absent.
+swar_find_byte4(hay: [int], b0: int, b1: int, b2: int, b3: int) -> int = swar_find_byte4_from(
+  hay,
+  0,
+  b0,
+  b1,
+  b2,
+  b3,
+);
+
+/// Length of the leading ASCII (`< 0x80`) prefix from [start] containing none of [b0], [b1].
+swar_ascii_span_excluding2(hay: [int], start: int, b0: int, b1: int) -> int {
+  m0 = swar_splat(b0);
+  m1 = swar_splat(b1);
+  n = hay.len;
+  res = loop {
+    initial .i = start;
+    initial .done = false;
+    while i + 8 <= n && !done;
+    w = swar_load_le8(hay, i);
+    hit = bitOr(bitAnd(w, SWAR_HI), bitOr(swar_has_zero(bitXor(w, m0)), swar_has_zero(bitXor(w, m1))));
+    if hit != 0 {
+      i' = i + swar_first_hit(hit);
+      done' = true;
+    } else {
+      i' = i + 8;
+    };
+  };
+  if res.done { res.i - start } else {
+    loop {
+      initial .j = res.i;
+      while j < n;
+      b = hay[j] else #outOfBounds -> SWAR_NON_ASCII;
+      if b >= SWAR_NON_ASCII || b == b0 || b == b1 {
+        break;
+      };
+      j' = j + 1;
+    }.j
+      - start
+  }
+}
+
+/// Length of the leading ASCII (`< 0x80`) prefix from [start] containing none of [b0], [b1], [b2].
+swar_ascii_span_excluding3(hay: [int], start: int, b0: int, b1: int, b2: int) -> int {
+  m0 = swar_splat(b0);
+  m1 = swar_splat(b1);
+  m2 = swar_splat(b2);
+  n = hay.len;
+  res = loop {
+    initial .i = start;
+    initial .done = false;
+    while i + 8 <= n && !done;
+    w = swar_load_le8(hay, i);
+    hit = bitOr(
+      bitOr(bitAnd(w, SWAR_HI), swar_has_zero(bitXor(w, m0))),
+      bitOr(swar_has_zero(bitXor(w, m1)), swar_has_zero(bitXor(w, m2))),
+    );
+    if hit != 0 {
+      i' = i + swar_first_hit(hit);
+      done' = true;
+    } else {
+      i' = i + 8;
+    };
+  };
+  if res.done { res.i - start } else {
+    loop {
+      initial .j = res.i;
+      while j < n;
+      b = hay[j] else #outOfBounds -> SWAR_NON_ASCII;
+      if b >= SWAR_NON_ASCII || b == b0 || b == b1 || b == b2 {
+        break;
+      };
+      j' = j + 1;
+    }.j
+      - start
+  }
+}
+
+/// Length of the leading ASCII (`< 0x80`) prefix from [start] containing none of [b0]..[b3].
+swar_ascii_span_excluding4(hay: [int], start: int, b0: int, b1: int, b2: int, b3: int) -> int {
+  m0 = swar_splat(b0);
+  m1 = swar_splat(b1);
+  m2 = swar_splat(b2);
+  m3 = swar_splat(b3);
+  n = hay.len;
+  res = loop {
+    initial .i = start;
+    initial .done = false;
+    while i + 8 <= n && !done;
+    w = swar_load_le8(hay, i);
+    hit = bitOr(
+      bitOr(bitAnd(w, SWAR_HI), swar_has_zero(bitXor(w, m0))),
+      bitOr(swar_has_zero(bitXor(w, m1)), bitOr(swar_has_zero(bitXor(w, m2)), swar_has_zero(bitXor(w, m3)))),
+    );
+    if hit != 0 {
+      i' = i + swar_first_hit(hit);
+      done' = true;
+    } else {
+      i' = i + 8;
+    };
+  };
+  if res.done { res.i - start } else {
+    loop {
+      initial .j = res.i;
+      while j < n;
+      b = hay[j] else #outOfBounds -> SWAR_NON_ASCII;
+      if b >= SWAR_NON_ASCII || b == b0 || b == b1 || b == b2 || b == b3 {
+        break;
+      };
+      j' = j + 1;
+    }.j
+      - start
+  }
+}
+
+/// Length of the leading printable ASCII (`0x20..=0x7E`) prefix from [start] with no `\\`.
+swar_printable_ascii_no_bs_span(hay: [int], start: int) -> int {
+  m_sp = swar_splat(SWAR_SPACE);
+  m_del = swar_splat(SWAR_DEL);
+  m_bs = swar_splat(SWAR_BS);
+  n = hay.len;
+  res = loop {
+    initial .i = start;
+    initial .done = false;
+    while i + 8 <= n && !done;
+    w = swar_load_le8(hay, i);
+    non_ascii = bitAnd(w, SWAR_HI);
+    below_sp = bitAnd(bitXor(bitOr(w, SWAR_HI) - m_sp, -1), SWAR_HI);
+    hit = bitOr(
+      bitOr(non_ascii, below_sp),
+      bitOr(swar_has_zero(bitXor(w, m_del)), swar_has_zero(bitXor(w, m_bs))),
+    );
+    if hit != 0 {
+      i' = i + swar_first_hit(hit);
+      done' = true;
+    } else {
+      i' = i + 8;
+    };
+  };
+  if res.done { res.i - start } else {
+    loop {
+      initial .j = res.i;
+      while j < n;
+      b = hay[j] else #outOfBounds -> 0;
+      if b < SWAR_SPACE || b > 126 || b == SWAR_BS {
+        break;
+      };
+      j' = j + 1;
+    }.j
+      - start
+  }
+}

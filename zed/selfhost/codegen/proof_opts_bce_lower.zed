@@ -1,0 +1,349 @@
+//! Order-independent `Gamma`/`Theta`/affine lower-bound and length-alias helpers for symbolic BCE.
+//!
+//! Mirrors: crates/zed-codegen/src/proof_opts_bce_lower.rs
+
+import codegen.proof_opts_bce.{
+  BCE_MAX_AFFINE_DEPTH,
+  BCE_MAX_ALIAS_HOPS,
+  BceContext,
+  RegionBceFacts,
+  bce_context_new,
+  bce_decompose_affine,
+  bce_resolve,
+  region_bce_facts_empty,
+  region_bce_record_lower,
+  region_bce_record_upper,
+};
+import zir.ir.{ZirModule, zir_const_val, zir_node_inputs, zir_region_pool_slice};
+import zir.ir_ids.{RegionId, ValueId};
+import zir.ir_ops.{PrimOp};
+
+/// Bit-shift multiplier for deterministic `(a, b)` pair keys (`2^20`).
+local BCE_PAIR_STRIDE = 1048576;
+
+/// Encodes `(a, b)` into a deterministic integer pair key.
+bce_ext_pair_key(a: int, b: int) -> int = a * BCE_PAIR_STRIDE + b;
+
+/// Extended per-region BCE facts adding symbolic upper-bound margins `u + margin < lim`.
+struct ExtendedBceFacts {
+  base: RegionBceFacts,
+  upper_lt_sym: Map(int, int),
+  upper_lt_len_keys: [(ValueId, ValueId)],
+  upper_lt_sym_keys: [(ValueId, ValueId)],
+}
+
+/// Creates an empty [ExtendedBceFacts].
+extended_bce_facts_empty() -> ExtendedBceFacts = ExtendedBceFacts(
+  base: region_bce_facts_empty(),
+  upper_lt_sym: Map(),
+  upper_lt_len_keys: [],
+  upper_lt_sym_keys: [],
+);
+
+/// Inserts `(k1, k2) -> val` into [m] keeping the maximum value.
+bce_max_ins_pair(m: Map(int, int), keys: [(ValueId, ValueId)], k1: ValueId, k2: ValueId, val: int) -> (
+  Map(int, int),
+  [(ValueId, ValueId)],
+) {
+  key = bce_ext_pair_key(k1, k2);
+  match m.get(key) {
+    #notFound -> (m.set(key, val), keys.push((k1, k2))),
+    prev -> (m.set(key, if val > prev then val else prev), keys),
+  }
+}
+
+/// Records `base + margin < arr.len` in [facts].
+extended_bce_record_upper(
+  facts: ExtendedBceFacts,
+  base_v: ValueId,
+  arr: ValueId,
+  margin: int,
+) -> ExtendedBceFacts {
+  key = bce_ext_pair_key(base_v, arr);
+  seen = match facts.base.upper_lt_len.get(key) { #notFound -> false, _ -> true };
+  nb = region_bce_record_upper(facts.base, base_v, arr, margin);
+  nk = if seen then facts.upper_lt_len_keys else facts.upper_lt_len_keys.push((base_v, arr));
+  facts with { base = nb, upper_lt_len_keys = nk }
+}
+
+/// Records `base >= lo` in [facts].
+extended_bce_record_lower(
+  facts: ExtendedBceFacts,
+  base_v: ValueId,
+  lo: int,
+) -> ExtendedBceFacts = facts with { base = region_bce_record_lower(facts.base, base_v, lo) };
+
+/// Records symbolic bound `u + margin < lim` in [facts].
+extended_bce_record_sym(facts: ExtendedBceFacts, u: ValueId, lim: ValueId, margin: int) -> ExtendedBceFacts {
+  (nm, nk) = bce_max_ins_pair(facts.upper_lt_sym, facts.upper_lt_sym_keys, u, lim, margin);
+  facts with { upper_lt_sym = nm, upper_lt_sym_keys = nk }
+}
+
+/// Extended BCE context tracking length-preserving array aliases and non-negative frame slots.
+struct ExtendedBceContext {
+  base: BceContext,
+  len_aliases: Map(int, int),
+  slot_nonneg: Map(int, bool),
+  ext_facts: Map(int, ExtendedBceFacts),
+}
+
+/// Creates a fresh empty [ExtendedBceContext].
+extended_bce_context_new() -> ExtendedBceContext = ExtendedBceContext(
+  base: bce_context_new(),
+  len_aliases: Map(),
+  slot_nonneg: Map(),
+  ext_facts: Map(),
+);
+
+/// Resolves [vid] through both value aliases and length-preserving array aliases.
+bce_resolve_len(ctx: ExtendedBceContext, vid: ValueId) -> ValueId {
+  loop step {
+    initial .cur = bce_resolve(ctx.base, vid);
+    initial .done = false;
+    while step < BCE_MAX_ALIAS_HOPS && !done;
+    (nc, nd) = match ctx.len_aliases.get(cur) {
+      #notFound -> (cur, true),
+      nxt -> {
+        r = bce_resolve(ctx.base, nxt);
+        if r == cur then (cur, true) else (r, false)
+      },
+    };
+    cur' = nc;
+    done' = nd;
+  }.cur
+}
+
+/// Extracts a constant integer from ZIR value [vid], if any.
+bce_const_i64_of(m: ZirModule, vid: ValueId) -> #none | #some(int) = match m.values[vid] {
+  #outOfBounds -> #none,
+  vdef -> match vdef.origin {
+    #nodeOutput(nid, _) -> match m.nodes[nid] {
+      #outOfBounds -> #none,
+      nd -> match nd.kind {
+        #constVal(cid) -> match zir_const_val(m, cid) { #some(#int(k)) -> #some(k), _ -> #none },
+        _ -> #none,
+      },
+    },
+    _ -> #none,
+  },
+};
+
+/// Extracts `(op, lhs, rhs)` if canonical [vid] is produced by a binary primitive node in [m].
+bce_bin_prim(ctx: BceContext, m: ZirModule, vid: ValueId) -> #none | #some((PrimOp, ValueId, ValueId)) {
+  c = bce_resolve(ctx, vid);
+  match m.values[c] {
+    #outOfBounds -> #none,
+    vdef -> match vdef.origin {
+      #nodeOutput(nid, _) -> match m.nodes[nid] {
+        #outOfBounds -> #none,
+        nd -> match nd.kind {
+          #prim(op) -> {
+            ins: [ValueId] = match zir_node_inputs(m, nid) { #some(xs) -> xs, #none -> [] };
+            if ins.len == 2 {
+              a = ins[0] else #outOfBounds -> 0;
+              b = ins[1] else #outOfBounds -> 0;
+              #some((op, a, b))
+            } else { #none }
+          },
+          _ -> #none,
+        },
+      },
+      _ -> #none,
+    },
+  }
+}
+
+/// Returns `true` iff [b] equals region parameter [p] or is a `LoadParam` for [p] in the same region.
+is_param_or_load_mod(m: ZirModule, b: ValueId, p: ValueId) -> bool {
+  if b == p { true } else {
+    match m.values[p] {
+      #outOfBounds -> false,
+      pv -> match pv.origin {
+        #regionParam(rid, idx) -> match m.values[b] {
+          #outOfBounds -> false,
+          bv -> match bv.origin {
+            #nodeOutput(nid, _) -> match m.nodes[nid] {
+              #outOfBounds -> false,
+              nd -> match nd.kind {
+                #loadParam(li) -> li == idx
+                  && match m.regions[rid] {
+                    #outOfBounds -> false,
+                    rg -> loop i {
+                      initial .found = false;
+                      while i < rg.nodes.len && !found;
+                      found' = (rg.nodes[i] else #outOfBounds -> -1) == nid;
+                    }.found,
+                  },
+                _ -> false,
+              },
+            },
+            _ -> false,
+          },
+        },
+        _ -> false,
+      },
+    }
+  }
+}
+
+/// Maps a region-local value [rv] back to the corresponding forwarded input in [fwd] via [params].
+resolve_param_slice(m: ZirModule, params: [ValueId], fwd: [ValueId], rv: ValueId) -> ValueId {
+  found = loop i {
+    initial .pos = -1;
+    while i < params.len && pos < 0;
+    bp = params[i] else #outOfBounds -> -1;
+    if is_param_or_load_mod(m, rv, bp) {
+      pos' = i;
+    };
+  }.pos;
+  if found >= 0 && found < fwd.len { fwd[found] else #outOfBounds -> rv } else { rv }
+}
+
+/// Returns `true` iff [val] is monotonically `>= p` across affine offsets and `Gamma` branches.
+bce_is_mono_ge(ctx: BceContext, m: ZirModule, val: ValueId, p: ValueId, d: int) -> bool {
+  if d >= BCE_MAX_AFFINE_DEPTH { false } else {
+    (b, o) = bce_decompose_affine(ctx, m, val, 0);
+    if o >= 0 && is_param_or_load_mod(m, b, p) { true } else {
+      match m.values[b] {
+        #outOfBounds -> false,
+        vdef -> match vdef.origin {
+          #nodeOutput(nid, idx) -> match m.nodes[nid] {
+            #outOfBounds -> false,
+            nd -> match nd.kind {
+              #gamma(brs) -> {
+                rids: [RegionId] = match zir_region_pool_slice(m, brs) { #some(xs) -> xs, #none -> [] };
+                rids.len > 0
+                  && loop i {
+                    initial .ok = true;
+                    while i < rids.len && ok;
+                    rid = rids[i] else #outOfBounds -> -1;
+                    ok' = match m.regions[rid] {
+                      #outOfBounds -> false,
+                      rg -> match rg.results[idx] {
+                        #outOfBounds -> false,
+                        rv -> bce_is_mono_ge(ctx, m, rv, p, d + 1),
+                      },
+                    };
+                  }.ok
+              },
+              _ -> false,
+            },
+          },
+          _ -> false,
+        },
+      }
+    }
+  }
+}
+
+/// Recursively derives a proven integer lower bound for [vid] in [f], optionally using `Mul` non-negativity.
+bce_lower_of_rec(
+  ctx: BceContext,
+  m: ZirModule,
+  f: RegionBceFacts,
+  vid: ValueId,
+  mul: bool,
+  depth: int,
+) -> #none | #some(int) {
+  c = bce_resolve(ctx, vid);
+  lo0 = bce_const_i64_of(m, c);
+  lo1 = match f.lower_ge.get(c) {
+    #notFound -> lo0,
+    g -> match lo0 { #none -> #some(g), #some(p) -> #some(if g > p then g else p) },
+  };
+  match lo1 {
+    #some(v) -> #some(v),
+    #none -> if depth < BCE_MAX_AFFINE_DEPTH { bce_lower_from_origin(ctx, m, f, c, mul, depth) } else {
+      #none
+    },
+  }
+}
+
+/// Derives a lower bound for [c] from its affine base, `Mul`, `Gamma`, or monotonic `Theta` origin.
+local bce_lower_from_origin(
+  ctx: BceContext,
+  m: ZirModule,
+  f: RegionBceFacts,
+  c: ValueId,
+  mul: bool,
+  d: int,
+) -> #none | #some(int) {
+  (ab, ao) = bce_decompose_affine(ctx, m, c, 0);
+  if ab != c {
+    match bce_lower_of_rec(ctx, m, f, ab, false, d + 1) { #some(blo) -> #some(blo + ao), #none -> #none }
+  } else {
+    mul_ok = if mul {
+      match bce_bin_prim(ctx, m, c) {
+        #some((#mul, a, b)) -> {
+          la = match bce_lower_of_rec(ctx, m, f, a, false, d + 1) { #some(v) -> v >= 0, #none -> false };
+          lb = match bce_lower_of_rec(ctx, m, f, b, false, d + 1) { #some(v) -> v >= 0, #none -> false };
+          la && lb
+        },
+        _ -> false,
+      }
+    } else { false };
+    if mul_ok { #some(0) } else { bce_lower_from_cf_node(ctx, m, f, c, d) }
+  }
+}
+
+/// Derives a lower bound for [c] from a `Gamma` or `Theta` control-flow node origin.
+local bce_lower_from_cf_node(ctx: BceContext, m: ZirModule, f: RegionBceFacts, c: ValueId, d: int) -> #none
+  | #some(int) = match m.values[c] {
+  #outOfBounds -> #none,
+  vdef -> match vdef.origin {
+    #nodeOutput(nid, idx) -> {
+      ins: [ValueId] = match zir_node_inputs(m, nid) { #some(xs) -> xs, #none -> [] };
+      match m.nodes[nid] {
+        #outOfBounds -> #none,
+        nd -> match nd.kind {
+          #gamma(brs) -> {
+            rids: [RegionId] = match zir_region_pool_slice(m, brs) { #some(xs) -> xs, #none -> [] };
+            fwd = if ins.len > 1 then ins.slice(1, ins.len) else [];
+            st = loop i {
+              initial .acc: #none | #some(int) = #none;
+              initial .ok = rids.len > 0;
+              while i < rids.len && ok;
+              rid = rids[i] else #outOfBounds -> -1;
+              nxt = match m.regions[rid] {
+                #outOfBounds -> (acc, false),
+                rg -> match rg.results[idx] {
+                  #outOfBounds -> (acc, false),
+                  rv -> {
+                    mv = resolve_param_slice(m, rg.params, fwd, rv);
+                    match bce_lower_of_rec(ctx, m, f, mv, false, d + 1) {
+                      #none -> (acc, false),
+                      #some(blo) -> match acc {
+                        #none -> (#some(blo), true),
+                        #some(a) -> (#some(if blo < a then blo else a), true),
+                      },
+                    }
+                  },
+                },
+              };
+              acc', ok' = nxt;
+            };
+            if st.ok then st.acc else #none
+          },
+          #theta(body) -> match m.regions[body] {
+            #outOfBounds -> #none,
+            rg -> match rg.params[idx] {
+              #outOfBounds -> #none,
+              p -> match ins[idx] {
+                #outOfBounds -> #none,
+                iv -> match rg.results[idx + 1] {
+                  #outOfBounds -> #none,
+                  nv -> match bce_lower_of_rec(ctx, m, f, iv, false, d + 1) {
+                    #some(ilo) -> if bce_is_mono_ge(ctx, m, nv, p, 0) then #some(ilo) else #none,
+                    #none -> #none,
+                  },
+                },
+              },
+            },
+          },
+          _ -> #none,
+        },
+      }
+    },
+    _ -> #none,
+  },
+};

@@ -1,0 +1,7 @@
+// Package manifest for pure-Zed hardware-PMU benchmarking library (`zed/tooling/zed_benchkit/`).
+// Only `alloc` and `pmu` hold the capability-gated `port(Pmu)` grant; all statistical, verdict,
+// throughput, and parity modules stay pure (`PortCaps = []`).
+
+version = "0.1.0";
+compiler = "0.1.0";
+grants = "alloc: pmu; pmu: pmu;";

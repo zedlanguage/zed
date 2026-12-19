@@ -1,0 +1,9 @@
+//! expect-reject: E_UNHANDLED_FAILURE
+//!
+//! `m[k]` may yield `#notFound`; returning `int` without handling `#notFound` leaves the failure atom
+//! unhandled.
+//!
+//! - Ports: crates/zed-driver/tests/rc_restitute_parity.rs
+
+/// Looks up a map key without handling `#notFound`.
+bad_lookup(m: Map(int, int), k: int) -> int = m[k];

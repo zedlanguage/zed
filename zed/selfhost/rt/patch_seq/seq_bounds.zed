@@ -1,0 +1,229 @@
+//! Mirrors: crates/zed-rt/src/seq_bounds.rs
+//!
+//! `O(log n)` binary-search rank queries and key-bounded persistent range-slice
+//! views over ordered `SeqHandle` collections.
+
+import rt.patch_seq.seq_order.{
+  OrderTag,
+  SeqError,
+  SeqOrd,
+  order_is_ascending,
+  order_is_element_ordered,
+  seq_cmp_int,
+};
+import rt.patch_seq.seq_range.{seq_into_range_slice, seq_range_slice};
+import rt.patch_seq.seq_tree.{SeqArena, SeqHandle, seq_node_ref, seq_node_size, seq_release_node};
+import rt.patch_seq.seq_core.{seq_len};
+
+/// Range bound mirroring `std::ops::Bound<i64>`.
+type SeqBound = #unbounded | #included(int) | #excluded(int);
+
+/// Evaluates one bound (`lo` or `hi`) via iterative `O(log n)` `WB(3, 2)` tree descent.
+local bound_rank(
+  arena: SeqArena,
+  root: int,
+  bound: SeqBound,
+  unbounded_rank: int,
+  keep_ord: SeqOrd,
+  include_eq_on_included: bool,
+  cmp_elem_to_key: (int, int) -> SeqOrd,
+) -> int = match bound {
+  #unbounded -> unbounded_rank,
+  #included(k) -> bound_rank_target(arena, root, k, keep_ord, include_eq_on_included, cmp_elem_to_key),
+  #excluded(k) -> bound_rank_target(arena, root, k, keep_ord, !include_eq_on_included, cmp_elem_to_key),
+};
+
+/// Iterative tree descent helper for bounded rank lookup.
+local bound_rank_target(
+  arena: SeqArena,
+  root: int,
+  target: int,
+  keep_ord: SeqOrd,
+  accept_eq: bool,
+  cmp_elem_to_key: (int, int) -> SeqOrd,
+) -> int = loop {
+  initial cur = root;
+  initial .rank = 0;
+  while cur >= 0;
+  n = seq_node_ref(arena, cur);
+  ord = cmp_elem_to_key(n.val, target);
+  if ord == keep_ord || (accept_eq && ord == #eq) {
+    rank' = rank + seq_node_size(arena, n.left) + 1;
+    cur' = n.right;
+  } else {
+    cur' = n.left;
+  };
+}.rank;
+
+/// Computes exact half-open `[start, end)` rank window for `(lo, hi)` under ascending or descending order.
+local key_bounds_rank_range(
+  arena: SeqArena,
+  root: int,
+  len: int,
+  ascending: bool,
+  lo: SeqBound,
+  hi: SeqBound,
+  cmp_elem_to_key: (int, int) -> SeqOrd,
+) -> (int, int) = if ascending {
+  start = bound_rank(arena, root, lo, 0, #lt, false, cmp_elem_to_key);
+  end = bound_rank(arena, root, hi, len, #lt, true, cmp_elem_to_key);
+  (start, end)
+} else {
+  start = bound_rank(arena, root, hi, 0, #gt, false, cmp_elem_to_key);
+  end = bound_rank(arena, root, lo, len, #gt, true, cmp_elem_to_key);
+  (start, end)
+};
+
+/// Validates element-ordered [OrderTag] and returns `ascending` boolean.
+local require_element_order(actual: OrderTag) -> bool | SeqError = if order_is_element_ordered(actual) {
+  match order_is_ascending(actual) {
+    #none -> #seqErr(#incompatibleOrder(actual:, expected: #ascending)),
+    is_asc -> is_asc,
+  }
+} else {
+  #seqErr(#incompatibleOrder(actual:, expected: #ascending))
+};
+
+/// Validates `#keyOrdered` [OrderTag] with matching [key_id] and returns `ascending` boolean.
+local require_key_order(actual: OrderTag, key_id: int) -> bool | SeqError = match actual {
+  #keyOrdered(key_id: actual_id, ascending:, strict: _) -> if actual_id == key_id {
+    ascending
+  } else {
+    #seqErr(#incompatibleOrder(
+      actual:,
+      expected: #keyOrdered(key_id:, ascending: true, strict: false),
+    ))
+  },
+  _ -> #seqErr(#incompatibleOrder(
+    actual:,
+    expected: #keyOrdered(key_id:, ascending: true, strict: false),
+  )),
+};
+
+/// Returns the first rank where monotone [pred] becomes `false` in `O(log n)` time.
+seq_partition_point(arena: SeqArena, seq: SeqHandle, pred: (int) -> bool) -> int = loop {
+  initial cur = seq.root;
+  initial .rank = 0;
+  while cur >= 0;
+  n = seq_node_ref(arena, cur);
+  if pred(n.val) {
+    rank' = rank + seq_node_size(arena, n.left) + 1;
+    cur' = n.right;
+  } else {
+    cur' = n.left;
+  };
+}.rank;
+
+/// Returns lower-bound rank for [target] in an element-ordered sequence in `O(log n)`.
+seq_lower_bound(arena: SeqArena, seq: SeqHandle, target: int) -> int | SeqError = match require_element_order(
+  seq.order,
+) {
+  #seqErr(e) -> #seqErr(e),
+  is_asc -> {
+    keep = if is_asc then #lt else #gt;
+    bound_rank(arena, seq.root, #included(target), seq_len(arena, seq), keep, false, seq_cmp_int)
+  },
+};
+
+/// Returns upper-bound rank for [target] in an element-ordered sequence in `O(log n)`.
+seq_upper_bound(arena: SeqArena, seq: SeqHandle, target: int) -> int | SeqError = match require_element_order(
+  seq.order,
+) {
+  #seqErr(e) -> #seqErr(e),
+  is_asc -> {
+    keep = if is_asc then #lt else #gt;
+    bound_rank(arena, seq.root, #included(target), seq_len(arena, seq), keep, true, seq_cmp_int)
+  },
+};
+
+/// Persistent `O(log n)` view of elements within `(lo, hi)` on an element-ordered sequence.
+seq_slice_by_bounds(arena: SeqArena, seq: SeqHandle, lo: SeqBound, hi: SeqBound) -> (SeqArena, SeqHandle)
+  | SeqError = match require_element_order(seq.order) {
+  #seqErr(e) -> #seqErr(e),
+  is_asc -> {
+    (start, end) = key_bounds_rank_range(
+      arena,
+      seq.root,
+      seq_len(arena, seq),
+      is_asc,
+      lo,
+      hi,
+      seq_cmp_int,
+    );
+    seq_range_slice(arena, seq, start, end)
+  },
+};
+
+/// Consuming `slice_by_bounds` with Perceus `rc == 1` spine reuse.
+seq_into_slice_by_bounds(arena: SeqArena, seq: SeqHandle, lo: SeqBound, hi: SeqBound) -> (
+  SeqArena,
+  SeqHandle,
+) | SeqError = match require_element_order(seq.order) {
+  #seqErr(e) -> {
+    _a = seq_release_node(arena, seq.root);
+    #seqErr(e)
+  },
+  is_asc -> {
+    (start, end) = key_bounds_rank_range(
+      arena,
+      seq.root,
+      seq_len(arena, seq),
+      is_asc,
+      lo,
+      hi,
+      seq_cmp_int,
+    );
+    seq_into_range_slice(arena, seq, start, end)
+  },
+};
+
+/// Persistent `O(log n)` view of elements whose projected key ([key_id]) falls within `(lo, hi)`.
+seq_slice_by_key_bounds(
+  arena: SeqArena,
+  seq: SeqHandle,
+  key_id: int,
+  lo: SeqBound,
+  hi: SeqBound,
+  cmp_elem_to_key: (int, int) -> SeqOrd,
+) -> (SeqArena, SeqHandle) | SeqError = match require_key_order(seq.order, key_id) {
+  #seqErr(e) -> #seqErr(e),
+  is_asc -> {
+    (start, end) = key_bounds_rank_range(
+      arena,
+      seq.root,
+      seq_len(arena, seq),
+      is_asc,
+      lo,
+      hi,
+      cmp_elem_to_key,
+    );
+    seq_range_slice(arena, seq, start, end)
+  },
+};
+
+/// Consuming `slice_by_key_bounds` with Perceus `rc == 1` spine reuse.
+seq_into_slice_by_key_bounds(
+  arena: SeqArena,
+  seq: SeqHandle,
+  key_id: int,
+  lo: SeqBound,
+  hi: SeqBound,
+  cmp_elem_to_key: (int, int) -> SeqOrd,
+) -> (SeqArena, SeqHandle) | SeqError = match require_key_order(seq.order, key_id) {
+  #seqErr(e) -> {
+    _a = seq_release_node(arena, seq.root);
+    #seqErr(e)
+  },
+  is_asc -> {
+    (start, end) = key_bounds_rank_range(
+      arena,
+      seq.root,
+      seq_len(arena, seq),
+      is_asc,
+      lo,
+      hi,
+      cmp_elem_to_key,
+    );
+    seq_into_range_slice(arena, seq, start, end)
+  },
+};

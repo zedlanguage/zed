@@ -1,0 +1,217 @@
+//! Mirrors: crates/zed-rt/src/ffi_handle/types.rs
+//!
+//! Handle structural validation, fallible C finalizer return-code mappings, linear consume policies, and
+//! Step-2 stop-release report types.
+
+import rt.ffi_isolate_handle.handle_error.{
+  FailureAtom,
+  FfiHandleError,
+  HandleId,
+  HandleKind,
+  handle_id_cmp,
+  handle_id_eq,
+};
+import rt.ffi_isolate_handle.wire_util.{is_power_of_two, is_whitespace_only};
+import rt.port_types.{ResourceConsumeContract};
+
+/// Validates that [raw_addr] is non-zero and aligned to power-of-two [align].
+validate_aligned_addr(raw_addr: int, align: int) -> bool | FfiHandleError = if !is_power_of_two(align) {
+  #ffiHandleErr(#invalidAlignment(align))
+} else if raw_addr == 0 { #ffiHandleErr(#nullHandle) } else if bitAnd(raw_addr, align - 1) != 0 {
+  #ffiHandleErr(#misalignedPointer((raw_addr, align)))
+} else { true };
+
+/// Validates kind-specific structural invariants (`null`, alignment, domain lower bound, non-empty names).
+handle_kind_validate(kind: HandleKind) -> bool | FfiHandleError = match kind {
+  #opaquePtr((raw_addr, type_tag, required_align)) -> if is_whitespace_only(type_tag) {
+    #ffiHandleErr(#emptyIdentifier("type_tag"))
+  } else { validate_aligned_addr(raw_addr, required_align) },
+  #integerFd((raw_fd, min_valid)) -> if raw_fd < min_valid {
+    #ffiHandleErr(#invalidIntegerHandle((raw_fd, min_valid)))
+  } else { true },
+  #heldBuffer((raw_addr, _byte_len, align, _holder)) -> validate_aligned_addr(raw_addr, align),
+  #libraryState((library, sub_state)) -> if is_whitespace_only(library) {
+    #ffiHandleErr(#emptyIdentifier("library"))
+  } else {
+    match sub_state {
+      #none -> true,
+      sub -> if is_whitespace_only(sub) { #ffiHandleErr(#emptyIdentifier("sub_state")) } else { true },
+    }
+  },
+};
+
+/// Single `(raw_code, atom)` override entry in [FinalizerReturnMapping].
+struct CodeAtomOverride { code: int, atom: FailureAtom }
+
+/// Maps raw integer return codes from a fallible C finalizer to a [FailureAtom].
+///
+/// ## Variants
+/// - [#zeroIsOk]: `0` maps to `#ok`; overrides checked first, else `nonzero_atom`.
+/// - [#nonNegativeIsOk]: `code >= 0` maps to `#ok`; negative codes check overrides then `negative_atom`.
+/// - [#custom]: Explicit `(ok_codes, overrides, default_failure)`.
+type FinalizerReturnMapping = #zeroIsOk((FailureAtom, [CodeAtomOverride]))
+  | #nonNegativeIsOk((FailureAtom, [CodeAtomOverride]))
+  | #custom(([int], [CodeAtomOverride], FailureAtom));
+
+/// Standard C convention: `0 -> #ok`, any non-zero `-> #closeFailed`.
+finalizer_zero_is_ok_close_failed() -> FinalizerReturnMapping = #zeroIsOk((#closeFailed, []));
+
+/// Searches [overrides] for [raw_code] and returns the matching atom or [fallback].
+local lookup_override(
+  overrides: [CodeAtomOverride],
+  raw_code: int,
+  fallback: FailureAtom,
+) -> FailureAtom = loop i {
+  initial .found = false;
+  initial .res = fallback;
+  while i < overrides.len && !found;
+  ov = overrides[i] else #outOfBounds -> CodeAtomOverride(code: 0, atom: fallback);
+  found' = ov.code == raw_code;
+  res' = if ov.code == raw_code then ov.atom else res;
+}.res;
+
+/// Returns `true` iff [raw_code] appears in [codes].
+local int_slice_contains(codes: [int], raw_code: int) -> bool = loop i {
+  initial .hit = false;
+  while i < codes.len && !hit;
+  hit' = (codes[i] else #outOfBounds -> 0) == raw_code;
+}.hit;
+
+/// Evaluates raw C return code [raw_code] into a deterministic [FailureAtom].
+finalizer_map_code(mapping: FinalizerReturnMapping, raw_code: int) -> FailureAtom = match mapping {
+  #zeroIsOk((nonzero_atom, overrides)) -> if raw_code == 0 { #ok } else {
+    lookup_override(overrides, raw_code, nonzero_atom)
+  },
+  #nonNegativeIsOk((negative_atom, overrides)) -> if raw_code >= 0 { #ok } else {
+    lookup_override(overrides, raw_code, negative_atom)
+  },
+  #custom((ok_codes, overrides, default_failure)) -> if int_slice_contains(ok_codes, raw_code) { #ok } else {
+    lookup_override(overrides, raw_code, default_failure)
+  },
+};
+
+/// Consumption transition rule at a foreign call site (`design/05-06 §3`).
+///
+/// ## Variants
+/// - [#unconditional]: Always consumes handle regardless of finalizer return code.
+/// - [#unlessCode]: Retains handle ownership when finalizer returns the specified code.
+type ConsumeMode = #unconditional | #unlessCode(int);
+
+/// Ownership release policy attached to a registered handle.
+///
+/// ## Variants
+/// - [#autoRelease]: Automatic release function invoked at last use or stop.
+/// - [#mustConsume]: Linear `mustConsume(by: [...], else: "...")` contract.
+type HandleConsumePolicy = #autoRelease(Utf8String) | #mustConsume(ResourceConsumeContract);
+
+/// Registration specification for a handle entering `FfiHandleRegistry`.
+///
+/// ## Fields
+/// - [kind]: Typed handle representation and address/domain invariants.
+/// - [policy]: Automatic release vs linear `mustConsume` policy.
+/// - [keeps]: Live dependencies kept alive until after this handle releases.
+/// - [not_passed_during_stop]: `true` iff annotated `with notPassed(duringStop: #release)`.
+struct HandleSpec {
+  kind: HandleKind,
+  policy: HandleConsumePolicy,
+  keeps: [HandleId],
+  not_passed_during_stop: bool,
+}
+
+/// Outcome of invoking a fallible consumer transition on a live handle.
+///
+/// ## Variants
+/// - [#consumedOk]: Finalizer succeeded (`#ok`) and handle was consumed cleanly (`raw_code`).
+/// - [#failedAtom]: Finalizer returned `(atom, raw_code, retained)`.
+type ConsumeOutcome = #consumedOk(int) | #failedAtom((FailureAtom, int, bool));
+
+/// Action taken for one handle during Step-2 DAG-postorder stop-release.
+///
+/// ## Variants
+/// - [#autoReleased]: Released via `with release(fn)` auto-release hook.
+/// - [#abortedWithHook]: Released via `with onAbort(fn)` abnormal teardown hook.
+/// - [#unabortableMustConsumeLeak]: `mustConsume` handle lacked an `onAbort` hook.
+/// - [#heldBufferDropped]: Pinned `held(by:)` buffer released during holder teardown.
+type StopReleaseAction = #autoReleased | #abortedWithHook | #unabortableMustConsumeLeak | #heldBufferDropped;
+
+/// Single entry emitted during Step-2 DAG-postorder stop-release.
+///
+/// ## Fields
+/// - [id]: Released handle identifier in exact execution order.
+/// - [action]: Action performed during stop-release.
+/// - [raw_code]: Raw finalizer return code if a hook ran (`#none` for unabortable leaks/held buffers).
+/// - [not_passed_during_stop]: `true` iff `notPassed(duringStop: #release)` permitted immediate release.
+struct StopReleaseEntry {
+  id: HandleId,
+  action: StopReleaseAction,
+  raw_code: int | #none,
+  not_passed_during_stop: bool,
+}
+
+/// Summary report filled by `reg_stop_release_into`.
+///
+/// ## Fields
+/// - [entries]: Ordered postorder trace of every handle processed during stop-release.
+/// - [unabortable_leaks]: Count of `mustConsume` handles lacking an `onAbort` hook.
+/// - [pinned_words_released]: Count of pinned `RtHeap` words decremented during stop-release.
+struct StopReleaseReport { entries: [StopReleaseEntry], unabortable_leaks: int, pinned_words_released: int }
+
+/// Creates an empty [StopReleaseReport].
+stop_release_report_new() -> StopReleaseReport = StopReleaseReport(
+  entries: [],
+  unabortable_leaks: 0,
+  pinned_words_released: 0,
+);
+
+/// Resets counters and clears entries of a [StopReleaseReport].
+stop_release_report_clear(_rep: StopReleaseReport) -> StopReleaseReport = stop_release_report_new();
+
+/// Merges two sorted [HandleId] runs `[lo..mid]` and `[mid..hi]` from [src] into [dst].
+local merge_handle_id_run(src: [HandleId], dst: [HandleId], lo: int, mid: int, hi: int) -> [HandleId] = loop {
+  initial l = lo;
+  initial r = mid;
+  initial k = lo;
+  initial .out = dst;
+  while k < hi;
+  ha = src[l] else #outOfBounds -> HandleId(slot: 0, generation: 0);
+  hb = src[r] else #outOfBounds -> HandleId(slot: 0, generation: 0);
+  take_left = r >= hi || l < mid && handle_id_cmp(ha, hb) != #gt;
+  v = if take_left then ha else hb;
+  out' = out.set(k, v) else #outOfBounds -> [];
+  l' = if take_left then l + 1 else l;
+  r' = if take_left then r else r + 1;
+  k' = k + 1;
+}.out;
+
+/// Bottom-up iterative `O(n log n)` merge sort + dedup for `[HandleId]`.
+sort_dedup_handle_ids(xs: [HandleId]) -> [HandleId] = if xs.len <= 1 { xs } else {
+  n = xs.len;
+  sorted = loop {
+    initial .cur = xs;
+    initial width = 1;
+    while width < n;
+    buf = loop i {
+      initial .b: [HandleId] = [];
+      while i < n;
+      b' = b.push(HandleId(slot: 0, generation: 0));
+    }.b;
+    next = loop {
+      initial lo = 0;
+      initial .dst = buf;
+      while lo < n;
+      mid = if lo + width < n then lo + width else n;
+      hi = if lo + width * 2 < n then lo + width * 2 else n;
+      dst' = merge_handle_id_run(cur, dst, lo, mid, hi);
+      lo' = lo + width * 2;
+    }.dst;
+    cur' = next;
+    width' = width * 2;
+  }.cur;
+  loop i {
+    initial .out: [HandleId] = [];
+    while i < sorted.len;
+    v = sorted[i] else #outOfBounds -> HandleId(slot: 0, generation: 0);
+    keep = out.len == 0 || !handle_id_eq(out[out.len - 1] else #outOfBounds -> v, v);
+    out' = if keep then out.push(v) else out;
+  }.out
+};

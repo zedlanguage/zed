@@ -1,0 +1,251 @@
+//! Mirrors: crates/zed-rt/src/codec_value.rs
+
+import rt.codec_text_bin.bin_core.{
+  BinCodecError,
+  BinCursor,
+  Endian,
+  LengthWidth,
+  bin_cursor_base_pos,
+  bin_cursor_is_empty,
+  bin_cursor_new,
+};
+import rt.codec_text_bin.codec_value_archive.{apply_codec_archive, max_decompressed_bytes};
+import rt.codec_text_bin.codec_value_offset.{rebase_codec_offset};
+import rt.codec_text_bin.codec_value_text.{apply_codec_text};
+import rt.codec_text_bin.codec_value_types.{
+  CodecFailure,
+  CodecValue,
+  cv_as_bytes,
+  cv_fail_invalid,
+  cv_from_bin_err,
+};
+import rt.codec_text_bin.frame.{
+  FrameDecodeOut,
+  decode_delimited_slice,
+  decode_fixed_size_slice,
+  decode_length_prefixed_slice,
+  encode_delimited,
+  encode_fixed_size,
+  encode_length_prefixed,
+};
+import rt.codec_text_bin.scalar.{
+  ScalarFloatOut,
+  ScalarIntOut,
+  decode_f32_canonical,
+  decode_f64_canonical,
+  decode_i16,
+  decode_i32,
+  decode_i64,
+  decode_i8,
+  decode_u16,
+  decode_u32,
+  decode_u64,
+  decode_u8,
+  encode_f32,
+  encode_f64,
+  encode_i16,
+  encode_i32,
+  encode_i64,
+  encode_i8,
+  encode_u16,
+  encode_u32,
+  encode_u64,
+  encode_u8,
+};
+import rt.codec_text_bin.text_core.{ct_is_valid_scalar};
+import rt.codec_text_bin.text_enc.{decode_base64, decode_hex, encode_base64, encode_hex};
+import rt.codec_text_bin.varint.{
+  VarintDecodeOut,
+  decode_sleb128,
+  decode_uleb128,
+  encode_sleb128,
+  encode_uleb128,
+};
+
+/// Maximum signed 64-bit integer (`i64::MAX`).
+local CV_I64_MAX = 9223372036854775807;
+
+/// Verifies [cur] has zero trailing unread bytes after decoding a single item.
+local cv_finish_item(cur: BinCursor) -> #ok | CodecFailure = if bin_cursor_is_empty(cur) { #ok } else {
+  CodecFailure(at: bin_cursor_base_pos(cur), layer: "binary", why: "trailing bytes after item")
+};
+
+/// Checks range for scalar integer encoding (`id`: `1..=8`, `11`, `12`).
+local cv_encode_scalar_int(id: int, n: int, endian: Endian) -> [int] | CodecFailure = if id == 1 {
+  if n >= 0 && n <= 255 then encode_u8(n, []) else cv_fail_invalid("scalar", "integer outside codec range")
+} else if id == 2 {
+  if n >= -128 && n <= 127 then encode_i8(n, []) else cv_fail_invalid("scalar", "integer outside codec range")
+} else if id == 3 {
+  if n >= 0 && n <= 65535 { encode_u16(n, endian, []) } else {
+    cv_fail_invalid("scalar", "integer outside codec range")
+  }
+} else if id == 4 {
+  if n >= -32768 && n <= 32767 { encode_i16(n, endian, []) } else {
+    cv_fail_invalid("scalar", "integer outside codec range")
+  }
+} else if id == 5 {
+  if n >= 0 && n <= 4294967295 { encode_u32(n, endian, []) } else {
+    cv_fail_invalid("scalar", "integer outside codec range")
+  }
+} else if id == 6 {
+  if n >= -2147483648 && n <= 2147483647 { encode_i32(n, endian, []) } else {
+    cv_fail_invalid("scalar", "integer outside codec range")
+  }
+} else if id == 7 {
+  if n >= 0 then encode_u64(n, endian, []) else cv_fail_invalid("scalar", "integer outside codec range")
+} else if id == 8 { encode_i64(n, endian, []) } else if id == 11 {
+  if n >= 0 then encode_uleb128(n, []) else cv_fail_invalid("scalar", "integer outside codec range")
+} else { encode_sleb128(n, []) };
+
+/// Decodes a scalar integer or float from [c] for `id` in `1..=12`.
+local cv_decode_scalar(id: int, endian: Endian, value: CodecValue) -> CodecValue
+  | CodecFailure = match cv_as_bytes(value) {
+  (f is CodecFailure) -> f,
+  bs -> {
+    c = bin_cursor_new(bs);
+    if id == 9 || id == 10 {
+      res = if id == 9 then decode_f32_canonical(c, endian) else decode_f64_canonical(c, endian);
+      match res {
+        (e is BinCodecError) -> cv_from_bin_err(e),
+        (ok is ScalarFloatOut) -> match cv_finish_item(ok.cursor) {
+          (f is CodecFailure) -> f,
+          #ok -> #cvFloat(ok.value),
+        },
+      }
+    } else if id == 11 || id == 12 {
+      res = if id == 11 then decode_uleb128(c) else decode_sleb128(c);
+      match res {
+        (e is BinCodecError) -> cv_from_bin_err(e),
+        (ok is VarintDecodeOut) -> match cv_finish_item(ok.cursor) {
+          (f is CodecFailure) -> f,
+          #ok -> #cvInt(ok.value),
+        },
+      }
+    } else {
+      res = if id == 1 { decode_u8(c) } else if id == 2 { decode_i8(c) } else if id == 3 {
+        decode_u16(c, endian)
+      } else if id == 4 { decode_i16(c, endian) } else if id == 5 { decode_u32(c, endian) } else if id == 6 {
+        decode_i32(c, endian)
+      } else if id == 7 { decode_u64(c, endian) } else { decode_i64(c, endian) };
+      match res {
+        (e is BinCodecError) -> cv_from_bin_err(e),
+        (ok is ScalarIntOut) -> match cv_finish_item(ok.cursor) {
+          (f is CodecFailure) -> f,
+          #ok -> #cvInt(ok.value),
+        },
+      }
+    }
+  },
+};
+
+/// Applies scalar binary codec layers (`1..=12`).
+local cv_apply_scalar(id: int, encode: bool, endian: Endian, value: CodecValue) -> CodecValue
+  | CodecFailure = if !encode { cv_decode_scalar(id, endian, value) } else if id == 9 || id == 10 {
+  match value {
+    #cvFloat(x) -> #cvBytes(if id == 9 then encode_f32(x, endian, []) else encode_f64(x, endian, [])),
+    _ -> cv_fail_invalid("scalar", "expected numeric scalar"),
+  }
+} else {
+  match value {
+    #cvInt(n) -> match cv_encode_scalar_int(id, n, endian) { (f is CodecFailure) -> f, bs -> #cvBytes(bs) },
+    _ -> cv_fail_invalid("scalar", "expected numeric scalar"),
+  }
+};
+
+/// Applies binary framing, hex, and base64 layers (`1..=17`).
+local cv_apply_binary(id: int, encode: bool, param: int, value: CodecValue) -> CodecValue | CodecFailure {
+  endian: Endian = if param < 0 then #little else #big;
+  if id <= 12 { cv_apply_scalar(id, encode, endian, value) } else {
+    match cv_as_bytes(value) {
+      (f is CodecFailure) -> f,
+      data -> if id == 13 {
+        if param < 0 { cv_fail_invalid("frame", "invalid framing parameter") } else if encode {
+          match encode_fixed_size(data, param, []) {
+            (e is BinCodecError) -> cv_from_bin_err(e),
+            bs -> #cvBytes(bs),
+          }
+        } else {
+          match decode_fixed_size_slice(bin_cursor_new(data), param) {
+            (e is BinCodecError) -> cv_from_bin_err(e),
+            (ok is FrameDecodeOut) -> match cv_finish_item(ok.cursor) {
+              (f is CodecFailure) -> f,
+              #ok -> #cvBytes(ok.frame.bytes),
+            },
+          }
+        }
+      } else if id == 14 {
+        abs_p = if param < 0 then -param else param;
+        w_opt: LengthWidth | #none = if abs_p == 1 { #w1 } else if abs_p == 2 { #w2 } else if abs_p == 4 {
+          #w4
+        } else if abs_p == 8 { #w8 } else { #none };
+        match w_opt {
+          #none -> cv_fail_invalid("frame", "invalid framing parameter"),
+          (w is LengthWidth) -> if encode {
+            match encode_length_prefixed(data, w, endian, CV_I64_MAX, []) {
+              (e is BinCodecError) -> cv_from_bin_err(e),
+              bs -> #cvBytes(bs),
+            }
+          } else {
+            match decode_length_prefixed_slice(bin_cursor_new(data), w, endian, CV_I64_MAX) {
+              (e is BinCodecError) -> cv_from_bin_err(e),
+              (ok is FrameDecodeOut) -> match cv_finish_item(ok.cursor) {
+                (f is CodecFailure) -> f,
+                #ok -> #cvBytes(ok.frame.bytes),
+              },
+            }
+          },
+        }
+      } else if id == 15 {
+        if param < 0 || param > 255 { cv_fail_invalid("frame", "invalid framing parameter") } else if encode {
+          match encode_delimited(data, param, CV_I64_MAX, []) {
+            (e is BinCodecError) -> cv_from_bin_err(e),
+            bs -> #cvBytes(bs),
+          }
+        } else {
+          match decode_delimited_slice(bin_cursor_new(data), param, CV_I64_MAX) {
+            (e is BinCodecError) -> cv_from_bin_err(e),
+            (ok is FrameDecodeOut) -> match cv_finish_item(ok.cursor) {
+              (f is CodecFailure) -> f,
+              #ok -> #cvBytes(ok.frame.bytes),
+            },
+          }
+        }
+      } else if id == 16 {
+        if encode { #cvBytes(encode_hex(data, [])) } else {
+          match decode_hex(data, 0, -1, []) { (e is BinCodecError) -> cv_from_bin_err(e), bs -> #cvBytes(bs) }
+        }
+      } else if encode { #cvBytes(encode_base64(data, [])) } else {
+        match decode_base64(data, 0, -1, []) {
+          (e is BinCodecError) -> cv_from_bin_err(e),
+          bs -> #cvBytes(bs),
+        }
+      },
+    }
+  }
+}
+
+/// Rejects invalid instruction parameters before inspecting or allocating a payload.
+valid_param(op: int, param: int) -> bool {
+  id = if op < 0 then -op else op;
+  abs_p = if param < 0 then -param else param;
+  if id >= 3 && id <= 10 { param == 1 || param == -1 } else if id == 13 { param > 0 } else if id == 14 {
+    abs_p == 1 || abs_p == 2 || abs_p == 4 || abs_p == 8
+  } else if id == 15 { param >= 0 && param <= 255 } else if id == 26 { param == 0 || param == 1 } else if id
+    >= 18
+    && id <= 20 { abs_p == 1 || abs_p == 2 } else if id == 25 { ct_is_valid_scalar(param) } else if id >= 1
+    && id <= 30
+    || id == 36
+    || id == 37 { param == 0 } else if id >= 31 && id <= 35 || id == 39 || id == 40 {
+    param == 0 || op < 0 && param >= 0 && param <= max_decompressed_bytes()
+  } else if id == 38 { param >= 1 && param <= 35 || param == 39 || param == 40 } else { false }
+}
+
+/// Executes the signed layer instruction emitted by the standard prelude (`op > 0` encode, `op < 0` decode).
+apply_codec(op: int, param: int, value: CodecValue) -> CodecValue | CodecFailure {
+  id = if op < 0 then -op else op;
+  if id >= 1 && id <= 17 { cv_apply_binary(id, op > 0, param, value) } else if id >= 18 && id <= 30 {
+    apply_codec_text(id, op > 0, param, value)
+  } else if id >= 31 && id <= 37 || id == 39 || id == 40 {
+    apply_codec_archive(id, op > 0, param, value)
+  } else if id == 38 { rebase_codec_offset(param, value) } else { cv_fail_invalid("codec", "unknown layer") }
+}

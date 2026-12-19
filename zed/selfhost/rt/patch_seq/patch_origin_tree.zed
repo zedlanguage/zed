@@ -1,0 +1,383 @@
+//! Mirrors: crates/zed-rt/src/patch_seq.rs
+//!
+//! Persistent `WB(3, 2)` origin-indexed sequence (`OriginSeq`) pairing a weight-balanced
+//! entry tree ordered by `OrderKey` with an `O(log n)` `PMap` origin-to-key index.
+
+import rt.patch_seq.order_key.{
+  KeyOrd,
+  OrderKey,
+  cmp_order_key,
+  initial_order_key,
+};
+import rt.patch_seq.patch_map_tree.{
+  PMapArena,
+  PMapHandle,
+  pmap_arena_new,
+  pmap_empty,
+  pmap_get,
+  pmap_join2_owned,
+  pmap_join_owned,
+  pmap_split_owned,
+};
+
+/// Sentinel null pointer for empty `OriginSeq` subtrees.
+oseq_none() -> int = -1;
+
+/// `WB(3, 2)` balance predicate (`Delta = 3`).
+oseq_is_wb_balanced(ls: int, rs: int) -> bool = (ls + 1) <= 3 * (rs + 1)
+  && (rs + 1) <= 3 * (ls + 1);
+
+/// Public entry record in an `OriginSeq`.
+struct OriginEntry { origin: int, order_key: OrderKey, val: int }
+
+/// Persistent `WB(3, 2)` tree node storing one `(origin, order_key, val)` entry.
+struct OSeqNode {
+  rc: int,
+  origin: int,
+  order_key: OrderKey,
+  val: int,
+  size: int,
+  left: int,
+  right: int,
+}
+
+/// Persistent origin-indexed sequence owning its `WB(3, 2)` node arena, `PMap` origin
+/// index (`origin_id -> key_slot`), and canonical `order_keys` table.
+struct OriginSeq {
+  nodes: [OSeqNode],
+  free_list: [int],
+  root: int,
+  live: int,
+  reuses: int,
+  pmap_arena: PMapArena,
+  origin_index: PMapHandle,
+  order_keys: [OrderKey],
+}
+
+/// Returns node reference at [ptr].
+oseq_node_ref(seq: OriginSeq, ptr: int) -> OSeqNode = seq.nodes[ptr] else #outOfBounds -> OSeqNode(
+  rc: 0,
+  origin: 0,
+  order_key: initial_order_key(0),
+  val: 0,
+  size: 0,
+  left: oseq_none(),
+  right: oseq_none(),
+);
+
+/// Returns subtree size of [ptr] in `O(1)`.
+oseq_node_size(seq: OriginSeq, ptr: int) -> int = if ptr < 0 {
+  0
+} else {
+  oseq_node_ref(seq, ptr).size
+};
+
+/// Creates an empty `OriginSeq`.
+origin_seq_empty() -> OriginSeq = OriginSeq(
+  nodes: [],
+  free_list: [],
+  root: oseq_none(),
+  live: 0,
+  reuses: 0,
+  pmap_arena: pmap_arena_new(),
+  origin_index: pmap_empty(),
+  order_keys: [],
+);
+
+/// Returns entry count in `O(1)`.
+origin_seq_len(seq: OriginSeq) -> int = oseq_node_size(seq, seq.root);
+
+/// Allocates a new `OSeqNode` inside [seq], reusing a freed slot when available.
+oseq_alloc(
+  seq: OriginSeq,
+  origin: int,
+  order_key: OrderKey,
+  val: int,
+  left: int,
+  right: int,
+) -> (OriginSeq, int) {
+  sz = 1 + oseq_node_size(seq, left) + oseq_node_size(seq, right);
+  node = OSeqNode(rc: 1, origin:, order_key:, val:, size: sz, left:, right:);
+  if seq.free_list.len > 0 {
+    (fl1, slot) = seq.free_list.pop() else #empty -> (seq.free_list, 0);
+    nodes1 = seq.nodes.set(slot, node) else #outOfBounds -> seq.nodes;
+    (
+      OriginSeq(
+        nodes: nodes1,
+        free_list: fl1,
+        root: seq.root,
+        live: seq.live + 1,
+        reuses: seq.reuses + 1,
+        pmap_arena: seq.pmap_arena,
+        origin_index: seq.origin_index,
+        order_keys: seq.order_keys,
+      ),
+      slot,
+    )
+  } else {
+    slot = seq.nodes.len;
+    nodes1 = seq.nodes.push(node);
+    (
+      OriginSeq(
+        nodes: nodes1,
+        free_list: seq.free_list,
+        root: seq.root,
+        live: seq.live + 1,
+        reuses: seq.reuses,
+        pmap_arena: seq.pmap_arena,
+        origin_index: seq.origin_index,
+        order_keys: seq.order_keys,
+      ),
+      slot,
+    )
+  }
+}
+
+/// Increments refcount of [ptr] in `O(1)`.
+oseq_retain(seq: OriginSeq, ptr: int) -> OriginSeq = if ptr < 0 {
+  seq
+} else {
+  n = oseq_node_ref(seq, ptr);
+  nodes1 = seq.nodes.set(
+    ptr,
+    OSeqNode(
+      rc: n.rc + 1,
+      origin: n.origin,
+      order_key: n.order_key,
+      val: n.val,
+      size: n.size,
+      left: n.left,
+      right: n.right,
+    ),
+  ) else #outOfBounds -> seq.nodes;
+  OriginSeq(
+    nodes: nodes1,
+    free_list: seq.free_list,
+    root: seq.root,
+    live: seq.live,
+    reuses: seq.reuses,
+    pmap_arena: seq.pmap_arena,
+    origin_index: seq.origin_index,
+    order_keys: seq.order_keys,
+  )
+};
+
+/// Iteratively releases [ptr] and frees nodes whose `rc` drops to `0`.
+oseq_release(seq: OriginSeq, ptr: int) -> OriginSeq = if ptr < 0 {
+  seq
+} else {
+  loop {
+    initial .s = seq;
+    initial stack: [int] = [ptr];
+    while stack.len > 0;
+    (st0, p) = stack.pop() else #empty -> (stack, oseq_none());
+    if p < 0 {
+      stack' = st0;
+    } else {
+      n = oseq_node_ref(s, p);
+      if n.rc > 1 {
+        nodes1 = s.nodes.set(
+          p,
+          OSeqNode(
+            rc: n.rc - 1,
+            origin: n.origin,
+            order_key: n.order_key,
+            val: n.val,
+            size: n.size,
+            left: n.left,
+            right: n.right,
+          ),
+        ) else #outOfBounds -> s.nodes;
+        s' = OriginSeq(
+          nodes: nodes1,
+          free_list: s.free_list,
+          root: s.root,
+          live: s.live,
+          reuses: s.reuses,
+          pmap_arena: s.pmap_arena,
+          origin_index: s.origin_index,
+          order_keys: s.order_keys,
+        );
+        stack' = st0;
+      } else {
+        nodes1 = s.nodes.set(
+          p,
+          OSeqNode(
+            rc: 0,
+            origin: 0,
+            order_key: initial_order_key(0),
+            val: 0,
+            size: 0,
+            left: oseq_none(),
+            right: oseq_none(),
+          ),
+        ) else #outOfBounds -> s.nodes;
+        s' = OriginSeq(
+          nodes: nodes1,
+          free_list: s.free_list.push(p),
+          root: s.root,
+          live: s.live - 1,
+          reuses: s.reuses,
+          pmap_arena: s.pmap_arena,
+          origin_index: s.origin_index,
+          order_keys: s.order_keys,
+        );
+        st1: [int] = if n.left >= 0 then st0.push(n.left) else st0;
+        st2: [int] = if n.right >= 0 then st1.push(n.right) else st1;
+        stack' = st2;
+      };
+    };
+  }.s
+};
+
+/// Unpacks an owned `OSeqNode`, retaining children if `rc > 1`.
+oseq_unpack_owned(seq: OriginSeq, ptr: int) -> (OriginSeq, OriginEntry, int, int) {
+  n = oseq_node_ref(seq, ptr);
+  entry = OriginEntry(origin: n.origin, order_key: n.order_key, val: n.val);
+  if n.rc == 1 {
+    nodes1 = seq.nodes.set(
+      ptr,
+      OSeqNode(
+        rc: 0,
+        origin: 0,
+        order_key: initial_order_key(0),
+        val: 0,
+        size: 0,
+        left: oseq_none(),
+        right: oseq_none(),
+      ),
+    ) else #outOfBounds -> seq.nodes;
+    s1 = OriginSeq(
+      nodes: nodes1,
+      free_list: seq.free_list.push(ptr),
+      root: seq.root,
+      live: seq.live - 1,
+      reuses: seq.reuses,
+      pmap_arena: seq.pmap_arena,
+      origin_index: seq.origin_index,
+      order_keys: seq.order_keys,
+    );
+    (s1, entry, n.left, n.right)
+  } else {
+    s1 = oseq_retain(seq, n.left);
+    s2 = oseq_retain(s1, n.right);
+    s3 = oseq_release(s2, ptr);
+    (s3, entry, n.left, n.right)
+  }
+}
+
+/// Single `WB(3, 2)` rebalance step for `OriginSeq`.
+local oseq_balance(seq: OriginSeq, left: int, e: OriginEntry, right: int) -> (OriginSeq, int) {
+  ls = oseq_node_size(seq, left);
+  rs = oseq_node_size(seq, right);
+  if oseq_is_wb_balanced(ls, rs) {
+    oseq_alloc(seq, e.origin, e.order_key, e.val, left, right)
+  } else if ls + 1 > 3 * (rs + 1) {
+    (s1, le, ll, lr) = oseq_unpack_owned(seq, left);
+    if oseq_node_size(s1, lr) + 1 < 2 * (oseq_node_size(s1, ll) + 1) {
+      (s2, nr) = oseq_alloc(s1, e.origin, e.order_key, e.val, lr, right);
+      oseq_alloc(s2, le.origin, le.order_key, le.val, ll, nr)
+    } else {
+      (s2, lre, lrl, lrr) = oseq_unpack_owned(s1, lr);
+      (s3, nl) = oseq_alloc(s2, le.origin, le.order_key, le.val, ll, lrl);
+      (s4, nr) = oseq_alloc(s3, e.origin, e.order_key, e.val, lrr, right);
+      oseq_alloc(s4, lre.origin, lre.order_key, lre.val, nl, nr)
+    }
+  } else {
+    (s1, re, rl, rr) = oseq_unpack_owned(seq, right);
+    if oseq_node_size(s1, rl) + 1 < 2 * (oseq_node_size(s1, rr) + 1) {
+      (s2, nl) = oseq_alloc(s1, e.origin, e.order_key, e.val, left, rl);
+      oseq_alloc(s2, re.origin, re.order_key, re.val, nl, rr)
+    } else {
+      (s2, rle, rll, rlr) = oseq_unpack_owned(s1, rl);
+      (s3, nl) = oseq_alloc(s2, e.origin, e.order_key, e.val, left, rll);
+      (s4, nr) = oseq_alloc(s3, re.origin, re.order_key, re.val, rlr, rr);
+      oseq_alloc(s4, rle.origin, rle.order_key, rle.val, nl, nr)
+    }
+  }
+}
+
+/// Spine frame for iterative `oseq_join_owned`.
+struct OSeqFrame { entry: OriginEntry, sib: int, from_left: bool }
+
+/// Unwinds `OSeqFrame`s with `oseq_balance`.
+local oseq_unwind(seq: OriginSeq, acc_init: int, frames: [OSeqFrame]) -> (OriginSeq, int) {
+  st = loop {
+    initial .s = seq;
+    initial .acc = acc_init;
+    initial idx = frames.len;
+    while idx > 0;
+    ni = idx - 1;
+    f = frames[ni] else #outOfBounds -> OSeqFrame(
+      entry: OriginEntry(origin: 0, order_key: initial_order_key(0), val: 0),
+      sib: oseq_none(),
+      from_left: true,
+    );
+    (s1, n1) = if f.from_left {
+      oseq_balance(s, f.sib, f.entry, acc)
+    } else {
+      oseq_balance(s, acc, f.entry, f.sib)
+    };
+    s' = s1;
+    acc' = n1;
+    idx' = ni;
+  };
+  (st.s, st.acc)
+}
+
+/// Joins `(left, e, right)` in `O(|log(n/m)| + 1)`.
+oseq_join_owned(seq: OriginSeq, left: int, e: OriginEntry, right: int) -> (OriginSeq, int) {
+  ls = oseq_node_size(seq, left);
+  rs = oseq_node_size(seq, right);
+  if oseq_is_wb_balanced(ls, rs) {
+    oseq_alloc(seq, e.origin, e.order_key, e.val, left, right)
+  } else if ls + 1 > 3 * (rs + 1) {
+    down = loop {
+      initial .s = seq;
+      initial .cur = left;
+      initial .frames: [OSeqFrame] = [];
+      while cur >= 0 && oseq_node_size(s, cur) + 1 > 3 * (rs + 1);
+      (s1, ce, l, r) = oseq_unpack_owned(s, cur);
+      s' = s1;
+      cur' = r;
+      frames' = frames.push(OSeqFrame(entry: ce, sib: l, from_left: true));
+    };
+    (s0, acc0) = oseq_balance(down.s, down.cur, e, right);
+    oseq_unwind(s0, acc0, down.frames)
+  } else {
+    down = loop {
+      initial .s = seq;
+      initial .cur = right;
+      initial .frames: [OSeqFrame] = [];
+      while cur >= 0 && oseq_node_size(s, cur) + 1 > 3 * (ls + 1);
+      (s1, ce, l, r) = oseq_unpack_owned(s, cur);
+      s' = s1;
+      cur' = l;
+      frames' = frames.push(OSeqFrame(entry: ce, sib: r, from_left: false));
+    };
+    (s0, acc0) = oseq_balance(down.s, left, e, down.cur);
+    oseq_unwind(s0, acc0, down.frames)
+  }
+}
+
+/// Joins two owned `WB(3, 2)` `OriginSeq` trees.
+oseq_join2_owned(seq: OriginSeq, left: int, right: int) -> (OriginSeq, int) = if left < 0 {
+  (seq, right)
+} else if right < 0 {
+  (seq, left)
+} else {
+  down = loop {
+    initial .s = seq;
+    initial .cur = left;
+    initial .frames: [OSeqFrame] = [];
+    while cur >= 0 && oseq_node_ref(s, cur).right >= 0;
+    (s1, ce, l, r) = oseq_unpack_owned(s, cur);
+    s' = s1;
+    cur' = r;
+    frames' = frames.push(OSeqFrame(entry: ce, sib: l, from_left: true));
+  };
+  (s1, pe, rem_l, _r) = oseq_unpack_owned(down.s, down.cur);
+  (s2, new_l) = oseq_unwind(s1, rem_l, down.frames);
+  oseq_join_owned(s2, new_l, pe, right)
+};
+

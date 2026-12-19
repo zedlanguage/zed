@@ -1,0 +1,293 @@
+//! Mirrors: crates/zed-rt/src/codec_text/lines_stream.rs
+
+import rt.codec_text_bin.lines.{OwnedLine};
+import rt.codec_text_bin.text_core.{
+  TextCodecError,
+  TextPosition,
+  ct_bytes_to_utf8,
+  ct_check_budget,
+  ct_decode_utf8_scalar_at,
+  ct_push_scalar_utf8,
+  ct_sat_add,
+  ct_utf8_to_bytes,
+  text_err_budget,
+};
+
+/// Non-blocking, chunk-invariant streaming decoder for `lines()`.
+struct LinesStreamDecoder {
+  buf: [int],
+  cur_offset: int,
+  line_start_offset: int,
+  line_no: int,
+  swallow_lf: bool,
+  max_line_bytes: int,
+  failed: bool,
+}
+
+/// Output of feeding or finishing [LinesStreamDecoder].
+struct LinesStreamOut { dec: LinesStreamDecoder, out: [OwnedLine], emitted: int }
+
+/// Chunk-invariant streaming decoder splitting text on an arbitrary Unicode scalar delimiter.
+struct DelimitedTextDecoder {
+  delim: int,
+  layer: Utf8String,
+  buf: [int],
+  cur_offset: int,
+  item_start_offset: int,
+  item_no: int,
+  max_item_bytes: int,
+  failed: bool,
+}
+
+/// Output of feeding or finishing [DelimitedTextDecoder].
+struct DelimStreamOut { dec: DelimitedTextDecoder, out: [OwnedLine], emitted: int }
+
+/// Chunk-invariant streaming decoder for `rawLines()` (splits strictly on `\n`, keeps `\r`).
+struct RawLinesStreamDecoder { inner: DelimitedTextDecoder }
+
+/// Output of feeding or finishing [RawLinesStreamDecoder].
+struct RawLinesStreamOut { dec: RawLinesStreamDecoder, out: [OwnedLine], emitted: int }
+
+/// ASCII LF (`'\n'`).
+local LS_LF = 10;
+
+/// ASCII CR (`'\r'`).
+local LS_CR = 13;
+
+/// Creates a streaming `lines()` decoder starting at [base_offset] with [max_line_bytes].
+lines_stream_new(base_offset: int, max_line_bytes: int) -> LinesStreamDecoder = LinesStreamDecoder(
+  buf: [],
+  cur_offset: base_offset,
+  line_start_offset: base_offset,
+  line_no: 1,
+  swallow_lf: false,
+  max_line_bytes:,
+  failed: false,
+);
+
+/// Returns current [TextPosition] for [dec].
+local ls_cur_pos(dec: LinesStreamDecoder) -> TextPosition = TextPosition(
+  byte_offset: dec.cur_offset,
+  line: dec.line_no,
+  col: 1,
+);
+
+/// Feeds one UTF-8 [chunk] into [dec], emitting complete [OwnedLine]s immediately on `\r` or `\n`.
+lines_stream_push_chunk(
+  dec: LinesStreamDecoder,
+  chunk: Utf8String,
+  budget_limit: int,
+  out: [OwnedLine],
+) -> LinesStreamOut | TextCodecError {
+  if dec.failed { text_err_budget(ls_cur_pos(dec), "lines", 0) } else {
+    src = ct_utf8_to_bytes(chunk);
+    before = out.len;
+    res = loop {
+      initial pos = 0;
+      initial .cur = dec;
+      initial .acc = out;
+      initial .err: TextCodecError | #none = #none;
+      while pos < src.len && err is #none;
+      d = ct_decode_utf8_scalar_at(src, pos);
+      if d.width == 0 {
+        pos' = src.len;
+      } else {
+        cp = d.cp;
+        w = d.width;
+        if cur.swallow_lf && cp == LS_LF {
+          no = ct_sat_add(cur.cur_offset, 1);
+          cur' = cur with { swallow_lf = false, cur_offset = no, line_start_offset = no };
+          pos' = pos + w;
+        } else {
+          c0 = if cur.swallow_lf then cur with { swallow_lf = false } else cur;
+          if cp == LS_CR || cp == LS_LF {
+            acc' = acc.push(
+              OwnedLine(base_offset: c0.line_start_offset, line: c0.line_no, text: ct_bytes_to_utf8(c0.buf)),
+            );
+            no = ct_sat_add(c0.cur_offset, 1);
+            cur' = c0 with {
+              buf = [],
+              line_no = ct_sat_add(c0.line_no, 1),
+              cur_offset = no,
+              line_start_offset = no,
+              swallow_lf = cp == LS_CR,
+            };
+            pos' = pos + w;
+          } else {
+            next_len = ct_sat_add(c0.buf.len, w);
+            if next_len > c0.max_line_bytes {
+              err' = text_err_budget(ls_cur_pos(c0), "lines", next_len);
+            } else {
+              match ct_check_budget(budget_limit, next_len, ls_cur_pos(c0), "lines") {
+                (e is TextCodecError) -> {
+                  err' = e;
+                },
+                #ok -> {
+                  cur' = c0 with {
+                    buf = ct_push_scalar_utf8(c0.buf, cp),
+                    cur_offset = ct_sat_add(c0.cur_offset, w),
+                  };
+                  pos' = pos + w;
+                },
+              };
+            };
+          };
+        };
+      };
+    };
+    match res.err {
+      (e is TextCodecError) -> e,
+      #none -> LinesStreamOut(dec: res.cur, out: res.acc, emitted: res.acc.len - before),
+    }
+  }
+}
+
+/// Flushes any trailing unterminated non-empty line at EOF (empty input yields 0 lines).
+lines_stream_finish(dec: LinesStreamDecoder, out: [OwnedLine]) -> LinesStreamOut | TextCodecError {
+  if dec.failed { text_err_budget(ls_cur_pos(dec), "lines", 0) } else if dec.buf.len == 0 {
+    LinesStreamOut(dec:, out:, emitted: 0)
+  } else {
+    next_out = out.push(
+      OwnedLine(base_offset: dec.line_start_offset, line: dec.line_no, text: ct_bytes_to_utf8(dec.buf)),
+    );
+    next_dec = dec with { buf = [], line_no = ct_sat_add(dec.line_no, 1) };
+    LinesStreamOut(dec: next_dec, out: next_out, emitted: 1)
+  }
+}
+
+/// Creates a [DelimitedTextDecoder] with explicit [layer] name.
+delim_stream_with_layer(
+  delim: int,
+  base_offset: int,
+  max_item_bytes: int,
+  layer: Utf8String,
+) -> DelimitedTextDecoder = DelimitedTextDecoder(
+  delim:,
+  layer:,
+  buf: [],
+  cur_offset: base_offset,
+  item_start_offset: base_offset,
+  item_no: 1,
+  max_item_bytes:,
+  failed: false,
+);
+
+/// Creates a `textDelimited(delim)` streaming decoder starting at [base_offset].
+delim_stream_new(
+  delim: int,
+  base_offset: int,
+  max_item_bytes: int,
+) -> DelimitedTextDecoder = delim_stream_with_layer(delim, base_offset, max_item_bytes, "textDelimited");
+
+/// Returns current [TextPosition] for [dec].
+local ds_cur_pos(dec: DelimitedTextDecoder) -> TextPosition = TextPosition(
+  byte_offset: dec.cur_offset,
+  line: dec.item_no,
+  col: 1,
+);
+
+/// Feeds one UTF-8 [chunk] into [dec], appending complete delimited items to [out].
+delim_stream_push_chunk(
+  dec: DelimitedTextDecoder,
+  chunk: Utf8String,
+  budget_limit: int,
+  out: [OwnedLine],
+) -> DelimStreamOut | TextCodecError {
+  if dec.failed { text_err_budget(ds_cur_pos(dec), dec.layer, 0) } else {
+    src = ct_utf8_to_bytes(chunk);
+    before = out.len;
+    res = loop {
+      initial pos = 0;
+      initial .cur = dec;
+      initial .acc = out;
+      initial .err: TextCodecError | #none = #none;
+      while pos < src.len && err is #none;
+      d = ct_decode_utf8_scalar_at(src, pos);
+      if d.width == 0 {
+        pos' = src.len;
+      } else {
+        cp = d.cp;
+        w = d.width;
+        if cp == cur.delim {
+          acc' = acc.push(
+            OwnedLine(base_offset: cur.item_start_offset, line: cur.item_no, text: ct_bytes_to_utf8(cur.buf)),
+          );
+          no = ct_sat_add(cur.cur_offset, w);
+          cur' = cur with {
+            buf = [],
+            item_no = ct_sat_add(cur.item_no, 1),
+            cur_offset = no,
+            item_start_offset = no,
+          };
+          pos' = pos + w;
+        } else {
+          next_len = ct_sat_add(cur.buf.len, w);
+          if next_len > cur.max_item_bytes {
+            err' = text_err_budget(ds_cur_pos(cur), cur.layer, next_len);
+          } else {
+            match ct_check_budget(budget_limit, next_len, ds_cur_pos(cur), cur.layer) {
+              (e is TextCodecError) -> {
+                err' = e;
+              },
+              #ok -> {
+                cur' = cur with {
+                  buf = ct_push_scalar_utf8(cur.buf, cp),
+                  cur_offset = ct_sat_add(cur.cur_offset, w),
+                };
+                pos' = pos + w;
+              },
+            };
+          };
+        };
+      };
+    };
+    match res.err {
+      (e is TextCodecError) -> e,
+      #none -> DelimStreamOut(dec: res.cur, out: res.acc, emitted: res.acc.len - before),
+    }
+  }
+}
+
+/// Flushes any trailing unterminated non-empty item at EOF.
+delim_stream_finish(dec: DelimitedTextDecoder, out: [OwnedLine]) -> DelimStreamOut | TextCodecError {
+  if dec.failed { text_err_budget(ds_cur_pos(dec), dec.layer, 0) } else if dec.buf.len == 0 {
+    DelimStreamOut(dec:, out:, emitted: 0)
+  } else {
+    next_out = out.push(
+      OwnedLine(base_offset: dec.item_start_offset, line: dec.item_no, text: ct_bytes_to_utf8(dec.buf)),
+    );
+    next_dec = dec with { buf = [], item_no = ct_sat_add(dec.item_no, 1) };
+    DelimStreamOut(dec: next_dec, out: next_out, emitted: 1)
+  }
+}
+
+/// Creates a `rawLines()` streaming decoder starting at [base_offset].
+raw_lines_stream_new(base_offset: int, max_line_bytes: int) -> RawLinesStreamDecoder = RawLinesStreamDecoder(
+  inner: delim_stream_with_layer(LS_LF, base_offset, max_line_bytes, "rawLines"),
+);
+
+/// Feeds one UTF-8 [chunk] into [dec], emitting lines terminated by `\n`.
+raw_lines_stream_push_chunk(
+  dec: RawLinesStreamDecoder,
+  chunk: Utf8String,
+  budget_limit: int,
+  out: [OwnedLine],
+) -> RawLinesStreamOut | TextCodecError = match delim_stream_push_chunk(dec.inner, chunk, budget_limit, out) {
+  (e is TextCodecError) -> e,
+  (ok is DelimStreamOut) -> RawLinesStreamOut(
+    dec: RawLinesStreamDecoder(inner: ok.dec),
+    out: ok.out,
+    emitted: ok.emitted,
+  ),
+};
+
+/// Flushes any trailing unterminated non-empty raw line at EOF.
+raw_lines_stream_finish(dec: RawLinesStreamDecoder, out: [OwnedLine]) -> RawLinesStreamOut
+  | TextCodecError = match delim_stream_finish(dec.inner, out) {
+  (e is TextCodecError) -> e,
+  (ok is DelimStreamOut) -> RawLinesStreamOut(
+    dec: RawLinesStreamDecoder(inner: ok.dec),
+    out: ok.out,
+    emitted: ok.emitted,
+  ),
+};

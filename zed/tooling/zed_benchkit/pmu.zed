@@ -1,0 +1,153 @@
+//! Hardware PMU validation, multi-thread aggregation, and live `port(Pmu)` bindings.
+//!
+//! Ports `crates/zed-benchkit/src/pmu.rs` and binds directly to Zed's capability-gated `port(Pmu)` runtime
+//! primitives (`pmu_open`, `pmu_start`, `pmu_stop_read`, `pmu_close`, `heap_alloc_bytes`,
+//! `heap_live_objects`).
+
+import alloc.{byte_delta};
+import measure.{validate_pmu_count_and_time};
+
+/// Linux `ESRCH` (`No such process`) returned when a sibling thread exits before counter open.
+LINUX_ESRCH = 3;
+
+/// Maximum `EINTR` retry count before failing closed.
+MAX_EINTR_RETRIES = 64;
+
+/// ASCII byte constants for `/proc/thread-self/stat` and env-var parsing.
+ASCII_K = {
+  #space -> 32,
+  #tab -> 9,
+  #nl -> 10,
+  #cr -> 13,
+  #zero -> 48,
+  #nine -> 57,
+  #upperA -> 65,
+  #upperZ -> 90,
+  #caseDiff -> 32,
+};
+
+/// Returns `true` iff [errno] matches Linux `ESRCH` (`3`).
+is_exited_thread_error(errno: int) -> bool = errno == LINUX_ESRCH;
+
+/// Validates a sibling thread's raw PMU sample against kernel multiplexing.
+///
+/// A parked sibling worker (`count == 0`, `time_enabled == 0`, `time_running == 0`) is valid and returns `0`;
+/// any multiplexed sample (`time_running != time_enabled`) fails closed (`-1`).
+validate_sibling_pmu_count_and_time(count: int, time_enabled: int, time_running: int) -> int = if time_running
+  == time_enabled
+  && (time_running > 0 || count == 0)
+  && count >= 0 { count } else { -1 };
+
+/// Converts a raw counter read into a validated sample (`>= 0`) or `-1` on I/O or multiplexing error.
+validate_counter_read(ok: bool, count: int, enabled: int, running: int, is_sibling: bool) -> int = if !ok {
+  -1
+} else if is_sibling { validate_sibling_pmu_count_and_time(count, enabled, running) } else {
+  validate_pmu_count_and_time(count, enabled, running)
+};
+
+/// Sums validated retired-instruction counts from the calling thread and every sibling thread.
+///
+/// Fails closed (`-1`) if [self_sample] `< 0`, any sibling sample `< 0`, or the sum is `<= 0`.
+aggregate_thread_pmu_counts(self_sample: int, sibling_samples: [int]) -> int {
+  if self_sample < 0 { -1 } else {
+    res = loop i {
+      initial .total = self_sample;
+      initial .valid = true;
+      while i < sibling_samples.len && valid;
+      s = sibling_samples[i] else #outOfBounds -> -1;
+      valid' = s >= 0;
+      total' = if s >= 0 then total + s else total;
+    };
+    if res.valid && res.total > 0 then res.total else -1
+  }
+}
+
+/// Returns `true` iff ASCII byte [b] is whitespace (`' '`, `'\t'`, `'\n'`, `'\r'`).
+local is_ascii_ws(b: int) -> bool = b == ASCII_K[#space]
+  || b == ASCII_K[#tab]
+  || b == ASCII_K[#nl]
+  || b == ASCII_K[#cr];
+
+/// Parses the positive OS thread ID (`tid`) from the leading token of Linux `/proc/thread-self/stat`.
+///
+/// Returns the positive `tid`, or `0` on empty/non-numeric/non-positive input.
+parse_proc_stat_tid(stat: Utf8String) -> int {
+  n = stat.byte_len;
+  start = loop i {
+    initial .pos = 0;
+    while pos < n && is_ascii_ws(stat.byte_at(pos) else #outOfBounds -> 0);
+    pos' = pos + 1;
+  }.pos;
+  res = loop _k {
+    initial .idx = start;
+    initial .acc = 0;
+    initial .digits = 0;
+    initial .bad = false;
+    while idx < n && !is_ascii_ws(stat.byte_at(idx) else #outOfBounds -> 0) && !bad;
+    b = stat.byte_at(idx) else #outOfBounds -> 0;
+    is_dig = b >= ASCII_K[#zero] && b <= ASCII_K[#nine];
+    bad' = !is_dig;
+    acc' = if is_dig then acc * 10 + (b - ASCII_K[#zero]) else acc;
+    digits' = if is_dig then digits + 1 else digits;
+    idx' = idx + 1;
+  };
+  if !res.bad && res.digits > 0 && res.acc > 0 then res.acc else 0
+}
+
+/// Lowercases an ASCII byte [b].
+local ascii_lower(b: int) -> int = if b >= ASCII_K[#upperA] && b <= ASCII_K[#upperZ] {
+  b + ASCII_K[#caseDiff]
+} else { b };
+
+/// Parses `ZED_BENCH_REQUIRE_PMU` env value: returns `true` for `"1"` or ASCII case-insensitive `"true"`.
+parse_pmu_env_value(val: Utf8String) -> bool {
+  n = val.byte_len;
+  if n == 1 { (val.byte_at(0) else #outOfBounds -> 0) == 49 } else if n == 4 {
+    ascii_lower(val.byte_at(0) else #outOfBounds -> 0) == 116
+      && ascii_lower(val.byte_at(1) else #outOfBounds -> 0) == 114
+      && ascii_lower(val.byte_at(2) else #outOfBounds -> 0) == 117
+      && ascii_lower(val.byte_at(3) else #outOfBounds -> 0) == 101
+  } else { false }
+}
+
+/// Opens a hardware PMU retired-instruction counter session via `port(Pmu)`.
+pmu_session_open() -> int | #pmuUnavailable = pmu_open();
+
+/// Resets and enables an opened PMU handle [h] via `port(Pmu)`.
+pmu_session_start(h: int) -> () | #pmuUnavailable = pmu_start(h);
+
+/// Disables and reads retired instructions from handle [h] via `port(Pmu)`.
+pmu_session_stop_read(h: int) -> int | #pmuUnavailable | #pmuMultiplexed = pmu_stop_read(h);
+
+/// Closes an opened PMU handle [h] via `port(Pmu)`.
+pmu_session_close(h: int) -> () | #pmuUnavailable = pmu_close(h);
+
+/// Tail-recursive linear workload used by [pmu_live_scale_check].
+local pmu_linear_kernel(i: int, lim: int, acc: int) -> int = if i >= lim { acc } else {
+  pmu_linear_kernel(i + 1, lim, acc + i mod 13)
+};
+
+/// Live `port(Pmu)` `1x -> 8x` smoke check measuring [n] vs `8 * n` retired instructions and heap bytes.
+///
+/// Returns `1` on pass (`<= 10.5x`, zero heap delta, zero leak), `-1` on `#pmuUnavailable`, `-2` on
+/// `#pmuMultiplexed` or zero count, and `-3` on scaling/allocation regression.
+pmu_live_scale_check(n: int) -> int {
+  h = pmu_open() else #pmuUnavailable -> -1;
+  if h < 0 { -1 } else {
+    _ = pmu_start(h) else #pmuUnavailable -> ();
+    b0 = heap_alloc_bytes() else #pmuUnavailable -> 0;
+    r1 = pmu_linear_kernel(0, n, 0);
+    b1 = heap_alloc_bytes() else #pmuUnavailable -> 0;
+    w1 = pmu_stop_read(h) else #pmuUnavailable -> -1, #pmuMultiplexed -> -2;
+    _ = pmu_start(h) else #pmuUnavailable -> ();
+    b2 = heap_alloc_bytes() else #pmuUnavailable -> 0;
+    r8 = pmu_linear_kernel(0, n * 8, 0);
+    b3 = heap_alloc_bytes() else #pmuUnavailable -> 0;
+    w8 = pmu_stop_read(h) else #pmuUnavailable -> -1, #pmuMultiplexed -> -2;
+    _ = pmu_close(h) else #pmuUnavailable -> ();
+    if w1 <= 0 || w8 <= 0 { -2 } else if w8 * 2 >= w1 * 21
+      || byte_delta(b0, b1) != 0
+      || byte_delta(b2, b3) != 0
+      || r8 <= r1 { -3 } else { 1 }
+  }
+}

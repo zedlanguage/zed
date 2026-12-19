@@ -1,0 +1,133 @@
+//! Pure-Zed port of `RegionArena` loop-local & `ElseHandle` unwind cleanup plus `StackLocal` / UMP-3A
+//! inter-procedural SROA (Return SROA, Parameter SROA, chained Return->Parameter SROA, and non-escaping
+//! single-frame aggregates).
+//!
+//! - Ports: crates/zed-codegen/tests/ump_region_arena_codegen_soundness.rs
+//! - Ports: crates/zed-rt/tests/ump_region_arena_soundness.rs
+//! - Ports: crates/zed-driver/tests/ump_interproc_sroa_e2e_4way.rs
+//! - Ports: crates/zed-driver/tests/perf_ump3a_loop_record_sroa_pmu.rs
+
+/// Non-escaping triple record returned from private helper to trigger Return SROA (`StackLocal`).
+local make_triple(a: int, b: int) -> { x: int, y: int, z: int } {
+  p0 = a * 3 + b;
+  p1 = b * 5 + a;
+  p2 = if p0 > p1 { p0 - p1 + 7 } else { p1 - p0 + 11 };
+  p3 = p2 * 2 + (a + b);
+  p4 = if p3 > 50 { p3 - 13 } else { p3 + 17 };
+  p5 = p4 + p0 + p1;
+  p6 = if p5 > 90 { p5 - 29 } else { p5 + 31 };
+  p7 = p6 * 3 + p4 - p2;
+  p8 = if p7 > 140 { p7 - 37 } else { p7 + 41 };
+  p9 = p8 + p6 + p3;
+  p10 = if p9 > 200 { p9 - 43 } else { p9 + 47 };
+  p11 = p10 + p7 + p5;
+  {
+    .x = p11;
+    .y = p10;
+    .z = p8;
+  }
+}
+
+/// Non-tiny private consumer taking a record parameter to trigger Parameter SROA (`StackLocal`).
+local consume_triple(r: { x: int, y: int, z: int }, k: int) -> int {
+  a0 = r.x + k;
+  a1 = r.y * 2 + r.z;
+  a2 = if a0 > a1 { a0 - a1 + 3 } else { a1 - a0 + 5 };
+  a3 = a2 + r.x + r.y;
+  a4 = if a3 > 100 { a3 - 19 } else { a3 + 23 };
+  a5 = a4 * 2 + r.z + k;
+  a6 = if a5 > 180 { a5 - 29 } else { a5 + 31 };
+  a7 = a6 + a3 + r.x;
+  a8 = if a7 > 260 { a7 - 37 } else { a7 + 41 };
+  a9 = a8 + a5 + r.y * 2;
+  a10 = if a9 > 340 { a9 - 43 } else { a9 + 47 };
+  a10 + r.z * 3 + k
+}
+
+/// Non-tiny private consumer taking a 3-tuple parameter to trigger Tuple Parameter SROA.
+local consume_tuple3(t: (int, int, int), k: int) -> int {
+  (t0, t1, t2) = t;
+  u0 = t0 + t1 + k;
+  u1 = t1 * 3 + t2;
+  u2 = if u0 > u1 { u0 - u1 + 4 } else { u1 - u0 + 6 };
+  u3 = u2 + t0 * 2 + t2;
+  u4 = if u3 > 80 { u3 - 9 } else { u3 + 13 };
+  u5 = u4 * 2 + t1 + k;
+  u6 = if u5 > 150 { u5 - 17 } else { u5 + 19 };
+  u7 = u6 + u3 + t0;
+  u8 = if u7 > 220 { u7 - 23 } else { u7 + 29 };
+  u9 = u8 + u5 + t2 * 2;
+  u10 = if u9 > 300 { u9 - 31 } else { u9 + 37 };
+  u10 + u1
+}
+
+/// Exercises `RegionArena` ephemeral array+tuple allocation inside a `Theta` loop body (O(1) reset per step).
+region_arena_loop_sum(iters: int) -> int = loop i {
+  initial .acc = 0;
+  while i < iters;
+  arr = [i, i + 1, i + 2];
+  tup = (arr, i + 2);
+  (av, t1) = tup;
+  elem1 = av[1];
+  acc' = acc + elem1 + av.len + t1;
+}.acc test { 0 -> 0, 1 -> 6, 4 -> 36, 16 -> 336 }
+
+/// Exercises `RegionArena` allocation inside an `ElseHandle` with intentional `#outOfBounds` unwind.
+region_arena_else_unwind(trigger_oob: bool) -> int {
+  ephemeral = (1, 2);
+  (e0, e1) = ephemeral;
+  xs: [int] = if trigger_oob then [] else [10, 20];
+  picked = xs[0] else #outOfBounds -> 7;
+  picked + e0 + e1
+} test { true -> 10, false -> 13 }
+
+/// Exercises chained Return -> Parameter SROA (`StackLocal`) inside a loop.
+sroa_chain_loop(n: int) -> int = loop i {
+  initial .acc = 0;
+  while i < n;
+  rec = make_triple(i + 1, i + 2);
+  c1 = consume_triple(rec, i);
+  r_dir = {
+    .x = i + 3;
+    .y = i + 4;
+    .z = i + 5;
+  };
+  c2 = consume_triple(r_dir, i + 1);
+  t = (i + 2, i + 5, i + 7);
+  c3 = consume_tuple3(t, i);
+  acc' = acc + c1 + c2 + c3;
+}.acc;
+
+/// Exercises non-escaping record, tuple, and closure lifecycles within a single stack frame.
+non_escaping_frame_score(seed: int) -> int {
+  rec = {
+    .a = seed;
+    .b = seed + 3;
+  };
+  pair = (rec.a, rec.b);
+  (x, y) = pair;
+  adder = (k: int) -> x + y + k;
+  adder(5)
+} test { 0 -> 8, 10 -> 28 }
+
+/// Tests `RegionArena` loop reset and `ElseHandle` unwind cleanup.
+test_region_arena_loop_and_unwind() -> bool {
+  region_arena_loop_sum(16) == 336
+    && region_arena_else_unwind(true) == 10
+    && region_arena_else_unwind(false) == 13
+}
+
+/// Tests `StackLocal` inter-procedural SROA consistency and non-escaping frame score.
+test_stack_local_sroa_chain() -> bool {
+  r0 = make_triple(4, 9);
+  s_loop = sroa_chain_loop(8);
+  r0.x > 0 && s_loop > 0 && non_escaping_frame_score(10) == 28
+}
+
+/// Entry point returning the deterministic RegionArena + StackLocal checksum for 4-way parity.
+main() -> int {
+  r0 = make_triple(4, 9);
+  arena_sum = region_arena_loop_sum(16) + region_arena_else_unwind(true);
+  sroa_sum = r0.x + r0.y + r0.z + sroa_chain_loop(8);
+  arena_sum + sroa_sum + non_escaping_frame_score(10)
+}

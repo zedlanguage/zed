@@ -12,7 +12,7 @@ import zir.ir_ops.{ElseArm, IdSpan, OptRegionId};
 import zir.rc_borrow.{value_needs_rc};
 import zir.rc_liveness.{ModuleLiveness};
 import zir.rc_model.{ModuleRcPlan, RcPlanError, rc_plan_node, rc_plan_region};
-import zir.rc_outcomes.{module_outcomes_node_untouched_tags};
+import zir.rc_outcomes.{module_outcomes_node_possible_atoms, module_outcomes_node_untouched_tags};
 import zir.rc_outcomes_types.{ModuleOutcomes};
 import zir.rc_verify.base.{VerifyExt, mode_err, mode_is_owned_at, node_region};
 import zir.rc_verify.query.{
@@ -60,8 +60,13 @@ local check_else_restitute_body_call(
       #none -> false,
       #some(call_slot) -> {
         tags = module_outcomes_node_untouched_tags(outcomes, m, call_nid, call_slot);
-        // With a default arm, an untouched tag no explicit arm names would reach the default arm.
-        all_caught = match default_arm { #none -> true, #some(_) -> tags_all_named(tags, arm_slice) };
+        // With a default arm, either every untouched tag is explicitly named or every uncaught
+        // possible failure atom of `call_nid` is in `tags` (and none is unknown).
+        all_caught = match default_arm {
+          #none -> true,
+          #some(_) -> tags_all_named(tags, arm_slice)
+            || default_uncaught_all_in_tags(outcomes, m, call_nid, tags, arm_slice),
+        };
         tags.len > 0
           && all_caught
           && !value_used_after_node_in_region(m, plan, liveness, body, call_nid, v_body)
@@ -78,6 +83,52 @@ local check_else_restitute_body_call(
 ///
 /// ## Returns
 /// `true` when each tag matches some arm atom.
+/// Tests whether `call_nid` has no unknown atoms, has at least one uncaught atom, and every uncaught atom
+/// is in [tags].
+///
+/// ## Params
+/// - [outcomes]: Independent outcome summary.
+/// - [m]: Module.
+/// - [call_nid]: Body result call node.
+/// - [tags]: Untouched tags of the body call.
+/// - [arm_slice]: Explicit arms.
+///
+/// ## Returns
+/// `true` when `default_arm` can soundly restitute the forwarded slot.
+local default_uncaught_all_in_tags(
+  outcomes: ModuleOutcomes,
+  m: ZirModule,
+  call_nid: NodeId,
+  tags: [SymId],
+  arm_slice: [ElseArm],
+) -> bool {
+  (all_atoms, unknown) = module_outcomes_node_possible_atoms(outcomes, m, call_nid);
+  if unknown { false } else {
+    scan = loop i {
+      initial .has_uncaught = false;
+      initial .ok = true;
+      while i < all_atoms.len && ok;
+      a = all_atoms[i] else #outOfBounds -> sym_id(0);
+      caught = loop k {
+        initial hit = false;
+        while !hit && k < arm_slice.len;
+        hit' = match arm_slice[k] { #outOfBounds -> false, arm -> sym_id_eq(arm.atom, a) };
+        hit'
+      };
+      if !caught {
+        has_uncaught' = true;
+        ok' = loop t {
+          initial hit = false;
+          while !hit && t < tags.len;
+          hit' = match tags[t] { #outOfBounds -> false, tag -> sym_id_eq(tag, a) };
+          hit'
+        };
+      };
+    };
+    scan.ok && scan.has_uncaught
+  }
+}
+
 local tags_all_named(tags: [SymId], arm_slice: [ElseArm]) -> bool = loop i {
   initial ok = true;
   while ok && i < tags.len;

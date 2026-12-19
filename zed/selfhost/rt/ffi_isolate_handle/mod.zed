@@ -1,0 +1,47 @@
+//! Mirrors: crates/zed-rt/src/ffi_handle.rs, crates/zed-rt/src/ffi_isolate.rs
+//!
+//! Self-contained pure-Zed selfhost runtime mirror package for `ffi_handle/**` (5 modules) and
+//! `ffi_isolate/**` (13 modules).
+
+import rt.ffi_isolate_handle.handle_consume.{
+  reg_audit_scope_exit,
+  reg_consume_with_finalizer,
+  reg_drop_held_for_holder,
+  reg_hand_back_held,
+  reg_mark_lost,
+};
+import rt.ffi_isolate_handle.handle_error.{handle_id_new};
+import rt.ffi_isolate_handle.handle_registry.{
+  ffi_handle_registry_new,
+  reg_is_live,
+  reg_live_count,
+  reg_register,
+};
+import rt.ffi_isolate_handle.handle_stop.{
+  compute_handle_digest,
+  compute_registry_digest,
+  reg_stop_release_all,
+};
+import rt.ffi_isolate_handle.handle_types.{HandleSpec, finalizer_zero_is_ok_close_failed};
+import rt.ffi_isolate_handle.ipc.{decode_frame_slice, encode_frame, isolate_frame_new};
+import rt.ffi_isolate_handle.isolate_config.{
+  compute_isolate_config_digest,
+  isolate_config_new,
+  isolate_config_validate,
+};
+import rt.ffi_isolate_handle.loss.{loss_tracker_mark_all_lost, loss_tracker_new, loss_tracker_track};
+import rt.ffi_isolate_handle.sandbox.{compile_landlock_plan, compile_sandbox_policy};
+import rt.ffi_isolate_handle.sandbox_wire.{decode_sandbox_policy_bytes, encode_sandbox_policy_bytes};
+import rt.ffi_isolate_handle.seccomp.{compile_seccomp_filter, verify_and_eval_seccomp_bpf};
+import rt.ffi_isolate_handle.server.{run_child_worker_over_stream, serve_worker_stream};
+import rt.ffi_isolate_handle.sys_linux_sandbox.{
+  build_landlock_ruleset_attr,
+  decode_wait_status,
+  extract_dirent64_fds,
+  parse_ascii_fd,
+};
+import rt.ffi_isolate_handle.worker.{worker_prepare_call_frame, worker_shutdown, worker_state_new};
+import rt.ffi_isolate_handle.worker_launch.{classify_call_reply, parse_handshake_reply};
+
+/// Package smoke check verifying that all `ffi_handle` and `ffi_isolate` submodules link cleanly.
+ffi_isolate_handle_package_version() -> int = 1;

@@ -1,0 +1,254 @@
+//! Pure-Zed test port 04: 2D wavefront DP family (Levenshtein, LCS, Needleman-Wunsch), edge dims (`0x0`,
+//! `0xN`, `Mx0`, `1x1`), row-major vs anti-diagonal vs tiled wavefront grid parity, and interior-tile
+//! boundary unswitching.
+//!
+//! - Ports: `crates/zed-driver/tests/r10_o3b_wavefront_2d_family.rs`,
+//!   `crates/zed-rt/tests/r10_w7_tiled_wavefront.rs`, `crates/zed-rt/tests/wavefront_parity.rs`
+
+/// Needleman-Wunsch match score.
+local NW_MATCH = 2;
+
+/// Needleman-Wunsch mismatch penalty.
+local NW_MISMATCH = -1;
+
+/// Needleman-Wunsch linear gap penalty.
+local NW_GAP = -2;
+
+/// Generates a deterministic 4-symbol DNA-like sequence `[0..=3]` of length [len].
+local gen_dna(len: int, seed: int) -> [int] = loop i {
+  initial .s = seed;
+  initial .out: [int] = [];
+  while i < len;
+  s' = (s * 1103515245 + 12345) mod 2147483647;
+  sym = s' / 65536 mod 4;
+  out' = out.push(sym);
+}.out;
+
+/// Rolling-row 2D Levenshtein edit distance.
+local lev_2d(a: [int], b: [int]) -> int {
+  m = a.len;
+  n = b.len;
+  prev0 = for j in 0..=n { j };
+  final_row = loop i {
+    initial .prev = prev0;
+    while i < m;
+    ai = a[i] else #outOfBounds -> -1;
+    prev' = loop j {
+      initial .cur: [int] = [i + 1];
+      while j < n;
+      bj = b[j] else #outOfBounds -> -2;
+      cost = if ai == bj then 0 else 1;
+      sub_c = (prev[j] else #outOfBounds -> 0) + cost;
+      del_c = (prev[j + 1] else #outOfBounds -> 0) + 1;
+      ins_c = (cur[j] else #outOfBounds -> 0) + 1;
+      b1 = if sub_c < del_c then sub_c else del_c;
+      best = if b1 < ins_c then b1 else ins_c;
+      cur' = cur.push(best);
+    }.cur;
+  }.prev;
+  final_row[n] else #outOfBounds -> 0
+}
+
+/// Rolling-row 2D Longest Common Subsequence (LCS) length.
+local lcs_2d(a: [int], b: [int]) -> int {
+  m = a.len;
+  n = b.len;
+  prev0 = for _ in 0..=n { 0 };
+  final_row = loop i {
+    initial .prev = prev0;
+    while i < m;
+    ai = a[i] else #outOfBounds -> -1;
+    prev' = loop j {
+      initial .cur: [int] = [0];
+      while j < n;
+      bj = b[j] else #outOfBounds -> -2;
+      best = if ai == bj { (prev[j] else #outOfBounds -> 0) + 1 } else {
+        up = prev[j + 1] else #outOfBounds -> 0;
+        left = cur[j] else #outOfBounds -> 0;
+        if up > left then up else left
+      };
+      cur' = cur.push(best);
+    }.cur;
+  }.prev;
+  final_row[n] else #outOfBounds -> 0
+}
+
+/// Rolling-row 2D Needleman-Wunsch global alignment score.
+local nw_2d(a: [int], b: [int]) -> int {
+  m = a.len;
+  n = b.len;
+  prev0 = for j in 0..=n { j * NW_GAP };
+  final_row = loop i {
+    initial .prev = prev0;
+    while i < m;
+    ai = a[i] else #outOfBounds -> -1;
+    prev' = loop j {
+      initial .cur: [int] = [(i + 1) * NW_GAP];
+      while j < n;
+      bj = b[j] else #outOfBounds -> -2;
+      sub_s = (prev[j] else #outOfBounds -> 0) + (if ai == bj then NW_MATCH else NW_MISMATCH);
+      up_s = (prev[j + 1] else #outOfBounds -> 0) + NW_GAP;
+      left_s = (cur[j] else #outOfBounds -> 0) + NW_GAP;
+      b1 = if sub_s > up_s then sub_s else up_s;
+      best = if b1 > left_s then b1 else left_s;
+      cur' = cur.push(best);
+    }.cur;
+  }.prev;
+  final_row[n] else #outOfBounds -> 0
+}
+
+/// Full-grid 2D Levenshtein cell update at `(r, c)`.
+local lev_cell(g: [int], cols: int, a: [int], b: [int], r: int, c: int) -> int {
+  if r == 0 { c } else if c == 0 { r } else {
+    ai = a[r - 1] else #outOfBounds -> -1;
+    bj = b[c - 1] else #outOfBounds -> -2;
+    cost = if ai == bj then 0 else 1;
+    sub_c = (g[(r - 1) * cols + c - 1] else #outOfBounds -> 0) + cost;
+    del_c = (g[(r - 1) * cols + c] else #outOfBounds -> 0) + 1;
+    ins_c = (g[r * cols + c - 1] else #outOfBounds -> 0) + 1;
+    b1 = if sub_c < del_c then sub_c else del_c;
+    if b1 < ins_c then b1 else ins_c
+  }
+}
+
+/// Row-major sequential 2D Levenshtein full grid.
+local lev_grid_row_major(a: [int], b: [int]) -> [int] {
+  rows = a.len + 1;
+  cols = b.len + 1;
+  init = for _ in 0..<rows * cols { 0 };
+  loop r {
+    initial .g = init;
+    while r < rows;
+    g' = loop c {
+      initial .cur = g;
+      while c < cols;
+      val = lev_cell(cur, cols, a, b, r, c);
+      cur' = cur.set(r * cols + c, val) else #outOfBounds -> [];
+    }.cur;
+  }.g
+}
+
+/// Anti-diagonal (`d = r + c`) 2D wavefront sweep computing the full Levenshtein grid.
+local lev_grid_antidiag(a: [int], b: [int]) -> [int] {
+  rows = a.len + 1;
+  cols = b.len + 1;
+  init = for _ in 0..<rows * cols { 0 };
+  max_d = rows + cols - 1;
+  loop d {
+    initial .g = init;
+    while d < max_d;
+    r_lo = if d >= cols then d - cols + 1 else 0;
+    r_hi = if d < rows then d else rows - 1;
+    g' = loop k {
+      initial .cur = g;
+      while r_lo + k <= r_hi;
+      r = r_lo + k;
+      c = d - r;
+      val = lev_cell(cur, cols, a, b, r, c);
+      cur' = cur.set(r * cols + c, val) else #outOfBounds -> [];
+    }.cur;
+  }.g
+}
+
+/// Tiled anti-diagonal (`td = tr + tc`) 2D wavefront sweep with tile size `(tile_r, tile_c)`.
+local lev_grid_tiled_wavefront(a: [int], b: [int], tile_r: int[1..], tile_c: int[1..]) -> [int] {
+  rows = a.len + 1;
+  cols = b.len + 1;
+  n_tr = (rows + tile_r - 1) / tile_r;
+  n_tc = (cols + tile_c - 1) / tile_c;
+  init = for _ in 0..<rows * cols { 0 };
+  loop td {
+    initial .g = init;
+    while td < n_tr + n_tc - 1;
+    tr_lo = if td >= n_tc then td - n_tc + 1 else 0;
+    tr_hi = if td < n_tr then td else n_tr - 1;
+    g' = loop tk {
+      initial .cur = g;
+      while tr_lo + tk <= tr_hi;
+      tr = tr_lo + tk;
+      tc = td - tr;
+      r0 = tr * tile_r;
+      c0 = tc * tile_c;
+      r1 = if r0 + tile_r < rows then r0 + tile_r else rows;
+      c1 = if c0 + tile_c < cols then c0 + tile_c else cols;
+      cur' = loop dr {
+        initial .tg = cur;
+        while r0 + dr < r1;
+        r = r0 + dr;
+        tg' = loop dc {
+          initial .rg = tg;
+          while c0 + dc < c1;
+          c = c0 + dc;
+          val = lev_cell(rg, cols, a, b, r, c);
+          rg' = rg.set(r * cols + c, val) else #outOfBounds -> [];
+        }.rg;
+      }.tg;
+    }.cur;
+  }.g
+}
+
+/// Classifies a tile origin `(r0, c0)` as `#border` (`r0 == 0 || c0 == 0`) or `#interior`.
+classify_tile_region(r0: int, c0: int) -> #border | #interior = if r0 == 0
+  || c0 == 0 then #border else #interior test {
+  (0, 0) -> #border,
+  (0, 8) -> #border,
+  (8, 0) -> #border,
+  (8, 8) -> #interior,
+}
+
+/// Verifies edge dimensions (`0x0`, `0xN`, `Mx0`, `1x1`) and known-answer Levenshtein/LCS/NW values.
+wavefront_2d_edge_dims_and_kat_ok() -> bool {
+  a = [107, 105, 116, 116, 101, 110];
+  b = [115, 105, 116, 116, 105, 110, 103];
+  e00 = lev_2d([], []) == 0;
+  e0n = lev_2d([], [1, 2, 3, 4, 5]) == 5;
+  em0 = lev_2d([1, 2, 3, 4, 5, 6], []) == 6;
+  e11 = lev_2d([1], [1]) == 0 && lev_2d([1], [2]) == 1;
+  kat_lev = lev_2d(a, b) == 3;
+  kat_lcs = lcs_2d([1, 2, 3, 4, 1], [3, 4, 1, 2, 1, 3]) == 3 && lcs_2d([], a) == 0;
+  kat_nw = nw_2d([1, 2, 3], [1, 2, 3]) == 6 && nw_2d([], [1, 2]) == -4;
+  e00 && e0n && em0 && e11 && kat_lev && kat_lcs && kat_nw
+} test { wavefront_2d_edge_dims_and_kat_ok() -> true }
+
+/// Verifies bit-identical 2D grid parity across row-major, anti-diagonal, and multiple tile shapes.
+wavefront_2d_tiled_vs_row_major_parity_ok() -> bool {
+  a = gen_dna(17, 42);
+  b = gen_dna(13, 99);
+  g_row = lev_grid_row_major(a, b);
+  g_diag = lev_grid_antidiag(a, b);
+  g_t23 = lev_grid_tiled_wavefront(a, b, 2, 3);
+  g_t55 = lev_grid_tiled_wavefront(a, b, 5, 5);
+  g_t88 = lev_grid_tiled_wavefront(a, b, 8, 8);
+  last_idx = (a.len + 1) * (b.len + 1) - 1;
+  g_row == g_diag
+    && g_row == g_t23
+    && g_row == g_t55
+    && g_row == g_t88
+    && (g_row[last_idx] else #outOfBounds -> -1) == lev_2d(a, b)
+} test { wavefront_2d_tiled_vs_row_major_parity_ok() -> true }
+
+/// Verifies larger multi-tile `24x20` Levenshtein, LCS, and Needleman-Wunsch consistency.
+wavefront_2d_multitile_family_ok() -> bool {
+  a = gen_dna(24, 12345);
+  b = gen_dna(20, 67890);
+  g_row = lev_grid_row_major(a, b);
+  g_t8 = lev_grid_tiled_wavefront(a, b, 8, 8);
+  last_idx = (a.len + 1) * (b.len + 1) - 1;
+  d_lev = lev_2d(a, b);
+  d_lcs = lcs_2d(a, b);
+  d_nw = nw_2d(a, b);
+  g_row == g_t8
+    && (g_row[last_idx] else #outOfBounds -> -1) == d_lev
+    && d_lev >= 4
+    && d_lcs >= 0
+    && d_lcs <= 20
+    && d_nw <= 40
+} test { wavefront_2d_multitile_family_ok() -> true }
+
+/// Entry point returning the number of passing 2D wavefront DP test groups (expected `4`).
+main() -> int = [
+  classify_tile_region(8, 8) == #interior,
+  wavefront_2d_edge_dims_and_kat_ok(),
+  wavefront_2d_tiled_vs_row_major_parity_ok(),
+  wavefront_2d_multitile_family_ok(),
+].where(b -> b).len;

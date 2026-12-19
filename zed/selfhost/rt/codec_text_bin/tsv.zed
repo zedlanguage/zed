@@ -1,0 +1,493 @@
+//! Mirrors: crates/zed-rt/src/codec_text/tsv.rs
+
+import rt.codec_text_bin.csv.{
+  CsvConfig,
+  CsvRow,
+  CsvStreamDecoder,
+  CsvStreamOut,
+  csv_stream_finish,
+  csv_stream_new,
+  csv_stream_push_chunk,
+};
+import rt.codec_text_bin.swar.{swar_ascii_span_excluding3, swar_ascii_span_excluding4};
+import rt.codec_text_bin.text_core.{
+  NewlineMode,
+  PosTracker,
+  TextCodecError,
+  TextPosition,
+  ct_bytes_slice_to_utf8,
+  ct_bytes_to_utf8,
+  ct_check_budget,
+  ct_decode_utf8_scalar_at,
+  ct_extend_slice,
+  ct_push_scalar_utf8,
+  ct_sat_add,
+  ct_utf8_to_bytes,
+  pos_tracker_advance_ascii_plain,
+  pos_tracker_advance_char,
+  pos_tracker_current,
+  pos_tracker_new,
+  text_err_budget,
+  text_err_invalid_config,
+  text_err_invalid_escape,
+  text_err_malformed_csv,
+  text_pos_start,
+};
+
+/// TSV dialect mode controlling quoting and backslash escaping.
+type TsvMode = #ianaStrict | #ianaEscaped | #quotedRfc4180;
+
+/// Static configuration for TSV encoding and bounded streaming decoding.
+struct TsvConfig { mode: TsvMode, newline: NewlineMode, max_record_bytes: int, max_fields: int }
+
+/// Internal state for linear (non-quoted) TSV streaming decoder.
+type TsvLinearState = #tsvRecordStart | #tsvInField | #tsvInEscape(TextPosition);
+
+/// Chunk-invariant, bounded-memory streaming TSV decoder supporting all [TsvMode] dialects.
+struct TsvStreamDecoder {
+  cfg: TsvConfig,
+  pos: PosTracker,
+  quoted: CsvStreamDecoder | #none,
+  state: TsvLinearState,
+  swallow_lf: bool,
+  row_start: TextPosition,
+  cur_field: [int],
+  cur_fields: [Utf8String],
+  record_bytes: int,
+  live_budget: int,
+  at_stream_start: bool,
+  failed: bool,
+}
+
+/// Output of feeding or finishing [TsvStreamDecoder].
+struct TsvStreamOut { dec: TsvStreamDecoder, out: [CsvRow], emitted: int }
+
+/// TSV byte and budget constants.
+local TSV_C = {
+  #ov -> 24,
+  #tab -> 9,
+  #lf -> 10,
+  #cr -> 13,
+  #q -> 34,
+  #bs -> 92,
+  #n -> 110,
+  #r -> 114,
+  #t -> 116,
+};
+
+/// Default-sized [TsvConfig] for [mode].
+tsv_config_with_mode(mode: TsvMode) -> TsvConfig = TsvConfig(
+  mode:,
+  newline: #lf,
+  max_record_bytes: 16777216,
+  max_fields: 65536,
+);
+
+/// IANA-strict TSV configuration (LF, 16 MiB / 65,536 fields).
+tsv_config_iana_strict() -> TsvConfig = tsv_config_with_mode(#ianaStrict);
+
+/// Bijective backslash-escaped TSV configuration.
+tsv_config_iana_escaped() -> TsvConfig = tsv_config_with_mode(#ianaEscaped);
+
+/// RFC-4180 quoted TSV configuration (`\t` separator, `"` quote, LF).
+tsv_config_quoted_rfc4180() -> TsvConfig = tsv_config_with_mode(#quotedRfc4180);
+
+/// Validates [cfg] ensuring record byte and field limits are positive.
+tsv_config_validate(cfg: TsvConfig) -> #ok | TextCodecError = if cfg.max_record_bytes <= 0
+  || cfg.max_fields <= 0 { text_err_invalid_config("tsv", "TSV limits must be positive") } else { #ok };
+
+/// Builds the corresponding RFC-4180 [CsvConfig] for quoted TSV mode.
+tsv_quoted_csv_cfg(cfg: TsvConfig) -> CsvConfig = CsvConfig(
+  separator: TSV_C[#tab],
+  quote: TSV_C[#q],
+  newline: cfg.newline,
+  max_record_bytes: cfg.max_record_bytes,
+  max_fields: cfg.max_fields,
+);
+
+/// Remaps a `"csv"` layer [TextCodecError] to `"tsv"`.
+tsv_remap_csv_err(err: TextCodecError) -> TextCodecError = match err {
+  #malformedCsv(e) -> text_err_malformed_csv(e.pos, "tsv", e.why),
+  #budgetExceeded(e) -> text_err_budget(e.pos, "tsv", e.requested),
+  other -> other,
+};
+
+/// Creates a validated streaming TSV decoder starting at [base_offset].
+tsv_stream_new(cfg: TsvConfig, base_offset: int) -> TsvStreamDecoder
+  | TextCodecError = match tsv_config_validate(cfg) {
+  (e is TextCodecError) -> e,
+  #ok -> {
+    q_res: CsvStreamDecoder | #none | TextCodecError = if cfg.mode is #quotedRfc4180 {
+      match csv_stream_new(tsv_quoted_csv_cfg(cfg), base_offset) {
+        (e is TextCodecError) -> tsv_remap_csv_err(e),
+        (d is CsvStreamDecoder) -> d,
+      }
+    } else { #none };
+    match q_res {
+      (e is TextCodecError) -> e,
+      q -> TsvStreamDecoder(
+        cfg:,
+        pos: pos_tracker_new(base_offset),
+        quoted: q,
+        state: #tsvRecordStart,
+        swallow_lf: false,
+        row_start: text_pos_start(base_offset),
+        cur_field: [],
+        cur_fields: [],
+        record_bytes: 0,
+        live_budget: 0,
+        at_stream_start: true,
+        failed: false,
+      ),
+    }
+  },
+};
+
+/// Charges cumulative decoded bytes against [budget_limit].
+local tsv_charge_budget(
+  dec: TsvStreamDecoder,
+  budget_limit: int,
+  bytes: int,
+  pos: TextPosition,
+) -> TsvStreamDecoder | TextCodecError {
+  next = ct_sat_add(dec.live_budget, bytes);
+  match ct_check_budget(budget_limit, next, pos, "tsv") {
+    (e is TextCodecError) -> e,
+    #ok -> dec with { live_budget = next },
+  }
+}
+
+/// Appends one decoded scalar [cp] of width [w] to `dec.cur_field`.
+local tsv_push_ch(
+  dec: TsvStreamDecoder,
+  cp: int,
+  w: int,
+  pos: TextPosition,
+  budget_limit: int,
+) -> TsvStreamDecoder | TextCodecError {
+  next_rec = ct_sat_add(dec.record_bytes, w);
+  if next_rec > dec.cfg.max_record_bytes { text_err_budget(pos, "tsv", next_rec) } else {
+    match tsv_charge_budget(dec, budget_limit, w, pos) {
+      (e is TextCodecError) -> e,
+      (d1 is TsvStreamDecoder) -> d1 with {
+        record_bytes = next_rec,
+        cur_field = ct_push_scalar_utf8(d1.cur_field, cp),
+      },
+    }
+  }
+}
+
+/// Pushes a completed field string into `dec.cur_fields`.
+local tsv_push_owned_field(
+  dec: TsvStreamDecoder,
+  field: Utf8String,
+  pos: TextPosition,
+  budget_limit: int,
+) -> TsvStreamDecoder | TextCodecError = if dec.cur_fields.len >= dec.cfg.max_fields {
+  text_err_budget(pos, "tsv", ct_sat_add(dec.cur_fields.len, 1))
+} else {
+  match tsv_charge_budget(dec, budget_limit, TSV_C[#ov], pos) {
+    (e is TextCodecError) -> e,
+    (d1 is TsvStreamDecoder) -> d1 with { cur_fields = d1.cur_fields.push(field) },
+  }
+};
+
+/// Finalizes `dec.cur_field` into `dec.cur_fields`.
+local tsv_finish_field(dec: TsvStreamDecoder, pos: TextPosition, budget_limit: int) -> TsvStreamDecoder
+  | TextCodecError {
+  f = ct_bytes_to_utf8(dec.cur_field);
+  tsv_push_owned_field(dec with { cur_field = [] }, f, pos, budget_limit)
+}
+
+/// Emits active TSV row into [out] and resets [dec] to `#tsvRecordStart`.
+local tsv_emit_row(dec: TsvStreamDecoder, out: [CsvRow]) -> (TsvStreamDecoder, [CsvRow]) {
+  next_out = out.push(
+    CsvRow(base_offset: dec.row_start.byte_offset, line: dec.row_start.line, fields: dec.cur_fields),
+  );
+  next_dec = dec with { cur_fields = [], record_bytes = 0, state = #tsvRecordStart };
+  (next_dec, next_out)
+}
+
+/// Steps one scalar [cp] of width [w] in linear (strict or escaped) TSV mode.
+local tsv_step_linear(dec: TsvStreamDecoder, cp: int, w: int, budget_limit: int, out: [CsvRow]) -> (
+  TsvStreamDecoder,
+  [CsvRow],
+)
+  | TextCodecError {
+  ch_pos = pos_tracker_current(dec.pos);
+  is_rs = match dec.state { #tsvRecordStart -> true, _ -> false };
+  if is_rs && dec.swallow_lf && cp == TSV_C[#lf] {
+    (dec with { swallow_lf = false, pos = pos_tracker_advance_char(dec.pos, TSV_C[#lf], 1) }, out)
+  } else {
+    d0 = if is_rs && dec.swallow_lf then dec with { swallow_lf = false } else dec;
+    step_res = match d0.state {
+      #tsvInEscape(ep) -> {
+        decoded = if cp == TSV_C[#t] { TSV_C[#tab] } else if cp == TSV_C[#n] { TSV_C[#lf] } else if cp
+          == TSV_C[#r] { TSV_C[#cr] } else if cp == TSV_C[#bs] { TSV_C[#bs] } else { -1 };
+        if decoded < 0 { text_err_invalid_escape(ep, "tsv", "unknown TSV escape") } else {
+          match tsv_push_ch(d0, decoded, 1, ch_pos, budget_limit) {
+            (e is TextCodecError) -> e,
+            (d1 is TsvStreamDecoder) -> (d1 with { state = #tsvInField }, out),
+          }
+        }
+      },
+      _ -> {
+        d1 = if is_rs then d0 with { row_start = ch_pos } else d0;
+        if d1.cfg.mode is #ianaEscaped && cp == TSV_C[#bs] {
+          (d1 with { state = #tsvInEscape(ch_pos) }, out)
+        } else if cp == TSV_C[#tab] {
+          match tsv_finish_field(d1, ch_pos, budget_limit) {
+            (e is TextCodecError) -> e,
+            (d2 is TsvStreamDecoder) -> (d2 with { state = #tsvInField }, out),
+          }
+        } else if cp == TSV_C[#cr] || cp == TSV_C[#lf] {
+          match tsv_finish_field(d1, ch_pos, budget_limit) {
+            (e is TextCodecError) -> e,
+            (d2 is TsvStreamDecoder) -> {
+              (d3, o3) = tsv_emit_row(d2, out);
+              (d3 with { swallow_lf = cp == TSV_C[#cr] }, o3)
+            },
+          }
+        } else {
+          match tsv_push_ch(d1, cp, w, ch_pos, budget_limit) {
+            (e is TextCodecError) -> e,
+            (d2 is TsvStreamDecoder) -> (d2 with { state = #tsvInField }, out),
+          }
+        }
+      },
+    };
+    match step_res {
+      (e is TextCodecError) -> e,
+      (d1, o1) -> (d1 with { pos = pos_tracker_advance_char(d1.pos, cp, w) }, o1),
+    }
+  }
+}
+
+/// Strips optional leading UTF-8 BOM (`0xEF 0xBB 0xBF`) at stream start, advancing offset by 3.
+local tsv_strip_bom(dec: TsvStreamDecoder, src: [int]) -> (TsvStreamDecoder, int) {
+  if dec.at_stream_start && src.len > 0 {
+    d0 = dec with { at_stream_start = false };
+    has_bom = src.len >= 3
+      && (src[0] else #outOfBounds -> 0) == 239
+      && (src[1] else #outOfBounds -> 0) == 187
+      && (src[2] else #outOfBounds -> 0) == 191;
+    if has_bom {
+      next_off = ct_sat_add(pos_tracker_current(d0.pos).byte_offset, 3);
+      next_q: CsvStreamDecoder | #none = match d0.quoted {
+        (_q is CsvStreamDecoder) -> match csv_stream_new(tsv_quoted_csv_cfg(d0.cfg), next_off) {
+          (nd is CsvStreamDecoder) -> nd,
+          (_e is TextCodecError) -> d0.quoted,
+        },
+        #none -> #none,
+      };
+      (d0 with { pos = pos_tracker_new(next_off), row_start = text_pos_start(next_off), quoted = next_q }, 3)
+    } else { (d0, 0) }
+  } else { (dec, 0) }
+}
+
+/// Consumes `\r`, `\r\n`, or `\n` at `src[end_pos]` in linear TSV fast-path.
+local tsv_consume_nl(c5: TsvStreamDecoder, src: [int], end_pos: int, delim: int) -> (
+  TsvStreamDecoder,
+  int,
+) = if delim == TSV_C[#cr] {
+  c6 = c5 with { pos = pos_tracker_advance_char(c5.pos, TSV_C[#cr], 1) };
+  if end_pos + 1 < src.len && (src[end_pos + 1] else #outOfBounds -> 0) == TSV_C[#lf] {
+    (c6 with { pos = pos_tracker_advance_char(c6.pos, TSV_C[#lf], 1) }, end_pos + 2)
+  } else { (c6 with { swallow_lf = true }, end_pos + 1) }
+} else { (c5 with { pos = pos_tracker_advance_char(c5.pos, TSV_C[#lf], 1) }, end_pos + 1) };
+
+/// Handles a non-empty SWAR ASCII [span] starting at `src[pos]` in linear TSV mode.
+local tsv_apply_fast_span(
+  c0: TsvStreamDecoder,
+  is_rs: bool,
+  src: [int],
+  pos: int,
+  span: int,
+  budget_limit: int,
+  acc: [CsvRow],
+) -> (TsvStreamDecoder, [CsvRow], int) | TextCodecError {
+  next_rec = ct_sat_add(c0.record_bytes, span);
+  if next_rec > c0.cfg.max_record_bytes {
+    allow = if c0.cfg.max_record_bytes > c0.record_bytes then c0.cfg.max_record_bytes
+      - c0.record_bytes else 0;
+    ep = pos_tracker_current(pos_tracker_advance_ascii_plain(c0.pos, allow));
+    text_err_budget(ep, "tsv", c0.cfg.max_record_bytes + 1)
+  } else {
+    c1 = if is_rs then c0 with { row_start = pos_tracker_current(c0.pos), state = #tsvInField } else c0;
+    match tsv_charge_budget(c1, budget_limit, span, pos_tracker_current(c1.pos)) {
+      (e is TextCodecError) -> e,
+      (c2 is TsvStreamDecoder) -> {
+        c3 = c2 with { record_bytes = next_rec, pos = pos_tracker_advance_ascii_plain(c2.pos, span) };
+        if c3.cur_field.len == 0 && pos + span < src.len {
+          delim = src[pos + span] else #outOfBounds -> 0;
+          if delim == TSV_C[#tab] {
+            match tsv_push_owned_field(
+              c3,
+              ct_bytes_slice_to_utf8(src, pos, pos + span),
+              pos_tracker_current(c3.pos),
+              budget_limit,
+            ) {
+              (e is TextCodecError) -> e,
+              (c4 is TsvStreamDecoder) -> (
+                c4 with { pos = pos_tracker_advance_ascii_plain(c4.pos, 1) },
+                acc,
+                pos + span + 1,
+              ),
+            }
+          } else if delim == TSV_C[#cr] || delim == TSV_C[#lf] {
+            match tsv_push_owned_field(
+              c3,
+              ct_bytes_slice_to_utf8(src, pos, pos + span),
+              pos_tracker_current(c3.pos),
+              budget_limit,
+            ) {
+              (e is TextCodecError) -> e,
+              (c4 is TsvStreamDecoder) -> {
+                (c5, o5) = tsv_emit_row(c4, acc);
+                (c6, np) = tsv_consume_nl(c5, src, pos + span, delim);
+                (c6, o5, np)
+              },
+            }
+          } else {
+            (c3 with { cur_field = ct_extend_slice(c3.cur_field, src, pos, pos + span) }, acc, pos + span)
+          }
+        } else {
+          (c3 with { cur_field = ct_extend_slice(c3.cur_field, src, pos, pos + span) }, acc, pos + span)
+        }
+      },
+    }
+  }
+}
+
+/// Feeds one UTF-8 [chunk] into [TsvStreamDecoder] in linear (strict/escaped) mode with SWAR fast-path.
+local tsv_push_linear_fast(
+  dec: TsvStreamDecoder,
+  src: [int],
+  start_pos: int,
+  budget_limit: int,
+  out: [CsvRow],
+) -> (TsvStreamDecoder, [CsvRow]) | TextCodecError {
+  escaped = dec.cfg.mode is #ianaEscaped;
+  res = loop {
+    initial pos = start_pos;
+    initial .cur = dec;
+    initial .acc = out;
+    initial .err: TextCodecError | #none = #none;
+    while pos < src.len && err is #none;
+    in_esc = match cur.state { #tsvInEscape(_) -> true, _ -> false };
+    is_rs = match cur.state { #tsvRecordStart -> true, _ -> false };
+    if !in_esc && is_rs && cur.swallow_lf && (src[pos] else #outOfBounds -> 0) == TSV_C[#lf] {
+      cur' = cur with { swallow_lf = false, pos = pos_tracker_advance_char(cur.pos, TSV_C[#lf], 1) };
+      pos' = pos + 1;
+    } else {
+      c0 = if !in_esc && is_rs && cur.swallow_lf then cur with { swallow_lf = false } else cur;
+      span = if in_esc { 0 } else if escaped {
+        swar_ascii_span_excluding4(src, pos, TSV_C[#tab], TSV_C[#cr], TSV_C[#lf], TSV_C[#bs])
+      } else { swar_ascii_span_excluding3(src, pos, TSV_C[#tab], TSV_C[#cr], TSV_C[#lf]) };
+      if span > 0 {
+        match tsv_apply_fast_span(c0, is_rs, src, pos, span, budget_limit, acc) {
+          (e is TextCodecError) -> {
+            err' = e;
+          },
+          (nd, no, np) -> {
+            cur' = nd;
+            acc' = no;
+            pos' = np;
+          },
+        };
+      } else {
+        d = ct_decode_utf8_scalar_at(src, pos);
+        if d.width == 0 {
+          pos' = src.len;
+        } else {
+          match tsv_step_linear(c0, d.cp, d.width, budget_limit, acc) {
+            (e is TextCodecError) -> {
+              err' = e;
+            },
+            (nd, no) -> {
+              cur' = nd;
+              acc' = no;
+              pos' = pos + d.width;
+            },
+          };
+        };
+      };
+    };
+  };
+  match res.err { (e is TextCodecError) -> e, #none -> (res.cur, res.acc) }
+}
+
+/// Feeds one UTF-8 [chunk] into [TsvStreamDecoder], emitting complete [CsvRow] records.
+tsv_stream_push_chunk(
+  dec: TsvStreamDecoder,
+  chunk: Utf8String,
+  budget_limit: int,
+  out: [CsvRow],
+) -> TsvStreamOut | TextCodecError {
+  if dec.failed {
+    text_err_malformed_csv(pos_tracker_current(dec.pos), "tsv", "TSV decoder latched error")
+  } else {
+    src = ct_utf8_to_bytes(chunk);
+    (d0, start_pos) = tsv_strip_bom(dec, src);
+    before = out.len;
+    match d0.quoted {
+      (q is CsvStreamDecoder) -> {
+        sub = if start_pos == 0 then chunk else ct_bytes_slice_to_utf8(src, start_pos, src.len);
+        match csv_stream_push_chunk(q, sub, budget_limit, out) {
+          (e is TextCodecError) -> tsv_remap_csv_err(e),
+          (ok is CsvStreamOut) -> TsvStreamOut(
+            dec: d0 with { quoted = ok.dec },
+            out: ok.out,
+            emitted: ok.out.len - before,
+          ),
+        }
+      },
+      #none -> match tsv_push_linear_fast(d0, src, start_pos, budget_limit, out) {
+        (e is TextCodecError) -> e,
+        (nd, no) -> TsvStreamOut(dec: nd, out: no, emitted: no.len - before),
+      },
+    }
+  }
+}
+
+/// Finalizes [TsvStreamDecoder], rejecting dangling backslash escapes or unterminated quotes.
+tsv_stream_finish(dec: TsvStreamDecoder, out: [CsvRow]) -> TsvStreamOut | TextCodecError {
+  if dec.failed {
+    text_err_malformed_csv(pos_tracker_current(dec.pos), "tsv", "TSV decoder latched error")
+  } else {
+    match dec.quoted {
+      (q is CsvStreamDecoder) -> match csv_stream_finish(q, out) {
+        (e is TextCodecError) -> tsv_remap_csv_err(e),
+        (ok is CsvStreamOut) -> TsvStreamOut(
+          dec: dec with { quoted = ok.dec },
+          out: ok.out,
+          emitted: ok.emitted,
+        ),
+      },
+      #none -> match dec.state {
+        #tsvRecordStart -> TsvStreamOut(dec:, out:, emitted: 0),
+        #tsvInField -> match tsv_finish_field(dec, pos_tracker_current(dec.pos), -1) {
+          (e is TextCodecError) -> e,
+          (d1 is TsvStreamDecoder) -> {
+            (d2, o2) = tsv_emit_row(d1, out);
+            TsvStreamOut(dec: d2, out: o2, emitted: 1)
+          },
+        },
+        #tsvInEscape(ep) -> text_err_invalid_escape(ep, "tsv", "unterminated backslash escape at TSV EOF"),
+      },
+    }
+  }
+}
+
+/// Decodes whole-buffer TSV text via [TsvStreamDecoder].
+decode_tsv(input: Utf8String, cfg: TsvConfig, base_offset: int, budget_limit: int) -> [CsvRow]
+  | TextCodecError = match tsv_stream_new(cfg, base_offset) {
+  (e is TextCodecError) -> e,
+  (d0 is TsvStreamDecoder) -> match tsv_stream_push_chunk(d0, input, budget_limit, []) {
+    (e is TextCodecError) -> e,
+    (o1 is TsvStreamOut) -> match tsv_stream_finish(o1.dec, o1.out) {
+      (e is TextCodecError) -> e,
+      (o2 is TsvStreamOut) -> o2.out,
+    },
+  },
+};

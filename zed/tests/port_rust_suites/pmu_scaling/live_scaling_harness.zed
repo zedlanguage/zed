@@ -1,0 +1,226 @@
+//! Live `port(Pmu)` `1x -> 8x` hardware-PMU scaling harness for core compiler & runtime contracts (`O(1)`,
+//! `O(log n)`, `O(n)`, `O(n log n)`, `ExpectZero`, and `MustAllocate`).
+//!
+//! - Ports: crates/zed-benchkit/src/tests.rs
+//! - Ports: crates/zed-driver/tests/r10_pure_zed_pmu_bench_scaling.rs
+//! - Ports: crates/zed-driver/tests/r8_pmu_port_scaling.rs
+//!
+//! All input slices are prebuilt outside the measured PMU windows so zero setup or teardown noise leaks into
+//! the `1x -> 8x` retired-instruction or heap-byte ratios.
+
+import verdict_engine.{ScalingSample, byte_delta, eval_scaling, is_pass};
+import workloads.{
+  build_sorted_slice,
+  work_linear_alloc_push,
+  work_linear_zero_lcg,
+  work_linear_zero_scan,
+  work_nlogn_alloc_scan,
+  work_nlogn_zero_bit_scan,
+  work_o1_array_probe,
+  work_o1_const_hash,
+  work_ologn_bsearch,
+  work_ologn_pow_mod,
+};
+
+/// Named scalar scale factors and exit codes (zero-allocation across Pre-PE and Post-PE).
+ZERO = 0;
+
+N_SLICE_1 = 2048;
+
+N_SLICE_8 = 16384;
+
+N_LIN_1 = 256;
+
+N_LIN_8 = 2048;
+
+N_ALLOC_1 = 4096;
+
+N_ALLOC_8 = 32768;
+
+N_LOGN_1 = 2048;
+
+N_LOGN_8 = 16384;
+
+N_POW_1 = 1024;
+
+N_POW_8 = 8192;
+
+ERR_NO_PMU = -1;
+
+ERR_REGRESS = -2;
+
+PASS_COUNT = 9;
+
+/// Measures `O(1)` contracts (`<= 1.5x`, `ExpectZero`).
+local measure_o1(h: int, xs1: [int], xs8: [int]) -> bool {
+  _ = pmu_start(h) else #pmuUnavailable -> ();
+  b0 = heap_alloc_bytes() else #pmuUnavailable -> ZERO;
+  r0 = work_o1_const_hash(N_LIN_1);
+  b1 = heap_alloc_bytes() else #pmuUnavailable -> ZERO;
+  w0 = pmu_stop_read(h) else #pmuUnavailable -> ZERO, #pmuMultiplexed -> ZERO;
+  _ = pmu_start(h) else #pmuUnavailable -> ();
+  b2 = heap_alloc_bytes() else #pmuUnavailable -> ZERO;
+  r1 = work_o1_const_hash(N_LIN_8);
+  b3 = heap_alloc_bytes() else #pmuUnavailable -> ZERO;
+  w1 = pmu_stop_read(h) else #pmuUnavailable -> ZERO, #pmuMultiplexed -> ZERO;
+  v_hash = eval_scaling(
+    ScalingSample(ws: w0, wl: w1, bs: byte_delta(b0, b1), bl: byte_delta(b2, b3)),
+    #o1,
+    #expectZero,
+  );
+  _ = pmu_start(h) else #pmuUnavailable -> ();
+  b4 = heap_alloc_bytes() else #pmuUnavailable -> ZERO;
+  r2 = work_o1_array_probe(xs1, N_SLICE_1);
+  b5 = heap_alloc_bytes() else #pmuUnavailable -> ZERO;
+  w2 = pmu_stop_read(h) else #pmuUnavailable -> ZERO, #pmuMultiplexed -> ZERO;
+  _ = pmu_start(h) else #pmuUnavailable -> ();
+  b6 = heap_alloc_bytes() else #pmuUnavailable -> ZERO;
+  r3 = work_o1_array_probe(xs8, N_SLICE_8);
+  b7 = heap_alloc_bytes() else #pmuUnavailable -> ZERO;
+  w3 = pmu_stop_read(h) else #pmuUnavailable -> ZERO, #pmuMultiplexed -> ZERO;
+  v_probe = eval_scaling(
+    ScalingSample(ws: w2, wl: w3, bs: byte_delta(b4, b5), bl: byte_delta(b6, b7)),
+    #o1,
+    #expectZero,
+  );
+  v_hash == #passPreferred && v_probe == #passPreferred && r0 + r1 + r2 + r3 > ZERO
+}
+
+/// Measures `O(log n)` contracts (`<= 2.0x`, `ExpectZero`).
+local measure_ologn(h: int, xs1: [int], xs8: [int]) -> bool {
+  _ = pmu_start(h) else #pmuUnavailable -> ();
+  b0 = heap_alloc_bytes() else #pmuUnavailable -> ZERO;
+  r0 = work_ologn_bsearch(xs1, N_SLICE_1);
+  b1 = heap_alloc_bytes() else #pmuUnavailable -> ZERO;
+  w0 = pmu_stop_read(h) else #pmuUnavailable -> ZERO, #pmuMultiplexed -> ZERO;
+  _ = pmu_start(h) else #pmuUnavailable -> ();
+  b2 = heap_alloc_bytes() else #pmuUnavailable -> ZERO;
+  r1 = work_ologn_bsearch(xs8, N_SLICE_8);
+  b3 = heap_alloc_bytes() else #pmuUnavailable -> ZERO;
+  w1 = pmu_stop_read(h) else #pmuUnavailable -> ZERO, #pmuMultiplexed -> ZERO;
+  v_bs = eval_scaling(
+    ScalingSample(ws: w0, wl: w1, bs: byte_delta(b0, b1), bl: byte_delta(b2, b3)),
+    #ologn,
+    #expectZero,
+  );
+  _ = pmu_start(h) else #pmuUnavailable -> ();
+  b4 = heap_alloc_bytes() else #pmuUnavailable -> ZERO;
+  r2 = work_ologn_pow_mod(N_POW_1);
+  b5 = heap_alloc_bytes() else #pmuUnavailable -> ZERO;
+  w2 = pmu_stop_read(h) else #pmuUnavailable -> ZERO, #pmuMultiplexed -> ZERO;
+  _ = pmu_start(h) else #pmuUnavailable -> ();
+  b6 = heap_alloc_bytes() else #pmuUnavailable -> ZERO;
+  r3 = work_ologn_pow_mod(N_POW_8);
+  b7 = heap_alloc_bytes() else #pmuUnavailable -> ZERO;
+  w3 = pmu_stop_read(h) else #pmuUnavailable -> ZERO, #pmuMultiplexed -> ZERO;
+  v_pow = eval_scaling(
+    ScalingSample(ws: w2, wl: w3, bs: byte_delta(b4, b5), bl: byte_delta(b6, b7)),
+    #ologn,
+    #expectZero,
+  );
+  v_bs == #passPreferred && v_pow == #passPreferred && r0 + r1 + r2 + r3 > ZERO
+}
+
+/// Measures `O(n)` contracts (`<= 9.0x` preferred, `ExpectZero` and `MustAllocate`).
+local measure_linear(h: int, xs1: [int], xs8: [int]) -> bool {
+  _ = pmu_start(h) else #pmuUnavailable -> ();
+  b0 = heap_alloc_bytes() else #pmuUnavailable -> ZERO;
+  r0 = work_linear_zero_lcg(N_LIN_1);
+  b1 = heap_alloc_bytes() else #pmuUnavailable -> ZERO;
+  w0 = pmu_stop_read(h) else #pmuUnavailable -> ZERO, #pmuMultiplexed -> ZERO;
+  _ = pmu_start(h) else #pmuUnavailable -> ();
+  b2 = heap_alloc_bytes() else #pmuUnavailable -> ZERO;
+  r1 = work_linear_zero_lcg(N_LIN_8);
+  b3 = heap_alloc_bytes() else #pmuUnavailable -> ZERO;
+  w1 = pmu_stop_read(h) else #pmuUnavailable -> ZERO, #pmuMultiplexed -> ZERO;
+  v_lcg = eval_scaling(
+    ScalingSample(ws: w0, wl: w1, bs: byte_delta(b0, b1), bl: byte_delta(b2, b3)),
+    #linear,
+    #expectZero,
+  );
+  _ = pmu_start(h) else #pmuUnavailable -> ();
+  b4 = heap_alloc_bytes() else #pmuUnavailable -> ZERO;
+  r2 = work_linear_zero_scan(xs1, N_SLICE_1);
+  b5 = heap_alloc_bytes() else #pmuUnavailable -> ZERO;
+  w2 = pmu_stop_read(h) else #pmuUnavailable -> ZERO, #pmuMultiplexed -> ZERO;
+  _ = pmu_start(h) else #pmuUnavailable -> ();
+  b6 = heap_alloc_bytes() else #pmuUnavailable -> ZERO;
+  r3 = work_linear_zero_scan(xs8, N_SLICE_8);
+  b7 = heap_alloc_bytes() else #pmuUnavailable -> ZERO;
+  w3 = pmu_stop_read(h) else #pmuUnavailable -> ZERO, #pmuMultiplexed -> ZERO;
+  v_scan = eval_scaling(
+    ScalingSample(ws: w2, wl: w3, bs: byte_delta(b4, b5), bl: byte_delta(b6, b7)),
+    #linear,
+    #expectZero,
+  );
+  _ = pmu_start(h) else #pmuUnavailable -> ();
+  b8 = heap_alloc_bytes() else #pmuUnavailable -> ZERO;
+  r4 = work_linear_alloc_push(N_ALLOC_1);
+  b9 = heap_alloc_bytes() else #pmuUnavailable -> ZERO;
+  w4 = pmu_stop_read(h) else #pmuUnavailable -> ZERO, #pmuMultiplexed -> ZERO;
+  _ = pmu_start(h) else #pmuUnavailable -> ();
+  b10 = heap_alloc_bytes() else #pmuUnavailable -> ZERO;
+  r5 = work_linear_alloc_push(N_ALLOC_8);
+  b11 = heap_alloc_bytes() else #pmuUnavailable -> ZERO;
+  w5 = pmu_stop_read(h) else #pmuUnavailable -> ZERO, #pmuMultiplexed -> ZERO;
+  v_alloc = eval_scaling(
+    ScalingSample(ws: w4, wl: w5, bs: byte_delta(b8, b9), bl: byte_delta(b10, b11)),
+    #linear,
+    #mustAllocate,
+  );
+  v_lcg == #passPreferred
+    && v_scan == #passPreferred
+    && v_alloc == #passPreferred
+    && r0 + r1 + r2 + r3 + r4 + r5 > ZERO
+}
+
+/// Measures `O(n log n)` contracts (`< 10.5x` hard cap, `ExpectZero` and `MustAllocate`).
+local measure_nlogn(h: int) -> bool {
+  _ = pmu_start(h) else #pmuUnavailable -> ();
+  b0 = heap_alloc_bytes() else #pmuUnavailable -> ZERO;
+  r0 = work_nlogn_zero_bit_scan(N_LOGN_1);
+  b1 = heap_alloc_bytes() else #pmuUnavailable -> ZERO;
+  w0 = pmu_stop_read(h) else #pmuUnavailable -> ZERO, #pmuMultiplexed -> ZERO;
+  _ = pmu_start(h) else #pmuUnavailable -> ();
+  b2 = heap_alloc_bytes() else #pmuUnavailable -> ZERO;
+  r1 = work_nlogn_zero_bit_scan(N_LOGN_8);
+  b3 = heap_alloc_bytes() else #pmuUnavailable -> ZERO;
+  w1 = pmu_stop_read(h) else #pmuUnavailable -> ZERO, #pmuMultiplexed -> ZERO;
+  v_zero = eval_scaling(
+    ScalingSample(ws: w0, wl: w1, bs: byte_delta(b0, b1), bl: byte_delta(b2, b3)),
+    #nlogn,
+    #expectZero,
+  );
+  _ = pmu_start(h) else #pmuUnavailable -> ();
+  b4 = heap_alloc_bytes() else #pmuUnavailable -> ZERO;
+  r2 = work_nlogn_alloc_scan(N_LOGN_1);
+  b5 = heap_alloc_bytes() else #pmuUnavailable -> ZERO;
+  w2 = pmu_stop_read(h) else #pmuUnavailable -> ZERO, #pmuMultiplexed -> ZERO;
+  _ = pmu_start(h) else #pmuUnavailable -> ();
+  b6 = heap_alloc_bytes() else #pmuUnavailable -> ZERO;
+  r3 = work_nlogn_alloc_scan(N_LOGN_8);
+  b7 = heap_alloc_bytes() else #pmuUnavailable -> ZERO;
+  w3 = pmu_stop_read(h) else #pmuUnavailable -> ZERO, #pmuMultiplexed -> ZERO;
+  v_alloc = eval_scaling(
+    ScalingSample(ws: w2, wl: w3, bs: byte_delta(b4, b5), bl: byte_delta(b6, b7)),
+    #nlogn,
+    #mustAllocate,
+  );
+  is_pass(v_zero) && is_pass(v_alloc) && r0 + r1 + r2 + r3 > ZERO
+}
+
+/// Live `port(Pmu)` entrypoint: returns `9` when all 9 hardware-PMU contracts pass, `-1` if PMU is
+/// unavailable, or `-2` on any scaling regression.
+main() -> int {
+  xs1 = build_sorted_slice(N_SLICE_1);
+  xs8 = build_sorted_slice(N_SLICE_8);
+  h = pmu_open() else #pmuUnavailable -> ERR_NO_PMU;
+  if h < ZERO { ERR_NO_PMU } else {
+    ok = measure_o1(h, xs1, xs8)
+      && measure_ologn(h, xs1, xs8)
+      && measure_linear(h, xs1, xs8)
+      && measure_nlogn(h);
+    _ = pmu_close(h) else #pmuUnavailable -> ();
+    if ok then PASS_COUNT else ERR_REGRESS
+  }
+}

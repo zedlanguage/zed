@@ -107,6 +107,7 @@ fn clone_single_node(
         outputs: IdSpan::EMPTY,
     });
     module.node_spans.push(span);
+    crate::closure_defunc::copy_node_remap_info(module, src_nid, new_nid);
 
     let out_start = module.value_pool.len() as u32;
     for (idx, old_out) in src_out.iter().enumerate() {

@@ -1,0 +1,277 @@
+//! Mirrors: crates/zed-rt/src/codec_text/lines.rs
+
+import rt.codec_text_bin.swar.{swar_find_byte2_from, swar_find_byte_from};
+import rt.codec_text_bin.text_core.{
+  NewlineMode,
+  TextCodecError,
+  ct_bytes_slice_to_utf8,
+  ct_decode_utf8_scalar_at,
+  ct_sat_add,
+  ct_scalar_to_str,
+  ct_utf8_to_bytes,
+  newline_as_str,
+  pos_tracker_advance_char,
+  pos_tracker_current,
+  pos_tracker_new,
+  text_err_bad_encoding,
+};
+
+/// Text slice view produced by whole-buffer line/delimited decoding.
+///
+/// ## Fields
+/// - [base_offset]: Absolute byte offset of [text] in the base stream.
+/// - [line]: 1-based record/line number.
+/// - [text]: Decoded slice content without its terminator.
+struct TextSlice { base_offset: int, line: int, text: Utf8String }
+
+/// Owned line/item produced by chunk-invariant streaming text decoders.
+///
+/// ## Fields
+/// - [base_offset]: Absolute byte offset of the first byte of [text].
+/// - [line]: 1-based record/line number.
+/// - [text]: Decoded line/item content without its terminator.
+struct OwnedLine { base_offset: int, line: int, text: Utf8String }
+
+/// ASCII LF (`'\n'`).
+local LN_LF = 10;
+
+/// ASCII CR (`'\r'`).
+local LN_CR = 13;
+
+/// Decodes lines split on `\n`, `\r\n`, and lone `\r`. Empty input yields `0` lines.
+decode_lines_slice(input: Utf8String, base_offset: int) -> [TextSlice] {
+  bytes = ct_utf8_to_bytes(input);
+  n = bytes.len;
+  loop {
+    initial pos = 0;
+    initial line_no = 1;
+    initial .out: [TextSlice] = [];
+    while pos < n;
+    hit = swar_find_byte2_from(bytes, pos, LN_LF, LN_CR);
+    end_idx = if hit < 0 then n else hit;
+    next_pos = if end_idx < n {
+      b = bytes[end_idx] else #outOfBounds -> 0;
+      if b == LN_CR && end_idx + 1 < n && (bytes[end_idx + 1] else #outOfBounds -> 0) == LN_LF {
+        end_idx + 2
+      } else { end_idx + 1 }
+    } else { n };
+    out' = out.push(
+      TextSlice(
+        base_offset: ct_sat_add(base_offset, pos),
+        line: line_no,
+        text: ct_bytes_slice_to_utf8(bytes, pos, end_idx),
+      ),
+    );
+    line_no' = ct_sat_add(line_no, 1);
+    pos' = next_pos;
+  }.out
+}
+
+/// Decodes lines split strictly on `\n`, preserving `\r` verbatim. Empty input yields `0` lines.
+decode_raw_lines_slice(input: Utf8String, base_offset: int) -> [TextSlice] {
+  bytes = ct_utf8_to_bytes(input);
+  n = bytes.len;
+  loop {
+    initial pos = 0;
+    initial line_no = 1;
+    initial .out: [TextSlice] = [];
+    while pos < n;
+    hit = swar_find_byte_from(bytes, pos, LN_LF);
+    end_idx = if hit < 0 then n else hit;
+    next_pos = if end_idx < n then end_idx + 1 else n;
+    out' = out.push(
+      TextSlice(
+        base_offset: ct_sat_add(base_offset, pos),
+        line: line_no,
+        text: ct_bytes_slice_to_utf8(bytes, pos, end_idx),
+      ),
+    );
+    line_no' = ct_sat_add(line_no, 1);
+    pos' = next_pos;
+  }.out
+}
+
+/// Finds byte index of first Unicode scalar [delim] at or after [start] in [bytes], or `-1`.
+local find_scalar_from(bytes: [int], start: int, delim: int) -> int {
+  if delim < 128 { swar_find_byte_from(bytes, start, delim) } else {
+    loop {
+      initial pos = start;
+      initial .found = -1;
+      while pos < bytes.len && found == -1;
+      d = ct_decode_utf8_scalar_at(bytes, pos);
+      if d.width == 0 {
+        pos' = bytes.len;
+      } else if d.cp == delim {
+        found' = pos;
+      } else {
+        pos' = pos + d.width;
+      };
+    }.found
+  }
+}
+
+/// Decodes [input] split on arbitrary Unicode scalar [delim]. Empty input yields `0` items.
+decode_text_delimited_slice(input: Utf8String, delim: int, base_offset: int) -> [TextSlice] {
+  bytes = ct_utf8_to_bytes(input);
+  n = bytes.len;
+  d_width = if delim < 128 { 1 } else if delim < 2048 { 2 } else if delim < 65536 { 3 } else { 4 };
+  loop {
+    initial pos = 0;
+    initial item_no = 1;
+    initial .out: [TextSlice] = [];
+    while pos < n;
+    hit = find_scalar_from(bytes, pos, delim);
+    end_idx = if hit < 0 then n else hit;
+    next_pos = if hit < 0 then n else hit + d_width;
+    out' = out.push(
+      TextSlice(
+        base_offset: ct_sat_add(base_offset, pos),
+        line: item_no,
+        text: ct_bytes_slice_to_utf8(bytes, pos, end_idx),
+      ),
+    );
+    item_no' = ct_sat_add(item_no, 1);
+    pos' = next_pos;
+  }.out
+}
+
+/// Computes exact [TextCodecError] position for an offending scalar inside [lines] at index [bad_idx].
+local lines_find_bad_pos(
+  lines: [Utf8String],
+  bad_idx: int,
+  term: Utf8String,
+  check_cr: bool,
+  layer: Utf8String,
+  why: Utf8String,
+) -> TextCodecError {
+  term_bytes = ct_utf8_to_bytes(term);
+  tr0 = loop i {
+    initial .tr = pos_tracker_new(0);
+    while i < bad_idx;
+    lb = ct_utf8_to_bytes(lines[i] else #outOfBounds -> "");
+    tr1 = loop {
+      initial p = 0;
+      initial .t = tr;
+      while p < lb.len;
+      d = ct_decode_utf8_scalar_at(lb, p);
+      if d.width == 0 {
+        p' = lb.len;
+      } else {
+        t' = pos_tracker_advance_char(t, d.cp, d.width);
+        p' = p + d.width;
+      };
+    }.t;
+    tr' = loop k {
+      initial .t = tr1;
+      while k < term_bytes.len;
+      tb = term_bytes[k] else #outOfBounds -> LN_LF;
+      t' = pos_tracker_advance_char(t, tb, 1);
+    }.t;
+  }.tr;
+  bad_bytes = ct_utf8_to_bytes(lines[bad_idx] else #outOfBounds -> "");
+  final_tr = loop {
+    initial p = 0;
+    initial .t = tr0;
+    initial .done = false;
+    while p < bad_bytes.len && !done;
+    d = ct_decode_utf8_scalar_at(bad_bytes, p);
+    if d.width == 0 {
+      done' = true;
+    } else if d.cp == LN_LF || check_cr && d.cp == LN_CR {
+      done' = true;
+    } else {
+      t' = pos_tracker_advance_char(t, d.cp, d.width);
+      p' = p + d.width;
+    };
+  }.t;
+  text_err_bad_encoding(pos_tracker_current(final_tr), layer, why)
+}
+
+/// Encodes strict `Line` items (forbidding embedded `\n` or `\r`) using [mode].
+encode_lines(lines: [Utf8String], mode: NewlineMode) -> Utf8String | TextCodecError {
+  term = newline_as_str(mode);
+  res = loop i {
+    initial .parts: [Utf8String] = [];
+    initial .err: TextCodecError | #none = #none;
+    while i < lines.len && err is #none;
+    line = lines[i] else #outOfBounds -> "";
+    lb = ct_utf8_to_bytes(line);
+    if swar_find_byte2_from(lb, 0, LN_LF, LN_CR) >= 0 {
+      err' = lines_find_bad_pos(
+        lines,
+        i,
+        term,
+        true,
+        "lines",
+        "strict Line value contains embedded line break",
+      );
+    } else {
+      parts' = parts.push(line).push(term);
+    };
+  };
+  match res.err { (e is TextCodecError) -> e, #none -> res.parts.concat("") }
+}
+
+/// Encodes strict `RawLine` items (forbidding `\n`, preserving `\r` verbatim) with `\n`.
+encode_raw_lines(lines: [Utf8String]) -> Utf8String | TextCodecError {
+  res = loop i {
+    initial .parts: [Utf8String] = [];
+    initial .err: TextCodecError | #none = #none;
+    while i < lines.len && err is #none;
+    line = lines[i] else #outOfBounds -> "";
+    lb = ct_utf8_to_bytes(line);
+    if swar_find_byte_from(lb, 0, LN_LF) >= 0 {
+      err' = lines_find_bad_pos(
+        lines,
+        i,
+        "\n",
+        false,
+        "rawLines",
+        "strict RawLine value contains embedded LF",
+      );
+    } else {
+      parts' = parts.push(line).push("\n");
+    };
+  };
+  match res.err { (e is TextCodecError) -> e, #none -> res.parts.concat("") }
+}
+
+/// Encodes [items] delimited by Unicode scalar [delim], rejecting items containing [delim].
+encode_text_delimited(items: [Utf8String], delim: int) -> Utf8String | TextCodecError {
+  d_str = ct_scalar_to_str(delim);
+  d_width = if delim < 128 { 1 } else if delim < 2048 { 2 } else if delim < 65536 { 3 } else { 4 };
+  res = loop i {
+    initial .parts: [Utf8String] = [];
+    initial .tr = pos_tracker_new(0);
+    initial .err: TextCodecError | #none = #none;
+    while i < items.len && err is #none;
+    item = items[i] else #outOfBounds -> "";
+    ib = ct_utf8_to_bytes(item);
+    scan = loop {
+      initial p = 0;
+      initial .t = tr;
+      initial .bad = false;
+      while p < ib.len && !bad;
+      d = ct_decode_utf8_scalar_at(ib, p);
+      if d.width == 0 {
+        p' = ib.len;
+      } else if d.cp == delim {
+        bad' = true;
+      } else {
+        t' = pos_tracker_advance_char(t, d.cp, d.width);
+        p' = p + d.width;
+      };
+    };
+    if scan.bad {
+      err' = text_err_bad_encoding(
+        pos_tracker_current(scan.t),
+        "textDelimited",
+        "delimited text item contains delimiter character",
+      );
+    } else {
+      parts' = parts.push(item).push(d_str);
+      tr' = pos_tracker_advance_char(scan.t, delim, d_width);
+    };
+  };
+  match res.err { (e is TextCodecError) -> e, #none -> res.parts.concat("") }
+}

@@ -101,6 +101,8 @@ pub mod inline_small;
 mod inline_small_clone;
 mod inline_small_else;
 #[cfg(test)]
+mod inline_small_remap_tests;
+#[cfg(test)]
 mod inline_small_tests;
 mod inline_small_theta;
 /// Forward `O(V + E)` integer-interval `EdgeFact` tightening (`Wave O21`).

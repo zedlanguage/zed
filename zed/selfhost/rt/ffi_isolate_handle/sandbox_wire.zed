@@ -1,0 +1,374 @@
+//! Mirrors: crates/zed-rt/src/ffi_isolate/sandbox_wire.rs
+//!
+//! Compact self-checked binary wire codec for [CompiledSandboxPolicy] shipped over the isolated worker `Init`
+//! handshake.
+
+import rt.ffi_isolate_handle.isolate_config.{
+  sandbox_enforcement_from_tag,
+  sandbox_enforcement_tag,
+  validate_restrict_path,
+};
+import rt.ffi_isolate_handle.isolate_error.{IsolateFailure};
+import rt.ffi_isolate_handle.sandbox.{
+  CompiledLandlockPlan,
+  CompiledSandboxPolicy,
+  LandlockNetRule,
+  LandlockPathRule,
+  hash_landlock_plan,
+  hash_sandbox_policy,
+  landlock_max_abi,
+};
+import rt.ffi_isolate_handle.seccomp.{
+  BpfInsn,
+  CompiledSeccompFilter,
+  SeccompArch,
+  bpf_max_insns,
+  hash_seccomp_filter,
+  seccomp_arch_from_tag,
+  seccomp_arch_tag,
+  verify_seccomp_bpf_program,
+};
+import rt.ffi_isolate_handle.wire_util.{
+  push_bytes,
+  push_u16_le,
+  push_u32_le,
+  push_u64_le,
+  read_slice_bytes,
+  read_u16_le,
+  read_u32_le,
+  read_u64_le,
+  read_u8,
+};
+import rt.rope_utf8.{utf8_bytes_to_string, utf8_string_to_bytes};
+
+local K = { #max_policy_rules -> 4096 };
+
+/// Validates strict RFC 3629 UTF-8 byte sequence (rejecting overlongs, surrogates, and > U+10FFFF).
+is_valid_utf8_bytes(bs: [int]) -> bool = loop {
+  initial i = 0;
+  initial .ok = true;
+  while i < bs.len && ok;
+  b0 = bs[i] else #outOfBounds -> 0;
+  if b0 < 0x80 {
+    i' = i + 1;
+  } else if b0 >= 0xC2 && b0 <= 0xDF {
+    b1 = bs[i + 1] else #outOfBounds -> 0;
+    ok' = i + 1 < bs.len && b1 >= 0x80 && b1 <= 0xBF;
+    i' = i + 2;
+  } else if b0 >= 0xE0 && b0 <= 0xEF {
+    b1 = bs[i + 1] else #outOfBounds -> 0;
+    b2 = bs[i + 2] else #outOfBounds -> 0;
+    b1_ok = if b0 == 0xE0 { b1 >= 0xA0 && b1 <= 0xBF } else if b0 == 0xED { b1 >= 0x80 && b1 <= 0x9F } else {
+      b1 >= 0x80 && b1 <= 0xBF
+    };
+    ok' = i + 2 < bs.len && b1_ok && b2 >= 0x80 && b2 <= 0xBF;
+    i' = i + 3;
+  } else if b0 >= 0xF0 && b0 <= 0xF4 {
+    b1 = bs[i + 1] else #outOfBounds -> 0;
+    b2 = bs[i + 2] else #outOfBounds -> 0;
+    b3 = bs[i + 3] else #outOfBounds -> 0;
+    b1_ok = if b0 == 0xF0 { b1 >= 0x90 && b1 <= 0xBF } else if b0 == 0xF4 { b1 >= 0x80 && b1 <= 0x8F } else {
+      b1 >= 0x80 && b1 <= 0xBF
+    };
+    ok' = i + 3 < bs.len && b1_ok && b2 >= 0x80 && b2 <= 0xBF && b3 >= 0x80 && b3 <= 0xBF;
+    i' = i + 4;
+  } else {
+    ok' = false;
+  };
+}.ok;
+
+/// Encodes [policy] into a compact deterministic binary buffer for the child `Init` handshake.
+encode_sandbox_policy_bytes(policy: CompiledSandboxPolicy) -> [int] {
+  b0 = [
+    if policy.dumpable_zero then 1 else 0,
+    sandbox_enforcement_tag(policy.enforcement),
+    seccomp_arch_tag(policy.seccomp.arch),
+    0,
+  ];
+  b1 = push_u32_le(
+    push_u64_le(
+      push_u64_le(
+        push_u64_le(
+          push_u32_le(push_u64_le(push_u64_le(b0, policy.rlimit_as), policy.rlimit_cpu), policy.landlock.abi),
+          policy.landlock.handled_access_fs,
+        ),
+        policy.landlock.handled_access_net,
+      ),
+      policy.landlock.scoped,
+    ),
+    policy.landlock.path_rules.len,
+  );
+  b2 = loop i {
+    initial .acc = b1;
+    while i < policy.landlock.path_rules.len;
+    r = policy.landlock.path_rules[i] else #outOfBounds -> LandlockPathRule(path: "", access_fs: 0);
+    pbs = utf8_string_to_bytes(r.path);
+    acc' = push_u64_le(push_bytes(push_u32_le(acc, pbs.len), pbs), r.access_fs);
+  }.acc;
+  b3 = loop i {
+    initial .acc = push_u32_le(b2, policy.landlock.net_port_rules.len);
+    while i < policy.landlock.net_port_rules.len;
+    nr = policy.landlock.net_port_rules[i] else #outOfBounds -> LandlockNetRule(port: 0, access_net: 0);
+    acc' = push_u64_le(push_u16_le(acc, nr.port), nr.access_net);
+  }.acc;
+  loop i {
+    initial .acc = push_u32_le(b3, policy.seccomp.insns.len);
+    while i < policy.seccomp.insns.len;
+    ins = policy.seccomp.insns[i] else #outOfBounds -> BpfInsn(code: 0, jt: 0, jf: 0, k: 0);
+    acc' = push_u32_le(push_u16_le(acc, ins.code).push(ins.jt).push(ins.jf), ins.k);
+  }.acc
+}
+
+/// Decodes [path_count] Landlock path rules starting at [cur].
+local decode_path_rules(bytes: [int], cur0: int, path_count: int) -> ([LandlockPathRule], int)
+  | IsolateFailure {
+  st = loop i {
+    initial .cur = cur0;
+    initial .rules: [LandlockPathRule] = [];
+    initial .has_err = false;
+    initial .err: IsolateFailure | #none = #none;
+    while i < path_count && !has_err;
+    match read_u32_le(bytes, cur) {
+      #truncated -> {
+        has_err' = true;
+        err' = #isolateErr(#protocolError("truncated CompiledSandboxPolicy buffer"));
+      },
+      (plen, c1) -> match read_slice_bytes(bytes, c1, plen) {
+        #truncated -> {
+          has_err' = true;
+          err' = #isolateErr(#protocolError("truncated CompiledSandboxPolicy buffer"));
+        },
+        (pslice, c2) -> if !is_valid_utf8_bytes(pslice) {
+          has_err' = true;
+          err' = #isolateErr(#protocolError("non-UTF-8 path in CompiledSandboxPolicy"));
+        } else {
+          pstr = utf8_bytes_to_string(pslice);
+          match validate_restrict_path("landlock.path", pstr) {
+            #isolateErr(e) -> {
+              has_err' = true;
+              err' = #isolateErr(e);
+            },
+            _ -> match read_u64_le(bytes, c2) {
+              #truncated -> {
+                has_err' = true;
+                err' = #isolateErr(#protocolError("truncated CompiledSandboxPolicy buffer"));
+              },
+              (access_fs, c3) -> {
+                rules' = rules.push(LandlockPathRule(path: pstr, access_fs:));
+                cur' = c3;
+              },
+            },
+          };
+        },
+      },
+    };
+  };
+  match st.err { #isolateErr(e) -> #isolateErr(e), #none -> (st.rules, st.cur) }
+}
+
+/// Decodes [net_count] Landlock net rules starting at [cur0].
+local decode_net_rules(bytes: [int], cur0: int, net_count: int) -> ([LandlockNetRule], int) | IsolateFailure {
+  st = loop i {
+    initial .cur = cur0;
+    initial .rules: [LandlockNetRule] = [];
+    initial .has_err = false;
+    initial .err: IsolateFailure | #none = #none;
+    while i < net_count && !has_err;
+    match read_u16_le(bytes, cur) {
+      #truncated -> {
+        has_err' = true;
+        err' = #isolateErr(#protocolError("truncated CompiledSandboxPolicy buffer"));
+      },
+      (port, c1) -> if port == 0 {
+        has_err' = true;
+        err' = #isolateErr(#protocolError("TCP port 0 is forbidden in decoded CompiledSandboxPolicy"));
+      } else {
+        match read_u64_le(bytes, c1) {
+          #truncated -> {
+            has_err' = true;
+            err' = #isolateErr(#protocolError("truncated CompiledSandboxPolicy buffer"));
+          },
+          (access_net, c2) -> {
+            rules' = rules.push(LandlockNetRule(port:, access_net:));
+            cur' = c2;
+          },
+        };
+      },
+    };
+  };
+  match st.err { #isolateErr(e) -> #isolateErr(e), #none -> (st.rules, st.cur) }
+}
+
+/// Decodes the Landlock section of a binary [CompiledSandboxPolicy].
+local decode_landlock_section(bytes: [int], cur0: int) -> (CompiledLandlockPlan, int)
+  | IsolateFailure = match read_u32_le(bytes, cur0) {
+  #truncated -> #isolateErr(#protocolError("truncated CompiledSandboxPolicy buffer")),
+  (abi, c1) -> if abi > landlock_max_abi() {
+    #isolateErr(#protocolError("unsupported Landlock ABI exceeds maximum"))
+  } else {
+    match read_u64_le(bytes, c1) {
+      #truncated -> #isolateErr(#protocolError("truncated CompiledSandboxPolicy buffer")),
+      (hfs, c2) -> match read_u64_le(bytes, c2) {
+        #truncated -> #isolateErr(#protocolError("truncated CompiledSandboxPolicy buffer")),
+        (hnet, c3) -> match read_u64_le(bytes, c3) {
+          #truncated -> #isolateErr(#protocolError("truncated CompiledSandboxPolicy buffer")),
+          (scoped, c4) -> match read_u32_le(bytes, c4) {
+            #truncated -> #isolateErr(#protocolError("truncated CompiledSandboxPolicy buffer")),
+            (path_count, c5) -> if path_count > K[#max_policy_rules] {
+              #isolateErr(#protocolError("Landlock path rule count exceeds limit"))
+            } else {
+              match decode_path_rules(bytes, c5, path_count) {
+                #isolateErr(e) -> #isolateErr(e),
+                (path_rules, c6) -> match read_u32_le(bytes, c6) {
+                  #truncated -> #isolateErr(#protocolError("truncated CompiledSandboxPolicy buffer")),
+                  (net_count, c7) -> if net_count > K[#max_policy_rules] {
+                    #isolateErr(#protocolError("Landlock net rule count exceeds limit"))
+                  } else {
+                    match decode_net_rules(bytes, c7, net_count) {
+                      #isolateErr(e) -> #isolateErr(e),
+                      (net_port_rules, c8) -> {
+                        digest = hash_landlock_plan(abi, hfs, hnet, scoped, path_rules, net_port_rules);
+                        (
+                          CompiledLandlockPlan(
+                            abi:,
+                            handled_access_fs: hfs,
+                            handled_access_net: hnet,
+                            scoped:,
+                            path_rules:,
+                            net_port_rules:,
+                            digest:,
+                          ),
+                          c8,
+                        )
+                      },
+                    }
+                  },
+                },
+              }
+            },
+          },
+        },
+      },
+    }
+  },
+};
+
+/// Decodes and verifies the seccomp BPF instruction stream starting at [cur0].
+local decode_seccomp_section(bytes: [int], cur0: int, arch: SeccompArch) -> (CompiledSeccompFilter, int)
+  | IsolateFailure = match read_u32_le(bytes, cur0) {
+  #truncated -> #isolateErr(#protocolError("truncated CompiledSandboxPolicy buffer")),
+  (insn_count, c1) -> if insn_count == 0 || insn_count > bpf_max_insns() {
+    #isolateErr(#protocolError("invalid BPF instruction count"))
+  } else {
+    st = loop i {
+      initial .cur = c1;
+      initial .insns: [BpfInsn] = [];
+      initial .has_err = false;
+      initial .err: IsolateFailure | #none = #none;
+      while i < insn_count && !has_err;
+      match read_u16_le(bytes, cur) {
+        #truncated -> {
+          has_err' = true;
+          err' = #isolateErr(#protocolError("truncated CompiledSandboxPolicy buffer"));
+        },
+        (code, ca) -> match read_u8(bytes, ca) {
+          #truncated -> {
+            has_err' = true;
+            err' = #isolateErr(#protocolError("truncated CompiledSandboxPolicy buffer"));
+          },
+          (jt, cb) -> match read_u8(bytes, cb) {
+            #truncated -> {
+              has_err' = true;
+              err' = #isolateErr(#protocolError("truncated CompiledSandboxPolicy buffer"));
+            },
+            (jf, cc) -> match read_u32_le(bytes, cc) {
+              #truncated -> {
+                has_err' = true;
+                err' = #isolateErr(#protocolError("truncated CompiledSandboxPolicy buffer"));
+              },
+              (k, cd) -> {
+                insns' = insns.push(BpfInsn(code:, jt:, jf:, k:));
+                cur' = cd;
+              },
+            },
+          },
+        },
+      };
+    };
+    match st.err {
+      #isolateErr(e) -> #isolateErr(e),
+      #none -> match verify_seccomp_bpf_program(st.insns) {
+        #isolateErr(e) -> #isolateErr(e),
+        _ -> (
+          CompiledSeccompFilter(arch:, insns: st.insns, digest: hash_seccomp_filter(arch, st.insns)),
+          st.cur,
+        ),
+      },
+    }
+  },
+};
+
+/// Decodes a binary [CompiledSandboxPolicy] buffer, failing closed on truncation, bad tags, or trailing
+/// bytes.
+decode_sandbox_policy_bytes(bytes: [int]) -> CompiledSandboxPolicy | IsolateFailure = match read_u8(
+  bytes,
+  0,
+) {
+  #truncated -> #isolateErr(#protocolError("truncated CompiledSandboxPolicy buffer")),
+  (dumpable_b, c1) -> if dumpable_b < 0 || dumpable_b > 1 {
+    #isolateErr(#protocolError("invalid dumpable flag byte"))
+  } else {
+    dumpable_zero = dumpable_b == 1;
+    match read_u8(bytes, c1) {
+      #truncated -> #isolateErr(#protocolError("truncated CompiledSandboxPolicy buffer")),
+      (enf_tag, c2) -> match sandbox_enforcement_from_tag(enf_tag) {
+        #none -> #isolateErr(#protocolError("invalid enforcement tag")),
+        enforcement -> match read_u8(bytes, c2) {
+          #truncated -> #isolateErr(#protocolError("truncated CompiledSandboxPolicy buffer")),
+          (arch_tag, c3) -> match seccomp_arch_from_tag(arch_tag) {
+            #none -> #isolateErr(#protocolError("invalid seccomp arch tag")),
+            arch -> match read_u8(bytes, c3) {
+              #truncated -> #isolateErr(#protocolError("truncated CompiledSandboxPolicy buffer")),
+              (res_b, c4) -> if res_b != 0 {
+                #isolateErr(#protocolError("non-zero reserved header byte in CompiledSandboxPolicy"))
+              } else {
+                match read_u64_le(bytes, c4) {
+                  #truncated -> #isolateErr(#protocolError("truncated CompiledSandboxPolicy buffer")),
+                  (rlimit_as, c5) -> match read_u64_le(bytes, c5) {
+                    #truncated -> #isolateErr(#protocolError("truncated CompiledSandboxPolicy buffer")),
+                    (rlimit_cpu, c6) -> match decode_landlock_section(bytes, c6) {
+                      #isolateErr(e) -> #isolateErr(e),
+                      (landlock, c7) -> match decode_seccomp_section(bytes, c7, arch) {
+                        #isolateErr(e) -> #isolateErr(e),
+                        (seccomp, c8) -> if c8 != bytes.len {
+                          #isolateErr(#protocolError("trailing bytes in CompiledSandboxPolicy"))
+                        } else {
+                          CompiledSandboxPolicy(
+                            dumpable_zero:,
+                            rlimit_as:,
+                            rlimit_cpu:,
+                            enforcement:,
+                            landlock:,
+                            seccomp:,
+                            policy_digest: hash_sandbox_policy(
+                              dumpable_zero,
+                              enforcement,
+                              rlimit_as,
+                              rlimit_cpu,
+                              landlock.digest,
+                              seccomp.digest,
+                            ),
+                          )
+                        },
+                      },
+                    },
+                  },
+                }
+              },
+            },
+          },
+        },
+      },
+    }
+  },
+};

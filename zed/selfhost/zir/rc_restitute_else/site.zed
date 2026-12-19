@@ -1,11 +1,13 @@
-//! The `ElseHandle` being planned and the handler-side checks of `ElseHandle` restitution: `ElseTarget` and
-//! `check_else_handlers_sound`.
+//! The `ElseHandle` being planned and the handler-side checks of `ElseHandle` restitution: `ElseTarget`,
+//! `DefaultRestitute`, and `check_else_handlers_sound`.
 //!
 //! Mirrors: crates/zed-zir/src/rc_restitute_else.rs
 
+import zir.ir.{ZirModule};
 import zir.ir_ops.{ElseArm, OptRegionId};
 import zir.rc_liveness.{ModuleLiveness, liveness_region, liveness_region_subtree_uses};
-import zir.rc_outcomes_types.{UnhandledDropPair};
+import zir.rc_outcomes.{module_outcomes_node_possible_atoms};
+import zir.rc_outcomes_types.{ModuleOutcomes, UnhandledDropPair};
 import zir.rc_restitute_plan.core.{syms_contain};
 import ds.bitset.{bitset_contains};
 import intern.interner.{SymId, sym_id, sym_id_eq};
@@ -38,6 +40,13 @@ struct ElseSite {
 /// - `#outer(v)`: Outer value `v` captured by the handlers directly.
 type ElseTarget = #fwd(int) | #outer(ValueId);
 
+/// Whether the default arm receives the restituted operand or sees it dead (Rust `DefaultRestitute`).
+///
+/// ## Variants
+/// - `#dead`: Value is dead in `default_arm` (all untouched tags handled explicitly or no default arm).
+/// - `#restitute(tag)`: Every uncaught failure atom is untouched; `default_arm` receives a `Restitute` op.
+type DefaultRestitute = #dead | #restitute(SymId);
+
 /// Tests whether any tagged handler subtree uses [v].
 ///
 /// ## Params
@@ -55,23 +64,27 @@ arms_use(liveness: ModuleLiveness, arms: [ElseArm], v: ValueId) -> bool = loop i
   hit'
 };
 
-/// Checks that every handler using the target runs only under a restituting tag, and that a default arm
-/// neither uses the target nor leaves a restituting tag to itself (Rust `check_else_handlers_sound`).
+/// Checks explicit arms and outcome-disjoint `default_arm` restitution soundness
+/// (Rust `check_else_handlers_sound`).
 ///
 /// ## Params
+/// - [m]: Analyzed module.
 /// - [liveness]: Module liveness.
+/// - [outcomes]: Module outcome summaries.
 /// - [site]: The `ElseHandle` being planned.
 /// - [tags]: Tags under which the call returns the operand untouched.
 /// - [target]: Forwarded index or outer value.
 ///
 /// ## Returns
-/// `true` iff the handlers accept the restitution.
+/// `#some(default_rest)` when the handlers soundly accept the restitution, or `#none`.
 check_else_handlers_sound(
+  m: ZirModule,
   liveness: ModuleLiveness,
+  outcomes: ModuleOutcomes,
   site: ElseSite,
   tags: [SymId],
   target: ElseTarget,
-) -> bool {
+) -> #none | #some(DefaultRestitute) {
   arms_ok = loop i {
     initial ok = true;
     while i < site.arms.len && ok;
@@ -79,17 +92,35 @@ check_else_handlers_sound(
     ok' = !(handler_uses(liveness, target, arm.handler) && !syms_contain(tags, arm.atom));
     ok'
   };
-  default_ok = match site.default_arm {
-    #none -> true,
-    #some(def_rid) -> !handler_uses(liveness, target, def_rid)
-      && loop t {
-        initial all = true;
-        while t < tags.len && all;
-        all' = arm_for_tag(site.arms, tags[t] else #outOfBounds -> sym_id(0));
-        all'
+  if !arms_ok { #none } else {
+    match site.default_arm {
+      #none -> #some(#dead),
+      #some(def_rid) -> {
+        (all_atoms, unknown) = module_outcomes_node_possible_atoms(outcomes, m, site.call_nid);
+        scan = loop i {
+          initial .first: #none | #some(SymId) = #none;
+          initial .ok = !unknown;
+          while i < all_atoms.len;
+          atom = all_atoms[i] else #outOfBounds -> sym_id(0);
+          if !arm_for_tag(site.arms, atom) {
+            first' = match first { #none -> #some(atom), #some(_) -> first };
+            ok' = ok && syms_contain(tags, atom);
+          };
+        };
+        can_rest = scan.ok && match scan.first { #some(_) -> true, #none -> false };
+        all_tags_explicit = loop t {
+          initial all = true;
+          while t < tags.len && all;
+          all' = arm_for_tag(site.arms, tags[t] else #outOfBounds -> sym_id(0));
+          all'
+        };
+        if (handler_uses(liveness, target, def_rid) && !can_rest)
+          || (!can_rest && !all_tags_explicit) { #none } else if can_rest {
+          match scan.first { #some(tag) -> #some(#restitute(tag)), #none -> #some(#dead) }
+        } else { #some(#dead) }
       },
-  };
-  arms_ok && default_ok
+    }
+  }
 }
 
 /// Tests whether handler [h_rid] uses the restitution target.

@@ -1,0 +1,344 @@
+//! Mirrors: crates/zed-rt/src/ffi_handle/stop.rs
+//!
+//! Strictly iterative `O(V + E)` Step-2 DAG-postorder stop-release unwinding (`design/05-06 §5.2`) and
+//! deterministic framed BLAKE3 handle/registry digests.
+
+import hash.blake3.{Blake3Hasher, blake3_new_derive_key};
+import rt.ffi_isolate_handle.handle_error.{
+  FfiHandleError,
+  HandleId,
+  HandleKind,
+  failure_atom_name,
+  failure_atom_tag,
+  handle_id_new,
+  handle_kind_tag,
+  handle_state_tag,
+};
+import rt.ffi_isolate_handle.handle_registry.{
+  FfiHandleRegistry,
+  HandleSlot,
+  reg_check_pinned_heap_present,
+  reg_finalize_slot,
+  reg_sentinel_slot,
+};
+import rt.ffi_isolate_handle.handle_types.{
+  StopReleaseAction,
+  StopReleaseEntry,
+  StopReleaseReport,
+  stop_release_report_new,
+};
+import rt.ffi_isolate_handle.wire_util.{i64_to_le_bytes, u32_to_le_bytes, u64_to_le_bytes};
+import rt.heap_raw.{RtHeap};
+import rt.port_types.{resource_consume_contract_abort_handler};
+import rt.rope_utf8.{utf8_string_to_bytes};
+
+/// Domain separator for framed BLAKE3 per-handle digests.
+ffi_handle_hash_domain() -> Utf8String = "zed.rt.ffi_handle.item.v1";
+
+/// Domain separator for framed BLAKE3 whole-registry state digests.
+ffi_registry_hash_domain() -> Utf8String = "zed.rt.ffi_handle.registry.v1";
+
+/// Updates [h] with a length-prefixed UTF-8 string (`u64_le(len) || utf8_bytes`).
+local hash_write_str(h: Blake3Hasher, s: Utf8String) -> Blake3Hasher {
+  bs = utf8_string_to_bytes(s);
+  h.update(u64_to_le_bytes(bs.len)).update(bs)
+}
+
+/// Computes the deterministic framed BLAKE3 digest for one [HandleSlot].
+compute_slot_digest(id: HandleId, slot: HandleSlot) -> [int] {
+  h0 = blake3_new_derive_key(ffi_handle_hash_domain())
+    .update(u32_to_le_bytes(id.slot))
+    .update(u32_to_le_bytes(id.generation))
+    .update(
+      [
+        handle_state_tag(slot.state),
+        handle_kind_tag(slot.kind),
+        if slot.not_passed_during_stop then 1 else 0,
+      ],
+    );
+  h1 = match slot.kind {
+    #opaquePtr((raw_addr, type_tag, required_align)) -> hash_write_str(
+      h0.update(u64_to_le_bytes(raw_addr)),
+      type_tag,
+    ).update(u32_to_le_bytes(required_align)),
+    #integerFd((raw_fd, min_valid)) -> h0.update(i64_to_le_bytes(raw_fd)).update(i64_to_le_bytes(min_valid)),
+    #heldBuffer((raw_addr, byte_len, align, holder)) -> h0
+      .update(u64_to_le_bytes(raw_addr))
+      .update(u64_to_le_bytes(byte_len))
+      .update(u32_to_le_bytes(align))
+      .update(u32_to_le_bytes(holder.slot))
+      .update(u32_to_le_bytes(holder.generation)),
+    #libraryState((library, sub_state)) -> {
+      hb = hash_write_str(h0, library);
+      match sub_state { #none -> hb.update([0]), sub -> hash_write_str(hb.update([1]), sub) }
+    },
+  };
+  h2 = match slot.policy {
+    #autoRelease(rfn) -> hash_write_str(h1.update([1]), rfn),
+    #mustConsume(contract) -> {
+      hc0 = hash_write_str(h1.update([2]), contract.type_name).update(
+        u64_to_le_bytes(contract.consumers.len),
+      );
+      hc1 = loop i {
+        initial .acc = hc0;
+        while i < contract.consumers.len;
+        c = contract.consumers[i] else #outOfBounds -> "";
+        acc' = hash_write_str(acc, c);
+      }.acc;
+      hc2 = hash_write_str(hc1, contract.else_msg);
+      match contract.on_abort { #none -> hc2.update([0]), ab -> hash_write_str(hc2.update([1]), ab) }
+    },
+  };
+  h3 = loop i {
+    initial .acc = h2.update(u64_to_le_bytes(slot.keeps.len));
+    while i < slot.keeps.len;
+    dep = slot.keeps[i] else #outOfBounds -> id;
+    acc' = acc.update(u32_to_le_bytes(dep.slot)).update(u32_to_le_bytes(dep.generation));
+  }.acc;
+  pin_byte = match slot.pinned_word { #none -> 0, _ -> 1 };
+  h4 = h3.update([pin_byte]);
+  h5 = match slot.last_failure {
+    #none -> h4.update([0]),
+    atom -> hash_write_str(h4.update([1, failure_atom_tag(atom)]), failure_atom_name(atom)),
+  };
+  h5.finalize
+}
+
+/// Computes the deterministic framed BLAKE3 digest for one registered handle [id].
+compute_handle_digest(reg: FfiHandleRegistry, id: HandleId) -> [int]
+  | FfiHandleError = match reg.slots[id.slot] {
+  #outOfBounds -> #ffiHandleErr(#unknownHandle(id)),
+  slot -> if slot.generation != id.generation {
+    #ffiHandleErr(#staleGeneration((id, slot.generation)))
+  } else { compute_slot_digest(id, slot) },
+};
+
+/// Computes a deterministic framed BLAKE3 digest of the entire [reg] state.
+compute_registry_digest(reg: FfiHandleRegistry) -> [int] {
+  h0 = blake3_new_derive_key(ffi_registry_hash_domain())
+    .update(u64_to_le_bytes(reg.slots.len))
+    .update(u64_to_le_bytes(reg.live_count))
+    .update(u64_to_le_bytes(reg.pinned_word_count));
+  h1 = loop idx {
+    initial .acc = h0;
+    while idx < reg.slots.len;
+    slot = reg.slots[idx] else #outOfBounds -> reg_sentinel_slot();
+    id = handle_id_new(idx, slot.generation);
+    acc' = acc.update(compute_slot_digest(id, slot));
+  }.acc;
+  h1.finalize
+}
+
+/// Dispatches the appropriate Step-2 stop-release hook for [slot].
+local dispatch_stop_hook(
+  id: HandleId,
+  slot: HandleSlot,
+  on_hook: (HandleId, Utf8String, HandleKind) -> int,
+) -> (StopReleaseAction, int | #none) = match slot.kind {
+  #heldBuffer(_) -> (#heldBufferDropped, #none),
+  _ -> match slot.policy {
+    #autoRelease(rfn) -> (#autoReleased, on_hook(id, rfn, slot.kind)),
+    #mustConsume(contract) -> match resource_consume_contract_abort_handler(contract) {
+      #none -> (#unabortableMustConsumeLeak, #none),
+      abort_fn -> (#abortedWithHook, on_hook(id, abort_fn, slot.kind)),
+    },
+  },
+};
+
+/// Builds initial live snapshot, `in_degree` table, and ready stack for Step-2 stop-release.
+local prepare_stop_postorder(reg: FfiHandleRegistry) -> ([int], [int], [int]) {
+  pass1 = loop idx {
+    initial .live_snap: [int] = [];
+    initial .in_deg: [int] = [];
+    while idx < reg.slots.len;
+    slot = reg.slots[idx] else #outOfBounds -> reg_sentinel_slot();
+    if slot.state == #live {
+      wait_holder = match slot.kind { #heldBuffer(_) -> 1, _ -> 0 };
+      live_snap' = live_snap.push(idx);
+      in_deg' = in_deg.push(slot.active_dependents + wait_holder);
+    } else {
+      in_deg' = in_deg.push(0);
+    };
+  };
+  ready = loop i {
+    initial .stk: [int] = [];
+    while i < pass1.live_snap.len;
+    sidx = pass1.live_snap[i] else #outOfBounds -> 0;
+    deg = pass1.in_deg[sidx] else #outOfBounds -> 1;
+    stk' = if deg == 0 then stk.push(sidx) else stk;
+  }.stk;
+  (pass1.live_snap, pass1.in_deg, ready)
+}
+
+/// Defense-in-depth drain if any residual cycle survived registration.
+local drain_residual_stop_cycle(reg: FfiHandleRegistry, heap_opt: RtHeap | #none) -> (
+  FfiHandleRegistry,
+  RtHeap | #none,
+)
+  | FfiHandleError = if reg.live_count == 0 { (reg, heap_opt) } else {
+  st = loop idx {
+    initial .cur_reg = reg;
+    initial .cur_heap = heap_opt;
+    initial .has_res = false;
+    initial .res_id = handle_id_new(0, 0);
+    while idx < cur_reg.slots.len;
+    slot = cur_reg.slots[idx] else #outOfBounds -> reg_sentinel_slot();
+    if slot.state == #live {
+      id = handle_id_new(idx, slot.generation);
+      if !has_res {
+        has_res' = true;
+        res_id' = id;
+      };
+      (nr, nh) = match reg_finalize_slot(cur_reg, idx, id, #stopReleased, cur_heap) {
+        #ffiHandleErr(_) -> (cur_reg, cur_heap),
+        (r1, h1) -> (r1, h1),
+      };
+      cur_reg' = nr;
+      cur_heap' = nh;
+    }
+  };
+  #ffiHandleErr(#dependencyCycle((st.res_id, st.res_id)))
+};
+
+/// Checks all live handles in [live_snap] for pinned-word heap presence before unwinding.
+local check_all_pinned_heaps(
+  reg: FfiHandleRegistry,
+  live_snap: [int],
+  heap_opt: RtHeap | #none,
+) -> FfiHandleError | #none {
+  st = loop i {
+    initial .has_err = false;
+    initial .err: FfiHandleError | #none = #none;
+    while i < live_snap.len && !has_err;
+    sidx = live_snap[i] else #outOfBounds -> 0;
+    slot = reg.slots[sidx] else #outOfBounds -> reg_sentinel_slot();
+    id = handle_id_new(sidx, slot.generation);
+    match reg_check_pinned_heap_present(reg, sidx, id, heap_opt) {
+      #ffiHandleErr(e) -> {
+        has_err' = true;
+        err' = #ffiHandleErr(e);
+      },
+      _ -> {
+        has_err' = false;
+      },
+    };
+  };
+  st.err
+}
+
+/// Decrements `in_deg` for `slot`'s `keeps` and intrusive `held(by:)` children, pushing newly ready slots.
+local release_ready_dependents(
+  reg: FfiHandleRegistry,
+  slot: HandleSlot,
+  id: HandleId,
+  in_deg: [int],
+  rest_ready: [int],
+) -> ([int], [int]) {
+  dec_keeps = loop di {
+    initial .deg = in_deg;
+    initial .stk = rest_ready;
+    while di < slot.keeps.len;
+    dep = slot.keeps[di] else #outOfBounds -> id;
+    nv = (deg[dep.slot] else #outOfBounds -> 1) - 1;
+    deg' = deg.set(dep.slot, nv) else #outOfBounds -> [];
+    stk' = if nv == 0 then stk.push(dep.slot) else stk;
+  };
+  dec_held = loop {
+    initial .deg = dec_keeps.deg;
+    initial .stk = dec_keeps.stk;
+    initial held_cur = slot.first_held_child;
+    initial .more = match slot.first_held_child { #none -> false, _ -> true };
+    while more;
+    match held_cur {
+      #none -> {
+        more' = false;
+      },
+      c -> {
+        cslot = reg.slots[c] else #outOfBounds -> reg_sentinel_slot();
+        nv = (deg[c] else #outOfBounds -> 1) - 1;
+        deg' = deg.set(c, nv) else #outOfBounds -> [];
+        stk' = if nv == 0 then stk.push(c) else stk;
+        held_cur' = cslot.next_held_sibling;
+        more' = match cslot.next_held_sibling { #none -> false, _ -> true };
+      },
+    };
+  };
+  (dec_held.deg, dec_held.stk)
+}
+
+/// Executes strictly iterative `O(V + E)` Step-2 DAG-postorder stop-release over all live handles.
+reg_stop_release_all(
+  reg: FfiHandleRegistry,
+  heap_opt: RtHeap | #none,
+  on_hook: (HandleId, Utf8String, HandleKind) -> int,
+) -> (FfiHandleRegistry, RtHeap | #none, StopReleaseReport) | FfiHandleError = if reg.live_count == 0 {
+  (reg, heap_opt, stop_release_report_new())
+} else {
+  (live_snap, init_in_deg, init_ready) = prepare_stop_postorder(reg);
+  match check_all_pinned_heaps(reg, live_snap, heap_opt) {
+    #ffiHandleErr(e) -> #ffiHandleErr(e),
+    #none -> {
+      st = loop {
+        initial .cur_reg = reg;
+        initial .cur_heap = heap_opt;
+        initial .in_deg = init_in_deg;
+        initial .ready = init_ready;
+        initial .entries: [StopReleaseEntry] = [];
+        initial .unabortable = 0;
+        initial .pinned_rel = 0;
+        initial .has_fail = false;
+        initial .fail: FfiHandleError | #none = #none;
+        while ready.len > 0 && !has_fail;
+        match ready.pop() {
+          #empty -> {
+            ready' = [];
+          },
+          (rest_ready, sidx) -> {
+            slot = cur_reg.slots[sidx] else #outOfBounds -> reg_sentinel_slot();
+            id = handle_id_new(sidx, slot.generation);
+            (action, raw_code) = dispatch_stop_hook(id, slot, on_hook);
+            unabortable' = unabortable + (if action == #unabortableMustConsumeLeak then 1 else 0);
+            pin_hit = match slot.pinned_word { #none -> 0, _ -> 1 };
+            pinned_rel' = pinned_rel + pin_hit;
+            (ndeg, nstk) = release_ready_dependents(cur_reg, slot, id, in_deg, rest_ready);
+            in_deg' = ndeg;
+            ready' = nstk;
+            match reg_finalize_slot(cur_reg, sidx, id, #stopReleased, cur_heap) {
+              #ffiHandleErr(e) -> {
+                has_fail' = true;
+                fail' = #ffiHandleErr(e);
+              },
+              (r1, h1) -> {
+                cur_reg' = r1;
+                cur_heap' = h1;
+                entries' = entries.push(
+                  StopReleaseEntry(
+                    id:,
+                    action:,
+                    raw_code:,
+                    not_passed_during_stop: slot.not_passed_during_stop,
+                  ),
+                );
+              },
+            };
+          },
+        };
+      };
+      match st.fail {
+        #ffiHandleErr(e) -> #ffiHandleErr(e),
+        #none -> match drain_residual_stop_cycle(st.cur_reg, st.cur_heap) {
+          #ffiHandleErr(e) -> #ffiHandleErr(e),
+          (r_final, h_final) -> (
+            r_final,
+            h_final,
+            StopReleaseReport(
+              entries: st.entries,
+              unabortable_leaks: st.unabortable,
+              pinned_words_released: st.pinned_rel,
+            ),
+          ),
+        },
+      }
+    },
+  }
+};

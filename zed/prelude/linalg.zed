@@ -40,9 +40,7 @@ local la_rect(m: LaMat, c: int, i: int) -> bool = i >= m.len || la_r(m, i).len =
 
 local la_sq(m: LaMat) -> bool = m.len > 0 && la_rect(m, m.len, 0);
 
-local la_e(n: int, k: int, i: int, a: [f64]) -> [f64] {
-  if i >= n then a else la_e(n, k, i + 1, a.push(if i == k then 1.0 else 0.0))
-}
+local la_e(n: int, k: int) -> [f64] = for i in 0..<n { if i == k then 1.0 else 0.0 };
 
 local TOL = { #piv -> 1.0e-13, #sym -> 1.0e-10, #chol -> 1.0e-14 };
 
@@ -65,21 +63,14 @@ local la_dot(a: [f64], b: [f64], k: int, hi: int, r: f64) -> f64 {
   if k >= hi then r else la_dot(a, b, k + 1, hi, r + la_g(a, k) * la_g(b, k))
 }
 
-local la_v(a: [f64], b: [f64], s: f64, m: LaVecOp, i: int, r: [f64]) -> [f64] {
-  if i >= a.len { r } else {
-    x = la_g(a, i);
-    v = match m { #scale -> x * s, #mul -> x * la_g(b, i), #axpy -> x - s * la_g(b, i) };
-    la_v(a, b, s, m, i + 1, r.push(v))
-  }
-}
+local la_v(a: [f64], b: [f64], s: f64, m: LaVecOp) -> [f64] = for i in 0..<a.len {
+  x = la_g(a, i);
+  match m { #scale -> x * s, #mul -> x * la_g(b, i), #axpy -> x - s * la_g(b, i) }
+};
 
-local la_col(m: LaMat, c: int, i: int, a: [f64]) -> [f64] {
-  if i >= m.len then a else la_col(m, c, i + 1, a.push(la_at(m, i, c)))
-}
+local la_col(m: LaMat, c: int) -> [f64] = for i in 0..<m.len { la_at(m, i, c) };
 
-local la_tr(m: LaMat, cols: int, c: int, a: LaMat) -> LaMat {
-  if c >= cols then a else la_tr(m, cols, c + 1, a.push(la_col(m, c, 0, [])))
-}
+local la_tr(m: LaMat, cols: int) -> LaMat = for c in 0..<cols { la_col(m, c) };
 
 local la_f(m: LaMat, v: [f64], i: int, a: f64, p: bool) -> f64 {
   if i >= (if m.len > 0 then m.len else v.len) { a } else {
@@ -92,51 +83,47 @@ local la_diag(m: LaMat, p: bool) -> f64 | #dimensionMismatch {
   if !la_sq(m) then #dimensionMismatch else la_f(m, [], 0, if p then 1.0 else 0.0, p)
 }
 
-local la_symr(a: LaMat, i: int, k: int, r: [f64]) -> [f64] {
-  if k >= a.len then r else la_symr(a, i, k + 1, r.push(if i <= k then la_at(a, i, k) else la_at(a, k, i)))
-}
+local la_symr(a: LaMat, i: int) -> [f64] = for k in 0..<a.len {
+  if i <= k then la_at(a, i, k) else la_at(a, k, i)
+};
 
-local la_mr(r: [f64], bt: LaMat, lh: (int, int), j: int, a: [f64]) -> [f64] {
-  if j >= bt.len then a else la_mr(r, bt, lh, j + 1, a.push(la_dot(r, la_r(bt, j), lh[0], lh[1], 0.0)))
-}
+local la_mr(r: [f64], bt: LaMat, lh: (int, int)) -> [f64] = for j in 0..<bt.len {
+  la_dot(r, la_r(bt, j), lh[0], lh[1], 0.0)
+};
 
-local la_mm(a: LaMat, bt: LaMat, k: int, bw: (int, int, LaShape), i: int, r: LaMat) -> LaMat {
-  if i >= a.len { r } else {
-    t = bw[2];
-    row = if t == #sym then la_symr(a, i, 0, []) else la_r(a, i);
-    lo = if t == #upper then i else if t == #banded && i > bw[0] then i - bw[0] else 0;
-    hi = if t == #lower then i + 1 else if t == #banded && i + bw[1] + 1 < k then i + bw[1] + 1 else k;
-    la_mm(a, bt, k, bw, i + 1, r.push(la_mr(row, bt, (lo, hi), 0, [])))
-  }
-}
+local la_mm(a: LaMat, bt: LaMat, k: int, bw: (int, int, LaShape)) -> LaMat = for i in 0..<a.len {
+  t = bw[2];
+  row = if t == #sym then la_symr(a, i) else la_r(a, i);
+  lo = if t == #upper then i else if t == #banded && i > bw[0] then i - bw[0] else 0;
+  hi = if t == #lower then i + 1 else if t == #banded && i + bw[1] + 1 < k then i + bw[1] + 1 else k;
+  la_mr(row, bt, (lo, hi))
+};
 
 local la_mg(a: LaMat, b: LaMat, bw: (int, int, LaShape)) -> LaMat | #dimensionMismatch {
   k, c = (la_r(a, 0).len, la_r(b, 0).len);
   sq = bw[2] == #dense || bw[2] == #banded || a.len == k;
   ok = bw[0] >= 0 && bw[1] >= 0 && a.len > 0 && k == b.len && sq;
   if !ok || b.len == 0 || !la_rect(a, k, 0) || !la_rect(b, c, 0) { #dimensionMismatch } else {
-    la_mm(a, transpose(b), k, bw, 0, [])
+    la_mm(a, transpose(b), k, bw)
   }
 }
 
 local la_mvg(a: LaMat, x: [f64], bw: (int, int, LaShape)) -> [f64] | #dimensionMismatch {
   sq = bw[2] == #dense || bw[2] == #banded || a.len == x.len;
   if bw[0] < 0 || bw[1] < 0 || a.len == 0 || !sq || !la_rect(a, x.len, 0) { #dimensionMismatch } else {
-    la_col(la_mm(a, [x], x.len, bw, 0, []), 0, 0, [])
+    la_col(la_mm(a, [x], x.len, bw), 0)
   }
 }
 
-local la_dm(d: [f64], b: LaMat, m: LaDiagMode, i: int, a: LaMat) -> LaMat {
-  if i >= (if m == #outer then d.len else b.len) { a } else {
-    r = la_r(b, if m == #outer then 0 else i);
-    v = if m == #right then la_v(r, d, 0.0, #mul, 0, []) else la_v(r, [], la_g(d, i), #scale, 0, []);
-    la_dm(d, b, m, i + 1, a.push(v))
-  }
-}
+local la_dm(d: [f64], b: LaMat, m: LaDiagMode) -> LaMat = for i in 0..<(if m
+  == #outer then d.len else b.len) {
+  r = la_r(b, if m == #outer then 0 else i);
+  if m == #right then la_v(r, d, 0.0, #mul) else la_v(r, [], la_g(d, i), #scale)
+};
 
 local la_dmg(d: [f64], b: LaMat, rt: bool) -> LaMat | #dimensionMismatch {
   ok = if rt then b.len > 0 && la_rect(b, d.len, 0) else d.len == b.len && la_rect(b, la_r(b, 0).len, 0);
-  if d.len == 0 || !ok then #dimensionMismatch else la_dm(d, b, if rt then #right else #left, 0, [])
+  if d.len == 0 || !ok then #dimensionMismatch else la_dm(d, b, if rt then #right else #left)
 }
 
 local la_ddiv(d: [f64], b: [f64], io: bool, tol: f64, i: int, a: [f64]) -> [f64] | #singularMatrix {
@@ -175,16 +162,13 @@ local la_piv(m: LaMat, c: int, r: int, re: int, br: int, bv: f64) -> int {
 local la_ebelow(m: LaMat, k: int, re: int, r: int, a: LaMat) -> LaMat {
   if r >= m.len { a } else if r <= k || r >= re { la_ebelow(m, k, re, r + 1, a.push(la_r(m, r))) } else {
     p, c = (la_r(m, k), la_r(m, r));
-    la_ebelow(m, k, re, r + 1, a.push(la_v(c, p, la_g(c, k) / la_g(p, k), #axpy, 0, [])))
+    la_ebelow(m, k, re, r + 1, a.push(la_v(c, p, la_g(c, k) / la_g(p, k), #axpy)))
   }
 }
 
-local la_aug(a: LaMat, b: [f64], i: int, r: LaMat) -> LaMat {
-  if i >= a.len { r } else {
-    row = if b.len == 0 then la_r(a, i).concat(la_e(a.len, i, 0, [])) else la_r(a, i).push(la_g(b, i));
-    la_aug(a, b, i + 1, r.push(row))
-  }
-}
+local la_aug(a: LaMat, b: [f64]) -> LaMat = for i in 0..<a.len {
+  if b.len == 0 then la_r(a, i).concat(la_e(a.len, i)) else la_r(a, i).push(la_g(b, i))
+};
 
 local la_gauss(m: LaMat, k: int, n: int, rs: int, tol: f64, d: f64) -> (LaMat, f64) | #singularMatrix {
   if k >= n { (m, d) } else {
@@ -193,8 +177,8 @@ local la_gauss(m: LaMat, k: int, n: int, rs: int, tol: f64, d: f64) -> (LaMat, f
     pv = la_at(m, pr, k);
     if pv != pv { (m, 0.0 / 0.0) } else if fabs(pv) <= tol { #singularMatrix } else {
       m1 = if pr == k { m } else {
-        rk = la_r(m, k);
-        t: LaMat = m.set(k, la_r(m, pr)) else #outOfBounds -> [];
+        (rk, rpr) = (la_r(m, k), la_r(m, pr));
+        t: LaMat = m.set(k, rpr) else #outOfBounds -> [];
         t.set(pr, rk) else #outOfBounds -> []
       };
       la_gauss(la_ebelow(m1, k, re, 0, []), k + 1, n, rs, tol, d * (if pr == k then pv else -pv))
@@ -215,14 +199,17 @@ local la_cr(a: LaMat, lp: LaMat, i: int, j: int, t: f64, r: [f64]) -> [f64] | #n
     if ds <= t || ds != ds { #notPositiveDefinite } else { la_cr(a, lp, i, j + 1, t, r.push(sqrt(ds))) }
   } else {
     lj = la_r(lp, j);
-    la_cr(a, lp, i, j + 1, t, r.push((la_at(a, i, j) - la_dot(r, lj, 0, j, 0.0)) / la_g(lj, j)))
+    lij = (la_at(a, i, j) - la_dot(r, lj, 0, j, 0.0)) / la_g(lj, j);
+    la_cr(a, lp, i, j + 1, t, r.push(lij))
   }
 }
 
 local la_chol(a: LaMat, i: int, t: f64, r: LaMat) -> LaMat | #notPositiveDefinite {
   if i >= a.len { r } else {
-    res = la_cr(a, r, i, 0, t, []);
-    match res { #notPositiveDefinite -> #notPositiveDefinite, row -> la_chol(a, i + 1, t, r.push(row)) }
+    match la_cr(a, r, i, 0, t, []) {
+      #notPositiveDefinite -> #notPositiveDefinite,
+      row -> la_chol(a, i + 1, t, r.push(row)),
+    }
   }
 }
 
@@ -233,15 +220,15 @@ local la_sol1(a: LaMat, aux: LaMat, e: [f64], tol: f64, k: LaSolveKind, rb: (int
     s = la_nm(a, 0.0, 0, 0.0);
     if la_bad(s) then #singularMatrix else la_sol1(a, aux, e, TOL[#piv] * s, k, rb)
   } else if k == #lower { la_ts(a, e, -1, tol, 0, []) } else if k == #upper {
-    la_ts(a, e, n, tol, n - 1, la_e(n, -1, 0, []))
+    la_ts(a, e, n, tol, n - 1, la_e(n, -1))
   } else if k == #chol {
     yf = la_ts(a, e, -1, tol, 0, []);
-    match yf { #singularMatrix -> #singularMatrix, y -> la_ts(aux, y, n, tol, n - 1, la_e(n, -1, 0, [])) }
+    match yf { #singularMatrix -> #singularMatrix, y -> la_ts(aux, y, n, tol, n - 1, la_e(n, -1)) }
   } else {
-    match la_gauss(la_aug(a, e, 0, []), 0, n, rb[0], tol, 1.0) {
+    match la_gauss(la_aug(a, e), 0, n, rb[0], tol, 1.0) {
       #singularMatrix -> #singularMatrix,
       r -> if r[1] != r[1] { #singularMatrix } else {
-        la_ts(r[0], la_col(r[0], n, 0, []), rb[1], tol, n - 1, la_e(n, -1, 0, []))
+        la_ts(r[0], la_col(r[0], n), rb[1], tol, n - 1, la_e(n, -1))
       },
     }
   }
@@ -253,13 +240,13 @@ local la_invc(a: LaMat, aux: LaMat, tol: f64, k: LaSolveKind, c: int, r: LaMat) 
     s = la_nm(a, 0.0, 0, 0.0);
     if la_bad(s) then #singularMatrix else la_invc(a, aux, TOL[#piv] * s, k, 0, [])
   } else if c >= n { transpose(r) } else if k == #gauss {
-    match la_gauss(la_aug(a, [], 0, []), 0, n, n, tol, 1.0) {
+    match la_gauss(la_aug(a, []), 0, n, n, tol, 1.0) {
       #singularMatrix -> #singularMatrix,
       g -> if g[1] != g[1] then #singularMatrix else la_invc(g[0], [], tol, #gaussAug, 0, []),
     }
   } else {
-    res = if k == #gaussAug { la_ts(a, la_col(a, n + c, 0, []), n, tol, n - 1, la_e(n, -1, 0, [])) } else {
-      la_sol1(a, aux, la_e(n, c, 0, []), tol, k, (n, n))
+    res = if k == #gaussAug { la_ts(a, la_col(a, n + c), n, tol, n - 1, la_e(n, -1)) } else {
+      la_sol1(a, aux, la_e(n, c), tol, k, (n, n))
     };
     match res { #singularMatrix -> #singularMatrix, x -> la_invc(a, aux, tol, k, c + 1, r.push(x)) }
   }
@@ -300,7 +287,7 @@ dot(a: [f64], b: [f64]) -> f64 | #dimensionMismatch {
   if a.len != b.len then #dimensionMismatch else la_dot(a, b, 0, a.len, 0.0)
 }
 
-outer(a: [f64], b: [f64]) -> [[f64]] = la_dm(a, [b], #outer, 0, []);
+outer(a: [f64], b: [f64]) -> [[f64]] = la_dm(a, [b], #outer);
 
 norm2(v: [f64]) -> f64 {
   s = la_nv(v, 0.0, 0, 0.0);
@@ -320,7 +307,7 @@ cross7(u: [f64], v: [f64]) -> [f64] | #dimensionMismatch {
   if u.len != 7 || v.len != 7 then #dimensionMismatch else im(alg_mul(oct(0.0, u), oct(0.0, v)))
 }
 
-transpose(a: [[f64]]) -> [[f64]] = if a.len == 0 then [] else la_tr(a, la_r(a, 0).len, 0, []);
+transpose(a: [[f64]]) -> [[f64]] = if a.len == 0 then [] else la_tr(a, la_r(a, 0).len);
 
 transpose(d: Diagonal) -> Diagonal = d;
 
@@ -349,7 +336,7 @@ trace(s: Spd) -> f64 | #dimensionMismatch = trace(s.rows);
 matvec(a: [[f64]], x: [f64]) -> [f64] | #dimensionMismatch = la_mvg(a, x, (0, 0, #dense));
 
 matvec(d: Diagonal, x: [f64]) -> [f64] | #dimensionMismatch {
-  if d.diag.len != x.len then #dimensionMismatch else la_v(d.diag, x, 0.0, #mul, 0, [])
+  if d.diag.len != x.len then #dimensionMismatch else la_v(d.diag, x, 0.0, #mul)
 }
 
 matvec(u: UpperTriangular, x: [f64]) -> [f64] | #dimensionMismatch = la_mvg(u.rows, x, (0, 0, #upper));
@@ -360,11 +347,9 @@ matvec(s: Symmetric, x: [f64]) -> [f64] | #dimensionMismatch = la_mvg(s.rows, x,
 
 matvec(q: Orthogonal, x: [f64]) -> [f64] | #dimensionMismatch = la_mvg(q.rows, x, (0, 0, #dense));
 
-matvec(a: Banded, x: [f64]) -> [f64] | #dimensionMismatch = la_mvg(
-  a.rows,
-  x,
-  (a.lower_bw, a.upper_bw, #banded),
-);
+matvec(a: Banded, x: [f64]) -> [f64] | #dimensionMismatch {
+  la_mvg(a.rows, x, (a.lower_bw, a.upper_bw, #banded))
+}
 
 matmul(a: [[f64]], b: [[f64]]) -> [[f64]] | #dimensionMismatch = la_mg(a, b, (0, 0, #dense));
 
@@ -380,9 +365,7 @@ matmul(a: Map(int, Map(int, f64)), b: Map(int, Map(int, f64))) -> [[f64]] | #dim
 }
 
 matmul(a: Diagonal, b: Diagonal) -> Diagonal | #dimensionMismatch {
-  if a.diag.len != b.diag.len then #dimensionMismatch else Diagonal(
-    diag: la_v(a.diag, b.diag, 0.0, #mul, 0, []),
-  )
+  if a.diag.len != b.diag.len then #dimensionMismatch else Diagonal(diag: la_v(a.diag, b.diag, 0.0, #mul))
 }
 
 matmul(a: Diagonal, b: [[f64]]) -> [[f64]] | #dimensionMismatch = la_dmg(a.diag, b, false);
@@ -408,11 +391,9 @@ matmul(l: LowerTriangular, b: [[f64]]) -> [[f64]] | #dimensionMismatch = la_mg(l
 
 matmul(s: Symmetric, b: [[f64]]) -> [[f64]] | #dimensionMismatch = la_mg(s.rows, b, (0, 0, #sym));
 
-matmul(a: Banded, b: [[f64]]) -> [[f64]] | #dimensionMismatch = la_mg(
-  a.rows,
-  b,
-  (a.lower_bw, a.upper_bw, #banded),
-);
+matmul(a: Banded, b: [[f64]]) -> [[f64]] | #dimensionMismatch {
+  la_mg(a.rows, b, (a.lower_bw, a.upper_bw, #banded))
+}
 
 det(a: [[f64]]) -> f64 | #dimensionMismatch {
   if !la_sq(a) { #dimensionMismatch } else {

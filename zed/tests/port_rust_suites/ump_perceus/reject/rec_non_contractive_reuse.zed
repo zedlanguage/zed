@@ -1,0 +1,12 @@
+//! expect-reject: E_REC_NON_CONTRACTIVE
+//!
+//! Unguarded recursive reuse type aliases without a guarding constructor are rejected before UMP reuse
+//! planning.
+//!
+//! - Ports: crates/zed-check/tests/rec_scc.rs
+
+/// Alias defined directly as the companion alias without a guarding constructor.
+type ReuseNode = ReuseNext;
+
+/// Companion alias closing the unguarded cycle.
+type ReuseNext = ReuseNode;

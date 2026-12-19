@@ -1,0 +1,165 @@
+//! Pure-Zed port of `FlatSlab` outer-`Theta` Perceus ping-pong double-buffer recycling (integer DP rows,
+//! `f64` stencils, shared CoW snapshots, `@cryptosafe` isolation) and pointer-niche binary-tree slab
+//! (`#leaf | (Tree, Tree)`) allocation, sharing, and `Theta` spine traversal.
+//!
+//! - Ports: crates/zed-driver/tests/pingpong_flat_slab_audit.rs
+//! - Ports: crates/zed-driver/tests/perf_niche_slab_binary_trees_pmu.rs
+//! - Ports: crates/zed-driver/tests/r10_wave_o3a_niche_slab.rs
+//! - Ports: crates/zed-driver/tests/audit_bug_make_pair_tree_leak_pmu.rs
+
+/// Binary tree exercising pointer-niche pair slab allocation (`#leaf | (Tree, Tree)`).
+type Tree = #leaf | (Tree, Tree);
+
+/// Builds a complete binary tree of depth `d`.
+make_tree(d: int[0..=16]) -> Tree = if d == 0 { #leaf } else if d == 1 { (#leaf, #leaf) } else {
+  (make_tree(d - 1), make_tree(d - 1))
+};
+
+/// Counts nodes in a binary tree (`2^(d+1) - 1` for a full tree of depth `d`).
+check_tree(t: Tree, acc: int[0..]) -> int[0..] = match t {
+  #leaf -> acc + 1,
+  (#leaf, #leaf) -> acc + 3,
+  (left, right) -> check_tree(right, check_tree(left, acc + 1)),
+};
+
+/// Builds a left-leaning tree spine of length `n` inside a `Theta` loop.
+make_spine(n: int[0..=1024]) -> Tree = loop i {
+  initial .t: Tree = #leaf;
+  while i < n;
+  t' = (t, #leaf);
+}.t;
+
+/// Walks a tree spine iteratively, counting internal nodes.
+walk_spine(t: Tree) -> int[0..] = loop _step {
+  initial .cur: Tree = t;
+  initial .acc: int[0..] = 0;
+  while !(cur is #leaf);
+  cur' = match cur { #leaf -> #leaf, (l, _r) -> l };
+  acc' = acc + 1;
+}.acc;
+
+/// Levenshtein edit-distance DP exercising `FlatSlab` ping-pong integer row buffer recycling.
+lev_dp(a: [int], b: [int]) -> int {
+  m = a.len;
+  n = b.len;
+  if m == 0 { n } else if n == 0 { m } else {
+    init_row = loop j {
+      initial .row: [int] = [];
+      while j <= n;
+      row' = row.push(j);
+    }.row;
+    final_row = loop i {
+      initial .row: [int] = init_row;
+      while i < m;
+      ai = a[i] else #outOfBounds -> 0;
+      next = loop j {
+        initial .out: [int] = [i + 1];
+        initial .left: int = i + 1;
+        while j < n;
+        bj = b[j] else #outOfBounds -> 0;
+        cost = if ai == bj then 0 else 1;
+        diag = row[j] else #outOfBounds -> 0;
+        up = row[j + 1] else #outOfBounds -> 0;
+        v = min(min(up + 1, left + 1), diag + cost);
+        left' = v;
+        out' = out.push(v);
+      };
+      row' = next.out;
+    }.row;
+    final_row[n] else #outOfBounds -> 0
+  }
+} test {
+  ([107, 105, 116, 116, 101, 110], [115, 105, 116, 116, 105, 110, 103]) -> 3,
+  ([1, 2, 3], [1, 2, 3]) -> 0,
+  ([], [1, 2]) -> 2,
+}
+
+/// 1D `f64` stencil exercising `FlatSlab` ping-pong recycling over floating-point rows.
+f64_stencil(steps: int, n: int) -> f64 {
+  init_r = loop j {
+    initial .row: [f64] = [];
+    while j < n;
+    row' = row.push(1.0);
+  }.row;
+  final_r = loop i {
+    initial .row: [f64] = init_r;
+    while i < steps;
+    next = loop j {
+      initial .out: [f64] = [0.5];
+      while j < n - 1;
+      a = row[j] else #outOfBounds -> 0.0;
+      b = row[j + 1] else #outOfBounds -> 0.0;
+      out' = out.push(0.5 * (a + b));
+    };
+    row' = next.out;
+  }.row;
+  final_r[n - 1] else #outOfBounds -> 0.0
+}
+
+/// Verifies shared (`rc == 2`) base row is preserved untouched across ping-pong loop iterations.
+shared_pingpong_cow(steps: int) -> int {
+  base = [10, 20, 30, 40];
+  res = loop i {
+    initial .row: [int] = base;
+    while i < steps;
+    next = loop j {
+      initial .out: [int] = [i + 1];
+      while j < 3;
+      prev_v = row[j] else #outOfBounds -> 0;
+      out' = out.push(prev_v + 1);
+    };
+    row' = next.out;
+  }.row;
+  b0 = base[0];
+  b3 = base[3];
+  r3 = res[3] else #outOfBounds -> -1;
+  b0 * 10000 + b3 * 100 + r3
+} test { 5 -> 104005 }
+
+/// Ping-pong loop under `@cryptosafe` verifying slab recycling respects constant-time isolation.
+@cryptosafe
+crypto_pingpong(steps: int) -> int {
+  init_r = [1, 2, 3, 4];
+  final_r = loop i {
+    initial .row: [int] = init_r;
+    while i < steps;
+    next = loop j {
+      initial .out: [int] = [0];
+      while j < 3;
+      prev_v = row[j] else #outOfBounds -> 0;
+      out' = out.push(prev_v + 1);
+    };
+    row' = next.out;
+  }.row;
+  final_r[3] else #outOfBounds -> 0
+} test { 4 -> 3 }
+
+/// Tests pointer-niche binary tree slab: stretch, long-lived, shared `rc == 2`, and `Theta` spine.
+test_niche_slab_binary_trees() -> bool {
+  stretch = check_tree(make_tree(7), 0);
+  long_lived = make_tree(6);
+  shared = make_tree(4);
+  spine_len = walk_spine(make_spine(12));
+  stretch == 255
+    && check_tree(long_lived, 0) == 127
+    && check_tree(shared, 0) == 31
+    && check_tree(shared, 0) == 31
+    && spine_len == 12
+}
+
+/// Tests `FlatSlab` ping-pong recycling across int DP, `f64` stencil, CoW, and `@cryptosafe`.
+test_flatslab_pingpong_recycling() -> bool {
+  d = lev_dp([107, 105, 116, 116, 101, 110], [115, 105, 116, 116, 105, 110, 103]);
+  f = f64_stencil(6, 5);
+  d == 3 && f > 0.0 && shared_pingpong_cow(5) == 104005 && crypto_pingpong(4) == 3
+}
+
+/// Entry point returning the deterministic FlatSlab + NicheSlab checksum for 4-way parity.
+main() -> int {
+  d = lev_dp([107, 105, 116, 116, 101, 110], [115, 105, 116, 116, 105, 110, 103]);
+  f_bit = if f64_stencil(6, 5) > 0.0 then 1 else 0;
+  cow = shared_pingpong_cow(5);
+  cr = crypto_pingpong(4);
+  bt = check_tree(make_tree(6), 0) + walk_spine(make_spine(12));
+  d * 1000000 + cow + cr + f_bit + bt
+}

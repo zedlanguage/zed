@@ -164,7 +164,48 @@ check_wal_torn_and_durability(_u: int) -> bool {
     && rec.discarded_tail_bytes == 0;
   torn_tail = wal_slice(v1.durable, 0, v1.durable.len() - 5);
   rec_torn = wal_recover(torn_tail);
-  torn_ok = rec_torn.committed_tx_count == 2 && rec_torn.discarded_tail_bytes > 0;
+  // Craft a torn 34-byte tail header with corrupt klen = 0xFFFF_FFFF (4.29B) to guard against OOM/DoS.
+  corrupt_hdr = [
+    90,
+    87,
+    65,
+    76,
+    1,
+    2,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    255,
+    255,
+    255,
+    255,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+  ];
+  rec_corrupt = wal_recover(v1.durable.concat(corrupt_hdr));
+  torn_ok = rec_torn.committed_tx_count == 2
+    && rec_torn.discarded_tail_bytes > 0
+    && rec_corrupt.committed_tx_count == 2
+    && rec_corrupt.discarded_tail_bytes == 34;
   v_dirty = wal_vfs_append(
     v1,
     WalRecord(seq: 6, tx_id: 30, strength: #raw, is_commit: false, idem_key: [], payload: [5, 6, 7]),

@@ -1,0 +1,374 @@
+//! Mirrors: crates/zed-rt/src/codec_bin/scalar.rs
+
+import rt.codec_text_bin.bin_core.{
+  BinCodecError,
+  BinCursor,
+  BinReadByteOut,
+  BinReadSliceOut,
+  Endian,
+  bin_cursor_base_pos,
+  bin_cursor_read_exact,
+  bin_cursor_read_u8,
+  bin_err_bad_encoding,
+};
+
+/// Canonical quiet NaN bit pattern for IEEE-754 `f32` (`0x7FC0_0000`).
+local SC_CANON_F32_NAN = 2143289344;
+
+/// Canonical quiet NaN bit pattern for IEEE-754 `f64` (`0x7FF8_0000_0000_0000`).
+local SC_CANON_F64_NAN = 9221120237041090560;
+
+/// Sign bit masks for `f32` and `f64`.
+local SC_F32_EXP_MASK = 255;
+
+local SC_F32_FRAC_MASK = 8388607;
+
+local SC_F64_EXP_MASK = 2047;
+
+local SC_F64_FRAC_MASK = shl(1, 52) - 1;
+
+/// Decoded integer scalar paired with updated [BinCursor].
+struct ScalarIntOut { value: int, cursor: BinCursor }
+
+/// Decoded float scalar paired with updated [BinCursor].
+struct ScalarFloatOut { value: f64, cursor: BinCursor }
+
+/// Returns canonical quiet NaN bit pattern for `f32` (`0x7FC0_0000`).
+canon_f32_nan_bits() -> int = SC_CANON_F32_NAN;
+
+/// Returns canonical quiet NaN bit pattern for `f64` (`0x7FF8_0000_0000_0000`).
+canon_f64_nan_bits() -> int = SC_CANON_F64_NAN;
+
+/// Computes exact `2.0^e` via binary exponentiation for IEEE-754 bit conversion.
+local sc_pow2(e: int) -> f64 {
+  neg = e < 0;
+  steps = if neg then -e else e;
+  step_base = if neg then 0.5 else 2.0;
+  loop {
+    initial rem = steps;
+    initial base = step_base;
+    initial .acc = 1.0;
+    while rem > 0;
+    acc' = if bitAnd(rem, 1) != 0 then acc * base else acc;
+    base' = base * base;
+    rem' = shr(rem, 1);
+  }.acc
+}
+
+/// Converts native `f64` to its exact 64-bit IEEE-754 bit pattern (canonicalizing NaN).
+sc_f64_to_bits(value: f64) -> int = if !(value == value) { SC_CANON_F64_NAN } else {
+  is_neg = if value == 0.0 then 1.0 / value < 0.0 else value < 0.0;
+  sign = if is_neg then shl(1, 63) else 0;
+  mag = if is_neg then -value else value;
+  if mag == 0.0 { sign } else if mag == 1.0 / 0.0 { bitOr(sign, shl(SC_F64_EXP_MASK, 52)) } else {
+    e = loop {
+      initial .lo = -1074;
+      initial hi = 1024;
+      while lo + 1 < hi;
+      mid = lo + shr(hi - lo, 1);
+      if mag >= sc_pow2(mid) {
+        lo' = mid;
+      } else {
+        hi' = mid;
+      };
+    }.lo;
+    is_sub = e < -1022;
+    exp_field = if is_sub then 0 else e + 1023;
+    start_p = if is_sub then -1023 else e - 1;
+    rem0 = if is_sub then mag else mag - sc_pow2(e);
+    frac = loop k {
+      initial rem = rem0;
+      initial p = start_p;
+      initial .bits = 0;
+      while k < 52;
+      step = sc_pow2(p);
+      if rem >= step {
+        rem' = rem - step;
+        bits' = bitOr(shl(bits, 1), 1);
+      } else {
+        bits' = shl(bits, 1);
+      };
+      p' = p - 1;
+    }.bits;
+    bitOr(sign, bitOr(shl(exp_field, 52), frac))
+  }
+};
+
+/// Converts an IEEE-754 64-bit pattern into native `f64`.
+sc_f64_from_bits(bits: int) -> f64 {
+  is_neg = bitAnd(shr(bits, 63), 1) != 0;
+  exp_field = bitAnd(shr(bits, 52), SC_F64_EXP_MASK);
+  frac = bitAnd(bits, SC_F64_FRAC_MASK);
+  if exp_field == SC_F64_EXP_MASK {
+    if frac != 0 { 0.0 / 0.0 } else if is_neg { -1.0 / 0.0 } else { 1.0 / 0.0 }
+  } else if exp_field == 0 && frac == 0 { if is_neg then -0.0 else 0.0 } else {
+    is_sub = exp_field == 0;
+    base_exp = if is_sub then -1022 else exp_field - 1023;
+    init_mag = if is_sub then 0.0 else sc_pow2(base_exp);
+    mag = loop k {
+      initial .acc = init_mag;
+      while k < 52;
+      sh = 51 - k;
+      bit = if sh >= 0 then bitAnd(shr(frac, sh), 1) else 0;
+      acc' = if bit != 0 then acc + sc_pow2(base_exp - 1 - k) else acc;
+    }.acc;
+    if is_neg then -mag else mag
+  }
+}
+
+/// Converts IEEE-754 `f32` 32-bit pattern into native `f64`.
+sc_f32_bits_to_f64(bits32: int) -> f64 {
+  is_neg = bitAnd(shr(bits32, 31), 1) != 0;
+  exp_field = bitAnd(shr(bits32, 23), SC_F32_EXP_MASK);
+  frac = bitAnd(bits32, SC_F32_FRAC_MASK);
+  if exp_field == SC_F32_EXP_MASK {
+    if frac != 0 { 0.0 / 0.0 } else if is_neg { -1.0 / 0.0 } else { 1.0 / 0.0 }
+  } else if exp_field == 0 && frac == 0 { if is_neg then -0.0 else 0.0 } else {
+    is_sub = exp_field == 0;
+    base_exp = if is_sub then -126 else exp_field - 127;
+    init_mag = if is_sub then 0.0 else sc_pow2(base_exp);
+    mag = loop k {
+      initial .acc = init_mag;
+      while k < 23;
+      sh = 22 - k;
+      bit = if sh >= 0 then bitAnd(shr(frac, sh), 1) else 0;
+      acc' = if bit != 0 then acc + sc_pow2(base_exp - 1 - k) else acc;
+    }.acc;
+    if is_neg then -mag else mag
+  }
+}
+
+/// Converts native `f64` to nearest-even IEEE-754 `f32` 32-bit pattern (canonicalizing NaN).
+sc_f64_to_f32_bits(value: f64) -> int = if !(value == value) { SC_CANON_F32_NAN } else {
+  b64 = sc_f64_to_bits(value);
+  sign = shl(bitAnd(shr(b64, 63), 1), 31);
+  exp64 = bitAnd(shr(b64, 52), SC_F64_EXP_MASK);
+  frac64 = bitAnd(b64, SC_F64_FRAC_MASK);
+  if exp64 == SC_F64_EXP_MASK {
+    if frac64 != 0 then SC_CANON_F32_NAN else bitOr(sign, shl(SC_F32_EXP_MASK, 23))
+  } else if exp64 == 0 && frac64 == 0 { sign } else {
+    unbiased = exp64 - 1023;
+    if unbiased > 127 { bitOr(sign, shl(SC_F32_EXP_MASK, 23)) } else if unbiased >= -126 {
+      exp32 = unbiased + 127;
+      raw_f = shr(frac64, 29);
+      rem = bitAnd(frac64, shl(1, 29) - 1);
+      half = shl(1, 28);
+      round_up = rem > half || rem == half && bitAnd(raw_f, 1) != 0;
+      rounded = raw_f + (if round_up then 1 else 0);
+      if rounded >= shl(1, 23) { bitOr(sign, shl(exp32 + 1, 23)) } else {
+        bitOr(sign, bitOr(shl(exp32, 23), rounded))
+      }
+    } else if unbiased >= -150 {
+      shift = -126 - unbiased;
+      mant = bitOr(shl(1, 52), frac64);
+      total_sh = 29 + shift;
+      raw_f = if total_sh < 63 then shr(mant, total_sh) else 0;
+      bitOr(sign, bitAnd(raw_f, SC_F32_FRAC_MASK))
+    } else { sign }
+  }
+};
+
+/// Returns `true` iff 32-bit pattern [bits32] represents an IEEE-754 `f32` NaN.
+sc_f32_bits_is_nan(bits32: int) -> bool = bitAnd(shr(bits32, 23), SC_F32_EXP_MASK) == SC_F32_EXP_MASK
+  && bitAnd(bits32, SC_F32_FRAC_MASK) != 0;
+
+/// Returns `true` iff 64-bit pattern [bits64] represents an IEEE-754 `f64` NaN.
+sc_f64_bits_is_nan(bits64: int) -> bool = bitAnd(shr(bits64, 52), SC_F64_EXP_MASK) == SC_F64_EXP_MASK
+  && bitAnd(bits64, SC_F64_FRAC_MASK) != 0;
+
+/// Canonicalizes any `f32` NaN bit pattern to [SC_CANON_F32_NAN].
+canonicalize_f32_bits(bits32: int) -> int = if sc_f32_bits_is_nan(bits32) then SC_CANON_F32_NAN else bits32;
+
+/// Canonicalizes any `f64` NaN bit pattern to [SC_CANON_F64_NAN].
+canonicalize_f64_bits(bits64: int) -> int = if sc_f64_bits_is_nan(bits64) then SC_CANON_F64_NAN else bits64;
+
+/// Appends [n] bytes of [val] in explicit [endian] byte order onto [out].
+local sc_push_bytes(val: int, n: int, endian: Endian, out: [int]) -> [int] = loop i {
+  initial .acc = out;
+  while i < n;
+  raw_sh = match endian { #big -> (n - 1 - i) * 8, #little -> i * 8 };
+  sh = if raw_sh >= 0 then raw_sh else 0;
+  acc' = acc.push(bitAnd(shr(val, sh), 255));
+}.acc;
+
+/// Unpacks [n] bytes from [bs] in explicit [endian] byte order.
+local sc_unpack_uint(bs: [int], n: int, endian: Endian) -> int = loop i {
+  initial .acc = 0;
+  while i < n;
+  b = bitAnd(bs[i] else #outOfBounds -> 0, 255);
+  raw_sh = match endian { #big -> (n - 1 - i) * 8, #little -> i * 8 };
+  sh = if raw_sh >= 0 then raw_sh else 0;
+  acc' = bitOr(acc, shl(b, sh));
+}.acc;
+
+/// Encodes one `u8` byte onto [out].
+encode_u8(value: int, out: [int]) -> [int] = out.push(bitAnd(value, 255));
+
+/// Decodes one `u8` byte from [cursor].
+decode_u8(cursor: BinCursor) -> ScalarIntOut | BinCodecError = match bin_cursor_read_u8(cursor, "u8") {
+  (e is BinCodecError) -> e,
+  (r is BinReadByteOut) -> ScalarIntOut(value: r.byte, cursor: r.cursor),
+};
+
+/// Encodes one `i8` byte onto [out].
+encode_i8(value: int, out: [int]) -> [int] = out.push(bitAnd(value, 255));
+
+/// Decodes one `i8` byte from [cursor] (sign-extended to `int`).
+decode_i8(cursor: BinCursor) -> ScalarIntOut | BinCodecError = match bin_cursor_read_u8(cursor, "i8") {
+  (e is BinCodecError) -> e,
+  (r is BinReadByteOut) -> ScalarIntOut(
+    value: if r.byte >= 128 then r.byte - 256 else r.byte,
+    cursor: r.cursor,
+  ),
+};
+
+/// Encodes `u16` in [endian] order onto [out].
+encode_u16(value: int, endian: Endian, out: [int]) -> [int] = sc_push_bytes(value, 2, endian, out);
+
+/// Decodes `u16` in [endian] order from [cursor].
+decode_u16(cursor: BinCursor, endian: Endian) -> ScalarIntOut | BinCodecError = match bin_cursor_read_exact(
+  cursor,
+  2,
+  "u16",
+) {
+  (e is BinCodecError) -> e,
+  (r is BinReadSliceOut) -> ScalarIntOut(value: sc_unpack_uint(r.bytes, 2, endian), cursor: r.cursor),
+};
+
+/// Encodes `i16` in [endian] order onto [out].
+encode_i16(value: int, endian: Endian, out: [int]) -> [int] = sc_push_bytes(value, 2, endian, out);
+
+/// Decodes `i16` in [endian] order from [cursor] (sign-extended).
+decode_i16(cursor: BinCursor, endian: Endian) -> ScalarIntOut | BinCodecError = match bin_cursor_read_exact(
+  cursor,
+  2,
+  "i16",
+) {
+  (e is BinCodecError) -> e,
+  (r is BinReadSliceOut) -> {
+    u = sc_unpack_uint(r.bytes, 2, endian);
+    ScalarIntOut(value: if u >= 32768 then u - 65536 else u, cursor: r.cursor)
+  },
+};
+
+/// Encodes `u32` in [endian] order onto [out].
+encode_u32(value: int, endian: Endian, out: [int]) -> [int] = sc_push_bytes(value, 4, endian, out);
+
+/// Decodes `u32` in [endian] order from [cursor].
+decode_u32(cursor: BinCursor, endian: Endian) -> ScalarIntOut | BinCodecError = match bin_cursor_read_exact(
+  cursor,
+  4,
+  "u32",
+) {
+  (e is BinCodecError) -> e,
+  (r is BinReadSliceOut) -> ScalarIntOut(value: sc_unpack_uint(r.bytes, 4, endian), cursor: r.cursor),
+};
+
+/// Encodes `i32` in [endian] order onto [out].
+encode_i32(value: int, endian: Endian, out: [int]) -> [int] = sc_push_bytes(value, 4, endian, out);
+
+/// Decodes `i32` in [endian] order from [cursor] (sign-extended).
+decode_i32(cursor: BinCursor, endian: Endian) -> ScalarIntOut | BinCodecError = match bin_cursor_read_exact(
+  cursor,
+  4,
+  "i32",
+) {
+  (e is BinCodecError) -> e,
+  (r is BinReadSliceOut) -> {
+    u = sc_unpack_uint(r.bytes, 4, endian);
+    ScalarIntOut(value: if u >= 2147483648 then u - 4294967296 else u, cursor: r.cursor)
+  },
+};
+
+/// Encodes `u64` in [endian] order onto [out].
+encode_u64(value: int, endian: Endian, out: [int]) -> [int] = sc_push_bytes(value, 8, endian, out);
+
+/// Decodes `u64` in [endian] order from [cursor].
+decode_u64(cursor: BinCursor, endian: Endian) -> ScalarIntOut | BinCodecError = match bin_cursor_read_exact(
+  cursor,
+  8,
+  "u64",
+) {
+  (e is BinCodecError) -> e,
+  (r is BinReadSliceOut) -> ScalarIntOut(value: sc_unpack_uint(r.bytes, 8, endian), cursor: r.cursor),
+};
+
+/// Encodes `i64` in [endian] order onto [out].
+encode_i64(value: int, endian: Endian, out: [int]) -> [int] = sc_push_bytes(value, 8, endian, out);
+
+/// Decodes `i64` in [endian] order from [cursor].
+decode_i64(cursor: BinCursor, endian: Endian) -> ScalarIntOut | BinCodecError = match bin_cursor_read_exact(
+  cursor,
+  8,
+  "i64",
+) {
+  (e is BinCodecError) -> e,
+  (r is BinReadSliceOut) -> {
+    u = sc_unpack_uint(r.bytes, 8, endian);
+    ScalarIntOut(value: if u >= shl(1, 63) then u - shl(1, 64) else u, cursor: r.cursor)
+  },
+};
+
+/// Encodes IEEE-754 `f32` (canonicalizing NaN) in [endian] order onto [out].
+encode_f32(value: f64, endian: Endian, out: [int]) -> [int] = encode_u32(
+  sc_f64_to_f32_bits(value),
+  endian,
+  out,
+);
+
+/// Decodes IEEE-754 `f32` in [endian] order, canonicalizing any NaN.
+decode_f32(cursor: BinCursor, endian: Endian) -> ScalarFloatOut | BinCodecError = match bin_cursor_read_exact(
+  cursor,
+  4,
+  "f32",
+) {
+  (e is BinCodecError) -> e,
+  (r is BinReadSliceOut) -> {
+    bits = canonicalize_f32_bits(sc_unpack_uint(r.bytes, 4, endian));
+    ScalarFloatOut(value: sc_f32_bits_to_f64(bits), cursor: r.cursor)
+  },
+};
+
+/// Strictly canonical `f32` decoder rejecting non-canonical NaN bit patterns at exact `at`.
+decode_f32_canonical(cursor: BinCursor, endian: Endian) -> ScalarFloatOut | BinCodecError {
+  at = bin_cursor_base_pos(cursor);
+  match bin_cursor_read_exact(cursor, 4, "f32") {
+    (e is BinCodecError) -> e,
+    (r is BinReadSliceOut) -> {
+      bits = sc_unpack_uint(r.bytes, 4, endian);
+      if sc_f32_bits_is_nan(bits) && bits != SC_CANON_F32_NAN {
+        bin_err_bad_encoding(at, "f32", "non-canonical NaN bit pattern")
+      } else { ScalarFloatOut(value: sc_f32_bits_to_f64(bits), cursor: r.cursor) }
+    },
+  }
+}
+
+/// Encodes IEEE-754 `f64` (canonicalizing NaN) in [endian] order onto [out].
+encode_f64(value: f64, endian: Endian, out: [int]) -> [int] = encode_u64(sc_f64_to_bits(value), endian, out);
+
+/// Decodes IEEE-754 `f64` in [endian] order, canonicalizing any NaN.
+decode_f64(cursor: BinCursor, endian: Endian) -> ScalarFloatOut | BinCodecError = match bin_cursor_read_exact(
+  cursor,
+  8,
+  "f64",
+) {
+  (e is BinCodecError) -> e,
+  (r is BinReadSliceOut) -> {
+    bits = canonicalize_f64_bits(sc_unpack_uint(r.bytes, 8, endian));
+    ScalarFloatOut(value: sc_f64_from_bits(bits), cursor: r.cursor)
+  },
+};
+
+/// Strictly canonical `f64` decoder rejecting non-canonical NaN bit patterns at exact `at`.
+decode_f64_canonical(cursor: BinCursor, endian: Endian) -> ScalarFloatOut | BinCodecError {
+  at = bin_cursor_base_pos(cursor);
+  match bin_cursor_read_exact(cursor, 8, "f64") {
+    (e is BinCodecError) -> e,
+    (r is BinReadSliceOut) -> {
+      bits = sc_unpack_uint(r.bytes, 8, endian);
+      if sc_f64_bits_is_nan(bits) && bits != SC_CANON_F64_NAN {
+        bin_err_bad_encoding(at, "f64", "non-canonical NaN bit pattern")
+      } else { ScalarFloatOut(value: sc_f64_from_bits(bits), cursor: r.cursor) }
+    },
+  }
+}

@@ -1,0 +1,326 @@
+//! Mirrors: crates/zed-rt/src/codec_value_archive.rs
+
+import rt.codec_text_bin.bin_core.{
+  BinCodecError,
+  BinCursor,
+  BinReadSliceOut,
+  bin_cursor_new,
+  bin_cursor_read_exact,
+};
+import rt.codec_text_bin.codec_value_types.{
+  CodecFailure,
+  CodecValue,
+  cv_as_bytes,
+  cv_fail_invalid,
+  cv_from_bin_err,
+};
+import rt.codec_text_bin.scalar.{ScalarIntOut, decode_u32, decode_u8, encode_u32, encode_u8};
+import rt.codec_text_bin.text_core.{ct_bytes_to_utf8, ct_extend_slice, ct_sat_add, ct_utf8_to_bytes};
+
+/// Default anti-zip-bomb ceiling for decompressed stream and container archive output (`64 MiB`).
+local CVA_MAX_DECOMPRESSED = 67108864;
+
+/// Maximum entry count ceiling for safe archive decoding (`65536`).
+local CVA_MAX_ENTRIES = 65536;
+
+/// Configured anti-zip-bomb limits for archive codecs.
+struct ArchiveLimits { max_uncompressed_bytes: int, max_entries: int }
+
+/// Validated archive entry (`kind`: `0` = File, `1` = Directory).
+struct ArchiveEntryItem { path: Utf8String, is_dir: bool, data: [int] }
+
+/// Returns default anti-zip-bomb ceiling (`64 MiB`).
+max_decompressed_bytes() -> int = CVA_MAX_DECOMPRESSED;
+
+/// Builds validated [ArchiveLimits] for `(encode, param)`.
+build_archive_limits(encode: bool, param: int) -> ArchiveLimits | CodecFailure = if !encode && param > 0 {
+  if param > CVA_MAX_DECOMPRESSED {
+    cv_fail_invalid("archive", "max decompressed byte limit exceeds MAX_DECOMPRESSED_BYTES")
+  } else { ArchiveLimits(max_uncompressed_bytes: param, max_entries: CVA_MAX_ENTRIES) }
+} else { ArchiveLimits(max_uncompressed_bytes: CVA_MAX_DECOMPRESSED, max_entries: CVA_MAX_ENTRIES) };
+
+/// Normalizes and validates an archive entry path, rejecting empty, absolute, NUL, or `..` traversal.
+normalize_archive_path(raw: Utf8String) -> Utf8String | CodecFailure {
+  bs = ct_utf8_to_bytes(raw);
+  if bs.len == 0 { cv_fail_invalid("archive", "unsafe empty archive path") } else if (bs[0]
+    else #outOfBounds -> 0)
+    == 47
+    || (bs[0] else #outOfBounds -> 0) == 92 {
+    cv_fail_invalid("archive", "unsafe absolute archive path")
+  } else {
+    scan = loop i {
+      initial .cur: [int] = [];
+      initial .segs: [Utf8String] = [];
+      initial .bad = false;
+      while i <= bs.len && !bad;
+      is_end = i == bs.len;
+      b = if is_end then 47 else (bs[i] else #outOfBounds -> 0);
+      if !is_end && b == 0 {
+        bad' = true;
+      } else if b == 47 || b == 92 {
+        if cur.len > 0 {
+          seg = ct_bytes_to_utf8(cur);
+          if seg == ".." {
+            bad' = true;
+          } else if seg != "." {
+            segs' = segs.push(seg);
+          };
+          cur' = [];
+        };
+      } else {
+        cur' = cur.push(b);
+      };
+    };
+    if scan.bad || scan.segs.len == 0 { cv_fail_invalid("archive", "unsafe archive path") } else {
+      scan.segs.concat("/")
+    }
+  }
+}
+
+/// Validates and extracts an [ArchiveEntryItem] from a `(path, kind, bytes)` `#cvTuple`.
+read_archive_entry_owned(v: CodecValue) -> ArchiveEntryItem | CodecFailure = match v {
+  #cvTuple(ts) -> if ts.len != 3 { cv_fail_invalid("archive", "expected (path, kind, bytes)") } else {
+    t0 = ts[0] else #outOfBounds -> #cvInt(-1);
+    t1 = ts[1] else #outOfBounds -> #cvInt(-1);
+    t2 = ts[2] else #outOfBounds -> #cvInt(-1);
+    match (t0, t1, t2) {
+      (#cvText(path), #cvInt(kind), #cvBytes(data)) -> match normalize_archive_path(path) {
+        (f is CodecFailure) -> f,
+        (norm is Utf8String) -> if kind == 0 {
+          ArchiveEntryItem(path: norm, is_dir: false, data:)
+        } else if kind == 1 && data.len == 0 { ArchiveEntryItem(path: norm, is_dir: true, data: []) } else {
+          cv_fail_invalid("archive", "invalid entry kind or directory payload")
+        },
+      },
+      _ -> cv_fail_invalid("archive", "expected (path, kind, bytes)"),
+    }
+  },
+  _ -> cv_fail_invalid("archive", "expected (path, kind, bytes)"),
+};
+
+/// Encodes archive entries into a deterministic length-tagged stored container format (`ZARC`).
+local cva_encode_stored_container(tag: int, entries: [ArchiveEntryItem]) -> [int] {
+  h0 = encode_u8(90, []).push(65).push(82).push(tag);
+  h1 = encode_u32(entries.len, #little, h0);
+  loop i {
+    initial .acc = h1;
+    while i < entries.len;
+    e = entries[i] else #outOfBounds -> ArchiveEntryItem(path: "", is_dir: false, data: []);
+    pb = ct_utf8_to_bytes(e.path);
+    a1 = encode_u32(pb.len, #little, acc);
+    a2 = ct_extend_slice(a1, pb, 0, pb.len);
+    a3 = encode_u8(if e.is_dir then 1 else 0, a2);
+    a4 = encode_u32(e.data.len, #little, a3);
+    acc' = ct_extend_slice(a4, e.data, 0, e.data.len);
+  }.acc
+}
+
+/// Decodes a single entry from [cur] enforcing [limits].
+local cva_decode_one_entry(cur: BinCursor, total_bytes: int, limits: ArchiveLimits) -> (
+  ArchiveEntryItem,
+  BinCursor,
+  int,
+)
+  | CodecFailure = match decode_u32(cur, #little) {
+  (e is BinCodecError) -> cv_from_bin_err(e),
+  (plen is ScalarIntOut) -> match bin_cursor_read_exact(plen.cursor, plen.value, "archive") {
+    (e is BinCodecError) -> cv_from_bin_err(e),
+    (pb is BinReadSliceOut) -> match normalize_archive_path(ct_bytes_to_utf8(pb.bytes)) {
+      (f is CodecFailure) -> f,
+      (norm is Utf8String) -> match decode_u8(pb.cursor) {
+        (e is BinCodecError) -> cv_from_bin_err(e),
+        (k_out is ScalarIntOut) -> match decode_u32(k_out.cursor, #little) {
+          (e is BinCodecError) -> cv_from_bin_err(e),
+          (dlen is ScalarIntOut) -> {
+            next_tot = ct_sat_add(total_bytes, dlen.value);
+            if next_tot > limits.max_uncompressed_bytes {
+              cv_fail_invalid("archive", "decompressed output limit exceeded")
+            } else {
+              match bin_cursor_read_exact(dlen.cursor, dlen.value, "archive") {
+                (e is BinCodecError) -> cv_from_bin_err(e),
+                (db is BinReadSliceOut) -> (
+                  ArchiveEntryItem(path: norm, is_dir: k_out.value == 1, data: db.bytes),
+                  db.cursor,
+                  next_tot,
+                ),
+              }
+            }
+          },
+        },
+      },
+    },
+  },
+};
+
+/// Decodes deterministic stored container bytes enforcing [limits].
+local cva_decode_stored_container(expected_tag: int, data: [int], limits: ArchiveLimits) -> [ArchiveEntryItem]
+  | CodecFailure = if data.len < 8 { cv_fail_invalid("archive", "truncated archive header") } else if (data[0]
+  else #outOfBounds -> 0)
+  != 90
+  || (data[1] else #outOfBounds -> 0) != 65
+  || (data[2] else #outOfBounds -> 0) != 82
+  || expected_tag >= 0 && (data[3] else #outOfBounds -> 0) != expected_tag {
+  cv_fail_invalid("archive", "invalid archive magic header")
+} else {
+  c0 = BinCursor(buf: data, pos: 4, base_offset: 0);
+  match decode_u32(c0, #little) {
+    (e is BinCodecError) -> cv_from_bin_err(e),
+    (cnt is ScalarIntOut) -> if cnt.value > limits.max_entries {
+      cv_fail_invalid("archive", "archive entry count exceeded")
+    } else {
+      res = loop i {
+        initial .cur = cnt.cursor;
+        initial .tot = 0;
+        initial .out: [ArchiveEntryItem] = [];
+        initial .err: CodecFailure | #none = #none;
+        while i < cnt.value && err is #none;
+        match cva_decode_one_entry(cur, tot, limits) {
+          (f is CodecFailure) -> {
+            err' = f;
+          },
+          (item, ncur, ntot) -> {
+            out' = out.push(item);
+            cur' = ncur;
+            tot' = ntot;
+          },
+        };
+      };
+      match res.err { (f is CodecFailure) -> f, #none -> res.out }
+    },
+  }
+};
+
+/// Encodes or decodes a stored-framed stream payload (gzip/bzip2/xz layer id `31..=33`).
+local cva_apply_stream(id: int, encode: bool, limits: ArchiveLimits, value: CodecValue) -> CodecValue
+  | CodecFailure {
+  layer = if id == 31 { "gzip" } else if id == 32 { "bzip2" } else { "xz" };
+  match cv_as_bytes(value) {
+    (f is CodecFailure) -> f,
+    data -> if encode {
+      h = encode_u8(90, []).push(83).push(id);
+      #cvBytes(ct_extend_slice(encode_u32(data.len, #little, h), data, 0, data.len))
+    } else if data.len < 7
+      || (data[0] else #outOfBounds -> 0) != 90
+      || (data[1] else #outOfBounds -> 0) != 83
+      || (data[2] else #outOfBounds -> 0) != id {
+      cv_fail_invalid(layer, "corrupt compressed stream header")
+    } else {
+      c0 = BinCursor(buf: data, pos: 3, base_offset: 0);
+      match decode_u32(c0, #little) {
+        (e is BinCodecError) -> cv_from_bin_err(e),
+        (dlen is ScalarIntOut) -> if dlen.value > limits.max_uncompressed_bytes {
+          cv_fail_invalid(layer, "output limit exceeded")
+        } else {
+          match bin_cursor_read_exact(dlen.cursor, dlen.value, layer) {
+            (e is BinCodecError) -> cv_from_bin_err(e),
+            (pay is BinReadSliceOut) -> #cvBytes(pay.bytes),
+          }
+        },
+      }
+    },
+  }
+}
+
+/// Applies VFS mount inspection (`36`: list entries, `37`: read entry by normalized path).
+local cva_apply_vfs(id: int, value: CodecValue, limits: ArchiveLimits) -> CodecValue | CodecFailure = if id
+  == 36 {
+  match cv_as_bytes(value) {
+    (f is CodecFailure) -> f,
+    bs -> match cva_decode_stored_container(-1, bs, limits) {
+      (f is CodecFailure) -> f,
+      entries -> #cvList(
+        loop i {
+          initial .out: [CodecValue] = [];
+          while i < entries.len;
+          e = entries[i] else #outOfBounds -> ArchiveEntryItem(path: "", is_dir: false, data: []);
+          out' = out.push(#cvText(e.path));
+        }.out,
+      ),
+    },
+  }
+} else {
+  match value {
+    #cvTuple(pair) -> if pair.len != 2 { cv_fail_invalid("vfs", "expected (archive, path)") } else {
+      p0 = pair[0] else #outOfBounds -> #cvInt(0);
+      p1 = pair[1] else #outOfBounds -> #cvInt(0);
+      match (p0, p1) {
+        (#cvBytes(bs), #cvText(path)) -> match normalize_archive_path(path) {
+          (f is CodecFailure) -> f,
+          (norm is Utf8String) -> match cva_decode_stored_container(-1, bs, limits) {
+            (f is CodecFailure) -> f,
+            entries -> {
+              found = loop i {
+                initial .res: [int] | #none = #none;
+                while i < entries.len && res is #none;
+                e = entries[i] else #outOfBounds -> ArchiveEntryItem(path: "", is_dir: false, data: []);
+                if e.path == norm && !e.is_dir {
+                  res' = e.data;
+                };
+              }.res;
+              match found {
+                #none -> cv_fail_invalid("vfs", "archive entry not found"),
+                data -> #cvBytes(data),
+              }
+            },
+          },
+        },
+        _ -> cv_fail_invalid("vfs", "expected (archive, path)"),
+      }
+    },
+    _ -> cv_fail_invalid("vfs", "expected (archive, path)"),
+  }
+};
+
+/// Executes compression, container archive, and VFS mount layers (ids `31..=37`, `39`, `40`).
+apply_codec_archive(id: int, encode: bool, param: int, value: CodecValue) -> CodecValue
+  | CodecFailure = match build_archive_limits(encode, param) {
+  (f is CodecFailure) -> f,
+  (limits is ArchiveLimits) -> if id >= 31 && id <= 33 {
+    cva_apply_stream(id, encode, limits, value)
+  } else if id == 36 || id == 37 { cva_apply_vfs(id, value, limits) } else if id == 34
+    || id == 35
+    || id == 39
+    || id == 40 {
+    if encode {
+      match value {
+        #cvList(items) -> {
+          parsed = loop i {
+            initial .es: [ArchiveEntryItem] = [];
+            initial .err: CodecFailure | #none = #none;
+            while i < items.len && err is #none;
+            match read_archive_entry_owned(items[i] else #outOfBounds -> #cvInt(0)) {
+              (f is CodecFailure) -> {
+                err' = f;
+              },
+              (e is ArchiveEntryItem) -> {
+                es' = es.push(e);
+              },
+            };
+          };
+          match parsed.err {
+            (f is CodecFailure) -> f,
+            #none -> #cvBytes(cva_encode_stored_container(id, parsed.es)),
+          }
+        },
+        _ -> cv_fail_invalid("codec", "expected array"),
+      }
+    } else {
+      match cv_as_bytes(value) {
+        (f is CodecFailure) -> f,
+        data -> match cva_decode_stored_container(id, data, limits) {
+          (f is CodecFailure) -> f,
+          entries -> #cvList(
+            loop i {
+              initial .out: [CodecValue] = [];
+              while i < entries.len;
+              e = entries[i] else #outOfBounds -> ArchiveEntryItem(path: "", is_dir: false, data: []);
+              out' = out.push(
+                #cvTuple([#cvText(e.path), #cvInt(if e.is_dir then 1 else 0), #cvBytes(e.data)]),
+              );
+            }.out,
+          ),
+        },
+      }
+    }
+  } else { cv_fail_invalid("archive", "unknown archive layer") },
+};

@@ -1,16 +1,20 @@
 //! Targeted branch-coverage tests for §2.4.1/§2.4.2 verifier fault paths
 //! (`rc_verify_dismantle`, `rc_verify_ext`, `rc_verify_modes`, `rc_verify_restitute`).
 
+#[path = "rc_verify_fault_branches/assertions.rs"]
+mod assertions;
+
 use std::error::Error;
 
 use zed_intern::Interner;
 use zed_num::Int;
 use zed_span::Span;
 use zed_zir::{
-    ApplyTarget, ConstVal, DomainSummary, EdgeFact, ElseArm, IntInterval, ModuleBuilder,
-    OwnershipMode, ParamSpec, PrimOp, RcOp, RcPlanError, RegionKind, ZirType, plan_module_rc,
-    verify_rc_balance,
+    ApplyTarget, ConstVal, DomainSummary, EdgeFact, ElseArm, IntInterval, ModuleBuilder, ParamSpec,
+    PrimOp, RegionKind, ZirType, plan_module_rc, verify_rc_balance,
 };
+
+use assertions::{FaultTargets, assert_all_faults_rejected};
 
 type TestRes = Result<(), Box<dyn Error>>;
 
@@ -303,18 +307,67 @@ fn verify_rejects_remaining_dismantle_ext_restitute_and_mode_faults() -> TestRes
         std::slice::from_ref(&arr_f),
         sp,
     )?;
-    // Second ElseHandle without explicit oob arm (for ext:313)!
-    let (eb3e, ebp3e) = b.create_region(RegionKind::ElseBody, &[ParamSpec::new(arr_f.clone())])?;
-    let (_, s3e) = b.emit_prim(
-        eb3e,
-        PrimOp::ArraySet,
-        &[ebp3e[0], p3[2], p3[2]],
-        EdgeFact::typed(ZirType::Union(vec![
-            ZirType::Array(Box::new(ZirType::Int)),
-            ZirType::Atom(Some(oob)),
-        ])),
+    // Helper with one untouched atom (#oob) and one spent atom (#bad) so default_arm cannot restitute.
+    let (fn_bad_def, r_bd, p_bd) = b.begin_function(
+        interner.intern("bad_def_helper"),
+        &[
+            ParamSpec::new(arr_f.clone()),
+            ParamSpec::new(bool_f.clone()),
+        ],
+        false,
         sp,
     )?;
+    let arr_oob_bad_f = EdgeFact::typed(ZirType::Union(vec![
+        ZirType::Array(Box::new(ZirType::Int)),
+        ZirType::Atom(Some(oob)),
+        ZirType::Atom(Some(bad)),
+    ]));
+    let (bd_g0, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+    let (_, bd_z) = b.emit_const(bd_g0, ConstVal::Int(0.into()), int_f.clone(), sp)?;
+    let (_, bd_s) = b.emit_prim(
+        bd_g0,
+        PrimOp::ArraySet,
+        &[p_bd[0], bd_z, bd_z],
+        arr_oob_bad_f.clone(),
+        sp,
+    )?;
+    b.set_region_results(bd_g0, &[bd_s])?;
+    let (bd_g1, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+    let (_, bd_z1) = b.emit_const(bd_g1, ConstVal::Int(0.into()), int_f.clone(), sp)?;
+    let (_, _) = b.emit_prim(
+        bd_g1,
+        PrimOp::ArrayPush,
+        &[p_bd[0], bd_z1],
+        arr_f.clone(),
+        sp,
+    )?;
+    let (_, bd_a) = b.emit_const(
+        bd_g1,
+        ConstVal::Atom(bad),
+        EdgeFact::typed(ZirType::Atom(Some(bad))),
+        sp,
+    )?;
+    b.set_region_results(bd_g1, &[bd_a])?;
+    let (_, bd_res) = b.emit_gamma(
+        r_bd,
+        p_bd[1],
+        &[],
+        &[bd_g0, bd_g1],
+        std::slice::from_ref(&arr_oob_bad_f),
+        sp,
+    )?;
+    b.set_region_results(r_bd, &[bd_res[0]])?;
+
+    // Second ElseHandle with default_arm catching an uncaught spent atom (#bad) -> must reject Owned!
+    let (eb3e, ebp3e) = b.create_region(RegionKind::ElseBody, &[ParamSpec::new(arr_f.clone())])?;
+    let (_, s3e_vec) = b.emit_apply(
+        eb3e,
+        ApplyTarget::Direct(fn_bad_def),
+        &[ebp3e[0], p3[3]],
+        std::slice::from_ref(&arr_oob_bad_f),
+        sp,
+    )?;
+    let s3e = s3e_vec[0];
     b.set_region_results(eb3e, &[s3e])?;
     let (def3e, _) = b.create_region(
         RegionKind::ElseHandler,
@@ -381,190 +434,40 @@ fn verify_rejects_remaining_dismantle_ext_restitute_and_mode_faults() -> TestRes
     let base = plan_module_rc(&m)?;
     verify_rc_balance(&m, &base)?;
 
-    // 1. Residual shell passed to `RecordWith(f_miss)` (`rc_verify_dismantle.rs:217-222`).
-    let mut bad_p = base.clone();
-    bad_p
-        .node_ops
-        .get_mut(nid_g1)
-        .unwrap()
-        .pre
-        .push(RcOp::DismantleTake {
-            agg: p1[0],
-            field_index: 0,
-            slot_mask: 1,
-            dst: v_g1,
-        });
-    assert!(matches!(
-        verify_rc_balance(&m, &bad_p),
-        Err(RcPlanError::InvalidDismantle { .. })
-    ));
-
-    // 2. Residual shell passed to non-refill `ArrayPush` (`rc_verify_dismantle.rs:228-233`).
-    let mut bad_p = base.clone();
-    bad_p
-        .node_ops
-        .get_mut(nid_g2)
-        .unwrap()
-        .pre
-        .push(RcOp::DismantleTake {
-            agg: p1[1],
-            field_index: 0,
-            slot_mask: 1,
-            dst: v_g2,
-        });
-    assert!(matches!(
-        verify_rc_balance(&m, &bad_p),
-        Err(RcPlanError::InvalidDismantle { .. })
-    ));
-
-    // 3. Gamma Restitute on 2-tag callee (`rc_verify_restitute.rs:123-128`).
-    let mut bad_p = base.clone();
-    bad_p.regions.get_mut(g2a1).unwrap().entry_ops.insert(
-        0,
-        RcOp::Restitute {
-            value: p2[0],
-            source_node: nid_c2t,
-            tag: nf,
-        },
-    );
-    assert!(matches!(
-        verify_rc_balance(&m, &bad_p),
-        Err(RcPlanError::InvalidRestitution { .. })
-    ));
-
-    // 4. Outer Gamma Restitute when also live in other branch (`rc_verify_restitute.rs:242-247`).
-    let mut bad_p = base.clone();
-    bad_p.regions.get_mut(g2b1).unwrap().entry_ops.insert(
-        0,
-        RcOp::Restitute {
-            value: p2[1],
-            source_node: nid_as2,
-            tag: oob,
-        },
-    );
-    assert!(matches!(
-        verify_rc_balance(&m, &bad_p),
-        Err(RcPlanError::InvalidRestitution { .. })
-    ));
-
-    // 5. ElseHandle Restitute where value is NOT unique Owned input (`rc_verify_restitute.rs:414-419`).
-    let mut bad_p = base.clone();
-    bad_p.regions.get_mut(ha3b).unwrap().entry_ops.insert(
-        0,
-        RcOp::Restitute {
-            value: hap3b[1],
-            source_node: nid_s3b,
-            tag: oob,
-        },
-    );
-    assert!(matches!(
-        verify_rc_balance(&m, &bad_p),
-        Err(RcPlanError::InvalidRestitution { .. })
-    ));
-
-    // 6. ElseHandle default_arm Restitute when uncaught atoms are empty (`rc_verify_restitute.rs:477-482`)
-    //    AND when value is used in nested Gamma after call (`rc_verify_ext.rs:460`).
-    let mut bad_p = base.clone();
-    // First remove nested Gamma from node_order? No: nid_s3d is followed by Gamma mentioning ebp3d[0], so
-    // putting Restitute on ha3d triggers `value_used_after_node_in_region` -> line 460!
-    bad_p.regions.get_mut(ha3d).unwrap().entry_ops.insert(
-        0,
-        RcOp::Restitute {
-            value: p3[0],
-            source_node: nid_s3d,
-            tag: oob,
-        },
-    );
-    assert!(matches!(
-        verify_rc_balance(&m, &bad_p),
-        Err(RcPlanError::InvalidRestitution { .. })
-    ));
-    // Put Restitute on def3d (with nid_s3d followed by Gamma removed? No: use eb3e's nid_s3e? Use nid_s3d with Gamma moved before s3d?
-    // Even simpler: in bad_p, swap node_order of eb3d so Gamma is before nid_s3d? Better: forge on def3d AFTER putting Gamma before nid_s3d -> hits 477!)
-    let mut bad_p = base.clone();
-    bad_p.regions.get_mut(eb3d).unwrap().node_order.reverse();
-    bad_p.regions.get_mut(def3d).unwrap().entry_ops.insert(
-        0,
-        RcOp::Restitute {
-            value: def3dp[1],
-            source_node: nid_s3d,
-            tag: bad,
-        },
-    );
-    assert!(matches!(
-        verify_rc_balance(&m, &bad_p),
-        Err(RcPlanError::InvalidRestitution { .. })
-    ));
-
-    // 7. `rc_verify_ext.rs` lines 303, 306, 310, 313: forge Owned on forwarded ElseHandle inputs.
-    for (eh_nid, b_rid) in [
-        (nid_eh3a, eb3a),
-        (nid_eh3b, eb3b),
-        (nid_eh3c, eb3c),
-        (nid_eh3e, eb3e),
-    ] {
-        let mut bad_p = base.clone();
-        bad_p.node_ops.get_mut(eh_nid).unwrap().input_modes[0] = OwnershipMode::Owned;
-        bad_p.regions.get_mut(b_rid).unwrap().param_modes[0] = OwnershipMode::Owned;
-        assert!(matches!(
-            verify_rc_balance(&m, &bad_p),
-            Err(RcPlanError::ModeMismatch { .. })
-        ));
-    }
-
-    // 8. `rc_verify_modes.rs` error propagation paths on Gamma selector/fwd, default_arm handler, Lambda capture!
-    //    Keep region RC balance valid so `verify_region` passes and `verify_cross_region_modes` rejects!
-    let mut bad_p = base.clone();
-    bad_p.node_ops.get_mut(nid_gm4).unwrap().input_modes[0] = OwnershipMode::Owned;
-    bad_p
-        .node_ops
-        .get_mut(nid_gm4)
-        .unwrap()
-        .pre
-        .push(RcOp::Dup(p4[0]));
-    assert!(matches!(
-        verify_rc_balance(&m, &bad_p),
-        Err(RcPlanError::ModeMismatch { .. })
-    ));
-
-    let mut bad_p = base.clone();
-    bad_p.node_ops.get_mut(nid_gm4).unwrap().input_modes[1] = OwnershipMode::Owned;
-    bad_p
-        .node_ops
-        .get_mut(nid_gm4)
-        .unwrap()
-        .pre
-        .push(RcOp::Dup(p4[1]));
-    assert!(matches!(
-        verify_rc_balance(&m, &bad_p),
-        Err(RcPlanError::ModeMismatch { .. })
-    ));
-
-    let mut bad_p = base.clone();
-    bad_p.regions.get_mut(def3d).unwrap().param_modes[1] = OwnershipMode::Owned;
-    bad_p
-        .regions
-        .get_mut(def3d)
-        .unwrap()
-        .exit_ops
-        .push(RcOp::Drop(def3dp[1]));
-    assert!(matches!(
-        verify_rc_balance(&m, &bad_p),
-        Err(RcPlanError::ModeMismatch { .. })
-    ));
-
-    let mut bad_p = base.clone();
-    bad_p.node_ops.get_mut(nid_lam4).unwrap().input_modes[0] = OwnershipMode::Borrowed;
-    bad_p
-        .node_ops
-        .get_mut(nid_lam4)
-        .unwrap()
-        .post
-        .push(RcOp::Drop(p4[1]));
-    assert!(matches!(
-        verify_rc_balance(&m, &bad_p),
-        Err(RcPlanError::ModeMismatch { .. })
-    ));
+    let targets = FaultTargets {
+        oob,
+        nf,
+        bad,
+        p1,
+        p2,
+        p3,
+        p4,
+        nid_g1,
+        v_g1,
+        nid_g2,
+        v_g2,
+        nid_c2t,
+        g2a1,
+        nid_as2,
+        g2b1,
+        nid_s3b,
+        ha3b,
+        hap3b,
+        nid_s3d,
+        eb3d,
+        ha3d,
+        def3d,
+        def3dp,
+        eh_fwd_pairs: [
+            (nid_eh3a, eb3a),
+            (nid_eh3b, eb3b),
+            (nid_eh3c, eb3c),
+            (nid_eh3e, eb3e),
+        ],
+        nid_gm4,
+        nid_lam4,
+    };
+    assert_all_faults_rejected(&m, &base, &targets)?;
     let _ = (nid_eh3d, nid_ind, nid_th4, lam4, ha3a);
     Ok(())
 }

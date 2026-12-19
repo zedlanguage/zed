@@ -400,5 +400,3 @@ gj_concat_schema_impl(
     )
   }
 }
-
-/// PMU scaling driver: O(N log N) filter + groupby.agg + inner & left merge over [n] rows.

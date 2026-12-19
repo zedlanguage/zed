@@ -1,0 +1,221 @@
+//! Mirrors: crates/zed-rt/src/seq_order.rs
+//!
+//! Order-relation proof tags, sort-pruning strategy selection, and error atoms
+//! for persistent `Seq` collections.
+
+/// Total ordering result mirroring `std::cmp::Ordering`.
+type SeqOrd = #lt | #eq | #gt;
+
+/// Exact order-relation proof tag carried by a persistent `Seq`.
+type OrderTag = #unordered
+  | #ascending
+  | #descending
+  | #strictlyAscending
+  | #strictlyDescending
+  | #keyOrdered(key_id: int, ascending: bool, strict: bool);
+
+/// Execution strategy chosen by `decide_sort_strategy` for sort pruning.
+type SortStrategy = #elideNoOp
+  | #reverseStrict
+  | #reverseStableRuns
+  | #stableMergeSort;
+
+/// Error returned by checked `Seq` operations.
+type SeqErr = #incompatibleOrder(actual: OrderTag, expected: OrderTag)
+  | #orderViolation(order: OrderTag, rank: int)
+  | #outOfBounds(rank: int, len: int)
+  | #budgetExceeded(bytes: int)
+  | #comparatorError(code: int);
+
+/// Wrapped error atom so callers can propagate any `SeqErr` with a single `#seqErr(e)` arm.
+type SeqError = #seqErr(SeqErr);
+
+/// Compares two integers under canonical ascending order.
+seq_cmp_int(a: int, b: int) -> SeqOrd = if a < b then #lt else if a > b then #gt else #eq;
+
+/// Reverses a [SeqOrd] comparison result.
+seq_rev_ord(o: SeqOrd) -> SeqOrd = match o {
+  #lt -> #gt,
+  #eq -> #eq,
+  #gt -> #lt,
+};
+
+/// Orients a [SeqOrd] comparison result for ascending (`true`) or descending (`false`).
+seq_orient_ord(o: SeqOrd, ascending: bool) -> SeqOrd = if ascending then o else seq_rev_ord(o);
+
+/// Returns the reversed order tag (`rev(rev(o)) == o`).
+order_reversed(tag: OrderTag) -> OrderTag = match tag {
+  #unordered -> #unordered,
+  #ascending -> #descending,
+  #descending -> #ascending,
+  #strictlyAscending -> #strictlyDescending,
+  #strictlyDescending -> #strictlyAscending,
+  #keyOrdered(key_id:, ascending:, strict:) -> #keyOrdered(
+    key_id:,
+    ascending: !ascending,
+    strict:,
+  ),
+};
+
+/// Returns `true` iff [tag] carries a non-trivial ordering guarantee.
+order_is_ordered(tag: OrderTag) -> bool = match tag {
+  #unordered -> false,
+  _ -> true,
+};
+
+/// Returns `true` iff [tag] proves zero equal adjacent elements/keys.
+order_is_strict(tag: OrderTag) -> bool = match tag {
+  #strictlyAscending -> true,
+  #strictlyDescending -> true,
+  #keyOrdered(key_id: _, ascending: _, strict:) -> strict,
+  _ -> false,
+};
+
+/// Returns `true`/`false` for ascending/descending tags, or `#none` for `#unordered`.
+order_is_ascending(tag: OrderTag) -> bool | #none = match tag {
+  #unordered -> #none,
+  #ascending -> true,
+  #strictlyAscending -> true,
+  #descending -> false,
+  #strictlyDescending -> false,
+  #keyOrdered(key_id: _, ascending:, strict: _) -> ascending,
+};
+
+/// Returns `key_id` when [tag] is `#keyOrdered`, or `#none` otherwise.
+order_key_id(tag: OrderTag) -> int | #none = match tag {
+  #keyOrdered(key_id:, ascending: _, strict: _) -> key_id,
+  _ -> #none,
+};
+
+/// Returns `true` iff [tag] describes canonical element order (not `#unordered` or `#keyOrdered`).
+order_is_element_ordered(tag: OrderTag) -> bool = match tag {
+  #ascending -> true,
+  #descending -> true,
+  #strictlyAscending -> true,
+  #strictlyDescending -> true,
+  _ -> false,
+};
+
+/// Sets the strictness flag on an ordered tag (`#unordered` stays `#unordered`).
+order_with_strict(tag: OrderTag, strict: bool) -> OrderTag = match tag {
+  #unordered -> #unordered,
+  #ascending -> if strict then #strictlyAscending else #ascending,
+  #strictlyAscending -> if strict then #strictlyAscending else #ascending,
+  #descending -> if strict then #strictlyDescending else #descending,
+  #strictlyDescending -> if strict then #strictlyDescending else #descending,
+  #keyOrdered(key_id:, ascending:, strict: _) -> #keyOrdered(key_id:, ascending:, strict:),
+};
+
+/// Relaxes a strict tag to its corresponding non-strict tag.
+order_relaxed(tag: OrderTag) -> OrderTag = order_with_strict(tag, false);
+
+/// Returns `true` iff a sequence tagged [current] already satisfies [required] without reordering.
+order_is_compatible_with(current: OrderTag, required: OrderTag) -> bool = match required {
+  #unordered -> true,
+  #ascending -> match current {
+    #ascending -> true,
+    #strictlyAscending -> true,
+    _ -> false,
+  },
+  #strictlyAscending -> match current {
+    #strictlyAscending -> true,
+    _ -> false,
+  },
+  #descending -> match current {
+    #descending -> true,
+    #strictlyDescending -> true,
+    _ -> false,
+  },
+  #strictlyDescending -> match current {
+    #strictlyDescending -> true,
+    _ -> false,
+  },
+  #keyOrdered(key_id: kb, ascending: ab, strict: sb) -> match current {
+    #keyOrdered(key_id: ka, ascending: aa, strict: sa) -> ka == kb && aa == ab && (sa || !sb),
+    _ -> false,
+  },
+};
+
+/// Returns `true` iff reversing [current] yields a tag compatible with [target].
+order_is_opposite_of(current: OrderTag, target: OrderTag) -> bool = order_is_ordered(current)
+  && order_is_ordered(target)
+  && order_is_compatible_with(order_reversed(current), target);
+
+/// Returns `true` iff an adjacent comparison result `cmp(prev, next)` satisfies [tag].
+order_satisfies_pair(tag: OrderTag, cmp: SeqOrd) -> bool = match tag {
+  #unordered -> true,
+  #ascending -> cmp != #gt,
+  #strictlyAscending -> cmp == #lt,
+  #descending -> cmp != #lt,
+  #strictlyDescending -> cmp == #gt,
+  #keyOrdered(key_id: _, ascending:, strict:) -> if ascending {
+    if strict then cmp == #lt else cmp != #gt
+  } else {
+    if strict then cmp == #gt else cmp != #lt
+  },
+};
+
+/// Order tag preserved by any contiguous slice (`take`, `drop`, `range_slice`).
+order_after_slice(tag: OrderTag) -> OrderTag = tag;
+
+/// Order tag preserved by any order-preserving subsequence filter.
+order_after_filter(tag: OrderTag) -> OrderTag = tag;
+
+/// Computes the exact order tag of `concat(left, right)` given `cmp(left.last, right.first)`.
+order_after_concat_boundary(left: OrderTag, right: OrderTag, boundary_cmp: SeqOrd) -> OrderTag = match left {
+  #ascending -> match right {
+    #ascending -> if boundary_cmp == #gt then #unordered else #ascending,
+    #strictlyAscending -> if boundary_cmp == #gt then #unordered else #ascending,
+    _ -> #unordered,
+  },
+  #strictlyAscending -> match right {
+    #ascending -> if boundary_cmp == #gt then #unordered else #ascending,
+    #strictlyAscending -> match boundary_cmp {
+      #lt -> #strictlyAscending,
+      #eq -> #ascending,
+      #gt -> #unordered,
+    },
+    _ -> #unordered,
+  },
+  #descending -> match right {
+    #descending -> if boundary_cmp == #lt then #unordered else #descending,
+    #strictlyDescending -> if boundary_cmp == #lt then #unordered else #descending,
+    _ -> #unordered,
+  },
+  #strictlyDescending -> match right {
+    #descending -> if boundary_cmp == #lt then #unordered else #descending,
+    #strictlyDescending -> match boundary_cmp {
+      #gt -> #strictlyDescending,
+      #eq -> #descending,
+      #lt -> #unordered,
+    },
+    _ -> #unordered,
+  },
+  #keyOrdered(key_id: k1, ascending: a1, strict: s1) -> match right {
+    #keyOrdered(key_id: k2, ascending: a2, strict: s2) -> if k1 == k2 && a1 == a2 {
+      good_strict = if a1 then boundary_cmp == #lt else boundary_cmp == #gt;
+      if good_strict {
+        #keyOrdered(key_id: k1, ascending: a1, strict: s1 && s2)
+      } else if boundary_cmp == #eq {
+        #keyOrdered(key_id: k1, ascending: a1, strict: false)
+      } else {
+        #unordered
+      }
+    } else {
+      #unordered
+    },
+    _ -> #unordered,
+  },
+  #unordered -> #unordered,
+};
+
+/// Selects the fastest sound sort strategy from [current], [target], and [len].
+decide_sort_strategy(current: OrderTag, target: OrderTag, len: int) -> SortStrategy = if len <= 1
+  || order_is_compatible_with(current, target)
+{
+  #elideNoOp
+} else if order_is_opposite_of(current, target) {
+  if order_is_strict(current) then #reverseStrict else #reverseStableRuns
+} else {
+  #stableMergeSort
+};

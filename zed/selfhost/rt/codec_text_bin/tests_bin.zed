@@ -1,0 +1,327 @@
+//! Mirrors: crates/zed-rt/src/codec_bin.rs
+
+import rt.codec_text_bin.bin_core.{
+  BinCodecError,
+  BinCursor,
+  BinSubCursorOut,
+  bin_cursor_base_pos,
+  bin_cursor_is_empty,
+  bin_cursor_new,
+  bin_cursor_sub_cursor,
+  bin_err_base_offset,
+  bin_err_display,
+  bin_err_rebase,
+  length_width_byte_len,
+  length_width_max_len,
+};
+import rt.codec_text_bin.frame.{
+  FrameDecodeOut,
+  decode_delimited_slice,
+  decode_fixed_size_slice,
+  decode_length_prefixed_slice,
+  encode_delimited,
+  encode_fixed_size,
+  encode_length_prefixed,
+};
+import rt.codec_text_bin.frame_stream.{
+  DelimitedDecoder,
+  DelimitedStreamOut,
+  FixedSizeDecoder,
+  FixedSizeStreamOut,
+  LengthPrefixedDecoder,
+  LengthPrefixedStreamOut,
+  delimited_decoder_finish,
+  delimited_decoder_new,
+  delimited_decoder_push_chunk,
+  fixed_size_decoder_finish,
+  fixed_size_decoder_new,
+  fixed_size_decoder_push_chunk,
+  length_prefixed_decoder_finish,
+  length_prefixed_decoder_new,
+  length_prefixed_decoder_push_chunk,
+};
+import rt.codec_text_bin.scalar.{
+  ScalarFloatOut,
+  ScalarIntOut,
+  canon_f32_nan_bits,
+  canon_f64_nan_bits,
+  decode_f32,
+  decode_f32_canonical,
+  decode_f64,
+  decode_f64_canonical,
+  decode_i16,
+  decode_i32,
+  decode_i64,
+  decode_i8,
+  decode_u16,
+  decode_u32,
+  decode_u64,
+  decode_u8,
+  encode_f32,
+  encode_f64,
+  encode_i16,
+  encode_i32,
+  encode_i64,
+  encode_i8,
+  encode_u16,
+  encode_u32,
+  encode_u64,
+  encode_u8,
+  sc_f64_to_bits,
+};
+import rt.codec_text_bin.text_enc.{
+  Base64Decoder,
+  Base64StreamOut,
+  HexDecoder,
+  HexStreamOut,
+  base64_decoder_finish,
+  base64_decoder_new,
+  base64_decoder_push_chunk,
+  decode_base64,
+  decode_hex,
+  encode_base64,
+  encode_hex,
+  hex_decoder_finish,
+  hex_decoder_new,
+  hex_decoder_push_chunk,
+};
+import rt.codec_text_bin.varint.{
+  VarintDecodeOut,
+  VarintDecoder,
+  VarintStreamOut,
+  decode_sleb128,
+  decode_uleb128,
+  encode_sleb128,
+  encode_uleb128,
+  max_varint_bytes,
+  varint_decoder_finish,
+  varint_decoder_new,
+  varint_decoder_push_chunk,
+  zigzag_decode,
+  zigzag_encode,
+};
+
+/// Tests `bin_core` cursor, sub-cursor rebasing, and error formatting.
+test_bin_core() -> int {
+  c0 = bin_cursor_new([10, 20, 30, 40]);
+  ok1 = if length_width_byte_len(#w4) == 4 && length_width_max_len(#w2) == 65535 then 1 else 0;
+  ok2 = match bin_cursor_sub_cursor(c0, 2, "test") {
+    (s is BinSubCursorOut) -> if bin_cursor_base_pos(s.cursor) == 2 && s.child.buf.len == 2 then 1 else 0,
+    (_e is BinCodecError) -> 0,
+  };
+  ok3 = match decode_u32(c0, #big) {
+    (r is ScalarIntOut) -> if bin_cursor_is_empty(r.cursor) then 1 else 0,
+    (_e is BinCodecError) -> 0,
+  };
+  ok4 = match decode_u64(c0, #big) {
+    (e is BinCodecError) -> {
+      re = bin_err_rebase(e, 100);
+      if bin_err_base_offset(re) == 100 && bin_err_display(re).byte_len > 10 then 1 else 0
+    },
+    (_r is ScalarIntOut) -> 0,
+  };
+  ok1 + ok2 + ok3 + ok4
+}
+
+/// Tests ULEB128, SLEB128, zigzag bijection, streaming varint decoder, and failure atoms.
+test_varint_codec() -> int {
+  ok_zz = if zigzag_encode(0) == 0
+    && zigzag_encode(-1) == 1
+    && zigzag_encode(1) == 2
+    && zigzag_decode(zigzag_encode(-123456)) == -123456 { 1 } else { 0 };
+  u_bytes = encode_uleb128(300, []);
+  ok_u = match decode_uleb128(bin_cursor_new(u_bytes)) {
+    (r is VarintDecodeOut) -> if r.value == 300 && u_bytes.len == 2 then 1 else 0,
+    (_e is BinCodecError) -> 0,
+  };
+  s_bytes = encode_sleb128(-987654, []);
+  ok_s = match decode_sleb128(bin_cursor_new(s_bytes)) {
+    (r is VarintDecodeOut) -> if r.value == -987654 then 1 else 0,
+    (_e is BinCodecError) -> 0,
+  };
+  ok_overlong = match decode_uleb128(bin_cursor_new([128, 0])) {
+    #binBadEncoding(e) -> if e.at == 1 then 1 else 0,
+    _ -> 0,
+  };
+  ok_overflow = match decode_uleb128(bin_cursor_new([128, 128, 128, 128, 128, 128, 128, 128, 128, 2])) {
+    #binBadEncoding(e) -> if e.at == 9 && max_varint_bytes() == 10 then 1 else 0,
+    _ -> 0,
+  };
+  ok_stream = match varint_decoder_push_chunk(varint_decoder_new(), [172], []) {
+    (s1 is VarintStreamOut) -> match varint_decoder_push_chunk(s1.dec, [2, 5], s1.out) {
+      (s2 is VarintStreamOut) -> match varint_decoder_finish(s2.dec) {
+        (_d is VarintDecoder) -> if s2.out.len == 2 then 1 else 0,
+        (_e is BinCodecError) -> 0,
+      },
+      (_e is BinCodecError) -> 0,
+    },
+    (_e is BinCodecError) -> 0,
+  };
+  ok_zz + ok_u + ok_s + ok_overlong + ok_overflow + ok_stream
+}
+
+/// Tests integer and IEEE-754 float scalar codecs in BE/LE and non-canonical NaN rejection.
+test_scalar_codec() -> int {
+  b1 = encode_i8(-42, encode_u8(200, []));
+  b2 = encode_i16(-1234, #little, encode_u16(54321, #big, b1));
+  b3 = encode_i32(-100000, #big, encode_u32(305419896, #little, b2));
+  b4 = encode_i64(-9999999999, #little, encode_u64(1234567890123, #big, b3));
+  c0 = bin_cursor_new(b4);
+  ok_ints = match decode_u8(c0) {
+    (r1 is ScalarIntOut) -> match decode_i8(r1.cursor) {
+      (r2 is ScalarIntOut) -> match decode_u16(r2.cursor, #big) {
+        (r3 is ScalarIntOut) -> match decode_i16(r3.cursor, #little) {
+          (r4 is ScalarIntOut) -> match decode_u32(r4.cursor, #little) {
+            (r5 is ScalarIntOut) -> match decode_i32(r5.cursor, #big) {
+              (r6 is ScalarIntOut) -> match decode_u64(r6.cursor, #big) {
+                (r7 is ScalarIntOut) -> match decode_i64(r7.cursor, #little) {
+                  (r8 is ScalarIntOut) -> if r1.value == 200
+                    && r2.value == -42
+                    && r3.value == 54321
+                    && r4.value == -1234
+                    && r5.value == 305419896
+                    && r6.value == -100000
+                    && r7.value == 1234567890123
+                    && r8.value == -9999999999 { 1 } else { 0 },
+                  (_e is BinCodecError) -> 0,
+                },
+                (_e is BinCodecError) -> 0,
+              },
+              (_e is BinCodecError) -> 0,
+            },
+            (_e is BinCodecError) -> 0,
+          },
+          (_e is BinCodecError) -> 0,
+        },
+        (_e is BinCodecError) -> 0,
+      },
+      (_e is BinCodecError) -> 0,
+    },
+    (_e is BinCodecError) -> 0,
+  };
+  fb = encode_f64(-3.5, #big, encode_f32(1.25, #little, []));
+  ok_floats = match decode_f32_canonical(bin_cursor_new(fb), #little) {
+    (f1 is ScalarFloatOut) -> match decode_f64_canonical(f1.cursor, #big) {
+      (f2 is ScalarFloatOut) -> if f1.value == 1.25 && f2.value == -3.5 then 1 else 0,
+      (_e is BinCodecError) -> 0,
+    },
+    (_e is BinCodecError) -> 0,
+  };
+  bad_nan32 = encode_u32(canon_f32_nan_bits() + 1, #big, []);
+  ok_nan32 = match decode_f32_canonical(bin_cursor_new(bad_nan32), #big) { #binBadEncoding(_) -> 1, _ -> 0 };
+  bad_nan64 = encode_u64(canon_f64_nan_bits() + 1, #big, []);
+  ok_nan64 = match decode_f64_canonical(bin_cursor_new(bad_nan64), #big) { #binBadEncoding(_) -> 1, _ -> 0 };
+  ok_neg0 = match decode_f64(bin_cursor_new(encode_f64(-0.0, #little, [])), #little) {
+    (f is ScalarFloatOut) -> if sc_f64_to_bits(f.value) == shl(1, 63) then 1 else 0,
+    (_e is BinCodecError) -> 0,
+  };
+  ok_ints + ok_floats + ok_nan32 + ok_nan64 + ok_neg0
+}
+
+/// Tests fixedSize, lengthPrefixed, and delimited framing codecs (slice + streaming).
+test_framing_codecs() -> int {
+  ok_fx = match encode_fixed_size([1, 2, 3], 3, []) {
+    (_e is BinCodecError) -> 0,
+    bs -> match decode_fixed_size_slice(bin_cursor_new(bs), 3) {
+      (r is FrameDecodeOut) -> if r.frame.bytes.len == 3 then 1 else 0,
+      (_e is BinCodecError) -> 0,
+    },
+  };
+  ok_lp = match encode_length_prefixed([9, 8, 7, 6], #w2, #big, 64, []) {
+    (_e is BinCodecError) -> 0,
+    bs -> match decode_length_prefixed_slice(bin_cursor_new(bs), #w2, #big, 64) {
+      (r is FrameDecodeOut) -> if r.frame.base_offset == 2 && r.frame.bytes.len == 4 then 1 else 0,
+      (_e is BinCodecError) -> 0,
+    },
+  };
+  ok_dl = match encode_delimited([1, 2], 0, 16, []) {
+    (_e is BinCodecError) -> 0,
+    bs -> match decode_delimited_slice(bin_cursor_new(bs), 0, 16) {
+      (r is FrameDecodeOut) -> if r.frame.bytes.len == 2 then 1 else 0,
+      (_e is BinCodecError) -> 0,
+    },
+  };
+  ok_lp_stream = match length_prefixed_decoder_push_chunk(
+    length_prefixed_decoder_new(#w2, #little, 16, 0),
+    [3],
+    -1,
+    [],
+  ) {
+    (s1 is LengthPrefixedStreamOut) -> match length_prefixed_decoder_push_chunk(
+      s1.dec,
+      [0, 10, 20, 30],
+      -1,
+      s1.out,
+    ) {
+      (s2 is LengthPrefixedStreamOut) -> match length_prefixed_decoder_finish(s2.dec) {
+        (_d is LengthPrefixedDecoder) -> if s2.out.len == 1 then 1 else 0,
+        (_e is BinCodecError) -> 0,
+      },
+      (_e is BinCodecError) -> 0,
+    },
+    (_e is BinCodecError) -> 0,
+  };
+  ok_dl_big = match delimited_decoder_push_chunk(delimited_decoder_new(0, 2, 0), [1, 2, 3], -1, []) {
+    #binFrameTooLarge(_) -> 1,
+    _ -> 0,
+  };
+  ok_fx_trunc = match fixed_size_decoder_new(4, 0) {
+    (d0 is FixedSizeDecoder) -> match fixed_size_decoder_push_chunk(d0, [1, 2], -1, []) {
+      (s1 is FixedSizeStreamOut) -> match fixed_size_decoder_finish(s1.dec) { #binTruncated(_) -> 1, _ -> 0 },
+      (_e is BinCodecError) -> 0,
+    },
+    (_e is BinCodecError) -> 0,
+  };
+  ok_fx + ok_lp + ok_dl + ok_lp_stream + ok_dl_big + ok_fx_trunc
+}
+
+/// Tests strict lowercase hex and RFC-4648 base64 codecs (whole-buffer + streaming).
+test_hex_and_base64() -> int {
+  raw = [0, 15, 160, 255, 65];
+  hx = encode_hex(raw, []);
+  ok_hx = match decode_hex(hx, 0, -1, []) {
+    (_e is BinCodecError) -> 0,
+    dec -> if dec.len == 5 && (dec[2] else #outOfBounds -> 0) == 160 then 1 else 0,
+  };
+  ok_hx_upper = match decode_hex([48, 65], 10, -1, []) {
+    #binBadEncoding(e) -> if e.at == 11 then 1 else 0,
+    _ -> 0,
+  };
+  b64 = encode_base64(raw, []);
+  ok_b64 = match decode_base64(b64, 0, -1, []) {
+    (_e is BinCodecError) -> 0,
+    dec -> if dec.len == 5 && (dec[4] else #outOfBounds -> 0) == 65 then 1 else 0,
+  };
+  ok_b64_trail = match decode_base64([65, 66, 61, 61], 0, -1, []) {
+    #binBadEncoding(e) -> if e.at == 1 then 1 else 0,
+    _ -> 0,
+  };
+  ok_hx_stream = match hex_decoder_push_chunk(hex_decoder_new(0), [102], -1, []) {
+    (s1 is HexStreamOut) -> match hex_decoder_push_chunk(s1.dec, [102], -1, s1.out) {
+      (s2 is HexStreamOut) -> match hex_decoder_finish(s2.dec) {
+        (_d is HexDecoder) -> if (s2.out[0] else #outOfBounds -> 0) == 255 then 1 else 0,
+        (_e is BinCodecError) -> 0,
+      },
+      (_e is BinCodecError) -> 0,
+    },
+    (_e is BinCodecError) -> 0,
+  };
+  ok_b64_stream = match base64_decoder_push_chunk(base64_decoder_new(0), [84, 87], -1, []) {
+    (s1 is Base64StreamOut) -> match base64_decoder_push_chunk(s1.dec, [70, 117], -1, s1.out) {
+      (s2 is Base64StreamOut) -> match base64_decoder_finish(s2.dec) {
+        (_d is Base64Decoder) -> if s2.out.len == 3 then 1 else 0,
+        (_e is BinCodecError) -> 0,
+      },
+      (_e is BinCodecError) -> 0,
+    },
+    (_e is BinCodecError) -> 0,
+  };
+  ok_hx + ok_hx_upper + ok_b64 + ok_b64_trail + ok_hx_stream + ok_b64_stream
+}
+
+/// Runs all binary codec unit tests; returns `27` when every check passes.
+run_all_bin_tests() -> int = test_bin_core()
+  + test_varint_codec()
+  + test_scalar_codec()
+  + test_framing_codecs()
+  + test_hex_and_base64();

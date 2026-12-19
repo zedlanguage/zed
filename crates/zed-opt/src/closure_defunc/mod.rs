@@ -25,6 +25,7 @@ mod analyze;
 mod analyze_ctrl;
 mod analyze_helpers;
 mod clone;
+pub(crate) use clone::copy_node_remap_info;
 mod plan;
 mod prune;
 mod prune_helpers;

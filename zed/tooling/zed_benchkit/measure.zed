@@ -1,0 +1,364 @@
+//! Measurement helpers, statistical estimators, complexity classes, and ratio gates (`PortCaps = []`).
+//!
+//! Ports `crates/zed-benchkit/src/measure.rs` and adds deterministic `O(n log n)` sorting plus median,
+//! interquartile range (IQR), and symmetric trimmed-mean estimators.
+
+import error.{
+  BenchErr,
+  err_input_overflow,
+  err_pmu_unavailable,
+  err_sublinear_limit_exceeded,
+  err_work_limit_exceeded,
+  err_zero_input_size,
+  err_zero_measurement,
+};
+
+/// Measurement source used for CPU work.
+type WorkMetric = #retiredInstructions | #wallNanos;
+
+/// Expected heap-allocation activity observed during a measured workload.
+type BytesExpectation = #mustAllocate | #expectZero;
+
+/// Asymptotic complexity class governing `1x -> 8x` hard ratio gates.
+type ComplexityClass = #o1 | #oLogN | #oN | #oNLogN;
+
+/// Expected work-scaling regime (`#linear` minimum ratio or `#sublinear` maximum ratio).
+struct WorkExpectation { is_linear: bool, threshold: f64 }
+
+/// Core `1x -> 8x` scaling constants.
+SCALE_INT = { #factor -> 8, #maxScaleN -> 1152921504606846975, #maxThreePtN -> 144115188075855871 };
+
+/// Floating-point ratio ceilings for `1x -> 8x` scaling gates.
+RATIO_LIMIT = { #o1 -> 1.5, #oLogN -> 2.0, #preferred -> 9.0, #hard -> 10.5 };
+
+/// Input scale factor (`n` vs `8 * n`).
+FACTOR = SCALE_INT[#factor];
+
+/// Preferred `8x`-to-`1x` ratio ceiling (`<= 9.0x`).
+PREFERRED_RATIO = RATIO_LIMIT[#preferred];
+
+/// Hard `8x`-to-`1x` ratio failure ceiling (`< 10.5x`).
+HARD_LIMIT_RATIO = RATIO_LIMIT[#hard];
+
+/// Hard `8x`-to-`1x` ratio ceiling for `O(1)` workloads (`<= 1.5x`).
+O1_LIMIT_RATIO = RATIO_LIMIT[#o1];
+
+/// Hard `8x`-to-`1x` ratio ceiling for `O(log n)` workloads (`<= 2.0x`).
+OLOGN_LIMIT_RATIO = RATIO_LIMIT[#oLogN];
+
+/// Environment variable requiring hardware PMU retired-instruction counters.
+REQUIRE_PMU_ENV = "ZED_BENCH_REQUIRE_PMU";
+
+/// Converts an integer [x] to `f64`.
+int_to_f64(x: int) -> f64 = f64(x);
+
+/// Returns `true` iff [x] is a finite IEEE-754 `f64` (neither `NaN` nor `+-Inf`).
+is_finite_f64(x: f64) -> bool = x == x && x - x == 0.0;
+
+/// Clamps negative or non-finite tolerances (`NaN`, `Inf`) to `0.0` (fail-closed).
+sanitize_tolerance(tolerance: f64) -> f64 = if is_finite_f64(tolerance) && tolerance > 0.0 {
+  tolerance
+} else { 0.0 };
+
+/// Constructs a linear `WorkExpectation` requiring `work_ratio >= min_ratio`.
+work_expect_linear(min_ratio: f64) -> WorkExpectation = WorkExpectation(
+  is_linear: true,
+  threshold: min_ratio,
+);
+
+/// Constructs a sublinear `WorkExpectation` requiring `work_ratio <= max_ratio`.
+work_expect_sublinear(max_ratio: f64) -> WorkExpectation = WorkExpectation(
+  is_linear: false,
+  threshold: max_ratio,
+);
+
+/// Returns the hard `1x -> 8x` ratio gate for [cls] (`1.5x`, `2.0x`, or `10.5x`).
+complexity_hard_limit(cls: ComplexityClass) -> f64 = match cls {
+  #o1 -> O1_LIMIT_RATIO,
+  #oLogN -> OLOGN_LIMIT_RATIO,
+  #oN -> HARD_LIMIT_RATIO,
+  #oNLogN -> HARD_LIMIT_RATIO,
+};
+
+/// Returns the preferred `1x -> 8x` ratio ceiling for [cls] (`1.5x`, `2.0x`, or `9.0x`).
+complexity_preferred_limit(cls: ComplexityClass) -> f64 = match cls {
+  #o1 -> O1_LIMIT_RATIO,
+  #oLogN -> OLOGN_LIMIT_RATIO,
+  #oN -> PREFERRED_RATIO,
+  #oNLogN -> PREFERRED_RATIO,
+};
+
+/// Validates `n >= 1` and returns `8 * n`, failing closed on zero or overflow.
+validate_scale_size(name: Utf8String, n: int) -> int | BenchErr = if n <= 0 {
+  err_zero_input_size(name)
+} else if n > SCALE_INT[#maxScaleN] { err_input_overflow(name, n) } else { n * FACTOR };
+
+/// Validates `n >= 1` and returns `(8 * n, 64 * n)`, failing closed on zero or overflow.
+validate_three_point_sizes(name: Utf8String, n: int) -> (int, int) | BenchErr = if n <= 0 {
+  err_zero_input_size(name)
+} else if n > SCALE_INT[#maxThreePtN] { err_input_overflow(name, n) } else {
+  n2 = n * FACTOR;
+  (n2, n2 * FACTOR)
+};
+
+/// Enforces the PMU availability policy: when [require_pmu] is `true`, wall-clock fallback fails.
+enforce_pmu_policy(name: Utf8String, metric: WorkMetric, require_pmu: bool) -> #ok | BenchErr = if require_pmu
+  && metric != #retiredInstructions { err_pmu_unavailable(name) } else { #ok };
+
+/// Validates a raw hardware PMU sample against kernel multiplexing (`count > 0 && running == enabled > 0`).
+///
+/// Returns `count` when valid, or `-1` on multiplexing or zero count.
+validate_pmu_count_and_time(count: int, time_enabled: int, time_running: int) -> int = if count > 0
+  && time_running > 0
+  && time_running == time_enabled { count } else { -1 };
+
+/// Raw single-run sample pairing optional retired instructions with wall nanos and heap bytes.
+struct RawSample { has_instrs: bool, instrs: int, nanos: int, bytes: int }
+
+/// Best (minimum-work) coupled `(work, bytes)` samples tracked independently for PMU and wall clock.
+struct BestSamples {
+  has_instrs: bool,
+  instrs_work: int,
+  instrs_bytes: int,
+  has_nanos: bool,
+  nanos_work: int,
+  nanos_bytes: int,
+}
+
+/// Returns an empty [BestSamples] accumulator.
+best_samples_empty() -> BestSamples = BestSamples(
+  has_instrs: false,
+  instrs_work: 0,
+  instrs_bytes: 0,
+  has_nanos: false,
+  nanos_work: 0,
+  nanos_bytes: 0,
+);
+
+/// Updates [best] with [sample], retaining the minimum positive work and its coupled heap bytes.
+accumulate_sample(best: BestSamples, sample: RawSample) -> BestSamples {
+  take_ins = sample.has_instrs && sample.instrs > 0 && (!best.has_instrs || sample.instrs < best.instrs_work);
+  b1 = if take_ins {
+    best with { has_instrs = true, instrs_work = sample.instrs, instrs_bytes = sample.bytes }
+  } else { best };
+  if sample.nanos > 0 {
+    if !b1.has_nanos || b1.nanos_work == 0 || sample.nanos < b1.nanos_work {
+      b1 with { has_nanos = true, nanos_work = sample.nanos, nanos_bytes = sample.bytes }
+    } else { b1 }
+  } else if !b1.has_nanos { b1 with { has_nanos = true, nanos_work = 0, nanos_bytes = sample.bytes } } else {
+    b1
+  }
+}
+
+/// Matched `(metric, small, large)` measurement pair guaranteed to share one [WorkMetric].
+struct CoupledPair {
+  metric: WorkMetric,
+  small_work: int,
+  small_bytes: int,
+  large_work: int,
+  large_bytes: int,
+}
+
+/// Resolves a coupled pair: uses `#retiredInstructions` iff both sides recorded valid PMU counts.
+select_coupled_metric(small: BestSamples, large: BestSamples) -> CoupledPair = if small.has_instrs
+  && large.has_instrs {
+  CoupledPair(
+    metric: #retiredInstructions,
+    small_work: small.instrs_work,
+    small_bytes: small.instrs_bytes,
+    large_work: large.instrs_work,
+    large_bytes: large.instrs_bytes,
+  )
+} else {
+  CoupledPair(
+    metric: #wallNanos,
+    small_work: if small.has_nanos then small.nanos_work else 0,
+    small_bytes: if small.has_nanos then small.nanos_bytes else 0,
+    large_work: if large.has_nanos then large.nanos_work else 0,
+    large_bytes: if large.has_nanos then large.nanos_bytes else 0,
+  )
+};
+
+/// Matched 3-point `(n, 8n, 64n)` measurement triple guaranteed to share one [WorkMetric].
+struct CoupledTriple { metric: WorkMetric, w1: int, b1: int, w2: int, b2: int, w3: int, b3: int }
+
+/// Resolves a coupled 3-point triple: uses `#retiredInstructions` iff all three sides recorded PMU counts.
+select_coupled_metric_3(s1: BestSamples, s2: BestSamples, s3: BestSamples) -> CoupledTriple = if s1.has_instrs
+  && s2.has_instrs
+  && s3.has_instrs {
+  CoupledTriple(
+    metric: #retiredInstructions,
+    w1: s1.instrs_work,
+    b1: s1.instrs_bytes,
+    w2: s2.instrs_work,
+    b2: s2.instrs_bytes,
+    w3: s3.instrs_work,
+    b3: s3.instrs_bytes,
+  )
+} else {
+  CoupledTriple(
+    metric: #wallNanos,
+    w1: if s1.has_nanos then s1.nanos_work else 0,
+    b1: if s1.has_nanos then s1.nanos_bytes else 0,
+    w2: if s2.has_nanos then s2.nanos_work else 0,
+    b2: if s2.has_nanos then s2.nanos_bytes else 0,
+    w3: if s3.has_nanos then s3.nanos_work else 0,
+    b3: if s3.has_nanos then s3.nanos_bytes else 0,
+  )
+};
+
+/// Enforces the `1x -> 8x` hard ratio gate for [cls] (`O(1) <= 1.5x`, `O(log n) <= 2.0x`,
+/// `O(n)/O(n log n) < 10.5x`).
+check_complexity_class(name: Utf8String, cls: ComplexityClass, work_small: int, work_large: int) -> #ok
+  | BenchErr {
+  if work_small <= 0 || work_large <= 0 { err_zero_measurement(name, work_small, work_large) } else {
+    ratio = int_to_f64(work_large) / int_to_f64(work_small);
+    match cls {
+      #o1 -> if ratio <= O1_LIMIT_RATIO { #ok } else {
+        err_sublinear_limit_exceeded(name, ratio, O1_LIMIT_RATIO)
+      },
+      #oLogN -> if ratio <= OLOGN_LIMIT_RATIO { #ok } else {
+        err_sublinear_limit_exceeded(name, ratio, OLOGN_LIMIT_RATIO)
+      },
+      #oN -> if ratio < HARD_LIMIT_RATIO { #ok } else {
+        err_work_limit_exceeded(name, work_small, work_large, ratio, HARD_LIMIT_RATIO)
+      },
+      #oNLogN -> if ratio < HARD_LIMIT_RATIO { #ok } else {
+        err_work_limit_exceeded(name, work_small, work_large, ratio, HARD_LIMIT_RATIO)
+      },
+    }
+  }
+}
+
+/// Updates `xs[idx]` to [val] in-place while preserving unique `RC=1` ownership.
+local set_int(xs: [int], idx: int, val: int) -> [int] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, val) else #outOfBounds -> []
+} else { xs };
+
+/// Swaps `xs[i]` and `xs[j]` in-place with zero heap allocations.
+local swap_int(xs: [int], i: int, j: int) -> [int] {
+  vi = xs[i] else #outOfBounds -> 0;
+  vj = xs[j] else #outOfBounds -> 0;
+  set_int(set_int(xs, i, vj), j, vi)
+}
+
+/// Restores the max-heap property for `arr[root..end)` in-place in `O(log n)` time and `0` bytes.
+local sift_down(arr: [int], start: int, end: int) -> [int] = loop _k {
+  initial .a = arr;
+  initial .root = start;
+  initial .done = false;
+  while !done && root * 2 + 1 < end;
+  left = root * 2 + 1;
+  right = left + 1;
+  v_root = a[root] else #outOfBounds -> 0;
+  v_left = a[left] else #outOfBounds -> 0;
+  best_l = if v_left > v_root then left else root;
+  v_best_l = if v_left > v_root then v_left else v_root;
+  v_right = if right < end then (a[right] else #outOfBounds -> 0) else v_best_l;
+  swap_idx = if right < end && v_right > v_best_l then right else best_l;
+  if swap_idx == root {
+    done' = true;
+  } else {
+    a' = swap_int(a, root, swap_idx);
+    root' = swap_idx;
+  };
+}.a;
+
+/// Sorts [xs] in non-decreasing order in deterministic `O(n log n)` time and `0` extra heap bytes via
+/// in-place Perceus `RC=1` heapsort.
+sort_ints(xs: [int]) -> [int] {
+  n = xs.len;
+  if n <= 1 { xs } else {
+    heaped = loop step {
+      initial .a = xs;
+      while step < n / 2;
+      idx = n / 2 - 1 - step;
+      a' = sift_down(a, idx, n);
+    }.a;
+    loop step {
+      initial .a = heaped;
+      while step < n - 1;
+      end = n - 1 - step;
+      a' = sift_down(swap_int(a, 0, end), 0, end);
+    }.a
+  }
+}
+
+/// Robust distribution summary over a non-empty integer sample series.
+struct SampleStats {
+  count: int,
+  min_val: int,
+  max_val: int,
+  median: f64,
+  q1: f64,
+  q3: f64,
+  iqr: f64,
+  trimmed_mean: f64,
+}
+
+/// Computes the exact median of a non-decreasing sorted slice `xs[lo..hi)`.
+median_range_sorted(xs: [int], lo: int, hi: int) -> f64 {
+  n = hi - lo;
+  if n <= 0 { 0.0 } else {
+    mid = lo + n / 2;
+    if n mod 2 == 1 { int_to_f64(xs[mid] else #outOfBounds -> 0) } else {
+      a = xs[mid - 1] else #outOfBounds -> 0;
+      b = xs[mid] else #outOfBounds -> 0;
+      int_to_f64(a + b) / 2.0
+    }
+  }
+}
+
+/// Computes the exact median of a sorted integer array [xs].
+median_sorted(xs: [int]) -> f64 = median_range_sorted(xs, 0, xs.len);
+
+/// Computes Tukey quartiles `(q1, q3, iqr)` of a sorted integer array [xs].
+iqr_sorted(xs: [int]) -> (f64, f64, f64) {
+  n = xs.len;
+  if n <= 0 { (0.0, 0.0, 0.0) } else if n == 1 {
+    v = int_to_f64(xs[0] else #outOfBounds -> 0);
+    (v, v, 0.0)
+  } else {
+    half = n / 2;
+    q1 = median_range_sorted(xs, 0, half);
+    upper_lo = if n mod 2 == 1 then half + 1 else half;
+    q3 = median_range_sorted(xs, upper_lo, n);
+    (q1, q3, q3 - q1)
+  }
+}
+
+/// Computes the symmetric trimmed mean of sorted [xs], dropping `floor(n * trim_num / trim_den)` per side.
+trimmed_mean_sorted(xs: [int], trim_num: int, trim_den: int) -> f64 {
+  n = xs.len;
+  if n <= 0 { 0.0 } else {
+    raw_k = if trim_den > 0 && trim_num > 0 then n * trim_num / trim_den else 0;
+    k = if raw_k * 2 >= n then (n - 1) / 2 else raw_k;
+    kept = n - k * 2;
+    total = loop i {
+      initial .acc = 0;
+      while i < kept;
+      acc' = acc + (xs[k + i] else #outOfBounds -> 0);
+    }.acc;
+    int_to_f64(total) / int_to_f64(kept)
+  }
+}
+
+/// Sorts [xs] and computes `(min, max, median, q1, q3, iqr, 10% trimmed_mean)`.
+compute_sample_stats(xs: [int]) -> SampleStats {
+  if xs.len <= 0 {
+    SampleStats(count: 0, min_val: 0, max_val: 0, median: 0.0, q1: 0.0, q3: 0.0, iqr: 0.0, trimmed_mean: 0.0)
+  } else {
+    s = sort_ints(xs);
+    (q1, q3, iqr) = iqr_sorted(s);
+    SampleStats(
+      count: s.len,
+      min_val: s[0] else #outOfBounds -> 0,
+      max_val: s[s.len - 1] else #outOfBounds -> 0,
+      median: median_sorted(s),
+      q1:,
+      q3:,
+      iqr:,
+      trimmed_mean: trimmed_mean_sorted(s, 1, 10),
+    )
+  }
+}

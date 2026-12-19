@@ -1,0 +1,241 @@
+//! Mirrors: crates/zed-rt/src/patch_map.rs, crates/zed-rt/src/patch_pmap.rs
+//!
+//! Keyed edit grouping (`group_keyed_edits`), `O(m log(n/m + 1))` bulk `patch_pmap`,
+//! and ordered entry extraction over `PMapHandle`.
+
+import rt.patch_seq.patch_core.{
+  EditOp,
+  FoldSlot,
+  KeyedEdit,
+  PatchAtoms,
+  PatchErr,
+  PatchError,
+  RankedEdit,
+  fold_ranked_edits,
+};
+import rt.patch_seq.patch_map_tree.{
+  PMapArena,
+  PMapHandle,
+  pmap_arena_new,
+  pmap_drop,
+  pmap_empty,
+  pmap_get,
+  pmap_join2_owned,
+  pmap_join_owned,
+  pmap_len,
+  pmap_node_ref,
+  pmap_none,
+  pmap_release,
+  pmap_share,
+  pmap_split_owned,
+};
+
+local empty_pm_ranked() -> [RankedEdit] = [];
+
+/// Group of ranked edits sharing the same target `key`.
+struct KeyedEditGroup { key: int, edits: [RankedEdit] }
+
+/// Sorts [edits] by `(key, rank)` in `O(m log m)` bottom-up merge sort.
+local sort_keyed_edits(edits: [KeyedEdit]) -> [KeyedEdit] {
+  n = edits.len;
+  loop {
+    initial .arr = edits;
+    initial width = 1;
+    while width < n;
+    step = loop {
+      initial .out: [KeyedEdit] = [];
+      initial lo = 0;
+      while lo < n;
+      mid = if lo + width < n then lo + width else n;
+      hi = if lo + width * 2 < n then lo + width * 2 else n;
+      merged = loop {
+        initial .dst = out;
+        initial i = lo;
+        initial j = mid;
+        while i < mid || j < hi;
+        if i >= mid {
+          dst' = dst.push(arr[j] else #outOfBounds -> KeyedEdit(key: 0, rank: 0, op: #discard));
+          j' = j + 1;
+        } else if j >= hi {
+          dst' = dst.push(arr[i] else #outOfBounds -> KeyedEdit(key: 0, rank: 0, op: #discard));
+          i' = i + 1;
+        } else {
+          ei = arr[i] else #outOfBounds -> KeyedEdit(key: 0, rank: 0, op: #discard);
+          ej = arr[j] else #outOfBounds -> KeyedEdit(key: 0, rank: 0, op: #discard);
+          if ei.key < ej.key || (ei.key == ej.key && ei.rank <= ej.rank) {
+            dst' = dst.push(ei);
+            i' = i + 1;
+          } else {
+            dst' = dst.push(ej);
+            j' = j + 1;
+          };
+        };
+      };
+      out' = merged.dst;
+      lo' = hi;
+    };
+    arr' = step.out;
+    width' = width * 2;
+  }.arr
+}
+
+/// Sorts [edits] by `(key, rank)` in `O(m log m)` and groups by unique `key`,
+/// rejecting duplicate `(key, rank)` pairs with `#patchErr(#duplicateEditRank(rank))`.
+group_keyed_edits(edits: [KeyedEdit]) -> [KeyedEditGroup] | PatchError {
+  n = edits.len;
+  if n == 0 {
+    []
+  } else {
+    sorted = sort_keyed_edits(edits);
+    st = loop {
+      initial .groups: [KeyedEditGroup] = [];
+      initial i = 0;
+      initial .dup = -1;
+      while i < n && dup < 0;
+      first = sorted[i] else #outOfBounds -> KeyedEdit(key: 0, rank: 0, op: #discard);
+      grp = loop {
+        initial .eds: [RankedEdit] = [RankedEdit(rank: first.rank, op: first.op)];
+        initial .j = i + 1;
+        initial .prev_r = first.rank;
+        initial .d = -1;
+        while j < n && d < 0 && (sorted[j] else #outOfBounds -> KeyedEdit(key: first.key + 1, rank: 0, op: #discard)).key == first.key;
+        cur = sorted[j] else #outOfBounds -> KeyedEdit(key: 0, rank: 0, op: #discard);
+        if cur.rank == prev_r {
+          d' = cur.rank;
+        } else {
+          eds' = eds.push(RankedEdit(rank: cur.rank, op: cur.op));
+          prev_r' = cur.rank;
+          j' = j + 1;
+        };
+      };
+      if grp.d >= 0 {
+        dup' = grp.d;
+      } else {
+        groups' = groups.push(KeyedEditGroup(key: first.key, edits: grp.eds));
+        i' = grp.j;
+      };
+    };
+    if st.dup >= 0 {
+      #patchErr(#duplicateEditRank(rank: st.dup))
+    } else {
+      st.groups
+    }
+  }
+}
+
+/// Work item for iterative divide-and-conquer `patch_pmap`.
+type PMapPatchTask = #pmVisit(tree: int, lo: int, hi: int)
+  | #pmJoin(key: int, val: int, has_val: bool);
+
+/// Applies a batch of `KeyedEdit`s to [h] in `O(m log(n/m + 1))` time with Perceus `rc == 1` reuse.
+///
+/// Mirrors `patch_pam_tree` in `crates/zed-rt/src/patch_pmap.rs`.
+patch_pmap(
+  arena: PMapArena,
+  h: PMapHandle,
+  edits: [KeyedEdit],
+  atoms: PatchAtoms,
+) -> (PMapArena, PMapHandle) | PatchError = if edits.len == 0 {
+  (arena, h)
+} else {
+  match group_keyed_edits(edits) {
+    #patchErr(e) -> {
+      _a = pmap_release(arena, h.root);
+      #patchErr(e)
+    },
+    groups -> {
+      st = loop {
+        initial .a = arena;
+        initial .tasks: [PMapPatchTask] = [#pmVisit(tree: h.root, lo: 0, hi: groups.len)];
+        initial .built: [int] = [];
+        initial .failed = false;
+        initial .err: PatchErr = #atom(code: 0);
+        while tasks.len > 0 && !failed;
+        (t0, t) = tasks.pop() else #empty -> (tasks, #pmJoin(key: 0, val: 0, has_val: false));
+        match t {
+          #pmVisit(tree:, lo:, hi:) -> if lo >= hi {
+            built' = built.push(tree);
+            tasks' = t0;
+          } else {
+            mid = lo + ((hi - lo) div 2);
+            g = groups[mid] else #outOfBounds -> KeyedEditGroup(key: 0, edits: empty_pm_ranked());
+            (a1, l_tree, cur_v, r_tree) = pmap_split_owned(a, tree, g.key);
+            match fold_ranked_edits(cur_v, g.edits, atoms) {
+              #patchErr(e) -> {
+                a2 = pmap_release(pmap_release(a1, l_tree), r_tree);
+                a' = a2;
+                failed' = true;
+                err' = e;
+                tasks' = t0;
+              },
+              slot -> {
+                (has_val, out_v) = match slot {
+                  #absent -> (false, 0),
+                  #present(val:) -> (true, val),
+                  #unchanged -> match cur_v {
+                    #none -> (false, 0),
+                    v -> (true, v),
+                  },
+                };
+                a' = a1;
+                t1 = t0
+                  .push(#pmJoin(key: g.key, val: out_v, has_val:))
+                  .push(#pmVisit(tree: r_tree, lo: mid + 1, hi:))
+                  .push(#pmVisit(tree: l_tree, lo:, hi: mid));
+                tasks' = t1;
+              },
+            };
+          },
+          #pmJoin(key:, val:, has_val:) -> {
+            (b1, r_ptr) = built.pop() else #empty -> (built, pmap_none());
+            (b0, l_ptr) = b1.pop() else #empty -> (b1, pmap_none());
+            (a1, joined) = if has_val {
+              pmap_join_owned(a, l_ptr, key, val, r_ptr)
+            } else {
+              pmap_join2_owned(a, l_ptr, r_ptr)
+            };
+            a' = a1;
+            built' = b0.push(joined);
+            tasks' = t0;
+          },
+        };
+      };
+      if st.failed {
+        #patchErr(st.err)
+      } else {
+        root = st.built[0] else #outOfBounds -> pmap_none();
+        (st.a, PMapHandle(root:))
+      }
+    },
+  }
+};
+
+/// Drains all `(key, val)` pairs of [h] in ascending key order in `O(n)`.
+pmap_to_entries(arena: PMapArena, h: PMapHandle) -> [(int, int)] {
+  if h.root < 0 {
+    []
+  } else {
+    st = loop {
+      initial .out: [(int, int)] = [];
+      initial .stack: [(int, bool)] = [(h.root, false)];
+      while stack.len > 0;
+      (s0, top) = stack.pop() else #empty -> (stack, (pmap_none(), true));
+      (ptr, visited) = top;
+      if ptr < 0 {
+        stack' = s0;
+      } else {
+        n = pmap_node_ref(arena, ptr);
+        if visited {
+          out' = out.push((n.key, n.val));
+          stack' = s0;
+        } else {
+          s1: [(int, bool)] = if n.right >= 0 then s0.push((n.right, false)) else s0;
+          s2 = s1.push((ptr, true));
+          s3: [(int, bool)] = if n.left >= 0 then s2.push((n.left, false)) else s2;
+          stack' = s3;
+        };
+      };
+    };
+    st.out
+  }
+}

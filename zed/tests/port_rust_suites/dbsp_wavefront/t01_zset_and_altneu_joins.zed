@@ -1,0 +1,134 @@
+//! Pure-Zed test port 01: DBSP `ZSet` algebra, stream identities, delay/window operators, and
+//! incremental-vs-batch `AltNeu` bilinear equijoins.
+//!
+//! - Ports: `crates/zed-rt/tests/zset_tests.rs`, `crates/zed-rt/tests/dbsp_tests.rs`,
+//!   `crates/zed-driver/tests/r5_dbsp_wire.rs`
+
+/// Dense key count for `AltNeu` bilinear equijoin vectors.
+local JOIN_KEYS = 4;
+
+/// Adds two dense integer-keyed Z-sets pointwise (`a + b`).
+local dense_add(a: [int], b: [int]) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < a.len;
+  av = a[i] else #outOfBounds -> 0;
+  bv = b[i] else #outOfBounds -> 0;
+  out' = out.push(av + bv);
+}.out;
+
+/// Subtracts two dense integer-keyed Z-sets pointwise (`a - b`).
+local dense_sub(a: [int], b: [int]) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < a.len;
+  av = a[i] else #outOfBounds -> 0;
+  bv = b[i] else #outOfBounds -> 0;
+  out' = out.push(av - bv);
+}.out;
+
+/// Pointwise bilinear equijoin of two dense Z-sets (`out[k] = a[k] * b[k]`).
+local dense_join(a: [int], b: [int]) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < a.len;
+  av = a[i] else #outOfBounds -> 0;
+  bv = b[i] else #outOfBounds -> 0;
+  out' = out.push(av * bv);
+}.out;
+
+/// Incremental `AltNeu` bilinear join delta: `dA * B_prev + A_cur * dB`.
+local altneu_join_delta(a_prev: [int], b_prev: [int], da: [int], db: [int]) -> [int] {
+  a_cur = dense_add(a_prev, da);
+  t_alt = dense_join(da, b_prev);
+  t_neu = dense_join(a_cur, db);
+  dense_add(t_alt, t_neu)
+}
+
+/// Checks whether the three-term expansion `dA*B + A*dB + dA*dB` matches `AltNeu` (`dA*B + (A+dA)*dB`).
+altneu_matches_three_term(k: int) -> bool {
+  a = [k + 1, -k, 2, 3];
+  b = [2, k + 2, -1, 1];
+  da = [-1, 2, k, -3];
+  db = [3, -1, 1, k + 1];
+  an = altneu_join_delta(a, b, da, db);
+  t1 = dense_join(da, b);
+  t2 = dense_join(a, db);
+  t3 = dense_join(da, db);
+  three = dense_add(dense_add(t1, t2), t3);
+  an == three
+} test { 0 -> true, 1 -> true, 5 -> true }
+
+/// Verifies surface `ZSet` signed weight cancellation, inverse, filter/map/distinct, and join.
+zset_abelian_and_ops_ok() -> bool {
+  a: ZSet(int, int) = zset([(1, 10, 3), (2, 20, 2), (1, 10, -3), (3, -5, -1)]);
+  b: ZSet(int, int) = zset([(2, 20, -2), (4, 40, 1)]);
+  zero = a.zset_add(a.zset_negate());
+  comm = a.zset_add(b) == b.zset_add(a);
+  added = a.zset_insert((4, 40, 2)).zset_filter(1, 0).zset_map(1, 5);
+  dist = added.zset_distinct();
+  rhs = zset([(2, 100, 2), (4, 200, 1)]);
+  joined = dist.zset_join(rhs);
+  zero.zset_count() == 0
+    && a.zset_count() == 1
+    && comm
+    && dist == zset([(2, 25, 1), (4, 45, 1)])
+    && joined == [(2, (25, 100), 2), (4, (45, 200), 1)]
+} test { zset_abelian_and_ops_ok() -> true }
+
+/// Verifies DBSP stream inverse identities `D(I(s)) == s`, `I(D(s)) == s`, and `delay(1)`/`delay(2)`.
+stream_identities_and_delay_ok() -> bool {
+  s: Stream(ZSet(int, int)) = [zset([(1, 10, 1)]), zset([(2, 20, 2)]), zset([(1, 10, -1), (3, 30, 1)])];
+  d_of_i = s.integrate().differentiate();
+  i_of_d = s.differentiate().integrate();
+  d1 = s.delay(1);
+  d2 = s.delay(2);
+  d_of_i == s
+    && i_of_d == s
+    && d1 == [zset([]), zset([(1, 10, 1)]), zset([(2, 20, 2)])]
+    && d2 == [zset([]), zset([]), zset([(1, 10, 1)])]
+} test { stream_identities_and_delay_ok() -> true }
+
+/// Verifies incremental `stream_join`, `stream_distinct`, tumbling `.window`, and `.sliding_window`.
+stream_join_distinct_windows_ok() -> bool {
+  wa: Stream(ZSet(int, int)) = [zset([(1, 10, 1)]), zset([(2, 20, 1)]), zset([(1, 10, -1)])];
+  wb: Stream(ZSet(int, int)) = [zset([(1, 100, 1)]), zset([(1, 200, 1)]), zset([(2, 300, 1)])];
+  dj = wa.stream_join(wb);
+  dd = [zset([(1, 10, 2)]), zset([(1, 10, -1)]), zset([(1, 10, -1)])].stream_distinct();
+  evs: Stream((int, int, int, int)) = [(2, 1, 10, 1), (8, 1, 10, 2), (11, 2, 20, 1), (9, 1, 10, -1)];
+  tumbled = evs.window(10, 2);
+  slid = [(2, 1, 10, 1), (7, 2, 20, 1)].sliding_window(10, 5);
+  dj.len == 3
+    && dd == [zset([(1, 10, 1)]), zset([]), zset([(1, 10, -1)])]
+    && tumbled.len == 2
+    && slid.len == 3
+} test { stream_join_distinct_windows_ok() -> true }
+
+/// Verifies multi-wave `AltNeu` incremental join equals from-scratch batch join after every wave.
+altneu_incremental_vs_batch_waves_ok() -> bool {
+  zero = for _ in 0..<JOIN_KEYS { 0 };
+  da_waves = [[2, 1, 0, 3], [-1, 3, 2, -3], [0, -4, -1, 1], [-1, 0, -1, -1]];
+  db_waves = [[1, 2, 4, 0], [2, -1, 1, 2], [-3, 1, -5, 1], [0, -2, 0, -3]];
+  st = loop t {
+    initial .a = zero;
+    initial .b = zero;
+    initial .j_inc = zero;
+    initial .ok = true;
+    while t < da_waves.len && ok;
+    da = da_waves[t] else #outOfBounds -> zero;
+    db = db_waves[t] else #outOfBounds -> zero;
+    dj = altneu_join_delta(a, b, da, db);
+    a' = dense_add(a, da);
+    b' = dense_add(b, db);
+    j_inc' = dense_add(j_inc, dj);
+    j_batch = dense_join(a', b');
+    ok' = j_inc' == j_batch && dense_sub(j_inc', j_batch) == zero;
+  };
+  st.ok && st.a == zero && st.b == zero && st.j_inc == zero
+} test { altneu_incremental_vs_batch_waves_ok() -> true }
+
+/// Entry point returning the number of passing DBSP `ZSet` and `AltNeu` test groups (expected `5`).
+main() -> int = [
+  altneu_matches_three_term(3),
+  zset_abelian_and_ops_ok(),
+  stream_identities_and_delay_ok(),
+  stream_join_distinct_windows_ok(),
+  altneu_incremental_vs_batch_waves_ok(),
+].where(b -> b).len;

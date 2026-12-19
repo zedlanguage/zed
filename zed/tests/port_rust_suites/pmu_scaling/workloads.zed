@@ -1,0 +1,294 @@
+//! Pure-Zed compiler & runtime scaling workloads (`O(1)`, `O(log n)`, `O(n)`, `O(n log n)`, and fail-closed
+//! `O(n^2)` / allocation negative controls) for `port(Pmu)` `1x -> 8x` verification.
+//!
+//! - Ports: crates/zed-benchkit/src/tests.rs
+//! - Ports: crates/zed-codegen/tests/scaling_tail.rs
+//! - Ports: crates/zed-driver/tests/r10_pure_zed_pmu_bench_scaling.rs
+//!
+//! Every `ExpectZero` workload uses tail-recursive scalar loops so it allocates strictly `0 B` across Pre-PE
+//! JIT (`--opt off`), Post-PE JIT (`--opt release`), and stripped AOT ELF, while deterministic LCG-perturbed
+//! arithmetic prevents dead-code elimination.
+
+/// Named scalar workload constants (untyped singletons for zero-allocation Pre-PE and Post-PE execution).
+ZERO = 0;
+
+ONE = 1;
+
+TWO = 2;
+
+THREE = 3;
+
+O1_ROUNDS = 512;
+
+PROBE_ROUNDS = 256;
+
+BSEARCH_ROUNDS = 128;
+
+POW_ROUNDS = 128;
+
+LCG_SCALE = 64;
+
+LCG_MUL = 1103515245;
+
+LCG_INC = 12345;
+
+LCG_MASK = 2147483647;
+
+MOD_PRIME = 1000000007;
+
+STRIDE = 17;
+
+TEST_N = 16;
+
+/// Single deterministic LCG transition modulo `2^31 - 1`.
+local lcg_next(state: int) -> int = (state * LCG_MUL + LCG_INC) mod LCG_MASK;
+
+/// Builds a sorted `[int]` slice `[0, 3, 6, ..., 3 * (n - 1)]` outside measured PMU windows.
+///
+/// ## Params
+/// - [n]: Element count.
+///
+/// ## Returns
+/// Sorted `[int]` array of length [n].
+build_sorted_slice(n: int) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < n;
+  out' = out.push(i * THREE);
+}.out;
+
+/// Tail-recursive fixed-round LCG avalanche helper (`0 B` heap across all tiers).
+local o1_hash_rec(i: int, lim: int, acc: int) -> int = if i >= lim { acc } else {
+  o1_hash_rec(i + ONE, lim, lcg_next(acc))
+};
+
+/// `O(1)` (`ExpectZero`): fixed-round LCG avalanche independent of [n].
+///
+/// ## Params
+/// - [n]: Input scale parameter used only as seed.
+///
+/// ## Returns
+/// Final LCG digest.
+work_o1_const_hash(n: int) -> int = o1_hash_rec(ZERO, O1_ROUNDS, n + ONE);
+
+/// Tail-recursive strided array probe helper (`0 B` heap across all tiers).
+local o1_probe_rec(xs: [int], len: int, i: int, lim: int, idx: int, acc: int) -> int = if i >= lim {
+  acc
+} else {
+  pos = idx mod len else #divByZero -> ZERO;
+  v = xs[pos] else #outOfBounds -> ZERO;
+  o1_probe_rec(xs, len, i + ONE, lim, lcg_next(idx), (acc + v) mod MOD_PRIME)
+};
+
+/// `O(1)` (`ExpectZero`): fixed-round strided lookups into a prebuilt slice [xs] of length [n].
+///
+/// ## Params
+/// - [xs]: Prebuilt sorted `[int]` slice.
+/// - [n]: Logical length of [xs] (`>= 1`).
+///
+/// ## Returns
+/// Accumulated sum of probed elements.
+work_o1_array_probe(xs: [int], n: int) -> int {
+  len = if n <= ZERO then ONE else n;
+  o1_probe_rec(xs, len, ZERO, PROBE_ROUNDS, ONE, ZERO)
+}
+
+/// Binary search for [target] in sorted slice [xs] over `[lo, hi)`.
+local bsearch_rec(xs: [int], target: int, lo: int, hi: int) -> int = if lo >= hi { -ONE } else {
+  mid = lo + (hi - lo) div TWO;
+  v = xs[mid] else #outOfBounds -> -ONE;
+  if v == target { mid } else if v < target { bsearch_rec(xs, target, mid + ONE, hi) } else {
+    bsearch_rec(xs, target, lo, mid)
+  }
+};
+
+/// Tail-recursive repeated binary search driver (`0 B` heap across all tiers).
+local bsearch_rounds_rec(xs: [int], len: int, i: int, lim: int, seed: int, acc: int) -> int = if i >= lim {
+  acc
+} else {
+  idx = seed mod len else #divByZero -> ZERO;
+  target = idx * THREE;
+  bsearch_rounds_rec(xs, len, i + ONE, lim, lcg_next(seed), acc + bsearch_rec(xs, target, ZERO, len))
+};
+
+/// `O(log n)` (`ExpectZero`): repeated binary searches over a prebuilt sorted slice [xs].
+///
+/// ## Params
+/// - [xs]: Prebuilt sorted `[int]` slice.
+/// - [n]: Length of [xs] (`>= 1`).
+///
+/// ## Returns
+/// Sum of matched indices.
+work_ologn_bsearch(xs: [int], n: int) -> int {
+  len = if n <= ZERO then ONE else n;
+  bsearch_rounds_rec(xs, len, ZERO, BSEARCH_ROUNDS, STRIDE, ZERO)
+}
+
+/// Binary exponentiation `base ^ exp mod m`.
+local pow_mod_rec(base: int, exp: int, m: int[1..], acc: int) -> int = if exp <= ZERO { acc mod m } else {
+  next_acc = if exp mod TWO == ONE then acc * base mod m else acc;
+  pow_mod_rec(base * base mod m, exp div TWO, m, next_acc)
+};
+
+/// Tail-recursive repeated modular exponentiation driver (`0 B` heap across all tiers).
+local pow_rounds_rec(i: int, lim: int, n: int, acc: int) -> int = if i >= lim { acc } else {
+  p = pow_mod_rec(i + THREE, n, MOD_PRIME, ONE);
+  pow_rounds_rec(i + ONE, lim, n, (acc + p) mod MOD_PRIME)
+};
+
+/// `O(log n)` (`ExpectZero`): repeated modular exponentiation with exponent [n].
+///
+/// ## Params
+/// - [n]: Exponent scale.
+///
+/// ## Returns
+/// Sum of modular powers.
+work_ologn_pow_mod(n: int) -> int = pow_rounds_rec(ZERO, POW_ROUNDS, n, ZERO);
+
+/// Tail-recursive linear LCG fold helper (`0 B` heap across all tiers).
+local linear_lcg_rec(i: int, lim: int, acc: int) -> int = if i >= lim { acc } else {
+  linear_lcg_rec(i + ONE, lim, lcg_next(acc + i))
+};
+
+/// `O(n)` (`ExpectZero`): tight zero-allocation LCG fold of `n * 64` steps.
+///
+/// ## Params
+/// - [n]: Linear scale factor.
+///
+/// ## Returns
+/// Final LCG state.
+work_linear_zero_lcg(n: int) -> int = linear_lcg_rec(ZERO, n * LCG_SCALE, ONE);
+
+/// Tail-recursive single-pass slice scan helper (`0 B` heap across all tiers).
+local linear_scan_rec(xs: [int], i: int, n: int, acc: int) -> int = if i >= n { acc } else {
+  v = xs[i] else #outOfBounds -> ZERO;
+  linear_scan_rec(xs, i + ONE, n, (acc * THREE + v + i) mod MOD_PRIME)
+};
+
+/// `O(n)` (`ExpectZero`): single-pass affine fold over a prebuilt slice [xs].
+///
+/// ## Params
+/// - [xs]: Prebuilt `[int]` slice.
+/// - [n]: Element count to scan.
+///
+/// ## Returns
+/// Reduced affine checksum.
+work_linear_zero_scan(xs: [int], n: int) -> int = linear_scan_rec(xs, ZERO, n, ZERO);
+
+/// `O(n)` (`MustAllocate`): unique-ownership `push` build followed by linear fold.
+///
+/// ## Params
+/// - [n]: Number of elements to allocate and fold.
+///
+/// ## Returns
+/// Reduced sum of the allocated slice.
+work_linear_alloc_push(n: int) -> int {
+  xs = loop i {
+    initial .out: [int] = [];
+    while i < n;
+    out' = out.push((i * STRIDE + ONE) mod MOD_PRIME);
+  }.out;
+  xs.foldl(0, (a, b) -> (a + b) mod MOD_PRIME)
+}
+
+/// Tail-recursive `floor(log2(v))` LCG-mixed halving steps (`0 B` heap across all tiers).
+local log_steps(cur: int, acc: int) -> int = if cur <= ONE { acc } else {
+  log_steps(cur div TWO, lcg_next(acc + cur))
+};
+
+/// Tail-recursive `O(n log n)` outer scan driver (`0 B` heap across all tiers).
+local nlogn_scan_rec(i: int, n: int, acc: int) -> int = if i >= n { acc } else {
+  nlogn_scan_rec(i + ONE, n, log_steps(n + i, acc))
+};
+
+/// `O(n log n)` (`ExpectZero`): per-element logarithmic halving scan with zero heap allocation.
+///
+/// ## Params
+/// - [n]: Outer element count (`>= 2`).
+///
+/// ## Returns
+/// Final LCG checksum.
+work_nlogn_zero_bit_scan(n: int) -> int = nlogn_scan_rec(ZERO, n, ONE);
+
+/// `O(n log n)` (`MustAllocate`): linear allocation paired with `O(n log n)` bit-scan work.
+///
+/// ## Params
+/// - [n]: Element count (`>= 2`).
+///
+/// ## Returns
+/// Checksum combining allocated slice fold and `O(n log n)` work.
+work_nlogn_alloc_scan(n: int) -> int {
+  xs = loop i {
+    initial .out: [int] = [];
+    while i < n;
+    out' = out.push(log_steps(n + i, i + ONE));
+  }.out;
+  xs.foldl(0, (a, b) -> (a + b) mod MOD_PRIME)
+}
+
+/// Inner tail-recursive LCG loop for the `O(n^2)` negative control (`0 B` heap across all tiers).
+local quad_inner_rec(i: int, j: int, n: int, acc: int) -> int = if j >= n { acc } else {
+  quad_inner_rec(i, j + ONE, n, lcg_next(acc + i + j))
+};
+
+/// Outer tail-recursive LCG loop for the `O(n^2)` negative control (`0 B` heap across all tiers).
+local quad_outer_rec(i: int, n: int, acc: int) -> int = if i >= n { acc } else {
+  quad_outer_rec(i + ONE, n, quad_inner_rec(i, ZERO, n, acc))
+};
+
+/// Fail-closed negative control: `O(n^2)` zero-allocation nested LCG loop (`WorkLimitExceeded`).
+///
+/// ## Params
+/// - [n]: Quadratic loop bound.
+///
+/// ## Returns
+/// LCG-mixed quadratic accumulator.
+neg_quadratic_zero(n: int) -> int = quad_outer_rec(ZERO, n, ONE);
+
+/// Fail-closed negative control: `O(n)` work mislabeled as `O(1)` / `O(log n)` (`SublinearLimitExceeded`).
+///
+/// ## Params
+/// - [n]: Linear loop bound.
+///
+/// ## Returns
+/// LCG-mixed linear accumulator.
+neg_linear_work(n: int) -> int = work_linear_zero_lcg(n);
+
+/// Fail-closed negative control: hidden `O(n)` heap allocation under `ExpectZero` (`UnexpectedAllocation`).
+///
+/// ## Params
+/// - [n]: Number of elements allocated.
+///
+/// ## Returns
+/// Length of the freshly allocated slice.
+neg_hidden_alloc(n: int) -> int = work_linear_alloc_push(n);
+
+/// Fail-closed negative control: `O(n^2)` 2D table allocation under `MustAllocate` (`BytesLimitExceeded`).
+///
+/// ## Params
+/// - [n]: Table side length.
+///
+/// ## Returns
+/// Total cell count (`n * n`).
+neg_quadratic_alloc(n: int) -> int {
+  rows = for i in 0..<n { for j in 0..<n { i + j } };
+  rows.map(r -> r.len).foldl(0, (a, b) -> a + b)
+}
+
+/// Verifies deterministic functional behavior of all positive and negative workloads.
+main() -> int {
+  n = TEST_N;
+  xs = build_sorted_slice(n);
+  ok = xs.len == n
+    && work_o1_const_hash(n) > ZERO
+    && work_o1_array_probe(xs, n) >= ZERO
+    && work_ologn_bsearch(xs, n) >= ZERO
+    && work_ologn_pow_mod(n) > ZERO
+    && work_linear_zero_lcg(n) > ZERO
+    && work_linear_zero_scan(xs, n) > ZERO
+    && work_linear_alloc_push(n) > ZERO
+    && work_nlogn_zero_bit_scan(n) > ZERO
+    && work_nlogn_alloc_scan(n) > ZERO
+    && neg_quadratic_zero(n) > ZERO
+    && neg_quadratic_alloc(n) == n * n;
+  if ok then ONE else ZERO
+}

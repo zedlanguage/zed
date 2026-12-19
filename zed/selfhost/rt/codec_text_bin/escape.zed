@@ -1,0 +1,342 @@
+//! Mirrors: crates/zed-rt/src/codec_text/escape.rs
+
+import rt.codec_text_bin.swar.{swar_printable_ascii_no_bs_span};
+import rt.codec_text_bin.text_core.{
+  PosTracker,
+  TextCodecError,
+  TextPosition,
+  ct_bytes_to_utf8,
+  ct_check_budget,
+  ct_decode_utf8_scalar_at,
+  ct_extend_slice,
+  ct_hex_lower_byte,
+  ct_is_valid_scalar,
+  ct_push_scalar_utf8,
+  ct_scalar_utf8_len,
+  ct_utf8_to_bytes,
+  pos_tracker_advance_ascii_plain,
+  pos_tracker_advance_char,
+  pos_tracker_current,
+  pos_tracker_new,
+  text_err_invalid_escape,
+};
+
+/// Internal FSM state for [EscapedStreamDecoder].
+///
+/// ## Variants
+/// - [#escNormal]: Scanning ordinary scalars or opening `'\\'`.
+/// - [#escAfterBs]: Immediately after `'\\'`, awaiting shorthand or `'u'`.
+/// - [#escExpectBrace]: Immediately after `"\u"`, awaiting `'{'`.
+/// - [#escInHex]: Accumulating lowercase hex digits inside `\u{...}`.
+type EscState = #escNormal
+  | #escAfterBs(TextPosition)
+  | #escExpectBrace(TextPosition)
+  | #escInHex(EscHexState);
+
+/// Payload for [#escInHex] state.
+struct EscHexState { esc_pos: TextPosition, value: int, digits: int, first_digit: int }
+
+/// Chunk-invariant streaming decoder for strictly canonical `escaped()` text.
+struct EscapedStreamDecoder { pos: PosTracker, state: EscState, failed: bool }
+
+/// Result of feeding one chunk into [EscapedStreamDecoder].
+struct EscChunkOut { dec: EscapedStreamDecoder, out: [int], written: int }
+
+/// ASCII constants for `escape.zed`.
+local ESC_BS = 92;
+
+local ESC_LF = 10;
+
+local ESC_CR = 13;
+
+local ESC_TAB = 9;
+
+local ESC_NUL = 0;
+
+local ESC_LBRACE = 123;
+
+local ESC_RBRACE = 125;
+
+local ESC_LOWER_N = 110;
+
+local ESC_LOWER_R = 114;
+
+local ESC_LOWER_T = 116;
+
+local ESC_LOWER_U = 117;
+
+local ESC_ZERO = 48;
+
+local ESC_NINE = 57;
+
+local ESC_LOWER_A = 97;
+
+local ESC_LOWER_F = 102;
+
+/// Returns `true` iff scalar [cp] must be escaped by canonical `escaped()`.
+needs_escape(cp: int) -> bool = cp == ESC_BS
+  || cp < 32
+  || cp == 127
+  || cp >= 128 && cp <= 159
+  || cp >= 8232 && cp <= 8238
+  || cp >= 8294 && cp <= 8297
+  || cp >= 64976 && cp <= 65007
+  || bitAnd(cp, 65535) >= 65534;
+
+/// Returns `true` iff scalar [cp] has a canonical 2-byte shorthand escape.
+local esc_has_shorthand(cp: int) -> bool = cp == ESC_BS
+  || cp == ESC_LF
+  || cp == ESC_CR
+  || cp == ESC_TAB
+  || cp == ESC_NUL;
+
+/// Appends canonical `\u{xxxx}` or `\u{xxxxx}` lowercase hex escape for [cp] onto [out].
+local esc_push_unicode_hex(out: [int], cp: int) -> [int] {
+  o0 = out.push(ESC_BS).push(ESC_LOWER_U).push(ESC_LBRACE);
+  o1 = if cp <= 65535 {
+    o0
+      .push(ct_hex_lower_byte(shr(cp, 12)))
+      .push(ct_hex_lower_byte(shr(cp, 8)))
+      .push(ct_hex_lower_byte(shr(cp, 4)))
+      .push(ct_hex_lower_byte(cp))
+  } else {
+    rev = loop {
+      initial cur = cp;
+      initial .nibbles: [int] = [];
+      while cur > 0;
+      nibbles' = nibbles.push(ct_hex_lower_byte(bitAnd(cur, 15)));
+      cur' = shr(cur, 4);
+    }.nibbles;
+    loop i {
+      initial .acc = o0;
+      while i < rev.len;
+      acc' = acc.push(rev[rev.len - 1 - i] else #outOfBounds -> ESC_ZERO);
+    }.acc
+  };
+  o1.push(ESC_RBRACE)
+}
+
+/// Encodes [input] into its unique canonical escaped representation.
+encode_escaped(input: Utf8String) -> Utf8String {
+  src = ct_utf8_to_bytes(input);
+  encoded = loop {
+    initial pos = 0;
+    initial .out: [int] = [];
+    while pos < src.len;
+    span = swar_printable_ascii_no_bs_span(src, pos);
+    if span > 0 {
+      out' = ct_extend_slice(out, src, pos, pos + span);
+      pos' = pos + span;
+    } else {
+      dec = ct_decode_utf8_scalar_at(src, pos);
+      if dec.width == 0 {
+        pos' = src.len;
+      } else {
+        cp = dec.cp;
+        out' = if cp == ESC_BS { out.push(ESC_BS).push(ESC_BS) } else if cp == ESC_LF {
+          out.push(ESC_BS).push(ESC_LOWER_N)
+        } else if cp == ESC_CR { out.push(ESC_BS).push(ESC_LOWER_R) } else if cp == ESC_TAB {
+          out.push(ESC_BS).push(ESC_LOWER_T)
+        } else if cp == ESC_NUL { out.push(ESC_BS).push(ESC_ZERO) } else if needs_escape(cp) {
+          esc_push_unicode_hex(out, cp)
+        } else { ct_extend_slice(out, src, pos, pos + dec.width) };
+        pos' = pos + dec.width;
+      };
+    };
+  }.out;
+  ct_bytes_to_utf8(encoded)
+}
+
+/// Creates a streaming `escaped()` decoder starting at [base_offset].
+escaped_decoder_new(base_offset: int) -> EscapedStreamDecoder = EscapedStreamDecoder(
+  pos: pos_tracker_new(base_offset),
+  state: #escNormal,
+  failed: false,
+);
+
+/// Validates a completed `\u{...}` hex escape for canonical width, range, and necessity.
+local esc_validate_unicode(hx: EscHexState) -> int | TextCodecError = if hx.digits < 4
+  || hx.digits > 4 && hx.first_digit == ESC_ZERO {
+  text_err_invalid_escape(hx.esc_pos, "escaped", "non-canonical digit width in \\u{...} escape")
+} else if !ct_is_valid_scalar(hx.value) {
+  text_err_invalid_escape(hx.esc_pos, "escaped", "\\u{...} code point is a surrogate or exceeds U+10FFFF")
+} else if esc_has_shorthand(hx.value) || !needs_escape(hx.value) {
+  text_err_invalid_escape(
+    hx.esc_pos,
+    "escaped",
+    "non-canonical \\u{...} escape for scalar with shorter or unescaped form",
+  )
+} else { hx.value };
+
+/// Advances [dec] by one scalar when in [#escAfterBs].
+local esc_step_after_bs(dec: EscapedStreamDecoder, cp: int, esc_pos: TextPosition, out: [int]) -> (
+  EscapedStreamDecoder,
+  [int],
+)
+  | TextCodecError {
+  if cp == ESC_LOWER_U { (dec with { state = #escExpectBrace(esc_pos) }, out) } else {
+    decoded = if cp == ESC_BS { ESC_BS } else if cp == ESC_LOWER_N { ESC_LF } else if cp == ESC_LOWER_R {
+      ESC_CR
+    } else if cp == ESC_LOWER_T { ESC_TAB } else if cp == ESC_ZERO { ESC_NUL } else { -1 };
+    if decoded < 0 { text_err_invalid_escape(esc_pos, "escaped", "unknown escape sequence") } else {
+      (dec with { state = #escNormal }, out.push(decoded))
+    }
+  }
+}
+
+/// Advances [dec] by one scalar when inside `\u{...}`.
+local esc_step_hex(dec: EscapedStreamDecoder, cp: int, hx: EscHexState, out: [int]) -> (
+  EscapedStreamDecoder,
+  [int],
+)
+  | TextCodecError {
+  if cp == ESC_RBRACE {
+    match esc_validate_unicode(hx) {
+      (err is TextCodecError) -> err,
+      (scalar is int) -> (dec with { state = #escNormal }, ct_push_scalar_utf8(out, scalar)),
+    }
+  } else {
+    nib = if cp >= ESC_ZERO && cp <= ESC_NINE { cp - ESC_ZERO } else if cp >= ESC_LOWER_A
+      && cp <= ESC_LOWER_F { cp - ESC_LOWER_A + 10 } else { -1 };
+    if nib < 0 {
+      text_err_invalid_escape(hx.esc_pos, "escaped", "invalid or non-canonical hex digit in \\u{...} escape")
+    } else if hx.digits >= 6 {
+      text_err_invalid_escape(hx.esc_pos, "escaped", "\\u{...} escape exceeds 6 hex digits")
+    } else {
+      first = if hx.digits == 0 then cp else hx.first_digit;
+      next_hx = EscHexState(
+        esc_pos: hx.esc_pos,
+        value: bitOr(shl(hx.value, 4), nib),
+        digits: hx.digits + 1,
+        first_digit: first,
+      );
+      (dec with { state = #escInHex(next_hx) }, out)
+    }
+  }
+}
+
+/// Advances [dec] by one decoded Unicode scalar [cp] of UTF-8 width [width].
+local esc_step_char(dec: EscapedStreamDecoder, cp: int, width: int, out: [int]) -> (
+  EscapedStreamDecoder,
+  [int],
+)
+  | TextCodecError {
+  ch_pos = pos_tracker_current(dec.pos);
+  step_res = match dec.state {
+    #escNormal -> if cp == ESC_BS { (dec with { state = #escAfterBs(ch_pos) }, out) } else if needs_escape(
+      cp,
+    ) { text_err_invalid_escape(ch_pos, "escaped", "unescaped control, bidi, or noncharacter scalar") } else {
+      (dec, ct_push_scalar_utf8(out, cp))
+    },
+    #escAfterBs(esc_pos) -> esc_step_after_bs(dec, cp, esc_pos, out),
+    #escExpectBrace(esc_pos) -> if cp == ESC_LBRACE {
+      (dec with { state = #escInHex(EscHexState(esc_pos:, value: 0, digits: 0, first_digit: 0)) }, out)
+    } else { text_err_invalid_escape(esc_pos, "escaped", "expected opening brace after \\u escape") },
+    #escInHex(hx) -> esc_step_hex(dec, cp, hx, out),
+  };
+  match step_res {
+    (err is TextCodecError) -> err,
+    (next_dec, next_out) -> (
+      next_dec with { pos = pos_tracker_advance_char(next_dec.pos, cp, width) },
+      next_out,
+    ),
+  }
+}
+
+/// Feeds one UTF-8 [chunk] into [dec], appending decoded UTF-8 bytes onto [out]. Pass `budget_limit < 0` for
+/// unlimited budget.
+escaped_decoder_push_chunk(
+  dec: EscapedStreamDecoder,
+  chunk: Utf8String,
+  budget_limit: int,
+  out: [int],
+) -> EscChunkOut | TextCodecError {
+  if dec.failed {
+    text_err_invalid_escape(
+      pos_tracker_current(dec.pos),
+      "escaped",
+      "escaped decoder already latched an error",
+    )
+  } else {
+    src = ct_utf8_to_bytes(chunk);
+    match ct_check_budget(budget_limit, src.len, pos_tracker_current(dec.pos), "escaped") {
+      (err is TextCodecError) -> err,
+      #ok -> {
+        start_len = out.len;
+        res = loop {
+          initial pos = 0;
+          initial .cur = dec;
+          initial .acc = out;
+          initial .err: TextCodecError | #none = #none;
+          while pos < src.len && err is #none;
+          is_normal = match cur.state { #escNormal -> true, _ -> false };
+          span = if is_normal then swar_printable_ascii_no_bs_span(src, pos) else 0;
+          if span > 0 {
+            acc' = ct_extend_slice(acc, src, pos, pos + span);
+            cur' = cur with { pos = pos_tracker_advance_ascii_plain(cur.pos, span) };
+            pos' = pos + span;
+          } else {
+            d = ct_decode_utf8_scalar_at(src, pos);
+            if d.width == 0 {
+              pos' = src.len;
+            } else {
+              match esc_step_char(cur, d.cp, d.width, acc) {
+                (e is TextCodecError) -> {
+                  err' = e;
+                },
+                (nd, no) -> {
+                  cur' = nd;
+                  acc' = no;
+                  pos' = pos + d.width;
+                },
+              };
+            };
+          };
+        };
+        match res.err {
+          (e is TextCodecError) -> e,
+          #none -> EscChunkOut(dec: res.cur, out: res.acc, written: res.acc.len - start_len),
+        }
+      },
+    }
+  }
+}
+
+/// Finalizes [dec], rejecting any incomplete trailing escape at its opening `'\\'`.
+escaped_decoder_finish(dec: EscapedStreamDecoder) -> EscapedStreamDecoder | TextCodecError = if dec.failed {
+  text_err_invalid_escape(pos_tracker_current(dec.pos), "escaped", "escaped decoder already latched an error")
+} else {
+  match dec.state {
+    #escNormal -> dec,
+    #escAfterBs(ep) -> text_err_invalid_escape(
+      ep,
+      "escaped",
+      "the input ended inside an incomplete escape sequence",
+    ),
+    #escExpectBrace(ep) -> text_err_invalid_escape(
+      ep,
+      "escaped",
+      "the input ended inside an incomplete escape sequence",
+    ),
+    #escInHex(hx) -> text_err_invalid_escape(
+      hx.esc_pos,
+      "escaped",
+      "the input ended inside an incomplete escape sequence",
+    ),
+  }
+};
+
+/// Decodes strictly canonical `escaped()` text via [EscapedStreamDecoder].
+decode_escaped(input: Utf8String, base_offset: int, budget_limit: int) -> Utf8String | TextCodecError {
+  d0 = escaped_decoder_new(base_offset);
+  match escaped_decoder_push_chunk(d0, input, budget_limit, []) {
+    (e is TextCodecError) -> e,
+    (ok is EscChunkOut) -> match escaped_decoder_finish(ok.dec) {
+      (e is TextCodecError) -> e,
+      (_d is EscapedStreamDecoder) -> ct_bytes_to_utf8(ok.out),
+    },
+  }
+}
+
+/// Returns UTF-8 byte width of scalar [cp] (re-exported convenience helper for offset rebasing).
+esc_scalar_width(cp: int) -> int = ct_scalar_utf8_len(cp);

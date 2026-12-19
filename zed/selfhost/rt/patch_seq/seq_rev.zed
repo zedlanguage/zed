@@ -1,0 +1,209 @@
+//! Mirrors: crates/zed-rt/src/seq_rev.rs
+//!
+//! Iterative Perceus-reusing `O(n)` sequence reversal, zero-clone unique drain,
+//! and stable equal-run reversal helpers for `SeqHandle`.
+
+import rt.patch_seq.seq_order.{
+  SeqErr,
+  SeqError,
+  SeqOrd,
+  order_reversed,
+  seq_orient_ord,
+};
+import rt.patch_seq.seq_tree.{SeqArena, SeqHandle, seq_alloc_node, seq_node_ref, seq_node_size, seq_none, seq_refresh_unique, seq_release_node, seq_unpack_owned};
+
+/// Work item for iterative `O(n)` tree reversal with Perceus `rc == 1` in-place reuse.
+type RevTask = #revVisit(node: int, owned: bool)
+  | #revFinishUnique(ptr: int)
+  | #revFinishShared(val: int)
+  | #revRelease(ptr: int);
+
+/// Reverses a slice `[lo, hi)` of [arr] in place (`RC=1`) in `O(hi - lo)` time.
+seq_array_reverse_range(arr: [int], lo: int, hi: int) -> [int] = loop {
+  initial .a = arr;
+  initial l = lo;
+  initial r = hi - 1;
+  while l < r;
+  vl = a[l] else #outOfBounds -> 0;
+  vr = a[r] else #outOfBounds -> 0;
+  a1 = a.set(l, vr) else #outOfBounds -> a;
+  a2 = a1.set(r, vl) else #outOfBounds -> a1;
+  a' = a2;
+  l' = l + 1;
+  r' = r - 1;
+}.a;
+
+/// Iteratively reverses a `WB(3, 2)` tree in `O(n)` time, mutating `rc == 1` nodes in place.
+seq_reverse_raw(arena: SeqArena, first: int) -> (SeqArena, int) | SeqError {
+  st = loop {
+    initial .a = arena;
+    initial .tasks: [RevTask] = [#revVisit(node: first, owned: true)];
+    initial .built: [int] = [];
+    initial .failed = false;
+    initial .err: SeqErr = #budgetExceeded(bytes: 0);
+    while tasks.len > 0 && !failed;
+    last_t = tasks.len - 1;
+    task = tasks[last_t] else #outOfBounds -> #revVisit(node: seq_none(), owned: false);
+    t0 = tasks.slice(0, last_t);
+    match task {
+      #revVisit(node:, owned:) -> if node < 0 {
+        tasks' = t0;
+        built' = built.push(seq_none());
+        failed' = false;
+        
+      } else {
+        n = seq_node_ref(a, node);
+        if owned && n.rc == 1 {
+          tasks' = t0.push(#revFinishUnique(ptr: node)).push(#revVisit(node: n.left, owned: true)).push(#revVisit(node: n.right, owned: true));
+          failed' = false;
+          
+        } else {
+          t_rel: [RevTask] = if owned then t0.push(#revRelease(ptr: node)) else t0;
+          tasks' = t_rel.push(#revFinishShared(val: n.val)).push(#revVisit(node: n.left, owned: false)).push(#revVisit(node: n.right, owned: false));
+          failed' = false;
+          
+        }
+      },
+      #revFinishUnique(ptr:) -> {
+        bl = built.len;
+        new_right = built[bl - 1] else #outOfBounds -> seq_none();
+        new_left = built[bl - 2] else #outOfBounds -> seq_none();
+        b0 = built.slice(0, bl - 2);
+        a' = seq_refresh_unique(a, ptr, new_left, new_right);
+        tasks' = t0;
+        built' = b0.push(ptr);
+        failed' = false;
+        
+      },
+      #revFinishShared(val:) -> {
+        bl = built.len;
+        new_right = built[bl - 1] else #outOfBounds -> seq_none();
+        new_left = built[bl - 2] else #outOfBounds -> seq_none();
+        b0 = built.slice(0, bl - 2);
+        match seq_alloc_node(a, val, new_left, new_right) {
+          #seqErr(e) -> {
+            a' = seq_release_node(seq_release_node(a, new_left), new_right);
+            tasks' = t0;
+            built' = b0;
+            failed' = true;
+            err' = e;
+          },
+          (a1, ptr) -> {
+            a' = a1;
+            tasks' = t0;
+            built' = b0.push(ptr);
+            failed' = false;
+            
+          },
+        }
+      },
+      #revRelease(ptr:) -> {
+        a' = seq_release_node(a, ptr);
+        tasks' = t0;
+        failed' = false;
+        
+      },
+    };
+  };
+  if st.failed {
+    #seqErr(st.err)
+  } else {
+    out = st.built[0] else #outOfBounds -> seq_none();
+    (st.a, out)
+  }
+}
+
+/// Work item for iterative in-order drain of an owned `WB(3, 2)` tree.
+type DrainTask = #drainVisit(node: int, owned: bool)
+  | #drainEmit(val: int)
+  | #drainRelease(ptr: int);
+
+/// Iteratively drains an owned tree in order into `[int]`, releasing unique nodes immediately.
+seq_drain_to_array(arena: SeqArena, root: int) -> (SeqArena, [int]) {
+  st = loop {
+    initial .a = arena;
+    initial .tasks: [DrainTask] = [#drainVisit(node: root, owned: true)];
+    initial .out: [int] = [];
+    while tasks.len > 0;
+    last_t = tasks.len - 1;
+    task = tasks[last_t] else #outOfBounds -> #drainVisit(node: seq_none(), owned: false);
+    t0 = tasks.slice(0, last_t);
+    match task {
+      #drainVisit(node:, owned:) -> if node < 0 {
+        tasks' = t0;
+      } else {
+        n = seq_node_ref(a, node);
+        if owned && n.rc == 1 {
+          (a1, v, nl, nr) = seq_unpack_owned(a, node);
+          t1 = t0
+            .push(#drainVisit(node: nr, owned: true))
+            .push(#drainEmit(val: v))
+            .push(#drainVisit(node: nl, owned: true));
+          a' = a1;
+          tasks' = t1;
+        } else {
+          t_rel: [DrainTask] = if owned then t0.push(#drainRelease(ptr: node)) else t0;
+          t1 = t_rel
+            .push(#drainVisit(node: n.right, owned: false))
+            .push(#drainEmit(val: n.val))
+            .push(#drainVisit(node: n.left, owned: false));
+          tasks' = t1;
+        }
+      },
+      #drainEmit(val:) -> {
+        tasks' = t0;
+        out' = out.push(val);
+      },
+      #drainRelease(ptr:) -> {
+        a' = seq_release_node(a, ptr);
+        tasks' = t0;
+      },
+    };
+  };
+  (st.a, st.out)
+}
+
+/// Reverses [elems] in `O(n)` time while restoring original relative order inside each equal-key run.
+///
+/// Returns `(reversed_elems, had_ties)`.
+reverse_preserving_runs(
+  elems: [int],
+  ascending: bool,
+  cmp: (int, int) -> SeqOrd,
+) -> ([int], bool) {
+  rev0 = seq_array_reverse_range(elems, 0, elems.len);
+  n = rev0.len;
+  st = loop {
+    initial .arr = rev0;
+    initial i = 0;
+    initial .had_ties = false;
+    while i + 1 < n;
+    run_end = loop {
+      initial .j = i + 1;
+      while j < n && seq_orient_ord(
+        cmp(arr[j - 1] else #outOfBounds -> 0, arr[j] else #outOfBounds -> 0),
+        ascending,
+      ) == #eq;
+      j' = j + 1;
+    }.j;
+    if run_end - i > 1 {
+      arr' = seq_array_reverse_range(arr, i, run_end);
+      had_ties' = true;
+    };
+    i' = run_end;
+  };
+  (st.arr, st.had_ties)
+}
+
+/// Reverses [seq] in `O(n)` time (`O(1)` when `len <= 1`), inverting its `OrderTag`.
+seq_reverse(arena: SeqArena, seq: SeqHandle) -> (SeqArena, SeqHandle) | SeqError {
+  rev_order = order_reversed(seq.order);
+  if seq.root < 0 || seq_node_size(arena, seq.root) <= 1 {
+    (arena, SeqHandle(root: seq.root, order: rev_order))
+  } else {
+    match seq_reverse_raw(arena, seq.root) {
+      #seqErr(e) -> #seqErr(e),
+      (a1, new_root) -> (a1, SeqHandle(root: new_root, order: rev_order)),
+    }
+  }
+}

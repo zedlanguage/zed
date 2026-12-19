@@ -1,0 +1,184 @@
+//! Iterative `O(V + E)` Tarjan SCC + bounded acyclic call-depth stack-guard analysis for codegen.
+//!
+//! Computes per-function `(needs_stack_guard, safe_for_fast_leaf_lowering)` flags on a direct call graph with
+//! unknown/indirect call markers, proving acyclic call depth `<= MAX_BOUNDED_ACYCLIC_DEPTH`.
+//!
+//! Mirrors: crates/zed-codegen/src/tree_shake_cg.rs
+
+/// Maximum acyclic direct call depth admitted without a runtime stack-overflow guard.
+local MAX_BOUNDED_ACYCLIC_DEPTH = 32;
+
+/// Sentinel depth representing an unbounded or cyclic SCC.
+local DEPTH_UNBOUNDED = 1073741823;
+
+/// Sentinel discovery index meaning a node has not yet been visited by Tarjan DFS.
+local UNVISITED_IDX = -1;
+
+/// Mutable-style state carried through iterative Tarjan SCC traversal.
+struct TarjanState {
+  idx: [int],
+  low: [int],
+  on_st: [bool],
+  guarded: [bool],
+  depth: [int],
+  scc_st: [int],
+  frames: [(int, int)],
+  next: int,
+}
+
+/// Evaluates one completed SCC [comp] on call graph [cg] with unknown-call flags [unk], updating
+/// `(guarded, depth)` in [st].
+local eval_scc(comp: [int], cg: [[int]], unk: [bool], guarded: [bool], depth: [int]) -> ([bool], [int]) {
+  scan = loop i {
+    initial .bad = comp.len > 1;
+    initial .has_edge = false;
+    initial .max_child = 0;
+    while i < comp.len;
+    w = comp[i] else #outOfBounds -> 0;
+    w_unk = unk[w] else #outOfBounds -> true;
+    adj: [int] = cg[w] else #outOfBounds -> [];
+    inner = loop j {
+      initial .ibad = bad || w_unk;
+      initial .iedge = has_edge;
+      initial .imc = max_child;
+      while j < adj.len;
+      c = adj[j] else #outOfBounds -> 0;
+      cg_c = guarded[c] else #outOfBounds -> true;
+      cd_c = depth[c] else #outOfBounds -> DEPTH_UNBOUNDED;
+      ibad' = ibad || c == w || cg_c;
+      iedge' = true;
+      imc' = if cd_c > imc then cd_c else imc;
+    };
+    bad' = inner.ibad;
+    has_edge' = inner.iedge;
+    max_child' = inner.imc;
+  };
+  d = if scan.has_edge {
+    if scan.max_child >= DEPTH_UNBOUNDED then DEPTH_UNBOUNDED else scan.max_child + 1
+  } else { 0 };
+  is_bad = scan.bad || d > MAX_BOUNDED_ACYCLIC_DEPTH;
+  final_d = if is_bad then DEPTH_UNBOUNDED else d;
+  upd = loop i {
+    initial .g = guarded;
+    initial .dep = depth;
+    while i < comp.len;
+    w = comp[i] else #outOfBounds -> 0;
+    g' = g.set(w, is_bad) else #outOfBounds -> g;
+    dep' = dep.set(w, final_d) else #outOfBounds -> dep;
+  };
+  (upd.g, upd.dep)
+}
+
+/// Pops all SCC members down to root [u] from `st.scc_st` and evaluates the SCC.
+local pop_and_eval_scc(st: TarjanState, u: int, cg: [[int]], unk: [bool]) -> TarjanState {
+  popped = loop {
+    initial .sst = st.scc_st;
+    initial .ost = st.on_st;
+    initial .comp: [int] = [];
+    initial .done = false;
+    while !done && sst.len > 0;
+    w = sst[sst.len - 1] else #outOfBounds -> u;
+    sst' = sst.slice(0, sst.len - 1);
+    ost' = ost.set(w, false) else #outOfBounds -> ost;
+    comp' = comp.push(w);
+    done' = w == u;
+  };
+  (g2, dep2) = eval_scc(popped.comp, cg, unk, st.guarded, st.depth);
+  st with { scc_st = popped.sst, on_st = popped.ost, guarded = g2, depth = dep2 }
+}
+
+/// Advances one DFS frame step of iterative Tarjan SCC traversal.
+local tarjan_step(st: TarjanState, cg: [[int]], unk: [bool]) -> TarjanState {
+  top_pos = st.frames.len - 1;
+  (u, ei) = st.frames[top_pos] else #outOfBounds -> (0, 0);
+  st1 = if ei == 0 && (st.idx[u] else #outOfBounds -> UNVISITED_IDX) == UNVISITED_IDX {
+    st with {
+      idx = st.idx.set(u, st.next) else #outOfBounds -> st.idx,
+      low = st.low.set(u, st.next) else #outOfBounds -> st.low,
+      on_st = st.on_st.set(u, true) else #outOfBounds -> st.on_st,
+      scc_st = st.scc_st.push(u),
+      next = st.next + 1,
+    }
+  } else { st };
+  adj: [int] = cg[u] else #outOfBounds -> [];
+  if ei < adj.len {
+    v = adj[ei] else #outOfBounds -> 0;
+    f_adv = st1.frames.set(top_pos, (u, ei + 1)) else #outOfBounds -> st1.frames;
+    v_idx = st1.idx[v] else #outOfBounds -> UNVISITED_IDX;
+    if v_idx == UNVISITED_IDX { st1 with { frames = f_adv.push((v, 0)) } } else if st1.on_st[v]
+      else #outOfBounds -> false {
+      u_low = st1.low[u] else #outOfBounds -> v_idx;
+      new_low = if v_idx < u_low then v_idx else u_low;
+      st1 with { frames = f_adv, low = st1.low.set(u, new_low) else #outOfBounds -> st1.low }
+    } else { st1 with { frames = f_adv } }
+  } else {
+    f_pop = st1.frames.slice(0, top_pos);
+    st2 = if f_pop.len > 0 {
+      (p, _) = f_pop[f_pop.len - 1] else #outOfBounds -> (0, 0);
+      p_low = st1.low[p] else #outOfBounds -> 0;
+      u_low = st1.low[u] else #outOfBounds -> p_low;
+      min_low = if u_low < p_low then u_low else p_low;
+      st1 with { frames = f_pop, low = st1.low.set(p, min_low) else #outOfBounds -> st1.low }
+    } else { st1 with { frames = f_pop } };
+    if (st2.low[u] else #outOfBounds -> -2) == (st2.idx[u] else #outOfBounds -> UNVISITED_IDX) {
+      pop_and_eval_scc(st2, u, cg, unk)
+    } else { st2 }
+  }
+}
+
+/// Runs iterative `O(V + E)` Tarjan SCC + bounded acyclic call-depth analysis on call graph [cg] with
+/// unknown-call markers [unk].
+///
+/// ## Params
+/// - [cg]: Direct call adjacency lists indexed by function id (`0..n`).
+/// - [unk]: Per-function `true` iff the function performs an indirect/unknown/restitute call.
+///
+/// ## Returns
+/// `(guarded, safe_leaf)` parallel boolean vectors of length `cg.len`.
+tarjan_scc_stack_guards(cg: [[int]], unk: [bool]) -> ([bool], [bool]) {
+  n = cg.len;
+  init_idx = loop i {
+    initial .v: [int] = [];
+    while i < n;
+    v' = v.push(UNVISITED_IDX);
+  }.v;
+  init_zero = loop i {
+    initial .v: [int] = [];
+    while i < n;
+    v' = v.push(0);
+  }.v;
+  init_false = loop i {
+    initial .v: [bool] = [];
+    while i < n;
+    v' = v.push(false);
+  }.v;
+  st0 = TarjanState(
+    idx: init_idx,
+    low: init_zero,
+    on_st: init_false,
+    guarded: init_false,
+    depth: init_zero,
+    scc_st: [],
+    frames: [],
+    next: 0,
+  );
+  done_st = loop start {
+    initial .st = st0;
+    while start < n;
+    if (st.idx[start] else #outOfBounds -> 0) == UNVISITED_IDX {
+      st' = loop {
+        initial .cur = st with { frames = st.frames.push((start, 0)) };
+        while cur.frames.len > 0;
+        cur' = tarjan_step(cur, cg, unk);
+      }.cur;
+    };
+  }.st;
+  safe = loop i {
+    initial .out: [bool] = [];
+    while i < n;
+    g_i = done_st.guarded[i] else #outOfBounds -> true;
+    d_i = done_st.depth[i] else #outOfBounds -> DEPTH_UNBOUNDED;
+    out' = out.push(!g_i && d_i < MAX_BOUNDED_ACYCLIC_DEPTH);
+  }.out;
+  (done_st.guarded, safe)
+}

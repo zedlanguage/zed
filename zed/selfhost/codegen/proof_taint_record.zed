@@ -1,0 +1,387 @@
+//! Per-field atom-taint state (`RecordFieldTaint`, `FieldTaintTable`) and `RecordMake`/`RecordWith` seeding.
+//!
+//! Separates record container taint from per-field atom masks so clean fields stay unboxed while tainted
+//! fields, nested records, dynamic keys, and escapes fail closed.
+//!
+//! Mirrors: crates/zed-codegen/src/proof_taint_record.rs
+
+import codegen.proof_taint_refine.{mark_taint_slice, untracked_bit};
+import intern.interner.{SymId};
+import zir.ir.{ZirModule, zir_const_val, zir_node_inputs, zir_node_outputs};
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+import zir.ir_ops.{PrimOp};
+
+/// Maximum distinct tainted field keys tracked per value before collapsing into `all_fields`.
+local MAX_TRACKED_FIELDS = 32;
+
+/// Precomputed seeding and propagation flags shared across the taint worklist.
+struct SeedCtx {
+  region_calls: [bool],
+  func_guarded: [bool],
+  par_bool_inline: [bool],
+  native_intrinsic_calls: [bool],
+}
+
+/// Returns `true` iff function [fid] requires a stack guard.
+seed_ctx_is_guarded(ctx: SeedCtx, fid: FuncId) -> bool = ctx.func_guarded[fid] else #outOfBounds -> true;
+
+/// Returns `true` iff direct call node [nid] lowers as a native intrinsic.
+seed_ctx_is_native_intrinsic(ctx: SeedCtx, nid: NodeId) -> bool = ctx.native_intrinsic_calls[nid]
+  else #outOfBounds -> false;
+
+/// Returns `true` iff `ParBool` node [nid] lowers inline.
+seed_ctx_is_inline_par_bool(ctx: SeedCtx, nid: NodeId) -> bool = ctx.par_bool_inline[nid]
+  else #outOfBounds -> false;
+
+/// Monotone per-field atom taint state attached to a `ValueId`.
+struct RecordFieldTaint {
+  field_keys: [int],
+  fields: int ->? int,
+  nested_keys: [int],
+  nested: int ->? int,
+  all_fields: int,
+}
+
+/// Creates an empty [RecordFieldTaint] entry.
+record_field_taint_empty() -> RecordFieldTaint {
+  ef: int ->? int = Map();
+  en: int ->? int = Map();
+  RecordFieldTaint(field_keys: [], fields: ef, nested_keys: [], nested: en, all_fields: 0)
+}
+
+/// Computes the bitwise union of all field, nested, and fallback atom taint bits on [ft].
+record_field_taint_union_all(ft: RecordFieldTaint) -> int {
+  a1 = loop i {
+    initial .acc = ft.all_fields;
+    while i < ft.field_keys.len;
+    k = ft.field_keys[i] else #outOfBounds -> -1;
+    acc' = bitOr(acc, ft.fields.get(k) else #notFound -> 0);
+  }.acc;
+  loop i {
+    initial .acc = a1;
+    while i < ft.nested_keys.len;
+    k = ft.nested_keys[i] else #outOfBounds -> -1;
+    acc' = bitOr(acc, ft.nested.get(k) else #notFound -> 0);
+  }.acc
+}
+
+/// Returns the conservative atom bitmask for named field [sym] on [ft].
+record_field_taint_field_bits(ft: RecordFieldTaint, sym: SymId) -> int = bitOr(
+  ft.all_fields,
+  ft.fields.get(sym.raw) else #notFound -> 0,
+);
+
+/// Returns the conservative nested-record taint bitmask for named field [sym] on [ft].
+record_field_taint_nested_bits(ft: RecordFieldTaint, sym: SymId) -> int = bitOr(
+  ft.all_fields,
+  ft.nested.get(sym.raw) else #notFound -> 0,
+);
+
+/// Marks all fields of [ft] with [bits], returning `(updated, changed)`.
+record_field_taint_mark_all(ft: RecordFieldTaint, bits: int) -> (RecordFieldTaint, bool) {
+  nxt = bitOr(ft.all_fields, bits);
+  if nxt == ft.all_fields { (ft, false) } else {
+    (
+      RecordFieldTaint(
+        field_keys: ft.field_keys,
+        fields: ft.fields,
+        nested_keys: ft.nested_keys,
+        nested: ft.nested,
+        all_fields: nxt,
+      ),
+      true,
+    )
+  }
+}
+
+/// Inserts atom taint [bits] into named field [sym_raw] on [ft], returning `(updated, changed)`.
+record_field_taint_insert_field(ft: RecordFieldTaint, sym_raw: int, bits: int) -> (RecordFieldTaint, bool) {
+  if bits == 0 || bitAnd(ft.all_fields, bits) == bits { (ft, false) } else {
+    match ft.fields.get(sym_raw) {
+      #notFound -> if ft.field_keys.len >= MAX_TRACKED_FIELDS { record_field_taint_mark_all(ft, bits) } else {
+        (
+          RecordFieldTaint(
+            field_keys: ft.field_keys.push(sym_raw),
+            fields: ft.fields.set(sym_raw, bits),
+            nested_keys: ft.nested_keys,
+            nested: ft.nested,
+            all_fields: ft.all_fields,
+          ),
+          true,
+        )
+      },
+      prev -> {
+        nxt = bitOr(prev, bits);
+        if nxt == prev { (ft, false) } else {
+          (
+            RecordFieldTaint(
+              field_keys: ft.field_keys,
+              fields: ft.fields.set(sym_raw, nxt),
+              nested_keys: ft.nested_keys,
+              nested: ft.nested,
+              all_fields: ft.all_fields,
+            ),
+            true,
+          )
+        }
+      },
+    }
+  }
+}
+
+/// Inserts nested-record taint [bits] into field [sym_raw] on [ft], returning `(updated, changed)`.
+record_field_taint_insert_nested(ft: RecordFieldTaint, sym_raw: int, bits: int) -> (RecordFieldTaint, bool) {
+  if bits == 0 || bitAnd(ft.all_fields, bits) == bits { (ft, false) } else {
+    match ft.nested.get(sym_raw) {
+      #notFound -> if ft.nested_keys.len >= MAX_TRACKED_FIELDS {
+        record_field_taint_mark_all(ft, bits)
+      } else {
+        (
+          RecordFieldTaint(
+            field_keys: ft.field_keys,
+            fields: ft.fields,
+            nested_keys: ft.nested_keys.push(sym_raw),
+            nested: ft.nested.set(sym_raw, bits),
+            all_fields: ft.all_fields,
+          ),
+          true,
+        )
+      },
+      prev -> {
+        nxt = bitOr(prev, bits);
+        if nxt == prev { (ft, false) } else {
+          (
+            RecordFieldTaint(
+              field_keys: ft.field_keys,
+              fields: ft.fields,
+              nested_keys: ft.nested_keys,
+              nested: ft.nested.set(sym_raw, nxt),
+              all_fields: ft.all_fields,
+            ),
+            true,
+          )
+        }
+      },
+    }
+  }
+}
+
+/// Merges [src] into [dst], optionally skipping overwritten field [skip_sym], returning `(updated, changed)`.
+record_field_taint_merge_from(dst: RecordFieldTaint, src: RecordFieldTaint, skip_sym: #none | #some(int)) -> (
+  RecordFieldTaint,
+  bool,
+) {
+  (d0, c0) = record_field_taint_mark_all(dst, src.all_fields);
+  s1 = loop i {
+    initial .cur = d0;
+    initial .chg = c0;
+    while i < src.field_keys.len;
+    k = src.field_keys[i] else #outOfBounds -> -1;
+    skip = match skip_sym { #none -> false, #some(sk) -> sk == k };
+    if !skip {
+      (nx, ch) = record_field_taint_insert_field(cur, k, src.fields.get(k) else #notFound -> 0);
+      cur' = nx;
+      chg' = chg || ch;
+    };
+  };
+  s2 = loop i {
+    initial .cur = s1.cur;
+    initial .chg = s1.chg;
+    while i < src.nested_keys.len;
+    k = src.nested_keys[i] else #outOfBounds -> -1;
+    skip = match skip_sym { #none -> false, #some(sk) -> sk == k };
+    if !skip {
+      (nx, ch) = record_field_taint_insert_nested(cur, k, src.nested.get(k) else #notFound -> 0);
+      cur' = nx;
+      chg' = chg || ch;
+    };
+  };
+  (s2.cur, s2.chg)
+}
+
+/// Sparse per-`ValueId` table of [RecordFieldTaint] entries.
+struct FieldTaintTable { entries: int ->? RecordFieldTaint }
+
+/// Creates a fresh empty [FieldTaintTable].
+field_taint_table_new() -> FieldTaintTable {
+  em: int ->? RecordFieldTaint = Map();
+  FieldTaintTable(entries: em)
+}
+
+/// Looks up [RecordFieldTaint] for [vid] in [tbl].
+field_taint_table_get(tbl: FieldTaintTable, vid: ValueId) -> #none
+  | #some(RecordFieldTaint) = match tbl.entries.get(vid) { #notFound -> #none, ft -> #some(ft) };
+
+/// Marks field [sym_raw] on [vid] with [bits], queueing [vid] onto [work] if changed.
+field_taint_mark_field(tbl: FieldTaintTable, vid: ValueId, sym_raw: int, bits: int, work: [ValueId]) -> (
+  FieldTaintTable,
+  [ValueId],
+) {
+  if bits == 0 { (tbl, work) } else {
+    cur = tbl.entries.get(vid) else #notFound -> record_field_taint_empty();
+    (nxt, chg) = record_field_taint_insert_field(cur, sym_raw, bits);
+    if chg { (FieldTaintTable(entries: tbl.entries.set(vid, nxt)), work.push(vid)) } else { (tbl, work) }
+  }
+}
+
+/// Marks nested-record taint [bits] for field [sym_raw] on [vid], queueing [vid] if changed.
+field_taint_mark_nested(tbl: FieldTaintTable, vid: ValueId, sym_raw: int, bits: int, work: [ValueId]) -> (
+  FieldTaintTable,
+  [ValueId],
+) {
+  if bits == 0 { (tbl, work) } else {
+    cur = tbl.entries.get(vid) else #notFound -> record_field_taint_empty();
+    (nxt, chg) = record_field_taint_insert_nested(cur, sym_raw, bits);
+    if chg { (FieldTaintTable(entries: tbl.entries.set(vid, nxt)), work.push(vid)) } else { (tbl, work) }
+  }
+}
+
+/// Marks conservative `all_fields` taint [bits] on [vid], queueing [vid] if changed.
+field_taint_mark_all(tbl: FieldTaintTable, vid: ValueId, bits: int, work: [ValueId]) -> (
+  FieldTaintTable,
+  [ValueId],
+) {
+  if bits == 0 { (tbl, work) } else {
+    cur = tbl.entries.get(vid) else #notFound -> record_field_taint_empty();
+    (nxt, chg) = record_field_taint_mark_all(cur, bits);
+    if chg { (FieldTaintTable(entries: tbl.entries.set(vid, nxt)), work.push(vid)) } else { (tbl, work) }
+  }
+}
+
+/// Merges [src] into [dst] in [tbl] (optionally skipping [skip_sym]), queueing [dst] if changed.
+field_taint_merge_into(
+  tbl: FieldTaintTable,
+  dst: ValueId,
+  src: RecordFieldTaint,
+  skip_sym: #none | #some(int),
+  work: [ValueId],
+) -> (FieldTaintTable, [ValueId]) {
+  cur = tbl.entries.get(dst) else #notFound -> record_field_taint_empty();
+  (nxt, chg) = record_field_taint_merge_from(cur, src, skip_sym);
+  if chg { (FieldTaintTable(entries: tbl.entries.set(dst, nxt)), work.push(dst)) } else { (tbl, work) }
+}
+
+/// Merges [src] into every `ValueId` in [dsts].
+field_taint_merge_slice(tbl: FieldTaintTable, dsts: [ValueId], src: RecordFieldTaint, work: [ValueId]) -> (
+  FieldTaintTable,
+  [ValueId],
+) {
+  st = loop i {
+    initial .t = tbl;
+    initial .w = work;
+    while i < dsts.len;
+    d = dsts[i] else #outOfBounds -> -1;
+    if d >= 0 {
+      (t1, w1) = field_taint_merge_into(t, d, src, #none, w);
+      t' = t1;
+      w' = w1;
+    };
+  };
+  (st.t, st.w)
+}
+
+/// Merges [src] into region parameter `idx` of region [rid].
+field_taint_merge_region_param(
+  m: ZirModule,
+  tbl: FieldTaintTable,
+  rid: RegionId,
+  idx: int,
+  src: RecordFieldTaint,
+  work: [ValueId],
+) -> (FieldTaintTable, [ValueId]) = match m.regions[rid] {
+  #outOfBounds -> (tbl, work),
+  rg -> match rg.params[idx] {
+    #outOfBounds -> (tbl, work),
+    pvid -> field_taint_merge_into(tbl, pvid, src, #none, work),
+  },
+};
+
+/// Resolves a statically known field-key [SymId] for a `RecordMake` key input [vid].
+const_record_key_sym(m: ZirModule, vid: ValueId) -> #none | #some(SymId) = match m.values[vid] {
+  #outOfBounds -> #none,
+  vdef -> match vdef.origin {
+    #nodeOutput(nid, _) -> match m.nodes[nid] {
+      #outOfBounds -> #none,
+      nd -> match nd.kind {
+        #constVal(cid) -> match zir_const_val(m, cid) { #some(#atom(sym)) -> #some(sym), _ -> #none },
+        #prim(#atomWrap(sym)) -> #some(sym),
+        _ -> #none,
+      },
+    },
+    _ -> #none,
+  },
+};
+
+/// Seeds fail-closed taint on malformed `RecordMake` nodes (odd arity or non-static key).
+seed_record_make_safety(m: ZirModule, nid: NodeId, outs: [ValueId], masks: [int], work: [ValueId]) -> (
+  [int],
+  [ValueId],
+) {
+  ins: [ValueId] = match zir_node_inputs(m, nid) { #some(xs) -> xs, #none -> [] };
+  if ins.len mod 2 != 0 { mark_taint_slice(outs, untracked_bit(), masks, work) } else {
+    bad = loop i {
+      initial .hit = false;
+      while i * 2 + 1 < ins.len && !hit;
+      kvid = ins[i * 2] else #outOfBounds -> -1;
+      hit' = match const_record_key_sym(m, kvid) { #none -> true, #some(_) -> false };
+    }.hit;
+    if bad { mark_taint_slice(outs, untracked_bit(), masks, work) } else { (masks, work) }
+  }
+}
+
+/// Propagates a tainted scalar/atom value into `RecordMake`, `RecordWith`, or `RecordGet`.
+propagate_value_to_record_prim(
+  m: ZirModule,
+  nid: NodeId,
+  op: PrimOp,
+  slot: int,
+  bits: int,
+  masks: [int],
+  tbl: FieldTaintTable,
+  work: [ValueId],
+) -> (bool, [int], FieldTaintTable, [ValueId]) {
+  outs: [ValueId] = match zir_node_outputs(m, nid) { #some(xs) -> xs, #none -> [] };
+  match op {
+    #recordMake -> if slot mod 2 == 1 {
+      ins: [ValueId] = match zir_node_inputs(m, nid) { #some(xs) -> xs, #none -> [] };
+      key = match ins[slot - 1] { #outOfBounds -> #none, kvid -> const_record_key_sym(m, kvid) };
+      st = loop i {
+        initial .t = tbl;
+        initial .w = work;
+        while i < outs.len;
+        out = outs[i] else #outOfBounds -> -1;
+        if out >= 0 {
+          (t1, w1) = match key {
+            #some(sym) -> field_taint_mark_field(t, out, sym.raw, bits, w),
+            #none -> field_taint_mark_all(t, out, bits, w),
+          };
+          t' = t1;
+          w' = w1;
+        };
+      };
+      (true, masks, st.t, st.w)
+    } else { (true, masks, tbl, work) },
+    #recordWith(sym) -> if slot == 0 {
+      (m1, w1) = mark_taint_slice(outs, bits, masks, work);
+      (true, m1, tbl, w1)
+    } else if slot == 1 {
+      st = loop i {
+        initial .t = tbl;
+        initial .w = work;
+        while i < outs.len;
+        out = outs[i] else #outOfBounds -> -1;
+        if out >= 0 {
+          (t1, w1) = field_taint_mark_field(t, out, sym.raw, bits, w);
+          t' = t1;
+          w' = w1;
+        };
+      };
+      (true, masks, st.t, st.w)
+    } else { (true, masks, tbl, work) },
+    #recordGet(_) -> {
+      (m1, w1) = mark_taint_slice(outs, bits, masks, work);
+      (true, m1, tbl, w1)
+    },
+    _ -> (false, masks, tbl, work),
+  }
+}

@@ -283,6 +283,7 @@ fn clone_node_into(
         outputs: IdSpan::EMPTY,
     });
     module.node_spans.push(src_span);
+    crate::closure_defunc::copy_node_remap_info(module, src_nid, dst_nid);
     let mut new_outs = Vec::with_capacity(src_outs.len());
     for (idx, &ov) in src_outs.iter().enumerate() {
         let fact = module.edge_facts[ov.index()].clone();

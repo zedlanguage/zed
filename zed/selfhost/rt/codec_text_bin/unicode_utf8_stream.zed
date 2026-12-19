@@ -1,0 +1,292 @@
+//! Mirrors: crates/zed-rt/src/codec_text/unicode_stream.rs
+
+import rt.codec_text_bin.swar.{swar_ascii_span_excluding2};
+import rt.codec_text_bin.text_core.{
+  InvalidMode,
+  PosTracker,
+  TextCodecError,
+  TextPosition,
+  ct_extend_slice,
+  ct_push_scalar_utf8,
+  ct_sat_add,
+  ct_scalar_utf8_len,
+  pos_tracker_advance_ascii_plain,
+  pos_tracker_advance_char,
+  pos_tracker_current,
+  pos_tracker_new,
+  text_err_bad_encoding,
+  text_err_budget,
+  text_pos_start,
+};
+
+/// Bounded-window (`<= 3` unfinished bytes) streaming UTF-8 decoder.
+struct Utf8StreamDecoder {
+  mode: InvalidMode,
+  pos: PosTracker,
+  lead_pos: TextPosition,
+  lead_byte: int,
+  pending_cp: int,
+  needed: int,
+  seen: int,
+  lower: int,
+  upper: int,
+  failed: bool,
+}
+
+/// Output of pushing a chunk or finishing [Utf8StreamDecoder].
+struct Utf8StreamOut { dec: Utf8StreamDecoder, out: [int], written: int }
+
+/// Replacement character `U+FFFD` (`65533`).
+local U8_FFFD = 65533;
+
+/// ASCII LF (`'\n'`).
+local U8_LF = 10;
+
+/// ASCII CR (`'\r'`).
+local U8_CR = 13;
+
+/// Creates a UTF-8 streaming decoder starting at [base_offset].
+utf8_stream_new(mode: InvalidMode, base_offset: int) -> Utf8StreamDecoder = Utf8StreamDecoder(
+  mode:,
+  pos: pos_tracker_new(base_offset),
+  lead_pos: text_pos_start(base_offset),
+  lead_byte: 0,
+  pending_cp: 0,
+  needed: 0,
+  seen: 0,
+  lower: 128,
+  upper: 191,
+  failed: false,
+);
+
+/// Returns the number of buffered unfinished bytes (always `<= 3`).
+utf8_stream_pending_bytes(dec: Utf8StreamDecoder) -> int = dec.seen;
+
+/// Checks cumulative byte budget [budget_limit] (`< 0` means unlimited) before appending [cp].
+local u8_push_budgeted(out: [int], cp: int, budget_limit: int, pos: TextPosition) -> [int] | TextCodecError {
+  next_len = ct_sat_add(out.len, ct_scalar_utf8_len(cp));
+  if budget_limit >= 0 && next_len > budget_limit { text_err_budget(pos, "utf8Text", next_len) } else {
+    ct_push_scalar_utf8(out, cp)
+  }
+}
+
+/// Classifies an invalid UTF-8 continuation byte for strict error reporting.
+local u8_classify_cont_error(lead: int, seen: int, next_b: int) -> Utf8String = if seen == 1
+  && next_b >= 128
+  && next_b <= 191 {
+  if lead == 224 && next_b < 160 { "overlong UTF-8 3-byte sequence" } else if lead == 237 && next_b > 159 {
+    "UTF-8 surrogate code point"
+  } else if lead == 240 && next_b < 144 { "overlong UTF-8 4-byte sequence" } else if lead == 244
+    && next_b > 143 { "UTF-8 code point out of range (> U+10FFFF)" } else {
+    "truncated or invalid UTF-8 continuation sequence"
+  }
+} else { "truncated or invalid UTF-8 continuation sequence" };
+
+/// Handles a UTF-8 lead byte [b] when `dec.seen == 0`.
+local u8_step_lead(dec: Utf8StreamDecoder, b: int, budget_limit: int, out: [int]) -> (
+  Utf8StreamDecoder,
+  [int],
+)
+  | TextCodecError {
+  cur_pos = pos_tracker_current(dec.pos);
+  if b < 128 {
+    match u8_push_budgeted(out, b, budget_limit, cur_pos) {
+      (e is TextCodecError) -> e,
+      no -> (dec with { pos = pos_tracker_advance_char(dec.pos, b, 1) }, no),
+    }
+  } else if b >= 194 && b <= 223 {
+    (
+      dec with {
+        lead_pos = cur_pos,
+        lead_byte = b,
+        pending_cp = bitAnd(b, 31),
+        needed = 1,
+        seen = 1,
+        lower = 128,
+        upper = 191,
+      },
+      out,
+    )
+  } else if b >= 224 && b <= 239 {
+    lo = if b == 224 then 160 else 128;
+    hi = if b == 237 then 159 else 191;
+    (
+      dec with {
+        lead_pos = cur_pos,
+        lead_byte = b,
+        pending_cp = bitAnd(b, 15),
+        needed = 2,
+        seen = 1,
+        lower = lo,
+        upper = hi,
+      },
+      out,
+    )
+  } else if b >= 240 && b <= 244 {
+    lo = if b == 240 then 144 else 128;
+    hi = if b == 244 then 143 else 191;
+    (
+      dec with {
+        lead_pos = cur_pos,
+        lead_byte = b,
+        pending_cp = bitAnd(b, 7),
+        needed = 3,
+        seen = 1,
+        lower = lo,
+        upper = hi,
+      },
+      out,
+    )
+  } else if dec.mode is #strict {
+    why = if b <= 191 { "stray UTF-8 continuation byte" } else if b <= 193 {
+      "overlong UTF-8 2-byte sequence"
+    } else { "UTF-8 lead byte out of range" };
+    text_err_bad_encoding(cur_pos, "utf8Text", why)
+  } else {
+    match u8_push_budgeted(out, U8_FFFD, budget_limit, cur_pos) {
+      (e is TextCodecError) -> e,
+      no -> (dec with { pos = pos_tracker_advance_char(dec.pos, U8_FFFD, 1) }, no),
+    }
+  }
+}
+
+/// Handles a bad continuation byte [b] when `dec.seen > 0` without advancing input index.
+local u8_handle_bad_cont(dec: Utf8StreamDecoder, b: int, budget_limit: int, out: [int]) -> (
+  Utf8StreamDecoder,
+  [int],
+)
+  | TextCodecError {
+  if dec.mode is #strict {
+    text_err_bad_encoding(dec.lead_pos, "utf8Text", u8_classify_cont_error(dec.lead_byte, dec.seen, b))
+  } else {
+    match u8_push_budgeted(out, U8_FFFD, budget_limit, dec.lead_pos) {
+      (e is TextCodecError) -> e,
+      no -> (
+        dec with {
+          pos = pos_tracker_advance_char(dec.pos, U8_FFFD, dec.seen),
+          seen = 0,
+          needed = 0,
+          lower = 128,
+          upper = 191,
+        },
+        no,
+      ),
+    }
+  }
+}
+
+/// Advances one UTF-8 continuation byte [b], returning `(dec, out, advance_idx)`.
+local u8_step_cont(cur: Utf8StreamDecoder, b: int, budget_limit: int, acc: [int]) -> (
+  Utf8StreamDecoder,
+  [int],
+  int,
+)
+  | TextCodecError = if b >= cur.lower && b <= cur.upper {
+  ncp = bitOr(shl(cur.pending_cp, 6), bitAnd(b, 63));
+  nseen = cur.seen + 1;
+  nneed = cur.needed - 1;
+  if nneed == 0 {
+    match u8_push_budgeted(acc, ncp, budget_limit, cur.lead_pos) {
+      (e is TextCodecError) -> e,
+      no -> (
+        cur with {
+          pos = pos_tracker_advance_char(cur.pos, ncp, nseen),
+          pending_cp = ncp,
+          seen = 0,
+          needed = 0,
+          lower = 128,
+          upper = 191,
+        },
+        no,
+        1,
+      ),
+    }
+  } else { (cur with { pending_cp = ncp, seen = nseen, needed = nneed, lower = 128, upper = 191 }, acc, 1) }
+} else {
+  match u8_handle_bad_cont(cur, b, budget_limit, acc) { (e is TextCodecError) -> e, (nd, no) -> (nd, no, 0) }
+};
+
+/// Feeds one byte [chunk] into [dec], appending decoded UTF-8 bytes to [out] within [budget_limit].
+utf8_stream_push_chunk(dec: Utf8StreamDecoder, chunk: [int], budget_limit: int, out: [int]) -> Utf8StreamOut
+  | TextCodecError {
+  if dec.failed {
+    text_err_bad_encoding(
+      pos_tracker_current(dec.pos),
+      "utf8Text",
+      "unicode decoder already latched an error",
+    )
+  } else {
+    start_len = out.len;
+    res = loop {
+      initial idx = 0;
+      initial .cur = dec;
+      initial .acc = out;
+      initial .err: TextCodecError | #none = #none;
+      while idx < chunk.len && err is #none;
+      if cur.seen == 0 {
+        span = swar_ascii_span_excluding2(chunk, idx, U8_CR, U8_LF);
+        if span > 0 {
+          if budget_limit >= 0 && ct_sat_add(acc.len, span) > budget_limit {
+            allow = if budget_limit > acc.len then budget_limit - acc.len else 0;
+            ep = pos_tracker_current(pos_tracker_advance_ascii_plain(cur.pos, allow));
+            err' = text_err_budget(ep, "utf8Text", budget_limit + 1);
+          } else {
+            acc' = ct_extend_slice(acc, chunk, idx, idx + span);
+            cur' = cur with { pos = pos_tracker_advance_ascii_plain(cur.pos, span) };
+            idx' = idx + span;
+          };
+        } else {
+          b = bitAnd(chunk[idx] else #outOfBounds -> 0, 255);
+          match u8_step_lead(cur, b, budget_limit, acc) {
+            (e is TextCodecError) -> {
+              err' = e;
+            },
+            (nd, no) -> {
+              cur' = nd;
+              acc' = no;
+              idx' = idx + 1;
+            },
+          };
+        };
+      } else {
+        b = bitAnd(chunk[idx] else #outOfBounds -> 0, 255);
+        match u8_step_cont(cur, b, budget_limit, acc) {
+          (e is TextCodecError) -> {
+            err' = e;
+          },
+          (nd, no, adv) -> {
+            cur' = nd;
+            acc' = no;
+            idx' = idx + adv;
+          },
+        };
+      };
+    };
+    match res.err {
+      (e is TextCodecError) -> e,
+      #none -> Utf8StreamOut(dec: res.cur, out: res.acc, written: res.acc.len - start_len),
+    }
+  }
+}
+
+/// Finalizes [dec], rejecting or replacing any truncated trailing UTF-8 sequence.
+utf8_stream_finish(dec: Utf8StreamDecoder, budget_limit: int, out: [int]) -> Utf8StreamOut | TextCodecError {
+  if dec.failed {
+    text_err_bad_encoding(
+      pos_tracker_current(dec.pos),
+      "utf8Text",
+      "unicode decoder already latched an error",
+    )
+  } else if dec.seen == 0 { Utf8StreamOut(dec:, out:, written: 0) } else if dec.mode is #strict {
+    text_err_bad_encoding(dec.lead_pos, "utf8Text", "the input ended inside an incomplete UTF-8 sequence")
+  } else {
+    start_len = out.len;
+    match u8_push_budgeted(out, U8_FFFD, budget_limit, dec.lead_pos) {
+      (e is TextCodecError) -> e,
+      no -> {
+        nd = dec with { pos = pos_tracker_advance_char(dec.pos, U8_FFFD, dec.seen), seen = 0, needed = 0 };
+        Utf8StreamOut(dec: nd, out: no, written: no.len - start_len)
+      },
+    }
+  }
+}

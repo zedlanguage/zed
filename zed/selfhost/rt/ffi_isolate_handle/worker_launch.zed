@@ -1,0 +1,146 @@
+//! Mirrors: crates/zed-rt/src/ffi_isolate/worker_launch.rs
+//!
+//! Launcher selection, child argument/environment validation, monotonic timeout deadline math, handshake
+//! validation, and call/termination classification.
+
+import rt.ffi_isolate_handle.ipc.{IsolateFrame};
+import rt.ffi_isolate_handle.isolate_config.{
+  LauncherMode,
+  SandboxEnforcement,
+  SandboxReport,
+  sandbox_report_from_wire_bytes,
+};
+import rt.ffi_isolate_handle.isolate_error.{IsolateErr, IsolateFailure};
+import rt.rope_utf8.{utf8_bytes_to_string, utf8_string_to_bytes};
+import rt.word_atoms.{u64_max};
+
+local K = { #ascii_eq -> 61, #ns_per_ms -> 1000000 };
+
+/// Decoded child termination observed via `waitpid`.
+type WaitTermination = #exited(int) | #signaled(int);
+
+/// Key-value environment pair for child worker launch validation.
+struct EnvEntry { key: Utf8String, val: Utf8String }
+
+/// Returns `true` iff [s] contains a NUL byte (`0`).
+local str_contains_nul(s: Utf8String) -> bool {
+  bs = utf8_string_to_bytes(s);
+  loop i {
+    initial .hit = false;
+    while i < bs.len && !hit;
+    hit' = (bs[i] else #outOfBounds -> 1) == 0;
+  }.hit
+}
+
+/// Returns `true` iff [s] contains `'='` or NUL.
+local str_contains_eq_or_nul(s: Utf8String) -> bool {
+  bs = utf8_string_to_bytes(s);
+  loop i {
+    initial .hit = false;
+    while i < bs.len && !hit;
+    b = bs[i] else #outOfBounds -> 1;
+    hit' = b == 0 || b == K[#ascii_eq];
+  }.hit
+}
+
+/// Validates every child argument contains zero NUL bytes.
+validate_child_args(args: [Utf8String]) -> bool | IsolateFailure {
+  bad = loop i {
+    initial .hit = false;
+    while i < args.len && !hit;
+    hit' = str_contains_nul(args[i] else #outOfBounds -> "");
+  }.hit;
+  if bad { #isolateErr(#invalidConfig(("extra_child_args", "child argument contains NUL byte"))) } else {
+    true
+  }
+}
+
+/// Validates every child environment key/value pair has non-empty key and zero `'='`/NUL.
+validate_child_env(env: [EnvEntry]) -> bool | IsolateFailure {
+  bad = loop i {
+    initial .hit = false;
+    while i < env.len && !hit;
+    e = env[i] else #outOfBounds -> EnvEntry(key: "", val: "");
+    hit' = e.key == "" || str_contains_eq_or_nul(e.key) || str_contains_nul(e.val);
+  }.hit;
+  if bad {
+    #isolateErr(#invalidConfig(("child_env", "environment key/value contains NUL or invalid `=`")))
+  } else { true }
+}
+
+/// Computes saturating monotonic deadline `now_ns + timeout_ms * 1_000_000`.
+call_deadline_ns(now_ns: int, timeout_ms: int) -> int {
+  add_ns = if timeout_ms <= 0 then 0 else timeout_ms * K[#ns_per_ms];
+  sum = now_ns + add_ns;
+  if sum > u64_max() then u64_max() else sum
+}
+
+/// Resolves the effective [LauncherMode] given requested [mode], whether embedded ELF bytes exist, and
+/// whether kernel `memfd_create` succeeded.
+select_launcher_mode(
+  mode: LauncherMode,
+  has_embedded_elf: bool,
+  memfd_ok: bool,
+) -> LauncherMode = match mode {
+  #memfdExecveat -> if has_embedded_elf && memfd_ok then #memfdExecveat else #selfExeFallback,
+  #selfExeFallback -> #selfExeFallback,
+};
+
+/// Validates a child `Handshake` reply frame against [expected_launcher] and [enforcement].
+parse_handshake_reply(
+  resp: IsolateFrame,
+  expected_launcher: LauncherMode,
+  enforcement: SandboxEnforcement,
+) -> SandboxReport | IsolateFailure = if resp.seq != 0 {
+  #isolateErr(#protocolError("expected Handshake seq 0"))
+} else {
+  match resp.kind {
+    #handshake -> match sandbox_report_from_wire_bytes(resp.payload) {
+      #isolateErr(e) -> #isolateErr(e),
+      report -> if report.launcher_used != expected_launcher {
+        #isolateErr(#protocolError("handshake launcher mismatch"))
+      } else if enforcement == #strict
+        && !(report.dumpable_disabled
+          && report.rlimits_applied
+          && report.no_new_privs_applied
+          && report.landlock_enforced
+          && report.seccomp_enforced) {
+        #isolateErr(
+          #sandboxViolation(
+            ("handshake", "child handshake report missing mandatory Strict sandbox protections", #lost),
+          ),
+        )
+      } else { report },
+    },
+    #responseFault -> #isolateErr(
+      #sandboxViolation(("handshake", utf8_bytes_to_string(resp.payload), #lost)),
+    ),
+    _ -> #isolateErr(#protocolError("expected Handshake frame")),
+  }
+};
+
+/// Result of classifying a call reply frame: either payload bytes, or `(err, fatal_kill_worker)`.
+type CallReplyOutcome = #replyOk([int]) | #replyErr((IsolateErr, bool));
+
+/// Classifies a host call reply frame against [expected_seq].
+classify_call_reply(expected_seq: int, resp: IsolateFrame) -> CallReplyOutcome = if resp.seq != expected_seq {
+  #replyErr((#protocolError("IPC sequence mismatch"), true))
+} else {
+  match resp.kind {
+    #responseOk -> #replyOk(resp.payload),
+    #responseFault -> #replyErr((#lost((utf8_bytes_to_string(resp.payload), #lost)), false)),
+    _ -> #replyErr((#protocolError("unexpected IPC reply frame kind"), true)),
+  }
+};
+
+/// Classifies child [WaitTermination] combined with an IPC transport failure into [IsolateErr].
+classify_termination(term: WaitTermination, transport_err: IsolateErr) -> IsolateErr = match term {
+  #signaled(sig) -> #signal((sig, #signal)),
+  #exited(code) -> if code != 0 { #exit((code, #exit)) } else {
+    match transport_err {
+      #resourceLimit(x) -> #resourceLimit(x),
+      #protocolError(x) -> #protocolError(x),
+      _ -> #lost(("isolated worker exited before replying", #lost)),
+    }
+  },
+};

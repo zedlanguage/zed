@@ -175,6 +175,7 @@ pub(super) fn clone_plain_node(
         .node_spans
         .get_mut(new_nid.0 as usize)
         .map(|slot| *slot = span);
+    crate::closure_defunc::copy_node_remap_info(module, src_nid, new_nid);
     for (oi, &old_v) in src_out.iter().enumerate() {
         let mut fact = module.edge_fact(old_v).cloned().unwrap_or_default();
         if !matches!(src_node.kind, NodeKind::Const(_)) {

@@ -1,0 +1,74 @@
+//! Zero-allocation per-unit throughput metrics derived from scaling measurements (`PortCaps = []`).
+//!
+//! Ports `crates/zed-benchkit/src/throughput.rs`: computes instructions-per-unit and heap-bytes-per-unit
+//! ratios (`#elements`, `#bytes`, `#flops`) with fail-closed zero checks.
+
+import error.{BenchErr, err_invalid_size, err_zero_measurement};
+import measure.{WorkMetric, int_to_f64};
+
+/// Logical throughput unit counted at small (`n`) and large (`8n`) scale points.
+type ThroughputUnit = #elements | #bytes | #flops;
+
+/// Plural display labels for [ThroughputUnit].
+UNIT_LABEL = { #elements -> "elements", #bytes -> "bytes", #flops -> "flops" };
+
+/// Singular denominator labels for [ThroughputUnit].
+UNIT_PER_LABEL = { #elements -> "elem", #bytes -> "byte", #flops -> "flop" };
+
+/// Returns the plural display label (`"elements"`, `"bytes"`, `"flops"`) for [u].
+throughput_unit_label(u: ThroughputUnit) -> Utf8String = UNIT_LABEL[u];
+
+/// Returns the singular denominator suffix (`"elem"`, `"byte"`, `"flop"`) for [u].
+throughput_unit_per_label(u: ThroughputUnit) -> Utf8String = UNIT_PER_LABEL[u];
+
+/// Per-unit work and heap-byte throughput report computed from a scaling measurement.
+struct ThroughputReport {
+  unit: ThroughputUnit,
+  metric: WorkMetric,
+  count_small: int,
+  count_large: int,
+  instr_per_unit_small: f64,
+  instr_per_unit_large: f64,
+  per_unit_ratio: f64,
+  heap_bytes_per_unit_small: f64,
+  heap_bytes_per_unit_large: f64,
+}
+
+/// Computes a [ThroughputReport] from raw scaling counters and positive logical unit counts.
+///
+/// Fails closed with `#invalidSize` when either unit count is `<= 0` and with `#zeroMeasurement` when either
+/// work count is `<= 0`.
+throughput_from_counts(
+  name: Utf8String,
+  metric: WorkMetric,
+  work_small: int,
+  work_large: int,
+  bytes_small: int,
+  bytes_large: int,
+  unit: ThroughputUnit,
+  count_small: int,
+  count_large: int,
+) -> ThroughputReport | BenchErr {
+  if count_small <= 0 || count_large <= 0 {
+    err_invalid_size(name, count_small, count_large)
+  } else if work_small <= 0 || work_large <= 0 { err_zero_measurement(name, work_small, work_large) } else {
+    cs = int_to_f64(count_small);
+    cl = int_to_f64(count_large);
+    ipus = int_to_f64(work_small) / cs;
+    ipul = int_to_f64(work_large) / cl;
+    ThroughputReport(
+      unit:,
+      metric:,
+      count_small:,
+      count_large:,
+      instr_per_unit_small: ipus,
+      instr_per_unit_large: ipul,
+      per_unit_ratio: ipul / ipus,
+      heap_bytes_per_unit_small: int_to_f64(bytes_small) / cs,
+      heap_bytes_per_unit_large: int_to_f64(bytes_large) / cl,
+    )
+  }
+}
+
+/// Returns the large-scale heap bytes allocated per logical unit.
+throughput_heap_bytes_per_unit(rep: ThroughputReport) -> f64 = rep.heap_bytes_per_unit_large;

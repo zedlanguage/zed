@@ -17,7 +17,8 @@ mod acyclic_lin_tree;
 pub mod bound;
 /// Exact modular congruence lattice `x ≡ rem (mod modulus)`.
 pub mod congruence;
-/// Canonical relational constraint IR (`VarId`, `CmpOp`, `DiffConstraint`, `UtvpiConstraint`, `LinearConstraint`).
+/// Canonical relational constraint IR (`VarId`, `CmpOp`, `DiffConstraint`,
+/// `UtvpiConstraint`, `LinearConstraint`).
 pub mod constraint;
 /// Tractable `O((V + E) log V)` sparse difference-constraint solver.
 pub mod diff_graph;
@@ -36,6 +37,8 @@ pub mod injective;
 pub mod interval;
 mod interval_bits;
 mod interval_ops;
+/// PLDI 2025 weighted/labeled path-compressing union-find for `x = y + c` equalities and BCE.
+pub mod labeled_uf;
 /// Exact backward preimage narrowing for arithmetic and comparison guards.
 pub mod preimage;
 mod preimage_float;
@@ -82,6 +85,7 @@ pub use injective::{
     solve_gf2_stack, swizzle_basis_masks, verify_gf2_inverse, width_mask,
 };
 pub use interval::{IntInterval, Interval};
+pub use labeled_uf::{LabeledUf, UfContradiction, UnionOutcome};
 pub use preimage::{
     Guard, PreimageOutcome, guard_to_linear, guard_to_utvpi, narrow_float_cmp_const, narrow_guard,
     narrow_guards,

@@ -1,0 +1,413 @@
+//! Mirrors: crates/zed-rt/src/codec_text.rs
+
+/// Behavior when a Unicode codec encounters ill-formed code units.
+///
+/// ## Variants
+/// - [#strict]: Reject any ill-formed sequence with [#badEncoding].
+/// - [#replace]: Replace each maximal ill-formed subpart with `U+FFFD`.
+type InvalidMode = #strict | #replace;
+
+/// Line ending sequence emitted when encoding lines or CSV/TSV records.
+///
+/// ## Variants
+/// - [#lf]: Unix line feed (`"\n"`).
+/// - [#crlf]: Carriage return + line feed (`"\r\n"`).
+type NewlineMode = #lf | #crlf;
+
+/// Exact position in an input text/byte stream (`0`-based `byte_offset`, `1`-based `line`/`col`).
+///
+/// ## Fields
+/// - [byte_offset]: Absolute byte offset in the base stream.
+/// - [line]: 1-based line number (incremented on `\n`, `\r\n`, and lone `\r`).
+/// - [col]: 1-based Unicode scalar column on [line].
+struct TextPosition { byte_offset: int, line: int, col: int }
+
+/// Streaming-safe line/column/byte-offset tracker handling `\n`, `\r\n`, and lone `\r`.
+///
+/// ## Fields
+/// - [byte_offset]: Current absolute byte offset.
+/// - [line]: Current 1-based line number.
+/// - [col]: Current 1-based Unicode scalar column.
+/// - [prev_cr]: `true` when the immediately preceding scalar was `'\r'`.
+struct PosTracker { byte_offset: int, line: int, col: int, prev_cr: bool }
+
+/// Payload for positional text codec errors with a static reason.
+///
+/// ## Fields
+/// - [pos]: Exact offending stream position.
+/// - [layer]: Codec layer name.
+/// - [why]: Static failure reason.
+struct TextPosErr { pos: TextPosition, layer: Utf8String, why: Utf8String }
+
+/// Payload for [#budgetExceeded] errors.
+///
+/// ## Fields
+/// - [pos]: Position where the limit was reached.
+/// - [layer]: Codec layer name.
+/// - [requested]: Requested byte or field count that exceeded the limit.
+struct TextBudgetErr { pos: TextPosition, layer: Utf8String, requested: int }
+
+/// Payload for [#invalidConfig] errors.
+///
+/// ## Fields
+/// - [layer]: Codec layer name.
+/// - [why]: Static configuration failure reason.
+struct TextConfigErr { layer: Utf8String, why: Utf8String }
+
+/// Failure produced by a text codec with exact base-byte offset, line, column, and layer.
+///
+/// ## Variants
+/// - [#badEncoding]: Ill-formed Unicode sequence or forbidden line terminator.
+/// - [#malformedCsv]: Structural RFC-4180 CSV/TSV syntax or header-schema mismatch.
+/// - [#invalidEscape]: Non-canonical, unknown, or truncated escape sequence.
+/// - [#budgetExceeded]: Allocation or line/record buffer limit exceeded.
+/// - [#invalidConfig]: Invalid static codec configuration.
+type TextCodecError = #badEncoding(TextPosErr)
+  | #malformedCsv(TextPosErr)
+  | #invalidEscape(TextPosErr)
+  | #budgetExceeded(TextBudgetErr)
+  | #invalidConfig(TextConfigErr);
+
+/// Decoded UTF-8 scalar paired with its encoded byte width (`1..=4`).
+///
+/// ## Fields
+/// - [cp]: Decoded Unicode scalar value (`0..=0x10FFFF`, excluding surrogates).
+/// - [width]: Consumed UTF-8 byte width (`1..=4`, or `0` on invalid/EOF).
+struct DecodedScalar { cp: int, width: int }
+
+/// Maximum signed 64-bit integer value (`2^63 - 1`) for saturating offset arithmetic.
+local TC_I64_MAX = 9223372036854775807;
+
+/// Highest Unicode scalar below UTF-16 surrogates (`U+D7FF`).
+local TC_PRE_SURROGATE_MAX = 55295;
+
+/// Lowest Unicode scalar above UTF-16 surrogates (`U+E000`).
+local TC_POST_SURROGATE_MIN = 57344;
+
+/// Maximum valid Unicode scalar (`U+10FFFF`).
+local TC_MAX_SCALAR = 1114111;
+
+/// ASCII LF (`'\n'`).
+local TC_LF = 10;
+
+/// ASCII CR (`'\r'`).
+local TC_CR = 13;
+
+/// ASCII `'0'`.
+local TC_ZERO = 48;
+
+/// ASCII `'a'`.
+local TC_LOWER_A = 97;
+
+/// ASCII `'-'`.
+local TC_MINUS = 45;
+
+/// Saturating non-negative addition clamped to `TC_I64_MAX`.
+ct_sat_add(a: int, b: int) -> int = if b > 0 && a > TC_I64_MAX - b then TC_I64_MAX else a + b;
+
+/// Returns the line-terminator string for [mode].
+newline_as_str(mode: NewlineMode) -> Utf8String = match mode { #lf -> "\n", #crlf -> "\r\n" };
+
+/// Returns the starting [TextPosition] (`line = 1, col = 1`) at [base_offset].
+text_pos_start(base_offset: int) -> TextPosition = TextPosition(byte_offset: base_offset, line: 1, col: 1);
+
+/// Rebases [pos] by adding [delta] (saturating on overflow).
+text_pos_rebase(pos: TextPosition, delta: int) -> TextPosition = TextPosition(
+  byte_offset: ct_sat_add(pos.byte_offset, delta),
+  line: pos.line,
+  col: pos.col,
+);
+
+/// Creates a [PosTracker] starting at [base_offset].
+pos_tracker_new(base_offset: int) -> PosTracker = PosTracker(
+  byte_offset: base_offset,
+  line: 1,
+  col: 1,
+  prev_cr: false,
+);
+
+/// Returns the current [TextPosition] of [tr].
+pos_tracker_current(tr: PosTracker) -> TextPosition = TextPosition(
+  byte_offset: tr.byte_offset,
+  line: tr.line,
+  col: tr.col,
+);
+
+/// Advances [tr] by one Unicode scalar [cp] occupying [raw_bytes] in the base stream.
+pos_tracker_advance_char(tr: PosTracker, cp: int, raw_bytes: int) -> PosTracker {
+  next_off = ct_sat_add(tr.byte_offset, raw_bytes);
+  if cp == TC_CR {
+    PosTracker(byte_offset: next_off, line: ct_sat_add(tr.line, 1), col: 1, prev_cr: true)
+  } else if cp == TC_LF {
+    if tr.prev_cr { PosTracker(byte_offset: next_off, line: tr.line, col: tr.col, prev_cr: false) } else {
+      PosTracker(byte_offset: next_off, line: ct_sat_add(tr.line, 1), col: 1, prev_cr: false)
+    }
+  } else { PosTracker(byte_offset: next_off, line: tr.line, col: ct_sat_add(tr.col, 1), prev_cr: false) }
+}
+
+/// Advances [tr] across [len] plain ASCII bytes containing no `\r` or `\n`.
+pos_tracker_advance_ascii_plain(tr: PosTracker, len: int) -> PosTracker = PosTracker(
+  byte_offset: ct_sat_add(tr.byte_offset, len),
+  line: tr.line,
+  col: ct_sat_add(tr.col, len),
+  prev_cr: false,
+);
+
+/// Constructs a [#badEncoding] [TextCodecError].
+text_err_bad_encoding(pos: TextPosition, layer: Utf8String, why: Utf8String) -> TextCodecError = #badEncoding(
+  TextPosErr(pos:, layer:, why:),
+);
+
+/// Constructs a [#malformedCsv] [TextCodecError].
+text_err_malformed_csv(
+  pos: TextPosition,
+  layer: Utf8String,
+  why: Utf8String,
+) -> TextCodecError = #malformedCsv(TextPosErr(pos:, layer:, why:));
+
+/// Constructs an [#invalidEscape] [TextCodecError].
+text_err_invalid_escape(
+  pos: TextPosition,
+  layer: Utf8String,
+  why: Utf8String,
+) -> TextCodecError = #invalidEscape(TextPosErr(pos:, layer:, why:));
+
+/// Constructs a [#budgetExceeded] [TextCodecError].
+text_err_budget(pos: TextPosition, layer: Utf8String, requested: int) -> TextCodecError = #budgetExceeded(
+  TextBudgetErr(pos:, layer:, requested:),
+);
+
+/// Constructs an [#invalidConfig] [TextCodecError].
+text_err_invalid_config(layer: Utf8String, why: Utf8String) -> TextCodecError = #invalidConfig(
+  TextConfigErr(layer:, why:),
+);
+
+/// Returns the [TextPosition] of [err], or `#none` for [#invalidConfig].
+text_err_pos(err: TextCodecError) -> TextPosition | #none = match err {
+  #badEncoding(e) -> e.pos,
+  #malformedCsv(e) -> e.pos,
+  #invalidEscape(e) -> e.pos,
+  #budgetExceeded(e) -> e.pos,
+  #invalidConfig(_) -> #none,
+};
+
+/// Returns the base-byte offset of [err] (`0` for [#invalidConfig]).
+text_err_base_offset(err: TextCodecError) -> int = match text_err_pos(err) {
+  (p is TextPosition) -> p.byte_offset,
+  #none -> 0,
+};
+
+/// Returns the codec layer name of [err].
+text_err_layer(err: TextCodecError) -> Utf8String = match err {
+  #badEncoding(e) -> e.layer,
+  #malformedCsv(e) -> e.layer,
+  #invalidEscape(e) -> e.layer,
+  #budgetExceeded(e) -> e.layer,
+  #invalidConfig(e) -> e.layer,
+};
+
+/// Rebases any positional offset inside [err] by adding [delta].
+text_err_rebase(err: TextCodecError, delta: int) -> TextCodecError = match err {
+  #badEncoding(e) -> #badEncoding(TextPosErr(pos: text_pos_rebase(e.pos, delta), layer: e.layer, why: e.why)),
+  #malformedCsv(e) -> #malformedCsv(
+    TextPosErr(pos: text_pos_rebase(e.pos, delta), layer: e.layer, why: e.why),
+  ),
+  #invalidEscape(e) -> #invalidEscape(
+    TextPosErr(pos: text_pos_rebase(e.pos, delta), layer: e.layer, why: e.why),
+  ),
+  #budgetExceeded(e) -> #budgetExceeded(
+    TextBudgetErr(pos: text_pos_rebase(e.pos, delta), layer: e.layer, requested: e.requested),
+  ),
+  #invalidConfig(e) -> #invalidConfig(e),
+};
+
+/// Converts integer [n] to its canonical base-10 string representation.
+ct_int_to_dec(n: int) -> Utf8String {
+  if n == 0 { "0" } else {
+    neg = n < 0;
+    mag0 = if neg then -n else n;
+    rev = loop {
+      initial cur = mag0;
+      initial .digits: [int] = [];
+      while cur > 0;
+      q = cur / 10;
+      d = cur - q * 10;
+      digits' = digits.push(TC_ZERO + d);
+      cur' = q;
+    }.digits;
+    ordered = loop i {
+      initial .out: [int] = if neg then [TC_MINUS] else [];
+      while i < rev.len;
+      out' = out.push(rev[rev.len - 1 - i] else #outOfBounds -> TC_ZERO);
+    }.out;
+    ct_bytes_to_utf8(ordered)
+  }
+}
+
+/// Formats [err] matching Rust's `Display for TextCodecError` verbatim.
+text_err_display(err: TextCodecError) -> Utf8String = match err {
+  #badEncoding(e) -> e.layer
+    ++ " bad encoding at byte "
+    ++ ct_int_to_dec(e.pos.byte_offset)
+    ++ " (line "
+    ++ ct_int_to_dec(e.pos.line)
+    ++ ", col "
+    ++ ct_int_to_dec(e.pos.col)
+    ++ "): "
+    ++ e.why,
+  #malformedCsv(e) -> e.layer
+    ++ " malformed CSV at byte "
+    ++ ct_int_to_dec(e.pos.byte_offset)
+    ++ " (line "
+    ++ ct_int_to_dec(e.pos.line)
+    ++ ", col "
+    ++ ct_int_to_dec(e.pos.col)
+    ++ "): "
+    ++ e.why,
+  #invalidEscape(e) -> e.layer
+    ++ " invalid escape at byte "
+    ++ ct_int_to_dec(e.pos.byte_offset)
+    ++ " (line "
+    ++ ct_int_to_dec(e.pos.line)
+    ++ ", col "
+    ++ ct_int_to_dec(e.pos.col)
+    ++ "): "
+    ++ e.why,
+  #budgetExceeded(e) -> e.layer
+    ++ " budget exceeded at byte "
+    ++ ct_int_to_dec(e.pos.byte_offset)
+    ++ " (line "
+    ++ ct_int_to_dec(e.pos.line)
+    ++ ", col "
+    ++ ct_int_to_dec(e.pos.col)
+    ++ "): requested "
+    ++ ct_int_to_dec(e.requested)
+    ++ " B",
+  #invalidConfig(e) -> e.layer ++ " invalid config: " ++ e.why,
+};
+
+/// Checks optional [budget_limit] (`< 0` means unlimited) against [requested] bytes.
+ct_check_budget(budget_limit: int, requested: int, pos: TextPosition, layer: Utf8String) -> #ok
+  | TextCodecError = if budget_limit >= 0 && requested > budget_limit {
+  text_err_budget(pos, layer, requested)
+} else { #ok };
+
+/// Returns `true` iff [cp] is a valid Unicode scalar value (`0..=0xD7FF` or `0xE000..=0x10FFFF`).
+ct_is_valid_scalar(cp: int) -> bool = cp >= 0 && cp <= TC_PRE_SURROGATE_MAX
+  || cp >= TC_POST_SURROGATE_MIN && cp <= TC_MAX_SCALAR;
+
+/// Returns UTF-8 encoded byte length (`1..=4`) of valid Unicode scalar [cp].
+ct_scalar_utf8_len(cp: int) -> int = if cp < 128 { 1 } else if cp < 2048 { 2 } else if cp < 65536 { 3 } else {
+  4
+};
+
+/// Converts [text] into its UTF-8 byte values (`0..=255`).
+ct_utf8_to_bytes(text: Utf8String) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < text.byte_len;
+  out' = out.push(text.byte_at(i) else #outOfBounds -> 0);
+}.out;
+
+/// Appends the UTF-8 encoding of valid Unicode scalar [cp] onto [out].
+ct_push_scalar_utf8(out: [int], cp: int) -> [int] = if cp < 128 { out.push(cp) } else if cp < 2048 {
+  out.push(bitOr(192, shr(cp, 6))).push(bitOr(128, bitAnd(cp, 63)))
+} else if cp < 65536 {
+  out.push(bitOr(224, shr(cp, 12))).push(bitOr(128, bitAnd(shr(cp, 6), 63))).push(bitOr(128, bitAnd(cp, 63)))
+} else {
+  out
+    .push(bitOr(240, shr(cp, 18)))
+    .push(bitOr(128, bitAnd(shr(cp, 12), 63)))
+    .push(bitOr(128, bitAnd(shr(cp, 6), 63)))
+    .push(bitOr(128, bitAnd(cp, 63)))
+};
+
+/// Decodes one valid UTF-8 scalar starting at [pos] in [bytes], returning `width == 0` if invalid.
+ct_decode_utf8_scalar_at(bytes: [int], pos: int) -> DecodedScalar {
+  if pos < 0 || pos >= bytes.len { DecodedScalar(cp: 0, width: 0) } else {
+    b0 = bytes[pos] else #outOfBounds -> 0;
+    if b0 < 128 { DecodedScalar(cp: b0, width: 1) } else if b0 >= 194 && b0 <= 223 && pos + 1 < bytes.len {
+      b1 = bytes[pos + 1] else #outOfBounds -> 0;
+      if b1 >= 128 && b1 <= 191 {
+        DecodedScalar(cp: bitOr(shl(bitAnd(b0, 31), 6), bitAnd(b1, 63)), width: 2)
+      } else { DecodedScalar(cp: 0, width: 0) }
+    } else if b0 >= 224 && b0 <= 239 && pos + 2 < bytes.len {
+      b1 = bytes[pos + 1] else #outOfBounds -> 0;
+      b2 = bytes[pos + 2] else #outOfBounds -> 0;
+      b1_lo = if b0 == 224 then 160 else 128;
+      b1_hi = if b0 == 237 then 159 else 191;
+      if b1 >= b1_lo && b1 <= b1_hi && b2 >= 128 && b2 <= 191 {
+        cp = bitOr(shl(bitAnd(b0, 15), 12), bitOr(shl(bitAnd(b1, 63), 6), bitAnd(b2, 63)));
+        DecodedScalar(cp:, width: 3)
+      } else { DecodedScalar(cp: 0, width: 0) }
+    } else if b0 >= 240 && b0 <= 244 && pos + 3 < bytes.len {
+      b1 = bytes[pos + 1] else #outOfBounds -> 0;
+      b2 = bytes[pos + 2] else #outOfBounds -> 0;
+      b3 = bytes[pos + 3] else #outOfBounds -> 0;
+      b1_lo = if b0 == 240 then 144 else 128;
+      b1_hi = if b0 == 244 then 143 else 191;
+      if b1 >= b1_lo && b1 <= b1_hi && b2 >= 128 && b2 <= 191 && b3 >= 128 && b3 <= 191 {
+        cp = bitOr(
+          shl(bitAnd(b0, 7), 18),
+          bitOr(shl(bitAnd(b1, 63), 12), bitOr(shl(bitAnd(b2, 63), 6), bitAnd(b3, 63))),
+        );
+        DecodedScalar(cp:, width: 4)
+      } else { DecodedScalar(cp: 0, width: 0) }
+    } else { DecodedScalar(cp: 0, width: 0) }
+  }
+}
+
+/// Converts a single valid Unicode scalar [cp] into a 1-scalar `Utf8String`.
+ct_scalar_to_str(cp: int) -> Utf8String = match cp {
+  (c is int[0..=55295]) -> from_codepoint(c),
+  (c is int[57344..=1114111]) -> from_codepoint(c),
+  _ -> "",
+};
+
+/// Materializes valid UTF-8 [bytes] into a `Utf8String` in `O(n)` via `.concat("")`.
+ct_bytes_to_utf8(bytes: [int]) -> Utf8String = ct_bytes_slice_to_utf8(bytes, 0, bytes.len);
+
+/// Materializes valid UTF-8 `bytes[start..end]` into a `Utf8String` in `O(end - start)`.
+ct_bytes_slice_to_utf8(bytes: [int], start: int, end: int) -> Utf8String {
+  s0 = if start < 0 then 0 else start;
+  e0 = if end > bytes.len then bytes.len else end;
+  loop {
+    initial pos = s0;
+    initial .parts: [Utf8String] = [];
+    while pos < e0;
+    dec = ct_decode_utf8_scalar_at(bytes, pos);
+    if dec.width == 0 || pos + dec.width > e0 {
+      pos' = e0;
+    } else {
+      parts' = parts.push(ct_scalar_to_str(dec.cp));
+      pos' = pos + dec.width;
+    };
+  }.parts.concat("")
+}
+
+/// Returns the lowercase ASCII hex byte (`'0'..'9'`, `'a'..'f'`) for nibble [n] (`0..=15`).
+ct_hex_lower_byte(n: int) -> int {
+  v = bitAnd(n, 15);
+  if v < 10 then TC_ZERO + v else TC_LOWER_A + (v - 10)
+}
+
+/// Copies `bytes[start..end]` into a new `[int]` slice.
+ct_copy_slice(bytes: [int], start: int, end: int) -> [int] {
+  s0 = if start < 0 then 0 else start;
+  e0 = if end > bytes.len then bytes.len else end;
+  loop i {
+    initial .out: [int] = [];
+    while s0 + i < e0;
+    out' = out.push(bytes[s0 + i] else #outOfBounds -> 0);
+  }.out
+}
+
+/// Appends `src[start..end]` onto [dst] in-place (`RC=1`).
+ct_extend_slice(dst: [int], src: [int], start: int, end: int) -> [int] {
+  s0 = if start < 0 then 0 else start;
+  e0 = if end > src.len then src.len else end;
+  loop i {
+    initial .out = dst;
+    while s0 + i < e0;
+    out' = out.push(src[s0 + i] else #outOfBounds -> 0);
+  }.out
+}

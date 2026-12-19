@@ -332,7 +332,21 @@ fn check_else_restitute_body_call(
         return false;
     }
     if default_arm.is_some() && !tags.iter().all(|t| arm_list.iter().any(|&(a, _)| a == *t)) {
-        return false;
+        let (all_atoms, unknown) = outcomes.node_possible_atoms(module, call_nid);
+        let mut has_uncaught = false;
+        let all_uncaught_ok = !unknown
+            && all_atoms.iter().all(|a| {
+                if arm_list.iter().any(|&(arm_a, _)| arm_a == *a) {
+                    true
+                } else {
+                    has_uncaught = true;
+                    tags.contains(a)
+                }
+            })
+            && has_uncaught;
+        if !all_uncaught_ok {
+            return false;
+        }
     }
     !value_used_after_node_in_region(module, plan, liveness, body, call_nid, v_body)
 }

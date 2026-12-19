@@ -1,0 +1,176 @@
+//! Pure-Zed `1x -> 8x` hardware-PMU scaling verdict engine (`zed/tests/port_rust_suites/pmu_scaling/`).
+//!
+//! - Ports: crates/zed-benchkit/src/lib.rs
+//! - Ports: crates/zed-benchkit/src/tests.rs
+//! - Ports: crates/zed-benchkit/src/tests_eval.rs
+//! - Ports: crates/zed-driver/tests/r8_pmu_port_scaling.rs
+//!
+//! Evaluates `1x -> 8x` retired-instruction and heap-byte ratios using exact cross-multiplied integer
+//! arithmetic (zero floating-point rounding drift) across all normative complexity regimes (`O(1)` `<= 1.5x`,
+//! `O(log n)` `<= 2.0x`, `O(n)` and `O(n log n)` `<= 9.0x` preferred / `< 10.5x` hard cap) and byte
+//! expectations (`#expectZero`, `#mustAllocate`, `#any`).
+
+/// Asymptotic scaling regime enforced across a `1x -> 8x` input doubling cube.
+type Regime = #o1 | #ologn | #linear | #nlogn;
+
+/// Heap-allocation expectation for a measured `1x -> 8x` workload pair.
+type BytesPolicy = #expectZero | #mustAllocate | #any;
+
+/// Exact fail-closed outcome of a `1x -> 8x` hardware-PMU scaling evaluation.
+type Verdict = #passPreferred
+  | #passHardCap
+  | #zeroWork
+  | #workLimitExceeded
+  | #sublinearLimitExceeded
+  | #unexpectedAllocation
+  | #unexpectedZeroBytes
+  | #bytesLimitExceeded;
+
+/// Captured retired-instruction and heap-byte counters at `1x` and `8x`.
+struct ScalingSample { ws: int, wl: int, bs: int, bl: int }
+
+/// Exact integer threshold constants (scaled by `10` for tenth-precision ratios).
+VERDICT_K = {
+  #zero -> 0,
+  #one -> 1,
+  #den -> 10,
+  #o1Cap -> 15,
+  #olognCap -> 20,
+  #prefCap -> 90,
+  #hardCap -> 105,
+};
+
+/// Clamps a monotone counter difference `after - before` to a non-negative delta.
+///
+/// ## Params
+/// - [before]: Counter value before the measured closure.
+/// - [after]: Counter value after the measured closure.
+///
+/// ## Returns
+/// Non-negative delta `max(0, after - before)`.
+byte_delta(before: int, after: int) -> int {
+  d = after - before;
+  if d < VERDICT_K[#zero] then VERDICT_K[#zero] else d
+}
+
+/// Evaluates heap-byte scaling against [policy] and the `< 10.5x` hard cap.
+///
+/// ## Params
+/// - [bs]: Heap bytes allocated at `1x`.
+/// - [bl]: Heap bytes allocated at `8x`.
+/// - [policy]: Required byte expectation.
+///
+/// ## Returns
+/// `#passPreferred`, `#passHardCap`, or a fail-closed byte [Verdict].
+eval_bytes(bs: int, bl: int, policy: BytesPolicy) -> Verdict = match policy {
+  #expectZero -> if bs > VERDICT_K[#zero] || bl > VERDICT_K[#zero] { #unexpectedAllocation } else {
+    #passPreferred
+  },
+  #mustAllocate -> if bs <= VERDICT_K[#zero] || bl <= VERDICT_K[#zero] { #unexpectedZeroBytes } else if bl
+    * VERDICT_K[#den]
+    >= bs * VERDICT_K[#hardCap] { #bytesLimitExceeded } else if bl * VERDICT_K[#den]
+    > bs * VERDICT_K[#prefCap] { #passHardCap } else { #passPreferred },
+  #any -> if bs <= VERDICT_K[#zero] && bl > VERDICT_K[#zero]
+    || bs > VERDICT_K[#zero] && bl * VERDICT_K[#den] >= bs * VERDICT_K[#hardCap] {
+    #bytesLimitExceeded
+  } else if bs > VERDICT_K[#zero] && bl * VERDICT_K[#den] > bs * VERDICT_K[#prefCap] { #passHardCap } else {
+    #passPreferred
+  },
+} test {
+  (0, 0, #expectZero) -> #passPreferred,
+  (0, 1, #expectZero) -> #unexpectedAllocation,
+  (16, 0, #expectZero) -> #unexpectedAllocation,
+  (100, 800, #mustAllocate) -> #passPreferred,
+  (100, 950, #mustAllocate) -> #passHardCap,
+  (100, 1049, #mustAllocate) -> #passHardCap,
+  (100, 1050, #mustAllocate) -> #bytesLimitExceeded,
+  (0, 800, #mustAllocate) -> #unexpectedZeroBytes,
+  (100, 0, #mustAllocate) -> #unexpectedZeroBytes,
+  (0, 0, #any) -> #passPreferred,
+  (0, 1, #any) -> #bytesLimitExceeded,
+}
+
+/// Evaluates a [ScalingSample] against [regime] and [policy] with exact integer arithmetic.
+///
+/// ## Params
+/// - [s]: Measured retired instructions and heap bytes at `1x` and `8x`.
+/// - [regime]: Expected asymptotic work regime.
+/// - [policy]: Expected heap allocation policy.
+///
+/// ## Returns
+/// Exact fail-closed [Verdict].
+eval_scaling(s: ScalingSample, regime: Regime, policy: BytesPolicy) -> Verdict {
+  bv = eval_bytes(s.bs, s.bl, policy);
+  if s.ws <= VERDICT_K[#zero] || s.wl <= VERDICT_K[#zero] { #zeroWork } else if bv != #passPreferred
+    && bv != #passHardCap { bv } else {
+    match regime {
+      #o1 -> if s.wl * VERDICT_K[#den] > s.ws * VERDICT_K[#o1Cap] { #sublinearLimitExceeded } else { bv },
+      #ologn -> if s.wl * VERDICT_K[#den] > s.ws * VERDICT_K[#olognCap] { #sublinearLimitExceeded } else {
+        bv
+      },
+      #linear -> if s.wl * VERDICT_K[#den] >= s.ws * VERDICT_K[#hardCap] { #workLimitExceeded } else if s.wl
+        * VERDICT_K[#den]
+        > s.ws * VERDICT_K[#prefCap]
+        || bv == #passHardCap { #passHardCap } else { #passPreferred },
+      #nlogn -> if s.wl * VERDICT_K[#den] >= s.ws * VERDICT_K[#hardCap] { #workLimitExceeded } else if s.wl
+        * VERDICT_K[#den]
+        > s.ws * VERDICT_K[#prefCap]
+        || bv == #passHardCap { #passHardCap } else { #passPreferred },
+    }
+  }
+}
+
+/// Returns `true` when [v] is a passing verdict (`#passPreferred` or `#passHardCap`).
+///
+/// ## Params
+/// - [v]: Verdict to classify.
+///
+/// ## Returns
+/// `true` iff [v] passed.
+is_pass(v: Verdict) -> bool = v == #passPreferred || v == #passHardCap;
+
+/// Verifies every verdict constructor is reachable (fail-closed negative controls).
+test_all_verdicts_reachable() -> bool = [
+  eval_scaling(ScalingSample(ws: 100, wl: 800, bs: 0, bl: 0), #linear, #expectZero),
+  eval_scaling(ScalingSample(ws: 100, wl: 950, bs: 0, bl: 0), #nlogn, #expectZero),
+  eval_scaling(ScalingSample(ws: 0, wl: 800, bs: 0, bl: 0), #linear, #expectZero),
+  eval_scaling(ScalingSample(ws: 100, wl: 6400, bs: 0, bl: 0), #linear, #expectZero),
+  eval_scaling(ScalingSample(ws: 100, wl: 800, bs: 0, bl: 0), #o1, #expectZero),
+  eval_scaling(ScalingSample(ws: 100, wl: 800, bs: 64, bl: 512), #linear, #expectZero),
+  eval_scaling(ScalingSample(ws: 100, wl: 800, bs: 0, bl: 0), #linear, #mustAllocate),
+  eval_scaling(ScalingSample(ws: 100, wl: 800, bs: 64, bl: 4096), #linear, #mustAllocate),
+]
+  == [
+    #passPreferred,
+    #passHardCap,
+    #zeroWork,
+    #workLimitExceeded,
+    #sublinearLimitExceeded,
+    #unexpectedAllocation,
+    #unexpectedZeroBytes,
+    #bytesLimitExceeded,
+  ];
+
+/// Verifies exact boundary thresholds for `O(1)` (`1.5x`), `O(log n)` (`2.0x`), and `O(n)` (`9.0x`/`10.5x`).
+test_exact_thresholds() -> bool = eval_scaling(
+  ScalingSample(ws: 100, wl: 150, bs: 0, bl: 0),
+  #o1,
+  #expectZero,
+)
+  == #passPreferred
+  && eval_scaling(ScalingSample(ws: 100, wl: 151, bs: 0, bl: 0), #o1, #expectZero) == #sublinearLimitExceeded
+  && eval_scaling(ScalingSample(ws: 100, wl: 200, bs: 0, bl: 0), #ologn, #expectZero) == #passPreferred
+  && eval_scaling(ScalingSample(ws: 100, wl: 201, bs: 0, bl: 0), #ologn, #expectZero)
+    == #sublinearLimitExceeded
+  && eval_scaling(ScalingSample(ws: 100, wl: 900, bs: 0, bl: 0), #linear, #expectZero) == #passPreferred
+  && eval_scaling(ScalingSample(ws: 100, wl: 901, bs: 0, bl: 0), #linear, #expectZero) == #passHardCap
+  && eval_scaling(ScalingSample(ws: 100, wl: 1049, bs: 0, bl: 0), #nlogn, #expectZero) == #passHardCap
+  && eval_scaling(ScalingSample(ws: 100, wl: 1050, bs: 0, bl: 0), #nlogn, #expectZero) == #workLimitExceeded;
+
+/// Verifies `byte_delta` clamps negative differences to zero.
+test_byte_delta_clamp() -> bool = byte_delta(100, 256) == 156 && byte_delta(256, 100) == 0;
+
+/// Entrypoint returning the number of passing pure verdict tests (`3`).
+main() -> int = [test_all_verdicts_reachable(), test_exact_thresholds(), test_byte_delta_clamp()].where(
+  b -> b,
+).len;

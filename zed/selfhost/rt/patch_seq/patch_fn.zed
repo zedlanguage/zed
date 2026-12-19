@@ -1,0 +1,371 @@
+//! Mirrors: crates/zed-rt/src/patch_fn.rs
+//!
+//! Persistent radix-16 deferred-edit chain (`DeferredEditChain`), function-override
+//! slot folding (`FunctionOverrideSlot`), and `FunctionPatchOverlay` guaranteeing that
+//! eager `Value`/`Tombstone` overrides never invoke the base function.
+
+import rt.patch_seq.patch_core.{
+  EditOp,
+  KeyedEdit,
+  PatchAtoms,
+  PatchErr,
+  PatchError,
+  PatchValue,
+  RankedEdit,
+  patch_apply_single_op,
+};
+import rt.patch_seq.patch_map.{KeyedEditGroup, group_keyed_edits};
+import rt.patch_seq.patch_map_tree.{PMapArena, PMapHandle, pmap_arena_new, pmap_empty, pmap_get, pmap_join_owned, pmap_split_owned};
+
+/// Radix-16 branching factor matching `DEFERRED_BRANCH = 16` in `patch_fn.rs`.
+deferred_branch() -> int = 16;
+
+/// Maximum radix-16 tree depth matching `MAX_DEFERRED_DEPTH = 12` in `patch_fn.rs`.
+max_deferred_depth() -> int = 12;
+
+/// Radix-16 persistent append-only vector of `EditOp`s (supports `O(1)` amortized append
+/// and oldest-to-newest replay with persistent structural sharing).
+struct DeferredNode { children: [int], leaves: [EditOp], is_leaf: bool }
+
+/// Arena storing persistent radix-16 `DeferredNode`s.
+struct DeferredArena { nodes: [DeferredNode] }
+
+/// Handle to a persistent `DeferredEditChain`.
+struct DeferredChain { root: int, len: int, depth: int }
+
+/// Creates an empty `DeferredArena`.
+deferred_arena_new() -> DeferredArena = DeferredArena(nodes: []);
+
+/// Creates an empty `DeferredChain`.
+deferred_chain_empty() -> DeferredChain = DeferredChain(root: -1, len: 0, depth: 0);
+
+local empty_int_arr() -> [int] = [];
+local empty_op_arr() -> [EditOp] = [];
+local empty_ranked_arr() -> [RankedEdit] = [];
+
+local make_leaf_node(leaves: [EditOp]) -> DeferredNode = DeferredNode(
+  children: empty_int_arr(),
+  leaves:,
+  is_leaf: true,
+);
+
+local make_branch_node(children: [int]) -> DeferredNode = DeferredNode(
+  children:,
+  leaves: empty_op_arr(),
+  is_leaf: false,
+);
+
+local empty_def_node() -> DeferredNode = make_branch_node(empty_int_arr());
+
+/// Computes `16^p` for small non-negative [p].
+local pow16(p: int) -> int = if p >= 0 then shl(1, p * 4) else 1;
+
+/// Grows [chain] by one radix-16 level when full.
+local deferred_chain_grow(
+  arena: DeferredArena,
+  chain: DeferredChain,
+  op: EditOp,
+) -> (DeferredArena, DeferredChain) | PatchError = if chain.depth + 1 > max_deferred_depth() {
+  #patchErr(#deferredChainOverflow(depth: chain.depth + 1))
+} else {
+  built = loop {
+    initial .a = arena;
+    initial .cur = -1;
+    initial lvl = 0;
+    while lvl <= chain.depth;
+    node = if lvl == 0 then make_leaf_node([op]) else make_branch_node([cur]);
+    nid = a.nodes.len;
+    a' = DeferredArena(nodes: a.nodes.push(node));
+    cur' = nid;
+    lvl' = lvl + 1;
+  };
+  new_root_id = built.a.nodes.len;
+  a2 = DeferredArena(nodes: built.a.nodes.push(make_branch_node([chain.root, built.cur])));
+  (a2, DeferredChain(root: new_root_id, len: chain.len + 1, depth: chain.depth + 1))
+};
+
+/// Path-copies [chain] at its existing depth to append [op].
+local deferred_chain_push_same_depth(
+  arena: DeferredArena,
+  chain: DeferredChain,
+  op: EditOp,
+) -> (DeferredArena, DeferredChain) {
+  pos = chain.len;
+  down = loop {
+    initial .cur = chain.root;
+    initial lvl = chain.depth;
+    initial .path: [(int, int)] = [];
+    while lvl > 0 && cur >= 0;
+    sh = if lvl >= 0 then lvl * 4 else 0;
+    slot = bitAnd(shr(pos, sh), 15);
+    n = arena.nodes[cur] else #outOfBounds -> empty_def_node();
+    next_child = if slot < n.children.len then (n.children[slot] else #outOfBounds -> -1) else -1;
+    path' = path.push((cur, slot));
+    cur' = next_child;
+    lvl' = lvl - 1;
+  };
+  (a_leaf, leaf_id) = if down.cur >= 0 {
+    ln = arena.nodes[down.cur] else #outOfBounds -> make_leaf_node(empty_op_arr());
+    nid = arena.nodes.len;
+    (DeferredArena(nodes: arena.nodes.push(make_leaf_node(ln.leaves.push(op)))), nid)
+  } else {
+    nid = arena.nodes.len;
+    (DeferredArena(nodes: arena.nodes.push(make_leaf_node([op]))), nid)
+  };
+  up = loop {
+    initial .a = a_leaf;
+    initial .child = leaf_id;
+    initial idx = down.path.len;
+    while idx > 0;
+    ni = idx - 1;
+    (orig_id, slot) = down.path[ni] else #outOfBounds -> (-1, 0);
+    new_children = if orig_id >= 0 {
+      orig = a.nodes[orig_id] else #outOfBounds -> empty_def_node();
+      if slot < orig.children.len {
+        orig.children.set(slot, child) else #outOfBounds -> orig.children
+      } else {
+        orig.children.push(child)
+      }
+    } else {
+      [child]
+    };
+    nid = a.nodes.len;
+    a' = DeferredArena(nodes: a.nodes.push(make_branch_node(new_children)));
+    child' = nid;
+    idx' = ni;
+  };
+  (up.a, DeferredChain(root: up.child, len: chain.len + 1, depth: chain.depth))
+}
+
+/// Appends [op] to [chain] in `O(depth)` = `O(log_16 n)` persistent path-copying time.
+deferred_chain_push(
+  arena: DeferredArena,
+  chain: DeferredChain,
+  op: EditOp,
+) -> (DeferredArena, DeferredChain) | PatchError = if chain.len == 0 {
+  idx = arena.nodes.len;
+  a1 = DeferredArena(nodes: arena.nodes.push(make_leaf_node([op])));
+  (a1, DeferredChain(root: idx, len: 1, depth: 0))
+} else if chain.len == pow16(chain.depth + 1) {
+  deferred_chain_grow(arena, chain, op)
+} else {
+  deferred_chain_push_same_depth(arena, chain, op)
+};
+
+/// Reads element at 0-based [idx] from [chain] in `O(depth)` = `O(log_16 n)`.
+deferred_chain_get(arena: DeferredArena, chain: DeferredChain, idx: int) -> EditOp {
+  st = loop {
+    initial .cur = chain.root;
+    initial lvl = chain.depth;
+    while lvl > 0;
+    sh = if lvl >= 0 then lvl * 4 else 0;
+    slot = bitAnd(shr(idx, sh), 15);
+    n = arena.nodes[cur] else #outOfBounds -> empty_def_node();
+    cur' = n.children[slot] else #outOfBounds -> -1;
+    lvl' = lvl - 1;
+  };
+  leaf = arena.nodes[st.cur] else #outOfBounds -> make_leaf_node(empty_op_arr());
+  leaf.leaves[bitAnd(idx, 15)] else #outOfBounds -> #discard
+}
+
+/// Persistent override state for a single key in a `FunctionPatchOverlay`.
+///
+/// Mirrors `FunctionOverrideSlot<V>` in `crates/zed-rt/src/patch_fn.rs`:
+/// - `#eagerValue(val)`: resolved value (base function is NEVER called)
+/// - `#eagerTombstone`: deleted entry (base function is NEVER called)
+/// - `#deferred(chain)`: chain of read-modify-write ops to replay on top of `base(key)`
+type FunctionOverrideSlot = #eagerValue(val: int)
+  | #eagerTombstone
+  | #deferred(chain: DeferredChain);
+
+/// Persistent function-patch overlay storing per-key override slots in a `PMap`
+/// (mapping `key -> slot_id` into `slots`).
+struct FunctionPatchOverlay {
+  pmap_arena: PMapArena,
+  index: PMapHandle,
+  def_arena: DeferredArena,
+  slots: [FunctionOverrideSlot],
+}
+
+/// Creates an empty `FunctionPatchOverlay`.
+fn_overlay_new() -> FunctionPatchOverlay = FunctionPatchOverlay(
+  pmap_arena: pmap_arena_new(),
+  index: pmap_empty(),
+  def_arena: deferred_arena_new(),
+  slots: [],
+);
+
+/// Folds a single `EditOp` onto an existing `FunctionOverrideSlot | #none` without
+/// invoking the base function!
+///
+/// Mirrors `FunctionOverrideSlot::apply_op` in `crates/zed-rt/src/patch_fn.rs`.
+local fn_slot_apply_op(
+  def_arena: DeferredArena,
+  slot: FunctionOverrideSlot | #none,
+  op: EditOp,
+  atoms: PatchAtoms,
+) -> (DeferredArena, FunctionOverrideSlot) | PatchError = match slot {
+  #eagerValue(val:) -> match patch_apply_single_op(val, op, atoms) {
+    #patchErr(e) -> #patchErr(e),
+    #none -> (def_arena, #eagerTombstone),
+    v -> (def_arena, #eagerValue(val: v)),
+  },
+  #eagerTombstone -> match patch_apply_single_op(#none, op, atoms) {
+    #patchErr(e) -> #patchErr(e),
+    #none -> (def_arena, #eagerTombstone),
+    v -> (def_arena, #eagerValue(val: v)),
+  },
+  #deferred(chain:) -> match op {
+    #put(val:) -> (def_arena, #eagerValue(val:)),
+    #discard -> (def_arena, #eagerTombstone),
+    other -> match deferred_chain_push(def_arena, chain, other) {
+      #patchErr(e) -> #patchErr(e),
+      (da1, c1) -> (da1, #deferred(chain: c1)),
+    },
+  },
+  #none -> match op {
+    #put(val:) -> (def_arena, #eagerValue(val:)),
+    #discard -> (def_arena, #eagerTombstone),
+    other -> match deferred_chain_push(def_arena, deferred_chain_empty(), other) {
+      #patchErr(e) -> #patchErr(e),
+      (da1, c1) -> (da1, #deferred(chain: c1)),
+    },
+  },
+};
+
+/// Patches [overlay] with a batch of `KeyedEdit`s in `O(m log(n + m))` without invoking
+/// the base function.
+fn_overlay_patch(
+  overlay: FunctionPatchOverlay,
+  edits: [KeyedEdit],
+  atoms: PatchAtoms,
+) -> FunctionPatchOverlay | PatchError = if edits.len == 0 {
+  overlay
+} else {
+  match group_keyed_edits(edits) {
+    #patchErr(e) -> #patchErr(e),
+    groups -> {
+      st = loop {
+        initial .pa = overlay.pmap_arena;
+        initial .idx_root = overlay.index.root;
+        initial .da = overlay.def_arena;
+        initial .slots = overlay.slots;
+        initial g_i = 0;
+        initial .failed = false;
+        initial .err: PatchErr = #atom(code: 0);
+        while g_i < groups.len && !failed;
+        g = groups[g_i] else #outOfBounds -> KeyedEditGroup(key: 0, edits: empty_ranked_arr());
+        existing_slot: FunctionOverrideSlot | #none = match pmap_get(pa, PMapHandle(root: idx_root), g.key) {
+          #none -> #none,
+          sid -> slots[sid] else #outOfBounds -> #eagerTombstone,
+        };
+        folded = loop {
+          initial .f_da = da;
+          initial .f_slot: FunctionOverrideSlot | #none = existing_slot;
+          initial e_i = 0;
+          initial .f_fail = false;
+          initial .f_err: PatchErr = #atom(code: 0);
+          while e_i < g.edits.len && !f_fail;
+          ed = g.edits[e_i] else #outOfBounds -> RankedEdit(rank: 0, op: #discard);
+          match fn_slot_apply_op(f_da, f_slot, ed.op, atoms) {
+            #patchErr(e) -> {
+              f_fail' = true;
+              f_err' = e;
+              e_i' = e_i + 1;
+            },
+            (da1, s1) -> {
+              f_da' = da1;
+              f_slot' = s1;
+              e_i' = e_i + 1;
+            },
+          };
+        };
+        if folded.f_fail {
+          failed' = true;
+          err' = folded.f_err;
+          g_i' = g_i + 1;
+        } else {
+          final_slot = match folded.f_slot {
+            #none -> #eagerTombstone,
+            s -> s,
+          };
+          new_sid = slots.len;
+          slots1 = slots.push(final_slot);
+          (pa1, l_t, _old, r_t) = pmap_split_owned(pa, idx_root, g.key);
+          (pa2, new_root) = pmap_join_owned(pa1, l_t, g.key, new_sid, r_t);
+          pa' = pa2;
+          idx_root' = new_root;
+          da' = folded.f_da;
+          slots' = slots1;
+          g_i' = g_i + 1;
+        };
+      };
+      if st.failed {
+        #patchErr(st.err)
+      } else {
+        FunctionPatchOverlay(
+          pmap_arena: st.pa,
+          index: PMapHandle(root: st.idx_root),
+          def_arena: st.da,
+          slots: st.slots,
+        )
+      }
+    },
+  }
+};
+
+/// Evaluates [overlay] at [key] against [base_fn].
+///
+/// Guarantees:
+/// - `#eagerValue(v)` returns `#val(v)` WITHOUT calling `base_fn`.
+/// - `#eagerTombstone` returns `#tombstone` WITHOUT calling `base_fn`.
+/// - `#deferred(chain)` calls `base_fn(key)` once and replays the chain oldest-to-newest.
+/// - Absent override calls `base_fn(key)` directly.
+fn_overlay_eval_at(
+  overlay: FunctionPatchOverlay,
+  key: int,
+  base_fn: (int) -> PatchValue,
+  atoms: PatchAtoms,
+) -> PatchValue | PatchError = match pmap_get(overlay.pmap_arena, overlay.index, key) {
+  #none -> base_fn(key),
+  sid -> {
+    slot = overlay.slots[sid] else #outOfBounds -> #eagerTombstone;
+    match slot {
+      #eagerValue(val:) -> #val(v: val),
+      #eagerTombstone -> #tombstone,
+      #deferred(chain:) -> {
+        base_val: int | #none = match base_fn(key) {
+          #val(v:) -> v,
+          #tombstone -> #none,
+        };
+        st = loop {
+          initial .cur: int | #none = base_val;
+          initial i = 0;
+          initial .failed = false;
+          initial .err: PatchErr = #atom(code: 0);
+          while i < chain.len && !failed;
+          op = deferred_chain_get(overlay.def_arena, chain, i);
+          match patch_apply_single_op(cur, op, atoms) {
+            #patchErr(e) -> {
+              failed' = true;
+              err' = e;
+              i' = i + 1;
+            },
+            next_v -> {
+              cur' = next_v;
+              i' = i + 1;
+            },
+          };
+        };
+        if st.failed {
+          #patchErr(st.err)
+        } else {
+          match st.cur {
+            #none -> #tombstone,
+            v -> #val(v:),
+          }
+        }
+      },
+    }
+  },
+};

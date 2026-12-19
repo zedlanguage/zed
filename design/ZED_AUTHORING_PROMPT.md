@@ -240,7 +240,8 @@ type LogicOp = #bic | #orn | #eon;
 // Group related wire constants into auto-total maps (zero `#notFound` on domain keys!).
 A64_LOGIC = { #bic -> 0, #orn -> 1, #eon -> 2 };
 
-A64_REG = { #fp -> 29, #lr -> 30, #sp -> 31 };
+// Bijective map (`K <-> V`) makes forward and `.inv` inverse lookup statically total.
+A64_REG = { #fp <-> 29, #lr <-> 30, #sp <-> 31 };
 
 // Name every hardware/domain constant instead of scattering bare magic integers.
 is_frame_reg(reg: int[0..=31]) -> bool {
@@ -252,7 +253,10 @@ is_frame_reg(reg: int[0..=31]) -> bool {
 
 logic_code(op: LogicOp) -> int = A64_LOGIC[op];
 
-main() -> int = logic_code(#orn) + (if is_frame_reg(A64_REG[#sp]) then 10 else 0);
+main() -> int {
+  inv_reg = A64_REG.inv[30];
+  logic_code(#orn) + A64_REG[inv_reg] + (if is_frame_reg(A64_REG[#sp]) then 10 else 0)
+}
 ```
 ```zed
 // ✓ IDIOMATIC: bounded `int[0..=15]` + total `from_codepoint` (zero error union!)
@@ -453,9 +457,9 @@ bit_weight(x: int[0..=255]) -> int = @equivalent if target::has_intrinsic("bit.p
 main() -> int = bit_weight(181);  // 181 = 0b10110101 -> 5 set bits
 ```
 
-## 8. Pure-Zed Performance (`<= O(n log n)`), Perceus `RC=1` Idioms, & Anti-Patterns ([`05-01 §2.4`](./05-compilation-and-runtime/01-zir-and-memory.md#24-perceus-exact-rc-borrow-inference-and-in-place-reuse))
+## 8. Pure-Zed Performance (`<= O(n log n)`), UMP / Perceus `RC=1` Idioms, & Anti-Patterns ([`05-01 §2.4`](./05-compilation-and-runtime/01-zir-and-memory.md#24-perceus-exact-rc-borrow-inference-and-in-place-reuse))
 
-1. **The #1 Pure-Zed Perf Trap — Perceus `RC=2` `.set` Copying:** Referencing `xs` inside the `else` fallback of `xs.set(i, v)` (`✗ xs.set(i, v) else #outOfBounds -> xs`) keeps `xs` alive at `RC=2`, forcing an `O(n)` full-array copy on every update (`O(n^2)` in loops!). Always bounds-check **before** `.set` and return `[]` in the unreachable error arm so `xs` stays uniquely owned (`RC=1`, `O(1)` in-place reuse):
+1. **The #1 Pure-Zed Perf Trap — UMP (Unified Memory Plan) & Perceus `RC=2` `.set` Copying:** Under UMP (compile-time Perceus elision, certified `RC=1` reuse, `Theta` SROA, scoped `RegionArena`, and zero-RAM fusion), referencing `xs` inside the `else` fallback of `xs.set(i, v)` (`✗ xs.set(i, v) else #outOfBounds -> xs`) keeps `xs` alive at `RC=2`, forcing an `O(n)` full-array copy on every update (`O(n^2)` in loops!). Always bounds-check **before** `.set` and return `[]` in the unreachable error arm so `xs` stays uniquely owned (`RC=1`, `O(1)` in-place reuse):
 
 ```zed
 // ✓ IDIOMATIC (RC=1 -> O(1) Perceus in-place reuse; matches `zed/selfhost/ds/id.zed`):

@@ -1,0 +1,361 @@
+//! Per-field record atom-taint propagation across region exits and consumer nodes.
+//!
+//! Mirrors: crates/zed-codegen/src/proof_taint_record.rs
+
+import codegen.proof_taint_graph.{ConsumerGraph, ResSite, UseSite};
+import codegen.proof_taint_record.{
+  FieldTaintTable,
+  RecordFieldTaint,
+  SeedCtx,
+  const_record_key_sym,
+  field_taint_mark_all,
+  field_taint_mark_nested,
+  field_taint_merge_into,
+  field_taint_merge_region_param,
+  field_taint_merge_slice,
+  field_taint_table_get,
+  record_field_taint_field_bits,
+  record_field_taint_nested_bits,
+  record_field_taint_union_all,
+  seed_ctx_is_native_intrinsic,
+};
+import codegen.proof_taint_refine.{mark_taint, mark_taint_slice};
+import zir.ir.{ZirModule, zir_else_arms, zir_node_inputs, zir_node_outputs, zir_region_pool_slice};
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+import zir.ir_ops.{ElseArm, PrimOp};
+
+/// Propagates [RecordFieldTaint] across region exits (`Func`, `Gamma`, `Else`, `Theta`).
+propagate_field_taint_region_result(
+  m: ZirModule,
+  g: ConsumerGraph,
+  seeds: SeedCtx,
+  rid: RegionId,
+  slot: int,
+  src: RecordFieldTaint,
+  tbl: FieldTaintTable,
+  work: [ValueId],
+) -> (FieldTaintTable, [ValueId]) {
+  parent = g.region_parent[rid] else #outOfBounds -> #none;
+  match parent {
+    #func(fid) -> {
+      calls: [int] = g.direct_calls[fid] else #outOfBounds -> [];
+      st = loop i {
+        initial .t = tbl;
+        initial .w = work;
+        while i < calls.len;
+        cnid = calls[i] else #outOfBounds -> -1;
+        (t', w') = if cnid >= 0 && !seed_ctx_is_native_intrinsic(seeds, cnid) {
+          outs: [ValueId] = match zir_node_outputs(m, cnid) { #some(xs) -> xs, #none -> [] };
+          match outs[slot] { #outOfBounds -> (t, w), out -> field_taint_merge_into(t, out, src, #none, w) }
+        } else { (t, w) };
+      };
+      (st.t, st.w)
+    },
+    (#gammaBranch(gnid) | #elseHandler(gnid)) -> {
+      outs: [ValueId] = match zir_node_outputs(m, gnid) { #some(xs) -> xs, #none -> [] };
+      match outs[slot] {
+        #outOfBounds -> (tbl, work),
+        out -> field_taint_merge_into(tbl, out, src, #none, work),
+      }
+    },
+    #elseBody(enid, _, _, default_arm) -> if slot > 0 {
+      outs: [ValueId] = match zir_node_outputs(m, enid) { #some(xs) -> xs, #none -> [] };
+      match outs[slot] {
+        #outOfBounds -> (tbl, work),
+        out -> field_taint_merge_into(tbl, out, src, #none, work),
+      }
+    } else {
+      match default_arm {
+        #some(def_rid) -> field_taint_merge_region_param(m, tbl, def_rid, 0, src, work),
+        #none -> {
+          outs: [ValueId] = match zir_node_outputs(m, enid) { #some(xs) -> xs, #none -> [] };
+          match outs[0] {
+            #outOfBounds -> (tbl, work),
+            out -> field_taint_merge_into(tbl, out, src, #none, work),
+          }
+        },
+      }
+    },
+    #thetaBody(tnid) -> if slot > 0 {
+      (t1, w1) = field_taint_merge_region_param(m, tbl, rid, slot - 1, src, work);
+      outs: [ValueId] = match zir_node_outputs(m, tnid) { #some(xs) -> xs, #none -> [] };
+      match outs[slot - 1] {
+        #outOfBounds -> (t1, w1),
+        out -> field_taint_merge_into(t1, out, src, #none, w1),
+      }
+    } else { (tbl, work) },
+    #none -> (tbl, work),
+  }
+}
+
+/// Propagates [RecordFieldTaint] through a `#recordWith` primitive consumer.
+local propagate_field_taint_record_with(
+  outs: [ValueId],
+  sym_raw: int,
+  slot: int,
+  src: RecordFieldTaint,
+  masks: [int],
+  tbl: FieldTaintTable,
+  work: [ValueId],
+) -> ([int], FieldTaintTable, [ValueId]) {
+  if slot == 0 {
+    st = loop i {
+      initial .t = tbl;
+      initial .w = work;
+      while i < outs.len;
+      out = outs[i] else #outOfBounds -> -1;
+      if out >= 0 {
+        (t1, w1) = field_taint_merge_into(t, out, src, #some(sym_raw), w);
+        t' = t1;
+        w' = w1;
+      };
+    };
+    (masks, st.t, st.w)
+  } else if slot == 1 {
+    u = record_field_taint_union_all(src);
+    st = loop i {
+      initial .t = tbl;
+      initial .w = work;
+      while i < outs.len;
+      out = outs[i] else #outOfBounds -> -1;
+      if out >= 0 {
+        (t1, w1) = field_taint_mark_nested(t, out, sym_raw, u, w);
+        t' = t1;
+        w' = w1;
+      };
+    };
+    (masks, st.t, st.w)
+  } else { (masks, tbl, work) }
+}
+
+/// Merges [src] into parameter [param_idx] of every region in [branches].
+local field_taint_merge_branches(
+  m: ZirModule,
+  brs: [RegionId],
+  param_idx: int,
+  src: RecordFieldTaint,
+  masks: [int],
+  tbl: FieldTaintTable,
+  work: [ValueId],
+) -> ([int], FieldTaintTable, [ValueId]) {
+  st = loop i {
+    initial .t = tbl;
+    initial .w = work;
+    while i < brs.len;
+    br = brs[i] else #outOfBounds -> -1;
+    (t1, w1) = field_taint_merge_region_param(m, t, br, param_idx, src, w);
+    t' = t1;
+    w' = w1;
+  };
+  (masks, st.t, st.w)
+}
+
+/// Propagates [RecordFieldTaint] through a consuming primitive node.
+local propagate_field_taint_prim(
+  m: ZirModule,
+  nid: NodeId,
+  op: PrimOp,
+  slot: int,
+  src: RecordFieldTaint,
+  masks: [int],
+  tbl: FieldTaintTable,
+  work: [ValueId],
+) -> ([int], FieldTaintTable, [ValueId]) {
+  outs: [ValueId] = match zir_node_outputs(m, nid) { #some(xs) -> xs, #none -> [] };
+  match op {
+    #recordGet(sym) -> {
+      fbits = record_field_taint_field_bits(src, sym);
+      nbits = record_field_taint_nested_bits(src, sym);
+      st = loop i {
+        initial .ms = masks;
+        initial .t = tbl;
+        initial .w = work;
+        while i < outs.len;
+        out = outs[i] else #outOfBounds -> -1;
+        if out >= 0 {
+          (ms1, w1) = mark_taint(out, fbits, ms, w);
+          (t1, w2) = field_taint_mark_all(t, out, nbits, w1);
+          ms' = ms1;
+          t' = t1;
+          w' = w2;
+        };
+      };
+      (st.ms, st.t, st.w)
+    },
+    #recordWith(sym) -> propagate_field_taint_record_with(outs, sym.raw, slot, src, masks, tbl, work),
+    #recordMake -> if slot mod 2 == 1 {
+      ins: [ValueId] = match zir_node_inputs(m, nid) { #some(xs) -> xs, #none -> [] };
+      key = match ins[slot - 1] { #outOfBounds -> #none, kvid -> const_record_key_sym(m, kvid) };
+      u = record_field_taint_union_all(src);
+      st = loop i {
+        initial .t = tbl;
+        initial .w = work;
+        while i < outs.len;
+        out = outs[i] else #outOfBounds -> -1;
+        if out >= 0 {
+          (t1, w1) = match key {
+            #some(sym) -> field_taint_mark_nested(t, out, sym.raw, u, w),
+            #none -> field_taint_mark_all(t, out, u, w),
+          };
+          t' = t1;
+          w' = w1;
+        };
+      };
+      (masks, st.t, st.w)
+    } else { (masks, tbl, work) },
+    (#eq | #ne | #atomIs(_) | #isAnyAtom) -> (masks, tbl, work),
+    _ -> {
+      (m1, w1) = mark_taint_slice(outs, record_field_taint_union_all(src), masks, work);
+      (m1, tbl, w1)
+    },
+  }
+}
+
+/// Merges [src] through an `#elseHandle` body, arms, and optional default arm.
+local field_taint_merge_else_handle(
+  m: ZirModule,
+  body: RegionId,
+  earms: [ElseArm],
+  default_arm: #none | #some(RegionId),
+  slot: int,
+  src: RecordFieldTaint,
+  masks: [int],
+  tbl: FieldTaintTable,
+  work: [ValueId],
+) -> ([int], FieldTaintTable, [ValueId]) {
+  (t0, w0) = field_taint_merge_region_param(m, tbl, body, slot, src, work);
+  st = loop i {
+    initial .t = t0;
+    initial .w = w0;
+    while i < earms.len;
+    (t1, w1) = match earms[i] {
+      #outOfBounds -> (t, w),
+      arm -> field_taint_merge_region_param(m, t, arm.handler, slot + 1, src, w),
+    };
+    t' = t1;
+    w' = w1;
+  };
+  (t_end, w_end) = match default_arm {
+    #some(def_rid) -> field_taint_merge_region_param(m, st.t, def_rid, slot + 1, src, st.w),
+    #none -> (st.t, st.w),
+  };
+  (masks, t_end, w_end)
+}
+
+/// Propagates [RecordFieldTaint] through a consuming node edge `(nid, slot)`.
+propagate_field_taint_node_consumer(
+  m: ZirModule,
+  nid: NodeId,
+  slot: int,
+  src: RecordFieldTaint,
+  masks: [int],
+  tbl: FieldTaintTable,
+  work: [ValueId],
+) -> ([int], FieldTaintTable, [ValueId]) = match m.nodes[nid] {
+  #outOfBounds -> (masks, tbl, work),
+  nd -> match nd.kind {
+    #prim(op) -> propagate_field_taint_prim(m, nid, op, slot, src, masks, tbl, work),
+    #gamma(branches) -> if slot > 0 {
+      field_taint_merge_branches(
+        m,
+        match zir_region_pool_slice(m, branches) { #some(xs) -> xs, #none -> [] },
+        slot - 1,
+        src,
+        masks,
+        tbl,
+        work,
+      )
+    } else { (masks, tbl, work) },
+    #parBool(_, _, branches) -> field_taint_merge_branches(
+      m,
+      match zir_region_pool_slice(m, branches) { #some(xs) -> xs, #none -> [] },
+      slot,
+      src,
+      masks,
+      tbl,
+      work,
+    ),
+    #parFork(_, fmode, _, branches) -> {
+      gd = if fmode == #guarded then 1 else 0;
+      if gd == 0 || slot > 0 {
+        field_taint_merge_branches(
+          m,
+          match zir_region_pool_slice(m, branches) { #some(xs) -> xs, #none -> [] },
+          slot - gd,
+          src,
+          masks,
+          tbl,
+          work,
+        )
+      } else { (masks, tbl, work) }
+    },
+    #theta(body) -> {
+      (t1, w1) = field_taint_merge_region_param(m, tbl, body, slot, src, work);
+      (masks, t1, w1)
+    },
+    #elseHandle(body, arms, default_arm) -> field_taint_merge_else_handle(
+      m,
+      body,
+      match zir_else_arms(m, arms) { #some(xs) -> xs, #none -> [] },
+      default_arm,
+      slot,
+      src,
+      masks,
+      tbl,
+      work,
+    ),
+    #lambda(body, param_count, _) -> {
+      (t1, w1) = field_taint_merge_region_param(m, tbl, body, param_count + slot, src, work);
+      (masks, t1, w1)
+    },
+    #apply(#direct(fid)) -> match m.funcs[fid] {
+      #outOfBounds -> (masks, tbl, work),
+      fdef -> {
+        (t1, w1) = field_taint_merge_region_param(m, tbl, fdef.body, slot, src, work);
+        (masks, t1, w1)
+      },
+    },
+    _ -> (masks, tbl, work),
+  },
+};
+
+/// Propagates any per-field taint recorded on [v] across param loads, region results, and consumers.
+propagate_field_taint_value(
+  m: ZirModule,
+  graph: ConsumerGraph,
+  seeds: SeedCtx,
+  v: ValueId,
+  masks: [int],
+  tbl: FieldTaintTable,
+  work: [ValueId],
+) -> ([int], FieldTaintTable, [ValueId]) = match field_taint_table_get(tbl, v) {
+  #none -> (masks, tbl, work),
+  #some(ft) -> {
+    loads: [ValueId] = graph.param_loads[v] else #outOfBounds -> [];
+    (t0, w0) = field_taint_merge_slice(tbl, loads, ft, work);
+    rsites: [ResSite] = graph.value_res_sites[v] else #outOfBounds -> [];
+    s1 = loop i {
+      initial .t = t0;
+      initial .w = w0;
+      while i < rsites.len;
+      rs = rsites[i] else #outOfBounds -> ResSite(region: -1, slot: 0);
+      (t1, w1) = propagate_field_taint_region_result(m, graph, seeds, rs.region, rs.slot, ft, t, w);
+      t' = t1;
+      w' = w1;
+    };
+    uses: [UseSite] = graph.input_uses[v] else #outOfBounds -> [];
+    def_us = UseSite(node: -1, slot: 0);
+    s2 = loop i {
+      initial .ms = masks;
+      initial .t = s1.t;
+      initial .w = s1.w;
+      while i < uses.len;
+      us = uses[i] else #outOfBounds -> def_us;
+      (ms1, t1, w1) = propagate_field_taint_node_consumer(m, us.node, us.slot, ft, ms, t, w);
+      ms' = ms1;
+      t' = t1;
+      w' = w1;
+    };
+    (s2.ms, s2.t, s2.w)
+  },
+};

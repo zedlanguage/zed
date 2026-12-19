@@ -275,29 +275,41 @@ pub(crate) fn join_else_present(
     {
         return BTreeSet::new();
     }
+    let can_restitute_default = default_arm.is_some()
+        && region_atoms.get(body).is_some_and(|ba| {
+            let mut has_uncaught = false;
+            !ba.unknown
+                && ba.atoms.iter().all(|a| {
+                    if arms.iter().any(|&(arm_a, _)| arm_a == *a) {
+                        true
+                    } else {
+                        has_uncaught = true;
+                        body_present.contains(a)
+                    }
+                })
+                && has_uncaught
+        });
+    let all_tags_explicit = body_present
+        .iter()
+        .all(|t| arms.iter().any(|&(a, _)| a == *t));
     if default_arm.is_some()
-        && (def_uses
-            || !body_present
-                .iter()
-                .all(|t| arms.iter().any(|&(a, _)| a == *t)))
+        && ((def_uses && !can_restitute_default) || (!can_restitute_default && !all_tags_explicit))
     {
         return BTreeSet::new();
     }
-    let (arm_presents, _) = rest.split_at(arms.len().min(rest.len()));
+    let (arm_presents, def_slice) = rest.split_at(arms.len().min(rest.len()));
+    let def_present = can_restitute_default.then(|| def_slice.first()).flatten();
     let arm_entry_ok: Vec<bool> = arms
         .iter()
         .map(|&(arm_atom, _)| body_present.contains(&arm_atom))
         .collect();
-    // When `default_arm.is_some()`, `rc_restitute_else` requires every `body_present`
-    // tag to be handled by an explicit arm and marks `v` dead in `default_arm`, so
-    // `default_arm` is never entered with `v` untouched (`Present`) and rejects any
-    // tag it may emit.
     let candidates = collect_else_candidates(
         body_present,
         arms,
         arm_presents,
         &arm_entry_ok,
         default_arm.is_none(),
+        def_present,
     );
     filter_else_candidates(
         region_atoms,
@@ -307,6 +319,7 @@ pub(crate) fn join_else_present(
         arm_presents,
         &arm_entry_ok,
         default_arm,
+        def_present,
         &candidates,
     )
 }
@@ -317,6 +330,7 @@ fn collect_else_candidates(
     arm_presents: &[BTreeSet<SymId>],
     arm_entry_ok: &[bool],
     no_default: bool,
+    def_present: Option<&BTreeSet<SymId>>,
 ) -> BTreeSet<SymId> {
     let mut candidates = BTreeSet::new();
     if no_default {
@@ -330,6 +344,9 @@ fn collect_else_candidates(
         if ok {
             candidates.extend(p.iter().copied());
         }
+    }
+    if let Some(dp) = def_present {
+        candidates.extend(dp.iter().copied());
     }
     candidates
 }
@@ -346,6 +363,7 @@ fn filter_else_candidates(
     arm_presents: &[BTreeSet<SymId>],
     arm_entry_ok: &[bool],
     default_arm: Option<RegionId>,
+    def_present: Option<&BTreeSet<SymId>>,
     candidates: &BTreeSet<SymId>,
 ) -> BTreeSet<SymId> {
     let mut out = BTreeSet::new();
@@ -374,7 +392,7 @@ fn filter_else_candidates(
             let d_may = region_atoms
                 .get(def_rid)
                 .is_none_or(|a| a.unknown || a.atoms.contains(&tag));
-            if d_may {
+            if d_may && !def_present.is_some_and(|dp| dp.contains(&tag)) {
                 continue 'tag;
             }
         }

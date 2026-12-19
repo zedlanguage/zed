@@ -1,0 +1,9 @@
+//! expect-reject: E_UNHANDLED_FAILURE
+//!
+//! `xs.pop()` may yield `#empty`; returning `([int], int)` without matching `#empty` leaves the failure atom
+//! unhandled.
+//!
+//! - Ports: crates/zed-driver/tests/rc_restitute_parity.rs
+
+/// Pops from an array without handling `#empty`.
+bad_pop(xs: [int]) -> ([int], int) = xs.pop();

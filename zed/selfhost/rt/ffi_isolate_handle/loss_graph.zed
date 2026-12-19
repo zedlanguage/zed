@@ -1,0 +1,375 @@
+//! Mirrors: crates/zed-rt/src/ffi_isolate/loss.rs
+//!
+//! `O(K + E)` CSR parent graph, leaf-first Kahn topological sort, and `O(S + E)` reverse-adjacency BFS
+//! closure for [HandleLossTracker].
+
+import rt.ffi_isolate_handle.handle_error.{HandleId, handle_id_eq, handle_id_new};
+import rt.ffi_isolate_handle.handle_registry.{FfiHandleRegistry, reg_is_live, reg_sentinel_slot};
+import rt.ffi_isolate_handle.isolate_error.{IsolateFailure};
+import rt.word_atoms.{mask_u32, u32_max};
+
+local K = { #hash_mult -> 0x9E37_79B1, #min_cap -> 8 };
+
+/// Compact open-addressed `slot -> local_idx` lookup table (`O(1)` lookup independent of `reg.slots.len`).
+struct SlotIdxMap { keys: [int], vals: [int], mask: int }
+
+/// Computes smallest power of two `>= max(8, count * 2)`.
+next_pow2_min8(count: int) -> int {
+  target = if count * 2 > K[#min_cap] then count * 2 else K[#min_cap];
+  loop {
+    initial .cap = K[#min_cap];
+    while cap < target;
+    cap' = cap * 2;
+  }.cap
+}
+
+/// Allocates an empty [SlotIdxMap] sized for [count] entries.
+local slot_idx_map_new(count: int) -> SlotIdxMap {
+  cap = next_pow2_min8(count);
+  init = loop i {
+    initial .ks: [int] = [];
+    initial .vs: [int] = [];
+    while i < cap;
+    ks' = ks.push(u32_max());
+    vs' = vs.push(0);
+  };
+  SlotIdxMap(keys: init.ks, vals: init.vs, mask: cap - 1)
+}
+
+/// Inserts `(key, val)` into [m] (`O(1)` expected, `RC=1` in-place).
+local slot_idx_map_insert(m: SlotIdxMap, key: int, val: int) -> SlotIdxMap {
+  start = bitAnd(mask_u32(key * K[#hash_mult]), m.mask);
+  idx = loop {
+    initial .pos = start;
+    while (m.keys[pos] else #outOfBounds -> u32_max()) != u32_max();
+    pos' = bitAnd(pos + 1, m.mask);
+  }.pos;
+  ks1 = m.keys.set(idx, key) else #outOfBounds -> [];
+  vs1 = m.vals.set(idx, val) else #outOfBounds -> [];
+  SlotIdxMap(keys: ks1, vals: vs1, mask: m.mask)
+}
+
+/// Looks up [key] in [m], returning `val` or `#none` (`O(1)` expected).
+local slot_idx_map_get(m: SlotIdxMap, key: int) -> int | #none {
+  start = bitAnd(mask_u32(key * K[#hash_mult]), m.mask);
+  st = loop {
+    initial pos = start;
+    initial .done = false;
+    initial .found = false;
+    initial .res = 0;
+    while !done;
+    k = m.keys[pos] else #outOfBounds -> u32_max();
+    if k == u32_max() {
+      done' = true;
+    } else if k == key {
+      done' = true;
+      found' = true;
+      res' = m.vals[pos] else #outOfBounds -> 0;
+    } else {
+      pos' = bitAnd(pos + 1, m.mask);
+    };
+  };
+  if st.found then st.res else #none
+}
+
+/// Collects live tracked handles and validates pinned-word heap availability.
+local collect_tracked_live(tracked: [HandleId], reg: FfiHandleRegistry, has_heap: bool) -> [HandleId]
+  | IsolateFailure {
+  st = loop i {
+    initial .live_ids: [HandleId] = [];
+    initial .has_err = false;
+    initial .err: IsolateFailure | #none = #none;
+    while i < tracked.len && !has_err;
+    id = tracked[i] else #outOfBounds -> handle_id_new(0, 0);
+    if reg_is_live(reg, id) {
+      slot = reg.slots[id.slot] else #outOfBounds -> reg_sentinel_slot();
+      has_pin = match slot.pinned_word { #none -> false, _ -> true };
+      if !has_heap && has_pin {
+        has_err' = true;
+        err' = #isolateErr(#handle(#missingHeapForPinnedWord(id)));
+      } else {
+        live_ids' = live_ids.push(id);
+      };
+    }
+  };
+  match st.err { #isolateErr(e) -> #isolateErr(e), #none -> st.live_ids }
+}
+
+/// Builds CSR parent adjacency over [live_ids] in `O(K + E)`.
+local build_parent_csr(live_ids: [HandleId], reg: FfiHandleRegistry, slot_map: SlotIdxMap) -> (
+  [int],
+  [int],
+  [int],
+  [int],
+) {
+  st = loop i {
+    initial .rem_deps: [int] = [];
+    initial .edge_targets: [int] = [];
+    initial .edge_starts: [int] = [];
+    initial .edge_ends: [int] = [];
+    while i < live_ids.len;
+    id = live_ids[i] else #outOfBounds -> handle_id_new(0, 0);
+    slot = reg.slots[id.slot] else #outOfBounds -> reg_sentinel_slot();
+    rem_deps' = rem_deps.push(slot.active_dependents + slot.active_held_children);
+    start = edge_targets.len;
+    t1 = loop ki {
+      initial .acc = edge_targets;
+      while ki < slot.keeps.len;
+      parent = slot.keeps[ki] else #outOfBounds -> id;
+      acc' = match slot_idx_map_get(slot_map, parent.slot) {
+        #none -> acc,
+        p_idx -> if handle_id_eq(live_ids[p_idx] else #outOfBounds -> id, parent) { acc.push(p_idx) } else {
+          acc
+        },
+      };
+    }.acc;
+    t2 = match slot.kind {
+      #heldBuffer((_, _, _, holder)) -> match slot_idx_map_get(slot_map, holder.slot) {
+        #none -> t1,
+        p_idx -> if handle_id_eq(live_ids[p_idx] else #outOfBounds -> id, holder) { t1.push(p_idx) } else {
+          t1
+        },
+      },
+      _ -> t1,
+    };
+    edge_targets' = t2;
+    edge_starts' = edge_starts.push(start);
+    edge_ends' = edge_ends.push(t2.len);
+  };
+  (st.rem_deps, st.edge_targets, st.edge_starts, st.edge_ends)
+}
+
+/// Computes leaf-first Kahn topological loss order over [live_ids] in `O(K + E)`.
+local run_kahn(live_ids: [HandleId], reg: FfiHandleRegistry) -> [HandleId] | IsolateFailure {
+  m = live_ids.len;
+  slot_map = loop i {
+    initial .sm = slot_idx_map_new(m);
+    while i < m;
+    id = live_ids[i] else #outOfBounds -> handle_id_new(0, 0);
+    sm' = slot_idx_map_insert(sm, id.slot, i);
+  }.sm;
+  (init_rem, edge_targets, edge_starts, edge_ends) = build_parent_csr(live_ids, reg, slot_map);
+  init_ready = loop {
+    initial idx = m - 1;
+    initial .stk: [int] = [];
+    while idx >= 0;
+    d = init_rem[idx] else #outOfBounds -> 1;
+    stk' = if d == 0 then stk.push(idx) else stk;
+    idx' = idx - 1;
+  }.stk;
+  st = loop {
+    initial .rem = init_rem;
+    initial .ready = init_ready;
+    initial .out: [HandleId] = [];
+    while ready.len > 0;
+    match ready.pop() {
+      #empty -> {
+        ready' = [];
+      },
+      (rest, u) -> {
+        out' = out.push(live_ids[u] else #outOfBounds -> handle_id_new(0, 0));
+        e_start = edge_starts[u] else #outOfBounds -> 0;
+        e_end = edge_ends[u] else #outOfBounds -> 0;
+        dec = loop {
+          initial k = e_start;
+          initial .r = rem;
+          initial .stk = rest;
+          while k < e_end;
+          p_idx = edge_targets[k] else #outOfBounds -> 0;
+          nv = (r[p_idx] else #outOfBounds -> 1) - 1;
+          r' = r.set(p_idx, nv) else #outOfBounds -> [];
+          stk' = if nv == 0 then stk.push(p_idx) else stk;
+          k' = k + 1;
+        };
+        rem' = dec.r;
+        ready' = dec.stk;
+      },
+    };
+  };
+  if st.out.len < m {
+    blk = loop i {
+      initial .found = false;
+      initial .bidx = 0;
+      while i < m && !found;
+      if (st.rem[i] else #outOfBounds -> 0) > 0 {
+        found' = true;
+        bidx' = i;
+      }
+    }.bidx;
+    #isolateErr(
+      #handle(
+        #hasActiveDependents(
+          (live_ids[blk] else #outOfBounds -> handle_id_new(0, 0), st.rem[blk] else #outOfBounds -> 0),
+        ),
+      ),
+    )
+  } else { st.out }
+}
+
+/// Counts live incoming reverse-adjacency edges per slot in `O(S + E)`.
+local count_reverse_edges(reg: FfiHandleRegistry) -> [int] {
+  n = reg.slots.len;
+  init_counts = loop i {
+    initial .c: [int] = [];
+    while i < n;
+    c' = c.push(0);
+  }.c;
+  loop sidx {
+    initial .c = init_counts;
+    while sidx < n;
+    slot = reg.slots[sidx] else #outOfBounds -> reg_sentinel_slot();
+    if slot.state == #live {
+      c1 = loop ki {
+        initial .acc = c;
+        while ki < slot.keeps.len;
+        p = slot.keeps[ki] else #outOfBounds -> handle_id_new(0, 0);
+        acc' = if reg_is_live(reg, p) {
+          acc.set(p.slot, (acc[p.slot] else #outOfBounds -> 0) + 1) else #outOfBounds -> []
+        } else { acc };
+      }.acc;
+      c' = match slot.kind {
+        #heldBuffer((_, _, _, holder)) -> if reg_is_live(reg, holder) {
+          c1.set(holder.slot, (c1[holder.slot] else #outOfBounds -> 0) + 1) else #outOfBounds -> []
+        } else { c1 },
+        _ -> c1,
+      };
+    }
+  }.c
+}
+
+/// Builds reverse-adjacency CSR over `reg.slots` in `O(S + E)`.
+local build_reverse_csr(reg: FfiHandleRegistry) -> ([int], [int]) {
+  n = reg.slots.len;
+  counts = count_reverse_edges(reg);
+  offsets = loop i {
+    initial .offs: [int] = [0];
+    while i < n;
+    prev = offs[i] else #outOfBounds -> 0;
+    offs' = offs.push(prev + (counts[i] else #outOfBounds -> 0));
+  }.offs;
+  total_edges = offsets[n] else #outOfBounds -> 0;
+  init_adj = loop i {
+    initial .a: [int] = [];
+    while i < total_edges;
+    a' = a.push(0);
+  }.a;
+  init_cur = loop i {
+    initial .cur: [int] = [];
+    while i < n;
+    cur' = cur.push(offsets[i] else #outOfBounds -> 0);
+  }.cur;
+  filled = loop dep_idx {
+    initial .cur = init_cur;
+    initial .adj = init_adj;
+    while dep_idx < n;
+    slot = reg.slots[dep_idx] else #outOfBounds -> reg_sentinel_slot();
+    if slot.state == #live {
+      k_step = loop ki {
+        initial .c = cur;
+        initial .a = adj;
+        while ki < slot.keeps.len;
+        parent = slot.keeps[ki] else #outOfBounds -> handle_id_new(0, 0);
+        if reg_is_live(reg, parent) {
+          pos = c[parent.slot] else #outOfBounds -> 0;
+          a' = a.set(pos, dep_idx) else #outOfBounds -> [];
+          c' = c.set(parent.slot, pos + 1) else #outOfBounds -> [];
+        }
+      };
+      match slot.kind {
+        #heldBuffer((_, _, _, holder)) -> if reg_is_live(reg, holder) {
+          pos = k_step.c[holder.slot] else #outOfBounds -> 0;
+          adj' = k_step.a.set(pos, dep_idx) else #outOfBounds -> [];
+          cur' = k_step.c.set(holder.slot, pos + 1) else #outOfBounds -> [];
+        } else {
+          adj' = k_step.a;
+          cur' = k_step.c;
+        },
+        _ -> {
+          adj' = k_step.a;
+          cur' = k_step.c;
+        },
+      };
+    }
+  };
+  (offsets, filled.adj)
+}
+
+/// Iterative `O(S + E)` reverse-adjacency BFS closure folding untracked live dependents into [live_ids].
+local expand_untracked_dependents(live_ids: [HandleId], reg: FfiHandleRegistry, has_heap: bool) -> [HandleId]
+  | IsolateFailure {
+  n_slots = reg.slots.len;
+  (offsets, adj) = build_reverse_csr(reg);
+  init_in = loop i {
+    initial .v: [bool] = [];
+    while i < n_slots;
+    v' = v.push(false);
+  }.v;
+  seeded = loop i {
+    initial .in_set = init_in;
+    initial .queue: [int] = [];
+    while i < live_ids.len;
+    idx = (live_ids[i] else #outOfBounds -> handle_id_new(0, 0)).slot;
+    if idx < n_slots && !(in_set[idx] else #outOfBounds -> true) {
+      in_set' = in_set.set(idx, true) else #outOfBounds -> [];
+      queue' = queue.push(idx);
+    }
+  };
+  bfs = loop {
+    initial head = 0;
+    initial .in_set = seeded.in_set;
+    initial .queue = seeded.queue;
+    initial .out_ids = live_ids;
+    initial .has_err = false;
+    initial .err: IsolateFailure | #none = #none;
+    while head < queue.len && !has_err;
+    u = queue[head] else #outOfBounds -> 0;
+    head' = head + 1;
+    lo = offsets[u] else #outOfBounds -> 0;
+    hi = offsets[u + 1] else #outOfBounds -> 0;
+    step = loop {
+      initial k = lo;
+      initial .iset = in_set;
+      initial .q = queue;
+      initial .oids = out_ids;
+      initial .bad = false;
+      initial .berr: IsolateFailure | #none = #none;
+      while k < hi && !bad;
+      dep = adj[k] else #outOfBounds -> 0;
+      k' = k + 1;
+      if !(iset[dep] else #outOfBounds -> true) {
+        iset' = iset.set(dep, true) else #outOfBounds -> [];
+        dep_slot = reg.slots[dep] else #outOfBounds -> reg_sentinel_slot();
+        dep_id = handle_id_new(dep, dep_slot.generation);
+        has_pin = match dep_slot.pinned_word { #none -> false, _ -> true };
+        if !has_heap && has_pin {
+          bad' = true;
+          berr' = #isolateErr(#handle(#missingHeapForPinnedWord(dep_id)));
+        } else {
+          oids' = oids.push(dep_id);
+          q' = q.push(dep);
+        };
+      }
+    };
+    in_set' = step.iset;
+    queue' = step.q;
+    out_ids' = step.oids;
+    has_err' = step.bad;
+    err' = step.berr;
+  };
+  match bfs.err { #isolateErr(e) -> #isolateErr(e), #none -> bfs.out_ids }
+}
+
+/// Computes a leaf-first Kahn topological loss plan over tracked handles and any untracked dependents.
+plan_topological_loss(tracked: [HandleId], reg: FfiHandleRegistry, has_heap: bool) -> [HandleId]
+  | IsolateFailure = match collect_tracked_live(tracked, reg, has_heap) {
+  #isolateErr(e) -> #isolateErr(e),
+  live_ids -> if live_ids.len == 0 { [] } else {
+    match run_kahn(live_ids, reg) {
+      #isolateErr(_) -> match expand_untracked_dependents(live_ids, reg, has_heap) {
+        #isolateErr(e) -> #isolateErr(e),
+        expanded -> run_kahn(expanded, reg),
+      },
+      plan -> plan,
+    }
+  },
+};

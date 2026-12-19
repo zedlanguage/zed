@@ -1,0 +1,5 @@
+// Self-contained pure-Zed DBSP & Wavefront DP test port manifest (`PortCaps = []`).
+// All modules under `zed/tests/port_rust_suites/dbsp_wavefront/` are strictly pure.
+
+version = "0.1.0";
+compiler = "0.1.0";

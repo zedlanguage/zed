@@ -1,0 +1,161 @@
+//! Mirrors: crates/zed-rt/src/codec_bin/frame.rs
+
+import rt.codec_text_bin.bin_core.{
+  BinCodecError,
+  BinCursor,
+  BinReadByteOut,
+  BinReadSliceOut,
+  Endian,
+  LengthWidth,
+  bin_cursor_base_pos,
+  bin_cursor_read_exact,
+  bin_cursor_read_u8,
+  bin_cursor_remaining_len,
+  bin_err_bad_encoding,
+  bin_err_frame_too_large,
+  bin_err_invalid_config,
+  bin_err_truncated,
+  length_width_byte_len,
+  length_width_max_len,
+};
+import rt.codec_text_bin.scalar.{encode_u16, encode_u32, encode_u64, encode_u8};
+import rt.codec_text_bin.swar.{swar_find_byte_from};
+import rt.codec_text_bin.text_core.{ct_extend_slice, ct_sat_add};
+
+/// Frame slice carrying its exact payload start base byte offset in `B`.
+struct FrameSlice { base_offset: int, bytes: [int] }
+
+/// Decoded [FrameSlice] paired with updated [BinCursor].
+struct FrameDecodeOut { frame: FrameSlice, cursor: BinCursor }
+
+/// Validates [len] against [max_frame_len] at [header_at].
+checked_frame_len(len: int, max_frame_len: int, header_at: int) -> int | BinCodecError = if len < 0
+  || len > max_frame_len { bin_err_frame_too_large(header_at, "lengthPrefixed", len, max_frame_len) } else {
+  len
+};
+
+/// Appends length header [len] of [width] bytes in [endian] order onto [out].
+write_length_header(len: int, width: LengthWidth, endian: Endian, out: [int]) -> [int] = match width {
+  #w1 -> encode_u8(len, out),
+  #w2 -> encode_u16(len, endian, out),
+  #w4 -> encode_u32(len, endian, out),
+  #w8 -> encode_u64(len, endian, out),
+};
+
+/// Reads an unsigned length header from `bytes[0..width]` in [endian] order.
+read_length_header(bytes: [int], width: LengthWidth, endian: Endian) -> int {
+  n = length_width_byte_len(width);
+  loop i {
+    initial .acc = 0;
+    while i < n;
+    b = bitAnd(bytes[i] else #outOfBounds -> 0, 255);
+    raw_sh = match endian { #big -> (n - 1 - i) * 8, #little -> i * 8 };
+    sh = if raw_sh >= 0 then raw_sh else 0;
+    acc' = bitOr(acc, shl(b, sh));
+  }.acc
+}
+
+/// Encodes one fixed-size payload of exact length [size] onto [out].
+encode_fixed_size(payload: [int], size: int, out: [int]) -> [int] | BinCodecError = if size <= 0 {
+  bin_err_invalid_config("fixedSize", "frame size must be >= 1")
+} else if payload.len != size {
+  bin_err_invalid_config("fixedSize", "payload length does not match fixed frame size")
+} else { ct_extend_slice(out, payload, 0, payload.len) };
+
+/// Decodes one `fixedSize(size)` frame from [cursor].
+decode_fixed_size_slice(cursor: BinCursor, size: int) -> FrameDecodeOut | BinCodecError = if size <= 0 {
+  bin_err_invalid_config("fixedSize", "frame size must be >= 1")
+} else {
+  base_offset = bin_cursor_base_pos(cursor);
+  match bin_cursor_read_exact(cursor, size, "fixedSize") {
+    (e is BinCodecError) -> e,
+    (r is BinReadSliceOut) -> FrameDecodeOut(
+      frame: FrameSlice(base_offset:, bytes: r.bytes),
+      cursor: r.cursor,
+    ),
+  }
+};
+
+/// Encodes a `lengthPrefixed(width, endian)` frame rejecting payloads exceeding
+/// `min(max_frame_len, width.max_len())`.
+encode_length_prefixed(
+  payload: [int],
+  width: LengthWidth,
+  endian: Endian,
+  max_frame_len: int,
+  out: [int],
+) -> [int] | BinCodecError {
+  wmax = length_width_max_len(width);
+  cap = if max_frame_len < wmax then max_frame_len else wmax;
+  if payload.len > cap { bin_err_frame_too_large(0, "lengthPrefixed", payload.len, cap) } else {
+    o1 = write_length_header(payload.len, width, endian, out);
+    ct_extend_slice(o1, payload, 0, payload.len)
+  }
+}
+
+/// Decodes one `lengthPrefixed` frame from [cursor].
+decode_length_prefixed_slice(
+  cursor: BinCursor,
+  width: LengthWidth,
+  endian: Endian,
+  max_frame_len: int,
+) -> FrameDecodeOut | BinCodecError {
+  header_at = bin_cursor_base_pos(cursor);
+  match bin_cursor_read_exact(cursor, length_width_byte_len(width), "lengthPrefixed") {
+    (e is BinCodecError) -> e,
+    (rh is BinReadSliceOut) -> {
+      len = read_length_header(rh.bytes, width, endian);
+      match checked_frame_len(len, max_frame_len, header_at) {
+        (e is BinCodecError) -> e,
+        (n is int) -> {
+          payload_base = bin_cursor_base_pos(rh.cursor);
+          match bin_cursor_read_exact(rh.cursor, n, "lengthPrefixed") {
+            (e is BinCodecError) -> e,
+            (rp is BinReadSliceOut) -> FrameDecodeOut(
+              frame: FrameSlice(base_offset: payload_base, bytes: rp.bytes),
+              cursor: rp.cursor,
+            ),
+          }
+        },
+      }
+    },
+  }
+}
+
+/// Encodes a `delimited(delimiter)` frame, rejecting payloads containing [delimiter] or exceeding
+/// [max_frame_len].
+encode_delimited(payload: [int], delimiter: int, max_frame_len: int, out: [int]) -> [int]
+  | BinCodecError = if payload.len > max_frame_len {
+  bin_err_frame_too_large(0, "delimited", payload.len, max_frame_len)
+} else {
+  hit = swar_find_byte_from(payload, 0, bitAnd(delimiter, 255));
+  if hit >= 0 { bin_err_bad_encoding(hit, "delimited", "payload contains frame delimiter byte") } else {
+    ct_extend_slice(out, payload, 0, payload.len).push(bitAnd(delimiter, 255))
+  }
+};
+
+/// Decodes one `delimited(delimiter)` frame from [cursor].
+decode_delimited_slice(cursor: BinCursor, delimiter: int, max_frame_len: int) -> FrameDecodeOut
+  | BinCodecError {
+  base_offset = bin_cursor_base_pos(cursor);
+  rem_len = bin_cursor_remaining_len(cursor);
+  cap = ct_sat_add(max_frame_len, 1);
+  search_len = if rem_len < cap then rem_len else cap;
+  d = bitAnd(delimiter, 255);
+  hit = swar_find_byte_from(cursor.buf, cursor.pos, d);
+  if hit >= 0 && hit - cursor.pos < search_len {
+    idx = hit - cursor.pos;
+    match bin_cursor_read_exact(cursor, idx, "delimited") {
+      (e is BinCodecError) -> e,
+      (rp is BinReadSliceOut) -> match bin_cursor_read_u8(rp.cursor, "delimited") {
+        (e is BinCodecError) -> e,
+        (rd is BinReadByteOut) -> FrameDecodeOut(
+          frame: FrameSlice(base_offset:, bytes: rp.bytes),
+          cursor: rd.cursor,
+        ),
+      },
+    }
+  } else if rem_len > max_frame_len {
+    bin_err_frame_too_large(base_offset, "delimited", ct_sat_add(max_frame_len, 1), max_frame_len)
+  } else { bin_err_truncated(ct_sat_add(base_offset, rem_len), "delimited", 1, 0) }
+}

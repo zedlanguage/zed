@@ -1,0 +1,491 @@
+//! Mirrors: crates/zed-rt/src/patch_vec.rs
+//!
+//! Persistent `WB(3, 2)` vector patching (`patch_pvec`) and structural splicing
+//! (`splice_pvec`) with `O(k + q log(n/q + 1))` divide-and-conquer spine reuse,
+//! strict bounds & rank-level `#insert`/`#delete` validation, and shift-table emission.
+
+import rt.patch_seq.patch_core.{
+  EditOp,
+  FoldSlot,
+  KeyedEdit,
+  PatchAtoms,
+  PatchErr,
+  PatchError,
+  RankedEdit,
+  SplicePosSummary,
+  SpliceShiftEntry,
+  compute_splice_shifts,
+  fold_ranked_edits,
+};
+import rt.patch_seq.patch_map.{KeyedEditGroup, group_keyed_edits};
+import rt.patch_seq.seq_core.{seq_from_array, seq_len};
+import rt.patch_seq.seq_order.{OrderTag, SeqErr};
+import rt.patch_seq.seq_slice.{seq_split_at_rank_owned};
+import rt.patch_seq.seq_tree.{
+  SeqArena,
+  SeqHandle,
+  seq_join2_owned,
+  seq_join_owned,
+  seq_node_ref,
+  seq_none,
+  seq_release_node,
+};
+
+/// Maps a `SeqErr` into `PatchErr` (preserving budget-exceeded byte count).
+local seq_err_inner(e: SeqErr) -> PatchErr = match e {
+  #budgetExceeded(bytes:) -> #budgetExceeded(bytes:),
+  _ -> #atom(code: 3),
+};
+
+/// Validates that all edits in [edits] have `0 <= key < len` and contain no rank-level
+/// `#insert`/`#delete`/`#discard`.
+local validate_pvec_patch_edits(edits: [KeyedEdit], len: int) -> bool | PatchError {
+  st = loop {
+    initial i = 0;
+    initial .failed = false;
+    initial .err: PatchErr = #rankLevelInsertDelete;
+    while i < edits.len && !failed;
+    e = edits[i] else #outOfBounds -> KeyedEdit(key: 0, rank: 0, op: #discard);
+    if e.key < 0 || e.key >= len {
+      failed' = true;
+      err' = #rankOutOfBounds(rank: e.key, len:);
+    } else {
+      is_struct = match e.op {
+        #insert(_) -> true,
+        #delete -> true,
+        #discard -> true,
+        _ -> false,
+      };
+      if is_struct {
+        failed' = true;
+        err' = #rankLevelInsertDelete;
+      };
+    };
+    i' = i + 1;
+  };
+  if st.failed then #patchErr(st.err) else true
+}
+
+/// Work item for iterative divide-and-conquer `patch_pvec`.
+type PVecPatchTask = #pvVisit(tree: int, base_rank: int, lo: int, hi: int)
+  | #pvJoin(val: int);
+
+/// Applies one `#pvVisit` split-and-fold step for `patch_pvec`.
+local pvec_visit_step(
+  a: SeqArena,
+  tree: int,
+  base_rank: int,
+  lo: int,
+  hi: int,
+  groups: [KeyedEditGroup],
+  atoms: PatchAtoms,
+) -> (SeqArena, int, int, int, int, int) | PatchError {
+  mid = lo + ((hi - lo) div 2);
+  g = groups[mid] else #outOfBounds -> KeyedEditGroup(key: 0, edits: []);
+  rel = g.key - base_rank;
+  match seq_split_at_rank_owned(a, tree, rel) {
+    #seqErr(se) -> #patchErr(seq_err_inner(se)),
+    (a1, l_tree, r_with_elem) -> match seq_split_at_rank_owned(a1, r_with_elem, 1) {
+      #seqErr(se) -> {
+        _a = seq_release_node(a1, l_tree);
+        #patchErr(seq_err_inner(se))
+      },
+      (a2, single_node, r_tree) -> {
+        cur_v = seq_node_ref(a2, single_node).val;
+        a3 = seq_release_node(a2, single_node);
+        match fold_ranked_edits(cur_v, g.edits, atoms) {
+          #patchErr(pe) -> {
+            _a = seq_release_node(seq_release_node(a3, l_tree), r_tree);
+            #patchErr(pe)
+          },
+          slot -> {
+            out_v = match slot {
+              #present(val:) -> val,
+              #unchanged -> cur_v,
+              #absent -> cur_v,
+            };
+            (a3, l_tree, r_tree, out_v, mid, g.key)
+          },
+        }
+      },
+    },
+  }
+}
+
+/// Runs the iterative divide-and-conquer patch loop over grouped rank edits.
+local pvec_patch_groups(
+  arena: SeqArena,
+  root: int,
+  groups: [KeyedEditGroup],
+  atoms: PatchAtoms,
+) -> (SeqArena, SeqHandle) | PatchError {
+  st = loop {
+    initial .a = arena;
+    initial .tasks: [PVecPatchTask] = [#pvVisit(tree: root, base_rank: 0, lo: 0, hi: groups.len)];
+    initial .built: [int] = [];
+    initial .failed = false;
+    initial .err: PatchErr = #atom(code: 0);
+    while tasks.len > 0 && !failed;
+    (t0, t) = tasks.pop() else #empty -> (tasks, #pvJoin(val: 0));
+    match t {
+      #pvVisit(tree:, base_rank:, lo:, hi:) -> if lo >= hi {
+        built' = built.push(tree);
+        tasks' = t0;
+      } else {
+        match pvec_visit_step(a, tree, base_rank, lo, hi, groups, atoms) {
+          #patchErr(pe) -> {
+            failed' = true;
+            err' = pe;
+            tasks' = t0;
+          },
+          (a1, l_t, r_t, out_v, mid, gkey) -> {
+            a' = a1;
+            tasks' = t0
+              .push(#pvJoin(val: out_v))
+              .push(#pvVisit(tree: r_t, base_rank: gkey + 1, lo: mid + 1, hi:))
+              .push(#pvVisit(tree: l_t, base_rank:, lo:, hi: mid));
+          },
+        }
+      },
+      #pvJoin(val:) -> {
+        (b1, r_ptr) = built.pop() else #empty -> (built, seq_none());
+        (b0, l_ptr) = b1.pop() else #empty -> (b1, seq_none());
+        match seq_join_owned(a, l_ptr, val, r_ptr) {
+          #seqErr(se) -> {
+            a' = seq_release_node(seq_release_node(a, l_ptr), r_ptr);
+            failed' = true;
+            err' = seq_err_inner(se);
+            tasks' = t0;
+          },
+          (a1, joined) -> {
+            a' = a1;
+            built' = b0.push(joined);
+            tasks' = t0;
+          },
+        };
+      },
+    };
+  };
+  if st.failed {
+    #patchErr(st.err)
+  } else {
+    (st.a, SeqHandle(root: st.built[0] else #outOfBounds -> seq_none(), order: #unordered))
+  }
+}
+
+/// Applies rank-indexed in-place value edits to [seq] in `O(m log(n/m + 1))` time.
+patch_pvec(
+  arena: SeqArena,
+  seq: SeqHandle,
+  edits: [KeyedEdit],
+  atoms: PatchAtoms,
+) -> (SeqArena, SeqHandle) | PatchError {
+  total = seq_len(arena, seq);
+  if edits.len == 0 {
+    (arena, seq)
+  } else {
+    match validate_pvec_patch_edits(edits, total) {
+      #patchErr(e) -> {
+        _a = seq_release_node(arena, seq.root);
+        #patchErr(e)
+      },
+      _ -> match group_keyed_edits(edits) {
+        #patchErr(e) -> {
+          _a = seq_release_node(arena, seq.root);
+          #patchErr(e)
+        },
+        groups -> pvec_patch_groups(arena, seq.root, groups, atoms),
+      },
+    }
+  }
+}
+
+/// Splice operation targeting either the gap before `pos` (`0..=len`) or element at `pos`.
+struct SpliceEdit { pos: int, rank: int, is_gap_insert: bool, op: EditOp }
+
+/// Grouped splice plan at a single original position `pos`.
+struct SplicePosPlan { pos: int, gap_values: [int], entry_edits: [RankedEdit] }
+
+local dummy_splice_edit(pos: int) -> SpliceEdit = SpliceEdit(
+  pos:,
+  rank: 0,
+  is_gap_insert: false,
+  op: #discard,
+);
+
+local splice_edit_le(a: SpliceEdit, b: SpliceEdit) -> bool = a.pos < b.pos
+  || (a.pos == b.pos && (if a.is_gap_insert && !b.is_gap_insert then true else if !a.is_gap_insert && b.is_gap_insert then false else a.rank <= b.rank));
+
+/// Sorts [edits] by `(pos, is_gap_insert, rank)` in `O(m log m)` bottom-up merge sort.
+local sort_splice_edits(edits: [SpliceEdit]) -> [SpliceEdit] {
+  n = edits.len;
+  loop {
+    initial .arr = edits;
+    initial width = 1;
+    while width < n;
+    step = loop {
+      initial .out: [SpliceEdit] = [];
+      initial lo = 0;
+      while lo < n;
+      mid = if lo + width < n then lo + width else n;
+      hi = if lo + width * 2 < n then lo + width * 2 else n;
+      merged = loop {
+        initial .dst = out;
+        initial i = lo;
+        initial j = mid;
+        while i < mid || j < hi;
+        if i >= mid {
+          dst' = dst.push(arr[j] else #outOfBounds -> dummy_splice_edit(0));
+          j' = j + 1;
+        } else if j >= hi {
+          dst' = dst.push(arr[i] else #outOfBounds -> dummy_splice_edit(0));
+          i' = i + 1;
+        } else {
+          ei = arr[i] else #outOfBounds -> dummy_splice_edit(0);
+          ej = arr[j] else #outOfBounds -> dummy_splice_edit(0);
+          if splice_edit_le(ei, ej) {
+            dst' = dst.push(ei);
+            i' = i + 1;
+          } else {
+            dst' = dst.push(ej);
+            j' = j + 1;
+          };
+        };
+      };
+      out' = merged.dst;
+      lo' = hi;
+    };
+    arr' = step.out;
+    width' = width * 2;
+  }.arr
+}
+
+/// Groups sorted `SpliceEdit`s by `pos`, rejecting duplicate ranks within gap or entry slots.
+local group_sorted_splice_edits(sorted: [SpliceEdit]) -> [SplicePosPlan] | PatchError {
+  n = sorted.len;
+  grouped = loop {
+    initial .plans: [SplicePosPlan] = [];
+    initial i = 0;
+    initial .dup = -1;
+    while i < n && dup < 0;
+    first = sorted[i] else #outOfBounds -> dummy_splice_edit(0);
+    sub = loop {
+      initial .gaps: [int] = [];
+      initial .ents: [RankedEdit] = [];
+      initial .j = i;
+      initial .prev_gap_r = -1;
+      initial .prev_ent_r = -1;
+      initial .d = -1;
+      while j < n && d < 0 && (sorted[j] else #outOfBounds -> dummy_splice_edit(first.pos + 1)).pos == first.pos;
+      cur = sorted[j] else #outOfBounds -> dummy_splice_edit(0);
+      if cur.is_gap_insert {
+        if cur.rank == prev_gap_r {
+          d' = cur.rank;
+        } else {
+          v = match cur.op { #insert(val:) -> val, #put(val:) -> val, _ -> 0 };
+          gaps' = gaps.push(v);
+          prev_gap_r' = cur.rank;
+          j' = j + 1;
+        };
+      } else if cur.rank == prev_ent_r {
+        d' = cur.rank;
+      } else {
+        ents' = ents.push(RankedEdit(rank: cur.rank, op: cur.op));
+        prev_ent_r' = cur.rank;
+        j' = j + 1;
+      };
+    };
+    if sub.d >= 0 {
+      dup' = sub.d;
+    } else {
+      plans' = plans.push(SplicePosPlan(pos: first.pos, gap_values: sub.gaps, entry_edits: sub.ents));
+      i' = sub.j;
+    };
+  };
+  if grouped.dup >= 0 then #patchErr(#duplicateEditRank(rank: grouped.dup)) else grouped.plans
+}
+
+/// Validates splice bounds and produces sorted, grouped `SplicePosPlan` records.
+local plan_splice_positions(edits: [SpliceEdit], len: int) -> [SplicePosPlan] | PatchError {
+  if edits.len == 0 {
+    []
+  } else {
+    chk = loop {
+      initial i = 0;
+      initial .bad_pos = -1;
+      while i < edits.len && bad_pos < 0;
+      e = edits[i] else #outOfBounds -> dummy_splice_edit(0);
+      max_ok = if e.is_gap_insert then len else len - 1;
+      if e.pos < 0 || e.pos > max_ok {
+        bad_pos' = e.pos;
+      };
+      i' = i + 1;
+    };
+    if chk.bad_pos >= 0 {
+      #patchErr(#rankOutOfBounds(rank: chk.bad_pos, len:))
+    } else {
+      group_sorted_splice_edits(sort_splice_edits(edits))
+    }
+  }
+}
+
+/// Applies entry edits at the head of [tail0] during `splice_pvec`.
+local splice_pvec_apply_entry(
+  a: SeqArena,
+  acc: int,
+  tail0: int,
+  p: SplicePosPlan,
+  atoms: PatchAtoms,
+) -> (SeqArena, int, int, SplicePosSummary) | PatchError = match seq_split_at_rank_owned(a, tail0, 1) {
+  #seqErr(se) -> {
+    _a = seq_release_node(a, acc);
+    #patchErr(seq_err_inner(se))
+  },
+  (a1, single_n, tail1) -> {
+    cur_v = seq_node_ref(a1, single_n).val;
+    a2 = seq_release_node(a1, single_n);
+    match fold_ranked_edits(cur_v, p.entry_edits, atoms) {
+      #patchErr(pe) -> {
+        _a = seq_release_node(seq_release_node(a2, acc), tail1);
+        #patchErr(pe)
+      },
+      #absent -> (
+        a2,
+        acc,
+        tail1,
+        SplicePosSummary(pos: p.pos, gap_inserts: p.gap_values.len, entry_deleted: true),
+      ),
+      other -> {
+        out_v = match other { #present(val:) -> val, #unchanged -> cur_v };
+        match seq_join_owned(a2, acc, out_v, seq_none()) {
+          #seqErr(se) -> {
+            _a = seq_release_node(a2, tail1);
+            #patchErr(seq_err_inner(se))
+          },
+          (a3, acc3) -> (
+            a3,
+            acc3,
+            tail1,
+            SplicePosSummary(pos: p.pos, gap_inserts: p.gap_values.len, entry_deleted: false),
+          ),
+        }
+      },
+    }
+  },
+};
+
+/// Executes a single `SplicePosPlan` step for `splice_pvec`.
+local splice_pvec_step(
+  a: SeqArena,
+  acc: int,
+  rem: int,
+  pos_idx: int,
+  p: SplicePosPlan,
+  atoms: PatchAtoms,
+) -> (SeqArena, int, int, int, SplicePosSummary) | PatchError {
+  skip = p.pos - pos_idx;
+  match seq_split_at_rank_owned(a, rem, skip) {
+    #seqErr(se) -> {
+      _a = seq_release_node(a, acc);
+      #patchErr(seq_err_inner(se))
+    },
+    (a1, prefix, tail0) -> match seq_join2_owned(a1, acc, prefix) {
+      #seqErr(se) -> {
+        _a = seq_release_node(a1, tail0);
+        #patchErr(seq_err_inner(se))
+      },
+      (a2, acc1) -> {
+        gap_res = if p.gap_values.len > 0 {
+          match seq_from_array(a2, p.gap_values) {
+            #seqErr(se) -> #seqErr(se),
+            (a3, gh) -> seq_join2_owned(a3, acc1, gh.root),
+          }
+        } else {
+          (a2, acc1)
+        };
+        match gap_res {
+          #seqErr(se) -> {
+            _a = seq_release_node(a2, tail0);
+            #patchErr(seq_err_inner(se))
+          },
+          (a4, acc2) -> if p.entry_edits.len == 0 {
+            (
+              a4,
+              acc2,
+              tail0,
+              p.pos,
+              SplicePosSummary(pos: p.pos, gap_inserts: p.gap_values.len, entry_deleted: false),
+            )
+          } else {
+            match splice_pvec_apply_entry(a4, acc2, tail0, p, atoms) {
+              #patchErr(pe) -> #patchErr(pe),
+              (a5, acc5, tail5, sm) -> (a5, acc5, tail5, p.pos + 1, sm),
+            }
+          },
+        }
+      },
+    },
+  }
+}
+
+/// Applies structural splice edits (gap insertions + entry updates/deletions) to [seq]
+/// in `O(k + q log(n/q + 1))` time, returning `(arena, new_seq, shift_table)`.
+splice_pvec(
+  arena: SeqArena,
+  seq: SeqHandle,
+  edits: [SpliceEdit],
+  atoms: PatchAtoms,
+) -> (SeqArena, SeqHandle, [SpliceShiftEntry]) | PatchError {
+  total = seq_len(arena, seq);
+  if edits.len == 0 {
+    (arena, seq, [])
+  } else {
+    match plan_splice_positions(edits, total) {
+      #patchErr(e) -> {
+        _a = seq_release_node(arena, seq.root);
+        #patchErr(e)
+      },
+      plans -> {
+        st = loop {
+          initial .a = arena;
+          initial .rem = seq.root;
+          initial .pos_idx = 0;
+          initial .acc = seq_none();
+          initial .summaries: [SplicePosSummary] = [];
+          initial idx = 0;
+          initial .failed = false;
+          initial .err: PatchErr = #atom(code: 0);
+          while idx < plans.len && !failed;
+          p = plans[idx] else #outOfBounds -> SplicePosPlan(pos: 0, gap_values: [], entry_edits: []);
+          match splice_pvec_step(a, acc, rem, pos_idx, p, atoms) {
+            #patchErr(pe) -> {
+              failed' = true;
+              err' = pe;
+              idx' = idx + 1;
+            },
+            (a1, acc1, rem1, next_pos, sm) -> {
+              a' = a1;
+              acc' = acc1;
+              rem' = rem1;
+              pos_idx' = next_pos;
+              summaries' = summaries.push(sm);
+              idx' = idx + 1;
+            },
+          };
+        };
+        if st.failed {
+          #patchErr(st.err)
+        } else {
+          match seq_join2_owned(st.a, st.acc, st.rem) {
+            #seqErr(se) -> #patchErr(seq_err_inner(se)),
+            (a_fin, root_fin) -> (
+              a_fin,
+              SeqHandle(root: root_fin, order: #unordered),
+              compute_splice_shifts(st.summaries),
+            ),
+          }
+        }
+      },
+    }
+  }
+}

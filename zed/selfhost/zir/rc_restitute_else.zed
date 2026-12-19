@@ -32,7 +32,13 @@ import zir.rc_restitute_plan.core.{
 };
 import zir.rc_restitute_plan.ctx.{RegionRestituteCtx, ctx_owns};
 import zir.rc_restitute_plan.last_use.{is_live_after_in};
-import zir.rc_restitute_else.site.{ElseSite, arms_use, check_else_handlers_sound, unhandled_drops};
+import zir.rc_restitute_else.site.{
+  DefaultRestitute,
+  ElseSite,
+  arms_use,
+  check_else_handlers_sound,
+  unhandled_drops,
+};
 import intern.interner.{SymId, sym_id};
 import zir.arr.{concat_ints, get_int, sort_dedup_ints};
 import zir.ir_ids.{NodeId, RegionId, ValueId};
@@ -123,12 +129,19 @@ local plan_else_outer_restitutions(c: RegionRestituteCtx, acc: RestituteAcc, sit
         v,
       ) {
         #none -> a,
-        #some((call_slot, tags)) -> if check_else_handlers_sound(
+        #some((call_slot, tags)) -> match check_else_handlers_sound(
+          c.m,
           c.liveness,
+          c.outcomes,
           site,
           tags,
           #outer(v),
-        ) then a with { plan = commit_else_restitute_outer(a.plan, site, call_slot, v, tags) } else a,
+        ) {
+          #none -> a,
+          #some(default_rest) -> a with {
+            plan = commit_else_restitute_outer(a.plan, site, call_slot, v, default_rest, tags),
+          },
+        },
       };
     };
     a'
@@ -187,12 +200,26 @@ local plan_else_fwd_restitutions(
       v_body,
     ) {
       #none -> a,
-      #some((call_slot, tags)) -> if check_else_handlers_sound(
+      #some((call_slot, tags)) -> match check_else_handlers_sound(
+        c.m,
         c.liveness,
+        c.outcomes,
         site,
         tags,
         #fwd(k),
-      ) then commit_else_restitute_fwd(c.m, a, site, call_slot, k, v, tags) else a,
+      ) {
+        #none -> a,
+        #some(default_rest) -> commit_else_restitute_fwd(
+          c.m,
+          a,
+          site,
+          call_slot,
+          k,
+          v,
+          default_rest,
+          tags,
+        ),
+      },
     };
   };
   a'
@@ -323,6 +350,32 @@ local body_nodes_interfere(
   },
 };
 
+/// Records either a `Restitute` entry or a dead-value marker for `default_arm` (Rust `record_default_arm`).
+///
+/// ## Params
+/// - [plan]: Plan to update.
+/// - [def_rid]: Default arm region.
+/// - [value]: Restituted or dead value.
+/// - [source_node]: Body call node.
+/// - [default_rest]: Default-arm restitution decision.
+///
+/// ## Returns
+/// The updated plan.
+local record_default_arm(
+  plan: RestitutionPlan,
+  def_rid: RegionId,
+  value: ValueId,
+  source_node: NodeId,
+  default_rest: DefaultRestitute,
+) -> RestitutionPlan = match default_rest {
+  #restitute(tag) -> restitution_plan_push_restituted(
+    plan,
+    def_rid,
+    RestituteEntry(value:, source_node:, tag:),
+  ),
+  #dead -> restitution_plan_insert_dead(plan, def_rid, value),
+};
+
 /// Commits pattern A (Rust `commit_else_restitute_outer`).
 ///
 /// ## Params
@@ -330,6 +383,7 @@ local body_nodes_interfere(
 /// - [site]: The `ElseHandle` being planned.
 /// - [call_slot]: Restituting call slot.
 /// - [v]: Outer value moved into the body.
+/// - [default_rest]: Default-arm restitution decision.
 /// - [tags]: Restituting tags.
 ///
 /// ## Returns
@@ -339,6 +393,7 @@ local commit_else_restitute_outer(
   site: ElseSite,
   call_slot: int,
   v: ValueId,
+  default_rest: DefaultRestitute,
   tags: [SymId],
 ) -> RestitutionPlan {
   p1 = restitution_plan_push_owned_outer(
@@ -358,7 +413,10 @@ local commit_else_restitute_outer(
     ) else restitution_plan_insert_dead(p, arm.handler, v);
     p'
   };
-  p3 = match site.default_arm { #none -> p2, #some(def_rid) -> restitution_plan_insert_dead(p2, def_rid, v) };
+  p3 = match site.default_arm {
+    #none -> p2,
+    #some(def_rid) -> record_default_arm(p2, def_rid, v, site.call_nid, default_rest),
+  };
   register_restituted_call(p3, site.call_nid, call_slot, tags, unhandled_drops(site, tags, v))
 }
 
@@ -372,6 +430,7 @@ local commit_else_restitute_outer(
 /// - [call_slot]: Restituting call slot.
 /// - [k]: Forwarded input index.
 /// - [v_parent]: Forwarded value in the enclosing region.
+/// - [default_rest]: Default-arm restitution decision.
 /// - [tags]: Restituting tags.
 ///
 /// ## Returns
@@ -383,6 +442,7 @@ local commit_else_restitute_fwd(
   call_slot: int,
   k: int,
   v_parent: ValueId,
+  default_rest: DefaultRestitute,
   tags: [SymId],
 ) -> RestituteAcc {
   b1 = borrow_set_node_input(acc.borrows, site.eh_nid, k, #owned);
@@ -406,7 +466,7 @@ local commit_else_restitute_fwd(
     #none -> p1,
     #some(def_rid) -> match handler_param(m, def_rid, k + 1) {
       #none -> p1,
-      #some(dp) -> restitution_plan_insert_dead(p1, def_rid, dp),
+      #some(dp) -> record_default_arm(p1, def_rid, dp, site.call_nid, default_rest),
     },
   };
   p3 = register_restituted_call(p2, site.call_nid, call_slot, tags, unhandled_drops(site, tags, v_parent));

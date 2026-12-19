@@ -1,0 +1,291 @@
+//! Mirrors: crates/zed-rt/src/codec_text.rs
+
+import rt.codec_text_bin.csv.{
+  CsvConfig,
+  CsvHeaderSchema,
+  CsvRow,
+  CsvStreamDecoder,
+  CsvStreamOut,
+  csv_config_rfc4180,
+  csv_config_validate,
+  csv_stream_finish,
+  csv_stream_new,
+  csv_stream_push_chunk,
+  decode_csv,
+};
+import rt.codec_text_bin.csv_encode.{
+  decode_csv_with_headers,
+  encode_csv,
+  encode_csv_row,
+  encode_csv_with_header,
+};
+import rt.codec_text_bin.escape.{
+  EscChunkOut,
+  EscapedStreamDecoder,
+  decode_escaped,
+  encode_escaped,
+  escaped_decoder_finish,
+  escaped_decoder_new,
+  escaped_decoder_push_chunk,
+  needs_escape,
+};
+import rt.codec_text_bin.lines.{
+  OwnedLine,
+  TextSlice,
+  decode_lines_slice,
+  decode_raw_lines_slice,
+  decode_text_delimited_slice,
+  encode_lines,
+  encode_raw_lines,
+  encode_text_delimited,
+};
+import rt.codec_text_bin.lines_stream.{
+  DelimStreamOut,
+  LinesStreamOut,
+  RawLinesStreamOut,
+  delim_stream_finish,
+  delim_stream_new,
+  delim_stream_push_chunk,
+  lines_stream_finish,
+  lines_stream_new,
+  lines_stream_push_chunk,
+  raw_lines_stream_finish,
+  raw_lines_stream_new,
+  raw_lines_stream_push_chunk,
+};
+import rt.codec_text_bin.swar.{
+  swar_ascii_span_excluding2,
+  swar_ascii_span_excluding3,
+  swar_ascii_span_excluding4,
+  swar_find_byte,
+  swar_find_byte2,
+  swar_find_byte3,
+  swar_find_byte4,
+  swar_printable_ascii_no_bs_span,
+};
+import rt.codec_text_bin.text_core.{
+  TextCodecError,
+  ct_bytes_to_utf8,
+  ct_utf8_to_bytes,
+  text_err_base_offset,
+  text_err_layer,
+};
+import rt.codec_text_bin.tsv.{
+  TsvStreamDecoder,
+  TsvStreamOut,
+  decode_tsv,
+  tsv_config_iana_escaped,
+  tsv_config_iana_strict,
+  tsv_config_quoted_rfc4180,
+  tsv_stream_finish,
+  tsv_stream_new,
+  tsv_stream_push_chunk,
+};
+import rt.codec_text_bin.tsv_encode.{
+  decode_tsv_strict_slice,
+  decode_tsv_with_headers,
+  encode_tsv,
+  encode_tsv_row,
+  encode_tsv_with_header,
+  tsv_strict_fields,
+};
+import rt.codec_text_bin.unicode.{
+  decode_utf16,
+  decode_utf16_units,
+  decode_utf32,
+  decode_utf8,
+  encode_utf16,
+  encode_utf16_units,
+  encode_utf32,
+  encode_utf8,
+  utf8_resync_index,
+};
+import rt.codec_text_bin.unicode_utf16_32_stream.{
+  Utf16StreamOut,
+  Utf32StreamOut,
+  utf16_stream_finish,
+  utf16_stream_new,
+  utf16_stream_pending_bytes,
+  utf16_stream_push_chunk,
+  utf32_stream_finish,
+  utf32_stream_new,
+  utf32_stream_pending_bytes,
+  utf32_stream_push_chunk,
+};
+import rt.codec_text_bin.unicode_utf8_stream.{
+  Utf8StreamOut,
+  utf8_stream_finish,
+  utf8_stream_new,
+  utf8_stream_pending_bytes,
+  utf8_stream_push_chunk,
+};
+
+/// Tests SWAR byte/span scanners across multi-word and tail inputs.
+test_swar_scanners() -> int {
+  bs = ct_utf8_to_bytes("abcdefghijk,lmn\"op\rq\ns\\t");
+  ok1 = if swar_find_byte(bs, 44) == 11 then 1 else 0;
+  ok2 = if swar_find_byte2(bs, 34, 44) == 11 then 1 else 0;
+  ok3 = if swar_find_byte3(bs, 10, 13, 34) == 15 then 1 else 0;
+  ok4 = if swar_find_byte4(bs, 10, 13, 34, 92) == 15 then 1 else 0;
+  ok5 = if swar_ascii_span_excluding2(bs, 0, 13, 10) == 18 then 1 else 0;
+  ok6 = if swar_ascii_span_excluding3(bs, 0, 34, 13, 10) == 15 then 1 else 0;
+  ok7 = if swar_ascii_span_excluding4(bs, 0, 44, 34, 13, 10) == 11 then 1 else 0;
+  ok8 = if swar_printable_ascii_no_bs_span(bs, 0) == 18 then 1 else 0;
+  ok1 + ok2 + ok3 + ok4 + ok5 + ok6 + ok7 + ok8
+}
+
+/// Tests canonical escape encoding, streaming decoding, and failure `#atom` cases.
+test_escape_codec() -> int {
+  ok_need = if needs_escape(92) && needs_escape(10) && !needs_escape(65) && needs_escape(8232) then 1 else 0;
+  enc = encode_escaped("hi\n\\there\t\r");
+  ok_enc = if enc == "hi\\n\\\\there\\t\\r" then 1 else 0;
+  ok_dec = match decode_escaped(enc, 0, -1) {
+    (s is Utf8String) -> if s == "hi\n\\there\t\r" then 1 else 0,
+    (_e is TextCodecError) -> 0,
+  };
+  ok_stream = match escaped_decoder_push_chunk(escaped_decoder_new(10), "a\\", -1, []) {
+    (c1 is EscChunkOut) -> match escaped_decoder_push_chunk(c1.dec, "u{0007}z", -1, c1.out) {
+      (c2 is EscChunkOut) -> match escaped_decoder_finish(c2.dec) {
+        (_d is EscapedStreamDecoder) -> if c2.out.len == 3 then 1 else 0,
+        (_e is TextCodecError) -> 0,
+      },
+      (_e is TextCodecError) -> 0,
+    },
+    (_e is TextCodecError) -> 0,
+  };
+  ok_bad_short = match decode_escaped("\\u{000a}", 5, -1) {
+    #invalidEscape(e) -> if e.pos.byte_offset == 5 then 1 else 0,
+    _ -> 0,
+  };
+  ok_bad_trunc = match decode_escaped("abc\\", 0, -1) {
+    #invalidEscape(e) -> if e.pos.byte_offset == 3 then 1 else 0,
+    _ -> 0,
+  };
+  ok_need + ok_enc + ok_dec + ok_stream + ok_bad_short + ok_bad_trunc
+}
+
+/// Tests `lines`, `rawLines`, `textDelimited` slice & streaming codecs plus error cases.
+test_lines_and_stream() -> int {
+  ls = decode_lines_slice("a\nb\r\nc\rd", 0);
+  ok1 = if ls.len == 4 then 1 else 0;
+  rls = decode_raw_lines_slice("a\r\nb\n", 0);
+  ok2 = if rls.len == 2 then 1 else 0;
+  dls = decode_text_delimited_slice("x|y|z", 124, 0);
+  ok3 = if dls.len == 3 then 1 else 0;
+  ok4 = match encode_lines(["a", "b"], #crlf) {
+    (s is Utf8String) -> if s == "a\r\nb\r\n" then 1 else 0,
+    (_e is TextCodecError) -> 0,
+  };
+  ok5 = match encode_lines(["ok", "bad\nline"], #lf) {
+    #badEncoding(e) -> if e.pos.byte_offset == 6 && e.pos.line == 2 then 1 else 0,
+    _ -> 0,
+  };
+  ok6 = match lines_stream_push_chunk(lines_stream_new(0, 64), "hi\r", -1, []) {
+    (o1 is LinesStreamOut) -> match lines_stream_push_chunk(o1.dec, "\nthere", -1, o1.out) {
+      (o2 is LinesStreamOut) -> match lines_stream_finish(o2.dec, o2.out) {
+        (o3 is LinesStreamOut) -> if o1.emitted == 1 && o3.out.len == 2 then 1 else 0,
+        (_e is TextCodecError) -> 0,
+      },
+      (_e is TextCodecError) -> 0,
+    },
+    (_e is TextCodecError) -> 0,
+  };
+  ok7 = match raw_lines_stream_push_chunk(raw_lines_stream_new(0, 4), "12345", -1, []) {
+    #budgetExceeded(_) -> 1,
+    _ -> 0,
+  };
+  ok8 = match delim_stream_push_chunk(delim_stream_new(59, 0, 64), "a;b", -1, []) {
+    (o1 is DelimStreamOut) -> match delim_stream_finish(o1.dec, o1.out) {
+      (o2 is DelimStreamOut) -> if o2.out.len == 2 then 1 else 0,
+      (_e is TextCodecError) -> 0,
+    },
+    (_e is TextCodecError) -> 0,
+  };
+  ok1 + ok2 + ok3 + ok4 + ok5 + ok6 + ok7 + ok8
+}
+
+/// Tests UTF-8, UTF-16, UTF-32, and `utf16Units` round-trips, streaming, and error atoms.
+test_unicode_codecs() -> int {
+  sample = "Hello, \u{00E9}\u{1F600}!";
+  u8 = encode_utf8(sample);
+  ok1 = match decode_utf8(u8, #strict, 0, -1) {
+    (s is Utf8String) -> if s == sample then 1 else 0,
+    (_e is TextCodecError) -> 0,
+  };
+  u16 = encode_utf16(sample, #little);
+  ok2 = match decode_utf16(u16, #little, #strict, 0, -1) {
+    (s is Utf8String) -> if s == sample then 1 else 0,
+    (_e is TextCodecError) -> 0,
+  };
+  u32 = encode_utf32(sample, #big);
+  ok3 = match decode_utf32(u32, #big, #strict, 0, -1) {
+    (s is Utf8String) -> if s == sample then 1 else 0,
+    (_e is TextCodecError) -> 0,
+  };
+  units = encode_utf16_units(sample);
+  ok4 = match decode_utf16_units(units, #strict, 0, -1) {
+    (s is Utf8String) -> if s == sample then 1 else 0,
+    (_e is TextCodecError) -> 0,
+  };
+  ok5 = match decode_utf8([237, 160, 128], #strict, 4, -1) {
+    #badEncoding(e) -> if e.pos.byte_offset == 4 then 1 else 0,
+    _ -> 0,
+  };
+  ok6 = match decode_utf8([255, 65], #replace, 0, -1) {
+    (s is Utf8String) -> if s == "\u{FFFD}A" then 1 else 0,
+    (_e is TextCodecError) -> 0,
+  };
+  ok7 = if utf8_resync_index([224, 128, 128, 65], 0) == 3 then 1 else 0;
+  ok8 = match utf8_stream_push_chunk(utf8_stream_new(#strict, 0), [240, 159], -1, []) {
+    (o1 is Utf8StreamOut) -> if utf8_stream_pending_bytes(o1.dec) == 2 {
+      match utf8_stream_push_chunk(o1.dec, [152, 128], -1, o1.out) {
+        (o2 is Utf8StreamOut) -> match utf8_stream_finish(o2.dec, -1, o2.out) {
+          (o3 is Utf8StreamOut) -> if ct_bytes_to_utf8(o3.out) == "\u{1F600}" then 1 else 0,
+          (_e is TextCodecError) -> 0,
+        },
+        (_e is TextCodecError) -> 0,
+      }
+    } else { 0 },
+    (_e is TextCodecError) -> 0,
+  };
+  ok1 + ok2 + ok3 + ok4 + ok5 + ok6 + ok7 + ok8
+}
+
+/// Tests RFC-4180 CSV and IANA/Escaped/Quoted TSV round-trips, headers, and error atoms.
+test_csv_and_tsv_codecs() -> int {
+  cfg = csv_config_rfc4180();
+  ok_cfg = match csv_config_validate(cfg with { quote = 44 }) { #invalidConfig(_) -> 1, _ -> 0 };
+  schema = CsvHeaderSchema(expected_names: ["id", "note"]);
+  rows = [["1", "hello, \"world\""], ["2", "line1\nline2"]];
+  ok_csv = match encode_csv_with_header(schema, rows, cfg) {
+    (wire is Utf8String) -> match decode_csv_with_headers(wire, schema, cfg, 0, -1) {
+      (_e is TextCodecError) -> 0,
+      dec -> if dec.len == 2 then 1 else 0,
+    },
+    (_e is TextCodecError) -> 0,
+  };
+  ok_bad_csv = match decode_csv("\"unclosed", cfg, 0, -1) { #malformedCsv(_) -> 1, _ -> 0 };
+  t_esc = tsv_config_iana_escaped();
+  ok_tsv_esc = match encode_tsv([["a\tb", "c\\d\ne"]], t_esc) {
+    (wire is Utf8String) -> match decode_tsv(wire, t_esc, 0, -1) {
+      (_e is TextCodecError) -> 0,
+      dec -> if dec.len == 1 then 1 else 0,
+    },
+    (_e is TextCodecError) -> 0,
+  };
+  t_strict = tsv_config_iana_strict();
+  ok_tsv_forbid = match encode_tsv_row(["bad\tfield"], t_strict) { #badEncoding(_) -> 1, _ -> 0 };
+  bom_slices = decode_tsv_strict_slice("\u{FEFF}a\tb\n1\t2\n", 0);
+  ok_bom = if bom_slices.len == 2 {
+    r0: TextSlice = bom_slices[0] else #outOfBounds -> TextSlice(base_offset: 0, line: 1, text: "");
+    if r0.base_offset == 3 && tsv_strict_fields(r0).len == 2 then 1 else 0
+  } else { 0 };
+  ok_cfg + ok_csv + ok_bad_csv + ok_tsv_esc + ok_tsv_forbid + ok_bom
+}
+
+/// Runs all text codec unit tests; returns `36` when every check passes.
+run_all_text_tests() -> int = test_swar_scanners()
+  + test_escape_codec()
+  + test_lines_and_stream()
+  + test_unicode_codecs()
+  + test_csv_and_tsv_codecs();

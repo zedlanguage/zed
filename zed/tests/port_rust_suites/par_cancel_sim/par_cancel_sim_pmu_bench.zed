@@ -1,0 +1,56 @@
+//! Pure-Zed hardware-PMU `1x -> 8x` scaling benchmark kernels for `par_cancel_sim`:
+//! - `bench_o1_cancel_probe`: `O(1)` (`<= 1.5x`), `ExpectZero` (`0 -> 0 B` heap) cancel-mask & priority
+//!   probe.
+//! - `bench_zero_par_fold_bool`: `O(n)` (`<= 9.0x`), `ExpectZero` (`0 -> 0 B` heap) scalar fold + `ParBool`.
+//! - `bench_alloc_event_loop_wal`: `O(n)` (`<= 9.0x`), `MustAllocate` `BiChannel`/`EventLoop`/WAL pipeline.
+
+/// Compact WAL/event record used by the allocating `O(n)` benchmark kernel.
+struct BenchFrame { seq: int, tx_id: int, payload: int, checksum: int }
+
+/// `O(1)` zero-allocation cancel-mask winner probe (independent of [n]).
+bench_o1_cancel_probe(n: int) -> int {
+  lane = n mod 8;
+  mask = 170;
+  bit = mask / (if lane == 0 then 1 else if lane == 1 then 2 else 4) mod 2;
+  active = bit == 1 &&& n >= 0;
+  if active then lane + 1 else lane + 10
+}
+
+/// `O(n)` zero-allocation deterministic reduction + parallel short-circuit boolean kernel (`0 -> 0 B`).
+bench_zero_par_fold_bool(n: int) -> int {
+  loop i {
+    initial .acc = 0;
+    while i < n;
+    v = (i * 37 + 11) mod 997;
+    keep_v = v mod 3 != 0 &&& v >= 0;
+    acc' = if keep_v then acc + v else acc + 1;
+  }.acc
+}
+
+/// `O(n)` allocating `BiChannel` + WAL checksum framing & recovery loop (`MustAllocate`,
+/// `live_objects == 0`).
+bench_alloc_event_loop_wal(n: int) -> int {
+  frames = loop i {
+    initial .out: [BenchFrame] = [];
+    while i < n;
+    p = (i * 131 + 17) mod 10007;
+    chk = (i * 31 + p * 17 + 195) mod 2147483647;
+    out' = out.push(BenchFrame(seq: i, tx_id: i / 2, payload: p, checksum: chk));
+  }.out;
+  loop i {
+    initial .valid = 0;
+    while i < frames.len;
+    rev = frames.len - 1 - i;
+    f = frames[rev] else #outOfBounds -> BenchFrame(seq: -1, tx_id: 0, payload: 0, checksum: -1);
+    want = (f.seq * 31 + f.payload * 17 + 195) mod 2147483647;
+    valid' = if f.checksum == want then valid + 1 else valid;
+  }.valid
+}
+
+/// Deterministic 4-way differential parity entry point for the PMU benchmark module.
+main() -> int {
+  a = bench_o1_cancel_probe(16);
+  b = bench_zero_par_fold_bool(64);
+  c = bench_alloc_event_loop_wal(32);
+  a + b + c
+}

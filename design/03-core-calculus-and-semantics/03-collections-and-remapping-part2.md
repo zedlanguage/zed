@@ -127,6 +127,53 @@ textLines = utf8Text().then(lines());</code></pre>
 
 ---
 
+## 3.9 Collection Spread Operators (`...`, Atom-Aware `...?`) and Literal `if`/`for` Elements
+
+> **Status:** Normative specification for pure-Zed implementation (`docs/TODO.md` §9.3, immediately after Rust retirement and §9.2 Core Minimization, strictly before §9.6 full re-fuzzing).
+
+**Normative.** Zed collection literals (`[...]`, `{ k -> v }`, `{ k <-> v }`, `{ e }`, and record literals `{ f: v }`) support **spread elements** (`...expr`), **atom-aware spread elements** (`...?expr`), and **collection-literal `if` / `for` elements**, generalizing Dart's collection-literal operators into Zed's set-theoretic atom lattice and Unified Memory Plan (UMP):
+
+### 1. Unconditional Spread (`...expr`)
+
+- **Arrays (`[...]`):** `[0, ...a, ...b, 5]` concatenates elements in exact left-to-right order.
+  - **Zero-copy singleton spread (`[...xs]`):** Because Zed collections are immutable values managed by Perceus, `[...xs]` **SHALL** compile to an $`O(1)`$ reference-count retain (never an $`O(n)`$ shallow copy); when `xs` is uniquely owned (`RC == 1`) and dead after `[...xs]`, UMP elides it to a `0`-instruction move.
+  - **In-place leading spread:** When `a` in `[...a, x, y]` is uniquely owned (`RC == 1`) and dead after the literal, UMP lowers the literal to amortized $`O(1)`$ in-place `ArrayPush` directly onto `a`.
+- **Maps & BiMaps (`{ k -> v }` / `{ k <-> v }`):**
+  `settings = { ...defaults, "theme" -> "light", ...overrides };` merges entries strictly left-to-right (**last-write-wins** on duplicate keys). For bijective maps (`K <-> V`), later colliding keys or values remove prior conflicting pairs cleanly so bijectivity is preserved. When the leading spread operand is `RC == 1` and dead, UMP reuses its backing storage in place.
+- **Sets (`{ e }`):** `merged = { ...{"a", "b"}, ...{"b", "c"} };` computes exact set union (`{"a", "b", "c"}`) under UMP `Law M3`.
+- **Records (`{ f: v }`):** `{ ...base, port: 8080 }` updates/extends record fields (lowering directly to `RecordWith` chains eligible for `theta_unpack_state` SROA).
+- **Zero-allocation fusion:** Spreading a collection pipeline (`[0, ...xs.where(p), 5]`) fuses directly through `carrier_fuse` (`Law M5`) into a single builder loop with `0 B` intermediate materialization.
+
+### 2. Collection-Literal `if` and `for` Elements
+
+Inside `[...]` and `{...}` literals, an `if` element may omit `else` (emitting 0 elements when false), and `if`/`for` elements compose freely with `...` and `...?`:
+
+```zed
+include_extras = true;
+items = [
+  "base",
+  if include_extras then ...["one", "two"],
+  if debug then "trace" else "release",
+  for x in xs where x > 0 then x * 2,
+];
+```
+
+### 3. Atom-Aware Spread (`...?expr` — Generalizing Null-Aware Spread to Atoms)
+
+Zed has no `null`; absence and exceptional outcomes are typed **atoms** in a union (`[T] | #none`, `[T] | #notFound`, `Map(K, V) | #empty`, etc.). `...?expr` generalizes Dart's null-aware spread cleanly and fail-closed over Zed's atom lattice:
+
+- **Typing rule:** `expr` MUST have type `C | A` where `C` is a valid collection type for the enclosing literal and `A` is a union of atoms (non-atom union members are a static type error).
+- **Bare (payload-less) atoms (`#none`, `#notFound`, `#empty`, `#missing`, or any user zero-payload atom):** Any bare atom arm is skipped cleanly (contributing `0` elements, matching `...expr else #a -> []` / `{}`):
+  ```zed
+  groups = { "a" -> [1, 2] };
+  // `groups["b"]` has type `[int] | #notFound`; `...?` skips bare `#notFound` cleanly:
+  combined = [0, ...?groups["a"], ...?groups["b"], 5];  // [0, 1, 2, 5]
+  ```
+- **Payload-bearing error atoms (`#ioErr(IoErr)`, `#permDenied(path:)`, etc.) FAIL CLOSED:** `...?expr` **SHALL NOT** silently discard payload-bearing error atoms (`E_SPREAD_PAYLOAD_ATOM` with repair suggestions: handle explicitly via `...expr else #ioErr(_) -> []` or propagate).
+- **Redundant-`?` lint:** If `expr` statically contains no atom arms (`expr : C`), the checker emits a fixable lint suggesting plain `...expr`.
+
+---
+
 ## Cross-References
 
 - Kernel `reindex`, `discard`, `fold`, and Laws 1–10 / 24–28:

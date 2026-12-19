@@ -1,28 +1,127 @@
-//! Flat-arena strictly iterative `O(n)` Wadler–Lindig 110-column layout engine
-//! (`design/02-03 §6`).
-//!
-//! Zero recursive `Box<Doc>` trees: all documents live in a flat `Vec<DocNode>`
-//! with `Copy` [`DocId`] handles. Because child [`DocId`]s are allocated before
-//! parent [`DocId`]s, flat widths and hard-break flags are computed in a single
-//! bottom-up linear pass, guaranteeing `O(1)` rejection of oversized or
-//! multiline groups and `O(n)` rendering with `O(1)` call stack.
+//! Flat-arena strictly iterative `O(n)` Wadler–Lindig 110-column layout engine (`design/02-03 §6`).
 
 #![forbid(unsafe_code)]
 
+use zed_intern::Interner;
+use zed_span::FileId;
+
+use crate::ast::{AstArena, DeclId};
+
 use super::doc_render::{RenderState, finalize_output};
+use super::{CanonicalFormatError, CanonicalFormatOutput, FormatOptions};
 
-/// Opinionated non-configurable target line width in Unicode scalar columns (`design/02-03 §6`).
+/// Target line width in Unicode scalar columns (`design/02-03 §6`).
 pub const CANON_LINE_WIDTH: usize = 110;
-
-/// Opinionated non-configurable block/continuation indentation width (`design/02-03 §§4, 6`).
+/// Base block/continuation indentation width (`design/02-03 §§4, 6`).
 pub const CANON_INDENT_WIDTH: usize = 2;
+/// Target 4-space canonical block/continuation indentation width (`docs/TODO.md §1.2`).
+pub const CANON_INDENT_WIDTH_4: usize = 4;
+
+/// Configurable block and continuation indentation width (`docs/TODO.md §1.2`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum IndentWidth {
+    /// Current repo-wide 2-space indentation (`CANON_INDENT_WIDTH`).
+    #[default]
+    Two = 2,
+    /// Target 4-space canonical indentation (`CANON_INDENT_WIDTH_4`).
+    Four = 4,
+}
+
+impl IndentWidth {
+    /// Spaces per indentation level (`2` or `4`).
+    #[must_use]
+    pub const fn spaces(self) -> usize {
+        self as usize
+    }
+
+    /// Scales a base-width (`CANON_INDENT_WIDTH`) nest step into `self.spaces()`,
+    /// matching `zed/selfhost/syntax/fmt_indent4.zed::canon4_scale_indent`.
+    #[must_use]
+    pub const fn scale_indent(self, raw_indent: usize) -> usize {
+        raw_indent.saturating_mul(self as usize) / CANON_INDENT_WIDTH
+    }
+
+    /// Converts a numeric space count (`2` or `4`) into an [`IndentWidth`].
+    #[must_use]
+    pub const fn from_spaces(spaces: usize) -> Option<Self> {
+        match spaces {
+            2 => Some(Self::Two),
+            4 => Some(Self::Four),
+            _ => None,
+        }
+    }
+
+    /// Parses `--indent <2|4>` or `--indent=<2|4>` CLI flags, defaulting to [`Self::Two`].
+    pub fn parse_cli_args(args: &[&str]) -> Result<Self, &'static str> {
+        let (mut out, mut it) = (Self::Two, args.iter().copied());
+        while let Some(arg) = it.next() {
+            let val = match arg.strip_prefix("--indent=") {
+                Some(v) => v,
+                None if arg == "--indent" => it.next().ok_or("missing value after --indent")?,
+                None => continue,
+            };
+            out = match val {
+                "2" => Self::Two,
+                "4" => Self::Four,
+                _ => return Err("unsupported --indent width (expected 2 or 4)"),
+            };
+        }
+        Ok(out)
+    }
+}
+
+const INDENT_FOUR_WIDTH_TAG: usize = 1usize << (usize::BITS - 1);
+
+impl IndentWidth {
+    /// Encodes `self` into a `FormatOptions::line_width` value for stateless forwarding
+    /// through [`DocArena::render`].
+    #[must_use]
+    pub const fn encode_render_width(self, line_width: usize) -> usize {
+        let base = line_width & !INDENT_FOUR_WIDTH_TAG;
+        match self {
+            Self::Two => base,
+            Self::Four => base | INDENT_FOUR_WIDTH_TAG,
+        }
+    }
+}
+
+/// Canonically formats `source` under `indent` at 110 columns (`#dotAssign`).
+pub fn format_source_canonical_with_indent(
+    file: FileId,
+    src: &str,
+    indent: IndentWidth,
+) -> Result<CanonicalFormatOutput, CanonicalFormatError> {
+    format_source_canonical_with_options_and_indent(file, src, FormatOptions::dot_assign(), indent)
+}
+
+/// Canonically formats `source` under explicit [`FormatOptions`] and [`IndentWidth`].
+pub fn format_source_canonical_with_options_and_indent(
+    file: FileId,
+    src: &str,
+    mut opts: FormatOptions,
+    indent: IndentWidth,
+) -> Result<CanonicalFormatOutput, CanonicalFormatError> {
+    opts.line_width = indent.encode_render_width(opts.line_width);
+    super::format_source_canonical_with_options(file, src, opts)
+}
+
+/// Formats a parsed module canonically under `indent` at 110 columns.
+#[must_use]
+pub fn format_module_canonical_with_indent(
+    arena: &AstArena,
+    interner: &Interner,
+    decls: &[DeclId],
+    indent: IndentWidth,
+) -> String {
+    let mut opts = FormatOptions::for_mode(arena.syntax_mode());
+    opts.line_width = indent.encode_render_width(opts.line_width);
+    let empty_trivia = super::trivia::SourceTrivia::default();
+    super::canon::build_and_render_with_options(arena, interner, decls, &empty_trivia, opts).0
+}
 
 pub(super) const BROKEN: u32 = u32::MAX;
-const PRINTABLE_ASCII: &str = concat!(
-    " !\"#$%&'()*+,-./0123456789:;<=>?@",
-    "ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`",
-    "abcdefghijklmnopqrstuvwxyz{|}~",
-);
+const EMPTY_ID: DocId = DocId(0);
+const PRINTABLE_ASCII: &str = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~";
 
 /// Compact `Copy` handle into [`DocArena`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -32,32 +131,16 @@ pub struct DocId(pub(crate) u32);
 enum DocNode {
     Empty,
     StaticText(&'static str),
-    BufText {
-        start: u32,
-        len: u32,
-    },
+    BufText(u32, u32),
     Line,
     SoftLine,
     HardLine,
     BlankLine,
-    IfBreak {
-        broken: DocId,
-        flat: DocId,
-    },
-    Nest {
-        indent: u16,
-        doc: DocId,
-    },
+    IfBreak(DocId, DocId),
+    Nest(u16, DocId),
     Group(DocId),
-    Concat {
-        start: u32,
-        len: u32,
-    },
-    CommentReflow {
-        prefix: &'static str,
-        start: u32,
-        len: u32,
-    },
+    Concat(u32, u32),
+    CommentReflow(&'static str, u32, u32),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -73,12 +156,6 @@ pub struct DocArena {
     flat_lens: Vec<u32>,
     children: Vec<DocId>,
     text_buf: String,
-    empty_id: DocId,
-    line_id: DocId,
-    soft_line_id: DocId,
-    hard_line_id: DocId,
-    blank_line_id: DocId,
-    trailing_comma_id: DocId,
 }
 
 impl Default for DocArena {
@@ -98,32 +175,30 @@ impl DocArena {
     #[must_use]
     pub(crate) fn with_capacity(node_cap: usize, text_cap: usize) -> Self {
         let cap = node_cap.max(16);
-        let mut arena = Self {
-            nodes: Vec::with_capacity(cap),
-            flat_lens: Vec::with_capacity(cap),
+        let mut nodes = Vec::with_capacity(cap);
+        nodes.extend_from_slice(&[
+            DocNode::Empty,
+            DocNode::Line,
+            DocNode::SoftLine,
+            DocNode::HardLine,
+            DocNode::BlankLine,
+            DocNode::StaticText(","),
+            DocNode::IfBreak(DocId(5), EMPTY_ID),
+        ]);
+        let mut flat_lens = Vec::with_capacity(cap);
+        flat_lens.extend_from_slice(&[0, 1, 0, BROKEN, BROKEN, 1, 0]);
+        Self {
+            nodes,
+            flat_lens,
             children: Vec::with_capacity(cap),
             text_buf: String::with_capacity(text_cap.max(64)),
-            empty_id: DocId(0),
-            line_id: DocId(1),
-            soft_line_id: DocId(2),
-            hard_line_id: DocId(3),
-            blank_line_id: DocId(4),
-            trailing_comma_id: DocId(0),
-        };
-        arena.empty_id = arena.push_node(DocNode::Empty, 0);
-        arena.line_id = arena.push_node(DocNode::Line, 1);
-        arena.soft_line_id = arena.push_node(DocNode::SoftLine, 0);
-        arena.hard_line_id = arena.push_node(DocNode::HardLine, BROKEN);
-        arena.blank_line_id = arena.push_node(DocNode::BlankLine, BROKEN);
-        let comma = arena.push_node(DocNode::StaticText(","), 1);
-        arena.trailing_comma_id = arena.if_break(comma, arena.empty_id);
-        arena
+        }
     }
 
     /// Cached `if_break(",", "")` trailing-comma singleton.
     #[must_use]
     pub(crate) const fn trailing_comma(&self) -> DocId {
-        self.trailing_comma_id
+        DocId(6)
     }
 
     /// Allocates a single character leaf without touching `text_buf` for printable ASCII.
@@ -143,6 +218,26 @@ impl DocArena {
         id
     }
 
+    fn push_text_slice(&mut self, s: &str) -> (u32, u32) {
+        let start = u32::try_from(self.text_buf.len()).unwrap_or(u32::MAX);
+        self.text_buf.push_str(s);
+        (start, u32::try_from(s.len()).unwrap_or(u32::MAX))
+    }
+
+    fn slice_text(&self, start: u32, len: u32) -> &str {
+        let s = start as usize;
+        self.text_buf
+            .get(s..s.saturating_add(len as usize))
+            .unwrap_or("")
+    }
+
+    fn child_slice(&self, start: u32, len: u32) -> &[DocId] {
+        let s = start as usize;
+        self.children
+            .get(s..s.saturating_add(len as usize))
+            .unwrap_or(&[])
+    }
+
     #[inline]
     fn flat_len(&self, id: DocId) -> u32 {
         self.flat_lens.get(id.0 as usize).copied().unwrap_or(0)
@@ -151,103 +246,90 @@ impl DocArena {
     /// Empty document (0 width).
     #[must_use]
     pub const fn empty(&self) -> DocId {
-        self.empty_id
+        EMPTY_ID
     }
 
     /// Space `" "` when flat, newline + indent when broken.
     #[must_use]
     pub const fn line(&self) -> DocId {
-        self.line_id
+        DocId(1)
     }
 
     /// Empty `""` when flat, newline + indent when broken.
     #[must_use]
     pub const fn soft_line(&self) -> DocId {
-        self.soft_line_id
+        DocId(2)
     }
 
     /// Unconditional newline + indent (forces enclosing [`Self::group`]s to break).
     #[must_use]
     pub const fn hard_line(&self) -> DocId {
-        self.hard_line_id
+        DocId(3)
     }
 
     /// Ensures a single blank line (two newlines, never emitting `>= 2` blank lines).
     #[must_use]
     pub const fn blank_line(&self) -> DocId {
-        self.blank_line_id
+        DocId(4)
     }
 
     /// Allocates a static string leaf.
     pub fn static_text(&mut self, s: &'static str) -> DocId {
         if s.is_empty() {
-            return self.empty_id;
+            return EMPTY_ID;
         }
-        let width = text_flat_width(s);
-        self.push_node(DocNode::StaticText(s), width)
+        self.push_node(DocNode::StaticText(s), text_flat_width(s))
     }
 
     /// Allocates a dynamic string leaf stored in the arena text buffer.
     pub fn text(&mut self, s: &str) -> DocId {
         if s.is_empty() {
-            return self.empty_id;
+            return EMPTY_ID;
         }
-        let start = u32::try_from(self.text_buf.len()).unwrap_or(u32::MAX);
-        self.text_buf.push_str(s);
-        let len = u32::try_from(s.len()).unwrap_or(u32::MAX);
-        let width = text_flat_width(s);
-        self.push_node(DocNode::BufText { start, len }, width)
+        let (start, len) = self.push_text_slice(s);
+        self.push_node(DocNode::BufText(start, len), text_flat_width(s))
     }
 
-    /// Allocates an indentation-aware reflowable line-comment block sharing
-    /// `prefix` (`"//"`, `"///"`, or `"//!"`) whose stripped comment bodies are
-    /// joined by `'\n'` in `raw_bodies`.
+    /// Allocates an indentation-aware reflowable line-comment block sharing `prefix`.
     pub fn comment_reflow(&mut self, prefix: &'static str, raw_bodies: &str) -> DocId {
-        let start = u32::try_from(self.text_buf.len()).unwrap_or(u32::MAX);
-        self.text_buf.push_str(raw_bodies);
-        let len = u32::try_from(raw_bodies.len()).unwrap_or(u32::MAX);
-        self.push_node(DocNode::CommentReflow { prefix, start, len }, BROKEN)
+        let (start, len) = self.push_text_slice(raw_bodies);
+        self.push_node(DocNode::CommentReflow(prefix, start, len), BROKEN)
     }
 
     /// Emits `broken` in break mode and `flat` in flat mode (e.g. trailing commas).
     pub fn if_break(&mut self, broken: DocId, flat: DocId) -> DocId {
         let width = self.flat_len(flat);
-        self.push_node(DocNode::IfBreak { broken, flat }, width)
+        self.push_node(DocNode::IfBreak(broken, flat), width)
     }
 
     /// Increases indentation by `indent` spaces for line breaks inside `doc`.
     pub fn nest(&mut self, indent: usize, doc: DocId) -> DocId {
-        if doc == self.empty_id || indent == 0 {
+        if doc == EMPTY_ID || indent == 0 {
             return doc;
         }
         let width = self.flat_len(doc);
-        let ind_u16 = u16::try_from(indent).unwrap_or(u16::MAX);
         self.push_node(
-            DocNode::Nest {
-                indent: ind_u16,
-                doc,
-            },
+            DocNode::Nest(u16::try_from(indent).unwrap_or(u16::MAX), doc),
             width,
         )
     }
 
-    /// Wraps `doc` in a Wadler–Lindig group that flattens iff it fits within width
-    /// and contains no hard line breaks.
+    /// Wraps `doc` in a Wadler–Lindig group that flattens iff it fits within width.
     pub fn group(&mut self, doc: DocId) -> DocId {
-        if doc == self.empty_id {
-            return self.empty_id;
+        if doc == EMPTY_ID {
+            EMPTY_ID
+        } else {
+            let width = self.flat_len(doc);
+            self.push_node(DocNode::Group(doc), width)
         }
-        let width = self.flat_len(doc);
-        self.push_node(DocNode::Group(doc), width)
     }
 
     /// Concatenates non-empty child documents in order.
     pub fn concat(&mut self, items: &[DocId]) -> DocId {
         let start = u32::try_from(self.children.len()).unwrap_or(u32::MAX);
-        let mut total: u32 = 0;
-        let mut count: u32 = 0;
+        let (mut total, mut count) = (0u32, 0u32);
         for &child in items {
-            if child == self.empty_id {
+            if child == EMPTY_ID {
                 continue;
             }
             self.children.push(child);
@@ -259,103 +341,81 @@ impl DocArena {
                 total.saturating_add(cw).min(BROKEN - 1)
             };
         }
-        if count == 0 {
-            return self.empty_id;
-        }
-        if count == 1 {
-            let single = self.children.pop().unwrap_or(self.empty_id);
-            return single;
-        }
-        self.push_node(DocNode::Concat { start, len: count }, total)
-    }
-
-    fn resolve_text(&self, node: DocNode) -> &str {
-        match node {
-            DocNode::StaticText(s) => s,
-            DocNode::BufText { start, len } => {
-                let s = start as usize;
-                let e = s.saturating_add(len as usize);
-                self.text_buf.get(s..e).unwrap_or("")
-            }
-            _ => "",
+        match count {
+            0 => EMPTY_ID,
+            1 => self.children.pop().unwrap_or(EMPTY_ID),
+            _ => self.push_node(DocNode::Concat(start, count), total),
         }
     }
 
     /// Renders `root` using strictly iterative Wadler–Lindig layout at `max_width` columns.
     #[must_use]
     pub fn render(&self, root: DocId, max_width: usize) -> String {
-        let mut st = RenderState::new(self.text_buf.len().saturating_add(64), root, max_width);
+        let (width, indent) = if (max_width & INDENT_FOUR_WIDTH_TAG) != 0 {
+            (max_width & !INDENT_FOUR_WIDTH_TAG, IndentWidth::Four)
+        } else {
+            (max_width, IndentWidth::Two)
+        };
+        self.render_with_indent(root, width, indent)
+    }
 
-        while let Some((ind, mode, id)) = st.stack.pop() {
-            let Some(&node) = self.nodes.get(id.0 as usize) else {
-                continue;
-            };
-            self.step_render(ind, mode, id, node, &mut st);
+    /// Renders `root` at `max_width` columns, scaling [`Self::nest`] steps to `indent`.
+    #[must_use]
+    pub fn render_with_indent(&self, root: DocId, max_width: usize, indent: IndentWidth) -> String {
+        let mut st = RenderState::new(self.text_buf.len().saturating_add(64), root, max_width);
+        while let Some(item) = st.stack.pop() {
+            self.step_render(item, indent, &mut st);
         }
         finalize_output(&mut st.out);
         st.out
     }
 
-    fn step_render(&self, ind: usize, mode: Mode, id: DocId, node: DocNode, st: &mut RenderState) {
+    fn step_render(
+        &self,
+        (ind, mode, id): (usize, Mode, DocId),
+        iw: IndentWidth,
+        st: &mut RenderState,
+    ) {
+        let Some(&node) = self.nodes.get(id.0 as usize) else {
+            return;
+        };
         match node {
             DocNode::Empty => {}
-            DocNode::StaticText(_) | DocNode::BufText { .. } => {
-                st.emit_text_with_width(self.resolve_text(node), self.flat_len(id));
+            DocNode::StaticText(s) => st.emit_text_with_width(s, self.flat_len(id)),
+            DocNode::BufText(a, l) => {
+                st.emit_text_with_width(self.slice_text(a, l), self.flat_len(id))
             }
-            DocNode::Line => {
-                if mode == Mode::Flat {
-                    st.emit_text_with_width(" ", 1);
-                } else {
-                    st.emit_newline(ind);
-                }
-            }
-            DocNode::SoftLine => {
-                if mode == Mode::Break {
-                    st.emit_newline(ind);
-                }
-            }
-            DocNode::HardLine => st.emit_newline(ind),
+            DocNode::Line if mode == Mode::Flat => st.emit_text_with_width(" ", 1),
+            DocNode::Line | DocNode::HardLine => st.emit_newline(ind),
+            DocNode::SoftLine if mode == Mode::Break => st.emit_newline(ind),
+            DocNode::SoftLine => {}
             DocNode::BlankLine => st.emit_blank_line(ind),
-            DocNode::IfBreak { broken, flat } => {
-                let chosen = if mode == Mode::Flat { flat } else { broken };
-                st.stack.push((ind, mode, chosen));
-            }
-            DocNode::Nest { indent, doc } => {
+            DocNode::IfBreak(broken, flat) => {
                 st.stack
-                    .push((ind.saturating_add(usize::from(indent)), mode, doc));
+                    .push((ind, mode, if mode == Mode::Flat { flat } else { broken }));
+            }
+            DocNode::Nest(indent, doc) => {
+                let step = iw.scale_indent(usize::from(indent));
+                st.stack.push((ind.saturating_add(step), mode, doc));
             }
             DocNode::Group(inner) => {
-                let chosen = if mode == Mode::Flat {
-                    Mode::Flat
+                let eff_col = if st.col == 0 {
+                    st.pending_indent
                 } else {
-                    let eff_col = if st.col == 0 {
-                        st.pending_indent
-                    } else {
-                        st.col
-                    };
-                    let rem = st.max_width.saturating_sub(eff_col);
-                    if self.fits(rem, inner, &st.stack, &mut st.fits_scratch) {
-                        Mode::Flat
-                    } else {
-                        Mode::Break
-                    }
+                    st.col
                 };
-                st.stack.push((ind, chosen, inner));
+                let rem = st.max_width.saturating_sub(eff_col);
+                let flat = mode == Mode::Flat || self.fits(rem, inner, st);
+                st.stack
+                    .push((ind, if flat { Mode::Flat } else { Mode::Break }, inner));
             }
-            DocNode::Concat { start, len } => {
-                let s = start as usize;
-                let e = s.saturating_add(len as usize);
-                if let Some(slice) = self.children.get(s..e) {
-                    for &child in slice.iter().rev() {
-                        st.stack.push((ind, mode, child));
-                    }
+            DocNode::Concat(start, len) => {
+                for &child in self.child_slice(start, len).iter().rev() {
+                    st.stack.push((ind, mode, child));
                 }
             }
-            DocNode::CommentReflow { prefix, start, len } => {
-                let s = start as usize;
-                let e = s.saturating_add(len as usize);
-                let raw = self.text_buf.get(s..e).unwrap_or("");
-                let bodies: Vec<&str> = raw.split('\n').collect();
+            DocNode::CommentReflow(prefix, start, len) => {
+                let bodies: Vec<&str> = self.slice_text(start, len).split('\n').collect();
                 let lines =
                     super::comment_reflow::reflow_comment_block(prefix, &bodies, ind, st.max_width);
                 for (idx, line) in lines.iter().enumerate() {
@@ -368,31 +428,24 @@ impl DocArena {
         }
     }
 
-    fn fits(
-        &self,
-        mut rem: usize,
-        inner: DocId,
-        rest: &[(usize, Mode, DocId)],
-        scratch: &mut Vec<DocId>,
-    ) -> bool {
+    fn fits(&self, mut rem: usize, inner: DocId, st: &mut RenderState) -> bool {
         let iw = self.flat_len(inner);
         if iw == BROKEN || (iw as usize) > rem {
             return false;
         }
         rem -= iw as usize;
-
+        let (rest, scratch) = (&st.stack, &mut st.fits_scratch);
         scratch.clear();
         let mut rest_idx = rest.len();
         loop {
-            let id = if let Some(item) = scratch.pop() {
-                item
-            } else if rest_idx > 0 {
-                rest_idx -= 1;
-                rest[rest_idx].2
-            } else {
-                return true;
+            let id = match scratch.pop() {
+                Some(item) => item,
+                None if rest_idx > 0 => {
+                    rest_idx -= 1;
+                    rest[rest_idx].2
+                }
+                None => return true,
             };
-
             let Some(&node) = self.nodes.get(id.0 as usize) else {
                 continue;
             };
@@ -401,53 +454,44 @@ impl DocArena {
                 DocNode::Line | DocNode::SoftLine | DocNode::HardLine | DocNode::BlankLine => {
                     return true;
                 }
-                DocNode::StaticText(_) | DocNode::BufText { .. } => {
+                DocNode::StaticText(_) | DocNode::BufText(..) => {
                     let w = self.flat_len(id);
                     if w == BROKEN {
-                        // Multi-line text leaf: check prefix width up to first `\n`.
-                        let first_line = self
-                            .resolve_text(node)
-                            .split('\n')
-                            .next()
-                            .map_or(0, |s| s.chars().count());
-                        return first_line <= rem;
+                        let txt = match node {
+                            DocNode::StaticText(s) => s,
+                            DocNode::BufText(a, l) => self.slice_text(a, l),
+                            _ => "",
+                        };
+                        return txt.split('\n').next().map_or(0, |x| x.chars().count()) <= rem;
                     }
                     if (w as usize) > rem {
                         return false;
                     }
                     rem -= w as usize;
                 }
-                DocNode::IfBreak { broken, .. } => scratch.push(broken),
-                DocNode::Nest { doc, .. } | DocNode::Group(doc) => scratch.push(doc),
-                DocNode::Concat { start, len } => {
-                    let s = start as usize;
-                    let e = s.saturating_add(len as usize);
-                    if let Some(slice) = self.children.get(s..e) {
-                        for &child in slice.iter().rev() {
-                            scratch.push(child);
-                        }
-                    }
+                DocNode::IfBreak(broken, _) => scratch.push(broken),
+                DocNode::Nest(_, doc) | DocNode::Group(doc) => scratch.push(doc),
+                DocNode::Concat(start, len) => {
+                    scratch.extend(self.child_slice(start, len).iter().rev().copied());
                 }
-                DocNode::CommentReflow { .. } => return false,
+                DocNode::CommentReflow(..) => return false,
             }
         }
     }
 }
 
 fn text_flat_width(s: &str) -> u32 {
-    let mut all_ascii = true;
-    for &b in s.as_bytes() {
-        if b == b'\n' {
-            return BROKEN;
-        }
-        if b >= 0x80 {
-            all_ascii = false;
-        }
+    if s.contains('\n') {
+        return BROKEN;
     }
-    let len = if all_ascii {
+    let len = if s.is_ascii() {
         s.len()
     } else {
         s.chars().count()
     };
     u32::try_from(len).unwrap_or(BROKEN - 1)
 }
+
+#[cfg(test)]
+#[path = "indent4_tests.rs"]
+mod indent4_tests;

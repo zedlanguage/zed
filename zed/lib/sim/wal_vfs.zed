@@ -117,11 +117,14 @@ splitmix64_next(state: int) -> PrngStep {
 ///
 /// ## Returns
 /// Unsigned 32-bit CRC32 checksum.
-wal_crc32(data: [int]) -> int {
+local wal_crc32_range(data: [int], start: int, end_idx: int) -> int {
+  lo = if start < 0 then 0 else start;
+  hi = if end_idx > data.len() then data.len() else end_idx;
+  n = if hi > lo then hi - lo else 0;
   lp = loop i {
     initial .crc = WAL_C[#u32Mask];
-    while i < data.len();
-    b = bitAnd(data[i] else #outOfBounds -> 0, WAL_C[#byteMask]);
+    while i < n;
+    b = bitAnd(data[lo + i] else #outOfBounds -> 0, WAL_C[#byteMask]);
     inner = loop bit {
       initial .c = bitXor(crc, b);
       while bit < WAL_C[#bitsPerByte];
@@ -131,6 +134,8 @@ wal_crc32(data: [int]) -> int {
   };
   bitAnd(bitXor(lp.crc, WAL_C[#u32Mask]), WAL_C[#u32Mask])
 }
+
+wal_crc32(data: [int]) -> int = wal_crc32_range(data, 0, data.len());
 
 /// Appends little-endian [count]-byte encoding of [val] to [buf].
 local push_le(buf: [int], val: int, count: int) -> [int] {
@@ -301,10 +306,11 @@ wal_recover(bytes: [int]) -> WalRecovery {
     valid_magic = m0 == WAL_C[#m0] && m1 == WAL_C[#m1] && m2 == WAL_C[#m2] && m3 == WAL_C[#m3];
     klen = read_le(bytes, off + 22, 4);
     plen = read_le(bytes, off + 26, 4);
-    body_end = off + WAL_C[#headerBytes] + klen + plen;
+    hdr_end = off + WAL_C[#headerBytes];
+    body_end = hdr_end + klen + plen;
     frame_end = body_end + WAL_C[#crcBytes];
-    in_bounds = valid_magic && frame_end <= bytes.len();
-    crc_ok = if in_bounds then wal_crc32(wal_slice(bytes, off, body_end))
+    in_bounds = valid_magic && klen >= 0 && plen >= 0 && frame_end <= bytes.len();
+    crc_ok = if in_bounds then wal_crc32_range(bytes, off, body_end)
       == read_le(bytes, body_end, 4) else false;
     stag = bytes[off + 5] else #outOfBounds -> 0;
     ok = crc_ok
@@ -313,7 +319,11 @@ wal_recover(bytes: [int]) -> WalRecovery {
         || stag == WAL_STRENGTH_TAG[#raw]);
     is_commit = bitAnd(bytes[off + 4] else #outOfBounds -> 0, WAL_C[#flagCommit]) != 0;
     tx_id = read_le(bytes, off + 14, 8);
-    key_hash = wal_crc32(wal_slice(bytes, off + WAL_C[#headerBytes], off + WAL_C[#headerBytes] + klen));
+    key_hash = if ok && stag == WAL_STRENGTH_TAG[#idempotent] then wal_crc32_range(
+      bytes,
+      hdr_end,
+      hdr_end + klen,
+    ) else 0;
     prev_tx = tx_pending[tx_id] else #notFound -> 0;
     next_tx = if ok && stag == WAL_STRENGTH_TAG[#transactional] {
       if is_commit then tx_pending.set(tx_id, 0) else tx_pending.set(tx_id, prev_tx + 1)

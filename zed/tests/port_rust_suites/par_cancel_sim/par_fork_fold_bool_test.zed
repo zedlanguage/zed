@@ -1,0 +1,205 @@
+//! Pure-Zed port of deterministic `ParFork`, `ParFold`, parallel scan, and `ParBool` suites.
+//!
+//! - Ports: crates/zed-driver/tests/r7_par_fork_parity.rs
+//! - Ports: crates/zed-driver/tests/r3_wire_par_fold.rs
+//! - Ports: crates/zed-driver/tests/r6_par_bool_parity.rs
+//! - Ports: crates/zed-rt/tests/par_fold_canonical.rs
+//! - Ports: crates/zed-rt/tests/par_fold_scan.rs
+
+/// Branch evaluation outcome for `ParFork` structured execution (`JoinMode::All` / `SpeculativeSelect`).
+type ForkBranch = #ok(int) | #err(int) | #cancelled;
+
+/// Final deterministic outcome of a `ParFork` join (`1-core == N-core`).
+type ForkOutcome = #values([int]) | #selected(int, int) | #failure(int) | #cancelled;
+
+/// Speculative port write transaction buffer for a `SpeculativeSelect` arm.
+struct SpecPortTx { writes: [int], rolled_back: bool }
+
+/// Deterministic pseudo-random signed integer sequence of length [n].
+local det_ints(n: int[0..=4096]) -> [int] = for i in 0..<n { (i * 7919 + 13) mod 2003 - 1001 };
+
+/// Dynamic helper keeping array emptiness unknown so `#empty` and non-empty arms are both reachable.
+local reduce_tagged(xs: [int]) -> int = match xs >< (+) { #empty -> 1, v -> v + 100 };
+
+/// Sequential reference sum for 1-core == N-core cross-checks.
+seq_sum(xs: [int]) -> int = xs.foldl(0, (a, b) -> a + b);
+
+/// Canonical-tree integer sum with `#empty` handling.
+par_sum_tree(xs: [int]) -> int = @canonicalTree xs >< (+) else #empty -> 0 test {
+  [] -> 0,
+  [7] -> 7,
+  [12, 6, 3, 10] -> 31,
+  [-5, 5, -5, 5, 1] -> 1,
+}
+
+/// Parallel conjunction truth table.
+par_and(a: bool, b: bool) -> bool = a &&& b test {
+  (false, false) -> false,
+  (false, true) -> false,
+  (true, false) -> false,
+  (true, true) -> true,
+}
+
+/// Parallel disjunction truth table.
+par_or(a: bool, b: bool) -> bool = a ||| b test {
+  (false, false) -> false,
+  (false, true) -> true,
+  (true, false) -> true,
+  (true, true) -> true,
+}
+
+/// Evaluates `ParFork` with `JoinMode::All`: returns values in ascending index order or lowest-index error.
+eval_fork_all(branches: [ForkBranch], root_cancelled: bool) -> ForkOutcome {
+  if root_cancelled { #cancelled } else {
+    lp = loop i {
+      initial .vals: [int] = [];
+      initial .first_err = -1;
+      initial .saw_cancel = false;
+      while i < branches.len;
+      b = branches[i] else #outOfBounds -> #cancelled;
+      vals' = match b { #ok(v) -> vals.push(v), #err(_e) -> vals, #cancelled -> vals };
+      first_err' = match b {
+        #err(e) -> if first_err < 0 then e else first_err,
+        #ok(_v) -> first_err,
+        #cancelled -> first_err,
+      };
+      saw_cancel' = match b { #cancelled -> true, #ok(_v) -> saw_cancel, #err(_e) -> saw_cancel };
+    };
+    if lp.first_err >= 0 { #failure(lp.first_err) } else if lp.saw_cancel { #cancelled } else {
+      #values(lp.vals)
+    }
+  }
+}
+
+/// Evaluates `ParFork` with `SpeculativeSelect`: commits only the selected arm's staged port writes.
+eval_spec_select(selected_arm: int, arms: [ForkBranch], txs: [SpecPortTx], root_cancelled: bool) -> (
+  ForkOutcome,
+  [int],
+  int,
+) {
+  if root_cancelled { (#cancelled, [], txs.len) } else {
+    chosen = arms[selected_arm] else #outOfBounds -> #cancelled;
+    chosen_tx = txs[selected_arm] else #outOfBounds -> SpecPortTx(writes: [], rolled_back: true);
+    rolled = loop i {
+      initial .cnt = 0;
+      while i < txs.len;
+      cnt' = if i == selected_arm then cnt else cnt + 1;
+    }.cnt;
+    match chosen {
+      #ok(v) -> (#selected(selected_arm, v), chosen_tx.writes, rolled),
+      #err(e) -> (#failure(e), [], txs.len),
+      #cancelled -> (#cancelled, [], txs.len),
+    }
+  }
+}
+
+/// Verifies `@canonicalTree`, `@unordered`, bitwise, boolean, range, set, and map `ParFold` parity.
+test_par_fold_core_policies() -> bool {
+  sizes = [0, 1, 2, 3, 7, 8, 9, 31, 32, 33];
+  bad = sizes.where(
+    n -> {
+      xs = det_ints(n);
+      par_sum_tree(xs) != seq_sum(xs) || (@unordered xs >< (+) else #empty -> 0) != seq_sum(xs)
+    },
+  );
+  bit_and = [12, 6, 3, 10] >< bitAnd;
+  bit_or = [12, 6, 3, 10] >< bitOr;
+  bit_xor = [12, 6, 3, 10] >< bitXor;
+  rng_ok = 1..=64 >< (+) == 2080;
+  set_ok = (Set(2, 3, 5) >< (+) else #empty -> 0) == 10;
+  map_ok = (Map((1, 4), (2, 6)) >< (+) else #empty -> 0) == 10;
+  empty_ok = reduce_tagged([]) == 1 && reduce_tagged([41]) == 141;
+  bad.len == 0 && bit_and == 0 && bit_or == 15 && bit_xor == 3 && rng_ok && set_ok && map_ok && empty_ok
+}
+
+/// Verifies `@compensated` and `@exact` float reductions survive catastrophic cancellation and extremes.
+test_par_fold_float_determinism() -> bool {
+  cancel = [10000000000000000.0, 1.0, -10000000000000000.0, 1.0];
+  comp = @compensated cancel >< (+);
+  extreme = [1.0e308, 1.0e-308, -1.0e308, 1.0e-308];
+  ex = @exact extreme >< (+);
+  fs = for i in 0..<64 { 1.0 / f64(i + 1) };
+  t1 = @canonicalTree fs >< (+) else #empty -> 0.0;
+  t2 = @canonicalTree fs >< (+) else #empty -> 0.0;
+  comp == 2.0 && ex == 2.0e-308 && t1 == t2 && t1 > 4.7 && t1 < 4.8
+}
+
+/// Verifies `#parallel` vs `#sequential` prefix scans across `AddMul`, `MaxAdd`, `MinAdd`, `OrAnd`, and FSM.
+test_par_scan_parity() -> bool {
+  xs = for i in 0..<33 { (i * 37 + 11) mod 25 - 12 };
+  p_add = xs.scan(1, (a, x) -> a + x, #parallel);
+  s_add = xs.scan(1, (a, x) -> a + x, #sequential);
+  p_aff = [1, 2, 3, 4, 5, 6].scan(0, (a, x) -> 2 * a + x, #parallel);
+  s_aff = [1, 2, 3, 4, 5, 6].scan(0, (a, x) -> 2 * a + x, #sequential);
+  p_max = xs.scan(0, (a, x) -> max(a + x, 0), #parallel);
+  s_max = xs.scan(0, (a, x) -> max(a + x, 0), #sequential);
+  p_min = xs.scan(10, (a, x) -> min(a + x, 5), #parallel);
+  s_min = xs.scan(10, (a, x) -> min(a + x, 5), #sequential);
+  bs = for i in 0..<33 { (i * 19 + 3) mod 5 < 2 };
+  p_bool = bs.scan(false, (a, x) -> a && x || x, #parallel);
+  s_bool = bs.scan(false, (a, x) -> a && x || x, #sequential);
+  rs: [rat] = [1r, 2r, 3r, 4r];
+  p_rat = rs.scan(0r, (a, x) -> 2r * a + x, #parallel);
+  s_rat = rs.scan(0r, (a, x) -> 2r * a + x, #sequential);
+  p_add == s_add
+    && p_aff == s_aff
+    && p_aff == [1, 4, 11, 26, 57, 120]
+    && p_max == s_max
+    && p_min == s_min
+    && p_bool == s_bool
+    && p_rat == s_rat
+}
+
+/// Verifies `ParBool` (`&&&` / `|||`) matches sequential truth tables, dead-branch folding, and nesting.
+test_par_bool_equivalence_and_elision() -> bool {
+  eq_and = loop i {
+    initial .ok = true;
+    while i < 4;
+    a = i >= 2;
+    b = i mod 2 == 1;
+    ok' = ok && par_and(a, b) == (a && b) && par_or(a, b) == (a || b);
+  }.ok;
+  heavy = (n: int) -> n * (n + 1) / 2 mod 2 == 1;
+  d1 = false &&& heavy(200);
+  d2 = heavy(200) &&& false;
+  d3 = true ||| heavy(200);
+  d4 = heavy(200) ||| true;
+  nested = heavy(10) &&& heavy(11) ||| heavy(13) &&& true;
+  eq_and && !d1 && !d2 && d3 && d4 && nested
+}
+
+/// Verifies `ParFork` `JoinMode::All` ascending-order collection and lowest-index failure determinism.
+test_par_fork_join_all_determinism() -> bool {
+  ok_res = eval_fork_all([#ok(10), #ok(20), #ok(30), #ok(40)], false);
+  ok_match = match ok_res { #values(vs) -> vs == [10, 20, 30, 40], _ -> false };
+  err_res = eval_fork_all([#ok(1), #err(42), #err(99), #cancelled], false);
+  err_match = match err_res { #failure(e) -> e == 42, _ -> false };
+  cancel_res = eval_fork_all([#ok(1), #ok(2)], true);
+  cancel_match = match cancel_res { #cancelled -> true, _ -> false };
+  ok_match && err_match && cancel_match
+}
+
+/// Verifies `ParFork` `SpeculativeSelect` commits only selected arm writes and rolls back all siblings.
+test_par_fork_speculative_select_commit_rollback() -> bool {
+  arms = [#ok(100), #ok(200), #err(7)];
+  txs = [
+    SpecPortTx(writes: [1, 2], rolled_back: false),
+    SpecPortTx(writes: [3, 4, 5], rolled_back: false),
+    SpecPortTx(writes: [9], rolled_back: false),
+  ];
+  (out_ok, committed, rolled) = eval_spec_select(1, arms, txs, false);
+  sel_ok = match out_ok { #selected(idx, val) -> idx == 1 && val == 200, _ -> false };
+  (out_err, err_writes, err_rolled) = eval_spec_select(2, arms, txs, false);
+  err_ok = match out_err { #failure(code) -> code == 7, _ -> false };
+  sel_ok && committed == [3, 4, 5] && rolled == 2 && err_ok && err_writes == [] && err_rolled == 3
+}
+
+/// Entry point returning the count of passing `ParFork`/`ParFold`/`ParBool` test predicates (`6`).
+main() -> int = [
+  test_par_fold_core_policies(),
+  test_par_fold_float_determinism(),
+  test_par_scan_parity(),
+  test_par_bool_equivalence_and_elision(),
+  test_par_fork_join_all_determinism(),
+  test_par_fork_speculative_select_commit_rollback(),
+].where(b -> b).len;

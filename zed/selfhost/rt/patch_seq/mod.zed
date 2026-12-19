@@ -1,0 +1,134 @@
+//! Self-contained pure-Zed selfhost runtime mirror package for `patch*` & `seq*`
+//! (20 Rust runtime modules under `crates/zed-rt/src/`: `patch.rs`, `patch/heap_fold.rs`,
+//! `patch_fn.rs`, `patch_map.rs`, `patch_pmap.rs`, `patch_seq.rs`,
+//! `patch_seq/order_key.rs`, `patch_seq_apply.rs`, `patch_seq_plan.rs`, `patch_vec.rs`,
+//! `seq.rs`, `seq_bounds.rs`, `seq_chunk.rs`, `seq_iter.rs`, `seq_ops.rs`,
+//! `seq_order.rs`, `seq_range.rs`, `seq_rev.rs`, `seq_slice.rs`, `seq_sort.rs`).
+
+import rt.patch_seq.order_key.{
+  OrderKey,
+  cmp_order_key,
+  initial_order_key,
+  mint_one_between,
+  mint_order_keys_between,
+};
+import rt.patch_seq.patch_core.{
+  EditOp,
+  FoldSlot,
+  KeyedEdit,
+  PatchAtoms,
+  PatchErr,
+  PatchError,
+  PatchValue,
+  RankedEdit,
+  SplicePosSummary,
+  SpliceShiftEntry,
+  compute_splice_shifts,
+  fold_ranked_edits,
+  patch_atoms_canonical,
+  query_splice_shift,
+};
+import rt.patch_seq.patch_fn.{
+  FunctionPatchOverlay,
+  fn_overlay_eval_at,
+  fn_overlay_new,
+  fn_overlay_patch,
+};
+import rt.patch_seq.patch_map.{group_keyed_edits, patch_pmap, pmap_to_entries};
+import rt.patch_seq.patch_map_tree.{PMapArena, PMapHandle, pmap_arena_new, pmap_drop, pmap_empty, pmap_get, pmap_len};
+import rt.patch_seq.patch_origin_apply.{origin_seq_patch, origin_seq_splice};
+import rt.patch_seq.patch_origin_plan.{
+  OriginSpliceOp,
+  plan_origin_patch,
+  plan_origin_splice,
+};
+import rt.patch_seq.patch_origin_seq.{origin_seq_from_entries, origin_seq_get_by_origin, origin_seq_get_by_rank, origin_seq_rank_of_origin, origin_seq_to_entries, origin_seq_verify_wb_invariants};
+import rt.patch_seq.patch_origin_tree.{OriginEntry, OriginSeq, origin_seq_empty, origin_seq_len};
+import rt.patch_seq.patch_vec.{SpliceEdit, patch_pvec, splice_pvec};
+import rt.patch_seq.seq_bounds.{
+  SeqBound,
+  seq_into_slice_by_bounds,
+  seq_into_slice_by_key_bounds,
+  seq_lower_bound,
+  seq_partition_point,
+  seq_slice_by_bounds,
+  seq_slice_by_key_bounds,
+  seq_upper_bound,
+};
+import rt.patch_seq.seq_chunk.{SeqChunk, seq_chunk_by, seq_into_chunk_by};
+import rt.patch_seq.seq_core.{
+  seq_drop,
+  seq_first,
+  seq_from_array,
+  seq_from_array_checked,
+  seq_from_array_with_order,
+  seq_is_empty,
+  seq_is_unique,
+  seq_last,
+  seq_len,
+  seq_new,
+  seq_new_with_order,
+  seq_nth,
+  seq_share,
+  seq_singleton,
+  seq_summary,
+};
+import rt.patch_seq.seq_iter.{
+  SeqIter,
+  seq_verify_invariants,
+  seq_iter_new,
+  seq_iter_next,
+  seq_to_array,
+  seq_verify_order,
+};
+import rt.patch_seq.seq_ops.{
+  seq_concat,
+  seq_push_back,
+  seq_push_front,
+  seq_where,
+};
+import rt.patch_seq.seq_order.{
+  OrderTag,
+  SeqErr,
+  SeqError,
+  SeqOrd,
+  SortStrategy,
+  decide_sort_strategy,
+  order_reversed,
+  seq_cmp_int,
+};
+import rt.patch_seq.seq_range.{
+  seq_drop_prefix,
+  seq_into_drop_prefix,
+  seq_into_range_slice,
+  seq_into_take,
+  seq_range_slice,
+  seq_range_summary,
+  seq_take,
+};
+import rt.patch_seq.seq_rev.{seq_reverse};
+import rt.patch_seq.seq_slice.{
+  seq_split_at_rank_borrowed,
+  seq_split_at_rank_owned,
+};
+import rt.patch_seq.seq_sort.{seq_sort_asc, seq_sort_desc, seq_sort_by_key_report};
+import rt.patch_seq.seq_tree.{
+  SeqArena,
+  SeqHandle,
+  SeqSummary,
+  seq_arena_new,
+  seq_arena_with_budget,
+};
+
+/// Package-level smoke check verifying both `seq*` and `patch*` subsystems interoperate cleanly.
+patch_seq_package_smoke() -> bool {
+  atoms = patch_atoms_canonical();
+  s0 = origin_seq_from_entries([(10, 100), (20, 200), (30, 300)]);
+  match origin_seq_patch(s0, [KeyedEdit(key: 20, rank: 0, op: #modify(delta: 50))], atoms) {
+    #patchErr(_) -> false,
+    s1 -> match origin_seq_get_by_origin(s1, 20) {
+      #none -> false,
+      e -> e.val == 250 && origin_seq_verify_wb_invariants(s1),
+    },
+  }
+}

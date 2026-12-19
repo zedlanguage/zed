@@ -1,0 +1,248 @@
+//! Pure-Zed port of `CancelGroup`, `CancelToken`, priority dispatch, `on_interrupt` hooks, and N-way race
+//! structured concurrency tests.
+//!
+//! - Ports: crates/zed-rt/tests/r6_cancel_group.rs
+//! - Ports: crates/zed-rt/tests/r6_cancel_group_leak_regression.rs
+//! - Ports: crates/zed-rt/tests/r9_eop_rt_sync_ref.rs
+
+/// Task scheduling priority tier for a `CancelGroup` lane.
+type TaskPriority = #mandatory | #speculative;
+
+/// Registered strictly-once `on_interrupt` cleanup hook descriptor.
+struct InterruptHook { id: int, tag: int, armed: bool }
+
+/// Structured cooperative cancellation group with per-lane priorities, tokens, winner CAS, and hooks.
+struct CancelGroup {
+  root_cancelled: bool,
+  lane_cancelled: [bool],
+  lane_priority: [TaskPriority],
+  winner_lane: int,
+  next_hook_id: int,
+  hooks: [InterruptHook],
+  fired_tags: [int],
+}
+
+/// Branch outcome fed into an N-way structured race.
+type RaceBranch = #ok(int, int) | #err(int) | #cancelled;
+
+/// Final structured outcome of an N-way race.
+type RaceOutcome = #won(int, int, int) | #allFailed([int]) | #cancelled | #empty;
+
+/// Outcome of a cancellable virtual delay.
+type DelayOutcome = #completed(int, int) | #cancelled(int);
+
+/// Creates a fresh uncancelled [CancelGroup] with explicit per-lane priorities.
+cg_new(priorities: [TaskPriority]) -> CancelGroup {
+  flags = for _p in priorities { false };
+  CancelGroup(
+    root_cancelled: false,
+    lane_cancelled: flags,
+    lane_priority: priorities,
+    winner_lane: -1,
+    next_hook_id: 1,
+    hooks: [],
+    fired_tags: [],
+  )
+}
+
+/// Registers an armed `on_interrupt` hook with [tag] (fires immediately if already cancelled).
+cg_register_hook(g: CancelGroup, tag: int) -> (CancelGroup, int) {
+  hid = g.next_hook_id;
+  if g.root_cancelled { (g with { next_hook_id = hid + 1, fired_tags = g.fired_tags.push(tag) }, hid) } else {
+    h = InterruptHook(id: hid, tag:, armed: true);
+    (g with { next_hook_id = hid + 1, hooks = g.hooks.push(h) }, hid)
+  }
+}
+
+/// Disarms a previously registered hook by [hid] so it will not fire on cancellation.
+cg_disarm_hook(g: CancelGroup, hid: int) -> CancelGroup {
+  next_hooks = for h in g.hooks { if h.id == hid then h with { armed = false } else h };
+  g with { hooks = next_hooks }
+}
+
+/// Cancels the enclosing root, cancels all lanes, and fires every armed `on_interrupt` hook strictly once.
+cg_cancel_root(g: CancelGroup) -> CancelGroup {
+  all_true = for _f in g.lane_cancelled { true };
+  fired = loop i {
+    initial .tags = g.fired_tags;
+    while i < g.hooks.len;
+    h = g.hooks[i] else #outOfBounds -> InterruptHook(id: 0, tag: 0, armed: false);
+    tags' = if h.armed then tags.push(h.tag) else tags;
+  }.tags;
+  g with { root_cancelled = true, lane_cancelled = all_true, hooks = [], fired_tags = fired }
+}
+
+/// Cancels a single lane [idx] (out-of-bounds indices are ignored safely).
+cg_cancel_lane(g: CancelGroup, idx: int) -> CancelGroup {
+  if idx < 0 || idx >= g.lane_cancelled.len { g } else {
+    next_flags = for i in 0..<g.lane_cancelled.len {
+      cur = g.lane_cancelled[i] else #outOfBounds -> true;
+      cur || i == idx
+    };
+    g with { lane_cancelled = next_flags }
+  }
+}
+
+/// Promotes lane [idx] from `#speculative` to `#mandatory` (out-of-bounds ignored).
+cg_promote_lane(g: CancelGroup, idx: int) -> CancelGroup {
+  if idx < 0 || idx >= g.lane_priority.len { g } else {
+    next_p = for i in 0..<g.lane_priority.len {
+      cur = g.lane_priority[i] else #outOfBounds -> #speculative;
+      if i == idx then #mandatory else cur
+    };
+    g with { lane_priority = next_p }
+  }
+}
+
+/// First-winner CAS: succeeds strictly once if [idx] is in bounds and unclaimed, cancelling all other lanes.
+cg_claim_winner(g: CancelGroup, idx: int) -> (CancelGroup, bool) {
+  if g.root_cancelled || g.winner_lane >= 0 || idx < 0 || idx >= g.lane_cancelled.len { (g, false) } else {
+    next_flags = for i in 0..<g.lane_cancelled.len {
+      cur = g.lane_cancelled[i] else #outOfBounds -> true;
+      if i == idx then cur else true
+    };
+    (g with { winner_lane = idx, lane_cancelled = next_flags }, true)
+  }
+}
+
+/// Returns whether lane [idx] is cancelled (out-of-bounds fails closed as `true`).
+cg_is_lane_cancelled(g: CancelGroup, idx: int) -> bool {
+  if g.root_cancelled { true } else { g.lane_cancelled[idx] else #outOfBounds -> true }
+}
+
+/// Computes strict `Mandatory`-before-`Speculative` dispatch order, preserving FIFO within each tier.
+cg_dispatch_order(priorities: [TaskPriority]) -> [int] {
+  mand = loop i {
+    initial .out: [int] = [];
+    while i < priorities.len;
+    p = priorities[i] else #outOfBounds -> #speculative;
+    out' = match p { #mandatory -> out.push(i), #speculative -> out };
+  }.out;
+  loop i {
+    initial .out = mand;
+    while i < priorities.len;
+    p = priorities[i] else #outOfBounds -> #mandatory;
+    out' = match p { #speculative -> out.push(i), #mandatory -> out };
+  }.out
+}
+
+/// Evaluates an N-way structured race: picks earliest `completed_at_ms` (tie-break lowest index).
+cg_race(g: CancelGroup, branches: [RaceBranch]) -> (CancelGroup, RaceOutcome) {
+  if branches.len == 0 { (g, #empty) } else if g.root_cancelled { (g, #cancelled) } else {
+    lp = loop i {
+      initial .win_idx = -1;
+      initial .win_val = 0;
+      initial .win_ms = 0;
+      initial .errs: [int] = [];
+      initial .saw_cancel = false;
+      while i < branches.len;
+      b = branches[i] else #outOfBounds -> #cancelled;
+      better = match b { #ok(_v, ms) -> win_idx < 0 || ms < win_ms, #err(_e) -> false, #cancelled -> false };
+      win_idx' = if better then i else win_idx;
+      win_val' = match b { #ok(v, _ms) -> if better then v else win_val, _ -> win_val };
+      win_ms' = match b { #ok(_v, ms) -> if better then ms else win_ms, _ -> win_ms };
+      errs' = match b { #err(e) -> errs.push(e), _ -> errs };
+      saw_cancel' = match b { #cancelled -> true, _ -> saw_cancel };
+    };
+    if lp.win_idx >= 0 {
+      (g2, _ok) = cg_claim_winner(g, lp.win_idx);
+      (g2, #won(lp.win_idx, lp.win_val, lp.win_ms))
+    } else if lp.errs.len == branches.len { (g, #allFailed(lp.errs)) } else { (g, #cancelled) }
+  }
+}
+
+/// Cancellable virtual delay helper.
+cg_delay(g: CancelGroup, start_ms: int, wait_ms: int, cancel_at_ms: int) -> DelayOutcome {
+  if g.root_cancelled { #cancelled(0) } else if cancel_at_ms >= 0 && cancel_at_ms < wait_ms {
+    #cancelled(cancel_at_ms)
+  } else { #completed(wait_ms, start_ms + wait_ms) }
+}
+
+/// Bounded-fuel recursion with `@after` ordering.
+bounded_hops(n: int[0..=64], fuel: int[0..=64]) -> int | #fuelExhausted = if n == 0 { 0 } else if fuel == 0 {
+  #fuelExhausted
+} else {
+  prev = @after(n) bounded_hops(n - 1, fuel - 1);
+  prev + 1
+};
+
+/// Verifies lane cancellation, OOB guards, winner CAS, and parent override cancellation.
+test_cancel_group_winner_cas_and_parent_override() -> bool {
+  g0 = cg_new([#mandatory, #speculative, #speculative]);
+  g1 = cg_promote_lane(g0, 1);
+  g2 = cg_cancel_lane(g1, 2);
+  (g3, w1) = cg_claim_winner(g2, 1);
+  (g4, w0) = cg_claim_winner(g3, 0);
+  g5 = cg_cancel_root(g4);
+  w1
+    && !w0
+    && g4.winner_lane == 1
+    && cg_is_lane_cancelled(g4, 0)
+    && !cg_is_lane_cancelled(g4, 1)
+    && cg_is_lane_cancelled(g4, 2)
+    && cg_is_lane_cancelled(g4, 99)
+    && cg_is_lane_cancelled(g5, 1)
+}
+
+/// Verifies strict `Mandatory` before `Speculative` dispatch and live lane promotion.
+test_strict_priority_dispatch_and_promotion() -> bool {
+  d1 = cg_dispatch_order([#speculative, #mandatory, #speculative, #mandatory]);
+  g0 = cg_new([#mandatory, #speculative, #speculative, #speculative]);
+  g1 = cg_promote_lane(g0, 2);
+  d2 = cg_dispatch_order(g1.lane_priority);
+  d1 == [1, 3, 0, 2] && d2 == [0, 2, 1, 3]
+}
+
+/// Verifies `on_interrupt` hooks fire strictly once, disarmed hooks stay silent, and late hooks fire
+/// immediately.
+test_on_interrupt_strictly_once_and_disarm() -> bool {
+  g0 = cg_new([#mandatory, #speculative]);
+  (g1, h1) = cg_register_hook(g0, 101);
+  (g2, h2) = cg_register_hook(g1, 202);
+  (g3, _h3) = cg_register_hook(g2, 303);
+  g4 = cg_disarm_hook(g3, h2);
+  g5 = cg_cancel_root(g4);
+  g6 = cg_cancel_root(g5);
+  (g7, _h4) = cg_register_hook(g6, 404);
+  h1 == 1
+    && h2 == 2
+    && g5.fired_tags == [101, 303]
+    && g6.fired_tags == [101, 303]
+    && g7.fired_tags == [101, 303, 404]
+}
+
+/// Verifies N-way race selects earliest winner, cancels losers, handles `#allFailed` / `#empty` /
+/// `#cancelled`.
+test_structured_nway_race() -> bool {
+  g0 = cg_new([#mandatory, #speculative, #speculative]);
+  (g1, r_win) = cg_race(g0, [#err(5), #ok(77, 30), #ok(88, 10)]);
+  win_ok = match r_win { #won(idx, val, ms) -> idx == 2 && val == 88 && ms == 10, _ -> false };
+  losers_ok = cg_is_lane_cancelled(g1, 0) && cg_is_lane_cancelled(g1, 1) && !cg_is_lane_cancelled(g1, 2);
+  (_g2, r_fail) = cg_race(cg_new([#mandatory, #mandatory]), [#err(11), #err(22)]);
+  fail_ok = match r_fail { #allFailed(es) -> es == [11, 22], _ -> false };
+  (_g3, r_empty) = cg_race(cg_new([]), []);
+  empty_ok = match r_empty { #empty -> true, _ -> false };
+  (_g4, r_can) = cg_race(cg_cancel_root(cg_new([#mandatory])), [#ok(1, 1)]);
+  can_ok = match r_can { #cancelled -> true, _ -> false };
+  win_ok && losers_ok && fail_ok && empty_ok && can_ok
+}
+
+/// Verifies cancellable virtual delay and bounded-fuel `@after` descent.
+test_delay_and_bounded_fuel() -> bool {
+  g0 = cg_new([#mandatory]);
+  d_ok = match cg_delay(g0, 100, 50, -1) { #completed(el, at) -> el == 50 && at == 150, _ -> false };
+  d_cut = match cg_delay(g0, 100, 50, 12) { #cancelled(el) -> el == 12, _ -> false };
+  d_root = match cg_delay(cg_cancel_root(g0), 100, 50, -1) { #cancelled(el) -> el == 0, _ -> false };
+  h_ok = bounded_hops(6, 10) else #fuelExhausted -> -1;
+  h_ex = bounded_hops(12, 5) else #fuelExhausted -> -99;
+  d_ok && d_cut && d_root && h_ok == 6 && h_ex == -99
+}
+
+/// Entry point returning the count of passing `CancelGroup` test predicates (`5`).
+main() -> int = [
+  test_cancel_group_winner_cas_and_parent_override(),
+  test_strict_priority_dispatch_and_promotion(),
+  test_on_interrupt_strictly_once_and_disarm(),
+  test_structured_nway_race(),
+  test_delay_and_bounded_fuel(),
+].where(b -> b).len;

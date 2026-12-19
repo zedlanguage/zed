@@ -1,0 +1,350 @@
+//! Mirrors: crates/zed-rt/src/codec_text/unicode_stream.rs
+
+import rt.codec_text_bin.bin_core.{Endian};
+import rt.codec_text_bin.text_core.{
+  InvalidMode,
+  PosTracker,
+  TextCodecError,
+  TextPosition,
+  ct_is_valid_scalar,
+  ct_push_scalar_utf8,
+  ct_sat_add,
+  ct_scalar_utf8_len,
+  pos_tracker_advance_char,
+  pos_tracker_current,
+  pos_tracker_new,
+  text_err_bad_encoding,
+  text_err_budget,
+  text_pos_start,
+};
+
+/// Bounded-window (`<= 3` unfinished bytes) endian-explicit streaming UTF-16 decoder.
+struct Utf16StreamDecoder {
+  endian: Endian,
+  mode: InvalidMode,
+  pos: PosTracker,
+  has_half: bool,
+  half_byte: int,
+  has_high: bool,
+  high_unit: int,
+  high_pos: TextPosition,
+  failed: bool,
+}
+
+/// Output of feeding or finishing [Utf16StreamDecoder].
+struct Utf16StreamOut { dec: Utf16StreamDecoder, out: [int], written: int }
+
+/// Bounded-window (`<= 3` unfinished bytes) endian-explicit streaming UTF-32 decoder.
+struct Utf32StreamDecoder {
+  endian: Endian,
+  mode: InvalidMode,
+  pos: PosTracker,
+  b0: int,
+  b1: int,
+  b2: int,
+  buf_len: int,
+  failed: bool,
+}
+
+/// Output of feeding or finishing [Utf32StreamDecoder].
+struct Utf32StreamOut { dec: Utf32StreamDecoder, out: [int], written: int }
+
+/// Unicode replacement character `U+FFFD`.
+local U16_FFFD = 65533;
+
+/// High surrogate range bounds (`0xD800..=0xDBFF`).
+local U16_HI_MIN = 55296;
+
+local U16_HI_MAX = 56319;
+
+/// Low surrogate range bounds (`0xDC00..=0xDFFF`).
+local U16_LO_MIN = 56320;
+
+local U16_LO_MAX = 57343;
+
+/// Appends [cp] to [out] if within [budget_limit] (`< 0` means unlimited).
+local u1632_push_budgeted(
+  out: [int],
+  cp: int,
+  budget_limit: int,
+  pos: TextPosition,
+  layer: Utf8String,
+) -> [int] | TextCodecError {
+  next_len = ct_sat_add(out.len, ct_scalar_utf8_len(cp));
+  if budget_limit >= 0 && next_len > budget_limit { text_err_budget(pos, layer, next_len) } else {
+    ct_push_scalar_utf8(out, cp)
+  }
+}
+
+/// Creates an endian-explicit UTF-16 streaming decoder starting at [base_offset].
+utf16_stream_new(
+  endian: Endian,
+  mode: InvalidMode,
+  base_offset: int,
+) -> Utf16StreamDecoder = Utf16StreamDecoder(
+  endian:,
+  mode:,
+  pos: pos_tracker_new(base_offset),
+  has_half: false,
+  half_byte: 0,
+  has_high: false,
+  high_unit: 0,
+  high_pos: text_pos_start(base_offset),
+  failed: false,
+);
+
+/// Returns buffered unfinished byte count for [dec] (always `<= 3`).
+utf16_stream_pending_bytes(dec: Utf16StreamDecoder) -> int = (if dec.has_half then 1 else 0)
+  + (if dec.has_high then 2 else 0);
+
+/// Processes one assembled 16-bit code unit [unit] in [Utf16StreamDecoder].
+local u16_step_unit(dec: Utf16StreamDecoder, unit: int, budget_limit: int, out: [int]) -> (
+  Utf16StreamDecoder,
+  [int],
+)
+  | TextCodecError {
+  step0 = if dec.has_high {
+    d0 = dec with { has_high = false };
+    if unit >= U16_LO_MIN && unit <= U16_LO_MAX {
+      cp = 65536 + bitOr(shl(dec.high_unit - U16_HI_MIN, 10), unit - U16_LO_MIN);
+      match u1632_push_budgeted(out, cp, budget_limit, dec.high_pos, "utf16Text") {
+        (e is TextCodecError) -> e,
+        no -> (d0 with { pos = pos_tracker_advance_char(d0.pos, cp, 4) }, no, true),
+      }
+    } else if dec.mode is #strict {
+      text_err_bad_encoding(dec.high_pos, "utf16Text", "unpaired UTF-16 high surrogate")
+    } else {
+      match u1632_push_budgeted(out, U16_FFFD, budget_limit, dec.high_pos, "utf16Text") {
+        (e is TextCodecError) -> e,
+        no -> (d0 with { pos = pos_tracker_advance_char(d0.pos, U16_FFFD, 2) }, no, false),
+      }
+    }
+  } else { (dec, out, false) };
+  match step0 {
+    (e is TextCodecError) -> e,
+    (d1, o1, consumed) -> if consumed { (d1, o1) } else if unit >= U16_HI_MIN && unit <= U16_HI_MAX {
+      (d1 with { has_high = true, high_unit = unit, high_pos = pos_tracker_current(d1.pos) }, o1)
+    } else if unit >= U16_LO_MIN && unit <= U16_LO_MAX {
+      if d1.mode is #strict {
+        text_err_bad_encoding(pos_tracker_current(d1.pos), "utf16Text", "unpaired UTF-16 low surrogate")
+      } else {
+        match u1632_push_budgeted(o1, U16_FFFD, budget_limit, pos_tracker_current(d1.pos), "utf16Text") {
+          (e is TextCodecError) -> e,
+          o2 -> (d1 with { pos = pos_tracker_advance_char(d1.pos, U16_FFFD, 2) }, o2),
+        }
+      }
+    } else {
+      match u1632_push_budgeted(o1, unit, budget_limit, pos_tracker_current(d1.pos), "utf16Text") {
+        (e is TextCodecError) -> e,
+        o2 -> (d1 with { pos = pos_tracker_advance_char(d1.pos, unit, 2) }, o2),
+      }
+    },
+  }
+}
+
+/// Feeds one byte [chunk] into [Utf16StreamDecoder].
+utf16_stream_push_chunk(
+  dec: Utf16StreamDecoder,
+  chunk: [int],
+  budget_limit: int,
+  out: [int],
+) -> Utf16StreamOut | TextCodecError {
+  if dec.failed {
+    text_err_bad_encoding(
+      pos_tracker_current(dec.pos),
+      "utf16Text",
+      "unicode decoder already latched an error",
+    )
+  } else {
+    start_len = out.len;
+    res = loop i {
+      initial .cur = dec;
+      initial .acc = out;
+      initial .err: TextCodecError | #none = #none;
+      while i < chunk.len && err is #none;
+      b = bitAnd(chunk[i] else #outOfBounds -> 0, 255);
+      if !cur.has_half {
+        cur' = cur with { has_half = true, half_byte = b };
+      } else {
+        prev = cur.half_byte;
+        unit = match cur.endian { #big -> bitOr(shl(prev, 8), b), #little -> bitOr(shl(b, 8), prev) };
+        match u16_step_unit(cur with { has_half = false }, unit, budget_limit, acc) {
+          (e is TextCodecError) -> {
+            err' = e;
+          },
+          (nd, no) -> {
+            cur' = nd;
+            acc' = no;
+          },
+        };
+      };
+    };
+    match res.err {
+      (e is TextCodecError) -> e,
+      #none -> Utf16StreamOut(dec: res.cur, out: res.acc, written: res.acc.len - start_len),
+    }
+  }
+}
+
+/// Finalizes [Utf16StreamDecoder], rejecting or replacing unpaired high surrogate / odd byte.
+utf16_stream_finish(dec: Utf16StreamDecoder, budget_limit: int, out: [int]) -> Utf16StreamOut
+  | TextCodecError {
+  if dec.failed {
+    text_err_bad_encoding(
+      pos_tracker_current(dec.pos),
+      "utf16Text",
+      "unicode decoder already latched an error",
+    )
+  } else {
+    start_len = out.len;
+    step1 = if dec.has_high {
+      if dec.mode is #strict {
+        text_err_bad_encoding(
+          dec.high_pos,
+          "utf16Text",
+          "the input ended inside an incomplete UTF-16 surrogate pair",
+        )
+      } else {
+        match u1632_push_budgeted(out, U16_FFFD, budget_limit, dec.high_pos, "utf16Text") {
+          (e is TextCodecError) -> e,
+          o1 -> (dec with { has_high = false, pos = pos_tracker_advance_char(dec.pos, U16_FFFD, 2) }, o1),
+        }
+      }
+    } else { (dec, out) };
+    match step1 {
+      (e is TextCodecError) -> e,
+      (d1, o1) -> if d1.has_half {
+        if d1.mode is #strict {
+          text_err_bad_encoding(
+            pos_tracker_current(d1.pos),
+            "utf16Text",
+            "the input ended inside an incomplete UTF-16 code unit",
+          )
+        } else {
+          match u1632_push_budgeted(o1, U16_FFFD, budget_limit, pos_tracker_current(d1.pos), "utf16Text") {
+            (e is TextCodecError) -> e,
+            o2 -> Utf16StreamOut(
+              dec: d1 with { has_half = false, pos = pos_tracker_advance_char(d1.pos, U16_FFFD, 1) },
+              out: o2,
+              written: o2.len - start_len,
+            ),
+          }
+        }
+      } else { Utf16StreamOut(dec: d1, out: o1, written: o1.len - start_len) },
+    }
+  }
+}
+
+/// Creates an endian-explicit UTF-32 streaming decoder starting at [base_offset].
+utf32_stream_new(
+  endian: Endian,
+  mode: InvalidMode,
+  base_offset: int,
+) -> Utf32StreamDecoder = Utf32StreamDecoder(
+  endian:,
+  mode:,
+  pos: pos_tracker_new(base_offset),
+  b0: 0,
+  b1: 0,
+  b2: 0,
+  buf_len: 0,
+  failed: false,
+);
+
+/// Returns buffered unfinished byte count for [dec] (always `<= 3`).
+utf32_stream_pending_bytes(dec: Utf32StreamDecoder) -> int = dec.buf_len;
+
+/// Assembles a 32-bit code point from 4 bytes in [endian] order.
+local u32_pack4(endian: Endian, b0: int, b1: int, b2: int, b3: int) -> int = match endian {
+  #big -> bitOr(shl(b0, 24), bitOr(shl(b1, 16), bitOr(shl(b2, 8), b3))),
+  #little -> bitOr(shl(b3, 24), bitOr(shl(b2, 16), bitOr(shl(b1, 8), b0))),
+};
+
+/// Feeds one byte [chunk] into [Utf32StreamDecoder].
+utf32_stream_push_chunk(
+  dec: Utf32StreamDecoder,
+  chunk: [int],
+  budget_limit: int,
+  out: [int],
+) -> Utf32StreamOut | TextCodecError {
+  if dec.failed {
+    text_err_bad_encoding(
+      pos_tracker_current(dec.pos),
+      "utf32Text",
+      "unicode decoder already latched an error",
+    )
+  } else {
+    start_len = out.len;
+    res = loop i {
+      initial .cur = dec;
+      initial .acc = out;
+      initial .err: TextCodecError | #none = #none;
+      while i < chunk.len && err is #none;
+      b = bitAnd(chunk[i] else #outOfBounds -> 0, 255);
+      if cur.buf_len == 0 {
+        cur' = cur with { b0 = b, buf_len = 1 };
+      } else if cur.buf_len == 1 {
+        cur' = cur with { b1 = b, buf_len = 2 };
+      } else if cur.buf_len == 2 {
+        cur' = cur with { b2 = b, buf_len = 3 };
+      } else {
+        cp = u32_pack4(cur.endian, cur.b0, cur.b1, cur.b2, b);
+        c0 = cur with { buf_len = 0 };
+        if ct_is_valid_scalar(cp) {
+          match u1632_push_budgeted(acc, cp, budget_limit, pos_tracker_current(c0.pos), "utf32Text") {
+            (e is TextCodecError) -> {
+              err' = e;
+            },
+            no -> {
+              cur' = c0 with { pos = pos_tracker_advance_char(c0.pos, cp, 4) };
+              acc' = no;
+            },
+          };
+        } else if c0.mode is #strict {
+          why = if cp >= U16_HI_MIN && cp <= U16_LO_MAX { "UTF-32 surrogate code point" } else {
+            "UTF-32 code point out of range (> U+10FFFF)"
+          };
+          err' = text_err_bad_encoding(pos_tracker_current(c0.pos), "utf32Text", why);
+        } else {
+          match u1632_push_budgeted(acc, U16_FFFD, budget_limit, pos_tracker_current(c0.pos), "utf32Text") {
+            (e is TextCodecError) -> {
+              err' = e;
+            },
+            no -> {
+              cur' = c0 with { pos = pos_tracker_advance_char(c0.pos, U16_FFFD, 4) };
+              acc' = no;
+            },
+          };
+        };
+      };
+    };
+    match res.err {
+      (e is TextCodecError) -> e,
+      #none -> Utf32StreamOut(dec: res.cur, out: res.acc, written: res.acc.len - start_len),
+    }
+  }
+}
+
+/// Finalizes [Utf32StreamDecoder], handling any truncated `< 4` byte unit.
+utf32_stream_finish(dec: Utf32StreamDecoder, budget_limit: int, out: [int]) -> Utf32StreamOut
+  | TextCodecError {
+  if dec.failed {
+    text_err_bad_encoding(
+      pos_tracker_current(dec.pos),
+      "utf32Text",
+      "unicode decoder already latched an error",
+    )
+  } else if dec.buf_len == 0 { Utf32StreamOut(dec:, out:, written: 0) } else if dec.mode is #strict {
+    text_err_bad_encoding(pos_tracker_current(dec.pos), "utf32Text", "incomplete UTF-32 code unit")
+  } else {
+    start_len = out.len;
+    match u1632_push_budgeted(out, U16_FFFD, budget_limit, pos_tracker_current(dec.pos), "utf32Text") {
+      (e is TextCodecError) -> e,
+      no -> Utf32StreamOut(
+        dec: dec with { pos = pos_tracker_advance_char(dec.pos, U16_FFFD, dec.buf_len), buf_len = 0 },
+        out: no,
+        written: no.len - start_len,
+      ),
+    }
+  }
+}

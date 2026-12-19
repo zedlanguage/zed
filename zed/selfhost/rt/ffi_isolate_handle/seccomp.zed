@@ -1,0 +1,424 @@
+//! Mirrors: crates/zed-rt/src/ffi_isolate/seccomp.rs
+//!
+//! Deterministic Linux `seccomp-bpf` classic BPF compiler, full-program structural bytecode verifier,
+//! pure-Zed software evaluator, and framed BLAKE3 digests.
+
+import hash.blake3.{blake3_new};
+import rt.ffi_isolate_handle.isolate_config.{IsolateConfig, isolate_config_validate};
+import rt.ffi_isolate_handle.isolate_error.{IsolateFailure};
+import rt.ffi_isolate_handle.wire_util.{
+  push_bytes,
+  sort_dedup_ints,
+  u16_to_le_bytes,
+  u32_to_le_bytes,
+  u64_to_le_bytes,
+};
+import rt.rope_utf8.{utf8_string_to_bytes};
+
+local K = {
+  #bpf_max_insns -> 4096,
+  #audit_arch_x86_64 -> 0xC000_003E,
+  #audit_arch_aarch64 -> 0xC000_00B7,
+  #ret_kill_process -> 0x8000_0000,
+  #ret_errno_eperm -> 0x0005_0001,
+  #ret_errno_eacces -> 0x0005_000D,
+  #ret_allow -> 0x7FFF_0000,
+  #bpf_ld_w_abs -> 0x20,
+  #bpf_jmp_jeq_k -> 0x15,
+  #bpf_jmp_jge_k -> 0x35,
+  #bpf_ret_k -> 0x06,
+  #nr_offset -> 0,
+  #arch_offset -> 4,
+  #x32_bit -> 0x4000_0000,
+  #u8_max -> 255,
+  #tag_x86_64 -> 1,
+  #tag_aarch64 -> 2,
+};
+
+/// Framed BLAKE3 domain tag for [CompiledSeccompFilter].
+seccomp_hash_domain() -> Utf8String = "zed.rt.ffi_isolate.seccomp.v1";
+
+/// Maximum classic BPF instruction count accepted by Linux (`4096`).
+bpf_max_insns() -> int = K[#bpf_max_insns];
+
+/// Linux `AUDIT_ARCH_X86_64`.
+audit_arch_x86_64() -> int = K[#audit_arch_x86_64];
+
+/// Linux `AUDIT_ARCH_AARCH64`.
+audit_arch_aarch64() -> int = K[#audit_arch_aarch64];
+
+/// `SECCOMP_RET_KILL_PROCESS`.
+seccomp_ret_kill_process() -> int = K[#ret_kill_process];
+
+/// `SECCOMP_RET_ERRNO | EPERM (1)`.
+seccomp_ret_errno_eperm() -> int = K[#ret_errno_eperm];
+
+/// `SECCOMP_RET_ERRNO | EACCES (13)`.
+seccomp_ret_errno_eacces() -> int = K[#ret_errno_eacces];
+
+/// `SECCOMP_RET_ALLOW`.
+seccomp_ret_allow() -> int = K[#ret_allow];
+
+/// Linux `x86_64` x32 ABI syscall marker bit (`0x4000_0000`).
+x32_syscall_bit() -> int = K[#x32_bit];
+
+/// Target CPU architecture for seccomp-bpf syscall numbers and `AUDIT_ARCH_*` checks.
+type SeccompArch = #x86_64 | #aarch64;
+
+/// Returns the Linux `AUDIT_ARCH_*` constant for [arch].
+seccomp_arch_audit(arch: SeccompArch) -> int = match arch {
+  #x86_64 -> K[#audit_arch_x86_64],
+  #aarch64 -> K[#audit_arch_aarch64],
+};
+
+/// Stable discriminant tag for wire encoding and digests.
+seccomp_arch_tag(arch: SeccompArch) -> int = match arch {
+  #x86_64 -> K[#tag_x86_64],
+  #aarch64 -> K[#tag_aarch64],
+};
+
+/// Decodes a wire tag into [SeccompArch], or `#none`.
+seccomp_arch_from_tag(tag: int) -> SeccompArch | #none = if tag == K[#tag_x86_64] { #x86_64 } else if tag
+  == K[#tag_aarch64] { #aarch64 } else { #none };
+
+/// Minimal Linux base syscall allowlist for [arch].
+local base_allowed_x86_64() -> [int] = [
+  0,
+  1,
+  2,
+  3,
+  4,
+  5,
+  6,
+  7,
+  8,
+  9,
+  10,
+  11,
+  12,
+  13,
+  14,
+  15,
+  16,
+  17,
+  18,
+  19,
+  20,
+  21,
+  24,
+  25,
+  28,
+  32,
+  33,
+  35,
+  39,
+  60,
+  63,
+  72,
+  73,
+  74,
+  75,
+  77,
+  79,
+  89,
+  96,
+  97,
+  99,
+  102,
+  104,
+  107,
+  108,
+  131,
+  186,
+  202,
+  204,
+  217,
+  218,
+  228,
+  230,
+  231,
+  234,
+  257,
+  258,
+  262,
+  263,
+  264,
+  267,
+  269,
+  271,
+  273,
+  290,
+  292,
+  293,
+  302,
+  316,
+  318,
+  332,
+  334,
+  439,
+];
+
+local base_allowed_aarch64() -> [int] = [
+  17,
+  19,
+  23,
+  24,
+  25,
+  29,
+  32,
+  34,
+  35,
+  38,
+  46,
+  48,
+  56,
+  57,
+  59,
+  61,
+  62,
+  63,
+  64,
+  65,
+  66,
+  67,
+  68,
+  73,
+  78,
+  79,
+  80,
+  82,
+  83,
+  93,
+  94,
+  96,
+  98,
+  99,
+  101,
+  113,
+  115,
+  123,
+  124,
+  131,
+  132,
+  134,
+  135,
+  139,
+  160,
+  163,
+  169,
+  172,
+  174,
+  175,
+  176,
+  177,
+  178,
+  179,
+  214,
+  215,
+  216,
+  222,
+  226,
+  233,
+  261,
+  276,
+  278,
+  291,
+  293,
+  439,
+];
+
+local base_allowed_nrs(arch: SeccompArch) -> [int] = match arch {
+  #x86_64 -> base_allowed_x86_64(),
+  #aarch64 -> base_allowed_aarch64(),
+};
+
+/// Process-spawning syscall allowlist for [arch] (enabled when `allow_processes == true`).
+local process_allowed_nrs(arch: SeccompArch) -> [int] = match arch {
+  #x86_64 -> [56, 57, 58, 59, 61, 247, 322, 435],
+  #aarch64 -> [95, 220, 221, 260, 281, 435],
+};
+
+/// Network socket syscall numbers for [arch].
+local network_nrs(arch: SeccompArch) -> [int] = match arch {
+  #x86_64 -> [41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 288, 299, 307],
+  #aarch64 -> [198, 199, 200, 201, 202, 203, 204, 205, 206, 207, 208, 209, 210, 211, 212, 242, 243, 269],
+};
+
+/// Exact 8-byte Linux `struct sock_filter` classic BPF instruction.
+struct BpfInsn { code: int, jt: int, jf: int, k: int }
+
+/// Compiled classic BPF `seccomp-bpf` syscall filter bytecode.
+struct CompiledSeccompFilter { arch: SeccompArch, insns: [BpfInsn], digest: [int] }
+
+local bpf_stmt(code: int, k: int) -> BpfInsn = BpfInsn(code:, jt: 0, jf: 0, k:);
+
+local bpf_jump(code: int, k: int, jt: int, jf: int) -> BpfInsn = BpfInsn(code:, jt:, jf:, k:);
+
+/// Computes the deterministic framed BLAKE3 digest of a compiled seccomp BPF program.
+hash_seccomp_filter(arch: SeccompArch, insns: [BpfInsn]) -> [int] {
+  h0 = blake3_new()
+    .update(utf8_string_to_bytes(seccomp_hash_domain()))
+    .update([0, seccomp_arch_tag(arch)])
+    .update(u64_to_le_bytes(insns.len));
+  h1 = loop i {
+    initial .acc = h0;
+    while i < insns.len;
+    ins = insns[i] else #outOfBounds -> bpf_stmt(0, 0);
+    acc' = acc.update(u16_to_le_bytes(ins.code)).update([ins.jt, ins.jf]).update(u32_to_le_bytes(ins.k));
+  }.acc;
+  h1.finalize
+}
+
+/// Appends one conditional forward jump to [target_idx], failing closed if delta exceeds `u8`.
+local push_cond_jump(insns: [BpfInsn], code: int, k: int, target_idx: int) -> [BpfInsn] | IsolateFailure {
+  delta = target_idx - (insns.len + 1);
+  if delta < 0 || delta > K[#u8_max] {
+    #isolateErr(#protocolError("seccomp BPF jump offset exceeds u8 range"))
+  } else { insns.push(bpf_jump(code, k, delta, 0)) }
+}
+
+/// Appends `BPF_JMP_JEQ_K` jumps for every syscall in [nrs] targeting [target_idx].
+local push_eq_jumps(insns: [BpfInsn], nrs: [int], target_idx: int) -> [BpfInsn] | IsolateFailure {
+  st = loop i {
+    initial .cur = insns;
+    initial .has_err = false;
+    initial .err: IsolateFailure | #none = #none;
+    while i < nrs.len && !has_err;
+    nr = nrs[i] else #outOfBounds -> 0;
+    match push_cond_jump(cur, K[#bpf_jmp_jeq_k], nr, target_idx) {
+      #isolateErr(e) -> {
+        has_err' = true;
+        err' = #isolateErr(e);
+      },
+      next -> {
+        cur' = next;
+      },
+    };
+  };
+  match st.err { #isolateErr(e) -> #isolateErr(e), #none -> st.cur }
+}
+
+/// Compiles a deterministic, kernel-valid strict-allowlist `seccomp-bpf` filter for [cfg] and [arch].
+compile_seccomp_filter(cfg: IsolateConfig, arch: SeccompArch) -> CompiledSeccompFilter
+  | IsolateFailure = match isolate_config_validate(cfg) {
+  #isolateErr(e) -> #isolateErr(e),
+  _ -> {
+    a0 = base_allowed_nrs(arch);
+    a1 = if cfg.restrict.allow_processes then push_bytes(a0, process_allowed_nrs(arch)) else a0;
+    (a2, deny_eacces) = if cfg.restrict.allow_network { (push_bytes(a1, network_nrs(arch)), []) } else {
+      (a1, network_nrs(arch))
+    };
+    allow_nrs = sort_dedup_ints(a2);
+    has_x32 = arch == #x86_64;
+    has_eacces = deny_eacces.len > 0;
+    prefix = 4 + (if has_x32 then 1 else 0);
+    eperm_idx = prefix + deny_eacces.len + allow_nrs.len;
+    allow_idx = eperm_idx + 1;
+    eacces_idx = allow_idx + 1;
+    kill_idx = eacces_idx + (if has_eacces then 1 else 0);
+    p0: [BpfInsn] = [
+      bpf_stmt(K[#bpf_ld_w_abs], K[#arch_offset]),
+      bpf_jump(K[#bpf_jmp_jeq_k], seccomp_arch_audit(arch), 1, 0),
+      bpf_stmt(K[#bpf_ret_k], K[#ret_kill_process]),
+      bpf_stmt(K[#bpf_ld_w_abs], K[#nr_offset]),
+    ];
+    p1_res: [BpfInsn] | IsolateFailure = if has_x32 {
+      push_cond_jump(p0, K[#bpf_jmp_jge_k], K[#x32_bit], kill_idx)
+    } else { p0 };
+    match p1_res {
+      #isolateErr(e) -> #isolateErr(e),
+      p1 -> match push_eq_jumps(p1, deny_eacces, eacces_idx) {
+        #isolateErr(e) -> #isolateErr(e),
+        p2 -> match push_eq_jumps(p2, allow_nrs, allow_idx) {
+          #isolateErr(e) -> #isolateErr(e),
+          p3 -> {
+            p4 = p3
+              .push(bpf_stmt(K[#bpf_ret_k], K[#ret_errno_eperm]))
+              .push(bpf_stmt(K[#bpf_ret_k], K[#ret_allow]));
+            p5 = if has_eacces then p4.push(bpf_stmt(K[#bpf_ret_k], K[#ret_errno_eacces])) else p4;
+            p6 = if has_x32 then p5.push(bpf_stmt(K[#bpf_ret_k], K[#ret_kill_process])) else p5;
+            CompiledSeccompFilter(arch:, insns: p6, digest: hash_seccomp_filter(arch, p6))
+          },
+        },
+      },
+    }
+  },
+};
+
+/// Structurally verifies EVERY instruction (`0..insns.len`) of a classic BPF seccomp program.
+verify_seccomp_bpf_program(insns: [BpfInsn]) -> bool | IsolateFailure {
+  len = insns.len;
+  if len == 0 || len > K[#bpf_max_insns] {
+    #isolateErr(#protocolError("invalid seccomp BPF instruction count"))
+  } else {
+    st = loop idx {
+      initial .has_err = false;
+      initial .err: IsolateFailure | #none = #none;
+      while idx < len && !has_err;
+      ins = insns[idx] else #outOfBounds -> bpf_stmt(0, 0);
+      if ins.code == K[#bpf_ld_w_abs] {
+        if ins.jt != 0 || ins.jf != 0 {
+          has_err' = true;
+          err' = #isolateErr(#protocolError("non-zero jump fields on BPF_LD"));
+        } else if ins.k != K[#nr_offset] && ins.k != K[#arch_offset] {
+          has_err' = true;
+          err' = #isolateErr(#protocolError("unsupported seccomp_data offset"));
+        } else if idx + 1 >= len {
+          has_err' = true;
+          err' = #isolateErr(#protocolError("seccomp BPF_LD falls off end of program"));
+        }
+      } else if ins.code == K[#bpf_jmp_jeq_k] || ins.code == K[#bpf_jmp_jge_k] {
+        t_dst = idx + 1 + ins.jt;
+        f_dst = idx + 1 + ins.jf;
+        if ins.jt < 0 || ins.jf < 0 || t_dst >= len || f_dst >= len {
+          has_err' = true;
+          err' = #isolateErr(#protocolError("out-of-bounds BPF jump target"));
+        }
+      } else if ins.code == K[#bpf_ret_k] {
+        if ins.jt != 0 || ins.jf != 0 {
+          has_err' = true;
+          err' = #isolateErr(#protocolError("non-zero jump fields on BPF_RET"));
+        }
+      } else {
+        has_err' = true;
+        err' = #isolateErr(#protocolError("unsupported BPF opcode"));
+      };
+    };
+    match st.err {
+      #isolateErr(e) -> #isolateErr(e),
+      #none -> {
+        last = insns[len - 1] else #outOfBounds -> bpf_stmt(0, 0);
+        if last.code != K[#bpf_ret_k] {
+          #isolateErr(#protocolError("seccomp BPF program must terminate with BPF_RET"))
+        } else { true }
+      },
+    }
+  }
+}
+
+/// Structurally verifies EVERY instruction in [filter] and evaluates `(arch, syscall_nr)` cleanly.
+verify_and_eval_seccomp_bpf(filter: CompiledSeccompFilter, arch: int, syscall_nr: int) -> int
+  | IsolateFailure = match verify_seccomp_bpf_program(filter.insns) {
+  #isolateErr(e) -> #isolateErr(e),
+  _ -> loop {
+    initial pc = 0;
+    initial acc = 0;
+    initial .done = false;
+    initial .result = 0;
+    while !done;
+    ins = filter.insns[pc] else #outOfBounds -> bpf_stmt(K[#bpf_ret_k], K[#ret_kill_process]);
+    if ins.code == K[#bpf_ld_w_abs] {
+      acc' = if ins.k == K[#nr_offset] then syscall_nr else arch;
+      pc' = pc + 1;
+    } else if ins.code == K[#bpf_jmp_jeq_k] {
+      jump = if acc == ins.k then ins.jt else ins.jf;
+      pc' = pc + 1 + jump;
+    } else if ins.code == K[#bpf_jmp_jge_k] {
+      jump = if acc >= ins.k then ins.jt else ins.jf;
+      pc' = pc + 1 + jump;
+    } else {
+      result' = ins.k;
+      done' = true;
+    };
+  }.result,
+};

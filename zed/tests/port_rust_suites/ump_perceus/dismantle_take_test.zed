@@ -1,0 +1,99 @@
+//! Pure-Zed port of `DismantleTake` (`§2.4.2`): residual-shell dying-aggregate field dismantling, Version 1
+//! explicit take + `with` refill, Version 2 inline `ShellRefill`, scalar sibling reads after refcounted take,
+//! dying tuple dismantle/swap, and multi-branch dismantle on unique and shared inputs.
+//!
+//! - Ports: crates/zed-driver/tests/rc_restitute_parity.rs
+//! - Ports: crates/zed-zir/tests/rc_restitute_dismantle.rs
+//! - Ports: crates/zed-zir/tests/rc_dismantle_branches.rs
+
+/// State record holding a refcounted array and a scalar counter.
+struct LoopState { xs: [int], count: int }
+
+/// Record with two refcounted arrays and a scalar bonus for `DropResidual` dismantling tests.
+struct DualBag { xs: [int], ys: [int], bonus: int }
+
+/// Version 1 composition: explicit field take + `else` restitution + `with` refill chain.
+loop_dismantle_v1(n: int, state: LoopState) -> LoopState = if n <= 0 { state } else {
+  xs = state.xs;
+  xs2 = xs.set(n mod 6, n) else #outOfBounds -> xs;
+  loop_dismantle_v1(n - 1, state with { xs = xs2, count = state.count + 1 })
+};
+
+/// Version 2 composition: inline `state.xs.set(...) else #outOfBounds -> state.xs` (`ShellRefill`).
+loop_dismantle_v2(n: int, state: LoopState) -> LoopState = if n <= 0 { state } else {
+  loop_dismantle_v2(
+    n - 1,
+    state with { xs = state.xs.set(n mod 6, n) else #outOfBounds -> state.xs, count = state.count + 1 },
+  )
+};
+
+/// Dying aggregate dismantle + `DropResidual` reading scalar sibling `bonus` after refcounted take.
+consume_bag(r: DualBag) -> int {
+  a = r.xs.push(r.bonus);
+  a.len + (a[a.len - 1] else #outOfBounds -> 0)
+} test { DualBag(xs: [1, 2], ys: [3, 4], bonus: 11) -> 14, DualBag(xs: [], ys: [9], bonus: 5) -> 6 }
+
+/// Dying tuple dismantle + swap reuse across unique and shared tuples.
+swap_vecs(t: ([int], [int])) -> ([int], [int]) = match t { (a, b) -> (b, a) };
+
+/// Multi-branch dismantle: one arm consumes `xs` and drops `ys`, the other keeps `ys` and drops `xs`.
+branch_dismantle(take_left: bool, r: DualBag) -> int = if take_left {
+  a = r.xs.push(r.bonus);
+  a.len * 10 + r.bonus
+} else {
+  b = r.ys.push(r.bonus + 1);
+  b.len * 100 + r.bonus
+} test {
+  (true, DualBag(xs: [1, 2], ys: [3], bonus: 7)) -> 37,
+  (false, DualBag(xs: [1, 2], ys: [3], bonus: 7)) -> 207,
+}
+
+/// Evaluates the full V1/V2 composition + shared CoW + `consume_bag` + `swap_vecs` checksum.
+eval_dismantle_composition_checksum() -> int {
+  s1 = loop_dismantle_v1(10, LoopState(xs: [0, 0, 0], count: 0));
+  s2 = loop_dismantle_v2(10, LoopState(xs: [0, 0, 0], count: 0));
+  sh1 = LoopState(xs: [9, 8, 7], count: 5);
+  u1 = loop_dismantle_v1(8, sh1);
+  sh2 = LoopState(xs: [9, 8, 7], count: 5);
+  u2 = loop_dismantle_v2(8, sh2);
+  c_val = consume_bag(DualBag(xs: [1, 2], ys: [3, 4], bonus: 11));
+  sw_len = match swap_vecs(([10, 20], [30, 40, 50])) { (a, b) -> a.len * 10 + b.len };
+  x1 = s1.xs[1] else #outOfBounds -> -1;
+  x2 = s2.xs[1] else #outOfBounds -> -1;
+  o1 = sh1.xs[1];
+  o2 = sh2.xs[1];
+  n1 = u1.xs[1] else #outOfBounds -> -1;
+  n2 = u2.xs[1] else #outOfBounds -> -1;
+  s1.count
+    + s2.count
+    + x1
+    + x2
+    + sh1.count
+    + sh2.count
+    + o1
+    + o2
+    + u1.count
+    + u2.count
+    + n1
+    + n2
+    + c_val
+    + sw_len
+} test { () -> 122 }
+
+/// Tests shared tuple dismantle preserves both original tuple components untouched.
+test_shared_tuple_dismantle_cow() -> bool {
+  orig = ([1, 2], [3, 4, 5]);
+  swapped = swap_vecs(orig);
+  (oa, ob) = orig;
+  (sa, sb) = swapped;
+  oa.len == 2 && ob.len == 3 && sa.len == 3 && sb.len == 2
+}
+
+/// Entry point returning the deterministic `DismantleTake` checksum for 4-way parity.
+main() -> int {
+  c = eval_dismantle_composition_checksum();
+  b1 = branch_dismantle(true, DualBag(xs: [1, 2], ys: [3], bonus: 7));
+  b2 = branch_dismantle(false, DualBag(xs: [1, 2], ys: [3], bonus: 7));
+  t = if test_shared_tuple_dismantle_cow() then 1 else 0;
+  c * 1000 + b1 + b2 + t
+}

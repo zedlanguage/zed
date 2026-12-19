@@ -157,11 +157,9 @@ test_http1_and_multipart_security_fixes() -> bool {
     #badRequest -> true,
     _ -> false,
   };
-  hdrs65 = loop i {
-    initial .acc = http_str_bytes("--b\r\n");
-    while i < 65;
-    acc' = acc.concat(http_str_bytes("X-H: v\r\n"));
-  }.acc.concat(http_str_bytes("\r\nbody\r\n--b--\r\n"));
+  line_b = http_str_bytes("X-H: v\r\n");
+  rep65 = for i in 0..<65 * 8 { line_b[i mod 8] else #outOfBounds -> 0 };
+  hdrs65 = http_str_bytes("--b\r\n").concat(rep65).concat(http_str_bytes("\r\nbody\r\n--b--\r\n"));
   ok_hdrs = match http1_parse_multipart(hdrs65, http_str_bytes("b"), 16) { #badRequest -> true, _ -> false };
   ok10 && ok_ws && ok_sp && ok_ctl && ok_hdrs
 }

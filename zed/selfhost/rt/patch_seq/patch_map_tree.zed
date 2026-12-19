@@ -1,0 +1,345 @@
+//! Mirrors: crates/zed-rt/src/patch_map.rs, crates/zed-rt/src/patch_pmap.rs
+//!
+//! Persistent `WB(3, 2)` keyed map (`PMapArena` / `PMapHandle`), keyed edit grouping
+//! (`group_keyed_edits`), `O(log n)` split/join, `O(n)` sorted build, and
+//! `O(m log(n/m + 1))` divide-and-conquer bulk `patch_pmap` with Perceus `rc == 1`
+//! in-place spine reuse.
+
+
+
+/// Sentinel null pointer for empty `PMap` subtrees.
+pmap_none() -> int = -1;
+
+/// `WB(3, 2)` balance predicate (`Delta = 3`).
+pmap_is_wb_balanced(ls: int, rs: int) -> bool = (ls + 1) <= 3 * (rs + 1)
+  && (rs + 1) <= 3 * (ls + 1);
+
+/// Persistent `WB(3, 2)` map node stored inside `PMapArena`.
+struct PMapNode { rc: int, key: int, val: int, size: int, left: int, right: int }
+
+/// Arena owning `PMapNode`s with Perceus `rc == 1` reuse tracking.
+struct PMapArena { nodes: [PMapNode], free_list: [int], live: int, reuses: int }
+
+/// Persistent handle to a keyed `WB(3, 2)` map.
+struct PMapHandle { root: int }
+
+/// Creates an empty `PMapArena`.
+pmap_arena_new() -> PMapArena = PMapArena(nodes: [], free_list: [], live: 0, reuses: 0);
+
+/// Creates an empty `PMapHandle`.
+pmap_empty() -> PMapHandle = PMapHandle(root: pmap_none());
+
+/// Returns node reference at [ptr].
+pmap_node_ref(arena: PMapArena, ptr: int) -> PMapNode = arena.nodes[ptr] else #outOfBounds -> PMapNode(
+  rc: 0,
+  key: 0,
+  val: 0,
+  size: 0,
+  left: pmap_none(),
+  right: pmap_none(),
+);
+
+/// Returns subtree size of [ptr] in `O(1)`.
+pmap_node_size(arena: PMapArena, ptr: int) -> int = if ptr < 0 {
+  0
+} else {
+  pmap_node_ref(arena, ptr).size
+};
+
+/// Returns entry count of [h] in `O(1)`.
+pmap_len(arena: PMapArena, h: PMapHandle) -> int = pmap_node_size(arena, h.root);
+
+/// Increments refcount of [ptr] in `O(1)`.
+pmap_retain(arena: PMapArena, ptr: int) -> PMapArena = if ptr < 0 {
+  arena
+} else {
+  n = pmap_node_ref(arena, ptr);
+  nodes1 = arena.nodes.set(
+    ptr,
+    PMapNode(rc: n.rc + 1, key: n.key, val: n.val, size: n.size, left: n.left, right: n.right),
+  ) else #outOfBounds -> arena.nodes;
+  PMapArena(nodes: nodes1, free_list: arena.free_list, live: arena.live, reuses: arena.reuses)
+};
+
+/// Shares [h] in `O(1)`.
+pmap_share(arena: PMapArena, h: PMapHandle) -> (PMapArena, PMapHandle) = (
+  pmap_retain(arena, h.root),
+  h,
+);
+
+/// Iteratively releases [ptr] and frees any subtree whose `rc` drops to `0`.
+pmap_release(arena: PMapArena, ptr: int) -> PMapArena = if ptr < 0 {
+  arena
+} else {
+  loop {
+    initial .a = arena;
+    initial stack: [int] = [ptr];
+    while stack.len > 0;
+    (s0, p) = stack.pop() else #empty -> (stack, pmap_none());
+    if p < 0 {
+      stack' = s0;
+    } else {
+      n = pmap_node_ref(a, p);
+      if n.rc > 1 {
+        nodes1 = a.nodes.set(
+          p,
+          PMapNode(rc: n.rc - 1, key: n.key, val: n.val, size: n.size, left: n.left, right: n.right),
+        ) else #outOfBounds -> a.nodes;
+        a' = PMapArena(nodes: nodes1, free_list: a.free_list, live: a.live, reuses: a.reuses);
+        stack' = s0;
+      } else {
+        nodes1 = a.nodes.set(
+          p,
+          PMapNode(rc: 0, key: 0, val: 0, size: 0, left: pmap_none(), right: pmap_none()),
+        ) else #outOfBounds -> a.nodes;
+        a' = PMapArena(
+          nodes: nodes1,
+          free_list: a.free_list.push(p),
+          live: a.live - 1,
+          reuses: a.reuses,
+        );
+        s1: [int] = if n.left >= 0 then s0.push(n.left) else s0;
+        s2: [int] = if n.right >= 0 then s1.push(n.right) else s1;
+        stack' = s2;
+      };
+    };
+  }.a
+};
+
+/// Drops [h] against [arena].
+pmap_drop(arena: PMapArena, h: PMapHandle) -> PMapArena = pmap_release(arena, h.root);
+
+/// Allocates a new `PMapNode` (reusing a freed slot if available).
+pmap_alloc(arena: PMapArena, key: int, val: int, left: int, right: int) -> (PMapArena, int) {
+  sz = 1 + pmap_node_size(arena, left) + pmap_node_size(arena, right);
+  node = PMapNode(rc: 1, key:, val:, size: sz, left:, right:);
+  if arena.free_list.len > 0 {
+    (fl1, slot) = arena.free_list.pop() else #empty -> (arena.free_list, 0);
+    nodes1 = arena.nodes.set(slot, node) else #outOfBounds -> arena.nodes;
+    (
+      PMapArena(nodes: nodes1, free_list: fl1, live: arena.live + 1, reuses: arena.reuses + 1),
+      slot,
+    )
+  } else {
+    slot = arena.nodes.len;
+    nodes1 = arena.nodes.push(node);
+    (
+      PMapArena(nodes: nodes1, free_list: arena.free_list, live: arena.live + 1, reuses: arena.reuses),
+      slot,
+    )
+  }
+}
+
+/// Unpacks an owned node into `(arena, key, val, left, right)`, retaining children if shared.
+local pmap_unpack_owned(arena: PMapArena, ptr: int) -> (PMapArena, int, int, int, int) {
+  n = pmap_node_ref(arena, ptr);
+  if n.rc == 1 {
+    nodes1 = arena.nodes.set(
+      ptr,
+      PMapNode(rc: 0, key: 0, val: 0, size: 0, left: pmap_none(), right: pmap_none()),
+    ) else #outOfBounds -> arena.nodes;
+    a1 = PMapArena(
+      nodes: nodes1,
+      free_list: arena.free_list.push(ptr),
+      live: arena.live - 1,
+      reuses: arena.reuses,
+    );
+    (a1, n.key, n.val, n.left, n.right)
+  } else {
+    a1 = pmap_retain(arena, n.left);
+    a2 = pmap_retain(a1, n.right);
+    a3 = pmap_release(a2, ptr);
+    (a3, n.key, n.val, n.left, n.right)
+  }
+}
+
+/// Single `WB(3, 2)` rebalance step combining `(left, key, val, right)`.
+local pmap_balance(arena: PMapArena, left: int, key: int, val: int, right: int) -> (PMapArena, int) {
+  ls = pmap_node_size(arena, left);
+  rs = pmap_node_size(arena, right);
+  if pmap_is_wb_balanced(ls, rs) {
+    pmap_alloc(arena, key, val, left, right)
+  } else if ls + 1 > 3 * (rs + 1) {
+    (a1, lk, lv, ll, lr) = pmap_unpack_owned(arena, left);
+    lls = pmap_node_size(a1, ll);
+    lrs = pmap_node_size(a1, lr);
+    if lrs + 1 < 2 * (lls + 1) {
+      (a2, nr) = pmap_alloc(a1, key, val, lr, right);
+      pmap_alloc(a2, lk, lv, ll, nr)
+    } else {
+      (a2, lrk, lrv, lrl, lrr) = pmap_unpack_owned(a1, lr);
+      (a3, nl) = pmap_alloc(a2, lk, lv, ll, lrl);
+      (a4, nr) = pmap_alloc(a3, key, val, lrr, right);
+      pmap_alloc(a4, lrk, lrv, nl, nr)
+    }
+  } else {
+    (a1, rk, rv, rl, rr) = pmap_unpack_owned(arena, right);
+    rls = pmap_node_size(a1, rl);
+    rrs = pmap_node_size(a1, rr);
+    if rls + 1 < 2 * (rrs + 1) {
+      (a2, nl) = pmap_alloc(a1, key, val, left, rl);
+      pmap_alloc(a2, rk, rv, nl, rr)
+    } else {
+      (a2, rlk, rlv, rll, rlr) = pmap_unpack_owned(a1, rl);
+      (a3, nl) = pmap_alloc(a2, key, val, left, rll);
+      (a4, nr) = pmap_alloc(a3, rk, rv, rlr, rr);
+      pmap_alloc(a4, rlk, rlv, nl, nr)
+    }
+  }
+}
+
+/// Spine frame for iterative `pmap_join_owned`.
+struct PMapFrame { key: int, val: int, sib: int, from_left: bool }
+
+/// Unwinds spine frames with `pmap_balance`.
+local pmap_unwind(arena: PMapArena, acc_init: int, frames: [PMapFrame]) -> (PMapArena, int) {
+  st = loop {
+    initial .a = arena;
+    initial .acc = acc_init;
+    initial idx = frames.len;
+    while idx > 0;
+    ni = idx - 1;
+    f = frames[ni] else #outOfBounds -> PMapFrame(key: 0, val: 0, sib: pmap_none(), from_left: true);
+    (a1, n1) = if f.from_left {
+      pmap_balance(a, f.sib, f.key, f.val, acc)
+    } else {
+      pmap_balance(a, acc, f.key, f.val, f.sib)
+    };
+    a' = a1;
+    acc' = n1;
+    idx' = ni;
+  };
+  (st.a, st.acc)
+}
+
+/// Joins owned `(left, key, val, right)` in `O(|log(n/m)| + 1)`.
+pmap_join_owned(arena: PMapArena, left: int, key: int, val: int, right: int) -> (PMapArena, int) {
+  ls = pmap_node_size(arena, left);
+  rs = pmap_node_size(arena, right);
+  if pmap_is_wb_balanced(ls, rs) {
+    pmap_alloc(arena, key, val, left, right)
+  } else if ls + 1 > 3 * (rs + 1) {
+    down = loop {
+      initial .a = arena;
+      initial .cur = left;
+      initial .frames: [PMapFrame] = [];
+      while cur >= 0 && pmap_node_size(a, cur) + 1 > 3 * (rs + 1);
+      (a1, k, v, l, r) = pmap_unpack_owned(a, cur);
+      a' = a1;
+      cur' = r;
+      frames' = frames.push(PMapFrame(key: k, val: v, sib: l, from_left: true));
+    };
+    (a0, acc0) = pmap_balance(down.a, down.cur, key, val, right);
+    pmap_unwind(a0, acc0, down.frames)
+  } else {
+    down = loop {
+      initial .a = arena;
+      initial .cur = right;
+      initial .frames: [PMapFrame] = [];
+      while cur >= 0 && pmap_node_size(a, cur) + 1 > 3 * (ls + 1);
+      (a1, k, v, l, r) = pmap_unpack_owned(a, cur);
+      a' = a1;
+      cur' = l;
+      frames' = frames.push(PMapFrame(key: k, val: v, sib: r, from_left: false));
+    };
+    (a0, acc0) = pmap_balance(down.a, left, key, val, down.cur);
+    pmap_unwind(a0, acc0, down.frames)
+  }
+}
+
+/// Joins two owned `WB(3, 2)` maps where all keys in [left] < all keys in [right].
+pmap_join2_owned(arena: PMapArena, left: int, right: int) -> (PMapArena, int) = if left < 0 {
+  (arena, right)
+} else if right < 0 {
+  (arena, left)
+} else {
+  down = loop {
+    initial .a = arena;
+    initial .cur = left;
+    initial .frames: [PMapFrame] = [];
+    while cur >= 0 && pmap_node_ref(a, cur).right >= 0;
+    (a1, k, v, l, r) = pmap_unpack_owned(a, cur);
+    a' = a1;
+    cur' = r;
+    frames' = frames.push(PMapFrame(key: k, val: v, sib: l, from_left: true));
+  };
+  (a1, pk, pv, rem_l, _r) = pmap_unpack_owned(down.a, down.cur);
+  (a2, new_l) = pmap_unwind(a1, rem_l, down.frames);
+  pmap_join_owned(a2, new_l, pk, pv, right)
+};
+
+/// `O(log n)` lookup of [key] in [h].
+pmap_get(arena: PMapArena, h: PMapHandle, key: int) -> int | #none = loop {
+  initial cur = h.root;
+  initial .found: int | #none = #none;
+  initial .done = false;
+  while cur >= 0 && !done;
+  n = pmap_node_ref(arena, cur);
+  if key < n.key {
+    cur' = n.left;
+  } else if key > n.key {
+    cur' = n.right;
+  } else {
+    found' = n.val;
+    done' = true;
+  };
+}.found;
+
+/// Splits owned tree [root] by [pivot_key] into `(arena, left_lt, found_val, right_gt)`.
+pmap_split_owned(
+  arena: PMapArena,
+  root: int,
+  pivot_key: int,
+) -> (PMapArena, int, int | #none, int) {
+  down = loop {
+    initial .a = arena;
+    initial .cur = root;
+    initial .l_frames: [PMapFrame] = [];
+    initial .r_frames: [PMapFrame] = [];
+    initial .found: int | #none = #none;
+    initial .rem_l = pmap_none();
+    initial .rem_r = pmap_none();
+    initial .hit = false;
+    while cur >= 0 && !hit;
+    (a1, k, v, l, r) = pmap_unpack_owned(a, cur);
+    a' = a1;
+    if pivot_key < k {
+      r_frames' = r_frames.push(PMapFrame(key: k, val: v, sib: r, from_left: false));
+      cur' = l;
+    } else if pivot_key > k {
+      l_frames' = l_frames.push(PMapFrame(key: k, val: v, sib: l, from_left: true));
+      cur' = r;
+    } else {
+      found' = v;
+      rem_l' = l;
+      rem_r' = r;
+      hit' = true;
+    };
+  };
+  l_res = loop {
+    initial .a = down.a;
+    initial .acc = down.rem_l;
+    initial idx = down.l_frames.len;
+    while idx > 0;
+    ni = idx - 1;
+    f = down.l_frames[ni] else #outOfBounds -> PMapFrame(key: 0, val: 0, sib: pmap_none(), from_left: true);
+    (a1, acc1) = pmap_join_owned(a, f.sib, f.key, f.val, acc);
+    a' = a1;
+    acc' = acc1;
+    idx' = ni;
+  };
+  r_res = loop {
+    initial .a = l_res.a;
+    initial .acc = down.rem_r;
+    initial idx = down.r_frames.len;
+    while idx > 0;
+    ni = idx - 1;
+    f = down.r_frames[ni] else #outOfBounds -> PMapFrame(key: 0, val: 0, sib: pmap_none(), from_left: false);
+    (a1, acc1) = pmap_join_owned(a, acc, f.key, f.val, f.sib);
+    a' = a1;
+    acc' = acc1;
+    idx' = ni;
+  };
+  (r_res.a, l_res.acc, down.found, r_res.acc)
+}
+

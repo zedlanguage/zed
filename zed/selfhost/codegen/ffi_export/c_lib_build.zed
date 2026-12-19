@@ -1,15 +1,18 @@
-//! End-to-end `@export("c")` native C library artifact planner & Sealed Object Boundary builder (`R7-03a`).
+//! End-to-end `@export("c")` native C library artifact planner & Sealed Object Boundary builder.
 //!
 //! Mirrors: crates/zed-codegen/src/ffi_export/c_lib_build.rs
 
 import codegen.atom_table.{AtomTable, atom_table_default};
 import codegen.c_abi.types.{CTypeArena};
+import codegen.ffi_call.seal.{ObjectSymbolRecord, SealedBoundaryPolicy, audit_sealed_object_with_rpaths};
 import codegen.ffi_export.c_lib_bridge.{emit_c_bridge_source};
 import codegen.ffi_export.emit_wrapper.{emit_c_wrappers};
 import codegen.ffi_export.header.{emit_abi_dump_json, emit_c_header};
 import codegen.ffi_export.plan.{plan_c_exports};
 import codegen.ffi_export.spec.{ExportManifest, ExportModuleSpec};
+import codegen.obj_emit.{compiler_symbol_denylist, find_disallowed_symbols_in_list};
 import codegen.s1_core.clif_ir.{CodegenError, OptLevel};
+import codegen.s1_core.str_util.{sort_dedup_strs, str_starts_with};
 import hash.digest.{Digest};
 import zir.ir.{ZirModule};
 import zir.rc_model.{ModuleRcPlan};
@@ -46,8 +49,20 @@ struct CLibraryArtifactPlan {
   abi_json_src: Utf8String,
 }
 
-/// ASCII bytes for static archive extension and MRI path validation checks.
-local ARCHIVE_EXT = { #dot -> 46, #lowerA -> 97, #upperA -> 65, #lf -> 10, #cr -> 13, #quote -> 34 };
+/// ASCII byte constants for static archive extension and `ar -M` MRI path validation.
+local ARCHIVE_ASCII = {
+  #space -> 32,
+  #quote -> 34,
+  #squote -> 39,
+  #lparen -> 40,
+  #rparen -> 41,
+  #comma -> 44,
+  #dot -> 46,
+  #semi -> 59,
+  #upperA -> 65,
+  #lowerA -> 97,
+  #del -> 127,
+};
 
 /// Checks whether [path] requests a static archive (ends with `".a"` or `".A"`).
 is_static_library_path(path: Utf8String) -> bool {
@@ -55,29 +70,163 @@ is_static_library_path(path: Utf8String) -> bool {
   if n < 2 { false } else {
     b0 = path.byte_at(n - 2) else #outOfBounds -> 0;
     b1 = path.byte_at(n - 1) else #outOfBounds -> 0;
-    b0 == ARCHIVE_EXT[#dot] && (b1 == ARCHIVE_EXT[#lowerA] || b1 == ARCHIVE_EXT[#upperA])
+    b0 == ARCHIVE_ASCII[#dot] && (b1 == ARCHIVE_ASCII[#lowerA] || b1 == ARCHIVE_ASCII[#upperA])
   }
 }
 
-/// Validates that [path] is safe for `ar -M` MRI scripts (no `\n`, `\r`, or `"`).
+/// Validates that [path] is safe for `ar -M` MRI scripts (non-empty, printable, no delimiter chars).
 mri_safe_path(path: Utf8String) -> #ok(Utf8String) | #err(CodegenError) {
-  bad = loop i {
-    initial .hit = false;
-    while i < path.byte_len && !hit;
-    b = path.byte_at(i) else #outOfBounds -> 0;
-    hit' = b == ARCHIVE_EXT[#lf] || b == ARCHIVE_EXT[#cr] || b == ARCHIVE_EXT[#quote];
-  }.hit;
-  if bad { #err(#backend("path contains forbidden MRI script characters")) } else { #ok(path) }
+  if path.byte_len == 0 { #err(#link("unsafe path for ar -M script: ``")) } else {
+    bad = loop i {
+      initial .hit = false;
+      while i < path.byte_len && !hit;
+      b = path.byte_at(i) else #outOfBounds -> 0;
+      hit' = b <= ARCHIVE_ASCII[#space]
+        || b == ARCHIVE_ASCII[#del]
+        || b == ARCHIVE_ASCII[#quote]
+        || b == ARCHIVE_ASCII[#squote]
+        || b == ARCHIVE_ASCII[#comma]
+        || b == ARCHIVE_ASCII[#semi]
+        || b == ARCHIVE_ASCII[#lparen]
+        || b == ARCHIVE_ASCII[#rparen];
+    }.hit;
+    if bad { #err(#link("unsafe path for ar -M script: `" ++ path ++ "`")) } else { #ok(path) }
+  }
 }
 
-/// Collects the sorted list of publicly exported C symbol names for Sealed Object Boundary auditing.
+/// Collects the sorted, deduplicated list of publicly exported C symbol names for [manifest].
 collect_public_export_symbols(manifest: ExportManifest) -> [Utf8String] {
-  base = loop i {
-    initial .acc: [Utf8String] = [];
+  pfx = manifest.prefix;
+  seed: [Utf8String] = [pfx ++ "_abi_hash", pfx ++ "_str_of", pfx ++ "_str_cmp", pfx ++ "_free"];
+  all_syms = loop i {
+    initial .acc = seed;
     while i < manifest.functions.len;
-    acc' = match manifest.functions[i] { #outOfBounds -> acc, f -> acc.push(f.spec.c_symbol) };
+    acc' = match manifest.functions[i] {
+      #outOfBounds -> acc,
+      f -> {
+        a1 = acc.push(f.spec.c_symbol);
+        if f.needs_arena_return { a1.push(f.result_struct_name ++ "_free") } else { a1 }
+      },
+    };
   }.acc;
-  if manifest.uses_arena { base.push(manifest.prefix ++ "_free") } else { base }
+  sort_dedup_strs(all_syms)
+}
+
+/// Emits the GNU ld `--version-script` exposing only [exported_symbols] as global symbols.
+build_version_script(exported_symbols: [Utf8String]) -> Utf8String {
+  body = loop i {
+    initial .acc = "{\n  global:\n";
+    while i < exported_symbols.len;
+    sym = exported_symbols[i] else #outOfBounds -> "";
+    acc' = acc ++ "    " ++ sym ++ ";\n";
+  }.acc;
+  body ++ "  local:\n    *;\n};\n"
+}
+
+/// Emits a validated `ar -M` MRI script combining [zed_o], [wrap_o], [bridge_o], and [archive_path].
+build_mri_script(
+  abs_out: Utf8String,
+  zed_o: Utf8String,
+  wrap_o: Utf8String,
+  bridge_o: Utf8String,
+  archive_path: Utf8String,
+) -> #ok(Utf8String) | #err(CodegenError) {
+  match mri_safe_path(abs_out) {
+    #err(e) -> #err(e),
+    #ok(p_out) -> match mri_safe_path(zed_o) {
+      #err(e) -> #err(e),
+      #ok(p_zed) -> match mri_safe_path(wrap_o) {
+        #err(e) -> #err(e),
+        #ok(p_wrap) -> match mri_safe_path(bridge_o) {
+          #err(e) -> #err(e),
+          #ok(p_br) -> match mri_safe_path(archive_path) {
+            #err(e) -> #err(e),
+            #ok(p_ar) -> #ok(
+              "CREATE "
+                ++ p_out
+                ++ "\nADDMOD "
+                ++ p_zed
+                ++ "\nADDMOD "
+                ++ p_wrap
+                ++ "\nADDMOD "
+                ++ p_br
+                ++ "\nADDLIB "
+                ++ p_ar
+                ++ "\nSAVE\nEND\n",
+            ),
+          },
+        },
+      },
+    },
+  }
+}
+
+/// Returns `true` iff `DT_NEEDED` library [lib] is an allowlisted system libc/runtime library.
+is_system_libc_name(lib: Utf8String) -> bool {
+  str_starts_with(lib, "libc.so")
+    || str_starts_with(lib, "libm.so")
+    || str_starts_with(lib, "libpthread.so")
+    || str_starts_with(lib, "libdl.so")
+    || str_starts_with(lib, "librt.so")
+    || str_starts_with(lib, "libgcc_s.so")
+    || str_starts_with(lib, "ld-linux")
+    || str_starts_with(lib, "libc.musl")
+}
+
+/// Audits extracted shared-library ELF metadata against compiler-symbol, host-rpath, `DT_NEEDED`, and Sealed
+/// Object Boundary policies.
+audit_shared_library_metadata(
+  records: [ObjectSymbolRecord],
+  rpaths: [Utf8String],
+  dt_needed: [Utf8String],
+  exported_symbols: [Utf8String],
+) -> #ok | #err(CodegenError) {
+  sym_names = for r in records { r.name };
+  bad_compiler = find_disallowed_symbols_in_list(sym_names, compiler_symbol_denylist());
+  if bad_compiler.len > 0 {
+    #err(#backend("emitted C library leaked compiler symbol(s): " ++ bad_compiler.concat(", ")))
+  } else if rpaths.len > 0 {
+    #err(#backend("emitted C library leaked host rpath(s): " ++ rpaths.concat(", ")))
+  } else {
+    bad_needed = loop i {
+      initial .found: #none | #some(Utf8String) = #none;
+      while i < dt_needed.len && match found { #none -> true, #some(_) -> false };
+      lib = dt_needed[i] else #outOfBounds -> "";
+      if !is_system_libc_name(lib) {
+        found' = #some(lib);
+      };
+    }.found;
+    match bad_needed {
+      #some(lib) -> #err(#backend("emitted C library carries unexpected DT_NEEDED `" ++ lib ++ "`")),
+      #none -> {
+        os_st = loop i {
+          initial .fixed_os: [Utf8String] = [];
+          initial .weak_os: [Utf8String] = [];
+          while i < records.len;
+          nxt = match records[i] {
+            #outOfBounds -> (fixed_os, weak_os),
+            rec -> if !rec.is_defined && rec.binding == #globalBind {
+              (fixed_os.push(rec.name), weak_os)
+            } else if !rec.is_defined && rec.binding == #weakBind {
+              (fixed_os, weak_os.push(rec.name))
+            } else { (fixed_os, weak_os) },
+          };
+          fixed_os', weak_os' = nxt;
+        };
+        policy = SealedBoundaryPolicy(
+          allowed_exports: exported_symbols,
+          allowed_foreign_imports: [],
+          fixed_os_abi_imports: os_st.fixed_os,
+          allowed_weak_os_symbols: os_st.weak_os,
+          require_all_exports: true,
+        );
+        match audit_sealed_object_with_rpaths(records, rpaths, policy) {
+          #ok(_) -> #ok,
+          #err(_) -> #err(#backend("C library ELF audit failed: sealed boundary violation")),
+        }
+      },
+    }
+  }
 }
 
 /// Plans and generates all pure artifacts (`.h`, wrappers `.c`, bridge `.c`, `.abi.json`, symbol allowlist).

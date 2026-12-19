@@ -10,7 +10,7 @@ import ml.torch.tensor.{Tensor, tensor_from_data, tensor_numel};
 /// Named test constants avoiding bare magic literals.
 local AUD_K = { #zero -> 0, #two -> 2, #maxDepth -> 8 };
 
-/// Returns an empty [Tensor] fallback for error handling in tests.
+/// Returns an empty `Tensor` fallback for error handling in tests.
 local empty_tensor() -> Tensor = Tensor(shape: [], strides: [], offset: 0, data: []);
 
 /// Verifies `llama/num.zed` `silu_f64(-Inf) == 0.0`, `silu_f64(+Inf) == +Inf`, `silu_f64(NaN)` is `NaN`, and

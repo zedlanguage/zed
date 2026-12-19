@@ -1,0 +1,351 @@
+//! Pure-Zed port of `zedc sim` deterministic fault-injection, torn-write WAL VFS, checksummed recovery
+//! (`#transactional` vs `#idempotent` vs `#raw`), handle reclamation, and 1-minimal `ddmin_shrink` tests.
+//!
+//! - Ports: crates/zed-rt/tests/port_fault_sim_tests.rs
+//! - Ports: zed/lib/sim/sim_test.zed
+
+/// Deterministic fault categories supported by `zedc sim`.
+type FaultKind = #ioTimeout
+  | #eintr
+  | #tornWrite
+  | #fsyncDrop
+  | #clockSkew
+  | #diskFull
+  | #reorderPending
+  | #crashStop
+  | #permissionDenied;
+
+/// Commit durability strength tag for a WAL record.
+type CommitStrength = #transactional | #idempotent | #raw;
+
+/// Single WAL record before checksummed framing.
+struct WalRecord {
+  seq: int,
+  tx_id: int,
+  strength: CommitStrength,
+  is_commit: bool,
+  idem_key: int,
+  payload: [int],
+}
+
+/// Summary produced by deterministic WAL recovery over a durable byte stream.
+struct WalRecovery {
+  valid_bytes: int,
+  discarded_tail_bytes: int,
+  committed_tx_count: int,
+  rolled_back_tx_count: int,
+  idempotent_count: int,
+  deduplicated_retries: int,
+  raw_count: int,
+}
+
+/// Durable-vs-pending in-memory WAL virtual filesystem double.
+struct WalVfs { durable: [int], pending: [int], open_handles: int, crashed_count: int }
+
+/// Single scheduled fault injection event.
+struct FaultEvent { step: int, kind: FaultKind, param: int }
+
+/// Deterministic fault simulator state.
+struct FaultSim { prng: int, mask: int, ppm: int, step: int, events: [FaultEvent], vfs: WalVfs }
+
+/// Result of 1-minimal `ddmin` schedule shrinking.
+struct ShrinkResult { minimal: [FaultEvent], is_one_minimal: bool }
+
+/// Constants for deterministic WAL framing and simulation seeds.
+local SIM_C = {
+  #magic -> 195,
+  #headerLen -> 7,
+  #ppmScale -> 1000000,
+  #lcgMul -> 1103515245,
+  #lcgInc -> 12345,
+  #lcgMod -> 2147483647,
+  #bitTornWrite -> 4,
+  #bitFsyncDrop -> 8,
+  #allMask -> 511,
+};
+
+/// Advances the deterministic PRNG one step (`0 <= next < lcgMod`).
+prng_next(state: int) -> int {
+  raw = (state * SIM_C[#lcgMul] + SIM_C[#lcgInc]) mod SIM_C[#lcgMod];
+  if raw < 0 then raw + SIM_C[#lcgMod] else raw
+}
+
+/// Computes a deterministic 31-bit checksum over an integer byte slice.
+wal_checksum(xs: [int], start: int, len: int) -> int {
+  loop i {
+    initial .h = 216613626;
+    while i < len;
+    b = xs[start + i] else #outOfBounds -> 0;
+    h' = (h * 16777619 + b + 17) mod SIM_C[#lcgMod];
+  }.h
+}
+
+/// Encodes a `WalRecord` into a framed integer-byte sequence:
+/// `[magic, seq, tx_id, strength_tag, is_commit, idem_key, payload_len, payload..., checksum]`.
+wal_encode(r: WalRecord) -> [int] {
+  stag = match r.strength { #transactional -> 1, #idempotent -> 2, #raw -> 3 };
+  cflag = if r.is_commit then 1 else 0;
+  hdr = [SIM_C[#magic], r.seq, r.tx_id, stag, cflag, r.idem_key, r.payload.len];
+  body = loop i {
+    initial .out = hdr;
+    while i < r.payload.len;
+    b = r.payload[i] else #outOfBounds -> 0;
+    out' = out.push(b);
+  }.out;
+  chk = wal_checksum(body, 0, body.len);
+  body.push(chk)
+}
+
+/// Appends [src] onto [dst] in `O(src.len)` via linear `.push`.
+bytes_append(dst: [int], src: [int]) -> [int] {
+  loop i {
+    initial .out = dst;
+    while i < src.len;
+    b = src[i] else #outOfBounds -> 0;
+    out' = out.push(b);
+  }.out
+}
+
+/// Returns the subslice `xs[0..<end]`.
+bytes_prefix(xs: [int], end: int) -> [int] {
+  lim = if end < 0 then 0 else if end > xs.len then xs.len else end;
+  loop i {
+    initial .out: [int] = [];
+    while i < lim;
+    b = xs[i] else #outOfBounds -> 0;
+    out' = out.push(b);
+  }.out
+}
+
+/// Checks whether [xs] contains integer [target].
+contains_int(xs: [int], target: int) -> bool {
+  loop i {
+    initial .found = false;
+    while i < xs.len && !found;
+    v = xs[i] else #outOfBounds -> -1;
+    found' = v == target;
+  }.found
+}
+
+/// Recovers valid framed WAL records from [buf], truncating any torn or corrupted tail cleanly.
+wal_recover(buf: [int]) -> WalRecovery {
+  hdr_len = SIM_C[#headerLen];
+  lp = loop _step {
+    initial .pos = 0;
+    initial .tx_ids: [int] = [];
+    initial .committed_txs: [int] = [];
+    initial .idem_keys: [int] = [];
+    initial .dedups = 0;
+    initial .raws = 0;
+    initial .stopped = false;
+    while !stopped && pos + hdr_len + 1 <= buf.len;
+    magic = buf[pos] else #outOfBounds -> -1;
+    tx_id = buf[pos + 2] else #outOfBounds -> 0;
+    stag = buf[pos + 3] else #outOfBounds -> 0;
+    cflag = buf[pos + 4] else #outOfBounds -> 0;
+    ikey = buf[pos + 5] else #outOfBounds -> 0;
+    plen = buf[pos + 6] else #outOfBounds -> -1;
+    frame_len = hdr_len + plen + 1;
+    ok_hdr = magic == SIM_C[#magic] && plen >= 0 && stag >= 1 && stag <= 3 && pos + frame_len <= buf.len;
+    chk_got = if ok_hdr then (buf[pos + hdr_len + plen] else #outOfBounds -> -1) else -1;
+    chk_want = if ok_hdr then wal_checksum(buf, pos, hdr_len + plen) else -2;
+    valid = ok_hdr && chk_got == chk_want;
+    stopped' = !valid;
+    pos' = if valid then pos + frame_len else pos;
+    tx_ids' = if valid && stag == 1 then tx_ids.push(tx_id) else tx_ids;
+    committed_txs' = if valid && stag == 1 && cflag == 1 && !contains_int(committed_txs, tx_id) {
+      committed_txs.push(tx_id)
+    } else { committed_txs };
+    is_dup = valid && stag == 2 && contains_int(idem_keys, ikey);
+    idem_keys' = if valid && stag == 2 && !is_dup then idem_keys.push(ikey) else idem_keys;
+    dedups' = if is_dup then dedups + 1 else dedups;
+    raws' = if valid && stag == 3 then raws + 1 else raws;
+  };
+  tx_counts = loop i {
+    initial .comm = 0;
+    initial .roll = 0;
+    while i < lp.tx_ids.len;
+    tid = lp.tx_ids[i] else #outOfBounds -> -1;
+    is_c = contains_int(lp.committed_txs, tid);
+    comm' = if is_c then comm + 1 else comm;
+    roll' = if is_c then roll else roll + 1;
+  };
+  WalRecovery(
+    valid_bytes: lp.pos,
+    discarded_tail_bytes: buf.len - lp.pos,
+    committed_tx_count: tx_counts.comm,
+    rolled_back_tx_count: tx_counts.roll,
+    idempotent_count: lp.idem_keys.len,
+    deduplicated_retries: lp.dedups,
+    raw_count: lp.raws,
+  )
+}
+
+/// Simulates a crash-stop on [vfs]: closes all open handles and either tears or drops pending bytes.
+wal_vfs_crash(vfs: WalVfs, seed: int, mask: int) -> WalVfs {
+  torn_on = mask / SIM_C[#bitTornWrite] mod 2 == 1;
+  next_durable = if torn_on && vfs.pending.len > 1 {
+    cut = 1 + (prng_next(seed) mod (vfs.pending.len - 1) else #divByZero -> 0);
+    bytes_append(vfs.durable, bytes_prefix(vfs.pending, cut))
+  } else { vfs.durable };
+  WalVfs(durable: next_durable, pending: [], open_handles: 0, crashed_count: vfs.crashed_count + 1)
+}
+
+/// Runs one deterministic fault-sim write+fsync step.
+sim_write(sim: FaultSim, rec: WalRecord) -> FaultSim {
+  p1 = prng_next(sim.prng);
+  drop_fsync = sim.mask / SIM_C[#bitFsyncDrop] mod 2 == 1 && p1 mod SIM_C[#ppmScale] < sim.ppm;
+  encoded = wal_encode(rec);
+  pend = bytes_append(sim.vfs.pending, encoded);
+  next_vfs = if drop_fsync { sim.vfs with { pending = pend } } else {
+    sim.vfs with { durable = bytes_append(sim.vfs.durable, pend), pending = [] }
+  };
+  next_ev = if drop_fsync {
+    sim.events.push(FaultEvent(step: sim.step, kind: #fsyncDrop, param: p1 mod 97))
+  } else { sim.events };
+  sim with { prng = p1, step = sim.step + 1, events = next_ev, vfs = next_vfs }
+}
+
+/// Drops index [skip_idx] from a `FaultEvent` schedule.
+drop_event_at(xs: [FaultEvent], skip_idx: int) -> [FaultEvent] {
+  loop i {
+    initial .out: [FaultEvent] = [];
+    while i < xs.len;
+    e = xs[i] else #outOfBounds -> FaultEvent(step: -1, kind: #ioTimeout, param: 0);
+    out' = if i == skip_idx then out else out.push(e);
+  }.out
+}
+
+/// 1-minimal `ddmin_shrink` over a failing fault schedule with predicate `has_pair` (`step 2` & `step 7`).
+ddmin_shrink_pair(sched: [FaultEvent]) -> ShrinkResult {
+  check_fail = (cand: [FaultEvent]) -> {
+    a = cand.where(e -> e.step == 2 && e.kind == #tornWrite).len > 0;
+    b = cand.where(e -> e.step == 7 && e.kind == #crashStop).len > 0;
+    a && b
+  };
+  reduced = loop _round {
+    initial .cur = sched;
+    initial .changed = true;
+    while changed;
+    probe = loop i {
+      initial .found = false;
+      initial .next_cur = cur;
+      while i < cur.len && !found;
+      cand = drop_event_at(cur, i);
+      hit = check_fail(cand);
+      found' = hit;
+      next_cur' = if hit then cand else next_cur;
+    };
+    changed' = probe.found;
+    cur' = probe.next_cur;
+  }.cur;
+  one_min = loop i {
+    initial .ok = true;
+    while i < reduced.len && ok;
+    ok' = !check_fail(drop_event_at(reduced, i));
+  }.ok;
+  ShrinkResult(minimal: reduced, is_one_minimal: one_min && check_fail(reduced))
+}
+
+/// Verifies multi-seed determinism: identical seeds produce identical schedules; distinct seeds diverge.
+test_multi_seed_determinism() -> bool {
+  r1 = WalRecord(seq: 1, tx_id: 1, strength: #transactional, is_commit: true, idem_key: 0, payload: [10, 20]);
+  r2 = WalRecord(seq: 2, tx_id: 0, strength: #idempotent, is_commit: true, idem_key: 42, payload: [30]);
+  empty_vfs = WalVfs(durable: [], pending: [], open_handles: 0, crashed_count: 0);
+  a = sim_write(
+    sim_write(
+      FaultSim(prng: 42, mask: SIM_C[#allMask], ppm: 450000, step: 0, events: [], vfs: empty_vfs),
+      r1,
+    ),
+    r2,
+  );
+  b = sim_write(
+    sim_write(
+      FaultSim(prng: 42, mask: SIM_C[#allMask], ppm: 450000, step: 0, events: [], vfs: empty_vfs),
+      r1,
+    ),
+    r2,
+  );
+  c = sim_write(
+    sim_write(
+      FaultSim(prng: 1337, mask: SIM_C[#allMask], ppm: 450000, step: 0, events: [], vfs: empty_vfs),
+      r1,
+    ),
+    r2,
+  );
+  a.prng == b.prng && a.vfs.durable == b.vfs.durable && a.events.len == b.events.len && a.prng != c.prng
+}
+
+/// Verifies exhaustive torn-write prefix sweep (`0..<full.len`), checksum corruption, and tx/idem recovery.
+test_wal_torn_prefix_and_corruption_recovery() -> bool {
+  recs = [
+    WalRecord(seq: 1, tx_id: 10, strength: #transactional, is_commit: false, idem_key: 0, payload: [1, 2]),
+    WalRecord(seq: 2, tx_id: 10, strength: #transactional, is_commit: true, idem_key: 0, payload: [3, 4]),
+    WalRecord(seq: 3, tx_id: 0, strength: #idempotent, is_commit: true, idem_key: 77, payload: [9]),
+    WalRecord(seq: 4, tx_id: 0, strength: #idempotent, is_commit: true, idem_key: 77, payload: [9]),
+    WalRecord(seq: 5, tx_id: 0, strength: #raw, is_commit: false, idem_key: 0, payload: [5]),
+    WalRecord(seq: 6, tx_id: 20, strength: #transactional, is_commit: false, idem_key: 0, payload: [7, 8]),
+  ];
+  dummy = WalRecord(seq: 0, tx_id: 0, strength: #raw, is_commit: false, idem_key: 0, payload: []);
+  full = loop i {
+    initial .buf: [int] = [];
+    while i < recs.len;
+    r = recs[i] else #outOfBounds -> dummy;
+    buf' = bytes_append(buf, wal_encode(r));
+  }.buf;
+  rf = wal_recover(full);
+  full_ok = rf.valid_bytes == full.len
+    && rf.discarded_tail_bytes == 0
+    && rf.committed_tx_count == 2
+    && rf.rolled_back_tx_count == 1
+    && rf.idempotent_count == 1
+    && rf.deduplicated_retries == 1
+    && rf.raw_count == 1;
+  sweep_ok = loop cut {
+    initial .ok = true;
+    while cut < full.len && ok;
+    r = wal_recover(bytes_prefix(full, cut));
+    ok' = r.valid_bytes + r.discarded_tail_bytes == cut
+      && (r.committed_tx_count == 0 || r.committed_tx_count == 2);
+  }.ok;
+  bad_crc = bytes_prefix(full, full.len - 1).push(999999);
+  rc = wal_recover(bad_crc);
+  crc_ok = rc.discarded_tail_bytes > 0 && rc.committed_tx_count == 2;
+  full_ok && sweep_ok && crc_ok
+}
+
+/// Verifies crash-stop torn-write, unflushed drop, handle reclamation (`open_handles == 0`), and
+/// `ddmin_shrink`.
+test_crash_reclaim_and_ddmin_shrink() -> bool {
+  r1 = WalRecord(seq: 1, tx_id: 1, strength: #transactional, is_commit: true, idem_key: 0, payload: [8, 9]);
+  v0 = WalVfs(durable: [], pending: wal_encode(r1), open_handles: 3, crashed_count: 0);
+  v_torn = wal_vfs_crash(v0, 1337, SIM_C[#bitTornWrite]);
+  v_drop = wal_vfs_crash(v0, 99, SIM_C[#bitFsyncDrop]);
+  rec_torn = wal_recover(v_torn.durable);
+  sched = [
+    FaultEvent(step: 0, kind: #ioTimeout, param: 1),
+    FaultEvent(step: 1, kind: #eintr, param: 2),
+    FaultEvent(step: 2, kind: #tornWrite, param: 3),
+    FaultEvent(step: 3, kind: #fsyncDrop, param: 4),
+    FaultEvent(step: 4, kind: #clockSkew, param: 5),
+    FaultEvent(step: 5, kind: #diskFull, param: 6),
+    FaultEvent(step: 6, kind: #reorderPending, param: 7),
+    FaultEvent(step: 7, kind: #crashStop, param: 8),
+    FaultEvent(step: 8, kind: #permissionDenied, param: 9),
+    FaultEvent(step: 9, kind: #ioTimeout, param: 10),
+  ];
+  shrunk = ddmin_shrink_pair(sched);
+  v_torn.open_handles == 0
+    && v_torn.pending.len == 0
+    && rec_torn.valid_bytes == 0
+    && v_drop.durable.len == 0
+    && shrunk.minimal.len == 2
+    && shrunk.is_one_minimal
+}
+
+/// Entry point returning the count of passing `zedc sim` WAL fault-injection predicates (`3`).
+main() -> int = [
+  test_multi_seed_determinism(),
+  test_wal_torn_prefix_and_corruption_recovery(),
+  test_crash_reclaim_and_ddmin_shrink(),
+].where(b -> b).len;

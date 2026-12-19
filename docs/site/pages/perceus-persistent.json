@@ -5,9 +5,9 @@
   "bfsLevel": 4,
   "anchor": "#perceus-persistent",
   "title": "Memory Reuse Without a Garbage Collector",
-  "summary": "Stream multi-stage pipelines directly in CPU registers with Perceus zero-RAM producer-consumer fusion — and whenever data is stored, share unchanged structure across versions and reuse unique (`rc == 1`) memory in place with no garbage collector.",
+  "summary": "Under Zed's Unified Memory Plan (UMP), multi-stage pipelines stream directly in CPU registers via Perceus zero-RAM producer-consumer fusion — and whenever data is stored, unchanged structure is shared across versions and unique (`rc == 1`) memory is reused in place with no garbage collector.",
   "highlights": [
-    "Perceus zero-RAM fusion: chained `produce -> filter -> reduce` pipelines stream elements in registers without allocating intermediate arrays in RAM.",
+    "Unified Memory Plan (UMP) + Perceus zero-RAM fusion: chained `produce -> keepAbove -> reduce` pipelines stream elements in registers without allocating intermediate arrays in RAM.",
     "When a value has no other readers (`rc == 1`), Perceus updates and recycles its memory in place at C speed.",
     "Memory is freed the instant its last use finishes: no garbage collector, no lifetime annotations, and no pauses."
   ],

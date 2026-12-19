@@ -1,0 +1,143 @@
+//! Mirrors: crates/zed-rt/src/seq_chunk.rs
+//!
+//! Stable-key `chunk_by` grouping contiguous equivalent-key runs iteratively in
+//! `O(r log(n/r + 1)) <= O(n)` time with exact source-rank preservation and
+//! Perceus `rc == 1` subtree reuse.
+
+import rt.patch_seq.seq_iter.{seq_iter_new, seq_iter_next};
+import rt.patch_seq.seq_order.{
+  SeqErr,OrderTag, SeqError, order_after_slice};
+import rt.patch_seq.seq_slice.{seq_split_at_rank_owned};
+import rt.patch_seq.seq_tree.{SeqArena, SeqHandle, seq_none, seq_release_node, seq_retain_node};
+import rt.patch_seq.seq_core.{seq_len};
+
+/// One contiguous equivalent-key run produced by `seq_chunk_by` / `seq_into_chunk_by`.
+struct SeqChunk { key: int, start_rank: int, elements: SeqHandle }
+
+/// Returns the number of elements in [chunk] (`>= 1`).
+seq_chunk_len(arena: SeqArena, chunk: SeqChunk) -> int = seq_len(arena, chunk.elements);
+
+/// Returns the exclusive end rank `start_rank + len` in the source sequence.
+seq_chunk_end_rank(arena: SeqArena, chunk: SeqChunk) -> int = chunk.start_rank
+  + seq_len(arena, chunk.elements);
+
+/// Detected contiguous run boundary `(key, start_rank)`.
+struct ChunkRunSpec { key: int, start_rank: int }
+
+/// Work item for balanced divide-and-conquer chunk splitting.
+struct ChunkWorkItem { node: int, run_lo: int, run_hi: int }
+
+/// Scans [seq] in a single `O(n)` zero-node-allocation pass to identify contiguous runs.
+local detect_chunk_runs(
+  arena: SeqArena,
+  seq: SeqHandle,
+  key_fn: (int) -> int,
+) -> [ChunkRunSpec] = loop {
+  initial .it = seq_iter_new(arena, seq);
+  initial idx = 0;
+  initial .runs: [ChunkRunSpec] = [];
+  initial .done = false;
+  while !done;
+  match seq_iter_next(arena, it) {
+    #none -> {
+      done' = true;
+    },
+    (next_it, v) -> {
+      k = key_fn(v);
+      same = if runs.len == 0 {
+        false
+      } else {
+        prev = runs[runs.len - 1] else #outOfBounds -> ChunkRunSpec(key: 0, start_rank: 0);
+        prev.key == k
+      };
+      it' = next_it;
+      idx' = idx + 1;
+      runs' = if same then runs else runs.push(ChunkRunSpec(key: k, start_rank: idx));
+      done' = false;
+    },
+  };
+}.runs;
+
+/// Balanced divide-and-conquer splitting across [runs] in `O(r log(n/r + 1)) <= O(n)` time.
+local split_runs_balanced(
+  arena: SeqArena,
+  root: int,
+  order: OrderTag,
+  runs: [ChunkRunSpec],
+  owned: bool,
+) -> (SeqArena, [SeqChunk]) | SeqError {
+  if runs.len == 0 {
+    a1 = if owned then seq_release_node(arena, root) else arena;
+    (a1, [])
+  } else {
+    slice_order = order_after_slice(order);
+    a0 = if owned then arena else seq_retain_node(arena, root);
+    st = loop {
+      initial .a = a0;
+      initial .pending: [ChunkWorkItem] = [ChunkWorkItem(node: root, run_lo: 0, run_hi: runs.len)];
+      initial .done: [SeqChunk] = [];
+      initial .failed = false;
+      initial .err: SeqErr = #budgetExceeded(bytes: 0);
+      while pending.len > 0 && !failed;
+      last_p = pending.len - 1;
+      item = pending[last_p] else #outOfBounds -> ChunkWorkItem(
+        node: seq_none(),
+        run_lo: 0,
+        run_hi: 0,
+      );
+      p0 = pending.slice(0, last_p);
+      if item.run_hi - item.run_lo == 1 {
+        run = runs[item.run_lo] else #outOfBounds -> ChunkRunSpec(key: 0, start_rank: 0);
+        chunk = SeqChunk(
+          key: run.key,
+          start_rank: run.start_rank,
+          elements: SeqHandle(root: item.node, order: slice_order),
+        );
+        pending' = p0;
+        done' = done.push(chunk);
+        failed' = false;
+        
+      } else {
+        mid = item.run_lo + ((item.run_hi - item.run_lo) div 2);
+        r_mid = runs[mid] else #outOfBounds -> ChunkRunSpec(key: 0, start_rank: 0);
+        r_lo = runs[item.run_lo] else #outOfBounds -> ChunkRunSpec(key: 0, start_rank: 0);
+        left_count = r_mid.start_rank - r_lo.start_rank;
+        match seq_split_at_rank_owned(a, item.node, left_count) {
+          #seqErr(e) -> {
+            pending' = p0;
+            failed' = true;
+            err' = e;
+          },
+          (a1, left_node, right_node) -> {
+            p1 = p0
+              .push(ChunkWorkItem(node: right_node, run_lo: mid, run_hi: item.run_hi))
+              .push(ChunkWorkItem(node: left_node, run_lo: item.run_lo, run_hi: mid));
+            a' = a1;
+            pending' = p1;
+            failed' = false;
+            
+          },
+        }
+      };
+    };
+    if st.failed {
+      #seqErr(st.err)
+    } else {
+      (st.a, st.done)
+    }
+  }
+}
+
+/// Groups contiguous equivalent-key runs in `O(r log(n/r + 1)) <= O(n)` keeping [seq] intact.
+seq_chunk_by(arena: SeqArena, seq: SeqHandle, key_fn: (int) -> int) -> (SeqArena, [SeqChunk])
+  | SeqError {
+  runs = detect_chunk_runs(arena, seq, key_fn);
+  split_runs_balanced(arena, seq.root, seq.order, runs, false)
+}
+
+/// Consuming `chunk_by` with Perceus `rc == 1` subtree reuse (`0` node allocs on 0 or 1 run).
+seq_into_chunk_by(arena: SeqArena, seq: SeqHandle, key_fn: (int) -> int) -> (SeqArena, [SeqChunk])
+  | SeqError {
+  runs = detect_chunk_runs(arena, seq, key_fn);
+  split_runs_balanced(arena, seq.root, seq.order, runs, true)
+}

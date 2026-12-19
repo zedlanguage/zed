@@ -1,0 +1,326 @@
+//! Mirrors: crates/zed-rt/src/seq_sort.rs
+//!
+//! Sort-pruning execution fast paths (`O(1)` no-op, `O(n)` strict reverse,
+//! `O(n)` stable run-preserving reverse) and deterministic iterative bottom-up
+//! natural-run stable merge sort (`O(n log n)`) for `SeqHandle`.
+
+import rt.patch_seq.seq_order.{
+  OrderTag,
+  SeqError,
+  SeqOrd,
+  SortStrategy,
+  decide_sort_strategy,
+  order_is_ascending,
+  order_is_compatible_with,
+  order_is_ordered,
+  order_with_strict,
+  seq_cmp_int,
+  seq_orient_ord,
+};
+import rt.patch_seq.seq_rev.{
+  reverse_preserving_runs,
+  seq_array_reverse_range,
+  seq_drain_to_array,
+  seq_reverse,
+};
+import rt.patch_seq.seq_tree.{SeqArena, SeqHandle};
+import rt.patch_seq.seq_core.{seq_from_array_with_order, seq_len};
+
+/// Half-open run span `[start, end)` in an index array.
+struct RunSpan { start: int, end: int }
+
+/// Detects maximal natural runs in [elems] (reversing only strictly descending runs for stability).
+local detect_natural_runs(
+  elems: [int],
+  idx_init: [int],
+  ascending: bool,
+  cmp: (int, int) -> SeqOrd,
+) -> ([int], [RunSpan]) {
+  n = idx_init.len;
+  st = loop {
+    initial .idx = idx_init;
+    initial .runs: [RunSpan] = [];
+    initial start = 0;
+    while start < n;
+    if start + 1 == n {
+      runs' = runs.push(RunSpan(start:, end: n));
+      start' = n;
+    } else {
+      a0 = elems[idx[start] else #outOfBounds -> 0] else #outOfBounds -> 0;
+      a1 = elems[idx[start + 1] else #outOfBounds -> 0] else #outOfBounds -> 0;
+      first_ord = seq_orient_ord(cmp(a0, a1), ascending);
+      if first_ord == #gt {
+        end_pos = loop {
+          initial .e = start + 2;
+          while e < n && seq_orient_ord(
+            cmp(
+              elems[idx[e - 1] else #outOfBounds -> 0] else #outOfBounds -> 0,
+              elems[idx[e] else #outOfBounds -> 0] else #outOfBounds -> 0,
+            ),
+            ascending,
+          ) == #gt;
+          e' = e + 1;
+        }.e;
+        idx' = seq_array_reverse_range(idx, start, end_pos);
+        runs' = runs.push(RunSpan(start:, end: end_pos));
+        start' = end_pos;
+      } else {
+        end_pos = loop {
+          initial .e = start + 2;
+          while e < n && seq_orient_ord(
+            cmp(
+              elems[idx[e - 1] else #outOfBounds -> 0] else #outOfBounds -> 0,
+              elems[idx[e] else #outOfBounds -> 0] else #outOfBounds -> 0,
+            ),
+            ascending,
+          ) != #gt;
+          e' = e + 1;
+        }.e;
+        runs' = runs.push(RunSpan(start:, end: end_pos));
+        start' = end_pos;
+      }
+    };
+  };
+  (st.idx, st.runs)
+}
+
+/// Merges two adjacent sorted index runs `[s1, e1)` and `[s2, e2)` into [dst] stably.
+local merge_index_runs(
+  elems: [int],
+  idx: [int],
+  s1: int,
+  e1: int,
+  s2: int,
+  e2: int,
+  dst_init: [int],
+  ascending: bool,
+  cmp: (int, int) -> SeqOrd,
+) -> [int] = loop {
+  initial li = s1;
+  initial ri = s2;
+  initial di = s1;
+  initial .dst = dst_init;
+  while li < e1 || ri < e2;
+  if li < e1 && ri < e2 {
+    il = idx[li] else #outOfBounds -> 0;
+    ir = idx[ri] else #outOfBounds -> 0;
+    ord = seq_orient_ord(
+      cmp(elems[il] else #outOfBounds -> 0, elems[ir] else #outOfBounds -> 0),
+      ascending,
+    );
+    if ord != #gt {
+      dst' = dst.set(di, il) else #outOfBounds -> dst;
+      li' = li + 1;
+      di' = di + 1;
+    } else {
+      dst' = dst.set(di, ir) else #outOfBounds -> dst;
+      ri' = ri + 1;
+      di' = di + 1;
+    }
+  } else if li < e1 {
+    il = idx[li] else #outOfBounds -> 0;
+    dst' = dst.set(di, il) else #outOfBounds -> dst;
+    li' = li + 1;
+    di' = di + 1;
+  } else {
+    ir = idx[ri] else #outOfBounds -> 0;
+    dst' = dst.set(di, ir) else #outOfBounds -> dst;
+    ri' = ri + 1;
+    di' = di + 1;
+  };
+}.dst;
+
+/// Iterative bottom-up natural-run stable merge sort returning `(sorted_indices, had_ties)`.
+stable_sort_indices(
+  elems: [int],
+  ascending: bool,
+  cmp: (int, int) -> SeqOrd,
+) -> ([int], bool) {
+  n = elems.len;
+  init_idx = loop i {
+    initial .out: [int] = [];
+    while i < n;
+    out' = out.push(i);
+  }.out;
+  (idx0, runs0) = detect_natural_runs(elems, init_idx, ascending, cmp);
+  scratch0 = loop i {
+    initial .out: [int] = [];
+    while i < n;
+    out' = out.push(0);
+  }.out;
+  merged = loop {
+    initial .idx = idx0;
+    initial .scratch = scratch0;
+    initial .runs = runs0;
+    while runs.len > 1;
+    pass = loop {
+      initial r = 0;
+      initial .dst = scratch;
+      initial .next_runs: [RunSpan] = [];
+      while r < runs.len;
+      if r + 1 < runs.len {
+        r1 = runs[r] else #outOfBounds -> RunSpan(start: 0, end: 0);
+        r2 = runs[r + 1] else #outOfBounds -> RunSpan(start: 0, end: 0);
+        dst' = merge_index_runs(elems, idx, r1.start, r1.end, r2.start, r2.end, dst, ascending, cmp);
+        next_runs' = next_runs.push(RunSpan(start: r1.start, end: r2.end));
+        r' = r + 2;
+      } else {
+        r1 = runs[r] else #outOfBounds -> RunSpan(start: 0, end: 0);
+        copied = loop {
+          initial k = r1.start;
+          initial .d = dst;
+          while k < r1.end;
+          d' = d.set(k, idx[k] else #outOfBounds -> 0) else #outOfBounds -> d;
+          k' = k + 1;
+        }.d;
+        dst' = copied;
+        next_runs' = next_runs.push(r1);
+        r' = r + 1;
+      };
+    };
+    idx' = pass.dst;
+    scratch' = idx;
+    runs' = pass.next_runs;
+  };
+  final_idx = merged.idx;
+  had_ties = loop {
+    initial i = 1;
+    initial .tie = false;
+    while i < n && !tie;
+    a = elems[final_idx[i - 1] else #outOfBounds -> 0] else #outOfBounds -> 0;
+    b = elems[final_idx[i] else #outOfBounds -> 0] else #outOfBounds -> 0;
+    tie' = seq_orient_ord(cmp(a, b), ascending) == #eq;
+    i' = i + 1;
+  }.tie;
+  (final_idx, had_ties)
+}
+
+/// Applies index permutation [order_idx] to [elems].
+local permute_elems(elems: [int], order_idx: [int]) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < order_idx.len;
+  pos = order_idx[i] else #outOfBounds -> 0;
+  out' = out.push(elems[pos] else #outOfBounds -> 0);
+}.out;
+
+/// Sort-pruning execution fast path returning `(arena, sorted_seq, chosen_strategy)`.
+seq_sort_with_known_order_report(
+  arena: SeqArena,
+  seq: SeqHandle,
+  target: OrderTag,
+  cmp: (int, int) -> SeqOrd,
+) -> (SeqArena, SeqHandle, SortStrategy) | SeqError {
+  n = seq_len(arena, seq);
+  strategy = decide_sort_strategy(seq.order, target, n);
+  match strategy {
+    #elideNoOp -> {
+      out_order = if n <= 1 && !order_is_compatible_with(seq.order, target) && order_is_ordered(target) {
+        target
+      } else {
+        seq.order
+      };
+      (arena, SeqHandle(root: seq.root, order: out_order), #elideNoOp)
+    },
+    #reverseStrict -> match seq_reverse(arena, seq) {
+      #seqErr(e) -> #seqErr(e),
+      (a1, rev) -> (a1, rev, #reverseStrict),
+    },
+    #reverseStableRuns -> {
+      is_asc = match order_is_ascending(target) { #none -> true, b -> b };
+      (a1, elems) = seq_drain_to_array(arena, seq.root);
+      (rev_elems, had_ties) = reverse_preserving_runs(elems, is_asc, cmp);
+      out_order = order_with_strict(target, !had_ties);
+      match seq_from_array_with_order(a1, rev_elems, out_order) {
+        #seqErr(e) -> #seqErr(e),
+        (a2, built) -> (a2, built, #reverseStableRuns),
+      }
+    },
+    #stableMergeSort -> {
+      is_asc = match order_is_ascending(target) { #none -> true, b -> b };
+      (a1, elems) = seq_drain_to_array(arena, seq.root);
+      (order_idx, had_ties) = stable_sort_indices(elems, is_asc, cmp);
+      sorted = permute_elems(elems, order_idx);
+      out_order = order_with_strict(target, !had_ties);
+      match seq_from_array_with_order(a1, sorted, out_order) {
+        #seqErr(e) -> #seqErr(e),
+        (a2, built) -> (a2, built, #stableMergeSort),
+      }
+    },
+  }
+}
+
+/// Sorts [seq] in ascending order with full sort-pruning fast paths.
+seq_sort_asc(arena: SeqArena, seq: SeqHandle) -> (SeqArena, SeqHandle, SortStrategy)
+  | SeqError = seq_sort_with_known_order_report(arena, seq, #ascending, seq_cmp_int);
+
+/// Sorts [seq] in descending order with full sort-pruning fast paths.
+seq_sort_desc(arena: SeqArena, seq: SeqHandle) -> (SeqArena, SeqHandle, SortStrategy)
+  | SeqError = seq_sort_with_known_order_report(arena, seq, #descending, seq_cmp_int);
+
+/// Deterministic stable sort under an unkeyed comparator, conservatively tagged `#unordered`.
+seq_sort_by(arena: SeqArena, seq: SeqHandle, cmp: (int, int) -> SeqOrd) -> (SeqArena, SeqHandle)
+  | SeqError {
+  if seq_len(arena, seq) <= 1 {
+    (arena, seq)
+  } else {
+    (a1, elems) = seq_drain_to_array(arena, seq.root);
+    (order_idx, _ties) = stable_sort_indices(elems, true, cmp);
+    sorted = permute_elems(elems, order_idx);
+    seq_from_array_with_order(a1, sorted, #unordered)
+  }
+}
+
+/// Sort-pruning stable sort by projected integer key [key_fn], tagged `#keyOrdered(key_id, ascending, strict)`.
+seq_sort_by_key_report(
+  arena: SeqArena,
+  seq: SeqHandle,
+  key_id: int,
+  ascending: bool,
+  key_fn: (int) -> int,
+) -> (SeqArena, SeqHandle, SortStrategy) | SeqError {
+  target = #keyOrdered(key_id:, ascending:, strict: false);
+  n = seq_len(arena, seq);
+  strategy = decide_sort_strategy(seq.order, target, n);
+  match strategy {
+    #elideNoOp -> {
+      out_order = if n <= 1 && !order_is_compatible_with(seq.order, target) {
+        #keyOrdered(key_id:, ascending:, strict: true)
+      } else {
+        seq.order
+      };
+      (arena, SeqHandle(root: seq.root, order: out_order), #elideNoOp)
+    },
+    #reverseStrict -> match seq_reverse(arena, seq) {
+      #seqErr(e) -> #seqErr(e),
+      (a1, rev) -> (a1, rev, #reverseStrict),
+    },
+    #reverseStableRuns -> {
+      (a1, elems) = seq_drain_to_array(arena, seq.root);
+      (rev_elems, had_ties) = reverse_preserving_runs(
+        elems,
+        ascending,
+        (x, y) -> seq_cmp_int(key_fn(x), key_fn(y)),
+      );
+      out_order = order_with_strict(target, !had_ties);
+      match seq_from_array_with_order(a1, rev_elems, out_order) {
+        #seqErr(e) -> #seqErr(e),
+        (a2, built) -> (a2, built, #reverseStableRuns),
+      }
+    },
+    #stableMergeSort -> {
+      (a1, elems) = seq_drain_to_array(arena, seq.root);
+      keys = loop i {
+        initial .ks: [int] = [];
+        while i < elems.len;
+        ks' = ks.push(key_fn(elems[i] else #outOfBounds -> 0));
+      }.ks;
+      (order_idx, had_ties) = stable_sort_indices(keys, ascending, seq_cmp_int);
+      sorted = permute_elems(elems, order_idx);
+      out_order = order_with_strict(target, !had_ties);
+      match seq_from_array_with_order(a1, sorted, out_order) {
+        #seqErr(e) -> #seqErr(e),
+        (a2, built) -> (a2, built, #stableMergeSort),
+      }
+    },
+  }
+}

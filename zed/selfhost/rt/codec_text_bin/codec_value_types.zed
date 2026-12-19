@@ -1,0 +1,63 @@
+//! Mirrors: crates/zed-rt/src/codec_value.rs
+
+import rt.codec_text_bin.bin_core.{BinCodecError, bin_err_base_offset, bin_err_display, bin_err_layer};
+import rt.codec_text_bin.text_core.{TextCodecError, text_err_base_offset, text_err_display, text_err_layer};
+
+/// Values crossing a codec layer (`CodecValue`).
+///
+/// ## Variants
+/// - [#cvInt]: Exact scalar integer in the range of binary codecs.
+/// - [#cvFloat]: IEEE-754 floating-point scalar.
+/// - [#cvBytes]: Binary wire or payload bytes (`0..=255`).
+/// - [#cvText]: Unicode text (`Utf8String`).
+/// - [#cvList]: Sequence of [CodecValue] items (including rows and fields).
+/// - [#cvTuple]: Archive entry or offset-rebase tuple.
+type CodecValue = #cvInt(int)
+  | #cvFloat(f64)
+  | #cvBytes([int])
+  | #cvText(Utf8String)
+  | #cvList([CodecValue])
+  | #cvTuple([CodecValue]);
+
+/// Failure at a byte offset in the current codec layer.
+///
+/// ## Fields
+/// - [at]: First offending byte offset.
+/// - [layer]: Codec reporting the error.
+/// - [why]: Diagnostic reason.
+struct CodecFailure { at: int, layer: Utf8String, why: Utf8String }
+
+/// Constructs a [CodecFailure] at offset `0` for configuration/type errors.
+cv_fail_invalid(layer: Utf8String, why: Utf8String) -> CodecFailure = CodecFailure(at: 0, layer:, why:);
+
+/// Converts a [BinCodecError] into a [CodecFailure].
+cv_from_bin_err(err: BinCodecError) -> CodecFailure = CodecFailure(
+  at: bin_err_base_offset(err),
+  layer: bin_err_layer(err),
+  why: bin_err_display(err),
+);
+
+/// Converts a [TextCodecError] into a [CodecFailure].
+cv_from_text_err(err: TextCodecError) -> CodecFailure = CodecFailure(
+  at: text_err_base_offset(err),
+  layer: text_err_layer(err),
+  why: text_err_display(err),
+);
+
+/// Extracts `#cvBytes` payload from [v], or returns a [CodecFailure].
+cv_as_bytes(v: CodecValue) -> [int] | CodecFailure = match v {
+  #cvBytes(bs) -> bs,
+  _ -> cv_fail_invalid("codec", "expected Bytes"),
+};
+
+/// Extracts `#cvText` payload from [v], or returns a [CodecFailure].
+cv_as_text(v: CodecValue) -> Utf8String | CodecFailure = match v {
+  #cvText(s) -> s,
+  _ -> cv_fail_invalid("codec", "expected Utf8String"),
+};
+
+/// Extracts `#cvList` payload from [v], or returns a [CodecFailure].
+cv_as_items(v: CodecValue) -> [CodecValue] | CodecFailure = match v {
+  #cvList(xs) -> xs,
+  _ -> cv_fail_invalid("codec", "expected array"),
+};

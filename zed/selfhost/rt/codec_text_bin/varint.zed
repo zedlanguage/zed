@@ -1,0 +1,175 @@
+//! Mirrors: crates/zed-rt/src/codec_bin/varint.rs
+
+import rt.codec_text_bin.bin_core.{
+  BinCodecError,
+  BinCursor,
+  BinReadByteOut,
+  bin_cursor_base_pos,
+  bin_cursor_read_u8,
+  bin_err_bad_encoding,
+  bin_err_truncated,
+};
+import rt.codec_text_bin.text_core.{ct_sat_add};
+
+/// Maximum encoded byte length of a canonical 64-bit LEB128 varint (`ceil(64 / 7) = 10`).
+local VARINT_MAX_BYTES = 10;
+
+/// Decoded varint paired with updated [BinCursor].
+struct VarintDecodeOut { value: int, cursor: BinCursor }
+
+/// Decoded `(base_start, value)` pair emitted by [VarintDecoder].
+struct StreamVarintItem { base_start: int, value: int }
+
+/// Chunk-invariant incremental canonical `uleb128` streaming decoder.
+struct VarintDecoder { acc: int, byte_idx: int, start: int, consumed: int, failed: bool }
+
+/// Output of pushing a chunk into [VarintDecoder].
+struct VarintStreamOut { dec: VarintDecoder, out: [StreamVarintItem] }
+
+/// Returns maximum canonical 64-bit LEB128 byte length (`10`).
+max_varint_bytes() -> int = VARINT_MAX_BYTES;
+
+/// Logical (unsigned) 64-bit right shift of [x] by [k] (`1 <= k <= 63`).
+local vi_ushr64(x: int, k: int) -> int {
+  sk = if k >= 0 then k else 0;
+  raw_rem = 64 - sk;
+  rem = if raw_rem >= 0 then raw_rem else 0;
+  mask = shl(1, rem) - 1;
+  bitAnd(shr(x, sk), mask)
+}
+
+/// Bijective zigzag mapping `i64 -> u64` (`0 -> 0`, `-1 -> 1`, `1 -> 2`, `i64::MIN -> u64::MAX`).
+zigzag_encode(value: int) -> int = bitXor(shl(value, 1), shr(value, 63));
+
+/// Exact inverse zigzag mapping `u64 -> i64`.
+zigzag_decode(encoded: int) -> int = bitXor(vi_ushr64(encoded, 1), -bitAnd(encoded, 1));
+
+/// Encodes unsigned 64-bit [value] in minimal canonical LEB128 onto [out].
+encode_uleb128(value: int, out: [int]) -> [int] = if value >= 0 && value < 128 { out.push(value) } else {
+  loop {
+    initial cur = value;
+    initial .acc = out;
+    initial .done = false;
+    while !done;
+    lo = bitAnd(cur, 127);
+    next = vi_ushr64(cur, 7);
+    if next != 0 {
+      acc' = acc.push(bitOr(lo, 128));
+      cur' = next;
+    } else {
+      acc' = acc.push(lo);
+      done' = true;
+    };
+  }.acc
+};
+
+/// Decodes a canonical minimal-length unsigned LEB128 `u64` from [cursor] under [layer].
+local decode_uleb128_layer(cursor: BinCursor, layer: Utf8String) -> VarintDecodeOut
+  | BinCodecError = match bin_cursor_read_u8(cursor, layer) {
+  (e is BinCodecError) -> e,
+  (r0 is BinReadByteOut) -> if r0.byte < 128 { VarintDecodeOut(value: r0.byte, cursor: r0.cursor) } else {
+    res = loop {
+      initial .cur = r0.cursor;
+      initial .acc = bitAnd(r0.byte, 127);
+      initial .idx = 1;
+      initial .done = false;
+      initial .err: BinCodecError | #none = #none;
+      while !done && err is #none;
+      byte_at = bin_cursor_base_pos(cur);
+      match bin_cursor_read_u8(cur, layer) {
+        (e is BinCodecError) -> {
+          err' = e;
+        },
+        (r is BinReadByteOut) -> if idx == VARINT_MAX_BYTES - 1 && r.byte > 1 {
+          err' = bin_err_bad_encoding(byte_at, layer, "varint exceeds 64-bit range");
+        } else if r.byte == 0 {
+          err' = bin_err_bad_encoding(byte_at, layer, "non-canonical overlong varint");
+        } else {
+          sh = if idx * 7 >= 0 then idx * 7 else 0;
+          acc' = bitOr(acc, shl(bitAnd(r.byte, 127), sh));
+          cur' = r.cursor;
+          if r.byte < 128 {
+            done' = true;
+          } else {
+            idx' = idx + 1;
+          };
+        },
+      };
+    };
+    match res.err { (e is BinCodecError) -> e, #none -> VarintDecodeOut(value: res.acc, cursor: res.cur) }
+  },
+};
+
+/// Decodes a canonical minimal-length unsigned LEB128 `u64` from [cursor].
+decode_uleb128(cursor: BinCursor) -> VarintDecodeOut | BinCodecError = decode_uleb128_layer(
+  cursor,
+  "uleb128",
+);
+
+/// Encodes signed 64-bit [value] via bijective zigzag + canonical minimal-length LEB128 onto [out].
+encode_sleb128(value: int, out: [int]) -> [int] = encode_uleb128(zigzag_encode(value), out);
+
+/// Decodes a canonical minimal-length zigzag-signed `i64` varint from [cursor].
+decode_sleb128(cursor: BinCursor) -> VarintDecodeOut | BinCodecError = match decode_uleb128_layer(
+  cursor,
+  "sleb128",
+) {
+  (e is BinCodecError) -> e,
+  (ok is VarintDecodeOut) -> VarintDecodeOut(value: zigzag_decode(ok.value), cursor: ok.cursor),
+};
+
+/// Creates a streaming varint decoder starting at [base_offset] in `B`.
+varint_decoder_with_base(base_offset: int) -> VarintDecoder = VarintDecoder(
+  acc: 0,
+  byte_idx: 0,
+  start: base_offset,
+  consumed: base_offset,
+  failed: false,
+);
+
+/// Creates a streaming varint decoder starting at base byte offset `0`.
+varint_decoder_new() -> VarintDecoder = varint_decoder_with_base(0);
+
+/// Feeds one arbitrary byte [chunk], pushing decoded [StreamVarintItem]s into [out].
+varint_decoder_push_chunk(dec: VarintDecoder, chunk: [int], out: [StreamVarintItem]) -> VarintStreamOut
+  | BinCodecError {
+  if dec.failed { bin_err_bad_encoding(dec.consumed, "uleb128", "decoder latched after prior error") } else {
+    res = loop i {
+      initial .cur = dec;
+      initial .acc = out;
+      initial .err: BinCodecError | #none = #none;
+      while i < chunk.len && err is #none;
+      b = bitAnd(chunk[i] else #outOfBounds -> 0, 255);
+      byte_at = cur.consumed;
+      next_consumed = ct_sat_add(cur.consumed, 1);
+      if cur.byte_idx == 0 {
+        if b < 128 {
+          acc' = acc.push(StreamVarintItem(base_start: byte_at, value: b));
+          cur' = cur with { consumed = next_consumed };
+        } else {
+          cur' = cur with { start = byte_at, acc = bitAnd(b, 127), byte_idx = 1, consumed = next_consumed };
+        };
+      } else if cur.byte_idx == VARINT_MAX_BYTES - 1 && b > 1 {
+        err' = bin_err_bad_encoding(byte_at, "uleb128", "varint exceeds 64-bit range");
+      } else if b == 0 {
+        err' = bin_err_bad_encoding(byte_at, "uleb128", "non-canonical overlong varint");
+      } else {
+        raw_sh = cur.byte_idx * 7;
+        sh = if raw_sh >= 0 then raw_sh else 0;
+        nacc = bitOr(cur.acc, shl(bitAnd(b, 127), sh));
+        if b < 128 {
+          acc' = acc.push(StreamVarintItem(base_start: cur.start, value: nacc));
+          cur' = cur with { acc = 0, byte_idx = 0, consumed = next_consumed };
+        } else {
+          cur' = cur with { acc = nacc, byte_idx = cur.byte_idx + 1, consumed = next_consumed };
+        };
+      };
+    };
+    match res.err { (e is BinCodecError) -> e, #none -> VarintStreamOut(dec: res.cur, out: res.acc) }
+  }
+}
+
+/// Finalizes [dec], failing closed if an incomplete varint remains buffered.
+varint_decoder_finish(dec: VarintDecoder) -> VarintDecoder | BinCodecError = if dec.failed {
+  bin_err_bad_encoding(dec.consumed, "uleb128", "decoder latched after prior error")
+} else if dec.byte_idx > 0 { bin_err_truncated(dec.consumed, "uleb128", 1, 0) } else { dec };

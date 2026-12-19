@@ -1,0 +1,260 @@
+//! Length-preserving alias propagation and `Theta` loop-induction margin helpers for symbolic BCE.
+//!
+//! Mirrors: crates/zed-codegen/src/proof_opts_bce_lower.rs
+//!
+//! Mirrors: crates/zed-codegen/src/proof_opts_bce_loop.rs
+
+import codegen.proof_opts_bce.{BCE_MAX_ALIAS_HOPS, bce_resolve};
+import codegen.proof_opts_bce_lower.{
+  ExtendedBceContext,
+  bce_const_i64_of,
+  bce_ext_pair_key,
+  bce_max_ins_pair,
+  bce_resolve_len,
+  is_param_or_load_mod,
+  resolve_param_slice,
+};
+import zir.ir.{ZirModule, zir_else_arms, zir_node_inputs, zir_region_pool_slice};
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+import zir.ir_ops.{ElseArm, IdSpan, OptRegionId};
+
+/// Returns `true` iff [v] preserves the array length of parameter [p] through
+/// `ArraySet`/`Gamma`/`ElseHandle`.
+bce_preserves_len(ctx: ExtendedBceContext, m: ZirModule, v: ValueId, p: ValueId, d: int) -> bool {
+  c = bce_resolve(ctx.base, v);
+  if d >= BCE_MAX_ALIAS_HOPS { false } else if c == p || is_param_or_load_mod(m, c, p) { true } else {
+    match m.values[c] {
+      #outOfBounds -> false,
+      vdef -> match vdef.origin {
+        #nodeOutput(nid, idx) -> match m.nodes[nid] {
+          #outOfBounds -> false,
+          nd -> match nd.kind {
+            #prim(#arraySet) -> {
+              ins: [ValueId] = match zir_node_inputs(m, nid) { #some(xs) -> xs, #none -> [] };
+              ins.len > 0 && bce_preserves_len(ctx, m, ins[0] else #outOfBounds -> 0, p, d + 1)
+            },
+            #gamma(brs) -> {
+              rids: [RegionId] = match zir_region_pool_slice(m, brs) { #some(xs) -> xs, #none -> [] };
+              rids.len > 0
+                && loop i {
+                  initial .ok = true;
+                  while i < rids.len && ok;
+                  rid = rids[i] else #outOfBounds -> -1;
+                  ok' = match m.regions[rid] {
+                    #outOfBounds -> false,
+                    rg -> match rg.results[idx] {
+                      #outOfBounds -> false,
+                      rv -> bce_preserves_len(ctx, m, rv, p, d + 1),
+                    },
+                  };
+                }.ok
+            },
+            #elseHandle(body, arms, def_arm) -> bce_else_preserves_len(
+              ctx,
+              m,
+              nid,
+              body,
+              arms,
+              def_arm,
+              idx,
+              p,
+              d,
+            ),
+            _ -> false,
+          },
+        },
+        _ -> false,
+      },
+    }
+  }
+}
+
+/// Checks whether an `ElseHandle` node's body and all handler arms preserve the length of [p].
+local bce_else_preserves_len(
+  ctx: ExtendedBceContext,
+  m: ZirModule,
+  nid: NodeId,
+  body: RegionId,
+  arms: IdSpan,
+  def_arm: OptRegionId,
+  idx: int,
+  p: ValueId,
+  d: int,
+) -> bool {
+  ins: [ValueId] = match zir_node_inputs(m, nid) { #some(xs) -> xs, #none -> [] };
+  chk_reg = (rid: RegionId, skip: int) -> match m.regions[rid] {
+    #outOfBounds -> false,
+    rg -> match rg.results[idx] {
+      #outOfBounds -> false,
+      rv -> {
+        ps = if skip < rg.params.len then rg.params.slice(skip, rg.params.len) else [];
+        mapped = resolve_param_slice(m, ps, ins, rv);
+        bce_preserves_len(ctx, m, mapped, p, d + 1)
+      },
+    },
+  };
+  arm_list: [ElseArm] = match zir_else_arms(m, arms) { #some(xs) -> xs, #none -> [] };
+  arms_ok = loop i {
+    initial .ok = chk_reg(body, 0);
+    while i < arm_list.len && ok;
+    ok' = match arm_list[i] { #outOfBounds -> false, a -> chk_reg(a.handler, 1) };
+  }.ok;
+  arms_ok && match def_arm { #none -> true, #some(dr) -> chk_reg(dr, 1) }
+}
+
+/// Resolves the length-preserving base array value of [val] inside a region with [params] and [fwd].
+bce_region_val_len_base(
+  ctx: ExtendedBceContext,
+  m: ZirModule,
+  params: [ValueId],
+  fwd: [ValueId],
+  val: ValueId,
+  depth: int,
+) -> #none | #some(ValueId) {
+  if depth >= BCE_MAX_ALIAS_HOPS { #none } else {
+    mapped = resolve_param_slice(m, params, fwd, val);
+    if mapped != val { #some(bce_resolve_len(ctx, mapped)) } else {
+      c = bce_resolve(ctx.base, val);
+      match m.values[c] {
+        #outOfBounds -> #some(bce_resolve_len(ctx, c)),
+        vdef -> match vdef.origin {
+          #nodeOutput(nid, idx) -> match m.nodes[nid] {
+            #outOfBounds -> #some(bce_resolve_len(ctx, c)),
+            nd -> match nd.kind {
+              #prim(#arraySet) -> {
+                ins: [ValueId] = match zir_node_inputs(m, nid) { #some(xs) -> xs, #none -> [] };
+                if ins.len > 0 {
+                  bce_region_val_len_base(ctx, m, params, fwd, ins[0] else #outOfBounds -> 0, depth + 1)
+                } else { #none }
+              },
+              #theta(body) -> match m.regions[body] {
+                #outOfBounds -> #some(bce_resolve_len(ctx, c)),
+                trg -> {
+                  ins: [ValueId] = match zir_node_inputs(m, nid) { #some(xs) -> xs, #none -> [] };
+                  p = trg.params[idx] else #outOfBounds -> -1;
+                  iv = ins[idx] else #outOfBounds -> -1;
+                  nv = trg.results[idx + 1] else #outOfBounds -> -1;
+                  if p >= 0 && iv >= 0 && nv >= 0 && (nv == p || bce_preserves_len(ctx, m, nv, p, 0)) {
+                    bce_region_val_len_base(ctx, m, params, fwd, iv, depth + 1)
+                  } else { #some(bce_resolve_len(ctx, c)) }
+                },
+              },
+              _ -> #some(bce_resolve_len(ctx, c)),
+            },
+          },
+          _ -> #some(bce_resolve_len(ctx, c)),
+        },
+      }
+    }
+  }
+}
+
+/// Propagates length-preserving aliases out of a `Gamma` node when every branch agrees on one base.
+bce_propagate_gamma_len_aliases(
+  ctx: ExtendedBceContext,
+  m: ZirModule,
+  branches: IdSpan,
+  ins: [ValueId],
+  outs: [ValueId],
+) -> ExtendedBceContext {
+  rids: [RegionId] = match zir_region_pool_slice(m, branches) { #some(xs) -> xs, #none -> [] };
+  if rids.len == 0 || ins.len < 1 { ctx } else {
+    fwd = ins.slice(1, ins.len);
+    loop idx {
+      initial .cur = ctx;
+      while idx < outs.len;
+      o = outs[idx] else #outOfBounds -> 0;
+      agree = loop bi {
+        initial .common: #none | #some(ValueId) = #none;
+        initial .ok = true;
+        while bi < rids.len && ok;
+        rid = rids[bi] else #outOfBounds -> -1;
+        nxt = match m.regions[rid] {
+          #outOfBounds -> (common, false),
+          rg -> match rg.results[idx] {
+            #outOfBounds -> (common, false),
+            rv -> match bce_region_val_len_base(cur, m, rg.params, fwd, rv, 0) {
+              #none -> (common, false),
+              #some(b) -> match common {
+                #none -> (#some(b), true),
+                #some(prev) -> if prev == b then (#some(prev), true) else (#none, false),
+              },
+            },
+          },
+        };
+        common', ok' = nxt;
+      };
+      cur' = if agree.ok {
+        match agree.common {
+          #some(b) -> if b != o { cur with { len_aliases = cur.len_aliases.set(o, b) } } else { cur },
+          #none -> cur,
+        }
+      } else { cur };
+    }.cur
+  }
+}
+
+/// Finds the tightest initial upper-bound margin for `(ic_v, k2)` in [pmap] (including constant shifts).
+bce_find_map_margin(
+  m: ZirModule,
+  pmap: Map(int, int),
+  pkeys: [(ValueId, ValueId)],
+  ic_v: ValueId,
+  ic: #none | #some(int),
+  k2: ValueId,
+) -> #none | #some(int) {
+  best0: #none | #some(int) = match pmap.get(bce_ext_pair_key(ic_v, k2)) {
+    #notFound -> #none,
+    v -> #some(v),
+  };
+  match ic {
+    #none -> best0,
+    #some(c0) -> loop i {
+      initial .best = best0;
+      while i < pkeys.len;
+      (kv, b2) = pkeys[i] else #outOfBounds -> (-1, -1);
+      if b2 == k2 {
+        gm = pmap.get(bce_ext_pair_key(kv, b2)) else #notFound -> 0;
+        best' = match bce_const_i64_of(m, kv) {
+          #none -> best,
+          #some(cg) -> {
+            s = cg - c0 + gm;
+            match best { #none -> #some(s), #some(prev) -> #some(if s > prev then s else prev) }
+          },
+        };
+      };
+    }.best,
+  }
+}
+
+/// Inducts upper-bound margins across a `Theta` loop step `p' = nb + no` from continuation map [cmap].
+bce_induct_map(
+  m: ZirModule,
+  cmap: Map(int, int),
+  ckeys: [(ValueId, ValueId)],
+  pmap: Map(int, int),
+  pkeys: [(ValueId, ValueId)],
+  p: ValueId,
+  ic_v: ValueId,
+  ic: #none | #some(int),
+  nb: ValueId,
+  no: int,
+  out_map: Map(int, int),
+  out_keys: [(ValueId, ValueId)],
+) -> (Map(int, int), [(ValueId, ValueId)]) {
+  st = loop i {
+    initial .om = out_map;
+    initial .ok = out_keys;
+    while i < ckeys.len;
+    (cb, k2) = ckeys[i] else #outOfBounds -> (-1, -1);
+    if cb == nb {
+      cm = cmap.get(bce_ext_pair_key(cb, k2)) else #notFound -> 0;
+      eff = cm - no;
+      (om', ok') = match bce_find_map_margin(m, pmap, pkeys, ic_v, ic, k2) {
+        #none -> (om, ok),
+        #some(im) -> bce_max_ins_pair(om, ok, p, k2, if im < eff then im else eff),
+      };
+    };
+  };
+  (st.om, st.ok)
+}

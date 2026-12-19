@@ -1,0 +1,107 @@
+//! Pure-Zed test port 06: `1x -> 8x` hardware-PMU scaling kernels for DBSP `AltNeu` bilinear joins, 2D
+//! wavefront rolling-ring strips, 3D wavefront fixed-section slices, and `O(1)` hyperplane checks.
+//!
+//! - Invoked by: `crates/zed-driver/tests/port_suite_dbsp_wavefront_pmu.rs`
+
+/// Fixed strip height for the `O(n)` 2D wavefront rolling-ring kernel (`H * n` cells).
+local WF2D_STRIP_H = 8;
+
+/// Fixed cross-section side for the `O(n)` 3D wavefront slice kernel (`4 * 4 * n` cells).
+local WF3D_SEC = 4;
+
+/// `O(n)` DBSP `AltNeu` bilinear join + Z-set integration kernel over [n] keys.
+///
+/// Allocates `O(n)` Z-set buffers and returns the exact checksum of `j_inc`.
+bench_dbsp_altneu_join_linear(n: int) -> int {
+  a0 = for i in 0..<n { (i * 3 + 1) mod 7 - 3 };
+  b0 = for i in 0..<n { (i * 5 + 2) mod 7 - 3 };
+  da = for i in 0..<n { (i * 7 + 3) mod 5 - 2 };
+  db = for i in 0..<n { (i * 11 + 1) mod 5 - 2 };
+  st = loop i {
+    initial .acc = 0;
+    initial .out: [int] = [];
+    while i < n;
+    av = a0[i] else #outOfBounds -> 0;
+    bv = b0[i] else #outOfBounds -> 0;
+    dav = da[i] else #outOfBounds -> 0;
+    dbv = db[i] else #outOfBounds -> 0;
+    dj = dav * bv + (av + dav) * dbv;
+    j_cur = av * bv + dj;
+    acc' = acc + j_cur;
+    out' = out.push(j_cur);
+  };
+  st.acc + st.out.len
+} test { 0 -> 0, 4 -> 4 }
+
+/// `O(n)` 2D wavefront rolling-ring DP strip of fixed height `WF2D_STRIP_H` and length [n].
+bench_wavefront_2d_strip_linear(n: int) -> int {
+  a = for i in 0..<WF2D_STRIP_H { (i * 3 + 1) mod 4 };
+  b = for j in 0..<n { (j * 5 + 2) mod 4 };
+  prev0 = for j in 0..=n { j };
+  final_row = loop i {
+    initial .prev = prev0;
+    while i < WF2D_STRIP_H;
+    ai = a[i] else #outOfBounds -> -1;
+    prev' = loop j {
+      initial .cur: [int] = for k in 0..=n { if k == 0 then i + 1 else 0 };
+      while j < n;
+      bj = b[j] else #outOfBounds -> -2;
+      cost = if ai == bj then 0 else 1;
+      sub_c = (prev[j] else #outOfBounds -> 0) + cost;
+      del_c = (prev[j + 1] else #outOfBounds -> 0) + 1;
+      ins_c = (cur[j] else #outOfBounds -> 0) + 1;
+      b1 = if sub_c < del_c then sub_c else del_c;
+      best = if b1 < ins_c then b1 else ins_c;
+      cur' = cur.set(j + 1, best) else #outOfBounds -> [];
+    }.cur;
+  }.prev;
+  final_row[n] else #outOfBounds -> 0
+} test { 0 -> 8, 8 -> 6 }
+
+/// `O(n)` 3D wavefront rolling-plane DP slice of fixed cross-section `4 x 4` and length [n].
+///
+/// Records each slice corner in an `O(n)` trace buffer so both work and heap bytes scale linearly.
+bench_wavefront_3d_slice_linear(n: int) -> int {
+  sec = WF3D_SEC * WF3D_SEC;
+  plane0 = for _ in 0..<sec { 0 };
+  st = loop z {
+    initial .prev = plane0;
+    initial .trace: [int] = [];
+    while z < n;
+    prev' = loop idx {
+      initial .cur = prev;
+      while idx < sec;
+      x = idx / WF3D_SEC;
+      y = idx mod WF3D_SEC;
+      up = if x > 0 then (cur[(x - 1) * WF3D_SEC + y] else #outOfBounds -> 0) else 0;
+      left = if y > 0 then (cur[x * WF3D_SEC + y - 1] else #outOfBounds -> 0) else 0;
+      back = prev[idx] else #outOfBounds -> 0;
+      m12 = if up > left then up else left;
+      best = (if m12 > back then m12 else back) + (x + y + z) mod 3;
+      cur' = cur.set(idx, best) else #outOfBounds -> [];
+    }.cur;
+    corner = prev'[sec - 1] else #outOfBounds -> 0;
+    trace' = trace.push(corner);
+  };
+  (st.prev[sec - 1] else #outOfBounds -> 0) + st.trace.len
+} test { 0 -> 0, 4 -> 13 }
+
+/// `O(1)` zero-allocation hyperplane normal positivity and unimodular determinant verification.
+bench_wavefront_kernel_check_o1(n: int) -> int {
+  // 2D skewed normal (2, 1) with deps (1, 0), (1, -1) and SIMD step (1, -2); det([[1,0],[1,1]]) == 1.
+  d0 = 2 * 1 + 1 * 0;
+  d1 = 2 * 1 + 1 * -1;
+  ker = 2 * 1 + 1 * -2;
+  det = 1 * 1 - 0 * 1;
+  salt = n mod 7;
+  if d0 > 0 && d1 > 0 && ker == 0 && det == 1 then 100 + salt else -1
+} test { 0 -> 100, 14 -> 100, 15 -> 101 }
+
+/// Entry point returning a deterministic checksum across all four scaling kernels.
+main() -> int {
+  k1 = bench_dbsp_altneu_join_linear(8);
+  k2 = bench_wavefront_2d_strip_linear(8);
+  k3 = bench_wavefront_3d_slice_linear(8);
+  k4 = bench_wavefront_kernel_check_o1(8);
+  k1 + k2 + k3 + k4
+}

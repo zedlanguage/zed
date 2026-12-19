@@ -1,0 +1,162 @@
+//! Pure-Zed port of UMP/Perceus `Unique` elision, polyvariant RC specialization, nested-branch uniqueness,
+//! `@fuel` bounded recursion, and `@cryptosafe` isolation tests.
+//!
+//! - Ports: crates/zed-codegen/tests/ump_perceus_elide_soundness.rs
+//! - Ports: crates/zed-rt/tests/ump_unique_drop_oracle.rs
+//! - Ports: crates/zed-opt/tests/ump_rc_specialize_soundness.rs
+//! - Ports: crates/zed-driver/tests/ump_end_to_end_poison_4way.rs
+
+local CFG = { #steps -> 16, #recDepth -> 10, #stepScale -> 3, #baseVal -> 10, #missing -> -1 };
+
+/// Counter record used to verify unique `with` updates vs. aliased CoW preservation.
+struct UniqueBox { tag: Utf8String, count: int, items: [int] }
+
+/// Builds a uniquely-owned (`rc == 1`) array via sequential `push` and in-place `set`.
+build_unique_vec(n: int) -> [int] {
+  xs0 = loop i {
+    initial .xs: [int] = [];
+    while i < n;
+    xs' = xs.push(i * CFG[#stepScale]);
+  }.xs;
+  loop i {
+    initial .ys = xs0;
+    while i < n;
+    cur = ys[i] else #outOfBounds -> 0;
+    ys' = ys.set(i, cur + 1) else #outOfBounds -> ys;
+  }.ys
+}
+
+/// Sums all elements of an integer array without mutating it.
+sum_vec(xs: [int]) -> int = loop i {
+  initial .acc = 0;
+  while i < xs.len;
+  v = xs[i] else #outOfBounds -> 0;
+  acc' = acc + v;
+}.acc test { [] -> 0, [1, 2, 3] -> 6, [10, -4, 7] -> 13 }
+
+/// Polyvariant helper called from BOTH unique fresh call sites and shared aliased call sites.
+push_and_bump(xs: [int], v: int) -> [int] {
+  a = xs.push(v);
+  last = a.len - 1;
+  a.set(last, v * CFG[#stepScale]) else #outOfBounds -> a
+}
+
+/// Self-recursive accumulator called with both unique and shared seeds (UMP-2 polyvariant RC).
+rec_push_countdown(rem: int, acc: [int]) -> [int] = if rem <= 0 then acc else rec_push_countdown(
+  rem - 1,
+  acc.push(rem),
+);
+
+/// Nested-branch ownership: unique value mutated differently across nested `if`/`else` arms.
+nested_unique_branch(flag_a: bool, flag_b: bool, seed: int) -> int {
+  xs = [seed, seed + 1, seed + 2];
+  ys = if flag_a { if flag_b { xs.push(seed + 10) } else { xs.set(0, seed * 2) } } else {
+    xs.push(seed + 20).push(seed + 30)
+  };
+  sum_vec(ys)
+} test { (true, true, 5) -> 33, (true, false, 5) -> 23, (false, true, 5) -> 78, (false, false, 1) -> 58 }
+
+/// Unique `Map` insert/overwrite loop exercising static uniqueness elision on persistent maps.
+build_unique_map_sum(n: int) -> int {
+  m1 = loop i {
+    initial .m: Map(int, int) = Map();
+    while i < n;
+    m' = m.set(i, i * 2 + 1);
+  }.m;
+  m2 = loop i {
+    initial .m = m1;
+    while i < n;
+    prev = m[i] else #notFound -> 0;
+    m' = m.set(i, prev + 3);
+  }.m;
+  loop i {
+    initial .acc = 0;
+    while i < n;
+    acc' = acc + (m2[i] else #notFound -> 0);
+  }.acc
+} test { 0 -> 0, 1 -> 4, 4 -> 28 }
+
+/// Updates a `UniqueBox` in a loop via `with` while keeping unique ownership.
+bump_box(box: UniqueBox, steps: int) -> UniqueBox = loop i {
+  initial .b = box;
+  while i < steps;
+  b' = b with { count = b.count + CFG[#stepScale], items = b.items.push(i) };
+}.b;
+
+/// Bounded non-contractive Collatz recursion verifying UMP respects `@fuel(64)` isolation.
+@fuel(64)
+fueled_collatz(n: int, fuel: int) -> int | #fuelExhausted = if n <= 1 { 0 } else if fuel <= 0 {
+  #fuelExhausted
+} else {
+  next = if n mod 2 == 0 then n div 2 else n * 3 + 1;
+  match fueled_collatz(next, fuel - 1) { #fuelExhausted -> #fuelExhausted, s -> s + 1 }
+} test { (1, 10) -> 0, (6, 64) -> 8, (27, 4) -> #fuelExhausted }
+
+/// Constant-time selector verifying UMP respects `@cryptosafe` isolation.
+@cryptosafe
+crypto_select(
+  bit: int[0..=1] with taint(#secret),
+  hi: int[0..=255] with taint(#secret),
+  lo: int[0..=255] with taint(#secret),
+) -> int {
+  mask = 0 - bitAnd(bit, 1);
+  bitOr(bitAnd(mask, hi), bitAnd(bitXor(mask, -1), lo))
+}
+
+/// Tests unique array elision vs. shared snapshot CoW preservation.
+test_unique_array_elision_and_cow() -> bool {
+  u = build_unique_vec(CFG[#steps]);
+  snap = u;
+  mutated = loop i {
+    initial .xs = u;
+    while i < CFG[#steps];
+    xs' = xs.set(i, i) else #outOfBounds -> xs;
+  }.xs;
+  s0 = snap[0] else #outOfBounds -> CFG[#missing];
+  s_last = snap[CFG[#steps] - 1] else #outOfBounds -> CFG[#missing];
+  m_last = mutated[CFG[#steps] - 1] else #outOfBounds -> CFG[#missing];
+  s0 == 1 && s_last == (CFG[#steps] - 1) * CFG[#stepScale] + 1 && m_last == CFG[#steps] - 1
+}
+
+/// Tests polyvariant RC specialization on mixed unique + shared direct and recursive callers.
+test_polyvariant_unique_and_shared_callers() -> bool {
+  u_dir = push_and_bump([1, 2], 4);
+  sh_src = [1, 2];
+  s_dir = push_and_bump(sh_src, 4);
+  u_rec = rec_push_countdown(CFG[#recDepth], []);
+  sh_seed = [CFG[#baseVal]];
+  s_rec = rec_push_countdown(CFG[#recDepth], sh_seed);
+  (u_dir[2] else #outOfBounds -> 0) == 12
+    && (s_dir[2] else #outOfBounds -> 0) == 12
+    && sh_src.len == 2
+    && u_rec.len == CFG[#recDepth]
+    && s_rec.len == CFG[#recDepth] + 1
+    && sh_seed.len == 1
+}
+
+/// Tests unique record `with` updates vs. aliased snapshot preservation.
+test_unique_record_with_elision() -> bool {
+  b0 = UniqueBox(tag: "ump", count: CFG[#baseVal], items: []);
+  b1 = bump_box(b0, 6);
+  snap = b1;
+  b2 = b1 with { count = b1.count + 1, items = b1.items.push(99) };
+  snap.count == 28 && snap.items.len == 6 && b2.count == 29 && b2.items.len == 7
+}
+
+/// Tests `@fuel` and `@cryptosafe` isolation alongside UMP elision.
+test_fuel_and_cryptosafe_isolation() -> bool {
+  c_ok = match fueled_collatz(6, 64) { #fuelExhausted -> -1, s -> s };
+  c_ex = match fueled_collatz(27, 4) { #fuelExhausted -> 1, _ -> 0 };
+  c_ok == 8 && c_ex == 1 && crypto_select(1, 42, 99) == 42 && crypto_select(0, 42, 99) == 99
+}
+
+/// Entry point returning a deterministic bitmask of all passing predicates for 4-way parity.
+main() -> int {
+  p0 = if test_unique_array_elision_and_cow() then 1 else 0;
+  p1 = if test_polyvariant_unique_and_shared_callers() then 2 else 0;
+  p2 = if test_unique_record_with_elision() then 4 else 0;
+  p3 = if test_fuel_and_cryptosafe_isolation() then 8 else 0;
+  p4 = if nested_unique_branch(true, true, 5) == 33 then 16 else 0;
+  p5 = if build_unique_map_sum(4) == 28 then 32 else 0;
+  p0 + p1 + p2 + p3 + p4 + p5
+}

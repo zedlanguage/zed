@@ -1,0 +1,272 @@
+//! Pure-Zed port of `EventLoop`, `BiChannel`, reactor nested-record tuple RC lifecycle, and `RetainedPort`
+//! narrow-waist commutation tests.
+//!
+//! - Ports: crates/zed-driver/tests/reactor_rc_leak_and_firewall_pmu.rs
+//! - Ports: crates/zed-rt/tests/r9_retained_ports.rs
+//! - Ports: crates/zed-rt/tests/abi_reactive_wire.rs
+
+/// Single message envelope flowing across a bounded `BiChannel` or `EventLoop` queue.
+struct LoopMsg { seq: int, kind: int, payload: int }
+
+/// Send outcome on a bounded `BiChannel`.
+type SendStatus = #sent | #full | #closed;
+
+/// Receive outcome on a bounded `BiChannel`.
+type RecvStatus = #msg(LoopMsg) | #empty | #closed;
+
+/// Full-duplex bounded bidirectional channel with half-close and FIFO drain semantics.
+struct BiChannel { cap: int, tx_q: [LoopMsg], rx_q: [LoopMsg], tx_closed: bool, rx_closed: bool }
+
+/// Reactor slot lifecycle state inside an `EventLoop`.
+type SlotState = #open | #paused | #closed;
+
+/// Single registered slot inside an `EventLoop`.
+struct EventSlot { id: int, state: SlotState, queue: [LoopMsg], priority: int }
+
+/// Deterministic `EventLoop` reactor state (mirrors `el_next_event` nested-record tuple layout).
+struct EventLoop { slots: [EventSlot], log: [LoopMsg], cancelled: bool, next_seq: int }
+
+/// Retained port entry for narrow-waist content-addressed reuse and early-cutoff verification.
+struct RetainedHandle { id: int, key_hash: int, dyn_hash: int, last_wave: int, secret: bool }
+
+/// Bounded `RetainedHandlePool` with LRU eviction and `#secret` refusal.
+struct RetainedPool {
+  max_handles: int,
+  handles: [RetainedHandle],
+  patches: int,
+  cutoffs: int,
+  evictions: int,
+}
+
+/// Pops the front element of a FIFO queue in `O(n)` without mutating aliased queues.
+pop_front(xs: [LoopMsg]) -> ([LoopMsg], LoopMsg | #empty) {
+  if xs.len == 0 { (xs, #empty) } else {
+    head = xs[0] else #outOfBounds -> LoopMsg(seq: -1, kind: -1, payload: 0);
+    rest = loop i {
+      initial .out: [LoopMsg] = [];
+      while i < xs.len - 1;
+      item = xs[i + 1] else #outOfBounds -> head;
+      out' = out.push(item);
+    }.out;
+    (rest, head)
+  }
+}
+
+/// Creates a fresh bounded `BiChannel` with capacity [cap] per direction.
+bi_new(cap: int) -> BiChannel = BiChannel(cap:, tx_q: [], rx_q: [], tx_closed: false, rx_closed: false);
+
+/// Sends [msg] from client to server (`tx_q`), enforcing backpressure and half-close.
+bi_send_tx(ch: BiChannel, msg: LoopMsg) -> (BiChannel, SendStatus) {
+  if ch.tx_closed { (ch, #closed) } else if ch.tx_q.len >= ch.cap { (ch, #full) } else {
+    (ch with { tx_q = ch.tx_q.push(msg) }, #sent)
+  }
+}
+
+/// Receives the next client-to-server message (`tx_q`), draining buffered messages before `#closed`.
+bi_recv_tx(ch: BiChannel) -> (BiChannel, RecvStatus) {
+  (rest, popped) = pop_front(ch.tx_q);
+  match popped {
+    #empty -> if ch.tx_closed then (ch, #closed) else (ch, #empty),
+    m -> (ch with { tx_q = rest }, #msg(m)),
+  }
+}
+
+/// Sends [msg] from server to client (`rx_q`).
+bi_send_rx(ch: BiChannel, msg: LoopMsg) -> (BiChannel, SendStatus) {
+  if ch.rx_closed { (ch, #closed) } else if ch.rx_q.len >= ch.cap { (ch, #full) } else {
+    (ch with { rx_q = ch.rx_q.push(msg) }, #sent)
+  }
+}
+
+/// Receives the next server-to-client message (`rx_q`).
+bi_recv_rx(ch: BiChannel) -> (BiChannel, RecvStatus) {
+  (rest, popped) = pop_front(ch.rx_q);
+  match popped {
+    #empty -> if ch.rx_closed then (ch, #closed) else (ch, #empty),
+    m -> (ch with { rx_q = rest }, #msg(m)),
+  }
+}
+
+/// Half-closes the client-to-server direction while keeping `rx_q` open.
+bi_close_tx(ch: BiChannel) -> BiChannel = ch with { tx_closed = true };
+
+/// Fully closes both directions and clears any remaining queued messages cleanly.
+bi_close_all(ch: BiChannel) -> BiChannel = ch with {
+  tx_q = [],
+  rx_q = [],
+  tx_closed = true,
+  rx_closed = true,
+};
+
+/// Selects the highest-priority `#open` slot with a non-empty queue and pops its next event. Returns
+/// `(EventLoop, LoopMsg | #empty)` matching `el_next_event` nested-record tuple RC layout.
+el_next_event(el: EventLoop) -> (EventLoop, LoopMsg | #empty) {
+  if el.cancelled { (el, #empty) } else {
+    best = loop i {
+      initial .best_idx = -1;
+      initial .best_pri = -1;
+      while i < el.slots.len;
+      sl = el.slots[i] else #outOfBounds -> EventSlot(id: -1, state: #closed, queue: [], priority: -1);
+      eligible = match sl.state { #open -> sl.queue.len > 0, _ -> false };
+      take = eligible && (best_idx < 0 || sl.priority > best_pri);
+      best_idx' = if take then i else best_idx;
+      best_pri' = if take then sl.priority else best_pri;
+    }.best_idx;
+    if best < 0 { (el, #empty) } else {
+      target = el.slots[best] else #outOfBounds -> EventSlot(id: -1, state: #closed, queue: [], priority: 0);
+      (q2, popped) = pop_front(target.queue);
+      new_slots = for i in 0..<el.slots.len {
+        cur = el.slots[i] else #outOfBounds -> target;
+        if i == best then cur with { queue = q2 } else cur
+      };
+      match popped {
+        #empty -> (el with { slots = new_slots }, #empty),
+        ev -> (el with { slots = new_slots, log = el.log.push(ev), next_seq = el.next_seq + 1 }, ev),
+      }
+    }
+  }
+}
+
+/// Cancels an `EventLoop`, closing all slots and reclaiming queued events cleanly.
+el_shutdown(el: EventLoop) -> EventLoop {
+  closed = for s in el.slots { s with { state = #closed, queue = [] } };
+  el with { slots = closed, cancelled = true }
+}
+
+/// Retains or patches a handle in [pool], refusing `#secret` payloads and evicting LRU when full.
+pool_retain_or_patch(pool: RetainedPool, id: int, key_hash: int, dyn_hash: int, wave: int, secret: bool) -> (
+  RetainedPool,
+  bool,
+) {
+  if secret { (pool, false) } else {
+    found = loop i {
+      initial .idx = -1;
+      while i < pool.handles.len;
+      h = pool.handles[i]
+        else #outOfBounds -> RetainedHandle(id: -1, key_hash: 0, dyn_hash: 0, last_wave: 0, secret: false);
+      idx' = if h.key_hash == key_hash then i else idx;
+    }.idx;
+    if found >= 0 {
+      existing = pool.handles[found]
+        else #outOfBounds -> RetainedHandle(id: -1, key_hash: 0, dyn_hash: 0, last_wave: 0, secret: false);
+      same_dyn = existing.dyn_hash == dyn_hash;
+      updated = for i in 0..<pool.handles.len {
+        cur = pool.handles[i] else #outOfBounds -> existing;
+        if i == found then cur with { dyn_hash = dyn_hash, last_wave = wave } else cur
+      };
+      next_pool = pool with {
+        handles = updated,
+        patches = if same_dyn then pool.patches else pool.patches + 1,
+        cutoffs = if same_dyn then pool.cutoffs + 1 else pool.cutoffs,
+      };
+      (next_pool, true)
+    } else {
+      base = if pool.handles.len >= pool.max_handles {
+        lru = loop i {
+          initial .idx = 0;
+          initial .min_w = 1000000000;
+          while i < pool.handles.len;
+          h = pool.handles[i]
+            else #outOfBounds -> RetainedHandle(
+              id: -1,
+              key_hash: 0,
+              dyn_hash: 0,
+              last_wave: 1000000000,
+              secret: false,
+            );
+          take = h.last_wave < min_w;
+          idx' = if take then i else idx;
+          min_w' = if take then h.last_wave else min_w;
+        }.idx;
+        kept = loop i {
+          initial .out: [RetainedHandle] = [];
+          while i < pool.handles.len;
+          h = pool.handles[i]
+            else #outOfBounds -> RetainedHandle(
+              id: -1,
+              key_hash: 0,
+              dyn_hash: 0,
+              last_wave: 0,
+              secret: false,
+            );
+          out' = if i == lru then out else out.push(h);
+        }.out;
+        pool with { handles = kept, evictions = pool.evictions + 1 }
+      } else { pool };
+      nh = RetainedHandle(id:, key_hash:, dyn_hash:, last_wave: wave, secret: false);
+      (base with { handles = base.handles.push(nh) }, true)
+    }
+  }
+}
+
+/// Verifies `BiChannel` full-duplex FIFO, bounded `#full` backpressure, half-close drain, and close.
+test_bichannel_lifecycle() -> bool {
+  c0 = bi_new(2);
+  (c1, s1) = bi_send_tx(c0, LoopMsg(seq: 1, kind: 10, payload: 100));
+  (c2, s2) = bi_send_tx(c1, LoopMsg(seq: 2, kind: 10, payload: 200));
+  (c3, s3) = bi_send_tx(c2, LoopMsg(seq: 3, kind: 10, payload: 300));
+  (c4, r1) = bi_send_rx(c3, LoopMsg(seq: 9, kind: 20, payload: 900));
+  c5 = bi_close_tx(c4);
+  (c6, s_after) = bi_send_tx(c5, LoopMsg(seq: 4, kind: 10, payload: 400));
+  (c7, g1) = bi_recv_tx(c6);
+  (c8, g2) = bi_recv_tx(c7);
+  (c9, g3) = bi_recv_tx(c8);
+  (c10, grx) = bi_recv_rx(c9);
+  c11 = bi_close_all(c10);
+  (_c12, after_all) = bi_recv_rx(c11);
+  ok_s = match (s1, s2, s3, r1, s_after) { (#sent, #sent, #full, #sent, #closed) -> true, _ -> false };
+  ok_g1 = match g1 { #msg(m) -> m.payload == 100, _ -> false };
+  ok_g2 = match g2 { #msg(m) -> m.payload == 200, _ -> false };
+  ok_g3 = match g3 { #closed -> true, _ -> false };
+  ok_rx = match grx { #msg(m) -> m.payload == 900, _ -> false };
+  ok_end = match after_all { #closed -> true, _ -> false };
+  ok_s && ok_g1 && ok_g2 && ok_g3 && ok_rx && ok_end
+}
+
+/// Verifies `EventLoop` priority dispatch, `#paused` skipping, CoW alias preservation, and clean shutdown.
+test_event_loop_reactor_lifecycle() -> bool {
+  s_low = EventSlot(id: 1, state: #open, queue: [LoopMsg(seq: 1, kind: 1, payload: 11)], priority: 1);
+  s_hi = EventSlot(id: 2, state: #open, queue: [LoopMsg(seq: 2, kind: 2, payload: 22)], priority: 5);
+  s_paused = EventSlot(id: 3, state: #paused, queue: [LoopMsg(seq: 3, kind: 3, payload: 33)], priority: 9);
+  el0 = EventLoop(slots: [s_low, s_hi, s_paused], log: [], cancelled: false, next_seq: 0);
+  (el1, ev1) = el_next_event(el0);
+  (el2, ev2) = el_next_event(el1);
+  (el3, ev3) = el_next_event(el2);
+  el4 = el_shutdown(el3);
+  ok1 = match ev1 { #empty -> false, m -> m.payload == 22 };
+  ok2 = match ev2 { #empty -> false, m -> m.payload == 11 };
+  ok3 = match ev3 { #empty -> true, _ -> false };
+  live_after = el4.slots.where(s -> match s.state { #open -> true, _ -> false }).len;
+  ok1 && ok2 && ok3 && el0.log.len == 0 && el3.log.len == 2 && el4.cancelled && live_after == 0
+}
+
+/// Verifies `RetainedPool` content-addressed reuse, early-cutoff, LRU eviction, `#secret` refusal, and
+/// teardown.
+test_retained_port_narrow_waist() -> bool {
+  p0 = RetainedPool(max_handles: 2, handles: [], patches: 0, cutoffs: 0, evictions: 0);
+  (p1, ok1) = pool_retain_or_patch(p0, 1, 1001, 50, 1, false);
+  (p2, ok2) = pool_retain_or_patch(p1, 2, 1002, 60, 2, false);
+  (p3, ok_cut) = pool_retain_or_patch(p2, 1, 1001, 50, 3, false);
+  (p4, ok_patch) = pool_retain_or_patch(p3, 1, 1001, 55, 4, false);
+  (p5, ok_sec) = pool_retain_or_patch(p4, 9, 9999, 1, 5, true);
+  (p6, ok_evict) = pool_retain_or_patch(p5, 3, 1003, 70, 6, false);
+  p7 = p6 with { handles = [] };
+  ok1
+    && ok2
+    && ok_cut
+    && ok_patch
+    && !ok_sec
+    && ok_evict
+    && p6.cutoffs == 1
+    && p6.patches == 1
+    && p6.evictions == 1
+    && p6.handles.len == 2
+    && p7.handles.len == 0
+}
+
+/// Entry point returning the count of passing `EventLoop`/`BiChannel`/`RetainedPort` predicates (`3`).
+main() -> int = [
+  test_bichannel_lifecycle(),
+  test_event_loop_reactor_lifecycle(),
+  test_retained_port_narrow_waist(),
+].where(b -> b).len;

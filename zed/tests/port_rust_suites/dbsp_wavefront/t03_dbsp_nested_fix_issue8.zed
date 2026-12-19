@@ -1,0 +1,162 @@
+//! Pure-Zed test port 03: Issue `#8` 2D bilinear `nested_fix` with simultaneous mutable-edge and seed deltas,
+//! cyclic graph retraction/re-insertion, wave scopes, and batch BFS oracle parity.
+//!
+//! - Ports: `crates/zed-rt/tests/dbsp_issue8_bilinear_fix.rs`,
+//!   `crates/zed-driver/tests/r10_dbsp_issues_7_8.rs`
+
+/// Iteration fuel bound for convergent `nested_fix` waves.
+local FIX_FUEL = 16;
+
+/// Minimal fuel bound (`1`) forcing `#boundary` recovery on a 3-hop reachability chain.
+local TINY_FUEL = 1;
+
+/// Maximum node ID (`0..=6`) for the dense mutable-edge reachability oracle.
+local MAX_NODES = 7;
+
+/// Applies a signed `(u, v, w)` edge delta list to a flat `MAX_NODES * MAX_NODES` multiplicity matrix.
+local apply_edge_deltas(mat: [int], deltas: [(int, int, int)]) -> [int] = loop i {
+  initial .m = mat;
+  while i < deltas.len;
+  (u, v, w) = deltas[i] else #outOfBounds -> (0, 0, 0);
+  idx = u * MAX_NODES + v;
+  cur = m[idx] else #outOfBounds -> 0;
+  m' = m.set(idx, cur + w) else #outOfBounds -> [];
+}.m;
+
+/// Applies a signed `(node, w)` seed delta list to a length-`MAX_NODES` multiplicity vector.
+local apply_seed_deltas(seeds: [int], deltas: [(int, int)]) -> [int] = loop i {
+  initial .s = seeds;
+  while i < deltas.len;
+  (u, w) = deltas[i] else #outOfBounds -> (0, 0);
+  cur = s[u] else #outOfBounds -> 0;
+  s' = s.set(u, cur + w) else #outOfBounds -> [];
+}.s;
+
+/// From-scratch batch reachability oracle (`distinct` reachable nodes from positive seeds/edges).
+local batch_reach_distinct(seeds: [int], mat: [int]) -> [int] {
+  init = for u in 0..<MAX_NODES { if (seeds[u] else #outOfBounds -> 0) > 0 then 1 else 0 };
+  loop step {
+    initial .reach = init;
+    while step < MAX_NODES;
+    reach' = loop v {
+      initial .nxt = reach;
+      while v < MAX_NODES;
+      already = (nxt[v] else #outOfBounds -> 0) > 0;
+      hit = if already { true } else {
+        loop u {
+          initial .found = false;
+          while u < MAX_NODES && !found;
+          ru = (reach[u] else #outOfBounds -> 0) > 0;
+          euv = (mat[u * MAX_NODES + v] else #outOfBounds -> 0) > 0;
+          found' = ru && euv;
+        }.found
+      };
+      nxt' = if hit && !already then (nxt.set(v, 1) else #outOfBounds -> []) else nxt;
+    }.nxt;
+  }.reach
+}
+
+/// Computes exact distinct output delta `next_reach - prev_reach`.
+local distinct_delta(prev: [int], cur: [int]) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < MAX_NODES;
+  pv = prev[i] else #outOfBounds -> 0;
+  cv = cur[i] else #outOfBounds -> 0;
+  out' = out.push(cv - pv);
+}.out;
+
+/// Verifies surface `nested_fix` 4-wave cyclic `2 <-> 3` retraction/re-insertion and `#boundary`.
+surface_nested_fix_waves_ok() -> bool {
+  edges = [
+    zset([(1, 2, 1), (2, 3, 1), (3, 2, 1)]),
+    zset([(1, 2, -1)]),
+    zset([(1, 2, 1)]),
+    zset([(1, 2, -1), (4, 3, 1)]),
+  ];
+  seeds = [zset([(1, 0, 1)]), zset([]), zset([]), zset([(1, 0, -1), (4, 0, 1)])];
+  out = nested_fix(edges, seeds, FIX_FUEL) else #boundary -> [];
+  chain_e = [zset([(1, 2, 1), (2, 3, 1), (3, 4, 1)])];
+  chain_s = [zset([(1, 0, 1)])];
+  hit_boundary = match nested_fix(chain_e, chain_s, TINY_FUEL) { #boundary -> true, _ -> false };
+  out.len == 4 && hit_boundary
+} test { surface_nested_fix_waves_ok() -> true }
+
+/// Verifies `wave_advance` scope transitions and `wave_validate_graph` guarded-cycle checks.
+wave_scopes_and_graph_validation_ok() -> bool {
+  entered = [0].wave_advance(0, 5) else #invalid -> [];
+  stepped = entered.wave_advance(2, 1) else #invalid -> [];
+  left_ok = stepped.wave_advance(1, 0) else #invalid -> [];
+  root_err = match [0].wave_advance(1, 0) { #invalid -> true, _ -> false };
+  ok_graph = wave_validate_graph(
+    [0, 1, 1, 0],
+    [(0, 1, 2, 0, 0), (1, 2, 1, 1, 1), (2, 3, 3, 0, 0), (3, 0, 1, 0, 1)],
+  )
+    else #invalid -> false;
+  bad_cycle = match wave_validate_graph(
+    [0, 1, 1, 0],
+    [(0, 1, 2, 0, 0), (1, 2, 1, 1, 1), (2, 3, 3, 0, 0), (3, 0, 0, 0, 0)],
+  ) {
+    #invalid -> true,
+    _ -> false,
+  };
+  left_ok == [0] && root_err && ok_graph && bad_cycle
+} test { wave_scopes_and_graph_validation_ok() -> true }
+
+/// Verifies Issue `#8` 4-wave acceptance table: step 4 moves anchor `1 -> 4` with zero transient drop of
+/// cyclic nodes `2` and `3`.
+issue8_acceptance_table_no_transient_drop_ok() -> bool {
+  z_nodes = for _ in 0..<MAX_NODES { 0 };
+  z_mat = for _ in 0..<MAX_NODES * MAX_NODES { 0 };
+  // Wave 1: seed 1, edges 1->2, 2->3, 3->2 => delta +1 on {1, 2, 3}
+  s1 = apply_seed_deltas(z_nodes, [(1, 1)]);
+  m1 = apply_edge_deltas(z_mat, [(1, 2, 1), (2, 3, 1), (3, 2, 1)]);
+  r1 = batch_reach_distinct(s1, m1);
+  d1 = distinct_delta(z_nodes, r1);
+  // Wave 2: retract 1->2 => delta -1 on {2, 3}
+  m2 = apply_edge_deltas(m1, [(1, 2, -1)]);
+  r2 = batch_reach_distinct(s1, m2);
+  d2 = distinct_delta(r1, r2);
+  // Wave 3: re-insert 1->2 => delta +1 on {2, 3}
+  m3 = apply_edge_deltas(m2, [(1, 2, 1)]);
+  r3 = batch_reach_distinct(s1, m3);
+  d3 = distinct_delta(r2, r3);
+  // Wave 4: retract seed 1 & edge 1->2, insert seed 4 & edge 4->3 => delta -1 on {1}, +1 on {4}, 0 on {2, 3}
+  s4 = apply_seed_deltas(s1, [(1, -1), (4, 1)]);
+  m4 = apply_edge_deltas(m3, [(1, 2, -1), (4, 3, 1)]);
+  r4 = batch_reach_distinct(s4, m4);
+  d4 = distinct_delta(r3, r4);
+  d1 == [0, 1, 1, 1, 0, 0, 0]
+    && d2 == [0, 0, -1, -1, 0, 0, 0]
+    && d3 == [0, 0, 1, 1, 0, 0, 0]
+    && d4 == [0, -1, 0, 0, 1, 0, 0]
+    && (d4[2] else #outOfBounds -> -9) == 0
+    && (d4[3] else #outOfBounds -> -9) == 0
+} test { issue8_acceptance_table_no_transient_drop_ok() -> true }
+
+/// Verifies adversarial multi-weight edges, diamonds, self-loops, and absent-edge retractions.
+issue8_multiweight_diamond_and_retract_ok() -> bool {
+  z_nodes = for _ in 0..<MAX_NODES { 0 };
+  z_mat = for _ in 0..<MAX_NODES * MAX_NODES { 0 };
+  // Wave 1: diamond 1->2, 1->3, 2->4, 3->4, cycle 4->1, self-loop 2->2
+  s1 = apply_seed_deltas(z_nodes, [(1, 1)]);
+  m1 = apply_edge_deltas(z_mat, [(1, 2, 1), (1, 3, 1), (2, 4, 1), (3, 4, 1), (4, 1, 1), (2, 2, 1)]);
+  r1 = batch_reach_distinct(s1, m1);
+  // Wave 2: duplicate weight on 2->4 (now weight 2), retract absent 5->6 (weight -1)
+  m2 = apply_edge_deltas(m1, [(2, 4, 1), (5, 6, -1)]);
+  r2 = batch_reach_distinct(s1, m2);
+  // Wave 3: remove 1->3 and 3->4; 4 stays reachable via 2->4 (weight 2)
+  m3 = apply_edge_deltas(m2, [(1, 3, -1), (3, 4, -1)]);
+  r3 = batch_reach_distinct(s1, m3);
+  // Wave 4: retract one copy of 2->4 (weight still 1); 4 still reachable
+  m4 = apply_edge_deltas(m3, [(2, 4, -1)]);
+  r4 = batch_reach_distinct(s1, m4);
+  r1 == [0, 1, 1, 1, 1, 0, 0] && r2 == r1 && r3 == [0, 1, 1, 0, 1, 0, 0] && r4 == [0, 1, 1, 0, 1, 0, 0]
+} test { issue8_multiweight_diamond_and_retract_ok() -> true }
+
+/// Entry point returning the number of passing Issue `#8` `nested_fix` test groups (expected `4`).
+main() -> int = [
+  surface_nested_fix_waves_ok(),
+  wave_scopes_and_graph_validation_ok(),
+  issue8_acceptance_table_no_transient_drop_ok(),
+  issue8_multiweight_diamond_and_retract_ok(),
+].where(b -> b).len;

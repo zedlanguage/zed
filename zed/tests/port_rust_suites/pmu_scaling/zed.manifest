@@ -1,0 +1,7 @@
+// Package manifest for the pure-Zed hardware-PMU `1x -> 8x` scaling & negative-control test suite
+// (`zed/tests/port_rust_suites/pmu_scaling/`).
+// Only the live measurement harnesses hold `port(Pmu)`; `verdict_engine` and `workloads` remain pure.
+
+version = "0.1.0";
+compiler = "0.1.0";
+grants = "live_scaling_harness: pmu; live_negative_controls: pmu;";

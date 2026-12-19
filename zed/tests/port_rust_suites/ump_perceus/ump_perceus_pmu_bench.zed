@@ -1,0 +1,109 @@
+//! Pure-Zed hardware-PMU `1x -> 8x` scaling kernels for the UMP/Perceus test port:
+//! - `bench_o1_stack_local_sroa`: `O(1)` (`ExpectZero` heap) constant-work `StackLocal`/SROA kernel.
+//! - `bench_linear_zero_alloc_sroa`: `O(n)` (`ExpectZero` heap) non-escaping loop-local scalar/SROA kernel.
+//! - `bench_linear_unique_restitute`: `O(n)` (`MustAllocate` heap) `RC=1` array build +
+//!   `OutcomeDisjointRestitution`.
+//! - `bench_linear_flatslab_pingpong`: `O(n)` (`MustAllocate` heap) `FlatSlab` ping-pong row recycling.
+//! - `bench_linear_tree_spine_reuse`: `O(n)` (`MustAllocate` heap) pointer-niche tree spine build + walk.
+//!
+//! - Ports: crates/zed-codegen/tests/ump_perceus_elide_pmu.rs
+//! - Ports: crates/zed-driver/tests/pingpong_flat_slab_audit.rs
+//! - Ports: crates/zed-driver/tests/perf_niche_slab_binary_trees_pmu.rs
+//! - Ports: crates/zed-driver/tests/ump_interproc_sroa_e2e_pmu.rs
+
+/// Binary tree type for niche-slab `TryReuse` spine benchmark.
+type BenchTree = #leaf | (BenchTree, BenchTree);
+
+/// Non-escaping private helper for `StackLocal` SROA zero-allocation benchmarking.
+local sroa_step_rec(a: int, b: int) -> { x: int, y: int } {
+  p0 = a * 3 + b;
+  p1 = b * 5 + a;
+  p2 = if p0 > p1 { p0 - p1 + 7 } else { p1 - p0 + 11 };
+  {
+    .x = p2 + a;
+    .y = p2 + b;
+  }
+}
+
+/// `O(1)` constant-work `StackLocal`/SROA kernel (independent of `n`, `0` heap bytes).
+bench_o1_stack_local_sroa(n: int) -> int {
+  seed = n mod 97;
+  loop i {
+    initial .acc = 0;
+    while i < 64;
+    r = sroa_step_rec(seed + i, i + 3);
+    acc' = acc + r.x + r.y;
+  }.acc
+} test { 16 -> 12520, 128 -> 11680 }
+
+/// `O(n)` zero-allocation (`ExpectZero`) non-escaping SROA loop kernel.
+bench_linear_zero_alloc_sroa(n: int) -> int = loop i {
+  initial .acc = 0;
+  while i < n;
+  r = sroa_step_rec(i + 1, i + 2);
+  acc' = acc + r.x - r.y;
+}.acc test { 0 -> 0, 8 -> -8, 64 -> -64 }
+
+/// `O(n)` `MustAllocate` `RC=1` unique array build + in-place `set` + `OutcomeDisjointRestitution`.
+bench_linear_unique_restitute(n: int) -> int {
+  xs = loop i {
+    initial .a: [int] = [];
+    while i < n;
+    a' = a.push(i * 3 + 1);
+  }.a;
+  ys = loop i {
+    initial .a = xs;
+    while i < n;
+    idx = if i mod 8 == 7 then n + 5 else i;
+    cur = a[i] else #outOfBounds -> 0;
+    a' = a.set(idx, cur + 2) else #outOfBounds -> a;
+  }.a;
+  loop i {
+    initial .acc = 0;
+    while i < ys.len;
+    acc' = acc + (ys[i] else #outOfBounds -> 0);
+  }.acc
+} test { 0 -> 0, 8 -> 106 }
+
+/// `O(n)` `MustAllocate` `FlatSlab` ping-pong recycling over `n` rows of fixed width `8`.
+bench_linear_flatslab_pingpong(n: int) -> int {
+  init_r = [1, 2, 3, 4, 5, 6, 7, 8];
+  final_r = loop i {
+    initial .row: [int] = init_r;
+    while i < n;
+    next = loop j {
+      initial .out: [int] = [i mod 17];
+      while j < 7;
+      prev_v = row[j] else #outOfBounds -> 0;
+      out' = out.push((prev_v + 1) mod 997);
+    };
+    row' = next.out;
+  }.row;
+  final_r[7] else #outOfBounds -> 0
+} test { 0 -> 8, 4 -> 8, 16 -> 15 }
+
+/// `O(n)` `MustAllocate` pointer-niche tree spine build + destructive walk (`TryReuse` / slab).
+bench_linear_tree_spine_reuse(n: int) -> int {
+  spine = loop i {
+    initial .t: BenchTree = #leaf;
+    while i < n;
+    t' = (t, #leaf);
+  }.t;
+  loop _step {
+    initial .cur: BenchTree = spine;
+    initial .acc = 0;
+    while !(cur is #leaf);
+    cur' = match cur { #leaf -> #leaf, (l, _r) -> l };
+    acc' = acc + 1;
+  }.acc
+} test { 0 -> 0, 16 -> 16 }
+
+/// Entry point summing all benchmark kernels at small sizes for 4-way parity.
+main() -> int {
+  a = bench_o1_stack_local_sroa(16);
+  b = bench_linear_zero_alloc_sroa(16);
+  c = bench_linear_unique_restitute(16);
+  d = bench_linear_flatslab_pingpong(16);
+  e = bench_linear_tree_spine_reuse(16);
+  a + b + c + d + e
+}

@@ -1,0 +1,302 @@
+//! Mirrors: crates/zed-rt/src/codec_value_text.rs
+
+import rt.codec_text_bin.bin_core.{Endian};
+import rt.codec_text_bin.codec_value_types.{
+  CodecFailure,
+  CodecValue,
+  cv_as_bytes,
+  cv_as_items,
+  cv_as_text,
+  cv_fail_invalid,
+  cv_from_text_err,
+};
+import rt.codec_text_bin.csv.{CsvConfig, CsvRow, csv_config_rfc4180, decode_csv};
+import rt.codec_text_bin.csv_encode.{encode_csv_row};
+import rt.codec_text_bin.escape.{decode_escaped, encode_escaped};
+import rt.codec_text_bin.lines.{
+  TextSlice,
+  decode_lines_slice,
+  decode_raw_lines_slice,
+  decode_text_delimited_slice,
+  encode_lines,
+  encode_raw_lines,
+  encode_text_delimited,
+};
+import rt.codec_text_bin.text_core.{InvalidMode, TextCodecError, ct_is_valid_scalar, ct_utf8_to_bytes};
+import rt.codec_text_bin.tsv.{
+  TsvConfig,
+  decode_tsv,
+  tsv_config_iana_escaped,
+  tsv_config_iana_strict,
+  tsv_config_quoted_rfc4180,
+};
+import rt.codec_text_bin.tsv_encode.{encode_tsv_row};
+import rt.codec_text_bin.unicode.{
+  decode_utf16,
+  decode_utf16_units,
+  decode_utf32,
+  decode_utf8,
+  encode_utf16,
+  encode_utf16_units,
+  encode_utf32,
+  encode_utf8,
+};
+
+/// Extracts a list of `Utf8String` items from `#cvList([#cvText(...)])`.
+local cvt_extract_strings(items: [CodecValue]) -> [Utf8String] | CodecFailure {
+  res = loop i {
+    initial .out: [Utf8String] = [];
+    initial .err: CodecFailure | #none = #none;
+    while i < items.len && err is #none;
+    item = items[i] else #outOfBounds -> #cvText("");
+    match cv_as_text(item) {
+      (f is CodecFailure) -> {
+        err' = f;
+      },
+      (s is Utf8String) -> {
+        out' = out.push(s);
+      },
+    };
+  };
+  match res.err { (f is CodecFailure) -> f, #none -> res.out }
+}
+
+/// Converts `[TextSlice]` into `#cvList([#cvText(...)])`.
+local cvt_slices_to_cv(slices: [TextSlice]) -> CodecValue = #cvList(
+  loop i {
+    initial .out: [CodecValue] = [];
+    while i < slices.len;
+    sl = slices[i] else #outOfBounds -> TextSlice(base_offset: 0, line: 1, text: "");
+    out' = out.push(#cvText(sl.text));
+  }.out,
+);
+
+/// Converts `[CsvRow]` into `#cvList([#cvList([#cvText(...)])])`.
+local cvt_rows_to_cv(rows: [CsvRow]) -> CodecValue = #cvList(
+  loop i {
+    initial .out: [CodecValue] = [];
+    while i < rows.len;
+    r: CsvRow = rows[i] else #outOfBounds -> CsvRow(base_offset: 0, line: 1, fields: []);
+    row_vals = loop j {
+      initial .fs: [CodecValue] = [];
+      while j < r.fields.len;
+      fs' = fs.push(#cvText(r.fields[j] else #outOfBounds -> ""));
+    }.fs;
+    out' = out.push(#cvList(row_vals));
+  }.out,
+);
+
+/// Applies line and delimited text layers (ids `22..=25`).
+local cvt_apply_lines(id: int, encode: bool, param: int, v: CodecValue) -> CodecValue | CodecFailure {
+  if id == 25 && !ct_is_valid_scalar(param) {
+    cv_fail_invalid("textDelimited", "invalid delimiter scalar")
+  } else if encode {
+    match cv_as_items(v) {
+      (f is CodecFailure) -> f,
+      items -> match cvt_extract_strings(items) {
+        (f is CodecFailure) -> f,
+        strs -> {
+          enc = if id == 22 { encode_lines(strs, #lf) } else if id == 23 {
+            encode_lines(strs, #crlf)
+          } else if id == 24 { encode_raw_lines(strs) } else { encode_text_delimited(strs, param) };
+          match enc { (e is TextCodecError) -> cv_from_text_err(e), (s is Utf8String) -> #cvText(s) }
+        },
+      },
+    }
+  } else {
+    match cv_as_text(v) {
+      (f is CodecFailure) -> f,
+      (s is Utf8String) -> {
+        slices = if id == 22 || id == 23 { decode_lines_slice(s, 0) } else if id == 24 {
+          decode_raw_lines_slice(s, 0)
+        } else { decode_text_delimited_slice(s, param, 0) };
+        cvt_slices_to_cv(slices)
+      },
+    }
+  }
+}
+
+/// Checks canonical RFC-4180 CSV representation (`param == 1`), returning first mismatch byte offset.
+local cvt_check_canonical_csv(wire: Utf8String, rows: [CsvRow], cfg: CsvConfig) -> #ok | CodecFailure {
+  re = loop i {
+    initial .parts: [Utf8String] = [];
+    initial .err: TextCodecError | #none = #none;
+    while i < rows.len && err is #none;
+    r: CsvRow = rows[i] else #outOfBounds -> CsvRow(base_offset: 0, line: 1, fields: []);
+    match encode_csv_row(r.fields, cfg) {
+      (e is TextCodecError) -> {
+        err' = e;
+      },
+      (s is Utf8String) -> {
+        parts' = parts.push(s);
+      },
+    };
+  };
+  match re.err {
+    (e is TextCodecError) -> cv_from_text_err(e),
+    #none -> {
+      canon = re.parts.concat("");
+      if wire == canon { #ok } else {
+        wb = ct_utf8_to_bytes(wire);
+        cb = ct_utf8_to_bytes(canon);
+        lim = if wb.len < cb.len then wb.len else cb.len;
+        at = loop {
+          initial .k = 0;
+          while k < lim && (wb[k] else #outOfBounds -> -1) == (cb[k] else #outOfBounds -> -2);
+          k' = k + 1;
+        }.k;
+        CodecFailure(at:, layer: "csv", why: "non-canonical CSV representation")
+      }
+    },
+  }
+}
+
+/// Applies tabular CSV and TSV layers (ids `26..=29`).
+local cvt_apply_table(id: int, encode: bool, param: int, v: CodecValue) -> CodecValue | CodecFailure {
+  tsv: TsvConfig = if id == 27 { tsv_config_iana_strict() } else if id == 28 {
+    tsv_config_iana_escaped()
+  } else { tsv_config_quoted_rfc4180() };
+  csv = csv_config_rfc4180();
+  if encode {
+    match cv_as_items(v) {
+      (f is CodecFailure) -> f,
+      rows -> {
+        res = loop i {
+          initial .parts: [Utf8String] = [];
+          initial .err: CodecFailure | #none = #none;
+          while i < rows.len && err is #none;
+          rv = rows[i] else #outOfBounds -> #cvList([]);
+          match cv_as_items(rv) {
+            (f is CodecFailure) -> {
+              err' = f;
+            },
+            fvals -> match cvt_extract_strings(fvals) {
+              (f is CodecFailure) -> {
+                err' = f;
+              },
+              fields -> {
+                enc = if id == 26 then encode_csv_row(fields, csv) else encode_tsv_row(fields, tsv);
+                match enc {
+                  (e is TextCodecError) -> {
+                    err' = cv_from_text_err(e);
+                  },
+                  (s is Utf8String) -> {
+                    parts' = parts.push(s);
+                  },
+                };
+              },
+            },
+          };
+        };
+        match res.err { (f is CodecFailure) -> f, #none -> #cvText(res.parts.concat("")) }
+      },
+    }
+  } else {
+    match cv_as_text(v) {
+      (f is CodecFailure) -> f,
+      (wire is Utf8String) -> if id == 26 {
+        match decode_csv(wire, csv, 0, -1) {
+          (e is TextCodecError) -> cv_from_text_err(e),
+          rows -> if param == 1 {
+            match cvt_check_canonical_csv(wire, rows, csv) {
+              (f is CodecFailure) -> f,
+              #ok -> cvt_rows_to_cv(rows),
+            }
+          } else { cvt_rows_to_cv(rows) },
+        }
+      } else {
+        match decode_tsv(wire, tsv, 0, -1) {
+          (e is TextCodecError) -> cv_from_text_err(e),
+          rows -> cvt_rows_to_cv(rows),
+        }
+      },
+    }
+  }
+}
+
+/// Applies `utf16Units` layer (id `21`).
+local cvt_apply_utf16_units(encode: bool, mode: InvalidMode, v: CodecValue) -> CodecValue | CodecFailure {
+  if encode {
+    match cv_as_text(v) {
+      (f is CodecFailure) -> f,
+      (s is Utf8String) -> {
+        units = encode_utf16_units(s);
+        #cvList(
+          loop i {
+            initial .out: [CodecValue] = [];
+            while i < units.len;
+            out' = out.push(#cvInt(units[i] else #outOfBounds -> 0));
+          }.out,
+        )
+      },
+    }
+  } else {
+    match cv_as_items(v) {
+      (f is CodecFailure) -> f,
+      items -> {
+        parsed = loop i {
+          initial .us: [int] = [];
+          initial .bad = false;
+          while i < items.len && !bad;
+          match items[i] else #outOfBounds -> #cvInt(-1) {
+            #cvInt(n) -> if n >= 0 && n <= 65535 {
+              us' = us.push(n);
+            } else {
+              bad' = true;
+            },
+            _ -> {
+              bad' = true;
+            },
+          };
+        };
+        if parsed.bad { cv_fail_invalid("utf16Units", "invalid code unit") } else {
+          match decode_utf16_units(parsed.us, mode, 0, -1) {
+            (e is TextCodecError) -> cv_from_text_err(e),
+            (s is Utf8String) -> #cvText(s),
+          }
+        }
+      },
+    }
+  }
+}
+
+/// Executes compiled text codec layer instructions (ids `18..=30`).
+apply_codec_text(id: int, encode: bool, param: int, v: CodecValue) -> CodecValue | CodecFailure {
+  endian: Endian = if param < 0 then #little else #big;
+  abs_p = if param < 0 then -param else param;
+  mode: InvalidMode = if abs_p == 2 then #replace else #strict;
+  if id >= 18 && id <= 20 {
+    if encode {
+      match cv_as_text(v) {
+        (f is CodecFailure) -> f,
+        (s is Utf8String) -> #cvBytes(
+          if id == 18 { encode_utf8(s) } else if id == 19 { encode_utf16(s, endian) } else {
+            encode_utf32(s, endian)
+          },
+        ),
+      }
+    } else {
+      match cv_as_bytes(v) {
+        (f is CodecFailure) -> f,
+        bs -> {
+          dec = if id == 18 { decode_utf8(bs, mode, 0, -1) } else if id == 19 {
+            decode_utf16(bs, endian, mode, 0, -1)
+          } else { decode_utf32(bs, endian, mode, 0, -1) };
+          match dec { (e is TextCodecError) -> cv_from_text_err(e), (s is Utf8String) -> #cvText(s) }
+        },
+      }
+    }
+  } else if id == 21 { cvt_apply_utf16_units(encode, mode, v) } else if id >= 22 && id <= 25 {
+    cvt_apply_lines(id, encode, param, v)
+  } else if id >= 26 && id <= 29 { cvt_apply_table(id, encode, param, v) } else if encode {
+    match cv_as_text(v) { (f is CodecFailure) -> f, (s is Utf8String) -> #cvText(encode_escaped(s)) }
+  } else {
+    match cv_as_text(v) {
+      (f is CodecFailure) -> f,
+      (s is Utf8String) -> match decode_escaped(s, 0, -1) {
+        (e is TextCodecError) -> cv_from_text_err(e),
+        (out_s is Utf8String) -> #cvText(out_s),
+      },
+    }
+  }
+}

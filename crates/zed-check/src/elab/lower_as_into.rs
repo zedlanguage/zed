@@ -2,27 +2,32 @@
 //! modules (with real lowered key/value lambda bodies) and directly executable
 //! `zed-kernel` reference terms (`R3-02a`).
 
+#[path = "closure_helpers.rs"]
+pub(crate) mod closure_helpers;
+
 use std::collections::BTreeMap;
 
 use zed_intern::{Interner, SymId};
 use zed_kernel::{
     BuiltinAtoms, EvalConfig, KernelError, MemoryPorts, TermArena, TermId, Value, eval_with_ports,
 };
-use zed_resolve::{ResolvedUnit, resolve_unit};
-use zed_span::{FileId, Span};
+use zed_resolve::ResolvedUnit;
+use zed_span::Span;
 use zed_syntax::ast::{AstArena, Decl, DeclId, ExprId, Param};
-use zed_syntax::parse_module;
-use zed_types::{TypeArena, TypeId, format_type};
+use zed_types::{TypeArena, TypeId};
 use zed_zir::{
     EdgeFact, EmptyLevelPolicy, KeyPath, ModuleRcPlan, NodeId, OriginDescriptor, ParamSpec,
     RegionId, RegionKind, ReindexEmitSpec, RemapMoveKind, ValueId, ValueKeyPath, ZirModule,
     ZirType, plan_module_rc, validate_module, verify_rc_balance,
 };
 
+use self::closure_helpers::{
+    AsIntoReducer, classify_as_into_reducer, compile_as_into_helpers, emit_as_into_custom_folds,
+    extract_custom_reducer_decl, format_helper_functions,
+};
 use crate::elab::ElabError;
 use crate::elab::lower_as_into_fold::{
-    ReducerOp, collect_reindex_level_key_tys, emit_reduced_folds, intern_fold_helper_syms,
-    nested_map_zir_type,
+    collect_reindex_level_key_tys, emit_reduced_folds, intern_fold_helper_syms, nested_map_zir_type,
 };
 use crate::elab::lower_as_into_kernel::build_as_into_kernel_term;
 use crate::elab::lower_expr::lower_expr_iter;
@@ -31,9 +36,7 @@ use crate::elab::lower_remap::lower_cert_to_zir;
 use crate::elab::lower_ty::lower_type_to_edge_fact;
 use crate::env::TypedUnit;
 use crate::group::CheckedAsInto;
-use crate::infer_decl::check_unit;
 use crate::remap_lit::synthesize_identity_cert;
-use crate::standard_prelude_with_collections;
 
 /// Verified ZIR module and runnable `zed-kernel` evaluator elaborated from a
 /// checked calculus-register `as`/`into` remap clause.
@@ -91,33 +94,33 @@ pub fn lower_as_into_to_zir_and_kernel(
             error_count: checked.diags.len(),
         });
     }
-    let reduced_op = match &checked.clause.reduced_op {
-        Some(op_str) => Some(ReducerOp::parse(op_str).ok_or(ElabError::UnsupportedExpr {
-            kind: "unsupported `as`/`into` reduction operator",
-            span,
-        })?),
-        None => None,
-    };
-
+    let reducer = classify_as_into_reducer(checked.clause.reduced_op.as_deref());
     let (in_key_tys, in_val_ty, input_is_flat_tuple) = peel_input_level_tys(arena, checked);
-    let helper_src = format_helper_functions(
+    let base_src = format_helper_functions(
         checked,
         arena,
         interner,
         &in_key_tys,
         in_val_ty,
-        reduced_op.is_some(),
+        reducer.is_some(),
     );
-    let (parsed, resolved, typed) = compile_helper_unit(&helper_src, interner)?;
+    let (parsed, resolved, typed) = compile_as_into_helpers(
+        &base_src,
+        reducer.as_ref(),
+        checked.out_val_ty,
+        arena,
+        interner,
+        span,
+    )?;
     let fn_name = interner.intern("as_into_remap");
-    let fold_syms = if reduced_op.is_some() {
-        intern_fold_helper_syms(
+    let fold_syms = match reducer.as_ref() {
+        Some(AsIntoReducer::Monoid(_)) => intern_fold_helper_syms(
             interner,
             checked.clause.into_keys.len(),
             checked.clause.key_binders.len(),
-        )
-    } else {
-        Vec::new()
+        ),
+        Some(AsIntoReducer::CustomFn(_)) => vec![interner.intern("__as_into_custom_fold_0")],
+        None => Vec::new(),
     };
     let module = build_as_into_zir_module(
         &parsed.arena,
@@ -126,7 +129,7 @@ pub fn lower_as_into_to_zir_and_kernel(
         &typed,
         checked,
         &in_key_tys,
-        reduced_op,
+        reducer.as_ref(),
         arena,
         interner,
         (fn_name, &fold_syms),
@@ -142,7 +145,7 @@ pub fn lower_as_into_to_zir_and_kernel(
         &resolved,
         &typed,
         checked,
-        reduced_op.map(ReducerOp::to_kernel_prim),
+        reducer.as_ref().map(AsIntoReducer::to_kernel),
         input_is_flat_tuple,
         interner,
         span,
@@ -158,31 +161,9 @@ pub fn lower_as_into_to_zir_and_kernel(
     })
 }
 
-fn compile_helper_unit(
-    helper_src: &str,
-    interner: &mut Interner,
-) -> Result<(zed_syntax::ParseOutput, ResolvedUnit, TypedUnit), ElabError> {
-    let parsed = parse_module(FileId(0), helper_src, interner);
-    let prelude = standard_prelude_with_collections(interner);
-    let resolved = resolve_unit(&parsed.arena, &parsed.top_decls, interner, &prelude);
-    let typed = check_unit(
-        &parsed.arena,
-        &parsed.top_decls,
-        &resolved,
-        interner,
-        Some(helper_src),
-    );
-    if typed.has_errors() {
-        return Err(ElabError::UntypecheckedInput {
-            error_count: typed.diags.len(),
-        });
-    }
-    Ok((parsed, resolved, typed))
-}
-
 #[expect(
     clippy::too_many_arguments,
-    reason = "ZIR as/into lowering threads helper AST, resolved/typed units, checked clause, input key types, optional reducer op, arena, interner, fn names, and span"
+    reason = "ZIR as/into lowering threads helper AST, resolved/typed units, checked clause, input key types, optional reducer, arena, interner, fn names, and span"
 )]
 fn build_as_into_zir_module(
     ast: &AstArena,
@@ -191,7 +172,7 @@ fn build_as_into_zir_module(
     typed: &TypedUnit,
     checked: &CheckedAsInto,
     in_key_tys: &[TypeId],
-    reduced_op: Option<ReducerOp>,
+    reducer: Option<&AsIntoReducer>,
     arena: &TypeArena,
     interner: &Interner,
     names: (SymId, &[SymId]),
@@ -213,7 +194,7 @@ fn build_as_into_zir_module(
     };
     let in_count = checked.clause.key_binders.len();
     let out_count = checked.clause.into_keys.len();
-    let (eff_kp, eff_kb) = if reduced_op.is_some() && out_count < in_count {
+    let (eff_kp, eff_kb) = if reducer.is_some() && out_count < in_count {
         red_k.unwrap_or((kp, kb))
     } else {
         (kp, kb)
@@ -223,10 +204,10 @@ fn build_as_into_zir_module(
     let spec = build_reindex_spec(checked, src_val, span);
     let leaf_fact = lower_type_to_edge_fact(arena, checked.out_val_ty);
     let level_key_tys = collect_reindex_level_key_tys(arena, checked, in_key_tys, out_count);
-    let reindex_fact = if reduced_op.is_some() {
+    let reindex_fact = if reducer.is_some() {
         EdgeFact::typed(nested_map_zir_type(&level_key_tys, &leaf_fact.ty))
     } else {
-        res_fact
+        res_fact.clone()
     };
     let reindex_res = ctx.builder.emit_reindex(
         fn_rid,
@@ -238,8 +219,8 @@ fn build_as_into_zir_module(
         span,
     );
     let reindexed = ctx.try_zir(reindex_res, (NodeId(0), ValueId(0))).1;
-    let out_val = match reduced_op {
-        Some(op) => emit_reduced_folds(
+    let out_val = match reducer {
+        Some(AsIntoReducer::Monoid(op)) => emit_reduced_folds(
             &mut ctx,
             fn_rid,
             reindexed,
@@ -247,10 +228,33 @@ fn build_as_into_zir_module(
             out_count,
             in_count,
             &leaf_fact,
-            op,
+            *op,
             fold_syms,
             span,
         ),
+        Some(AsIntoReducer::CustomFn(_)) => {
+            let Some((rp, rb)) = extract_custom_reducer_decl(ast, top_decls, interner) else {
+                return Err(ElabError::UnsupportedExpr {
+                    kind: "missing custom reducer helper for `as`/`into` ZIR lowering",
+                    span,
+                });
+            };
+            let red_val = lower_helper_lambda(&mut ctx, fn_rid, rp, rb, span)?;
+            let flat_sym = fold_syms.first().copied().unwrap_or(fn_name);
+            emit_as_into_custom_folds(
+                &mut ctx,
+                fn_rid,
+                reindexed,
+                red_val,
+                &level_key_tys,
+                out_count,
+                in_count,
+                &leaf_fact,
+                &res_fact,
+                flat_sym,
+                span,
+            )
+        }
         None => reindexed,
     };
     ctx.set_region_results(fn_rid, &[out_val]);
@@ -382,62 +386,14 @@ fn peel_input_level_tys(arena: &TypeArena, checked: &CheckedAsInto) -> (Vec<Type
     (ks, leaf, false)
 }
 
-fn format_helper_functions(
-    checked: &CheckedAsInto,
-    arena: &TypeArena,
-    interner: &Interner,
-    in_key_tys: &[TypeId],
-    in_val_ty: TypeId,
-    reduced: bool,
-) -> String {
-    let mut params = String::new();
-    for (idx, &sym) in checked.clause.key_binders.iter().enumerate() {
-        if idx > 0 {
-            params.push_str(", ");
-        }
-        let pname = interner.resolve(sym).unwrap_or("_k");
-        let kty = in_key_tys.get(idx).copied().unwrap_or(arena.any);
-        let pty = format_type(arena, interner, kty);
-        params.push_str(&format!("{pname}: {pty}"));
-    }
-    let vname = interner.resolve(checked.clause.val_binder).unwrap_or("_v");
-    let vty = format_type(arena, interner, in_val_ty);
-    if !params.is_empty() {
-        params.push_str(", ");
-    }
-    params.push_str(&format!("{vname}: {vty}"));
-
-    let key_parts: Vec<&str> = checked
-        .clause
-        .into_keys
-        .iter()
-        .map(|l| l.expr_src.as_str())
-        .collect();
-    let key_body = if key_parts.len() == 1 {
-        key_parts[0].to_string()
-    } else {
-        format!("({})", key_parts.join(", "))
-    };
-    let val_body = &checked.clause.into_val_src;
-    let out_count = checked.clause.into_keys.len();
-    let in_count = checked.clause.key_binders.len();
-    if reduced && out_count < in_count {
-        let mut red_parts: Vec<String> = key_parts.iter().map(|s| (*s).to_string()).collect();
-        for &sym in &checked.clause.key_binders[out_count..] {
-            red_parts.push(interner.resolve(sym).unwrap_or("_k").to_string());
-        }
-        return format!(
-            "__kfn({params}) = {key_body};\n__vfn({params}) = {val_body};\n__rkfn({params}) = ({});\n",
-            red_parts.join(", ")
-        );
-    }
-    format!("__kfn({params}) = {key_body};\n__vfn({params}) = {val_body};\n")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::group::{AsIntoClause, IntoKeyLevel};
+    use crate::infer_decl::check_unit;
+    use zed_resolve::resolve_unit;
+    use zed_span::FileId;
+    use zed_syntax::parse_module;
     use zed_zir::LineageTransform;
 
     #[test]
@@ -494,5 +450,36 @@ mod tests {
             Span::synthetic(),
         );
         assert!(matches!(err, Err(ElabError::UnsupportedExpr { .. })));
+        let two_fns = parse_module(
+            FileId(0),
+            "__kfn(v: int) = 0;\n__vfn(v: int) = v;\n",
+            &mut interner,
+        );
+        let res2 = resolve_unit(&two_fns.arena, &two_fns.top_decls, &interner, &pc);
+        let typed2 = check_unit(
+            &two_fns.arena,
+            &two_fns.top_decls,
+            &res2,
+            &mut interner,
+            None,
+        );
+        let red = AsIntoReducer::CustomFn("max".into());
+        let err_rfn = build_as_into_zir_module(
+            &two_fns.arena,
+            &two_fns.top_decls,
+            &res2,
+            &typed2,
+            &checked,
+            &[],
+            Some(&red),
+            &typed2.arena,
+            &interner,
+            (fn_name, &[]),
+            Span::synthetic(),
+        );
+        assert!(matches!(err_rfn, Err(ElabError::UnsupportedExpr { .. })));
+        assert!(
+            extract_custom_reducer_decl(&two_fns.arena, &two_fns.top_decls, &interner).is_none()
+        );
     }
 }

@@ -2,8 +2,6 @@
 //! (`zed/lib/dataframe/groupby_join.zed`, `PortCaps = []`): 11 Neumaier/quantile aggs, SQL `NULL != NULL`
 //! 3-region join (`0..5`), and vertical/horizontal schema reconciliation.
 
-/// Relational join mode codes (`0=INNER, 1=LEFT, 2=RIGHT, 3=OUTER, 4=SEMI, 5=ANTI`).
-
 import dataframe.join_ops.{
   GJ_JOIN,
   GjConcatPlan,
@@ -14,6 +12,7 @@ import dataframe.join_ops.{
   gj_sort_valid_pairs,
 };
 
+/// Relational join mode codes (`0=INNER, 1=LEFT, 2=RIGHT, 3=OUTER, 4=SEMI, 5=ANTI`).
 GJ_JOIN_INNER() -> int = GJ_JOIN[#inner];
 
 GJ_JOIN_LEFT() -> int = GJ_JOIN[#left];

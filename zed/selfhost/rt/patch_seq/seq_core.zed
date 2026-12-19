@@ -1,0 +1,229 @@
+//! Mirrors: crates/zed-rt/src/seq.rs (constructors, accessors, validation)
+//!
+//! Persistent `SeqHandle` constructors, `O(n)` balanced build, `O(log n)` indexed
+//! access, and structural/order verification.
+
+import rt.patch_seq.seq_order.{
+  OrderTag,
+  SeqErr,
+  SeqError,
+  SeqOrd,
+  order_is_ascending,
+  order_is_element_ordered,
+  order_is_ordered,
+  order_is_strict,
+  order_key_id,
+  order_satisfies_pair,
+  seq_cmp_int,
+};
+import rt.patch_seq.seq_tree.{
+  SeqArena,
+  SeqHandle,
+  SeqSummary,
+  seq_alloc_node,
+  seq_is_wb_balanced,
+  seq_node_ref,
+  seq_node_size,
+  seq_node_summary,
+  seq_none,
+  seq_release_node,
+  seq_retain_node,
+};
+
+/// Creates an empty sequence with `#unordered`.
+seq_new() -> SeqHandle = SeqHandle(root: seq_none(), order: #unordered);
+
+/// Creates an empty sequence carrying [order].
+seq_new_with_order(order: OrderTag) -> SeqHandle = SeqHandle(root: seq_none(), order:);
+
+/// Allocates a single-element sequence carrying [order].
+seq_singleton(arena: SeqArena, val: int, order: OrderTag) -> (SeqArena, SeqHandle) | SeqError = match seq_alloc_node(
+  arena,
+  val,
+  seq_none(),
+  seq_none(),
+) {
+  #seqErr(e) -> #seqErr(e),
+  (a1, ptr) -> (a1, SeqHandle(root: ptr, order:)),
+};
+
+/// Work item for iterative `O(n)` balanced build from slice.
+struct SeqBuildItem { is_combine: bool, lo: int, hi: int }
+
+/// Builds a minimum-height `WB(3, 2)` sequence from [values] in `O(n)` time.
+seq_from_array_with_order(arena: SeqArena, values: [int], order: OrderTag) -> (SeqArena, SeqHandle) | SeqError {
+  if values.len == 0 {
+    (arena, seq_new_with_order(order))
+  } else {
+    st = loop {
+      initial .a = arena;
+      initial .tasks: [SeqBuildItem] = [SeqBuildItem(is_combine: false, lo: 0, hi: values.len)];
+      initial .built: [int] = [];
+      initial .failed = false;
+      initial .err: SeqErr = #budgetExceeded(bytes: 0);
+      while tasks.len > 0 && !failed;
+      last_t = tasks.len - 1;
+      t = tasks[last_t] else #outOfBounds -> SeqBuildItem(is_combine: false, lo: 0, hi: 0);
+      t0 = tasks.slice(0, last_t);
+      if !t.is_combine {
+        if t.lo >= t.hi {
+          tasks' = t0;
+          built' = built.push(seq_none());
+          failed' = false;
+          
+        } else {
+          mid = t.lo + ((t.hi - t.lo) div 2);
+          t1 = t0
+            .push(SeqBuildItem(is_combine: true, lo: mid, hi: mid))
+            .push(SeqBuildItem(is_combine: false, lo: mid + 1, hi: t.hi))
+            .push(SeqBuildItem(is_combine: false, lo: t.lo, hi: mid));
+          tasks' = t1;
+          failed' = false;
+          
+        }
+      } else {
+        b_len = built.len;
+        r_ptr = built[b_len - 1] else #outOfBounds -> seq_none();
+        l_ptr = built[b_len - 2] else #outOfBounds -> seq_none();
+        b0 = built.slice(0, b_len - 2);
+        v = values[t.lo] else #outOfBounds -> 0;
+        match seq_alloc_node(a, v, l_ptr, r_ptr) {
+          #seqErr(e) -> {
+            a_clean = seq_release_node(seq_release_node(a, l_ptr), r_ptr);
+            a' = a_clean;
+            tasks' = t0;
+            built' = b0;
+            failed' = true;
+            err' = e;
+          },
+          (a1, ptr) -> {
+            a' = a1;
+            tasks' = t0;
+            built' = b0.push(ptr);
+            failed' = false;
+            
+          },
+        }
+      };
+    };
+    if st.failed {
+      _clean = loop i {
+        initial .a = st.a;
+        while i < st.built.len;
+        a' = seq_release_node(a, st.built[i] else #outOfBounds -> seq_none());
+      }.a;
+      #seqErr(st.err)
+    } else {
+      root = st.built[0] else #outOfBounds -> seq_none();
+      (st.a, SeqHandle(root:, order:))
+    }
+  }
+}
+
+/// Builds an `#unordered` sequence from [values] in `O(n)` time.
+seq_from_array(arena: SeqArena, values: [int]) -> (SeqArena, SeqHandle) | SeqError = seq_from_array_with_order(
+  arena,
+  values,
+  #unordered,
+);
+
+/// Builds a sequence in `O(n)` after verifying adjacent elements satisfy [order].
+seq_from_array_checked(arena: SeqArena, values: [int], order: OrderTag) -> (SeqArena, SeqHandle) | SeqError {
+  if order_is_ordered(order) && values.len > 1 {
+    chk = loop {
+      initial idx = 1;
+      initial .bad = -1;
+      while idx < values.len && bad < 0;
+      prev = values[idx - 1] else #outOfBounds -> 0;
+      cur = values[idx] else #outOfBounds -> 0;
+      cmp = seq_cmp_int(prev, cur);
+      if !order_satisfies_pair(order, cmp) {
+        bad' = idx;
+      };
+      idx' = idx + 1;
+    };
+    if chk.bad >= 0 {
+      #seqErr(#orderViolation(order:, rank: chk.bad))
+    } else {
+      seq_from_array_with_order(arena, values, order)
+    }
+  } else {
+    seq_from_array_with_order(arena, values, order)
+  }
+}
+
+/// Creates an `O(1)` persistent snapshot sharing the underlying tree root and order tag.
+seq_share(arena: SeqArena, seq: SeqHandle) -> (SeqArena, SeqHandle) = (
+  seq_retain_node(arena, seq.root),
+  seq,
+);
+
+/// Releases [seq] against [arena].
+seq_drop(arena: SeqArena, seq: SeqHandle) -> SeqArena = seq_release_node(arena, seq.root);
+
+/// Returns element count in `O(1)`.
+seq_len(arena: SeqArena, seq: SeqHandle) -> int = seq_node_size(arena, seq.root);
+
+/// Returns `true` iff [seq] is empty.
+seq_is_empty(arena: SeqArena, seq: SeqHandle) -> bool = seq_len(arena, seq) == 0;
+
+/// Returns total monoid summary in `O(1)`.
+seq_summary(arena: SeqArena, seq: SeqHandle) -> SeqSummary = seq_node_summary(arena, seq.root);
+
+/// Returns `true` iff [seq] is empty or its root has `rc == 1`.
+seq_is_unique(arena: SeqArena, seq: SeqHandle) -> bool = seq.root < 0
+  || seq_node_ref(arena, seq.root).rc == 1;
+
+/// Returns the element at 0-based [rank] in `O(log n)` with zero allocations.
+seq_nth(arena: SeqArena, seq: SeqHandle, rank: int) -> int | SeqError {
+  total = seq_len(arena, seq);
+  if rank < 0 || rank >= total {
+    #seqErr(#outOfBounds(rank:, len: total))
+  } else {
+    res = loop {
+      initial cur = seq.root;
+      initial rem = rank;
+      initial .found = 0;
+      initial .done = false;
+      while cur >= 0 && !done;
+      n = seq_node_ref(arena, cur);
+      ls = seq_node_size(arena, n.left);
+      if rem < ls {
+        cur' = n.left;
+        done' = false;
+      } else if rem == ls {
+        found' = n.val;
+        done' = true;
+      } else {
+        cur' = n.right;
+        rem' = rem - (ls + 1);
+        done' = false;
+      };
+    };
+    res.found
+  }
+}
+
+/// Returns the first element (rank `0`) in `O(log n)`, or `#none` if empty.
+seq_first(arena: SeqArena, seq: SeqHandle) -> int | #none = if seq.root < 0 {
+  #none
+} else {
+  res = loop {
+    initial .cur = seq.root;
+    while seq_node_ref(arena, cur).left >= 0;
+    cur' = seq_node_ref(arena, cur).left;
+  };
+  seq_node_ref(arena, res.cur).val
+};
+
+/// Returns the last element (rank `len - 1`) in `O(log n)`, or `#none` if empty.
+seq_last(arena: SeqArena, seq: SeqHandle) -> int | #none = if seq.root < 0 {
+  #none
+} else {
+  res = loop {
+    initial .cur = seq.root;
+    while seq_node_ref(arena, cur).right >= 0;
+    cur' = seq_node_ref(arena, cur).right;
+  };
+  seq_node_ref(arena, res.cur).val
+};

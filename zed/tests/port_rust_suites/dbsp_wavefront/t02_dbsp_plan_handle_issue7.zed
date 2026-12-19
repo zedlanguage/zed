@@ -1,0 +1,332 @@
+//! Pure-Zed test port 02: `DbspPlanHandle` two-phase `stage` / `prepare` / `commit` / `rollback` and Issue
+//! `#7` Rezono witness/answer multi-output incremental-vs-batch parity.
+//!
+//! - Ports: `crates/zed-rt/tests/dbsp_issue7_plan_handle.rs`,
+//!   `crates/zed-driver/tests/r10_dbsp_issues_7_8.rs`
+
+/// Constant witness projection key `C = 7` from the Rezono acceptance plan.
+local REZONO_C = 7;
+
+/// First witness key `ALPHA = 100`.
+local REZONO_ALPHA = 100;
+
+/// Second witness key `BETA = 200`.
+local REZONO_BETA = 200;
+
+/// Join node index in the Rezono plan topology (`0=L, 1=R, 2=Join, 3=Map, 4=Distinct`).
+local JOIN_NODE_IDX = 2;
+
+/// Number of input ports on the Rezono plan.
+local REZONO_IN_PORTS = 2;
+
+/// Compact `(key, val, weight)` Z-set entry for plan handle state.
+struct PlanEntry { key: int, val: int, weight: int }
+
+/// Two-phase `DbspPlanHandle` phase tag.
+type HandlePhase = #idle | #staged | #prepared;
+
+/// Error codes returned by two-phase plan handle operations.
+type PlanErr = #planPhase | #invalidPlan | #stepAborted(int);
+
+/// Committed and staged state for the two-output Rezono DBSP plan handle.
+struct RezonoHandle {
+  epoch: int,
+  phase: HandlePhase,
+  l_int: [PlanEntry],
+  r_int: [PlanEntry],
+  w_int: [PlanEntry],
+  a_int: [PlanEntry],
+  staged_l: [PlanEntry],
+  staged_r: [PlanEntry],
+  prep_l: [PlanEntry],
+  prep_r: [PlanEntry],
+  prep_w: [PlanEntry],
+  prep_a: [PlanEntry],
+  out_dw: [PlanEntry],
+  out_da: [PlanEntry],
+}
+
+/// Exact structural equality for canonical `[PlanEntry]` Z-set arrays.
+local entries_eq(a: [PlanEntry], b: [PlanEntry]) -> bool {
+  if a.len != b.len { false } else {
+    loop i {
+      initial .ok = true;
+      while i < a.len && ok;
+      ea = a[i] else #outOfBounds -> PlanEntry(key: 0, val: 0, weight: 0);
+      eb = b[i] else #outOfBounds -> PlanEntry(key: 0, val: 0, weight: 0);
+      ok' = ea.key == eb.key && ea.val == eb.val && ea.weight == eb.weight;
+    }.ok
+  }
+}
+
+/// Inserts or merges `(k, v, w)` into a sorted canonical `[PlanEntry]`, dropping zero weights.
+local entry_merge_one(xs: [PlanEntry], k: int, v: int, w: int) -> [PlanEntry] {
+  if w == 0 { xs } else {
+    st = loop i {
+      initial .out: [PlanEntry] = [];
+      initial .placed = false;
+      while i < xs.len;
+      e = xs[i] else #outOfBounds -> PlanEntry(key: 0, val: 0, weight: 0);
+      is_eq = e.key == k && e.val == v;
+      is_gt = e.key > k || e.key == k && e.val > v;
+      out' = if !placed && is_eq {
+        nw = e.weight + w;
+        if nw == 0 then out else out.push(PlanEntry(key: k, val: v, weight: nw))
+      } else if !placed && is_gt { out.push(PlanEntry(key: k, val: v, weight: w)).push(e) } else {
+        out.push(e)
+      };
+      placed' = placed || is_eq || is_gt;
+    };
+    if st.placed then st.out else st.out.push(PlanEntry(key: k, val: v, weight: w))
+  }
+}
+
+/// Adds two canonical Z-sets (`a + b`).
+local entries_add(a: [PlanEntry], b: [PlanEntry]) -> [PlanEntry] = loop i {
+  initial .acc = a;
+  while i < b.len;
+  e = b[i] else #outOfBounds -> PlanEntry(key: 0, val: 0, weight: 0);
+  acc' = entry_merge_one(acc, e.key, e.val, e.weight);
+}.acc;
+
+/// Negates all weights in a canonical Z-set (`-a`).
+local entries_neg(a: [PlanEntry]) -> [PlanEntry] = loop i {
+  initial .out: [PlanEntry] = [];
+  while i < a.len;
+  e = a[i] else #outOfBounds -> PlanEntry(key: 0, val: 0, weight: 0);
+  out' = out.push(PlanEntry(key: e.key, val: e.val, weight: -e.weight));
+}.out;
+
+/// Equijoin on `key` projecting `(C, key)` with product weight.
+local join_project_c(lhs: [PlanEntry], rhs: [PlanEntry]) -> [PlanEntry] = loop i {
+  initial .acc: [PlanEntry] = [];
+  while i < lhs.len;
+  le = lhs[i] else #outOfBounds -> PlanEntry(key: 0, val: 0, weight: 0);
+  acc' = loop j {
+    initial .inner = acc;
+    while j < rhs.len;
+    re = rhs[j] else #outOfBounds -> PlanEntry(key: 0, val: 0, weight: 0);
+    inner' = if le.key == re.key { entry_merge_one(inner, REZONO_C, le.key, le.weight * re.weight) } else {
+      inner
+    };
+  }.inner;
+}.acc;
+
+/// Projects `W` to `(C, 0)` and applies `distinct` (`weight > 0 -> 1`).
+local distinct_answer(w_int: [PlanEntry]) -> [PlanEntry] {
+  total = loop i {
+    initial .s = 0;
+    while i < w_int.len;
+    e = w_int[i] else #outOfBounds -> PlanEntry(key: 0, val: 0, weight: 0);
+    s' = s + e.weight;
+  }.s;
+  if total > 0 then [PlanEntry(key: REZONO_C, val: 0, weight: 1)] else []
+}
+
+/// From-scratch batch evaluation of the Rezono witness and answer outputs on `(L, R)`.
+local rezono_batch(l_int: [PlanEntry], r_int: [PlanEntry]) -> ([PlanEntry], [PlanEntry]) {
+  w = join_project_c(l_int, r_int);
+  (w, distinct_answer(w))
+}
+
+/// Creates a fresh idle Rezono plan handle at epoch `0`.
+local handle_new() -> RezonoHandle = RezonoHandle(
+  epoch: 0,
+  phase: #idle,
+  l_int: [],
+  r_int: [],
+  w_int: [],
+  a_int: [],
+  staged_l: [],
+  staged_r: [],
+  prep_l: [],
+  prep_r: [],
+  prep_w: [],
+  prep_a: [],
+  out_dw: [],
+  out_da: [],
+);
+
+/// Stages an input batch vector onto the handle (checks arity `== 2` and idle phase).
+local handle_stage(h: RezonoHandle, inputs: [[PlanEntry]]) -> RezonoHandle | PlanErr {
+  if inputs.len != REZONO_IN_PORTS { #invalidPlan } else {
+    match h.phase {
+      #idle -> RezonoHandle(
+        epoch: h.epoch,
+        phase: #staged,
+        l_int: h.l_int,
+        r_int: h.r_int,
+        w_int: h.w_int,
+        a_int: h.a_int,
+        staged_l: inputs[0] else #outOfBounds -> [],
+        staged_r: inputs[1] else #outOfBounds -> [],
+        prep_l: [],
+        prep_r: [],
+        prep_w: [],
+        prep_a: [],
+        out_dw: [],
+        out_da: [],
+      ),
+      _ -> #planPhase,
+    }
+  }
+}
+
+/// Clears any staged or prepared buffers, restoring the handle to `#idle` with committed state intact.
+local handle_rollback(h: RezonoHandle) -> RezonoHandle = RezonoHandle(
+  epoch: h.epoch,
+  phase: #idle,
+  l_int: h.l_int,
+  r_int: h.r_int,
+  w_int: h.w_int,
+  a_int: h.a_int,
+  staged_l: [],
+  staged_r: [],
+  prep_l: [],
+  prep_r: [],
+  prep_w: [],
+  prep_a: [],
+  out_dw: [],
+  out_da: [],
+);
+
+/// Prepares staged inputs using `AltNeu` bilinear join delta; optionally aborts at [abort_node].
+local handle_prepare_with(h: RezonoHandle, abort_node: int) -> (RezonoHandle, PlanErr | #ok) {
+  match h.phase {
+    #staged -> {
+      if abort_node == JOIN_NODE_IDX { (handle_rollback(h), #stepAborted(JOIN_NODE_IDX)) } else {
+        l_next = entries_add(h.l_int, h.staged_l);
+        r_next = entries_add(h.r_int, h.staged_r);
+        dw_alt = join_project_c(h.staged_l, h.r_int);
+        dw_neu = join_project_c(l_next, h.staged_r);
+        dw = entries_add(dw_alt, dw_neu);
+        w_next = entries_add(h.w_int, dw);
+        a_next = distinct_answer(w_next);
+        da = entries_add(a_next, entries_neg(h.a_int));
+        h2 = RezonoHandle(
+          epoch: h.epoch,
+          phase: #prepared,
+          l_int: h.l_int,
+          r_int: h.r_int,
+          w_int: h.w_int,
+          a_int: h.a_int,
+          staged_l: [],
+          staged_r: [],
+          prep_l: l_next,
+          prep_r: r_next,
+          prep_w: w_next,
+          prep_a: a_next,
+          out_dw: dw,
+          out_da: da,
+        );
+        (h2, #ok)
+      }
+    },
+    _ -> (h, #planPhase),
+  }
+}
+
+/// Commits a `#prepared` handle, advancing `epoch` by `1` and publishing prepared integrals.
+local handle_commit(h: RezonoHandle) -> RezonoHandle | PlanErr = match h.phase {
+  #prepared -> RezonoHandle(
+    epoch: h.epoch + 1,
+    phase: #idle,
+    l_int: h.prep_l,
+    r_int: h.prep_r,
+    w_int: h.prep_w,
+    a_int: h.prep_a,
+    staged_l: [],
+    staged_r: [],
+    prep_l: [],
+    prep_r: [],
+    prep_w: [],
+    prep_a: [],
+    out_dw: h.out_dw,
+    out_da: h.out_da,
+  ),
+  _ -> #planPhase,
+};
+
+/// Atomic one-shot `stage -> prepare -> commit` step.
+local handle_step(h: RezonoHandle, inputs: [[PlanEntry]]) -> RezonoHandle | PlanErr {
+  match handle_stage(h, inputs) {
+    (hs is RezonoHandle) -> {
+      (hp, st) = handle_prepare_with(hs, -1);
+      match st { #ok -> handle_commit(hp), (e is PlanErr) -> e }
+    },
+    (e is PlanErr) -> e,
+  }
+}
+
+/// Verifies Issue `#7` 3-call Rezono acceptance deltas and prefix integration vs batch oracle.
+issue7_rezono_acceptance_ok() -> bool {
+  c1 = [[PlanEntry(key: REZONO_ALPHA, val: 0, weight: 1)], [PlanEntry(key: REZONO_ALPHA, val: 0, weight: 1)]];
+  c2 = [
+    [PlanEntry(key: REZONO_ALPHA, val: 0, weight: -1), PlanEntry(key: REZONO_BETA, val: 0, weight: 1)],
+    [PlanEntry(key: REZONO_ALPHA, val: 0, weight: -1), PlanEntry(key: REZONO_BETA, val: 0, weight: 1)],
+  ];
+  c3 = [[], [PlanEntry(key: REZONO_BETA, val: 0, weight: -1)]];
+  calls = [c1, c2, c3];
+  want_dw = [
+    [PlanEntry(key: REZONO_C, val: REZONO_ALPHA, weight: 1)],
+    [
+      PlanEntry(key: REZONO_C, val: REZONO_ALPHA, weight: -1),
+      PlanEntry(key: REZONO_C, val: REZONO_BETA, weight: 1),
+    ],
+    [PlanEntry(key: REZONO_C, val: REZONO_BETA, weight: -1)],
+  ];
+  want_da = [
+    [PlanEntry(key: REZONO_C, val: 0, weight: 1)],
+    [],
+    [PlanEntry(key: REZONO_C, val: 0, weight: -1)],
+  ];
+  st = loop i {
+    initial .h = handle_new();
+    initial .ok = true;
+    while i < calls.len && ok;
+    inp = calls[i] else #outOfBounds -> [];
+    wdw = want_dw[i] else #outOfBounds -> [];
+    wda = want_da[i] else #outOfBounds -> [];
+    (h', ok') = match handle_step(h, inp) {
+      (hn is RezonoHandle) -> {
+        (bw, ba) = rezono_batch(hn.l_int, hn.r_int);
+        step_ok = entries_eq(hn.out_dw, wdw)
+          && entries_eq(hn.out_da, wda)
+          && entries_eq(hn.w_int, bw)
+          && entries_eq(hn.a_int, ba);
+        (hn, step_ok)
+      },
+      _ -> (h, false),
+    };
+  };
+  st.ok && st.h.epoch == 3 && st.h.w_int.len == 0 && st.h.a_int.len == 0
+} test { issue7_rezono_acceptance_ok() -> true }
+
+/// Verifies injected abort during `prepare`, explicit `rollback`, and phase/arity negative controls.
+issue7_prepare_rollback_and_errors_ok() -> bool {
+  c1 = [[PlanEntry(key: REZONO_ALPHA, val: 0, weight: 1)], [PlanEntry(key: REZONO_ALPHA, val: 0, weight: 1)]];
+  c2 = [
+    [PlanEntry(key: REZONO_ALPHA, val: 0, weight: -1), PlanEntry(key: REZONO_BETA, val: 0, weight: 1)],
+    [PlanEntry(key: REZONO_ALPHA, val: 0, weight: -1), PlanEntry(key: REZONO_BETA, val: 0, weight: 1)],
+  ];
+  h1 = match handle_step(handle_new(), c1) { (x is RezonoHandle) -> x, _ -> handle_new() };
+  h1_staged = match handle_stage(h1, c2) { (x is RezonoHandle) -> x, _ -> h1 };
+  (h_aborted, abort_st) = handle_prepare_with(h1_staged, JOIN_NODE_IDX);
+  abort_ok = match abort_st { #stepAborted(2) -> true, _ -> false }
+    && h_aborted.epoch == h1.epoch
+    && entries_eq(h_aborted.l_int, h1.l_int)
+    && entries_eq(h_aborted.w_int, h1.w_int)
+    && entries_eq(h_aborted.a_int, h1.a_int);
+  h_s2 = match handle_stage(h_aborted, c2) { (x is RezonoHandle) -> x, _ -> h1 };
+  (h_prep, prep_st) = handle_prepare_with(h_s2, -1);
+  prep_ok = match prep_st { #ok -> true, _ -> false } && h_prep.out_da.len == 0;
+  h_rb = handle_rollback(h_prep);
+  rb_ok = h_rb.epoch == h1.epoch && entries_eq(h_rb.w_int, h1.w_int) && entries_eq(h_rb.a_int, h1.a_int);
+  commit_idle_err = match handle_commit(h_rb) { #planPhase -> true, _ -> false };
+  bad_arity_err = match handle_stage(h_rb, [[]]) { #invalidPlan -> true, _ -> false };
+  h2 = match handle_step(h_rb, c2) { (x is RezonoHandle) -> x, _ -> h_rb };
+  abort_ok && prep_ok && rb_ok && commit_idle_err && bad_arity_err && h2.epoch == 2
+} test { issue7_prepare_rollback_and_errors_ok() -> true }
+
+/// Entry point returning the number of passing Issue `#7` plan-handle test groups (expected `2`).
+main() -> int = [issue7_rezono_acceptance_ok(), issue7_prepare_rollback_and_errors_ok()].where(b -> b).len;

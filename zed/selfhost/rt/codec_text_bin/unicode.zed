@@ -1,0 +1,239 @@
+//! Mirrors: crates/zed-rt/src/codec_text/unicode.rs
+
+import rt.codec_text_bin.bin_core.{Endian};
+import rt.codec_text_bin.text_core.{
+  InvalidMode,
+  TextCodecError,
+  ct_bytes_to_utf8,
+  ct_decode_utf8_scalar_at,
+  ct_push_scalar_utf8,
+  ct_sat_add,
+  ct_scalar_utf8_len,
+  ct_utf8_to_bytes,
+  pos_tracker_advance_char,
+  pos_tracker_current,
+  pos_tracker_new,
+  text_err_bad_encoding,
+  text_err_budget,
+};
+import rt.codec_text_bin.unicode_utf16_32_stream.{
+  Utf16StreamOut,
+  Utf32StreamOut,
+  utf16_stream_finish,
+  utf16_stream_new,
+  utf16_stream_push_chunk,
+  utf32_stream_finish,
+  utf32_stream_new,
+  utf32_stream_push_chunk,
+};
+import rt.codec_text_bin.unicode_utf8_stream.{
+  Utf8StreamOut,
+  utf8_stream_finish,
+  utf8_stream_new,
+  utf8_stream_push_chunk,
+};
+
+/// Unicode replacement character `U+FFFD`.
+local UNI_FFFD = 65533;
+
+/// High surrogate bounds (`0xD800..=0xDBFF`).
+local UNI_HI_MIN = 55296;
+
+local UNI_HI_MAX = 56319;
+
+/// Low surrogate bounds (`0xDC00..=0xDFFF`).
+local UNI_LO_MIN = 56320;
+
+local UNI_LO_MAX = 57343;
+
+/// Encodes [text] into UTF-8 bytes.
+encode_utf8(text: Utf8String) -> [int] = ct_utf8_to_bytes(text);
+
+/// Decodes UTF-8 [input] bytes under [mode] (`#strict` or `#replace`).
+decode_utf8(input: [int], mode: InvalidMode, base_offset: int, budget_limit: int) -> Utf8String
+  | TextCodecError {
+  d0 = utf8_stream_new(mode, base_offset);
+  match utf8_stream_push_chunk(d0, input, budget_limit, []) {
+    (e is TextCodecError) -> e,
+    (o1 is Utf8StreamOut) -> match utf8_stream_finish(o1.dec, budget_limit, o1.out) {
+      (e is TextCodecError) -> e,
+      (o2 is Utf8StreamOut) -> ct_bytes_to_utf8(o2.out),
+    },
+  }
+}
+
+/// Resynchronizes past an ill-formed UTF-8 byte at [start] to the next non-continuation byte.
+utf8_resync_index(bytes: [int], start: int) -> int = if start >= bytes.len { bytes.len } else {
+  loop {
+    initial .i = start + 1;
+    while i < bytes.len && bitAnd(bytes[i] else #outOfBounds -> 0, 192) == 128;
+    i' = i + 1;
+  }.i
+};
+
+/// Appends one 16-bit [unit] to [out] in [endian] byte order.
+local uni_push_u16(out: [int], unit: int, endian: Endian) -> [int] {
+  hi = bitAnd(shr(unit, 8), 255);
+  lo = bitAnd(unit, 255);
+  match endian { #big -> out.push(hi).push(lo), #little -> out.push(lo).push(hi) }
+}
+
+/// Appends one 32-bit [code] to [out] in [endian] byte order.
+local uni_push_u32(out: [int], code: int, endian: Endian) -> [int] {
+  b0 = bitAnd(shr(code, 24), 255);
+  b1 = bitAnd(shr(code, 16), 255);
+  b2 = bitAnd(shr(code, 8), 255);
+  b3 = bitAnd(code, 255);
+  match endian {
+    #big -> out.push(b0).push(b1).push(b2).push(b3),
+    #little -> out.push(b3).push(b2).push(b1).push(b0),
+  }
+}
+
+/// Encodes [text] into `char16` UTF-16 code units (`utf16Units()`).
+encode_utf16_units(text: Utf8String) -> [int] {
+  src = ct_utf8_to_bytes(text);
+  loop {
+    initial pos = 0;
+    initial .out: [int] = [];
+    while pos < src.len;
+    d = ct_decode_utf8_scalar_at(src, pos);
+    if d.width == 0 {
+      pos' = src.len;
+    } else {
+      cp = d.cp;
+      out' = if cp < 65536 { out.push(cp) } else {
+        adj = cp - 65536;
+        hi = UNI_HI_MIN + shr(adj, 10);
+        lo = UNI_LO_MIN + bitAnd(adj, 1023);
+        out.push(hi).push(lo)
+      };
+      pos' = pos + d.width;
+    };
+  }.out
+}
+
+/// Encodes [text] into endian-explicit UTF-16 bytes.
+encode_utf16(text: Utf8String, endian: Endian) -> [int] {
+  units = encode_utf16_units(text);
+  loop i {
+    initial .out: [int] = [];
+    while i < units.len;
+    out' = uni_push_u16(out, units[i] else #outOfBounds -> 0, endian);
+  }.out
+}
+
+/// Decodes endian-explicit UTF-16 [input] bytes under [mode].
+decode_utf16(
+  input: [int],
+  endian: Endian,
+  mode: InvalidMode,
+  base_offset: int,
+  budget_limit: int,
+) -> Utf8String | TextCodecError {
+  d0 = utf16_stream_new(endian, mode, base_offset);
+  match utf16_stream_push_chunk(d0, input, budget_limit, []) {
+    (e is TextCodecError) -> e,
+    (o1 is Utf16StreamOut) -> match utf16_stream_finish(o1.dec, budget_limit, o1.out) {
+      (e is TextCodecError) -> e,
+      (o2 is Utf16StreamOut) -> ct_bytes_to_utf8(o2.out),
+    },
+  }
+}
+
+/// Encodes [text] into endian-explicit UTF-32 bytes.
+encode_utf32(text: Utf8String, endian: Endian) -> [int] {
+  src = ct_utf8_to_bytes(text);
+  loop {
+    initial pos = 0;
+    initial .out: [int] = [];
+    while pos < src.len;
+    d = ct_decode_utf8_scalar_at(src, pos);
+    if d.width == 0 {
+      pos' = src.len;
+    } else {
+      out' = uni_push_u32(out, d.cp, endian);
+      pos' = pos + d.width;
+    };
+  }.out
+}
+
+/// Decodes endian-explicit UTF-32 [input] bytes under [mode].
+decode_utf32(
+  input: [int],
+  endian: Endian,
+  mode: InvalidMode,
+  base_offset: int,
+  budget_limit: int,
+) -> Utf8String | TextCodecError {
+  d0 = utf32_stream_new(endian, mode, base_offset);
+  match utf32_stream_push_chunk(d0, input, budget_limit, []) {
+    (e is TextCodecError) -> e,
+    (o1 is Utf32StreamOut) -> match utf32_stream_finish(o1.dec, budget_limit, o1.out) {
+      (e is TextCodecError) -> e,
+      (o2 is Utf32StreamOut) -> ct_bytes_to_utf8(o2.out),
+    },
+  }
+}
+
+/// Decodes `char16` UTF-16 code [units] under [mode], counting `byte_offset` in code units.
+decode_utf16_units(units: [int], mode: InvalidMode, base_offset: int, budget_limit: int) -> Utf8String
+  | TextCodecError {
+  res = loop {
+    initial i = 0;
+    initial tr = pos_tracker_new(base_offset);
+    initial .acc: [int] = [];
+    initial .err: TextCodecError | #none = #none;
+    while i < units.len && err is #none;
+    u = units[i] else #outOfBounds -> 0;
+    if u >= UNI_HI_MIN && u <= UNI_HI_MAX {
+      has_pair = i + 1 < units.len;
+      lo = if has_pair then (units[i + 1] else #outOfBounds -> 0) else 0;
+      if has_pair && lo >= UNI_LO_MIN && lo <= UNI_LO_MAX {
+        cp = 65536 + bitOr(shl(u - UNI_HI_MIN, 10), lo - UNI_LO_MIN);
+        next_len = ct_sat_add(acc.len, ct_scalar_utf8_len(cp));
+        if budget_limit >= 0 && next_len > budget_limit {
+          err' = text_err_budget(pos_tracker_current(tr), "utf16Units", next_len);
+        } else {
+          acc' = ct_push_scalar_utf8(acc, cp);
+          tr' = pos_tracker_advance_char(tr, cp, 2);
+          i' = i + 2;
+        };
+      } else if mode is #strict {
+        err' = text_err_bad_encoding(pos_tracker_current(tr), "utf16Units", "unpaired UTF-16 high surrogate");
+      } else {
+        next_len = ct_sat_add(acc.len, 3);
+        if budget_limit >= 0 && next_len > budget_limit {
+          err' = text_err_budget(pos_tracker_current(tr), "utf16Units", next_len);
+        } else {
+          acc' = ct_push_scalar_utf8(acc, UNI_FFFD);
+          tr' = pos_tracker_advance_char(tr, UNI_FFFD, 1);
+          i' = i + 1;
+        };
+      };
+    } else if u >= UNI_LO_MIN && u <= UNI_LO_MAX {
+      if mode is #strict {
+        err' = text_err_bad_encoding(pos_tracker_current(tr), "utf16Units", "unpaired UTF-16 low surrogate");
+      } else {
+        next_len = ct_sat_add(acc.len, 3);
+        if budget_limit >= 0 && next_len > budget_limit {
+          err' = text_err_budget(pos_tracker_current(tr), "utf16Units", next_len);
+        } else {
+          acc' = ct_push_scalar_utf8(acc, UNI_FFFD);
+          tr' = pos_tracker_advance_char(tr, UNI_FFFD, 1);
+          i' = i + 1;
+        };
+      };
+    } else {
+      next_len = ct_sat_add(acc.len, ct_scalar_utf8_len(u));
+      if budget_limit >= 0 && next_len > budget_limit {
+        err' = text_err_budget(pos_tracker_current(tr), "utf16Units", next_len);
+      } else {
+        acc' = ct_push_scalar_utf8(acc, u);
+        tr' = pos_tracker_advance_char(tr, u, 1);
+        i' = i + 1;
+      };
+    };
+  };
+  match res.err { (e is TextCodecError) -> e, #none -> ct_bytes_to_utf8(res.acc) }
+}

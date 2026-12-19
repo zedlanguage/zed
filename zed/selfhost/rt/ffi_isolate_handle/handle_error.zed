@@ -1,0 +1,219 @@
+//! Mirrors: crates/zed-rt/src/ffi_handle/error.rs
+//!
+//! Fail-closed error types, generational [HandleId], [HandleState], [HandleKind], and [FailureAtom]
+//! definitions for the pure-Zed FFI handle registry.
+
+import rt.rt_core_io_ports_rvc_owned.{int_to_dec};
+import rt.word.{Word, word_atom};
+import rt.word_atoms.{Ord, atom_io_error, cmp_int};
+
+local K = {
+  #atom_ok -> 15,
+  #kind_opaque_ptr -> 1,
+  #kind_integer_fd -> 2,
+  #kind_held_buffer -> 3,
+  #kind_library_state -> 4,
+  #state_live -> 1,
+  #state_consumed_ok -> 2,
+  #state_consumed_with_failure -> 3,
+  #state_handed_back -> 4,
+  #state_lost -> 5,
+  #state_stop_released -> 6,
+  #fail_ok -> 1,
+  #fail_close_failed -> 2,
+  #fail_lost -> 3,
+  #fail_io_error -> 4,
+  #fail_busy -> 5,
+  #fail_invalid_handle -> 6,
+  #fail_custom -> 7,
+  #fail_signal -> 8,
+  #fail_exit -> 9,
+};
+
+/// Generational handle token uniquely identifying a live foreign resource.
+///
+/// Pairing a dense slot index with a monotonically increasing non-zero generation counter prevents
+/// use-after-consume and ABA aliasing across slot reuse in `O(1)`.
+///
+/// ## Fields
+/// - [slot]: Zero-based slot index inside `FfiHandleRegistry`.
+/// - [generation]: Non-zero generation counter assigned when the slot was allocated.
+struct HandleId { slot: int, generation: int }
+
+/// Constructs a [HandleId] from raw [slot] and [generation] counters.
+handle_id_new(slot: int, generation: int) -> HandleId = HandleId(slot:, generation:);
+
+/// Returns `true` iff two [HandleId] tokens refer to the exact same slot and generation.
+handle_id_eq(a: HandleId, b: HandleId) -> bool = a.slot == b.slot && a.generation == b.generation;
+
+/// Total order on [HandleId] comparing `(slot, generation)` lexicographically.
+handle_id_cmp(a: HandleId, b: HandleId) -> Ord = if a.slot != b.slot { cmp_int(a.slot, b.slot) } else {
+  cmp_int(a.generation, b.generation)
+};
+
+/// Formats a [HandleId] as `"h<slot>@g<generation>"`.
+handle_id_display(id: HandleId) -> Utf8String = [
+  "h",
+  int_to_dec(id.slot),
+  "@g",
+  int_to_dec(id.generation),
+].concat("");
+
+/// Classification of a managed foreign handle or resource token (`design/05-06 §§2-4, 8`).
+///
+/// ## Variants
+/// - [#opaquePtr]: Non-null foreign opaque pointer `(raw_addr, type_tag, required_align)`.
+/// - [#integerFd]: Domain-refined integer descriptor `(raw_fd, min_valid)`.
+/// - [#heldBuffer]: Pinned buffer `(raw_addr, byte_len, align, holder)`.
+/// - [#libraryState]: Global library-state token `(library, sub_state)`.
+type HandleKind = #opaquePtr((int, Utf8String, int))
+  | #integerFd((int, int))
+  | #heldBuffer((int, int, int, HandleId))
+  | #libraryState((Utf8String, Utf8String | #none));
+
+/// Stable discriminant tag for framed BLAKE3 handle digests.
+handle_kind_tag(kind: HandleKind) -> int = match kind {
+  #opaquePtr(_) -> K[#kind_opaque_ptr],
+  #integerFd(_) -> K[#kind_integer_fd],
+  #heldBuffer(_) -> K[#kind_held_buffer],
+  #libraryState(_) -> K[#kind_library_state],
+};
+
+/// Lifecycle state of an allocated handle slot.
+///
+/// ## Variants
+/// - [#live]: Active and eligible for use or consumption.
+/// - [#consumedOk]: Consumed cleanly via an authorized consumer or automatic release.
+/// - [#consumedWithFailure]: Consumed via a fallible C finalizer that reported a failure atom.
+/// - [#handedBack]: Pinned `held(by:)` buffer returned to Zed ownership.
+/// - [#lost]: Invalidated because the remote/isolated boundary died (`#lost`).
+/// - [#stopReleased]: Released during Step-2 abnormal DAG-postorder stop-release unwinding.
+type HandleState = #live | #consumedOk | #consumedWithFailure | #handedBack | #lost | #stopReleased;
+
+/// Stable discriminant tag for framed BLAKE3 handle digests.
+handle_state_tag(state: HandleState) -> int = match state {
+  #live -> K[#state_live],
+  #consumedOk -> K[#state_consumed_ok],
+  #consumedWithFailure -> K[#state_consumed_with_failure],
+  #handedBack -> K[#state_handed_back],
+  #lost -> K[#state_lost],
+  #stopReleased -> K[#state_stop_released],
+};
+
+/// Failure or status atom produced by a fallible C finalizer or FFI boundary.
+///
+/// ## Variants
+/// - [#ok]: Canonical success atom (`#ok`).
+/// - [#closeFailed]: Fallible C close/finalizer failure (`#closeFailed`).
+/// - [#lost]: Foreign handle or isolated boundary lost (`#lost`).
+/// - [#ioError]: OS / stream I/O failure (`#ioError`).
+/// - [#busy]: Resource temporarily busy (`#busy`).
+/// - [#invalidHandle]: Invalid or stale handle error (`#invalidHandle`).
+/// - [#signal]: Isolated foreign child terminated by an OS signal (`#signal`).
+/// - [#exit]: Isolated foreign child exited with a non-zero exit code (`#exit`).
+/// - [#custom]: Custom user-declared failure atom (`#<name>`).
+type FailureAtom = #ok
+  | #closeFailed
+  | #lost
+  | #ioError
+  | #busy
+  | #invalidHandle
+  | #signal
+  | #exit
+  | #custom(Utf8String);
+
+/// Returns the surface atom name without the leading `#`.
+failure_atom_name(atom: FailureAtom) -> Utf8String = match atom {
+  #ok -> "ok",
+  #closeFailed -> "closeFailed",
+  #lost -> "lost",
+  #ioError -> "ioError",
+  #busy -> "busy",
+  #invalidHandle -> "invalidHandle",
+  #signal -> "signal",
+  #exit -> "exit",
+  #custom(name) -> name,
+};
+
+/// Stable discriminant tag for framed BLAKE3 digests.
+failure_atom_tag(atom: FailureAtom) -> int = match atom {
+  #ok -> K[#fail_ok],
+  #closeFailed -> K[#fail_close_failed],
+  #lost -> K[#fail_lost],
+  #ioError -> K[#fail_io_error],
+  #busy -> K[#fail_busy],
+  #invalidHandle -> K[#fail_invalid_handle],
+  #custom(_) -> K[#fail_custom],
+  #signal -> K[#fail_signal],
+  #exit -> K[#fail_exit],
+};
+
+/// Maps built-in runtime failure atoms into their runtime [Word] atom encoding, or `#none`.
+failure_atom_builtin_word(atom: FailureAtom) -> Word | #none = match atom {
+  #ok -> word_atom(K[#atom_ok]),
+  #ioError -> word_atom(atom_io_error()),
+  (#closeFailed | #lost | #busy | #invalidHandle | #signal | #exit | #custom(_)) -> #none,
+};
+
+/// Returns `true` iff two [FailureAtom] values are equal.
+failure_atom_eq(a: FailureAtom, b: FailureAtom) -> bool = failure_atom_tag(a) == failure_atom_tag(b)
+  && failure_atom_name(a) == failure_atom_name(b);
+
+/// Diagnostic record for one unconsumed handle detected at scope exit.
+///
+/// ## Fields
+/// - [id]: Handle identifier that remained live.
+/// - [label]: Type/resource label.
+/// - [is_must_consume]: `true` iff the handle carried a linear `mustConsume` contract.
+/// - [consumers]: Authorized consumer transitions (empty for `AutoRelease`).
+/// - [else_msg]: Author remediation message.
+/// - [digest]: Framed 32-byte BLAKE3 handle fingerprint.
+struct HandleLeakDiag {
+  id: HandleId,
+  label: Utf8String,
+  is_must_consume: bool,
+  consumers: [Utf8String],
+  else_msg: Utf8String,
+  digest: [int],
+}
+
+/// Fail-closed error returned by `FfiHandleRegistry` operations.
+///
+/// ## Variants
+/// - [#emptyIdentifier]: Required identifier field was empty or whitespace-only.
+/// - [#invalidAlignment]: Required alignment is zero or not a power of two.
+/// - [#nullHandle]: Attempted to register a null raw pointer (`0`).
+/// - [#misalignedPointer]: Foreign pointer `(addr, required_align)` violated alignment.
+/// - [#invalidIntegerHandle]: Foreign integer handle `(raw_fd, min_valid)` violated domain lower bound.
+/// - [#unknownHandle]: Referenced handle slot index does not exist.
+/// - [#staleGeneration]: Handle token `(id, current_generation)` carries a stale generation.
+/// - [#alreadyConsumed]: Handle `(id, state)` is no longer live.
+/// - [#inactiveDependency]: Dependency in `keeps(...)` or `held(by:)` is not live.
+/// - [#dependencyCycle]: Registering `(holder, dependency)` would form a stop-release cycle.
+/// - [#hasActiveDependents]: Cannot consume `(id, active_dependents)` while dependents remain live.
+/// - [#unauthorizedConsumer]: Consumer `(id, type_name, consumer, else_msg)` is unauthorized.
+/// - [#notHeldByHolder]: Handle `(id, expected_holder)` is not a held buffer owned by `expected_holder`.
+/// - [#leakedHandles]: Scope exit audit discovered unconsumed live handles.
+/// - [#capacityOverflow]: Registry reached `u32::MAX` slot capacity.
+/// - [#missingHeapForPinnedWord]: Caller omitted `RtHeap` while releasing a pinned word.
+/// - [#heap]: Underlying `RtHeap` error during pin/unpin.
+type FfiHandleErr = #emptyIdentifier(Utf8String)
+  | #invalidAlignment(int)
+  | #nullHandle
+  | #misalignedPointer((int, int))
+  | #invalidIntegerHandle((int, int))
+  | #unknownHandle(HandleId)
+  | #staleGeneration((HandleId, int))
+  | #alreadyConsumed((HandleId, HandleState))
+  | #inactiveDependency(HandleId)
+  | #dependencyCycle((HandleId, HandleId))
+  | #hasActiveDependents((HandleId, int))
+  | #unauthorizedConsumer((HandleId, Utf8String, Utf8String, Utf8String))
+  | #notHeldByHolder((HandleId, HandleId))
+  | #leakedHandles([HandleLeakDiag])
+  | #capacityOverflow
+  | #missingHeapForPinnedWord(HandleId)
+  | #heap(Utf8String);
+
+/// Failure wrapper carrying [FfiHandleErr].
+type FfiHandleError = #ffiHandleErr(FfiHandleErr);

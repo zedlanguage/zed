@@ -311,7 +311,7 @@ local handle_static_path(
   }
 }
 
-/// Handles a multipart upload request, enforcing [cfg.max_body_bytes] and [cfg.max_upload_parts].
+/// Handles a multipart upload request, enforcing `cfg.max_body_bytes` and `cfg.max_upload_parts` on [cfg].
 local handle_upload_req(
   raw: [int],
   req: HttpRequestView,

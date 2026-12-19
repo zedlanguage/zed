@@ -1,0 +1,104 @@
+//! Mirrors: crates/zed-rt/src/codec_value.rs
+
+import rt.codec_text_bin.codec_value.{apply_codec, valid_param};
+import rt.codec_text_bin.codec_value_archive.{max_decompressed_bytes, normalize_archive_path};
+import rt.codec_text_bin.codec_value_types.{CodecFailure, CodecValue};
+
+/// Tests `valid_param` across all codec layer ids (`1..=40`).
+test_valid_param() -> int {
+  ok1 = if valid_param(3, 1) && valid_param(-10, -1) && !valid_param(5, 0) then 1 else 0;
+  ok2 = if valid_param(13, 4) && !valid_param(13, 0) then 1 else 0;
+  ok3 = if valid_param(14, -4) && !valid_param(14, 3) then 1 else 0;
+  ok4 = if valid_param(15, 255) && !valid_param(15, 256) then 1 else 0;
+  ok5 = if valid_param(18, 2) && valid_param(-19, -1) && !valid_param(20, 3) then 1 else 0;
+  ok6 = if valid_param(26, 1) && !valid_param(26, 2) then 1 else 0;
+  ok7 = if valid_param(-31, 1024) && !valid_param(31, 1024) then 1 else 0;
+  ok8 = if valid_param(38, 16) && valid_param(38, 40) && !valid_param(38, 36) then 1 else 0;
+  ok1 + ok2 + ok3 + ok4 + ok5 + ok6 + ok7 + ok8
+}
+
+/// Tests value-level binary and text codec dispatch (`apply_codec` ops 1..=30).
+test_apply_codec_bin_text() -> int {
+  ok1 = match apply_codec(5, -1, #cvInt(305419896)) {
+    #cvBytes(bs) -> match apply_codec(-5, -1, #cvBytes(bs)) { #cvInt(305419896) -> 1, _ -> 0 },
+    _ -> 0,
+  };
+  ok2 = match apply_codec(14, 2, #cvBytes([1, 2, 3])) {
+    #cvBytes(bs) -> match apply_codec(-14, 2, #cvBytes(bs)) {
+      #cvBytes(d) -> if d.len == 3 then 1 else 0,
+      _ -> 0,
+    },
+    _ -> 0,
+  };
+  ok3 = match apply_codec(17, 0, #cvBytes([77, 97, 110])) {
+    #cvBytes(bs) -> match apply_codec(-17, 0, #cvBytes(bs)) {
+      #cvBytes(d) -> if d.len == 3 then 1 else 0,
+      _ -> 0,
+    },
+    _ -> 0,
+  };
+  ok4 = match apply_codec(19, -1, #cvText("Hi\u{1F600}")) {
+    #cvBytes(bs) -> match apply_codec(-19, -1, #cvBytes(bs)) {
+      #cvText(s) -> if s == "Hi\u{1F600}" then 1 else 0,
+      _ -> 0,
+    },
+    _ -> 0,
+  };
+  ok5 = match apply_codec(-26, 1, #cvText("a,b\n")) {
+    (f is CodecFailure) -> if f.at == 3 then 1 else 0,
+    _ -> 0,
+  };
+  ok6 = match apply_codec(28, 0, #cvList([#cvList([#cvText("a\tb"), #cvText("c")])])) {
+    #cvText(s) -> match apply_codec(-28, 0, #cvText(s)) {
+      #cvList(rows) -> if rows.len == 1 then 1 else 0,
+      _ -> 0,
+    },
+    _ -> 0,
+  };
+  ok1 + ok2 + ok3 + ok4 + ok5 + ok6
+}
+
+/// Tests offset rebasing (op 38) and archive/VFS value dispatch (ops 31..=37, 39, 40).
+test_apply_codec_offset_archive() -> int {
+  ok_lp = match apply_codec(38, 14, #cvTuple([#cvInt(4), #cvBytes([]), #cvBytes([]), #cvInt(5)])) {
+    #cvInt(9) -> 1,
+    _ -> 0,
+  };
+  ok_esc = match apply_codec(38, 30, #cvTuple([#cvInt(0), #cvText("a\\nb"), #cvText("a\nb"), #cvInt(2)])) {
+    #cvInt(3) -> 1,
+    _ -> 0,
+  };
+  ok_gz = match apply_codec(38, 31, #cvTuple([#cvInt(0), #cvBytes([]), #cvBytes([]), #cvInt(42)])) {
+    #cvInt(0) -> 1,
+    _ -> 0,
+  };
+  ok_path_bad = match normalize_archive_path("../etc/passwd") {
+    (_f is CodecFailure) -> 1,
+    (_s is Utf8String) -> 0,
+  };
+  entries = #cvList([#cvTuple([#cvText("dir/hello.txt"), #cvInt(0), #cvBytes([72, 105])])]);
+  ok_tar_vfs = match apply_codec(34, 0, entries) {
+    #cvBytes(wire) -> {
+      ok_list = match apply_codec(-36, 0, #cvBytes(wire)) {
+        #cvList(names) -> if names.len == 1 then 1 else 0,
+        _ -> 0,
+      };
+      ok_read = match apply_codec(-37, 0, #cvTuple([#cvBytes(wire), #cvText("dir/hello.txt")])) {
+        #cvBytes(bs) -> if bs.len == 2 then 1 else 0,
+        _ -> 0,
+      };
+      if ok_list == 1 && ok_read == 1 then 1 else 0
+    },
+    _ -> 0,
+  };
+  ok_lim = match apply_codec(-31, max_decompressed_bytes() + 1, #cvBytes([])) {
+    (_f is CodecFailure) -> 1,
+    _ -> 0,
+  };
+  ok_lp + ok_esc + ok_gz + ok_path_bad + ok_tar_vfs + ok_lim
+}
+
+/// Runs all value-level codec unit tests; returns `20` when every check passes.
+run_all_value_tests() -> int = test_valid_param()
+  + test_apply_codec_bin_text()
+  + test_apply_codec_offset_archive();

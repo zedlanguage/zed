@@ -3,19 +3,22 @@
 
 use zed_domains::{CatalogEntry, WitnessDetail};
 use zed_intern::{Interner, SymId};
-use zed_kernel::{FoldOp, FoldPolicy, Prim, ReindexWitness, Term, TermArena, TermId, Value};
+use zed_kernel::{Prim, ReindexWitness, Term, TermArena, TermId, Value};
 use zed_num::Int;
 use zed_resolve::ResolvedUnit;
 use zed_span::Span;
 use zed_syntax::ast::{AstArena, DeclId};
 
 use crate::elab::ElabError;
+use crate::elab::lower_as_into::closure_helpers::{
+    KernelAsIntoReducer, KernelFoldMode, wrap_kernel_as_into_folds,
+};
 use crate::env::TypedUnit;
 use crate::group::CheckedAsInto;
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "kernel as/into lowering threads helper AST, resolved/typed units, checked clause, reducer prim, tuple-input flag, interner, and span"
+    reason = "kernel as/into lowering threads helper AST, resolved/typed units, checked clause, reducer mode, tuple-input flag, interner, and span"
 )]
 pub(crate) fn build_as_into_kernel_term(
     ast: &AstArena,
@@ -23,7 +26,7 @@ pub(crate) fn build_as_into_kernel_term(
     resolved: &ResolvedUnit,
     typed: &TypedUnit,
     checked: &CheckedAsInto,
-    reduced_prim: Option<Prim>,
+    reduced_op: Option<KernelAsIntoReducer>,
     input_is_flat_tuple: bool,
     interner: &mut Interner,
     span: Span,
@@ -33,10 +36,19 @@ pub(crate) fn build_as_into_kernel_term(
     let source_sym = interner.intern("__as_into_src");
     let key_fn_sym = find_helper_sym(&oracle.functions, interner, "__kfn")?;
     let val_fn_sym = find_helper_sym(&oracle.functions, interner, "__vfn")?;
+    let fold_mode = match reduced_op {
+        Some(KernelAsIntoReducer::Prim(p)) => Some(KernelFoldMode::Prim(p)),
+        Some(KernelAsIntoReducer::CustomFn) => Some(KernelFoldMode::CustomFn(find_helper_sym(
+            &oracle.functions,
+            interner,
+            "__rfn",
+        )?)),
+        None => None,
+    };
     let body = build_reindex_and_fold_body(
         &mut ka,
         checked,
-        (reduced_prim, input_is_flat_tuple),
+        (fold_mode, input_is_flat_tuple),
         (source_sym, key_fn_sym, val_fn_sym),
         &oracle.preamble,
         interner,
@@ -48,13 +60,13 @@ pub(crate) fn build_as_into_kernel_term(
 fn build_reindex_and_fold_body(
     ka: &mut TermArena,
     checked: &CheckedAsInto,
-    mode: (Option<Prim>, bool),
+    mode: (Option<KernelFoldMode>, bool),
     syms: (SymId, SymId, SymId),
     preamble: &[(SymId, TermId)],
     interner: &mut Interner,
     span: Span,
 ) -> TermId {
-    let (reduced_prim, input_is_flat_tuple) = mode;
+    let (fold_mode, input_is_flat_tuple) = mode;
     let (source_sym, key_fn_sym, val_fn_sym) = syms;
     let kp_sym = interner.intern("__as_into_kp");
     let val_sym = interner.intern("__as_into_val");
@@ -70,8 +82,8 @@ fn build_reindex_and_fold_body(
     let emit_flat_tuple_key = checked.clause.output_tupled
         && out_count == in_count
         && out_count >= 2
-        && reduced_prim.is_none();
-    let new_key = if reduced_prim.is_some() && out_count < in_count {
+        && fold_mode.is_none();
+    let new_key = if fold_mode.is_some() && out_count < in_count {
         build_reduced_keypath(
             ka,
             raw_key_call,
@@ -100,8 +112,8 @@ fn build_reindex_and_fold_body(
         },
         span,
     );
-    if let Some(prim) = reduced_prim {
-        body = wrap_nested_folds(ka, body, prim, out_count, in_count, span);
+    if let Some(fmode) = fold_mode {
+        body = wrap_kernel_as_into_folds(ka, body, fmode, out_count, in_count, span);
     }
     for &(sym, val_term) in preamble.iter().rev() {
         body = ka.alloc_spanned(
@@ -109,34 +121,6 @@ fn build_reindex_and_fold_body(
                 name: sym,
                 value: val_term,
                 body,
-            },
-            span,
-        );
-    }
-    body
-}
-
-fn wrap_nested_folds(
-    ka: &mut TermArena,
-    mut body: TermId,
-    prim: Prim,
-    out_count: usize,
-    in_count: usize,
-    span: Span,
-) -> TermId {
-    let fold_depths = if out_count < in_count {
-        (out_count + 1)..=in_count
-    } else {
-        1..=1
-    };
-    for depth in fold_depths.rev() {
-        body = ka.alloc_spanned(
-            Term::Fold {
-                source: body,
-                op: FoldOp::Prim(prim),
-                identity: None,
-                depth: u32::try_from(depth).unwrap_or(1),
-                policy: FoldPolicy::Default,
             },
             span,
         );
@@ -385,7 +369,6 @@ mod d1_cov_wave_b {
             sp,
         );
         let name_pat = parsed.arena.alloc_pat(Pat::Name(sym_x), sp);
-
         let mut zctx = ZirLowerer::new(&parsed.arena, &resolved, &typed, &interner);
         let (reg, _) = zctx.create_region(RegionKind::Function, &[]);
         zctx.cur_region = reg;
@@ -395,8 +378,6 @@ mod d1_cov_wave_b {
             EdgeFact::typed(ZirType::Str),
             sp,
         );
-
-        // lower_interp: empty StringInterp (ZIR + Kernel) + hole without plan
         let mut zvals = Vec::new();
         assert!(
             finish_zir_string_interp(
@@ -427,7 +408,6 @@ mod d1_cov_wave_b {
             )
             .is_ok()
         );
-
         let mut kctx = KernelLowerer::new(&parsed.arena, &resolved, &typed, &interner);
         let mut kvals = Vec::new();
         assert!(
@@ -443,31 +423,19 @@ mod d1_cov_wave_b {
             )
             .is_ok()
         );
-
-        // lower_gen_branch + deps: Annotated, missing ExprId, default_vals, empty frames
         let mut brk_levels = FastHashMap::default();
         brk_levels.insert(brk_stmt, 0u32);
         let mode = TreeMode::Break {
             target_level: Some(0),
         };
         let mut deps = TreeDepCache::default();
-        let _ = deps.block_plan(
-            &parsed.arena,
-            &interner,
-            &mode,
-            &brk_levels,
-            ExprId(u32::MAX),
-        );
-        let _ = deps.block_plan(&parsed.arena, &interner, &mode, &brk_levels, ann_e);
-        let _ = deps.block_plan(&parsed.arena, &interner, &mode, &brk_levels, ann_active);
-        let _ = deps.block_plan(&parsed.arena, &interner, &mode, &brk_levels, blk_e);
+        for eid in [ExprId(u32::MAX), ann_e, ann_active, blk_e] {
+            let _ = deps.block_plan(&parsed.arena, &interner, &mode, &brk_levels, eid);
+        }
         let _ = deps.is_active(&parsed.arena, &interner, &mode, &brk_levels, ann_active);
-
         let mut st = GenTreeState::new_break(Some(0), sp);
         let _ = enter_tree_node(&mut zctx, &mut st, ann_e, &brk_levels);
         let _ = resume_gen_tree_val(&mut zctx, &mut st, v_str, &brk_levels);
-
-        // lower_expr_pat_bind: missing PatId & unresolved Pat::Name
         assert!(bind_pat_value(&mut zctx, PatId(u32::MAX), v_str, typed.arena.any, sp).is_ok());
         assert!(bind_pat_value(&mut zctx, name_pat, v_str, typed.arena.any, sp).is_ok());
         let or_missing = parsed

@@ -1,0 +1,186 @@
+//! Mirrors: crates/zed-rt/src/ffi_isolate/loss.rs
+//!
+//! Deterministic worker-scoped [HandleLossTracker] marking live handles `#lost` in strictly `O(K + E)`
+//! topological leaf-first order on isolated child death (`live_objects() == 0`).
+
+import rt.ffi_isolate_handle.handle_consume.{reg_mark_lost};
+import rt.ffi_isolate_handle.handle_error.{HandleId, handle_id_new};
+import rt.ffi_isolate_handle.handle_registry.{FfiHandleRegistry};
+import rt.ffi_isolate_handle.isolate_error.{IsolateFailure};
+import rt.ffi_isolate_handle.loss_graph.{next_pow2_min8, plan_topological_loss};
+import rt.heap_raw.{RtHeap};
+import rt.word_atoms.{mask_u32};
+
+local K = { #hash_mult -> 0x9E37_79B1, #gen_mult -> 0x85EB_CA6B, #min_cap -> 8, #empty_slot -> -1 };
+
+/// Tracks [HandleId]s owned by an isolated worker with `O(1)` amortized track/contains.
+struct HandleLossTracker { order: [HandleId], ht_slots: [int], ht_gens: [int], ht_pos: [int], ht_mask: int }
+
+/// Creates an empty [HandleLossTracker].
+loss_tracker_new() -> HandleLossTracker {
+  cap = K[#min_cap];
+  init = loop i {
+    initial .ss: [int] = [];
+    initial .gs: [int] = [];
+    initial .ps: [int] = [];
+    while i < cap;
+    ss' = ss.push(K[#empty_slot]);
+    gs' = gs.push(0);
+    ps' = ps.push(K[#empty_slot]);
+  };
+  HandleLossTracker(order: [], ht_slots: init.ss, ht_gens: init.gs, ht_pos: init.ps, ht_mask: cap - 1)
+}
+
+/// Returns the number of currently tracked handles (`O(1)`).
+loss_tracker_len(t: HandleLossTracker) -> int = t.order.len;
+
+/// Returns `true` iff no handles are currently tracked (`O(1)`).
+loss_tracker_is_empty(t: HandleLossTracker) -> bool = t.order.len == 0;
+
+/// Hash probe index for `(slot, generation)` in [HandleLossTracker].
+local tracker_hash(id: HandleId, mask: int) -> int = bitAnd(
+  mask_u32(bitXor(id.slot * K[#hash_mult], id.generation * K[#gen_mult])),
+  mask,
+);
+
+/// Inserts `(id, order_pos)` into open-addressed arrays `(ss, gs, ps)` of mask [mask].
+local ht_put(ss: [int], gs: [int], ps: [int], mask: int, id: HandleId, order_pos: int) -> (
+  [int],
+  [int],
+  [int],
+) {
+  start = tracker_hash(id, mask);
+  idx = loop {
+    initial .cur = start;
+    initial .done = false;
+    while !done;
+    s = ss[cur] else #outOfBounds -> K[#empty_slot];
+    g = gs[cur] else #outOfBounds -> 0;
+    if s == K[#empty_slot] || s == id.slot && g == id.generation {
+      done' = true;
+    } else {
+      cur' = bitAnd(cur + 1, mask);
+    };
+  }.cur;
+  ss1 = ss.set(idx, id.slot) else #outOfBounds -> [];
+  gs1 = gs.set(idx, id.generation) else #outOfBounds -> [];
+  ps1 = ps.set(idx, order_pos) else #outOfBounds -> [];
+  (ss1, gs1, ps1)
+}
+
+/// Rebuilds the open-addressed index table for [order] at capacity `next_pow2_min8(order.len)`.
+local rebuild_tracker_index(order: [HandleId]) -> HandleLossTracker {
+  cap = next_pow2_min8(order.len);
+  mask = cap - 1;
+  init = loop i {
+    initial .ss: [int] = [];
+    initial .gs: [int] = [];
+    initial .ps: [int] = [];
+    while i < cap;
+    ss' = ss.push(K[#empty_slot]);
+    gs' = gs.push(0);
+    ps' = ps.push(K[#empty_slot]);
+  };
+  filled = loop i {
+    initial .ss = init.ss;
+    initial .gs = init.gs;
+    initial .ps = init.ps;
+    while i < order.len;
+    id = order[i] else #outOfBounds -> handle_id_new(0, 0);
+    (ss1, gs1, ps1) = ht_put(ss, gs, ps, mask, id, i);
+    ss' = ss1;
+    gs' = gs1;
+    ps' = ps1;
+  };
+  HandleLossTracker(order:, ht_slots: filled.ss, ht_gens: filled.gs, ht_pos: filled.ps, ht_mask: mask)
+}
+
+/// Finds the `order` position of [id] in [t], or `-1` if absent (`O(1)` expected).
+local tracker_find_pos(t: HandleLossTracker, id: HandleId) -> int {
+  start = tracker_hash(id, t.ht_mask);
+  st = loop {
+    initial cur = start;
+    initial .done = false;
+    initial .res = K[#empty_slot];
+    while !done;
+    s = t.ht_slots[cur] else #outOfBounds -> K[#empty_slot];
+    g = t.ht_gens[cur] else #outOfBounds -> 0;
+    if s == K[#empty_slot] {
+      done' = true;
+    } else if s == id.slot && g == id.generation {
+      done' = true;
+      res' = t.ht_pos[cur] else #outOfBounds -> K[#empty_slot];
+    } else {
+      cur' = bitAnd(cur + 1, t.ht_mask);
+    };
+  };
+  st.res
+}
+
+/// Returns `true` iff [id] is currently tracked (`O(1)` expected).
+loss_tracker_contains(t: HandleLossTracker, id: HandleId) -> bool = tracker_find_pos(t, id) >= 0;
+
+/// Tracks [id] as owned by this isolated worker (`O(1)` amortized, idempotent).
+loss_tracker_track(t: HandleLossTracker, id: HandleId) -> HandleLossTracker = if loss_tracker_contains(
+  t,
+  id,
+) { t } else {
+  pos = t.order.len;
+  next_order = t.order.push(id);
+  if (pos + 1) * 2 > t.ht_slots.len { rebuild_tracker_index(next_order) } else {
+    (ss1, gs1, ps1) = ht_put(t.ht_slots, t.ht_gens, t.ht_pos, t.ht_mask, id, pos);
+    HandleLossTracker(order: next_order, ht_slots: ss1, ht_gens: gs1, ht_pos: ps1, ht_mask: t.ht_mask)
+  }
+};
+
+/// Removes [id] from tracking after normal consumption, returning `(tracker, removed)`.
+loss_tracker_untrack(t: HandleLossTracker, id: HandleId) -> (HandleLossTracker, bool) {
+  pos = tracker_find_pos(t, id);
+  if pos < 0 { (t, false) } else {
+    last_idx = t.order.len - 1;
+    last_id = t.order[last_idx] else #outOfBounds -> id;
+    swapped: [HandleId] = if pos < last_idx { t.order.set(pos, last_id) else #outOfBounds -> [] } else {
+      t.order
+    };
+    popped = match swapped.pop() { #empty -> [], (rest, _) -> rest };
+    (rebuild_tracker_index(popped), true)
+  }
+}
+
+/// Marks every still-live tracked handle and any live transitive dependents in [reg] as `#lost`.
+loss_tracker_mark_all_lost(t: HandleLossTracker, reg: FfiHandleRegistry, heap_opt: RtHeap | #none) -> (
+  HandleLossTracker,
+  FfiHandleRegistry,
+  RtHeap | #none,
+  int,
+)
+  | IsolateFailure {
+  has_heap = match heap_opt { #none -> false, _ -> true };
+  match plan_topological_loss(t.order, reg, has_heap) {
+    #isolateErr(e) -> #isolateErr(e),
+    plan -> {
+      st = loop i {
+        initial .cur_reg = reg;
+        initial .cur_heap = heap_opt;
+        initial .has_err = false;
+        initial .err: IsolateFailure | #none = #none;
+        while i < plan.len && !has_err;
+        id = plan[i] else #outOfBounds -> handle_id_new(0, 0);
+        match reg_mark_lost(cur_reg, id, cur_heap) {
+          #ffiHandleErr(he) -> {
+            has_err' = true;
+            err' = #isolateErr(#handle(he));
+          },
+          (r1, h1, _) -> {
+            cur_reg' = r1;
+            cur_heap' = h1;
+          },
+        };
+      };
+      match st.err {
+        #isolateErr(e) -> #isolateErr(e),
+        #none -> (loss_tracker_new(), st.cur_reg, st.cur_heap, plan.len),
+      }
+    },
+  }
+}

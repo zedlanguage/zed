@@ -1,0 +1,236 @@
+//! Mirrors: crates/zed-rt/src/seq_range.rs
+//!
+//! Public `O(log n)` persistent range-slice views (`take`, `drop_prefix`,
+//! `split_at`, `range_slice`) and zero-allocation `O(log n)` rank-range monoid
+//! summaries for `SeqHandle`.
+
+import rt.patch_seq.seq_order.{SeqError, order_after_slice};
+import rt.patch_seq.seq_slice.{
+  seq_drop_borrowed,
+  seq_drop_owned,
+  seq_split_at_rank_borrowed,
+  seq_split_at_rank_owned,
+  seq_take_borrowed,
+  seq_take_owned,
+};
+import rt.patch_seq.seq_tree.{SeqArena, SeqHandle, SeqSummary, seq_node_ref, seq_node_size, seq_node_summary, seq_release_node, seq_summary_combine, seq_summary_from_val, seq_summary_identity};
+import rt.patch_seq.seq_core.{seq_len, seq_new_with_order, seq_share};
+
+/// Combines node value with its right subtree summary.
+local entry_with_right(arena: SeqArena, ptr: int) -> SeqSummary {
+  n = seq_node_ref(arena, ptr);
+  mid = seq_summary_from_val(n.val);
+  seq_summary_combine(mid, seq_node_summary(arena, n.right))
+}
+
+/// Combines node left subtree summary with its value.
+local left_with_entry(arena: SeqArena, ptr: int) -> SeqSummary {
+  n = seq_node_ref(arena, ptr);
+  mid = seq_summary_from_val(n.val);
+  seq_summary_combine(seq_node_summary(arena, n.left), mid)
+}
+
+/// Accumulates suffix monoid summary from relative rank [lo_rel] to end of [root].
+local suffix_from_rank(arena: SeqArena, root: int, lo_rel: int) -> SeqSummary = loop {
+  initial cur = root;
+  initial rem = lo_rel;
+  initial .acc = seq_summary_identity();
+  initial .done = false;
+  while cur >= 0 && !done;
+  n = seq_node_ref(arena, cur);
+  if rem == 0 {
+    rem' = 0;
+    acc' = seq_summary_combine(n.summary, acc);
+    done' = true;
+  } else {
+    ls = seq_node_size(arena, n.left);
+    if rem > ls {
+      cur' = n.right;
+      rem' = rem - (ls + 1);
+      done' = false;
+    } else {
+      piece = entry_with_right(arena, cur);
+      cur' = n.left;
+      acc' = seq_summary_combine(piece, acc);
+      done' = rem == ls;
+    }
+  };
+}.acc;
+
+/// Accumulates prefix monoid summary from start of [root] through inclusive relative rank [hi_rel].
+local prefix_to_rank(arena: SeqArena, root: int, hi_rel: int) -> SeqSummary = loop {
+  initial cur = root;
+  initial rem = hi_rel;
+  initial .acc = seq_summary_identity();
+  initial .done = false;
+  while cur >= 0 && !done;
+  n = seq_node_ref(arena, cur);
+  if rem + 1 >= n.size {
+    acc' = seq_summary_combine(acc, n.summary);
+    done' = true;
+  } else {
+    ls = seq_node_size(arena, n.left);
+    if rem < ls {
+      cur' = n.left;
+      done' = false;
+    } else {
+      piece = left_with_entry(arena, cur);
+      cur' = n.right;
+      rem' = rem - (ls + 1);
+      acc' = seq_summary_combine(acc, piece);
+      done' = rem == ls;
+    }
+  };
+}.acc;
+
+/// Computes the exact associative monoid summary over half-open `[lo, hi)` in `O(log n)` with zero node allocations.
+seq_range_summary(arena: SeqArena, seq: SeqHandle, lo: int, hi: int) -> SeqSummary = if seq.root < 0 {
+  seq_summary_identity()
+} else {
+  total = seq_node_size(arena, seq.root);
+  start = if lo < 0 then 0 else lo;
+  end = if hi < total then hi else total;
+  if start >= end {
+    seq_summary_identity()
+  } else if start == 0 && end == total {
+    seq_node_summary(arena, seq.root)
+  } else {
+    lca_st = loop {
+      initial cur = seq.root;
+      initial .lo_r = start;
+      initial .hi_r = end - 1;
+      initial .lca = seq.root;
+      initial .found = false;
+      while cur >= 0 && !found;
+      n = seq_node_ref(arena, cur);
+      ls = seq_node_size(arena, n.left);
+      if hi_r < ls {
+        cur' = n.left;
+        found' = false;
+      } else if lo_r > ls {
+        cur' = n.right;
+        lo_r' = lo_r - (ls + 1);
+        hi_r' = hi_r - (ls + 1);
+        found' = false;
+      } else {
+        lca' = cur;
+        found' = true;
+      };
+    };
+    ln = seq_node_ref(arena, lca_st.lca);
+    ls = seq_node_size(arena, ln.left);
+    left_acc = if lca_st.lo_r < ls {
+      suffix_from_rank(arena, ln.left, lca_st.lo_r)
+    } else {
+      seq_summary_identity()
+    };
+    mid = seq_summary_from_val(ln.val);
+    right_acc = if lca_st.hi_r > ls {
+      prefix_to_rank(arena, ln.right, lca_st.hi_r - (ls + 1))
+    } else {
+      seq_summary_identity()
+    };
+    seq_summary_combine(seq_summary_combine(left_acc, mid), right_acc)
+  }
+};
+
+/// Persistent prefix view `seq[0..min(count, len)]` in `O(log n)`.
+seq_take(arena: SeqArena, seq: SeqHandle, count: int) -> (SeqArena, SeqHandle) | SeqError = match seq_take_borrowed(
+  arena,
+  seq.root,
+  count,
+) {
+  #seqErr(e) -> #seqErr(e),
+  (a1, r) -> (a1, SeqHandle(root: r, order: order_after_slice(seq.order))),
+};
+
+/// Consuming `take` in `O(log n)` with Perceus `rc == 1` spine reuse.
+seq_into_take(arena: SeqArena, seq: SeqHandle, count: int) -> (SeqArena, SeqHandle) | SeqError = match seq_take_owned(
+  arena,
+  seq.root,
+  count,
+) {
+  #seqErr(e) -> #seqErr(e),
+  (a1, r) -> (a1, SeqHandle(root: r, order: order_after_slice(seq.order))),
+};
+
+/// Persistent suffix view `seq[min(count, len)..len]` in `O(log n)`.
+seq_drop_prefix(arena: SeqArena, seq: SeqHandle, count: int) -> (SeqArena, SeqHandle) | SeqError = match seq_drop_borrowed(
+  arena,
+  seq.root,
+  count,
+) {
+  #seqErr(e) -> #seqErr(e),
+  (a1, r) -> (a1, SeqHandle(root: r, order: order_after_slice(seq.order))),
+};
+
+/// Consuming `drop_prefix` in `O(log n)` with Perceus `rc == 1` spine reuse.
+seq_into_drop_prefix(arena: SeqArena, seq: SeqHandle, count: int) -> (SeqArena, SeqHandle) | SeqError = match seq_drop_owned(
+  arena,
+  seq.root,
+  count,
+) {
+  #seqErr(e) -> #seqErr(e),
+  (a1, r) -> (a1, SeqHandle(root: r, order: order_after_slice(seq.order))),
+};
+
+/// Splits a borrowed sequence at [rank] into `(seq[0..rank], seq[rank..])` in `O(log n)`.
+seq_split_at(arena: SeqArena, seq: SeqHandle, rank: int) -> (SeqArena, SeqHandle, SeqHandle) | SeqError = match seq_split_at_rank_borrowed(
+  arena,
+  seq.root,
+  rank,
+) {
+  #seqErr(e) -> #seqErr(e),
+  (a1, l, r) -> {
+    tag = order_after_slice(seq.order);
+    (a1, SeqHandle(root: l, order: tag), SeqHandle(root: r, order: tag))
+  },
+};
+
+/// Consuming `split_at` in `O(log n)` with Perceus `rc == 1` spine reuse.
+seq_into_split_at(arena: SeqArena, seq: SeqHandle, rank: int) -> (SeqArena, SeqHandle, SeqHandle) | SeqError = match seq_split_at_rank_owned(
+  arena,
+  seq.root,
+  rank,
+) {
+  #seqErr(e) -> #seqErr(e),
+  (a1, l, r) -> {
+    tag = order_after_slice(seq.order);
+    (a1, SeqHandle(root: l, order: tag), SeqHandle(root: r, order: tag))
+  },
+};
+
+/// Persistent range-slice view `seq[lo..hi]` (half-open, clamped to `[0, len]`) in `O(log n)`.
+seq_range_slice(arena: SeqArena, seq: SeqHandle, lo: int, hi: int) -> (SeqArena, SeqHandle) | SeqError {
+  total = seq_len(arena, seq);
+  start = if lo < 0 then 0 else lo;
+  end = if hi < total then hi else total;
+  if start >= end {
+    (arena, seq_new_with_order(order_after_slice(seq.order)))
+  } else if start == 0 && end == total {
+    seq_share(arena, seq)
+  } else {
+    match seq_take(arena, seq, end) {
+      #seqErr(e) -> #seqErr(e),
+      (a1, prefix) -> seq_into_drop_prefix(a1, prefix, start),
+    }
+  }
+}
+
+/// Consuming `range_slice` in `O(log n)` with Perceus `rc == 1` spine reuse.
+seq_into_range_slice(arena: SeqArena, seq: SeqHandle, lo: int, hi: int) -> (SeqArena, SeqHandle) | SeqError {
+  total = seq_len(arena, seq);
+  start = if lo < 0 then 0 else lo;
+  end = if hi < total then hi else total;
+  tag = order_after_slice(seq.order);
+  if start >= end {
+    (seq_release_node(arena, seq.root), seq_new_with_order(tag))
+  } else if start == 0 && end == total {
+    (arena, seq)
+  } else {
+    match seq_into_take(arena, seq, end) {
+      #seqErr(e) -> #seqErr(e),
+      (a1, prefix) -> seq_into_drop_prefix(a1, prefix, start),
+    }
+  }
+}

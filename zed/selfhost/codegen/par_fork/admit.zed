@@ -3,8 +3,8 @@
 //!
 //! A fork reaches the parallel scheduler only when its summed per-lane work upper bounds minus the heaviest
 //! lane reach the calibrated `min_fork_us` quantum; proven-smaller forks and every fork on
-//! `#serialCooperative` targets lower inline with zero thunks or runtime calls. Inline and scheduled lowering
-//! evaluate the same pure branch regions, so admission never changes any result.
+//! `#serialCooperative` targets lower inline with zero thunks or runtime calls. Fail-closed `@cryptosafe`
+//! `#speculativeSelect` forks always downgrade to sequential inline execution.
 //!
 //! Mirrors: crates/zed-codegen/src/par_fork/admit.rs
 
@@ -69,7 +69,8 @@ par_fork_plan_index(zir: ZirModule) -> Map(int, int) = loop i {
 /// - [plan_idx]: Lookup table from [par_fork_plan_index].
 ///
 /// ## Returns
-/// `true` for declared `Always`/`Guarded` forks whose calibrated plan is not sub-quantum.
+/// `true` for declared `Always`/`Guarded` forks whose calibrated plan is not sub-quantum and not a
+/// `@cryptosafe` `#speculativeSelect` fork.
 admit_par_node(
   zir: ZirModule,
   nid: NodeId,
@@ -78,12 +79,16 @@ admit_par_node(
   plan_idx: Map(int, int),
 ) -> bool {
   match kind {
-    #parFork(_, fmode, _, _) -> if fmode == #inline { false } else {
-      quanta: [WorkQuantum] = match plan_idx.get(nid) {
-        #notFound -> [],
-        pi -> match zir.par_fork_plans[pi] { #outOfBounds -> [], plan -> plan.branch_quanta },
-      };
-      admits_parallel(policy, quanta)
+    #parFork(jmode, fmode, _, _) -> if fmode == #inline { false } else {
+      match plan_idx.get(nid) {
+        #notFound -> admits_parallel(policy, []),
+        pi -> match zir.par_fork_plans[pi] {
+          #outOfBounds -> admits_parallel(policy, []),
+          plan -> if jmode == #speculativeSelect && plan.cryptosafe { false } else {
+            admits_parallel(policy, plan.branch_quanta)
+          },
+        },
+      }
     },
     #dagSchedule(fmode, _, sidx) -> if fmode == #inline { false } else {
       chunk_quanta: [WorkQuantum] = match zir.dag_schedules[sidx] {

@@ -386,3 +386,27 @@ plan_int_lowering(target: NumericTargetKind, width: IntWidth) -> IntTargetPlan {
     profile -> plan_int_lowering_for_gpu(target, profile, width),
   }
 }
+
+/// Valid 12-bit GPU capability mask ceiling (`0x0fff`).
+local GPU_CAP_VALID_BITS = 4095;
+
+/// Constructs a capability mask from raw [bits], masking unknown high bits to `0..=0x0fff`.
+gpu_cap_from_bits(bits: int) -> int = bitAnd(bits, GPU_CAP_VALID_BITS);
+
+/// Returns the bitwise union `a | b` of two GPU capability masks.
+gpu_cap_union(a: int, b: int) -> int = bitAnd(bitOr(a, b), GPU_CAP_VALID_BITS);
+
+/// Returns `true` iff capability masks [a] and [b] share at least one capability bit.
+gpu_cap_intersects(a: int, b: int) -> bool = bitAnd(a, b) != 0;
+
+/// Returns the bitwise difference `a & !b` of two GPU capability masks (masked to valid 12 bits).
+gpu_cap_without(a: int, b: int) -> int = bitAnd(a, bitXor(GPU_CAP_VALID_BITS, bitAnd(b, GPU_CAP_VALID_BITS)));
+
+/// Returns the SPIR-V extension names required by [profile]'s active capability bits.
+gpu_profile_required_spirv_extensions(profile: GpuArchProfile) -> [Utf8String] {
+  c = profile.caps;
+  e0: [Utf8String] = if gpu_cap_contains(c, GPU_CAP[#fp16]) then ["SPV_KHR_16bit_storage"] else [];
+  e1 = if gpu_cap_contains(c, GPU_CAP[#bf16]) then e0.push("SPV_KHR_bfloat16") else e0;
+  e2 = if gpu_cap_contains(c, GPU_CAP[#fp8Ocp]) then e1.push("SPV_EXT_float8") else e1;
+  if gpu_cap_contains(c, GPU_CAP[#int8Dp4a]) then e2.push("SPV_KHR_integer_dot_product") else e2
+}

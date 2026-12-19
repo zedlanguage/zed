@@ -1,0 +1,46 @@
+//! Heap-byte and live-object allocation accounting for pure-Zed `zed_benchkit`.
+//!
+//! Ports `crates/zed-benchkit/src/alloc.rs`. Pure delta helpers work without capabilities; live runtime
+//! queries (`live_allocated_bytes`, `live_heap_objects`, `live_alloc_snapshot`) bind to `port(Pmu)`
+//! (`heap_alloc_bytes`, `heap_live_objects`).
+
+/// Point-in-time snapshot of cumulative heap bytes allocated and currently live heap objects.
+struct AllocSnapshot { allocated_bytes: int, live_objects: int }
+
+/// Difference between two [AllocSnapshot] readings bracketing a measured workload.
+struct AllocDelta { bytes: int, live_delta: int }
+
+/// Computes non-negative heap-byte delta `after - before` (clamped at `0` for negative deltas).
+byte_delta(before: int, after: int) -> int {
+  d = after - before;
+  if d < 0 then 0 else d
+}
+
+/// Models `CountingAllocator::record_allocation`: increments [counter] by [size] iff [non_null].
+record_alloc_counter(counter: int, non_null: bool, size: int) -> int = if non_null && size > 0 {
+  counter + size
+} else { counter };
+
+/// Computes [AllocDelta] between [before] and [after] snapshots.
+alloc_delta(before: AllocSnapshot, after: AllocSnapshot) -> AllocDelta = AllocDelta(
+  bytes: byte_delta(before.allocated_bytes, after.allocated_bytes),
+  live_delta: after.live_objects - before.live_objects,
+);
+
+/// Returns `true` iff live heap object count returned to its pre-run baseline (`zero leak`).
+is_zero_leak(before: AllocSnapshot, after: AllocSnapshot) -> bool = after.live_objects == before.live_objects;
+
+/// Queries cumulative heap bytes allocated from the runtime via `port(Pmu)`.
+live_allocated_bytes() -> int | #pmuUnavailable = heap_alloc_bytes();
+
+/// Queries currently live heap object count from the runtime via `port(Pmu)`.
+live_heap_objects() -> int | #pmuUnavailable = heap_live_objects();
+
+/// Captures a live [AllocSnapshot] via `port(Pmu)`, failing closed on `#pmuUnavailable`.
+live_alloc_snapshot() -> AllocSnapshot | #pmuUnavailable {
+  b = heap_alloc_bytes() else #pmuUnavailable -> -1;
+  if b < 0 { #pmuUnavailable } else {
+    l = heap_live_objects() else #pmuUnavailable -> -1;
+    if l < 0 { #pmuUnavailable } else { AllocSnapshot(allocated_bytes: b, live_objects: l) }
+  }
+}

@@ -43,8 +43,13 @@ join_else_present(
     (arm_a, _) = arms[i] else #outOfBounds -> (sym_id(0), -1);
     bad' = get_bool(arm_uses, i, false) && !sym_set_contains(body_present, arm_a);
   }.bad;
+  can_restitute_default = match default_arm {
+    #none -> false,
+    #some(_) -> default_uncaught_all_present(region_atoms, body, arms, body_present),
+  };
+  all_tags_explicit = all_tags_in_arms(body_present, arms);
   def_bad = match default_arm {
-    #some(_) -> def_uses || !all_tags_in_arms(body_present, arms),
+    #some(_) -> (def_uses && !can_restitute_default) || (!can_restitute_default && !all_tags_explicit),
     #none -> false,
   };
   if parts.len == 0 || body_present.len == 0 || arm_bad || def_bad { empty_s } else {
@@ -55,6 +60,9 @@ join_else_present(
       p: [SymId] = parts[i + 1] else #outOfBounds -> empty_s;
       acc' = acc.push(p);
     }.acc;
+    def_present: #none | #some([SymId]) = if can_restitute_default && n_arm_parts + 1 < parts.len {
+      #some(parts[n_arm_parts + 1] else #outOfBounds -> empty_s)
+    } else { #none };
     arm_entry_ok = loop i {
       initial .acc: [bool] = [];
       while i < arms.len;
@@ -62,10 +70,14 @@ join_else_present(
       acc' = acc.push(sym_set_contains(body_present, arm_atom));
     }.acc;
     no_default = match default_arm { #some(_) -> false, #none -> true };
-    // With a default arm, `rc_restitute_else` requires every `body_present` tag to be handled by an explicit
-    // arm and marks the value dead in the default arm, so the default arm is never entered with the value
-    // `Present` and rejects any tag it may emit.
-    candidates = collect_else_candidates(body_present, arms, arm_presents, arm_entry_ok, no_default);
+    candidates = collect_else_candidates(
+      body_present,
+      arms,
+      arm_presents,
+      arm_entry_ok,
+      no_default,
+      def_present,
+    );
     filter_else_candidates(
       region_atoms,
       body,
@@ -74,10 +86,44 @@ join_else_present(
       arm_presents,
       arm_entry_ok,
       default_arm,
+      def_present,
       candidates,
     )
   }
 }
+
+/// Returns `true` iff [body] has no unknown atoms, has at least one uncaught atom, and every uncaught atom
+/// is in [body_present].
+///
+/// ## Params
+/// - [region_atoms]: Region atom table, indexed by region id.
+/// - [body]: `ElseBody` region.
+/// - [arms]: Explicit `(atom, handler)` arms.
+/// - [body_present]: Body `Present` tags.
+///
+/// ## Returns
+/// `true` iff `default_arm` can soundly restitute the tracked value.
+local default_uncaught_all_present(
+  region_atoms: [AtomSet],
+  body: RegionId,
+  arms: [(SymId, RegionId)],
+  body_present: [SymId],
+) -> bool = match region_atoms[body] {
+  #outOfBounds -> false,
+  ba -> if ba.unknown { false } else {
+    scan = loop i {
+      initial .has_uncaught = false;
+      initial .ok = true;
+      while i < ba.atoms.len && ok;
+      a = ba.atoms[i] else #outOfBounds -> sym_id(0);
+      if !arm_catches(arms, a) {
+        has_uncaught' = true;
+        ok' = sym_set_contains(body_present, a);
+      };
+    };
+    scan.ok && scan.has_uncaught
+  },
+};
 
 /// Returns `true` iff every tag in [tags] is the atom of some arm in [arms].
 ///
@@ -109,8 +155,8 @@ local arm_catches(arms: [(SymId, RegionId)], tag: SymId) -> bool = loop i {
   hit' = a.raw == tag.raw;
 }.hit;
 
-/// Collects candidate return tags: uncaught body tags (without a default arm) and the `Present` tags of every
-/// arm whose entry atom is `Present` in the body.
+/// Collects candidate return tags: uncaught body tags (without a default arm), the `Present` tags of every
+/// arm whose entry atom is `Present` in the body, and the `Present` tags of a restituting default arm.
 ///
 /// ## Params
 /// - [body_present]: Body `Present` tags.
@@ -118,6 +164,7 @@ local arm_catches(arms: [(SymId, RegionId)], tag: SymId) -> bool = loop i {
 /// - [arm_presents]: `Present` set of each arm.
 /// - [arm_entry_ok]: Whether each arm's atom is in [body_present].
 /// - [no_default]: `true` when the `ElseHandle` has no default arm.
+/// - [def_present]: Default arm `Present` set when `default_arm` restitutes.
 ///
 /// ## Returns
 /// Candidate tags, sorted by `raw`.
@@ -127,6 +174,7 @@ local collect_else_candidates(
   arm_presents: [[SymId]],
   arm_entry_ok: [bool],
   no_default: bool,
+  def_present: #none | #some([SymId]),
 ) -> [SymId] {
   empty_s: [SymId] = [];
   c0 = if !no_default { empty_s } else {
@@ -151,7 +199,15 @@ local collect_else_candidates(
       }.a;
     };
   }.acc;
-  sym_set_from(c1)
+  c2 = match def_present {
+    #none -> c1,
+    #some(dp) -> loop j {
+      initial .a = c1;
+      while j < dp.len;
+      a' = a.push(dp[j] else #outOfBounds -> sym_id(0));
+    }.a,
+  };
+  sym_set_from(c2)
 }
 
 /// Filters candidate tags against the body, handler arm, and default-arm atom sets.
@@ -164,6 +220,7 @@ local collect_else_candidates(
 /// - [arm_presents]: `Present` set of each arm.
 /// - [arm_entry_ok]: Whether each arm's atom is in [body_present].
 /// - [default_arm]: Optional default arm region.
+/// - [def_present]: Default arm `Present` set when `default_arm` restitutes.
 /// - [candidates]: Candidate tags, sorted by `raw`.
 ///
 /// ## Returns
@@ -176,6 +233,7 @@ local filter_else_candidates(
   arm_presents: [[SymId]],
   arm_entry_ok: [bool],
   default_arm: OptRegionId,
+  def_present: #none | #some([SymId]),
   candidates: [SymId],
 ) -> [SymId] {
   empty_s: [SymId] = [];
@@ -197,7 +255,11 @@ local filter_else_candidates(
         ok' = !region_may_emit(region_atoms, h_rid, tag) || entry_ok && sym_set_contains(hp, tag);
       }.ok;
     def_ok = arms_ok
-      && match default_arm { #some(def_rid) -> !region_may_emit(region_atoms, def_rid, tag), #none -> true };
+      && match default_arm {
+        #some(def_rid) -> !region_may_emit(region_atoms, def_rid, tag)
+          || match def_present { #some(dp) -> sym_set_contains(dp, tag), #none -> false },
+        #none -> true,
+      };
     if def_ok {
       out' = out.push(tag);
     };

@@ -1,0 +1,165 @@
+//! Pure-Zed mirror for closing remaining `ElabError::UnsupportedExpr` surface gaps
+//! in `crates/zed-check/src/elab/`, including `RemapReducerKind::CustomFn` (`>< f`
+//! and inline lambda reducers) on calculus-register `as`/`into` clauses.
+//!
+//! Mirrors: crates/zed-check/src/elab/closure_helpers.rs
+
+import intern.interner.{SymId};
+import kernel.term.{FoldOp, TermArena, term_alloc_spanned};
+import kernel.term_prim.{Prim};
+import kernel.value_types.{TermId};
+import span.types.{Span};
+import check.elab.lower_as_into_fold.{ReducerOp, reducer_op_parse};
+
+/// Reduction operator classified for a calculus-register `as`/`into` clause.
+///
+/// Mirrors `crates/zed-check/src/elab/closure_helpers.rs::AsIntoReducer`.
+enum AsIntoReducer {
+  Monoid(op: ReducerOp),
+  CustomFn(expr_src: Utf8String),
+}
+
+/// Kernel-side reduction mode for `build_as_into_kernel_term`.
+///
+/// Mirrors `crates/zed-check/src/elab/closure_helpers.rs::KernelAsIntoReducer`.
+enum KernelAsIntoReducer {
+  Prim(prim: Prim),
+  CustomFn,
+}
+
+/// Audit classification for every `ElabError::UnsupportedExpr` site in the
+/// `crates/zed-check/src/elab/` surface-closure scope.
+enum AuditSiteClass {
+  ClosedSurfaceGap,
+  DefensiveGuard,
+}
+
+/// Audit record for one `ElabError::UnsupportedExpr` site.
+struct ElabAuditSite {
+  file: Utf8String,
+  kind: Utf8String,
+  classification: AuditSiteClass,
+}
+
+/// Classifies an optional `as`/`into` `reduced_op` surface token into either a
+/// built-in monoid `ReducerOp` or a custom reducer function expression.
+///
+/// Mirrors `crates/zed-check/src/elab/closure_helpers.rs::classify_as_into_reducer`.
+classify_as_into_reducer(raw_op: Utf8String) -> AsIntoReducer | #none {
+  if raw_op.len == 0 {
+    #none
+  } else {
+    op = reducer_op_parse(raw_op);
+    match op {
+      #none -> AsIntoReducer::CustomFn(expr_src: raw_op),
+      m -> AsIntoReducer::Monoid(op: m),
+    }
+  }
+}
+
+/// Converts an `AsIntoReducer` into its corresponding `KernelAsIntoReducer`.
+///
+/// Mirrors `crates/zed-check/src/elab/closure_helpers.rs::AsIntoReducer::to_kernel`.
+as_into_reducer_to_kernel(reducer: AsIntoReducer) -> KernelAsIntoReducer {
+  match reducer {
+    AsIntoReducer::Monoid(op: m) -> KernelAsIntoReducer::Prim(prim: reducer_op_to_prim(m)),
+    AsIntoReducer::CustomFn(expr_src: _) -> KernelAsIntoReducer::CustomFn,
+  }
+}
+
+/// Maps a built-in monoid `ReducerOp` to its `zed-kernel` `Prim`.
+local reducer_op_to_prim(op: ReducerOp) -> Prim {
+  match op {
+    ReducerOp::Add -> Prim::Add,
+    ReducerOp::Mul -> Prim::Mul,
+    ReducerOp::Concat -> Prim::Concat,
+    ReducerOp::And -> Prim::And,
+    ReducerOp::Or -> Prim::Or,
+  }
+}
+
+/// Returns `true` when `s` is a non-empty ASCII identifier (`[A-Za-z0-9_]+`).
+local is_ascii_ident(s: Utf8String) -> bool {
+  if s.len == 0 {
+    false
+  } else {
+    bs = s::bytes;
+    loop i {
+      initial .ok = true;
+      while i < bs.len && ok;
+      b = bs[i] else #outOfBounds -> 0;
+      is_alnum = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95;
+      ok' = is_alnum;
+    }.ok
+  }
+}
+
+/// Formats synthetic 2-argument helper `__rfn` invoking custom reducer `fn_src`
+/// at leaf type `ty_src`.
+///
+/// Mirrors `crates/zed-check/src/elab/closure_helpers.rs::format_custom_reducer_helper`.
+format_custom_reducer_helper(fn_src: Utf8String, ty_src: Utf8String) -> Utf8String {
+  if is_ascii_ident(fn_src) {
+    "__rfn(__ra: " ++ ty_src ++ ", __rb: " ++ ty_src ++ ") -> " ++ ty_src ++ " = " ++ fn_src ++ "(__ra, __rb);\n"
+  } else {
+    "__rfn(__ra: " ++ ty_src ++ ", __rb: " ++ ty_src ++ ") -> " ++ ty_src ++ " = (" ++ fn_src ++ ")(__ra, __rb);\n"
+  }
+}
+
+/// Wraps a `zed-kernel` reindex body in nested `Term::Fold` nodes using a
+/// custom binary reducer function `red_fn_sym`.
+///
+/// Mirrors `crates/zed-check/src/elab/closure_helpers.rs::wrap_kernel_custom_folds`.
+wrap_kernel_custom_folds(
+  ka: TermArena,
+  body: TermId,
+  red_fn_sym: SymId,
+  out_count: int,
+  in_count: int,
+  span: Span,
+) -> (TermArena, TermId) {
+  start_depth = if out_count < in_count then in_count else 1;
+  stop_depth = if out_count < in_count then out_count + 1 else 1;
+  res = loop {
+    initial .arena = ka;
+    initial .cur = body;
+    initial depth = start_depth;
+    while depth >= stop_depth;
+    (a1, fn_term) = term_alloc_spanned(arena, #var(sym: red_fn_sym), span);
+    fold_op = FoldOp::Func(func: fn_term, consumes_atoms: false);
+    (a2, folded) = term_alloc_spanned(a1, #fold(source: cur, op: fold_op, depth: depth), span);
+    arena' = a2;
+    cur' = folded;
+    depth' = depth - 1;
+  };
+  (res.arena, res.cur)
+}
+
+/// Returns the audited `ElabError::UnsupportedExpr` site table for the exclusive
+/// elaboration closure scope.
+audit_elab_unsupported_sites() -> [ElabAuditSite] {
+  [
+    ElabAuditSite(file: "lower_as_into.rs", kind: "as/into custom reducer", classification: AuditSiteClass::ClosedSurfaceGap),
+    ElabAuditSite(file: "lower_as_into.rs", kind: "missing helper decls", classification: AuditSiteClass::DefensiveGuard),
+    ElabAuditSite(file: "lower_as_into_kernel.rs", kind: "missing helper sym", classification: AuditSiteClass::DefensiveGuard),
+    ElabAuditSite(file: "lower_local_decl.rs", kind: "missing indexed def", classification: AuditSiteClass::DefensiveGuard),
+    ElabAuditSite(file: "lower_expr_coll.rs", kind: "invalid Map ctor", classification: AuditSiteClass::DefensiveGuard),
+    ElabAuditSite(file: "lower_expr_coll.rs", kind: "unsupported coll op", classification: AuditSiteClass::DefensiveGuard),
+    ElabAuditSite(file: "lower_expr_with.rs", kind: "non-R1 with facet", classification: AuditSiteClass::DefensiveGuard),
+    ElabAuditSite(file: "lower_ports.rs", kind: "missing port sym (ZIR)", classification: AuditSiteClass::DefensiveGuard),
+    ElabAuditSite(file: "lower_ports.rs", kind: "missing port sym (kernel)", classification: AuditSiteClass::DefensiveGuard),
+    ElabAuditSite(file: "lower_ports.rs", kind: "unsupported prelude fn", classification: AuditSiteClass::DefensiveGuard),
+    ElabAuditSite(file: "lower_remap.rs", kind: "unsupported remap form", classification: AuditSiteClass::DefensiveGuard),
+    ElabAuditSite(file: "lower_reduce.rs", kind: "missing closure reducer", classification: AuditSiteClass::DefensiveGuard),
+    ElabAuditSite(file: "lower_stream.rs", kind: "invalid stream call", classification: AuditSiteClass::DefensiveGuard),
+  ]
+}
+
+/// Counts audited sites matching `AuditSiteClass::ClosedSurfaceGap` using `.where`.
+count_closed_surface_gaps(sites: [ElabAuditSite]) -> int {
+  closed = sites.where(((s: ElabAuditSite) -> match s.classification {
+    AuditSiteClass::ClosedSurfaceGap -> true,
+    AuditSiteClass::DefensiveGuard -> false,
+  }));
+  closed.len
+}

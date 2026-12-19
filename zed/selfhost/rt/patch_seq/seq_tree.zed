@@ -1,0 +1,430 @@
+//! Mirrors: crates/zed-rt/src/seq.rs (plus WB(3, 2) arena and join primitives)
+//!
+//! Persistent order-aware sequence (`SeqHandle`) backed by an iterative
+//! weight-balanced `WB(3, 2)` arena with associative monoid summaries
+//! (`count`, `sum`, `min`, `max`), budget tracking, and Perceus `rc == 1` reuse.
+
+import rt.patch_seq.seq_order.{
+  SeqErr,
+  OrderTag,
+  SeqError,
+  SeqOrd,
+  order_is_ordered,
+  order_satisfies_pair,
+  seq_cmp_int,
+};
+
+/// `WB(3, 2)` weight-balance ratio `Delta = 3`.
+seq_wb_delta() -> int = 3;
+
+/// `WB(3, 2)` single-rotation threshold `Gamma = 2`.
+seq_wb_gamma() -> int = 2;
+
+/// Sentinel handle for an empty subtree (`None`).
+seq_none() -> int = -1;
+
+/// Returns `true` iff subtree sizes [ls] and [rs] satisfy `WB(3, 2)`.
+seq_is_wb_balanced(ls: int, rs: int) -> bool {
+  lw = ls + 1;
+  rw = rs + 1;
+  lw <= rw * seq_wb_delta() && rw <= lw * seq_wb_delta()
+}
+
+/// Associative monoid summary cached on every `WB(3, 2)` node.
+struct SeqSummary { count: int, sum: int, min_val: int, max_val: int }
+
+/// Identity summary for an empty sequence.
+seq_summary_identity() -> SeqSummary = SeqSummary(count: 0, sum: 0, min_val: 0, max_val: 0);
+
+/// Singleton summary for element [val].
+seq_summary_from_val(val: int) -> SeqSummary = SeqSummary(
+  count: 1,
+  sum: val,
+  min_val: val,
+  max_val: val,
+);
+
+/// Associative combination of two summaries.
+seq_summary_combine(a: SeqSummary, b: SeqSummary) -> SeqSummary = if a.count == 0 {
+  b
+} else if b.count == 0 {
+  a
+} else {
+  SeqSummary(
+    count: a.count + b.count,
+    sum: a.sum + b.sum,
+    min_val: if a.min_val < b.min_val then a.min_val else b.min_val,
+    max_val: if a.max_val > b.max_val then a.max_val else b.max_val,
+  )
+};
+
+/// Single `WB(3, 2)` tree node stored in [SeqArena].
+struct SeqNode {
+  val: int,
+  left: int,
+  right: int,
+  size: int,
+  rc: int,
+  summary: SeqSummary,
+}
+
+/// Empty inactive placeholder node.
+local seq_node_dead() -> SeqNode = SeqNode(
+  val: 0,
+  left: seq_none(),
+  right: seq_none(),
+  size: 0,
+  rc: 0,
+  summary: seq_summary_identity(),
+);
+
+/// Linear arena managing persistent `WB(3, 2)` sequence nodes with RC & budget tracking.
+struct SeqArena {
+  nodes: [SeqNode],
+  free_list: [int],
+  live: int,
+  reuses: int,
+  budget_limit: int,
+  budget_used: int,
+}
+
+/// Persistent order-aware sequence handle (`root` index + proven `OrderTag`).
+struct SeqHandle { root: int, order: OrderTag }
+
+/// Creates an unbounded [SeqArena] (`budget_limit = -1` means unlimited).
+seq_arena_new() -> SeqArena = SeqArena(
+  nodes: [],
+  free_list: [],
+  live: 0,
+  reuses: 0,
+  budget_limit: -1,
+  budget_used: 0,
+);
+
+/// Creates a [SeqArena] capped at [max_nodes] simultaneously live nodes.
+seq_arena_with_budget(max_nodes: int) -> SeqArena = SeqArena(
+  nodes: [],
+  free_list: [],
+  live: 0,
+  reuses: 0,
+  budget_limit: max_nodes,
+  budget_used: 0,
+);
+
+/// Reads node [ptr] from [arena] (returns dead node if out of range).
+seq_node_ref(arena: SeqArena, ptr: int) -> SeqNode = if ptr < 0 || ptr >= arena.nodes.len {
+  seq_node_dead()
+} else {
+  arena.nodes[ptr] else #outOfBounds -> seq_node_dead()
+};
+
+/// Writes [node] into slot [ptr] of [arena] linearly (`RC=1` in-place).
+seq_node_set(arena: SeqArena, ptr: int, node: SeqNode) -> SeqArena = match arena {
+  SeqArena(nodes:, free_list:, live:, reuses:, budget_limit:, budget_used:) -> {
+    next_nodes = if ptr >= 0 && ptr < nodes.len {
+      nodes.set(ptr, node) else #outOfBounds -> nodes
+    } else {
+      nodes
+    };
+    SeqArena(nodes: next_nodes, free_list:, live:, reuses:, budget_limit:, budget_used:)
+  },
+};
+
+/// Returns the subtree cardinality of [ptr] (`0` when empty).
+seq_node_size(arena: SeqArena, ptr: int) -> int = if ptr < 0 then 0 else seq_node_ref(arena, ptr).size;
+
+/// Returns the cached summary of [ptr] (`identity` when empty).
+seq_node_summary(arena: SeqArena, ptr: int) -> SeqSummary = if ptr < 0 {
+  seq_summary_identity()
+} else {
+  seq_node_ref(arena, ptr).summary
+};
+
+/// Computes combined summary for `(left, val, right)`.
+seq_combine_node_summary(arena: SeqArena, left: int, val: int, right: int) -> SeqSummary {
+  mid = seq_summary_from_val(val);
+  with_l = seq_summary_combine(seq_node_summary(arena, left), mid);
+  seq_summary_combine(with_l, seq_node_summary(arena, right))
+}
+
+/// Allocates a new `WB(3, 2)` node with `rc = 1`, taking ownership of [left] and [right].
+seq_alloc_node(arena: SeqArena, val: int, left: int, right: int) -> (SeqArena, int) | SeqError {
+  if arena.budget_limit >= 0 && arena.budget_used >= arena.budget_limit {
+    #seqErr(#budgetExceeded(bytes: 64))
+  } else {
+    sz = 1 + seq_node_size(arena, left) + seq_node_size(arena, right);
+    sum = seq_combine_node_summary(arena, left, val, right);
+    node = SeqNode(val:, left:, right:, size: sz, rc: 1, summary: sum);
+    match arena {
+      SeqArena(nodes:, free_list:, live:, reuses:, budget_limit:, budget_used:) -> if free_list.len > 0 {
+        last_idx = free_list.len - 1;
+        slot = free_list[last_idx] else #outOfBounds -> 0;
+        next_free = free_list.slice(0, last_idx);
+        next_nodes = nodes.set(slot, node) else #outOfBounds -> nodes;
+        (
+          SeqArena(
+            nodes: next_nodes,
+            free_list: next_free,
+            live: live + 1,
+            reuses:,
+            budget_limit:,
+            budget_used: budget_used + 1,
+          ),
+          slot,
+        )
+      } else {
+        slot = nodes.len;
+        next_nodes = nodes.push(node);
+        (
+          SeqArena(
+            nodes: next_nodes,
+            free_list:,
+            live: live + 1,
+            reuses:,
+            budget_limit:,
+            budget_used: budget_used + 1,
+          ),
+          slot,
+        )
+      },
+    }
+  }
+}
+
+/// Increments the reference count of [ptr] in `O(1)` (`seq_none()` is a no-op).
+seq_retain_node(arena: SeqArena, ptr: int) -> SeqArena = if ptr < 0 {
+  arena
+} else {
+  n = seq_node_ref(arena, ptr);
+  seq_node_set(arena, ptr, n with { rc = n.rc + 1 })
+};
+
+/// Iteratively releases [ptr] (and any descendants reaching `rc == 0`) with zero native recursion.
+seq_release_node(arena: SeqArena, ptr: int) -> SeqArena = if ptr < 0 {
+  arena
+} else {
+  st = loop {
+    initial .a = arena;
+    initial .work: [int] = [ptr];
+    while work.len > 0;
+    last_i = work.len - 1;
+    cur = work[last_i] else #outOfBounds -> seq_none();
+    w0 = work.slice(0, last_i);
+    if cur < 0 {
+      work' = w0;
+    } else {
+      n = seq_node_ref(a, cur);
+      if n.rc > 1 {
+        a' = seq_node_set(a, cur, n with { rc = n.rc - 1 });
+        work' = w0;
+      } else {
+        w1 = if n.right >= 0 then w0.push(n.right) else w0;
+        w2 = if n.left >= 0 then w1.push(n.left) else w1;
+        a1 = match a {
+          SeqArena(nodes:, free_list:, live:, reuses:, budget_limit:, budget_used:) -> SeqArena(
+            nodes: nodes.set(cur, seq_node_dead()) else #outOfBounds -> nodes,
+            free_list: free_list.push(cur),
+            live: live - 1,
+            reuses:,
+            budget_limit:,
+            budget_used: if budget_used > 0 then budget_used - 1 else 0,
+          ),
+        };
+        a' = a1;
+        work' = w2;
+      }
+    };
+  };
+  st.a
+};
+
+/// Refreshes `size` and `summary` in place on uniquely owned node [ptr] and increments `reuses`.
+seq_refresh_unique(arena: SeqArena, ptr: int, left: int, right: int) -> SeqArena {
+  n = seq_node_ref(arena, ptr);
+  sz = 1 + seq_node_size(arena, left) + seq_node_size(arena, right);
+  sum = seq_combine_node_summary(arena, left, n.val, right);
+  a1 = seq_node_set(arena, ptr, n with { left = left, right = right, size = sz, summary = sum });
+  match a1 {
+    SeqArena(nodes:, free_list:, live:, reuses:, budget_limit:, budget_used:) -> SeqArena(
+      nodes:,
+      free_list:,
+      live:,
+      reuses: reuses + 1,
+      budget_limit:,
+      budget_used:,
+    ),
+  }
+}
+
+/// Unpacks an owned node [ptr] into `(arena, val, left, right)`, freeing [ptr] if unique or retaining children if shared.
+seq_unpack_owned(arena: SeqArena, ptr: int) -> (SeqArena, int, int, int) {
+  n = seq_node_ref(arena, ptr);
+  if n.rc == 1 {
+    a1 = match arena {
+      SeqArena(nodes:, free_list:, live:, reuses:, budget_limit:, budget_used:) -> SeqArena(
+        nodes: nodes.set(ptr, seq_node_dead()) else #outOfBounds -> nodes,
+        free_list: free_list.push(ptr),
+        live: live - 1,
+        reuses: reuses + 1,
+        budget_limit:,
+        budget_used: if budget_used > 0 then budget_used - 1 else 0,
+      ),
+    };
+    (a1, n.val, n.left, n.right)
+  } else {
+    a1 = seq_retain_node(seq_retain_node(arena, n.left), n.right);
+    a2 = seq_node_set(a1, ptr, n with { rc = n.rc - 1 });
+    (a2, n.val, n.left, n.right)
+  }
+}
+
+/// Rebalances `(left, val, right)` when `left` and `right` may differ by one `WB(3, 2)` step.
+local seq_balance_step(arena: SeqArena, left: int, val: int, right: int) -> (SeqArena, int) | SeqError {
+  ls = seq_node_size(arena, left);
+  rs = seq_node_size(arena, right);
+  if seq_is_wb_balanced(ls, rs) {
+    seq_alloc_node(arena, val, left, right)
+  } else if ls + 1 > (rs + 1) * seq_wb_delta() {
+    (a1, lv, ll, lr) = seq_unpack_owned(arena, left);
+    if seq_node_size(a1, lr) + 1 < (seq_node_size(a1, ll) + 1) * seq_wb_gamma() {
+      match seq_alloc_node(a1, val, lr, right) {
+        #seqErr(e) -> #seqErr(e),
+        (a2, nr) -> seq_alloc_node(a2, lv, ll, nr),
+      }
+    } else {
+      (a2, lrv, lrl, lrr) = seq_unpack_owned(a1, lr);
+      match seq_alloc_node(a2, lv, ll, lrl) {
+        #seqErr(e) -> #seqErr(e),
+        (a3, nl) -> match seq_alloc_node(a3, val, lrr, right) {
+          #seqErr(e) -> #seqErr(e),
+          (a4, nr) -> seq_alloc_node(a4, lrv, nl, nr),
+        },
+      }
+    }
+  } else {
+    (a1, rv, rl, rr) = seq_unpack_owned(arena, right);
+    if seq_node_size(a1, rl) + 1 < (seq_node_size(a1, rr) + 1) * seq_wb_gamma() {
+      match seq_alloc_node(a1, val, left, rl) {
+        #seqErr(e) -> #seqErr(e),
+        (a2, nl) -> seq_alloc_node(a2, rv, nl, rr),
+      }
+    } else {
+      (a2, rlv, rll, rlr) = seq_unpack_owned(a1, rl);
+      match seq_alloc_node(a2, val, left, rll) {
+        #seqErr(e) -> #seqErr(e),
+        (a3, nl) -> match seq_alloc_node(a3, rv, rlr, rr) {
+          #seqErr(e) -> #seqErr(e),
+          (a4, nr) -> seq_alloc_node(a4, rlv, nl, nr),
+        },
+      }
+    }
+  }
+}
+
+/// Spine frame for iterative `WB(3, 2)` join.
+struct JoinFrame { val: int, sib: int, from_left: bool }
+
+/// Joins owned `(left, val, right)` iteratively in `O(|log(n/m)| + 1)` time preserving `WB(3, 2)`.
+seq_join_owned(arena: SeqArena, left: int, val: int, right: int) -> (SeqArena, int) | SeqError {
+  ls = seq_node_size(arena, left);
+  rs = seq_node_size(arena, right);
+  if seq_is_wb_balanced(ls, rs) {
+    seq_alloc_node(arena, val, left, right)
+  } else if ls + 1 > (rs + 1) * seq_wb_delta() {
+    down = loop {
+      initial .a = arena;
+      initial .cur = left;
+      initial .frames: [JoinFrame] = [];
+      while cur >= 0 && seq_node_size(a, cur) + 1 > (rs + 1) * seq_wb_delta();
+      (a1, v, l, r) = seq_unpack_owned(a, cur);
+      a' = a1;
+      cur' = r;
+      frames' = frames.push(JoinFrame(val: v, sib: l, from_left: true));
+    };
+    match seq_balance_step(down.a, down.cur, val, right) {
+      #seqErr(e) -> #seqErr(e),
+      (a0, acc0) -> seq_unwind_join(a0, acc0, down.frames),
+    }
+  } else {
+    down = loop {
+      initial .a = arena;
+      initial .cur = right;
+      initial .frames: [JoinFrame] = [];
+      while cur >= 0 && seq_node_size(a, cur) + 1 > (ls + 1) * seq_wb_delta();
+      (a1, v, l, r) = seq_unpack_owned(a, cur);
+      a' = a1;
+      cur' = l;
+      frames' = frames.push(JoinFrame(val: v, sib: r, from_left: false));
+    };
+    match seq_balance_step(down.a, left, val, down.cur) {
+      #seqErr(e) -> #seqErr(e),
+      (a0, acc0) -> seq_unwind_join(a0, acc0, down.frames),
+    }
+  }
+}
+
+/// Unwinds spine frames produced by `seq_join_owned`.
+local seq_unwind_join(arena: SeqArena, acc_init: int, frames: [JoinFrame]) -> (SeqArena, int) | SeqError {
+  st = loop {
+    initial .a = arena;
+    initial .acc = acc_init;
+    initial idx = frames.len;
+    initial .failed = false;
+    initial .err: SeqErr = #budgetExceeded(bytes: 0);
+    while idx > 0 && !failed;
+    next_idx = idx - 1;
+    f = frames[next_idx] else #outOfBounds -> JoinFrame(val: 0, sib: seq_none(), from_left: true);
+    step = if f.from_left {
+      seq_balance_step(a, f.sib, f.val, acc)
+    } else {
+      seq_balance_step(a, acc, f.val, f.sib)
+    };
+    match step {
+      #seqErr(e) -> {
+        idx' = next_idx;
+        failed' = true;
+        err' = e;
+      },
+      (a1, n1) -> {
+        a' = a1;
+        acc' = n1;
+        idx' = next_idx;
+        failed' = false;
+        
+      },
+    };
+  };
+  if st.failed then #seqErr(st.err) else (st.a, st.acc)
+}
+
+/// Extracts and removes the rightmost element of non-empty owned tree [root].
+local seq_pop_last_owned(arena: SeqArena, root: int) -> (SeqArena, int, int) | SeqError {
+  down = loop {
+    initial .a = arena;
+    initial .cur = root;
+    initial .frames: [JoinFrame] = [];
+    while cur >= 0 && seq_node_ref(a, cur).right >= 0;
+    (a1, v, l, r) = seq_unpack_owned(a, cur);
+    a' = a1;
+    cur' = r;
+    frames' = frames.push(JoinFrame(val: v, sib: l, from_left: true));
+  };
+  (a1, last_val, rem_left, _r) = seq_unpack_owned(down.a, down.cur);
+  match seq_unwind_join(a1, rem_left, down.frames) {
+    #seqErr(e) -> #seqErr(e),
+    (a2, new_root) -> (a2, new_root, last_val),
+  }
+}
+
+/// Joins two owned `WB(3, 2)` trees in `O(|log(n/m)| + 1)` time.
+seq_join2_owned(arena: SeqArena, left: int, right: int) -> (SeqArena, int) | SeqError = if left < 0 {
+  (arena, right)
+} else if right < 0 {
+  (arena, left)
+} else {
+  match seq_pop_last_owned(arena, left) {
+    #seqErr(e) -> #seqErr(e),
+    (a1, left_rest, pivot) -> seq_join_owned(a1, left_rest, pivot, right),
+  }
+};
+

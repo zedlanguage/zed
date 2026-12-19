@@ -1,0 +1,226 @@
+//! Strict `O(n log n)` `1x -> 8x` scaling benchmark evaluation library (`PortCaps = []`).
+//!
+//! Ports `crates/zed-benchkit/src/lib.rs`: enforces Zed's core scaling invariant (`< 10.5x` hard ceiling,
+//! `<= 9.0x` preferred goal, `<= 1.5x` for `O(1)`, `<= 2.0x` for `O(log n)`), 3-point `(n, 8n, 64n)`
+//! acceleration detection, `nlogn_ratio_limit`, and throughput derivation.
+
+import error.{
+  BenchErr,
+  err_bytes_limit_exceeded,
+  err_sublinear_limit_exceeded,
+  err_superlinear_acceleration,
+  err_superlinear_bytes_acceleration,
+  err_unexpected_allocation,
+  err_unexpected_zero_bytes,
+  err_work_below_minimum,
+  err_work_limit_exceeded,
+  err_zero_measurement,
+};
+import measure.{
+  BytesExpectation,
+  ComplexityClass,
+  FACTOR,
+  HARD_LIMIT_RATIO,
+  PREFERRED_RATIO,
+  WorkExpectation,
+  WorkMetric,
+  check_complexity_class,
+  int_to_f64,
+  is_finite_f64,
+  sanitize_tolerance,
+  validate_three_point_sizes,
+};
+import throughput.{ThroughputReport, ThroughputUnit, throughput_from_counts};
+
+/// Outcome of a single `n` vs `8n` scaling measurement.
+struct ScalingReport {
+  name: Utf8String,
+  small_n: int,
+  large_n: int,
+  metric: WorkMetric,
+  work_small: int,
+  work_large: int,
+  work_ratio: f64,
+  bytes_small: int,
+  bytes_large: int,
+  has_bytes_ratio: bool,
+  bytes_ratio: f64,
+  above_preferred: bool,
+}
+
+/// Outcome of an opt-in 3-point `(n, 8n, 64n)` acceleration check.
+struct ThreePointReport {
+  name: Utf8String,
+  first: ScalingReport,
+  second: ScalingReport,
+  acceleration: f64,
+  max_acceleration: f64,
+}
+
+/// Computes `log2(x)` for positive finite `x >= 1.0` to full IEEE-754 `f64` precision via binary range
+/// reduction into `[1.0, 2.0)` and the `2 * atanh((m - 1) / (m + 1))` series.
+log2_f64(x: f64) -> f64 {
+  if !(x > 0.0) || !is_finite_f64(x) { 0.0 } else {
+    red = loop _k {
+      initial .m = x;
+      initial .exp = 0;
+      while m >= 2.0;
+      m' = m * 0.5;
+      exp' = exp + 1;
+    };
+    y = (red.m - 1.0) / (red.m + 1.0);
+    y2 = y * y;
+    series = loop i {
+      initial .term = y;
+      initial .acc = 0.0;
+      while i < 14;
+      denom = int_to_f64(2 * i + 1);
+      acc' = acc + term / denom;
+      term' = term * y2;
+    }.acc;
+    ln_m = 2.0 * series;
+    int_to_f64(red.exp) + ln_m / 0.6931471805599453
+  }
+}
+
+/// Computes the `n`-aware theoretical `8x` ratio ceiling for an exact `O(n log n)` algorithm:
+/// `8 * (1 + 3 / log2(max(n, 2))) * (1 + sanitize_tolerance(tolerance))`.
+nlogn_ratio_limit(n: int, tolerance: f64) -> f64 {
+  clamped = if n < 2 then 2 else n;
+  log2_n = log2_f64(int_to_f64(clamped));
+  exact_ratio = int_to_f64(FACTOR) * (1.0 + 3.0 / log2_n);
+  exact_ratio * (1.0 + sanitize_tolerance(tolerance))
+}
+
+/// Verifies that [report] satisfies [expected] (`#mustAllocate` or `#expectZero`).
+assert_bytes_ratio(report: ScalingReport, expected: BytesExpectation) -> #ok | BenchErr = match expected {
+  #mustAllocate -> if report.bytes_small > 0 && report.bytes_large > 0 && report.has_bytes_ratio {
+    #ok
+  } else { err_unexpected_zero_bytes(report.name) },
+  #expectZero -> if report.bytes_small == 0 && report.bytes_large == 0 { #ok } else {
+    err_unexpected_allocation(report.name, report.bytes_small, report.bytes_large)
+  },
+};
+
+/// Verifies that [report] satisfies [expected] (`Linear` minimum or `Sublinear` maximum).
+assert_work_expectation(report: ScalingReport, expected: WorkExpectation) -> #ok | BenchErr {
+  r = report.work_ratio;
+  t = expected.threshold;
+  ok = is_finite_f64(r) && r > 0.0 && is_finite_f64(t) && t > 0.0;
+  if expected.is_linear { if ok && r >= t then #ok else err_work_below_minimum(report.name, r, t) } else if ok
+    && r <= t { #ok } else { err_sublinear_limit_exceeded(report.name, r, t) }
+}
+
+/// Verifies that [report] satisfies the hard ratio gate of [cls].
+assert_complexity_class(report: ScalingReport, cls: ComplexityClass) -> #ok
+  | BenchErr = check_complexity_class(report.name, cls, report.work_small, report.work_large);
+
+/// Evaluates raw `(work, bytes)` pairs at `n` and `8n` against the `< 10.5x` hard cap and `<= 9.0x` goal.
+evaluate_measurements(
+  name: Utf8String,
+  small_n: int,
+  large_n: int,
+  metric: WorkMetric,
+  work_small: int,
+  bytes_small: int,
+  work_large: int,
+  bytes_large: int,
+) -> ScalingReport | BenchErr {
+  if work_small <= 0 || work_large <= 0 { err_zero_measurement(name, work_small, work_large) } else {
+    work_ratio = int_to_f64(work_large) / int_to_f64(work_small);
+    if work_ratio >= HARD_LIMIT_RATIO {
+      err_work_limit_exceeded(name, work_small, work_large, work_ratio, HARD_LIMIT_RATIO)
+    } else if bytes_small == 0 && bytes_large > 0 {
+      err_bytes_limit_exceeded(name, bytes_small, bytes_large, 1.0 / 0.0, HARD_LIMIT_RATIO)
+    } else {
+      has_br = bytes_small > 0;
+      br = if has_br then int_to_f64(bytes_large) / int_to_f64(bytes_small) else 0.0;
+      if has_br && br >= HARD_LIMIT_RATIO {
+        err_bytes_limit_exceeded(name, bytes_small, bytes_large, br, HARD_LIMIT_RATIO)
+      } else {
+        above = work_ratio > PREFERRED_RATIO || has_br && br > PREFERRED_RATIO;
+        ScalingReport(
+          name:,
+          small_n:,
+          large_n:,
+          metric:,
+          work_small:,
+          work_large:,
+          work_ratio:,
+          bytes_small:,
+          bytes_large:,
+          has_bytes_ratio: has_br,
+          bytes_ratio: br,
+          above_preferred: above,
+        )
+      }
+    }
+  }
+}
+
+/// Evaluates three `(work, bytes)` points at `(n, 8n, 64n)` for superlinear work or byte acceleration.
+evaluate_three_point(
+  name: Utf8String,
+  n: int,
+  metric: WorkMetric,
+  w1: int,
+  b1: int,
+  w2: int,
+  b2: int,
+  w3: int,
+  b3: int,
+  tolerance: f64,
+) -> ThreePointReport | BenchErr {
+  match validate_three_point_sizes(name, n) {
+    #benchErr(error) -> #benchErr(error:),
+    (n2, n3) -> match evaluate_measurements(name, n, n2, metric, w1, b1, w2, b2) {
+      #benchErr(error) -> #benchErr(error:),
+      first -> match evaluate_measurements(name, n2, n3, metric, w2, b2, w3, b3) {
+        #benchErr(error) -> #benchErr(error:),
+        second -> {
+          factor_f = int_to_f64(FACTOR);
+          baseline = if first.work_ratio > factor_f then first.work_ratio else factor_f;
+          accel = second.work_ratio / baseline;
+          max_accel = 1.0 + sanitize_tolerance(tolerance);
+          if accel > max_accel {
+            err_superlinear_acceleration(name, first.work_ratio, second.work_ratio, accel, max_accel)
+          } else if first.has_bytes_ratio && second.has_bytes_ratio {
+            b_base = if first.bytes_ratio > factor_f then first.bytes_ratio else factor_f;
+            b_accel = second.bytes_ratio / b_base;
+            if b_accel > max_accel {
+              err_superlinear_bytes_acceleration(
+                name,
+                first.bytes_ratio,
+                second.bytes_ratio,
+                b_accel,
+                max_accel,
+              )
+            } else {
+              ThreePointReport(name:, first:, second:, acceleration: accel, max_acceleration: max_accel)
+            }
+          } else {
+            ThreePointReport(name:, first:, second:, acceleration: accel, max_acceleration: max_accel)
+          }
+        },
+      },
+    },
+  }
+}
+
+/// Derives a zero-allocation [ThroughputReport] from [report] and positive logical unit counts.
+report_throughput(
+  report: ScalingReport,
+  unit: ThroughputUnit,
+  count_small: int,
+  count_large: int,
+) -> ThroughputReport | BenchErr = throughput_from_counts(
+  report.name,
+  report.metric,
+  report.work_small,
+  report.work_large,
+  report.bytes_small,
+  report.bytes_large,
+  unit,
+  count_small,
+  count_large,
+);

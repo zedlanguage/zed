@@ -1,0 +1,441 @@
+//! Mirrors: crates/zed-rt/src/patch_seq_apply.rs
+//!
+//! Structural `origin_seq_patch` (origin-addressed bulk update/delete) and
+//! `origin_seq_splice` (rank-addressed gap insertions with `OrderKey` minting,
+//! entry updates/deletions, `PMap` origin index maintenance, and shift-table emission).
+
+import rt.patch_seq.order_key.{
+  OrderKey,
+  cmp_order_key,
+  initial_order_key,
+  mint_order_keys_between,
+};
+import rt.patch_seq.patch_core.{
+  FoldSlot,
+  KeyedEdit,
+  PatchAtoms,
+  PatchErr,
+  PatchError,
+  SplicePosSummary,
+  SpliceShiftEntry,
+  compute_splice_shifts,
+  fold_ranked_edits,
+};
+import rt.patch_seq.patch_map.{KeyedEditGroup};
+import rt.patch_seq.patch_map_tree.{pmap_get};
+import rt.patch_seq.patch_origin_plan.{
+  OriginSpliceOp,
+  OriginSplicePosPlan,
+  PlannedGapInsert,
+  plan_origin_patch,
+  plan_origin_splice,
+};
+import rt.patch_seq.patch_origin_seq.{oseq_index_put, oseq_index_remove};
+import rt.patch_seq.patch_origin_tree.{
+  OSeqFrame,
+  OriginEntry,
+  OriginSeq,
+  origin_seq_len,
+  oseq_join2_owned,
+  oseq_join_owned,
+  oseq_node_ref,
+  oseq_node_size,
+  oseq_none,
+  oseq_release,
+  oseq_unpack_owned,
+};
+
+local dummy_oseq_frame(from_left: bool) -> OSeqFrame = OSeqFrame(
+  entry: OriginEntry(origin: 0, order_key: initial_order_key(0), val: 0),
+  sib: oseq_none(),
+  from_left:,
+);
+
+/// Unwinds left and right split frames for `OriginSeq` splits.
+local oseq_unwind_split(
+  seq: OriginSeq,
+  rem_l: int,
+  rem_r: int,
+  l_frames: [OSeqFrame],
+  r_frames: [OSeqFrame],
+) -> (OriginSeq, int, int) {
+  l_res = loop {
+    initial .s = seq;
+    initial .acc = rem_l;
+    initial idx = l_frames.len;
+    while idx > 0;
+    ni = idx - 1;
+    f = l_frames[ni] else #outOfBounds -> dummy_oseq_frame(true);
+    (s1, acc1) = oseq_join_owned(s, f.sib, f.entry, acc);
+    s' = s1;
+    acc' = acc1;
+    idx' = ni;
+  };
+  r_res = loop {
+    initial .s = l_res.s;
+    initial .acc = rem_r;
+    initial idx = r_frames.len;
+    while idx > 0;
+    ni = idx - 1;
+    f = r_frames[ni] else #outOfBounds -> dummy_oseq_frame(false);
+    (s1, acc1) = oseq_join_owned(s, acc, f.entry, f.sib);
+    s' = s1;
+    acc' = acc1;
+    idx' = ni;
+  };
+  (r_res.s, l_res.acc, r_res.acc)
+}
+
+/// Splits owned `OriginSeq` subtree [root] at 0-based [rank] in `O(log n)`.
+local oseq_split_at_rank_owned(
+  seq: OriginSeq,
+  root: int,
+  rank: int,
+) -> (OriginSeq, int, int) = if root < 0 || rank <= 0 {
+  (seq, oseq_none(), root)
+} else if rank >= oseq_node_size(seq, root) {
+  (seq, root, oseq_none())
+} else {
+  down = loop {
+    initial .s = seq;
+    initial .cur = root;
+    initial rem = rank;
+    initial .l_frames: [OSeqFrame] = [];
+    initial .r_frames: [OSeqFrame] = [];
+    initial .rem_l = oseq_none();
+    initial .rem_r = oseq_none();
+    initial .done = false;
+    while cur >= 0 && !done;
+    (s1, ce, l, r) = oseq_unpack_owned(s, cur);
+    ls = oseq_node_size(s1, l);
+    s' = s1;
+    if rem < ls {
+      r_frames' = r_frames.push(OSeqFrame(entry: ce, sib: r, from_left: false));
+      cur' = l;
+    } else if rem == ls {
+      r_frames' = r_frames.push(OSeqFrame(entry: ce, sib: r, from_left: false));
+      rem_l' = l;
+      rem_r' = oseq_none();
+      done' = true;
+    } else {
+      l_frames' = l_frames.push(OSeqFrame(entry: ce, sib: l, from_left: true));
+      cur' = r;
+      rem' = rem - (ls + 1);
+    };
+  };
+  oseq_unwind_split(down.s, down.rem_l, down.rem_r, down.l_frames, down.r_frames)
+};
+
+/// Splits owned `OriginSeq` subtree [root] by `OrderKey` [pivot] in `O(log n)`.
+local oseq_split_by_key_owned(
+  seq: OriginSeq,
+  root: int,
+  pivot: OrderKey,
+) -> (OriginSeq, int, OriginEntry | #none, int) {
+  down = loop {
+    initial .s = seq;
+    initial .cur = root;
+    initial .l_frames: [OSeqFrame] = [];
+    initial .r_frames: [OSeqFrame] = [];
+    initial .found: OriginEntry | #none = #none;
+    initial .rem_l = oseq_none();
+    initial .rem_r = oseq_none();
+    initial .hit = false;
+    while cur >= 0 && !hit;
+    (s1, ce, l, r) = oseq_unpack_owned(s, cur);
+    ord = cmp_order_key(pivot, ce.order_key);
+    s' = s1;
+    if ord == #klt {
+      r_frames' = r_frames.push(OSeqFrame(entry: ce, sib: r, from_left: false));
+      cur' = l;
+    } else if ord == #kgt {
+      l_frames' = l_frames.push(OSeqFrame(entry: ce, sib: l, from_left: true));
+      cur' = r;
+    } else {
+      found' = ce;
+      rem_l' = l;
+      rem_r' = r;
+      hit' = true;
+    };
+  };
+  (s_fin, l_acc, r_acc) = oseq_unwind_split(down.s, down.rem_l, down.rem_r, down.l_frames, down.r_frames);
+  (s_fin, l_acc, down.found, r_acc)
+}
+
+/// Returns the rightmost `OrderKey` in subtree [ptr], or `#none` if empty.
+local oseq_rightmost_key(seq: OriginSeq, ptr: int) -> OrderKey | #none = if ptr < 0 {
+  #none
+} else {
+  last = loop {
+    initial .cur = ptr;
+    while oseq_node_ref(seq, cur).right >= 0;
+    cur' = oseq_node_ref(seq, cur).right;
+  }.cur;
+  oseq_node_ref(seq, last).order_key
+};
+
+/// Returns the leftmost `OrderKey` in subtree [ptr], or `#none` if empty.
+local oseq_leftmost_key(seq: OriginSeq, ptr: int) -> OrderKey | #none = if ptr < 0 {
+  #none
+} else {
+  first = loop {
+    initial .cur = ptr;
+    while oseq_node_ref(seq, cur).left >= 0;
+    cur' = oseq_node_ref(seq, cur).left;
+  }.cur;
+  oseq_node_ref(seq, first).order_key
+};
+
+/// Applies a grouped edit batch for a single `origin_id` in `origin_seq_patch`.
+local oseq_patch_one_group(
+  s: OriginSeq,
+  root: int,
+  g: KeyedEditGroup,
+  atoms: PatchAtoms,
+) -> (OriginSeq, int) | PatchError = match pmap_get(s.pmap_arena, s.origin_index, g.key) {
+  #none -> match fold_ranked_edits(#none, g.edits, atoms) {
+    #patchErr(pe) -> #patchErr(pe),
+    #absent -> (s, root),
+    #unchanged -> (s, root),
+    #present(val:) -> match mint_order_keys_between(oseq_rightmost_key(s, root), #none, 1) {
+      #patchErr(pe) -> #patchErr(pe),
+      ks -> {
+        new_k = ks[0] else #outOfBounds -> initial_order_key(0);
+        (s1, root1) = oseq_join_owned(
+          s,
+          root,
+          OriginEntry(origin: g.key, order_key: new_k, val:),
+          oseq_none(),
+        );
+        (oseq_index_put(s1, g.key, new_k), root1)
+      },
+    },
+  },
+  kid -> {
+    okey = s.order_keys[kid] else #outOfBounds -> initial_order_key(0);
+    (s1, l_t, found_e, r_t) = oseq_split_by_key_owned(s, root, okey);
+    cur_v: int | #none = match found_e { #none -> #none, fe -> fe.val };
+    match fold_ranked_edits(cur_v, g.edits, atoms) {
+      #patchErr(pe) -> {
+        _s = oseq_release(oseq_release(s1, l_t), r_t);
+        #patchErr(pe)
+      },
+      #absent -> {
+        (s2, root2) = oseq_join2_owned(s1, l_t, r_t);
+        (oseq_index_remove(s2, g.key), root2)
+      },
+      other -> {
+        out_v = match other {
+          #present(val:) -> val,
+          #unchanged -> match cur_v { #none -> 0, v -> v },
+        };
+        oseq_join_owned(s1, l_t, OriginEntry(origin: g.key, order_key: okey, val: out_v), r_t)
+      },
+    }
+  },
+};
+
+/// Applies origin-addressed `KeyedEdit`s (`key == origin_id`) to [seq] in `O(m log n)` time.
+origin_seq_patch(
+  seq: OriginSeq,
+  edits: [KeyedEdit],
+  atoms: PatchAtoms,
+) -> OriginSeq | PatchError = if edits.len == 0 {
+  seq
+} else {
+  match plan_origin_patch(edits) {
+    #patchErr(e) -> #patchErr(e),
+    groups -> {
+      st = loop {
+        initial .s = seq;
+        initial .root = seq.root;
+        initial idx = 0;
+        initial .failed = false;
+        initial .err: PatchErr = #atom(code: 0);
+        while idx < groups.len && !failed;
+        g = groups[idx] else #outOfBounds -> KeyedEditGroup(key: 0, edits: []);
+        match oseq_patch_one_group(s, root, g, atoms) {
+          #patchErr(pe) -> {
+            failed' = true;
+            err' = pe;
+            idx' = idx + 1;
+          },
+          (s1, root1) -> {
+            s' = s1;
+            root' = root1;
+            idx' = idx + 1;
+          },
+        };
+      };
+      if st.failed {
+        #patchErr(st.err)
+      } else {
+        OriginSeq(
+          nodes: st.s.nodes,
+          free_list: st.s.free_list,
+          root: st.root,
+          live: st.s.live,
+          reuses: st.s.reuses,
+          pmap_arena: st.s.pmap_arena,
+          origin_index: st.s.origin_index,
+          order_keys: st.s.order_keys,
+        )
+      }
+    },
+  }
+};
+
+/// Appends minted gap-inserted entries into `(seq, acc)` in `O(k log n)`.
+local oseq_append_gap_inserts(
+  seq: OriginSeq,
+  acc: int,
+  inserts: [PlannedGapInsert],
+  keys: [OrderKey],
+) -> (OriginSeq, int) {
+  st = loop {
+    initial .s = seq;
+    initial .a = acc;
+    initial i = 0;
+    while i < inserts.len;
+    ins = inserts[i] else #outOfBounds -> PlannedGapInsert(origin: 0, val: 0);
+    k = keys[i] else #outOfBounds -> initial_order_key(0);
+    (s1, a1) = oseq_join_owned(s, a, OriginEntry(origin: ins.origin, order_key: k, val: ins.val), oseq_none());
+    s' = oseq_index_put(s1, ins.origin, k);
+    a' = a1;
+    i' = i + 1;
+  };
+  (st.s, st.a)
+}
+
+/// Executes a single `OriginSplicePosPlan` step for `origin_seq_splice`.
+local oseq_splice_step(
+  s: OriginSeq,
+  acc: int,
+  rem: int,
+  pos_idx: int,
+  p: OriginSplicePosPlan,
+  atoms: PatchAtoms,
+) -> (OriginSeq, int, int, int, SplicePosSummary) | PatchError {
+  (s1, prefix, tail0) = oseq_split_at_rank_owned(s, rem, p.pos - pos_idx);
+  (s2, acc1) = oseq_join2_owned(s1, acc, prefix);
+  gap_res = if p.gap_inserts.len > 0 {
+    lo_k = oseq_rightmost_key(s2, acc1);
+    hi_k = oseq_leftmost_key(s2, tail0);
+    match mint_order_keys_between(lo_k, hi_k, p.gap_inserts.len) {
+      #patchErr(pe) -> #patchErr(pe),
+      keys -> oseq_append_gap_inserts(s2, acc1, p.gap_inserts, keys),
+    }
+  } else {
+    (s2, acc1)
+  };
+  match gap_res {
+    #patchErr(pe) -> {
+      _s = oseq_release(oseq_release(s2, acc1), tail0);
+      #patchErr(pe)
+    },
+    (s3, acc2) -> if p.entry_edits.len == 0 {
+      (
+        s3,
+        acc2,
+        tail0,
+        p.pos,
+        SplicePosSummary(pos: p.pos, gap_inserts: p.gap_inserts.len, entry_deleted: false),
+      )
+    } else {
+      (s4, single_n, tail1) = oseq_split_at_rank_owned(s3, tail0, 1);
+      (s5, entry, _l, _r) = oseq_unpack_owned(s4, single_n);
+      match fold_ranked_edits(entry.val, p.entry_edits, atoms) {
+        #patchErr(pe) -> {
+          _s = oseq_release(oseq_release(s5, acc2), tail1);
+          #patchErr(pe)
+        },
+        #absent -> (
+          oseq_index_remove(s5, entry.origin),
+          acc2,
+          tail1,
+          p.pos + 1,
+          SplicePosSummary(pos: p.pos, gap_inserts: p.gap_inserts.len, entry_deleted: true),
+        ),
+        other -> {
+          out_v = match other { #present(val:) -> val, #unchanged -> entry.val };
+          (s6, acc3) = oseq_join_owned(
+            s5,
+            acc2,
+            OriginEntry(origin: entry.origin, order_key: entry.order_key, val: out_v),
+            oseq_none(),
+          );
+          (
+            s6,
+            acc3,
+            tail1,
+            p.pos + 1,
+            SplicePosSummary(pos: p.pos, gap_inserts: p.gap_inserts.len, entry_deleted: false),
+          )
+        },
+      }
+    },
+  }
+}
+
+/// Applies rank-addressed structural splice operations to [seq] in `O(k + q log(n/q + 1))`.
+origin_seq_splice(
+  seq: OriginSeq,
+  ops: [OriginSpliceOp],
+  atoms: PatchAtoms,
+) -> (OriginSeq, [SpliceShiftEntry]) | PatchError {
+  total = origin_seq_len(seq);
+  if ops.len == 0 {
+    (seq, [])
+  } else {
+    match plan_origin_splice(ops, total) {
+      #patchErr(e) -> #patchErr(e),
+      plans -> {
+        st = loop {
+          initial .s = seq;
+          initial .rem = seq.root;
+          initial .pos_idx = 0;
+          initial .acc = oseq_none();
+          initial .summaries: [SplicePosSummary] = [];
+          initial idx = 0;
+          initial .failed = false;
+          initial .err: PatchErr = #atom(code: 0);
+          while idx < plans.len && !failed;
+          p = plans[idx] else #outOfBounds -> OriginSplicePosPlan(pos: 0, gap_inserts: [], entry_edits: []);
+          match oseq_splice_step(s, acc, rem, pos_idx, p, atoms) {
+            #patchErr(pe) -> {
+              failed' = true;
+              err' = pe;
+              idx' = idx + 1;
+            },
+            (s1, acc1, rem1, next_pos, sm) -> {
+              s' = s1;
+              acc' = acc1;
+              rem' = rem1;
+              pos_idx' = next_pos;
+              summaries' = summaries.push(sm);
+              idx' = idx + 1;
+            },
+          };
+        };
+        if st.failed {
+          #patchErr(st.err)
+        } else {
+          (s_fin, root_fin) = oseq_join2_owned(st.s, st.acc, st.rem);
+          (
+            OriginSeq(
+              nodes: s_fin.nodes,
+              free_list: s_fin.free_list,
+              root: root_fin,
+              live: s_fin.live,
+              reuses: s_fin.reuses,
+              pmap_arena: s_fin.pmap_arena,
+              origin_index: s_fin.origin_index,
+              order_keys: s_fin.order_keys,
+            ),
+            compute_splice_shifts(st.summaries),
+          )
+        }
+      },
+    }
+  }
+}

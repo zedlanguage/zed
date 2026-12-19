@@ -1,0 +1,367 @@
+//! Mirrors: crates/zed-rt/src/ffi_handle/stop_tests.rs
+//!
+//! Comprehensive pure-Zed unit tests for `ffi_handle` mirrors exercising every public function, boundary
+//! condition, pinned-word zero-leak invariant, and failure `#atom`.
+
+import rt.ffi_isolate_handle.handle_consume.{
+  reg_audit_scope_exit,
+  reg_consume_with_finalizer,
+  reg_drop_held_for_holder,
+  reg_hand_back_held,
+  reg_mark_lost,
+};
+import rt.ffi_isolate_handle.handle_error.{
+  failure_atom_builtin_word,
+  failure_atom_eq,
+  failure_atom_name,
+  failure_atom_tag,
+  handle_id_cmp,
+  handle_id_display,
+  handle_id_eq,
+  handle_id_new,
+  handle_kind_tag,
+  handle_state_tag,
+};
+import rt.ffi_isolate_handle.handle_registry.{
+  ffi_handle_registry_new,
+  reg_active_dependents,
+  reg_active_held_children,
+  reg_is_live,
+  reg_kind,
+  reg_live_count,
+  reg_pinned_word_count,
+  reg_register,
+  reg_register_with_pinned_word,
+  reg_state,
+  reg_total_registered,
+};
+import rt.ffi_isolate_handle.handle_stop.{
+  compute_handle_digest,
+  compute_registry_digest,
+  reg_stop_release_all,
+};
+import rt.ffi_isolate_handle.handle_types.{
+  CodeAtomOverride,
+  HandleSpec,
+  finalizer_map_code,
+  finalizer_zero_is_ok_close_failed,
+  handle_kind_validate,
+  StopReleaseEntry,
+  stop_release_report_clear,
+  stop_release_report_new,
+  validate_aligned_addr,
+};
+import rt.ffi_isolate_handle.wire_util.{bytes_eq, digest_to_hex};
+import rt.heap.{heap_live_objects, heap_new};
+import rt.owned.{heap_alloc_bytes_owned};
+import rt.owned_core.{heap_release_owned};
+import rt.port_types.{ResourceConsumeContract};
+
+/// Verifies [HandleId], [FailureAtom], [HandleState], [HandleKind], and [FinalizerReturnMapping].
+@test
+test_handle_types_and_finalizer_mappings() -> bool {
+  h0 = handle_id_new(3, 1);
+  h1 = handle_id_new(3, 2);
+  id_ok = handle_id_display(h0) == "h3@g1"
+    && !handle_id_eq(h0, h1)
+    && handle_id_cmp(h0, h1) == #lt
+    && handle_state_tag(#live) == 1
+    && handle_state_tag(#stopReleased) == 6
+    && handle_kind_tag(#opaquePtr((16, "sqlite3", 8))) == 1
+    && handle_kind_tag(#libraryState(("curl", #none))) == 4;
+  atom_ok = failure_atom_name(#closeFailed) == "closeFailed"
+    && failure_atom_name(#custom("myErr")) == "myErr"
+    && failure_atom_tag(#signal) == 8
+    && failure_atom_tag(#exit) == 9
+    && match failure_atom_builtin_word(#ok) { #none -> false, w -> w.payload == 15 }
+    && match failure_atom_builtin_word(#ioError) { #none -> false, w -> w.payload == 12 }
+    && match failure_atom_builtin_word(#lost) { #none -> true, _ -> false };
+  m0 = finalizer_zero_is_ok_close_failed();
+  m1 = #zeroIsOk((#closeFailed, [CodeAtomOverride(code: 5, atom: #busy)]));
+  m2 = #nonNegativeIsOk((#ioError, [CodeAtomOverride(code: -2, atom: #invalidHandle)]));
+  m3 = #custom(([0, 100], [CodeAtomOverride(code: 5, atom: #busy)], #closeFailed));
+  map_ok = failure_atom_eq(finalizer_map_code(m0, 0), #ok)
+    && failure_atom_eq(finalizer_map_code(m0, 1), #closeFailed)
+    && failure_atom_eq(finalizer_map_code(m1, 5), #busy)
+    && failure_atom_eq(finalizer_map_code(m2, 0), #ok)
+    && failure_atom_eq(finalizer_map_code(m2, -2), #invalidHandle)
+    && failure_atom_eq(finalizer_map_code(m2, -9), #ioError)
+    && failure_atom_eq(finalizer_map_code(m3, 100), #ok)
+    && failure_atom_eq(finalizer_map_code(m3, 5), #busy)
+    && failure_atom_eq(finalizer_map_code(m3, 99), #closeFailed);
+  id_ok && atom_ok && map_ok
+}
+
+/// Verifies fail-closed structural validation (null, alignment, integer fd, empty identifiers).
+@test
+test_handle_validation_errors() -> bool {
+  e_null = match validate_aligned_addr(0, 8) { #ffiHandleErr(#nullHandle) -> true, _ -> false };
+  e_align = match validate_aligned_addr(16, 3) { #ffiHandleErr(#invalidAlignment(3)) -> true, _ -> false };
+  e_mis = match validate_aligned_addr(10, 8) {
+    #ffiHandleErr(#misalignedPointer((10, 8))) -> true,
+    _ -> false,
+  };
+  e_fd = match handle_kind_validate(#integerFd((-1, 0))) {
+    #ffiHandleErr(#invalidIntegerHandle((-1, 0))) -> true,
+    _ -> false,
+  };
+  e_tag = match handle_kind_validate(#opaquePtr((16, "  ", 8))) {
+    #ffiHandleErr(#emptyIdentifier("type_tag")) -> true,
+    _ -> false,
+  };
+  e_lib = match handle_kind_validate(#libraryState(("", #none))) {
+    #ffiHandleErr(#emptyIdentifier("library")) -> true,
+    _ -> false,
+  };
+  e_sub = match handle_kind_validate(#libraryState(("ssl", "   "))) {
+    #ffiHandleErr(#emptyIdentifier("sub_state")) -> true,
+    _ -> false,
+  };
+  r0 = ffi_handle_registry_new();
+  e_rel = match reg_register(
+    r0,
+    HandleSpec(kind: #integerFd((3, 0)), policy: #autoRelease(" "), keeps: [], not_passed_during_stop: false),
+  ) {
+    #ffiHandleErr(#emptyIdentifier("release_fn")) -> true,
+    _ -> false,
+  };
+  e_null && e_align && e_mis && e_fd && e_tag && e_lib && e_sub && e_rel
+}
+
+/// Verifies registration, generation ABA rejection, `mustConsume`, `unlessCode`, and scope audit.
+@test
+test_registry_lifecycle_consume_and_aba() -> bool {
+  r0 = ffi_handle_registry_new();
+  contract = ResourceConsumeContract(
+    type_name: "DbConn",
+    consumers: ["db_close"],
+    else_msg: "close DbConn with db_close",
+    on_abort: #none,
+  );
+  spec = HandleSpec(
+    kind: #opaquePtr((0x1000, "sqlite3", 8)),
+    policy: #mustConsume(contract),
+    keeps: [],
+    not_passed_during_stop: false,
+  );
+  match reg_register(r0, spec) {
+    #ffiHandleErr(_) -> false,
+    (r1, id1) -> {
+      unauth = match reg_consume_with_finalizer(
+        r1,
+        id1,
+        "wrong_fn",
+        #unconditional,
+        finalizer_zero_is_ok_close_failed(),
+        #none,
+        _k -> 0,
+      ) {
+        #ffiHandleErr(#unauthorizedConsumer(_)) -> true,
+        _ -> false,
+      };
+      leak_detected = match reg_audit_scope_exit(r1) {
+        #ffiHandleErr(#leakedHandles(ls)) -> ls.len == 1,
+        _ -> false,
+      };
+      busy_map = #zeroIsOk((#closeFailed, [CodeAtomOverride(code: 5, atom: #busy)]));
+      retained_ok = match reg_consume_with_finalizer(
+        r1,
+        id1,
+        "db_close",
+        #unlessCode(5),
+        busy_map,
+        #none,
+        _k -> 5,
+      ) {
+        #ffiHandleErr(_) -> false,
+        (r2, _, out) -> {
+          still_live = reg_is_live(r2, id1);
+          out_ok = match out { #failedAtom((#busy, 5, true)) -> true, _ -> false };
+          match reg_consume_with_finalizer(r2, id1, "db_close", #unconditional, busy_map, #none, _k -> 0) {
+            #ffiHandleErr(_) -> false,
+            (r3, _, out2) -> {
+              c_ok = match out2 { #consumedOk(0) -> true, _ -> false };
+              audit_clean = match reg_audit_scope_exit(r3) { #ffiHandleErr(_) -> false, ok -> ok };
+              reused = match reg_register(r3, spec) {
+                #ffiHandleErr(_) -> false,
+                (r4, id2) -> id2.slot == id1.slot
+                  && id2.generation == id1.generation + 1
+                  && reg_total_registered(r4) == 2
+                  && match reg_consume_with_finalizer(
+                    r4,
+                    id1,
+                    "db_close",
+                    #unconditional,
+                    busy_map,
+                    #none,
+                    _k -> 0,
+                  ) {
+                    #ffiHandleErr(#staleGeneration(_)) -> true,
+                    _ -> false,
+                  },
+              };
+              still_live && out_ok && c_ok && audit_clean && reused
+            },
+          }
+        },
+      };
+      unauth && leak_detected && retained_ok
+    },
+  }
+}
+
+/// Verifies `held(by:)` buffers, `keeps(...)` cycle rejection, `hand_back_held`, `drop_held_for_holder`, and
+/// Step-2 DAG-postorder `reg_stop_release_all` with pinned `RtHeap` `OwnedWord` zero-leak cleanup.
+@test
+test_held_buffers_cycle_stop_release_and_pinned_heap() -> bool {
+  h0 = heap_new();
+  match heap_alloc_bytes_owned(h0, [1, 2, 3, 4]) {
+    #rtErr(_) -> false,
+    (h1, w_buf) -> {
+      r0 = ffi_handle_registry_new();
+      ring_spec = HandleSpec(
+        kind: #opaquePtr((0x2000, "Ring", 8)),
+        policy: #autoRelease("ring_exit"),
+        keeps: [],
+        not_passed_during_stop: true,
+      );
+      match reg_register(r0, ring_spec) {
+        #ffiHandleErr(_) -> false,
+        (r1, ring_id) -> {
+          buf_spec = HandleSpec(
+            kind: #heldBuffer((0x4000, 4096, 64, ring_id)),
+            policy: #autoRelease("buf_free"),
+            keeps: [],
+            not_passed_during_stop: false,
+          );
+          match reg_register_with_pinned_word(r1, buf_spec, w_buf, h1) {
+            #ffiHandleErr(_) -> false,
+            (r2, h2, buf_id) -> {
+              dep_ok = match reg_active_held_children(r2, ring_id) { #none -> false, c -> c == 1 };
+              pin_ok = reg_pinned_word_count(r2) == 1;
+              blocked_consume = match reg_consume_with_finalizer(
+                r2,
+                ring_id,
+                "ring_exit",
+                #unconditional,
+                finalizer_zero_is_ok_close_failed(),
+                #none,
+                _k -> 0,
+              ) {
+                #ffiHandleErr(#hasActiveDependents(_)) -> true,
+                _ -> false,
+              };
+              missing_heap = match reg_hand_back_held(r2, buf_id, ring_id, #none) {
+                #ffiHandleErr(#missingHeapForPinnedWord(_)) -> true,
+                _ -> false,
+              };
+              // Register a child handle keeping `ring_id`, then test cycle rejection on a HeldBuffer keeping
+              // child.
+              stmt_spec = HandleSpec(
+                kind: #opaquePtr((0x3000, "Stmt", 8)),
+                policy: #autoRelease("stmt_fin"),
+                keeps: [ring_id],
+                not_passed_during_stop: false,
+              );
+              match reg_register(r2, stmt_spec) {
+                #ffiHandleErr(_) -> false,
+                (r3, stmt_id) -> {
+                  cycle_spec = HandleSpec(
+                    kind: #heldBuffer((0x5000, 64, 64, ring_id)),
+                    policy: #autoRelease("cyc_free"),
+                    keeps: [stmt_id],
+                    not_passed_during_stop: false,
+                  );
+                  cyc_rej = match reg_register(r3, cycle_spec) {
+                    #ffiHandleErr(#dependencyCycle(_)) -> true,
+                    _ -> false,
+                  };
+                  // Verify Step-2 stop-release order: stmt -> ring -> buf (HeldBuffer strictly AFTER holder).
+                  match reg_stop_release_all(r3, h2, (_a, _b, _c) -> 0) {
+                    #ffiHandleErr(_) -> false,
+                    (r4, h3_opt, rep) -> {
+                      h3 = match h3_opt { #none -> h2, hx -> hx };
+                      h_clean = match heap_release_owned(h3, w_buf) { #releaseErr(_) -> h3, hx -> hx };
+                      def_e = StopReleaseEntry(
+                        id: ring_id,
+                        action: #autoReleased,
+                        raw_code: 0,
+                        not_passed_during_stop: false,
+                      );
+                      e0 = rep.entries[0] else #outOfBounds -> def_e;
+                      e1 = rep.entries[1] else #outOfBounds -> e0;
+                      e2 = rep.entries[2] else #outOfBounds -> e0;
+                      order_ok = rep.entries.len == 3
+                        && handle_id_eq(e0.id, stmt_id)
+                        && handle_id_eq(e1.id, ring_id)
+                        && handle_id_eq(e2.id, buf_id)
+                        && e2.action == #heldBufferDropped
+                        && rep.pinned_words_released == 1
+                        && reg_live_count(r4) == 0
+                        && reg_pinned_word_count(r4) == 0
+                        && heap_live_objects(h_clean) == 0;
+                      dep_ok && pin_ok && blocked_consume && missing_heap && cyc_rej && order_ok
+                    },
+                  }
+                },
+              }
+            },
+          }
+        },
+      }
+    },
+  }
+}
+
+/// Verifies `drop_held_for_holder`, `mark_lost`, `compute_handle_digest`, and `compute_registry_digest`.
+@test
+test_drop_held_mark_lost_and_digests() -> bool {
+  r0 = ffi_handle_registry_new();
+  ring_spec = HandleSpec(
+    kind: #opaquePtr((0x6000, "Ring", 8)),
+    policy: #autoRelease("ring_exit"),
+    keeps: [],
+    not_passed_during_stop: false,
+  );
+  match reg_register(r0, ring_spec) {
+    #ffiHandleErr(_) -> false,
+    (r1, ring_id) -> {
+      b_spec = HandleSpec(
+        kind: #heldBuffer((0x7000, 128, 64, ring_id)),
+        policy: #autoRelease("buf_free"),
+        keeps: [],
+        not_passed_during_stop: false,
+      );
+      match reg_register(r1, b_spec) {
+        #ffiHandleErr(_) -> false,
+        (r2, b1) -> match reg_register(r2, b_spec) {
+          #ffiHandleErr(_) -> false,
+          (r3, _b2) -> {
+            d_ring = match compute_handle_digest(r3, ring_id) { #ffiHandleErr(_) -> [], bs -> bs };
+            d_reg = compute_registry_digest(r3);
+            hex_ok = digest_to_hex(d_ring).len == 64 && digest_to_hex(d_reg).len == 64;
+            d_det = match compute_handle_digest(r3, ring_id) {
+              #ffiHandleErr(_) -> false,
+              bs -> bytes_eq(d_ring, bs),
+            };
+            kind_ok = match reg_kind(r3, ring_id) { #opaquePtr(_) -> true, _ -> false };
+            dep0 = match reg_active_dependents(r3, ring_id) { #none -> false, n -> n == 0 };
+            drop_ok = match reg_drop_held_for_holder(r3, ring_id, #none) {
+              #ffiHandleErr(_) -> false,
+              (r4, _, dropped) -> dropped == 2
+                && match reg_state(r4, b1) { #handedBack -> true, _ -> false }
+                && match reg_mark_lost(r4, ring_id, #none) {
+                  #ffiHandleErr(_) -> false,
+                  (r5, _, #lost) -> reg_live_count(r5) == 0
+                    && match reg_state(r5, ring_id) { #lost -> true, _ -> false },
+                  _ -> false,
+                },
+            };
+            rep_clr = stop_release_report_clear(stop_release_report_new());
+            hex_ok && d_det && kind_ok && dep0 && drop_ok && rep_clr.entries.len == 0
+          },
+        },
+      }
+    },
+  }
+}

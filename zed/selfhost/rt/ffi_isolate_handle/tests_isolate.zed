@@ -1,0 +1,463 @@
+//! Mirrors: crates/zed-rt/src/ffi_isolate/whitebox_tests.rs,
+//! crates/zed-rt/src/ffi_isolate/sys_fd_hygiene_tests.rs
+//!
+//! Comprehensive pure-Zed unit tests for `ffi_isolate` mirrors exercising config validation, seccomp BPF
+//! compilation/verification/evaluation, Landlock ABI 0-6, policy wire round-trip & tamper rejection, IPC
+//! framing, topological loss tracking, RPC server loop, worker state machine, and
+//! `sys_fd_hygiene`/`sys_linux`/`sys_sandbox`.
+
+import rt.ffi_isolate_handle.handle_error.{HandleId, handle_id_eq, handle_id_new};
+import rt.ffi_isolate_handle.handle_registry.{
+  ffi_handle_registry_new,
+  reg_live_count,
+  reg_register,
+  reg_state,
+};
+import rt.ffi_isolate_handle.handle_types.{HandleSpec};
+import rt.ffi_isolate_handle.ipc.{decode_frame_slice, encode_frame, isolate_frame_new};
+import rt.ffi_isolate_handle.isolate_config.{
+  IsolateLimits,
+  RestrictPolicy,
+  SandboxReport,
+  compute_isolate_config_digest,
+  isolate_config_new,
+  isolate_config_validate,
+  sandbox_report_from_wire_bytes,
+  sandbox_report_to_wire_bytes,
+};
+import rt.ffi_isolate_handle.isolate_error.{isolate_failure_atom};
+import rt.ffi_isolate_handle.loss.{
+  loss_tracker_contains,
+  loss_tracker_len,
+  loss_tracker_mark_all_lost,
+  loss_tracker_new,
+  loss_tracker_track,
+  loss_tracker_untrack,
+};
+import rt.ffi_isolate_handle.sandbox.{
+  compile_landlock_plan,
+  compile_sandbox_policy,
+  landlock_ruleset_attr_size,
+};
+import rt.ffi_isolate_handle.sandbox_wire.{
+  decode_sandbox_policy_bytes,
+  encode_sandbox_policy_bytes,
+  is_valid_utf8_bytes,
+};
+import rt.ffi_isolate_handle.seccomp.{
+  BpfInsn,
+  audit_arch_aarch64,
+  audit_arch_x86_64,
+  compile_seccomp_filter,
+  seccomp_ret_allow,
+  seccomp_ret_errno_eacces,
+  seccomp_ret_errno_eperm,
+  seccomp_ret_kill_process,
+  verify_and_eval_seccomp_bpf,
+  verify_seccomp_bpf_program,
+  x32_syscall_bit,
+};
+import rt.ffi_isolate_handle.server.{run_child_worker_over_stream};
+import rt.ffi_isolate_handle.sys_linux_sandbox.{
+  apply_close_range_decision,
+  apply_nonblock_step,
+  build_landlock_ruleset_attr,
+  check_sandbox_step,
+  clamp_landlock_abi,
+  compute_path_access_mask,
+  compute_rlimit_pair,
+  decode_wait_status,
+  extract_dirent64_fds,
+  finalize_sandbox_report,
+  parse_ascii_fd,
+  remaining_poll_ms,
+  verify_landlock_net_abi,
+  verify_sandbox_preconditions,
+};
+import rt.ffi_isolate_handle.wire_util.{bytes_eq, push_bytes, push_u16_le, push_u64_le};
+import rt.ffi_isolate_handle.worker.{
+  worker_apply_handshake_reply,
+  worker_handle_call_response,
+  worker_prepare_call_frame,
+  worker_prepare_init_frame,
+  worker_reap_and_classify_failure,
+  worker_shutdown,
+  worker_state_new,
+  worker_track_handle,
+};
+import rt.ffi_isolate_handle.worker_launch.{
+  EnvEntry,
+  call_deadline_ns,
+  classify_call_reply,
+  classify_termination,
+  select_launcher_mode,
+  validate_child_args,
+  validate_child_env,
+};
+import rt.rope_utf8.{utf8_string_to_bytes};
+
+/// Verifies `IsolateConfig` validation, canonical digest order-independence, and `SandboxReport` wire codec.
+@test
+test_isolate_config_digest_and_report_wire() -> bool {
+  c0 = isolate_config_new("libfoo.so");
+  valid_ok = match isolate_config_validate(c0) { #isolateErr(_) -> false, ok -> ok };
+  bad_lib = match isolate_config_validate(c0 with { library = "../evil.so" }) {
+    #isolateErr(#invalidConfig(("library", _))) -> true,
+    _ -> false,
+  };
+  bad_mem = match isolate_config_validate(
+    c0 with {
+      limits = IsolateLimits(memory_bytes: 1024, cpu_secs: 1, call_timeout_ms: 10, max_payload_bytes: 128),
+    },
+  ) {
+    #isolateErr(#invalidConfig(("memory_bytes", _))) -> true,
+    _ -> false,
+  };
+  bad_port = match isolate_config_validate(
+    c0 with {
+      restrict = RestrictPolicy(
+        read_paths: [],
+        write_paths: [],
+        allow_network: false,
+        allowed_tcp_ports: [443],
+        allow_processes: false,
+        enforcement: #bestEffort,
+      ),
+    },
+  ) {
+    #isolateErr(#invalidConfig(("allowed_tcp_ports", _))) -> true,
+    _ -> false,
+  };
+  c_a = c0 with {
+    restrict = RestrictPolicy(
+      read_paths: ["/etc/b", "/etc/a", "/etc/a"],
+      write_paths: ["/tmp/z"],
+      allow_network: true,
+      allowed_tcp_ports: [443, 80, 443],
+      allow_processes: false,
+      enforcement: #bestEffort,
+    ),
+  };
+  c_b = c0 with {
+    restrict = RestrictPolicy(
+      read_paths: ["/etc/a", "/etc/b"],
+      write_paths: ["/tmp/z"],
+      allow_network: true,
+      allowed_tcp_ports: [80, 443],
+      allow_processes: false,
+      enforcement: #bestEffort,
+    ),
+  };
+  dig_ok = bytes_eq(compute_isolate_config_digest(c_a), compute_isolate_config_digest(c_b));
+  rep = SandboxReport(
+    dumpable_disabled: true,
+    rlimits_applied: true,
+    no_new_privs_applied: true,
+    landlock_abi_detected: 5,
+    landlock_enforced: true,
+    seccomp_enforced: true,
+    launcher_used: #memfdExecveat,
+  );
+  wire = sandbox_report_to_wire_bytes(rep);
+  rep_ok = match sandbox_report_from_wire_bytes(wire) {
+    #isolateErr(_) -> false,
+    r2 -> r2.landlock_abi_detected == 5 && r2.seccomp_enforced && r2.launcher_used == #memfdExecveat,
+  };
+  bad_rep = match sandbox_report_from_wire_bytes(wire.set(0, 2) else #outOfBounds -> []) {
+    #isolateErr(#protocolError(_)) -> true,
+    _ -> false,
+  };
+  atom_ok = isolate_failure_atom(#signal((11, #signal))) == #signal
+    && isolate_failure_atom(#io(("read", "e"))) == #ioError;
+  valid_ok && bad_lib && bad_mem && bad_port && dig_ok && rep_ok && bad_rep && atom_ok
+}
+
+/// Verifies seccomp-bpf compilation, verification, evaluation (x86_64 + aarch64), Landlock, and wire codec.
+@test
+test_seccomp_landlock_and_policy_wire() -> bool {
+  cfg = isolate_config_new("libcrypto.so") with {
+    restrict = RestrictPolicy(
+      read_paths: ["/usr/lib"],
+      write_paths: ["/tmp/out"],
+      allow_network: false,
+      allowed_tcp_ports: [],
+      allow_processes: false,
+      enforcement: #strict,
+    ),
+  };
+  strict_abi0 = match compile_sandbox_policy(cfg, 0, #x86_64) {
+    #isolateErr(#sandboxViolation(("landlock", _, #lost))) -> true,
+    _ -> false,
+  };
+  strict_abi2 = match compile_sandbox_policy(cfg, 2, #x86_64) {
+    #isolateErr(#sandboxViolation(("landlock", _, #lost))) -> true,
+    _ -> false,
+  };
+  pol_ok = match compile_sandbox_policy(cfg, 6, #x86_64) {
+    #isolateErr(_) -> false,
+    pol -> {
+      // x86_64: read(0) -> ALLOW, socket(41) -> EACCES, ptrace(101) -> EPERM, x32 -> KILL, wrong arch ->
+      // KILL.
+      r_read = match verify_and_eval_seccomp_bpf(pol.seccomp, audit_arch_x86_64(), 0) {
+        #isolateErr(_) -> 0,
+        v -> v,
+      };
+      r_sock = match verify_and_eval_seccomp_bpf(pol.seccomp, audit_arch_x86_64(), 41) {
+        #isolateErr(_) -> 0,
+        v -> v,
+      };
+      r_ptrace = match verify_and_eval_seccomp_bpf(pol.seccomp, audit_arch_x86_64(), 101) {
+        #isolateErr(_) -> 0,
+        v -> v,
+      };
+      r_x32 = match verify_and_eval_seccomp_bpf(pol.seccomp, audit_arch_x86_64(), x32_syscall_bit()) {
+        #isolateErr(_) -> 0,
+        v -> v,
+      };
+      r_arch = match verify_and_eval_seccomp_bpf(pol.seccomp, audit_arch_aarch64(), 0) {
+        #isolateErr(_) -> 0,
+        v -> v,
+      };
+      wire = encode_sandbox_policy_bytes(pol);
+      rt_ok = match decode_sandbox_policy_bytes(wire) {
+        #isolateErr(_) -> false,
+        pol2 -> bytes_eq(pol.policy_digest, pol2.policy_digest)
+          && bytes_eq(pol.landlock.digest, pol2.landlock.digest)
+          && bytes_eq(pol.seccomp.digest, pol2.seccomp.digest),
+      };
+      trail_rej = match decode_sandbox_policy_bytes(wire.push(0)) {
+        #isolateErr(#protocolError(_)) -> true,
+        _ -> false,
+      };
+      r_read == seccomp_ret_allow()
+        && r_sock == seccomp_ret_errno_eacces()
+        && r_ptrace == seccomp_ret_errno_eperm()
+        && r_x32 == seccomp_ret_kill_process()
+        && r_arch == seccomp_ret_kill_process()
+        && pol.landlock.abi == 6
+        && landlock_ruleset_attr_size(pol.landlock.abi) == 24
+        && rt_ok
+        && trail_rej
+    },
+  };
+  bad_bpf = match verify_seccomp_bpf_program([BpfInsn(code: 0x20, jt: 0, jf: 0, k: 0)]) {
+    #isolateErr(#protocolError(_)) -> true,
+    _ -> false,
+  };
+  arm_ok = match compile_seccomp_filter(cfg, #aarch64) {
+    #isolateErr(_) -> false,
+    f -> match verify_and_eval_seccomp_bpf(f, audit_arch_aarch64(), 63) {
+      #isolateErr(_) -> false,
+      v -> v == seccomp_ret_allow(),
+    },
+  };
+  utf8_ok = is_valid_utf8_bytes(utf8_string_to_bytes("/usr/lib")) && !is_valid_utf8_bytes([0xFF, 0xFE]);
+  ll_ok = match compile_landlock_plan(cfg, 4) { #isolateErr(_) -> false, p -> p.abi == 4 && p.scoped == 0 };
+  strict_abi0 && strict_abi2 && pol_ok && bad_bpf && arm_ok && utf8_ok && ll_ok
+}
+
+/// Verifies bounded IPC framing, BLAKE3 tamper detection, HandleLossTracker topological loss, child RPC
+/// server loop, and host worker state machine.
+@test
+test_ipc_loss_tracker_server_and_worker() -> bool {
+  h0 = handle_id_new(0, 1);
+  f = isolate_frame_new(#request, 7, 42, [h0], [10, 20, 30]);
+  ipc_ok = match encode_frame(f, 1024) {
+    #isolateErr(_) -> false,
+    wire -> {
+      dec_ok = match decode_frame_slice(wire, 1024) {
+        #isolateErr(_) -> false,
+        f2 -> f2.seq == 7 && f2.opcode == 42 && f2.handles.len == 1 && bytes_eq(f2.payload, [10, 20, 30]),
+      };
+      last_i = wire.len - 1;
+      tampered = wire.set(last_i, bitXor(wire[last_i] else #outOfBounds -> 0, 1)) else #outOfBounds -> [];
+      tamp_rej = match decode_frame_slice(tampered, 1024) {
+        #isolateErr(#protocolError(_)) -> true,
+        _ -> false,
+      };
+      dec_ok && tamp_rej
+    },
+  };
+  // HandleLossTracker with parent -> child (untracked dependent closure!).
+  r0 = ffi_handle_registry_new();
+  p_spec = HandleSpec(
+    kind: #opaquePtr((0x1000, "Conn", 8)),
+    policy: #autoRelease("conn_close"),
+    keeps: [],
+    not_passed_during_stop: false,
+  );
+  loss_ok = match reg_register(r0, p_spec) {
+    #ffiHandleErr(_) -> false,
+    (r1, parent_id) -> {
+      c_spec = HandleSpec(
+        kind: #opaquePtr((0x2000, "Stmt", 8)),
+        policy: #autoRelease("stmt_close"),
+        keeps: [parent_id],
+        not_passed_during_stop: false,
+      );
+      match reg_register(r1, c_spec) {
+        #ffiHandleErr(_) -> false,
+        (r2, child_id) -> {
+          t0 = loss_tracker_track(loss_tracker_new(), parent_id);
+          t1 = loss_tracker_track(t0, handle_id_new(99, 1));
+          (t2, removed) = loss_tracker_untrack(t1, handle_id_new(99, 1));
+          has_p = loss_tracker_contains(t2, parent_id) && loss_tracker_len(t2) == 1 && removed;
+          match loss_tracker_mark_all_lost(t2, r2, #none) {
+            #isolateErr(_) -> false,
+            (t3, r3, _, cnt) -> has_p
+              && cnt == 2
+              && loss_tracker_len(t3) == 0
+              && reg_live_count(r3) == 0
+              && match reg_state(r3, child_id) { #lost -> true, _ -> false },
+          }
+        },
+      }
+    },
+  };
+  // Full host worker + child server stream round-trip.
+  cfg = isolate_config_new("libdemo.so");
+  wk_ok = match worker_state_new(1234, cfg, 4, #x86_64, #selfExeFallback) {
+    #isolateErr(_) -> false,
+    w0 -> match worker_prepare_init_frame(w0, #selfExeFallback) {
+      #isolateErr(_) -> false,
+      init_wire -> match worker_prepare_call_frame(w0, 9, [], [1, 2, 3]) {
+        #isolateErr(_) -> false,
+        (w1, seq, req_wire) -> {
+          (w2, shut_wire) = worker_shutdown(w1);
+          rx = push_bytes(push_bytes(init_wire, req_wire), shut_wire);
+          match run_child_worker_over_stream(
+            rx,
+            1048576,
+            (_op, _hs, pl) -> #ok(pl),
+            (_p, lm) -> SandboxReport(
+              dumpable_disabled: true,
+              rlimits_applied: true,
+              no_new_privs_applied: true,
+              landlock_abi_detected: 4,
+              landlock_enforced: true,
+              seccomp_enforced: true,
+              launcher_used: lm,
+            ),
+          ) {
+            #isolateErr(_) -> false,
+            (handled, tx) -> handled == 1 && tx.len > 64 && w2.reaped && seq == 1,
+          }
+        },
+      },
+    },
+  };
+  ipc_ok && loss_ok && wk_ok
+}
+
+/// Verifies `sys_fd_hygiene`, `sys_linux`, `sys_sandbox`, and `worker_launch` helpers.
+@test
+test_sys_linux_sandbox_and_worker_launch() -> bool {
+  // Build a synthetic linux_dirent64 entry for fd "7\0" (reclen = 24).
+  d_entry = push_u16_le(push_u64_le(push_u64_le([], 1), 1), 24)
+    .push(10)
+    .push(55)
+    .push(0)
+    .push(0)
+    .push(0)
+    .push(0);
+  fds = extract_dirent64_fds(d_entry, 5, 6);
+  fd_ok = fds.len == 1
+    && (fds[0] else #outOfBounds -> 0) == 7
+    && match parse_ascii_fd([49, 50, 51]) { #none -> false, v -> v == 123 }
+    && match parse_ascii_fd([]) { #none -> true, _ -> false }
+    && apply_close_range_decision(38) == #fallbackProcSelfFd
+    && apply_close_range_decision(0) == #done;
+  ws_ok = match decode_wait_status(0x2A00) { #exited(42) -> true, _ -> false }
+    && match decode_wait_status(11) { #signaled(11) -> true, _ -> false }
+    && match remaining_poll_ms(1000, 1000) { #none -> true, _ -> false }
+    && match remaining_poll_ms(1000, 2500000) { #none -> false, ms -> ms == 3 }
+    && apply_nonblock_step(#bytes(0), 4, true) == #brokenPipe
+    && apply_nonblock_step(#bytes(0), 4, false) == #eof
+    && apply_nonblock_step(#wouldBlock, 4, false) == #continue(4);
+  (rcur, rmax) = compute_rlimit_pair(100, 500);
+  sb_ok = rcur == 100
+    && rmax == 100
+    && clamp_landlock_abi(-1) == 0
+    && clamp_landlock_abi(9) == 6
+    && compute_path_access_mask(false, 25022, 65535) == 16390
+    && match verify_sandbox_preconditions(true, true, false, true, true) {
+      #isolateErr(#sandboxViolation(("dumpable", _, #lost))) -> true,
+      _ -> false,
+    }
+    && match verify_landlock_net_abi(true, true, 3) {
+      #isolateErr(#sandboxViolation(("landlock", _, #lost))) -> true,
+      _ -> false,
+    }
+    && match check_sandbox_step(false, "seccomp", #stepErr("no")) { #isolateErr(_) -> false, b -> !b }
+    && match finalize_sandbox_report(
+      true,
+      SandboxReport(
+        dumpable_disabled: true,
+        rlimits_applied: true,
+        no_new_privs_applied: true,
+        landlock_abi_detected: 4,
+        landlock_enforced: true,
+        seccomp_enforced: false,
+        launcher_used: #selfExeFallback,
+      ),
+    ) {
+      #isolateErr(#sandboxViolation(("seccomp", _, #lost))) -> true,
+      _ -> false,
+    };
+  cfg = isolate_config_new("libx.so");
+  attr_ok = match compile_landlock_plan(cfg, 6) {
+    #isolateErr(_) -> false,
+    plan -> match build_landlock_ruleset_attr(plan, 4) {
+      #none -> false,
+      a -> a.eff_abi == 4 && a.attr_size == 16 && a.scoped == 0,
+    },
+  };
+  wl_ok = match validate_child_args(["--ok"]) { #isolateErr(_) -> false, ok -> ok }
+    && match validate_child_env([EnvEntry(key: "A=B", val: "1")]) {
+      #isolateErr(#invalidConfig(("child_env", _))) -> true,
+      _ -> false,
+    }
+    && call_deadline_ns(10, 5) == 5000010
+    && select_launcher_mode(#memfdExecveat, true, false) == #selfExeFallback
+    && match classify_call_reply(1, isolate_frame_new(#responseOk, 2, 0, [], [])) {
+      #replyErr((#protocolError(_), true)) -> true,
+      _ -> false,
+    }
+    && match classify_termination(#signaled(11), #lost(("eof", #lost))) {
+      #signal((11, #signal)) -> true,
+      _ -> false,
+    };
+  wk_hs = match worker_state_new(7, cfg, 4, #x86_64, #selfExeFallback) {
+    #isolateErr(_) -> false,
+    w0 -> {
+      w1 = worker_track_handle(w0, handle_id_new(0, 1));
+      bad_hs = match worker_apply_handshake_reply(
+        w1,
+        isolate_frame_new(#handshake, 1, 0, [], []),
+        #selfExeFallback,
+      ) {
+        #isolateErr(#protocolError(_)) -> true,
+        _ -> false,
+      };
+      bad_call = match worker_handle_call_response(
+        w1,
+        1,
+        isolate_frame_new(#responseOk, 99, 0, [], []),
+        #none,
+        #none,
+      ) {
+        #isolateErr(#protocolError(_)) -> true,
+        _ -> false,
+      };
+      (w_dead, _r_opt, _h_opt, err_sig) = worker_reap_and_classify_failure(
+        w1,
+        #signaled(9),
+        #lost(("eof", #lost)),
+        #none,
+        #none,
+      );
+      bad_hs && bad_call && !w_dead.alive && match err_sig { #signal((9, #signal)) -> true, _ -> false }
+    },
+  };
+  fd_ok && ws_ok && sb_ok && attr_ok && wl_ok && wk_hs
+}

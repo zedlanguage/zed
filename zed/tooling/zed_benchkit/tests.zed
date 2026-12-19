@@ -1,0 +1,312 @@
+//! Pure-Zed unit tests, 4-way differential parity suite, and PMU benchmark entrypoints for `zed_benchkit`
+//! (`PortCaps = []`).
+//!
+//! Ports `crates/zed-benchkit/src/tests.rs` and `tests_eval.rs`. All functions here are pure so
+//! `zed-kernel == Pre-PE JIT == Post-PE JIT == stripped AOT ELF (< 1 MB)` runs deterministically.
+
+import alloc.{AllocSnapshot, alloc_delta, byte_delta, is_zero_leak, record_alloc_counter};
+import error.{BenchErr, bench_error_code, bench_error_message, err_concurrent_measurement};
+import lib.{
+  ScalingReport,
+  ThreePointReport,
+  assert_bytes_ratio,
+  assert_complexity_class,
+  assert_work_expectation,
+  evaluate_measurements,
+  evaluate_three_point,
+  nlogn_ratio_limit,
+  report_throughput,
+};
+import measure.{
+  RawSample,
+  accumulate_sample,
+  best_samples_empty,
+  check_complexity_class,
+  complexity_hard_limit,
+  complexity_preferred_limit,
+  compute_sample_stats,
+  enforce_pmu_policy,
+  sanitize_tolerance,
+  select_coupled_metric,
+  select_coupled_metric_3,
+  sort_ints,
+  validate_pmu_count_and_time,
+  validate_scale_size,
+  validate_three_point_sizes,
+  work_expect_linear,
+  work_expect_sublinear,
+};
+import pmu.{
+  LINUX_ESRCH,
+  aggregate_thread_pmu_counts,
+  is_exited_thread_error,
+  parse_pmu_env_value,
+  parse_proc_stat_tid,
+  validate_counter_read,
+  validate_sibling_pmu_count_and_time,
+};
+import throughput.{
+  ThroughputReport,
+  throughput_heap_bytes_per_unit,
+  throughput_unit_label,
+  throughput_unit_per_label,
+};
+
+/// Returns `true` iff `|a - b| <= eps`.
+local is_ok(r: #ok | BenchErr) -> bool = match r { #ok -> true, #benchErr(_) -> false };
+
+local err_code(e: BenchErr) -> int = match e { #benchErr(error) -> bench_error_code(error) };
+
+local err_msg(e: BenchErr) -> Utf8String = match e { #benchErr(error) -> bench_error_message(error) };
+
+local round_pos(x: f64) -> int = floor(x + 0.5);
+
+local approx_eq(a: f64, b: f64, eps: f64) -> bool {
+  d = a - b;
+  (if d < 0.0 then -d else d) <= eps
+}
+
+/// Extracts `0` for `ScalingReport` or the error code `1..=14` for `BenchError`.
+oracle_eval_code(ws: int, bs: int, wl: int, bl: int) -> int = match evaluate_measurements(
+  "oracle",
+  100,
+  800,
+  #retiredInstructions,
+  ws,
+  bs,
+  wl,
+  bl,
+) {
+  #benchErr(error) -> bench_error_code(error),
+  rep -> if rep.above_preferred then -1 else 0,
+};
+
+/// Evaluates complexity class gate (`0=O1, 1=OLogN, 2=ON, 3=ONLogN`), returning `0` on pass or error code.
+oracle_complexity_code(cls_id: int, ws: int, wl: int) -> int {
+  cls = if cls_id == 0 { #o1 } else if cls_id == 1 { #oLogN } else if cls_id == 2 { #oN } else { #oNLogN };
+  match check_complexity_class("cls", cls, ws, wl) { #benchErr(error) -> bench_error_code(error), #ok -> 0 }
+}
+
+/// Evaluates 3-point `(n, 8n, 64n)` check, returning `0` on pass or error code `1..=14`.
+oracle_three_point_code(n: int, w1: int, b1: int, w2: int, b2: int, w3: int, b3: int, tol_milli: int) -> int {
+  tol = f64(tol_milli) / 1000.0;
+  match evaluate_three_point("tp", n, #retiredInstructions, w1, b1, w2, b2, w3, b3, tol) {
+    #benchErr(error) -> bench_error_code(error),
+    _rep -> 0,
+  }
+}
+
+/// Returns `round_pos(nlogn_ratio_limit(n, tol_milli / 1000.0) * 10000.0)` for exact Rust parity comparison.
+oracle_nlogn_limit_x10000(n: int, tol_milli: int) -> int {
+  tol = f64(tol_milli) / 1000.0;
+  round_pos(nlogn_ratio_limit(n, tol) * 10000.0)
+}
+
+/// Returns `(median * 100, iqr * 100, trimmed_mean * 100)` packed as `med*1000000 + iqr*1000 + tm` for a
+/// deterministic synthetic dataset of length [n].
+oracle_stats_checksum(n: int) -> int {
+  xs = loop i {
+    initial .out: [int] = [];
+    while i < n;
+    out' = out.push((i * 37 + 13) mod 97 + 1);
+  }.out;
+  st = compute_sample_stats(xs);
+  round_pos(st.median * 10.0) * 10000 + round_pos(st.iqr * 10.0) * 100 + round_pos(st.trimmed_mean * 10.0)
+}
+
+/// Tests `evaluate_measurements` scaling thresholds (`<= 9.0x`, `< 10.5x`, `>= 10.5x`, zero work, bytes).
+test_eval_thresholds() -> bool {
+  ok_pref = match evaluate_measurements("lin", 100, 800, #retiredInstructions, 1000, 100, 8000, 800) {
+    #benchErr(_) -> false,
+    rep -> !rep.above_preferred && approx_eq(rep.work_ratio, 8.0, 1e-9),
+  };
+  ok_hard = match evaluate_measurements("hard", 100, 800, #retiredInstructions, 1000, 100, 9500, 800) {
+    #benchErr(_) -> false,
+    rep -> rep.above_preferred && approx_eq(rep.work_ratio, 9.5, 1e-9),
+  };
+  fail_work = oracle_eval_code(1000, 0, 10500, 0) == 4;
+  fail_zero = oracle_eval_code(0, 0, 800, 0) == 3 && oracle_eval_code(100, 0, 0, 0) == 3;
+  fail_bytes_jump = oracle_eval_code(1000, 0, 8000, 64) == 5;
+  fail_bytes_cap = oracle_eval_code(1000, 100, 8000, 1050) == 5;
+  ok_pref && ok_hard && fail_work && fail_zero && fail_bytes_jump && fail_bytes_cap
+}
+
+/// Tests `BytesExpectation`, `WorkExpectation`, and `ComplexityClass` hard ratio gates
+/// (`1.5x`/`2.0x`/`10.5x`).
+test_expectations_and_complexity() -> bool {
+  zrep = evaluate_measurements("z", 10, 80, #retiredInstructions, 100, 0, 150, 0);
+  arep = evaluate_measurements("a", 10, 80, #retiredInstructions, 100, 64, 800, 512);
+  c1 = match zrep {
+    rep -> is_ok(assert_bytes_ratio(rep, #expectZero))
+      && match assert_bytes_ratio(rep, #mustAllocate) {
+        #benchErr(error) -> bench_error_code(error) == 6,
+        _ -> false,
+      }
+      && is_ok(assert_complexity_class(rep, #o1))
+      && is_ok(assert_work_expectation(rep, work_expect_sublinear(1.5)))
+      && match assert_work_expectation(rep, work_expect_linear(5.0)) {
+        #benchErr(error) -> bench_error_code(error) == 8,
+        _ -> false,
+      },
+  };
+  c2 = match arep {
+    rep -> is_ok(assert_bytes_ratio(rep, #mustAllocate))
+      && match assert_bytes_ratio(rep, #expectZero) {
+        #benchErr(error) -> bench_error_code(error) == 7,
+        _ -> false,
+      }
+      && is_ok(assert_complexity_class(rep, #oN))
+      && is_ok(assert_complexity_class(rep, #oNLogN))
+      && match assert_complexity_class(rep, #oLogN) {
+        #benchErr(error) -> bench_error_code(error) == 9,
+        _ -> false,
+      },
+  };
+  c3 = oracle_complexity_code(0, 100, 151) == 9
+    && oracle_complexity_code(1, 100, 200) == 0
+    && oracle_complexity_code(1, 100, 201) == 9
+    && complexity_hard_limit(#o1) == 1.5
+    && complexity_hard_limit(#oLogN) == 2.0
+    && complexity_preferred_limit(#oN) == 9.0;
+  c1 && c2 && c3
+}
+
+/// Tests 3-point `(n, 8n, 64n)` acceleration detection and `nlogn_ratio_limit`.
+test_three_point_and_nlogn() -> bool {
+  pass_lin = oracle_three_point_code(100, 1000, 100, 8000, 800, 64000, 6400, 50) == 0;
+  fail_work_acc = oracle_three_point_code(100, 1000, 0, 8500, 0, 85000, 0, 50) == 10;
+  fail_byte_acc = oracle_three_point_code(100, 1000, 100, 8000, 850, 64000, 8500, 50) == 11;
+  fail_zero_n = oracle_three_point_code(0, 100, 0, 800, 0, 6400, 0, 50) == 1;
+  lim2 = nlogn_ratio_limit(2, 0.0);
+  lim1024 = nlogn_ratio_limit(1024, 0.0);
+  lim_neg = nlogn_ratio_limit(1024, -5.0);
+  pass_lin
+    && fail_work_acc
+    && fail_byte_acc
+    && fail_zero_n
+    && approx_eq(lim2, 32.0, 1e-9)
+    && approx_eq(lim1024, 10.4, 1e-9)
+    && approx_eq(lim_neg, 10.4, 1e-9)
+}
+
+/// Tests median, IQR, trimmed mean, and `O(n log n)` merge sort.
+test_sample_stats() -> bool {
+  s = compute_sample_stats([90, 10, 50, 20, 40, 30, 60, 80, 70, 1000]);
+  sorted = sort_ints([5, 1, 4, 2, 3]);
+  s.count == 10
+    && s.min_val == 10
+    && s.max_val == 1000
+    && approx_eq(s.median, 55.0, 1e-9)
+    && approx_eq(s.q1, 30.0, 1e-9)
+    && approx_eq(s.q3, 80.0, 1e-9)
+    && approx_eq(s.iqr, 50.0, 1e-9)
+    && approx_eq(s.trimmed_mean, 55.0, 1e-9)
+    && sorted == [1, 2, 3, 4, 5]
+}
+
+/// Tests `BestSamples`, coupled metric selection, PMU validators, `alloc`, and `throughput`.
+test_pmu_alloc_throughput() -> bool {
+  b0 = best_samples_empty();
+  b1 = accumulate_sample(b0, RawSample(has_instrs: true, instrs: 500, nanos: 900, bytes: 64));
+  b2 = accumulate_sample(b1, RawSample(has_instrs: true, instrs: 400, nanos: 800, bytes: 32));
+  pair_pmu = select_coupled_metric(b2, b1);
+  pair_wall = select_coupled_metric(
+    b2,
+    accumulate_sample(b0, RawSample(has_instrs: false, instrs: 0, nanos: 700, bytes: 16)),
+  );
+  trip = select_coupled_metric_3(b2, b1, b2);
+  pmu_ok = pair_pmu.metric == #retiredInstructions
+    && pair_pmu.small_work == 400
+    && pair_pmu.small_bytes == 32
+    && pair_wall.metric == #wallNanos
+    && trip.metric == #retiredInstructions
+    && validate_pmu_count_and_time(100, 50, 50) == 100
+    && validate_pmu_count_and_time(100, 50, 49) == -1
+    && validate_sibling_pmu_count_and_time(0, 0, 0) == 0
+    && validate_counter_read(true, 10, 5, 5, false) == 10
+    && aggregate_thread_pmu_counts(100, [0, 50]) == 150
+    && aggregate_thread_pmu_counts(100, [-1, 50]) == -1
+    && is_exited_thread_error(LINUX_ESRCH)
+    && parse_proc_stat_tid("12345 (worker) S 1 2") == 12345
+    && parse_proc_stat_tid("bad (x) S") == 0
+    && parse_pmu_env_value("1")
+    && parse_pmu_env_value("TrUe")
+    && !parse_pmu_env_value("0")
+    && is_ok(enforce_pmu_policy("p", #retiredInstructions, true))
+    && match enforce_pmu_policy("p", #wallNanos, true) {
+      #benchErr(error) -> bench_error_code(error) == 12,
+      _ -> false,
+    };
+  snap0 = AllocSnapshot(allocated_bytes: 100, live_objects: 2);
+  snap1 = AllocSnapshot(allocated_bytes: 356, live_objects: 2);
+  d = alloc_delta(snap0, snap1);
+  alloc_ok = d.bytes == 256
+    && d.live_delta == 0
+    && is_zero_leak(snap0, snap1)
+    && byte_delta(500, 400) == 0
+    && record_alloc_counter(10, true, 64) == 74
+    && record_alloc_counter(10, false, 64) == 10;
+  tp_ok = match evaluate_measurements("tp", 100, 800, #retiredInstructions, 1000, 200, 8000, 1600) {
+    #benchErr(_) -> false,
+    rep -> match report_throughput(rep, #elements, 100, 800) {
+      #benchErr(_) -> false,
+      tr -> approx_eq(tr.instr_per_unit_small, 10.0, 1e-9)
+        && approx_eq(tr.per_unit_ratio, 1.0, 1e-9)
+        && approx_eq(throughput_heap_bytes_per_unit(tr), 2.0, 1e-9),
+    }
+      && match report_throughput(rep, #bytes, 0, 800) {
+        #benchErr(error) -> bench_error_code(error) == 14,
+        _ -> false,
+      },
+  };
+  misc_ok = throughput_unit_label(#flops) == "flops"
+    && throughput_unit_per_label(#elements) == "elem"
+    && sanitize_tolerance(-1.0) == 0.0
+    && err_code(err_concurrent_measurement()) == 13
+    && err_msg(err_concurrent_measurement()).byte_len > 0
+    && match validate_scale_size("s", 10) { #benchErr(_) -> false, v -> v == 80 }
+    && match validate_three_point_sizes("s", 10) { #benchErr(_) -> false, (a, b) -> a == 80 && b == 640 };
+  pmu_ok && alloc_ok && tp_ok && misc_ok
+}
+
+/// Allocating `O(n log n)` benchmark workload: builds and sorts [n] samples and computes stats.
+bench_stats_sort_alloc(n: int) -> int {
+  xs = loop i {
+    initial .out: [int] = [];
+    while i < n;
+    out' = out.push((i * 1103 + 7) mod 4093 + 1);
+  }.out;
+  st = compute_sample_stats(xs);
+  st.count + st.min_val + st.max_val
+}
+
+/// Zero-allocation `O(n)` benchmark workload: runs [n] scaling and complexity evaluations.
+bench_eval_zero_alloc(n: int) -> int = loop i {
+  initial .acc = 0;
+  while i < n;
+  ws = 100 + i mod 17;
+  wl = ws * 8;
+  code = match check_complexity_class("z", #oN, ws, wl) { #ok -> 1, _ -> 0 };
+  acc' = acc + code;
+}.acc;
+
+/// Deliberate `O(n^2)` negative-control workload used to prove the `1x -> 8x` gate fails closed.
+bench_neg_ctrl_quadratic(n: int) -> int = loop i {
+  initial .acc = 0;
+  while i < n;
+  inner = loop j {
+    initial .sub = 0;
+    while j < n;
+    sub' = sub + (i + j) mod 13;
+  }.sub;
+  acc' = acc + inner;
+}.acc;
+
+/// Runs all pure unit tests and returns the exact passing test count (`5`) for 4-way parity.
+main() -> int = [
+  test_eval_thresholds(),
+  test_expectations_and_complexity(),
+  test_three_point_and_nlogn(),
+  test_sample_stats(),
+  test_pmu_alloc_throughput(),
+].where(ok -> ok).len;

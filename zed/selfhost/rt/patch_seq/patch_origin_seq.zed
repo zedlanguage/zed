@@ -1,0 +1,209 @@
+//! Mirrors: crates/zed-rt/src/patch_seq.rs (constructors, queries, invariants)
+//!
+//! `OriginSeq` constructors, `O(log n)` origin/rank lookups, `WB(3, 2)` verification,
+//! and ordered entry extraction.
+
+import rt.patch_seq.order_key.{KeyOrd, OrderKey, cmp_order_key, initial_order_key};
+import rt.patch_seq.patch_map_tree.{
+  PMapHandle,
+  pmap_get,
+  pmap_join2_owned,
+  pmap_join_owned,
+  pmap_split_owned,
+};
+import rt.patch_seq.patch_origin_tree.{
+  OriginEntry,
+  OriginSeq,
+  origin_seq_empty,
+  origin_seq_len,
+  oseq_is_wb_balanced,
+  oseq_join_owned,
+  oseq_node_ref,
+  oseq_node_size,
+  oseq_none,
+};
+
+/// Registers `(origin -> order_key)` in [seq]'s `PMap` origin index in `O(log n)`.
+oseq_index_put(seq: OriginSeq, origin: int, key: OrderKey) -> OriginSeq {
+  kid = seq.order_keys.len;
+  keys1 = seq.order_keys.push(key);
+  (pa1, l_t, _old, r_t) = pmap_split_owned(seq.pmap_arena, seq.origin_index.root, origin);
+  (pa2, new_root) = pmap_join_owned(pa1, l_t, origin, kid, r_t);
+  OriginSeq(
+    nodes: seq.nodes,
+    free_list: seq.free_list,
+    root: seq.root,
+    live: seq.live,
+    reuses: seq.reuses,
+    pmap_arena: pa2,
+    origin_index: PMapHandle(root: new_root),
+    order_keys: keys1,
+  )
+}
+
+/// Removes [origin] from [seq]'s `PMap` origin index in `O(log n)`.
+oseq_index_remove(seq: OriginSeq, origin: int) -> OriginSeq {
+  (pa1, l_t, _old, r_t) = pmap_split_owned(seq.pmap_arena, seq.origin_index.root, origin);
+  (pa2, new_root) = pmap_join2_owned(pa1, l_t, r_t);
+  OriginSeq(
+    nodes: seq.nodes,
+    free_list: seq.free_list,
+    root: seq.root,
+    live: seq.live,
+    reuses: seq.reuses,
+    pmap_arena: pa2,
+    origin_index: PMapHandle(root: new_root),
+    order_keys: seq.order_keys,
+  )
+}
+
+/// Builds an `OriginSeq` from `(origin, val)` pairs in `O(n log n)` with initial
+/// spaced `OrderKey`s (`(i + 1) * (1 << 30)`).
+origin_seq_from_entries(pairs: [(int, int)]) -> OriginSeq {
+  st = loop {
+    initial .s = origin_seq_empty();
+    initial .acc = oseq_none();
+    initial i = 0;
+    while i < pairs.len;
+    (orig, val) = pairs[i] else #outOfBounds -> (0, 0);
+    key = initial_order_key(i);
+    (s1, acc1) = oseq_join_owned(s, acc, OriginEntry(origin: orig, order_key: key, val:), oseq_none());
+    s2 = oseq_index_put(s1, orig, key);
+    s' = s2;
+    acc' = acc1;
+    i' = i + 1;
+  };
+  OriginSeq(
+    nodes: st.s.nodes,
+    free_list: st.s.free_list,
+    root: st.acc,
+    live: st.s.live,
+    reuses: st.s.reuses,
+    pmap_arena: st.s.pmap_arena,
+    origin_index: st.s.origin_index,
+    order_keys: st.s.order_keys,
+  )
+}
+
+/// Returns the entry at 0-based [rank] in `O(log n)`, or `#none` if out of bounds.
+origin_seq_get_by_rank(seq: OriginSeq, rank: int) -> OriginEntry | #none = if rank < 0
+  || rank >= origin_seq_len(seq) {
+  #none
+} else {
+  res = loop {
+    initial cur = seq.root;
+    initial rem = rank;
+    initial .found: OriginEntry | #none = #none;
+    initial .done = false;
+    while cur >= 0 && !done;
+    n = oseq_node_ref(seq, cur);
+    ls = oseq_node_size(seq, n.left);
+    if rem < ls {
+      cur' = n.left;
+    } else if rem == ls {
+      found' = OriginEntry(origin: n.origin, order_key: n.order_key, val: n.val);
+      done' = true;
+    } else {
+      cur' = n.right;
+      rem' = rem - (ls + 1);
+    };
+  };
+  res.found
+};
+
+/// Returns the 0-based rank of [origin] in `O(log n)`, or `#none` if absent.
+origin_seq_rank_of_origin(seq: OriginSeq, origin: int) -> int | #none = match pmap_get(
+  seq.pmap_arena,
+  seq.origin_index,
+  origin,
+) {
+  #none -> #none,
+  kid -> {
+    target_key = seq.order_keys[kid] else #outOfBounds -> initial_order_key(0);
+    st = loop {
+      initial cur = seq.root;
+      initial rank = 0;
+      initial .found: int | #none = #none;
+      initial .done = false;
+      while cur >= 0 && !done;
+      n = oseq_node_ref(seq, cur);
+      ls = oseq_node_size(seq, n.left);
+      ord = cmp_order_key(target_key, n.order_key);
+      if ord == #klt {
+        cur' = n.left;
+      } else if ord == #kgt {
+        cur' = n.right;
+        rank' = rank + ls + 1;
+      } else {
+        found' = rank + ls;
+        done' = true;
+      };
+    };
+    st.found
+  },
+};
+
+/// Returns the entry for [origin] in `O(log n)`, or `#none` if absent.
+origin_seq_get_by_origin(seq: OriginSeq, origin: int) -> OriginEntry | #none = match origin_seq_rank_of_origin(
+  seq,
+  origin,
+) {
+  #none -> #none,
+  r -> origin_seq_get_by_rank(seq, r),
+};
+
+/// Verifies `WB(3, 2)` balance, cached subtree sizes, and strict `OrderKey` monotonicity
+/// across all nodes in [seq].
+origin_seq_verify_wb_invariants(seq: OriginSeq) -> bool = if seq.root < 0 {
+  true
+} else {
+  st = loop {
+    initial stack: [int] = [seq.root];
+    initial .ok = true;
+    while stack.len > 0 && ok;
+    (s0, p) = stack.pop() else #empty -> (stack, oseq_none());
+    if p < 0 {
+      stack' = s0;
+    } else {
+      n = oseq_node_ref(seq, p);
+      ls = oseq_node_size(seq, n.left);
+      rs = oseq_node_size(seq, n.right);
+      if n.size != 1 + ls + rs || !oseq_is_wb_balanced(ls, rs) {
+        ok' = false;
+        stack' = s0;
+      } else {
+        s1: [int] = if n.left >= 0 then s0.push(n.left) else s0;
+        s2: [int] = if n.right >= 0 then s1.push(n.right) else s1;
+        stack' = s2;
+      };
+    };
+  };
+  st.ok
+};
+
+/// Drains all entries of [seq] in rank order (`O(n)`).
+origin_seq_to_entries(seq: OriginSeq) -> [OriginEntry] = if seq.root < 0 {
+  []
+} else {
+  loop {
+    initial .out: [OriginEntry] = [];
+    initial stack: [(int, bool)] = [(seq.root, false)];
+    while stack.len > 0;
+    (s0, top) = stack.pop() else #empty -> (stack, (oseq_none(), true));
+    (ptr, visited) = top;
+    if ptr < 0 {
+      stack' = s0;
+    } else {
+      n = oseq_node_ref(seq, ptr);
+      if visited {
+        out' = out.push(OriginEntry(origin: n.origin, order_key: n.order_key, val: n.val));
+        stack' = s0;
+      } else {
+        s1: [(int, bool)] = if n.right >= 0 then s0.push((n.right, false)) else s0;
+        s2 = s1.push((ptr, true));
+        s3: [(int, bool)] = if n.left >= 0 then s2.push((n.left, false)) else s2;
+        stack' = s3;
+      };
+    };
+  }.out
+};

@@ -1,0 +1,400 @@
+//! Mirrors: crates/zed-rt/src/seq_slice.rs
+//!
+//! Low-level `O(log n)` iterative rank-split, prefix-take, and prefix-drop
+//! primitives on `WB(3, 2)` sequence trees (borrowed structural sharing and
+//! owned Perceus `rc == 1` spine reuse).
+
+import rt.patch_seq.seq_order.{
+  SeqErr,SeqError};
+import rt.patch_seq.seq_tree.{SeqArena, seq_join_owned, seq_node_ref, seq_node_size, seq_none, seq_release_node, seq_retain_node, seq_unpack_owned};
+
+/// Owned split frame carrying `(val, sibling_root)`.
+struct OwnedSplitFrame { val: int, sib: int }
+
+/// Rejoins borrowed left and right spine frames from bottom to top.
+local rejoin_borrowed_spines(
+  arena: SeqArena,
+  left_frames: [int],
+  right_frames: [int],
+  l_seed: int,
+  r_seed: int,
+) -> (SeqArena, int, int) | SeqError {
+  ls = loop {
+    initial .a = arena;
+    initial .acc = l_seed;
+    initial idx = left_frames.len;
+    initial .failed = false;
+    initial .err: SeqErr = #budgetExceeded(bytes: 0);
+    while idx > 0 && !failed;
+    ni = idx - 1;
+    ptr = left_frames[ni] else #outOfBounds -> seq_none();
+    n = seq_node_ref(a, ptr);
+    a1 = seq_retain_node(a, n.left);
+    match seq_join_owned(a1, n.left, n.val, acc) {
+      #seqErr(e) -> {
+        a' = seq_release_node(seq_release_node(a1, n.left), acc);
+        acc' = seq_none();
+        idx' = ni;
+        failed' = true;
+        err' = e;
+      },
+      (a2, next_acc) -> {
+        a' = a2;
+        acc' = next_acc;
+        idx' = ni;
+        failed' = false;
+        
+      },
+    };
+  };
+  if ls.failed {
+    #seqErr(ls.err)
+  } else {
+    rs = loop {
+      initial .a = ls.a;
+      initial .acc = r_seed;
+      initial idx = right_frames.len;
+      initial .failed = false;
+      initial .err: SeqErr = #budgetExceeded(bytes: 0);
+      while idx > 0 && !failed;
+      ni = idx - 1;
+      ptr = right_frames[ni] else #outOfBounds -> seq_none();
+      n = seq_node_ref(a, ptr);
+      a1 = seq_retain_node(a, n.right);
+      match seq_join_owned(a1, acc, n.val, n.right) {
+        #seqErr(e) -> {
+          a' = seq_release_node(seq_release_node(a1, acc), n.right);
+          acc' = seq_none();
+          idx' = ni;
+          failed' = true;
+          err' = e;
+        },
+        (a2, next_acc) -> {
+          a' = a2;
+          acc' = next_acc;
+          idx' = ni;
+          failed' = false;
+          
+        },
+      };
+    };
+    if rs.failed {
+      #seqErr(rs.err)
+    } else {
+      (rs.a, ls.acc, rs.acc)
+    }
+  }
+}
+
+/// Rejoins owned split frames for left and right sides.
+local rejoin_owned_spines(
+  arena: SeqArena,
+  left_frames: [OwnedSplitFrame],
+  right_frames: [OwnedSplitFrame],
+  l_seed: int,
+  r_seed: int,
+) -> (SeqArena, int, int) | SeqError {
+  ls = loop {
+    initial .a = arena;
+    initial .acc = l_seed;
+    initial idx = left_frames.len;
+    initial .failed = false;
+    initial .err: SeqErr = #budgetExceeded(bytes: 0);
+    while idx > 0 && !failed;
+    ni = idx - 1;
+    f = left_frames[ni] else #outOfBounds -> OwnedSplitFrame(val: 0, sib: seq_none());
+    match seq_join_owned(a, f.sib, f.val, acc) {
+      #seqErr(e) -> {
+        a' = seq_release_node(seq_release_node(a, f.sib), acc);
+        acc' = seq_none();
+        idx' = ni;
+        failed' = true;
+        err' = e;
+      },
+      (a1, next_acc) -> {
+        a' = a1;
+        acc' = next_acc;
+        idx' = ni;
+        failed' = false;
+        
+      },
+    };
+  };
+  if ls.failed {
+    #seqErr(ls.err)
+  } else {
+    rs = loop {
+      initial .a = ls.a;
+      initial .acc = r_seed;
+      initial idx = right_frames.len;
+      initial .failed = false;
+      initial .err: SeqErr = #budgetExceeded(bytes: 0);
+      while idx > 0 && !failed;
+      ni = idx - 1;
+      f = right_frames[ni] else #outOfBounds -> OwnedSplitFrame(val: 0, sib: seq_none());
+      match seq_join_owned(a, acc, f.val, f.sib) {
+        #seqErr(e) -> {
+          a' = seq_release_node(seq_release_node(a, acc), f.sib);
+          acc' = seq_none();
+          idx' = ni;
+          failed' = true;
+          err' = e;
+        },
+        (a1, next_acc) -> {
+          a' = a1;
+          acc' = next_acc;
+          idx' = ni;
+          failed' = false;
+          
+        },
+      };
+    };
+    if rs.failed then #seqErr(rs.err) else (rs.a, ls.acc, rs.acc)
+  }
+}
+
+/// Splits a borrowed tree at [rank] (`0..rank`, `rank..len`) in `O(log n)` time.
+seq_split_at_rank_borrowed(arena: SeqArena, root: int, rank: int) -> (SeqArena, int, int) | SeqError {
+  if root < 0 {
+    (arena, seq_none(), seq_none())
+  } else {
+    total = seq_node_size(arena, root);
+    if rank <= 0 {
+      (seq_retain_node(arena, root), seq_none(), root)
+    } else if rank >= total {
+      (seq_retain_node(arena, root), root, seq_none())
+    } else {
+      st = loop {
+        initial .a = arena;
+        initial cur = root;
+        initial rem = rank;
+        initial .lf: [int] = [];
+        initial .rf: [int] = [];
+        initial .l_seed = seq_none();
+        initial .r_seed = seq_none();
+        initial .done = false;
+        while cur >= 0 && !done;
+        if rem == 0 {
+          a' = seq_retain_node(a, cur);
+          r_seed' = cur;
+          done' = true;
+        } else {
+          n = seq_node_ref(a, cur);
+          if rem == n.size {
+            a' = seq_retain_node(a, cur);
+            l_seed' = cur;
+            done' = true;
+          } else {
+            ls = seq_node_size(a, n.left);
+            if rem <= ls {
+              cur' = n.left;
+              rf' = rf.push(cur);
+              done' = false;
+            } else {
+              cur' = n.right;
+              rem' = rem - (ls + 1);
+              lf' = lf.push(cur);
+              done' = false;
+            }
+          }
+        };
+      };
+      rejoin_borrowed_spines(st.a, st.lf, st.rf, st.l_seed, st.r_seed)
+    }
+  }
+}
+
+/// Splits an owned tree at [rank] in `O(log n)` time with Perceus `rc == 1` spine reuse.
+seq_split_at_rank_owned(arena: SeqArena, root: int, rank: int) -> (SeqArena, int, int) | SeqError {
+  total = seq_node_size(arena, root);
+  if rank <= 0 {
+    (arena, seq_none(), root)
+  } else if rank >= total {
+    (arena, root, seq_none())
+  } else {
+    st = loop {
+      initial .a = arena;
+      initial cur = root;
+      initial rem = rank;
+      initial .lf: [OwnedSplitFrame] = [];
+      initial .rf: [OwnedSplitFrame] = [];
+      initial .l_seed = seq_none();
+      initial .r_seed = seq_none();
+      initial .done = false;
+      initial .failed = false;
+      initial .err: SeqErr = #budgetExceeded(bytes: 0);
+      while cur >= 0 && !done && !failed;
+      if rem == 0 {
+        cur' = seq_none();
+        rem' = 0;
+        r_seed' = cur;
+        done' = true;
+        failed' = false;
+      } else {
+        n = seq_node_ref(a, cur);
+        if rem == n.size {
+          cur' = seq_none();
+          l_seed' = cur;
+          done' = true;
+          failed' = false;
+        } else if n.rc > 1 {
+          match seq_split_at_rank_borrowed(a, cur, rem) {
+            #seqErr(e) -> {
+              a' = seq_release_node(a, cur);
+              cur' = seq_none();
+              l_seed' = seq_none();
+              r_seed' = seq_none();
+              done' = true;
+              failed' = true;
+              err' = e;
+            },
+            (a1, l_sub, r_sub) -> {
+              a' = seq_release_node(a1, cur);
+              cur' = seq_none();
+              l_seed' = l_sub;
+              r_seed' = r_sub;
+              done' = true;
+              failed' = false;
+            },
+          }
+        } else {
+          ls = seq_node_size(a, n.left);
+          (a1, v, nl, nr) = seq_unpack_owned(a, cur);
+          if rem <= ls {
+            a' = a1;
+            cur' = nl;
+            rf' = rf.push(OwnedSplitFrame(val: v, sib: nr));
+            done' = false;
+            failed' = false;
+          } else {
+            a' = a1;
+            cur' = nr;
+            rem' = rem - (ls + 1);
+            lf' = lf.push(OwnedSplitFrame(val: v, sib: nl));
+            done' = false;
+            failed' = false;
+          }
+        }
+      };
+    };
+    if st.failed {
+      #seqErr(st.err)
+    } else {
+      rejoin_owned_spines(st.a, st.lf, st.rf, st.l_seed, st.r_seed)
+    }
+  }
+}
+
+/// Takes prefix `0..count` from a borrowed tree in `O(log n)` time.
+seq_take_borrowed(arena: SeqArena, root: int, count: int) -> (SeqArena, int) | SeqError {
+  if root < 0 || count <= 0 {
+    (arena, seq_none())
+  } else if count >= seq_node_size(arena, root) {
+    (seq_retain_node(arena, root), root)
+  } else {
+    st = loop {
+      initial .a = arena;
+      initial cur = root;
+      initial rem = count;
+      initial .lf: [int] = [];
+      initial .l_seed = seq_none();
+      initial .done = false;
+      while cur >= 0 && !done;
+      n = seq_node_ref(a, cur);
+      if rem == n.size {
+        a' = seq_retain_node(a, cur);
+        l_seed' = cur;
+        done' = true;
+      } else {
+        ls = seq_node_size(a, n.left);
+        if rem <= ls {
+          cur' = n.left;
+          done' = false;
+        } else {
+          next_rem = rem - (ls + 1);
+          cur' = n.right;
+          rem' = next_rem;
+          lf' = lf.push(cur);
+          done' = next_rem == 0;
+        }
+      };
+    };
+    match rejoin_borrowed_spines(st.a, st.lf, [], st.l_seed, seq_none()) {
+      #seqErr(e) -> #seqErr(e),
+      (a1, l_out, _r) -> (a1, l_out),
+    }
+  }
+}
+
+/// Takes prefix `0..count` from an owned tree in `O(log n)` time, releasing dropped suffixes immediately.
+seq_take_owned(arena: SeqArena, root: int, count: int) -> (SeqArena, int) | SeqError {
+  total = seq_node_size(arena, root);
+  if count <= 0 {
+    (seq_release_node(arena, root), seq_none())
+  } else if count >= total {
+    (arena, root)
+  } else {
+    match seq_split_at_rank_owned(arena, root, count) {
+      #seqErr(e) -> #seqErr(e),
+      (a1, l_out, r_out) -> (seq_release_node(a1, r_out), l_out),
+    }
+  }
+}
+
+/// Drops prefix `0..count` from a borrowed tree in `O(log n)` time.
+seq_drop_borrowed(arena: SeqArena, root: int, count: int) -> (SeqArena, int) | SeqError {
+  if root < 0 {
+    (arena, seq_none())
+  } else if count <= 0 {
+    (seq_retain_node(arena, root), root)
+  } else if count >= seq_node_size(arena, root) {
+    (arena, seq_none())
+  } else {
+    st = loop {
+      initial .a = arena;
+      initial cur = root;
+      initial skip = count;
+      initial .rf: [int] = [];
+      initial .r_seed = seq_none();
+      initial .done = false;
+      while cur >= 0 && !done;
+      if skip == 0 {
+        a' = seq_retain_node(a, cur);
+        skip' = 0;
+        r_seed' = cur;
+        done' = true;
+      } else {
+        n = seq_node_ref(a, cur);
+        ls = seq_node_size(a, n.left);
+        if skip <= ls {
+          cur' = n.left;
+          rf' = rf.push(cur);
+          done' = false;
+        } else {
+          cur' = n.right;
+          skip' = skip - (ls + 1);
+          done' = false;
+        }
+      };
+    };
+    match rejoin_borrowed_spines(st.a, [], st.rf, seq_none(), st.r_seed) {
+      #seqErr(e) -> #seqErr(e),
+      (a1, _l, r_out) -> (a1, r_out),
+    }
+  }
+}
+
+/// Drops prefix `0..count` from an owned tree in `O(log n)` time, releasing dropped prefixes immediately.
+seq_drop_owned(arena: SeqArena, root: int, count: int) -> (SeqArena, int) | SeqError {
+  total = seq_node_size(arena, root);
+  if count <= 0 {
+    (arena, root)
+  } else if count >= total {
+    (seq_release_node(arena, root), seq_none())
+  } else {
+    match seq_split_at_rank_owned(arena, root, count) {
+      #seqErr(e) -> #seqErr(e),
+      (a1, l_out, r_out) -> (seq_release_node(a1, l_out), r_out),
+    }
+  }
+}

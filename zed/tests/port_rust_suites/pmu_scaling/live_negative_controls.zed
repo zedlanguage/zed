@@ -1,0 +1,139 @@
+//! Live `port(Pmu)` fail-closed negative-control harness proving every scaling and allocation check can fail
+//! on real hardware retired-instruction and heap-byte counters.
+//!
+//! - Ports: crates/zed-benchkit/src/tests.rs
+//! - Ports: crates/zed-driver/tests/r10_pure_zed_pmu_bench_scaling.rs
+//!
+//! Executes 6 live negative controls at `1x -> 8x` and asserts each produces its exact failing [Verdict]:
+//! `#workLimitExceeded` (`O(n^2)`), `#sublinearLimitExceeded` (`O(n)` as `O(1)` and `O(log n)`),
+//! `#unexpectedAllocation`, `#unexpectedZeroBytes`, and `#bytesLimitExceeded`.
+
+import verdict_engine.{ScalingSample, byte_delta, eval_scaling};
+import workloads.{neg_hidden_alloc, neg_linear_work, neg_quadratic_alloc, neg_quadratic_zero};
+
+/// Named scale factors and exit codes as scalar constants so Pre-PE (`--opt off`) performs `0 B` heap lookup
+/// inside measured negative-control windows.
+local ZERO = 0;
+
+local N_QUAD_1 = 32;
+
+local N_QUAD_8 = 256;
+
+local N_LIN_1 = 128;
+
+local N_LIN_8 = 1024;
+
+local N_ALLOC_1 = 256;
+
+local N_ALLOC_8 = 2048;
+
+local N_TAB_1 = 16;
+
+local N_TAB_8 = 128;
+
+local ERR_NO_PMU = -1;
+
+local ERR_NEG_CTRL = -3;
+
+local PASS_COUNT = 6;
+
+/// Verifies the 3 work-regime negative controls (`O(n^2)` and mislabeled `O(1)` / `O(log n)`).
+local verify_work_negatives(h: int) -> bool {
+  _ = pmu_start(h) else #pmuUnavailable -> ();
+  b0 = heap_alloc_bytes() else #pmuUnavailable -> ZERO;
+  q1 = neg_quadratic_zero(N_QUAD_1);
+  b1 = heap_alloc_bytes() else #pmuUnavailable -> ZERO;
+  wq1 = pmu_stop_read(h) else #pmuUnavailable -> ZERO, #pmuMultiplexed -> ZERO;
+  _ = pmu_start(h) else #pmuUnavailable -> ();
+  b2 = heap_alloc_bytes() else #pmuUnavailable -> ZERO;
+  q8 = neg_quadratic_zero(N_QUAD_8);
+  b3 = heap_alloc_bytes() else #pmuUnavailable -> ZERO;
+  wq8 = pmu_stop_read(h) else #pmuUnavailable -> ZERO, #pmuMultiplexed -> ZERO;
+  v_quad = eval_scaling(
+    ScalingSample(ws: wq1, wl: wq8, bs: byte_delta(b0, b1), bl: byte_delta(b2, b3)),
+    #linear,
+    #expectZero,
+  );
+  _ = pmu_start(h) else #pmuUnavailable -> ();
+  b4 = heap_alloc_bytes() else #pmuUnavailable -> ZERO;
+  l1 = neg_linear_work(N_LIN_1);
+  b5 = heap_alloc_bytes() else #pmuUnavailable -> ZERO;
+  wl1 = pmu_stop_read(h) else #pmuUnavailable -> ZERO, #pmuMultiplexed -> ZERO;
+  _ = pmu_start(h) else #pmuUnavailable -> ();
+  b6 = heap_alloc_bytes() else #pmuUnavailable -> ZERO;
+  l8 = neg_linear_work(N_LIN_8);
+  b7 = heap_alloc_bytes() else #pmuUnavailable -> ZERO;
+  wl8 = pmu_stop_read(h) else #pmuUnavailable -> ZERO, #pmuMultiplexed -> ZERO;
+  lin_sample = ScalingSample(ws: wl1, wl: wl8, bs: byte_delta(b4, b5), bl: byte_delta(b6, b7));
+  v_o1_fail = eval_scaling(lin_sample, #o1, #expectZero);
+  v_ologn_fail = eval_scaling(lin_sample, #ologn, #expectZero);
+  v_quad == #workLimitExceeded
+    && v_o1_fail == #sublinearLimitExceeded
+    && v_ologn_fail == #sublinearLimitExceeded
+    && q1 + q8 + l1 + l8 > ZERO
+}
+
+/// Verifies the 3 byte-policy negative controls (`ExpectZero`, `MustAllocate`, and `O(n^2)` bytes).
+local verify_byte_negatives(h: int) -> bool {
+  _ = pmu_start(h) else #pmuUnavailable -> ();
+  b0 = heap_alloc_bytes() else #pmuUnavailable -> ZERO;
+  a1 = neg_hidden_alloc(N_ALLOC_1);
+  b1 = heap_alloc_bytes() else #pmuUnavailable -> ZERO;
+  wa1 = pmu_stop_read(h) else #pmuUnavailable -> ZERO, #pmuMultiplexed -> ZERO;
+  _ = pmu_start(h) else #pmuUnavailable -> ();
+  b2 = heap_alloc_bytes() else #pmuUnavailable -> ZERO;
+  a8 = neg_hidden_alloc(N_ALLOC_8);
+  b3 = heap_alloc_bytes() else #pmuUnavailable -> ZERO;
+  wa8 = pmu_stop_read(h) else #pmuUnavailable -> ZERO, #pmuMultiplexed -> ZERO;
+  v_hidden = eval_scaling(
+    ScalingSample(ws: wa1, wl: wa8, bs: byte_delta(b0, b1), bl: byte_delta(b2, b3)),
+    #linear,
+    #expectZero,
+  );
+  _ = pmu_start(h) else #pmuUnavailable -> ();
+  b4 = heap_alloc_bytes() else #pmuUnavailable -> ZERO;
+  z1 = neg_linear_work(N_LIN_1);
+  b5 = heap_alloc_bytes() else #pmuUnavailable -> ZERO;
+  wz1 = pmu_stop_read(h) else #pmuUnavailable -> ZERO, #pmuMultiplexed -> ZERO;
+  _ = pmu_start(h) else #pmuUnavailable -> ();
+  b6 = heap_alloc_bytes() else #pmuUnavailable -> ZERO;
+  z8 = neg_linear_work(N_LIN_8);
+  b7 = heap_alloc_bytes() else #pmuUnavailable -> ZERO;
+  wz8 = pmu_stop_read(h) else #pmuUnavailable -> ZERO, #pmuMultiplexed -> ZERO;
+  v_zero_bytes = eval_scaling(
+    ScalingSample(ws: wz1, wl: wz8, bs: byte_delta(b4, b5), bl: byte_delta(b6, b7)),
+    #linear,
+    #mustAllocate,
+  );
+  _ = pmu_start(h) else #pmuUnavailable -> ();
+  b8 = heap_alloc_bytes() else #pmuUnavailable -> ZERO;
+  t1 = neg_quadratic_alloc(N_TAB_1);
+  b9 = heap_alloc_bytes() else #pmuUnavailable -> ZERO;
+  wt1 = pmu_stop_read(h) else #pmuUnavailable -> ZERO, #pmuMultiplexed -> ZERO;
+  _ = pmu_start(h) else #pmuUnavailable -> ();
+  b10 = heap_alloc_bytes() else #pmuUnavailable -> ZERO;
+  t8 = neg_quadratic_alloc(N_TAB_8);
+  b11 = heap_alloc_bytes() else #pmuUnavailable -> ZERO;
+  wt8 = pmu_stop_read(h) else #pmuUnavailable -> ZERO, #pmuMultiplexed -> ZERO;
+  v_quad_bytes = eval_scaling(
+    ScalingSample(ws: wt1, wl: wt8, bs: byte_delta(b8, b9), bl: byte_delta(b10, b11)),
+    #linear,
+    #mustAllocate,
+  );
+  v_hidden == #unexpectedAllocation
+    && v_zero_bytes == #unexpectedZeroBytes
+    && v_quad_bytes == #bytesLimitExceeded
+    && a1 + a8 + z1 + z8 + t1 + t8 > ZERO
+}
+
+/// Live `port(Pmu)` negative-control entrypoint: returns `6` when all 6 fail-closed controls trip, `-1` if
+/// PMU is unavailable, or `-3` if any negative control failed to trip.
+main() -> int {
+  h = pmu_open() else #pmuUnavailable -> ERR_NO_PMU;
+  if h < ZERO { ERR_NO_PMU } else {
+    work_ok = verify_work_negatives(h);
+    byte_ok = verify_byte_negatives(h);
+    _ = pmu_close(h) else #pmuUnavailable -> ();
+    if work_ok && byte_ok then PASS_COUNT else ERR_NEG_CTRL
+  }
+}

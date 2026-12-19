@@ -1,0 +1,195 @@
+//! Mirrors: crates/zed-rt/src/seq_iter.rs
+//!
+//! Iterative forward/reverse iterators, materialization, order verification,
+//! and structural `WB(3, 2)` + monoid summary invariant verifier for `Seq`.
+
+import rt.patch_seq.seq_order.{
+  OrderTag,
+  SeqError,
+  order_is_ordered,
+  order_satisfies_pair,
+  seq_cmp_int,
+};
+import rt.patch_seq.seq_tree.{SeqArena, SeqHandle, seq_combine_node_summary, seq_is_wb_balanced, seq_node_ref, seq_node_size, seq_none};
+import rt.patch_seq.seq_core.{seq_len};
+
+/// Iterative forward in-order iterator over a `SeqHandle`.
+struct SeqIter { stack: [int], remaining: int }
+
+/// Iterative reverse in-order iterator over a `SeqHandle`.
+struct SeqRevIter { stack: [int], remaining: int }
+
+/// Pushes the left spine starting at [start] onto [stack].
+local push_left_spine(arena: SeqArena, stack: [int], start: int) -> [int] = loop {
+  initial cur = start;
+  initial .st = stack;
+  while cur >= 0;
+  st' = st.push(cur);
+  cur' = seq_node_ref(arena, cur).left;
+}.st;
+
+/// Pushes the right spine starting at [start] onto [stack].
+local push_right_spine(arena: SeqArena, stack: [int], start: int) -> [int] = loop {
+  initial cur = start;
+  initial .st = stack;
+  while cur >= 0;
+  st' = st.push(cur);
+  cur' = seq_node_ref(arena, cur).right;
+}.st;
+
+/// Constructs a forward iterator over [seq].
+seq_iter_new(arena: SeqArena, seq: SeqHandle) -> SeqIter = SeqIter(
+  stack: push_left_spine(arena, [], seq.root),
+  remaining: seq_len(arena, seq),
+);
+
+/// Advances [it] by one element, returning `(next_iter, val)` or `#none`.
+seq_iter_next(arena: SeqArena, it: SeqIter) -> (SeqIter, int) | #none = if it.stack.len == 0 {
+  #none
+} else {
+  last_i = it.stack.len - 1;
+  ptr = it.stack[last_i] else #outOfBounds -> seq_none();
+  s0 = it.stack.slice(0, last_i);
+  n = seq_node_ref(arena, ptr);
+  s1 = push_left_spine(arena, s0, n.right);
+  rem = if it.remaining > 0 then it.remaining - 1 else 0;
+  (SeqIter(stack: s1, remaining: rem), n.val)
+};
+
+/// Constructs a reverse iterator over [seq].
+seq_rev_iter_new(arena: SeqArena, seq: SeqHandle) -> SeqRevIter = SeqRevIter(
+  stack: push_right_spine(arena, [], seq.root),
+  remaining: seq_len(arena, seq),
+);
+
+/// Advances reverse iterator [it] by one element, returning `(next_iter, val)` or `#none`.
+seq_rev_iter_next(arena: SeqArena, it: SeqRevIter) -> (SeqRevIter, int) | #none = if it.stack.len == 0 {
+  #none
+} else {
+  last_i = it.stack.len - 1;
+  ptr = it.stack[last_i] else #outOfBounds -> seq_none();
+  s0 = it.stack.slice(0, last_i);
+  n = seq_node_ref(arena, ptr);
+  s1 = push_right_spine(arena, s0, n.left);
+  rem = if it.remaining > 0 then it.remaining - 1 else 0;
+  (SeqRevIter(stack: s1, remaining: rem), n.val)
+};
+
+/// Materializes all elements of [seq] into an array in `O(n)` time.
+seq_to_array(arena: SeqArena, seq: SeqHandle) -> [int] = loop {
+  initial .it = seq_iter_new(arena, seq);
+  initial .out: [int] = [];
+  initial .done = false;
+  while !done;
+  match seq_iter_next(arena, it) {
+    #none -> {
+      done' = true;
+    },
+    (next_it, v) -> {
+      it' = next_it;
+      out' = out.push(v);
+      done' = false;
+    },
+  };
+}.out;
+
+/// Materializes all elements of [seq] in reverse order in `O(n)` time.
+seq_to_rev_array(arena: SeqArena, seq: SeqHandle) -> [int] = loop {
+  initial .it = seq_rev_iter_new(arena, seq);
+  initial .out: [int] = [];
+  initial .done = false;
+  while !done;
+  match seq_rev_iter_next(arena, it) {
+    #none -> {
+      done' = true;
+    },
+    (next_it, v) -> {
+      it' = next_it;
+      out' = out.push(v);
+      done' = false;
+    },
+  };
+}.out;
+
+/// Verifies in `O(n)` time that all adjacent elements of [seq] satisfy [order].
+seq_verify_order(arena: SeqArena, seq: SeqHandle, order: OrderTag) -> bool | SeqError = if !order_is_ordered(
+  order,
+) {
+  true
+} else {
+  st = loop {
+    initial .it = seq_iter_new(arena, seq);
+    initial .has_prev = false;
+    initial .prev = 0;
+    initial rank = 0;
+    initial .bad_rank = -1;
+    initial .done = false;
+    while !done && bad_rank < 0;
+    match seq_iter_next(arena, it) {
+      #none -> {
+        done' = true;
+      },
+      (next_it, v) -> {
+        ok = if !has_prev then true else order_satisfies_pair(order, seq_cmp_int(prev, v));
+        it' = next_it;
+        has_prev' = true;
+        prev' = v;
+        rank' = rank + 1;
+        bad_rank' = if ok then -1 else rank;
+        done' = false;
+      },
+    };
+  };
+  if st.bad_rank >= 0 then #seqErr(#orderViolation(order:, rank: st.bad_rank)) else true
+};
+
+/// Verifies [order] and returns [seq] updated with [order].
+seq_with_verified_order(arena: SeqArena, seq: SeqHandle, order: OrderTag) -> SeqHandle | SeqError = match seq_verify_order(
+  arena,
+  seq,
+  order,
+) {
+  #seqErr(e) -> #seqErr(e),
+  _ -> SeqHandle(root: seq.root, order:),
+};
+
+/// Iteratively verifies `WB(3, 2)` balance, subtree size, `rc > 0`, and monoid summary across every node.
+seq_verify_invariants(arena: SeqArena, seq: SeqHandle) -> bool = if seq.root < 0 {
+  true
+} else {
+  st = loop {
+    initial .work: [int] = [seq.root];
+    initial .ok = true;
+    while work.len > 0 && ok;
+    last_i = work.len - 1;
+    ptr = work[last_i] else #outOfBounds -> seq_none();
+    w0 = work.slice(0, last_i);
+    n = seq_node_ref(arena, ptr);
+    ls = seq_node_size(arena, n.left);
+    rs = seq_node_size(arena, n.right);
+    expected = seq_combine_node_summary(arena, n.left, n.val, n.right);
+    sum_ok = n.summary.count == expected.count
+      && n.summary.sum == expected.sum
+      && n.summary.min_val == expected.min_val
+      && n.summary.max_val == expected.max_val;
+    node_ok = n.rc > 0 && n.size == 1 + ls + rs && seq_is_wb_balanced(ls, rs) && sum_ok;
+    w1 = if n.right >= 0 then w0.push(n.right) else w0;
+    w2 = if n.left >= 0 then w1.push(n.left) else w1;
+    work' = w2;
+    ok' = node_ok;
+  };
+  st.ok
+};
+
+/// Verifies both structural `WB(3, 2)` invariants and the carried [OrderTag].
+seq_check_invariants_with_order(arena: SeqArena, seq: SeqHandle) -> bool = if !seq_verify_invariants(
+  arena,
+  seq,
+) {
+  false
+} else {
+  match seq_verify_order(arena, seq, seq.order) {
+    #seqErr(_) -> false,
+    _ -> true,
+  }
+};

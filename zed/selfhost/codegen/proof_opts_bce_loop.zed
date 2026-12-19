@@ -1,0 +1,453 @@
+//! Loop-induction, affine/2D sum proof, and frame-slot helpers for symbolic BCE.
+//!
+//! Mirrors: crates/zed-codegen/src/proof_opts_bce_loop.rs
+
+import codegen.proof_opts_bce.{
+  BCE_MAX_AFFINE_DEPTH,
+  BCE_MAX_GUARD_DEPTH,
+  BceContext,
+  bce_decompose_affine,
+  bce_is_pure_bool_guard,
+  bce_resolve,
+  bce_resolve_array_len_offset,
+};
+import codegen.proof_opts_bce_lower.{
+  ExtendedBceContext,
+  ExtendedBceFacts,
+  bce_bin_prim,
+  bce_const_i64_of,
+  bce_ext_pair_key,
+  bce_lower_of_rec,
+  bce_resolve_len,
+  extended_bce_record_lower,
+  extended_bce_record_sym,
+  extended_bce_record_upper,
+};
+import zir.ir.{ZirModule, zir_const_val, zir_node_inputs, zir_region_pool_slice};
+import zir.ir_ids.{RegionId, ValueId};
+import zir.ir_ops.{PrimOp};
+
+/// Returns `true` iff [v] is `x op y` or `y op x` for commutative binary primitive [op].
+local bce_is_pair(ctx: BceContext, m: ZirModule, v: ValueId, is_mul: bool, x: ValueId, y: ValueId) -> bool {
+  match bce_bin_prim(ctx, m, v) {
+    #none -> false,
+    #some((w, a, b)) -> {
+      op_ok = if is_mul { match w { #mul -> true, _ -> false } } else {
+        match w { #add -> true, _ -> false }
+      };
+      op_ok
+        && (bce_resolve(ctx, a) == x && bce_resolve(ctx, b) == y
+          || bce_resolve(ctx, a) == y && bce_resolve(ctx, b) == x)
+    },
+  }
+}
+
+/// Returns the constant boolean result of single-constant region [rid], if any.
+bce_region_const_bool(m: ZirModule, rid: RegionId) -> #none | #some(bool) = match m.regions[rid] {
+  #outOfBounds -> #none,
+  rg -> match rg.results[0] {
+    #outOfBounds -> #none,
+    rv -> match m.values[rv] {
+      #outOfBounds -> #none,
+      vdef -> match vdef.origin {
+        #nodeOutput(nid, _) -> match m.nodes[nid] {
+          #outOfBounds -> #none,
+          nd -> match nd.kind {
+            #constVal(cid) -> match zir_const_val(m, cid) { #some(#bool(b)) -> #some(b), _ -> #none },
+            _ -> #none,
+          },
+        },
+        _ -> #none,
+      },
+    },
+  },
+};
+
+/// Returns `true` iff [vid] is an unboxed pure `Bool` guard value in [m].
+bce_is_pure_bool(m: ZirModule, forced_boxed: [bool], vid: ValueId) -> bool {
+  boxed = forced_boxed[vid] else #outOfBounds -> false;
+  !boxed && bce_is_pure_bool_guard(m, vid)
+}
+
+/// Checks whether frame-array slot [k] of loop parameter [p] is monotonically non-decreasing in [val].
+bce_slot_mono_ge(ctx: BceContext, m: ZirModule, val: ValueId, p: ValueId, k: int, d: int) -> bool {
+  c = bce_resolve(ctx, val);
+  if d >= BCE_MAX_AFFINE_DEPTH { false } else if c == p { true } else {
+    match m.values[c] {
+      #outOfBounds -> false,
+      vdef -> match vdef.origin {
+        #nodeOutput(nid, idx) -> match m.nodes[nid] {
+          #outOfBounds -> false,
+          nd -> match nd.kind {
+            #prim(#arraySet) -> {
+              ins: [ValueId] = match zir_node_inputs(m, nid) { #some(xs) -> xs, #none -> [] };
+              if ins.len != 3 { false } else {
+                a = ins[0] else #outOfBounds -> 0;
+                iv = ins[1] else #outOfBounds -> 0;
+                nv = ins[2] else #outOfBounds -> 0;
+                match bce_const_i64_of(m, bce_resolve(ctx, iv)) {
+                  #none -> false,
+                  #some(sk) -> {
+                    slot_ok = if sk != k { true } else {
+                      (nb, no) = bce_decompose_affine(ctx, m, nv, 0);
+                      no >= 0
+                        && match bce_bin_prim(ctx, m, nb) {
+                          #some((#arrayGet, ga, gi)) -> bce_resolve(ctx, ga) == p
+                            && bce_const_i64_of(m, bce_resolve(ctx, gi)) == #some(k),
+                          _ -> false,
+                        }
+                    };
+                    slot_ok && bce_slot_mono_ge(ctx, m, a, p, k, d + 1)
+                  },
+                }
+              }
+            },
+            #gamma(brs) -> {
+              rids: [RegionId] = match zir_region_pool_slice(m, brs) { #some(xs) -> xs, #none -> [] };
+              rids.len > 0
+                && loop i {
+                  initial .ok = true;
+                  while i < rids.len && ok;
+                  rid = rids[i] else #outOfBounds -> -1;
+                  ok' = match m.regions[rid] {
+                    #outOfBounds -> false,
+                    rg -> match rg.results[idx] {
+                      #outOfBounds -> false,
+                      rv -> bce_slot_mono_ge(ctx, m, rv, p, k, d + 1),
+                    },
+                  };
+                }.ok
+            },
+            _ -> false,
+          },
+        },
+        _ -> false,
+      },
+    }
+  }
+}
+
+/// Marks non-negative monotonic array-frame slots on loop parameter [p] initialized by [iv] and stepped to
+/// [nv].
+bce_mark_nonneg_slots(
+  ctx: ExtendedBceContext,
+  m: ZirModule,
+  p: ValueId,
+  iv: ValueId,
+  nv: ValueId,
+) -> ExtendedBceContext {
+  ic = bce_resolve(ctx.base, iv);
+  match m.values[ic] {
+    #outOfBounds -> ctx,
+    vdef -> match vdef.origin {
+      #nodeOutput(nid, _) -> match m.nodes[nid] {
+        #outOfBounds -> ctx,
+        nd -> match nd.kind {
+          #prim(#arrayMake) -> {
+            ins: [ValueId] = match zir_node_inputs(m, nid) { #some(xs) -> xs, #none -> [] };
+            loop slot {
+              initial .cur = ctx;
+              while slot < ins.len;
+              e = ins[slot] else #outOfBounds -> 0;
+              init_ok = match bce_const_i64_of(m, bce_resolve(cur.base, e)) {
+                #some(cv) -> cv >= 0,
+                #none -> false,
+              };
+              if init_ok && bce_slot_mono_ge(cur.base, m, nv, p, slot, 0) {
+                cur' = cur with { slot_nonneg = cur.slot_nonneg.set(bce_ext_pair_key(p, slot), true) };
+              };
+            }.cur
+          },
+          _ -> ctx,
+        },
+      },
+      _ -> ctx,
+    },
+  }
+}
+
+/// Proves 2D row-major index `r * stride + col + col_off < ca.len` from symbolic row/col bounds.
+local bce_proves_2d_dir(
+  ctx: BceContext,
+  m: ZirModule,
+  f: ExtendedBceFacts,
+  ca: ValueId,
+  r: ValueId,
+  s: ValueId,
+  col: ValueId,
+  col_off: int,
+) -> bool {
+  r_ge0 = match bce_lower_of_rec(ctx, m, f.base, r, false, 0) { #some(l) -> l >= 0, #none -> false };
+  s_ge0 = match bce_lower_of_rec(ctx, m, f.base, s, false, 0) { #some(l) -> l >= 0, #none -> false };
+  col_ok = match f.upper_lt_sym.get(bce_ext_pair_key(col, s)) { #notFound -> false, cm -> cm >= col_off };
+  if !r_ge0 || !s_ge0 || !col_ok { false } else {
+    loop i {
+      initial .found = false;
+      while i < f.upper_lt_sym_keys.len && !found;
+      (rv, rows) = f.upper_lt_sym_keys[i] else #outOfBounds -> (-1, -1);
+      rm = f.upper_lt_sym.get(bce_ext_pair_key(rv, rows)) else #notFound -> -1;
+      if rv == r && rm >= 0 {
+        found' = loop j {
+          initial .hit = false;
+          while j < f.upper_lt_len_keys.len && !hit;
+          (mv, ma) = f.upper_lt_len_keys[j] else #outOfBounds -> (-1, -1);
+          mm = f.base.upper_lt_len.get(bce_ext_pair_key(mv, ma)) else #notFound -> -2;
+          hit' = ma == ca && mm >= -1 && bce_is_pair(ctx, m, mv, true, rows, s);
+        }.hit;
+      };
+    }.found
+  }
+}
+
+/// Checks one `(t, o)` orientation for affine sum / 2D bounds proof in [f].
+local bce_proves_sum_dir(
+  ctx: BceContext,
+  m: ZirModule,
+  f: ExtendedBceFacts,
+  ca: ValueId,
+  t: ValueId,
+  o: ValueId,
+  io: int,
+) -> bool {
+  (tb, to) = bce_decompose_affine(ctx, m, t, 0);
+  tot = io + to;
+  sum_hit = loop i {
+    initial .found = false;
+    while i < f.upper_lt_sym_keys.len && !found;
+    (u, lim) = f.upper_lt_sym_keys[i] else #outOfBounds -> (-1, -1);
+    if u == tb {
+      ms = f.upper_lt_sym.get(bce_ext_pair_key(u, lim)) else #notFound -> -1;
+      found' = loop j {
+        initial .hit = false;
+        while j < f.upper_lt_len_keys.len && !hit;
+        (sv, sa) = f.upper_lt_len_keys[j] else #outOfBounds -> (-1, -1);
+        ml = f.base.upper_lt_len.get(bce_ext_pair_key(sv, sa)) else #notFound -> -2;
+        hit' = sa == ca && bce_is_pair(ctx, m, sv, false, o, lim) && tot <= ml + ms + 1;
+      }.hit;
+    };
+  }.found;
+  if sum_hit { true } else if tot >= 0 {
+    match bce_bin_prim(ctx, m, o) {
+      #some((#mul, m0, m1)) -> {
+        c0 = bce_resolve(ctx, m0);
+        c1 = bce_resolve(ctx, m1);
+        bce_proves_2d_dir(ctx, m, f, ca, c0, c1, tb, tot) || bce_proves_2d_dir(ctx, m, f, ca, c1, c0, tb, tot)
+      },
+      _ -> false,
+    }
+  } else { false }
+}
+
+/// Proves `0 <= idx < arr.len` in region [rid] using direct upper bounds, affine sums, and 2D indexing.
+bce_ext_proves_in_bounds(
+  ctx: ExtendedBceContext,
+  m: ZirModule,
+  rid: RegionId,
+  arr: ValueId,
+  idx: ValueId,
+) -> bool = match ctx.ext_facts.get(rid) {
+  #notFound -> false,
+  f -> {
+    ca = bce_resolve_len(ctx, arr);
+    (ib, io) = bce_decompose_affine(ctx.base, m, idx, 0);
+    direct = match f.base.upper_lt_len.get(bce_ext_pair_key(ib, ca)) {
+      #notFound -> false,
+      margin -> io <= margin
+        && match bce_lower_of_rec(ctx.base, m, f.base, ib, true, 0) {
+          #some(l) -> l + io >= 0,
+          #none -> false,
+        },
+    };
+    if direct { true } else {
+      match bce_bin_prim(ctx.base, m, ib) {
+        #some((#add, a, b)) -> {
+          x = bce_resolve(ctx.base, a);
+          y = bce_resolve(ctx.base, b);
+          x_ge0 = match bce_lower_of_rec(ctx.base, m, f.base, x, true, 0) {
+            #some(l) -> l >= 0,
+            #none -> false,
+          };
+          y_ge0 = match bce_lower_of_rec(ctx.base, m, f.base, y, true, 0) {
+            #some(l) -> l >= 0,
+            #none -> false,
+          };
+          io >= 0
+            && x_ge0
+            && y_ge0
+            && (bce_proves_sum_dir(ctx.base, m, f, ca, x, y, io)
+              || bce_proves_sum_dir(ctx.base, m, f, ca, y, x, io))
+        },
+        _ -> false,
+      }
+    }
+  },
+};
+
+/// Records comparison `l < r` (if [strict]) or `l <= r` into [out], propagating transitive `upper_lt_len`.
+bce_record_cmp(
+  ctx: BceContext,
+  m: ZirModule,
+  strict: bool,
+  l: ValueId,
+  r: ValueId,
+  parent: ExtendedBceFacts,
+  out: ExtendedBceFacts,
+) -> ExtendedBceFacts {
+  (lb, lo) = bce_decompose_affine(ctx, m, l, 0);
+  (rb, ro) = bce_decompose_affine(ctx, m, r, 0);
+  adj = if strict then 0 else 1;
+  s_inc = if strict then 1 else 0;
+  out1 = match bce_resolve_array_len_offset(ctx, m, r, 0) {
+    #some((arr, loff)) -> extended_bce_record_upper(out, lb, arr, lo - loff - adj),
+    #none -> {
+      o0 = extended_bce_record_sym(out, lb, rb, lo - ro - adj);
+      o1 = loop i {
+        initial .acc = o0;
+        while i < parent.upper_lt_len_keys.len;
+        (bv, arr) = parent.upper_lt_len_keys[i] else #outOfBounds -> (-1, -1);
+        if bv == rb {
+          bm = parent.base.upper_lt_len.get(bce_ext_pair_key(bv, arr)) else #notFound -> 0;
+          acc' = extended_bce_record_upper(acc, lb, arr, lo - ro + bm + s_inc);
+        };
+      }.acc;
+      loop i {
+        initial .acc = o1;
+        while i < o0.upper_lt_len_keys.len;
+        (bv, arr) = o0.upper_lt_len_keys[i] else #outOfBounds -> (-1, -1);
+        if bv == rb {
+          bm = o0.base.upper_lt_len.get(bce_ext_pair_key(bv, arr)) else #notFound -> 0;
+          acc' = extended_bce_record_upper(acc, lb, arr, lo - ro + bm + s_inc);
+        };
+      }.acc
+    },
+  };
+  match bce_const_i64_of(m, bce_resolve(ctx, l)) {
+    #some(cv) -> extended_bce_record_lower(out1, rb, cv + s_inc - ro),
+    #none -> out1,
+  }
+}
+
+/// Extracts symbolic BCE facts from boolean guard [p] (optionally negated by [neg]) into [out].
+bce_extract_guard(
+  ctx: BceContext,
+  m: ZirModule,
+  p: ValueId,
+  neg: bool,
+  parent: ExtendedBceFacts,
+  out: ExtendedBceFacts,
+  d: int,
+) -> ExtendedBceFacts {
+  if d >= BCE_MAX_GUARD_DEPTH { out } else {
+    c = bce_resolve(ctx, p);
+    match m.values[c] {
+      #outOfBounds -> out,
+      vdef -> match vdef.origin {
+        #nodeOutput(nid, _) -> {
+          ins: [ValueId] = match zir_node_inputs(m, nid) { #some(xs) -> xs, #none -> [] };
+          match m.nodes[nid] {
+            #outOfBounds -> out,
+            nd -> match nd.kind {
+              #gamma(brs) -> {
+                rids: [RegionId] = match zir_region_pool_slice(m, brs) { #some(xs) -> xs, #none -> [] };
+                if ins.len > 0 && rids.len == 2 {
+                  sel = ins[0] else #outOfBounds -> 0;
+                  b0 = rids[0] else #outOfBounds -> 0;
+                  b1 = rids[1] else #outOfBounds -> 0;
+                  (chk, tgt) = if !neg then (b0, b1) else (b1, b0);
+                  if bce_region_const_bool(m, chk) == #some(neg) {
+                    match m.regions[tgt] {
+                      #outOfBounds -> out,
+                      rg -> match rg.results[0] {
+                        #outOfBounds -> out,
+                        rv -> {
+                          o1 = bce_extract_guard(ctx, m, sel, neg, parent, out, d + 1);
+                          bce_extract_guard(ctx, m, rv, neg, parent, o1, d + 1)
+                        },
+                      },
+                    }
+                  } else { out }
+                } else { out }
+              },
+              #prim(op) -> bce_extract_prim_guard(ctx, m, op, ins, neg, parent, out, d),
+              _ -> out,
+            },
+          }
+        },
+        _ -> out,
+      },
+    }
+  }
+}
+
+/// Extracts comparison/logical guard facts from a primitive guard node.
+local bce_extract_prim_guard(
+  ctx: BceContext,
+  m: ZirModule,
+  op: PrimOp,
+  ins: [ValueId],
+  neg: bool,
+  parent: ExtendedBceFacts,
+  out: ExtendedBceFacts,
+  d: int,
+) -> ExtendedBceFacts {
+  match op {
+    #not -> if ins.len == 1 {
+      bce_extract_guard(ctx, m, ins[0] else #outOfBounds -> 0, !neg, parent, out, d + 1)
+    } else { out },
+    #and -> if !neg && ins.len == 2 {
+      o1 = bce_extract_guard(ctx, m, ins[0] else #outOfBounds -> 0, neg, parent, out, d + 1);
+      bce_extract_guard(ctx, m, ins[1] else #outOfBounds -> 0, neg, parent, o1, d + 1)
+    } else { out },
+    #or -> if neg && ins.len == 2 {
+      o1 = bce_extract_guard(ctx, m, ins[0] else #outOfBounds -> 0, neg, parent, out, d + 1);
+      bce_extract_guard(ctx, m, ins[1] else #outOfBounds -> 0, neg, parent, o1, d + 1)
+    } else { out },
+    _ -> if ins.len != 2 { out } else {
+      a = ins[0] else #outOfBounds -> 0;
+      b = ins[1] else #outOfBounds -> 0;
+      match op {
+        #eq -> if !neg {
+          o1 = bce_record_cmp(ctx, m, false, a, b, parent, out);
+          bce_record_cmp(ctx, m, false, b, a, parent, o1)
+        } else { out },
+        #lt -> if !neg then bce_record_cmp(ctx, m, true, a, b, parent, out) else bce_record_cmp(
+          ctx,
+          m,
+          false,
+          b,
+          a,
+          parent,
+          out,
+        ),
+        #le -> if !neg then bce_record_cmp(ctx, m, false, a, b, parent, out) else bce_record_cmp(
+          ctx,
+          m,
+          true,
+          b,
+          a,
+          parent,
+          out,
+        ),
+        #gt -> if !neg then bce_record_cmp(ctx, m, true, b, a, parent, out) else bce_record_cmp(
+          ctx,
+          m,
+          false,
+          a,
+          b,
+          parent,
+          out,
+        ),
+        #ge -> if !neg then bce_record_cmp(ctx, m, false, b, a, parent, out) else bce_record_cmp(
+          ctx,
+          m,
+          true,
+          a,
+          b,
+          parent,
+          out,
+        ),
+        _ -> out,
+      }
+    },
+  }
+}

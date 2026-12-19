@@ -6,11 +6,13 @@
 
 #![forbid(unsafe_code)]
 
+use zed_hash::FastHashMap;
 use zed_intern::Interner;
 use zed_num::Int;
 use zed_span::Span;
 use zed_zir::{
-    ConstVal, EdgeFact, ModuleBuilder, NodeKind, ParamSpec, PrimOp, RegionKind, ZirType,
+    ApplyTarget, ConstVal, EdgeFact, ElseArm, EmptyLevelPolicy, LineageTransform, ModuleBuilder,
+    NodeKind, NodeRemapInfo, ParamSpec, PrimOp, RegionKind, ZirRemapOp, ZirType,
 };
 
 use super::cert::CarrierKind;
@@ -367,4 +369,92 @@ fn scan_consumer_and_else_handle_rejections() {
                 .is_none()
         );
     }
+}
+
+#[test]
+fn clone_node_into_preserves_remap_and_covers_nested_regions() {
+    let mut it = Interner::new();
+    let sym_err = it.intern("err");
+    let mut b = ModuleBuilder::new();
+    let (fid, mr, mp) = b
+        .begin_function(
+            it.intern("f"),
+            &[ParamSpec::new(fi()), ParamSpec::new(fb())],
+            true,
+            sp(),
+        )
+        .expect("fn");
+    let (_, c0) = b
+        .emit_const(mr, ConstVal::Int(Int::from(0)), fi(), sp())
+        .expect("c0");
+    let (n_inv, v_inv) = b
+        .emit_prim(mr, PrimOp::MapInverse, &[mp[0]], EdgeFact::unknown(), sp())
+        .expect("inv");
+    // Parameterized Theta body so clone_subregion exercises param cloning + Theta kind.
+    let (tb, tp) = b
+        .create_region(RegionKind::ThetaBody, &[ParamSpec::new(fi())])
+        .expect("tb");
+    let (_, f_false) = b
+        .emit_const(tb, ConstVal::Bool(false), fb(), sp())
+        .expect("ff");
+    b.set_region_results(tb, &[f_false, tp[0]]).expect("tb res");
+    let (n_theta, _) = b.emit_theta(mr, tb, &[c0], &[fi()], sp()).expect("theta");
+    // Gamma with two branches.
+    let (g0, _) = b.create_region(RegionKind::GammaBranch, &[]).expect("g0");
+    b.set_region_results(g0, &[c0]).expect("g0 res");
+    let (g1, _) = b.create_region(RegionKind::GammaBranch, &[]).expect("g1");
+    b.set_region_results(g1, &[mp[0]]).expect("g1 res");
+    let (n_gamma, _) = b
+        .emit_gamma(mr, mp[1], &[], &[g0, g1], &[fi()], sp())
+        .expect("gamma");
+    // ElseHandle with arm + default_arm = None, and another with default_arm = Some.
+    let (eb1, _) = b.create_region(RegionKind::ElseBody, &[]).expect("eb1");
+    b.set_region_results(eb1, &[c0]).expect("eb1 res");
+    let (eh1, _) = b.create_region(RegionKind::ElseHandler, &[]).expect("eh1");
+    b.set_region_results(eh1, &[c0]).expect("eh1 res");
+    let (n_else_none, _) = b
+        .emit_else_handle(
+            mr,
+            eb1,
+            &[ElseArm {
+                atom: sym_err,
+                handler: eh1,
+            }],
+            None,
+            &[],
+            &[fi()],
+            sp(),
+        )
+        .expect("else none");
+    let (eb2, _) = b.create_region(RegionKind::ElseBody, &[]).expect("eb2");
+    b.set_region_results(eb2, &[c0]).expect("eb2 res");
+    let (ed2, _) = b.create_region(RegionKind::ElseHandler, &[]).expect("ed2");
+    b.set_region_results(ed2, &[c0]).expect("ed2 res");
+    let (n_else_some, _) = b
+        .emit_else_handle(mr, eb2, &[], Some(ed2), &[], &[fi()], sp())
+        .expect("else some");
+    // Unsupported Apply kind -> clone_node_into returns None.
+    let (n_apply, _) = b
+        .emit_apply(mr, ApplyTarget::Direct(fid), &[mp[0], mp[1]], &[fi()], sp())
+        .expect("apply");
+    b.set_region_results(mr, &[v_inv]).expect("res");
+    let mut m = b.finish();
+    m.remaps.push(NodeRemapInfo {
+        node: n_inv,
+        op: ZirRemapOp::Inverse,
+        cert: None,
+        lineage: LineageTransform::Preserve,
+        empty_level_policy: EmptyLevelPolicy::PreserveEmpty,
+        may_collide: false,
+    });
+
+    let dst = super::clone::create_empty_region(&mut m, RegionKind::ThetaBody);
+    let mut vmap = FastHashMap::default();
+    let cloned_inv = super::clone::clone_node_into(&mut m, n_inv, dst, &mut vmap).expect("inv");
+    assert!(m.remaps.iter().any(|r| r.node == cloned_inv));
+    assert!(super::clone::clone_node_into(&mut m, n_theta, dst, &mut vmap).is_some());
+    assert!(super::clone::clone_node_into(&mut m, n_gamma, dst, &mut vmap).is_some());
+    assert!(super::clone::clone_node_into(&mut m, n_else_none, dst, &mut vmap).is_some());
+    assert!(super::clone::clone_node_into(&mut m, n_else_some, dst, &mut vmap).is_some());
+    assert!(super::clone::clone_node_into(&mut m, n_apply, dst, &mut vmap).is_none());
 }

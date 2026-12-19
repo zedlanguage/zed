@@ -957,9 +957,9 @@
           "anchor": "#perceus-persistent",
           "title": "Memory Reuse Without a Garbage Collector",
           "bfsLevel": 4,
-          "summary": "Stream multi-stage pipelines directly in CPU registers with Perceus zero-RAM producer-consumer fusion — and whenever data is stored, share unchanged structure across versions and reuse unique (`rc == 1`) memory in place with no garbage collector.",
+          "summary": "Under Zed's Unified Memory Plan (UMP), multi-stage pipelines stream directly in CPU registers via Perceus zero-RAM producer-consumer fusion — and whenever data is stored, unchanged structure is shared across versions and unique (`rc == 1`) memory is reused in place with no garbage collector.",
           "highlights": [
-            "Perceus zero-RAM fusion: chained `produce -> filter -> reduce` pipelines stream elements in registers without allocating intermediate arrays in RAM.",
+            "Unified Memory Plan (UMP) + Perceus zero-RAM fusion: chained `produce -> keepAbove -> reduce` pipelines stream elements in registers without allocating intermediate arrays in RAM.",
             "When a value has no other readers (`rc == 1`), Perceus updates and recycles its memory in place at C speed.",
             "Memory is freed the instant its last use finishes: no garbage collector, no lifetime annotations, and no pauses."
           ],
@@ -1123,7 +1123,7 @@
           "summary": "Zed's optimizer rewrites your math into faster forms — and every rewrite comes with a small certificate that a tiny, independently verified checker confirms before any machine code is produced.",
           "highlights": [
             "Rewrites like `(x + x) + (x * 0)` → `2 * x` are only accepted with a certificate showing they are equal.",
-            "The tiny-TCB checkers are formally verified in Lean 4 (813 machine-checked theorems, 813 `#print axioms` guards, 933 definitions under `--trust=0 -DwarningAsError=true`, v4.36.0).",
+            "The tiny-TCB checkers are formally verified in Lean 4 (1,880 machine-checked theorems, 1,735 `#print axioms` guards, 1,800 definitions under `--trust=0 -DwarningAsError=true`, v4.36.0).",
             "You get aggressive optimization without having to trust thousands of lines of optimizer code."
           ],
           "example": {

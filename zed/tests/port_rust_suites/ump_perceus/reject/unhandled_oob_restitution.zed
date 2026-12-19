@@ -1,0 +1,9 @@
+//! expect-reject: E_UNHANDLED_FAILURE
+//!
+//! `xs.set(idx, val)` may yield `#outOfBounds`; returning `[int]` without an `else #outOfBounds` handler
+//! leaves the failure atom unhandled (restitution requires explicit handling).
+//!
+//! - Ports: crates/zed-driver/tests/rc_restitute_parity.rs
+
+/// Mutates an array element without handling `#outOfBounds`.
+bad_set(xs: [int], idx: int, val: int) -> [int] = xs.set(idx, val);

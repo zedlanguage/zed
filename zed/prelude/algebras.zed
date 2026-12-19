@@ -194,7 +194,7 @@ oct8(e0: f64, e1: f64, e2: f64, e3: f64, e4: f64, e5: f64, e6: f64, e7: f64) -> 
   quat4(e4, e5, e6, e7),
 );
 
-/// Constructs an [`OctInt`] or [`OctF64`] from scalar [r] and 7-element imaginary vector [imVec].
+/// Constructs an [`OctInt`] or [`OctF64`] from scalar [r] and 7-element imaginary vector [v].
 oct(r: int, v: [int]) -> OctInt = alg_oi(
   quat(r, v),
   quat4(alg_i(v, 3), alg_i(v, 4), alg_i(v, 5), alg_i(v, 6)),

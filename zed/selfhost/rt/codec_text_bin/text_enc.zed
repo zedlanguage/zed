@@ -1,0 +1,352 @@
+//! Mirrors: crates/zed-rt/src/codec_bin/text_enc.rs
+
+import rt.codec_text_bin.bin_core.{BinCodecError, bin_check_budget, bin_err_bad_encoding, bin_err_truncated};
+import rt.codec_text_bin.text_core.{ct_hex_lower_byte, ct_sat_add};
+
+/// Chunk-invariant streaming decoder for strict canonical lowercase `hex`.
+struct HexDecoder { has_pending: bool, pending_nib: int, pending_at: int, consumed: int, failed: bool }
+
+/// Output of feeding [HexDecoder].
+struct HexStreamOut { dec: HexDecoder, out: [int] }
+
+/// Chunk-invariant streaming decoder for strict canonical RFC-4648 `base64`.
+struct Base64Decoder {
+  q0: int,
+  q1: int,
+  q2: int,
+  quad_len: int,
+  quad_start: int,
+  consumed: int,
+  saw_padding: bool,
+  failed: bool,
+}
+
+/// Output of feeding [Base64Decoder].
+struct Base64StreamOut { dec: Base64Decoder, out: [int] }
+
+/// Decoded Base64 quantum result.
+local struct B64QuantumOut { b0: int, b1: int, b2: int, count: int, padded: bool }
+
+/// ASCII constants for hex and base64.
+local TXE_EQ = 61;
+
+local TXE_PLUS = 43;
+
+local TXE_SLASH = 47;
+
+local TXE_ZERO = 48;
+
+local TXE_NINE = 57;
+
+local TXE_UPPER_A = 65;
+
+local TXE_UPPER_F = 70;
+
+local TXE_UPPER_Z = 90;
+
+local TXE_LOWER_A = 97;
+
+local TXE_LOWER_F = 102;
+
+local TXE_LOWER_Z = 122;
+
+/// Maps 6-bit index [v] (`0..=63`) to RFC-4648 standard Base64 alphabet byte.
+local txe_b64_char(v: int) -> int {
+  x = bitAnd(v, 63);
+  if x < 26 { TXE_UPPER_A + x } else if x < 52 { TXE_LOWER_A + (x - 26) } else if x < 62 {
+    TXE_ZERO + (x - 52)
+  } else if x == 62 { TXE_PLUS } else { TXE_SLASH }
+}
+
+/// Decodes one strict lowercase hex ASCII byte [b] at offset [at].
+local txe_decode_hex_nibble(b: int, at: int) -> int | BinCodecError = if b >= TXE_ZERO && b <= TXE_NINE {
+  b - TXE_ZERO
+} else if b >= TXE_LOWER_A && b <= TXE_LOWER_F { b - TXE_LOWER_A + 10 } else if b >= TXE_UPPER_A
+  && b <= TXE_UPPER_F { bin_err_bad_encoding(at, "hex", "non-canonical uppercase hex digit") } else {
+  bin_err_bad_encoding(at, "hex", "invalid hexadecimal byte")
+};
+
+/// Decodes one Base64 alphabet byte [b] at offset [at].
+local txe_decode_b64_val(b: int, at: int) -> int | BinCodecError = if b >= TXE_UPPER_A && b <= TXE_UPPER_Z {
+  b - TXE_UPPER_A
+} else if b >= TXE_LOWER_A && b <= TXE_LOWER_Z { b - TXE_LOWER_A + 26 } else if b >= TXE_ZERO
+  && b <= TXE_NINE { b - TXE_ZERO + 52 } else if b == TXE_PLUS { 62 } else if b == TXE_SLASH { 63 } else {
+  bin_err_bad_encoding(at, "base64", "invalid base64 alphabet byte")
+};
+
+/// Decodes one 4-byte Base64 quantum `(c0, c1, c2, c3)` at [q_base], enforcing RFC-4648 §3.5.
+local txe_decode_b64_quantum(c0: int, c1: int, c2: int, c3: int, q_base: int) -> B64QuantumOut
+  | BinCodecError = match txe_decode_b64_val(c0, q_base) {
+  (e is BinCodecError) -> e,
+  (v0 is int) -> match txe_decode_b64_val(c1, ct_sat_add(q_base, 1)) {
+    (e is BinCodecError) -> e,
+    (v1 is int) -> if c2 == TXE_EQ {
+      if c3 != TXE_EQ {
+        bin_err_bad_encoding(ct_sat_add(q_base, 3), "base64", "invalid base64 padding sequence")
+      } else if bitAnd(v1, 15) != 0 {
+        bin_err_bad_encoding(ct_sat_add(q_base, 1), "base64", "non-canonical base64 trailing bits")
+      } else { B64QuantumOut(b0: bitOr(shl(v0, 2), shr(v1, 4)), b1: 0, b2: 0, count: 1, padded: true) }
+    } else {
+      match txe_decode_b64_val(c2, ct_sat_add(q_base, 2)) {
+        (e is BinCodecError) -> e,
+        (v2 is int) -> if c3 == TXE_EQ {
+          if bitAnd(v2, 3) != 0 {
+            bin_err_bad_encoding(ct_sat_add(q_base, 2), "base64", "non-canonical base64 trailing bits")
+          } else {
+            B64QuantumOut(
+              b0: bitOr(shl(v0, 2), shr(v1, 4)),
+              b1: bitAnd(bitOr(shl(v1, 4), shr(v2, 2)), 255),
+              b2: 0,
+              count: 2,
+              padded: true,
+            )
+          }
+        } else {
+          match txe_decode_b64_val(c3, ct_sat_add(q_base, 3)) {
+            (e is BinCodecError) -> e,
+            (v3 is int) -> B64QuantumOut(
+              b0: bitOr(shl(v0, 2), shr(v1, 4)),
+              b1: bitAnd(bitOr(shl(v1, 4), shr(v2, 2)), 255),
+              b2: bitAnd(bitOr(shl(v2, 6), v3), 255),
+              count: 3,
+              padded: false,
+            ),
+          }
+        },
+      }
+    },
+  },
+};
+
+/// Appends [q.count] decoded bytes from [q] onto [out].
+local txe_push_b64_out(out: [int], q: B64QuantumOut) -> [int] = if q.count == 1 {
+  out.push(q.b0)
+} else if q.count == 2 { out.push(q.b0).push(q.b1) } else { out.push(q.b0).push(q.b1).push(q.b2) };
+
+/// Encodes [input] into canonical lowercase hexadecimal ASCII onto [out].
+encode_hex(input: [int], out: [int]) -> [int] = loop i {
+  initial .acc = out;
+  while i < input.len;
+  b = bitAnd(input[i] else #outOfBounds -> 0, 255);
+  acc' = acc.push(ct_hex_lower_byte(shr(b, 4))).push(ct_hex_lower_byte(b));
+}.acc;
+
+/// Decodes strict canonical lowercase hex [input] into [out], checking [budget_limit].
+decode_hex(input: [int], base_offset: int, budget_limit: int, out: [int]) -> [int]
+  | BinCodecError = if bitAnd(input.len, 1) != 0 {
+  bin_err_truncated(ct_sat_add(base_offset, input.len - 1), "hex", 2, 1)
+} else {
+  out_len = shr(input.len, 1);
+  match bin_check_budget(budget_limit, out_len, base_offset, "hex") {
+    (e is BinCodecError) -> e,
+    #ok -> {
+      res = loop i {
+        initial .acc = out;
+        initial .err: BinCodecError | #none = #none;
+        while i < out_len && err is #none;
+        hi_idx = i * 2;
+        b0 = bitAnd(input[hi_idx] else #outOfBounds -> 0, 255);
+        b1 = bitAnd(input[hi_idx + 1] else #outOfBounds -> 0, 255);
+        match txe_decode_hex_nibble(b0, ct_sat_add(base_offset, hi_idx)) {
+          (e is BinCodecError) -> {
+            err' = e;
+          },
+          (hi is int) -> match txe_decode_hex_nibble(b1, ct_sat_add(base_offset, hi_idx + 1)) {
+            (e is BinCodecError) -> {
+              err' = e;
+            },
+            (lo is int) -> {
+              acc' = acc.push(bitOr(shl(hi, 4), lo));
+            },
+          },
+        };
+      };
+      match res.err { (e is BinCodecError) -> e, #none -> res.acc }
+    },
+  }
+};
+
+/// Encodes [input] into canonical RFC-4648 padded standard `base64` onto [out].
+encode_base64(input: [int], out: [int]) -> [int] {
+  n = input.len;
+  res = loop {
+    initial .i = 0;
+    initial .acc = out;
+    while i + 3 <= n;
+    b0 = bitAnd(input[i] else #outOfBounds -> 0, 255);
+    b1 = bitAnd(input[i + 1] else #outOfBounds -> 0, 255);
+    b2 = bitAnd(input[i + 2] else #outOfBounds -> 0, 255);
+    v = bitOr(shl(b0, 16), bitOr(shl(b1, 8), b2));
+    acc' = acc
+      .push(txe_b64_char(shr(v, 18)))
+      .push(txe_b64_char(shr(v, 12)))
+      .push(txe_b64_char(shr(v, 6)))
+      .push(txe_b64_char(v));
+    i' = i + 3;
+  };
+  rem = n - res.i;
+  if rem == 1 {
+    v = shl(bitAnd(input[res.i] else #outOfBounds -> 0, 255), 16);
+    res.acc.push(txe_b64_char(shr(v, 18))).push(txe_b64_char(shr(v, 12))).push(TXE_EQ).push(TXE_EQ)
+  } else if rem == 2 {
+    b0 = bitAnd(input[res.i] else #outOfBounds -> 0, 255);
+    b1 = bitAnd(input[res.i + 1] else #outOfBounds -> 0, 255);
+    v = bitOr(shl(b0, 16), shl(b1, 8));
+    res.acc
+      .push(txe_b64_char(shr(v, 18)))
+      .push(txe_b64_char(shr(v, 12)))
+      .push(txe_b64_char(shr(v, 6)))
+      .push(TXE_EQ)
+  } else { res.acc }
+}
+
+/// Decodes strict canonical RFC-4648 `base64` [input] into [out], checking [budget_limit].
+decode_base64(input: [int], base_offset: int, budget_limit: int, out: [int]) -> [int] | BinCodecError {
+  tail = bitAnd(input.len, 3);
+  if tail != 0 { bin_err_truncated(ct_sat_add(base_offset, input.len - tail), "base64", 4, tail) } else {
+    max_out = shr(input.len, 2) * 3;
+    match bin_check_budget(budget_limit, max_out, base_offset, "base64") {
+      (e is BinCodecError) -> e,
+      #ok -> {
+        res = loop {
+          initial pos = 0;
+          initial .saw_pad = false;
+          initial .acc = out;
+          initial .err: BinCodecError | #none = #none;
+          while pos < input.len && err is #none;
+          q_base = ct_sat_add(base_offset, pos);
+          if saw_pad {
+            err' = bin_err_bad_encoding(q_base, "base64", "trailing data after base64 padding");
+          } else {
+            c0 = bitAnd(input[pos] else #outOfBounds -> 0, 255);
+            c1 = bitAnd(input[pos + 1] else #outOfBounds -> 0, 255);
+            c2 = bitAnd(input[pos + 2] else #outOfBounds -> 0, 255);
+            c3 = bitAnd(input[pos + 3] else #outOfBounds -> 0, 255);
+            match txe_decode_b64_quantum(c0, c1, c2, c3, q_base) {
+              (e is BinCodecError) -> {
+                err' = e;
+              },
+              (q is B64QuantumOut) -> {
+                acc' = txe_push_b64_out(acc, q);
+                saw_pad' = q.padded;
+                pos' = pos + 4;
+              },
+            };
+          };
+        };
+        match res.err { (e is BinCodecError) -> e, #none -> res.acc }
+      },
+    }
+  }
+}
+
+/// Creates a streaming hex decoder starting at [base_offset].
+hex_decoder_new(base_offset: int) -> HexDecoder = HexDecoder(
+  has_pending: false,
+  pending_nib: 0,
+  pending_at: base_offset,
+  consumed: base_offset,
+  failed: false,
+);
+
+/// Feeds one arbitrary byte [chunk] into [HexDecoder].
+hex_decoder_push_chunk(dec: HexDecoder, chunk: [int], budget_limit: int, out: [int]) -> HexStreamOut
+  | BinCodecError {
+  if dec.failed { bin_err_bad_encoding(dec.consumed, "hex", "decoder latched after prior error") } else {
+    max_b = shr(chunk.len + (if dec.has_pending then 1 else 0), 1);
+    match bin_check_budget(budget_limit, max_b, dec.consumed, "hex") {
+      (e is BinCodecError) -> e,
+      #ok -> {
+        res = loop i {
+          initial .cur = dec;
+          initial .acc = out;
+          initial .err: BinCodecError | #none = #none;
+          while i < chunk.len && err is #none;
+          at = cur.consumed;
+          b = bitAnd(chunk[i] else #outOfBounds -> 0, 255);
+          match txe_decode_hex_nibble(b, at) {
+            (e is BinCodecError) -> {
+              err' = e;
+            },
+            (nib is int) -> {
+              ncons = ct_sat_add(cur.consumed, 1);
+              if cur.has_pending {
+                acc' = acc.push(bitOr(shl(cur.pending_nib, 4), nib));
+                cur' = cur with { has_pending = false, consumed = ncons };
+              } else {
+                cur' = cur with { has_pending = true, pending_nib = nib, pending_at = at, consumed = ncons };
+              };
+            },
+          };
+        };
+        match res.err { (e is BinCodecError) -> e, #none -> HexStreamOut(dec: res.cur, out: res.acc) }
+      },
+    }
+  }
+}
+
+/// Finalizes [HexDecoder], failing closed on an odd trailing nibble.
+hex_decoder_finish(dec: HexDecoder) -> HexDecoder | BinCodecError = if dec.failed {
+  bin_err_bad_encoding(dec.consumed, "hex", "decoder latched after prior error")
+} else if dec.has_pending { bin_err_truncated(dec.pending_at, "hex", 2, 1) } else { dec };
+
+/// Creates a streaming base64 decoder starting at [base_offset].
+base64_decoder_new(base_offset: int) -> Base64Decoder = Base64Decoder(
+  q0: 0,
+  q1: 0,
+  q2: 0,
+  quad_len: 0,
+  quad_start: base_offset,
+  consumed: base_offset,
+  saw_padding: false,
+  failed: false,
+);
+
+/// Feeds one arbitrary byte [chunk] into [Base64Decoder].
+base64_decoder_push_chunk(dec: Base64Decoder, chunk: [int], budget_limit: int, out: [int]) -> Base64StreamOut
+  | BinCodecError {
+  if dec.failed { bin_err_bad_encoding(dec.consumed, "base64", "decoder latched after prior error") } else {
+    max_b = shr(dec.quad_len + chunk.len, 2) * 3;
+    match bin_check_budget(budget_limit, max_b, dec.consumed, "base64") {
+      (e is BinCodecError) -> e,
+      #ok -> {
+        res = loop i {
+          initial .cur = dec;
+          initial .acc = out;
+          initial .err: BinCodecError | #none = #none;
+          while i < chunk.len && err is #none;
+          at = cur.consumed;
+          if cur.saw_padding {
+            err' = bin_err_bad_encoding(at, "base64", "trailing data after base64 padding");
+          } else {
+            b = bitAnd(chunk[i] else #outOfBounds -> 0, 255);
+            ncons = ct_sat_add(cur.consumed, 1);
+            if cur.quad_len == 0 {
+              cur' = cur with { q0 = b, quad_len = 1, quad_start = at, consumed = ncons };
+            } else if cur.quad_len == 1 {
+              cur' = cur with { q1 = b, quad_len = 2, consumed = ncons };
+            } else if cur.quad_len == 2 {
+              cur' = cur with { q2 = b, quad_len = 3, consumed = ncons };
+            } else {
+              match txe_decode_b64_quantum(cur.q0, cur.q1, cur.q2, b, cur.quad_start) {
+                (e is BinCodecError) -> {
+                  err' = e;
+                },
+                (q is B64QuantumOut) -> {
+                  acc' = txe_push_b64_out(acc, q);
+                  cur' = cur with { quad_len = 0, saw_padding = q.padded, consumed = ncons };
+                },
+              };
+            };
+          };
+        };
+        match res.err { (e is BinCodecError) -> e, #none -> Base64StreamOut(dec: res.cur, out: res.acc) }
+      },
+    }
+  }
+}
+
+/// Finalizes [Base64Decoder], failing closed on trailing incomplete quantum bytes.
+base64_decoder_finish(dec: Base64Decoder) -> Base64Decoder | BinCodecError = if dec.failed {
+  bin_err_bad_encoding(dec.consumed, "base64", "decoder latched after prior error")
+} else if dec.quad_len > 0 { bin_err_truncated(dec.quad_start, "base64", 4, dec.quad_len) } else { dec };

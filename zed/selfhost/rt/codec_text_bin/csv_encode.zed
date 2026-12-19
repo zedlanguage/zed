@@ -1,0 +1,213 @@
+//! Mirrors: crates/zed-rt/src/codec_text/csv_encode.rs
+
+import rt.codec_text_bin.csv.{CsvConfig, CsvHeaderSchema, CsvRow, csv_config_validate, decode_csv};
+import rt.codec_text_bin.swar.{swar_find_byte4_from, swar_find_byte_from};
+import rt.codec_text_bin.text_core.{
+  TextCodecError,
+  TextPosition,
+  ct_bytes_to_utf8,
+  ct_decode_utf8_scalar_at,
+  ct_extend_slice,
+  ct_push_scalar_utf8,
+  ct_utf8_to_bytes,
+  newline_as_str,
+  text_err_invalid_config,
+  text_err_malformed_csv,
+  text_pos_start,
+};
+
+/// ASCII LF (`'\n'`).
+local CE_LF = 10;
+
+/// ASCII CR (`'\r'`).
+local CE_CR = 13;
+
+/// Returns `true` iff [field] contains separator, quote, CR, or LF under [cfg].
+csv_field_needs_quoting(field: Utf8String, cfg: CsvConfig) -> bool {
+  bytes = ct_utf8_to_bytes(field);
+  if cfg.separator < 128 && cfg.quote < 128 {
+    swar_find_byte4_from(bytes, 0, cfg.separator, cfg.quote, CE_LF, CE_CR) >= 0
+  } else {
+    loop {
+      initial pos = 0;
+      initial .need = false;
+      while pos < bytes.len && !need;
+      d = ct_decode_utf8_scalar_at(bytes, pos);
+      if d.width == 0 {
+        pos' = bytes.len;
+      } else if d.cp == cfg.separator || d.cp == cfg.quote || d.cp == CE_LF || d.cp == CE_CR {
+        need' = true;
+      } else {
+        pos' = pos + d.width;
+      };
+    }.need
+  }
+}
+
+/// Appends one quoted field onto [out], doubling internal quote characters.
+local ce_push_quoted_field(out: [int], fb: [int], quote: int) -> [int] {
+  o0 = ct_push_scalar_utf8(out, quote);
+  o1 = if quote < 128 {
+    loop {
+      initial pos = 0;
+      initial .acc = o0;
+      while pos < fb.len;
+      hit = swar_find_byte_from(fb, pos, quote);
+      if hit < 0 {
+        acc' = ct_extend_slice(acc, fb, pos, fb.len);
+        pos' = fb.len;
+      } else {
+        acc' = ct_extend_slice(acc, fb, pos, hit + 1).push(quote);
+        pos' = hit + 1;
+      };
+    }.acc
+  } else {
+    loop {
+      initial pos = 0;
+      initial .acc = o0;
+      while pos < fb.len;
+      d = ct_decode_utf8_scalar_at(fb, pos);
+      if d.width == 0 {
+        pos' = fb.len;
+      } else {
+        a0 = if d.cp == quote then ct_push_scalar_utf8(acc, quote) else acc;
+        acc' = ct_push_scalar_utf8(a0, d.cp);
+        pos' = pos + d.width;
+      };
+    }.acc
+  };
+  ct_push_scalar_utf8(o1, quote)
+}
+
+/// Encodes one RFC-4180 CSV record (`fields.len >= 1`) under [cfg].
+encode_csv_row(fields: [Utf8String], cfg: CsvConfig) -> Utf8String
+  | TextCodecError = match csv_config_validate(cfg) {
+  (e is TextCodecError) -> e,
+  #ok -> if fields.len == 0 {
+    text_err_invalid_config("csv", "CSV record must contain at least one field")
+  } else {
+    single_empty = fields.len == 1 && (fields[0] else #outOfBounds -> "").byte_len == 0;
+    body = loop i {
+      initial .out: [int] = [];
+      while i < fields.len;
+      o0 = if i > 0 then ct_push_scalar_utf8(out, cfg.separator) else out;
+      f = fields[i] else #outOfBounds -> "";
+      fb = ct_utf8_to_bytes(f);
+      out' = if single_empty || csv_field_needs_quoting(f, cfg) {
+        ce_push_quoted_field(o0, fb, cfg.quote)
+      } else { ct_extend_slice(o0, fb, 0, fb.len) };
+    }.out;
+    ct_bytes_to_utf8(body) ++ newline_as_str(cfg.newline)
+  },
+};
+
+/// Encodes a list of CSV records losslessly under [cfg].
+encode_csv(rows: [[Utf8String]], cfg: CsvConfig) -> Utf8String | TextCodecError = match csv_config_validate(
+  cfg,
+) {
+  (e is TextCodecError) -> e,
+  #ok -> {
+    res = loop i {
+      initial .parts: [Utf8String] = [];
+      initial .err: TextCodecError | #none = #none;
+      while i < rows.len && err is #none;
+      r = rows[i] else #outOfBounds -> [];
+      match encode_csv_row(r, cfg) {
+        (e is TextCodecError) -> {
+          err' = e;
+        },
+        (s is Utf8String) -> {
+          parts' = parts.push(s);
+        },
+      };
+    };
+    match res.err { (e is TextCodecError) -> e, #none -> res.parts.concat("") }
+  },
+};
+
+/// Encodes a header row followed by data rows, validating every row matches header arity.
+encode_csv_with_header(schema: CsvHeaderSchema, rows: [[Utf8String]], cfg: CsvConfig) -> Utf8String
+  | TextCodecError = match csv_config_validate(cfg) {
+  (e is TextCodecError) -> e,
+  #ok -> match encode_csv_row(schema.expected_names, cfg) {
+    (e is TextCodecError) -> e,
+    (hdr is Utf8String) -> {
+      res = loop i {
+        initial .parts: [Utf8String] = [hdr];
+        initial .err: TextCodecError | #none = #none;
+        while i < rows.len && err is #none;
+        r = rows[i] else #outOfBounds -> [];
+        if r.len != schema.expected_names.len {
+          err' = text_err_invalid_config("csv", "CSV data row field count does not match header schema");
+        } else {
+          match encode_csv_row(r, cfg) {
+            (e is TextCodecError) -> {
+              err' = e;
+            },
+            (s is Utf8String) -> {
+              parts' = parts.push(s);
+            },
+          };
+        };
+      };
+      match res.err { (e is TextCodecError) -> e, #none -> res.parts.concat("") }
+    },
+  },
+};
+
+/// Decodes RFC-4180 CSV with strict header schema validation (`T::names`), returning data rows.
+decode_csv_with_headers(
+  input: Utf8String,
+  schema: CsvHeaderSchema,
+  cfg: CsvConfig,
+  base_offset: int,
+  budget_limit: int,
+) -> [CsvRow] | TextCodecError {
+  if schema.expected_names.len == 0 {
+    text_err_invalid_config("csv", "CSV header schema must declare at least one column")
+  } else {
+    match decode_csv(input, cfg, base_offset, budget_limit) {
+      (e is TextCodecError) -> e,
+      all -> if all.len == 0 {
+        text_err_malformed_csv(text_pos_start(base_offset), "csv", "missing required CSV header row")
+      } else {
+        header: CsvRow = all[0] else #outOfBounds -> CsvRow(base_offset: 0, line: 1, fields: []);
+        hdr_pos = TextPosition(byte_offset: header.base_offset, line: header.line, col: 1);
+        if header.fields.len != schema.expected_names.len {
+          text_err_malformed_csv(hdr_pos, "csv", "CSV header column count does not match schema")
+        } else {
+          mismatch = loop i {
+            initial .bad = false;
+            while i < schema.expected_names.len && !bad;
+            got = header.fields[i] else #outOfBounds -> "";
+            want = schema.expected_names[i] else #outOfBounds -> "";
+            if got != want {
+              bad' = true;
+            };
+          }.bad;
+          if mismatch {
+            text_err_malformed_csv(hdr_pos, "csv", "CSV header column name does not match schema")
+          } else {
+            res = loop i {
+              initial .out: [CsvRow] = [];
+              initial .err: TextCodecError | #none = #none;
+              while i + 1 < all.len && err is #none;
+              row: CsvRow = all[i + 1] else #outOfBounds -> CsvRow(base_offset: 0, line: 1, fields: []);
+              if row.fields.len != schema.expected_names.len {
+                rp = TextPosition(byte_offset: row.base_offset, line: row.line, col: 1);
+                err' = text_err_malformed_csv(
+                  rp,
+                  "csv",
+                  "CSV data row field count does not match header schema",
+                );
+              } else {
+                out' = out.push(row);
+              };
+            };
+            match res.err { (e is TextCodecError) -> e, #none -> res.out }
+          }
+        }
+      },
+    }
+  }
+}

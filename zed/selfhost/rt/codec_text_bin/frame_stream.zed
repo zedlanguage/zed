@@ -1,0 +1,311 @@
+//! Mirrors: crates/zed-rt/src/codec_bin/frame_stream.rs
+
+import rt.codec_text_bin.bin_core.{
+  BinCodecError,
+  Endian,
+  LengthWidth,
+  bin_check_budget,
+  bin_err_bad_encoding,
+  bin_err_frame_too_large,
+  bin_err_invalid_config,
+  bin_err_truncated,
+  length_width_byte_len,
+};
+import rt.codec_text_bin.frame.{checked_frame_len, read_length_header};
+import rt.codec_text_bin.swar.{swar_find_byte_from};
+import rt.codec_text_bin.text_core.{ct_extend_slice, ct_sat_add};
+
+/// Owned frame emitted by a chunk-boundary streaming decoder.
+struct OwnedFrame { base_offset: int, payload: [int] }
+
+/// Chunk-invariant streaming decoder for `fixedSize(size)`.
+struct FixedSizeDecoder { size: int, buf: [int], frame_start: int, consumed: int, failed: bool }
+
+/// Output of feeding [FixedSizeDecoder].
+struct FixedSizeStreamOut { dec: FixedSizeDecoder, out: [OwnedFrame] }
+
+/// Chunk-invariant anti-OOM streaming decoder for `lengthPrefixed(width, endian, max_frame_len)`.
+struct LengthPrefixedDecoder {
+  width: LengthWidth,
+  endian: Endian,
+  max_frame_len: int,
+  hdr_buf: [int],
+  header_start: int,
+  has_target: bool,
+  target_len: int,
+  payload_start: int,
+  payload: [int],
+  consumed: int,
+  failed: bool,
+}
+
+/// Output of feeding [LengthPrefixedDecoder].
+struct LengthPrefixedStreamOut { dec: LengthPrefixedDecoder, out: [OwnedFrame] }
+
+/// Chunk-invariant bounded streaming decoder for `delimited(delimiter, max_frame_len)`.
+struct DelimitedDecoder {
+  delimiter: int,
+  max_frame_len: int,
+  buf: [int],
+  frame_start: int,
+  consumed: int,
+  failed: bool,
+}
+
+/// Output of feeding [DelimitedDecoder].
+struct DelimitedStreamOut { dec: DelimitedDecoder, out: [OwnedFrame] }
+
+/// Creates a streaming `fixedSize` decoder starting at [base_offset].
+fixed_size_decoder_new(size: int, base_offset: int) -> FixedSizeDecoder | BinCodecError = if size <= 0 {
+  bin_err_invalid_config("fixedSize", "frame size must be >= 1")
+} else { FixedSizeDecoder(size:, buf: [], frame_start: base_offset, consumed: base_offset, failed: false) };
+
+/// Feeds an arbitrary [chunk] into [FixedSizeDecoder], pushing complete [OwnedFrame]s into [out].
+fixed_size_decoder_push_chunk(
+  dec: FixedSizeDecoder,
+  chunk: [int],
+  budget_limit: int,
+  out: [OwnedFrame],
+) -> FixedSizeStreamOut | BinCodecError {
+  if dec.failed {
+    bin_err_bad_encoding(dec.consumed, "fixedSize", "decoder latched after prior error")
+  } else {
+    res = loop {
+      initial off = 0;
+      initial .cur = dec;
+      initial .acc = out;
+      initial .err: BinCodecError | #none = #none;
+      while off < chunk.len && err is #none;
+      need = cur.size - cur.buf.len;
+      rem = chunk.len - off;
+      take = if need < rem then need else rem;
+      match bin_check_budget(budget_limit, take, cur.consumed, "fixedSize") {
+        (e is BinCodecError) -> {
+          err' = e;
+        },
+        #ok -> {
+          nbuf = ct_extend_slice(cur.buf, chunk, off, off + take);
+          ncons = ct_sat_add(cur.consumed, take);
+          if nbuf.len == cur.size {
+            acc' = acc.push(OwnedFrame(base_offset: cur.frame_start, payload: nbuf));
+            cur' = cur with { buf = [], consumed = ncons, frame_start = ncons };
+          } else {
+            cur' = cur with { buf = nbuf, consumed = ncons };
+          };
+          off' = off + take;
+        },
+      };
+    };
+    match res.err { (e is BinCodecError) -> e, #none -> FixedSizeStreamOut(dec: res.cur, out: res.acc) }
+  }
+}
+
+/// Finalizes [FixedSizeDecoder], rejecting trailing incomplete frame bytes.
+fixed_size_decoder_finish(dec: FixedSizeDecoder) -> FixedSizeDecoder | BinCodecError = if dec.failed {
+  bin_err_bad_encoding(dec.consumed, "fixedSize", "decoder latched after prior error")
+} else if dec.buf.len > 0 { bin_err_truncated(dec.frame_start, "fixedSize", dec.size, dec.buf.len) } else {
+  dec
+};
+
+/// Creates a streaming `lengthPrefixed` decoder starting at [base_offset].
+length_prefixed_decoder_new(
+  width: LengthWidth,
+  endian: Endian,
+  max_frame_len: int,
+  base_offset: int,
+) -> LengthPrefixedDecoder = LengthPrefixedDecoder(
+  width:,
+  endian:,
+  max_frame_len:,
+  hdr_buf: [],
+  header_start: base_offset,
+  has_target: false,
+  target_len: 0,
+  payload_start: base_offset,
+  payload: [],
+  consumed: base_offset,
+  failed: false,
+);
+
+/// Validates parsed length header and transitions [LengthPrefixedDecoder] to payload collection.
+local lp_begin_payload(dec: LengthPrefixedDecoder, budget_limit: int, out: [OwnedFrame]) -> (
+  LengthPrefixedDecoder,
+  [OwnedFrame],
+)
+  | BinCodecError {
+  len = read_length_header(dec.hdr_buf, dec.width, dec.endian);
+  match checked_frame_len(len, dec.max_frame_len, dec.header_start) {
+    (e is BinCodecError) -> e,
+    (n is int) -> {
+      p_start = dec.consumed;
+      match bin_check_budget(budget_limit, n, p_start, "lengthPrefixed") {
+        (e is BinCodecError) -> e,
+        #ok -> if n == 0 {
+          next_out = out.push(OwnedFrame(base_offset: p_start, payload: []));
+          (dec with { hdr_buf = [], header_start = dec.consumed, payload_start = p_start }, next_out)
+        } else { (dec with { has_target = true, target_len = n, payload_start = p_start }, out) },
+      }
+    },
+  }
+}
+
+/// Feeds an arbitrary [chunk] into [LengthPrefixedDecoder], enforcing `max_frame_len` and budget.
+length_prefixed_decoder_push_chunk(
+  dec: LengthPrefixedDecoder,
+  chunk: [int],
+  budget_limit: int,
+  out: [OwnedFrame],
+) -> LengthPrefixedStreamOut | BinCodecError {
+  if dec.failed {
+    bin_err_bad_encoding(dec.consumed, "lengthPrefixed", "decoder latched after prior error")
+  } else {
+    hdr_w = length_width_byte_len(dec.width);
+    res = loop {
+      initial off = 0;
+      initial .cur = dec;
+      initial .acc = out;
+      initial .err: BinCodecError | #none = #none;
+      while off < chunk.len && err is #none;
+      rem = chunk.len - off;
+      if cur.has_target {
+        need = cur.target_len - cur.payload.len;
+        take = if need < rem then need else rem;
+        match bin_check_budget(budget_limit, take, cur.consumed, "lengthPrefixed") {
+          (e is BinCodecError) -> {
+            err' = e;
+          },
+          #ok -> {
+            npay = ct_extend_slice(cur.payload, chunk, off, off + take);
+            ncons = ct_sat_add(cur.consumed, take);
+            if npay.len == cur.target_len {
+              acc' = acc.push(OwnedFrame(base_offset: cur.payload_start, payload: npay));
+              cur' = cur with {
+                payload = [],
+                has_target = false,
+                target_len = 0,
+                hdr_buf = [],
+                header_start = ncons,
+                consumed = ncons,
+              };
+            } else {
+              cur' = cur with { payload = npay, consumed = ncons };
+            };
+            off' = off + take;
+          },
+        };
+      } else {
+        need = hdr_w - cur.hdr_buf.len;
+        take = if need < rem then need else rem;
+        nhdr = ct_extend_slice(cur.hdr_buf, chunk, off, off + take);
+        ncons = ct_sat_add(cur.consumed, take);
+        c0 = cur with { hdr_buf = nhdr, consumed = ncons };
+        off' = off + take;
+        if nhdr.len == hdr_w {
+          match lp_begin_payload(c0, budget_limit, acc) {
+            (e is BinCodecError) -> {
+              err' = e;
+            },
+            (c1, o1) -> {
+              cur' = c1;
+              acc' = o1;
+            },
+          };
+        } else {
+          cur' = c0;
+        };
+      };
+    };
+    match res.err { (e is BinCodecError) -> e, #none -> LengthPrefixedStreamOut(dec: res.cur, out: res.acc) }
+  }
+}
+
+/// Finalizes [LengthPrefixedDecoder], rejecting truncated headers or payloads.
+length_prefixed_decoder_finish(dec: LengthPrefixedDecoder) -> LengthPrefixedDecoder
+  | BinCodecError = if dec.failed {
+  bin_err_bad_encoding(dec.consumed, "lengthPrefixed", "decoder latched after prior error")
+} else if dec.has_target {
+  bin_err_truncated(dec.payload_start, "lengthPrefixed", dec.target_len, dec.payload.len)
+} else if dec.hdr_buf.len > 0 {
+  bin_err_truncated(dec.header_start, "lengthPrefixed", length_width_byte_len(dec.width), dec.hdr_buf.len)
+} else { dec };
+
+/// Creates a streaming `delimited` decoder starting at [base_offset].
+delimited_decoder_new(
+  delimiter: int,
+  max_frame_len: int,
+  base_offset: int,
+) -> DelimitedDecoder = DelimitedDecoder(
+  delimiter: bitAnd(delimiter, 255),
+  max_frame_len:,
+  buf: [],
+  frame_start: base_offset,
+  consumed: base_offset,
+  failed: false,
+);
+
+/// Feeds an arbitrary [chunk] into [DelimitedDecoder], pushing delimiter-terminated frames into [out].
+delimited_decoder_push_chunk(
+  dec: DelimitedDecoder,
+  chunk: [int],
+  budget_limit: int,
+  out: [OwnedFrame],
+) -> DelimitedStreamOut | BinCodecError {
+  if dec.failed {
+    bin_err_bad_encoding(dec.consumed, "delimited", "decoder latched after prior error")
+  } else {
+    res = loop {
+      initial off = 0;
+      initial .cur = dec;
+      initial .acc = out;
+      initial .err: BinCodecError | #none = #none;
+      while off < chunk.len && err is #none;
+      rem = chunk.len - off;
+      room = if cur.max_frame_len > cur.buf.len then cur.max_frame_len - cur.buf.len else 0;
+      scan_cap = ct_sat_add(room, 1);
+      scan_len = if rem < scan_cap then rem else scan_cap;
+      hit = swar_find_byte_from(chunk, off, cur.delimiter);
+      if hit >= 0 && hit - off < scan_len {
+        rel = hit - off;
+        chk = if rel > 0 then bin_check_budget(budget_limit, rel, cur.consumed, "delimited") else #ok;
+        match chk {
+          (e is BinCodecError) -> {
+            err' = e;
+          },
+          #ok -> {
+            pay = if rel > 0 then ct_extend_slice(cur.buf, chunk, off, off + rel) else cur.buf;
+            ncons = ct_sat_add(cur.consumed, rel + 1);
+            acc' = acc.push(OwnedFrame(base_offset: cur.frame_start, payload: pay));
+            cur' = cur with { buf = [], consumed = ncons, frame_start = ncons };
+            off' = off + rel + 1;
+          },
+        };
+      } else if rem > room {
+        err' = bin_err_frame_too_large(
+          cur.frame_start,
+          "delimited",
+          ct_sat_add(cur.max_frame_len, 1),
+          cur.max_frame_len,
+        );
+      } else {
+        match bin_check_budget(budget_limit, rem, cur.consumed, "delimited") {
+          (e is BinCodecError) -> {
+            err' = e;
+          },
+          #ok -> {
+            cur' = cur with {
+              buf = ct_extend_slice(cur.buf, chunk, off, chunk.len),
+              consumed = ct_sat_add(cur.consumed, rem),
+            };
+            off' = chunk.len;
+          },
+        };
+      };
+    };
+    match res.err { (e is BinCodecError) -> e, #none -> DelimitedStreamOut(dec: res.cur, out: res.acc) }
+  }
+}
+
+/// Finalizes [DelimitedDecoder], failing closed if unterminated trailing bytes remain.
+delimited_decoder_finish(dec: DelimitedDecoder) -> DelimitedDecoder | BinCodecError = if dec.failed {
+  bin_err_bad_encoding(dec.consumed, "delimited", "decoder latched after prior error")
+} else if dec.buf.len > 0 { bin_err_truncated(dec.consumed, "delimited", 1, 0) } else { dec };

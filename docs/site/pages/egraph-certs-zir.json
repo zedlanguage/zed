@@ -8,7 +8,7 @@
   "summary": "Zed's optimizer rewrites your math into faster forms — and every rewrite comes with a small certificate that a tiny, independently verified checker confirms before any machine code is produced.",
   "highlights": [
     "Rewrites like `(x + x) + (x * 0)` → `2 * x` are only accepted with a certificate showing they are equal.",
-    "The tiny-TCB checkers are formally verified in Lean 4 (813 machine-checked theorems, 813 `#print axioms` guards, 933 definitions under `--trust=0 -DwarningAsError=true`, v4.36.0).",
+    "The tiny-TCB checkers are formally verified in Lean 4 (1,880 machine-checked theorems, 1,735 `#print axioms` guards, 1,800 definitions under `--trust=0 -DwarningAsError=true`, v4.36.0).",
     "You get aggressive optimization without having to trust thousands of lines of optimizer code."
   ],
   "prerequisites": [

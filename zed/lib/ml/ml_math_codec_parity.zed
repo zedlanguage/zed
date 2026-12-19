@@ -10,7 +10,7 @@ import ml.torch.tensor.{Tensor, tensor_from_data, tensor_numel};
 /// Named parity constants.
 local PAR_K = { #zero -> 0, #one -> 1, #depth -> 8, #benchN -> 16 };
 
-/// Returns an empty [Tensor] fallback.
+/// Returns an empty `Tensor` fallback.
 local empty_t() -> Tensor = Tensor(shape: [], strides: [], offset: 0, data: []);
 
 /// Exercises `ml/llama/num`, `ml/torch/tensor`, `ml/jax/transforms`, `math`, and `codec_wire`, returning `5`

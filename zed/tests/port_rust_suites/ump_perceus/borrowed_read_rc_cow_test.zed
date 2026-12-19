@@ -1,0 +1,130 @@
+//! Pure-Zed port of failure-atom borrowed-read safety (`else` handlers reading borrowed aggregates on
+//! `#outOfBounds`, `#notFound`, `#divByZero` without double-free or UAF) and explicit `RC=1` vs. `RC=2`
+//! mutation semantics (unique in-place, aliased CoW snapshot, and `RC=2 -> RC=1` drop-then-mutate).
+//!
+//! - Ports: crates/zed-zir/tests/ump_borrowed_retain_regressions.rs
+//! - Ports: crates/zed-zir/tests/rc_restitute_soundness_r2.rs
+//! - Ports: crates/zed-codegen/tests/rc_restitute_soundness_r3_jit.rs
+//! - Ports: crates/zed-driver/tests/audit_else_handle_rc_leak_pmu.rs
+//! - Ports: crates/zed-verify/tests/ump_unique_alias_nested_gamma_regressions.rs
+
+/// Record used to test `RC=1` vs `RC=2` mutation and borrowed reads inside failure handlers.
+struct Ledger { id: int, entries: [int], meta: Map(int, int) }
+
+/// Reads a borrowed array inside an `#outOfBounds` handler after a fallible index.
+borrowed_array_read_on_oob(xs: [int], idx: int) -> int = xs[idx]
+  else #outOfBounds -> xs.len * 10 + (xs[0] else #outOfBounds -> -1);
+
+/// Reads a borrowed map inside a `#notFound` handler after a fallible lookup.
+borrowed_map_read_on_miss(m: Map(int, int), k: int, fallback_key: int) -> int = m[k]
+  else #notFound -> m.len * 100 + (m[fallback_key] else #notFound -> -7);
+
+/// Reads a borrowed array after a `#divByZero` failure inside a fallible division.
+borrowed_read_after_div_by_zero(xs: [int], denom: int) -> int {
+  head = xs[0] else #outOfBounds -> 0;
+  q = head div denom else #divByZero -> xs.len + head;
+  q + (xs[xs.len - 1] else #outOfBounds -> 0)
+} test { ([10, 20, 30], 2) -> 35, ([10, 20, 30], 0) -> 43, ([], 0) -> 0 }
+
+/// Nested `else` handler reading a borrowed record's array and map fields across both failure arms.
+nested_failure_borrowed_ledger(led: Ledger, idx: int, key: int) -> int {
+  a = led.entries[idx] else #outOfBounds -> led.id + led.entries.len;
+  b = led.meta[key] else #notFound -> led.id * 10 + led.meta.len;
+  a + b
+} test {
+  (Ledger(id: 3, entries: [4, 5], meta: Map((1, 9))), 0, 1) -> 13,
+  (Ledger(id: 3, entries: [4, 5], meta: Map((1, 9))), 9, 1) -> 14,
+  (Ledger(id: 3, entries: [4, 5], meta: Map((1, 9))), 9, 8) -> 36,
+}
+
+/// Mutates a uniquely-owned (`RC=1`) array through `push` and `set` without aliasing.
+rc1_unique_array_mutate(n: int) -> int {
+  xs = loop i {
+    initial .a: [int] = [];
+    while i < n;
+    a' = a.push(i + 1);
+  }.a;
+  ys = loop i {
+    initial .a = xs;
+    while i < n;
+    cur = a[i] else #outOfBounds -> 0;
+    a' = a.set(i, cur * 2) else #outOfBounds -> a;
+  }.a;
+  loop i {
+    initial .s = 0;
+    while i < ys.len;
+    s' = s + (ys[i] else #outOfBounds -> 0);
+  }.s
+} test { 0 -> 0, 5 -> 30, 8 -> 72 }
+
+/// Mutates an aliased (`RC=2`) array while keeping `snap` live, verifying snapshot immutability.
+rc2_shared_array_cow_mutate(n: int) -> (int, int) {
+  snap = loop i {
+    initial .a: [int] = [];
+    while i < n;
+    a' = a.push(i + 1);
+  }.a;
+  mutated = loop i {
+    initial .a = snap;
+    while i < n;
+    a' = a.set(i, (i + 1) * 10) else #outOfBounds -> a;
+  }.a;
+  s_orig = loop i {
+    initial .s = 0;
+    while i < snap.len;
+    s' = s + (snap[i] else #outOfBounds -> 0);
+  }.s;
+  s_mut = loop i {
+    initial .s = 0;
+    while i < mutated.len;
+    s' = s + (mutated[i] else #outOfBounds -> 0);
+  }.s;
+  (s_orig, s_mut)
+} test { 4 -> (10, 100), 6 -> (21, 210) }
+
+/// Exercises `RC=2 -> RC=1` transition: snapshot consumed before subsequent unique mutation.
+rc2_to_rc1_drop_then_mutate() -> int {
+  base = [10, 20, 30];
+  alias_val = borrowed_array_read_on_oob(base, 99);
+  mutated = base.set(0, 77);
+  m0 = mutated[0];
+  alias_val + m0
+} test { () -> 117 }
+
+/// Tests borrowed reads in failure handlers across arrays, maps, and records.
+test_failure_atom_borrowed_reads() -> bool {
+  a_hit = borrowed_array_read_on_oob([5, 6, 7], 1);
+  a_oob = borrowed_array_read_on_oob([5, 6, 7], 9);
+  a_empty = borrowed_array_read_on_oob([], 0);
+  m = Map((1, 42), (2, 84));
+  m_hit = borrowed_map_read_on_miss(m, 2, 1);
+  m_miss = borrowed_map_read_on_miss(m, 9, 1);
+  m_both_miss = borrowed_map_read_on_miss(m, 9, 8);
+  a_hit == 6 && a_oob == 35 && a_empty == -1 && m_hit == 84 && m_miss == 242 && m_both_miss == 193
+}
+
+/// Tests `RC=1` vs `RC=2` mutation differential across `Map` and `Record`.
+test_rc1_vs_rc2_map_and_record() -> bool {
+  m_snap = Map((0, 10), (1, 20));
+  m_cow = m_snap.set(0, 99).set(2, 30);
+  l_snap = Ledger(id: 1, entries: [7, 8], meta: m_snap);
+  l_cow = l_snap with { id = 2, entries = l_snap.entries.push(9), meta = m_cow };
+  m_snap[0] == 10
+    && m_cow[0] == 99
+    && m_snap.len == 2
+    && m_cow.len == 3
+    && l_snap.id == 1
+    && l_snap.entries.len == 2
+    && l_cow.id == 2
+    && l_cow.entries.len == 3
+}
+
+/// Entry point returning the deterministic borrowed-read + RC=1/RC=2 checksum for 4-way parity.
+main() -> int {
+  r1 = rc1_unique_array_mutate(8);
+  (s_o, s_m) = rc2_shared_array_cow_mutate(6);
+  r21 = rc2_to_rc1_drop_then_mutate();
+  t1 = if test_failure_atom_borrowed_reads() then 1 else 0;
+  t2 = if test_rc1_vs_rc2_map_and_record() then 2 else 0;
+  r1 + s_o + s_m + r21 + t1 + t2
+}

@@ -1,0 +1,230 @@
+//! Mirrors: crates/zed-rt/src/ffi_isolate/sys_fd_hygiene.rs, crates/zed-rt/src/ffi_isolate/sys_linux.rs,
+//! crates/zed-rt/src/ffi_isolate/sys_sandbox.rs
+//!
+//! Pure-Zed mirrors of all non-ABI core algorithms from `sys_fd_hygiene.rs`, `sys_linux.rs`, and
+//! `sys_sandbox.rs`: ASCII fd parsing, `linux_dirent64` batch extraction, `close_range` fallback decision,
+//! `waitpid` status decoding, monotonic poll timeout math, non-blocking I/O step state machine, `rlimit`
+//! clamping, and Landlock/seccomp strict precondition & ruleset attribute builders.
+
+import rt.ffi_isolate_handle.isolate_config.{SandboxReport};
+import rt.ffi_isolate_handle.isolate_error.{IsolateFailure};
+import rt.ffi_isolate_handle.sandbox.{
+  CompiledLandlockPlan,
+  landlock_file_only_mask,
+  landlock_fs_mask_for_abi,
+  landlock_max_abi,
+  landlock_ruleset_attr_size,
+};
+import rt.ffi_isolate_handle.wire_util.{bytes_slice, read_u16_le};
+import rt.word_atoms.{i64_max};
+
+local K = {
+  #dirent64_name_offset -> 19,
+  #ascii_0 -> 48,
+  #ascii_9 -> 57,
+  #i32_max -> 2147483647,
+  #einval -> 22,
+  #enosys -> 38,
+  #ns_per_ms -> 1000000,
+};
+
+/// Parses a non-empty ASCII non-negative decimal file descriptor name (zero allocation), rejecting non-digits
+/// and `i32` overflow (`sys_fd_hygiene::parse_ascii_fd`).
+parse_ascii_fd(bytes: [int]) -> int | #none = if bytes.len == 0 { #none } else {
+  st = loop i {
+    initial .val = 0;
+    initial .ok = true;
+    while i < bytes.len && ok;
+    b = bytes[i] else #outOfBounds -> 0;
+    if b < K[#ascii_0] || b > K[#ascii_9] {
+      ok' = false;
+    } else {
+      next = val * 10 + (b - K[#ascii_0]);
+      if next > K[#i32_max] {
+        ok' = false;
+      } else {
+        val' = next;
+      };
+    };
+  };
+  if st.ok then st.val else #none
+};
+
+/// Parses a Linux `getdents64` buffer (`struct linux_dirent64`) and returns all inherited numeric file
+/// descriptors `>= first_fd` and `!= dir_fd` (`sys_fd_hygiene::mark_dirent_batch`).
+extract_dirent64_fds(batch: [int], first_fd: int, dir_fd: int) -> [int] = loop {
+  initial pos = 0;
+  initial .fds: [int] = [];
+  initial .done = false;
+  while !done && pos + K[#dirent64_name_offset] <= batch.len;
+  reclen = match read_u16_le(batch, pos + 16) { #truncated -> 0, (v, _) -> v };
+  if reclen < K[#dirent64_name_offset] || pos + reclen > batch.len {
+    done' = true;
+  } else {
+    name_start = pos + K[#dirent64_name_offset];
+    name_limit = pos + reclen;
+    name_end = loop {
+      initial .k = name_start;
+      while k < name_limit && (batch[k] else #outOfBounds -> 0) != 0;
+      k' = k + 1;
+    }.k;
+    name_bytes = bytes_slice(batch, name_start, name_end);
+    fds' = match parse_ascii_fd(name_bytes) {
+      #none -> fds,
+      fd -> if fd >= first_fd && fd != dir_fd then fds.push(fd) else fds,
+    };
+    pos' = pos + reclen;
+  };
+}.fds;
+
+/// Decision returned by [apply_close_range_decision].
+type CloseRangeDecision = #done | #fallbackProcSelfFd | #propagateErrno(int);
+
+/// Classifies a `close_range` errno result into `#done`, `#fallbackProcSelfFd` (`ENOSYS`/`EINVAL`), or
+/// `#propagateErrno(errno)` (`sys_fd_hygiene::apply_close_range_or_fallback`).
+apply_close_range_decision(rc_errno: int) -> CloseRangeDecision = if rc_errno == 0 { #done } else if rc_errno
+  == K[#enosys]
+  || rc_errno == K[#einval] { #fallbackProcSelfFd } else { #propagateErrno(rc_errno) };
+
+/// Decodes a POSIX `waitpid` `wstatus` word into `#exited(code)` or `#signaled(sig)`
+/// (`sys_linux::decode_wait_status`).
+decode_wait_status(wstatus: int) -> #exited(int) | #signaled(int) {
+  sig = bitAnd(wstatus, 0x7F);
+  if sig == 0 then #exited(bitAnd(shr(wstatus, 8), 0xFF)) else #signaled(sig)
+}
+
+/// Computes remaining positive `poll(2)` timeout in milliseconds from `(now_ns, deadline_ns)`
+/// (`sys_linux::remaining_poll_ms`). Returns `#none` when expired.
+remaining_poll_ms(now_ns: int, deadline_ns: int) -> int | #none = if deadline_ns <= now_ns { #none } else {
+  rem_ns = deadline_ns - now_ns;
+  rem_ms = (rem_ns + K[#ns_per_ms] - 1) / K[#ns_per_ms];
+  clamped = if rem_ms > K[#i32_max] then K[#i32_max] else rem_ms;
+  if clamped < 1 then 1 else clamped
+};
+
+/// Outcome of one non-blocking POSIX `read`/`write` step (`sys_linux::NonblockStep`).
+type NonblockStep = #continue(int) | #eof | #brokenPipe | #ioErr(int);
+
+/// Input event for [apply_nonblock_step].
+type NonblockIoEvent = #bytes(int) | #wouldBlock | #otherErr(int);
+
+/// Advances non-blocking I/O cursor [pos] on [ev] (`sys_linux::apply_nonblock_step`).
+apply_nonblock_step(ev: NonblockIoEvent, pos: int, eof_as_broken_pipe: bool) -> NonblockStep = match ev {
+  #bytes(n) -> if n == 0 { if eof_as_broken_pipe then #brokenPipe else #eof } else { #continue(pos + n) },
+  #wouldBlock -> #continue(pos),
+  #otherErr(e) -> #ioErr(e),
+};
+
+/// Computes lowered `(rlim_cur, rlim_max)` pair clamping `desired` against `current_hard`
+/// (`sys_sandbox::apply_one_rlimit`).
+compute_rlimit_pair(current_hard: int, desired: int) -> (int, int) {
+  hard = if desired < current_hard then desired else current_hard;
+  cur = if desired < hard then desired else hard;
+  (cur, hard)
+}
+
+/// Clamps kernel `landlock_create_ruleset(VERSION)` return code to `0..=6`
+/// (`sys_sandbox::clamp_landlock_abi`).
+clamp_landlock_abi(rc: int) -> int = if rc <= 0 { 0 } else if rc > landlock_max_abi() {
+  landlock_max_abi()
+} else { rc };
+
+/// Enforces `ok` under `enforce == true`, failing closed with `#sandboxViolation`
+/// (`sys_sandbox::require_if_strict`).
+require_if_strict(enforce: bool, ok: bool, mechanism: Utf8String, detail: Utf8String) -> bool
+  | IsolateFailure = if enforce && !ok { #isolateErr(#sandboxViolation((mechanism, detail, #lost))) } else {
+  true
+};
+
+/// Verifies child sandbox preconditions (`dumpable`, `rlimits`, `no_new_privs`) under Strict mode.
+verify_sandbox_preconditions(
+  strict: bool,
+  dumpable_zero: bool,
+  dumpable_disabled: bool,
+  rlimits_applied: bool,
+  no_new_privs_applied: bool,
+) -> bool | IsolateFailure = match require_if_strict(
+  strict && dumpable_zero,
+  dumpable_disabled,
+  "dumpable",
+  "PR_SET_DUMPABLE=0 failed",
+) {
+  #isolateErr(e) -> #isolateErr(e),
+  _ -> match require_if_strict(strict, rlimits_applied, "rlimit", "setrlimit(RLIMIT_AS/RLIMIT_CPU) failed") {
+    #isolateErr(e) -> #isolateErr(e),
+    _ -> require_if_strict(strict, no_new_privs_applied, "no_new_privs", "PR_SET_NO_NEW_PRIVS failed"),
+  },
+};
+
+/// Verifies Landlock ABI `>= 4` when `net_port_rules` are present under Strict mode.
+verify_landlock_net_abi(strict: bool, has_net_port_rules: bool, detected_abi: int) -> bool
+  | IsolateFailure = require_if_strict(
+  strict && has_net_port_rules,
+  detected_abi >= 4,
+  "landlock",
+  "Landlock ABI < 4 cannot enforce net_port_rules under Strict mode",
+);
+
+/// Finalizes child [SandboxReport], enforcing Landlock and seccomp under Strict mode.
+finalize_sandbox_report(strict: bool, report: SandboxReport) -> SandboxReport
+  | IsolateFailure = match require_if_strict(
+  strict,
+  report.landlock_enforced,
+  "landlock",
+  "Landlock LSM unavailable or unenforced under Strict mode",
+) {
+  #isolateErr(e) -> #isolateErr(e),
+  _ -> match require_if_strict(
+    strict,
+    report.seccomp_enforced,
+    "seccomp",
+    "seccomp-bpf filter unenforced under Strict mode",
+  ) {
+    #isolateErr(e) -> #isolateErr(e),
+    _ -> report,
+  },
+};
+
+/// Evaluates a sandbox step outcome under `strict` vs `BestEffort` (`sys_sandbox::check_sandbox_step`).
+check_sandbox_step(strict: bool, mechanism: Utf8String, step_res: bool | #stepErr(Utf8String)) -> bool
+  | IsolateFailure = match step_res {
+  #stepErr(msg) -> if strict { #isolateErr(#sandboxViolation((mechanism, msg, #lost))) } else { false },
+  enforced -> enforced,
+};
+
+/// Kernel `struct landlock_ruleset_attr` representation (`sys_sandbox::LandlockRulesetAttr`).
+struct LandlockRulesetAttr {
+  eff_abi: int,
+  handled_access_fs: int,
+  handled_access_net: int,
+  scoped: int,
+  attr_size: int,
+}
+
+/// Builds ABI-clamped [LandlockRulesetAttr] for `(plan, detected_abi)`, or `#none` if unavailable.
+build_landlock_ruleset_attr(plan: CompiledLandlockPlan, detected_abi: int) -> LandlockRulesetAttr | #none {
+  eff_abi = if plan.abi < detected_abi then plan.abi else detected_abi;
+  if eff_abi <= 0 { #none } else {
+    hfs = bitAnd(plan.handled_access_fs, landlock_fs_mask_for_abi(eff_abi));
+    hnet = if eff_abi >= 4 then plan.handled_access_net else 0;
+    sc = if eff_abi >= 6 then plan.scoped else 0;
+    if hfs == 0 && hnet == 0 && sc == 0 { #none } else {
+      LandlockRulesetAttr(
+        eff_abi:,
+        handled_access_fs: hfs,
+        handled_access_net: hnet,
+        scoped: sc,
+        attr_size: landlock_ruleset_attr_size(eff_abi),
+      )
+    }
+  }
+}
+
+/// Computes the exact Landlock access mask for a directory vs regular file fd
+/// (`sys_sandbox::compute_path_access_mask`).
+compute_path_access_mask(is_dir: bool, rule_access: int, handled_fs: int) -> int = if is_dir {
+  bitAnd(rule_access, handled_fs)
+} else { bitAnd(bitAnd(rule_access, landlock_file_only_mask()), handled_fs) };
+
+/// Saturating `i64` clamp helper for positive `rlimit` values.
+clamp_nonneg_i64(v: int) -> int = if v < 0 then 0 else if v > i64_max() then i64_max() else v;

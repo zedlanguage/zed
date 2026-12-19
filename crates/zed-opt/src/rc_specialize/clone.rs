@@ -139,6 +139,7 @@ fn clone_node_rec(
         outputs: IdSpan::EMPTY,
     });
     module.node_spans.push(span);
+    crate::closure_defunc::copy_node_remap_info(module, src_nid, dst_nid);
 
     let mut mapped_outs = Vec::with_capacity(src_outs.len());
     for (idx, &so) in src_outs.iter().enumerate() {

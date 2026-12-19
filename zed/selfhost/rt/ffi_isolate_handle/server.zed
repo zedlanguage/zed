@@ -1,0 +1,133 @@
+//! Mirrors: crates/zed-rt/src/ffi_isolate/server.rs
+//!
+//! Child-side strictly iterative framed RPC worker loop and `Init`/`Handshake` sandbox setup exchange over
+//! in-memory byte streams.
+
+import rt.ffi_isolate_handle.handle_error.{HandleId};
+import rt.ffi_isolate_handle.ipc.{IsolateFrame, encode_frame, isolate_frame_new, read_frame_from_stream};
+import rt.ffi_isolate_handle.isolate_config.{
+  LauncherMode,
+  SandboxReport,
+  launcher_mode_from_tag,
+  sandbox_report_to_wire_bytes,
+};
+import rt.ffi_isolate_handle.isolate_error.{IsolateFailure};
+import rt.ffi_isolate_handle.sandbox.{CompiledSandboxPolicy};
+import rt.ffi_isolate_handle.sandbox_wire.{decode_sandbox_policy_bytes};
+import rt.ffi_isolate_handle.wire_util.{push_bytes};
+import rt.rope_utf8.{utf8_string_to_bytes};
+
+/// Result produced by a worker handler for one `#request` frame.
+type WorkerDispatchResult = #ok([int]) | #fault(Utf8String);
+
+/// Strictly iterative child-side worker RPC loop over framed input byte stream [rx_stream].
+///
+/// Returns `(handled_request_count, encoded_tx_stream)` or [IsolateFailure].
+serve_worker_stream(
+  rx_stream: [int],
+  cursor0: int,
+  max_payload_bytes: int,
+  handler: (int, [HandleId], [int]) -> WorkerDispatchResult,
+) -> (int, [int]) | IsolateFailure {
+  st = loop {
+    initial cursor = cursor0;
+    initial .handled = 0;
+    initial .tx_out: [int] = [];
+    initial .done = false;
+    initial .err: IsolateFailure | #none = #none;
+    while !done;
+    match read_frame_from_stream(rx_stream, cursor, max_payload_bytes) {
+      #isolateErr(#lost(_)) -> {
+        done' = true;
+      },
+      #isolateErr(e) -> {
+        done' = true;
+        err' = #isolateErr(e);
+      },
+      (frame, next_cur) -> {
+        cursor' = next_cur;
+        match frame.kind {
+          #shutdown -> {
+            done' = true;
+          },
+          #request -> {
+            handled' = handled + 1;
+            reply = match handler(frame.opcode, frame.handles, frame.payload) {
+              #ok(bytes) -> isolate_frame_new(#responseOk, frame.seq, frame.opcode, [], bytes),
+              #fault(msg) -> isolate_frame_new(
+                #responseFault,
+                frame.seq,
+                frame.opcode,
+                [],
+                utf8_string_to_bytes(msg),
+              ),
+            };
+            match encode_frame(reply, max_payload_bytes) {
+              #isolateErr(e) -> {
+                done' = true;
+                err' = #isolateErr(e);
+              },
+              wire -> {
+                tx_out' = push_bytes(tx_out, wire);
+              },
+            };
+          },
+          _ -> {
+            err_reply = isolate_frame_new(
+              #responseFault,
+              frame.seq,
+              frame.opcode,
+              [],
+              utf8_string_to_bytes("unexpected worker frame kind"),
+            );
+            match encode_frame(err_reply, max_payload_bytes) {
+              #isolateErr(e) -> {
+                done' = true;
+                err' = #isolateErr(e);
+              },
+              wire -> {
+                tx_out' = push_bytes(tx_out, wire);
+              },
+            };
+          },
+        };
+      },
+    };
+  };
+  match st.err { #isolateErr(e) -> #isolateErr(e), #none -> (st.handled, st.tx_out) }
+}
+
+/// Child-process entrypoint over framed streams: reads `Init` policy, runs [apply_sb], emits `Handshake`
+/// [SandboxReport] (or `ResponseFault`), and runs [serve_worker_stream].
+run_child_worker_over_stream(
+  rx_stream: [int],
+  max_payload_bytes: int,
+  handler: (int, [HandleId], [int]) -> WorkerDispatchResult,
+  apply_sb: (CompiledSandboxPolicy, LauncherMode) -> SandboxReport | IsolateFailure,
+) -> (int, [int]) | IsolateFailure = match read_frame_from_stream(rx_stream, 0, max_payload_bytes) {
+  #isolateErr(e) -> #isolateErr(e),
+  (init_frame, cur1) -> if init_frame.kind != #init {
+    #isolateErr(#protocolError("expected Init frame"))
+  } else {
+    launcher_used = match launcher_mode_from_tag(bitAnd(init_frame.opcode, 0xFF)) {
+      #none -> #selfExeFallback,
+      m -> m,
+    };
+    match decode_sandbox_policy_bytes(init_frame.payload) {
+      #isolateErr(e) -> #isolateErr(e),
+      policy -> match apply_sb(policy, launcher_used) {
+        #isolateErr(e) -> #isolateErr(e),
+        report -> {
+          hs = isolate_frame_new(#handshake, init_frame.seq, 0, [], sandbox_report_to_wire_bytes(report));
+          match encode_frame(hs, max_payload_bytes) {
+            #isolateErr(e) -> #isolateErr(e),
+            hs_wire -> match serve_worker_stream(rx_stream, cur1, max_payload_bytes, handler) {
+              #isolateErr(e) -> #isolateErr(e),
+              (handled, rest_wire) -> (handled, push_bytes(hs_wire, rest_wire)),
+            },
+          }
+        },
+      },
+    }
+  },
+};

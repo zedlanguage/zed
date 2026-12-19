@@ -1,0 +1,320 @@
+//! Comprehensive pure-Zed unit tests for `patch_core`, `order_key`, `patch_map`,
+//! `patch_fn`, `patch_vec`, `patch_origin_plan`, `patch_origin_seq`, and `patch_origin_apply`.
+
+import rt.patch_seq.order_key.{
+  OrderKey,
+  cmp_order_key,
+  initial_order_key,
+  mint_one_between,
+  mint_order_keys_between,
+  order_key_lt,
+  order_key_next_above,
+  order_key_prev_below,
+};
+import rt.patch_seq.patch_core.{
+  EditOp,
+  FoldSlot,
+  KeyedEdit,
+  PatchAtoms,
+  PatchErr,
+  PatchError,
+  PatchValue,
+  RankedEdit,
+  SplicePosSummary,
+  compute_splice_shifts,
+  fold_ranked_edits,
+  patch_atom_exists,
+  patch_atom_missing,
+  patch_atoms_canonical,
+  query_splice_shift,
+};
+import rt.patch_seq.patch_fn.{
+  fn_overlay_eval_at,
+  fn_overlay_new,
+  fn_overlay_patch,
+};
+import rt.patch_seq.patch_map.{patch_pmap, pmap_to_entries};
+import rt.patch_seq.patch_map_tree.{pmap_arena_new, pmap_drop, pmap_empty, pmap_get, pmap_len, pmap_share};
+import rt.patch_seq.patch_origin_apply.{origin_seq_patch, origin_seq_splice};
+import rt.patch_seq.patch_origin_plan.{OriginSpliceOp};
+import rt.patch_seq.patch_origin_seq.{origin_seq_from_entries, origin_seq_get_by_origin, origin_seq_get_by_rank, origin_seq_rank_of_origin, origin_seq_to_entries, origin_seq_verify_wb_invariants};
+import rt.patch_seq.patch_origin_tree.{origin_seq_len};
+import rt.patch_seq.patch_vec.{SpliceEdit, patch_pvec, splice_pvec};
+import rt.patch_seq.seq_core.{seq_drop, seq_from_array, seq_len};
+import rt.patch_seq.seq_iter.{seq_to_array};
+import rt.patch_seq.seq_tree.{seq_arena_new};
+
+@test
+test_fold_ranked_edits_and_atoms() -> bool {
+  atoms = patch_atoms_canonical();
+  // Fold out-of-order ranks on absent slot: insert 10 -> modify +5 -> update 42
+  r1 = fold_ranked_edits(
+    #none,
+    [
+      RankedEdit(rank: 2, op: #update(val: 42)),
+      RankedEdit(rank: 0, op: #insert(val: 10)),
+      RankedEdit(rank: 1, op: #modify(delta: 5)),
+    ],
+    atoms,
+  );
+  ok1 = match r1 {
+    #present(val:) -> val == 42,
+    _ -> false,
+  };
+  // Strict #insert on present -> #atom(exists)
+  r2 = fold_ranked_edits(10, [RankedEdit(rank: 0, op: #insert(val: 99))], atoms);
+  ok2 = match r2 {
+    #patchErr(#atom(code:)) -> code == patch_atom_exists(),
+    _ -> false,
+  };
+  // Strict #delete on absent -> #atom(missing)
+  r3 = fold_ranked_edits(#none, [RankedEdit(rank: 0, op: #delete)], atoms);
+  ok3 = match r3 {
+    #patchErr(#atom(code:)) -> code == patch_atom_missing(),
+    _ -> false,
+  };
+  // Duplicate rank -> #duplicateEditRank
+  r4 = fold_ranked_edits(
+    1,
+    [RankedEdit(rank: 3, op: #put(val: 2)), RankedEdit(rank: 3, op: #put(val: 3))],
+    atoms,
+  );
+  ok4 = match r4 {
+    #patchErr(#duplicateEditRank(rank:)) -> rank == 3,
+    _ -> false,
+  };
+  // Shift table computation & binary-search query
+  shifts = compute_splice_shifts([
+    SplicePosSummary(pos: 1, gap_inserts: 2, entry_deleted: false),
+    SplicePosSummary(pos: 3, gap_inserts: 0, entry_deleted: true),
+  ]);
+  ok5 = query_splice_shift(shifts, 0) == 0
+    && query_splice_shift(shifts, 1) == 2
+    && query_splice_shift(shifts, 2) == 2
+    && query_splice_shift(shifts, 3) == 2
+    && query_splice_shift(shifts, 4) == 1;
+  ok1 && ok2 && ok3 && ok4 && ok5
+}
+
+@test
+test_order_key_minting_and_fractional_subdivision() -> bool {
+  k0 = initial_order_key(0);
+  k1 = initial_order_key(1);
+  ok_base = order_key_lt(k0, k1)
+    && order_key_lt(order_key_prev_below(k0), k0)
+    && order_key_lt(k1, order_key_next_above(k1));
+  // Adjacent integer bases force fractional byte subdivision
+  a = OrderKey(base: 10, frac: []);
+  b = OrderKey(base: 11, frac: []);
+  ok_sub = match mint_order_keys_between(a, b, 16) {
+    #patchErr(_) -> false,
+    ks -> {
+      // Verify strict monotonicity: a < ks[0] < ks[1] < ... < ks[15] < b
+      st = loop {
+        initial .prev = a;
+        initial i = 0;
+        initial .ok = ks.len == 16;
+        while i < ks.len && ok;
+        cur = ks[i] else #outOfBounds -> a;
+        if !order_key_lt(prev, cur) {
+          ok' = false;
+        };
+        prev' = cur;
+        i' = i + 1;
+      };
+      st.ok && order_key_lt(st.prev, b)
+    },
+  };
+  // Inverted bounds rejected with #orderKeyError
+  ok_err = match mint_one_between(k1, k0) {
+    #patchErr(#orderKeyError(_)) -> true,
+    _ -> false,
+  };
+  ok_base && ok_sub && ok_err
+}
+
+@test
+test_patch_pmap_persistence_and_bulk_edits() -> bool {
+  atoms = patch_atoms_canonical();
+  a0 = pmap_arena_new();
+  m0 = pmap_empty();
+  // Bulk insert 64 keys
+  ins = loop {
+    initial .out: [KeyedEdit] = [];
+    initial i = 0;
+    while i < 64;
+    out' = out.push(KeyedEdit(key: i * 3, rank: 0, op: #insert(val: i * 10)));
+    i' = i + 1;
+  }.out;
+  match patch_pmap(a0, m0, ins, atoms) {
+    #patchErr(_) -> false,
+    (a1, m1) -> {
+      // Share snapshot m_snap before mutating m1
+      (a2, m_snap) = pmap_share(a1, m1);
+      edits2 = [
+        KeyedEdit(key: 0, rank: 0, op: #modify(delta: 5)),
+        KeyedEdit(key: 3, rank: 0, op: #delete),
+        KeyedEdit(key: 999, rank: 0, op: #upsertModify(default_val: 77, delta: 1)),
+      ];
+      match patch_pmap(a2, m1, edits2, atoms) {
+        #patchErr(_) -> false,
+        (a3, m2) -> {
+          ok_snap = pmap_len(a3, m_snap) == 64 && pmap_get(a3, m_snap, 3) == 10;
+          ok_new = pmap_len(a3, m2) == 64
+            && pmap_get(a3, m2, 0) == 5
+            && pmap_get(a3, m2, 3) == #none
+            && pmap_get(a3, m2, 999) == 77
+            && pmap_to_entries(a3, m2).len == 64;
+          a4 = pmap_drop(pmap_drop(a3, m_snap), m2);
+          ok_snap && ok_new && a4.live == 0
+        },
+      }
+    },
+  }
+}
+
+local sample_base_fn(k: int) -> PatchValue = if (k - (k div 2) * 2) == 0 {
+  #val(v: k * 10)
+} else {
+  #tombstone
+};
+
+@test
+test_function_patch_overlay_eager_and_deferred() -> bool {
+  atoms = patch_atoms_canonical();
+  base_fn = sample_base_fn;
+  ov0 = fn_overlay_new();
+  // Patch key 2 with deferred modify(+5) + modify(+3); key 3 with eager put(99); key 4 with discard
+  edits = [
+    KeyedEdit(key: 2, rank: 0, op: #modify(delta: 5)),
+    KeyedEdit(key: 2, rank: 1, op: #modify(delta: 3)),
+    KeyedEdit(key: 3, rank: 0, op: #put(val: 99)),
+    KeyedEdit(key: 4, rank: 0, op: #discard),
+  ];
+  match fn_overlay_patch(ov0, edits, atoms) {
+    #patchErr(_) -> false,
+    ov1 -> {
+      v2 = fn_overlay_eval_at(ov1, 2, base_fn, atoms);
+      v3 = fn_overlay_eval_at(ov1, 3, base_fn, atoms);
+      v4 = fn_overlay_eval_at(ov1, 4, base_fn, atoms);
+      v6 = fn_overlay_eval_at(ov1, 6, base_fn, atoms);
+      ok2 = match v2 { #val(v:) -> v == 28, _ -> false };
+      ok3 = match v3 { #val(v:) -> v == 99, _ -> false };
+      ok4 = match v4 { #tombstone -> true, _ -> false };
+      ok6 = match v6 { #val(v:) -> v == 60, _ -> false };
+      ok2 && ok3 && ok4 && ok6
+    },
+  }
+}
+
+@test
+test_patch_pvec_and_splice_pvec() -> bool {
+  atoms = patch_atoms_canonical();
+  a0 = seq_arena_new();
+  match seq_from_array(a0, [10, 20, 30, 40, 50]) {
+    #seqErr(_) -> false,
+    (a1, s0) -> {
+      // Reject rank-level #insert in patch_pvec
+      ok_rej = match patch_pvec(a1, s0, [KeyedEdit(key: 1, rank: 0, op: #insert(val: 99))], atoms) {
+        #patchErr(#rankLevelInsertDelete) -> true,
+        _ -> false,
+      };
+      // Rebuild fresh seq and test patch_pvec + splice_pvec
+      match seq_from_array(seq_arena_new(), [10, 20, 30, 40, 50]) {
+        #seqErr(_) -> false,
+        (b1, s1) -> match patch_pvec(
+          b1,
+          s1,
+          [KeyedEdit(key: 1, rank: 0, op: #modify(delta: 5)), KeyedEdit(key: 4, rank: 0, op: #put(val: 55))],
+          atoms,
+        ) {
+          #patchErr(_) -> false,
+          (b2, s2) -> {
+            arr2 = seq_to_array(b2, s2);
+            ok_patch = arr2.len == 5
+              && (arr2[1] else #outOfBounds -> 0) == 25
+              && (arr2[4] else #outOfBounds -> 0) == 55;
+            // Splice: insert 99 before pos 1, delete pos 2 (30), append 60 at pos 5
+            s_ops = [
+              SpliceEdit(pos: 1, rank: 0, is_gap_insert: true, op: #insert(val: 99)),
+              SpliceEdit(pos: 2, rank: 0, is_gap_insert: false, op: #delete),
+              SpliceEdit(pos: 5, rank: 0, is_gap_insert: true, op: #insert(val: 60)),
+            ];
+            match splice_pvec(b2, s2, s_ops, atoms) {
+              #patchErr(_) -> false,
+              (b3, s3, shifts) -> {
+                arr3 = seq_to_array(b3, s3);
+                // Expected: [10, 99, 25, 40, 55, 60]
+                ok_sp = seq_len(b3, s3) == 6
+                  && (arr3[0] else #outOfBounds -> 0) == 10
+                  && (arr3[1] else #outOfBounds -> 0) == 99
+                  && (arr3[2] else #outOfBounds -> 0) == 25
+                  && (arr3[3] else #outOfBounds -> 0) == 40
+                  && (arr3[4] else #outOfBounds -> 0) == 55
+                  && (arr3[5] else #outOfBounds -> 0) == 60
+                  && query_splice_shift(shifts, 1) == 1
+                  && query_splice_shift(shifts, 3) == 0;
+                b4 = seq_drop(b3, s3);
+                ok_rej && ok_patch && ok_sp && b4.live == 0
+              },
+            }
+          },
+        },
+      }
+    },
+  }
+}
+
+@test
+test_origin_seq_patch_splice_and_invariants() -> bool {
+  atoms = patch_atoms_canonical();
+  s0 = origin_seq_from_entries([(100, 10), (200, 20), (300, 30), (400, 40)]);
+  ok0 = origin_seq_len(s0) == 4
+    && origin_seq_rank_of_origin(s0, 300) == 2
+    && origin_seq_verify_wb_invariants(s0);
+  // Patch origin 200 (+5) and delete origin 400
+  match origin_seq_patch(
+    s0,
+    [
+      KeyedEdit(key: 200, rank: 0, op: #modify(delta: 5)),
+      KeyedEdit(key: 400, rank: 0, op: #delete),
+    ],
+    atoms,
+  ) {
+    #patchErr(_) -> false,
+    s1 -> {
+      ok1 = origin_seq_len(s1) == 3
+        && origin_seq_rank_of_origin(s1, 400) == #none
+        && match origin_seq_get_by_origin(s1, 200) {
+          #none -> false,
+          e -> e.val == 25,
+        };
+      // Splice: insert origins 500 (val 15) and 501 (val 16) before rank 1, update rank 2 (origin 300) -> 33
+      ops = [
+        OriginSpliceOp(rank: 1, edit_rank: 0, is_gap_insert: true, new_origin: 500, op: #insert(val: 15)),
+        OriginSpliceOp(rank: 1, edit_rank: 1, is_gap_insert: true, new_origin: 501, op: #insert(val: 16)),
+        OriginSpliceOp(rank: 2, edit_rank: 0, is_gap_insert: false, new_origin: 0, op: #update(val: 33)),
+      ];
+      match origin_seq_splice(s1, ops, atoms) {
+        #patchErr(_) -> false,
+        (s2, shifts) -> {
+          ents = origin_seq_to_entries(s2);
+          // Expected origins: [100, 500, 501, 200, 300], vals: [10, 15, 16, 25, 33]
+          ok2 = origin_seq_len(s2) == 5
+            && origin_seq_verify_wb_invariants(s2)
+            && origin_seq_rank_of_origin(s2, 500) == 1
+            && origin_seq_rank_of_origin(s2, 501) == 2
+            && origin_seq_rank_of_origin(s2, 200) == 3
+            && origin_seq_rank_of_origin(s2, 300) == 4
+            && match origin_seq_get_by_rank(s2, 4) {
+              #none -> false,
+              e -> e.origin == 300 && e.val == 33,
+            }
+            && ents.len == 5
+            && query_splice_shift(shifts, 1) == 2;
+          ok0 && ok1 && ok2
+        },
+      }
+    },
+  }
+}

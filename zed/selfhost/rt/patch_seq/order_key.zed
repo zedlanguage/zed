@@ -1,0 +1,301 @@
+//! Mirrors: crates/zed-rt/src/patch_seq/order_key.rs
+//!
+//! Persistent dense lexicographic order keys (`OrderKey`) supporting `O(1)` amortized
+//! midpoint minting between any two keys with exact tiered-counter parity to `zed-rt`.
+
+import rt.patch_seq.patch_core.{PatchError};
+
+/// Canonical step spacing between initial order keys (`1 << 30` = 1,073,741,824).
+order_key_step() -> int = 1073741824;
+
+/// Maximum integer base before saturating (`1 << 60`).
+order_key_max_base() -> int = 1152921504606846976;
+
+/// Persistent lexicographic order key: primary signed integer `base` plus an
+/// arbitrary-length fractional byte suffix `frac` (each byte in `0..=255`,
+/// canonicalized with no trailing `0` bytes).
+struct OrderKey { base: int, frac: [int] }
+
+/// Ordering result for `OrderKey` comparisons.
+type KeyOrd = #klt | #keq | #kgt;
+
+/// Strips trailing zero bytes to preserve canonical `OrderKey` representation.
+local canonicalize_frac(bytes: [int]) -> [int] {
+  last_nz = loop {
+    initial .len = bytes.len;
+    while len > 0 && (bytes[len - 1] else #outOfBounds -> 0) == 0;
+    len' = len - 1;
+  }.len;
+  if last_nz == bytes.len {
+    bytes
+  } else {
+    loop {
+      initial .out: [int] = [];
+      initial i = 0;
+      while i < last_nz;
+      out' = out.push(bytes[i] else #outOfBounds -> 0);
+      i' = i + 1;
+    }.out
+  }
+}
+
+/// Constructs an initial order key for 0-based initial position [rank].
+///
+/// Mirrors `initial_order_key(rank)` (`(rank + 1) * (1 << 30)`).
+initial_order_key(rank: int) -> OrderKey = OrderKey(
+  base: (rank + 1) * order_key_step(),
+  frac: [],
+);
+
+/// Lexicographically compares two canonical `OrderKey`s.
+cmp_order_key(a: OrderKey, b: OrderKey) -> KeyOrd = if a.base < b.base {
+  #klt
+} else if a.base > b.base {
+  #kgt
+} else {
+  max_len = if a.frac.len > b.frac.len then a.frac.len else b.frac.len;
+  st = loop {
+    initial i = 0;
+    initial .ord: KeyOrd = #keq;
+    while i < max_len && ord == #keq;
+    ab = if i < a.frac.len then (a.frac[i] else #outOfBounds -> 0) else 0;
+    bb = if i < b.frac.len then (b.frac[i] else #outOfBounds -> 0) else 0;
+    if ab < bb {
+      ord' = #klt;
+    } else if ab > bb {
+      ord' = #kgt;
+    };
+    i' = i + 1;
+  };
+  st.ord
+};
+
+/// Returns `true` iff [a] is strictly less than [b].
+order_key_lt(a: OrderKey, b: OrderKey) -> bool = cmp_order_key(a, b) == #klt;
+
+/// Returns `true` iff [a] equals [b].
+order_key_eq(a: OrderKey, b: OrderKey) -> bool = cmp_order_key(a, b) == #keq;
+
+/// Mints a key strictly greater than [lo] (append at tail).
+order_key_next_above(lo: OrderKey) -> OrderKey = if lo.base < order_key_max_base() {
+  OrderKey(base: lo.base + order_key_step(), frac: [])
+} else {
+  // Append midpoint byte 128 past current fractional suffix
+  OrderKey(base: lo.base, frac: lo.frac.push(128))
+};
+
+/// Mints a key strictly less than [hi] (prepend at head).
+order_key_prev_below(hi: OrderKey) -> OrderKey = if hi.base > 0 - order_key_max_base() {
+  OrderKey(base: hi.base - order_key_step(), frac: [])
+} else {
+  OrderKey(base: hi.base - 1, frac: [128])
+};
+
+/// Computes a canonical fractional byte sequence strictly between [lo_frac] and [hi_frac]
+/// (assuming `lo_frac < hi_frac` lexicographically, or `hi_frac` is treated as upper bound `256`
+/// when [upper_is_one] is `true`).
+local midpoint_bytes(lo_frac: [int], hi_frac: [int], upper_is_one: bool) -> [int] {
+  st = loop {
+    initial .out: [int] = [];
+    initial i = 0;
+    initial .done = false;
+    while !done;
+    lo_b = if i < lo_frac.len then (lo_frac[i] else #outOfBounds -> 0) else 0;
+    hi_b = if upper_is_one {
+      if i == 0 then 256 else 0
+    } else if i < hi_frac.len {
+      hi_frac[i] else #outOfBounds -> 0
+    } else {
+      0
+    };
+    if upper_is_one {
+      if lo_b + 1 < 256 {
+        mid = lo_b + ((256 - lo_b) div 2);
+        out' = out.push(mid);
+        done' = true;
+      } else {
+        out' = out.push(255);
+        i' = i + 1;
+      };
+    } else if lo_b == hi_b {
+      out' = out.push(lo_b);
+      i' = i + 1;
+    } else if lo_b + 1 < hi_b {
+      mid = lo_b + ((hi_b - lo_b) div 2);
+      out' = out.push(mid);
+      done' = true;
+    } else {
+      // Adjacent bytes (`hi_b == lo_b + 1`): emit `lo_b`, then find a byte strictly > remaining lo_frac
+      // against upper bound 256.
+      out1 = out.push(lo_b);
+      tail = loop {
+        initial .t_out = out1;
+        initial j = i + 1;
+        initial .t_done = false;
+        while !t_done;
+        lb2 = if j < lo_frac.len then (lo_frac[j] else #outOfBounds -> 0) else 0;
+        if lb2 + 1 < 256 {
+          t_out' = t_out.push(lb2 + ((256 - lb2) div 2));
+          t_done' = true;
+        } else {
+          t_out' = t_out.push(255);
+          j' = j + 1;
+        };
+      };
+      out' = tail.t_out;
+      done' = true;
+    };
+  };
+  canonicalize_frac(st.out)
+}
+
+/// Mints a single `OrderKey` strictly between optional [lo] and optional [hi].
+///
+/// Mirrors `mint_one_between` in `crates/zed-rt/src/patch_seq/order_key.rs`.
+mint_one_between(lo: OrderKey | #none, hi: OrderKey | #none) -> OrderKey | PatchError = match lo {
+  #none -> match hi {
+    #none -> initial_order_key(0),
+    h -> order_key_prev_below(h),
+  },
+  l -> match hi {
+    #none -> order_key_next_above(l),
+    h -> if cmp_order_key(l, h) != #klt {
+      #patchErr(#orderKeyError(code: 1))
+    } else if l.base + 1 < h.base {
+      OrderKey(base: l.base + ((h.base - l.base) div 2), frac: [])
+    } else if l.base == h.base {
+      OrderKey(base: l.base, frac: midpoint_bytes(l.frac, h.frac, false))
+    } else {
+      // `h.base == l.base + 1`:
+      // If `h.frac` is non-empty, `OrderKey(h.base, [])` is strictly between `l` and `h`!
+      if h.frac.len > 0 {
+        OrderKey(base: h.base, frac: [])
+      } else {
+        OrderKey(base: l.base, frac: midpoint_bytes(l.frac, [], true))
+      }
+    },
+  },
+};
+
+/// Appends [n] evenly-spaced keys in `(lo_k, hi_k)` using balanced recursive halving
+/// (iterative work stack) so key depth grows at most `O(log n)`.
+local mint_balanced_batch(lo: OrderKey, hi: OrderKey, count: int) -> [OrderKey] | PatchError {
+  // Represent balanced minting by subdividing integer gap if wide enough, else recursive halving.
+  gap = hi.base - lo.base;
+  if count <= 0 {
+    []
+  } else if count == 1 {
+    match mint_one_between(lo, hi) {
+      #patchErr(e) -> #patchErr(e),
+      k -> [k],
+    }
+  } else if gap > count + 1 {
+    step = gap div (count + 1);
+    loop {
+      initial .out: [OrderKey] = [];
+      initial i = 1;
+      while i <= count;
+      out' = out.push(OrderKey(base: lo.base + i * step, frac: []));
+      i' = i + 1;
+    }.out
+  } else {
+    // Iterative halving produces `count` strictly increasing keys in `O(count)` with `O(log count)` depth.
+    // Use an explicit stack of intervals `(l, r, c)` emitting in-order.
+    st = loop {
+      initial .out: [OrderKey] = [];
+      initial .stack: [(OrderKey, OrderKey, int, bool)] = [(lo, hi, count, false)];
+      initial .failed = false;
+      initial .err_code = 0;
+      while stack.len > 0 && !failed;
+      (s0, top) = stack.pop() else #empty -> (stack, (lo, hi, 0, true));
+      (l_k, r_k, c, is_emit) = top;
+      if is_emit {
+        out' = out.push(l_k);
+        stack' = s0;
+      } else if c <= 0 {
+        stack' = s0;
+      } else {
+        match mint_one_between(l_k, r_k) {
+          #patchErr(_) -> {
+            failed' = true;
+            err_code' = 2;
+            stack' = s0;
+          },
+          mid_k -> {
+            left_c = (c - 1) div 2;
+            right_c = (c - 1) - left_c;
+            // Push right, then emit mid_k, then left (LIFO -> in-order emission).
+            s1: [(OrderKey, OrderKey, int, bool)] = if right_c > 0 {
+              s0.push((mid_k, r_k, right_c, false))
+            } else {
+              s0
+            };
+            s2 = s1.push((mid_k, mid_k, 0, true));
+            s3: [(OrderKey, OrderKey, int, bool)] = if left_c > 0 {
+              s2.push((l_k, mid_k, left_c, false))
+            } else {
+              s2
+            };
+            stack' = s3;
+          },
+        };
+      };
+    };
+    if st.failed then #patchErr(#orderKeyError(code: st.err_code)) else st.out
+  }
+}
+
+/// Mints [count] strictly increasing `OrderKey`s strictly between optional [lo] and [hi].
+///
+/// Mirrors `mint_order_keys_between` in `crates/zed-rt/src/patch_seq/order_key.rs`.
+mint_order_keys_between(
+  lo: OrderKey | #none,
+  hi: OrderKey | #none,
+  count: int,
+) -> [OrderKey] | PatchError = if count <= 0 {
+  []
+} else {
+  match lo {
+    #none -> match hi {
+      #none -> loop {
+        initial .out: [OrderKey] = [];
+        initial i = 0;
+        while i < count;
+        out' = out.push(initial_order_key(i));
+        i' = i + 1;
+      }.out,
+      h -> {
+        // Prepend `count` keys strictly below `h`.
+        first_k = OrderKey(base: h.base - (count + 1) * order_key_step(), frac: []);
+        if order_key_lt(first_k, h) {
+          loop {
+            initial .out: [OrderKey] = [];
+            initial i = 1;
+            while i <= count;
+            out' = out.push(OrderKey(base: first_k.base + i * order_key_step(), frac: []));
+            i' = i + 1;
+          }.out
+        } else {
+          mint_balanced_batch(order_key_prev_below(h), h, count)
+        }
+      },
+    },
+    l -> match hi {
+      #none -> loop {
+        initial .out: [OrderKey] = [];
+        initial cur = l;
+        initial i = 0;
+        while i < count;
+        nxt = order_key_next_above(cur);
+        out' = out.push(nxt);
+        cur' = nxt;
+        i' = i + 1;
+      }.out,
+      h -> if cmp_order_key(l, h) != #klt {
+        #patchErr(#orderKeyError(code: 1))
+      } else {
+        mint_balanced_batch(l, h, count)
+      },
+    },
+  }
+};

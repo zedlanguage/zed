@@ -2,7 +2,7 @@
 
 This document is the single consolidated roadmap and backlog for [`ZedPL/zedc`](https://github.com/ZedPL/zedc) and its companion repositories ([`ZedPL/libzed`](https://github.com/ZedPL/libzed) and [`ZedPL/zed-benchmarks`](https://github.com/ZedPL/zed-benchmarks)). It unifies the active path to full self-hosting, Rust retirement, and the `v0.0.1` 7-target release with long-term compiler, runtime, verification, web-server, and ecosystem initiatives.
 
-> **Execution Phase Order:** (1) Close all remaining `zed/selfhost/**` and `zed/backend/**` stubs and freeze Rust compiler edits; (2) execute the **line-by-line semantic Rust ↔ Zed equivalence audit** across `crates/` vs `zed/selfhost/` + `zed/backend/` **last** (only after Rust is frozen, so no later Rust edits invalidate the audit), alongside bit-identical `stage0 == stage1`, hermetic `stage1 -> stage2 == stage3` fixpoint, and Wheeler DDC verification; (3) archive `rust-bootstrap-v0.1` and retire the Rust compiler; (4) execute §9.2 Core Minimization and the §9.5 full/deep optimization blitz in self-hosted Zed so `zedc` beats C/C++/Rust across every benchmark (both `< C`-tiny and `> C`-performant), followed by the **3-way from-scratch compiler self-build showdown** (`cargo` -> `zedc-Rust` vs. `zedc-Rust` -> `zedc-Zed` vs. `zedc-Zed` -> `zedc-Zed`: LOC compiled, `1C/2C/4C/8C/16C` compile time, and `1C` max RSS); (5) execute §9.6 full post-optimization re-fuzzing across the self-hosted Zed compiler, adding a permanent targeted regression test for every bug discovered by fuzzing or any other means.
+> **Execution Phase Order:** (1) Close all remaining `zed/selfhost/**` and `zed/backend/**` stubs and freeze Rust compiler edits; (2) execute the **line-by-line semantic Rust ↔ Zed equivalence audit** across `crates/` vs `zed/selfhost/` + `zed/backend/` **last** (only after Rust is frozen, so no later Rust edits invalidate the audit), alongside bit-identical `stage0 == stage1`, hermetic `stage1 -> stage2 == stage3` fixpoint, and Wheeler DDC verification; (3) archive `rust-bootstrap-v0.1` and retire the Rust compiler; (4) execute §9.2 Core Minimization, **§9.3 Spread Operators (`...`, atom-aware `...?`, literal `if`/`for`), `print*`, and Playground `show(...)`**, the §9.5 full/deep optimization blitz in self-hosted Zed (`< C`-tiny and `> C`-performant across every benchmark) + the **3-way from-scratch compiler self-build showdown** (`cargo` -> `zedc-Rust` vs. `zedc-Rust` -> `zedc-Zed` vs. `zedc-Zed` -> `zedc-Zed`: LOC, `1C/2C/4C/8C/16C` compile time, `1C` max RSS), and **§9.5.5 `zed` Executor, `zedsh` Shell & Full Zed-as-a-Shell Language Support**; (5) execute §9.6 full post-optimization re-fuzzing across the entire self-hosted Zed compiler (adding a permanent targeted regression test for every bug discovered by fuzzing or any other means); (6) execute **§9.7 Final Total Spec ↔ Implementation ↔ Docs ↔ MCP ↔ Playground Audit Sweep** as the final order of business before closing out the roadmap.
 
 ---
 
@@ -203,7 +203,22 @@ Full normative engineering specification: [`design/05-compilation-and-runtime/04
 
 ---
 
-## 9.5 Full-Swarm Speed, Comprehensive Benchmark & Tiny-Binary Sprint *(Immediately After §9.2 Core Minimization — Strictly Before §§10–14)*
+## 9.3 Collection Spread Operators (`...`, `...?`, Literal `if`/`for`), Stdio `print*` & Playground `show(...)` *(Immediately After §9.2 Core Minimization — Strictly Before §9.6 Fuzzing)*
+
+Normative Specs: [`design/03-core-calculus-and-semantics/03-collections-and-remapping-part2.md` §3.9](../design/03-core-calculus-and-semantics/03-collections-and-remapping-part2.md#39-collection-spread-operators--atom-aware--and-literal-iffor-elements) and [`design/06-tooling-and-architecture/05-zed-executor-zedsh-and-shell-semantics.md` §5.4](../design/06-tooling-and-architecture/05-zed-executor-zedsh-and-shell-semantics.md#54-standard-stdio-helpers-print-and-structured-playgroundshell-show).
+
+- [ ] **Spread operators (`...`), atom-aware spread (`...?`), and collection-literal `if` / `for` elements (pure-Zed self-hosted `zedc`):**
+  - Implement unconditional spread `...expr` across arrays (`[0, ...a, ...b, 5]`; `[...xs]` as $O(1)$ Perceus RC retain / `0`-op move when `RC == 1`), maps/BiMaps (`{ ...defaults, ...overrides }` left-to-right last-write-wins with BiMap collision cleanup & `RC == 1` in-place reuse), sets (`{ ...s1, ...s2 }` union), and records (`{ ...base, f: v }` via `RecordWith`), fusing spread pipelines (`[0, ...xs.where(p), 5]`) through UMP `carrier_fuse` (`0 B` intermediate heap).
+  - Implement collection-literal `if cond then ...` (without mandatory `else`) and `for x in xs [where p] then ...` elements composing cleanly with `...` and `...?`.
+  - Implement **atom-aware spread `...?expr`** generalizing Dart's null-aware spread to Zed's atom lattice: skips bare (payload-less) atoms (`#none`, `#notFound`, `#empty`, `#missing`, user bare atoms) cleanly, fails closed on payload-bearing error atoms (`E_SPREAD_PAYLOAD_ATOM`) unless explicitly handled via `else`, and lints redundant `...?` on non-atom collections.
+- [ ] **Prelude stdio helpers (`print`/`println`/`printErr`/`printlnErr`) & Playground/Shell `show(...)`:**
+  - Add `print(Utf8String)`, `println(Utf8String)`, `printErr(Utf8String)`, and `printlnErr(Utf8String)` backed by `main`'s `stdout`/`stderr` ports (preserving `writesExternal` / `@pure` isolation), wired identically across compiled binaries, `zed` / `zedsh` REPL, and the browser playground (`docs/site/`).
+  - Implement structured **`show(Map | BiMap | Set | Utf8String | Array | Record | Tuple)`** in the browser playground (`docs/site/`) and `zedsh`, rendering nested/multi-level maps as **2D structured HTML tables with `rowspan` grouping** for outer keys spanning multiple sub-keys (and Unicode box-drawing tables in `zedsh`), alongside distinct `stdout` and `stderr` output panes.
+- [ ] **Docs, MCP & Playground sync:** Update `zed/grammar/{lexical,syntax}.peg`, `design/ZED_AUTHORING_PROMPT.md`, MCP server prompt/resource payloads, and `docs/site/` interactive playground examples with live runnable spread, `print*`, and `show(...)` demos.
+
+---
+
+## 9.5 Full-Swarm Speed, Comprehensive Benchmark & Tiny-Binary Sprint *(Immediately After §9.2–§9.3 — Strictly Before §§10–14)*
 
 *(Starts immediately once §9.2 Core Minimization reaches quiescence — BEFORE starting additional post-pure-Zed feature work such as `libzed` consolidation, QSBR/backlinks, solver-class parity ports, or MCU/Arduino/Copper. Dispatch up to ALL available workers in parallel.)*
 
@@ -229,15 +244,43 @@ Full normative engineering specification: [`design/05-compilation-and-runtime/04
 
 ---
 
-## 9.6 Post-Optimization Full Re-Fuzzing & Mandatory Regression-Test Gate *(Immediately After §9.5 Sprint — Strictly Before §§10–14)*
+## 9.5.5 `zed` Interpreter/JIT Executor, `zedsh` Interactive Shell & Full Zed-as-a-Shell Language Support *(Immediately After §9.5 & 3-Way Compiler Showdown — Strictly Before §9.6 Re-Fuzzing)*
 
-*(Starts immediately once the §9.5 full/deep optimization sprint converges with `zedc` beating C across every benchmark — strictly after the full Rust↔Zed equality sweep, Rust retirement, §9.2 Core Minimization, and §9.5 optimization blitz.)*
+Normative Spec: [`design/06-tooling-and-architecture/05-zed-executor-zedsh-and-shell-semantics.md`](../design/06-tooling-and-architecture/05-zed-executor-zedsh-and-shell-semantics.md).
 
-- [ ] **Full Post-Optimization Fuzzing Sweep on Pure-Zed Self-Hosted `zedc`:**
-  - Re-run the entire SMT concolic (`libzed.fuzz_smt`), structure-aware, grammar-mutation, UMP/Perceus aliasing, fusion, codegen, and 4-way differential fuzzing battery (`--interp == --opt off == --opt release == stripped AOT ELF < 1 MB`, `ZED_RT_ASSERT_UNIQUE=1`, `live_objects() == 0`, `unique_poison_trips() == 0`, plus self-hosted `stage2 == stage3` fixpoint) directly against the fully optimized pure-Zed self-hosted `zedc` compiler.
-  - Extend the fuzzing generators to explicitly target every new optimization, lowering, vectorization, arena/stack placement, register-allocation, and fusion path introduced during §9.2 and §9.5 so zero soundness, memory-safety, numerical, or miscompilation regressions survive.
+- [ ] **Standalone `zed` runtime binary (interpreter + JIT executor, zero compiler/AOT surface):**
+  - Execute `.zir` files and `.zed` scripts (including line-1 `#!/usr/bin/env zed` shebangs, `-e <expr>`, and `--interp` vs default fast JIT) with bit-identical parity to `zedc`-compiled AOT binaries.
+- [ ] **`zedsh` interactive shell & multi-line CLI editor over `zed`:**
+  - Interactive Zed-syntax shell with multi-line editor, syntax highlighting, live type/port/effect hover hints, persistent history, tab completion (Zed symbols + `$PATH` executables + paths), and explicit session host state (`cwd`, `env`, stdio); proxies directly to `zed` in non-interactive mode (shebang `#!/usr/bin/env zedsh`, script file, `-c`, or piped stdin).
+- [ ] **Full Zed-as-a-Shell language support (across `zedc`, `zed`, and `zedsh`):**
+  - **Backtick system commands:** `` `cmd` `` and `` `cmd`[args] `` (explicit `[Utf8String]` args with zero shell word-splitting; composes with `...` spread) returning `(Utf8String, Utf8String) | #exit(code:, stdout:, stderr:) | #spawnErr(ProcErr)` (plus `with bytes: true`, `with exit: #capture`, `with cwd:`, `with env:`, `with timeout:`).
+  - **Single-stream pipe `|` & explicit `stderr` discipline (`with stderr:`):** Pipe strings, files (`fs[p]`), streams, and commands into commands (`OS pipe` streaming in $O(1)$ buffer memory) or Zed functions; bare `` `cmd1` | `cmd2` `` fails closed (`E_PIPE_UNHANDLED_STDERR`) until `stderr` is handled explicitly via `with stderr: #drop | #merge | m.stderr | fs[p] | fs[p]::append | => errVar`.
+  - **Rightward sink & binding sugar (`=>`):** Left-to-right binding (`expr => (out, err)` / `=> (out, #drop)`), port redirection (`=> fs["out.txt"]`, `=> fs["out.txt"]::append`, `=> m.stdout`), and mixed tuple channel routing (`` `build` => (out, m.stderr) ``, `` `build` with stderr: #merge => fs["all.log"] ``).
+  - **Command execution/concurrency annotations:** Default fail-closed `@exclusive` plus `@pure`, `@readOnly`, `@readOnly(orderIndependent)`, `@idempotent`, `@concurrent`/`@reentrant`, `@serial(lock: "...")`, `@exclusive`, and `@stateful`, integrated directly with Zed's effect/port lattice, `&&&`/`|||`, `retry`/`hedge`, and `Assumed(site)` proof ledger.
+  - **Docs, Grammar, MCP & Playground sync:** Update `zed/grammar/{lexical,syntax}.peg`, `docs/CLI_REFERENCE.md`, `design/ZED_AUTHORING_PROMPT.md`, MCP server payloads, and interactive examples.
+
+---
+
+## 9.6 Post-Optimization Full Re-Fuzzing & Mandatory Regression-Test Gate *(Immediately After §9.5 & §9.5.5 — Strictly Before §9.7 & §§10–14)*
+
+*(Starts immediately once §9.2–§9.5.5 converge with `zedc` beating C across every benchmark, spread operators & `print*`/`show` landed, and `zed`/`zedsh`/shell semantics implemented — strictly after the full Rust↔Zed equality sweep and Rust retirement.)*
+
+- [ ] **Full Post-Optimization Fuzzing Sweep on Pure-Zed Self-Hosted `zedc` (including spreads, `print*`/`show`, `zed`, `zedsh` & shell pipelines):**
+  - Re-run the entire SMT concolic (`libzed.fuzz_smt`), structure-aware, grammar-mutation, UMP/Perceus aliasing, fusion, codegen, spread/literal-control-flow, shell-pipeline/command-annotation, and 4-way differential fuzzing battery (`--interp == --opt off == --opt release == stripped AOT ELF < 1 MB`, `ZED_RT_ASSERT_UNIQUE=1`, `live_objects() == 0`, `unique_poison_trips() == 0`, plus self-hosted `stage2 == stage3` fixpoint) directly against the fully optimized pure-Zed self-hosted `zedc` / `zed` / `zedsh`.
+  - Extend the fuzzing generators to explicitly target every new optimization, lowering, vectorization, arena/stack placement, register-allocation, fusion, spread, and shell-pipeline path introduced during §9.2–§9.5.5 so zero soundness, memory-safety, numerical, or miscompilation regressions survive.
 - [ ] **Standing Mandatory Regression-Test Policy (All Phases, Fuzzing & Non-Fuzzing Defects):**
   - Every bug, miscompilation, panic, leak, certificate rejection, or edge-case failure discovered — whether via fuzzing, differential parity, cross-review, PMU benchmarking, or manual inspection — MUST land paired with a minimized, permanent, targeted regression test (executed in the standard test suite under `ZED_RT_ASSERT_UNIQUE=1`, plus a fail-closed negative control or verifier guard where applicable) proving the failure mode can never regress in the future.
+
+---
+
+## 9.7 Final Total Spec ↔ Implementation ↔ Documentation ↔ MCP ↔ Playground Audit Sweep *(Final Order of Business Before Wrapping Up Roadmap)*
+
+- [ ] **Exhaustive end-to-end synchronization sweep:** Compare the complete live pure-Zed implementation (`zedc`, `zed`, `zedsh`, `zed/prelude/`, `zed/lib/`, `ZedPL/libzed`, `zed/grammar/`) line-by-line and feature-by-feature against:
+  1. Every chapter of `design/**` (all 7 parts, 36 chapters) and `zed/grammar/{lexical,syntax,notation}.peg`;
+  2. `docs/CLI_REFERENCE.md`, `docs/README.md`, `README.md`, and the GitHub Wiki (`ZedPL/zedc.wiki.git`);
+  3. `design/ZED_AUTHORING_PROMPT.md`, embedded compiler skills, and `zedc mcp` resource/prompt/tool payloads;
+  4. All interactive lessons, live examples, `print*`/`show(...)` widgets, and `docs/site/` / `zedlanguage.github.io` documentation.
+- [ ] **Zero-drift verification gate:** Resolve every remaining mismatch in code, spec, docs, MCP, or playground; verify `zedc doc --test --strict-links`, `xtask check-mathjax` (pure-Zed mirror), playground verification suites, and full test/PMU/fixpoint parity pass with zero drift.
 
 ---
 

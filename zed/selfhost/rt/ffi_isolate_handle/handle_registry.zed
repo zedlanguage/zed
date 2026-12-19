@@ -1,0 +1,492 @@
+//! Mirrors: crates/zed-rt/src/ffi_handle/registry.rs
+//!
+//! Generational FFI handle registry storage, `O(1)` queries, intrusive `held(by:)` doubly-linked child lists,
+//! cycle-checked registration, and slot finalization.
+
+import rt.ffi_isolate_handle.handle_error.{
+  FailureAtom,
+  FfiHandleError,
+  HandleId,
+  HandleKind,
+  HandleState,
+  handle_id_eq,
+  handle_id_new,
+};
+import rt.ffi_isolate_handle.handle_types.{
+  HandleConsumePolicy,
+  HandleSpec,
+  handle_kind_validate,
+  sort_dedup_handle_ids,
+};
+import rt.ffi_isolate_handle.wire_util.{is_whitespace_only};
+import rt.heap_raw.{RtHeap};
+import rt.owned.{heap_retain_owned};
+import rt.owned_core.{OwnedWord, heap_owns_word, heap_release_owned};
+import rt.word_atoms.{u32_max};
+
+/// Internal storage slot inside [FfiHandleRegistry].
+///
+/// ## Fields
+/// - [generation]: Monotonic non-zero generation counter.
+/// - [state]: Current lifecycle [HandleState].
+/// - [kind]: Typed foreign [HandleKind].
+/// - [policy]: Ownership release [HandleConsumePolicy].
+/// - [keeps]: Deduplicated `keeps(...)` dependencies.
+/// - [active_dependents]: Count of live dependents keeping this handle alive.
+/// - [active_held_children]: Count of live `held(by:)` buffers owned by this handle.
+/// - [first_held_child]: Head slot index of intrusive doubly-linked held-buffer list.
+/// - [prev_held_sibling]: Previous sibling slot index in holder's list.
+/// - [next_held_sibling]: Next sibling slot index in holder's list.
+/// - [pinned_word]: Optional retained [OwnedWord] pinned on `RtHeap`.
+/// - [not_passed_during_stop]: `true` iff `notPassed(duringStop: #release)`.
+/// - [last_failure]: Most recent [FailureAtom] recorded for this slot.
+struct HandleSlot {
+  generation: int,
+  state: HandleState,
+  kind: HandleKind,
+  policy: HandleConsumePolicy,
+  keeps: [HandleId],
+  active_dependents: int,
+  active_held_children: int,
+  first_held_child: int | #none,
+  prev_held_sibling: int | #none,
+  next_held_sibling: int | #none,
+  pinned_word: OwnedWord | #none,
+  not_passed_during_stop: bool,
+  last_failure: FailureAtom | #none,
+}
+
+/// Safe generational FFI handle table with deterministic DAG-postorder cleanup and `O(1)` liveness queries.
+///
+/// ## Fields
+/// - [slots]: Dense slot storage.
+/// - [free_slots]: LIFO stack of reusable slot indices whose generation `< u32_max()`.
+/// - [live_count]: Count of currently `#live` handles (`O(1)`).
+/// - [pinned_word_count]: Count of live handles carrying a pinned [OwnedWord] (`O(1)`).
+/// - [total_registered]: Monotonic count of handles registered over this registry's lifetime.
+struct FfiHandleRegistry {
+  slots: [HandleSlot],
+  free_slots: [int],
+  live_count: int,
+  pinned_word_count: int,
+  total_registered: int,
+}
+
+/// Creates an empty [FfiHandleRegistry].
+ffi_handle_registry_new() -> FfiHandleRegistry = FfiHandleRegistry(
+  slots: [],
+  free_slots: [],
+  live_count: 0,
+  pinned_word_count: 0,
+  total_registered: 0,
+);
+
+/// Sentinel empty slot used only as an unreachable out-of-bounds fallback.
+reg_sentinel_slot() -> HandleSlot = HandleSlot(
+  generation: 0,
+  state: #lost,
+  kind: #integerFd((0, 0)),
+  policy: #autoRelease(""),
+  keeps: [],
+  active_dependents: 0,
+  active_held_children: 0,
+  first_held_child: #none,
+  prev_held_sibling: #none,
+  next_held_sibling: #none,
+  pinned_word: #none,
+  not_passed_during_stop: false,
+  last_failure: #none,
+);
+
+/// In-place `RC=1` slot array update helper preserving exact `[HandleSlot]` type.
+reg_set_slot(slots: [HandleSlot], idx: int, val: HandleSlot) -> [HandleSlot] = slots.set(idx, val)
+  else #outOfBounds -> [];
+
+/// Number of currently live handles in [reg] (`O(1)`).
+reg_live_count(reg: FfiHandleRegistry) -> int = reg.live_count;
+
+/// Number of currently pinned [OwnedWord]s held by live handles (`O(1)`).
+reg_pinned_word_count(reg: FfiHandleRegistry) -> int = reg.pinned_word_count;
+
+/// Monotonic count of handles registered over [reg]'s lifetime (`O(1)`).
+reg_total_registered(reg: FfiHandleRegistry) -> int = reg.total_registered;
+
+/// Returns the recorded [HandleState] for [id] iff its generation matches (`O(1)`).
+reg_state(reg: FfiHandleRegistry, id: HandleId) -> HandleState | #none = match reg.slots[id.slot] {
+  #outOfBounds -> #none,
+  slot -> if slot.generation == id.generation then slot.state else #none,
+};
+
+/// Returns `true` iff [id] matches a live slot with exact generation (`O(1)`).
+reg_is_live(reg: FfiHandleRegistry, id: HandleId) -> bool = match reg_state(reg, id) {
+  #live -> true,
+  _ -> false,
+};
+
+/// Returns the number of live `keeps(...)` dependents referencing [id] (`O(1)`).
+reg_active_dependents(reg: FfiHandleRegistry, id: HandleId) -> int | #none = match reg.slots[id.slot] {
+  #outOfBounds -> #none,
+  slot -> if slot.generation == id.generation then slot.active_dependents else #none,
+};
+
+/// Returns the number of live `held(by: id)` buffers currently pinned by [id] (`O(1)`).
+reg_active_held_children(reg: FfiHandleRegistry, id: HandleId) -> int | #none = match reg.slots[id.slot] {
+  #outOfBounds -> #none,
+  slot -> if slot.generation == id.generation then slot.active_held_children else #none,
+};
+
+/// Returns the [HandleKind] of [id] iff its generation matches (`O(1)`).
+reg_kind(reg: FfiHandleRegistry, id: HandleId) -> HandleKind | #none = match reg.slots[id.slot] {
+  #outOfBounds -> #none,
+  slot -> if slot.generation == id.generation then slot.kind else #none,
+};
+
+/// Validates that [id] refers to a live slot with matching generation, returning its slot index.
+reg_validate_live_slot(reg: FfiHandleRegistry, id: HandleId) -> int
+  | FfiHandleError = match reg.slots[id.slot] {
+  #outOfBounds -> #ffiHandleErr(#unknownHandle(id)),
+  slot -> if slot.generation != id.generation {
+    #ffiHandleErr(#staleGeneration((id, slot.generation)))
+  } else if slot.state != #live { #ffiHandleErr(#alreadyConsumed((id, slot.state))) } else { id.slot },
+};
+
+/// Verifies that if slot [idx] owns a pinned [OwnedWord], [heap_opt] is present and owns it.
+reg_check_pinned_heap_present(
+  reg: FfiHandleRegistry,
+  idx: int,
+  id: HandleId,
+  heap_opt: RtHeap | #none,
+) -> bool | FfiHandleError {
+  slot = reg.slots[idx] else #outOfBounds -> reg_sentinel_slot();
+  match slot.pinned_word {
+    #none -> true,
+    w -> match heap_opt {
+      #none -> #ffiHandleErr(#missingHeapForPinnedWord(id)),
+      h -> if heap_owns_word(h, w) { true } else {
+        #ffiHandleErr(#heap("pinned OwnedWord does not belong to provided RtHeap"))
+      },
+    },
+  }
+}
+
+/// Iterative DFS checking whether any dependency in [unique_keeps] transitively reaches [holder].
+local find_cycle_reaching_holder(
+  reg: FfiHandleRegistry,
+  holder: HandleId,
+  unique_keeps: [HandleId],
+) -> HandleId | #none {
+  target_slot = holder.slot;
+  init_vis = loop i {
+    initial .v: [bool] = [];
+    while i < reg.slots.len;
+    v' = v.push(false);
+  }.v;
+  st = loop di {
+    initial .visited = init_vis;
+    initial .has_found = false;
+    initial .found_id = holder;
+    while di < unique_keeps.len && !has_found;
+    dep = unique_keeps[di] else #outOfBounds -> holder;
+    dfs = loop {
+      initial .stack: [int] = [dep.slot];
+      initial .vis = visited;
+      initial .hit = false;
+      while stack.len > 0 && !hit;
+      match stack.pop() {
+        #empty -> {
+          stack' = [];
+        },
+        (rest, cur) -> if cur == target_slot {
+          hit' = true;
+          stack' = rest;
+        } else {
+          already = vis[cur] else #outOfBounds -> true;
+          slot = reg.slots[cur] else #outOfBounds -> reg_sentinel_slot();
+          if already || slot.state != #live {
+            stack' = rest;
+          } else {
+            vis' = vis.set(cur, true) else #outOfBounds -> [];
+            s1 = loop ki {
+              initial .acc = rest;
+              while ki < slot.keeps.len;
+              k = slot.keeps[ki] else #outOfBounds -> holder;
+              acc' = acc.push(k.slot);
+            }.acc;
+            stack' = loop {
+              initial .acc = s1;
+              initial child_opt = slot.first_held_child;
+              initial .more = match slot.first_held_child { #none -> false, _ -> true };
+              while more;
+              match child_opt {
+                #none -> {
+                  more' = false;
+                },
+                c -> {
+                  cslot = reg.slots[c] else #outOfBounds -> reg_sentinel_slot();
+                  acc' = acc.push(c);
+                  child_opt' = cslot.next_held_sibling;
+                  more' = match cslot.next_held_sibling { #none -> false, _ -> true };
+                },
+              };
+            }.acc;
+          }
+        },
+      };
+    };
+    visited' = dfs.vis;
+    has_found' = dfs.hit;
+    found_id' = if dfs.hit then dep else found_id;
+  };
+  if st.has_found then st.found_id else #none
+}
+
+/// Removes [holder] from [keeps] in `O(keeps.len)`.
+local exclude_holder_from_keeps(keeps: [HandleId], holder: HandleId) -> [HandleId] = loop i {
+  initial .out: [HandleId] = [];
+  while i < keeps.len;
+  dep = keeps[i] else #outOfBounds -> holder;
+  out' = if !handle_id_eq(dep, holder) then out.push(dep) else out;
+}.out;
+
+/// Validates [kind] and [keeps] dependencies, deduplicating [keeps] and rejecting cycles.
+local validate_register_deps(reg: FfiHandleRegistry, kind: HandleKind, keeps: [HandleId]) -> (
+  HandleId | #none,
+  [HandleId],
+)
+  | FfiHandleError {
+  held_res: HandleId | #none | FfiHandleError = match kind {
+    #heldBuffer((_, _, _, holder)) -> if !reg_is_live(reg, holder) {
+      #ffiHandleErr(#inactiveDependency(holder))
+    } else { holder },
+    _ -> #none,
+  };
+  match held_res {
+    #ffiHandleErr(e) -> #ffiHandleErr(e),
+    held_holder -> if keeps.len == 0 { (held_holder, []) } else {
+      filtered = match held_holder { #none -> keeps, h -> exclude_holder_from_keeps(keeps, h) };
+      unique_keeps = sort_dedup_handle_ids(filtered);
+      bad_st = loop i {
+        initial .has_bad = false;
+        initial .bad_id = handle_id_new(0, 0);
+        while i < unique_keeps.len && !has_bad;
+        dep = unique_keeps[i] else #outOfBounds -> handle_id_new(0, 0);
+        if !reg_is_live(reg, dep) {
+          has_bad' = true;
+          bad_id' = dep;
+        }
+      };
+      if bad_st.has_bad { #ffiHandleErr(#inactiveDependency(bad_st.bad_id)) } else {
+        match held_holder {
+          #none -> (held_holder, unique_keeps),
+          h -> if unique_keeps.len == 0 { (held_holder, unique_keeps) } else {
+            match find_cycle_reaching_holder(reg, h, unique_keeps) {
+              #none -> (held_holder, unique_keeps),
+              cyclic_dep -> #ffiHandleErr(#dependencyCycle((h, cyclic_dep))),
+            }
+          },
+        }
+      }
+    },
+  }
+}
+
+/// Links [child_slot] at the head of [holder_slot]'s intrusive doubly-linked held-buffer list (`O(1)`).
+local link_held_child(slots: [HandleSlot], holder_slot: int, child_slot: int) -> [HandleSlot] {
+  hslot = slots[holder_slot] else #outOfBounds -> reg_sentinel_slot();
+  old_head = hslot.first_held_child;
+  cslot = (slots[child_slot] else #outOfBounds -> reg_sentinel_slot()) with {
+    prev_held_sibling = #none,
+    next_held_sibling = old_head,
+  };
+  s1 = reg_set_slot(slots, child_slot, cslot);
+  s2 = match old_head {
+    #none -> s1,
+    head -> {
+      head_slot = (s1[head] else #outOfBounds -> reg_sentinel_slot()) with { prev_held_sibling = child_slot };
+      reg_set_slot(s1, head, head_slot)
+    },
+  };
+  hslot2 = (s2[holder_slot] else #outOfBounds -> reg_sentinel_slot()) with {
+    first_held_child = child_slot,
+    active_held_children = hslot.active_held_children + 1,
+  };
+  reg_set_slot(s2, holder_slot, hslot2)
+}
+
+/// Unlinks [child_slot] from [holder_slot]'s intrusive doubly-linked held-buffer list (`O(1)`).
+local unlink_held_child(slots: [HandleSlot], holder_slot: int, child_slot: int) -> [HandleSlot] {
+  cslot = slots[child_slot] else #outOfBounds -> reg_sentinel_slot();
+  prev = cslot.prev_held_sibling;
+  next = cslot.next_held_sibling;
+  s1 = reg_set_slot(slots, child_slot, cslot with { prev_held_sibling = #none, next_held_sibling = #none });
+  s2 = match prev {
+    #none -> {
+      hslot = (s1[holder_slot] else #outOfBounds -> reg_sentinel_slot()) with { first_held_child = next };
+      reg_set_slot(s1, holder_slot, hslot)
+    },
+    p -> {
+      pslot = (s1[p] else #outOfBounds -> reg_sentinel_slot()) with { next_held_sibling = next };
+      reg_set_slot(s1, p, pslot)
+    },
+  };
+  s3 = match next {
+    #none -> s2,
+    n -> {
+      nslot = (s2[n] else #outOfBounds -> reg_sentinel_slot()) with { prev_held_sibling = prev };
+      reg_set_slot(s2, n, nslot)
+    },
+  };
+  hslot_final = s3[holder_slot] else #outOfBounds -> reg_sentinel_slot();
+  reg_set_slot(
+    s3,
+    holder_slot,
+    hslot_final with { active_held_children = hslot_final.active_held_children - 1 },
+  )
+}
+
+/// Builds a fresh live [HandleSlot] for [spec] at [generation].
+local make_live_slot(
+  generation: int,
+  spec: HandleSpec,
+  unique_keeps: [HandleId],
+  pinned_word: OwnedWord | #none,
+) -> HandleSlot = HandleSlot(
+  generation:,
+  state: #live,
+  kind: spec.kind,
+  policy: spec.policy,
+  keeps: unique_keeps,
+  active_dependents: 0,
+  active_held_children: 0,
+  first_held_child: #none,
+  prev_held_sibling: #none,
+  next_held_sibling: #none,
+  pinned_word:,
+  not_passed_during_stop: spec.not_passed_during_stop,
+  last_failure: #none,
+);
+
+/// Core registration path validating invariants, deps, cycles, and allocating a slot.
+local register_inner(reg: FfiHandleRegistry, spec: HandleSpec, pinned_word: OwnedWord | #none) -> (
+  FfiHandleRegistry,
+  HandleId,
+)
+  | FfiHandleError = match handle_kind_validate(spec.kind) {
+  #ffiHandleErr(e) -> #ffiHandleErr(e),
+  _ -> {
+    bad_rel = match spec.policy { #autoRelease(rfn) -> is_whitespace_only(rfn), #mustConsume(_) -> false };
+    if bad_rel { #ffiHandleErr(#emptyIdentifier("release_fn")) } else if reg.free_slots.len == 0
+      && reg.slots.len > u32_max() { #ffiHandleErr(#capacityOverflow) } else {
+      match validate_register_deps(reg, spec.kind, spec.keeps) {
+        #ffiHandleErr(e) -> #ffiHandleErr(e),
+        (held_holder, unique_keeps) -> {
+          s_inc = loop i {
+            initial .acc = reg.slots;
+            while i < unique_keeps.len;
+            dep = unique_keeps[i] else #outOfBounds -> handle_id_new(0, 0);
+            ds = acc[dep.slot] else #outOfBounds -> reg_sentinel_slot();
+            acc' = reg_set_slot(acc, dep.slot, ds with { active_dependents = ds.active_dependents + 1 });
+          }.acc;
+          (s_alloc, free_next, id) = match reg.free_slots.pop() {
+            #empty -> {
+              slot_idx = s_inc.len;
+              (s_inc.push(make_live_slot(1, spec, unique_keeps, pinned_word)), [], handle_id_new(slot_idx, 1))
+            },
+            (rest_free, slot_idx) -> {
+              old_slot = s_inc[slot_idx] else #outOfBounds -> reg_sentinel_slot();
+              next_gen = old_slot.generation + 1;
+              new_slot = make_live_slot(next_gen, spec, unique_keeps, pinned_word);
+              (reg_set_slot(s_inc, slot_idx, new_slot), rest_free, handle_id_new(slot_idx, next_gen))
+            },
+          };
+          s_linked = match held_holder { #none -> s_alloc, h -> link_held_child(s_alloc, h.slot, id.slot) };
+          pin_inc = match pinned_word { #none -> 0, _ -> 1 };
+          reg_out = FfiHandleRegistry(
+            slots: s_linked,
+            free_slots: free_next,
+            live_count: reg.live_count + 1,
+            pinned_word_count: reg.pinned_word_count + pin_inc,
+            total_registered: reg.total_registered + 1,
+          );
+          (reg_out, id)
+        },
+      }
+    }
+  },
+};
+
+/// Registers a new handle without a pinned [OwnedWord].
+reg_register(reg: FfiHandleRegistry, spec: HandleSpec) -> (FfiHandleRegistry, HandleId)
+  | FfiHandleError = register_inner(reg, spec, #none);
+
+/// Registers a new handle and pins a retained [OwnedWord] on [heap] so the backing heap object stays alive
+/// until the handle is consumed, handed back, lost, or stop-released.
+reg_register_with_pinned_word(reg: FfiHandleRegistry, spec: HandleSpec, word: OwnedWord, heap: RtHeap) -> (
+  FfiHandleRegistry,
+  RtHeap,
+  HandleId,
+)
+  | FfiHandleError = match heap_retain_owned(heap, word) {
+  #rtErr(e) -> #ffiHandleErr(#heap(e.msg)),
+  (h1, retained) -> match register_inner(reg, spec, retained) {
+    #ffiHandleErr(e) -> match heap_release_owned(h1, retained) {
+      #releaseErr(_) -> #ffiHandleErr(e),
+      _ -> #ffiHandleErr(e),
+    },
+    (reg1, id) -> (reg1, h1, id),
+  },
+};
+
+/// Finalizes slot [idx] to [terminal_state], releasing any pinned [OwnedWord] on [heap_opt], unlinking from
+/// any held-buffer holder, decrementing `keeps` dependents, and recycling the slot.
+reg_finalize_slot(
+  reg: FfiHandleRegistry,
+  idx: int,
+  id: HandleId,
+  terminal_state: HandleState,
+  heap_opt: RtHeap | #none,
+) -> (FfiHandleRegistry, RtHeap | #none) | FfiHandleError = match reg_check_pinned_heap_present(
+  reg,
+  idx,
+  id,
+  heap_opt,
+) {
+  #ffiHandleErr(e) -> #ffiHandleErr(e),
+  _ -> {
+    slot0 = reg.slots[idx] else #outOfBounds -> reg_sentinel_slot();
+    rel_res: (RtHeap | #none, int) | FfiHandleError = match (heap_opt, slot0.pinned_word) {
+      ((h is RtHeap), (w is OwnedWord)) -> match heap_release_owned(h, w) {
+        #releaseErr(re) -> #ffiHandleErr(#heap(re.error.msg)),
+        h1 -> (h1, 1),
+      },
+      _ -> (heap_opt, 0),
+    };
+    match rel_res {
+      #ffiHandleErr(e) -> #ffiHandleErr(e),
+      (heap1, pin_dec) -> {
+        slot1 = slot0 with { pinned_word = #none, state = terminal_state };
+        s1 = reg_set_slot(reg.slots, idx, slot1);
+        s2 = match slot0.kind {
+          #heldBuffer((_, _, _, holder)) -> unlink_held_child(s1, holder.slot, idx),
+          _ -> s1,
+        };
+        s3 = loop di {
+          initial .acc = s2;
+          while di < slot0.keeps.len;
+          dep = slot0.keeps[di] else #outOfBounds -> id;
+          ds = acc[dep.slot] else #outOfBounds -> reg_sentinel_slot();
+          acc' = reg_set_slot(acc, dep.slot, ds with { active_dependents = ds.active_dependents - 1 });
+        }.acc;
+        free_next = if slot0.generation < u32_max() then reg.free_slots.push(idx) else reg.free_slots;
+        reg1 = FfiHandleRegistry(
+          slots: s3,
+          free_slots: free_next,
+          live_count: reg.live_count - 1,
+          pinned_word_count: reg.pinned_word_count - pin_dec,
+          total_registered: reg.total_registered,
+        );
+        (reg1, heap1)
+      },
+    }
+  },
+};

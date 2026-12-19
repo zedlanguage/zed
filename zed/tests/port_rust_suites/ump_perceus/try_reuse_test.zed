@@ -1,0 +1,92 @@
+//! Pure-Zed port of `TryReuse`, `RecDeforest`, `TrmcStageFuse`, whole-loop Perceus tuple reuse, and
+//! residual-alias copy-on-write safety tests.
+//!
+//! - Ports: crates/zed-driver/tests/r4_reuse_fuse_wire.rs
+//! - Ports: crates/zed-opt/tests/reuse_opt_parity.rs
+//! - Ports: crates/zed-zir/tests/reuse_loop_core.rs
+//! - Ports: crates/zed-zir/tests/rc_reuse_residual_alias.rs
+
+/// Recursive integer cons-list used to exercise constructor-tail `TryReuse` and TRMC fusion.
+type IntList = #nil | (int, IntList);
+
+/// Builds a descending cons-list `[n, n - 1, ..., 1]` via constructor-tail recursion.
+build_list(n: int) -> IntList = if n <= 0 then #nil else (n, build_list(n - 1));
+
+/// Maps each list element through `hd * 3 + 2`, reusing cells when uniquely owned (`rc == 1`).
+map_list(xs: IntList) -> IntList = match xs { #nil -> #nil, (hd, tl) -> (hd * 3 + 2, map_list(tl)) };
+
+/// Tail-recursive list sum.
+sum_list(xs: IntList, acc: int) -> int = match xs { #nil -> acc, (hd, tl) -> sum_list(tl, acc + hd) };
+
+/// Reverses a cons-list with accumulator, reusing each cons cell when unique.
+rev_list(xs: IntList, acc: IntList) -> IntList = match xs {
+  #nil -> acc,
+  (hd, tl) -> rev_list(tl, (hd, acc)),
+};
+
+/// Producer-consumer composition exercising `RecDeforest` (`sum_list(build_list(n), 10)`).
+fused_sum(n: int) -> int {
+  xs = build_list(n);
+  sum_list(xs, 10)
+} test { 0 -> 10, 5 -> 25, 10 -> 65 }
+
+/// Two-stage producer-transformer composition exercising `TrmcStageFuse`.
+fused_two_stage_sum(n: int) -> int {
+  xs = build_list(n);
+  ys = map_list(xs);
+  sum_list(ys, 0)
+} test { 0 -> 0, 5 -> 55, 8 -> 124 }
+
+/// Whole-loop Perceus in-place tuple reuse across iterations.
+run_pair_loop(n: int) -> int {
+  sim = loop t {
+    initial .acc: (int, int) = (0, 1);
+    while t < n;
+    (a, b) = acc;
+    acc' = (a + 1, b + a);
+  };
+  (x, y) = sim.acc;
+  x + y
+} test { 0 -> 1, 4 -> 11, 6 -> 22 }
+
+/// Tests `TryReuse` on unique lists vs. residual-alias CoW safety on shared (`rc == 2`) lists.
+test_try_reuse_unique_and_shared_alias_safety() -> bool {
+  shared = build_list(6);
+  mapped = map_list(shared);
+  reversed = rev_list(shared, #nil);
+  s_orig = sum_list(shared, 0);
+  s_map = sum_list(mapped, 0);
+  s_rev = sum_list(reversed, 0);
+  s_orig == 21 && s_map == 75 && s_rev == 21
+}
+
+/// Tests multi-pass unique list transformation chain (`build -> rev -> map -> sum`).
+test_chained_unique_list_reuse() -> bool {
+  xs = build_list(7);
+  ys = rev_list(xs, #nil);
+  zs = map_list(ys);
+  sum_list(zs, 0) == 98
+}
+
+/// Tests whole-loop tuple reuse with nested conditional updates.
+test_loop_tuple_reuse_conditional() -> bool {
+  sim = loop i {
+    initial .st: (int, int) = (1, 2);
+    while i < 10;
+    (a, b) = st;
+    st' = if i mod 2 == 0 then (a + b, b + 1) else (a + 1, b + 2);
+  };
+  (fa, fb) = sim.st;
+  fa > 0 && fb == 17
+}
+
+/// Entry point returning the deterministic TryReuse checksum for 4-way parity.
+main() -> int {
+  s1 = fused_sum(5);
+  s2 = fused_two_stage_sum(5);
+  p = run_pair_loop(6);
+  t1 = if test_try_reuse_unique_and_shared_alias_safety() then 1 else 0;
+  t2 = if test_chained_unique_list_reuse() then 2 else 0;
+  t3 = if test_loop_tuple_reuse_conditional() then 4 else 0;
+  s1 * 10000 + s2 * 100 + p + t1 + t2 + t3
+}

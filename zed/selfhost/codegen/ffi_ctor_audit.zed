@@ -1,0 +1,422 @@
+//! Binary-level FFI static constructor/destructor ban and deterministic `-MMD` transitive C-header dependency
+//! pinning.
+//!
+//! Mirrors: crates/zed-codegen/src/ffi_ctor_audit.rs
+
+import codegen.ffi_call.ctor_audit.{
+  CtorAuditPolicy,
+  CtorAuditReport,
+  audit_ffi_library_bytes,
+  ctor_audit_policy_default,
+};
+import codegen.ffi_call.ctor_audit_formats.{CtorAuditError};
+import hash.hasher.{Hasher, hasher_hash_bytes, hasher_with_domain};
+
+/// Domain separator for aggregate `-MMD` header pin manifests.
+local HEADER_PIN_DOMAIN = "zed.ffi.header_pin.v1";
+
+/// ASCII byte constants for `-MMD` Makefile depfile parsing and whitespace checks.
+local MMD_BYTE = {
+  #nul -> 0,
+  #tab -> 9,
+  #lf -> 10,
+  #vt -> 11,
+  #ff -> 12,
+  #cr -> 13,
+  #space -> 32,
+  #hash -> 35,
+  #dollar -> 36,
+  #colon -> 58,
+  #backslash -> 92,
+};
+
+/// One pinned transitive C header recorded from a `-MMD` dependency file.
+struct HeaderPinEntry { path: Utf8String, byte_len: int, blake3_hex: Utf8String }
+
+/// Deterministic transitive C-header pin manifest produced from `-MMD` output.
+struct HeaderPinManifest { target: Utf8String, entries: [HeaderPinEntry], aggregate_blake3_hex: Utf8String }
+
+/// Fail-closed error returned by `-MMD` transitive header pinning and verification.
+type HeaderPinError = #malformedDepfile(Utf8String)
+  | #ioRead(Utf8String, Utf8String)
+  | #compilerInvocation(Utf8String)
+  | #headerSetMismatch([Utf8String], [Utf8String])
+  | #digestMismatch(Utf8String, Utf8String, Utf8String)
+  | #aggregateMismatch(Utf8String, Utf8String);
+
+/// Combined error returned by [audit_ffi_binary_and_headers_bytes].
+type FfiSecurityAuditError = #ctorBan(CtorAuditError) | #headerPin(HeaderPinError);
+
+/// Combined security audit report for a native FFI artifact and its transitive headers.
+struct FfiSecurityAuditReport { binary: CtorAuditReport, headers: HeaderPinManifest }
+
+/// Returns `true` iff [b] is an ASCII whitespace byte.
+local is_ascii_ws(b: int) -> bool = b == MMD_BYTE[#space]
+  || b == MMD_BYTE[#tab]
+  || b == MMD_BYTE[#lf]
+  || b == MMD_BYTE[#cr]
+  || b == MMD_BYTE[#ff];
+
+/// Returns `true` iff [b] is an escapable GNU Make prerequisite byte (`\ `, `\t`, `\#`, `\:`, `\\`).
+local is_make_escapable(b: int) -> bool = b == MMD_BYTE[#space]
+  || b == MMD_BYTE[#tab]
+  || b == MMD_BYTE[#hash]
+  || b == MMD_BYTE[#colon]
+  || b == MMD_BYTE[#backslash];
+
+/// Returns `true` iff [s] contains a NUL byte (`0x00`).
+local has_nul_byte(s: Utf8String) -> bool = loop i {
+  initial .hit = false;
+  while i < s.byte_len && !hit;
+  hit' = (s.byte_at(i) else #outOfBounds -> 1) == MMD_BYTE[#nul];
+}.hit;
+
+/// Trims leading and trailing ASCII whitespace from [s] in `O(n)`.
+local trim_ascii(s: Utf8String) -> Utf8String {
+  n = s.byte_len;
+  lo = loop i {
+    initial .idx = 0;
+    while i < n && is_ascii_ws(s.byte_at(i) else #outOfBounds -> 0);
+    idx' = i + 1;
+  }.idx;
+  hi = loop step {
+    initial .end = n;
+    while end > lo && is_ascii_ws(s.byte_at(end - 1) else #outOfBounds -> 0);
+    end' = end - 1;
+  }.end;
+  s.slice(lo, hi)
+}
+
+/// Joins Makefile line continuations (`\\\n` and `\\\r\n`) in a single `O(n)` pass.
+unfold_continuations(raw: Utf8String) -> Utf8String {
+  n = raw.byte_len;
+  st = loop {
+    initial i = 0;
+    initial .seg_start = 0;
+    initial .parts: [Utf8String] = [];
+    while i < n;
+    b0 = raw.byte_at(i) else #outOfBounds -> 0;
+    b1 = raw.byte_at(i + 1) else #outOfBounds -> -1;
+    b2 = raw.byte_at(i + 2) else #outOfBounds -> -1;
+    if b0 == MMD_BYTE[#backslash] && b1 == MMD_BYTE[#lf] {
+      chunk = raw.slice(seg_start, i);
+      p1 = if chunk.byte_len > 0 then parts.push(chunk) else parts;
+      parts' = p1.push(" ");
+      i' = i + 2;
+      seg_start' = i + 2;
+    } else if b0 == MMD_BYTE[#backslash] && b1 == MMD_BYTE[#cr] && b2 == MMD_BYTE[#lf] {
+      chunk = raw.slice(seg_start, i);
+      p1 = if chunk.byte_len > 0 then parts.push(chunk) else parts;
+      parts' = p1.push(" ");
+      i' = i + 3;
+      seg_start' = i + 3;
+    } else {
+      i' = i + 1;
+    };
+  };
+  tail = raw.slice(st.seg_start, n);
+  final_parts = if tail.byte_len > 0 then st.parts.push(tail) else st.parts;
+  final_parts.concat("")
+}
+
+/// Finds the first unescaped `:` byte offset separating Makefile target from prerequisites.
+find_target_colon(line: Utf8String) -> #none | #some(int) {
+  n = line.byte_len;
+  st = loop {
+    initial i = 0;
+    initial .found: #none | #some(int) = #none;
+    while i < n && match found { #none -> true, #some(_) -> false };
+    b = line.byte_at(i) else #outOfBounds -> 0;
+    if b == MMD_BYTE[#backslash] && i + 1 < n {
+      i' = i + 2;
+    } else if b == MMD_BYTE[#colon] {
+      found' = #some(i);
+      i' = i + 1;
+    } else {
+      i' = i + 1;
+    };
+  };
+  st.found
+}
+
+/// Flushes buffered token segments [seg_parts] into [tokens] when non-empty.
+local flush_token(tokens: [Utf8String], seg_parts: [Utf8String]) -> [Utf8String] {
+  if seg_parts.len == 0 then tokens else tokens.push(seg_parts.concat(""))
+}
+
+/// Single-pass `O(n)` GNU Make prerequisite tokenizer supporting `\ `, `\#`, `\:`, `\\`, and `$$`.
+tokenize_prereqs_scan(rhs: Utf8String) -> #ok([Utf8String]) | #err(HeaderPinError) {
+  n = rhs.byte_len;
+  st = loop {
+    initial i = 0;
+    initial .seg_start = 0;
+    initial .cur_parts: [Utf8String] = [];
+    initial .tokens: [Utf8String] = [];
+    initial .dangling = false;
+    while i < n && !dangling;
+    b = rhs.byte_at(i) else #outOfBounds -> 0;
+    if b == MMD_BYTE[#backslash] {
+      if i + 1 >= n {
+        dangling' = true;
+      } else {
+        nxt = rhs.byte_at(i + 1) else #outOfBounds -> 0;
+        if is_make_escapable(nxt) {
+          pre = rhs.slice(seg_start, i);
+          esc = rhs.slice(i + 1, i + 2);
+          p1 = if pre.byte_len > 0 then cur_parts.push(pre) else cur_parts;
+          cur_parts' = p1.push(esc);
+          i' = i + 2;
+          seg_start' = i + 2;
+        } else {
+          i' = i + 2;
+        };
+      };
+    } else if b == MMD_BYTE[#dollar] && (rhs.byte_at(i + 1) else #outOfBounds -> -1) == MMD_BYTE[#dollar] {
+      pre = rhs.slice(seg_start, i);
+      p1 = if pre.byte_len > 0 then cur_parts.push(pre) else cur_parts;
+      cur_parts' = p1.push("$");
+      i' = i + 2;
+      seg_start' = i + 2;
+    } else if is_ascii_ws(b) {
+      pre = rhs.slice(seg_start, i);
+      p1 = if pre.byte_len > 0 then cur_parts.push(pre) else cur_parts;
+      tokens' = flush_token(tokens, p1);
+      cur_parts' = [];
+      i' = i + 1;
+      seg_start' = i + 1;
+    } else {
+      i' = i + 1;
+    };
+  };
+  if st.dangling { #err(#malformedDepfile("dangling trailing backslash in depfile")) } else {
+    tail = rhs.slice(st.seg_start, n);
+    p_end = if tail.byte_len > 0 then st.cur_parts.push(tail) else st.cur_parts;
+    #ok(flush_token(st.tokens, p_end))
+  }
+}
+
+/// Merges two sorted string arrays [left] and [right] in `O(|left| + |right|)`.
+local merge_sorted_strs(left: [Utf8String], right: [Utf8String]) -> [Utf8String] = loop {
+  initial i = 0;
+  initial j = 0;
+  initial .out: [Utf8String] = [];
+  while i < left.len || j < right.len;
+  if i >= left.len {
+    out' = out.push(right[j] else #outOfBounds -> "");
+    j' = j + 1;
+  } else if j >= right.len {
+    out' = out.push(left[i] else #outOfBounds -> "");
+    i' = i + 1;
+  } else {
+    lv = left[i] else #outOfBounds -> "";
+    rv = right[j] else #outOfBounds -> "";
+    if lv <= rv {
+      out' = out.push(lv);
+      i' = i + 1;
+    } else {
+      out' = out.push(rv);
+      j' = j + 1;
+    };
+  };
+}.out;
+
+/// Deterministic `O(m log m)` bottom-up merge sort for string arrays.
+local sort_strs(xs: [Utf8String]) -> [Utf8String] {
+  n = xs.len;
+  if n <= 1 { xs } else {
+    mid = n / 2;
+    left = loop i {
+      initial .a: [Utf8String] = [];
+      while i < mid;
+      a' = a.push(xs[i] else #outOfBounds -> "");
+    }.a;
+    right = loop i {
+      initial .b: [Utf8String] = [];
+      while i < n - mid;
+      b' = b.push(xs[mid + i] else #outOfBounds -> "");
+    }.b;
+    merge_sorted_strs(sort_strs(left), sort_strs(right))
+  }
+}
+
+/// Deduplicates an already sorted string array [xs] in `O(m)`.
+local dedup_sorted_strs(xs: [Utf8String]) -> [Utf8String] = loop i {
+  initial .out: [Utf8String] = [];
+  while i < xs.len;
+  s = xs[i] else #outOfBounds -> "";
+  keep = out.len == 0 || out[out.len - 1] != s;
+  if keep {
+    out' = out.push(s);
+  };
+}.out;
+
+/// Parses a GCC/Clang `-MMD -MF` Makefile dependency file into `(target, sorted_unique_deps)`.
+parse_mmd_depfile(depfile: Utf8String) -> #ok((Utf8String, [Utf8String])) | #err(HeaderPinError) {
+  if has_nul_byte(depfile) { #err(#malformedDepfile("NUL byte in depfile")) } else {
+    trimmed = trim_ascii(unfold_continuations(depfile));
+    if trimmed.byte_len == 0 { #err(#malformedDepfile("empty depfile")) } else {
+      match find_target_colon(trimmed) {
+        #none -> #err(#malformedDepfile("missing `:` target separator")),
+        #some(colon) -> {
+          target = trim_ascii(trimmed.slice(0, colon));
+          if target.byte_len == 0 { #err(#malformedDepfile("empty target before `:`")) } else {
+            rhs = trimmed.slice(colon + 1, trimmed.byte_len);
+            match tokenize_prereqs_scan(rhs) {
+              #err(e) -> #err(e),
+              #ok(raw_deps) -> {
+                deps = dedup_sorted_strs(sort_strs(raw_deps));
+                if deps.len == 0 { #err(#malformedDepfile("depfile lists zero transitive headers")) } else {
+                  #ok((target, deps))
+                }
+              },
+            }
+          }
+        },
+      }
+    }
+  }
+}
+
+/// Computes the domain-separated BLAKE3-256 aggregate digest over [target] and [entries].
+compute_header_pin_aggregate(target: Utf8String, entries: [HeaderPinEntry]) -> Utf8String {
+  h0 = hasher_with_domain(HEADER_PIN_DOMAIN).write_str(target).write_u64(entries.len);
+  def_e = HeaderPinEntry(path: "", byte_len: 0, blake3_hex: "");
+  h_end = loop i {
+    initial .h = h0;
+    while i < entries.len;
+    e = entries[i] else #outOfBounds -> def_e;
+    h' = h.write_str(e.path).write_u64(e.byte_len).write_str(e.blake3_hex);
+  }.h;
+  h_end.finish.to_hex
+}
+
+/// Converts a `Utf8String` [s] to raw unsigned byte values for source hashing.
+local str_to_byte_ints(s: Utf8String) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < s.byte_len;
+  out' = out.push(s.byte_at(i) else #outOfBounds -> 0);
+}.out;
+
+/// Builds a deterministic [HeaderPinManifest] from [depfile] and an in-memory [header_contents] map.
+pin_headers_from_depfile_map(depfile: Utf8String, header_contents: Map(Utf8String, Utf8String)) -> #ok(
+  HeaderPinManifest,
+)
+  | #err(HeaderPinError) {
+  match parse_mmd_depfile(depfile) {
+    #err(e) -> #err(e),
+    #ok((target, deps)) -> {
+      st = loop i {
+        initial .entries: [HeaderPinEntry] = [];
+        initial .err: #none | #some(HeaderPinError) = #none;
+        while i < deps.len && match err { #none -> true, #some(_) -> false };
+        dep = deps[i] else #outOfBounds -> "";
+        match header_contents.get(dep) {
+          #notFound -> {
+            err' = #some(#ioRead(dep, "header missing from in-memory map"));
+          },
+          content -> {
+            bs = str_to_byte_ints(content);
+            digest_hex = hasher_hash_bytes(#source, bs).to_hex;
+            entries' = entries.push(
+              HeaderPinEntry(path: dep, byte_len: content.byte_len, blake3_hex: digest_hex),
+            );
+          },
+        };
+      };
+      match st.err {
+        #some(e) -> #err(e),
+        #none -> {
+          agg = compute_header_pin_aggregate(target, st.entries);
+          #ok(HeaderPinManifest(target:, entries: st.entries, aggregate_blake3_hex: agg))
+        },
+      }
+    },
+  }
+}
+
+/// Builds a `path -> blake3_hex` map from [entries] in `O(m)`.
+local entries_to_map(entries: [HeaderPinEntry]) -> Map(Utf8String, Utf8String) {
+  def_e = HeaderPinEntry(path: "", byte_len: 0, blake3_hex: "");
+  loop i {
+    initial .m: Map(Utf8String, Utf8String) = Map();
+    while i < entries.len;
+    e = entries[i] else #outOfBounds -> def_e;
+    m' = m.set(e.path, e.blake3_hex);
+  }.m
+}
+
+/// Verifies that [pinned] matches the live transitive header set and digests in [header_contents].
+verify_header_pins_map(
+  pinned: HeaderPinManifest,
+  depfile: Utf8String,
+  header_contents: Map(Utf8String, Utf8String),
+) -> #ok | #err(HeaderPinError) {
+  expected_agg = compute_header_pin_aggregate(pinned.target, pinned.entries);
+  if pinned.aggregate_blake3_hex != expected_agg {
+    #err(#aggregateMismatch(expected_agg, pinned.aggregate_blake3_hex))
+  } else {
+    match pin_headers_from_depfile_map(depfile, header_contents) {
+      #err(e) -> #err(e),
+      #ok(fresh) -> {
+        def_e = HeaderPinEntry(path: "", byte_len: 0, blake3_hex: "");
+        pinned_map = entries_to_map(pinned.entries);
+        fresh_map = entries_to_map(fresh.entries);
+        missing = loop i {
+          initial .acc: [Utf8String] = [];
+          while i < pinned.entries.len;
+          e = pinned.entries[i] else #outOfBounds -> def_e;
+          if !fresh_map.contains(e.path) {
+            acc' = acc.push(e.path);
+          };
+        }.acc;
+        unexpected = loop i {
+          initial .acc: [Utf8String] = [];
+          while i < fresh.entries.len;
+          e = fresh.entries[i] else #outOfBounds -> def_e;
+          if !pinned_map.contains(e.path) {
+            acc' = acc.push(e.path);
+          };
+        }.acc;
+        if missing.len > 0 || unexpected.len > 0 { #err(#headerSetMismatch(missing, unexpected)) } else {
+          mismatch = loop i {
+            initial .bad: #none | #some(HeaderPinError) = #none;
+            while i < pinned.entries.len && match bad { #none -> true, #some(_) -> false };
+            e = pinned.entries[i] else #outOfBounds -> def_e;
+            act_hex = fresh_map.get(e.path) else #notFound -> "";
+            if act_hex != e.blake3_hex {
+              bad' = #some(#digestMismatch(e.path, e.blake3_hex, act_hex));
+            };
+          }.bad;
+          match mismatch { #some(err) -> #err(err), #none -> #ok }
+        }
+      },
+    }
+  }
+}
+
+/// Runs combined binary static constructor/destructor ban and `-MMD` transitive header pinning audit.
+audit_ffi_binary_and_headers_bytes(
+  library: Utf8String,
+  binary_bytes: [int],
+  policy: CtorAuditPolicy,
+  depfile: Utf8String,
+  header_contents: Map(Utf8String, Utf8String),
+  expected_pins: #none | #some(HeaderPinManifest),
+) -> #ok(FfiSecurityAuditReport) | #err(FfiSecurityAuditError) {
+  match audit_ffi_library_bytes(library, binary_bytes, policy) {
+    #err(e) -> #err(#ctorBan(e)),
+    #ok(binary) -> match pin_headers_from_depfile_map(depfile, header_contents) {
+      #err(e) -> #err(#headerPin(e)),
+      #ok(headers) -> match expected_pins {
+        #none -> #ok(FfiSecurityAuditReport(binary:, headers:)),
+        #some(exp) -> match verify_header_pins_map(exp, depfile, header_contents) {
+          #err(e) -> #err(#headerPin(e)),
+          #ok -> #ok(FfiSecurityAuditReport(binary:, headers:)),
+        },
+      },
+    },
+  }
+}
+
+/// Default fail-closed constructor audit policy re-exported for unified FFI security audits.
+ffi_ctor_audit_default_policy() -> CtorAuditPolicy = ctor_audit_policy_default();

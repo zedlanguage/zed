@@ -97,6 +97,15 @@ pub(crate) fn emit_default_const(
     emit_const_node(module, region, cval, fact.clone(), span)
 }
 
+/// Clones any [`zed_zir::NodeRemapInfo`] attached to `src_nid` onto `new_nid`
+/// so cloned remap primitives retain valid metadata across optimizer passes.
+pub(crate) fn copy_node_remap_info(module: &mut ZirModule, src_nid: NodeId, new_nid: NodeId) {
+    if let Some(mut info) = module.remaps.iter().find(|r| r.node == src_nid).cloned() {
+        info.node = new_nid;
+        module.remaps.push(info);
+    }
+}
+
 /// Emits an integer tag constant `ConstVal::Int(tag)` into `region`.
 pub(crate) fn emit_int_const(
     module: &mut ZirModule,
@@ -263,6 +272,7 @@ fn clone_node(
         outputs: IdSpan::EMPTY,
     });
     module.node_spans.push(span);
+    copy_node_remap_info(module, src_nid, new_nid);
     if matches!(new_kind, NodeKind::ParFork { .. })
         && let Some(mut pf_plan) = module.par_fork_plan_for(src_nid).cloned()
     {

@@ -1,0 +1,272 @@
+//! Pure-integer reference evaluators mirroring the emitted GPU shader low-float encoders and sub-byte integer
+//! packers bit-for-bit.
+//!
+//! Mirrors: crates/zed-codegen/src/low_float_emit/encoders.rs
+
+import domains.low_float.{FloatFormat};
+import types.numeric_family.{IntWidth};
+
+/// IEEE-754 binary32 bit masks and shift constants for software low-float encoding.
+local F32_BITS = {
+  #signShift -> 31,
+  #absMask -> 2147483647,
+  #infBits -> 2139095040,
+  #expShift -> 23,
+  #fracMask -> 8388607,
+  #impOne -> 8388608,
+  #expBias -> 127,
+  #subShiftCap -> 25,
+};
+
+/// Bit-mask constants for BF16, TF32, and E8M0 specialized encoders.
+local SPEC_BITS = {
+  #bf16Shift -> 16,
+  #bf16Sign -> 32768,
+  #bf16Nan -> 32704,
+  #bf16Inf -> 32640,
+  #bf16MaxFin -> 32639,
+  #bf16Round -> 32767,
+  #tf32Shift -> 13,
+  #tf32Sign -> 262144,
+  #tf32Nan -> 261632,
+  #tf32Inf -> 261120,
+  #tf32MaxFin -> 261119,
+  #tf32Round -> 4095,
+  #e8m0Nan -> 255,
+  #e8m0Max -> 254,
+  #e8m0SubThresh -> 6291456,
+  #e8m0Half -> 4194304,
+};
+
+/// Capability flag bits for [CoreEncodeSpec].
+local ENC_FLAGS = { #hasInf -> 1, #hasNan -> 2, #hasSignedZero -> 4 };
+
+/// Clamping bounds and bit-lane masks for sub-byte integer packing.
+local PACK_LIMITS = {
+  #i2Min -> -2,
+  #i2Max -> 1,
+  #i2Bias -> 4,
+  #i4Min -> -8,
+  #i4Max -> 7,
+  #i4Bias -> 16,
+  #u2Max -> 3,
+  #u4Max -> 15,
+  #mask2 -> 3,
+  #mask4 -> 15,
+  #lane1 -> 31,
+  #lane2 -> 15,
+  #lane4 -> 7,
+  #step2 -> 2,
+  #step4 -> 4,
+};
+
+/// Parameterized IEEE-like narrow float encoding specification.
+struct CoreEncodeSpec {
+  m_bits: int[0..=23],
+  bias: int,
+  sign_shift: int[0..=31],
+  max_e: int,
+  max_m: int,
+  pos_inf: int,
+  canon_nan: int,
+  flags: int,
+}
+
+/// Rounds [sig24] right by [sh] bits using IEEE-754 round-to-nearest-even (RNE).
+local rne_shift_right(sig24: int, sh: int) -> int {
+  if sh <= 0 { sig24 } else {
+    qv = shr(sig24, sh);
+    rem = bitAnd(sig24, shl(1, sh) - 1);
+    half = shl(1, sh - 1);
+    if rem > half || rem == half && bitAnd(qv, 1) != 0 then qv + 1 else qv
+  }
+}
+
+/// Pure-integer mirror of `zed_encode_ieee_core` for parameterized narrow IEEE/FN/FNUZ/MX formats.
+local encode_ieee_core(raw: int, s: CoreEncodeSpec, sat: bool) -> int {
+  sign = bitAnd(shr(raw, F32_BITS[#signShift]), 1);
+  sign_bit = shl(sign, s.sign_shift);
+  abs_u = bitAnd(raw, F32_BITS[#absMask]);
+  has_inf = bitAnd(s.flags, ENC_FLAGS[#hasInf]) != 0;
+  has_nan = bitAnd(s.flags, ENC_FLAGS[#hasNan]) != 0;
+  has_sz = bitAnd(s.flags, ENC_FLAGS[#hasSignedZero]) != 0;
+  zero_out = if has_sz then sign_bit else 0;
+  max_fin = bitOr(bitOr(sign_bit, shl(s.max_e, s.m_bits)), s.max_m);
+  ovf_out = if sat || !has_inf && !has_nan { max_fin } else if has_inf { bitOr(sign_bit, s.pos_inf) } else {
+    s.canon_nan
+  };
+  if abs_u > F32_BITS[#infBits] { if has_nan then s.canon_nan else 0 } else if abs_u == F32_BITS[#infBits] {
+    ovf_out
+  } else if abs_u == 0 { zero_out } else {
+    f32_exp = shr(abs_u, F32_BITS[#expShift]);
+    f32_frac = bitAnd(abs_u, F32_BITS[#fracMask]);
+    if f32_exp == 0 { zero_out } else {
+      unbiased = f32_exp - F32_BITS[#expBias];
+      emin = 1 - s.bias;
+      sig24 = bitOr(F32_BITS[#impOne], f32_frac);
+      encode_ieee_mantissa(s, sign_bit, zero_out, ovf_out, unbiased, emin, sig24)
+    }
+  }
+}
+
+/// Encodes normal and subnormal mantissa/exponent lanes for [encode_ieee_core].
+local encode_ieee_mantissa(
+  s: CoreEncodeSpec,
+  sign_bit: int,
+  zero_out: int,
+  ovf_out: int,
+  unbiased: int,
+  emin: int,
+  sig24: int,
+) -> int {
+  if unbiased >= emin {
+    sh = F32_BITS[#expShift] - s.m_bits;
+    qv0 = rne_shift_right(sig24, sh);
+    (qv, be_i) = if qv0 == shl(2, s.m_bits) { (shl(1, s.m_bits), unbiased + s.bias + 1) } else {
+      (qv0, unbiased + s.bias)
+    };
+    if be_i > s.max_e { ovf_out } else {
+      mant = bitAnd(qv, shl(1, s.m_bits) - 1);
+      if be_i > s.max_e || be_i == s.max_e && mant > s.max_m { ovf_out } else {
+        bitOr(bitOr(sign_bit, shl(be_i, s.m_bits)), mant)
+      }
+    }
+  } else {
+    sh_i = F32_BITS[#expShift] - s.m_bits + (emin - unbiased);
+    if sh_i >= F32_BITS[#subShiftCap] { zero_out } else {
+      qv = rne_shift_right(sig24, sh_i);
+      if qv == 0 { zero_out } else {
+        (be, mant) = if qv == shl(1, s.m_bits) then (1, 0) else (0, qv);
+        if be > s.max_e || be == s.max_e && mant > s.max_m { ovf_out } else {
+          bitOr(bitOr(sign_bit, shl(be, s.m_bits)), mant)
+        }
+      }
+    }
+  }
+}
+
+/// Pure-integer mirror of `zed_encode_bf16`.
+local encode_bf16(raw: int, sat: bool) -> int {
+  s = bitAnd(shr(raw, SPEC_BITS[#bf16Shift]), SPEC_BITS[#bf16Sign]);
+  a = bitAnd(raw, F32_BITS[#absMask]);
+  if a > F32_BITS[#infBits] { SPEC_BITS[#bf16Nan] } else if a == F32_BITS[#infBits] {
+    bitOr(s, if sat then SPEC_BITS[#bf16MaxFin] else SPEC_BITS[#bf16Inf])
+  } else {
+    r = shr(a + SPEC_BITS[#bf16Round] + bitAnd(shr(a, SPEC_BITS[#bf16Shift]), 1), SPEC_BITS[#bf16Shift]);
+    if r >= SPEC_BITS[#bf16Inf] {
+      bitOr(s, if sat then SPEC_BITS[#bf16MaxFin] else SPEC_BITS[#bf16Inf])
+    } else { bitOr(s, r) }
+  }
+}
+
+/// Pure-integer mirror of `zed_encode_tf32`.
+local encode_tf32(raw: int, sat: bool) -> int {
+  s = bitAnd(shr(raw, SPEC_BITS[#tf32Shift]), SPEC_BITS[#tf32Sign]);
+  a = bitAnd(raw, F32_BITS[#absMask]);
+  if a > F32_BITS[#infBits] { SPEC_BITS[#tf32Nan] } else if a == F32_BITS[#infBits] {
+    bitOr(s, if sat then SPEC_BITS[#tf32MaxFin] else SPEC_BITS[#tf32Inf])
+  } else {
+    r = shr(a + SPEC_BITS[#tf32Round] + bitAnd(shr(a, SPEC_BITS[#tf32Shift]), 1), SPEC_BITS[#tf32Shift]);
+    if r >= SPEC_BITS[#tf32Inf] {
+      bitOr(s, if sat then SPEC_BITS[#tf32MaxFin] else SPEC_BITS[#tf32Inf])
+    } else { bitOr(s, r) }
+  }
+}
+
+/// Pure-integer mirror of `zed_encode_e8m0`.
+local encode_e8m0(raw: int, sat: bool) -> int {
+  a = bitAnd(raw, F32_BITS[#absMask]);
+  if a == 0 { if sat then 0 else SPEC_BITS[#e8m0Nan] } else if a > F32_BITS[#infBits]
+    || bitAnd(shr(raw, F32_BITS[#signShift]), 1) != 0 { SPEC_BITS[#e8m0Nan] } else if a
+    == F32_BITS[#infBits] { if sat then SPEC_BITS[#e8m0Max] else SPEC_BITS[#e8m0Nan] } else {
+    e0 = shr(a, F32_BITS[#expShift]);
+    f = bitAnd(a, F32_BITS[#fracMask]);
+    if e0 == 0 { if f > SPEC_BITS[#e8m0SubThresh] then 1 else 0 } else {
+      e = if f > SPEC_BITS[#e8m0Half] || f == SPEC_BITS[#e8m0Half] && bitAnd(e0, 1) != 0 { e0 + 1 } else {
+        e0
+      };
+      if e > SPEC_BITS[#e8m0Max] { if sat then SPEC_BITS[#e8m0Max] else SPEC_BITS[#e8m0Nan] } else { e }
+    }
+  }
+}
+
+/// Constructs a [CoreEncodeSpec] from its 8 integer format parameters.
+local mk_core_spec(
+  m_bits: int[0..=23],
+  bias: int,
+  sign_shift: int[0..=31],
+  max_e: int,
+  max_m: int,
+  pos_inf: int,
+  canon_nan: int,
+  flags: int,
+) -> #some(CoreEncodeSpec) = #some(
+  CoreEncodeSpec(m_bits:, bias:, sign_shift:, max_e:, max_m:, pos_inf:, canon_nan:, flags:),
+);
+
+/// Looks up the [CoreEncodeSpec] for parameterized narrow float formats.
+local core_spec_for(fmt: FloatFormat) -> #none | #some(CoreEncodeSpec) = match fmt {
+  #f16 -> mk_core_spec(10, 15, 15, 30, 1023, 31744, 32256, 7),
+  #f8e4m3 -> mk_core_spec(3, 7, 7, 14, 7, 120, 124, 7),
+  #f8e4m3fn -> mk_core_spec(3, 7, 7, 15, 6, 0, 127, 6),
+  #f8e4m3fnuz -> mk_core_spec(3, 8, 7, 15, 7, 0, 128, 2),
+  #f8e5m2 -> mk_core_spec(2, 15, 7, 30, 3, 124, 126, 7),
+  #f8e5m2fnuz -> mk_core_spec(2, 16, 7, 31, 3, 0, 128, 2),
+  #f6e2m3 -> mk_core_spec(3, 1, 5, 3, 7, 0, 0, 4),
+  #f6e3m2 -> mk_core_spec(2, 3, 5, 7, 3, 0, 0, 4),
+  #f4e2m1 -> mk_core_spec(1, 1, 3, 3, 1, 0, 0, 4),
+  _ -> #none,
+};
+
+/// Pure-integer mirror of the emitted GPU shader encoders, returning packed format bits for all 12 emulated
+/// float formats (`#none` for `#f32`/`#f64`/`#f128`).
+eval_gpu_sw_encode_f32_bits(fmt: FloatFormat, f32_bits: int, sat: bool) -> #none | #some(int) = match fmt {
+  #bf16 -> #some(encode_bf16(f32_bits, sat)),
+  #tf32 -> #some(encode_tf32(f32_bits, sat)),
+  #e8m0 -> #some(encode_e8m0(f32_bits, sat)),
+  _ -> match core_spec_for(fmt) {
+    #some(spec) -> #some(encode_ieee_core(f32_bits, spec, sat)),
+    #none -> #none,
+  },
+};
+
+/// Clamps [val] into the closed interval `[lo, hi]`.
+local clamp_int(val: int, lo: int, hi: int) -> int = if val < lo then lo else if val > hi then hi else val;
+
+/// Pure-integer mirror of the emitted GPU sub-byte integer packers (`i1`, `i2`, `i4`, `u1`, `u2`, `u4`,
+/// `t1_58`), returning `#none` for non-sub-byte widths.
+eval_gpu_sw_pack_sub_byte(width: IntWidth, val: int, lane: int[0..]) -> #none | #some(int) = match width {
+  #signed(1) -> #some(shl(if val > 0 then 1 else 0, bitAnd(lane, PACK_LIMITS[#lane1]))),
+  #signed(2) -> {
+    c = clamp_int(val, PACK_LIMITS[#i2Min], PACK_LIMITS[#i2Max]);
+    #some(
+      shl(
+        bitAnd(c + PACK_LIMITS[#i2Bias], PACK_LIMITS[#mask2]),
+        bitAnd(lane, PACK_LIMITS[#lane2]) * PACK_LIMITS[#step2],
+      ),
+    )
+  },
+  #signed(4) -> {
+    c = clamp_int(val, PACK_LIMITS[#i4Min], PACK_LIMITS[#i4Max]);
+    #some(
+      shl(
+        bitAnd(c + PACK_LIMITS[#i4Bias], PACK_LIMITS[#mask4]),
+        bitAnd(lane, PACK_LIMITS[#lane4]) * PACK_LIMITS[#step4],
+      ),
+    )
+  },
+  #unsigned(1) -> #some(shl(if val > 0 then 1 else 0, bitAnd(lane, PACK_LIMITS[#lane1]))),
+  #unsigned(2) -> {
+    c = clamp_int(val, 0, PACK_LIMITS[#u2Max]);
+    #some(shl(bitAnd(c, PACK_LIMITS[#mask2]), bitAnd(lane, PACK_LIMITS[#lane2]) * PACK_LIMITS[#step2]))
+  },
+  #unsigned(4) -> {
+    c = clamp_int(val, 0, PACK_LIMITS[#u4Max]);
+    #some(shl(bitAnd(c, PACK_LIMITS[#mask4]), bitAnd(lane, PACK_LIMITS[#lane4]) * PACK_LIMITS[#step4]))
+  },
+  #ternaryT158 -> {
+    code = if val > 0 then 1 else if val < 0 then 2 else 0;
+    #some(shl(code, bitAnd(lane, PACK_LIMITS[#lane2]) * PACK_LIMITS[#step2]))
+  },
+  _ -> #none,
+};

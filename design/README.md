@@ -24,7 +24,7 @@ Throughout `design/`, normative requirements and informative explanations are ex
 
 ---
 
-## Specification Map (7 Parts, 35 Chapters)
+## Specification Map (7 Parts, 36 Chapters)
 
 ### [Part I — Philosophy and Overview](01-philosophy-and-overview/README.md)
 
@@ -54,7 +54,7 @@ The 7-generator pure semantic kernel, values, keypaths, collections, generations
 |---|---|---|
 | [III.1](03-core-calculus-and-semantics/01-kernel-calculus.md) | The 7-Generator Kernel Calculus | `fam`, `reindex`, `discard`, `fold`, `fix`, `gen`, `port`; evaluation order independence; algebraic kernel laws |
 | [III.2](03-core-calculus-and-semantics/02-values-and-equality.md) | Values, Morphisms & Equality | Universal morphism model, structural records & tuples, IEEE `totalOrder`, failure atoms, extensional equality |
-| [III.3](03-core-calculus-and-semantics/03-collections-and-remapping.md) | Collections, Keypaths, Remapping & Joins | Keypath provenance, remap collision law, witness catalog, BiMap `K <-> V`/`.inv` (`#143`), direct-array `first`/`last`/`fold`/`flatMap`/`StrJoin` (`#138`, `#144`), grouping, ordering, scans, 3-region joins |
+| [III.3](03-core-calculus-and-semantics/03-collections-and-remapping.md) | Collections, Keypaths, Remapping, Joins & Spreads | Keypath provenance, remap collision law, witness catalog, BiMap `K <-> V`/`.inv` (`#143`), direct-array `first`/`last`/`fold`/`flatMap`/`StrJoin` (`#138`, `#144`), grouping, ordering, scans, 3-region joins, collection spreads (`...`, atom-aware `...?`, literal `if`/`for`) |
 | [III.4](03-core-calculus-and-semantics/04-generations-and-recursion.md) | Generations, Loops & Recursion | Time-ordered frames (`-1` sentinel, `t`), `while`/`until`/`break;` checkpoints (`U_k`), `#skippedByBreak`, definedness & lattice `fix` |
 | [III.5](03-core-calculus-and-semantics/05-streams-waves-and-dbsp.md) | Streams, Waves & DBSP Incrementality | Ordered streams, bounded epoch waves, `Z^-1` delay, differential delta operators, arrangement sharing, push-pull fusion |
 | [III.5b](03-core-calculus-and-semantics/05-default-local-and-dot-exposed-blocks.md) | Default-Local & Dot-Exposed Blocks | Default-local `x = e` vs dot-exposed `.x = e`, block-level `local` retirement, outer-scope `x' = f(x)` bare-return exception, single-mutation loop lattice, nested `if..else` three-form trichotomy, `.x` lifting & union return typing |
@@ -101,6 +101,7 @@ Developer and agent tooling, 3-stage bootstrap, compiler workspace architecture,
 | [VI.2](06-tooling-and-architecture/02-self-hosting-and-bootstrap.md) | Self-Hosting & Bootstrap Architecture | 3-stage `Zed_0` bootstrap (`stage1 -> stage2 -> stage3` byte identity), diverse double-compiling (DDC), pure-Zed migration path |
 | [VI.3](06-tooling-and-architecture/03-compiler-architecture.md) | Compiler Architecture & Verification | 6-layer 22-crate acyclic DAG, `O(1)` `ScopeStack` & `O(log F)` foreign symbol resolution (`#145`), `1,327` zero-trust Lean 4 theorems, 31-program falsification corpus, 4-way differential oracle, hardware-PMU `O(n log n)` scaling discipline |
 | [VI.4](06-tooling-and-architecture/04-consistency-and-invariants.md) | Cross-Cutting Consistency & Invariants | End-to-end language invariants, corner-case resolutions, cross-chapter coherence rules |
+| [VI.5](06-tooling-and-architecture/05-zed-executor-zedsh-and-shell-semantics.md) | `zed` Executor, `zedsh` Shell, Shell Semantics, Stdio & Playground `show` | Standalone `zed` `.zir`/shebang `.zed` interpreter+JIT binary; `zedsh` shell/REPL; backtick `` `cmd`[args] ``, `\|`, `with stderr:`, `=>`, command concurrency/idempotency annotations, `print*`, and `rowspan`-grouped `show(...)` |
 
 ### [Part VII — References](07-references/README.md)
 

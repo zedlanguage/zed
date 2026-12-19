@@ -1,0 +1,279 @@
+//! Mirrors: crates/zed-rt/src/ffi_isolate/sandbox_wire.rs
+//!
+//! Pure-Zed little-endian binary encoding/decoding, `O(n log n)` merge sort + dedup, whitespace/power-of-two
+//! checks, and canonical lowercase hex digest formatting.
+
+import rt.rope_utf8.{utf8_bytes_to_string, utf8_string_to_bytes};
+import rt.word_atoms.{Ord, cmp_int, i64_to_u64_bits, mask_u32, mask_u64};
+
+local K = {
+  #byte_mask -> 0xFF,
+  #u16_bytes -> 2,
+  #u32_bytes -> 4,
+  #u64_bytes -> 8,
+  #bits_per_byte -> 8,
+  #nibble_mask -> 0x0F,
+  #nibble_shift -> 4,
+  #ascii_space -> 0x20,
+  #ascii_tab -> 0x09,
+  #ascii_lf -> 0x0A,
+  #ascii_vt -> 0x0B,
+  #ascii_ff -> 0x0C,
+  #ascii_cr -> 0x0D,
+  #ascii_zero -> 48,
+  #ascii_a_minus_10 -> 87,
+  #hex_digit_split -> 10,
+};
+
+/// Appends [n] little-endian bytes of [val] into [out] in `O(n)` (`RC=1` in-place).
+local push_le_bytes(out: [int], val: int, count: int) -> [int] = loop i {
+  initial cur = val;
+  initial .acc = out;
+  while i < count;
+  acc' = acc.push(bitAnd(cur, K[#byte_mask]));
+  cur' = shr(cur, K[#bits_per_byte]);
+}.acc;
+
+/// Appends an unsigned 16-bit integer [v] in little-endian order to [out].
+push_u16_le(out: [int], v: int) -> [int] = push_le_bytes(out, bitAnd(v, 0xFFFF), K[#u16_bytes]);
+
+/// Appends an unsigned 32-bit integer [v] in little-endian order to [out].
+push_u32_le(out: [int], v: int) -> [int] = push_le_bytes(out, mask_u32(v), K[#u32_bytes]);
+
+/// Appends an unsigned 64-bit integer [v] in little-endian order to [out].
+push_u64_le(out: [int], v: int) -> [int] = push_le_bytes(out, mask_u64(v), K[#u64_bytes]);
+
+/// Appends a signed 64-bit integer [v] as two's-complement little-endian bytes to [out].
+push_i64_le(out: [int], v: int) -> [int] = push_le_bytes(out, i64_to_u64_bits(v), K[#u64_bytes]);
+
+/// Encodes an unsigned 16-bit integer as a 2-byte little-endian array.
+u16_to_le_bytes(v: int) -> [int] = push_u16_le([], v);
+
+/// Encodes an unsigned 32-bit integer as a 4-byte little-endian array.
+u32_to_le_bytes(v: int) -> [int] = push_u32_le([], v);
+
+/// Encodes an unsigned 64-bit integer as an 8-byte little-endian array.
+u64_to_le_bytes(v: int) -> [int] = push_u64_le([], v);
+
+/// Encodes a signed 64-bit integer as an 8-byte two's-complement little-endian array.
+i64_to_le_bytes(v: int) -> [int] = push_i64_le([], v);
+
+/// Appends all elements of [src] onto [out] in `O(src.len)` (`RC=1` in-place).
+push_bytes(out: [int], src: [int]) -> [int] = loop i {
+  initial .acc = out;
+  while i < src.len;
+  acc' = acc.push(src[i] else #outOfBounds -> 0);
+}.acc;
+
+/// Extracts a sub-slice `src[start..end]` in `O(end - start)`.
+bytes_slice(src: [int], start: int, end: int) -> [int] {
+  lo = if start < 0 then 0 else start;
+  hi = if end > src.len then src.len else end;
+  loop i {
+    initial .out: [int] = [];
+    while lo + i < hi;
+    out' = out.push(src[lo + i] else #outOfBounds -> 0);
+  }.out
+}
+
+/// Returns `true` iff byte arrays [a] and [b] are element-wise identical.
+bytes_eq(a: [int], b: [int]) -> bool = if a.len != b.len { false } else {
+  loop i {
+    initial .eq = true;
+    while i < a.len && eq;
+    va = a[i] else #outOfBounds -> -1;
+    vb = b[i] else #outOfBounds -> -2;
+    eq' = va == vb;
+  }.eq
+};
+
+/// Reads an unsigned little-endian integer of [count] bytes starting at [cur].
+local read_le_int(bytes: [int], cur: int, count: int) -> (int, int) | #truncated = if cur < 0
+  || cur + count > bytes.len { #truncated } else {
+  val = loop i {
+    initial .acc = 0;
+    while i < count;
+    b = bitAnd(bytes[cur + i] else #outOfBounds -> 0, K[#byte_mask]);
+    acc' = bitOr(acc, shl(b, i * K[#bits_per_byte]));
+  }.acc;
+  (val, cur + count)
+};
+
+/// Reads one byte at [cur], returning `(byte, cur + 1)` or `#truncated`.
+read_u8(bytes: [int], cur: int) -> (int, int) | #truncated = read_le_int(bytes, cur, 1);
+
+/// Reads a little-endian `u16` at [cur], returning `(val, cur + 2)` or `#truncated`.
+read_u16_le(bytes: [int], cur: int) -> (int, int) | #truncated = read_le_int(bytes, cur, K[#u16_bytes]);
+
+/// Reads a little-endian `u32` at [cur], returning `(val, cur + 4)` or `#truncated`.
+read_u32_le(bytes: [int], cur: int) -> (int, int) | #truncated = read_le_int(bytes, cur, K[#u32_bytes]);
+
+/// Reads a little-endian `u64` at [cur], returning `(val, cur + 8)` or `#truncated`.
+read_u64_le(bytes: [int], cur: int) -> (int, int) | #truncated = read_le_int(bytes, cur, K[#u64_bytes]);
+
+/// Reads [n] raw bytes starting at [cur], returning `(slice, cur + n)` or `#truncated`.
+read_slice_bytes(bytes: [int], cur: int, n: int) -> ([int], int) | #truncated = if n < 0
+  || cur < 0
+  || n > bytes.len - cur { #truncated } else { (bytes_slice(bytes, cur, cur + n), cur + n) };
+
+/// Returns `true` iff [n] is a positive power of two (`n >= 1 && (n & (n - 1)) == 0`).
+is_power_of_two(n: int) -> bool = n > 0 && bitAnd(n, n - 1) == 0;
+
+/// Returns `true` iff [b] is an ASCII whitespace byte (`' '`, `\t`, `\n`, `\x0b`, `\x0c`, `\r`).
+local is_ascii_ws(b: int) -> bool = b == K[#ascii_space]
+  || b == K[#ascii_tab]
+  || b == K[#ascii_lf]
+  || b == K[#ascii_vt]
+  || b == K[#ascii_ff]
+  || b == K[#ascii_cr];
+
+/// Returns `true` iff [s] is empty or contains only ASCII whitespace characters.
+is_whitespace_only(s: Utf8String) -> bool {
+  bs = utf8_string_to_bytes(s);
+  loop i {
+    initial .ws = true;
+    while i < bs.len && ws;
+    ws' = is_ascii_ws(bs[i] else #outOfBounds -> 0);
+  }.ws
+}
+
+/// Converts a single nibble (`0..=15`) to its lowercase ASCII hex byte.
+local hex_nibble_byte(n: int) -> int = if n < K[#hex_digit_split] { K[#ascii_zero] + n } else {
+  K[#ascii_a_minus_10] + n
+};
+
+/// Formats a byte digest into canonical lowercase hex (`2 * digest.len` characters).
+digest_to_hex(digest: [int]) -> Utf8String {
+  hex_bytes = loop i {
+    initial .out: [int] = [];
+    while i < digest.len;
+    b = bitAnd(digest[i] else #outOfBounds -> 0, K[#byte_mask]);
+    hi = hex_nibble_byte(bitAnd(shr(b, K[#nibble_shift]), K[#nibble_mask]));
+    lo = hex_nibble_byte(bitAnd(b, K[#nibble_mask]));
+    out' = out.push(hi).push(lo);
+  }.out;
+  utf8_bytes_to_string(hex_bytes)
+}
+
+/// Lexicographically compares two UTF-8 strings by raw byte sequence (matching Rust `Ord for str`).
+cmp_str_bytes(a: Utf8String, b: Utf8String) -> Ord {
+  ba = utf8_string_to_bytes(a);
+  bb = utf8_string_to_bytes(b);
+  min_len = if ba.len < bb.len then ba.len else bb.len;
+  st = loop i {
+    initial .res: Ord = #eq;
+    while i < min_len && res == #eq;
+    va = ba[i] else #outOfBounds -> 0;
+    vb = bb[i] else #outOfBounds -> 0;
+    res' = cmp_int(va, vb);
+  };
+  if st.res != #eq then st.res else cmp_int(ba.len, bb.len)
+}
+
+/// Merges two sorted integer runs `[lo..mid]` and `[mid..hi]` from [src] into [dst].
+local merge_int_run(src: [int], dst: [int], lo: int, mid: int, hi: int) -> [int] = loop {
+  initial l = lo;
+  initial r = mid;
+  initial k = lo;
+  initial .out = dst;
+  while k < hi;
+  take_left = r >= hi || l < mid && (src[l] else #outOfBounds -> 0) <= (src[r] else #outOfBounds -> 0);
+  v = if take_left then (src[l] else #outOfBounds -> 0) else (src[r] else #outOfBounds -> 0);
+  out' = out.set(k, v) else #outOfBounds -> [];
+  l' = if take_left then l + 1 else l;
+  r' = if take_left then r else r + 1;
+  k' = k + 1;
+}.out;
+
+/// Bottom-up iterative `O(n log n)` merge sort for `[int]`.
+sort_ints(xs: [int]) -> [int] = if xs.len <= 1 { xs } else {
+  n = xs.len;
+  loop {
+    initial .cur = xs;
+    initial width = 1;
+    while width < n;
+    buf = loop i {
+      initial .b: [int] = [];
+      while i < n;
+      b' = b.push(0);
+    }.b;
+    next = loop {
+      initial lo = 0;
+      initial .dst = buf;
+      while lo < n;
+      mid = if lo + width < n then lo + width else n;
+      hi = if lo + width * 2 < n then lo + width * 2 else n;
+      dst' = merge_int_run(cur, dst, lo, mid, hi);
+      lo' = lo + width * 2;
+    }.dst;
+    cur' = next;
+    width' = width * 2;
+  }.cur
+};
+
+/// Sorts and deduplicates `[int]` in `O(n log n)` time.
+sort_dedup_ints(xs: [int]) -> [int] {
+  sorted = sort_ints(xs);
+  loop i {
+    initial .out: [int] = [];
+    while i < sorted.len;
+    v = sorted[i] else #outOfBounds -> 0;
+    keep = out.len == 0 || (out[out.len - 1] else #outOfBounds -> 0) != v;
+    out' = if keep then out.push(v) else out;
+  }.out
+}
+
+/// Merges two sorted string runs `[lo..mid]` and `[mid..hi]` from [src] into [dst].
+local merge_str_run(src: [Utf8String], dst: [Utf8String], lo: int, mid: int, hi: int) -> [Utf8String] = loop {
+  initial l = lo;
+  initial r = mid;
+  initial k = lo;
+  initial .out = dst;
+  while k < hi;
+  sa = src[l] else #outOfBounds -> "";
+  sb = src[r] else #outOfBounds -> "";
+  take_left = r >= hi || l < mid && cmp_str_bytes(sa, sb) != #gt;
+  v = if take_left then sa else sb;
+  out' = out.set(k, v) else #outOfBounds -> [];
+  l' = if take_left then l + 1 else l;
+  r' = if take_left then r else r + 1;
+  k' = k + 1;
+}.out;
+
+/// Bottom-up iterative `O(n log n)` merge sort for `[Utf8String]` using byte order.
+sort_strs(xs: [Utf8String]) -> [Utf8String] = if xs.len <= 1 { xs } else {
+  n = xs.len;
+  loop {
+    initial .cur = xs;
+    initial width = 1;
+    while width < n;
+    buf = loop i {
+      initial .b: [Utf8String] = [];
+      while i < n;
+      b' = b.push("");
+    }.b;
+    next = loop {
+      initial lo = 0;
+      initial .dst = buf;
+      while lo < n;
+      mid = if lo + width < n then lo + width else n;
+      hi = if lo + width * 2 < n then lo + width * 2 else n;
+      dst' = merge_str_run(cur, dst, lo, mid, hi);
+      lo' = lo + width * 2;
+    }.dst;
+    cur' = next;
+    width' = width * 2;
+  }.cur
+};
+
+/// Sorts and deduplicates `[Utf8String]` in `O(n log n)` time.
+sort_dedup_strs(xs: [Utf8String]) -> [Utf8String] {
+  sorted = sort_strs(xs);
+  loop i {
+    initial .out: [Utf8String] = [];
+    while i < sorted.len;
+    v = sorted[i] else #outOfBounds -> "";
+    keep = out.len == 0 || (out[out.len - 1] else #outOfBounds -> "") != v;
+    out' = if keep then out.push(v) else out;
+  }.out
+}

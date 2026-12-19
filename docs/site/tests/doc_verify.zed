@@ -3,17 +3,54 @@
 // `{@source}`, `{@eval}`), colspan multi-level map header sums, and 4-profile reactive/batch/retained
 // commutation in O(V + E).
 
+/// TOC verification report. Demonstrates `inst*.method()` pure-method loop updates ([dv_mix]).
+/// ```zed
+/// struct Counter { n: int, step: int }
+/// Counter.bump(d: int) -> Counter = this with { n = this.n + d };
+/// Counter.take(d: int) -> (Counter, int) = (this with { n = this.n + d }, this.n);
+/// main() -> int {
+///   r = loop i {
+///     initial .c = Counter(n: 0, step: 2);
+///     initial seen = 0;
+///     while i < 4;
+///     old = c*.take(c.step);
+///     .seen' = seen + old;
+///   };
+///   c2 = loop j { initial c = r.c; while j < 1; c*.bump(1); c' };
+///   c2.n + r.seen'
+/// }
+/// ```
 struct DvTocReport { status: int, topic_count: int, link_count: int, viz_count: int, digest: int }
 
+/// Directive verification report. Demonstrates total `BiMap` (`<->` + `.inv`) lookup ([dv_get]).
+/// ```zed
+/// REG_BI = { #fp <-> 29, #lr <-> 30, #sp <-> 31 };
+/// main() -> int {
+///   inv_reg = REG_BI.inv[30];
+///   REG_BI[#sp] + REG_BI[inv_reg]
+/// }
+/// ```
 struct DvDirReport { status: int, checked: int, passed: int, failed: int, first_err: int }
 
+/// Commutation report. Demonstrates UMP (`RC == 1` `.set` reuse + zero-RAM `.where`/`>< (+)` fusion).
+/// ```zed
+/// set_rc1(xs: [int], idx: int, v: int) -> [int] = if idx >= 0 && idx < xs.len {
+///   xs.set(idx, v) else #outOfBounds -> []
+/// } else { xs };
+/// main() -> int {
+///   u = set_rc1([2, 5, 8, 11], 1, 9);
+///   u.where(x -> x > 4).orderedValues >< (+) else #empty -> 0
+/// }
+/// ```
 struct DvCommuteReport { status: int, waves_checked: int, cutoffs: int, digest: int }
 
 dv_get(v: Vec(int), idx: int, def: int) -> int = v[idx] else #outOfBounds -> def;
 
 dv_get_s(v: Vec(Utf8String), idx: int, def: Utf8String) -> Utf8String = v[idx] else #outOfBounds -> def;
 
-dv_set(v: Vec(int), idx: int, val: int) -> Vec(int) = v.set(idx, val) else #outOfBounds -> v;
+dv_set(v: Vec(int), idx: int, val: int) -> Vec(int) = if idx >= 0 && idx < v.len {
+  v.set(idx, val) else #outOfBounds -> []
+} else { v };
 
 dv_mix(acc: int, x: int) -> int {
   m = bitXor(acc * 31 + x + 17, acc div 7);
@@ -270,12 +307,9 @@ dv_verify_colspan_grid(
       s1 = dv_get(v: row_off, idx: r + 1, def: 0);
       bad_off = s0 < 0 || s1 < s0 || s1 > colspans.len;
       row_res = if err != 0 || bad_off {
-        invalid_row = {
-          .rerr = -7;
-          .w = 0;
-          .c_cur = carry;
-        };
-        invalid_row
+        .rerr = -7;
+        .w = 0;
+        .c_cur = carry;
       } else {
         loop j {
           while j < s1 - s0;

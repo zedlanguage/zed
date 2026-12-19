@@ -1,0 +1,404 @@
+//! Mirrors: crates/zed-rt/src/ffi_isolate/config.rs
+//!
+//! Typed configuration, resource limits, capability policies, sandbox telemetry, wire encoding, and
+//! deterministic framed BLAKE3 config digests.
+
+import hash.blake3.{Blake3Hasher, blake3_new};
+import rt.ffi_isolate_handle.isolate_error.{IsolateFailure};
+import rt.ffi_isolate_handle.wire_util.{
+  push_u32_le,
+  read_u32_le,
+  sort_dedup_ints,
+  sort_dedup_strs,
+  u16_to_le_bytes,
+  u64_to_le_bytes,
+};
+import rt.rope_utf8.{utf8_string_to_bytes};
+
+local K = {
+  #min_mem -> 16777216,
+  #max_payload -> 268435456,
+  #arena_hdr -> 64,
+  #def_mem -> 536870912,
+  #def_cpu -> 30,
+  #def_timeout -> 5000,
+  #def_payload -> 16777216,
+  #report_wire_bytes -> 12,
+  #tag_memfd -> 1,
+  #tag_self_exe -> 2,
+  #tag_best_effort -> 1,
+  #tag_strict -> 2,
+  #ascii_dot -> 46,
+  #ascii_slash -> 47,
+  #ascii_backslash -> 92,
+  #ascii_underscore -> 95,
+  #ascii_dash -> 45,
+  #ascii_plus -> 43,
+  #ascii_ctrl_end -> 32,
+  #ascii_graph_lo -> 33,
+  #ascii_graph_hi -> 126,
+  #ascii_0 -> 48,
+  #ascii_9 -> 57,
+  #ascii_upper_a -> 65,
+  #ascii_upper_z -> 90,
+  #ascii_lower_a -> 97,
+  #ascii_lower_z -> 122,
+};
+
+/// Framed BLAKE3 domain tag for [compute_isolate_config_digest].
+isolate_config_hash_domain() -> Utf8String = "zed.rt.ffi_isolate.config.v1";
+
+/// Minimum configurable virtual-memory ceiling (`16 MiB`).
+min_isolate_memory_bytes() -> int = K[#min_mem];
+
+/// Maximum configurable framed IPC payload size (`256 MiB`).
+max_isolate_payload_bytes() -> int = K[#max_payload];
+
+/// Minimum arena header size (`64` bytes).
+arena_header_bytes() -> int = K[#arena_hdr];
+
+/// Wire byte length of an encoded [SandboxReport] (`12` bytes).
+sandbox_report_wire_bytes() -> int = K[#report_wire_bytes];
+
+/// Child-process launch strategy (`design/05-06 §7.1(1)`).
+type LauncherMode = #memfdExecveat | #selfExeFallback;
+
+/// Stable wire and digest discriminant tag for [LauncherMode].
+launcher_mode_tag(mode: LauncherMode) -> int = match mode {
+  #memfdExecveat -> K[#tag_memfd],
+  #selfExeFallback -> K[#tag_self_exe],
+};
+
+/// Decodes a wire tag into a [LauncherMode], or `#none`.
+launcher_mode_from_tag(tag: int) -> LauncherMode | #none = if tag == K[#tag_memfd] {
+  #memfdExecveat
+} else if tag == K[#tag_self_exe] { #selfExeFallback } else { #none };
+
+/// Kernel sandbox enforcement strictness (`design/05-06 §7.2`).
+type SandboxEnforcement = #bestEffort | #strict;
+
+/// Stable wire and digest discriminant tag for [SandboxEnforcement].
+sandbox_enforcement_tag(enf: SandboxEnforcement) -> int = match enf {
+  #bestEffort -> K[#tag_best_effort],
+  #strict -> K[#tag_strict],
+};
+
+/// Decodes a wire tag into a [SandboxEnforcement], or `#none`.
+sandbox_enforcement_from_tag(tag: int) -> SandboxEnforcement | #none = if tag == K[#tag_best_effort] {
+  #bestEffort
+} else if tag == K[#tag_strict] { #strict } else { #none };
+
+/// Explicit OS resource limits enforced on the isolated child (`design/05-06 §7.1(3)`).
+struct IsolateLimits { memory_bytes: int, cpu_secs: int, call_timeout_ms: int, max_payload_bytes: int }
+
+/// Default conservative [IsolateLimits] (`512 MiB`, `30 s` CPU, `5000 ms` timeout, `16 MiB` payload).
+isolate_limits_default() -> IsolateLimits = IsolateLimits(
+  memory_bytes: K[#def_mem],
+  cpu_secs: K[#def_cpu],
+  call_timeout_ms: K[#def_timeout],
+  max_payload_bytes: K[#def_payload],
+);
+
+/// Validates every resource limit fail-closed.
+isolate_limits_validate(lim: IsolateLimits) -> bool | IsolateFailure = if lim.memory_bytes < K[#min_mem] {
+  #isolateErr(#invalidConfig(("memory_bytes", "memory limit must be at least 16 MiB")))
+} else if lim.cpu_secs <= 0 {
+  #isolateErr(#invalidConfig(("cpu_secs", "CPU limit must be at least 1 second")))
+} else if lim.call_timeout_ms <= 0 {
+  #isolateErr(#invalidConfig(("call_timeout_ms", "call timeout must be at least 1 ms")))
+} else if lim.max_payload_bytes < K[#arena_hdr] || lim.max_payload_bytes > K[#max_payload] {
+  #isolateErr(#invalidConfig(("max_payload_bytes", "payload ceiling must be between 64 bytes and 256 MiB")))
+} else { true };
+
+/// Least-privilege OS capability restriction (`with restrict(...)`, `design/05-06 §7.2`).
+struct RestrictPolicy {
+  read_paths: [Utf8String],
+  write_paths: [Utf8String],
+  allow_network: bool,
+  allowed_tcp_ports: [int],
+  allow_processes: bool,
+  enforcement: SandboxEnforcement,
+}
+
+/// Default least-privilege [RestrictPolicy] (no paths, no network, no processes, `#bestEffort`).
+restrict_policy_default() -> RestrictPolicy = RestrictPolicy(
+  read_paths: [],
+  write_paths: [],
+  allow_network: false,
+  allowed_tcp_ports: [],
+  allow_processes: false,
+  enforcement: #bestEffort,
+);
+
+/// Returns `true` iff [b] is an ASCII alphanumeric byte.
+local is_ascii_alnum(b: int) -> bool = b >= K[#ascii_0] && b <= K[#ascii_9]
+  || b >= K[#ascii_upper_a] && b <= K[#ascii_upper_z]
+  || b >= K[#ascii_lower_a] && b <= K[#ascii_lower_z];
+
+/// Returns `true` iff byte array [bs] contains consecutive `".."` bytes.
+local bytes_contains_dotdot(bs: [int]) -> bool = loop i {
+  initial .hit = false;
+  while i + 1 < bs.len && !hit;
+  a = bs[i] else #outOfBounds -> 0;
+  b = bs[i + 1] else #outOfBounds -> 0;
+  hit' = a == K[#ascii_dot] && b == K[#ascii_dot];
+}.hit;
+
+/// Returns `true` iff [bs] has a slash-delimited `".."` path segment.
+local path_has_dotdot_segment(bs: [int]) -> bool {
+  st = loop i {
+    initial .seg_dots = 0;
+    initial .seg_other = false;
+    initial .bad = false;
+    while i < bs.len && !bad;
+    b = bs[i] else #outOfBounds -> 0;
+    if b == K[#ascii_slash] {
+      bad' = seg_dots == 2 && !seg_other;
+      seg_dots' = 0;
+      seg_other' = false;
+    } else if b == K[#ascii_dot] {
+      seg_dots' = seg_dots + 1;
+    } else {
+      seg_other' = true;
+    };
+  };
+  st.bad || st.seg_dots == 2 && !st.seg_other
+}
+
+/// Validates a canonical absolute restrict path fail-closed.
+validate_restrict_path(field: Utf8String, path: Utf8String) -> bool | IsolateFailure {
+  bs = utf8_string_to_bytes(path);
+  if bs.len == 0 || (bs[0] else #outOfBounds -> 0) != K[#ascii_slash] {
+    #isolateErr(
+      #invalidConfig((field, "restrict path must be a non-empty canonical absolute path starting with `/`")),
+    )
+  } else {
+    scan = loop i {
+      initial .has_ctrl = false;
+      initial .has_bslash = false;
+      while i < bs.len && !has_ctrl && !has_bslash;
+      b = bs[i] else #outOfBounds -> 0;
+      has_ctrl' = b == 0 || b < K[#ascii_ctrl_end];
+      has_bslash' = b == K[#ascii_backslash];
+    };
+    if scan.has_ctrl {
+      #isolateErr(#invalidConfig((field, "NUL or control byte forbidden in restrict path")))
+    } else if scan.has_bslash || path_has_dotdot_segment(bs) {
+      #isolateErr(#invalidConfig((field, "backslash or `..` traversal segment forbidden in restrict path")))
+    } else { true }
+  }
+}
+
+/// Validates a list of restrict paths under [field].
+local validate_path_list(field: Utf8String, paths: [Utf8String]) -> bool | IsolateFailure {
+  st = loop i {
+    initial .has_err = false;
+    initial .err: IsolateFailure | #none = #none;
+    while i < paths.len && !has_err;
+    p = paths[i] else #outOfBounds -> "";
+    match validate_restrict_path(field, p) {
+      #isolateErr(e) -> {
+        has_err' = true;
+        err' = #isolateErr(e);
+      },
+      _ -> {
+        has_err' = false;
+      },
+    };
+  };
+  match st.err { #isolateErr(e) -> #isolateErr(e), #none -> true }
+}
+
+/// Validates every path and capability combination in [pol] fail-closed.
+restrict_policy_validate(pol: RestrictPolicy) -> bool | IsolateFailure = match validate_path_list(
+  "read_paths",
+  pol.read_paths,
+) {
+  #isolateErr(e) -> #isolateErr(e),
+  _ -> match validate_path_list("write_paths", pol.write_paths) {
+    #isolateErr(e) -> #isolateErr(e),
+    _ -> if !pol.allow_network && pol.allowed_tcp_ports.len > 0 {
+      #isolateErr(
+        #invalidConfig(
+          ("allowed_tcp_ports", "TCP port allowlist cannot be non-empty when allow_network is false"),
+        ),
+      )
+    } else {
+      has_zero = loop i {
+        initial .hit = false;
+        while i < pol.allowed_tcp_ports.len && !hit;
+        hit' = (pol.allowed_tcp_ports[i] else #outOfBounds -> 1) == 0;
+      }.hit;
+      if has_zero {
+        #isolateErr(#invalidConfig(("allowed_tcp_ports", "TCP port 0 is forbidden in Landlock port rules")))
+      } else { true }
+    },
+  },
+};
+
+/// Validates a path-free foreign library identifier token.
+validate_library_token(raw: Utf8String) -> bool | IsolateFailure {
+  bs = utf8_string_to_bytes(raw);
+  bad_char = loop i {
+    initial .bad = false;
+    while i < bs.len && !bad;
+    b = bs[i] else #outOfBounds -> 0;
+    ok = is_ascii_alnum(b)
+      || b == K[#ascii_underscore]
+      || b == K[#ascii_dash]
+      || b == K[#ascii_dot]
+      || b == K[#ascii_plus];
+    bad' = !ok;
+  }.bad;
+  if bs.len == 0 || raw == "." || bytes_contains_dotdot(bs) || bad_char {
+    #isolateErr(#invalidConfig(("library", "library name must be a path-free identifier token")))
+  } else { true }
+}
+
+/// Validates a non-empty printable ASCII dispatch argument without path separators or `..`.
+validate_dispatch_arg(raw: Utf8String) -> bool | IsolateFailure {
+  bs = utf8_string_to_bytes(raw);
+  bad_char = loop i {
+    initial .bad = false;
+    while i < bs.len && !bad;
+    b = bs[i] else #outOfBounds -> 0;
+    ok = b >= K[#ascii_graph_lo]
+      && b <= K[#ascii_graph_hi]
+      && b != K[#ascii_slash]
+      && b != K[#ascii_backslash];
+    bad' = !ok;
+  }.bad;
+  if bs.len == 0 || bytes_contains_dotdot(bs) || bad_char {
+    #isolateErr(
+      #invalidConfig(
+        ("worker_dispatch_arg", "dispatch flag must be non-empty printable ASCII without path separators"),
+      ),
+    )
+  } else { true }
+}
+
+/// Complete configuration for spawning an isolated foreign worker process.
+struct IsolateConfig {
+  library: Utf8String,
+  limits: IsolateLimits,
+  restrict: RestrictPolicy,
+  launcher: LauncherMode,
+  worker_dispatch_arg: Utf8String,
+}
+
+/// Creates a conservative default isolation config for [library].
+isolate_config_new(library: Utf8String) -> IsolateConfig = IsolateConfig(
+  library:,
+  limits: isolate_limits_default(),
+  restrict: restrict_policy_default(),
+  launcher: #memfdExecveat,
+  worker_dispatch_arg: "--zed-isolate-worker",
+);
+
+/// Validates every configuration field fail-closed.
+isolate_config_validate(cfg: IsolateConfig) -> bool | IsolateFailure = match validate_library_token(
+  cfg.library,
+) {
+  #isolateErr(e) -> #isolateErr(e),
+  _ -> match validate_dispatch_arg(cfg.worker_dispatch_arg) {
+    #isolateErr(e) -> #isolateErr(e),
+    _ -> match isolate_limits_validate(cfg.limits) {
+      #isolateErr(e) -> #isolateErr(e),
+      _ -> restrict_policy_validate(cfg.restrict),
+    },
+  },
+};
+
+/// Live enforcement telemetry returned by the isolated child during handshake.
+struct SandboxReport {
+  dumpable_disabled: bool,
+  rlimits_applied: bool,
+  no_new_privs_applied: bool,
+  landlock_abi_detected: int,
+  landlock_enforced: bool,
+  seccomp_enforced: bool,
+  launcher_used: LauncherMode,
+}
+
+/// Encodes [rep] into 12 fixed little-endian wire bytes.
+sandbox_report_to_wire_bytes(rep: SandboxReport) -> [int] {
+  prefix = [
+    if rep.dumpable_disabled then 1 else 0,
+    if rep.rlimits_applied then 1 else 0,
+    if rep.no_new_privs_applied then 1 else 0,
+    if rep.landlock_enforced then 1 else 0,
+    if rep.seccomp_enforced then 1 else 0,
+    launcher_mode_tag(rep.launcher_used),
+  ];
+  push_u32_le(prefix, rep.landlock_abi_detected).push(0).push(0)
+}
+
+/// Decodes a 12-byte wire [SandboxReport], failing closed on invalid flags or reserved bytes.
+sandbox_report_from_wire_bytes(bytes: [int]) -> SandboxReport | IsolateFailure = if bytes.len
+  != K[#report_wire_bytes] { #isolateErr(#protocolError("expected 12 bytes for SandboxReport")) } else {
+  bad_flag = loop i {
+    initial .bad = false;
+    while i < 5 && !bad;
+    b = bytes[i] else #outOfBounds -> 2;
+    bad' = b < 0 || b > 1;
+  }.bad;
+  if bad_flag { #isolateErr(#protocolError("non-boolean flag byte in SandboxReport")) } else if (bytes[10]
+    else #outOfBounds -> 1)
+    != 0
+    || (bytes[11] else #outOfBounds -> 1) != 0 {
+    #isolateErr(#protocolError("non-zero reserved bytes in SandboxReport"))
+  } else {
+    match launcher_mode_from_tag(bytes[5] else #outOfBounds -> 0) {
+      #none -> #isolateErr(#protocolError("invalid launcher mode tag in SandboxReport")),
+      launcher_used -> match read_u32_le(bytes, 6) {
+        #truncated -> #isolateErr(#protocolError("truncated SandboxReport ABI")),
+        (abi, _) -> SandboxReport(
+          dumpable_disabled: (bytes[0] else #outOfBounds -> 0) == 1,
+          rlimits_applied: (bytes[1] else #outOfBounds -> 0) == 1,
+          no_new_privs_applied: (bytes[2] else #outOfBounds -> 0) == 1,
+          landlock_abi_detected: abi,
+          landlock_enforced: (bytes[3] else #outOfBounds -> 0) == 1,
+          seccomp_enforced: (bytes[4] else #outOfBounds -> 0) == 1,
+          launcher_used:,
+        ),
+      },
+    }
+  }
+};
+
+/// Updates [h] with a length-prefixed UTF-8 string (`u64_le(len) || utf8_bytes`).
+local hash_write_str_field(h: Blake3Hasher, s: Utf8String) -> Blake3Hasher {
+  bs = utf8_string_to_bytes(s);
+  h.update(u64_to_le_bytes(bs.len)).update(bs)
+}
+
+/// Computes the deterministic framed BLAKE3 digest of [cfg], canonicalizing paths and ports.
+compute_isolate_config_digest(cfg: IsolateConfig) -> [int] {
+  h0 = blake3_new().update(utf8_string_to_bytes(isolate_config_hash_domain())).update([0]);
+  h1 = hash_write_str_field(hash_write_str_field(h0, cfg.library), cfg.worker_dispatch_arg)
+    .update([launcher_mode_tag(cfg.launcher), sandbox_enforcement_tag(cfg.restrict.enforcement)])
+    .update(u64_to_le_bytes(cfg.limits.memory_bytes))
+    .update(u64_to_le_bytes(cfg.limits.cpu_secs))
+    .update(u64_to_le_bytes(cfg.limits.call_timeout_ms))
+    .update(u64_to_le_bytes(cfg.limits.max_payload_bytes))
+    .update([if cfg.restrict.allow_network then 1 else 0, if cfg.restrict.allow_processes then 1 else 0]);
+  reads = sort_dedup_strs(cfg.restrict.read_paths);
+  h2 = loop i {
+    initial .acc = h1.update(u64_to_le_bytes(reads.len));
+    while i < reads.len;
+    acc' = hash_write_str_field(acc, reads[i] else #outOfBounds -> "");
+  }.acc;
+  writes = sort_dedup_strs(cfg.restrict.write_paths);
+  h3 = loop i {
+    initial .acc = h2.update(u64_to_le_bytes(writes.len));
+    while i < writes.len;
+    acc' = hash_write_str_field(acc, writes[i] else #outOfBounds -> "");
+  }.acc;
+  ports = sort_dedup_ints(cfg.restrict.allowed_tcp_ports);
+  h4 = loop i {
+    initial .acc = h3.update(u64_to_le_bytes(ports.len));
+    while i < ports.len;
+    acc' = acc.update(u16_to_le_bytes(ports[i] else #outOfBounds -> 0));
+  }.acc;
+  h4.finalize
+}

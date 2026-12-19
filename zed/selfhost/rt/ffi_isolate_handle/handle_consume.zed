@@ -1,0 +1,266 @@
+//! Mirrors: crates/zed-rt/src/ffi_handle/consume.rs
+//!
+//! Linear consume transitions, fallible C finalizer mapping, `held(by:)` buffer hand-back / `dropsHeld()`,
+//! `#lost` invalidation, and scope-exit leak auditing.
+
+import rt.ffi_isolate_handle.handle_error.{
+  FailureAtom,
+  FfiHandleError,
+  HandleId,
+  HandleKind,
+  HandleLeakDiag,
+  failure_atom_eq,
+  handle_id_eq,
+  handle_id_new,
+};
+import rt.ffi_isolate_handle.handle_registry.{
+  FfiHandleRegistry,
+  reg_check_pinned_heap_present,
+  reg_finalize_slot,
+  reg_sentinel_slot,
+  reg_set_slot,
+  reg_validate_live_slot,
+};
+import rt.ffi_isolate_handle.handle_stop.{compute_slot_digest};
+import rt.ffi_isolate_handle.handle_types.{
+  ConsumeMode,
+  ConsumeOutcome,
+  FinalizerReturnMapping,
+  finalizer_map_code,
+};
+import rt.heap_raw.{RtHeap};
+import rt.port_types.{resource_consume_contract_is_valid_consumer};
+
+/// Validates [id] is live, has zero active dependents/held children, and authorizes [consumer_name].
+local validate_live_for_consume(reg: FfiHandleRegistry, id: HandleId, consumer_name: Utf8String) -> int
+  | FfiHandleError = match reg_validate_live_slot(reg, id) {
+  #ffiHandleErr(e) -> #ffiHandleErr(e),
+  idx -> {
+    slot = reg.slots[idx] else #outOfBounds -> reg_sentinel_slot();
+    blocking = slot.active_dependents + slot.active_held_children;
+    if blocking > 0 { #ffiHandleErr(#hasActiveDependents((id, blocking))) } else {
+      match slot.policy {
+        #autoRelease(rfn) -> if consumer_name != rfn {
+          #ffiHandleErr(
+            #unauthorizedConsumer(
+              (id, rfn, consumer_name, ["call `", rfn, "` to release this handle"].concat("")),
+            ),
+          )
+        } else { idx },
+        #mustConsume(contract) -> if !resource_consume_contract_is_valid_consumer(contract, consumer_name) {
+          #ffiHandleErr(#unauthorizedConsumer((id, contract.type_name, consumer_name, contract.else_msg)))
+        } else { idx },
+      }
+    }
+  },
+};
+
+/// Consumes a live handle through [consumer_name] by invoking [finalizer] and mapping its return code.
+reg_consume_with_finalizer(
+  reg: FfiHandleRegistry,
+  id: HandleId,
+  consumer_name: Utf8String,
+  mode: ConsumeMode,
+  mapping: FinalizerReturnMapping,
+  heap_opt: RtHeap | #none,
+  finalizer: HandleKind -> int,
+) -> (FfiHandleRegistry, RtHeap | #none, ConsumeOutcome) | FfiHandleError = match validate_live_for_consume(
+  reg,
+  id,
+  consumer_name,
+) {
+  #ffiHandleErr(e) -> #ffiHandleErr(e),
+  idx -> match reg_check_pinned_heap_present(reg, idx, id, heap_opt) {
+    #ffiHandleErr(e) -> #ffiHandleErr(e),
+    _ -> {
+      slot0 = reg.slots[idx] else #outOfBounds -> reg_sentinel_slot();
+      raw_code = finalizer(slot0.kind);
+      atom = finalizer_map_code(mapping, raw_code);
+      keep_live = match mode {
+        #unconditional -> false,
+        #unlessCode(keep_code) -> raw_code == keep_code && !failure_atom_eq(atom, #ok),
+      };
+      if keep_live {
+        s1 = reg_set_slot(reg.slots, idx, slot0 with { last_failure = atom });
+        (reg with { slots = s1 }, heap_opt, #failedAtom((atom, raw_code, true)))
+      } else if failure_atom_eq(atom, #ok) {
+        match reg_finalize_slot(reg, idx, id, #consumedOk, heap_opt) {
+          #ffiHandleErr(e) -> #ffiHandleErr(e),
+          (r1, h1) -> (r1, h1, #consumedOk(raw_code)),
+        }
+      } else {
+        s1 = reg_set_slot(reg.slots, idx, slot0 with { last_failure = atom });
+        match reg_finalize_slot(reg with { slots = s1 }, idx, id, #consumedWithFailure, heap_opt) {
+          #ffiHandleErr(e) -> #ffiHandleErr(e),
+          (r1, h1) -> (r1, h1, #failedAtom((atom, raw_code, false))),
+        }
+      }
+    },
+  },
+};
+
+/// Hands a `HeldBuffer` handle back to Zed ownership (`with handedBack()`).
+reg_hand_back_held(
+  reg: FfiHandleRegistry,
+  buffer_id: HandleId,
+  expected_holder: HandleId,
+  heap_opt: RtHeap | #none,
+) -> (FfiHandleRegistry, RtHeap | #none) | FfiHandleError = match reg_validate_live_slot(reg, buffer_id) {
+  #ffiHandleErr(e) -> #ffiHandleErr(e),
+  idx -> {
+    slot = reg.slots[idx] else #outOfBounds -> reg_sentinel_slot();
+    matches_holder = match slot.kind {
+      #heldBuffer((_, _, _, holder)) -> handle_id_eq(holder, expected_holder),
+      _ -> false,
+    };
+    if !matches_holder { #ffiHandleErr(#notHeldByHolder((buffer_id, expected_holder))) } else {
+      blocking = slot.active_dependents + slot.active_held_children;
+      if blocking > 0 { #ffiHandleErr(#hasActiveDependents((buffer_id, blocking))) } else {
+        reg_finalize_slot(reg, idx, buffer_id, #handedBack, heap_opt)
+      }
+    }
+  },
+};
+
+/// Validates all held children of [holder_idx] before unlinking any of them.
+local precheck_held_children(
+  reg: FfiHandleRegistry,
+  holder_idx: int,
+  heap_opt: RtHeap | #none,
+) -> FfiHandleError | #none {
+  hslot = reg.slots[holder_idx] else #outOfBounds -> reg_sentinel_slot();
+  st = loop {
+    initial cur = hslot.first_held_child;
+    initial .more = match hslot.first_held_child { #none -> false, _ -> true };
+    initial .err: FfiHandleError | #none = #none;
+    while more;
+    match cur {
+      #none -> {
+        more' = false;
+      },
+      c -> {
+        cslot = reg.slots[c] else #outOfBounds -> reg_sentinel_slot();
+        cid = handle_id_new(c, cslot.generation);
+        blocking = cslot.active_dependents + cslot.active_held_children;
+        if blocking > 0 {
+          err' = #ffiHandleErr(#hasActiveDependents((cid, blocking)));
+          more' = false;
+        } else {
+          match reg_check_pinned_heap_present(reg, c, cid, heap_opt) {
+            #ffiHandleErr(e) -> {
+              err' = #ffiHandleErr(e);
+              more' = false;
+            },
+            _ -> {
+              cur' = cslot.next_held_sibling;
+              more' = match cslot.next_held_sibling { #none -> false, _ -> true };
+            },
+          };
+        }
+      },
+    };
+  };
+  st.err
+}
+
+/// Cancels and releases all `HeldBuffer` handles currently pinned by [holder] in `O(k)` time.
+reg_drop_held_for_holder(reg: FfiHandleRegistry, holder: HandleId, heap_opt: RtHeap | #none) -> (
+  FfiHandleRegistry,
+  RtHeap | #none,
+  int,
+)
+  | FfiHandleError = match reg_validate_live_slot(reg, holder) {
+  #ffiHandleErr(e) -> #ffiHandleErr(e),
+  holder_idx -> match precheck_held_children(reg, holder_idx, heap_opt) {
+    #ffiHandleErr(e) -> #ffiHandleErr(e),
+    #none -> {
+      init_head = (reg.slots[holder_idx] else #outOfBounds -> reg_sentinel_slot()).first_held_child;
+      st = loop {
+        initial .cur_reg = reg;
+        initial .cur_heap = heap_opt;
+        initial .dropped = 0;
+        initial .head_opt = init_head;
+        initial .more = match init_head { #none -> false, _ -> true };
+        initial .fail: FfiHandleError | #none = #none;
+        while more;
+        match head_opt {
+          #none -> {
+            more' = false;
+          },
+          c -> {
+            cslot = cur_reg.slots[c] else #outOfBounds -> reg_sentinel_slot();
+            cid = handle_id_new(c, cslot.generation);
+            match reg_finalize_slot(cur_reg, c, cid, #handedBack, cur_heap) {
+              #ffiHandleErr(e) -> {
+                fail' = #ffiHandleErr(e);
+                more' = false;
+              },
+              (r1, h1) -> {
+                next_head = (r1.slots[holder_idx] else #outOfBounds -> reg_sentinel_slot()).first_held_child;
+                cur_reg' = r1;
+                cur_heap' = h1;
+                dropped' = dropped + 1;
+                head_opt' = next_head;
+                more' = match next_head { #none -> false, _ -> true };
+              },
+            };
+          },
+        };
+      };
+      match st.fail { #ffiHandleErr(e) -> #ffiHandleErr(e), #none -> (st.cur_reg, st.cur_heap, st.dropped) }
+    },
+  },
+};
+
+/// Marks a live handle as `#lost` after an isolated child crash without invoking a dead C finalizer.
+reg_mark_lost(reg: FfiHandleRegistry, id: HandleId, heap_opt: RtHeap | #none) -> (
+  FfiHandleRegistry,
+  RtHeap | #none,
+  FailureAtom,
+)
+  | FfiHandleError = match reg_validate_live_slot(reg, id) {
+  #ffiHandleErr(e) -> #ffiHandleErr(e),
+  idx -> {
+    slot = reg.slots[idx] else #outOfBounds -> reg_sentinel_slot();
+    blocking = slot.active_dependents + slot.active_held_children;
+    if blocking > 0 { #ffiHandleErr(#hasActiveDependents((id, blocking))) } else {
+      match reg_check_pinned_heap_present(reg, idx, id, heap_opt) {
+        #ffiHandleErr(e) -> #ffiHandleErr(e),
+        _ -> {
+          s1 = reg_set_slot(reg.slots, idx, slot with { last_failure = #lost });
+          match reg_finalize_slot(reg with { slots = s1 }, idx, id, #lost, heap_opt) {
+            #ffiHandleErr(e) -> #ffiHandleErr(e),
+            (r1, h1) -> (r1, h1, #lost),
+          }
+        },
+      }
+    }
+  },
+};
+
+/// Audits that every registered handle was consumed cleanly before scope exit.
+reg_audit_scope_exit(reg: FfiHandleRegistry) -> bool | FfiHandleError = if reg.live_count == 0 { true } else {
+  leaks = loop idx {
+    initial .acc: [HandleLeakDiag] = [];
+    while idx < reg.slots.len;
+    slot = reg.slots[idx] else #outOfBounds -> reg_sentinel_slot();
+    acc' = if slot.state != #live { acc } else {
+      id = handle_id_new(idx, slot.generation);
+      (label, is_mc, consumers, else_msg) = match slot.policy {
+        #autoRelease(rfn) -> (rfn, false, [], ["unreleased auto-release handle `", rfn, "`"].concat("")),
+        #mustConsume(c) -> (c.type_name, true, c.consumers, c.else_msg),
+      };
+      acc.push(
+        HandleLeakDiag(
+          id:,
+          label:,
+          is_must_consume: is_mc,
+          consumers:,
+          else_msg:,
+          digest: compute_slot_digest(id, slot),
+        ),
+      )
+    };
+  }.acc;
+  #ffiHandleErr(#leakedHandles(leaks))
+};

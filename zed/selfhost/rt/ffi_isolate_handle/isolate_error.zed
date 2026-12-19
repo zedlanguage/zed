@@ -1,0 +1,46 @@
+//! Mirrors: crates/zed-rt/src/ffi_isolate/error.rs
+//!
+//! Fail-closed fault and error types surfaced at the process-isolated FFI boundary.
+
+import rt.ffi_isolate_handle.handle_error.{FailureAtom, FfiHandleErr};
+
+/// Fail-closed fault and error values surfaced at the process-isolated FFI boundary.
+///
+/// ## Variants
+/// - [#signal]: Isolated child killed by OS signal `(sig, atom)`.
+/// - [#exit]: Isolated child exited with non-zero status `(code, atom)`.
+/// - [#lost]: Isolated worker boundary lost `(reason, atom)`.
+/// - [#timeout]: Call exceeded `CLOCK_MONOTONIC` deadline `(timeout_ms, atom)`.
+/// - [#resourceLimit]: Resource limit violation `(kind, detail, atom)`.
+/// - [#sandboxViolation]: OS sandbox enforcement failure `(mechanism, detail, atom)`.
+/// - [#protocolError]: Framed binary IPC wire format or sequence mismatch.
+/// - [#invalidConfig]: Invalid configuration parameter `(field, reason)` rejected fail-closed.
+/// - [#arena]: Underlying `ffi_arena` DAG serialization or validation error detail.
+/// - [#handle]: Underlying `ffi_handle` registry error during handle-loss cleanup.
+/// - [#io]: OS I/O error `(op, detail)` outside normal child crash containment.
+type IsolateErr = #signal((int, FailureAtom))
+  | #exit((int, FailureAtom))
+  | #lost((Utf8String, FailureAtom))
+  | #timeout((int, FailureAtom))
+  | #resourceLimit((Utf8String, Utf8String, FailureAtom))
+  | #sandboxViolation((Utf8String, Utf8String, FailureAtom))
+  | #protocolError(Utf8String)
+  | #invalidConfig((Utf8String, Utf8String))
+  | #arena(Utf8String)
+  | #handle(FfiHandleErr)
+  | #io((Utf8String, Utf8String));
+
+/// Failure wrapper carrying [IsolateErr].
+type IsolateFailure = #isolateErr(IsolateErr);
+
+/// Returns the canonical surface Zed [FailureAtom] for boundary failure [err].
+isolate_failure_atom(err: IsolateErr) -> FailureAtom = match err {
+  #signal((_, atom)) -> atom,
+  #exit((_, atom)) -> atom,
+  #lost((_, atom)) -> atom,
+  #timeout((_, atom)) -> atom,
+  #resourceLimit((_, _, atom)) -> atom,
+  #sandboxViolation((_, _, atom)) -> atom,
+  #io(_) -> #ioError,
+  (#protocolError(_) | #invalidConfig(_) | #arena(_) | #handle(_)) -> #lost,
+};

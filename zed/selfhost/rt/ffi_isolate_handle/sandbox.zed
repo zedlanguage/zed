@@ -1,0 +1,289 @@
+//! Mirrors: crates/zed-rt/src/ffi_isolate/sandbox.rs
+//!
+//! Deterministic Linux **Landlock ABI 1-6** policy compiler and combined [CompiledSandboxPolicy] builder with
+//! framed BLAKE3 digests.
+
+import hash.blake3.{blake3_new};
+import rt.ffi_isolate_handle.isolate_config.{
+  IsolateConfig,
+  SandboxEnforcement,
+  isolate_config_validate,
+  sandbox_enforcement_tag,
+};
+import rt.ffi_isolate_handle.isolate_error.{IsolateFailure};
+import rt.ffi_isolate_handle.seccomp.{CompiledSeccompFilter, SeccompArch, compile_seccomp_filter};
+import rt.ffi_isolate_handle.wire_util.{
+  cmp_str_bytes,
+  sort_dedup_ints,
+  sort_dedup_strs,
+  u16_to_le_bytes,
+  u32_to_le_bytes,
+  u64_to_le_bytes,
+};
+import rt.rope_utf8.{utf8_string_to_bytes};
+
+local K = {
+  #landlock_max_abi -> 6,
+  #fs_execute -> 1,
+  #fs_write_file -> 2,
+  #fs_read_file -> 4,
+  #fs_read_dir -> 8,
+  #fs_remove_dir -> 16,
+  #fs_remove_file -> 32,
+  #fs_make_dir -> 128,
+  #fs_make_reg -> 256,
+  #fs_refer -> 8192,
+  #fs_truncate -> 16384,
+  #fs_ioctl_dev -> 32768,
+  #net_bind_tcp -> 1,
+  #net_connect_tcp -> 2,
+  #scope_abstract_unix -> 1,
+  #scope_signal -> 2,
+  #abi1_mask -> 8191,
+  #abi2_mask -> 16383,
+  #abi3_mask -> 32767,
+  #abi5_mask -> 65535,
+  #file_only_mask -> 49159,
+  #read_bits -> 12,
+  #write_bits -> 25022,
+  #net_all -> 3,
+  #scope_all -> 3,
+};
+
+/// Framed BLAKE3 domain tag for [CompiledLandlockPlan].
+landlock_hash_domain() -> Utf8String = "zed.rt.ffi_isolate.landlock.v1";
+
+/// Framed BLAKE3 domain tag for [CompiledSandboxPolicy].
+policy_hash_domain() -> Utf8String = "zed.rt.ffi_isolate.policy.v1";
+
+/// Maximum Linux Landlock ABI revision supported (`6`).
+landlock_max_abi() -> int = K[#landlock_max_abi];
+
+/// Subset of Landlock filesystem bits valid on regular (non-directory) file descriptors.
+landlock_file_only_mask() -> int = K[#file_only_mask];
+
+/// One canonical path rule in [CompiledLandlockPlan].
+struct LandlockPathRule { path: Utf8String, access_fs: int }
+
+/// One canonical TCP port rule in [CompiledLandlockPlan] (ABI `>= 4`).
+struct LandlockNetRule { port: int, access_net: int }
+
+/// Compiled Linux Landlock ABI 1-6 ruleset descriptor.
+struct CompiledLandlockPlan {
+  abi: int,
+  handled_access_fs: int,
+  handled_access_net: int,
+  scoped: int,
+  path_rules: [LandlockPathRule],
+  net_port_rules: [LandlockNetRule],
+  digest: [int],
+}
+
+/// Complete compiled sandbox policy shipped to the isolated child before untrusted execution.
+struct CompiledSandboxPolicy {
+  dumpable_zero: bool,
+  rlimit_as: int,
+  rlimit_cpu: int,
+  enforcement: SandboxEnforcement,
+  landlock: CompiledLandlockPlan,
+  seccomp: CompiledSeccompFilter,
+  policy_digest: [int],
+}
+
+/// Returns the Landlock filesystem access bitmask supported by [abi].
+landlock_fs_mask_for_abi(abi: int) -> int = if abi <= 0 { 0 } else if abi == 1 { K[#abi1_mask] } else if abi
+  == 2 { K[#abi2_mask] } else if abi == 3 || abi == 4 { K[#abi3_mask] } else { K[#abi5_mask] };
+
+/// Returns the exact `landlock_ruleset_attr` struct byte length for [abi].
+landlock_ruleset_attr_size(abi: int) -> int = if abi >= 6 { 24 } else if abi >= 4 { 16 } else { 8 };
+
+/// Computes the deterministic framed BLAKE3 digest for a [CompiledLandlockPlan].
+hash_landlock_plan(
+  abi: int,
+  handled_fs: int,
+  handled_net: int,
+  scoped: int,
+  paths: [LandlockPathRule],
+  nets: [LandlockNetRule],
+) -> [int] {
+  h0 = blake3_new()
+    .update(utf8_string_to_bytes(landlock_hash_domain()))
+    .update([0])
+    .update(u32_to_le_bytes(abi))
+    .update(u64_to_le_bytes(handled_fs))
+    .update(u64_to_le_bytes(handled_net))
+    .update(u64_to_le_bytes(scoped))
+    .update(u64_to_le_bytes(paths.len));
+  h1 = loop i {
+    initial .acc = h0;
+    while i < paths.len;
+    r = paths[i] else #outOfBounds -> LandlockPathRule(path: "", access_fs: 0);
+    pbs = utf8_string_to_bytes(r.path);
+    acc' = acc.update(u64_to_le_bytes(pbs.len)).update(pbs).update(u64_to_le_bytes(r.access_fs));
+  }.acc;
+  h2 = loop i {
+    initial .acc = h1.update(u64_to_le_bytes(nets.len));
+    while i < nets.len;
+    n = nets[i] else #outOfBounds -> LandlockNetRule(port: 0, access_net: 0);
+    acc' = acc.update(u16_to_le_bytes(n.port)).update(u64_to_le_bytes(n.access_net));
+  }.acc;
+  h2.finalize
+}
+
+/// Computes the combined framed BLAKE3 digest for a [CompiledSandboxPolicy].
+hash_sandbox_policy(
+  dumpable_zero: bool,
+  enforcement: SandboxEnforcement,
+  rlimit_as: int,
+  rlimit_cpu: int,
+  landlock_digest: [int],
+  seccomp_digest: [int],
+) -> [int] = blake3_new()
+  .update(utf8_string_to_bytes(policy_hash_domain()))
+  .update([0, if dumpable_zero then 1 else 0, sandbox_enforcement_tag(enforcement)])
+  .update(u64_to_le_bytes(rlimit_as))
+  .update(u64_to_le_bytes(rlimit_cpu))
+  .update(landlock_digest)
+  .update(seccomp_digest).finalize;
+
+/// Merges sorted deduplicated [reads] and [writes] paths in `O(r + w)` with merged access masks.
+local merge_landlock_paths(
+  reads: [Utf8String],
+  writes: [Utf8String],
+  read_mask: int,
+  write_mask: int,
+) -> [LandlockPathRule] = loop {
+  initial ri = 0;
+  initial wi = 0;
+  initial .out: [LandlockPathRule] = [];
+  while ri < reads.len || wi < writes.len;
+  if ri >= reads.len {
+    wp = writes[wi] else #outOfBounds -> "";
+    out' = out.push(LandlockPathRule(path: wp, access_fs: write_mask));
+    wi' = wi + 1;
+  } else if wi >= writes.len {
+    rp = reads[ri] else #outOfBounds -> "";
+    out' = out.push(LandlockPathRule(path: rp, access_fs: read_mask));
+    ri' = ri + 1;
+  } else {
+    rp = reads[ri] else #outOfBounds -> "";
+    wp = writes[wi] else #outOfBounds -> "";
+    ord = cmp_str_bytes(rp, wp);
+    if ord == #lt {
+      out' = out.push(LandlockPathRule(path: rp, access_fs: read_mask));
+      ri' = ri + 1;
+    } else if ord == #gt {
+      out' = out.push(LandlockPathRule(path: wp, access_fs: write_mask));
+      wi' = wi + 1;
+    } else {
+      out' = out.push(LandlockPathRule(path: rp, access_fs: bitOr(read_mask, write_mask)));
+      ri' = ri + 1;
+      wi' = wi + 1;
+    };
+  };
+}.out;
+
+/// Compiles `cfg.restrict` into a deterministic [CompiledLandlockPlan] clamped to `detected_abi`.
+compile_landlock_plan(cfg: IsolateConfig, detected_abi: int) -> CompiledLandlockPlan
+  | IsolateFailure = match isolate_config_validate(cfg) {
+  #isolateErr(e) -> #isolateErr(e),
+  _ -> {
+    abi = if detected_abi < 0 { 0 } else if detected_abi > K[#landlock_max_abi] {
+      K[#landlock_max_abi]
+    } else { detected_abi };
+    fs_mask = landlock_fs_mask_for_abi(abi);
+    handled_net = if abi >= 4 && (!cfg.restrict.allow_network || cfg.restrict.allowed_tcp_ports.len > 0) {
+      K[#net_all]
+    } else { 0 };
+    scoped = if abi >= 6 then K[#scope_all] else 0;
+    reads = sort_dedup_strs(cfg.restrict.read_paths);
+    writes = sort_dedup_strs(cfg.restrict.write_paths);
+    path_rules = merge_landlock_paths(
+      reads,
+      writes,
+      bitAnd(K[#read_bits], fs_mask),
+      bitAnd(K[#write_bits], fs_mask),
+    );
+    net_port_rules = if abi >= 4 && cfg.restrict.allow_network {
+      ports = sort_dedup_ints(cfg.restrict.allowed_tcp_ports);
+      loop i {
+        initial .acc: [LandlockNetRule] = [];
+        while i < ports.len;
+        p = ports[i] else #outOfBounds -> 0;
+        acc' = acc.push(LandlockNetRule(port: p, access_net: K[#net_all]));
+      }.acc
+    } else { [] };
+    digest = hash_landlock_plan(abi, fs_mask, handled_net, scoped, path_rules, net_port_rules);
+    CompiledLandlockPlan(
+      abi:,
+      handled_access_fs: fs_mask,
+      handled_access_net: handled_net,
+      scoped:,
+      path_rules:,
+      net_port_rules:,
+      digest:,
+    )
+  },
+};
+
+/// Compiles the full [CompiledSandboxPolicy] for [cfg], [detected_landlock_abi], and [arch].
+compile_sandbox_policy(
+  cfg: IsolateConfig,
+  detected_landlock_abi: int,
+  arch: SeccompArch,
+) -> CompiledSandboxPolicy | IsolateFailure = match isolate_config_validate(cfg) {
+  #isolateErr(e) -> #isolateErr(e),
+  _ -> {
+    has_fs = cfg.restrict.read_paths.len > 0 || cfg.restrict.write_paths.len > 0;
+    strict_err: IsolateFailure | #none = if cfg.restrict.enforcement != #strict {
+      #none
+    } else if detected_landlock_abi == 0 {
+      #isolateErr(
+        #sandboxViolation(
+          ("landlock", "Landlock LSM unavailable in kernel (abi 0) under Strict enforcement", #lost),
+        ),
+      )
+    } else if has_fs && detected_landlock_abi < 3 {
+      #isolateErr(
+        #sandboxViolation(
+          (
+            "landlock",
+            "Landlock ABI < 3 cannot enforce LANDLOCK_ACCESS_FS_TRUNCATE under Strict enforcement",
+            #lost,
+          ),
+        ),
+      )
+    } else if cfg.restrict.allowed_tcp_ports.len > 0 && detected_landlock_abi < 4 {
+      #isolateErr(
+        #sandboxViolation(
+          ("landlock", "Landlock ABI < 4 cannot enforce allowed_tcp_ports under Strict enforcement", #lost),
+        ),
+      )
+    } else { #none };
+    match strict_err {
+      #isolateErr(e) -> #isolateErr(e),
+      #none -> match compile_landlock_plan(cfg, detected_landlock_abi) {
+        #isolateErr(e) -> #isolateErr(e),
+        landlock -> match compile_seccomp_filter(cfg, arch) {
+          #isolateErr(e) -> #isolateErr(e),
+          seccomp -> CompiledSandboxPolicy(
+            dumpable_zero: true,
+            rlimit_as: cfg.limits.memory_bytes,
+            rlimit_cpu: cfg.limits.cpu_secs,
+            enforcement: cfg.restrict.enforcement,
+            landlock:,
+            seccomp:,
+            policy_digest: hash_sandbox_policy(
+              true,
+              cfg.restrict.enforcement,
+              cfg.limits.memory_bytes,
+              cfg.limits.cpu_secs,
+              landlock.digest,
+              seccomp.digest,
+            ),
+          ),
+        },
+      },
+    }
+  },
+};

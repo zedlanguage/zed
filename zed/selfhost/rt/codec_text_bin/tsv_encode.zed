@@ -1,0 +1,269 @@
+//! Mirrors: crates/zed-rt/src/codec_text/tsv/encode.rs
+
+import rt.codec_text_bin.csv.{CsvHeaderSchema, CsvRow};
+import rt.codec_text_bin.csv_encode.{encode_csv_row};
+import rt.codec_text_bin.lines.{TextSlice, decode_lines_slice};
+import rt.codec_text_bin.swar.{swar_find_byte3_from, swar_find_byte4_from, swar_find_byte_from};
+import rt.codec_text_bin.text_core.{
+  TextCodecError,
+  TextPosition,
+  ct_bytes_slice_to_utf8,
+  ct_bytes_to_utf8,
+  ct_decode_utf8_scalar_at,
+  ct_extend_slice,
+  ct_sat_add,
+  ct_utf8_to_bytes,
+  newline_as_str,
+  text_err_bad_encoding,
+  text_err_invalid_config,
+  text_err_malformed_csv,
+  text_pos_start,
+};
+import rt.codec_text_bin.tsv.{
+  TsvConfig,
+  decode_tsv,
+  tsv_config_validate,
+  tsv_quoted_csv_cfg,
+  tsv_remap_csv_err,
+};
+
+/// ASCII constants for `tsv_encode.zed`.
+local TE_TAB = 9;
+
+local TE_LF = 10;
+
+local TE_CR = 13;
+
+local TE_BS = 92;
+
+local TE_LOWER_N = 110;
+
+local TE_LOWER_R = 114;
+
+local TE_LOWER_T = 116;
+
+/// Counts UTF-8 scalars in `bytes[0..end_idx]`.
+local te_count_scalars(bytes: [int], end_idx: int) -> int = loop {
+  initial pos = 0;
+  initial .cnt = 0;
+  while pos < end_idx;
+  d = ct_decode_utf8_scalar_at(bytes, pos);
+  if d.width == 0 {
+    pos' = end_idx;
+  } else {
+    cnt' = cnt + 1;
+    pos' = pos + d.width;
+  };
+}.cnt;
+
+/// Validates IANA-strict TSV fields, rejecting embedded `\t`, `\n`, or `\r`.
+local te_validate_strict_fields(fields: [Utf8String]) -> #ok | TextCodecError {
+  res = loop i {
+    initial off = 0;
+    initial .err: TextCodecError | #none = #none;
+    while i < fields.len && err is #none;
+    fb = ct_utf8_to_bytes(fields[i] else #outOfBounds -> "");
+    hit = swar_find_byte3_from(fb, 0, TE_TAB, TE_LF, TE_CR);
+    if hit >= 0 {
+      col = te_count_scalars(fb, hit) + 1;
+      pos = TextPosition(byte_offset: ct_sat_add(off, hit), line: i + 1, col:);
+      err' = text_err_bad_encoding(pos, "tsv", "TSV strict mode forbids tab, CR, or LF (#tsvForbiddenChar)");
+    } else {
+      off' = ct_sat_add(off, fb.len + 1);
+    };
+  };
+  match res.err { (e is TextCodecError) -> e, #none -> #ok }
+}
+
+/// Escapes one field in `#ianaEscaped` TSV mode (`\t`, `\n`, `\r`, `\\`).
+local te_push_escaped_field(out: [int], fb: [int]) -> [int] = loop {
+  initial pos = 0;
+  initial .acc = out;
+  while pos < fb.len;
+  hit = swar_find_byte4_from(fb, pos, TE_TAB, TE_LF, TE_CR, TE_BS);
+  if hit < 0 {
+    acc' = ct_extend_slice(acc, fb, pos, fb.len);
+    pos' = fb.len;
+  } else {
+    a0 = if hit > pos then ct_extend_slice(acc, fb, pos, hit) else acc;
+    b = fb[hit] else #outOfBounds -> TE_BS;
+    esc2 = if b == TE_TAB { TE_LOWER_T } else if b == TE_LF { TE_LOWER_N } else if b == TE_CR {
+      TE_LOWER_R
+    } else { TE_BS };
+    acc' = a0.push(TE_BS).push(esc2);
+    pos' = hit + 1;
+  };
+}.acc;
+
+/// Encodes one TSV record (`fields.len >= 1`) under [cfg].
+encode_tsv_row(fields: [Utf8String], cfg: TsvConfig) -> Utf8String
+  | TextCodecError = match tsv_config_validate(cfg) {
+  (e is TextCodecError) -> e,
+  #ok -> if fields.len == 0 {
+    text_err_invalid_config("tsv", "TSV record must contain at least one field")
+  } else if cfg.mode is #quotedRfc4180 {
+    match encode_csv_row(fields, tsv_quoted_csv_cfg(cfg)) {
+      (e is TextCodecError) -> tsv_remap_csv_err(e),
+      (s is Utf8String) -> s,
+    }
+  } else {
+    v = if cfg.mode is #ianaStrict then te_validate_strict_fields(fields) else #ok;
+    match v {
+      (e is TextCodecError) -> e,
+      #ok -> {
+        body = loop i {
+          initial .out: [int] = [];
+          while i < fields.len;
+          o0 = if i > 0 then out.push(TE_TAB) else out;
+          fb = ct_utf8_to_bytes(fields[i] else #outOfBounds -> "");
+          out' = if cfg.mode is #ianaEscaped { te_push_escaped_field(o0, fb) } else {
+            ct_extend_slice(o0, fb, 0, fb.len)
+          };
+        }.out;
+        ct_bytes_to_utf8(body) ++ newline_as_str(cfg.newline)
+      },
+    }
+  },
+};
+
+/// Encodes a list of TSV records under [cfg].
+encode_tsv(rows: [[Utf8String]], cfg: TsvConfig) -> Utf8String | TextCodecError = match tsv_config_validate(
+  cfg,
+) {
+  (e is TextCodecError) -> e,
+  #ok -> {
+    res = loop i {
+      initial .parts: [Utf8String] = [];
+      initial .err: TextCodecError | #none = #none;
+      while i < rows.len && err is #none;
+      match encode_tsv_row(rows[i] else #outOfBounds -> [], cfg) {
+        (e is TextCodecError) -> {
+          err' = e;
+        },
+        (s is Utf8String) -> {
+          parts' = parts.push(s);
+        },
+      };
+    };
+    match res.err { (e is TextCodecError) -> e, #none -> res.parts.concat("") }
+  },
+};
+
+/// Encodes a header row followed by data rows, checking every row matches header arity.
+encode_tsv_with_header(schema: CsvHeaderSchema, rows: [[Utf8String]], cfg: TsvConfig) -> Utf8String
+  | TextCodecError = match tsv_config_validate(cfg) {
+  (e is TextCodecError) -> e,
+  #ok -> match encode_tsv_row(schema.expected_names, cfg) {
+    (e is TextCodecError) -> e,
+    (hdr is Utf8String) -> {
+      res = loop i {
+        initial .parts: [Utf8String] = [hdr];
+        initial .err: TextCodecError | #none = #none;
+        while i < rows.len && err is #none;
+        r = rows[i] else #outOfBounds -> [];
+        if r.len != schema.expected_names.len {
+          err' = text_err_invalid_config("tsv", "TSV data row arity does not match header schema");
+        } else {
+          match encode_tsv_row(r, cfg) {
+            (e is TextCodecError) -> {
+              err' = e;
+            },
+            (s is Utf8String) -> {
+              parts' = parts.push(s);
+            },
+          };
+        };
+      };
+      match res.err { (e is TextCodecError) -> e, #none -> res.parts.concat("") }
+    },
+  },
+};
+
+/// Decodes TSV with a required header row validated against [schema], returning data rows.
+decode_tsv_with_headers(
+  input: Utf8String,
+  schema: CsvHeaderSchema,
+  cfg: TsvConfig,
+  base_offset: int,
+  budget_limit: int,
+) -> [CsvRow] | TextCodecError {
+  if schema.expected_names.len == 0 {
+    text_err_invalid_config("tsv", "TSV header schema must contain at least one column")
+  } else {
+    match decode_tsv(input, cfg, base_offset, budget_limit) {
+      (e is TextCodecError) -> e,
+      all -> if all.len == 0 {
+        text_err_malformed_csv(text_pos_start(base_offset), "tsv", "TSV input with header schema is empty")
+      } else {
+        header: CsvRow = all[0] else #outOfBounds -> CsvRow(base_offset: 0, line: 1, fields: []);
+        hdr_pos = TextPosition(byte_offset: header.base_offset, line: header.line, col: 1);
+        names_ok = header.fields.len == schema.expected_names.len
+          && loop i {
+            initial .ok = true;
+            while i < schema.expected_names.len && ok;
+            if (header.fields[i] else #outOfBounds -> "")
+              != (schema.expected_names[i] else #outOfBounds -> "") {
+              ok' = false;
+            };
+          }.ok;
+        if !names_ok {
+          text_err_malformed_csv(hdr_pos, "tsv", "TSV header names do not match expected schema")
+        } else {
+          res = loop i {
+            initial .out: [CsvRow] = [];
+            initial .err: TextCodecError | #none = #none;
+            while i + 1 < all.len && err is #none;
+            row: CsvRow = all[i + 1] else #outOfBounds -> CsvRow(base_offset: 0, line: 1, fields: []);
+            if row.fields.len != schema.expected_names.len {
+              rp = TextPosition(byte_offset: row.base_offset, line: row.line, col: 1);
+              err' = text_err_malformed_csv(rp, "tsv", "TSV data row arity does not match header schema");
+            } else {
+              out' = out.push(row);
+            };
+          };
+          match res.err { (e is TextCodecError) -> e, #none -> res.out }
+        }
+      },
+    }
+  }
+}
+
+/// Decodes lines of a strict TSV slice (stripping leading UTF-8 BOM if present).
+decode_tsv_strict_slice(input: Utf8String, base_offset: int) -> [TextSlice] {
+  bytes = ct_utf8_to_bytes(input);
+  has_bom = bytes.len >= 3
+    && (bytes[0] else #outOfBounds -> 0) == 239
+    && (bytes[1] else #outOfBounds -> 0) == 187
+    && (bytes[2] else #outOfBounds -> 0) == 191;
+  if has_bom {
+    decode_lines_slice(ct_bytes_slice_to_utf8(bytes, 3, bytes.len), ct_sat_add(base_offset, 3))
+  } else { decode_lines_slice(input, base_offset) }
+}
+
+/// Splits a strict TSV row slice into tab-delimited fields.
+tsv_strict_fields(row: TextSlice) -> [Utf8String] {
+  bytes = ct_utf8_to_bytes(row.text);
+  loop {
+    initial pos = 0;
+    initial .out: [Utf8String] = [];
+    initial .done = false;
+    while !done;
+    hit = swar_find_byte_from(bytes, pos, TE_TAB);
+    if hit < 0 {
+      out' = out.push(ct_bytes_slice_to_utf8(bytes, pos, bytes.len));
+      done' = true;
+    } else {
+      out' = out.push(ct_bytes_slice_to_utf8(bytes, pos, hit));
+      pos' = hit + 1;
+    };
+  }.out
+}
+
+/// Returns the largest valid UTF-8 boundary `<= max_bytes` in [bytes].
+utf8_chunk_split(bytes: [int], max_bytes: int) -> int = if bytes.len <= max_bytes { bytes.len } else {
+  loop {
+    initial .idx = max_bytes;
+    while idx > 0 && bitAnd(bytes[idx] else #outOfBounds -> 0, 192) == 128;
+    idx' = idx - 1;
+  }.idx
+};

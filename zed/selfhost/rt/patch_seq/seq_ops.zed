@@ -1,0 +1,126 @@
+//! Mirrors: crates/zed-rt/src/seq_ops.rs
+//!
+//! Structural persistence operations (`push_back`, `push_front`, `concat`,
+//! `seq_where`) for `SeqHandle` with exact `OrderTag` propagation.
+
+import rt.patch_seq.seq_iter.{seq_iter_new, seq_iter_next};
+import rt.patch_seq.seq_order.{
+  OrderTag,
+  SeqError,
+  order_after_concat_boundary,
+  order_after_filter,
+  order_is_element_ordered,
+  seq_cmp_int,
+};
+import rt.patch_seq.seq_tree.{SeqArena, SeqHandle, seq_join2_owned, seq_join_owned, seq_none};
+import rt.patch_seq.seq_core.{seq_first, seq_from_array_with_order, seq_is_empty, seq_last};
+
+/// Appends [val] at the back of [seq] in `O(log n)` time. Non-empty sequences reset to `#unordered`.
+seq_push_back(arena: SeqArena, seq: SeqHandle, val: int) -> (SeqArena, SeqHandle) | SeqError {
+  next_order = if seq_is_empty(arena, seq) then seq.order else #unordered;
+  match seq_join_owned(arena, seq.root, val, seq_none()) {
+    #seqErr(e) -> #seqErr(e),
+    (a1, out) -> (a1, SeqHandle(root: out, order: next_order)),
+  }
+}
+
+/// Appends [val] at the back in `O(log n)`, preserving element order tags when `(last, val)` agrees.
+seq_push_back_ordered(arena: SeqArena, seq: SeqHandle, val: int) -> (SeqArena, SeqHandle) | SeqError {
+  next_order = match seq_last(arena, seq) {
+    #none -> seq.order,
+    prev -> if order_is_element_ordered(seq.order) {
+      order_after_concat_boundary(seq.order, seq.order, seq_cmp_int(prev, val))
+    } else {
+      #unordered
+    },
+  };
+  match seq_join_owned(arena, seq.root, val, seq_none()) {
+    #seqErr(e) -> #seqErr(e),
+    (a1, out) -> (a1, SeqHandle(root: out, order: next_order)),
+  }
+}
+
+/// Prepends [val] at the front of [seq] in `O(log n)` time. Non-empty sequences reset to `#unordered`.
+seq_push_front(arena: SeqArena, seq: SeqHandle, val: int) -> (SeqArena, SeqHandle) | SeqError {
+  next_order = if seq_is_empty(arena, seq) then seq.order else #unordered;
+  match seq_join_owned(arena, seq_none(), val, seq.root) {
+    #seqErr(e) -> #seqErr(e),
+    (a1, out) -> (a1, SeqHandle(root: out, order: next_order)),
+  }
+}
+
+/// Prepends [val] at the front in `O(log n)`, preserving element order tags when `(val, first)` agrees.
+seq_push_front_ordered(arena: SeqArena, seq: SeqHandle, val: int) -> (SeqArena, SeqHandle) | SeqError {
+  next_order = match seq_first(arena, seq) {
+    #none -> seq.order,
+    first -> if order_is_element_ordered(seq.order) {
+      order_after_concat_boundary(seq.order, seq.order, seq_cmp_int(val, first))
+    } else {
+      #unordered
+    },
+  };
+  match seq_join_owned(arena, seq_none(), val, seq.root) {
+    #seqErr(e) -> #seqErr(e),
+    (a1, out) -> (a1, SeqHandle(root: out, order: next_order)),
+  }
+}
+
+/// Concatenates two sequences in `O(|log(n/m)| + 1)` time via `WB(3, 2)` join.
+seq_concat(arena: SeqArena, left: SeqHandle, right: SeqHandle) -> (SeqArena, SeqHandle) | SeqError = if seq_is_empty(
+  arena,
+  left,
+) {
+  (arena, right)
+} else if seq_is_empty(arena, right) {
+  (arena, left)
+} else {
+  match seq_join2_owned(arena, left.root, right.root) {
+    #seqErr(e) -> #seqErr(e),
+    (a1, merged) -> (a1, SeqHandle(root: merged, order: #unordered)),
+  }
+};
+
+/// Concatenates two sequences in `O(log n)` while checking `(left.last, right.first)` to preserve element order tags.
+seq_concat_checked(arena: SeqArena, left: SeqHandle, right: SeqHandle) -> (SeqArena, SeqHandle)
+  | SeqError = if seq_is_empty(arena, left) {
+  (arena, right)
+} else if seq_is_empty(arena, right) {
+  (arena, left)
+} else {
+  next_order = if order_is_element_ordered(left.order) && order_is_element_ordered(right.order) {
+    match seq_last(arena, left) {
+      #none -> #unordered,
+      lv -> match seq_first(arena, right) {
+        #none -> #unordered,
+        rv -> order_after_concat_boundary(left.order, right.order, seq_cmp_int(lv, rv)),
+      },
+    }
+  } else {
+    #unordered
+  };
+  match seq_join2_owned(arena, left.root, right.root) {
+    #seqErr(e) -> #seqErr(e),
+    (a1, merged) -> (a1, SeqHandle(root: merged, order: next_order)),
+  }
+};
+
+/// Filters elements in `O(n)` time while preserving relative order and exact [OrderTag].
+seq_where(arena: SeqArena, seq: SeqHandle, pred: (int) -> bool) -> (SeqArena, SeqHandle) | SeqError {
+  kept = loop {
+    initial .it = seq_iter_new(arena, seq);
+    initial .out: [int] = [];
+    initial .done = false;
+    while !done;
+    match seq_iter_next(arena, it) {
+      #none -> {
+        done' = true;
+      },
+      (next_it, v) -> {
+        it' = next_it;
+        out' = if pred(v) then out.push(v) else out;
+        done' = false;
+      },
+    };
+  }.out;
+  seq_from_array_with_order(arena, kept, order_after_filter(seq.order))
+}
