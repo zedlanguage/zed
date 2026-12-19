@@ -1,0 +1,141 @@
+//! Refinement-type interval arithmetic (`int[lo..=hi]`, half-open `int[lo..<hi]`, open-ended `int[0..]`),
+//! `f64[finite]` / `f64[> 0.0]`, container length refinements, `where` predicates, branch flow narrowing, and
+//! statically proved `@ensure` postconditions.
+//!
+//! - Ports: crates/zed-driver/tests/r9_04c_a3_refinements_e2e.rs
+//! - Ports: crates/zed-check/tests/r9_04c_a3_refinements_check.rs
+//! - Ports: crates/zed-check/tests/r6_where_refine.rs
+//! - Ports: crates/zed-domains/tests/interval_widen_landmarks.rs
+
+/// Finite 2D coordinate record.
+struct Point2D { x: f64[finite], y: f64[finite] }
+
+/// Circle with a strictly positive radius.
+struct PositiveCircle { center: Point2D, r: f64[> 0.0] }
+
+/// Short non-empty UTF-8 label (`1..=80` characters).
+type ShortLabel = Utf8String[len 1..=80];
+
+/// Non-empty small integer array (`1..=16` elements).
+type SmallNums = [int][len 1..=16];
+
+/// Even integer via `where` refinement predicate.
+type EvenInt = (x: int where x mod 2 == 0);
+
+/// Positive even integer via compound `where` refinement predicate.
+type PosEven = (n: int where n > 0 && n mod 2 == 0);
+
+/// Percentage clamped to `0..=100`.
+type Percent = (p: int where p >= 0 && p <= 100);
+
+/// Single-line UTF-8 string without embedded newlines.
+type RawLine = (s: Utf8String where !s.contains("\n"));
+
+/// Interval addition preserves exact sum bounds: `[0..=10] + [5..=20] -> [5..=30]`.
+add_bounded(a: int[0..=10], b: int[5..=20]) -> int[5..=30] = a + b test {
+  (0, 5) -> 5,
+  (10, 20) -> 30,
+  (4, 11) -> 15,
+}
+
+/// Interval subtraction flips upper/lower bounds: `[10..=20] - [1..=5] -> [5..=19]`.
+sub_bounded(a: int[10..=20], b: int[1..=5]) -> int[5..=19] = a - b test {
+  (10, 5) -> 5,
+  (20, 1) -> 19,
+  (15, 3) -> 12,
+}
+
+/// Interval multiplication across mixed signs: `[-4..=3] * [-2..=5] -> [-20..=15]`.
+mul_mixed_sign(a: int[-4..=3], b: int[-2..=5]) -> int[-20..=15] = a * b test {
+  (-4, 5) -> -20,
+  (3, 5) -> 15,
+  (-4, -2) -> 8,
+  (0, 5) -> 0,
+}
+
+/// Half-open upper bound `int[0..<10]` is equivalent to `int[0..=9]`.
+half_open_step(i: int[0..<10]) -> int[1..=10] = i + 1 test { 0 -> 1, 9 -> 10 }
+
+/// Branch narrowing refines an arbitrary `int` into `int[0..=100]` (`Percent`).
+clamp_percent(x: int) -> Percent {
+  lo = if x < 0 then 0 else x;
+  if lo > 100 then 100 else lo
+} test { -50 -> 0, 0 -> 0, 42 -> 42, 100 -> 100, 999 -> 100 }
+
+/// Absolute value of a symmetric interval `[-50..=50]` narrows to `[0..=50]`.
+abs_bounded(x: int[-50..=50]) -> int[0..=50] = if x < 0 then -x else x test {
+  -50 -> 50,
+  -1 -> 1,
+  0 -> 0,
+  37 -> 37,
+}
+
+/// Produces a `PosEven` with statically proved `@ensure` contract.
+@ensure(2 * k >= 2 && 2 * k <= 200)
+make_pos_even(k: int[1..=100]) -> PosEven = 2 * k test { 1 -> 2, 50 -> 100, 100 -> 200 }
+
+/// Combines all four documented refinement forms (`f64[> 0.0]`, `[len ...]`, `where`, `int[x <= 5]`).
+score_all_forms(
+  c: PositiveCircle,
+  tag: ShortLabel,
+  xs: SmallNums,
+  step: EvenInt,
+  line: RawLine,
+  limit: int[x <= 5],
+) -> int {
+  base = if c.r > 1.0 then step + limit else 0;
+  base + len(tag) + len(xs) + len(line)
+}
+
+/// Narrowed affine combination in a loop stays inside `int[0..=255]`.
+byte_ramp_sum(steps: int[1..=16]) -> int = loop i {
+  initial acc = 0;
+  while i < steps;
+  v: int[0..=255] = i * 15 mod 256;
+  acc' = acc + v;
+  acc'
+} test { 1 -> 0, 4 -> 90, 16 -> 1800 }
+
+/// Verifies basic interval arithmetic (`+`, `-`, `*`, half-open).
+test_interval_arithmetic() -> bool = add_bounded(0, 5) == 5
+  && add_bounded(10, 20) == 30
+  && sub_bounded(10, 5) == 5
+  && sub_bounded(20, 1) == 19
+  && mul_mixed_sign(-4, 5) == -20
+  && mul_mixed_sign(-4, -2) == 8
+  && half_open_step(9) == 10;
+
+/// Verifies flow narrowing via `if` guards (`clamp_percent`, `abs_bounded`).
+test_branch_narrowing() -> bool {
+  p0: Percent = clamp_percent(-999);
+  p1: Percent = clamp_percent(63);
+  p2: Percent = clamp_percent(500);
+  p0 == 0 && p1 == 63 && p2 == 100 && abs_bounded(-50) == 50 && abs_bounded(21) == 21
+}
+
+/// Verifies `@ensure` postconditions and `PosEven` / `EvenInt` `where` refinements.
+test_where_and_ensure() -> bool {
+  e1: PosEven = make_pos_even(1);
+  e2: PosEven = make_pos_even(50);
+  e3: PosEven = make_pos_even(100);
+  e1 == 2 && e2 == 100 && e3 == 200 && byte_ramp_sum(4) == 90
+}
+
+/// Verifies all four surface refinement forms together (`Circle`, `ShortLabel`, `SmallNums`, `RawLine`).
+test_four_refinement_forms() -> bool {
+  pt = Point2D(x: 1.0, y: 2.0);
+  c = PositiveCircle(center: pt, r: 2.5);
+  s1 = score_all_forms(c:, tag: "zed", xs: [10, 20, 30], step: 4, line: "clean", limit: 5);
+  c_small = PositiveCircle(center: pt, r: 0.5);
+  s2 = score_all_forms(c: c_small, tag: "ok", xs: [7], step: 2, line: "line", limit: 1);
+  s1 == 20 && s2 == 7
+}
+
+/// Entry point returning the count of passing refinement-interval test groups (`4`).
+main() -> int {
+  t0 = if test_interval_arithmetic() then 1 else 0;
+  t1 = if test_branch_narrowing() then 1 else 0;
+  t2 = if test_where_and_ensure() then 1 else 0;
+  t3 = if test_four_refinement_forms() then 1 else 0;
+  t0 + t1 + t2 + t3
+}

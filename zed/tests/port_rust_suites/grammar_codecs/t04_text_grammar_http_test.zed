@@ -1,0 +1,158 @@
+//! Pure-Zed port: declarative text `struct ... grammar` HTTP/1.1 request line, status line, header codecs,
+//! newline-recovering parse, and malformed-input `#syntaxError` / `#parseError`.
+
+type HttpMethod = Utf8String matching grammar { alpha+ };
+
+type HttpPath = Utf8String matching grammar { "/" (alpha | digit | "/" | "_" | "-" | ".")* };
+
+type HttpDigit3 = Utf8String matching grammar { digit digit digit };
+
+type HttpReason = Utf8String matching grammar { alpha (alpha | "-" | "_")* };
+
+type HttpHdrName = Utf8String matching grammar { alpha (alpha | digit | "-")* };
+
+type HttpHdrVal = Utf8String matching grammar { (alpha | digit | "/" | "." | "-" | "_" | ";" | "=" | ":")+ };
+
+/// Bijective HTTP/1.1 request line grammar (`METHOD target HTTP/1.1`).
+struct HttpRequestLine grammar { method: HttpMethod target: HttpPath "HTTP/1.1" }
+
+/// Bijective HTTP/1.1 status line grammar (`HTTP/1.1 code reason`).
+struct HttpStatusLine grammar { "HTTP/1.1" code: HttpDigit3 reason: HttpReason }
+
+/// Bijective HTTP/1.1 header line grammar (`Name: Value`).
+struct HttpHeaderLine grammar { name: HttpHdrName ":" value: HttpHdrVal }
+
+local is_valid_http_method(m: Utf8String) -> bool = m == "GET"
+  || m == "POST"
+  || m == "PUT"
+  || m == "DELETE"
+  || m == "HEAD";
+
+local parse_http_req_strict(line: Utf8String) -> HttpRequestLine
+  | #parseError(int, Utf8String) = match HttpRequestLine.parseText(line) {
+  #syntaxError(e) -> #parseError(e.pos, "malformed HTTP/1.1 request line"),
+  req -> if is_valid_http_method(req.method) then req else #parseError(0, "unsupported HTTP method"),
+};
+
+local parse_http_status_strict(line: Utf8String) -> HttpStatusLine
+  | #parseError(int, Utf8String) = match HttpStatusLine.parseText(line) {
+  #syntaxError(e) -> #parseError(e.pos, "malformed HTTP/1.1 status line"),
+  st -> st,
+};
+
+/// Verifies HTTP/1.1 request line declarative text grammar lossless round-trip and negative controls.
+test_http_request_line_grammar() -> bool {
+  s1 = "GET /api/v1/items_42.json HTTP/1.1";
+  ok1 = match parse_http_req_strict(s1) {
+    #parseError(_, _) -> false,
+    r -> {
+      ser = r.serializeText;
+      match parse_http_req_strict(ser) {
+        #parseError(_, _) -> false,
+        r2 -> r.method == "GET"
+          && r.target == "/api/v1/items_42.json"
+          && r2.method == r.method
+          && r2.target == r.target
+          && r2.serializeText == ser,
+      }
+    },
+  };
+  s2 = "POST /submit-order HTTP/1.1";
+  ok2 = match parse_http_req_strict(s2) {
+    #parseError(_, _) -> false,
+    r -> {
+      ser = r.serializeText;
+      match parse_http_req_strict(ser) {
+        #parseError(_, _) -> false,
+        r2 -> r.method == "POST" && r.target == "/submit-order" && r2.serializeText == ser,
+      }
+    },
+  };
+  s3 = "PUT /items/7 HTTP/1.1";
+  ok3 = match parse_http_req_strict(s3) {
+    #parseError(_, _) -> false,
+    r -> r.method == "PUT" && r.target == "/items/7",
+  };
+
+  bad_method = match parse_http_req_strict("BOGUS /index HTTP/1.1") { #parseError(_, _) -> true, _ -> false };
+  bad_ver = match parse_http_req_strict("GET /index HTTP/2.0") { #parseError(_, _) -> true, _ -> false };
+  bad_path = match parse_http_req_strict("GET relative/path HTTP/1.1") {
+    #parseError(_, _) -> true,
+    _ -> false,
+  };
+  bad_empty = match parse_http_req_strict("") { #parseError(_, _) -> true, _ -> false };
+
+  ok1 && ok2 && ok3 && bad_method && bad_ver && bad_path && bad_empty
+} test { test_http_request_line_grammar() -> true }
+
+/// Verifies HTTP/1.1 status line declarative text grammar lossless round-trip and negative controls.
+test_http_status_line_grammar() -> bool {
+  s1 = "HTTP/1.1 200 OK";
+  ok1 = match parse_http_status_strict(s1) {
+    #parseError(_, _) -> false,
+    st -> {
+      ser = st.serializeText;
+      match parse_http_status_strict(ser) {
+        #parseError(_, _) -> false,
+        st2 -> st.code == "200" && st.reason == "OK" && st2.code == "200" && st2.serializeText == ser,
+      }
+    },
+  };
+  s2 = "HTTP/1.1 404 Not_Found";
+  ok2 = match parse_http_status_strict(s2) {
+    #parseError(_, _) -> false,
+    st -> {
+      ser = st.serializeText;
+      match parse_http_status_strict(ser) {
+        #parseError(_, _) -> false,
+        st2 -> st.code == "404" && st.reason == "Not_Found" && st2.serializeText == ser,
+      }
+    },
+  };
+
+  bad_code = match parse_http_status_strict("HTTP/1.1 20 OK") { #parseError(_, _) -> true, _ -> false };
+  bad_prefix = match parse_http_status_strict("HTTP/1.0 200 OK") { #parseError(_, _) -> true, _ -> false };
+  ok1 && ok2 && bad_code && bad_prefix
+} test { test_http_status_line_grammar() -> true }
+
+/// Verifies HTTP/1.1 header line round-trip and `parseTextRecovering` over multi-line blocks.
+test_http_headers_and_recovery() -> bool {
+  h_str = "Content-Type: text/plain;charset=utf-8";
+  h_ok = match HttpHeaderLine.parseText(h_str) {
+    #syntaxError(_) -> false,
+    h -> {
+      ser = h.serializeText;
+      match HttpHeaderLine.parseText(ser) {
+        #syntaxError(_) -> false,
+        h2 -> h.name == "Content-Type"
+          && h.value == "text/plain;charset=utf-8"
+          && h2.name == h.name
+          && h2.value == h.value
+          && h2.serializeText == ser,
+      }
+    },
+  };
+
+  block = "Host: api.example.com\nMalformedNoColon\nContent-Length: 128";
+  recs = HttpHeaderLine.parseTextRecovering(block, "\n");
+  r0_ok = match recs[0] else #outOfBounds -> #missing {
+    #missing -> false,
+    #syntaxError(_) -> false,
+    h -> h.name == "Host" && h.value == "api.example.com",
+  };
+  r1_err = match recs[1] else #outOfBounds -> #missing { #syntaxError(_) -> true, _ -> false };
+  r2_ok = match recs[2] else #outOfBounds -> #missing {
+    #missing -> false,
+    #syntaxError(_) -> false,
+    h -> h.name == "Content-Length" && h.value == "128",
+  };
+
+  h_ok && recs.len == 3 && r0_ok && r1_err && r2_ok
+} test { test_http_headers_and_recovery() -> true }
+
+main() -> int {
+  c0 = if test_http_request_line_grammar() then 1 else 0;
+  c1 = if test_http_status_line_grammar() then 1 else 0;
+  c2 = if test_http_headers_and_recovery() then 1 else 0;
+  c0 + c1 + c2
+}

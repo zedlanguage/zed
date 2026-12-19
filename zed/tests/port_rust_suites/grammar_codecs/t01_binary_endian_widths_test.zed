@@ -1,0 +1,178 @@
+//! Pure-Zed port: `struct ... grammar` binary scalar widths, endianness, multi-field headers, lossless
+//! round-trips, and malformed-input `#syntaxError` / `#parseError` normalization.
+
+struct LeU8 grammar { v: u8 }
+
+struct LeU16 grammar { v: u16 with endian(#little) }
+
+struct BeU16 grammar { v: u16 with endian(#big) }
+
+struct LeU32 grammar { v: u32 with endian(#little) }
+
+struct BeU32 grammar { v: u32 with endian(#big) }
+
+struct LeU64 grammar { v: u64 with endian(#little) }
+
+struct BeU64 grammar { v: u64 with endian(#big) }
+
+struct MultiHdr grammar {
+  tag: u8
+  flags: u16 with endian(#little)
+  len: u32 with endian(#big)
+  ts: u64 with endian(#little)
+}
+
+struct MagicHdr grammar {
+  bytes(0x5A, 0x45, 0x44, 0x01)
+  seq: u32 with endian(#big)
+  crc: u16 with endian(#little)
+}
+
+struct Holder { item: LeU32 }
+
+/// Normalizes binary grammar `#syntaxError` into `#parseError` for uniform error-handling checks.
+local parse_magic_strict(raw: Bytes) -> MagicHdr | #parseError(int, Utf8String) = match MagicHdr.parseBytes(
+  raw,
+) {
+  #syntaxError(e) -> #parseError(e.pos, "malformed MagicHdr wire bytes"),
+  hdr -> hdr,
+};
+
+local ser_u8_param(x: LeU8) -> Bytes = x.serializeBytes;
+
+local ser_u32_param(x: LeU32) -> Bytes = x.serializeBytes();
+
+/// Verifies exact byte widths and big/little endian byte ordering across u8/u16/u32/u64 grammars.
+test_binary_scalar_widths_and_endian() -> bool {
+  b8 = LeU8(v: 0xAB).serializeBytes;
+  bl16 = LeU16(v: 0x0102).serializeBytes;
+  bb16 = BeU16(v: 0x0102).serializeBytes;
+  bl32 = LeU32(v: 0x01020304).serializeBytes;
+  bb32 = BeU32(v: 0x01020304).serializeBytes;
+  bl64 = LeU64(v: 0x0102030405060708).serializeBytes;
+  bb64 = BeU64(v: 0x0102030405060708).serializeBytes;
+  bm = MultiHdr(tag: 1, flags: 0x0203, len: 0x04050607, ts: 0x08090A0B0C0D0E0F).serializeBytes;
+
+  widths_ok = b8.len == 1
+    && bl16.len == 2
+    && bb16.len == 2
+    && bl32.len == 4
+    && bb32.len == 4
+    && bl64.len == 8
+    && bb64.len == 8
+    && bm.len == 15;
+
+  endian_ok = (bl16[0] else #outOfBounds -> -1) == 2
+    && (bl16[1] else #outOfBounds -> -1) == 1
+    && (bb16[0] else #outOfBounds -> -1) == 1
+    && (bb16[1] else #outOfBounds -> -1) == 2
+    && (bl32[0] else #outOfBounds -> -1) == 4
+    && (bl32[3] else #outOfBounds -> -1) == 1
+    && (bb32[0] else #outOfBounds -> -1) == 1
+    && (bb32[3] else #outOfBounds -> -1) == 4
+    && (bl64[0] else #outOfBounds -> -1) == 8
+    && (bb64[0] else #outOfBounds -> -1) == 1
+    && (bm[0] else #outOfBounds -> -1) == 1
+    && (bm[1] else #outOfBounds -> -1) == 3
+    && (bm[3] else #outOfBounds -> -1) == 4
+    && (bm[7] else #outOfBounds -> -1) == 15;
+
+  widths_ok && endian_ok
+} test { test_binary_scalar_widths_and_endian() -> true }
+
+/// Verifies lossless parseBytes/serializeBytes round-trip via locals, params, `.with`, and holders.
+test_binary_roundtrip_and_dispatch_routes() -> bool {
+  bl32 = LeU32(v: 0x01020304).serializeBytes;
+  bb16 = BeU16(v: 0x0102).serializeBytes;
+  local_u8 = LeU8(v: 0x7F);
+  from_local = local_u8.serializeBytes;
+  from_param_u8 = ser_u8_param(LeU8(v: 0x7F));
+  from_param_u32 = ser_u32_param(LeU32(v: 0x01020304));
+  from_with = (LeU32(v: 1) with { v = 0x01020304 }).serializeBytes;
+  from_holder = Holder(item: LeU32(v: 0x01020304)).item.serializeBytes;
+
+  rt_le32 = match LeU32.parseBytes(bl32) { #syntaxError(_) -> Bytes(), ok -> ok.serializeBytes };
+  rt_be16 = (BeU16.parseBytes(bb16) else #syntaxError(_) -> BeU16(v: 0)).serializeBytes;
+
+  m0 = MultiHdr(tag: 42, flags: 0xBEEF, len: 0x11223344, ts: 0x0102030405060708);
+  m_wire = m0.serializeBytes;
+  rt_multi = match MultiHdr.parseBytes(m_wire) {
+    #syntaxError(_) -> false,
+    m1 -> m1.tag == 42
+      && m1.flags == 0xBEEF
+      && m1.len == 0x11223344
+      && m1.ts == 0x0102030405060708
+      && m1.serializeBytes == m_wire,
+  };
+
+  from_local.len == 1
+    && from_param_u8.len == 1
+    && from_param_u32 == bl32
+    && from_with == bl32
+    && from_holder == bl32
+    && rt_le32 == bl32
+    && rt_be16 == bb16
+    && rt_multi
+} test { test_binary_roundtrip_and_dispatch_routes() -> true }
+
+/// Verifies prelude binary scalar codecs (u8/i8/u16/i16/u32/i32/u64/i64/f32/f64) lossless round-trip.
+test_prelude_binary_scalar_codecs() -> bool {
+  u16_wire = bin_u16(#little).encode(0x1234) else #_ -> Bytes();
+  u16_dec = bin_u16(#little).decode(u16_wire) else #_ -> -1;
+  i16_wire = bin_i16(#big).encode(-2) else #_ -> Bytes();
+  i16_dec = bin_i16(#big).decode(i16_wire) else #_ -> 0;
+  i32_wire = bin_i32(#little).encode(-256) else #_ -> Bytes();
+  i32_dec = bin_i32(#little).decode(i32_wire) else #_ -> 0;
+  u32_dec = bin_u32(#big).decode(Bytes(0, 1, 2, 3)) else #_ -> -1;
+  i64_wire = bin_i64(#little).encode(-123456789) else #_ -> Bytes();
+  i64_dec = bin_i64(#little).decode(i64_wire) else #_ -> 0;
+  f64_dec = bin_f64(#big).decode(Bytes(63, 240, 0, 0, 0, 0, 0, 0)) else #_ -> 0.0;
+  f32_wire = bin_f32(#little).encode(1.5) else #_ -> Bytes();
+  f32_dec = bin_f32(#little).decode(f32_wire) else #_ -> 0.0;
+
+  u16_wire == Bytes(0x34, 0x12)
+    && u16_dec == 0x1234
+    && i16_wire == Bytes(0xFF, 0xFE)
+    && i16_dec == -2
+    && i32_dec == -256
+    && u32_dec == 66051
+    && i64_dec == -123456789
+    && f64_dec == 1.0
+    && f32_dec == 1.5
+} test { test_prelude_binary_scalar_codecs() -> true }
+
+/// Verifies malformed-input `#parseError` and `#syntaxError` fail-closed guards (magic, truncation,
+/// trailing).
+test_binary_malformed_parse_errors() -> bool {
+  good_hdr = MagicHdr(seq: 0x01020304, crc: 0xABCD);
+  good_wire = good_hdr.serializeBytes;
+  good_ok = match parse_magic_strict(good_wire) {
+    #parseError(_, _) -> false,
+    h -> h.seq == 0x01020304 && h.crc == 0xABCD && h.serializeBytes == good_wire,
+  };
+
+  bad_magic = match parse_magic_strict(Bytes(0x00, 0x45, 0x44, 0x01, 0, 0, 0, 1, 0, 1)) {
+    #parseError(_, _) -> true,
+    _ -> false,
+  };
+  trunc_empty = match parse_magic_strict(Bytes()) { #parseError(_, _) -> true, _ -> false };
+  trunc_short = match parse_magic_strict(Bytes(0x5A, 0x45, 0x44, 0x01, 0, 0)) {
+    #parseError(_, _) -> true,
+    _ -> false,
+  };
+  trailing_junk = match parse_magic_strict(good_wire ++ Bytes(0xFF)) {
+    #parseError(_, _) -> true,
+    _ -> false,
+  };
+  bad_u32 = match LeU32.parseBytes(Bytes(1, 2, 3)) { #syntaxError(_) -> true, _ -> false };
+
+  good_ok && bad_magic && trunc_empty && trunc_short && trailing_junk && bad_u32
+} test { test_binary_malformed_parse_errors() -> true }
+
+main() -> int {
+  c0 = if test_binary_scalar_widths_and_endian() then 1 else 0;
+  c1 = if test_binary_roundtrip_and_dispatch_routes() then 1 else 0;
+  c2 = if test_prelude_binary_scalar_codecs() then 1 else 0;
+  c3 = if test_binary_malformed_parse_errors() then 1 else 0;
+  c0 + c1 + c2 + c3
+}

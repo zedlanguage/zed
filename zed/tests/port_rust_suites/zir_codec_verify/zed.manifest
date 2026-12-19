@@ -1,0 +1,6 @@
+// Pure-Zed ZIR codec, Merkle alpha-hashing, tree-shaking & tiny-TCB certificate verification test port.
+// All modules under `zed/tests/port_rust_suites/zir_codec_verify/` are strictly pure (`PortCaps = []`)
+// and directly exercise `zed/selfhost/{zir,verify}/`.
+
+version = "0.1.0";
+compiler = "0.1.0";

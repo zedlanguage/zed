@@ -1,0 +1,13 @@
+//! expect-reject: E_FFI_MISSING_LOST_ATOM
+//!
+//! A `@foreign` function accepting an `Fd` handle without declaring `| #lost` in its return type must be
+//! rejected by the FFI verifier.
+//!
+//! - Ports: crates/zed-check/tests/r7_a10_ffi_lost.rs
+
+/// Integer file-descriptor handle alias.
+type Fd = i32;
+
+/// Foreign wait on a file descriptor missing `#lost` in its return union.
+@foreign("libc", "waitRead")
+waitRead: (fd: Fd) -> i32;

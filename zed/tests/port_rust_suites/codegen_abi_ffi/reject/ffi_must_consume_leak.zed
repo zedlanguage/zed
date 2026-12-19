@@ -1,0 +1,23 @@
+//! expect-reject: E_FFI_MUST_CONSUME_HANDLE
+//!
+//! A linear `mustConsume` FFI handle acquired from `@foreign` must be consumed along every control path;
+//! omitting consumption in an `else` path must be rejected.
+//!
+//! - Ports: crates/zed-check/src/ffi/wire_handles_flow_tests.rs
+
+/// Opaque foreign connection handle alias.
+type Fd = i32;
+
+/// Acquires a linear connection handle that must be closed by `close_conn`.
+@foreign("libc", "open_conn")
+open_conn: () -> (Fd with mustConsume(by: [close_conn])) | #lost;
+
+/// Consumes and closes the foreign connection handle.
+@foreign("libc", "close_conn")
+close_conn: (Fd with consumes()) -> i32 | #lost;
+
+/// Leaks the acquired handle when [flag] is `false`.
+leak_on_false(flag: bool) -> i32 | #lost {
+  h = open_conn();
+  if flag then close_conn(h) else 0
+}

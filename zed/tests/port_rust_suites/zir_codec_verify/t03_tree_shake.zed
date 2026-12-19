@@ -1,0 +1,278 @@
+//! Pure-Zed Dead-Function & Dead-Region Tree-Shaking Suite (`PortCaps = []`).
+//!
+//! Ports `crates/zed-zir/tests/r9_tree_shake.rs` directly against `zed/selfhost/zir/tree_shake.zed`,
+//! verifying dead-helper pruning, mutual-recursion SCC retention/pruning, entry+exported vs explicit roots,
+//! idempotence, Merkle equivalence with minimal modules, and fail-closed OOB root rejection.
+
+import hash.digest.{digest_eq, digest_zero};
+import intern.interner.{StringInterner, SymId, interner_intern, interner_new};
+import span.types.{Span, span_synthetic};
+import zir.builder.{
+  ModuleBuilder,
+  builder_begin_function,
+  builder_finish,
+  builder_new,
+  builder_set_entry,
+  builder_set_region_results,
+  param_spec_new,
+};
+import zir.builder_emit.{builder_emit_apply, builder_emit_const, builder_emit_prim};
+import zir.codec_bin.{decode_binary, encode_binary};
+import zir.facts.{EdgeFact};
+import zir.hash.{alpha_hash_module};
+import zir.ir.{ZirModule, zir_module_new};
+import zir.tree_shake.{
+  compute_reachable_funcs,
+  tree_shake_module_with_interner,
+  ts_is_reachable,
+  ts_remapped_func,
+  ts_roots_entry_and_exported,
+  ts_roots_explicit,
+};
+import zir.validate.{validate_module};
+import zir_builders.{int_fact};
+
+/// Module-local constants for tree-shaking test assertions.
+SHAKE_K = { #passScore -> 42, #failScore -> 0, #deadConst -> 999, #liveConst -> 17, #oobRoot -> 99 };
+
+/// Emits a 0-arg function returning integer constant [val].
+local add_const_fn(b0: ModuleBuilder, name: SymId, val: int, exported: bool, fi: EdgeFact, sp: Span) -> (
+  ModuleBuilder,
+  int,
+) {
+  match builder_begin_function(b0, name, [], exported, sp) {
+    #err(_) -> (b0, -1),
+    (b1, fid, rid, _) -> match builder_emit_const(b1, rid, #int(val), fi, sp) {
+      #err(_) -> (b1, -1),
+      (b2, _, vc) -> match builder_set_region_results(b2, rid, [vc]) { #err(_) -> (b2, -1), b3 -> (b3, fid) },
+    },
+  }
+}
+
+/// Emits a 0-arg caller function invoking [callee] and adding `1`.
+local add_caller_fn(b0: ModuleBuilder, name: SymId, callee: int, exported: bool, fi: EdgeFact, sp: Span) -> (
+  ModuleBuilder,
+  int,
+) {
+  match builder_begin_function(b0, name, [], exported, sp) {
+    #err(_) -> (b0, -1),
+    (b1, fid, rid, _) -> match builder_emit_apply(b1, rid, #direct(callee), [], [fi], sp) {
+      #err(_) -> (b1, -1),
+      (b2, _, outs) -> {
+        v0 = outs[0] else #outOfBounds -> 0;
+        match builder_emit_const(b2, rid, #int(1), fi, sp) {
+          #err(_) -> (b2, -1),
+          (b3, _, v1) -> match builder_emit_prim(b3, rid, #add, [v0, v1], fi, sp) {
+            #err(_) -> (b3, -1),
+            (b4, _, vs) -> match builder_set_region_results(b4, rid, [vs]) {
+              #err(_) -> (b4, -1),
+              b5 -> (b5, fid),
+            },
+          },
+        }
+      },
+    },
+  }
+}
+
+/// Builds a 5-function module: `f0` (live leaf), `f1` (dead helper), `f2` (live mid -> f0), `f3` (exported
+/// library fn), `f4` (entry -> f2).
+local build_five_fn_module() -> (StringInterner, ZirModule) {
+  (it1, s_leaf) = interner_intern(interner_new(), "live_leaf");
+  (it2, s_dead) = interner_intern(it1, "dead_helper");
+  (it3, s_mid) = interner_intern(it2, "live_mid");
+  (it4, s_exp) = interner_intern(it3, "exported_lib");
+  (it5, s_main) = interner_intern(it4, "entry_main");
+  sp = span_synthetic();
+  fi = int_fact();
+  (b1, f_leaf) = add_const_fn(builder_new(), s_leaf, SHAKE_K[#liveConst], false, fi, sp);
+  (b2, _) = add_const_fn(b1, s_dead, SHAKE_K[#deadConst], false, fi, sp);
+  (b3, f_mid) = add_caller_fn(b2, s_mid, f_leaf, false, fi, sp);
+  (b4, _) = add_const_fn(b3, s_exp, SHAKE_K[#passScore], true, fi, sp);
+  (b5, f_main) = add_caller_fn(b4, s_main, f_mid, true, fi, sp);
+  (it5, builder_finish(builder_set_entry(b5, f_main)))
+}
+
+/// Builds the already-minimal 3-function chain (`live_leaf` <- `live_mid` <- `entry_main`).
+local build_minimal_three_fn_module() -> (StringInterner, ZirModule) {
+  (it1, s_leaf) = interner_intern(interner_new(), "live_leaf");
+  (it2, s_mid) = interner_intern(it1, "live_mid");
+  (it3, s_main) = interner_intern(it2, "entry_main");
+  sp = span_synthetic();
+  fi = int_fact();
+  (b1, f_leaf) = add_const_fn(builder_new(), s_leaf, SHAKE_K[#liveConst], false, fi, sp);
+  (b2, f_mid) = add_caller_fn(b1, s_mid, f_leaf, false, fi, sp);
+  (b3, f_main) = add_caller_fn(b2, s_main, f_mid, true, fi, sp);
+  (it3, builder_finish(builder_set_entry(b3, f_main)))
+}
+
+/// Builds a module with a 2-function mutual-recursion SCC (`f1 <-> f2`) that is either called by entry (`f0`)
+/// or completely unreachable.
+local build_mutual_scc_module(scc_live: bool) -> (StringInterner, ZirModule) {
+  (it1, s_main) = interner_intern(interner_new(), "scc_entry");
+  (it2, s_even) = interner_intern(it1, "scc_even");
+  (it3, s_odd) = interner_intern(it2, "scc_odd");
+  sp = span_synthetic();
+  fi = int_fact();
+  b0 = builder_new();
+  m = match builder_begin_function(b0, s_main, [], true, sp) {
+    #err(_) -> zir_module_new(),
+    (b1, f_main, r_main, _) -> match builder_begin_function(b1, s_even, [param_spec_new(fi)], false, sp) {
+      #err(_) -> zir_module_new(),
+      (b2, f_even, r_even, pe) -> match builder_begin_function(b2, s_odd, [param_spec_new(fi)], false, sp) {
+        #err(_) -> zir_module_new(),
+        (b3, f_odd, r_odd, po) -> finish_mutual_scc(
+          b3,
+          f_main,
+          r_main,
+          f_even,
+          r_even,
+          pe,
+          f_odd,
+          r_odd,
+          po,
+          scc_live,
+          fi,
+          sp,
+        ),
+      },
+    },
+  };
+  (it3, m)
+}
+
+/// Wires mutual calls `f_even -> f_odd` and `f_odd -> f_even` and optional entry call.
+local finish_mutual_scc(
+  b0: ModuleBuilder,
+  f_main: int,
+  r_main: int,
+  f_even: int,
+  r_even: int,
+  pe: [int],
+  f_odd: int,
+  r_odd: int,
+  po: [int],
+  scc_live: bool,
+  fi: EdgeFact,
+  sp: Span,
+) -> ZirModule {
+  ve0 = pe[0] else #outOfBounds -> 0;
+  vo0 = po[0] else #outOfBounds -> 0;
+  match builder_emit_apply(b0, r_even, #direct(f_odd), [ve0], [fi], sp) {
+    #err(_) -> zir_module_new(),
+    (b1, _, oe) -> match builder_set_region_results(b1, r_even, [oe[0] else #outOfBounds -> ve0]) {
+      #err(_) -> zir_module_new(),
+      b2 -> match builder_emit_apply(b2, r_odd, #direct(f_even), [vo0], [fi], sp) {
+        #err(_) -> zir_module_new(),
+        (b3, _, oo) -> match builder_set_region_results(b3, r_odd, [oo[0] else #outOfBounds -> vo0]) {
+          #err(_) -> zir_module_new(),
+          b4 -> match builder_emit_const(b4, r_main, #int(SHAKE_K[#liveConst]), fi, sp) {
+            #err(_) -> zir_module_new(),
+            (b5, _, vc) -> {
+              b_end = if scc_live {
+                match builder_emit_apply(b5, r_main, #direct(f_even), [vc], [fi], sp) {
+                  #err(_) -> b5,
+                  (b6, _, om) -> match builder_set_region_results(
+                    b6,
+                    r_main,
+                    [om[0] else #outOfBounds -> vc],
+                  ) {
+                    #err(_) -> b6,
+                    b7 -> b7,
+                  },
+                }
+              } else { match builder_set_region_results(b5, r_main, [vc]) { #err(_) -> b5, b6 -> b6 } };
+              builder_finish(builder_set_entry(b_end, f_main))
+            },
+          },
+        },
+      },
+    },
+  }
+}
+
+/// Verifies dead-helper pruning, transitive preservation, idempotence, and entry+exported root policy.
+test_dead_pruning_and_idempotence() -> bool {
+  (it, m) = build_five_fn_module();
+  match tree_shake_module_with_interner(m, ts_roots_entry_and_exported(), it) {
+    #err(_) -> false,
+    #ok((m1, st1)) -> {
+      ok_counts = st1.funcs_before == 5 && st1.funcs_after == 4 && st1.funcs_removed == 1;
+      ok_flags = ts_is_reachable(st1, 0)
+        && !ts_is_reachable(st1, 1)
+        && ts_is_reachable(st1, 2)
+        && ts_is_reachable(st1, 3)
+        && ts_is_reachable(st1, 4);
+      ok_remap = match ts_remapped_func(st1, 1) { #none -> true, _ -> false };
+      ok_val = match validate_module(m1) { #ok -> true, #err(_) -> false };
+      d1 = match alpha_hash_module(m1, it) { #err(_) -> digest_zero(), d -> d };
+      ok_idem = match tree_shake_module_with_interner(m1, ts_roots_entry_and_exported(), it) {
+        #err(_) -> false,
+        #ok((m2, st2)) -> {
+          d2 = match alpha_hash_module(m2, it) { #err(_) -> digest_zero(), d -> d };
+          st2.funcs_removed == 0 && st2.regions_removed == 0 && digest_eq(d1, d2)
+        },
+      };
+      ok_counts && ok_flags && ok_remap && ok_val && ok_idem
+    },
+  }
+} test { test_dead_pruning_and_idempotence() -> true }
+
+/// Verifies explicit-root shaking prunes uncalled exported library functions and matches the exact Merkle
+/// digest of a minimal 3-function module plus binary round-trip preservation.
+test_explicit_roots_matches_minimal_digest() -> bool {
+  (it, m) = build_five_fn_module();
+  (it_min, m_min) = build_minimal_three_fn_module();
+  d_min = match alpha_hash_module(m_min, it_min) { #err(_) -> digest_zero(), d -> d };
+  match tree_shake_module_with_interner(m, ts_roots_explicit([4]), it) {
+    #err(_) -> false,
+    #ok((shaken, st)) -> {
+      d_shaken = match alpha_hash_module(shaken, it) { #err(_) -> digest_zero(), d -> d };
+      bin_ok = match encode_binary(shaken, it) {
+        #err(_) -> false,
+        bs -> match decode_binary(bs, interner_new()) {
+          #err(_) -> false,
+          (it2, m2) -> match alpha_hash_module(m2, it2) { #err(_) -> false, d2 -> digest_eq(d2, d_min) },
+        },
+      };
+      st.funcs_after == 3 && st.funcs_removed == 2 && digest_eq(d_shaken, d_min) && bin_ok
+    },
+  }
+} test { test_explicit_roots_matches_minimal_digest() -> true }
+
+/// Verifies mutual-recursion SCC retention when live and complete pruning when dead.
+test_mutual_recursion_scc_shake() -> bool {
+  (it_live, m_live) = build_mutual_scc_module(true);
+  (it_dead, m_dead) = build_mutual_scc_module(false);
+  ok_live = match tree_shake_module_with_interner(m_live, ts_roots_entry_and_exported(), it_live) {
+    #err(_) -> false,
+    #ok((ml, stl)) -> stl.funcs_after == 3
+      && stl.funcs_removed == 0
+      && match validate_module(ml) { #ok -> true, #err(_) -> false },
+  };
+  ok_dead = match tree_shake_module_with_interner(m_dead, ts_roots_entry_and_exported(), it_dead) {
+    #err(_) -> false,
+    #ok((md, std)) -> std.funcs_after == 1
+      && std.funcs_removed == 2
+      && match validate_module(md) { #ok -> true, #err(_) -> false },
+  };
+  ok_live && ok_dead
+} test { test_mutual_recursion_scc_shake() -> true }
+
+/// Verifies fail-closed rejection on out-of-bounds explicit root function IDs.
+test_tree_shake_oob_root_rejects() -> bool {
+  (_, m) = build_five_fn_module();
+  match compute_reachable_funcs(m, ts_roots_explicit([SHAKE_K[#oobRoot]])) {
+    #err(_) -> true,
+    #ok(_) -> false,
+  }
+} test { test_tree_shake_oob_root_rejects() -> true }
+
+/// Runs all tree-shaking checks.
+run_all_tree_shake_checks() -> bool = test_dead_pruning_and_idempotence()
+  && test_explicit_roots_matches_minimal_digest()
+  && test_mutual_recursion_scc_shake()
+  && test_tree_shake_oob_root_rejects();
+
+/// 4-way differential parity entrypoint (`--interp`, `--opt off`, `--opt release`, stripped AOT ELF).
+main() -> int = if run_all_tree_shake_checks() { SHAKE_K[#passScore] } else { SHAKE_K[#failScore] };

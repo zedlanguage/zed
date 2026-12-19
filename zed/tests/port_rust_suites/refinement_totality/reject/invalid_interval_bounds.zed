@@ -1,0 +1,8 @@
+//! expect-reject: E_INVALID_RANGE
+//!
+//! An inverted bounded domain `int[10..=5]` is empty and must be rejected.
+//!
+//! - Ports: crates/zed-check/tests/match_exhaust.rs
+
+/// Parameter domain whose lower bound exceeds its upper bound.
+bad_interval(n: int[10..=5]) -> int = n;

@@ -35,28 +35,36 @@ import preimage.invert_tiers.{
   tier_zero_extra_storage,
 };
 
+/// Grouped auto-total test constants for deterministic preimage tier verification.
+local PRE_TEST_C = {
+  #xorMask -> 299792,
+  #domSmallHi -> 1023,
+  #domLargeHi -> 65535,
+  #domDecHi -> 4095,
+  #decBase -> 1000000,
+  #dormantN -> 64,
+  #activeN -> 35,
+  #missingKey -> 9999,
+};
+
 /// Returns `true` iff [xs] contains integer [target].
-local arr_contains(xs: [int], target: int) -> bool {
-  lp = loop i {
-    initial .found = false;
-    while i < xs.len() && !found;
-    v = xs[i] else #outOfBounds -> target - 1;
-    found' = v == target;
-  };
-  lp.found
-}
+local arr_contains(xs: [int], target: int) -> bool = loop i {
+  initial .found = false;
+  while i < xs.len() && !found;
+  v = xs[i] else #outOfBounds -> target - 1;
+  found' = v == target;
+}.found;
 
 /// Returns `true` iff two integer arrays represent the same set (equal length, mutual inclusion).
 local set_equal(a: [int], b: [int]) -> bool {
   if a.len() != b.len() { false } else {
-    lp = loop i {
+    loop i {
       initial .ok = true;
       while i < a.len() && ok;
       va = a[i] else #outOfBounds -> 0;
       vb = b[i] else #outOfBounds -> 0;
       ok' = arr_contains(b, va) && arr_contains(a, vb);
-    };
-    lp.ok
+    }.ok
   }
 }
 
@@ -70,7 +78,7 @@ local set_equal(a: [int], b: [int]) -> bool {
 test_tier1_bijective_roundtrip_and_fail_closed(_u: int) -> bool {
   e_pos = BijectiveEdge(kind: #affine, a: 1, b: 17);
   e_neg = BijectiveEdge(kind: #affine, a: -1, b: 42);
-  e_xor = BijectiveEdge(kind: #xorMask, a: 0, b: 299792);
+  e_xor = BijectiveEdge(kind: #xorMask, a: 0, b: PRE_TEST_C[#xorMask]);
   e_ref = BijectiveEdge(kind: #negateShift, a: 0, b: 100);
   edges = [e_pos, e_neg, e_xor, e_ref];
   lp = loop ei {
@@ -81,27 +89,16 @@ test_tier1_bijective_roundtrip_and_fail_closed(_u: int) -> bool {
       initial .xok = true;
       while xi < 16 && xok;
       x = xi - 7;
-      y_res = bijective_eval(edge, x);
-      xok' = match y_res {
-        #invalidSpec -> false,
-        #notInImage -> false,
-        #boundExceeded -> false,
-        #nonMonotone -> false,
-        #noReverseConsumer -> false,
-        #indexPolicyDenied -> false,
-        y -> match bijective_pull(edge, y) {
-          #invalidSpec -> false,
-          #notInImage -> false,
-          #boundExceeded -> false,
-          #nonMonotone -> false,
-          #noReverseConsumer -> false,
-          #indexPolicyDenied -> false,
-          pr -> pr.tier == #bijective
-            && pr.steps == 1
-            && pr.alloc_bytes == 0
-            && pr.preimage.len() == 1
-            && (pr.preimage[0] else #outOfBounds -> x + 1) == x,
+      xok' = match bijective_eval(edge, x) {
+        (y is int) -> match bijective_pull(edge, y) {
+          PullResult(tier:, preimage:, steps:, alloc_bytes:, exact: _) -> tier == #bijective
+            && steps == 1
+            && alloc_bytes == 0
+            && preimage.len() == 1
+            && (preimage[0] else #outOfBounds -> x + 1) == x,
+          _ -> false,
         },
+        _ -> false,
       };
     };
     ok' = inner.xok;
@@ -125,16 +122,11 @@ test_tier2_injective_analytic_and_bisection(_u: int) -> bool {
   aff = InjectiveAffine(stride: 3, offset: 5, lo: -10, hi: 20);
   hit_ok = match injective_affine_eval(aff, 7) {
     26 -> match injective_affine_pull(aff, 26) {
-      #notInImage -> false,
-      #invalidSpec -> false,
-      #boundExceeded -> false,
-      #nonMonotone -> false,
-      #noReverseConsumer -> false,
-      #indexPolicyDenied -> false,
-      pr -> pr.tier == #injective
-        && pr.alloc_bytes == 0
-        && pr.steps == 1
-        && (pr.preimage[0] else #outOfBounds -> -99) == 7,
+      PullResult(tier:, preimage:, steps:, alloc_bytes:, exact: _) -> tier == #injective
+        && alloc_bytes == 0
+        && steps == 1
+        && (preimage[0] else #outOfBounds -> -99) == 7,
+      _ -> false,
     },
     _ -> false,
   };
@@ -147,31 +139,21 @@ test_tier2_injective_analytic_and_bisection(_u: int) -> bool {
 
   // Monotone increasing O(log n) bisection on [0, 1023] and [0, 65535].
   f_inc = (x: int) -> x * x + 3 * x + 1;
-  dom_small = MonotoneDomain(lo: 0, hi: 1023, dir: 1);
-  dom_large = MonotoneDomain(lo: 0, hi: 65535, dir: 1);
+  dom_small = MonotoneDomain(lo: 0, hi: PRE_TEST_C[#domSmallHi], dir: 1);
+  dom_large = MonotoneDomain(lo: 0, hi: PRE_TEST_C[#domLargeHi], dir: 1);
   inc_small = match injective_bisect_pull(dom_small, f_inc, f_inc(777)) {
-    #notInImage -> false,
-    #invalidSpec -> false,
-    #boundExceeded -> false,
-    #nonMonotone -> false,
-    #noReverseConsumer -> false,
-    #indexPolicyDenied -> false,
-    pr -> pr.tier == #injective
-      && pr.alloc_bytes == 0
-      && pr.steps <= 11
-      && (pr.preimage[0] else #outOfBounds -> -1) == 777,
+    PullResult(tier:, preimage:, steps:, alloc_bytes:, exact: _) -> tier == #injective
+      && alloc_bytes == 0
+      && steps <= 11
+      && (preimage[0] else #outOfBounds -> -1) == 777,
+    _ -> false,
   };
   inc_large = match injective_bisect_pull(dom_large, f_inc, f_inc(43210)) {
-    #notInImage -> false,
-    #invalidSpec -> false,
-    #boundExceeded -> false,
-    #nonMonotone -> false,
-    #noReverseConsumer -> false,
-    #indexPolicyDenied -> false,
-    pr -> pr.tier == #injective
-      && pr.alloc_bytes == 0
-      && pr.steps <= 17
-      && (pr.preimage[0] else #outOfBounds -> -1) == 43210,
+    PullResult(tier:, preimage:, steps:, alloc_bytes:, exact: _) -> tier == #injective
+      && alloc_bytes == 0
+      && steps <= 17
+      && (preimage[0] else #outOfBounds -> -1) == 43210,
+    _ -> false,
   };
   inc_miss = match injective_bisect_pull(dom_small, f_inc, f_inc(100) + 1) {
     #notInImage -> true,
@@ -179,16 +161,13 @@ test_tier2_injective_analytic_and_bisection(_u: int) -> bool {
   };
 
   // Monotone decreasing O(log n) bisection.
-  f_dec = (x: int) -> 1000000 - 7 * x;
-  dom_dec = MonotoneDomain(lo: 0, hi: 4095, dir: -1);
+  f_dec = (x: int) -> PRE_TEST_C[#decBase] - 7 * x;
+  dom_dec = MonotoneDomain(lo: 0, hi: PRE_TEST_C[#domDecHi], dir: -1);
   dec_ok = match injective_bisect_pull(dom_dec, f_dec, f_dec(2718)) {
-    #notInImage -> false,
-    #invalidSpec -> false,
-    #boundExceeded -> false,
-    #nonMonotone -> false,
-    #noReverseConsumer -> false,
-    #indexPolicyDenied -> false,
-    pr -> pr.steps <= 13 && pr.alloc_bytes == 0 && (pr.preimage[0] else #outOfBounds -> -1) == 2718,
+    PullResult(preimage:, steps:, alloc_bytes:) -> steps <= 13
+      && alloc_bytes == 0
+      && (preimage[0] else #outOfBounds -> -1) == 2718,
+    _ -> false,
   };
 
   // Fail-closed non-monotone and invalid direction checks.
@@ -230,42 +209,25 @@ test_tier3_finitely_invertible_and_fail_closed(_u: int) -> bool {
     bf = loop x {
       initial .acc: [int] = [];
       while x <= 25;
-      ev = stencil_eval(st, x);
-      matches = match ev {
-        #invalidSpec -> false,
-        #notInImage -> false,
-        #boundExceeded -> false,
-        #nonMonotone -> false,
-        #noReverseConsumer -> false,
-        #indexPolicyDenied -> false,
-        v -> v == tile,
-      };
+      matches = match stencil_eval(st, x) { (v is int) -> v == tile, _ -> false };
       acc' = if matches then acc.push(x) else acc;
     };
     ok' = match stencil_pull(st, tile) {
-      #invalidSpec -> false,
-      #notInImage -> false,
-      #boundExceeded -> false,
-      #nonMonotone -> false,
-      #noReverseConsumer -> false,
-      #indexPolicyDenied -> false,
-      pr -> pr.tier == #finitelyInvertible
-        && pr.alloc_bytes == 0
-        && pr.preimage.len() <= st.max_fiber
-        && set_equal(pr.preimage, bf.acc),
+      PullResult(tier:, preimage:, alloc_bytes:) -> tier == #finitelyInvertible
+        && alloc_bytes == 0
+        && preimage.len() <= st.max_fiber
+        && set_equal(preimage, bf.acc),
+      _ -> false,
     };
   };
 
   // General bounded finite fiber scan for f(x) = x mod 5 over [0, 14].
   f_mod5 = (x: int) -> x mod 5;
   ff_ok = match finite_fiber_pull(0, 14, 16, f_mod5, 3) {
-    #invalidSpec -> false,
-    #notInImage -> false,
-    #boundExceeded -> false,
-    #nonMonotone -> false,
-    #noReverseConsumer -> false,
-    #indexPolicyDenied -> false,
-    pr -> pr.tier == #finitelyInvertible && pr.alloc_bytes == 0 && set_equal(pr.preimage, [3, 8, 13]),
+    PullResult(tier:, preimage:, alloc_bytes:) -> tier == #finitelyInvertible
+      && alloc_bytes == 0
+      && set_equal(preimage, [3, 8, 13]),
+    _ -> false,
   };
 
   // Fail-closed boundExceeded and invalidSpec checks.
@@ -281,15 +243,6 @@ test_tier3_finitely_invertible_and_fail_closed(_u: int) -> bool {
   lp.ok && ff_ok && fc_st_bound && fc_ff_bound && fc_st_bad
 } test { 0 -> true }
 
-/// Unwraps a [BacklinkIndex] update result, falling back to [orig] on error.
-local unwrap_bl(res: BacklinkIndex | BacklinkError, orig: BacklinkIndex) -> BacklinkIndex = match res {
-  #noReverseConsumer -> orig,
-  #indexPolicyDenied -> orig,
-  #keyNotFound -> orig,
-  #corruptSlot -> orig,
-  idx -> idx,
-};
-
 /// Tier 4 (`#backlinked`) `0 B` unmaterialized guarantee, `@indexed` policy, `O(1)` deltas, and invariants.
 ///
 /// ## Params
@@ -302,8 +255,8 @@ test_tier4_backlinked_zero_bytes_and_o1_deltas(_u: int) -> bool {
   // 1. No reverse consumer reachable -> 0 B allocated across 64 deltas, pull fails closed.
   dormant = loop i {
     initial .idx = backlink_new(false, #demandDriven);
-    while i < 64;
-    idx' = unwrap_bl(backlink_insert(idx, i, i mod 7), idx);
+    while i < PRE_TEST_C[#dormantN];
+    idx' = backlink_insert(idx, i, i mod 7) else _ -> idx;
   };
   rem0 = backlink_remark(dormant.idx);
   zero_bytes_ok = backlink_allocated_bytes(dormant.idx) == 0
@@ -323,46 +276,43 @@ test_tier4_backlinked_zero_bytes_and_o1_deltas(_u: int) -> bool {
   // 3. Active demand-driven / @indexed path: insert 35 keys into group(k -> k % 5).
   built = loop i {
     initial .idx = backlink_new(true, #indexed);
-    while i < 35;
-    idx' = unwrap_bl(backlink_insert(idx, i, i mod 5), idx);
+    while i < PRE_TEST_C[#activeN];
+    idx' = backlink_insert(idx, i, i mod 5) else _ -> idx;
   };
   idx1 = built.idx;
-  inv1 = backlink_check_invariant(idx1) && idx1.live_count == 35 && idx1.bucket_count == 5;
+  inv1 = backlink_check_invariant(idx1) && idx1.live_count == PRE_TEST_C[#activeN] && idx1.bucket_count == 5;
   pool_before_reuse = idx1.slot_src.len();
 
   // Rekey keys 0, 5, 10 from bucket 0 -> bucket 9 (new bucket), no-op rekey key 1 -> bucket 1.
-  idx2 = unwrap_bl(backlink_update(idx1, 0, 9), idx1);
-  idx3 = unwrap_bl(backlink_update(idx2, 5, 9), idx2);
-  idx4 = unwrap_bl(backlink_update(idx3, 10, 9), idx3);
-  idx5 = unwrap_bl(backlink_update(idx4, 1, 1), idx4);
+  idx2 = backlink_update(idx1, 0, 9) else _ -> idx1;
+  idx3 = backlink_update(idx2, 5, 9) else _ -> idx2;
+  idx4 = backlink_update(idx3, 10, 9) else _ -> idx3;
+  idx5 = backlink_update(idx4, 1, 1) else _ -> idx4;
   inv2 = backlink_check_invariant(idx5)
     && backlink_bucket_size(idx5, 9) == 3
     && backlink_bucket_size(idx5, 0) == 4;
 
   // Delete head/middle/tail from bucket 9 until bucket 9 is empty, then re-insert 3 new keys.
-  idx6 = unwrap_bl(backlink_delete(idx5, 10), idx5);
-  idx7 = unwrap_bl(backlink_delete(idx6, 5), idx6);
-  idx8 = unwrap_bl(backlink_delete(idx7, 0), idx7);
+  idx6 = backlink_delete(idx5, 10) else _ -> idx5;
+  idx7 = backlink_delete(idx6, 5) else _ -> idx6;
+  idx8 = backlink_delete(idx7, 0) else _ -> idx7;
   empty_b9 = backlink_bucket_size(idx8, 9) == 0 && idx8.bucket_count == 5;
 
   // Re-insert 3 keys; free_slots reuse guarantees slot_src.len() does NOT grow!
-  idx9 = unwrap_bl(backlink_insert(idx8, 100, 9), idx8);
-  idx10 = unwrap_bl(backlink_insert(idx9, 101, 9), idx9);
-  idx11 = unwrap_bl(backlink_insert(idx10, 102, 9), idx10);
+  idx9 = backlink_insert(idx8, 100, 9) else _ -> idx8;
+  idx10 = backlink_insert(idx9, 101, 9) else _ -> idx9;
+  idx11 = backlink_insert(idx10, 102, 9) else _ -> idx10;
   reuse_ok = idx11.slot_src.len() == pool_before_reuse
     && idx11.free_slots.len() == 0
     && backlink_check_invariant(idx11);
 
   pull_b9 = match backlinked_pull(idx11, 9) {
-    #noReverseConsumer -> false,
-    #indexPolicyDenied -> false,
-    #notInImage -> false,
-    #invalidSpec -> false,
-    #boundExceeded -> false,
-    #nonMonotone -> false,
-    pr -> pr.tier == #backlinked && pr.alloc_bytes > 0 && set_equal(pr.preimage, [100, 101, 102]),
+    PullResult(tier:, preimage:, alloc_bytes:) -> tier == #backlinked
+      && alloc_bytes > 0
+      && set_equal(preimage, [100, 101, 102]),
+    _ -> false,
   };
-  fc_del_missing = match backlink_delete(idx11, 9999) { #keyNotFound -> true, _ -> false };
+  fc_del_missing = match backlink_delete(idx11, PRE_TEST_C[#missingKey]) { #keyNotFound -> true, _ -> false };
   zero_bytes_ok && policy_fc_ok && inv1 && inv2 && empty_b9 && reuse_ok && pull_b9 && fc_del_missing
 } test { 0 -> true }
 
@@ -391,17 +341,14 @@ test_lattice_meet_and_composition(_u: int) -> bool {
     initial .acc: [int] = [];
     while x <= 30;
     y = 30 - x;
-    in_z = y >= 12 && y <= 15;
+    in_z = y is int[12..=15];
     acc' = if in_z then acc.push(x) else acc;
   };
   comp_ok = match compose_pull_bijective_then_stencil(e1, e2, 3) {
-    #notInImage -> false,
-    #invalidSpec -> false,
-    #boundExceeded -> false,
-    #nonMonotone -> false,
-    #noReverseConsumer -> false,
-    #indexPolicyDenied -> false,
-    pr -> pr.tier == #finitelyInvertible && pr.alloc_bytes == 0 && set_equal(pr.preimage, bf.acc),
+    PullResult(tier:, preimage:, alloc_bytes:) -> tier == #finitelyInvertible
+      && alloc_bytes == 0
+      && set_equal(preimage, bf.acc),
+    _ -> false,
   };
   lat_ok && comp_ok
 } test { 0 -> true }

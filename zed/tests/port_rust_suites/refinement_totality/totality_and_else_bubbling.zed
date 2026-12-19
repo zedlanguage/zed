@@ -1,0 +1,126 @@
+//! Exhaustive pattern/atom totality, total constant map lookups, `else` error-atom bubbling, single-`else`
+//! multi-arm comma/braced forms, `#_` atom wildcard, non-recatch semantics, and unboxed scalar
+//! `else _ -> fallback` with Perceus RC cleanup of caught heap payloads.
+//!
+//! - Ports: crates/zed-driver/tests/r9_04c_a5_else_e2e.rs
+//! - Ports: crates/zed-driver/tests/r10_else_multiarm_wildatom.rs
+//! - Ports: crates/zed-driver/tests/auto_total_maps.rs
+//! - Ports: crates/zed-check/tests/r10_total_const_maps.rs
+
+/// Auto-total constant map literal covering `#ok`, `#warn`, `#err` without `#notFound`.
+TOTAL_STATUS = { #ok -> 200, #warn -> 299, #err -> 500 };
+
+/// Looks up a proved-covered atom key in `TOTAL_STATUS` with zero failure atoms.
+lookup_total_status(k: #ok | #warn | #err) -> int = TOTAL_STATUS[k] test {
+  #ok -> 200,
+  #warn -> 299,
+  #err -> 500,
+}
+
+/// Exhaustive match over bounded `int[0..=3]` without a wildcard arm.
+score_quad(q: int[0..=3]) -> int = match q { 0 -> 10, 1 -> 20, 2 -> 30, 3 -> 40 } test { 0 -> 10, 3 -> 40 }
+
+/// Exhaustive match over a closed atom union (`#ok | #warn | #err`).
+status_code(s: #ok | #warn | #err) -> int = match s { #ok -> 200, #warn -> 299, #err -> 500 } test {
+  #ok -> 200,
+  #warn -> 299,
+  #err -> 500,
+}
+
+/// Atom wildcard `#_` matches nested and top-level atoms while leaving integers intact.
+match_wild_atom(x: int | #ping | #pong | #wrap(#innerA | #innerB)) -> int = match x {
+  #wrap(#_) -> 300,
+  #_ -> 400,
+  n -> n,
+} test { #wrap(#innerA) -> 300, #wrap(#innerB) -> 300, #ping -> 400, #pong -> 400, 17 -> 17 }
+
+/// Bubbles `#noSuchSlot` and `#emptySlot` upward after translating `#outOfBounds` and `#divByZero`.
+compute_rate(divisors: [int], slot: int) -> int | #noSuchSlot | #emptySlot {
+  d = divisors[slot] else #outOfBounds -> -999;
+  if d == -999 { #noSuchSlot } else { 120 div d else #divByZero -> #emptySlot }
+}
+
+/// Single-`else` comma-separated multi-arm handler with `#_` catch-all.
+rate_comma(divisors: [int], slot: int, extra: bool) -> int {
+  raw = if extra then #mystery else compute_rate(divisors, slot);
+  raw else #noSuchSlot -> -1, #emptySlot -> -2, #_ -> -3
+}
+
+/// Producer yielding heap-allocated atom payloads (`#err(Utf8String)`, `#arr([int])`) and bare atoms.
+may_fail_heap(k: int) -> int | #a | #b | #err(Utf8String) | #arr([int]) | #tail = if k == 0 { #a } else if k
+  == 1 { #b } else if k == 2 { #err("012345678901234567890123456789") } else if k == 3 {
+  #arr([10, 20, 30, 40])
+} else if k == 4 { #tail } else { k * 10 };
+
+/// Braced multi-arm `else` with grouped atoms `(#a | #b)`, payload destructuring, and `#_` RC cleanup.
+handle_braced(k: int) -> int = may_fail_heap(k) else (#a | #b) -> 11, #err(msg) -> msg.len, #_ -> 77 test {
+  0 -> 11,
+  1 -> 11,
+  2 -> 30,
+  3 -> 77,
+  4 -> 77,
+  5 -> 50,
+}
+
+/// Helper returning `#a` or `#b` for non-recatch verification.
+emit_ab(flag: bool) -> int | #a | #b = if flag then #a else #b;
+
+/// Proves non-recatch semantics: `#a -> #b` emits `#b` without being caught by the sibling `#b -> 99` arm.
+non_recatch(flag: bool) -> int {
+  r1 = emit_ab(flag) else #a -> #b, #b -> 99;
+  r2 = emit_ab(flag) else #a -> #emitted, #_ -> 88;
+  match r1 { #b -> 500, n -> n } + match r2 { #emitted -> 600, n -> n }
+} test { true -> 1100, false -> 187 }
+
+/// Unboxed scalar wildcard `else _ -> fallback` across `int`, `f64`, `f32`, and `bool`.
+unbox_i64(xs: [int[0..=255]], i: int[0..=1000]) -> int[0..=255] = xs[i] else _ -> 42;
+
+/// Unboxed `f64` wildcard `else _ -> fallback`.
+unbox_f64(flag: bool, x: f64) -> f64 = if flag then #nanErr else x else _ -> 1.5;
+
+/// Unboxed `f32` wildcard `else _ -> fallback`.
+unbox_f32(flag: bool, x: f32) -> f32 = if flag then #nanErr else x else _ -> 2.5f32;
+
+/// Unboxed `bool` wildcard `else _ -> fallback`.
+unbox_bool(flag: bool, b: bool) -> bool = if flag then #missing else b else _ -> true;
+
+/// Verifies exhaustive `match`, atom unions, `#_` wildcard, and total constant maps.
+test_exhaustive_totality_and_maps() -> bool = lookup_total_status(#ok) == 200
+  && lookup_total_status(#err) == 500
+  && TOTAL_STATUS.get(#warn) == 299
+  && score_quad(2) == 30
+  && status_code(#ok) == 200
+  && status_code(#err) == 500
+  && match_wild_atom(#wrap(#innerA)) == 300
+  && match_wild_atom(#ping) == 400
+  && match_wild_atom(19) == 19;
+
+/// Verifies `else` error-atom bubbling, comma multi-arm, and braced payload destructuring + RC cleanup.
+test_else_bubbling_and_multiarm() -> bool = rate_comma([6, 0], 0, false) == 20
+  && rate_comma([6, 0], 5, false) == -1
+  && rate_comma([6, 0], 1, false) == -2
+  && rate_comma([6, 0], 0, true) == -3
+  && handle_braced(0) == 11
+  && handle_braced(2) == 30
+  && handle_braced(3) == 77
+  && handle_braced(6) == 60;
+
+/// Verifies non-recatch `else` arm semantics.
+test_non_recatch_semantics() -> bool = non_recatch(true) == 1100 && non_recatch(false) == 187;
+
+/// Verifies unboxed scalar wildcard `else _ -> fallback` across all scalar types.
+test_unboxed_wildcard_scalars() -> bool = unbox_i64([7, 8], 5) == 42
+  && unbox_i64([7, 8], 1) == 8
+  && unbox_f64(true, 3.0) == 1.5
+  && unbox_f64(false, 3.0) == 3.0
+  && unbox_f32(true, 4.0f32) == 2.5f32
+  && unbox_bool(true, false);
+
+/// Entry point returning the count of passing totality/`else` test groups (`4`).
+main() -> int {
+  t0 = if test_exhaustive_totality_and_maps() then 1 else 0;
+  t1 = if test_else_bubbling_and_multiarm() then 1 else 0;
+  t2 = if test_non_recatch_semantics() then 1 else 0;
+  t3 = if test_unboxed_wildcard_scalars() then 1 else 0;
+  t0 + t1 + t2 + t3
+}

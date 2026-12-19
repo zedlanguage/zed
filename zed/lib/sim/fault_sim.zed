@@ -146,15 +146,7 @@ fault_sim_write(sim: FaultSim, rec: WalRecord, do_fsync: bool) -> FaultSim {
   if !fire {
     v1 = wal_vfs_append(sim.vfs, rec);
     v2 = if do_fsync then wal_vfs_fsync(v1) else v1;
-    FaultSim(
-      seed: sim.seed,
-      prng: s1.state,
-      mask: sim.mask,
-      ppm: sim.ppm,
-      step: sim.step + 1,
-      vfs: v2,
-      events: sim.events,
-    )
+    sim with { prng = s1.state, step = sim.step + 1, vfs = v2 }
   } else {
     s2 = splitmix64_next(s1.state);
     s3 = splitmix64_next(s2.state);
@@ -167,15 +159,7 @@ fault_sim_write(sim: FaultSim, rec: WalRecord, do_fsync: bool) -> FaultSim {
       #crashStop -> wal_vfs_crash(wal_vfs_append(sim.vfs, rec), s3.value, sim.mask),
       (#ioTimeout | #eintr | #reorderPending | #permissionDenied | #diskFull | #clockSkew) -> sim.vfs,
     };
-    FaultSim(
-      seed: sim.seed,
-      prng: s3.state,
-      mask: sim.mask,
-      ppm: sim.ppm,
-      step: sim.step + 1,
-      vfs: v_next,
-      events: sim.events.push(ev),
-    )
+    sim with { prng = s3.state, step = sim.step + 1, vfs = v_next, events = sim.events.push(ev) }
   }
 }
 

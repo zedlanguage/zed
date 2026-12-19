@@ -18,7 +18,9 @@ local CLUSTER_CFG = {
   #minWorkers -> 1,
   #maxWorkers -> 64,
   #hashMul -> 2654435761,
+  #hashShift -> 16,
   #hashMask31 -> 2147483647,
+  #nilId -> -1,
 };
 
 /// CALM monotonicity classification for dataflow operators.
@@ -77,7 +79,7 @@ local empty_worker() -> WorkerNode {
   eh: [int] = [];
   ei: [UnitImage] = [];
   WorkerNode(
-    worker_id: -1,
+    worker_id: CLUSTER_CFG[#nilId],
     status: #lost,
     epoch: 0,
     watermark: 0,
@@ -92,8 +94,9 @@ local empty_worker() -> WorkerNode {
 partition_for_key(key: int, num_workers: int) -> int | #invalidWorkerCount = if num_workers
   < CLUSTER_CFG[#minWorkers]
   || num_workers > CLUSTER_CFG[#maxWorkers] { #invalidWorkerCount } else {
-  k = if key < 0 { bitXor(key, -1) } else { key };
-  bitAnd(bitXor(k * CLUSTER_CFG[#hashMul], shr(k, 16)), CLUSTER_CFG[#hashMask31]) mod num_workers
+  k = if key < 0 { bitXor(key, CLUSTER_CFG[#nilId]) } else { key };
+  bitAnd(bitXor(k * CLUSTER_CFG[#hashMul], shr(k, CLUSTER_CFG[#hashShift])), CLUSTER_CFG[#hashMask31])
+    mod num_workers
     else #divByZero -> 0
 };
 
@@ -107,7 +110,8 @@ calm_plan_barriers(ops: [OperatorNode], epoch: int) -> CalmPlan {
     initial .mono = 0;
     initial .stage = 0;
     while i < n;
-    op = ops[i] else #outOfBounds -> OperatorNode(op_id: -1, kind: #monotone, partition_key: 0);
+    op = ops[i]
+      else #outOfBounds -> OperatorNode(op_id: CLUSTER_CFG[#nilId], kind: #monotone, partition_key: 0);
     ordered' = ordered.push(op.op_id);
     if op.kind == #nonMonotone {
       next_stage = stage + 1;
@@ -192,37 +196,13 @@ ship_phase2_install_verified(worker: WorkerNode, chunks: [ZirChunk], allowed_gra
       ck = chunks[i] else #outOfBounds -> empty_chunk();
       if !hash_set_contains(ks, us, mask, ck.hash) {
         match zed_verify_zir_chunk(ck, allowed_grant_mask) {
-          #hashMismatch -> {
-            err' = #hashMismatch;
-          },
-          #corruptZir -> {
-            err' = #corruptZir;
-          },
-          #invalidRcBalance -> {
-            err' = #invalidRcBalance;
-          },
-          #grantEscalationDenied -> {
-            err' = #grantEscalationDenied;
-          },
-          #secretExportDenied -> {
-            err' = #secretExportDenied;
-          },
-          #frontierRegression -> {
-            err' = #frontierRegression;
-          },
-          #lost -> {
-            err' = #lost;
-          },
-          #invalidPartition -> {
-            err' = #invalidPartition;
-          },
-          #invalidWorkerCount -> {
-            err' = #invalidWorkerCount;
-          },
-          img -> {
-            ch' = ch.push(img.hash);
-            ci' = ci.push(img);
+          UnitImage(hash:, target_id:, code_len:, grant_mask:, verified:) -> {
+            ch' = ch.push(hash);
+            ci' = ci.push(UnitImage(hash:, target_id:, code_len:, grant_mask:, verified:));
             installed' = installed + 1;
+          },
+          e -> {
+            err' = e;
           },
         };
       };

@@ -20,6 +20,8 @@ local WAL_C = {
   #u32Mask -> 4294967295,
   #byteMask -> 255,
   #bitsPerByte -> 8,
+  #u32Bytes -> 4,
+  #u64Bytes -> 8,
   #crc32Poly -> 3988292384,
   #headerBytes -> 30,
   #crcBytes -> 4,
@@ -31,8 +33,11 @@ local WAL_C = {
   #tornWriteBit -> 4,
 };
 
-/// Total constant map from [WalStrength] to its wire tag byte (`1..=3`).
-local WAL_STRENGTH_TAG = { #transactional -> 1, #idempotent -> 2, #raw -> 3 };
+/// Binary WAL record header field byte offsets.
+local WAL_OFF = { #flags -> 4, #strength -> 5, #seq -> 6, #txId -> 14, #keyLen -> 22, #payloadLen -> 26 };
+
+/// Bijective map between [WalStrength] atoms and their wire tag bytes (`1..=3`).
+local WAL_STRENGTH_TAG = { #transactional <-> 1, #idempotent <-> 2, #raw <-> 3 };
 
 /// Commit durability strength for WAL records.
 ///
@@ -110,13 +115,7 @@ splitmix64_next(state: int) -> PrngStep {
   PrngStep(state: next_s, value: val)
 }
 
-/// Computes IEEE 802.3 CRC32 checksum over [data].
-///
-/// ## Params
-/// - [data]: Byte array.
-///
-/// ## Returns
-/// Unsigned 32-bit CRC32 checksum.
+/// Computes IEEE 802.3 CRC32 checksum over slice `[start, end_idx)` of [data].
 local wal_crc32_range(data: [int], start: int, end_idx: int) -> int {
   lo = if start < 0 then 0 else start;
   hi = if end_idx > data.len() then data.len() else end_idx;
@@ -135,38 +134,30 @@ local wal_crc32_range(data: [int], start: int, end_idx: int) -> int {
   bitAnd(bitXor(lp.crc, WAL_C[#u32Mask]), WAL_C[#u32Mask])
 }
 
+/// Computes IEEE 802.3 CRC32 checksum over [data].
 wal_crc32(data: [int]) -> int = wal_crc32_range(data, 0, data.len());
 
 /// Appends little-endian [count]-byte encoding of [val] to [buf].
-local push_le(buf: [int], val: int, count: int) -> [int] {
-  lp = loop i {
-    initial .acc = buf;
-    while i < count;
-    acc' = acc.push(bitAnd(shr(val, i * WAL_C[#bitsPerByte]), WAL_C[#byteMask]));
-  };
-  lp.acc
-}
+local push_le(buf: [int], val: int, count: int) -> [int] = loop i {
+  initial .acc = buf;
+  while i < count;
+  acc' = acc.push(bitAnd(shr(val, i * WAL_C[#bitsPerByte]), WAL_C[#byteMask]));
+}.acc;
 
 /// Reads little-endian [count]-byte unsigned integer from [buf] at [offset].
-local read_le(buf: [int], offset: int, count: int) -> int {
-  lp = loop i {
-    initial .acc = 0;
-    while i < count;
-    b = bitAnd(buf[offset + i] else #outOfBounds -> 0, WAL_C[#byteMask]);
-    acc' = acc + shl(b, i * WAL_C[#bitsPerByte]);
-  };
-  lp.acc
-}
+local read_le(buf: [int], offset: int, count: int) -> int = loop i {
+  initial .acc = 0;
+  while i < count;
+  b = bitAnd(buf[offset + i] else #outOfBounds -> 0, WAL_C[#byteMask]);
+  acc' = acc + shl(b, i * WAL_C[#bitsPerByte]);
+}.acc;
 
 /// Returns byte slice `[start, end_idx)` of [data].
-wal_slice(data: [int], start: int, end_idx: int) -> [int] {
-  lp = loop i {
-    initial .acc = [];
-    while start + i < end_idx;
-    acc' = acc.push(data[start + i] else #outOfBounds -> 0);
-  };
-  lp.acc
-}
+wal_slice(data: [int], start: int, end_idx: int) -> [int] = loop i {
+  initial .acc = [];
+  while start + i < end_idx;
+  acc' = acc.push(data[start + i] else #outOfBounds -> 0);
+}.acc;
 
 /// Creates an empty [WalVfs] with zero handles.
 ///
@@ -181,11 +172,7 @@ wal_vfs_new() -> WalVfs = WalVfs(durable: [], pending: [], open_handles: 0);
 ///
 /// ## Returns
 /// Updated [WalVfs] with incremented `open_handles`.
-wal_vfs_open(vfs: WalVfs) -> WalVfs = WalVfs(
-  durable: vfs.durable,
-  pending: vfs.pending,
-  open_handles: vfs.open_handles + 1,
-);
+wal_vfs_open(vfs: WalVfs) -> WalVfs = vfs with { open_handles = vfs.open_handles + 1 };
 
 /// Closes one virtual handle on [vfs] (saturating at `0`).
 ///
@@ -194,11 +181,9 @@ wal_vfs_open(vfs: WalVfs) -> WalVfs = WalVfs(
 ///
 /// ## Returns
 /// Updated [WalVfs].
-wal_vfs_close(vfs: WalVfs) -> WalVfs = WalVfs(
-  durable: vfs.durable,
-  pending: vfs.pending,
-  open_handles: if vfs.open_handles > 0 then vfs.open_handles - 1 else 0,
-);
+wal_vfs_close(vfs: WalVfs) -> WalVfs = vfs with {
+  open_handles = if vfs.open_handles > 0 then vfs.open_handles - 1 else 0,
+};
 
 /// Encodes one [WalRecord] into a CRC32-protected binary frame.
 ///
@@ -211,10 +196,10 @@ wal_encode_record(rec: WalRecord) -> [int] {
   flag_b = if rec.is_commit then WAL_C[#flagCommit] else 0;
   stag = WAL_STRENGTH_TAG[rec.strength];
   b0 = [WAL_C[#m0], WAL_C[#m1], WAL_C[#m2], WAL_C[#m3], flag_b, stag];
-  b1 = push_le(b0, rec.seq, 8);
-  b2 = push_le(b1, rec.tx_id, 8);
-  b3 = push_le(b2, rec.idem_key.len(), 4);
-  b4 = push_le(b3, rec.payload.len(), 4);
+  b1 = push_le(b0, rec.seq, WAL_C[#u64Bytes]);
+  b2 = push_le(b1, rec.tx_id, WAL_C[#u64Bytes]);
+  b3 = push_le(b2, rec.idem_key.len(), WAL_C[#u32Bytes]);
+  b4 = push_le(b3, rec.payload.len(), WAL_C[#u32Bytes]);
   b5 = loop i {
     initial .acc = b4;
     while i < rec.idem_key.len();
@@ -243,7 +228,7 @@ wal_vfs_append(vfs: WalVfs, rec: WalRecord) -> WalVfs {
     while i < enc.len();
     acc' = acc.push(enc[i] else #outOfBounds -> 0);
   };
-  WalVfs(durable: vfs.durable, pending: lp.acc, open_handles: vfs.open_handles)
+  vfs with { pending = lp.acc }
 }
 
 /// Flushes [vfs]'s buffered `pending` image to `durable` storage.
@@ -253,11 +238,7 @@ wal_vfs_append(vfs: WalVfs, rec: WalRecord) -> WalVfs {
 ///
 /// ## Returns
 /// Updated [WalVfs] with `durable == pending`.
-wal_vfs_fsync(vfs: WalVfs) -> WalVfs = WalVfs(
-  durable: vfs.pending,
-  pending: vfs.pending,
-  open_handles: vfs.open_handles,
-);
+wal_vfs_fsync(vfs: WalVfs) -> WalVfs = vfs with { durable = vfs.pending };
 
 /// Simulates a power-loss crash on [vfs] using [seed] and fault bitmask [mask].
 ///
@@ -304,47 +285,43 @@ wal_recover(bytes: [int]) -> WalRecovery {
     m2 = bytes[off + 2] else #outOfBounds -> 0;
     m3 = bytes[off + 3] else #outOfBounds -> 0;
     valid_magic = m0 == WAL_C[#m0] && m1 == WAL_C[#m1] && m2 == WAL_C[#m2] && m3 == WAL_C[#m3];
-    klen = read_le(bytes, off + 22, 4);
-    plen = read_le(bytes, off + 26, 4);
+    klen = read_le(bytes, off + WAL_OFF[#keyLen], WAL_C[#u32Bytes]);
+    plen = read_le(bytes, off + WAL_OFF[#payloadLen], WAL_C[#u32Bytes]);
     hdr_end = off + WAL_C[#headerBytes];
     body_end = hdr_end + klen + plen;
     frame_end = body_end + WAL_C[#crcBytes];
     in_bounds = valid_magic && klen >= 0 && plen >= 0 && frame_end <= bytes.len();
     crc_ok = if in_bounds then wal_crc32_range(bytes, off, body_end)
-      == read_le(bytes, body_end, 4) else false;
-    stag = bytes[off + 5] else #outOfBounds -> 0;
-    ok = crc_ok
-      && (stag == WAL_STRENGTH_TAG[#transactional]
-        || stag == WAL_STRENGTH_TAG[#idempotent]
-        || stag == WAL_STRENGTH_TAG[#raw]);
-    is_commit = bitAnd(bytes[off + 4] else #outOfBounds -> 0, WAL_C[#flagCommit]) != 0;
-    tx_id = read_le(bytes, off + 14, 8);
-    key_hash = if ok && stag == WAL_STRENGTH_TAG[#idempotent] then wal_crc32_range(
-      bytes,
-      hdr_end,
-      hdr_end + klen,
-    ) else 0;
-    prev_tx = tx_pending[tx_id] else #notFound -> 0;
-    next_tx = if ok && stag == WAL_STRENGTH_TAG[#transactional] {
-      if is_commit then tx_pending.set(tx_id, 0) else tx_pending.set(tx_id, prev_tx + 1)
-    } else { tx_pending };
-    next_comm = if ok && stag == WAL_STRENGTH_TAG[#transactional] && is_commit then committed_tx
-      + prev_tx
-      + 1 else committed_tx;
-    seen = idem_seen[key_hash] else #notFound -> false;
-    next_idem = if ok && stag == WAL_STRENGTH_TAG[#idempotent] then idem_seen.set(
-      key_hash,
-      true,
-    ) else idem_seen;
-    next_dups = if ok && stag == WAL_STRENGTH_TAG[#idempotent] && seen then idem_dups + 1 else idem_dups;
-    next_raw = if ok && stag == WAL_STRENGTH_TAG[#raw] then raw_cnt + 1 else raw_cnt;
-    off' = if ok then frame_end else off;
-    done' = !ok;
-    tx_pending' = next_tx;
-    committed_tx' = next_comm;
-    idem_seen' = next_idem;
-    idem_dups' = next_dups;
-    raw_cnt' = next_raw;
+      == read_le(bytes, body_end, WAL_C[#crcBytes]) else false;
+    stag = bytes[off + WAL_OFF[#strength]] else #outOfBounds -> 0;
+    is_commit = bitAnd(bytes[off + WAL_OFF[#flags]] else #outOfBounds -> 0, WAL_C[#flagCommit]) != 0;
+    tx_id = read_le(bytes, off + WAL_OFF[#txId], WAL_C[#u64Bytes]);
+    if !crc_ok {
+      done' = true;
+    } else {
+      match WAL_STRENGTH_TAG.inv[stag] {
+        #transactional -> {
+          prev_tx = tx_pending[tx_id] else #notFound -> 0;
+          tx_pending' = if is_commit then tx_pending.set(tx_id, 0) else tx_pending.set(tx_id, prev_tx + 1);
+          committed_tx' = if is_commit then committed_tx + prev_tx + 1 else committed_tx;
+          off' = frame_end;
+        },
+        #idempotent -> {
+          key_hash = wal_crc32_range(bytes, hdr_end, hdr_end + klen);
+          seen = idem_seen[key_hash] else #notFound -> false;
+          idem_seen' = idem_seen.set(key_hash, true);
+          idem_dups' = if seen then idem_dups + 1 else idem_dups;
+          off' = frame_end;
+        },
+        #raw -> {
+          raw_cnt' = raw_cnt + 1;
+          off' = frame_end;
+        },
+        #outOfBounds -> {
+          done' = true;
+        },
+      };
+    };
   };
   rolled = lp.tx_pending.values().foldl(0, (a, c) -> a + c);
   WalRecovery(

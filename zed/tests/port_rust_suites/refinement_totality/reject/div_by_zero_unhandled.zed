@@ -1,0 +1,8 @@
+//! expect-reject: E_UNHANDLED_FAILURE
+//!
+//! Dividing by an unrefined `int` may yield `#divByZero`, which must be handled or declared.
+//!
+//! - Ports: crates/zed-check/tests/diag_safety_and_constraints.rs
+
+/// Divides without proving `b != 0` or handling `#divByZero`.
+bad_div(a: int, b: int) -> int = a div b;

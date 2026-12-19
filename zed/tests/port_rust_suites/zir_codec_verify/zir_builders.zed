@@ -1,0 +1,441 @@
+//! Shared pure-Zed ZIR module fixture builders and byte helpers (`PortCaps = []`).
+//!
+//! Directly exercises `zed/selfhost/zir/` builders to construct deterministic RVSDG modules, control regions,
+//! and linear chains for codec round-trip, Merkle alpha-hashing, and tree-shaking suites.
+
+import intern.interner.{StringInterner, SymId, interner_intern, interner_new};
+import span.types.{Span, byte_pos_new, file_id_new, span_new, span_synthetic};
+import zir.builder.{
+  ModuleBuilder,
+  builder_begin_function,
+  builder_create_region,
+  builder_finish,
+  builder_new,
+  builder_set_entry,
+  builder_set_region_results,
+  param_spec_named,
+  param_spec_new,
+};
+import zir.builder_emit.{
+  builder_emit_apply,
+  builder_emit_const,
+  builder_emit_else_handle,
+  builder_emit_gamma,
+  builder_emit_prim,
+};
+import zir.facts.{EdgeFact, edge_fact_typed, edge_fact_with_purity};
+import zir.ir.{ZirModule, zir_module_new};
+import zir.ir_ops.{ElseArm, PrimOp};
+
+/// Shared fixture constants for ZIR module builders.
+BUILD_K = { #cSeven -> 7, #cFortyTwo -> 42, #cThree -> 3, #cTen -> 10 };
+
+/// Returns a pure integer [EdgeFact].
+int_fact() -> EdgeFact = edge_fact_with_purity(edge_fact_typed(#int), #pure);
+
+/// Returns a pure boolean [EdgeFact].
+bool_fact() -> EdgeFact = edge_fact_with_purity(edge_fact_typed(#bool), #pure);
+
+/// Returns an empty fallback [ZirModule] on impossible builder error.
+local fallback_mod() -> ZirModule = zir_module_new();
+
+/// Builds a rich 2-function ZIR module exercising integer/bool/string/atom constants, binary primitives,
+/// direct function calls, and `#gamma` conditional branching.
+build_rich_codec_module() -> (StringInterner, ZirModule) {
+  (it1, s_add) = interner_intern(interner_new(), "helper_add");
+  (it2, s_main) = interner_intern(it1, "entry_main");
+  (it3, s_x) = interner_intern(it2, "x");
+  (it4, s_y) = interner_intern(it3, "y");
+  (it5, s_ok) = interner_intern(it4, "ok");
+  sp = span_synthetic();
+  fi = int_fact();
+  fb = bool_fact();
+  m = match builder_begin_function(
+    builder_new(),
+    s_add,
+    [param_spec_named(s_x, fi), param_spec_named(s_y, fi)],
+    false,
+    sp,
+  ) {
+    #err(_) -> fallback_mod(),
+    (b1, f_add, r_add, p_add) -> {
+      px = p_add[0] else #outOfBounds -> 0;
+      py = p_add[1] else #outOfBounds -> 0;
+      match builder_emit_prim(b1, r_add, #add, [px, py], fi, sp) {
+        #err(_) -> fallback_mod(),
+        (b2, _, v_sum) -> match builder_set_region_results(b2, r_add, [v_sum]) {
+          #err(_) -> fallback_mod(),
+          b3 -> build_rich_main_body(b3, f_add, s_main, s_ok, fi, fb, sp),
+        },
+      }
+    },
+  };
+  (it5, m)
+}
+
+/// Completes [build_rich_codec_module] by adding the entry function with literals, `#gamma`, and direct call.
+local build_rich_main_body(
+  b0: ModuleBuilder,
+  f_add: int,
+  s_main: SymId,
+  s_ok: SymId,
+  fi: EdgeFact,
+  fb: EdgeFact,
+  sp: Span,
+) -> ZirModule {
+  match builder_begin_function(b0, s_main, [], true, sp) {
+    #err(_) -> fallback_mod(),
+    (b1, f_main, r_main, _) -> match builder_emit_const(b1, r_main, #int(BUILD_K[#cSeven]), fi, sp) {
+      #err(_) -> fallback_mod(),
+      (b2, _, v7) -> match builder_emit_const(b2, r_main, #int(BUILD_K[#cFortyTwo]), fi, sp) {
+        #err(_) -> fallback_mod(),
+        (b3, _, v42) -> match builder_emit_const(b3, r_main, #bool(true), fb, sp) {
+          #err(_) -> fallback_mod(),
+          (b4, _, vtrue) -> match builder_emit_const(
+            b4,
+            r_main,
+            #str("zir-codec"),
+            edge_fact_typed(#str),
+            sp,
+          ) {
+            #err(_) -> fallback_mod(),
+            (b5, _, _) -> match builder_emit_const(
+              b5,
+              r_main,
+              #atom(s_ok),
+              edge_fact_typed(#atomSym(s_ok)),
+              sp,
+            ) {
+              #err(_) -> fallback_mod(),
+              (b6, _, _) -> finish_rich_main_gamma(b6, f_add, f_main, r_main, v7, v42, vtrue, fi, sp),
+            },
+          },
+        },
+      },
+    },
+  }
+}
+
+/// Emits the `#gamma` branch and direct `#apply` into `entry_main` and finalizes the module.
+local finish_rich_main_gamma(
+  b0: ModuleBuilder,
+  f_add: int,
+  f_main: int,
+  r_main: int,
+  v7: int,
+  v42: int,
+  vtrue: int,
+  fi: EdgeFact,
+  sp: Span,
+) -> ZirModule {
+  match builder_create_region(b0, #gammaBranch, [param_spec_new(fi), param_spec_new(fi)]) {
+    #err(_) -> fallback_mod(),
+    (b1, r_then, pt) -> {
+      t0 = pt[0] else #outOfBounds -> 0;
+      t1 = pt[1] else #outOfBounds -> 0;
+      match builder_emit_apply(b1, r_then, #direct(f_add), [t0, t1], [fi], sp) {
+        #err(_) -> fallback_mod(),
+        (b2, _, vt_outs) -> match builder_set_region_results(
+          b2,
+          r_then,
+          [vt_outs[0] else #outOfBounds -> t0],
+        ) {
+          #err(_) -> fallback_mod(),
+          b3 -> match builder_create_region(b3, #gammaBranch, [param_spec_new(fi), param_spec_new(fi)]) {
+            #err(_) -> fallback_mod(),
+            (b4, r_else, pe) -> {
+              e0 = pe[0] else #outOfBounds -> 0;
+              e1 = pe[1] else #outOfBounds -> 0;
+              match builder_emit_prim(b4, r_else, #sub, [e1, e0], fi, sp) {
+                #err(_) -> fallback_mod(),
+                (b5, _, ve) -> match builder_set_region_results(b5, r_else, [ve]) {
+                  #err(_) -> fallback_mod(),
+                  b6 -> match builder_emit_gamma(b6, r_main, vtrue, [v7, v42], [r_then, r_else], [fi], sp) {
+                    #err(_) -> fallback_mod(),
+                    (b7, _, g_outs) -> match builder_set_region_results(
+                      b7,
+                      r_main,
+                      [g_outs[0] else #outOfBounds -> v7],
+                    ) {
+                      #err(_) -> fallback_mod(),
+                      b8 -> builder_finish(builder_set_entry(b8, f_main)),
+                    },
+                  },
+                },
+              }
+            },
+          },
+        },
+      }
+    },
+  }
+}
+
+/// Builds a parameterized 2-function module for alpha-equivalence and sensitivity tests.
+build_alpha_pair_module(
+  interner: StringInterner,
+  helper_name: Utf8String,
+  entry_name: Utf8String,
+  op: PrimOp,
+  swap_operands: bool,
+  reverse_order: bool,
+  const_rhs: int,
+  span_offset: int,
+) -> (StringInterner, ZirModule) {
+  (it1, s_h) = interner_intern(interner, helper_name);
+  (it2, s_e) = interner_intern(it1, entry_name);
+  sp = span_new(file_id_new(0), byte_pos_new(span_offset), byte_pos_new(span_offset + BUILD_K[#cThree]));
+  fi = int_fact();
+  b0 = builder_new();
+  m = if reverse_order { build_alpha_entry_first(b0, s_h, s_e, op, swap_operands, const_rhs, fi, sp) } else {
+    build_alpha_helper_first(b0, s_h, s_e, op, swap_operands, const_rhs, fi, sp)
+  };
+  (it2, m)
+}
+
+/// Helper-first emission for [build_alpha_pair_module].
+local build_alpha_helper_first(
+  b0: ModuleBuilder,
+  s_h: SymId,
+  s_e: SymId,
+  op: PrimOp,
+  swap_operands: bool,
+  const_rhs: int,
+  fi: EdgeFact,
+  sp: Span,
+) -> ZirModule {
+  match builder_begin_function(b0, s_h, [param_spec_new(fi), param_spec_new(fi)], false, sp) {
+    #err(_) -> fallback_mod(),
+    (b1, f_h, r_h, ph) -> {
+      p0 = ph[0] else #outOfBounds -> 0;
+      p1 = ph[1] else #outOfBounds -> 0;
+      args = if swap_operands { [p1, p0] } else { [p0, p1] };
+      match builder_emit_prim(b1, r_h, op, args, fi, sp) {
+        #err(_) -> fallback_mod(),
+        (b2, _, vr) -> match builder_set_region_results(b2, r_h, [vr]) {
+          #err(_) -> fallback_mod(),
+          b3 -> emit_alpha_caller(b3, s_e, f_h, const_rhs, fi, sp),
+        },
+      }
+    },
+  }
+}
+
+/// Entry-first emission for [build_alpha_pair_module] (tests declaration-order invariance).
+local build_alpha_entry_first(
+  b0: ModuleBuilder,
+  s_h: SymId,
+  s_e: SymId,
+  op: PrimOp,
+  swap_operands: bool,
+  const_rhs: int,
+  fi: EdgeFact,
+  sp: Span,
+) -> ZirModule {
+  match builder_begin_function(b0, s_e, [], true, sp) {
+    #err(_) -> fallback_mod(),
+    (b1, f_e, r_e, _) -> match builder_begin_function(
+      b1,
+      s_h,
+      [param_spec_new(fi), param_spec_new(fi)],
+      false,
+      sp,
+    ) {
+      #err(_) -> fallback_mod(),
+      (b2, f_h, r_h, ph) -> {
+        p0 = ph[0] else #outOfBounds -> 0;
+        p1 = ph[1] else #outOfBounds -> 0;
+        args = if swap_operands { [p1, p0] } else { [p0, p1] };
+        match builder_emit_prim(b2, r_h, op, args, fi, sp) {
+          #err(_) -> fallback_mod(),
+          (b3, _, vr) -> match builder_set_region_results(b3, r_h, [vr]) {
+            #err(_) -> fallback_mod(),
+            b4 -> finish_alpha_entry_body(b4, f_e, r_e, f_h, const_rhs, fi, sp),
+          },
+        }
+      },
+    },
+  }
+}
+
+/// Emits `(10, const_rhs)` call to [f_h] inside [r_e] and finalizes entry [f_e].
+local finish_alpha_entry_body(
+  b0: ModuleBuilder,
+  f_e: int,
+  r_e: int,
+  f_h: int,
+  const_rhs: int,
+  fi: EdgeFact,
+  sp: Span,
+) -> ZirModule {
+  match builder_emit_const(b0, r_e, #int(BUILD_K[#cTen]), fi, sp) {
+    #err(_) -> fallback_mod(),
+    (b1, _, va) -> match builder_emit_const(b1, r_e, #int(const_rhs), fi, sp) {
+      #err(_) -> fallback_mod(),
+      (b2, _, vb) -> match builder_emit_apply(b2, r_e, #direct(f_h), [va, vb], [fi], sp) {
+        #err(_) -> fallback_mod(),
+        (b3, _, outs) -> match builder_set_region_results(b3, r_e, [outs[0] else #outOfBounds -> va]) {
+          #err(_) -> fallback_mod(),
+          b4 -> builder_finish(builder_set_entry(b4, f_e)),
+        },
+      },
+    },
+  }
+}
+
+/// Emits the entry caller function calling [f_h] on `(10, const_rhs)`.
+local emit_alpha_caller(
+  b0: ModuleBuilder,
+  s_e: SymId,
+  f_h: int,
+  const_rhs: int,
+  fi: EdgeFact,
+  sp: Span,
+) -> ZirModule {
+  match builder_begin_function(b0, s_e, [], true, sp) {
+    #err(_) -> fallback_mod(),
+    (b1, f_e, r_e, _) -> finish_alpha_entry_body(b1, f_e, r_e, f_h, const_rhs, fi, sp),
+  }
+}
+
+/// Builds a ZIR module with an `#elseHandle` node having 2 failure-atom arms in either `[a, b]` or `[b, a]`
+/// order (testing `#elseHandle` arm-order alpha invariance).
+build_else_arms_module(reverse_arms: bool) -> (StringInterner, ZirModule) {
+  (it1, s_main) = interner_intern(interner_new(), "else_main");
+  (it2, s_a) = interner_intern(it1, "divZero");
+  (it3, s_b) = interner_intern(it2, "outOfBounds");
+  sp = span_synthetic();
+  fi = int_fact();
+  m = match builder_begin_function(builder_new(), s_main, [], true, sp) {
+    #err(_) -> fallback_mod(),
+    (b1, f_main, r_main, _) -> match builder_create_region(b1, #elseBody, []) {
+      #err(_) -> fallback_mod(),
+      (b2, r_body, _) -> match builder_emit_const(b2, r_body, #int(BUILD_K[#cFortyTwo]), fi, sp) {
+        #err(_) -> fallback_mod(),
+        (b3, _, vb) -> match builder_set_region_results(b3, r_body, [vb]) {
+          #err(_) -> fallback_mod(),
+          b4 -> finish_else_arms(b4, f_main, r_main, r_body, s_a, s_b, reverse_arms, fi, sp),
+        },
+      },
+    },
+  };
+  (it3, m)
+}
+
+/// Completes [build_else_arms_module] with two handler regions and `#elseHandle` emission.
+local finish_else_arms(
+  b0: ModuleBuilder,
+  f_main: int,
+  r_main: int,
+  r_body: int,
+  s_a: SymId,
+  s_b: SymId,
+  reverse_arms: bool,
+  fi: EdgeFact,
+  sp: Span,
+) -> ZirModule {
+  match builder_create_region(b0, #elseHandler, [param_spec_new(fi)]) {
+    #err(_) -> fallback_mod(),
+    (b1, r_ha, _) -> match builder_emit_const(b1, r_ha, #int(1), fi, sp) {
+      #err(_) -> fallback_mod(),
+      (b2, _, v1) -> match builder_set_region_results(b2, r_ha, [v1]) {
+        #err(_) -> fallback_mod(),
+        b3 -> match builder_create_region(b3, #elseHandler, [param_spec_new(fi)]) {
+          #err(_) -> fallback_mod(),
+          (b4, r_hb, _) -> match builder_emit_const(b4, r_hb, #int(2), fi, sp) {
+            #err(_) -> fallback_mod(),
+            (b5, _, v2) -> match builder_set_region_results(b5, r_hb, [v2]) {
+              #err(_) -> fallback_mod(),
+              b6 -> {
+                arm_a = ElseArm(atom: s_a, handler: r_ha);
+                arm_b = ElseArm(atom: s_b, handler: r_hb);
+                arms = if reverse_arms { [arm_b, arm_a] } else { [arm_a, arm_b] };
+                match builder_emit_else_handle(b6, r_main, r_body, arms, #none, [], [fi], sp) {
+                  #err(_) -> fallback_mod(),
+                  (b7, _, outs) -> match builder_set_region_results(
+                    b7,
+                    r_main,
+                    [outs[0] else #outOfBounds -> 0],
+                  ) {
+                    #err(_) -> fallback_mod(),
+                    b8 -> builder_finish(builder_set_entry(b8, f_main)),
+                  },
+                }
+              },
+            },
+          },
+        },
+      },
+    },
+  }
+}
+
+/// Builds a linear chain of [n] `#add` nodes in a single entry function (for `1x -> 8x` PMU scaling).
+build_linear_chain_module(n: int) -> (StringInterner, ZirModule) {
+  (it1, s_main) = interner_intern(interner_new(), "chain_main");
+  sp = span_synthetic();
+  fi = int_fact();
+  m = match builder_begin_function(builder_new(), s_main, [param_spec_new(fi)], true, sp) {
+    #err(_) -> fallback_mod(),
+    (b1, f_main, r_main, ps) -> {
+      p0 = ps[0] else #outOfBounds -> 0;
+      match builder_emit_const(b1, r_main, #int(1), fi, sp) {
+        #err(_) -> fallback_mod(),
+        (b2, _, v_one) -> {
+          st = loop i {
+            initial .cur_b = b2;
+            initial .cur_v = p0;
+            initial .ok = true;
+            while i < n && ok;
+            (nb, nv, nok) = match builder_emit_prim(cur_b, r_main, #add, [cur_v, v_one], fi, sp) {
+              #err(_) -> (cur_b, cur_v, false),
+              (b_next, _, v_next) -> (b_next, v_next, true),
+            };
+            cur_b' = nb;
+            cur_v' = nv;
+            ok' = nok;
+          };
+          match builder_set_region_results(st.cur_b, r_main, [st.cur_v]) {
+            #err(_) -> fallback_mod(),
+            b3 -> builder_finish(builder_set_entry(b3, f_main)),
+          }
+        },
+      }
+    },
+  };
+  (it1, m)
+}
+
+/// Returns `true` when [a] and [b] are byte-identical integer arrays.
+bytes_eq(a: [int], b: [int]) -> bool = if a.len != b.len { false } else {
+  loop i {
+    initial .ok = true;
+    while i < a.len && ok;
+    va = a[i] else #outOfBounds -> -1;
+    vb = b[i] else #outOfBounds -> -2;
+    ok' = va == vb;
+  }.ok
+};
+
+/// Returns the prefix of [bs] of length [len] (clamped to `bs.len`).
+slice_prefix(bs: [int], len: int) -> [int] {
+  lim = if len < bs.len { len } else { bs.len };
+  loop i {
+    initial .out: [int] = [];
+    while i < lim;
+    v = bs[i] else #outOfBounds -> 0;
+    out' = out.push(v);
+  }.out
+}
+
+/// Returns a copy of [bs] with index [idx] replaced by [val].
+patch_byte(bs: [int], idx: int, val: int) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < bs.len;
+  v = if i == idx { val } else { bs[i] else #outOfBounds -> 0 };
+  out' = out.push(v);
+}.out;
+
+/// Minimal pure entrypoint for standalone hygiene checks.
+main() -> int = if bytes_eq([1, 2], slice_prefix([1, 2, 3], 2))
+  && !bytes_eq([1, 2], patch_byte([1, 2], 0, 9)) { BUILD_K[#cFortyTwo] } else { 0 };

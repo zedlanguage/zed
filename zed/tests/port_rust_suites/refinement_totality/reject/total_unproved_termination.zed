@@ -1,0 +1,10 @@
+//! expect-reject: E_TOTAL_UNPROVED_TERMINATION
+//!
+//! A `@total` recursive function that increases its argument cannot be proved terminating.
+//!
+//! - Ports: crates/zed-verify/tests/termination_adversarial_a.rs
+//! - Ports: crates/zed-check/tests/audit_term_where_sec_regressions.rs
+
+/// Claims `@total` while recursing on `n + 1` instead of strictly decreasing.
+@total
+bad_total_inc(n: int[0..]) -> int = if n == 0 then 0 else bad_total_inc(n + 1);

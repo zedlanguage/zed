@@ -1,0 +1,8 @@
+//! expect-reject: E_UNREACHABLE_MATCH_ARM
+//!
+//! An arm fully subsumed by an earlier range arm is unreachable and rejected.
+//!
+//! - Ports: crates/zed-check/tests/match_exhaust.rs
+
+/// The trailing `1` arm is subsumed by `(0..=2)` before it.
+bad_overlap(t: int[0..=2]) -> int = match t { 0 -> 1, (0..=2) -> 2, 1 -> 3 };

@@ -1,0 +1,103 @@
+//! Pure-Zed port: `1x -> 8x` PMU scaling workload kernels for `struct ... grammar` binary, bitfield,
+//! `SmallBytes` inline codec, heap-codec pipelines (`ExpectZero` on `<= 14 B` `SmallBytes` slice/concat,
+//! `MustAllocate` on `struct ... grammar` / heap `Bytes` + UTF-8, and `O(1)` `Bytes.slice` view extraction).
+
+/// 14-byte `SmallBytes`-resident binary wire grammar.
+struct SmallFrame14 grammar {
+  magic: u16 with endian(#big)
+  seq: u32 with endian(#little)
+  ts: u64 with endian(#big)
+}
+
+/// 4-byte MSB-first packed bitfield telemetry header.
+struct BitHdr4 grammar {
+  ver: u8 with bits(4) with bitorder(#msb)
+  flags: u8 with bits(4) with bitorder(#msb)
+  kind: u8 with bits(3) with bitorder(#msb)
+  tag: u16 with bits(13) with endian(#big) with bitorder(#msb)
+  crc: u8
+}
+
+/// O(n) 14-byte binary grammar encode+decode loop.
+bench_small_grammar_14b(n: int[0..=200000]) -> int = loop i {
+  initial .acc = 0;
+  while i < n;
+  wire = SmallFrame14(magic: 0x5A44, seq: i, ts: i * 17 + 3).serializeBytes;
+  dec = SmallFrame14.parseBytes(wire) else #syntaxError(_) -> SmallFrame14(magic: 0, seq: 0, ts: 0);
+  acc' = (acc + dec.seq + dec.ts mod 97) mod 1000003;
+}.acc;
+
+/// O(n) 4-byte bitfield grammar encode+decode loop.
+bench_small_bitfield_4b(n: int[0..=200000]) -> int = loop i {
+  initial .acc = 0;
+  while i < n;
+  wire = BitHdr4(ver: 4, flags: i mod 16, kind: i mod 8, tag: i mod 8192, crc: i mod 256).serializeBytes;
+  dec = BitHdr4.parseBytes(wire) else #syntaxError(_) -> BitHdr4(ver: 0, flags: 0, kind: 0, tag: 0, crc: 0);
+  acc' = (acc + dec.tag + dec.crc + dec.flags) mod 1000003;
+}.acc;
+
+/// Constructs a 14-byte inline `SmallBytes` seed outside the measured loop.
+make_small_seed14() -> Bytes = Bytes(90, 68, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12);
+
+/// O(n) zero-heap-allocation `<= 14 B` `SmallBytes` slice + concat + zigzag loop (`ExpectZero`).
+bench_small_bytes_slice_14b(seed: Bytes, n: int[0..=200000]) -> int = loop i {
+  initial .acc = 0;
+  while i < n;
+  lo = seed.slice(0, 7);
+  hi = seed.slice(7, 14);
+  rot = hi ++ lo;
+  idx = i mod 14;
+  b = rot[idx] else #outOfBounds -> 0;
+  zz = bin_zigzag_decode(bin_zigzag_encode(i - 256));
+  acc' = (acc + b + rot.len + zz mod 97) mod 1000003;
+}.acc;
+
+/// O(n) heap-allocating codec workload (16-byte rope concat + strict UTF-8 decode).
+bench_heap_codec_linear(n: int[0..=50000]) -> int {
+  half = Bytes(65, 66, 67, 68, 69, 70, 71, 72);
+  loop i {
+    initial .acc = 0;
+    while i < n;
+    heap16 = half ++ half;
+    s = utf8Text().decode(heap16) else #badEncoding(_) -> "", #invalid -> "";
+    acc' = (acc + s.byte_len + heap16.len) mod 1000003;
+  }.acc
+}
+
+/// Builds a heap `Bytes` buffer of length [n] outside the measured `O(1)` slice window.
+make_heap_bytes(n: int[0..=100000]) -> Bytes {
+  chunks = for i in 0..<n { Bytes(65 + i mod 26) };
+  fin = loop {
+    initial .cur = chunks;
+    while cur.len > 1;
+    cur' = loop i {
+      initial .nxt: [Bytes] = [];
+      while i * 2 < cur.len;
+      a = cur[i * 2] else #outOfBounds -> Bytes();
+      nxt' = if i * 2 + 1 < cur.len { nxt.push(a ++ (cur[i * 2 + 1] else #outOfBounds -> Bytes())) } else {
+        nxt.push(a)
+      };
+    }.nxt;
+  }.cur;
+  fin[0] else #outOfBounds -> Bytes()
+}
+
+/// O(1) zero-copy `Bytes.slice` view extraction over a heap buffer.
+bench_bytes_slice_o1(buf: Bytes) -> int {
+  sl = buf.slice(3, buf.len - 3);
+  a = sl[0] else #outOfBounds -> 0;
+  b = sl[sl.len - 1] else #outOfBounds -> 0;
+  sl.len + a + b
+}
+
+/// Verifies all 5 PMU workload kernels produce deterministic non-trivial outputs.
+test_pmu_kernels_self_check() -> bool {
+  r0 = bench_small_grammar_14b(32);
+  r1 = bench_small_bitfield_4b(32);
+  r2 = bench_small_bytes_slice_14b(make_small_seed14(), 32);
+  r3 = bench_heap_codec_linear(16);
+  r4 = bench_bytes_slice_o1(make_heap_bytes(64));
+  r0 > 0 && r1 > 0 && r2 > 0 && r3 == 512 && r4 > 58
+} test { test_pmu_kernels_self_check() -> true }
+
+main() -> int = if test_pmu_kernels_self_check() then 1 else 0;

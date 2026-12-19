@@ -1,0 +1,120 @@
+//! Pure-Zed port of stripped `< 1 MB` standalone ELF-64 security audit rules: ELF-64 header validation,
+//! strict `< 1_000_000` byte size budget, zero DWARF debug bytes, zero `RPATH`/`RUNPATH` entries, and
+//! compiler symbol denylist screening.
+//!
+//! - Ports: crates/zed-codegen/tests/aot_elf_dwarf_and_size.rs
+//! - Ports: crates/zed-codegen/tests/audit_codegen_slice_c3_cov.rs
+//! - Ports: crates/zed-codegen/tests/r7_ffi_call_security.rs
+
+/// Standalone stripped ELF size budget (`1_000_000` bytes, strict `<`).
+local MAX_STANDALONE_ELF_BYTES: int = 1000000;
+
+/// Audit outcome for a candidate standalone ELF binary.
+type ElfAuditVerdict = #ok
+  | #badMagic
+  | #badClass64
+  | #badEndian
+  | #sizeBudgetExceeded
+  | #nonzeroDebugBytes
+  | #rpathPresent
+  | #disallowedCompilerSymbol
+  | #emptyText;
+
+/// Metadata summary of an ELF-64 binary mirror of `ElfAuditSummary`.
+struct ElfAuditSpec {
+  magic0: int = 127,
+  magic1: int = 69,
+  magic2: int = 76,
+  magic3: int = 70,
+  elf_class: int = 2,
+  elf_data: int = 1,
+  total_bytes: int = 0,
+  text_bytes: int = 0,
+  debug_bytes: int = 0,
+  rpath_count: int = 0,
+  denied_sym_count: int = 0,
+}
+
+/// Validates a standalone ELF-64 audit summary against all security and size-budget invariants.
+audit_elf_spec(spec: ElfAuditSpec, max_bytes: int) -> ElfAuditVerdict = if spec.magic0 != 127
+  || spec.magic1 != 69
+  || spec.magic2 != 76
+  || spec.magic3 != 70 { #badMagic } else if spec.elf_class != 2 { #badClass64 } else if spec.elf_data != 1 {
+  #badEndian
+} else if spec.total_bytes >= max_bytes { #sizeBudgetExceeded } else if spec.debug_bytes != 0 {
+  #nonzeroDebugBytes
+} else if spec.rpath_count != 0 { #rpathPresent } else if spec.denied_sym_count != 0 {
+  #disallowedCompilerSymbol
+} else if spec.text_bytes <= 0 { #emptyText } else { #ok };
+
+/// Returns `true` iff [s] starts with prefix [pfx] (pure-Zed symbol denylist matcher).
+has_prefix(s: [int], pfx: [int]) -> bool {
+  plen = pfx.len;
+  if s.len < plen { false } else {
+    loop i {
+      initial .ok = true;
+      while i < plen && ok;
+      a = s[i] else #outOfBounds -> -1;
+      b = pfx[i] else #outOfBounds -> -2;
+      ok' = a == b;
+    }.ok
+  }
+}
+
+/// Screens symbol byte-code [sym] against compiler denylist prefixes (`zed_check`, `cranelift`, `rustc`).
+is_disallowed_symbol(sym: [int]) -> bool {
+  // ASCII: "zed_check", "cranelift", "rustc"
+  p_zc = [122, 101, 100, 95, 99, 104, 101, 99, 107];
+  p_cl = [99, 114, 97, 110, 101, 108, 105, 102, 116];
+  p_rs = [114, 117, 115, 116, 99];
+  has_prefix(sym, p_zc) || has_prefix(sym, p_cl) || has_prefix(sym, p_rs)
+}
+
+/// Verifies positive acceptance and every fail-closed rejection edge of `audit_elf_spec`.
+test_elf_audit_matrix() -> bool {
+  clean = ElfAuditSpec(total_bytes: 184320, text_bytes: 40960, debug_bytes: 0);
+  ok_clean = audit_elf_spec(clean, MAX_STANDALONE_ELF_BYTES) is #ok;
+
+  bad_magic = ElfAuditSpec(magic0: 0, total_bytes: 184320, text_bytes: 40960);
+  bad_exact_limit = ElfAuditSpec(total_bytes: MAX_STANDALONE_ELF_BYTES, text_bytes: 40960);
+  bad_tiny_budget = ElfAuditSpec(total_bytes: 184320, text_bytes: 40960);
+  bad_debug = ElfAuditSpec(total_bytes: 184320, text_bytes: 40960, debug_bytes: 512);
+  bad_rpath = ElfAuditSpec(total_bytes: 184320, text_bytes: 40960, rpath_count: 1);
+  bad_sym = ElfAuditSpec(total_bytes: 184320, text_bytes: 40960, denied_sym_count: 1);
+  bad_text = ElfAuditSpec(total_bytes: 184320, text_bytes: 0);
+
+  ok_rej = audit_elf_spec(bad_magic, MAX_STANDALONE_ELF_BYTES) is #badMagic
+    && audit_elf_spec(bad_exact_limit, MAX_STANDALONE_ELF_BYTES) is #sizeBudgetExceeded
+    && audit_elf_spec(bad_tiny_budget, 16) is #sizeBudgetExceeded
+    && audit_elf_spec(bad_debug, MAX_STANDALONE_ELF_BYTES) is #nonzeroDebugBytes
+    && audit_elf_spec(bad_rpath, MAX_STANDALONE_ELF_BYTES) is #rpathPresent
+    && audit_elf_spec(bad_sym, MAX_STANDALONE_ELF_BYTES) is #disallowedCompilerSymbol
+    && audit_elf_spec(bad_text, MAX_STANDALONE_ELF_BYTES) is #emptyText;
+  ok_clean && ok_rej
+} test { () -> true }
+
+/// Verifies compiler symbol denylist screening rejects compiler prefixes and accepts runtime symbols.
+test_symbol_denylist() -> bool {
+  // "zed_check_unit" -> denied
+  s_bad1 = [122, 101, 100, 95, 99, 104, 101, 99, 107, 95, 117, 110, 105, 116];
+  // "cranelift_jit" -> denied
+  s_bad2 = [99, 114, 97, 110, 101, 108, 105, 102, 116, 95, 106, 105, 116];
+  // "rustc_demangle" -> denied
+  s_bad3 = [114, 117, 115, 116, 99, 95, 100, 101, 109, 97, 110, 103, 108, 101];
+  // "zed_rt_alloc" -> allowed
+  s_ok1 = [122, 101, 100, 95, 114, 116, 95, 97, 108, 108, 111, 99];
+  // "main" -> allowed
+  s_ok2 = [109, 97, 105, 110];
+  is_disallowed_symbol(s_bad1)
+    && is_disallowed_symbol(s_bad2)
+    && is_disallowed_symbol(s_bad3)
+    && !is_disallowed_symbol(s_ok1)
+    && !is_disallowed_symbol(s_ok2)
+} test { () -> true }
+
+/// Entrypoint returning deterministic checksum across all 4 execution tiers.
+main() -> int {
+  a = if test_elf_audit_matrix() then 500 else 0;
+  b = if test_symbol_denylist() then 42 else 0;
+  a + b
+}

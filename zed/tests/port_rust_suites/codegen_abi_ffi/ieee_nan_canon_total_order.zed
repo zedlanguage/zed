@@ -1,0 +1,186 @@
+//! Pure-Zed port of boundary-only IEEE-754 NaN canonicalization (`0x7ff8_0000_0000_0000`), exact
+//! `toBits`/`fromBits`, IEEE-754 `totalOrder`, `-0.0` vs `+0.0` sign preservation, and `FlatF64` NaN-seeded
+//! loop canonicalization (`CG-3` regression).
+//!
+//! - Ports: crates/zed-codegen/tests/codegen_cryptosafe_soundness_regressions.rs
+//! - Ports: crates/zed-codegen/tests/f64_round_ad_unbox_pmu.rs
+//! - Ports: crates/zed-check/src/approx/oracle.rs
+
+/// Canonical IEEE-754 quiet NaN bit pattern (`0x7ff8_0000_0000_0000`).
+local CANON_QNAN_BITS: int = 9221120237041090560;
+
+/// IEEE-754 `+Infinity` bit pattern (`0x7ff0_0000_0000_0000`).
+local POS_INF_BITS: int = 9218868437227405312;
+
+/// IEEE-754 `-0.0` sign-bit mask (`0x8000_0000_0000_0000` as unsigned 64-bit integer).
+local SIGN_BIT_U64: int = 9223372036854775808;
+
+/// IEEE-754 `-Infinity` bit pattern (`0xfff0_0000_0000_0000` as unsigned 64-bit integer).
+local NEG_INF_BITS: int = 18442240474082181120;
+
+/// Mask for the 11-bit IEEE-754 exponent (`0x7ff`).
+local EXP_MASK: int = 2047;
+
+/// Computes `2^e` for IEEE-754 exponent [e] in `[-1074..=1023]`.
+local pow2_f64(e: int) -> f64 = if e == 0 { 1.0 } else if e > 0 {
+  loop {
+    initial .rem = e;
+    initial .v = 1.0;
+    while rem > 0;
+    big = rem >= 16;
+    v' = if big then v * 65536.0 else v * 2.0;
+    rem' = if big then rem - 16 else rem - 1;
+  }.v
+} else {
+  loop {
+    initial .rem = -e;
+    initial .v = 1.0;
+    while rem > 0;
+    big = rem >= 16;
+    v' = if big then v * 0.0000152587890625 else v * 0.5;
+    rem' = if big then rem - 16 else rem - 1;
+  }.v
+};
+
+/// Exact integer-to-`f64` conversion for non-negative `n < 2^53`.
+local u53_to_f64(n: int) -> f64 = loop {
+  initial cur = n;
+  initial p = 1.0;
+  initial .acc = 0.0;
+  while cur > 0;
+  acc' = if cur mod 2 != 0 then acc + p else acc;
+  p' = p * 2.0;
+  cur' = cur div 2;
+}.acc;
+
+/// Pure-Zed IEEE-754 `f64::toBits` returning unsigned 64-bit integer bits (`0..2^64`). Any NaN canonicalizes
+/// to `CANON_QNAN_BITS` (`0x7ff8_0000_0000_0000`) at the bit boundary.
+f64_to_bits(x: f64) -> int = if x != x { CANON_QNAN_BITS } else if x == 1.0 / 0.0 { POS_INF_BITS } else if x
+  == -1.0 / 0.0 { NEG_INF_BITS } else if x == 0.0 { if 1.0 / x < 0.0 then SIGN_BIT_U64 else 0 } else {
+  sign_bit = if x < 0.0 then SIGN_BIT_U64 else 0;
+  ax = if x < 0.0 then -x else x;
+  norm = loop {
+    initial .v = ax;
+    initial .e = 0;
+    while v >= 2.0;
+    big = v >= 65536.0;
+    v' = if big then v * 0.0000152587890625 else v * 0.5;
+    e' = if big then e + 16 else e + 1;
+  };
+  norm2 = loop {
+    initial .v = norm.v;
+    initial .e = norm.e;
+    while v < 1.0 && e > -1022;
+    tiny = v < 0.0000152587890625 && e - 16 >= -1022;
+    v' = if tiny then v * 65536.0 else v * 2.0;
+    e' = if tiny then e - 16 else e - 1;
+  };
+  is_sub = norm2.v < 1.0;
+  biased = if is_sub then 0 else norm2.e + 1023;
+  f0 = if is_sub then norm2.v else norm2.v - 1.0;
+  mant = loop {
+    initial k = 0;
+    initial frac = f0;
+    initial .acc = 0;
+    while k < 52;
+    d = frac * 2.0;
+    b = if d >= 1.0 then 1 else 0;
+    acc' = acc * 2 + b;
+    frac' = if b == 1 then d - 1.0 else d;
+    k' = k + 1;
+  }.acc;
+  sign_bit + biased * 4503599627370496 + mant
+};
+
+/// Pure-Zed IEEE-754 `f64::fromBits` decoding unsigned 64-bit integer [bits] into `f64`.
+f64_from_bits(bits: int) -> f64 {
+  neg = bits >= SIGN_BIT_U64;
+  mag_bits = if neg then bits - SIGN_BIT_U64 else bits;
+  exp = mag_bits div 4503599627370496 mod 2048;
+  mant = mag_bits mod 4503599627370496;
+  if exp == EXP_MASK { if mant == 0 { if neg then -1.0 / 0.0 else 1.0 / 0.0 } else { 0.0 / 0.0 } } else if exp
+    == 0
+    && mant == 0 { if neg then -0.0 else 0.0 } else if exp == 0 {
+    mag = u53_to_f64(mant) * pow2_f64(-1074);
+    if neg then -mag else mag
+  } else {
+    mag = (1.0 + u53_to_f64(mant) * pow2_f64(-52)) * pow2_f64(exp - 1023);
+    if neg then -mag else mag
+  }
+}
+
+/// Monotone IEEE-754 `totalOrder` integer key (`-NaN < -Inf < ... < -0.0 < +0.0 < ... < +Inf < +NaN`).
+total_order_key(bits: int) -> int = if bits >= SIGN_BIT_U64 { -(bits - SIGN_BIT_U64) - 1 } else { bits };
+
+/// IEEE-754 `totalOrder` comparison returning `-1`, `0`, or `1`.
+f64_total_cmp(a: f64, b: f64) -> int {
+  ka = total_order_key(f64_to_bits(a));
+  kb = total_order_key(f64_to_bits(b));
+  if ka < kb then -1 else if ka > kb then 1 else 0
+}
+
+/// Seeds a `FlatF64` array with `x / x` (`0.0 / 0.0` -> NaN) and appends [n] finite values (`CG-3`).
+nan_seeded_flat_array_bits(n: int[1..=64], x: f64) -> int {
+  seed: [f64] = [x / x];
+  arr = loop i {
+    initial .xs: [f64] = seed;
+    while i < n;
+    xs' = xs.push(1.5);
+  }.xs;
+  first = arr[0] else #outOfBounds -> 0.0;
+  last = arr[n] else #outOfBounds -> 0.0;
+  ok_first = f64_to_bits(first) == CANON_QNAN_BITS;
+  ok_last = f64_to_bits(last) == 4609434218613702656;
+  if ok_first && ok_last then 1 else 0
+} test { (4, 0.0) -> 1, (16, 0.0) -> 1 }
+
+/// Verifies `-0.0` vs `+0.0` bit separation, reciprocal signs, and `totalOrder(-0.0, +0.0) == -1`.
+test_signed_zero_and_total_order() -> bool {
+  nz = -0.0;
+  pz = 0.0;
+  ok_bits = f64_to_bits(pz) == 0 && f64_to_bits(nz) == SIGN_BIT_U64;
+  ok_rt = f64_to_bits(f64_from_bits(SIGN_BIT_U64)) == SIGN_BIT_U64 && f64_to_bits(f64_from_bits(0)) == 0;
+  ok_inv = 1.0 / nz < 0.0 && 1.0 / pz > 0.0;
+  ok_ord = f64_total_cmp(nz, pz) == -1
+    && f64_total_cmp(pz, nz) == 1
+    && f64_total_cmp(nz, nz) == 0
+    && f64_total_cmp(-1.0 / 0.0, -1.0) == -1
+    && f64_total_cmp(1.0 / 0.0, 0.0 / 0.0) == -1;
+  ok_ieee = f64_to_bits(min_ieee(nz, pz)) == SIGN_BIT_U64
+    && f64_to_bits(max_ieee(nz, pz)) == 0
+    && f64_to_bits(fabs(nz)) == 0
+    && f64_to_bits(copysign(1.0, nz)) == f64_to_bits(-1.0);
+  ok_bits && ok_rt && ok_inv && ok_ord && ok_ieee
+} test { () -> true }
+
+/// Verifies all NaN-producing operations canonicalize to `CANON_QNAN_BITS` and round-trip via `fromBits`.
+test_nan_canonicalization_and_roundtrip() -> bool {
+  n1 = 0.0 / 0.0;
+  n2 = 1.0 / 0.0 - 1.0 / 0.0;
+  n3 = sqrt(-1.0);
+  n4 = 0.0 * (1.0 / 0.0);
+  n5 = f64_from_bits(CANON_QNAN_BITS + 17);
+  n6 = f64_from_bits(SIGN_BIT_U64 + CANON_QNAN_BITS + 42);
+  ok_canon = f64_to_bits(n1) == CANON_QNAN_BITS
+    && f64_to_bits(n2) == CANON_QNAN_BITS
+    && f64_to_bits(n3) == CANON_QNAN_BITS
+    && f64_to_bits(n4) == CANON_QNAN_BITS
+    && f64_to_bits(n5) == CANON_QNAN_BITS
+    && f64_to_bits(n6) == CANON_QNAN_BITS;
+  ok_neq = n1 != n1 && n2 != n2 && n3 != n3 && n5 != n5;
+  ok_sub = f64_to_bits(f64_from_bits(1)) == 1
+    && f64_to_bits(f64_from_bits(SIGN_BIT_U64 + 1)) == SIGN_BIT_U64 + 1;
+  ok_norm = f64_to_bits(f64_from_bits(4607182418800017408)) == 4607182418800017408
+    && f64_to_bits(f64_from_bits(POS_INF_BITS)) == POS_INF_BITS
+    && f64_to_bits(f64_from_bits(NEG_INF_BITS)) == NEG_INF_BITS;
+  ok_canon && ok_neq && ok_sub && ok_norm
+} test { () -> true }
+
+/// Entrypoint returning deterministic checksum across all 4 execution tiers.
+main() -> int {
+  a = if test_signed_zero_and_total_order() then 100 else 0;
+  b = if test_nan_canonicalization_and_roundtrip() then 20 else 0;
+  c = nan_seeded_flat_array_bits(8, 0.0);
+  d = if f64_total_cmp(-0.0, 0.0) == -1 then 4 else 0;
+  a + b + c + d
+}

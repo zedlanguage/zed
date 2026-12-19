@@ -1,0 +1,68 @@
+//! Pure-Zed `1x -> 8x` hardware-PMU scaling kernels for refinement intervals, `IntervalSet` membership,
+//! proved-nonzero division, exhaustive atom `match`, multi-arm `else` bubbling, and bounds-eliminated array
+//! building.
+//!
+//! - Benchmarked by: crates/zed-driver/tests/port_suite_refinement_totality_pmu.rs
+
+/// Proved-nonzero divisor helper (`b: int[1..=16]`) eliminating `#divByZero`.
+local fast_div_pos(a: int, b: int[1..=16]) -> int = a div b;
+
+/// Multi-interval escape predicate using static adaptive lowering.
+local is_escape_cp(
+  cp: int,
+) -> bool = cp is int[0..<32, 92, 127, 128..=159, 8234..=8238, 8294..=8297, 64976..=65007];
+
+/// Zero-allocation `O(n)` refinement interval + `IntervalSet` + proved-nonzero division kernel.
+bench_zero_interval_div_bounds(n: int) -> int = loop i {
+  initial acc = 0;
+  while i < n;
+  d: int[1..=16] = i mod 16 + 1;
+  q = fast_div_pos(i * 37 + 11, d);
+  hit = if is_escape_cp(i mod 256) then 1 else 0;
+  acc' = acc + q + hit;
+  acc'
+};
+
+/// Fallible scalar producer for the zero-allocation `else`-bubbling PMU kernel.
+local step_status(k: int) -> int | #skip | #clamp = if k mod 7 == 0 { #skip } else if k mod 11 == 0 {
+  #clamp
+} else { k * 3 };
+
+/// Zero-allocation `O(n)` exhaustive atom `match` + multi-arm `else` bubbling kernel (`ExpectZero`).
+bench_zero_else_totality_loop(n: int) -> int = loop i {
+  initial acc = 0;
+  while i < n;
+  v = step_status(i) else #skip -> 1, #clamp -> 2;
+  b: int[0..=3] = i mod 4;
+  w = match b { 0 -> 1, 1 -> 2, 2 -> 3, 3 -> 4 };
+  acc' = acc + v + w;
+  acc'
+};
+
+/// Linear-allocating `O(n)` array builder with bounds-eliminated accumulation (`MustAllocate`).
+bench_alloc_refined_bounds_array(n: int) -> [int] = loop i {
+  initial out: [int] = [];
+  while i < n;
+  d: int[1..=8] = i mod 8 + 1;
+  q = (i * 19 + 5) div d;
+  out' = out.push(q);
+  out'
+};
+
+/// Verifies all three PMU kernels produce deterministic outputs on small sizes.
+test_pmu_kernels_sanity() -> bool {
+  a = bench_zero_interval_div_bounds(32);
+  b = bench_zero_else_totality_loop(32);
+  xs = bench_alloc_refined_bounds_array(32);
+  sum = loop i {
+    initial acc = 0;
+    while i < xs.len;
+    v = xs[i] else #outOfBounds -> 0;
+    acc' = acc + v;
+    acc'
+  };
+  a > 0 && b > 0 && xs.len == 32 && sum > 0
+}
+
+/// Entry point returning `1` when PMU kernel sanity passes.
+main() -> int = if test_pmu_kernels_sanity() then 1 else 0;

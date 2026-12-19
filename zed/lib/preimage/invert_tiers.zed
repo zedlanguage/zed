@@ -10,6 +10,9 @@
 
 import preimage.backlink_index.{BacklinkError, BacklinkIndex, backlink_allocated_bytes, backlink_preimage};
 
+/// Auto-total constant map for Tier 1–3 bisection and unit-direction bounds.
+local INV_C = { #dirInc -> 1, #maxBisectIters -> 66, #bisectDiv -> 2 };
+
 /// Closed union of fail-closed preimage pull errors across Tiers 1–4.
 ///
 /// ## Variants
@@ -87,7 +90,7 @@ struct PullResult { tier: InvertibilityTier, preimage: [int], steps: int, alloc_
 ///
 /// ## Returns
 /// `true` for `#backlinked`, `false` for Tiers 1–3.
-tier_requires_index(tier: InvertibilityTier) -> bool = match tier { #backlinked -> true, _ -> false };
+tier_requires_index(tier: InvertibilityTier) -> bool = tier == #backlinked;
 
 /// Returns `true` iff [tier] answers point pulls with `0 B` extra index storage (Tiers 1–3).
 ///
@@ -96,7 +99,7 @@ tier_requires_index(tier: InvertibilityTier) -> bool = match tier { #backlinked 
 ///
 /// ## Returns
 /// `true` for `#bijective`, `#injective`, and `#finitelyInvertible`.
-tier_zero_extra_storage(tier: InvertibilityTier) -> bool = !tier_requires_index(tier);
+tier_zero_extra_storage(tier: InvertibilityTier) -> bool = tier != #backlinked;
 
 /// Composes two invertibility tiers via the monotone lattice meet (`Bijective > Injective > ...`).
 ///
@@ -119,7 +122,7 @@ compose_tier(a: InvertibilityTier, b: InvertibilityTier) -> InvertibilityTier = 
 /// ## Returns
 /// Output key `f(x)` or `#invalidSpec`.
 bijective_eval(edge: BijectiveEdge, x: int) -> int | PullError = match edge.kind {
-  #affine -> if edge.a != 1 && edge.a != -1 then #invalidSpec else edge.a * x + edge.b,
+  #affine -> if !(edge.a is int[-1, 1]) then #invalidSpec else edge.a * x + edge.b,
   #xorMask -> bitXor(x, edge.b),
   #negateShift -> edge.b - x,
 };
@@ -136,7 +139,7 @@ bijective_eval(edge: BijectiveEdge, x: int) -> int | PullError = match edge.kind
 /// [PullResult] with singleton `[x]` (`steps = 1`, `alloc_bytes = 0`), or [PullError].
 bijective_pull(edge: BijectiveEdge, y: int) -> PullResult | PullError {
   inv = match edge.kind {
-    #affine -> if edge.a != 1 && edge.a != -1 then #invalidSpec else edge.a * (y - edge.b),
+    #affine -> if !(edge.a is int[-1, 1]) then #invalidSpec else edge.a * (y - edge.b),
     #xorMask -> bitXor(y, edge.b),
     #negateShift -> edge.b - y,
   };
@@ -196,10 +199,11 @@ injective_affine_pull(edge: InjectiveAffine, y: int) -> PullResult | PullError {
 /// ## Returns
 /// [PullResult] with singleton `[x]` and exact bisection `steps`, or [PullError].
 injective_bisect_pull(dom: MonotoneDomain, f: int -> int, y: int) -> PullResult | PullError {
-  if dom.lo > dom.hi || dom.dir != 1 && dom.dir != -1 { #invalidSpec } else {
+  if dom.lo > dom.hi || !(dom.dir is int[-1, 1]) { #invalidSpec } else {
+    is_inc = dom.dir == INV_C[#dirInc];
     v_lo = f(dom.lo);
     v_hi = f(dom.hi);
-    mono_ok = if dom.lo == dom.hi { true } else if dom.dir == 1 { v_lo < v_hi } else { v_lo > v_hi };
+    mono_ok = if dom.lo == dom.hi { true } else if is_inc { v_lo < v_hi } else { v_lo > v_hi };
     if !mono_ok { #nonMonotone } else {
       lp = loop iter {
         initial .l = dom.lo;
@@ -208,19 +212,19 @@ injective_bisect_pull(dom: MonotoneDomain, f: int -> int, y: int) -> PullResult 
         initial .ans = dom.lo;
         initial .steps = 0;
         initial .bad = false;
-        while l <= r && !found && !bad && iter < 66;
-        mid = l + (r - l) / 2;
+        while l <= r && !found && !bad && iter < INV_C[#maxBisectIters];
+        mid = l + (r - l) / INV_C[#bisectDiv];
         vm = f(mid);
         steps' = steps + 1;
         // Local monotonicity guard against endpoints of the current bracket.
         vl = f(l);
         vr = f(r);
-        bracket_bad = if l < mid && (if dom.dir == 1 then vl >= vm else vl <= vm) { true } else if mid < r
-          && (if dom.dir == 1 then vm >= vr else vm <= vr) { true } else { false };
+        bracket_bad = if l < mid && (if is_inc then vl >= vm else vl <= vm) { true } else if mid < r
+          && (if is_inc then vm >= vr else vm <= vr) { true } else { false };
         bad' = bracket_bad;
         found' = !bracket_bad && vm == y;
         ans' = if vm == y then mid else ans;
-        go_right = if dom.dir == 1 then vm < y else vm > y;
+        go_right = if is_inc then vm < y else vm > y;
         l' = if vm == y || bracket_bad then l else if go_right then mid + 1 else l;
         r' = if vm == y || bracket_bad then r else if go_right then r else mid - 1;
       };
@@ -354,35 +358,21 @@ backlinked_pull(idx: BacklinkIndex, target_key: int) -> PullResult | PullError =
 /// Composed [PullResult] or [PullError].
 compose_pull_bijective_then_stencil(first: BijectiveEdge, second: StencilEdge, z: int) -> PullResult
   | PullError = match stencil_pull(second, z) {
-  #notInImage -> #notInImage,
-  #invalidSpec -> #invalidSpec,
-  #boundExceeded -> #boundExceeded,
-  #nonMonotone -> #nonMonotone,
-  #noReverseConsumer -> #noReverseConsumer,
-  #indexPolicyDenied -> #indexPolicyDenied,
-  r2 -> {
+  PullResult(tier: t2, preimage: pre2, steps: s2, alloc_bytes: _, exact: _) -> {
     lp = loop i {
       initial .out: [int] = [];
-      initial .steps = r2.steps;
+      initial .steps = s2;
       initial .bad = false;
-      while i < r2.preimage.len() && !bad;
-      y = r2.preimage[i] else #outOfBounds -> 0;
+      while i < pre2.len() && !bad;
+      y = pre2[i] else #outOfBounds -> 0;
       r1 = bijective_pull(first, y);
       bad' = match r1 { #invalidSpec -> true, _ -> false };
-      out' = match r1 {
-        #notInImage -> out,
-        #invalidSpec -> out,
-        #boundExceeded -> out,
-        #nonMonotone -> out,
-        #noReverseConsumer -> out,
-        #indexPolicyDenied -> out,
-        ok1 -> out.concat(ok1.preimage),
-      };
+      out' = match r1 { PullResult(preimage: pre1) -> out.concat(pre1), _ -> out };
       steps' = steps + 1;
     };
     if lp.bad { #invalidSpec } else {
       PullResult(
-        tier: compose_tier(#bijective, r2.tier),
+        tier: compose_tier(#bijective, t2),
         preimage: lp.out,
         steps: lp.steps,
         alloc_bytes: 0,
@@ -390,4 +380,5 @@ compose_pull_bijective_then_stencil(first: BijectiveEdge, second: StencilEdge, z
       )
     }
   },
+  e -> e,
 };

@@ -1,0 +1,8 @@
+//! expect-reject: E_SYN_BARE_ELSE
+//!
+//! A failure fallback must name the atom or wildcard (`else _ -> 0`), never bare `else 0`.
+//!
+//! - Ports: crates/zed-driver/tests/r9_04c_a5_else_e2e.rs
+
+/// Uses bare `else 0` without naming the failure atom.
+bad_bare_else(a: int, b: int) -> int = a div b else 0;

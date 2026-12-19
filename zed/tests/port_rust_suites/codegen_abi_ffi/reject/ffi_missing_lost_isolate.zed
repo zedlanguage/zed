@@ -1,0 +1,10 @@
+//! expect-reject: E_FFI_MISSING_LOST_ATOM
+//!
+//! An `isolate: true` `@foreign` declaration must include `#lost` in its return type because the isolated
+//! worker can fault.
+//!
+//! - Ports: crates/zed-check/tests/r7_a10_ffi_lost.rs
+
+/// Isolated foreign scalar call missing `#lost` in its return union.
+@foreign("libm", "cos", isolate: true)
+isolated_cos: (x: f64) -> f64;

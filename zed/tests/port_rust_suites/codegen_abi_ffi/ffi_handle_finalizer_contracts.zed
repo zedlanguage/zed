@@ -1,0 +1,129 @@
+//! Pure-Zed port of FFI C-ABI layout alignment, `@erased` zero-byte ghost field invariance, linear
+//! `mustConsume` handle consumption/finalizer contracts (`#ok | #busy | #lost`), and `@export("c")` scalar
+//! ABI round-trips.
+//!
+//! - Ports: crates/zed-check/tests/r7_ffi.rs
+//! - Ports: crates/zed-check/tests/r7_a10_ffi_lost.rs
+//! - Ports: crates/zed-check/tests/r7_ffi_wire.rs
+
+/// C-ABI target platform selector mirroring `FfiTargetAbi`.
+type TargetAbi = #sysvAmd64 | #aarch64 | #win64 | #wasm32 | #rv32im | #cortexM;
+
+/// Linear handle lifecycle state for a `mustConsume` foreign resource.
+type HandleState = #unacquired | #live | #consumed | #leaked | #doubleConsumed | #useAfterFree;
+
+/// Fallible C finalizer outcome mirroring `consumes(unless: #busy) -> unit | #busy | #lost`.
+type FinalizerRes = #ok | #busy | #lost;
+
+/// Pointer size in bytes for [t].
+target_ptr_size(t: TargetAbi) -> int = match t {
+  #sysvAmd64 -> 8,
+  #aarch64 -> 8,
+  #win64 -> 8,
+  #wasm32 -> 4,
+  #rv32im -> 4,
+  #cortexM -> 4,
+};
+
+/// C `long` size in bytes for [t] (`8` on LP64, `4` on LLP64/ILP32).
+target_c_long_size(t: TargetAbi) -> int = match t {
+  #sysvAmd64 -> 8,
+  #aarch64 -> 8,
+  #win64 -> 4,
+  #wasm32 -> 4,
+  #rv32im -> 4,
+  #cortexM -> 4,
+};
+
+/// Checked power-of-two upward alignment (`align_up_checked`). Returns `-1` on invalid alignment.
+align_up_checked(offset: int, align: int) -> int = if offset < 0
+  || align <= 0
+  || bitAnd(align, align - 1) != 0 { -1 } else {
+  rem = offset mod align;
+  if rem == 0 then offset else offset + (align - rem)
+} test { (0, 8) -> 0, (13, 8) -> 16, (16, 8) -> 16, (8, 3) -> -1, (-1, 8) -> -1 }
+
+/// Computes C-struct `(size, align)` from parallel `(field_size, field_align, is_erased)` arrays. `@erased`
+/// ghost fields contribute 0 bytes and 0 alignment constraints.
+c_struct_layout(sizes: [int], aligns: [int], erased: [bool]) -> (int, int) {
+  n = sizes.len;
+  st = loop i {
+    initial .off = 0;
+    initial .max_a = 1;
+    while i < n;
+    is_e = erased[i] else #outOfBounds -> false;
+    fsz = sizes[i] else #outOfBounds -> 0;
+    fal = aligns[i] else #outOfBounds -> 1;
+    if !is_e {
+      aligned = align_up_checked(off, fal);
+      off' = aligned + fsz;
+      max_a' = if fal > max_a then fal else max_a;
+    };
+  };
+  total = align_up_checked(st.off, st.max_a);
+  (total, st.max_a)
+}
+
+/// Steps a linear `mustConsume` handle state machine on `#acquire`, `#use`, or `#consume(res)`. A `#busy`
+/// finalizer keeps the handle `#live` so the caller must retry or fallback-close.
+step_handle(st: HandleState, op: #acquire | #use | #consume, fin: FinalizerRes) -> HandleState = match op {
+  #acquire -> match st { #unacquired -> #live, _ -> #leaked },
+  #use -> match st { #live -> #live, #consumed -> #useAfterFree, _ -> st },
+  #consume -> match st {
+    #live -> match fin { #ok -> #consumed, #lost -> #consumed, #busy -> #live },
+    #consumed -> #doubleConsumed,
+    _ -> st,
+  },
+};
+
+/// Checks exit obligation for a `mustConsume` handle: `#live` at scope exit is `#leaked`.
+exit_handle(st: HandleState) -> HandleState = match st { #live -> #leaked, _ -> st };
+
+/// Real `@export("c")` scalar function compiled across all four execution tiers.
+@export("c")
+ffi_add_i32(a: i16, b: i16) -> i32 = a + b;
+
+/// Real `@export("c")` scalar checksum function exercising C-ABI `i64` parameters.
+@export("c")
+ffi_mix_i64(a: i32, b: i32) -> i64 = a * 3 + b * 5;
+
+/// Verifies target ABI metrics and `@erased` ghost field layout invariance (`Packet` = `(32, 8)`).
+test_ffi_layout_and_erased_invariance() -> bool {
+  ok_abi = target_ptr_size(#sysvAmd64) == 8
+    && target_c_long_size(#sysvAmd64) == 8
+    && target_c_long_size(#win64) == 4
+    && target_ptr_size(#wasm32) == 4
+    && target_ptr_size(#rv32im) == 4
+    && target_ptr_size(#cortexM) == 4;
+  (p_sz, p_al) = c_struct_layout([1, 8, 16], [1, 8, 4], [false, false, false]);
+  (g_sz, g_al) = c_struct_layout([1, 24, 8, 16], [1, 16, 8, 4], [false, true, false, false]);
+  ok_pkt = p_sz == 32 && p_al == 8 && g_sz == 32 && g_al == 8;
+  ok_abi && ok_pkt
+} test { () -> true }
+
+/// Verifies linear handle acquisition, `#busy` retry, `#lost` fallback, leak, double-consume, and UAF.
+test_ffi_handle_lifecycle_invariants() -> bool {
+  s0 = step_handle(#unacquired, #acquire, #ok);
+  s1 = step_handle(s0, #use, #ok);
+  s2 = step_handle(s1, #consume, #busy);
+  s3 = step_handle(s2, #consume, #ok);
+  ok_happy = s2 is #live && exit_handle(s3) is #consumed;
+
+  lost_s = step_handle(step_handle(#unacquired, #acquire, #ok), #consume, #lost);
+  ok_lost = exit_handle(lost_s) is #consumed;
+
+  leaked_s = exit_handle(step_handle(#unacquired, #acquire, #ok));
+  dbl_s = step_handle(s3, #consume, #ok);
+  uaf_s = step_handle(s3, #use, #ok);
+  ok_err = leaked_s is #leaked && dbl_s is #doubleConsumed && uaf_s is #useAfterFree;
+  ok_happy && ok_lost && ok_err
+} test { () -> true }
+
+/// Entrypoint returning deterministic checksum across all 4 execution tiers.
+main() -> int {
+  c1 = ffi_add_i32(19, 23);
+  c2 = ffi_mix_i64(10, 4);
+  ok1 = if test_ffi_layout_and_erased_invariance() then 100 else 0;
+  ok2 = if test_ffi_handle_lifecycle_invariants() then 200 else 0;
+  c1 + c2 + ok1 + ok2
+}

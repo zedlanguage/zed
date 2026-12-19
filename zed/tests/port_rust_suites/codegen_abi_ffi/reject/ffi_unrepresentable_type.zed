@@ -1,0 +1,9 @@
+//! expect-reject: E_FFI_UNREPRESENTABLE_TYPE
+//!
+//! Arbitrary-precision `int` has no fixed C-ABI width and must be rejected in `@export("c")`.
+//!
+//! - Ports: crates/zed-check/tests/r7_ffi.rs
+
+/// Exported C function attempting to accept arbitrary-precision `int`.
+@export("c")
+bad_c_export(x: int) -> i32 = 0;

@@ -1,0 +1,132 @@
+//! Pure-Zed port of dual-representation pointer-niche ABI layout (`#leaf | (Tree, Tree)`), nullable pair/list
+//! niches, shared-vs-unique reuse under `ZED_RT_ASSERT_UNIQUE=1`, and canonical dual-repr boundary
+//! encoding/decoding across all four execution tiers.
+//!
+//! - Ports: crates/zed-codegen/tests/audit_codegen_slice_c5_subdirs_cov95_pmu.rs
+//! - Ports: crates/zed-codegen/tests/audit_codegen_slice_c3_soundness.rs
+//! - Ports: crates/zed-driver/tests/r10_wave_o3a_niche_slab.rs
+
+/// Binary tree exercising pointer-niche pair ABI layout (`#leaf | (Tree, Tree)`).
+type Tree = #leaf | (Tree, Tree);
+
+/// Singly linked integer list exercising pointer-niche `#nil | (int, IntList)`.
+type IntList = #nil | (int, IntList);
+
+/// Nullable 2D coordinate exercising pointer-niche `#none | (int, int)`.
+type OptPair = #none | (int, int);
+
+/// Builds a complete binary tree of depth [d].
+make_tree(d: int[0..=14]) -> Tree = if d == 0 { #leaf } else if d == 1 { (#leaf, #leaf) } else {
+  (make_tree(d - 1), make_tree(d - 1))
+};
+
+/// Counts all nodes in [t] (`2^(d+1) - 1` for a full tree of depth `d`).
+check_tree(t: Tree, acc: int[0..]) -> int[0..] = match t {
+  #leaf -> acc + 1,
+  (#leaf, #leaf) -> acc + 3,
+  (left, right) -> check_tree(right, check_tree(left, acc + 1)),
+};
+
+/// Computes the height of binary tree [t] (`0` for `#leaf`).
+tree_height(t: Tree) -> int[0..] = match t {
+  #leaf -> 0,
+  (left, right) -> 1 + max(tree_height(left), tree_height(right)),
+};
+
+/// Mirrors binary tree [t] recursively, preserving node count and height.
+mirror_tree(t: Tree) -> Tree = match t {
+  #leaf -> #leaf,
+  (left, right) -> (mirror_tree(right), mirror_tree(left)),
+};
+
+/// Builds a left-leaning niche tree spine of length [n] inside a `Theta` loop.
+make_spine(n: int[0..=1024]) -> Tree = loop i {
+  initial .t: Tree = #leaf;
+  while i < n;
+  t' = (t, #leaf);
+}.t;
+
+/// Walks a niche tree spine iteratively, counting internal pair nodes.
+walk_spine(t: Tree) -> int[0..] = loop _step {
+  initial .cur: Tree = t;
+  initial .acc: int[0..] = 0;
+  while !(cur is #leaf);
+  cur' = match cur { #leaf -> #leaf, (l, _r) -> l };
+  acc' = acc + 1;
+}.acc;
+
+/// Verifies that a shared (`rc == 2`) niche tree subtree survives independent transforms.
+shared_niche_subtree(d: int[0..=10]) -> int {
+  sub = make_tree(d);
+  pair = (sub, sub);
+  mir = mirror_tree(pair);
+  c1 = check_tree(pair, 0);
+  c2 = check_tree(mir, 0);
+  h1 = tree_height(pair);
+  h2 = tree_height(mir);
+  c1 * 100 + c2 + h1 * 10 + h2
+} test { 0 -> 314, 2 -> 1548, 4 -> 6418 }
+
+/// Builds an `IntList` of `[n, n-1, ..., 1]` inside a `Theta` loop.
+make_list(n: int[0..=512]) -> IntList = loop i {
+  initial .xs: IntList = #nil;
+  while i < n;
+  xs' = (i + 1, xs);
+}.xs;
+
+/// Sums all elements of an `IntList` iteratively, checking `#nil` niche tag on every step.
+sum_list(xs: IntList) -> int = loop _step {
+  initial .cur: IntList = xs;
+  initial .acc: int = 0;
+  while !(cur is #nil);
+  cur' = match cur { #nil -> #nil, (_h, t) -> t };
+  acc' = acc + match cur { #nil -> 0, (h, _t) -> h };
+}.acc;
+
+/// Exercises `#none | (int, int)` niche construction, projection, and null-skip semantics.
+opt_pair_score(flag: bool, a: int, b: int) -> int {
+  p: OptPair = if flag then (a, b) else #none;
+  is_null = p is #none;
+  val = match p { #none -> -1, (x, y) -> x * 10 + y };
+  if is_null then val else val + 1
+} test { (false, 3, 4) -> -1, (true, 3, 4) -> 35, (true, -2, 5) -> -14 }
+
+/// Pure-Zed model of dual-repr pointer-niche tag encoding (`0` = `#leaf` skips RC; aligned ptr = pair).
+niche_word_skips_rc(raw_word: int) -> bool = raw_word == 0;
+
+/// Validates aligned non-null pointer niche encoding (`0` for `#leaf`, 8-byte aligned positive for pair).
+niche_word_valid(raw_word: int) -> bool = raw_word == 0 || raw_word > 0 && bitAnd(raw_word, 7) == 0;
+
+/// Checks niche word classification invariants across null, aligned, misaligned, and negative words.
+test_niche_word_rules() -> bool {
+  ok_null = niche_word_skips_rc(0) && niche_word_valid(0);
+  ok_ptr = !niche_word_skips_rc(4096) && niche_word_valid(4096);
+  ok_bad_align = !niche_word_valid(5) && !niche_word_valid(7) && !niche_word_valid(4097);
+  ok_bad_neg = !niche_word_valid(-8);
+  ok_null && ok_ptr && ok_bad_align && ok_bad_neg
+} test { () -> true }
+
+/// Verifies complete trees, spines, and linked-list niches end-to-end.
+test_niche_trees_and_lists() -> bool {
+  t6 = make_tree(6);
+  c6 = check_tree(t6, 0);
+  h6 = tree_height(t6);
+  m6 = check_tree(mirror_tree(t6), 0);
+  sp = make_spine(64);
+  sw = walk_spine(sp);
+  xs = make_list(30);
+  ls = sum_list(xs);
+  c6 == 127 && h6 == 6 && m6 == 127 && sw == 64 && ls == 465
+} test { () -> true }
+
+/// Entrypoint returning deterministic checksum across all 4 execution tiers.
+main() -> int {
+  t7 = make_tree(7);
+  c7 = check_tree(t7, 0);
+  sp = walk_spine(make_spine(40));
+  ls = sum_list(make_list(20));
+  sh = shared_niche_subtree(3);
+  op = opt_pair_score(true, 7, 2) + opt_pair_score(false, 1, 1);
+  ok = if test_niche_word_rules() && test_niche_trees_and_lists() then 1 else 0;
+  c7 + sp + ls + sh + op + ok
+}

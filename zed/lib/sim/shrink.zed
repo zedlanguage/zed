@@ -15,16 +15,13 @@ local DDMIN_C = { #minGran -> 2 };
 struct ShrinkOutcome { original_len: int, minimal: [FaultEvent], iterations: int, is_one_minimal: bool }
 
 /// Returns [items] with indices `[start, end_idx)` omitted.
-local omit_slice(items: [FaultEvent], start: int, end_idx: int) -> [FaultEvent] {
-  lp = loop i {
-    initial .acc = [];
-    while i < items.len();
-    keep = i < start || i >= end_idx;
-    ev = items[i] else #outOfBounds -> FaultEvent(step: 0, kind: #ioTimeout, param: 0);
-    acc' = if keep then acc.push(ev) else acc;
-  };
-  lp.acc
-}
+local omit_slice(items: [FaultEvent], start: int, end_idx: int) -> [FaultEvent] = loop i {
+  initial .acc = [];
+  while i < items.len();
+  keep = i < start || i >= end_idx;
+  ev = items[i] else #outOfBounds -> FaultEvent(step: 0, kind: #ioTimeout, param: 0);
+  acc' = if keep then acc.push(ev) else acc;
+}.acc;
 
 /// Deterministically shrinks a failing [schedule] to a 1-minimal failing reproducer within [max_iters].
 ///
@@ -36,12 +33,13 @@ local omit_slice(items: [FaultEvent], start: int, end_idx: int) -> [FaultEvent] 
 /// ## Returns
 /// [ShrinkOutcome] containing the shrunk schedule and verified 1-minimality flag.
 ddmin_shrink(schedule: [FaultEvent], max_iters: int, fails: [FaultEvent] -> bool) -> ShrinkOutcome {
+  min_g = DDMIN_C[#minGran];
   lp = loop round {
     initial .cur = schedule;
     initial .iters = 0;
-    initial .gran = DDMIN_C[#minGran];
+    initial .gran = min_g;
     initial .done = false;
-    while !done && cur.len() >= DDMIN_C[#minGran] && iters < max_iters;
+    while !done && cur.len() >= min_g && iters < max_iters;
     n = if gran < cur.len() then gran else cur.len();
     chunk = (cur.len() + n - 1) div n else #divByZero -> 1;
     scan = loop idx {
@@ -58,8 +56,8 @@ ddmin_shrink(schedule: [FaultEvent], max_iters: int, fails: [FaultEvent] -> bool
       found' = still_fails;
       next_cur' = if still_fails then comp else next_cur;
     };
-    next_gran = if scan.found { if n - 1 > DDMIN_C[#minGran] then n - 1 else DDMIN_C[#minGran] } else {
-      if n * 2 < cur.len() then n * 2 else cur.len()
+    next_gran = if scan.found { if n - 1 > min_g then n - 1 else min_g } else {
+      if n * min_g < cur.len() then n * min_g else cur.len()
     };
     cur' = scan.next_cur;
     iters' = scan.used;

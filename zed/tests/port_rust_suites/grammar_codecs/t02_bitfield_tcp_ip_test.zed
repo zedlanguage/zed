@@ -1,0 +1,172 @@
+//! Pure-Zed port: `struct ... grammar` bitfields (`with bits(1..=64)`, `with bitorder(#msb | #lsb)`), RFC 791
+//! IPv4 + RFC 793 TCP wire headers, exact wire-byte vectors, and malformed `#parseError` checks.
+
+/// RFC 791 IPv4 Packet Header (160 bits = 20 bytes, MSB-first network byte order).
+struct IpHeader grammar {
+  version: u8 with bits(4) with bitorder(#msb)
+  headerSize: u8 with bits(4) with bitorder(#msb)
+  typeOfService: u8
+  length: u16 with endian(#big)
+  identification: u16 with endian(#big)
+  flags: u8 with bits(3) with bitorder(#msb)
+  offset: u16 with bits(13) with endian(#big) with bitorder(#msb)
+  timeToLive: u8
+  protocol: u8
+  checksum: u16 with endian(#big)
+  sourceAddress: u32 with endian(#big)
+  destinationAddress: u32 with endian(#big)
+}
+
+/// RFC 793 TCP Segment Header (160 bits = 20 bytes, MSB-first network byte order).
+struct TcpHeader grammar {
+  sourcePort: u16 with endian(#big)
+  destinationPort: u16 with endian(#big)
+  sequenceNumber: u32 with endian(#big)
+  acknowledgementNumber: u32 with endian(#big)
+  offset: u8 with bits(4) with bitorder(#msb)
+  reserved: u8 with bits(3) with bitorder(#msb)
+  ecn: u8 with bits(3) with bitorder(#msb)
+  controlBits: u8 with bits(6) with bitorder(#msb)
+  window: u16 with endian(#big)
+  checksum: u16 with endian(#big)
+  urgentPointer: u16 with endian(#big)
+}
+
+/// LSB-first 16-bit packed hardware control register (3 + 5 + 1 + 7 = 16 bits).
+struct LsbControlWord grammar {
+  mode: u8 with bits(3) with bitorder(#lsb)
+  channel: u8 with bits(5) with bitorder(#lsb)
+  enable: u8 with bits(1) with bitorder(#lsb)
+  priority: u8 with bits(7) with bitorder(#lsb)
+}
+
+local ipv4_u32(a: int, b: int, c: int, d: int) -> int = shl(a, 24) + shl(b, 16) + shl(c, 8) + d;
+
+local parse_ip_strict(raw: Bytes) -> IpHeader | #parseError(int, Utf8String) = match IpHeader.parseBytes(
+  raw,
+) {
+  #syntaxError(e) -> #parseError(e.pos, "malformed IPv4 header"),
+  hdr -> hdr,
+};
+
+local parse_tcp_strict(raw: Bytes) -> TcpHeader | #parseError(int, Utf8String) = match TcpHeader.parseBytes(
+  raw,
+) {
+  #syntaxError(e) -> #parseError(e.pos, "malformed TCP header"),
+  hdr -> hdr,
+};
+
+/// Verifies RFC 791 IPv4 header bitfield packing, exact 20-byte wire vector, and lossless round-trip.
+test_ipv4_bitfield_roundtrip_and_wire_vector() -> bool {
+  ip = IpHeader(
+    version: 4,
+    headerSize: 5,
+    typeOfService: 0,
+    length: 40,
+    identification: 0x1C46,
+    flags: 2,
+    offset: 0,
+    timeToLive: 64,
+    protocol: 6,
+    checksum: 0xB1E6,
+    sourceAddress: ipv4_u32(172, 16, 10, 99),
+    destinationAddress: ipv4_u32(172, 16, 10, 12),
+  );
+  wire = ip.serializeBytes;
+  vec_ok = wire.len == 20
+    && (wire[0] else #outOfBounds -> -1) == 0x45
+    && (wire[3] else #outOfBounds -> -1) == 40
+    && (wire[4] else #outOfBounds -> -1) == 0x1C
+    && (wire[5] else #outOfBounds -> -1) == 0x46
+    && (wire[6] else #outOfBounds -> -1) == 0x40
+    && (wire[7] else #outOfBounds -> -1) == 0x00
+    && (wire[8] else #outOfBounds -> -1) == 64
+    && (wire[9] else #outOfBounds -> -1) == 6
+    && (wire[12] else #outOfBounds -> -1) == 172
+    && (wire[19] else #outOfBounds -> -1) == 12;
+
+  rt_ok = match parse_ip_strict(wire) {
+    #parseError(_, _) -> false,
+    d -> d.version == 4
+      && d.headerSize == 5
+      && d.length == 40
+      && d.identification == 0x1C46
+      && d.flags == 2
+      && d.offset == 0
+      && d.timeToLive == 64
+      && d.protocol == 6
+      && d.sourceAddress == ip.sourceAddress
+      && d.destinationAddress == ip.destinationAddress
+      && d.serializeBytes == wire,
+  };
+  vec_ok && rt_ok
+} test { test_ipv4_bitfield_roundtrip_and_wire_vector() -> true }
+
+/// Verifies RFC 793 TCP header 4+3+3+6 bitfield packing and lossless round-trip.
+test_tcp_bitfield_roundtrip_and_flags() -> bool {
+  tcp = TcpHeader(
+    sourcePort: 49152,
+    destinationPort: 13,
+    sequenceNumber: 0x01020304,
+    acknowledgementNumber: 0x05060708,
+    offset: 5,
+    reserved: 0,
+    ecn: 1,
+    controlBits: 18,
+    window: 4096,
+    checksum: 0xCAFE,
+    urgentPointer: 0,
+  );
+  wire = tcp.serializeBytes;
+  vec_ok = wire.len == 20
+    && (wire[0] else #outOfBounds -> -1) == 0xC0
+    && (wire[1] else #outOfBounds -> -1) == 0x00
+    && (wire[3] else #outOfBounds -> -1) == 13
+    && (wire[12] else #outOfBounds -> -1) == 0x50
+    && (wire[13] else #outOfBounds -> -1) == 0x52;
+
+  rt_ok = match parse_tcp_strict(wire) {
+    #parseError(_, _) -> false,
+    d -> d.sourcePort == 49152
+      && d.destinationPort == 13
+      && d.sequenceNumber == 0x01020304
+      && d.acknowledgementNumber == 0x05060708
+      && d.offset == 5
+      && d.reserved == 0
+      && d.ecn == 1
+      && d.controlBits == 18
+      && d.window == 4096
+      && d.checksum == 0xCAFE
+      && d.serializeBytes == wire,
+  };
+  vec_ok && rt_ok
+} test { test_tcp_bitfield_roundtrip_and_flags() -> true }
+
+/// Verifies LSB-first bitfield packing (`with bitorder(#lsb)`) and malformed-input `#parseError`.
+test_lsb_bitfield_and_malformed_errors() -> bool {
+  cw = LsbControlWord(mode: 5, channel: 19, enable: 1, priority: 77);
+  wire = cw.serializeBytes;
+  lsb_ok = wire.len == 2
+    && (wire[0] else #outOfBounds -> -1) == 157
+    && (wire[1] else #outOfBounds -> -1) == 155;
+  rt_ok = match LsbControlWord.parseBytes(wire) {
+    #syntaxError(_) -> false,
+    d -> d.mode == 5 && d.channel == 19 && d.enable == 1 && d.priority == 77 && d.serializeBytes == wire,
+  };
+
+  bad_ip_short = match parse_ip_strict(Bytes(0x45, 0x00, 0x00, 0x28)) {
+    #parseError(_, _) -> true,
+    _ -> false,
+  };
+  bad_tcp_empty = match parse_tcp_strict(Bytes()) { #parseError(_, _) -> true, _ -> false };
+  bad_lsb_trail = match LsbControlWord.parseBytes(Bytes(157, 155, 0)) { #syntaxError(_) -> true, _ -> false };
+
+  lsb_ok && rt_ok && bad_ip_short && bad_tcp_empty && bad_lsb_trail
+} test { test_lsb_bitfield_and_malformed_errors() -> true }
+
+main() -> int {
+  c0 = if test_ipv4_bitfield_roundtrip_and_wire_vector() then 1 else 0;
+  c1 = if test_tcp_bitfield_roundtrip_and_flags() then 1 else 0;
+  c2 = if test_lsb_bitfield_and_malformed_errors() then 1 else 0;
+  c0 + c1 + c2
+}

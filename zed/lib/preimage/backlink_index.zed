@@ -75,12 +75,6 @@ struct BacklinkIndex {
   free_slots: [int],
 }
 
-/// Safe array lookup returning [fallback] on `#outOfBounds`.
-local bl_get(xs: [int], i: int, fallback: int) -> int = xs[i] else #outOfBounds -> fallback;
-
-/// Safe array element replacement returning [xs] unchanged on `#outOfBounds`.
-local bl_set(xs: [int], i: int, v: int) -> [int] = xs.set(i, v) else #outOfBounds -> xs;
-
 /// Creates an empty [BacklinkIndex] with `0 B` allocated.
 ///
 /// ## Params
@@ -161,7 +155,7 @@ backlink_can_materialize(idx: BacklinkIndex) -> bool | BacklinkError = if !idx.h
   #noReverseConsumer
 } else if idx.policy == #noHiddenAlloc { #indexPolicyDenied } else { true };
 
-/// Links already-allocated slot [slot] with [src_key] into [target_key]'s bucket in `O(1)`.
+/// Links already-allocated slot [slot] with [src_key] into [target_key]'s bucket in `O(1)` at `RC == 1`.
 local bl_link_slot(
   idx: BacklinkIndex,
   slot: int,
@@ -176,9 +170,9 @@ local bl_link_slot(
   nil = BL_COST[#sentinel];
   old_head = idx.bucket_head.get(target_key) else #notFound -> nil;
   old_len = idx.bucket_len.get(target_key) else #notFound -> 0;
-  sprev1 = bl_set(sprev, slot, nil);
-  snext1 = bl_set(snext, slot, old_head);
-  sprev2 = if old_head != nil then bl_set(sprev1, old_head, slot) else sprev1;
+  sprev1: [int] = sprev.set(slot, nil) else #outOfBounds -> [];
+  snext1: [int] = snext.set(slot, old_head) else #outOfBounds -> [];
+  sprev2: [int] = if old_head != nil { sprev1.set(old_head, slot) else #outOfBounds -> [] } else { sprev1 };
   bhead1 = idx.bucket_head.set(target_key, slot);
   blen1 = idx.bucket_len.set(target_key, old_len + 1);
   bcount1 = if old_len == 0 then idx.bucket_count + 1 else idx.bucket_count;
@@ -235,17 +229,9 @@ backlink_insert(idx: BacklinkIndex, src_key: int, target_key: int) -> BacklinkIn
         popped -> {
           free_rest = popped[0];
           slot = popped[1];
-          bl_link_slot(
-            idx,
-            slot,
-            src_key,
-            target_key,
-            bl_set(idx.slot_src, slot, src_key),
-            bl_set(idx.slot_target, slot, target_key),
-            idx.slot_prev,
-            idx.slot_next,
-            free_rest,
-          )
+          ssrc1: [int] = idx.slot_src.set(slot, src_key) else #outOfBounds -> [];
+          stgt1: [int] = idx.slot_target.set(slot, target_key) else #outOfBounds -> [];
+          bl_link_slot(idx, slot, src_key, target_key, ssrc1, stgt1, idx.slot_prev, idx.slot_next, free_rest)
         },
       }
     }
@@ -268,11 +254,15 @@ backlink_delete(idx: BacklinkIndex, src_key: int) -> BacklinkIndex | BacklinkErr
     nil = BL_COST[#sentinel];
     slot = idx.src_slot.get(src_key) else #notFound -> nil;
     if slot < 0 || slot >= idx.slot_src.len() { #keyNotFound } else {
-      tgt = bl_get(idx.slot_target, slot, 0);
-      prev_s = bl_get(idx.slot_prev, slot, nil);
-      next_s = bl_get(idx.slot_next, slot, nil);
-      snext1 = if prev_s != nil then bl_set(idx.slot_next, prev_s, next_s) else idx.slot_next;
-      sprev1 = if next_s != nil then bl_set(idx.slot_prev, next_s, prev_s) else idx.slot_prev;
+      tgt = idx.slot_target[slot] else #outOfBounds -> 0;
+      prev_s = idx.slot_prev[slot] else #outOfBounds -> nil;
+      next_s = idx.slot_next[slot] else #outOfBounds -> nil;
+      snext1: [int] = if prev_s != nil { idx.slot_next.set(prev_s, next_s) else #outOfBounds -> [] } else {
+        idx.slot_next
+      };
+      sprev1: [int] = if next_s != nil { idx.slot_prev.set(next_s, prev_s) else #outOfBounds -> [] } else {
+        idx.slot_prev
+      };
       old_len = idx.bucket_len.get(tgt) else #notFound -> 0;
       new_len = if old_len > 0 then old_len - 1 else 0;
       bhead1 = if prev_s == nil {
@@ -280,16 +270,19 @@ backlink_delete(idx: BacklinkIndex, src_key: int) -> BacklinkIndex | BacklinkErr
       } else { idx.bucket_head };
       blen1 = if new_len == 0 then idx.bucket_len.remove(tgt) else idx.bucket_len.set(tgt, new_len);
       bcount1 = if old_len > 0 && new_len == 0 then idx.bucket_count - 1 else idx.bucket_count;
+      ssrc_out: [int] = idx.slot_src.set(slot, nil) else #outOfBounds -> [];
+      sprev_out: [int] = sprev1.set(slot, nil) else #outOfBounds -> [];
+      snext_out: [int] = snext1.set(slot, nil) else #outOfBounds -> [];
       BacklinkIndex(
         has_reverse_consumer: idx.has_reverse_consumer,
         policy: idx.policy,
         materialized: idx.materialized,
         live_count: idx.live_count - 1,
         bucket_count: bcount1,
-        slot_src: bl_set(idx.slot_src, slot, nil),
+        slot_src: ssrc_out,
         slot_target: idx.slot_target,
-        slot_prev: bl_set(sprev1, slot, nil),
-        slot_next: bl_set(snext1, slot, nil),
+        slot_prev: sprev_out,
+        slot_next: snext_out,
         bucket_head: bhead1,
         bucket_len: blen1,
         src_slot: idx.src_slot.remove(src_key),
@@ -315,7 +308,8 @@ backlink_update(idx: BacklinkIndex, src_key: int, new_target: int) -> BacklinkIn
   if !idx.has_reverse_consumer { idx } else if idx.policy == #noHiddenAlloc { #indexPolicyDenied } else {
     nil = BL_COST[#sentinel];
     slot = idx.src_slot.get(src_key) else #notFound -> nil;
-    if slot == nil { backlink_insert(idx, src_key, new_target) } else if bl_get(idx.slot_target, slot, 0)
+    if slot == nil { backlink_insert(idx, src_key, new_target) } else if (idx.slot_target[slot]
+      else #outOfBounds -> 0)
       == new_target { idx } else {
       match backlink_delete(idx, src_key) {
         #noReverseConsumer -> #noReverseConsumer,
@@ -351,9 +345,9 @@ backlink_preimage(idx: BacklinkIndex, target_key: int) -> [int] | BacklinkError 
         initial .cur = head;
         initial .out: [int] = [];
         while cur != nil && step < cap;
-        s = bl_get(idx.slot_src, cur, nil);
+        s = idx.slot_src[cur] else #outOfBounds -> nil;
         out' = if s != nil then out.push(s) else out;
-        cur' = bl_get(idx.slot_next, cur, nil);
+        cur' = idx.slot_next[cur] else #outOfBounds -> nil;
       };
       lp.out
     }
@@ -380,17 +374,18 @@ backlink_check_invariant(idx: BacklinkIndex) -> bool {
       initial .ok = true;
       initial .live = 0;
       while i < n && ok;
-      src = bl_get(idx.slot_src, i, nil);
+      src = idx.slot_src[i] else #outOfBounds -> nil;
       is_live = src != nil;
       mapped = if is_live then (idx.src_slot.get(src) else #notFound -> nil) else nil;
-      prev_s = bl_get(idx.slot_prev, i, nil);
-      next_s = bl_get(idx.slot_next, i, nil);
-      tgt = bl_get(idx.slot_target, i, 0);
+      prev_s = idx.slot_prev[i] else #outOfBounds -> nil;
+      next_s = idx.slot_next[i] else #outOfBounds -> nil;
+      tgt = idx.slot_target[i] else #outOfBounds -> 0;
       head_ok = if is_live && prev_s == nil { (idx.bucket_head.get(tgt) else #notFound -> nil) == i } else {
         true
       };
       link_ok = if is_live && next_s != nil {
-        bl_get(idx.slot_prev, next_s, nil) == i && bl_get(idx.slot_target, next_s, -1) == tgt
+        (idx.slot_prev[next_s] else #outOfBounds -> nil) == i
+          && (idx.slot_target[next_s] else #outOfBounds -> nil) == tgt
       } else { true };
       ok' = if is_live then mapped == i && head_ok && link_ok else true;
       live' = if is_live then live + 1 else live;

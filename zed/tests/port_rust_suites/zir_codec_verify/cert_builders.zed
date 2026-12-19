@@ -1,0 +1,93 @@
+//! Shared pure-Zed tiny-TCB certificate and Farkas witness fixture builders (`PortCaps = []`).
+//!
+//! Directly exercises `zed/selfhost/verify/` and `zed/selfhost/zir/` constructors for certificate codec,
+//! Farkas replay, `MapFuseCert`, and `RcSpecCert` suites.
+
+import hash.digest.{Digest};
+import hash.hasher.{hasher_new};
+import intern.interner.{sym_id};
+import span.types.{span_synthetic};
+import verify.cert.{DomainFactJust, LawJust, LinearWitness, RewriteStep, VerifyCert};
+import verify.linear.{
+  FarkasCert,
+  IntVarPair,
+  LinearProblem,
+  farkas_step_add_scaled,
+  ineq_single,
+  linear_ineq_from_pairs,
+};
+import verify.map_fuse_check.{MapFuseCert, hash_map_fuse_cert};
+import zir.ir.{FuncDef, Region, ZirModule, zir_module_new};
+
+/// Shared digest and certificate fixture constants.
+CERT_K = { #beforeDigest -> 1001, #afterDigest -> 2002, #passScore -> 42 };
+
+/// Returns a deterministic non-zero [Digest] derived from integer seed [tag].
+seed_digest(tag: int) -> Digest = hasher_new(#zir).write_u64(tag).finish;
+
+/// Builds a valid [LinearWitness] proving `x <= 5` and `-x <= -6` yields `0 <= -1` (Farkas contradiction).
+mk_valid_farkas_witness() -> LinearWitness {
+  p0 = ineq_single(0, 1, 5);
+  p1 = linear_ineq_from_pairs([IntVarPair(var: 0, coeff: -1)], -6);
+  prob = LinearProblem(domains: [#intDom], premises: [p0, p1], goal: #none);
+  cert = FarkasCert(steps: [#premise(0), #premise(1), farkas_step_add_scaled(1, 0, 1, 1)]);
+  LinearWitness(problem: prob, cert:)
+}
+
+/// Builds a valid 2-step [VerifyCert] with chained digests (`d0 -> d1 -> d2`).
+mk_valid_verify_cert() -> VerifyCert {
+  d0 = seed_digest(11);
+  d1 = seed_digest(22);
+  d2 = seed_digest(33);
+  w = mk_valid_farkas_witness();
+  s0 = RewriteStep(
+    before: d0,
+    after: d1,
+    matched: [0],
+    justification: #justLaw(LawJust(law_id: #identityReindex, side: #some(w))),
+  );
+  s1 = RewriteStep(
+    before: d1,
+    after: d2,
+    matched: [1],
+    justification: #justDomainFact(DomainFactJust(kind: #boundsCheck, witness: w)),
+  );
+  VerifyCert(initial_addr: d0, final_addr: d2, steps: [s0, s1])
+}
+
+/// Builds a valid [MapFuseCert] for caller [cid] with its canonical hash stamped.
+mk_valid_map_fuse_cert(cid: int) -> MapFuseCert {
+  base = {
+    before_digest: CERT_K[#beforeDigest],
+    after_digest: CERT_K[#afterDigest],
+    caller_func_id: cid,
+    fuse_law: #m2aInjectiveStream,
+    injectivity: #affineInt,
+    red_op: #add,
+    is_value_stream: false,
+    has_remove_op: false,
+    max_inserts_per_iter: 1,
+    is_cryptosafe: false,
+    is_memoized: false,
+    escapes_region: false,
+    before_allocs: 2,
+    after_allocs: 0,
+    cert_hash: 0,
+  };
+  base with { cert_hash = hash_map_fuse_cert(base) }
+}
+
+/// Builds a minimal 1-function `before` and 2-function `after` [ZirModule] pair for `RcSpecCert` tests.
+mk_rc_spec_pair() -> (ZirModule, ZirModule) {
+  m0 = zir_module_new();
+  reg0 = Region(kind: #function, params: [], nodes: [], results: []);
+  f0 = FuncDef(name: sym_id(1), body: 0, exported: false, span: span_synthetic());
+  before = m0 with { regions = [reg0], funcs = [f0] };
+  reg1 = Region(kind: #function, params: [], nodes: [], results: []);
+  f1 = FuncDef(name: sym_id(2), body: 1, exported: false, span: span_synthetic());
+  after = m0 with { regions = [reg0, reg1], funcs = [f0, f1] };
+  (before, after)
+}
+
+/// Minimal pure entrypoint for standalone hygiene checks.
+main() -> int = CERT_K[#passScore];

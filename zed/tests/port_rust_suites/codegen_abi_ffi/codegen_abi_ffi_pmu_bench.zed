@@ -1,0 +1,88 @@
+//! Pure-Zed Core-0 Hardware-PMU `1x -> 8x` scaling benchmark kernels for:
+//! 1. `O(1)` (`ExpectZero`, `<= 1.5x`): niche tag & IEEE-754 signed-zero classification.
+//! 2. `O(n)` (`ExpectZero`, `<= 9.0x`): IEEE-754 signed-zero / `min_ieee` / `max_ieee` scalar loop.
+//! 3. `O(n)` (`ExpectZero`, `<= 9.0x`): C-ABI struct alignment + handle state transition loop.
+//! 4. `O(n)` (`MustAllocate`, `<= 9.0x`): `#leaf | (BenchTree, BenchTree)` niche spine build + walk.
+//! 5. `O(n)` (`MustAllocate`, `<= 9.0x`): `FlatF64` NaN-seeded (`0.0 / 0.0`) boundary array loop.
+
+/// Binary tree exercising pointer-niche pair ABI layout (`#leaf | (BenchTree, BenchTree)`).
+type BenchTree = #leaf | (BenchTree, BenchTree);
+
+/// `O(1)` zero-allocation niche tag and signed-zero classification kernel.
+bench_o1_niche_and_nan(n: int) -> int {
+  is_even = bitAnd(n, 1) == 0;
+  z = if is_even then -0.0 else 0.0;
+  sign_code = if z == 0.0 && 1.0 / z < 0.0 then 1 else 2;
+  nan_ok = if 0.0 / 0.0 != 0.0 / 0.0 then 4 else 0;
+  sign_code + nan_ok + bitAnd(n, 7)
+} test { 16 -> 5, 17 -> 7 }
+
+/// `O(n)` zero-allocation IEEE-754 signed-zero, `min_ieee`/`max_ieee`, and `fabs` scalar kernel.
+bench_linear_ieee_zero_alloc(n: int) -> int {
+  loop i {
+    initial .acc = 0;
+    while i < n;
+    z = if bitAnd(i, 1) == 0 then -0.0 else 0.0;
+    lo = min_ieee(z, 0.0);
+    hi = max_ieee(z, -0.0);
+    s_lo = if lo == 0.0 && 1.0 / lo < 0.0 then 1 else 0;
+    s_hi = if hi == 0.0 && 1.0 / hi > 0.0 then 2 else 0;
+    acc' = acc + s_lo + s_hi;
+  }.acc
+} test { 10 -> 15, 20 -> 30 }
+
+/// `O(n)` zero-allocation C-ABI struct alignment + handle transition kernel.
+bench_linear_ffi_layout_zero_alloc(n: int) -> int {
+  loop i {
+    initial .off = 0;
+    while i < n;
+    rem = off mod 8;
+    aligned = if rem == 0 then off else off + (8 - rem);
+    off' = aligned + 1 + bitAnd(i, 3);
+  }.off
+} test { 8 -> 60, 16 -> 124 }
+
+/// `O(n)` allocating `#leaf | (BenchTree, BenchTree)` niche spine build + iterative walk kernel.
+bench_linear_niche_tree_spine_alloc(n: int) -> int {
+  spine = loop i {
+    initial .t: BenchTree = #leaf;
+    while i < n;
+    t' = (t, #leaf);
+  }.t;
+  loop _s {
+    initial .cur: BenchTree = spine;
+    initial .acc = 0;
+    while !(cur is #leaf);
+    cur' = match cur { #leaf -> #leaf, (l, _r) -> l };
+    acc' = acc + 1;
+  }.acc
+} test { 32 -> 32, 128 -> 128 }
+
+/// `O(n)` allocating `FlatF64` NaN-seeded (`0.0 / 0.0`) boundary array construction + scan kernel.
+bench_linear_flat_f64_nan_alloc(n: int) -> int {
+  seed: [f64] = [0.0 / 0.0];
+  arr = loop i {
+    initial .xs: [f64] = seed;
+    while i < n;
+    xs' = xs.push(1.5);
+  }.xs;
+  first = arr[0] else #outOfBounds -> 0.0;
+  nan_cnt = if first != first then 1 else 0;
+  finite_cnt = loop j {
+    initial .c = 0;
+    while j < n;
+    v = arr[j + 1] else #outOfBounds -> 0.0;
+    c' = if v == 1.5 then c + 1 else c;
+  }.c;
+  nan_cnt * 100000 + finite_cnt
+} test { 16 -> 100016, 64 -> 100064 }
+
+/// Entrypoint returning deterministic checksum across all 4 execution tiers.
+main() -> int {
+  a = bench_o1_niche_and_nan(32);
+  b = bench_linear_ieee_zero_alloc(20);
+  c = bench_linear_ffi_layout_zero_alloc(16);
+  d = bench_linear_niche_tree_spine_alloc(32);
+  e = bench_linear_flat_f64_nan_alloc(16);
+  a + b + c + d + e
+}

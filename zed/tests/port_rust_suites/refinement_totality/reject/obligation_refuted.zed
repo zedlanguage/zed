@@ -1,0 +1,9 @@
+//! expect-reject: E_OBLIGATION_REFUTED
+//!
+//! A statically refutable `@ensure` postcondition must fail closed at compile time.
+//!
+//! - Ports: crates/zed-check/tests/r6_obligations.rs
+
+/// Carries an `@ensure(false)` obligation that is refuted for all inputs.
+@ensure(false)
+bad_obligation(n: int[0..=10]) -> int = n;

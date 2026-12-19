@@ -1,0 +1,8 @@
+//! expect-reject: E_SYNTAX_CHAINED_ELSE
+//!
+//! Only a single `else` clause is allowed per expression; combine arms with commas or braces.
+//!
+//! - Ports: crates/zed-driver/tests/r10_else_multiarm_wildatom.rs
+
+/// Chains two `else` clauses on one expression instead of `else #a -> 1, #b -> 2`.
+bad_chained_else(x: int | #a | #b) -> int = x else #a -> 1 else #b -> 2;

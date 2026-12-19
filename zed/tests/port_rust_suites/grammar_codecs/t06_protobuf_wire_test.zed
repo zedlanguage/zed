@@ -1,0 +1,203 @@
+//! Pure-Zed port: Protobuf wire-format codec (varint, ZigZag sint, fixed32, fixed64, length-delimited
+//! bytes/strings, packed varints, canonical field-number ordering, and malformed-input `#parseError` guards
+//! for tag 0, bad wire types, overflow, and truncation).
+
+struct PbVarintDec { val: int, next_pos: int }
+
+struct PbField { fnum: int, wtype: int, ival: int, payload: Bytes }
+
+/// Encodes non-negative integer [n] as Protobuf base-128 varint `Bytes`.
+local pb_enc_varint(n: int) -> Bytes {
+  if n <= 0 { Bytes(0) } else {
+    loop {
+      initial .rem = n;
+      initial .out = Bytes();
+      while rem > 0;
+      low = rem mod 128;
+      nxt = rem div 128;
+      b = if nxt > 0 then low + 128 else low;
+      out' = out ++ Bytes(b);
+      rem' = nxt;
+    }.out
+  }
+}
+
+/// Decodes Protobuf base-128 varint at [start], rejecting truncation or >10-byte overflow.
+local pb_dec_varint(bs: Bytes, start: int) -> PbVarintDec | #parseError(int, Utf8String) {
+  n = bs.len;
+  if start < 0 || start >= n { #parseError(start, "truncated varint") } else {
+    st = loop {
+      initial .pos = start;
+      initial .val = 0;
+      initial .shift: int[0..] = 0;
+      initial .steps = 0;
+      initial .done = false;
+      initial .err = 0;
+      while !done && err == 0;
+      if pos >= n {
+        err' = 1;
+      } else if steps >= 10 {
+        err' = 2;
+      } else {
+        b = bs[pos] else #outOfBounds -> 0;
+        val' = val + shl(bitAnd(b, 127), shift);
+        pos' = pos + 1;
+        shift' = shift + 7;
+        steps' = steps + 1;
+        if b < 128 {
+          done' = true;
+        };
+      };
+    };
+    if st.err == 1 { #parseError(st.pos, "truncated varint") } else if st.err == 2 {
+      #parseError(st.pos, "varint overflow > 10 bytes")
+    } else { PbVarintDec(val: st.val, next_pos: st.pos) }
+  }
+}
+
+/// Encodes a single Protobuf field into canonical wire bytes (wire types 0, 1, 2, 5).
+local pb_encode_field(f: PbField) -> Bytes | #parseError(int, Utf8String) {
+  if f.fnum <= 0 { #parseError(0, "invalid protobuf field number 0") } else {
+    tag = pb_enc_varint(shl(f.fnum, 3) + f.wtype);
+    if f.wtype == 0 { tag ++ pb_enc_varint(f.ival) } else if f.wtype == 1 {
+      raw = bin_u64(#little).encode(f.ival) else #_ -> Bytes();
+      tag ++ raw
+    } else if f.wtype == 2 { tag ++ pb_enc_varint(f.payload.len) ++ f.payload } else if f.wtype == 5 {
+      raw = bin_u32(#little).encode(f.ival) else #_ -> Bytes();
+      tag ++ raw
+    } else { #parseError(0, "unsupported protobuf wire type") }
+  }
+}
+
+/// Decodes one Protobuf field starting at [pos], returning `(field, next_pos)` or `#parseError`.
+local pb_decode_one(bs: Bytes, pos: int) -> (PbField, int) | #parseError(int, Utf8String) {
+  match pb_dec_varint(bs, pos) {
+    #parseError(p, m) -> #parseError(p, m),
+    td -> {
+      fnum = shr(td.val, 3);
+      wtype = bitAnd(td.val, 7);
+      p1 = td.next_pos;
+      if fnum <= 0 { #parseError(pos, "field number 0 is invalid") } else if wtype == 0 {
+        match pb_dec_varint(bs, p1) {
+          #parseError(p, m) -> #parseError(p, m),
+          vd -> (PbField(fnum:, wtype: 0, ival: vd.val, payload: Bytes()), vd.next_pos),
+        }
+      } else if wtype == 1 {
+        if p1 + 8 > bs.len { #parseError(p1, "truncated fixed64") } else {
+          v = bin_u64(#little).decode(bs.slice(p1, p1 + 8)) else #_ -> 0;
+          (PbField(fnum:, wtype: 1, ival: v, payload: Bytes()), p1 + 8)
+        }
+      } else if wtype == 2 {
+        match pb_dec_varint(bs, p1) {
+          #parseError(p, m) -> #parseError(p, m),
+          ld -> {
+            p2 = ld.next_pos;
+            if ld.val < 0 || p2 + ld.val > bs.len {
+              #parseError(p2, "truncated length-delimited payload")
+            } else {
+              (PbField(fnum:, wtype: 2, ival: ld.val, payload: bs.slice(p2, p2 + ld.val)), p2 + ld.val)
+            }
+          },
+        }
+      } else if wtype == 5 {
+        if p1 + 4 > bs.len { #parseError(p1, "truncated fixed32") } else {
+          v = bin_u32(#little).decode(bs.slice(p1, p1 + 4)) else #_ -> 0;
+          (PbField(fnum:, wtype: 5, ival: v, payload: Bytes()), p1 + 4)
+        }
+      } else { #parseError(pos, "reserved or invalid wire type") }
+    },
+  }
+}
+
+/// Decodes a full Protobuf wire message into `[PbField]` or fails closed with `#parseError`.
+local pb_decode_message(bs: Bytes) -> [PbField] | #parseError(int, Utf8String) {
+  st = loop {
+    initial .pos = 0;
+    initial .out: [PbField] = [];
+    initial .err_pos = -1;
+    initial .err_msg = "";
+    while pos < bs.len && err_pos < 0;
+    match pb_decode_one(bs, pos) {
+      #parseError(p, m) -> {
+        err_pos' = p;
+        err_msg' = m;
+      },
+      (f, np) -> {
+        out' = out.push(f);
+        pos' = np;
+      },
+    };
+  };
+  if st.err_pos >= 0 { #parseError(st.err_pos, st.err_msg) } else { st.out }
+}
+
+/// Verifies lossless Protobuf round-trip across varint, ZigZag sint, fixed64, length-delimited, and fixed32.
+test_protobuf_wire_roundtrip_all_types() -> bool {
+  zz = bin_zigzag_encode(-12345);
+  f1 = PbField(fnum: 1, wtype: 0, ival: 300, payload: Bytes());
+  f2 = PbField(fnum: 2, wtype: 0, ival: zz, payload: Bytes());
+  f3 = PbField(fnum: 3, wtype: 1, ival: 0x0102030405060708, payload: Bytes());
+  f4 = PbField(fnum: 4, wtype: 2, ival: 0, payload: Bytes(90, 101, 100, 80, 76));
+  f5 = PbField(fnum: 5, wtype: 5, ival: 0x11223344, payload: Bytes());
+
+  w1 = pb_encode_field(f1) else #parseError(_, _) -> Bytes();
+  w2 = pb_encode_field(f2) else #parseError(_, _) -> Bytes();
+  w3 = pb_encode_field(f3) else #parseError(_, _) -> Bytes();
+  w4 = pb_encode_field(f4) else #parseError(_, _) -> Bytes();
+  w5 = pb_encode_field(f5) else #parseError(_, _) -> Bytes();
+  wire = w1 ++ w2 ++ w3 ++ w4 ++ w5;
+
+  match pb_decode_message(wire) {
+    #parseError(_, _) -> false,
+    fs -> {
+      d0 = fs[0] else #outOfBounds -> f1;
+      d1 = fs[1] else #outOfBounds -> f2;
+      d2 = fs[2] else #outOfBounds -> f3;
+      d3 = fs[3] else #outOfBounds -> f4;
+      d4 = fs[4] else #outOfBounds -> f5;
+      iv = d1.ival;
+      zz_ok = if iv >= 0 { bin_zigzag_decode(iv) == -12345 } else { false };
+      fs.len == 5
+        && d0.fnum == 1
+        && d0.ival == 300
+        && d1.fnum == 2
+        && zz_ok
+        && d2.fnum == 3
+        && d2.ival == 0x0102030405060708
+        && d3.fnum == 4
+        && d3.payload == Bytes(90, 101, 100, 80, 76)
+        && d4.fnum == 5
+        && d4.ival == 0x11223344
+    },
+  }
+} test { test_protobuf_wire_roundtrip_all_types() -> true }
+
+/// Verifies malformed Protobuf wire inputs fail closed with `#parseError`.
+test_protobuf_malformed_parse_errors() -> bool {
+  bad_fnum0 = match pb_decode_message(Bytes(0, 1)) { #parseError(_, _) -> true, _ -> false };
+  bad_wt6 = match pb_decode_message(Bytes(14, 1)) { #parseError(_, _) -> true, _ -> false };
+  bad_wt7 = match pb_decode_message(Bytes(15, 1)) { #parseError(_, _) -> true, _ -> false };
+  bad_trunc_varint = match pb_decode_message(Bytes(8, 128, 128)) { #parseError(_, _) -> true, _ -> false };
+  bad_ovf_varint = match pb_decode_message(Bytes(8, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 1)) {
+    #parseError(_, _) -> true,
+    _ -> false,
+  };
+  bad_trunc_len = match pb_decode_message(Bytes(34, 10, 65, 66)) { #parseError(_, _) -> true, _ -> false };
+  bad_trunc_f32 = match pb_decode_message(Bytes(45, 1, 2)) { #parseError(_, _) -> true, _ -> false };
+  bad_trunc_f64 = match pb_decode_message(Bytes(25, 1, 2, 3, 4)) { #parseError(_, _) -> true, _ -> false };
+
+  bad_fnum0
+    && bad_wt6
+    && bad_wt7
+    && bad_trunc_varint
+    && bad_ovf_varint
+    && bad_trunc_len
+    && bad_trunc_f32
+    && bad_trunc_f64
+} test { test_protobuf_malformed_parse_errors() -> true }
+
+main() -> int {
+  c0 = if test_protobuf_wire_roundtrip_all_types() then 1 else 0;
+  c1 = if test_protobuf_malformed_parse_errors() then 1 else 0;
+  c0 + c1
+}

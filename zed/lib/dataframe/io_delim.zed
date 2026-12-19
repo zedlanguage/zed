@@ -1,5 +1,52 @@
 //! Postel CSV/TSV delimited table reader, writer, and exact decimal/hex float parser (`PortCaps = []`).
 
+local type IotWsByte = int[9, 11..=13, 32];
+
+local type IotDigitByte = int[48..=57];
+
+local type IotHexUpperByte = int[65..=70];
+
+local type IotHexLowerByte = int[97..=102];
+
+local type IotQuoteByte = int[34, 39];
+
+local type IotSignByte = int[43, 45];
+
+local type IotExpMarkByte = int[69, 101];
+
+local type IotHexMarkByte = int[88, 120];
+
+local IOT_POW2_SPLIT = 512;
+
+local IOT_F64_EXACT_MANT_LIM = 9007199254740992;
+
+/// Bijective delimiter map for CSV (`,`) and TSV (`\t`).
+local IOT_DELIM = { #csv <-> 44, #tsv <-> 9 };
+
+/// Bijective status-code map for [IotTable].
+local IOT_STATUS = { #ok <-> 0, #badArgs <-> -1, #malformed <-> -2 };
+
+/// Radix, hex-offset, and token-length constants for delimited number parsing.
+local IOT_RADIX = { #digit0 -> 48, #hexUpperOff -> 55, #hexLowerOff -> 87, #dec -> 10, #hex -> 16 };
+
+local IOT_LIM = { #hexMax -> 16, #hexSig -> 20, #decMax -> 800, #expCap -> 100000 };
+
+local IOT_F64 = { #ordMax -> 310, #ordMin -> -325, #cMax -> 22, #cMin -> -22, #eMax -> 1023 };
+
+local IOT_SUB = { #floor -> -1075, #mant -> 52, #minExp -> -1074 };
+
+local IOT_TLEN = { #nan -> 3, #null -> 4, #inf -> 8, #sInf -> 9 };
+
+/// Named ASCII punctuation and keyword bytes for delimited lexing and writing.
+local IOT_CH = { #lf -> 10, #cr -> 13, #dq -> 34, #plus -> 43, #minus -> 45, #dot -> 46, #zero -> 48 };
+
+local IOT_KW = { #I -> 73, #N -> 78, #a -> 97, #c -> 99, #f -> 102, #i -> 105, #l -> 108 };
+
+local IOT_KW2 = { #n -> 110, #t -> 116, #u -> 117, #y -> 121 };
+
+/// UTF-8 BOM prefix bytes (`EF BB BF`).
+local IOT_UTF8_BOM = { #b0 -> 239, #b1 -> 187, #b2 -> 191 };
+
 struct IotTok { ok: int, is_null: int, val: f64 }
 
 struct IotNorm { ok: int, out: Vec(int) }
@@ -12,10 +59,11 @@ local iot_is_finite(x: f64) -> bool = !(x != x) && !(x - x != x - x);
 
 local iot_err_tbl(st: int) -> IotTable = IotTable(status: st, n_rows: 0, n_cols: 0, fv: [], valid: []);
 
-local iot_is_ws(b: int) -> bool = b is int[9, 11..=13, 32];
+local iot_is_ws(b: int) -> bool = b is IotWsByte;
 
-local iot_hex_val(b: int) -> int = if b is int[48..=57] then b - 48 else if b is int[65..=70] then b
-  - 55 else if b is int[97..=102] then b - 87 else -1;
+local iot_hex_val(b: int) -> int = if b is IotDigitByte then b
+  - IOT_RADIX[#digit0] else if b is IotHexUpperByte then b
+  - IOT_RADIX[#hexUpperOff] else if b is IotHexLowerByte then b - IOT_RADIX[#hexLowerOff] else -1;
 
 iot_int_to_f64(n: int) -> f64 {
   neg = n < 0;
@@ -43,7 +91,7 @@ local iot_pow10_pos(exp: int) -> f64 = loop {
 
 local iot_big_pow10(e: int) -> int = loop {
   initial cur = e;
-  initial base = 10;
+  initial base = IOT_RADIX[#dec];
   initial .acc = 1;
   while cur > 0;
   acc' = if cur mod 2 != 0 { acc * base } else { acc };
@@ -85,16 +133,19 @@ local iot_pow2_f64(e: int) -> f64 {
   }.acc
 }
 
-local iot_scale_pow2(x: f64, s: int) -> f64 = if s < -512 {
-  x * iot_pow2_f64(-512) * iot_pow2_f64(s + 512)
-} else if s > 512 { x * iot_pow2_f64(512) * iot_pow2_f64(s - 512) } else { x * iot_pow2_f64(s) };
+local iot_scale_pow2(x: f64, s: int) -> f64 = if s < 0 - IOT_POW2_SPLIT {
+  x * iot_pow2_f64(0 - IOT_POW2_SPLIT) * iot_pow2_f64(s + IOT_POW2_SPLIT)
+} else if s > IOT_POW2_SPLIT { x * iot_pow2_f64(IOT_POW2_SPLIT) * iot_pow2_f64(s - IOT_POW2_SPLIT) } else {
+  x * iot_pow2_f64(s)
+};
 
 local iot_dec_to_f64(m: int, exp10: int, sig_digs: int) -> f64 {
   if m == 0 { 0.0 } else {
     ord = sig_digs + exp10;
-    if ord > 310 { 1.0e308 * 10.0 } else if ord < -325 { 0.0 } else if m < 9007199254740992
-      && exp10 >= -22
-      && exp10 <= 22 {
+    if ord > IOT_F64[#ordMax] { 1.0e308 * 10.0 } else if ord < IOT_F64[#ordMin] { 0.0 } else if m
+      < IOT_F64_EXACT_MANT_LIM
+      && exp10 >= IOT_F64[#cMin]
+      && exp10 <= IOT_F64[#cMax] {
       if exp10 >= 0 { iot_int_to_f64(m) * iot_pow10_pos(exp10) } else {
         iot_int_to_f64(m) / iot_pow10_pos(0 - exp10)
       }
@@ -105,8 +156,9 @@ local iot_dec_to_f64(m: int, exp10: int, sig_digs: int) -> f64 {
       k = iot_bitlen(num0) - iot_bitlen(den0);
       lt = if k >= 0 { num0 < shl(den0, k) } else { shl(num0, 0 - k) < den0 };
       b = if lt { k - 1 } else { k };
-      if b > 1023 { 1.0e308 * 10.0 } else if b < -1075 { 0.0 } else {
-        s = if b - 52 > -1074 { b - 52 } else { -1074 };
+      if b > IOT_F64[#eMax] { 1.0e308 * 10.0 } else if b < IOT_SUB[#floor] { 0.0 } else {
+        min_s = IOT_SUB[#minExp];
+        s = if b - IOT_SUB[#mant] > min_s { b - IOT_SUB[#mant] } else { min_s };
         num = if s < 0 { shl(num0, 0 - s) } else { num0 };
         den = if s >= 0 { shl(den0, s) } else { den0 };
         q = num div den else #divByZero -> 0;
@@ -119,29 +171,30 @@ local iot_dec_to_f64(m: int, exp10: int, sig_digs: int) -> f64 {
   }
 }
 
-local iot_push_int_ascii(buf: Vec(int), n: int) -> Vec(int) = if n == 0 { buf.push(48) } else {
+local iot_push_int_ascii(buf: Vec(int), n: int) -> Vec(int) = if n == 0 { buf.push(IOT_CH[#zero]) } else {
   neg = n < 0;
-  b0 = if neg { buf.push(45) } else { buf };
+  b0 = if neg { buf.push(IOT_CH[#minus]) } else { buf };
   rev = loop {
     initial cur = if neg { 0 - n } else { n };
     initial .ds: Vec(int) = [];
     while cur > 0;
-    ds' = ds.push(48 + cur mod 10);
-    cur' = cur div 10;
+    ds' = ds.push(IOT_RADIX[#digit0] + cur mod IOT_RADIX[#dec]);
+    cur' = cur div IOT_RADIX[#dec];
   }.ds;
   loop i {
     initial .o = b0;
     while i < rev.len;
-    o' = o.push(iot_gi(rev, rev.len - 1 - i, 48));
+    o' = o.push(iot_gi(rev, rev.len - 1 - i, IOT_CH[#zero]));
   }.o
 };
 
 // Strips optional UTF-8 BOM and normalizes `\r\n` / `\r` -> `\n` while checking CSV quote balance.
 local iot_norm_delim(bs: Vec(int)) -> IotNorm {
   n = bs.len;
-  start = if n >= 3 && iot_gi(bs, 0, 0) == 239 && iot_gi(bs, 1, 0) == 187 && iot_gi(bs, 2, 0) == 191 {
-    3
-  } else { 0 };
+  start = if n >= 3
+    && iot_gi(bs, 0, 0) == IOT_UTF8_BOM[#b0]
+    && iot_gi(bs, 1, 0) == IOT_UTF8_BOM[#b1]
+    && iot_gi(bs, 2, 0) == IOT_UTF8_BOM[#b2] { 3 } else { 0 };
   lp = loop step {
     initial p = start;
     initial .iq = false;
@@ -149,14 +202,14 @@ local iot_norm_delim(bs: Vec(int)) -> IotNorm {
     while step <= n && p < n;
     b = iot_gi(bs, p, 0);
     b1 = iot_gi(bs, p + 1, -1);
-    if b == 34 {
-      out' = out.push(34);
+    if b == IOT_CH[#dq] {
+      out' = out.push(IOT_CH[#dq]);
       iq' = !iq;
       p' = p + 1;
-    } else if !iq && b == 13 {
-      out' = out.push(10);
+    } else if !iq && b == IOT_CH[#cr] {
+      out' = out.push(IOT_CH[#lf]);
       iq' = false;
-      p' = if b1 == 10 { p + 2 } else { p + 1 };
+      p' = if b1 == IOT_CH[#lf] { p + 2 } else { p + 1 };
     } else {
       out' = out.push(b);
       p' = p + 1;
@@ -165,14 +218,14 @@ local iot_norm_delim(bs: Vec(int)) -> IotNorm {
   IotNorm(ok: if lp.iq { 0 } else { 1 }, out: lp.out)
 }
 
-local iot_is_infinity_8(bs: Vec(int), s: int) -> bool = iot_gi(bs, s, 0) == 73
-  && iot_gi(bs, s + 1, 0) == 110
-  && iot_gi(bs, s + 2, 0) == 102
-  && iot_gi(bs, s + 3, 0) == 105
-  && iot_gi(bs, s + 4, 0) == 110
-  && iot_gi(bs, s + 5, 0) == 105
-  && iot_gi(bs, s + 6, 0) == 116
-  && iot_gi(bs, s + 7, 0) == 121;
+local iot_is_infinity_8(bs: Vec(int), s: int) -> bool = iot_gi(bs, s, 0) == IOT_KW[#I]
+  && iot_gi(bs, s + 1, 0) == IOT_KW2[#n]
+  && iot_gi(bs, s + 2, 0) == IOT_KW[#f]
+  && iot_gi(bs, s + 3, 0) == IOT_KW[#i]
+  && iot_gi(bs, s + 4, 0) == IOT_KW2[#n]
+  && iot_gi(bs, s + 5, 0) == IOT_KW[#i]
+  && iot_gi(bs, s + 6, 0) == IOT_KW2[#t]
+  && iot_gi(bs, s + 7, 0) == IOT_KW2[#y];
 
 /// Parses a `0x...` hex integer token from `bs[p0+2..e]` into an [IotTok].
 local iot_parse_hex_tok(bs: Vec(int), p0: int, e: int, neg: bool) -> IotTok {
@@ -181,18 +234,18 @@ local iot_parse_hex_tok(bs: Vec(int), p0: int, e: int, neg: bool) -> IotTok {
     initial .ok = 1;
     initial .acc = 0;
     initial .digs = 0;
-    while st < e - (p0 + 2) && p < e && digs <= 16;
+    while st < e - (p0 + 2) && p < e && digs <= IOT_LIM[#hexMax];
     d = iot_hex_val(iot_gi(bs, p, 0));
     ok' = if ok != 0 && d >= 0 then 1 else 0;
     if d >= 0 {
-      acc' = acc * 16 + d;
+      acc' = acc * IOT_RADIX[#hex] + d;
     };
     digs' = digs + 1;
     p' = p + 1;
   };
-  hv = iot_dec_to_f64(hx.acc, 0, 20);
+  hv = iot_dec_to_f64(hx.acc, 0, IOT_LIM[#hexSig]);
   IotTok(
-    ok: if hx.ok != 0 && hx.digs > 0 && hx.digs <= 16 && iot_is_finite(hv) then 1 else 0,
+    ok: if hx.ok != 0 && hx.digs > 0 && hx.digs <= IOT_LIM[#hexMax] && iot_is_finite(hv) then 1 else 0,
     is_null: 0,
     val: if neg then 0.0 - hv else hv,
   )
@@ -216,14 +269,14 @@ local iot_parse_dec_tok(bs: Vec(int), p0: int, e: int, neg: bool) -> IotTok {
     while st < e - p0 && p < e && ok != 0;
     b = iot_gi(bs, p, 0);
     if !in_e {
-      is_d = b is int[48..=57];
-      is_p = b == 46 && !dot;
-      is_e = b is int[69, 101] && digs > 0;
-      d = if is_d then b - 48 else 0;
+      is_d = b is IotDigitByte;
+      is_p = b == IOT_CH[#dot] && !dot;
+      is_e = b is IotExpMarkByte && digs > 0;
+      d = if is_d then b - IOT_RADIX[#digit0] else 0;
       nz_seen = sig_d > 0 || is_d && d != 0;
       ndigs = if is_d then digs + 1 else digs;
       if is_d && nz_seen {
-        mant' = mant * 10 + d;
+        mant' = mant * IOT_RADIX[#dec] + d;
         sig_d' = sig_d + 1;
       };
       if is_d && dot {
@@ -232,16 +285,16 @@ local iot_parse_dec_tok(bs: Vec(int), p0: int, e: int, neg: bool) -> IotTok {
       dot' = dot || is_p;
       digs' = ndigs;
       in_e' = is_e;
-      ok' = if ok != 0 && ndigs <= 800 && (is_d || is_p || is_e) then 1 else 0;
+      ok' = if ok != 0 && ndigs <= IOT_LIM[#decMax] && (is_d || is_p || is_e) then 1 else 0;
     } else {
-      is_d = b is int[48..=57];
-      is_s = b is int[43, 45] && !es_seen && edigs == 0;
-      if is_s && b == 45 {
+      is_d = b is IotDigitByte;
+      is_s = b is IotSignByte && !es_seen && edigs == 0;
+      if is_s && b == IOT_CH[#minus] {
         esgn' = -1;
       };
       es_seen' = es_seen || is_s;
-      if is_d && eval_n < 100000 {
-        eval_n' = eval_n * 10 + (b - 48);
+      if is_d && eval_n < IOT_LIM[#expCap] {
+        eval_n' = eval_n * IOT_RADIX[#dec] + (b - IOT_RADIX[#digit0]);
       };
       if is_d {
         edigs' = edigs + 1;
@@ -272,38 +325,61 @@ local iot_parse_token_f64(bs: Vec(int), lo: int, hi: int) -> IotTok {
     p' = p - 1;
   }.p;
   qb = iot_gi(bs, s0, 0);
-  hq = e0 - s0 >= 2 && qb is int[34, 39] && iot_gi(bs, e0 - 1, 0) == qb;
+  hq = e0 - s0 >= 2 && qb is IotQuoteByte && iot_gi(bs, e0 - 1, 0) == qb;
   s = if hq then s0 + 1 else s0;
   e = if hq then e0 - 1 else e0;
   len = e - s;
   is_null = len <= 0
-    || len == 4
-      && iot_gi(bs, s, 0) == 110
-      && iot_gi(bs, s + 1, 0) == 117
-      && iot_gi(bs, s + 2, 0) == 108
-      && iot_gi(bs, s + 3, 0) == 108
-    || len == 3 && iot_gi(bs, s, 0) == 78 && iot_gi(bs, s + 1, 0) == 97 && iot_gi(bs, s + 2, 0) == 78
-    || len == 8 && iot_is_infinity_8(bs, s)
-    || len == 9 && iot_gi(bs, s, 0) is int[43, 45] && iot_is_infinity_8(bs, s + 1);
+    || len == IOT_TLEN[#null]
+      && iot_gi(bs, s, 0) == IOT_KW2[#n]
+      && iot_gi(bs, s + 1, 0) == IOT_KW2[#u]
+      && iot_gi(bs, s + 2, 0) == IOT_KW[#l]
+      && iot_gi(bs, s + 3, 0) == IOT_KW[#l]
+    || len == IOT_TLEN[#nan]
+      && iot_gi(bs, s, 0) == IOT_KW[#N]
+      && iot_gi(bs, s + 1, 0) == IOT_KW[#a]
+      && iot_gi(bs, s + 2, 0) == IOT_KW[#N]
+    || len == IOT_TLEN[#inf] && iot_is_infinity_8(bs, s)
+    || len == IOT_TLEN[#sInf] && iot_gi(bs, s, 0) is IotSignByte && iot_is_infinity_8(bs, s + 1);
   if is_null { IotTok(ok: 1, is_null: 1, val: 0.0) } else {
     b0 = iot_gi(bs, s, 0);
-    neg = b0 == 45;
-    p0 = if neg || b0 == 43 then s + 1 else s;
-    if e - p0 >= 3 && iot_gi(bs, p0, 0) == 48 && iot_gi(bs, p0 + 1, 0) is int[88, 120] {
+    neg = b0 == IOT_CH[#minus];
+    p0 = if neg || b0 == IOT_CH[#plus] then s + 1 else s;
+    if e - p0 >= 3 && iot_gi(bs, p0, 0) == IOT_CH[#zero] && iot_gi(bs, p0 + 1, 0) is IotHexMarkByte {
       iot_parse_hex_tok(bs, p0, e, neg)
     } else { iot_parse_dec_tok(bs, p0, e, neg) }
   }
 }
 
-// --- 1. Strictly O(N) CSV (`delim=44`) & TSV (`delim=9`) Reader (Postel) / Canonical Writer ---
+// --- 1. Strictly O(N) CSV (`IOT_DELIM[#csv]`) & TSV (`IOT_DELIM[#tsv]`) Reader / Canonical Writer ---
+
+/// Scans from [pos] to the next unquoted newline (`\n`) or end [n], returning `(end_pos, in_quote)`.
+local iot_scan_line_end(bytes: Vec(int), pos: int, n: int) -> (int, bool) {
+  sc = loop k {
+    initial p = pos;
+    initial .iq = false;
+    initial .ep = n;
+    initial done = false;
+    while k <= n - pos && p < n && !done;
+    b = iot_gi(bytes, p, 0);
+    nl = !iq && b == IOT_CH[#lf];
+    iq' = if b == IOT_CH[#dq] { !iq } else { iq };
+    ep' = if nl { p } else { n };
+    done' = nl;
+    p' = p + 1;
+  };
+  (sc.ep, sc.iq)
+}
 
 /// Parses CSV (`44`) or TSV (`9`) into row-major `(fv, valid)`; `status`: `0=ok, -1=args, -2=malformed`.
 iot_read_delim_impl(raw_bytes: Vec(int), delim: int, has_header: bool) -> IotTable {
-  if raw_bytes.len == 0 || delim != 44 && delim != 9 { iot_err_tbl(-1) } else {
+  if raw_bytes.len == 0 || delim != IOT_DELIM[#csv] && delim != IOT_DELIM[#tsv] {
+    iot_err_tbl(IOT_STATUS[#badArgs])
+  } else {
     nm = iot_norm_delim(raw_bytes);
     bytes = nm.out;
     n = bytes.len;
-    if nm.ok == 0 || n == 0 { iot_err_tbl(-2) } else {
+    if nm.ok == 0 || n == 0 { iot_err_tbl(IOT_STATUS[#malformed]) } else {
       lp = loop step {
         initial pos = 0;
         initial seen_hdr = false;
@@ -313,23 +389,10 @@ iot_read_delim_impl(raw_bytes: Vec(int), delim: int, has_header: bool) -> IotTab
         initial .fv: Vec(f64) = [];
         initial .val: Vec(int) = [];
         while step <= n && pos < n && ok != 0;
-        sc = loop k {
-          initial p = pos;
-          initial .iq = false;
-          initial .ep = n;
-          initial done = false;
-          while k <= n - pos && p < n && !done;
-          b = iot_gi(bytes, p, 0);
-          nl = !iq && b == 10;
-          iq' = if b == 34 { !iq } else { iq };
-          ep' = if nl { p } else { n };
-          done' = nl;
-          p' = p + 1;
-        };
-        le = sc.ep;
+        (le, line_iq) = iot_scan_line_end(bytes, pos, n);
         np = if le < n { le + 1 } else { n };
-        if sc.iq || le == pos {
-          ok' = if sc.iq { 0 } else { ok };
+        if line_iq || le == pos {
+          ok' = if line_iq { 0 } else { ok };
           pos' = np;
         } else {
           is_hdr = has_header && !seen_hdr;
@@ -348,7 +411,7 @@ iot_read_delim_impl(raw_bytes: Vec(int), delim: int, has_header: bool) -> IotTab
               while tk <= le - fp && p < le && !stop;
               b = iot_gi(bytes, p, 0);
               hit = !iq && b == delim;
-              iq' = if b == 34 { !iq } else { iq };
+              iq' = if b == IOT_CH[#dq] { !iq } else { iq };
               stop' = hit;
               p' = if hit { p } else { p + 1 };
             };
@@ -371,8 +434,8 @@ iot_read_delim_impl(raw_bytes: Vec(int), delim: int, has_header: bool) -> IotTab
           seen_hdr' = true;
         };
       };
-      if lp.ok == 0 || lp.exp_c <= 0 { iot_err_tbl(-2) } else {
-        IotTable(status: 0, n_rows: lp.nr, n_cols: lp.exp_c, fv: lp.fv, valid: lp.val)
+      if lp.ok == 0 || lp.exp_c <= 0 { iot_err_tbl(IOT_STATUS[#malformed]) } else {
+        IotTable(status: IOT_STATUS[#ok], n_rows: lp.nr, n_cols: lp.exp_c, fv: lp.fv, valid: lp.val)
       }
     }
   }
@@ -392,8 +455,8 @@ iot_to_delim_i_impl(
       loop c {
         initial .o: Vec(int) = [];
         while c < n_cols;
-        o' = iot_push_int_ascii(if c > 0 { o.push(delim) } else { o }.push(99), c);
-      }.o.push(10)
+        o' = iot_push_int_ascii(if c > 0 { o.push(delim) } else { o }.push(IOT_KW[#c]), c);
+      }.o.push(IOT_CH[#lf])
     } else { empty_b };
     loop r {
       initial .out = b0;
@@ -405,9 +468,7 @@ iot_to_delim_i_impl(
         b1 = if c > 0 { b.push(delim) } else { b };
         b' = if iot_gi(valid, idx, 0) != 0 { iot_push_int_ascii(b1, iot_gi(vals, idx, 0)) } else { b1 };
       }.b;
-      out' = rb.push(10);
+      out' = rb.push(IOT_CH[#lf]);
     }.out
   }
 }
-
-// --- 2. Overflow-Proof 64-bit `ZDF1` Binary Columnar Wire & Fail-Closed Tagged Table Importer ---

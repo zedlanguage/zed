@@ -18,7 +18,21 @@ import cluster.naiad_ship.{
   ship_phase1_missing_hashes,
   ship_zir_two_phase,
 };
-import cluster.zir_verify.{UnitImage, ZirChunk, zed_verify_zir_chunk, zir_content_hash};
+import cluster.zir_verify.{UnitImage, VCFG, ZIR_OP, ZirChunk, zed_verify_zir_chunk, zir_content_hash};
+
+/// Grouped auto-total test constants for deterministic cluster/ZIR verification and scaling checks.
+local SHIP_TEST_C = {
+  #seedMod -> 251,
+  #nil -> -1,
+  #grantAll -> 7,
+  #grantEsc -> 16,
+  #badTarget -> 1,
+  #benchLoop -> 64,
+  #benchStep -> 31,
+  #benchWorkers -> 8,
+  #negSmall -> 64,
+  #negLarge -> 512,
+};
 
 /// Sentinel empty cluster used only inside cold error-fallback branches.
 local empty_cluster() -> ClusterState = ClusterState(
@@ -32,21 +46,31 @@ local empty_cluster() -> ClusterState = ClusterState(
 /// Sentinel empty ship result used only inside cold error-fallback branches.
 local empty_ship_result() -> ShipResult = ShipResult(
   cluster: empty_cluster(),
-  missing_count: -1,
-  installed_count: -1,
-  cache_hits: -1,
+  missing_count: SHIP_TEST_C[#nil],
+  installed_count: SHIP_TEST_C[#nil],
+  cache_hits: SHIP_TEST_C[#nil],
 );
 
-/// Build a valid RC-balanced ZIR chunk (`allocHeap -> dupHeap -> consumeHeap -> dropHeap -> returnVal`).
+/// Build a valid RC-balanced ZIR chunk
+/// (`constScalar -> allocHeap -> dupHeap -> consumeHeap -> dropHeap -> returnVal`).
 local make_valid_chunk(seed: int, grant_mask: int, has_secret: bool, target_id: int) -> ZirChunk {
-  bytes = [seed mod 251, (seed * 7 + 3) mod 251, (seed * 13 + 5) mod 251, 42, 99, 17];
+  m = SHIP_TEST_C[#seedMod];
+  nil = SHIP_TEST_C[#nil];
+  bytes = [seed mod m, (seed * 7 + 3) mod m, (seed * 13 + 5) mod m, 42, 99, 17];
   ZirChunk(
     hash: zir_content_hash(bytes),
     zir_bytes: bytes,
     node_count: 6,
-    ops: [0, 2, 3, 4, 5, 6],
-    in0: [-1, -1, 1, 1, 1, 0],
-    in1: [-1, -1, -1, -1, -1, -1],
+    ops: [
+      ZIR_OP[#constScalar],
+      ZIR_OP[#allocHeap],
+      ZIR_OP[#dupHeap],
+      ZIR_OP[#consumeHeap],
+      ZIR_OP[#dropHeap],
+      ZIR_OP[#returnVal],
+    ],
+    in0: [nil, nil, 1, 1, 1, 0],
+    in1: [nil, nil, nil, nil, nil, nil],
     grant_mask:,
     has_secret:,
     target_id:,
@@ -68,7 +92,9 @@ local make_batch(epoch: int, n: int) -> EpochBatch {
 }
 
 /// Check CALM barrier placement: 0 barriers for monotone pipelines, exact barriers before `#nonMonotone`.
-local check_calm_barriers() -> bool {
+@test
+test_calm_barrier_placement() -> bool {
+  nil = SHIP_TEST_C[#nil];
   mono_ops = [
     OperatorNode(op_id: 1, kind: #monotone, partition_key: 0),
     OperatorNode(op_id: 2, kind: #monotone, partition_key: 1),
@@ -83,8 +109,9 @@ local check_calm_barriers() -> bool {
   ];
   p_mix = calm_plan_barriers(mixed_ops, 4);
   b0_id = (p_mix.barriers[0]
-    else #outOfBounds -> CalmBarrier(before_op_id: -1, epoch: 0, stage: 0)).before_op_id;
-  b1_stage = (p_mix.barriers[1] else #outOfBounds -> CalmBarrier(before_op_id: -1, epoch: 0, stage: 0)).stage;
+    else #outOfBounds -> CalmBarrier(before_op_id: nil, epoch: 0, stage: 0)).before_op_id;
+  b1_stage = (p_mix.barriers[1]
+    else #outOfBounds -> CalmBarrier(before_op_id: nil, epoch: 0, stage: 0)).stage;
   p_mono.barrier_count == 0
     && p_mono.monotone_count == 3
     && p_mono.final_stage == 0
@@ -96,32 +123,16 @@ local check_calm_barriers() -> bool {
 }
 
 /// Check 2-phase content-addressed `MissingHashes -> zed-verify -> UnitImage` shipping and cache hits.
-local check_two_phase_shipping() -> bool {
-  ck1 = make_valid_chunk(1, 3, false, 14);
-  ck2 = make_valid_chunk(2, 5, false, 14);
+@test
+test_missing_hashes_two_phase_and_cache_hit() -> bool {
+  tgt = VCFG[#clusterTarget];
+  ck1 = make_valid_chunk(1, 3, false, tgt);
+  ck2 = make_valid_chunk(2, 5, false, tgt);
   want = [ck1.hash, ck2.hash];
   repo = [ck1, ck2];
-  c0 = cluster_new(2, 7) else #invalidWorkerCount -> empty_cluster();
-  r1 = ship_zir_two_phase(c0, 0, want, repo)
-    else (#hashMismatch
-    | #corruptZir
-    | #invalidRcBalance
-    | #grantEscalationDenied
-    | #secretExportDenied
-    | #frontierRegression
-    | #lost
-    | #invalidPartition
-    | #invalidWorkerCount) -> empty_ship_result();
-  r2 = ship_zir_two_phase(r1.cluster, 0, want, repo)
-    else (#hashMismatch
-    | #corruptZir
-    | #invalidRcBalance
-    | #grantEscalationDenied
-    | #secretExportDenied
-    | #frontierRegression
-    | #lost
-    | #invalidPartition
-    | #invalidWorkerCount) -> empty_ship_result();
+  c0 = cluster_new(2, SHIP_TEST_C[#grantAll]) else #invalidWorkerCount -> empty_cluster();
+  r1 = ship_zir_two_phase(c0, 0, want, repo) else _ -> empty_ship_result();
+  r2 = ship_zir_two_phase(r1.cluster, 0, want, repo) else _ -> empty_ship_result();
   r1.missing_count == 2
     && r1.installed_count == 2
     && r1.cache_hits == 0
@@ -131,139 +142,73 @@ local check_two_phase_shipping() -> bool {
 }
 
 /// Check all 5 fail-closed `zed-verify` rejection atoms.
-local check_zed_verify_controls() -> bool {
-  ok_ck = make_valid_chunk(7, 3, false, 14);
-  img_ok = zed_verify_zir_chunk(ok_ck, 7)
-    else (#hashMismatch
-    | #corruptZir
-    | #invalidRcBalance
-    | #grantEscalationDenied
-    | #secretExportDenied
-    | #frontierRegression
-    | #lost
-    | #invalidPartition
-    | #invalidWorkerCount) -> UnitImage(hash: 0, target_id: 0, code_len: 0, grant_mask: 0, verified: false);
-  bad_hash = ZirChunk(
-    hash: ok_ck.hash + 1,
-    zir_bytes: ok_ck.zir_bytes,
-    node_count: ok_ck.node_count,
-    ops: ok_ck.ops,
-    in0: ok_ck.in0,
-    in1: ok_ck.in1,
-    grant_mask: ok_ck.grant_mask,
-    has_secret: false,
-    target_id: 14,
-  );
-  rej_hash = match zed_verify_zir_chunk(bad_hash, 7) { #hashMismatch -> true, _ -> false };
-  bad_tgt = make_valid_chunk(8, 3, false, 1);
-  rej_corrupt = match zed_verify_zir_chunk(bad_tgt, 7) { #corruptZir -> true, _ -> false };
-  bad_grant = make_valid_chunk(9, 16, false, 14);
-  rej_grant = match zed_verify_zir_chunk(bad_grant, 7) { #grantEscalationDenied -> true, _ -> false };
-  bad_sec = make_valid_chunk(10, 3, true, 14);
-  rej_sec = match zed_verify_zir_chunk(bad_sec, 7) { #secretExportDenied -> true, _ -> false };
+@test
+test_zed_verify_fail_closed_controls() -> bool {
+  tgt = VCFG[#clusterTarget];
+  grant = SHIP_TEST_C[#grantAll];
+  nil = SHIP_TEST_C[#nil];
+  ok_ck = make_valid_chunk(7, 3, false, tgt);
+  img_ok = zed_verify_zir_chunk(ok_ck, grant)
+    else _ -> UnitImage(hash: 0, target_id: 0, code_len: 0, grant_mask: 0, verified: false);
+  bad_hash = ok_ck with { hash = ok_ck.hash + 1 };
+  rej_hash = match zed_verify_zir_chunk(bad_hash, grant) { #hashMismatch -> true, _ -> false };
+  bad_tgt = make_valid_chunk(8, 3, false, SHIP_TEST_C[#badTarget]);
+  rej_corrupt = match zed_verify_zir_chunk(bad_tgt, grant) { #corruptZir -> true, _ -> false };
+  bad_grant = make_valid_chunk(9, SHIP_TEST_C[#grantEsc], false, tgt);
+  rej_grant = match zed_verify_zir_chunk(bad_grant, grant) { #grantEscalationDenied -> true, _ -> false };
+  bad_sec = make_valid_chunk(10, 3, true, tgt);
+  rej_sec = match zed_verify_zir_chunk(bad_sec, grant) { #secretExportDenied -> true, _ -> false };
   leak_bytes = [5, 6, 7, 8];
   leak_ck = ZirChunk(
     hash: zir_content_hash(leak_bytes),
     zir_bytes: leak_bytes,
     node_count: 2,
-    ops: [2, 6],
-    in0: [-1, 0],
-    in1: [-1, -1],
+    ops: [ZIR_OP[#allocHeap], ZIR_OP[#returnVal]],
+    in0: [nil, 0],
+    in1: [nil, nil],
     grant_mask: 1,
     has_secret: false,
-    target_id: 14,
+    target_id: tgt,
   );
-  rej_rc = match zed_verify_zir_chunk(leak_ck, 7) { #invalidRcBalance -> true, _ -> false };
+  rej_rc = match zed_verify_zir_chunk(leak_ck, grant) { #invalidRcBalance -> true, _ -> false };
   img_ok.verified && rej_hash && rej_corrupt && rej_grant && rej_sec && rej_rc
 }
 
 /// Run two epoch batches on `num_workers` and return deterministic Z-set sum.
 local run_dbsp_workers(num_workers: int) -> int {
-  c0 = cluster_new(num_workers, 7) else #invalidWorkerCount -> empty_cluster();
-  c1 = cluster_step_epoch(c0, make_batch(1, 32))
-    else (#hashMismatch
-    | #corruptZir
-    | #invalidRcBalance
-    | #grantEscalationDenied
-    | #secretExportDenied
-    | #frontierRegression
-    | #lost
-    | #invalidPartition
-    | #invalidWorkerCount) -> empty_cluster();
-  c2 = cluster_step_epoch(c1, make_batch(2, 32))
-    else (#hashMismatch
-    | #corruptZir
-    | #invalidRcBalance
-    | #grantEscalationDenied
-    | #secretExportDenied
-    | #frontierRegression
-    | #lost
-    | #invalidPartition
-    | #invalidWorkerCount) -> empty_cluster();
+  c0 = cluster_new(num_workers, SHIP_TEST_C[#grantAll]) else #invalidWorkerCount -> empty_cluster();
+  c1 = cluster_step_epoch(c0, make_batch(1, 32)) else _ -> empty_cluster();
+  c2 = cluster_step_epoch(c1, make_batch(2, 32)) else _ -> empty_cluster();
   cluster_reduce_zset_sum(c2) else #lost -> -999999
 }
 
 /// Check `1 == 2 == 4 == 8` worker-count DBSP Z-set parity and `#frontierRegression` rejection.
-local check_watermark_and_parity() -> bool {
+@test
+test_naiad_watermark_epochs_and_parity() -> bool {
   s1 = run_dbsp_workers(1);
   s2 = run_dbsp_workers(2);
   s4 = run_dbsp_workers(4);
   s8 = run_dbsp_workers(8);
-  c0 = cluster_new(4, 7) else #invalidWorkerCount -> empty_cluster();
-  c1 = cluster_step_epoch(c0, make_batch(5, 8))
-    else (#hashMismatch
-    | #corruptZir
-    | #invalidRcBalance
-    | #grantEscalationDenied
-    | #secretExportDenied
-    | #frontierRegression
-    | #lost
-    | #invalidPartition
-    | #invalidWorkerCount) -> empty_cluster();
+  c0 = cluster_new(4, SHIP_TEST_C[#grantAll]) else #invalidWorkerCount -> empty_cluster();
+  c1 = cluster_step_epoch(c0, make_batch(5, 8)) else _ -> empty_cluster();
   rej_reg = match cluster_step_epoch(c1, make_batch(4, 8)) { #frontierRegression -> true, _ -> false };
   s1 == 80 && s1 == s2 && s2 == s4 && s4 == s8 && rej_reg
 }
 
 /// Check explicit `#lost` fault handling and fresh `MissingHashes` re-ship after worker recovery.
-local check_lost_fault_and_recovery() -> bool {
-  ck1 = make_valid_chunk(21, 1, false, 14);
-  c0 = cluster_new(2, 7) else #invalidWorkerCount -> empty_cluster();
-  r1 = ship_zir_two_phase(c0, 1, [ck1.hash], [ck1])
-    else (#hashMismatch
-    | #corruptZir
-    | #invalidRcBalance
-    | #grantEscalationDenied
-    | #secretExportDenied
-    | #frontierRegression
-    | #lost
-    | #invalidPartition
-    | #invalidWorkerCount) -> empty_ship_result();
+@test
+test_explicit_lost_fault_and_recovery() -> bool {
+  ck1 = make_valid_chunk(21, 1, false, VCFG[#clusterTarget]);
+  c0 = cluster_new(2, SHIP_TEST_C[#grantAll]) else #invalidWorkerCount -> empty_cluster();
+  r1 = ship_zir_two_phase(c0, 1, [ck1.hash], [ck1]) else _ -> empty_ship_result();
   c_lost = cluster_mark_worker_lost(r1.cluster, 1) else #invalidPartition -> empty_cluster();
   ship_lost = match ship_zir_two_phase(c_lost, 1, [ck1.hash], [ck1]) { #lost -> true, _ -> false };
   step_lost = match cluster_step_epoch(c_lost, make_batch(1, 16)) { #lost -> true, _ -> false };
   sum_lost = match cluster_reduce_zset_sum(c_lost) { #lost -> true, _ -> false };
   c_rec = cluster_recover_worker(c_lost, 1) else #invalidPartition -> empty_cluster();
-  r_rec = ship_zir_two_phase(c_rec, 1, [ck1.hash], [ck1])
-    else (#hashMismatch
-    | #corruptZir
-    | #invalidRcBalance
-    | #grantEscalationDenied
-    | #secretExportDenied
-    | #frontierRegression
-    | #lost
-    | #invalidPartition
-    | #invalidWorkerCount) -> empty_ship_result();
-  c_ok = cluster_step_epoch(r_rec.cluster, make_batch(2, 16))
-    else (#hashMismatch
-    | #corruptZir
-    | #invalidRcBalance
-    | #grantEscalationDenied
-    | #secretExportDenied
-    | #frontierRegression
-    | #lost
-    | #invalidPartition
-    | #invalidWorkerCount) -> empty_cluster();
-  sum_ok = (cluster_reduce_zset_sum(c_ok) else #lost -> -1) == 20;
+  r_rec = ship_zir_two_phase(c_rec, 1, [ck1.hash], [ck1]) else _ -> empty_ship_result();
+  c_ok = cluster_step_epoch(r_rec.cluster, make_batch(2, 16)) else _ -> empty_cluster();
+  sum_ok = (cluster_reduce_zset_sum(c_ok) else #lost -> SHIP_TEST_C[#nil]) == 20;
   ship_lost && step_lost && sum_lost && r_rec.missing_count == 1 && r_rec.installed_count == 1 && sum_ok
 }
 
@@ -292,26 +237,13 @@ local lin_work(n: int) -> int = loop {
   i' = i + 1;
 }.acc;
 
-@test
-test_calm_barrier_placement() -> bool = check_calm_barriers();
-
-@test
-test_missing_hashes_two_phase_and_cache_hit() -> bool = check_two_phase_shipping();
-
-@test
-test_zed_verify_fail_closed_controls() -> bool = check_zed_verify_controls();
-
-@test
-test_naiad_watermark_epochs_and_parity() -> bool = check_watermark_and_parity();
-
-@test
-test_explicit_lost_fault_and_recovery() -> bool = check_lost_fault_and_recovery();
-
 /// Fail-closed negative control: quadratic `O(n^2)` work (`64 -> 512`) must exceed `10.5x` cap (`64x`).
 @test
 test_pmu_scaling_negative_controls() -> bool {
-  q_ratio = quad_work(512) div quad_work(64) else #divByZero -> 0;
-  l_ratio = lin_work(512) div lin_work(64) else #divByZero -> 0;
+  sm = SHIP_TEST_C[#negSmall];
+  lg = SHIP_TEST_C[#negLarge];
+  q_ratio = quad_work(lg) div quad_work(sm) else #divByZero -> 0;
+  l_ratio = lin_work(lg) div lin_work(sm) else #divByZero -> 0;
   q_ratio == 64 && q_ratio > 10 && l_ratio == 8 && l_ratio <= 9
 }
 
@@ -364,17 +296,8 @@ bench_alloc_missing_hashes_diff(n: int) -> int {
 /// Core-0 PMU `O(n)` benchmark: partitioned Naiad/DBSP `cluster_step_epoch` over `n` weighted Z-set deltas.
 @bench(complexity: "O(n)", sizes: [64, 512])
 bench_alloc_dbsp_epoch_step(n: int) -> int {
-  c0 = cluster_new(4, 7) else #invalidWorkerCount -> empty_cluster();
-  c1 = cluster_step_epoch(c0, make_batch(1, n))
-    else (#hashMismatch
-    | #corruptZir
-    | #invalidRcBalance
-    | #grantEscalationDenied
-    | #secretExportDenied
-    | #frontierRegression
-    | #lost
-    | #invalidPartition
-    | #invalidWorkerCount) -> empty_cluster();
+  c0 = cluster_new(4, SHIP_TEST_C[#grantAll]) else #invalidWorkerCount -> empty_cluster();
+  c1 = cluster_step_epoch(c0, make_batch(1, n)) else _ -> empty_cluster();
   cluster_reduce_zset_sum(c1) else #lost -> 0
 }
 
@@ -384,8 +307,9 @@ bench_o1_partition_for_key(n: int) -> int {
   loop {
     initial i = 0;
     initial .acc = 0;
-    while i < 64;
-    p = partition_for_key(n + i * 31, 8) else #invalidWorkerCount -> 0;
+    while i < SHIP_TEST_C[#benchLoop];
+    p = partition_for_key(n + i * SHIP_TEST_C[#benchStep], SHIP_TEST_C[#benchWorkers])
+      else #invalidWorkerCount -> 0;
     acc' = acc + p;
     i' = i + 1;
   }.acc
@@ -393,10 +317,10 @@ bench_o1_partition_for_key(n: int) -> int {
 
 /// 4-way differential parity entrypoint returning `5` when all 5 cluster verification checks pass.
 main() -> int {
-  p1 = if check_calm_barriers() { 1 } else { 0 };
-  p2 = if check_two_phase_shipping() { 1 } else { 0 };
-  p3 = if check_zed_verify_controls() { 1 } else { 0 };
-  p4 = if check_watermark_and_parity() { 1 } else { 0 };
-  p5 = if check_lost_fault_and_recovery() { 1 } else { 0 };
+  p1 = if test_calm_barrier_placement() { 1 } else { 0 };
+  p2 = if test_missing_hashes_two_phase_and_cache_hit() { 1 } else { 0 };
+  p3 = if test_zed_verify_fail_closed_controls() { 1 } else { 0 };
+  p4 = if test_naiad_watermark_epochs_and_parity() { 1 } else { 0 };
+  p5 = if test_explicit_lost_fault_and_recovery() { 1 } else { 0 };
   p1 + p2 + p3 + p4 + p5
 }

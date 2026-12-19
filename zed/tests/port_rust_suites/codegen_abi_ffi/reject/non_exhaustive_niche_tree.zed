@@ -1,0 +1,12 @@
+//! expect-reject: E_NON_EXHAUSTIVE_MATCH
+//!
+//! Matching on a pointer-niche recursive union `#leaf | (Tree, Tree)` without covering `#leaf` must be
+//! rejected as non-exhaustive.
+//!
+//! - Ports: crates/zed-check/tests/match_exhaust.rs
+
+/// Pointer-niche binary tree union.
+type Tree = #leaf | (Tree, Tree);
+
+/// Omits the `#leaf` arm when matching on [t].
+bad_match(t: Tree) -> int = match t { (_l, _r) -> 1 };

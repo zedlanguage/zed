@@ -1,0 +1,144 @@
+//! Core-0 Hardware-PMU `1x -> 8x` Scaling Kernels (`PortCaps = []`) for ZIR Codec, Merkle Alpha-Hashing,
+//! Tree-Shaking, and Tiny-TCB Certificate Verification.
+//!
+//! Directly exercises `zed/selfhost/{zir,verify}/` under `MustAllocate` (`O(n)`) and `ExpectZero` (`O(1)` and
+//! `O(n)`) scaling checks.
+
+import cert_builders.{CERT_K, mk_valid_map_fuse_cert};
+import hash.digest.{digest_eq, digest_zero};
+import intern.interner.{interner_intern, interner_new};
+import span.types.{span_synthetic};
+import verify.map_fuse_check.{
+  injectivity_tag,
+  is_assoc_comm_op,
+  is_idempotent_op,
+  law_allows_remove,
+  law_requires_injectivity,
+  law_tag,
+  verify_injectivity,
+  verify_map_fuse_cert,
+};
+import zir.builder.{
+  builder_begin_function,
+  builder_finish,
+  builder_new,
+  builder_set_entry,
+  builder_set_region_results,
+};
+import zir.builder_emit.{builder_emit_const};
+import zir.codec_bin.{decode_binary, encode_binary};
+import zir.hash.{alpha_hash_module};
+import zir.tree_shake.{tree_shake_module_with_interner, ts_roots_entry_and_exported};
+import zir_builders.{build_linear_chain_module, int_fact};
+
+/// Module-local constants for PMU scaling kernels.
+PMU_K = { #parityN -> 8 };
+
+/// Linear `O(n)` allocating kernel: builds an [n]-node ZIR chain, encodes to binary, and decodes back.
+bench_zir_codec_bin_linear(n: int) -> int {
+  (it, m) = build_linear_chain_module(n);
+  match encode_binary(m, it) {
+    #err(_) -> 0,
+    bs -> match decode_binary(bs, interner_new()) { #err(_) -> 0, (_, m2) -> m2.nodes.len },
+  }
+}
+
+/// Linear `O(n)` allocating kernel: builds an [n]-node ZIR chain and computes its canonical Merkle digest.
+bench_zir_merkle_hash_linear(n: int) -> int {
+  (it, m) = build_linear_chain_module(n);
+  match alpha_hash_module(m, it) {
+    #err(_) -> 0,
+    d -> if digest_eq(d, digest_zero()) { 0 } else { m.nodes.len },
+  }
+}
+
+/// Linear `O(n)` allocating kernel: constructs a module with `1` entry + [n] dead helpers and tree-shakes it.
+bench_zir_tree_shake_linear(n: int) -> int {
+  (it0, s_entry) = interner_intern(interner_new(), "entry");
+  (it1, s_dead) = interner_intern(it0, "dead");
+  sp = span_synthetic();
+  fi = int_fact();
+  b_entry = match builder_begin_function(builder_new(), s_entry, [], true, sp) {
+    #err(_) -> builder_new(),
+    (b1, f0, r0, _) -> match builder_emit_const(b1, r0, #int(1), fi, sp) {
+      #err(_) -> b1,
+      (b2, _, vc) -> match builder_set_region_results(b2, r0, [vc]) {
+        #err(_) -> b2,
+        b3 -> builder_set_entry(b3, f0),
+      },
+    },
+  };
+  b_all = loop i {
+    initial .cur = b_entry;
+    while i < n;
+    nxt = match builder_begin_function(cur, s_dead, [], false, sp) {
+      #err(_) -> cur,
+      (b1, _, ri, _) -> match builder_emit_const(b1, ri, #int(i), fi, sp) {
+        #err(_) -> b1,
+        (b2, _, vi) -> match builder_set_region_results(b2, ri, [vi]) { #err(_) -> b2, b3 -> b3 },
+      },
+    };
+    cur' = nxt;
+  }.cur;
+  m = builder_finish(b_all);
+  match tree_shake_module_with_interner(m, ts_roots_entry_and_exported(), it1) {
+    #err(_) -> 0,
+    #ok((_, st)) -> st.funcs_removed,
+  }
+}
+
+/// Linear `O(n)` allocating kernel: builds and verifies [n] `MapFuseCert` instances via tiny-TCB checker.
+bench_tcb_map_fuse_linear(n: int) -> int {
+  b_dig = CERT_K[#beforeDigest];
+  a_dig = CERT_K[#afterDigest];
+  loop i {
+    initial .acc = 0;
+    while i < n;
+    c = mk_valid_map_fuse_cert(i);
+    ok = verify_map_fuse_cert(c, b_dig, a_dig) == #ok;
+    acc' = acc + if ok { 1 } else { 0 };
+  }.acc
+}
+
+/// Zero-allocation `O(1)` kernel: verifies TCB algebraic fusion & injectivity guards (`<= 1.5x`, `0 B`).
+bench_tcb_guards_o1(n: int) -> int {
+  ok = law_requires_injectivity(#m2aInjectiveStream)
+    && !law_requires_injectivity(#m1PointQuery)
+    && law_allows_remove(#m3SetFusion)
+    && verify_injectivity(#affineInt, 1)
+    && is_idempotent_op(#min)
+    && is_assoc_comm_op(#add);
+  t = law_tag(#m2cFusedPipeline) + injectivity_tag(#affineInt);
+  if ok && n >= 0 { t } else { 0 }
+}
+
+/// Zero-allocation `O(n)` kernel: runs [n] scalar TCB tag/injectivity guard checks (`<= 9.0x`, `0 B`). Uses
+/// scalar constants directly inside the loop so Pre-PE (`--opt off`) allocates `0 B`.
+bench_tcb_guards_zero_linear(n: int) -> int = loop i {
+  initial .acc = 0;
+  while i < n;
+  t = law_tag(#m1PointQuery) + injectivity_tag(#disjointBranches);
+  ok = verify_injectivity(#affineInt, 1) && law_requires_injectivity(#m2cFusedPipeline);
+  acc' = acc + if ok { t } else { 0 };
+}.acc;
+
+/// Smoke-tests all 6 PMU kernels at small `n = 8`.
+test_pmu_kernels_smoke() -> bool {
+  n = PMU_K[#parityN];
+  bench_zir_codec_bin_linear(n) == n + 1
+    && bench_zir_merkle_hash_linear(n) == n + 1
+    && bench_zir_tree_shake_linear(n) == n
+    && bench_tcb_map_fuse_linear(n) == n
+    && bench_tcb_guards_o1(n) > 0
+    && bench_tcb_guards_zero_linear(n) > 0
+} test { test_pmu_kernels_smoke() -> true }
+
+/// 4-way differential parity entrypoint (`--interp`, `--opt off`, `--opt release`, stripped AOT ELF).
+main() -> int {
+  n = PMU_K[#parityN];
+  bench_zir_codec_bin_linear(n)
+    + bench_zir_merkle_hash_linear(n)
+    + bench_zir_tree_shake_linear(n)
+    + bench_tcb_map_fuse_linear(n)
+    + bench_tcb_guards_o1(n)
+}

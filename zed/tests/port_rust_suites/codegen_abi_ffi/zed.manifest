@@ -1,0 +1,9 @@
+// Self-contained pure-Zed codegen, dual-repr niche ABI, IEEE-754 NaN canonicalization,
+// FFI contract, and stripped `< 1 MB` standalone ELF security audit test port manifest.
+// All 5 positive test modules are strictly pure (`PortCaps = []`); only the `reject/` FFI
+// negative-diagnostic fixtures receive scoped `foreign(...)` grants so compilation reaches
+// the FFI contract verifier (`E_FFI_*`).
+
+version = "0.1.0";
+compiler = "0.1.0";
+grants = "reject.ffi_missing_lost_fd: foreign(libc); reject.ffi_missing_lost_isolate: foreign(libm); reject.ffi_secret_leak: foreign(libc); reject.ffi_must_consume_leak: foreign(libc);";

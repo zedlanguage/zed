@@ -1,0 +1,8 @@
+//! expect-reject: E_NON_EXHAUSTIVE_MATCH
+//!
+//! A `match` over `int[0..=3]` that omits `3` fails totality checking.
+//!
+//! - Ports: crates/zed-check/tests/match_exhaust.rs
+
+/// Omits arm `3` when matching on `int[0..=3]`.
+bad_match(q: int[0..=3]) -> int = match q { 0 -> 1, 1 -> 2, 2 -> 3 };

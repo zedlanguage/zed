@@ -1,0 +1,147 @@
+//! Pure-Zed ZIR Text & Binary Codec Round-Trip + Fail-Closed Negative Suite (`PortCaps = []`).
+//!
+//! Ports `crates/zed-zir/tests/{codec_roundtrip,codec_negative}.rs` directly against
+//! `zed/selfhost/zir/{codec_text,codec_bin,validate,hash}.zed`.
+
+import hash.digest.{digest_eq, digest_zero};
+import intern.interner.{interner_new};
+import zir.codec_bin.{decode_binary, encode_binary};
+import zir.codec_text.{decode_text, encode_text};
+import zir.hash.{alpha_hash_module};
+import zir.validate.{validate_module};
+import zir_builders.{build_else_arms_module, build_rich_codec_module, bytes_eq, patch_byte, slice_prefix};
+
+/// Module-local constants for ZIR codec round-trip and negative assertions.
+CODEC_K = {
+  #passScore -> 42,
+  #failScore -> 0,
+  #badByte -> 255,
+  #badVer -> 99,
+  #oomByte -> 254,
+  #verIdx -> 4,
+};
+
+/// Verifies ZIR text encode -> decode -> validate -> canonical re-encode -> Merkle digest preservation.
+test_text_roundtrip_canonical() -> bool {
+  (it0, m0) = build_rich_codec_module();
+  v0 = match validate_module(m0) { #ok -> true, #err(_) -> false };
+  d0 = match alpha_hash_module(m0, it0) { #err(_) -> digest_zero(), d -> d };
+  match encode_text(m0, it0) {
+    #err(_) -> false,
+    txt1 -> match decode_text(txt1, interner_new()) {
+      #err(_) -> false,
+      (it1, m1) -> {
+        v1 = match validate_module(m1) { #ok -> true, #err(_) -> false };
+        d1 = match alpha_hash_module(m1, it1) { #err(_) -> digest_zero(), d -> d };
+        txt_id = match encode_text(m1, it1) { #err(_) -> false, txt2 -> txt1 == txt2 };
+        v0 && v1 && digest_eq(d0, d1) && txt_id
+      },
+    },
+  }
+} test { test_text_roundtrip_canonical() -> true }
+
+/// Verifies ZIR binary encode -> decode -> validate -> byte-identical re-encode -> Merkle digest
+/// preservation.
+test_binary_roundtrip_canonical() -> bool {
+  (it0, m0) = build_rich_codec_module();
+  d0 = match alpha_hash_module(m0, it0) { #err(_) -> digest_zero(), d -> d };
+  match encode_binary(m0, it0) {
+    #err(_) -> false,
+    bs1 -> match decode_binary(bs1, interner_new()) {
+      #err(_) -> false,
+      (it1, m1) -> {
+        v1 = match validate_module(m1) { #ok -> true, #err(_) -> false };
+        d1 = match alpha_hash_module(m1, it1) { #err(_) -> digest_zero(), d -> d };
+        bin_id = match encode_binary(m1, it1) { #err(_) -> false, bs2 -> bytes_eq(bs1, bs2) };
+        v1 && digest_eq(d0, d1) && bin_id && bs1.len > 12
+      },
+    },
+  }
+} test { test_binary_roundtrip_canonical() -> true }
+
+/// Verifies cross-codec equivalence: text-decoded and binary-decoded modules share the exact Merkle digest,
+/// including `#elseHandle` control regions.
+test_cross_codec_else_equivalence() -> bool {
+  (it0, m0) = build_else_arms_module(false);
+  d0 = match alpha_hash_module(m0, it0) { #err(_) -> digest_zero(), d -> d };
+  dt = match encode_text(m0, it0) {
+    #err(_) -> digest_zero(),
+    txt -> match decode_text(txt, interner_new()) {
+      #err(_) -> digest_zero(),
+      (it1, m1) -> match alpha_hash_module(m1, it1) { #err(_) -> digest_zero(), d -> d },
+    },
+  };
+  db = match encode_binary(m0, it0) {
+    #err(_) -> digest_zero(),
+    bs -> match decode_binary(bs, interner_new()) {
+      #err(_) -> digest_zero(),
+      (it2, m2) -> match alpha_hash_module(m2, it2) { #err(_) -> digest_zero(), d -> d },
+    },
+  };
+  !digest_eq(d0, digest_zero()) && digest_eq(d0, dt) && digest_eq(d0, db)
+} test { test_cross_codec_else_equivalence() -> true }
+
+/// Returns `true` when [decode_binary] rejects [bs] with `#err(_)`.
+local bin_rejects(bs: [int]) -> bool = match decode_binary(bs, interner_new()) {
+  #err(_) -> true,
+  _ -> false,
+};
+
+/// Returns `true` when [decode_text] rejects [src] with `#err(_)`.
+local text_rejects(src: Utf8String) -> bool = match decode_text(src, interner_new()) {
+  #err(_) -> true,
+  _ -> false,
+};
+
+/// Verifies binary decoder fail-closed rejection on truncated prefixes, trailing bytes, bad magic, bad
+/// version, and huge OOM section counts.
+test_binary_negative_controls() -> bool {
+  (it0, m0) = build_rich_codec_module();
+  match encode_binary(m0, it0) {
+    #err(_) -> false,
+    bs -> {
+      t0 = bin_rejects([]);
+      t1 = bin_rejects(slice_prefix(bs, 1));
+      t4 = bin_rejects(slice_prefix(bs, 4));
+      thalf = bin_rejects(slice_prefix(bs, bs.len / 2));
+      tlast = bin_rejects(slice_prefix(bs, bs.len - 1));
+      trail = bin_rejects(bs.push(0));
+      bad_magic = bin_rejects(patch_byte(bs, 0, CODEC_K[#badByte]));
+      bad_ver = bin_rejects(patch_byte(bs, CODEC_K[#verIdx], CODEC_K[#badVer]));
+      oom_hdr = [
+        90,
+        73,
+        82,
+        66,
+        1,
+        0,
+        CODEC_K[#oomByte],
+        CODEC_K[#oomByte],
+        CODEC_K[#oomByte],
+        CODEC_K[#oomByte],
+      ];
+      bad_oom = bin_rejects(oom_hdr);
+      t0 && t1 && t4 && thalf && tlast && trail && bad_magic && bad_ver && bad_oom
+    },
+  }
+} test { test_binary_negative_controls() -> true }
+
+/// Verifies text decoder fail-closed rejection on empty input, syntax errors, bad escapes, and unknown tags.
+test_text_negative_controls() -> bool {
+  r_empty = text_rejects("");
+  r_garbage = text_rejects("not-valid-zir {{{");
+  r_unclosed = text_rejects("(zir-module (version 1)");
+  r_bad_op = text_rejects("(zir-module (func f0 (region (prim bogus-op-xyz))))");
+  r_bad_esc = text_rejects("(zir-module (const c0 (str \"\\q\")))");
+  r_empty && r_garbage && r_unclosed && r_bad_op && r_bad_esc
+} test { test_text_negative_controls() -> true }
+
+/// Runs all ZIR codec round-trip and negative control checks.
+run_all_codec_checks() -> bool = test_text_roundtrip_canonical()
+  && test_binary_roundtrip_canonical()
+  && test_cross_codec_else_equivalence()
+  && test_binary_negative_controls()
+  && test_text_negative_controls();
+
+/// 4-way differential parity entrypoint (`--interp`, `--opt off`, `--opt release`, stripped AOT ELF).
+main() -> int = if run_all_codec_checks() { CODEC_K[#passScore] } else { CODEC_K[#failScore] };

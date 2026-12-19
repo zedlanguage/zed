@@ -1,0 +1,118 @@
+//! Pure-Zed port: length-prefixed, delimited, fixed-size, tagged-union `struct ... grammar`, LEB128/ZigZag,
+//! hex/base64, composed `.then(...)` stacks, and rebased `#badEncoding` / `#parseError`.
+
+struct Sample16 grammar { reading: u16 with endian(#big) }
+
+/// Binary wire grammar with magic bytes, dependent `length(count)`, and `tagged(kind, 1, 2)` union.
+struct TelemetryFrame grammar {
+  bytes(0x5A, 0x47)
+  count: u16 with endian(#big)
+  samples: Sample16* with length(count)
+  kind: u8
+  trailer: (u8 | u16 with endian(#big)) with tagged(kind, 1, 2)
+}
+
+local is_bad_encoding_any(v: Any) -> bool = match v { #badEncoding(_, _, _) -> true, _ -> false };
+
+local parse_telemetry_strict(raw: Bytes) -> TelemetryFrame
+  | #parseError(int, Utf8String) = match TelemetryFrame.parseBytes(raw) {
+  #syntaxError(e) -> #parseError(e.pos, "malformed TelemetryFrame"),
+  f -> f,
+};
+
+/// Verifies dependent `length(count)` and `tagged(kind, 1, 2)` binary grammar round-trip and errors.
+test_telemetry_length_prefix_and_tagged_union() -> bool {
+  wire_u16 = Bytes(0x5A, 0x47, 0, 2, 1, 4, 2, 8, 2, 3, 9);
+  ok_u16 = match parse_telemetry_strict(wire_u16) {
+    #parseError(_, _) -> false,
+    f -> f.count == 2 && f.trailer == 777 && f.serializeBytes == wire_u16,
+  };
+  wire_u8 = Bytes(0x5A, 0x47, 0, 0, 1, 42);
+  ok_u8 = match parse_telemetry_strict(wire_u8) {
+    #parseError(_, _) -> false,
+    f -> f.count == 0 && f.trailer == 42 && f.serializeBytes == wire_u8,
+  };
+  bad_magic = match parse_telemetry_strict(Bytes(0x00, 0x47, 0, 0, 1, 5)) {
+    #parseError(_, _) -> true,
+    _ -> false,
+  };
+  bad_trunc = match parse_telemetry_strict(Bytes(0x5A, 0x47, 0, 3, 0, 1)) {
+    #parseError(_, _) -> true,
+    _ -> false,
+  };
+  bad_tag = match parse_telemetry_strict(Bytes(0x5A, 0x47, 0, 0, 99, 5)) {
+    #parseError(_, _) -> true,
+    _ -> false,
+  };
+  ok_u16 && ok_u8 && bad_magic && bad_trunc && bad_tag
+} test { test_telemetry_length_prefix_and_tagged_union() -> true }
+
+/// Verifies prelude length-prefixed (#w1/#w2/#w4/#w8), fixed-size, delimited, LEB128, hex, and base64.
+test_prelude_length_prefix_varint_and_armor() -> bool {
+  w_sum = bin_length_prefix_width(#w1)
+    + bin_length_prefix_width(#w2)
+    + bin_length_prefix_width(#w4)
+    + bin_length_prefix_width(#w8);
+  z_ok = bin_zigzag_decode(bin_zigzag_encode(0)) == 0
+    && bin_zigzag_decode(bin_zigzag_encode(-1)) == -1
+    && bin_zigzag_decode(bin_zigzag_encode(1)) == 1
+    && bin_zigzag_decode(bin_zigzag_encode(-42)) == -42
+    && bin_zigzag_decode(bin_zigzag_encode(1000)) == 1000;
+  v_sizes = bin_uleb128_size(0) + bin_uleb128_size(127) + bin_uleb128_size(128) + bin_uleb128_size(16384);
+
+  framed_sleb = bin_length_prefixed(#w2, #big).then(bin_sleb128());
+  enc_sleb = framed_sleb.encode(-129) else #_ -> Bytes();
+  dec_sleb = framed_sleb.decode(enc_sleb) else #_ -> 0;
+  via_ok = (Bytes(0, 2, 129, 1).via(framed_sleb) else #_ -> 0) == -65;
+
+  framed_u32 = bin_length_prefixed(#w4, #little).then(bin_u32(#big));
+  enc_u32 = framed_u32.encode(0x11223344) else #_ -> Bytes();
+  dec_u32 = framed_u32.decode(enc_u32) else #_ -> 0;
+
+  armor = bin_base64().then(bin_hex());
+  payload = Bytes(0, 10, 20, 250, 255, 99);
+  rt_armor = armor.decode(armor.encode(payload) else #_ -> Bytes()) else #_ -> Bytes();
+
+  del_wire = bin_delimited(126).encode(Bytes(1, 2)) else #_ -> Bytes();
+  fix_dec = bin_fixed_size(2).decode(Bytes(23, 42)) else #_ -> Bytes();
+
+  w_sum == 15
+    && z_ok
+    && v_sizes == 7
+    && dec_sleb == -129
+    && via_ok
+    && dec_u32 == 0x11223344
+    && rt_armor == payload
+    && del_wire == Bytes(1, 2, 126)
+    && fix_dec == Bytes(23, 42)
+} test { test_prelude_length_prefix_varint_and_armor() -> true }
+
+/// Verifies codec class/tier lattice meets and rebased error offsets across composed `.then` stacks.
+test_codec_lattice_and_rebased_parse_errors() -> bool {
+  int_stack = bin_length_prefixed(#w4, #big).then(bin_uleb128());
+  flt_stack = bin_fixed_size(8).then(bin_f64(#little));
+  lattice_ok = codec_class_rank(int_stack.class) == 2
+    && codec_class_rank(flt_stack.class) == 1
+    && codec_is_canonical(int_stack.class)
+    && !codec_is_canonical(flt_stack.class)
+    && codec_is_lossless(flt_stack.class);
+
+  framed = bin_length_prefixed(#w1, #big).then(bin_uleb128());
+  outside = bin_hex().then(framed);
+  p_inner = match framed.decode(Bytes(1, 128)) { #badEncoding(at, _, _) -> at == 2, _ -> false };
+  p_outer_rebased = is_bad_encoding_any(outside.decode(Bytes(48, 49, 56, 48)));
+  p_hex_bad = match outside.decode(Bytes(48, 71)) { #badEncoding(at, _, _) -> at == 1, _ -> false };
+
+  bad_hex = is_bad_encoding_any(bin_hex().decode(Bytes(48, 71)));
+  bad_b64 = is_bad_encoding_any(bin_base64().decode(Bytes(90, 104, 61, 61)));
+  bad_uleb = is_bad_encoding_any(bin_uleb128().decode(Bytes(128)));
+
+  lattice_ok && p_inner && p_outer_rebased && p_hex_bad && bad_hex && bad_b64 && bad_uleb
+} test { test_codec_lattice_and_rebased_parse_errors() -> true }
+
+main() -> int {
+  c0 = if test_telemetry_length_prefix_and_tagged_union() then 1 else 0;
+  c1 = if test_prelude_length_prefix_varint_and_armor() then 1 else 0;
+  c2 = if test_codec_lattice_and_rebased_parse_errors() then 1 else 0;
+  c0 + c1 + c2
+}

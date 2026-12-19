@@ -1,0 +1,8 @@
+//! expect-reject: E_RETURN_TYPE_MISMATCH
+//!
+//! Returning `int[10..=20]` where `int[0..=10]` is promised violates interval subtyping.
+//!
+//! - Ports: crates/zed-driver/tests/r9_04c_a3_refinements_e2e.rs
+
+/// Returns a value whose upper bound exceeds the declared `int[0..=10]` return type.
+bad_return_bound(x: int[0..=10]) -> int[0..=10] = x + 10;

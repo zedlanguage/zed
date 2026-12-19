@@ -1,0 +1,133 @@
+//! Congruence propagation, Euclidean `div`/`mod` identities, static division-by-zero proof elimination, and
+//! static array-bounds proof elimination.
+//!
+//! - Ports: crates/zed-check/tests/b06_pow_congruence.rs
+//! - Ports: crates/zed-domains/tests/congruence_pass2.rs
+//! - Ports: crates/zed-driver/tests/perf_bounds_elim_loop_pmu.rs
+//! - Ports: crates/zed-driver/tests/r10_wave_o8_refine_licm.rs
+
+/// Proved non-zero positive divisor eliminates `#divByZero` without `else`.
+safe_div_pos(a: int, b: int[1..=100]) -> int = a div b test { (42, 6) -> 7, (-7, 3) -> -3 }
+
+/// Proved non-zero negative divisor eliminates `#divByZero` without `else`.
+safe_div_neg(a: int, b: int[-50..=-1]) -> int = a div b test { (7, -3) -> -2, (-7, -3) -> 3 }
+
+/// Branch-narrowed divisor `if d != 0` proves `a div d` infallible inside the branch.
+guarded_div(a: int, d: int) -> int = if d != 0 then a div d else 0 test {
+  (20, 4) -> 5,
+  (20, 0) -> 0,
+  (-9, 2) -> -5,
+}
+
+/// Narrowed non-negative `y = |x|` makes `y * y + 1 >= 1`, eliminating `#divByZero`.
+safe_div_sq_plus_one(a: int, x: int[-100..=100]) -> int {
+  y = if x < 0 then -x else x;
+  denom = y * y + 1;
+  a div denom
+} test { (100, 0) -> 100, (100, 3) -> 10, (100, -3) -> 10 }
+
+/// Proved constant-length array indexing `xs[i]` eliminates `#outOfBounds` without `else`.
+fixed4_lookup(xs: [int][len 4..=4], i: int[0..=3]) -> int = xs[i];
+
+/// Loop-range `0 <= i < xs.len` bounds-check & `#outOfBounds` `ElseHandle` elimination loop.
+bounds_elim_sum(xs: [int]) -> int = loop i {
+  initial acc = 0;
+  while i < xs.len;
+  v = xs[i] else #outOfBounds -> 0;
+  acc' = acc + v;
+  acc'
+} test { [] -> 0, [10, 20, 30, 40] -> 100 }
+
+/// Congruence preservation: `(2 * k)` is always even and `(4 * k + 1) mod 4 == 1`.
+congruence_stride_check(k: int[-50..=50]) -> bool {
+  ev = 2 * k;
+  odd = 2 * k + 1;
+  c4 = 4 * k + 1;
+  ev mod 2 == 0 && odd mod 2 == 1 && c4 mod 4 == 1
+}
+
+/// Modular exponentiation `base^exp mod m` using proved-positive modulus `m: int[1..]`.
+pow_mod(base: int, exp: int[0..], m: int[1..]) -> int = loop i {
+  initial acc = 1 mod m;
+  initial b = base mod m;
+  initial e = exp;
+  while e > 0;
+  acc' = if e mod 2 == 1 then acc * b mod m else acc;
+  b' = b * b mod m;
+  e' = e div 2;
+  acc'
+} test { (2, 10, 1000) -> 24, (3, 0, 7) -> 1, (-2, 3, 5) -> 2, (7, 128, 13) -> 3 }
+
+/// Extended Euclid on non-negative inputs returning `(gcd, x, y)`.
+egcd(a: int[0..], b: int[0..]) -> (int, int, int) {
+  st = loop i {
+    initial .r0 = a;
+    initial .r1 = b;
+    initial .s0 = 1;
+    initial .s1 = 0;
+    initial .t0 = 0;
+    initial .t1 = 1;
+    while r1 != 0;
+    q = r0 div r1 else #divByZero -> 0;
+    r0' = r1;
+    r1' = r0 - q * r1;
+    s0' = s1;
+    s1' = s0 - q * s1;
+    t0' = t1;
+    t1' = t0 - q * t1;
+  };
+  (st.r0, st.s0, st.t0)
+}
+
+/// Chinese remainder theorem for two coprime moduli, or `#notCoprime`.
+crt2(r1: int, m1: int[1..], r2: int, m2: int[1..]) -> int | #notCoprime {
+  g, x, _ = egcd(m1, m2);
+  if g != 1 { #notCoprime } else {
+    m = m1 * m2;
+    t = (r2 - r1) * x mod m2;
+    r1 + m1 * t mod m
+  }
+} test { (2, 3, 3, 5) -> 8, (1, 4, 0, 9) -> 9, (1, 4, 3, 6) -> #notCoprime }
+
+/// Verifies division-by-zero proof elimination across positive, negative, guarded, and quadratic divisors.
+test_div_by_zero_elimination() -> bool = safe_div_pos(42, 6) == 7
+  && safe_div_neg(7, -3) == -2
+  && safe_div_neg(-7, -3) == 3
+  && guarded_div(20, 4) == 5
+  && guarded_div(20, 0) == 0
+  && safe_div_sq_plus_one(100, 0) == 100
+  && safe_div_sq_plus_one(100, -3) == 10;
+
+/// Verifies static array-bounds proof elimination for fixed-length arrays and loop induction variables.
+test_bounds_elimination() -> bool {
+  quad = [11, 22, 33, 44];
+  fixed4_lookup(quad, 0) == 11
+    && fixed4_lookup(quad, 3) == 44
+    && bounds_elim_sum(quad) == 110
+    && bounds_elim_sum([]) == 0
+}
+
+/// Verifies stride/parity congruence preservation and modular power congruence.
+test_congruence_and_pow_mod() -> bool = congruence_stride_check(-17)
+  && congruence_stride_check(0)
+  && congruence_stride_check(29)
+  && pow_mod(2, 10, 1000) == 24
+  && pow_mod(7, 128, 13) == 3
+  && pow_mod(4, 5, 2) == 0;
+
+/// Verifies extended Euclid identity and two-modulus CRT.
+test_egcd_and_crt() -> bool {
+  g, x, y = egcd(48, 18);
+  c1 = crt2(2, 3, 3, 5) else #notCoprime -> -1;
+  c2 = crt2(1, 4, 3, 6) else #notCoprime -> -1;
+  g == 6 && 48 * x + 18 * y == 6 && c1 == 8 && c2 == -1
+}
+
+/// Entry point returning the count of passing congruence/div/bounds test groups (`4`).
+main() -> int {
+  t0 = if test_div_by_zero_elimination() then 1 else 0;
+  t1 = if test_bounds_elimination() then 1 else 0;
+  t2 = if test_congruence_and_pow_mod() then 1 else 0;
+  t3 = if test_egcd_and_crt() then 1 else 0;
+  t0 + t1 + t2 + t3
+}

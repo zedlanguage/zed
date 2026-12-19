@@ -1,0 +1,8 @@
+//! expect-reject: E_WHERE_REFINEMENT_UNPROVED
+//!
+//! An empty string cannot satisfy `Utf8String[len 1..=10]`.
+//!
+//! - Ports: crates/zed-driver/tests/r9_04c_a3_refinements_e2e.rs
+
+/// Promises a non-empty short string but returns the empty string.
+bad_label() -> Utf8String[len 1..=10] = "";

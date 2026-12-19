@@ -1,0 +1,111 @@
+//! Pure-Zed Canonical Merkle Alpha-Hashing Test Suite (`PortCaps = []`).
+//!
+//! Ports `crates/zed-zir/tests/{alpha_hash,alpha_hash_extra,audit_hash}.rs` directly against
+//! `zed/selfhost/zir/hash.zed` and `zed/selfhost/hash/digest.zed`.
+
+import hash.digest.{Digest, digest_eq, digest_zero};
+import intern.interner.{StringInterner, interner_intern, interner_new};
+import zir.hash.{alpha_hash_func, alpha_hash_module, alpha_hash_module_with_funcs, alpha_hash_region};
+import zir.ir.{ZirModule};
+import zir_builders.{build_alpha_pair_module, build_else_arms_module};
+
+/// Module-local constants for Merkle alpha-hashing checks.
+HASH_K = { #passScore -> 42, #failScore -> 0, #rhsBase -> 7, #rhsAlt -> 8, #spanAlt -> 99 };
+
+/// Helper returning the module Merkle digest or [digest_zero] on error.
+local mod_digest(m: ZirModule, it: StringInterner) -> Digest = match alpha_hash_module(m, it) {
+  #err(_) -> digest_zero(),
+  d -> d,
+};
+
+/// Shifts an interner by pre-interning dummy symbols to verify interner-ID invariance.
+local shifted_interner() -> StringInterner {
+  (it1, _) = interner_intern(interner_new(), "__dummy_shift_a");
+  (it2, _) = interner_intern(it1, "__dummy_shift_b");
+  (it3, _) = interner_intern(it2, "__dummy_shift_c");
+  it3
+}
+
+/// Verifies determinism and alpha-invariance under function renaming, interner-ID shifting, declaration
+/// reordering, and span offset variation.
+test_alpha_invariance_rename_reorder_shift() -> bool {
+  (it_a, m_a) = build_alpha_pair_module(
+    interner_new(),
+    "sub_pair",
+    "entry_a",
+    #sub,
+    false,
+    false,
+    HASH_K[#rhsBase],
+    0,
+  );
+  (it_b, m_b) = build_alpha_pair_module(
+    shifted_interner(),
+    "renamed_helper_xyz",
+    "renamed_main_uvw",
+    #sub,
+    false,
+    true,
+    HASH_K[#rhsBase],
+    HASH_K[#spanAlt],
+  );
+  d_a1 = mod_digest(m_a, it_a);
+  d_a2 = mod_digest(m_a, it_a);
+  d_b = mod_digest(m_b, it_b);
+  !digest_eq(d_a1, digest_zero()) && digest_eq(d_a1, d_a2) && digest_eq(d_a1, d_b)
+} test { test_alpha_invariance_rename_reorder_shift() -> true }
+
+/// Verifies structural sensitivity: changing opcode (`#sub` vs `#add`), swapping non-commutative operands, or
+/// altering a constant produces a strictly distinct Merkle digest.
+test_structural_sensitivity() -> bool {
+  (it0, m0) = build_alpha_pair_module(interner_new(), "h", "e", #sub, false, false, HASH_K[#rhsBase], 0);
+  (it_op, m_op) = build_alpha_pair_module(interner_new(), "h", "e", #add, false, false, HASH_K[#rhsBase], 0);
+  (it_sw, m_sw) = build_alpha_pair_module(interner_new(), "h", "e", #sub, true, false, HASH_K[#rhsBase], 0);
+  (it_c, m_c) = build_alpha_pair_module(interner_new(), "h", "e", #sub, false, false, HASH_K[#rhsAlt], 0);
+  d0 = mod_digest(m0, it0);
+  d_op = mod_digest(m_op, it_op);
+  d_sw = mod_digest(m_sw, it_sw);
+  d_c = mod_digest(m_c, it_c);
+  !digest_eq(d0, d_op) && !digest_eq(d0, d_sw) && !digest_eq(d0, d_c) && !digest_eq(d_op, d_c)
+} test { test_structural_sensitivity() -> true }
+
+/// Verifies `#elseHandle` arm-order invariance: reversing independent failure-atom arms preserves the exact
+/// canonical Merkle digest.
+test_else_arms_alpha_invariance() -> bool {
+  (it1, m1) = build_else_arms_module(false);
+  (it2, m2) = build_else_arms_module(true);
+  d1 = mod_digest(m1, it1);
+  d2 = mod_digest(m2, it2);
+  !digest_eq(d1, digest_zero()) && digest_eq(d1, d2)
+} test { test_else_arms_alpha_invariance() -> true }
+
+/// Verifies `alpha_hash_module_with_funcs` agrees with standalone `alpha_hash_func` and `alpha_hash_region`.
+test_func_and_region_digest_consistency() -> bool {
+  (it0, m0) = build_alpha_pair_module(interner_new(), "h", "e", #add, false, false, HASH_K[#rhsBase], 0);
+  d_mod = mod_digest(m0, it0);
+  match alpha_hash_module_with_funcs(m0, it0) {
+    #err(_) -> false,
+    (d_pair, fmap) -> {
+      f0_direct = match alpha_hash_func(m0, 0, it0) { #err(_) -> digest_zero(), d -> d };
+      f1_direct = match alpha_hash_func(m0, 1, it0) { #err(_) -> digest_zero(), d -> d };
+      f0_map = match fmap.get(0) { #notFound -> digest_zero(), d -> d };
+      f1_map = match fmap.get(1) { #notFound -> digest_zero(), d -> d };
+      r0 = match alpha_hash_region(m0, 0, it0) { #err(_) -> digest_zero(), d -> d };
+      r1 = match alpha_hash_region(m0, 1, it0) { #err(_) -> digest_zero(), d -> d };
+      digest_eq(d_mod, d_pair)
+        && digest_eq(f0_direct, f0_map)
+        && digest_eq(f1_direct, f1_map)
+        && !digest_eq(f0_direct, f1_direct)
+        && !digest_eq(r0, r1)
+    },
+  }
+} test { test_func_and_region_digest_consistency() -> true }
+
+/// Runs all canonical Merkle alpha-hashing checks.
+run_all_hash_checks() -> bool = test_alpha_invariance_rename_reorder_shift()
+  && test_structural_sensitivity()
+  && test_else_arms_alpha_invariance()
+  && test_func_and_region_digest_consistency();
+
+/// 4-way differential parity entrypoint (`--interp`, `--opt off`, `--opt release`, stripped AOT ELF).
+main() -> int = if run_all_hash_checks() { HASH_K[#passScore] } else { HASH_K[#failScore] };

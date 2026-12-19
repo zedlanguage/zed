@@ -1,0 +1,90 @@
+//! Pure-Zed port: archive and compression codecs (`gzip`, `gzipWithLimit`, `bzip2`, `xz`, `tar`,
+//! `zipArchive`, `rar`, `vfsList`, `vfsRead`, composed `gzip().then(tar())`), lossless round-trips,
+//! path-traversal guards, bomb limits, and malformed `#parseError` checks.
+
+local is_codec_err(v: Any) -> bool = match v {
+  #badEncoding(_, _, _) -> true,
+  #syntaxError(_) -> true,
+  #parseError(_, _, _, _) -> true,
+  _ -> false,
+};
+
+local check_archive_ok(v: Any) -> bool | #parseError(int, Utf8String) = match v {
+  #badEncoding(_, _, _) -> #parseError(0, "malformed archive stream"),
+  #syntaxError(_) -> #parseError(0, "archive syntax error"),
+  #parseError(_, _, _, _) -> #parseError(0, "archive parse error"),
+  _ -> true,
+};
+
+/// Verifies gzip, bzip2, and xz single-stream compression lossless round-trips.
+test_compression_codecs_roundtrip() -> bool {
+  payload = Bytes(0, 1, 2, 42, 42, 42, 42, 90, 101, 100, 255);
+  empty = Bytes();
+
+  gz_rt = gzip().decode(gzip().encode(payload) else #_ -> Bytes()) else #_ -> Bytes();
+  gz_empty = gzip().decode(gzip().encode(empty) else #_ -> Bytes()) else #_ -> Bytes(1);
+  bz_rt = bzip2().decode(bzip2().encode(payload) else #_ -> Bytes()) else #_ -> Bytes();
+  xz_rt = xz().decode(xz().encode(payload) else #_ -> Bytes()) else #_ -> Bytes();
+
+  framed_gz = bin_length_prefixed(#w4, #big).then(gzip());
+  fgz_rt = framed_gz.decode(framed_gz.encode(payload) else #_ -> Bytes()) else #_ -> Bytes();
+
+  lim_layer = gzipWithLimit(64);
+  lim_ok = lim_layer.name == "gzip" && codec_class_rank(lim_layer.class) == 1 && lim_layer.steps.len == 1;
+
+  gz_rt == payload && gz_empty == empty && bz_rt == payload && xz_rt == payload && fgz_rt == payload && lim_ok
+} test { test_compression_codecs_roundtrip() -> true }
+
+/// Verifies tar, gzip+tar, zipArchive, rar, and VFS (`vfsList` / `vfsRead`) lossless round-trips.
+test_archive_containers_and_vfs() -> bool {
+  entries = [("dir/a.bin", 0, Bytes(0, 127, 255)), ("notes.txt", 0, Bytes(90, 101, 100))];
+  tgz = gzip().then(tar());
+  tgz_rt = tgz.decode(tgz.encode(entries) else #_ -> Bytes()) else #_ -> [];
+
+  zip_wire = zipArchive().encode(entries) else #_ -> Bytes();
+  zip_rt = zipArchive().decode(zip_wire) else #_ -> [];
+  zip_list_ok = !is_codec_err(vfsList(zip_wire));
+  zip_read_ok = !is_codec_err(vfsRead(zip_wire, "dir/a.bin"));
+
+  rar_wire = rar().encode(entries) else #_ -> Bytes();
+  rar_rt = rar().decode(rar_wire) else #_ -> [];
+  rar_list_ok = !is_codec_err(vfsList(rar_wire));
+  rar_read_ok = !is_codec_err(vfsRead(rar_wire, "notes.txt"));
+
+  tgz_rt == entries
+    && zip_rt == entries
+    && zip_list_ok
+    && zip_read_ok
+    && rar_rt == entries
+    && rar_list_ok
+    && rar_read_ok
+} test { test_archive_containers_and_vfs() -> true }
+
+/// Verifies path-traversal rejection and truncated/corrupt archive `#parseError` fail-closed guards.
+test_archive_malformed_and_security_guards() -> bool {
+  bad_gz = match check_archive_ok(gzip().decode(Bytes(1, 2, 3))) { #parseError(_, _) -> true, _ -> false };
+  bad_bz = match check_archive_ok(bzip2().decode(Bytes(1, 2, 3))) { #parseError(_, _) -> true, _ -> false };
+  bad_xz = match check_archive_ok(xz().decode(Bytes(1, 2, 3))) { #parseError(_, _) -> true, _ -> false };
+  bad_tar = match check_archive_ok(tar().decode(Bytes(1, 2, 3))) { #parseError(_, _) -> true, _ -> false };
+  bad_zip = match check_archive_ok(zipArchive().decode(Bytes(1, 2, 3))) {
+    #parseError(_, _) -> true,
+    _ -> false,
+  };
+  bad_rar = match check_archive_ok(rar().decode(Bytes(1, 2, 3))) { #parseError(_, _) -> true, _ -> false };
+
+  zip_wire = zipArchive().encode([("a", 0, Bytes(42))]) else #_ -> Bytes();
+  trav_vfs = match check_archive_ok(vfsRead(zip_wire, "../a")) { #parseError(_, _) -> true, _ -> false };
+  trav_rar = match check_archive_ok(rar().encode([("../evil", 0, Bytes(1))])) {
+    #parseError(_, _) -> true,
+    _ -> false,
+  };
+
+  bad_gz && bad_bz && bad_xz && bad_tar && bad_zip && bad_rar && trav_vfs && trav_rar
+} test { test_archive_malformed_and_security_guards() -> true }
+
+main() -> int {
+  c0 = if test_compression_codecs_roundtrip() then 1 else 0;
+  c1 = if test_archive_containers_and_vfs() then 1 else 0;
+  c2 = if test_archive_malformed_and_security_guards() then 1 else 0;
+  c0 + c1 + c2
+}

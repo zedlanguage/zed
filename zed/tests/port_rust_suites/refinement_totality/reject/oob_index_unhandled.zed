@@ -1,0 +1,8 @@
+//! expect-reject: E_UNHANDLED_FAILURE
+//!
+//! Indexing an unguarded array with an arbitrary `int` may yield `#outOfBounds`.
+//!
+//! - Ports: crates/zed-check/tests/diag_safety_and_constraints.rs
+
+/// Indexes `xs[i]` without proving `0 <= i < xs.len` or handling `#outOfBounds`.
+bad_index(xs: [int], i: int) -> int = xs[i];
