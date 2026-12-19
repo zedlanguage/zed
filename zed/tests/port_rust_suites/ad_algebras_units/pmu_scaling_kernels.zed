@@ -1,0 +1,63 @@
+//! Pure-Zed `1x -> 8x` hardware-PMU scaling kernels for AD (`jvp`/`grad`), Hurwitz algebras, 15-float /
+//! sub-byte numerics, exact `rat`, and physical-unit arithmetic.
+//!
+//! - Benchmarked by: crates/zed-driver/tests/port_suite_ad_algebras_units_pmu.rs
+
+/// Smooth polynomial used inside the zero-allocation AD scaling kernel.
+local poly_ad(x: f64) -> f64 = x * x * x - 2.0 * x + 1.0;
+
+/// Zero-allocation `O(n)` AD + float15 + physical-unit accumulation kernel (`ExpectZero`).
+bench_zero_ad_units_float15(n: int) -> f64 = loop i {
+  initial acc = 0.0;
+  while i < n;
+  x = f64(i mod 16) * 0.125 + 0.25;
+  (_, dt) = jvp(poly_ad, x, 1.0);
+  g = grad(poly_ad, x);
+  q = f64(f4e2m1(x)) + f64(f8e4m3fn(x));
+  d_m = (x with units("m")) + (0.5 with units("m"));
+  acc' = acc + dt + g + q + (d_m without units("m"));
+  acc'
+};
+
+/// Zero-allocation `O(n)` scalarized quaternion rotation/norm accumulation kernel (`ExpectZero`).
+bench_zero_quat_norm_loop(n: int) -> f64 = loop i {
+  initial w = 1.0;
+  initial x = 0.0;
+  initial y = 0.0;
+  initial z = 0.0;
+  initial acc = 0.0;
+  while i < n;
+  nw = w * 0.9998 - x * 0.011 - y * 0.013 - z * 0.010;
+  nx = w * 0.011 + x * 0.9998 + y * 0.010 - z * 0.013;
+  ny = w * 0.013 - x * 0.010 + y * 0.9998 + z * 0.011;
+  nz = w * 0.010 + x * 0.013 - y * 0.011 + z * 0.9998;
+  nsq = nw * nw + nx * nx + ny * ny + nz * nz;
+  inv_n = 1.0 / sqrt(nsq);
+  w' = nw * inv_n;
+  x' = nx * inv_n;
+  y' = ny * inv_n;
+  z' = nz * inv_n;
+  acc' = acc + nsq;
+  acc'
+};
+
+/// Linear-allocating `O(n)` Hurwitz `ComplexInt` norm-squared array builder (`MustAllocate`).
+bench_alloc_hurwitz_complex_array(n: int) -> [int] = loop i {
+  initial out: [int] = [];
+  while i < n;
+  z = complex(i mod 17, (i + 3) mod 13);
+  out' = out.push(normSq(z));
+  out'
+};
+
+/// Verifies all three PMU kernels produce finite, deterministic outputs on small sizes.
+test_pmu_kernels_sanity() -> bool {
+  a = bench_zero_ad_units_float15(16);
+  b = bench_zero_quat_norm_loop(16);
+  xs = bench_alloc_hurwitz_complex_array(16);
+  v0 = xs[0] else #outOfBounds -> -1;
+  a == a && a > 0.0 && b == b && fabs(b - 16.0) < 1.0e-3 && xs.len == 16 && v0 == 9
+}
+
+/// Entry point returning `1` when PMU kernel sanity passes.
+main() -> int = if test_pmu_kernels_sanity() then 1 else 0;

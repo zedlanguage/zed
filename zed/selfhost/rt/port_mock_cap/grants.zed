@@ -1,0 +1,265 @@
+//! Mirrors: crates/zed-rt/src/port_cap/grants.rs
+
+import num.error.{int_dec_str};
+import rt.port_cap.{PortError, normalize_port_path};
+import rt.port_mock_cap.grants_ip.{
+  ascii_to_lower,
+  format_ipv4_addr,
+  format_ipv6_addr,
+  ipv4_cidr_mask,
+  ipv4_from_octets,
+  ipv6_cidr_mask,
+  is_valid_host_byte,
+  parse_dec_bounded,
+  parse_ipv4_addr,
+  parse_ipv6_addr,
+  split_once_byte,
+};
+
+/// Grouped constants for network and process capability grants.
+local GRANTS_K = {
+  #zero -> 0,
+  #one -> 1,
+  #portMax -> 65535,
+  #ephemeralStart -> 1024,
+  #v4MaxPrefix -> 32,
+  #v6MaxPrefix -> 128,
+  #asciiGraphicMin -> 33,
+  #asciiGraphicMax -> 126,
+  #asciiEq -> 61,
+  #asciiSlash -> 47,
+  #loopbackA -> 127,
+};
+
+/// Inclusive TCP/UDP port range `[start, end]`.
+struct PortRange { start: int, end: int }
+
+/// Constructs a validated inclusive [PortRange], rejecting `start > end` or out-of-range ports.
+port_range_new(start: int, end: int) -> PortRange | PortError = if start < GRANTS_K[#zero]
+  || end > GRANTS_K[#portMax]
+  || start > end {
+  #invalidPath("port_range(" ++ int_dec_str(start) ++ "..=" ++ int_dec_str(end) ++ ")")
+} else { PortRange(start:, end:) };
+
+/// Grants exactly one port number.
+port_range_single(port: int) -> PortRange = PortRange(start: port, end: port);
+
+/// Grants any port (`0..=65535`, including OS-assigned port `0` for bind).
+port_range_any() -> PortRange = PortRange(start: GRANTS_K[#zero], end: GRANTS_K[#portMax]);
+
+/// Grants standard unprivileged/ephemeral ports (`1024..=65535`).
+port_range_ephemeral() -> PortRange = PortRange(start: GRANTS_K[#ephemeralStart], end: GRANTS_K[#portMax]);
+
+/// Returns `true` iff [port] lies inside `[pr.start, pr.end]`.
+port_range_contains(pr: PortRange, port: int) -> bool = port >= pr.start && port <= pr.end;
+
+/// Computes the exact intersection of two inclusive port ranges.
+port_range_intersect(a: PortRange, b: PortRange) -> PortRange | #none {
+  s = if a.start > b.start then a.start else b.start;
+  e = if a.end < b.end then a.end else b.end;
+  if s <= e then PortRange(start: s, end: e) else #none
+}
+
+/// Validated network host or CIDR prefix matched by a [NetGrant].
+type HostPattern = #ipv4Cidr(int, int) | #ipv6Cidr(int, int) | #exactHost(Utf8String);
+
+/// Builds a normalized IPv4 CIDR pattern, rejecting `prefix_len > 32`.
+host_pattern_ipv4_cidr(addr: int, prefix_len: int) -> HostPattern | PortError = if prefix_len
+  < GRANTS_K[#zero]
+  || prefix_len > GRANTS_K[#v4MaxPrefix] {
+  #invalidPath(format_ipv4_addr(addr) ++ "/" ++ int_dec_str(prefix_len))
+} else { #ipv4Cidr(bitAnd(addr, ipv4_cidr_mask(prefix_len)), prefix_len) };
+
+/// Builds a normalized IPv6 CIDR pattern, rejecting `prefix_len > 128`.
+host_pattern_ipv6_cidr(addr: int, prefix_len: int) -> HostPattern | PortError = if prefix_len
+  < GRANTS_K[#zero]
+  || prefix_len > GRANTS_K[#v6MaxPrefix] {
+  #invalidPath(format_ipv6_addr(addr) ++ "/" ++ int_dec_str(prefix_len))
+} else { #ipv6Cidr(bitAnd(addr, ipv6_cidr_mask(prefix_len)), prefix_len) };
+
+/// Builds a validated exact hostname pattern (ASCII-lowercased).
+host_pattern_exact_host(host: Utf8String) -> HostPattern | PortError {
+  valid = host.byte_len > GRANTS_K[#zero]
+    && loop i {
+      initial .ok = true;
+      while i < host.byte_len && ok;
+      if !is_valid_host_byte(host.byte_at(i) else #outOfBounds -> -1) {
+        ok' = false;
+      };
+    }.ok;
+  if !valid then #invalidPath(host) else #exactHost(ascii_to_lower(host))
+}
+
+/// Exact IPv4 loopback address (`127.0.0.1/32`).
+host_pattern_loopback_v4() -> HostPattern = #ipv4Cidr(
+  ipv4_from_octets(GRANTS_K[#loopbackA], GRANTS_K[#zero], GRANTS_K[#zero], GRANTS_K[#one]),
+  GRANTS_K[#v4MaxPrefix],
+);
+
+/// Exact IPv6 loopback address (`::1/128`).
+host_pattern_loopback_v6() -> HostPattern = #ipv6Cidr(GRANTS_K[#one], GRANTS_K[#v6MaxPrefix]);
+
+/// Returns `true` iff IPv4 integer [v4] is contained in [pat].
+host_pattern_matches_v4(pat: HostPattern, v4: int) -> bool = match pat {
+  #ipv4Cidr(net, plen) -> bitAnd(v4, ipv4_cidr_mask(plen)) == net,
+  _ -> false,
+};
+
+/// Returns `true` iff IPv6 128-bit integer [v6] is contained in [pat].
+host_pattern_matches_v6(pat: HostPattern, v6: int) -> bool = match pat {
+  #ipv6Cidr(net, plen) -> bitAnd(v6, ipv6_cidr_mask(plen)) == net,
+  _ -> false,
+};
+
+/// Matches a textual host string (either parsed IPv4/IPv6 literal or exact case-folded hostname).
+host_pattern_matches_host(pat: HostPattern, host: Utf8String) -> bool = match pat {
+  #exactHost(expected) -> ascii_to_lower(host) == expected,
+  #ipv4Cidr(_, _) -> match parse_ipv4_addr(host) { #none -> false, v4 -> host_pattern_matches_v4(pat, v4) },
+  #ipv6Cidr(_, _) -> match parse_ipv6_addr(host) { #none -> false, v6 -> host_pattern_matches_v6(pat, v6) },
+};
+
+/// Computes the exact intersection of two host/CIDR patterns.
+host_pattern_intersect(a: HostPattern, b: HostPattern) -> HostPattern | #none = match (a, b) {
+  (#ipv4Cidr(n1, p1), #ipv4Cidr(n2, p2)) -> if p1 <= p2 {
+    if bitAnd(n2, ipv4_cidr_mask(p1)) == n1 then #ipv4Cidr(n2, p2) else #none
+  } else { if bitAnd(n1, ipv4_cidr_mask(p2)) == n2 then #ipv4Cidr(n1, p1) else #none },
+  (#ipv6Cidr(n1, p1), #ipv6Cidr(n2, p2)) -> if p1 <= p2 {
+    if bitAnd(n2, ipv6_cidr_mask(p1)) == n1 then #ipv6Cidr(n2, p2) else #none
+  } else { if bitAnd(n1, ipv6_cidr_mask(p2)) == n2 then #ipv6Cidr(n1, p1) else #none },
+  (#exactHost(x), #exactHost(y)) -> if x == y then #exactHost(x) else #none,
+  _ -> #none,
+};
+
+/// Encodes [pat] into a canonical ASCII descriptor (`v4:<ip>/<len>`, `v6:<ip>/<len>`, `h:<host>`).
+host_pattern_encode_str(pat: HostPattern) -> Utf8String = match pat {
+  #ipv4Cidr(net, plen) -> "v4:" ++ format_ipv4_addr(net) ++ "/" ++ int_dec_str(plen),
+  #ipv6Cidr(net, plen) -> "v6:" ++ format_ipv6_addr(net) ++ "/" ++ int_dec_str(plen),
+  #exactHost(host) -> "h:" ++ host,
+};
+
+/// Strips an ASCII prefix [pfx] from [raw] if present.
+local strip_ascii_prefix(raw: Utf8String, pfx: Utf8String) -> Utf8String | #none = if raw.byte_len
+  < pfx.byte_len { #none } else {
+  matched = loop i {
+    initial .eq = true;
+    while i < pfx.byte_len && eq;
+    if (raw.byte_at(i) else #outOfBounds -> -1) != (pfx.byte_at(i) else #outOfBounds -> -2) {
+      eq' = false;
+    };
+  }.eq;
+  if !matched { #none } else {
+    loop i {
+      initial .parts: [Utf8String] = [];
+      while i < raw.byte_len - pfx.byte_len;
+      b = raw.byte_at(pfx.byte_len + i) else #outOfBounds -> 0;
+      parts' = parts.push(if b >= 0 && b <= 127 then from_codepoint(b) else "");
+    }.parts.concat("")
+  }
+};
+
+/// Decodes a canonical host/CIDR descriptor produced by [host_pattern_encode_str].
+host_pattern_parse_str(raw: Utf8String) -> HostPattern | PortError = match strip_ascii_prefix(raw, "v4:") {
+  #none -> match strip_ascii_prefix(raw, "v6:") {
+    #none -> match strip_ascii_prefix(raw, "h:") {
+      #none -> #invalidPath(raw),
+      host -> host_pattern_exact_host(host),
+    },
+    rest -> match split_once_byte(rest, GRANTS_K[#asciiSlash]) {
+      #none -> #invalidPath(raw),
+      (addr_s, len_s) -> match parse_ipv6_addr(addr_s) {
+        #none -> #invalidPath(raw),
+        v6 -> match parse_dec_bounded(len_s, GRANTS_K[#v6MaxPrefix]) {
+          #none -> #invalidPath(raw),
+          plen -> host_pattern_ipv6_cidr(v6, plen),
+        },
+      },
+    },
+  },
+  rest -> match split_once_byte(rest, GRANTS_K[#asciiSlash]) {
+    #none -> #invalidPath(raw),
+    (addr_s, len_s) -> match parse_ipv4_addr(addr_s) {
+      #none -> #invalidPath(raw),
+      v4 -> match parse_dec_bounded(len_s, GRANTS_K[#v4MaxPrefix]) {
+        #none -> #invalidPath(raw),
+        plen -> host_pattern_ipv4_cidr(v4, plen),
+      },
+    },
+  },
+};
+
+/// Capability grant authorizing network connect or listen/bind endpoints.
+struct NetGrant { host: HostPattern, ports: PortRange }
+
+/// Constructs a [NetGrant] from [host] and [ports].
+net_grant_new(host: HostPattern, ports: PortRange) -> NetGrant = NetGrant(host:, ports:);
+
+/// Convenience grant for IPv4 loopback (`127.0.0.1/32`) over [ports].
+net_grant_loopback_v4(ports: PortRange) -> NetGrant = NetGrant(host: host_pattern_loopback_v4(), ports:);
+
+/// Convenience grant for IPv6 loopback (`::1/128`) over [ports].
+net_grant_loopback_v6(ports: PortRange) -> NetGrant = NetGrant(host: host_pattern_loopback_v6(), ports:);
+
+/// Returns `true` iff `(host, port)` satisfies both host and port allowlists.
+net_grant_matches_host_port(g: NetGrant, host: Utf8String, port: int) -> bool = host_pattern_matches_host(
+  g.host,
+  host,
+)
+  && port_range_contains(g.ports, port);
+
+/// Computes the exact intersection of two network grants.
+net_grant_intersect(a: NetGrant, b: NetGrant) -> NetGrant | #none = match host_pattern_intersect(
+  a.host,
+  b.host,
+) {
+  #none -> #none,
+  h -> match port_range_intersect(a.ports, b.ports) { #none -> #none, p -> NetGrant(host: h, ports: p) },
+};
+
+/// Validates an environment variable key (non-empty, ASCII printable graphic, no `=` or NUL).
+validate_env_name(name: Utf8String) -> Utf8String | PortError {
+  ok = name.byte_len > GRANTS_K[#zero]
+    && loop i {
+      initial .good = true;
+      while i < name.byte_len && good;
+      b = name.byte_at(i) else #outOfBounds -> -1;
+      if b < GRANTS_K[#asciiGraphicMin] || b > GRANTS_K[#asciiGraphicMax] || b == GRANTS_K[#asciiEq] {
+        good' = false;
+      };
+    }.good;
+  if ok then name else #invalidPath(name)
+}
+
+/// Capability grant authorizing direct spawning of one absolute executable path.
+struct ProcGrant { executable: Utf8String, allowed_env: Map(Utf8String, bool) }
+
+/// Creates a [ProcGrant] for normalized absolute [executable] with an empty env allowlist.
+proc_grant_new(executable: Utf8String) -> ProcGrant | PortError = match normalize_port_path(executable) {
+  (err is PortError) -> err,
+  norm -> if (norm.byte_at(0) else #outOfBounds -> 0) != GRANTS_K[#asciiSlash] || norm == "/" {
+    #invalidPath(executable)
+  } else { ProcGrant(executable: norm, allowed_env: Map()) },
+};
+
+/// Permits environment variable [name] to be passed when spawning this executable.
+proc_grant_allow_env(g: ProcGrant, name: Utf8String) -> ProcGrant | PortError = match validate_env_name(
+  name,
+) {
+  (err is PortError) -> err,
+  valid -> g with { allowed_env = g.allowed_env.set(valid, true) },
+};
+
+/// Computes the exact intersection of two process grants.
+proc_grant_intersect(a: ProcGrant, b: ProcGrant) -> ProcGrant | #none = if a.executable != b.executable {
+  #none
+} else {
+  ks = a.allowed_env.keys();
+  inter = loop i {
+    initial .out: Map(Utf8String, bool) = Map();
+    while i < ks.len;
+    k = ks[i] else #outOfBounds -> "";
+    if b.allowed_env.get(k) else #notFound -> false {
+      out' = out.set(k, true);
+    };
+  }.out;
+  ProcGrant(executable: a.executable, allowed_env: inter)
+};

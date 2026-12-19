@@ -1,0 +1,216 @@
+//! Mirrors: crates/zed-rt/src/port_mock/host_impl.rs
+
+import rt.port_cap.{ClockReading, PortError};
+import rt.port_mock_cap.fault.{fault_script_next_fault, mock_fault_to_port_error};
+import rt.port_mock_cap.fs_double.{mock_fs_contains, mock_fs_read_file, mock_fs_write_file};
+import rt.port_mock_cap.mock_host.{
+  MockPortHost,
+  mock_host_advance_ns,
+  mock_host_list_dir,
+  mock_host_log_message,
+};
+import rt.port_mock_cap.narrow.{
+  ext_caps_check_clock,
+  ext_caps_check_read_path,
+  ext_caps_check_signal,
+  ext_caps_check_stderr,
+  ext_caps_check_stdin,
+  ext_caps_check_stdout,
+  ext_caps_check_write_path,
+};
+import rt.port_mock_cap.port_log.{LogError, log_error_to_port_error, log_keypath_new};
+import rt.port_mock_cap.types.{DirEntry, FsError, fs_error_to_string};
+import rt.port_policy.{ManualClock};
+import rt.port_signal.{
+  SignalEvent,
+  SignalKind,
+  mock_signal_poll,
+  mock_signal_subscribe,
+  mock_signal_unsubscribe,
+};
+
+/// Grouped constants for `RtPortHost` trait methods on [MockPortHost].
+local HI_K = { #zero -> 0, #one -> 1 };
+
+/// Reads the next scripted `stdin` line enforcing `caps.stdin`, faults, and optional [max_bytes].
+host_stdin_read_line_bounded(h: MockPortHost, max_bytes: int | #none) -> (MockPortHost, Utf8String | #none)
+  | PortError = match ext_caps_check_stdin(h.caps) {
+  (e is PortError) -> e,
+  #ok -> {
+    (f2, fault) = fault_script_next_fault(h.faults, #stdin);
+    match fault {
+      #none -> if h.stdin_head >= h.stdin_lines.len { (h with { faults = f2 }, #none) } else {
+        line = h.stdin_lines[h.stdin_head] else #outOfBounds -> "";
+        h2 = h with { faults = f2, stdin_head = h.stdin_head + HI_K[#one] };
+        match max_bytes {
+          #none -> (h2, line),
+          limit -> if line.byte_len > limit then #budgetExceeded(line.byte_len, limit) else (h2, line),
+        }
+      },
+      mf -> mock_fault_to_port_error(mf, "stdin.read_line", ""),
+    }
+  },
+};
+
+/// Appends [bytes] to `stdout` honoring `caps.stdout` and `#stdout` faults.
+host_stdout_write(h: MockPortHost, bytes: [int]) -> MockPortHost | PortError = match ext_caps_check_stdout(
+  h.caps,
+) {
+  (e is PortError) -> e,
+  #ok -> {
+    (f2, fault) = fault_script_next_fault(h.faults, #stdout);
+    match fault {
+      #none -> {
+        out = loop i {
+          initial .acc = h.stdout;
+          while i < bytes.len;
+          acc' = acc.push(bytes[i] else #outOfBounds -> 0);
+        }.acc;
+        h with { faults = f2, stdout = out }
+      },
+      mf -> mock_fault_to_port_error(mf, "stdout.write", ""),
+    }
+  },
+};
+
+/// Appends [bytes] to `stderr` honoring `caps.stderr` and `#stderr` faults.
+host_stderr_write(h: MockPortHost, bytes: [int]) -> MockPortHost | PortError = match ext_caps_check_stderr(
+  h.caps,
+) {
+  (e is PortError) -> e,
+  #ok -> {
+    (f2, fault) = fault_script_next_fault(h.faults, #stderr);
+    match fault {
+      #none -> {
+        out = loop i {
+          initial .acc = h.stderr;
+          while i < bytes.len;
+          acc' = acc.push(bytes[i] else #outOfBounds -> 0);
+        }.acc;
+        h with { faults = f2, stderr = out }
+      },
+      mf -> mock_fault_to_port_error(mf, "stderr.write", ""),
+    }
+  },
+};
+
+/// Reads a virtual file honoring `caps.read_paths`, `#fsRead` faults, and [max_bytes].
+host_file_read_bounded(h: MockPortHost, path: Utf8String, max_bytes: int | #none) -> (MockPortHost, [int])
+  | PortError = match ext_caps_check_read_path(h.caps, path) {
+  (e is PortError) -> e,
+  norm -> {
+    (f2, fault) = fault_script_next_fault(h.faults, #fsRead);
+    match fault {
+      #none -> match mock_fs_read_file(h.fs, h.caps, norm, max_bytes) {
+        (e is PortError) -> e,
+        bs -> (h with { faults = f2 }, bs),
+      },
+      mf -> mock_fault_to_port_error(mf, "fs.read", norm),
+    }
+  },
+};
+
+/// Writes a virtual file honoring `caps.write_paths` and `#fsWrite` faults.
+host_file_write(h: MockPortHost, path: Utf8String, bytes: [int]) -> MockPortHost
+  | PortError = match ext_caps_check_write_path(h.caps, path) {
+  (e is PortError) -> e,
+  norm -> {
+    (f2, fault) = fault_script_next_fault(h.faults, #fsWrite);
+    match fault {
+      #none -> match mock_fs_write_file(h.fs, h.caps, norm, bytes) {
+        (e is PortError) -> e,
+        fs2 -> h with { faults = f2, fs = fs2 },
+      },
+      mf -> mock_fault_to_port_error(mf, "fs.write", norm),
+    }
+  },
+};
+
+/// Checks file existence honoring `caps.read_paths`.
+host_file_exists(h: MockPortHost, path: Utf8String) -> bool | PortError = match ext_caps_check_read_path(
+  h.caps,
+  path,
+) {
+  (e is PortError) -> e,
+  norm -> mock_fs_contains(h.fs, norm),
+};
+
+/// Lists entry names in directory [path] honoring `caps.read_paths`.
+host_file_list(h: MockPortHost, path: Utf8String) -> (MockPortHost, [Utf8String])
+  | PortError = match mock_host_list_dir(h, path) {
+  (e is FsError) -> #io("fs.list", fs_error_to_string(e)),
+  (h2, entries) -> {
+    names = loop i {
+      initial .out: [Utf8String] = [];
+      while i < entries.len;
+      out' = out.push((entries[i] else #outOfBounds -> DirEntry(name: "", kind: #file)).name);
+    }.out;
+    (h2, names)
+  },
+};
+
+/// Reads the virtual clock honoring `caps.clock`, `#clock` faults, and queued readings.
+host_clock_now(h: MockPortHost) -> (MockPortHost, ClockReading) | PortError = match ext_caps_check_clock(
+  h.caps,
+) {
+  (e is PortError) -> e,
+  #ok -> {
+    (f2, fault) = fault_script_next_fault(h.faults, #clock);
+    match fault {
+      #none -> if h.clock_q_head < h.clock_queue.len {
+        rd = h.clock_queue[h.clock_q_head] else #outOfBounds -> ClockReading(wall_ns: 0, monotonic_ns: 0);
+        h2 = h with {
+          faults = f2,
+          clock = ManualClock(wall_ns: rd.wall_ns, monotonic_ns: rd.monotonic_ns),
+          clock_q_head = h.clock_q_head + HI_K[#one],
+        };
+        (h2, rd)
+      } else if h.clock_ticked {
+        h2 = mock_host_advance_ns(h with { faults = f2 }, h.clock_step_ns);
+        (h2, ClockReading(wall_ns: h2.clock.wall_ns, monotonic_ns: h2.clock.monotonic_ns))
+      } else {
+        h2 = h with { faults = f2, clock_ticked = true };
+        (h2, ClockReading(wall_ns: h2.clock.wall_ns, monotonic_ns: h2.clock.monotonic_ns))
+      },
+      mf -> mock_fault_to_port_error(mf, "clock.now", ""),
+    }
+  },
+};
+
+/// Emits a root-keypath structured log line via `RtPortHost::log_write`.
+host_log_write(h: MockPortHost, message: Utf8String) -> MockPortHost
+  | PortError = match mock_host_log_message(h, log_keypath_new([]), message) {
+  (e is LogError) -> log_error_to_port_error(e),
+  h2 -> h2,
+};
+
+/// Polls the next queued POSIX signal honoring `caps.signal` and `#signal` faults.
+host_signal_poll(h: MockPortHost) -> (MockPortHost, SignalEvent | #none)
+  | PortError = match ext_caps_check_signal(h.caps) {
+  (e is PortError) -> e,
+  #ok -> {
+    (f2, fault) = fault_script_next_fault(h.faults, #signal);
+    match fault {
+      #none -> {
+        res = mock_signal_poll(h.signal);
+        ev: SignalEvent | #none = match res.event { #none -> #none, #some(e) -> e };
+        (h with { faults = f2, signal = res.port }, ev)
+      },
+      mf -> mock_fault_to_port_error(mf, "signal.poll", ""),
+    }
+  },
+};
+
+/// Subscribes to POSIX signal [kind] honoring `caps.signal`.
+host_signal_subscribe(h: MockPortHost, kind: SignalKind) -> MockPortHost
+  | PortError = match ext_caps_check_signal(h.caps) {
+  (e is PortError) -> e,
+  #ok -> h with { signal = mock_signal_subscribe(h.signal, kind) },
+};
+
+/// Unsubscribes from POSIX signal [kind] honoring `caps.signal`.
+host_signal_unsubscribe(h: MockPortHost, kind: SignalKind) -> MockPortHost
+  | PortError = match ext_caps_check_signal(h.caps) {
+  (e is PortError) -> e,
+  #ok -> h with { signal = mock_signal_unsubscribe(h.signal, kind) },
+};

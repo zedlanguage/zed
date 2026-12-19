@@ -1,0 +1,137 @@
+//! Pure-Zed test port: physical-unit dimensional algebra, SI conversions, affine temperatures,
+//! unit-polymorphic helpers, and unit-propagating AD (`jvp`/`vjp`/`derivative`/`integral`/`gradient`).
+//!
+//! - Ports: crates/zed-driver/tests/r6_units.rs
+//! - Ports: crates/zed-driver/tests/r6_units_edges.rs
+//! - Ports: crates/zed-driver/tests/r6_units_bidir_edges.rs
+//! - Ports: crates/zed-driver/tests/r6_units_poly_facets.rs
+//! - Ports: crates/zed-driver/tests/r9_symbolic_unit_calculus.rs
+
+/// Absolute floating-point closeness helper.
+local close(a: f64, b: f64, tol: f64) -> bool = fabs(a - b) <= tol;
+
+/// Counts `true` entries without `.where` so the kernel oracle matches all 4 tiers.
+local count_true(bs: [bool]) -> int = loop i {
+  initial acc = 0;
+  while i < bs.len;
+  b = bs[i] else #outOfBounds -> false;
+  if b {
+    acc' = acc + 1;
+  };
+  acc'
+};
+
+/// Constant-acceleration position: `4 m/s^2 * t^2`.
+position(t: f64 with units("s")) -> f64 with units("m") = (4.0 with units("m s^-2")) * t * t;
+
+/// Mechanical energy from displacement and time: `12 N * x + 5 W * t`.
+work_energy(x: f64 with units("m"), t: f64 with units("s")) -> f64 with units("J") = (12.0 with units("N"))
+  * x
+  + (5.0 with units("W")) * t;
+
+/// Affine Celsius temperature ramp over time (`25 degC + 2 K/s * t`).
+oven_temp(t: f64 with units("s")) -> f64 with units("degC") = 25.0 + 2.0 * (t without units("s")) with units(
+  "degC",
+);
+
+/// Computes kinetic energy `0.5 * m * v^2` in joules.
+kinetic_energy(m: f64 with units("kg"), v: f64 with units("m s^-1")) -> f64 with units("J") = (0.5
+  * m
+  * v
+  * v).to("J");
+
+/// Computes electrical power `V * I` in watts.
+elec_power(v: f64 with units("V"), i: f64 with units("A")) -> f64 with units("W") = (v * i).to("W");
+
+/// Inline table checking velocity magnitude (`derivative(position)` in `m/s`).
+velocity_at(t: f64) -> f64 {
+  vel = derivative(position);
+  vel(t with units("s")) without units("m s^-1")
+} test { 0.0 -> 0.0, 1.0 -> 8.0, 2.5 -> 20.0 }
+
+/// Inline table checking kinetic energy magnitude in joules.
+ke_joules(mass_kg: f64, speed_ms: f64) -> f64 = kinetic_energy(
+  mass_kg with units("kg"),
+  speed_ms with units("m s^-1"),
+) without units("J") test { (2.0, 3.0) -> 9.0, (4.0, 5.0) -> 50.0 }
+
+/// Verifies SI derived units (`N`, `J`, `W`, `km <-> m`, `ms <-> s`) and dimension-checked comparisons.
+test_si_derived_units_and_conversions() -> bool {
+  dist_km = 2.5 with units("km");
+  dist_m = dist_km.to("m");
+  t_ms = 500.0 with units("ms");
+  t_s = t_ms.to("s");
+  force = (3.0 with units("kg")) * (4.0 with units("m s^-2"));
+  work = (force * (5.0 with units("m"))).to("J");
+  pwr = elec_power(12.0 with units("V"), 2.5 with units("A"));
+  ok_cmp = 1500.0 with units("m") < dist_m && dist_m == 2500.0 with units("m");
+  close(dist_m without units("m"), 2500.0, 1.0e-12)
+    && close(t_s without units("s"), 0.5, 1.0e-12)
+    && close(force.to("N") without units("N"), 12.0, 1.0e-12)
+    && close(work without units("J"), 60.0, 1.0e-12)
+    && close(pwr without units("W"), 30.0, 1.0e-12)
+    && ok_cmp
+}
+
+/// Verifies affine Celsius-to-Kelvin conversion and `degC` differentiation yielding `K/s`.
+test_affine_temperature_and_rate() -> bool {
+  c0 = 0.0 with units("degC");
+  k0 = c0.to("K");
+  c100 = 100.0 with units("degC");
+  k100 = c100.to("K");
+  rate = derivative(oven_temp);
+  r = rate(3.0 with units("s"));
+  r::units == "K/s"
+    && close(r without units("K s^-1"), 2.0, 1.0e-9)
+    && close(k0 without units("K"), 273.15, 1.0e-9)
+    && close(k100 without units("K"), 373.15, 1.0e-9)
+}
+
+/// Verifies `derivative` divides by variable unit and `integral` multiplies by variable unit.
+test_derivative_and_integral_units() -> bool {
+  vel = derivative(position);
+  acc = derivative(vel);
+  v = vel(3.0 with units("s"));
+  a = acc(3.0 with units("s"));
+  back = integral(vel);
+  p = back(3.0 with units("s"), 2.0 with units("m"));
+  v_ms = vel(3000.0 with units("ms"));
+  v::units == "m/s"
+    && a::units == "m/s^2"
+    && p::units == "m"
+    && close(v without units("m s^-1"), 24.0, 1.0e-9)
+    && close(a without units("m s^-2"), 8.0, 1.0e-9)
+    && close(p without units("m"), 38.0, 1.0e-9)
+    && close(v_ms without units("m s^-1"), 24.0, 1.0e-9)
+}
+
+/// Verifies heterogeneous `gradient` units (`N` and `W`) and `jvp`/`vjp` unit propagation.
+test_gradient_jvp_vjp_unit_propagation() -> bool {
+  (fx, pw) = gradient(work_energy, 2.0 with units("m"), 3.0 with units("s"));
+  (jy, jdy) = jvp(position, 3.0 with units("s"), 1.0 with units("s"));
+  (vy, vdx) = vjp(position, 3.0 with units("s"), 1.0);
+  close(fx.to("N") without units("N"), 12.0, 1.0e-9)
+    && close(pw.to("W") without units("W"), 5.0, 1.0e-9)
+    && close(jy without units("m"), 36.0, 1.0e-9)
+    && close(jdy without units("m"), 24.0, 1.0e-9)
+    && close(vy without units("m"), 36.0, 1.0e-9)
+    && close(vdx without units("m s^-1"), 24.0, 1.0e-9)
+}
+
+/// Verifies `simplify` and `expand` preserve dimensional units.
+test_symbolic_simplify_expand_preserve_units() -> bool {
+  s_pos = simplify(position, laws: #reals);
+  e_pos = expand(position, laws: #reals);
+  s_pos(2.0 with units("s"))::units == "m" && e_pos(2.0 with units("s"))::units == "m"
+}
+
+/// Runs all physical-unit dimensional predicates and returns the passing count.
+main() -> int = count_true(
+  [
+    test_si_derived_units_and_conversions(),
+    test_affine_temperature_and_rate(),
+    test_derivative_and_integral_units(),
+    test_gradient_jvp_vjp_unit_propagation(),
+    test_symbolic_simplify_expand_preserve_units(),
+  ],
+);

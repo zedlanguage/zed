@@ -1,0 +1,240 @@
+//! Mirrors: crates/zed-rt/src/port_mock/fault.rs
+
+import num.error.{int_dec_str};
+import rt.port_cap.{PortError};
+import rt.port_io_reason.{IoReason, PortAck, io_reason_display, io_reason_to_atom_word};
+import rt.port_mock_cap.types.{FsError, NetError, ProcError, StoreError};
+import rt.port_policy.{PolicyError};
+import rt.word.{Word, word_atom};
+import rt.word_atoms.{atom_alloc_failed, atom_permission_denied};
+
+/// Grouped built-in failure atom IDs matching `zed-rt::word::builtin_atom`.
+local FAULT_K = {
+  #zero -> 0,
+  #one -> 1,
+  #atomTimeout -> 10,
+  #atomFull -> 16,
+  #atomBreakerOpen -> 17,
+  #atomCollision -> 19,
+};
+
+/// Port operation target receiving scripted fault outcomes from [FaultScript].
+type FaultTarget = #stdin
+  | #stdout
+  | #stderr
+  | #clock
+  | #fsRead
+  | #fsWrite
+  | #fsDir
+  | #fsDelete
+  | #netConnect
+  | #netListen
+  | #netSend
+  | #netRecv
+  | #procRun
+  | #storeGet
+  | #storeCommit
+  | #log
+  | #signal;
+
+/// Maps [FaultTarget] to a compact integer key for `Map(int, FaultQueue)`.
+fault_target_id(t: FaultTarget) -> int = match t {
+  #stdin -> 0,
+  #stdout -> 1,
+  #stderr -> 2,
+  #clock -> 3,
+  #fsRead -> 4,
+  #fsWrite -> 5,
+  #fsDir -> 6,
+  #fsDelete -> 7,
+  #netConnect -> 8,
+  #netListen -> 9,
+  #netSend -> 10,
+  #netRecv -> 11,
+  #procRun -> 12,
+  #storeGet -> 13,
+  #storeCommit -> 14,
+  #log -> 15,
+  #signal -> 16,
+};
+
+/// Deterministic fault injectable by [FaultScript] into in-memory port doubles.
+type MockFault = #io(IoReason)
+  | #timeout
+  | #full
+  | #breakerOpen(int)
+  | #collision(Utf8String)
+  | #permissionDenied(Utf8String, Utf8String)
+  | #budgetExceeded(int, int);
+
+/// Converts [fault] to its canonical built-in failure atom [Word].
+mock_fault_to_atom_word(fault: MockFault) -> Word = match fault {
+  #io(reason) -> io_reason_to_atom_word(reason),
+  #timeout -> word_atom(FAULT_K[#atomTimeout]),
+  #full -> word_atom(FAULT_K[#atomFull]),
+  #breakerOpen(_) -> word_atom(FAULT_K[#atomBreakerOpen]),
+  #collision(_) -> word_atom(FAULT_K[#atomCollision]),
+  #permissionDenied(_, _) -> word_atom(atom_permission_denied()),
+  #budgetExceeded(_, _) -> word_atom(atom_alloc_failed()),
+};
+
+/// Converts [fault] into a [PortAck] for output push semantics.
+mock_fault_to_port_ack(fault: MockFault) -> PortAck = match fault {
+  #io(reason) -> #ioError(reason),
+  #timeout -> #timeout,
+  #full -> #full,
+  #breakerOpen(_) -> #ioError(#busy),
+  #collision(_) -> #ioError(#exists),
+  #permissionDenied(_, _) -> #ioError(#denied),
+  #budgetExceeded(_, _) -> #ioError(#limit),
+};
+
+/// Converts [fault] into a [PolicyError] anchored at monotonic timestamp [now_ns].
+mock_fault_to_policy_error(fault: MockFault, now_ns: int) -> PolicyError = match fault {
+  #io(reason) -> #policyErr(#io(reason)),
+  #timeout -> #policyErr(#timeout((now_ns, now_ns))),
+  #full -> #policyErr(#full(FAULT_K[#zero])),
+  #breakerOpen(retry_after_ns) -> #policyErr(#breakerOpen(retry_after_ns)),
+  #collision(_) -> #policyErr(#io(#exists)),
+  #permissionDenied(_, _) -> #policyErr(#io(#denied)),
+  #budgetExceeded(_, _) -> #policyErr(#io(#limit)),
+};
+
+/// Converts [fault] into a crate-wide [PortError].
+mock_fault_to_port_error(fault: MockFault, op: Utf8String, target: Utf8String) -> PortError = match fault {
+  #io(#notFound) -> #notFound(target),
+  #io(reason) -> #io(op, io_reason_display(reason)),
+  #timeout -> #io(op, "#timeout"),
+  #full -> #io(op, "#full"),
+  #breakerOpen(retry_after_ns) -> #io(op, "#breakerOpen(" ++ int_dec_str(retry_after_ns) ++ "ns)"),
+  #collision(key) -> #io(op, "#collision(" ++ key ++ ")"),
+  #permissionDenied(cap, denied) -> #permissionDenied(cap, denied),
+  #budgetExceeded(bytes, limit) -> #budgetExceeded(bytes, limit),
+};
+
+/// Short diagnostic label for a non-IO [MockFault].
+local mock_fault_label(fault: MockFault) -> Utf8String = match fault {
+  #io(r) -> io_reason_display(r),
+  #timeout -> "#timeout",
+  #full -> "#full",
+  #breakerOpen(ns) -> "#breakerOpen(" ++ int_dec_str(ns) ++ ")",
+  #collision(k) -> "#collision(" ++ k ++ ")",
+  #permissionDenied(c, t) -> "#permissionDenied(" ++ c ++ "," ++ t ++ ")",
+  #budgetExceeded(b, l) -> "#budgetExceeded(" ++ int_dec_str(b) ++ "," ++ int_dec_str(l) ++ ")",
+};
+
+/// Converts [fault] into a structured [FsError].
+mock_fault_to_fs_error(fault: MockFault, op: Utf8String, path: Utf8String) -> FsError = match fault {
+  #permissionDenied(cap, target) -> #permissionDenied(cap, target),
+  #budgetExceeded(bytes, limit) -> #budgetExceeded(bytes, limit),
+  #io(reason) -> #io(op, path, reason, "injected fault " ++ io_reason_display(reason)),
+  other -> {
+    reason = match mock_fault_to_port_ack(other) {
+      #ioError(r) -> r,
+      #timeout -> #lost,
+      (#full | #ok) -> #limit,
+    };
+    #io(op, path, reason, "injected fault " ++ mock_fault_label(other))
+  },
+};
+
+/// Converts [fault] into a structured [NetError].
+mock_fault_to_net_error(fault: MockFault, op: Utf8String, addr: Utf8String) -> NetError = match fault {
+  #permissionDenied(cap, target) -> #permissionDenied(cap, target),
+  #timeout -> #timeout(op, addr),
+  #budgetExceeded(bytes, limit) -> #budgetExceeded(bytes, limit),
+  #io(reason) -> #io(op, addr, reason, "injected fault " ++ io_reason_display(reason)),
+  other -> #io(op, addr, #busy, "injected fault " ++ mock_fault_label(other)),
+};
+
+/// Converts [fault] into a structured [ProcError].
+mock_fault_to_proc_error(
+  fault: MockFault,
+  op: Utf8String,
+  executable: Utf8String,
+) -> ProcError = match fault {
+  #permissionDenied(cap, target) -> #permissionDenied(cap, target),
+  #budgetExceeded(bytes, limit) -> #budgetExceeded(bytes, limit),
+  #io(reason) -> #io(op, executable, reason, "injected fault " ++ io_reason_display(reason)),
+  other -> #io(op, executable, #busy, "injected fault " ++ mock_fault_label(other)),
+};
+
+/// Converts [fault] into a structured [StoreError].
+mock_fault_to_store_error(fault: MockFault, default_key: Utf8String) -> StoreError = match fault {
+  #collision(key) -> #collision(key, "injected store collision"),
+  #io(#notFound) -> #notFound(default_key),
+  other -> #contractMismatch("injected store fault " ++ mock_fault_label(other)),
+};
+
+/// Head-indexed FIFO queue of scripted fault/pass-through steps (`O(1)` amortized pop).
+type FaultStep = #fault(MockFault) | #pass;
+
+struct FaultQueue { items: [FaultStep], head: int }
+
+/// Deterministic FIFO queue of scripted fault/success outcomes per [FaultTarget].
+struct FaultScript { queues: Map(int, FaultQueue) }
+
+/// Creates an empty [FaultScript] (every port operation executes normally).
+fault_script_new() -> FaultScript = FaultScript(queues: Map());
+
+/// Appends one step (`MockFault` or `#none`) to [target]'s FIFO script queue.
+local fault_script_push_step(fs: FaultScript, target: FaultTarget, step: MockFault | #none) -> FaultScript {
+  tid = fault_target_id(target);
+  empty_steps: [FaultStep] = [];
+  q = fs.queues.get(tid) else #notFound -> FaultQueue(items: empty_steps, head: FAULT_K[#zero]);
+  fs_step: FaultStep = match step { #none -> #pass, f -> #fault(f) };
+  old_items = q.items;
+  FaultScript(queues: fs.queues.set(tid, q with { items = old_items.push(fs_step) }))
+}
+
+/// Appends one injected [fault] to [target]'s FIFO script queue.
+fault_script_push_fault(
+  fs: FaultScript,
+  target: FaultTarget,
+  fault: MockFault,
+) -> FaultScript = fault_script_push_step(fs, target, fault);
+
+/// Appends one pass-through (`#none`) step to [target]'s FIFO script queue.
+fault_script_push_ok(fs: FaultScript, target: FaultTarget) -> FaultScript = fault_script_push_step(
+  fs,
+  target,
+  #none,
+);
+
+/// Appends an ordered sequence of `MockFault | #none` steps to [target].
+fault_script_push_sequence(
+  fs: FaultScript,
+  target: FaultTarget,
+  seq: [MockFault | #none],
+) -> FaultScript = loop i {
+  initial .cur = fs;
+  while i < seq.len;
+  cur' = fault_script_push_step(cur, target, seq[i] else #outOfBounds -> #none);
+}.cur;
+
+/// Pops the next scripted outcome for [target], returning `(updated_script, fault_or_none)`.
+fault_script_next_fault(fs: FaultScript, target: FaultTarget) -> (FaultScript, MockFault | #none) {
+  tid = fault_target_id(target);
+  match fs.queues.get(tid) {
+    #notFound -> (fs, #none),
+    q -> if q.head >= q.items.len { (fs, #none) } else {
+      item: MockFault | #none = match q.items[q.head] else #outOfBounds -> #pass {
+        #pass -> #none,
+        #fault(f) -> f,
+      };
+      nxt_head = q.head + FAULT_K[#one];
+      updated = if nxt_head >= q.items.len { FaultScript(queues: fs.queues.remove(tid)) } else {
+        FaultScript(queues: fs.queues.set(tid, q with { head = nxt_head }))
+      };
+      (updated, item)
+    },
+  }
+}
+
+/// Returns the number of queued script steps remaining for [target].
+fault_script_pending_len(fs: FaultScript, target: FaultTarget) -> int = match fs.queues.get(
+  fault_target_id(target),
+) {
+  #notFound -> FAULT_K[#zero],
+  q -> if q.items.len > q.head then q.items.len - q.head else FAULT_K[#zero],
+};

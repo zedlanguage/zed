@@ -1,0 +1,129 @@
+//! Wave Q3 windowing, chunking, adjacent pairs, deduplication, frequency counting,
+//! and partition complement narrowing (`zed/selfhost/check/coll_part_win_dedup.zed`).
+//!
+//! Mirrors: crates/zed-check/src/coll_part_win_dedup.rs
+
+import domains.bound.{Bound};
+import domains.interval.{Interval, iv_at_least, iv_lo};
+import domains.product.{IntDomain, idom_singleton};
+import types.arena_ctors.{arena_array, arena_array_len, arena_int_interval, arena_map, arena_tuple};
+import types.arena_node.{TypeArena, TypeId, arena_get};
+import types.arena_ops.{ty_diff, ty_inter};
+
+/// Diagnostic code when a `.windows(k)` / `.chunks(k)` / `.chunksExact(k)` size is not proved `>= 1`.
+E_COLL_WINDOW_SIZE = "E_COLL_WINDOW_SIZE";
+
+/// Diagnostic code when a finite-only collection query receives an unbounded range/carrier.
+E_COLL_NOT_FINITE = "E_COLL_NOT_FINITE";
+
+/// Checked result for a Wave Q3 collection window/dedup/count query.
+type CollDedupTypeResult = #ok(TypeArena, TypeId) | #err(TypeArena, Utf8String);
+
+/// Returns `true` iff [dom] is statically proved `>= 1`.
+window_size_proved_pos(dom: IntDomain) -> bool = match iv_lo(dom.interval) {
+  #finite(v) -> v >= 1,
+  _ -> false,
+};
+
+/// Types `.windows(k)`, `.chunks(k)`, and `.chunksExact(k)` on an element type [elem_ty].
+///
+/// Mirrors `check_windows_chunks` in `crates/zed-check/src/coll_part_win_dedup.rs`.
+check_windows_chunks_ty(
+  arena: TypeArena,
+  elem_ty: TypeId,
+  size_dom: IntDomain,
+  exact_len: bool,
+) -> CollDedupTypeResult = if !window_size_proved_pos(size_dom) {
+  #err(arena, E_COLL_WINDOW_SIZE)
+} else {
+  inner = if exact_len { arena_array_len(arena, elem_ty, size_dom) } else {
+    arena_array(arena, elem_ty)
+  };
+  outer = arena_array(inner.arena, inner.id);
+  #ok(outer.arena, outer.id)
+};
+
+/// Types `.pairs` on an element type [elem_ty], returning `[(elem_ty, elem_ty)]`.
+///
+/// Mirrors `check_pairs` in `crates/zed-check/src/coll_part_win_dedup.rs`.
+check_pairs_ty(arena: TypeArena, elem_ty: TypeId) -> (TypeArena, TypeId) {
+  tup = arena_tuple(arena, [elem_ty, elem_ty]);
+  arr = arena_array(tup.arena, tup.id);
+  (arr.arena, arr.id)
+}
+
+/// Types `.distinct` / `.distinctBy` on an element type [elem_ty], returning `[elem_ty]`.
+///
+/// Mirrors `check_distinct` in `crates/zed-check/src/coll_part_win_dedup.rs`.
+check_distinct_ty(arena: TypeArena, elem_ty: TypeId, is_finite: bool) -> CollDedupTypeResult = if !is_finite {
+  #err(arena, E_COLL_NOT_FINITE)
+} else {
+  arr = arena_array(arena, elem_ty);
+  #ok(arr.arena, arr.id)
+};
+
+/// Types `.dedup` / `.dedupBy` on an element type [elem_ty], returning `[elem_ty]`.
+///
+/// Mirrors `check_dedup` in `crates/zed-check/src/coll_part_win_dedup.rs`.
+check_dedup_ty(arena: TypeArena, elem_ty: TypeId, is_finite: bool) -> CollDedupTypeResult = if !is_finite {
+  #err(arena, E_COLL_NOT_FINITE)
+} else {
+  arr = arena_array(arena, elem_ty);
+  #ok(arr.arena, arr.id)
+};
+
+/// Types `.frequencies` / `.countsBy`, returning `Map(key_ty, int[1..])`.
+///
+/// Mirrors `check_counts` in `crates/zed-check/src/coll_part_win_dedup.rs`.
+check_counts_ty(arena: TypeArena, key_ty: TypeId, is_finite: bool) -> CollDedupTypeResult = if !is_finite {
+  #err(arena, E_COLL_NOT_FINITE)
+} else {
+  pos = arena_int_interval(arena, iv_at_least(1));
+  mp = arena_map(pos.arena, key_ty, pos.id);
+  #ok(mp.arena, mp.id)
+};
+
+/// Extracts a closed list of bare atom tag IDs if [ty] is a bare atom or finite union of bare atoms.
+///
+/// Mirrors `extract_closed_atom_union` in `crates/zed-check/src/coll_part_win_dedup.rs`.
+extract_closed_atom_union(arena: TypeArena, ty: TypeId) -> [int] | #none = match arena_get(arena, ty) {
+  #atom(sym) -> [sym],
+  #union(members) -> if members.len == 0 { #none } else {
+    st = loop i {
+      initial .tags: [int] = [];
+      initial .ok = true;
+      while i < members.len && ok;
+      m = members[i] else #outOfBounds -> TypeId(raw: 0);
+      match arena_get(arena, m) {
+        #atom(s) -> {
+          tags' = tags.push(s);
+        },
+        _ -> {
+          ok' = false;
+        },
+      };
+    };
+    if st.ok then st.tags else #none
+  },
+  _ -> #none,
+};
+
+/// Computes complement-narrowed `([yes_ty], [no_ty])` tuple type for `.partition(v -> v is T)`
+/// and negated forms (`v is not T`).
+///
+/// Mirrors `try_narrow_partition_complement` in `crates/zed-check/src/coll_part_win_dedup.rs`.
+try_narrow_partition_complement(
+  arena: TypeArena,
+  elem_ty: TypeId,
+  test_ty: TypeId,
+  negated: bool,
+) -> (TypeArena, TypeId) {
+  r_inter = ty_inter(arena, [elem_ty, test_ty]);
+  r_diff = ty_diff(r_inter.arena, elem_ty, test_ty);
+  yes_elem = if negated then r_diff.id else r_inter.id;
+  no_elem = if negated then r_inter.id else r_diff.id;
+  yes_arr = arena_array(r_diff.arena, yes_elem);
+  no_arr = arena_array(yes_arr.arena, no_elem);
+  pair = arena_tuple(no_arr.arena, [yes_arr.id, no_arr.id]);
+  (pair.arena, pair.id)
+}

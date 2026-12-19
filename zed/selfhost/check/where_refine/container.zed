@@ -1,0 +1,267 @@
+//! Nested container element/tuple/field refinement propagation & checking,
+//! static set/map cardinality evaluation, and refined-function value escape prevention.
+//!
+//! Mirrors: crates/zed-check/src/where_refine/container.rs
+
+import check.contracts.require.{eval_const_int};
+import check.where_refine.{ExtraRefinement, extra_refinement_empty, extra_refinement_merge};
+import domains.product.{IntDomain, idom_is_subset_of};
+import intern.interner.{StringInterner, SymId, interner_resolve};
+import syntax.ast.{AstArena, arena_expr};
+import syntax.ast.ids.{ExprId};
+
+/// Nested container refinement extending scalar [ExtraRefinement] with element, tuple, and field entries.
+///
+/// Mirrors the container fields of `ExtraRefinement` in `crates/zed-check/src/where_refine.rs`
+/// and `crates/zed-check/src/where_refine/container.rs`.
+struct ContainerRefinement {
+  scalar: ExtraRefinement,
+  elem_refine: ExtraRefinement | #none,
+  tuple_refines: Map(int, ExtraRefinement),
+  field_refines: Map(Utf8String, ExtraRefinement),
+}
+
+/// Constructs an empty [ContainerRefinement].
+container_refinement_empty() -> ContainerRefinement = ContainerRefinement(
+  scalar: extra_refinement_empty(),
+  elem_refine: #none,
+  tuple_refines: Map(),
+  field_refines: Map(),
+);
+
+/// Checks optional domain entailment (`expected` satisfied by `actual`).
+local opt_dom_implies(actual: IntDomain | #none, expected: IntDomain | #none) -> bool = match expected {
+  #none -> true,
+  exp_d -> match actual { #none -> false, act_d -> idom_is_subset_of(act_d, exp_d) },
+};
+
+/// Checks whether scalar refinement [actual] entails [expected] across all four measure domains.
+///
+/// Mirrors `extra_implies_scalar` in `crates/zed-check/src/where_refine/normalize_cmp.rs`.
+extra_implies_scalar(actual: ExtraRefinement, expected: ExtraRefinement) -> bool {
+  opt_dom_implies(actual.len_domain, expected.len_domain)
+    && opt_dom_implies(actual.card_domain, expected.card_domain)
+    && opt_dom_implies(actual.num_domain, expected.num_domain)
+    && opt_dom_implies(actual.den_domain, expected.den_domain)
+    && expected.where_clauses.len <= actual.where_clauses.len
+}
+
+/// Checks whether [actual] entails [expected], including nested element, tuple-item, and field refinements.
+///
+/// Mirrors `extra_implies` in `crates/zed-check/src/where_refine/container.rs`.
+extra_implies_container(actual: ContainerRefinement, expected: ContainerRefinement) -> bool {
+  if !extra_implies_scalar(actual.scalar, expected.scalar) { false } else {
+    elem_ok = match expected.elem_refine {
+      #none -> true,
+      exp_e -> match actual.elem_refine { #none -> false, act_e -> extra_implies_scalar(act_e, exp_e) },
+    };
+    if !elem_ok { false } else {
+      tkeys = expected.tuple_refines.keys;
+      tup_ok = loop i {
+        initial .ok = true;
+        while i < tkeys.len && ok;
+        idx = tkeys[i] else #outOfBounds -> -1;
+        ok' = match expected.tuple_refines.get(idx) {
+          #notFound -> true,
+          exp_t -> match actual.tuple_refines.get(idx) {
+            #notFound -> false,
+            act_t -> extra_implies_scalar(act_t, exp_t),
+          },
+        };
+      }.ok;
+      if !tup_ok { false } else {
+        fkeys = expected.field_refines.keys;
+        loop i {
+          initial .ok = true;
+          while i < fkeys.len && ok;
+          fk = fkeys[i] else #outOfBounds -> "";
+          ok' = match expected.field_refines.get(fk) {
+            #notFound -> true,
+            exp_f -> match actual.field_refines.get(fk) {
+              #notFound -> false,
+              act_f -> extra_implies_scalar(act_f, exp_f),
+            },
+          };
+        }.ok
+      }
+    }
+  }
+}
+
+/// Merges [other] into [dst] (scalar, element, tuple, and field refinements), returning `(ok, merged)`.
+///
+/// Mirrors `merge_extra_refinement` in `crates/zed-check/src/where_refine/container.rs`.
+merge_container_refinement(dst: ContainerRefinement, other: ContainerRefinement) -> (
+  bool,
+  ContainerRefinement,
+) {
+  sr = extra_refinement_merge(dst.scalar, other.scalar);
+  if !sr[0] { (false, dst) } else {
+    er = match other.elem_refine {
+      #none -> (true, dst.elem_refine),
+      oe -> match dst.elem_refine {
+        #none -> (true, oe),
+        de -> {
+          mr = extra_refinement_merge(de, oe);
+          (mr[0], mr[1])
+        },
+      },
+    };
+    if !er[0] { (false, dst) } else {
+      tkeys = other.tuple_refines.keys;
+      tr = loop i {
+        initial .ok = true;
+        initial .mp = dst.tuple_refines;
+        while i < tkeys.len && ok;
+        idx = tkeys[i] else #outOfBounds -> -1;
+        next = match other.tuple_refines.get(idx) {
+          #notFound -> (ok, mp),
+          ot -> match mp.get(idx) {
+            #notFound -> (ok, mp.set(idx, ot)),
+            dt -> {
+              mr = extra_refinement_merge(dt, ot);
+              (mr[0], mp.set(idx, mr[1]))
+            },
+          },
+        };
+        ok' = next[0];
+        mp' = next[1];
+      };
+      if !tr.ok { (false, dst) } else {
+        fkeys = other.field_refines.keys;
+        fr = loop i {
+          initial .ok = true;
+          initial .mp = dst.field_refines;
+          while i < fkeys.len && ok;
+          fk = fkeys[i] else #outOfBounds -> "";
+          next = match other.field_refines.get(fk) {
+            #notFound -> (ok, mp),
+            of -> match mp.get(fk) {
+              #notFound -> (ok, mp.set(fk, of)),
+              df -> {
+                mr = extra_refinement_merge(df, of);
+                (mr[0], mp.set(fk, mr[1]))
+              },
+            },
+          };
+          ok' = next[0];
+          mp' = next[1];
+        };
+        merged = ContainerRefinement(
+          scalar: sr[1],
+          elem_refine: er[1],
+          tuple_refines: tr.mp,
+          field_refines: fr.mp,
+        );
+        (fr.ok, merged)
+      }
+    }
+  }
+}
+
+/// Static key used for exact `O(n)` set/map literal cardinality deduplication.
+type StaticCardKey = #intKey(int) | #strKey(Utf8String) | #boolKey(bool) | #atomKey(int);
+
+/// Peels `#annotated` and single-tail `#block` wrappers from [expr].
+local unwrap_annot_or_block(ast: AstArena, expr: ExprId) -> ExprId = loop {
+  initial .cur = expr;
+  initial done = false;
+  while !done;
+  match arena_expr(ast, cur) {
+    #annotated(ae) -> {
+      cur' = ae.expr;
+    },
+    #block(bl) -> match bl.tail {
+      #none -> {
+        done' = true;
+      },
+      t -> {
+        cur' = t;
+      },
+    },
+    _ -> {
+      done' = true;
+    },
+  };
+}.cur;
+
+/// Extracts a [StaticCardKey] from a literal expression.
+local static_card_key(ast: AstArena, it: StringInterner, expr: ExprId) -> StaticCardKey | #none {
+  e = unwrap_annot_or_block(ast, expr);
+  match eval_const_int(ast, it, e) {
+    #none -> match arena_expr(ast, e) {
+      #string(sym) -> match interner_resolve(it, sym) { #none -> #none, s -> #strKey(s) },
+      #bool(b) -> #boolKey(b),
+      #atom(sym) -> #atomKey(sym.raw),
+      _ -> #none,
+    },
+    n -> #intKey(n),
+  }
+}
+
+/// Evaluates the exact static cardinality of a set or map literal expression in `O(n)` time.
+///
+/// Mirrors `eval_static_card` in `crates/zed-check/src/where_refine/container.rs`.
+eval_static_card(ast: AstArena, it: StringInterner, expr: ExprId) -> int | #none {
+  e = unwrap_annot_or_block(ast, expr);
+  match arena_expr(ast, e) {
+    #display(d) -> match d {
+      #empty -> 0,
+      #set(items) -> {
+        st = loop i {
+          initial .seen: Map(StaticCardKey, bool) = Map();
+          initial .ok = true;
+          while i < items.len && ok;
+          it_e = items[i] else #outOfBounds -> -1;
+          match static_card_key(ast, it, it_e) {
+            #none -> {
+              ok' = false;
+            },
+            k -> {
+              seen' = seen.set(k, true);
+            },
+          };
+        };
+        if st.ok then st.seen.len else #none
+      },
+      #map(entries) -> {
+        st = loop i {
+          initial .seen: Map(StaticCardKey, bool) = Map();
+          initial .ok = true;
+          while i < entries.len && ok;
+          pair = entries[i] else #outOfBounds -> (-1, -1);
+          match static_card_key(ast, it, pair[0]) {
+            #none -> {
+              ok' = false;
+            },
+            k -> {
+              seen' = seen.set(k, true);
+            },
+          };
+        };
+        if st.ok then st.seen.len else #none
+      },
+    },
+    _ -> #none,
+  }
+}
+
+/// Returns `true` iff [expr] refers to a function carrying parameter `where`/measure refinements
+/// that is escaping as an unrefined first-class function value.
+///
+/// Mirrors `check_refined_fn_value_escape` in `crates/zed-check/src/where_refine/container.rs`.
+check_refined_fn_value_escape(
+  ast: AstArena,
+  expr_defs: Map(ExprId, int),
+  param_refined_defs: Map(int, bool),
+  expr: ExprId,
+) -> bool {
+  e = unwrap_annot_or_block(ast, expr);
+  match arena_expr(ast, e) {
+    #name(_) -> match expr_defs.get(e) {
+      #notFound -> false,
+      def_id -> param_refined_defs.get(def_id) else #notFound -> false,
+    },
+    _ -> false,
+  }
+}

@@ -1,0 +1,224 @@
+//! Compile-time exact `key -> val_ty` constant-map tracking and lookup narrowing
+//! for singleton-key map literals (`{ #bic -> 0, "GET" -> 1 }`).
+//!
+//! Mirrors: crates/zed-check/src/coll_ops/const_map.rs
+
+import domains.interval.{iv_as_singleton};
+import domains.product.{IntDomain};
+import intern.interner.{StringInterner, SymId, interner_resolve};
+import syntax.ast.{AstArena, arena_expr};
+import syntax.ast.ids.{ExprId};
+import types.arena_node.{TypeArena, TypeId, arena_get};
+import types.arena_ops.{ty_union};
+
+/// Exact compile-time key used for per-key constant-map value tracking.
+///
+/// Mirrors `ConstMapKey` in `crates/zed-check/src/coll_ops/const_map.rs`.
+type ConstMapKey = #unit
+  | #boolVal(bool)
+  | #intVal(int)
+  | #atom(int)
+  | #strVal(Utf8String)
+  | #tuple([ConstMapKey]);
+
+/// Compile-time exact `key -> val_ty` table for a statically known map.
+///
+/// Mirrors `ConstMapInfo` in `crates/zed-check/src/coll_ops/const_map.rs`.
+struct ConstMapInfo { entries: Map(ConstMapKey, TypeId), exact_domain: bool }
+
+/// Per-expression and per-definition compile-time constant-map table.
+///
+/// Mirrors `ConstMapTable` in `crates/zed-check/src/coll_ops/const_map.rs`.
+struct ConstMapTable { exprs: Map(ExprId, ConstMapInfo), defs: Map(int, ConstMapInfo) }
+
+/// Result of attempting an exact constant-map lookup.
+///
+/// Mirrors `LookupOutcome` narrowing in `try_lookup_const_map`.
+type ConstMapLookupOutcome = #total(TypeId) | #alwaysMiss | #unknown;
+
+/// Constructs an empty [ConstMapTable].
+const_map_table_new() -> ConstMapTable = ConstMapTable(exprs: Map(), defs: Map());
+
+/// Peels `#annotated` wrappers from [expr].
+local peel_annot(ast: AstArena, expr: ExprId) -> ExprId = loop {
+  initial .cur = expr;
+  initial done = false;
+  while !done;
+  match arena_expr(ast, cur) {
+    #annotated(ae) -> {
+      cur' = ae.expr;
+    },
+    _ -> {
+      done' = true;
+    },
+  };
+}.cur;
+
+/// Records an empty exact constant map (`{}` or `Map()`) for [expr].
+///
+/// Mirrors `ConstMapTable::record_empty`.
+const_map_record_empty(tbl: ConstMapTable, expr: ExprId) -> ConstMapTable = tbl with {
+  exprs = tbl.exprs.set(expr, ConstMapInfo(entries: Map(), exact_domain: true)),
+};
+
+/// Records an explicit [ConstMapInfo] entry for [expr].
+const_map_record(tbl: ConstMapTable, expr: ExprId, info: ConstMapInfo) -> ConstMapTable = tbl with {
+  exprs = tbl.exprs.set(expr, info),
+};
+
+/// Looks up constant-map info for [expr], peeling `#annotated` and following `#name` bindings.
+///
+/// Mirrors `ConstMapTable::lookup_expr`.
+const_map_lookup_expr(
+  tbl: ConstMapTable,
+  ast: AstArena,
+  expr_defs: Map(ExprId, int),
+  expr: ExprId,
+) -> ConstMapInfo | #none {
+  e = peel_annot(ast, expr);
+  match tbl.exprs.get(e) {
+    #notFound -> match arena_expr(ast, e) {
+      #name(_) -> match expr_defs.get(e) {
+        #notFound -> #none,
+        def_id -> tbl.defs.get(def_id) else #notFound -> #none,
+      },
+      _ -> #none,
+    },
+    info -> info,
+  }
+}
+
+/// Propagates constant-map info from [val_expr] to binding [def_id].
+///
+/// Mirrors `ConstMapTable::bind_def_from_expr`.
+const_map_bind_def(
+  tbl: ConstMapTable,
+  ast: AstArena,
+  expr_defs: Map(ExprId, int),
+  def_id: int,
+  val_expr: ExprId,
+) -> ConstMapTable = match const_map_lookup_expr(tbl, ast, expr_defs, val_expr) {
+  #none -> tbl,
+  info -> tbl with { defs = tbl.defs.set(def_id, info) },
+};
+
+/// Extracts an exact integer key from a singleton [IntDomain].
+local extract_int_key(dom: IntDomain) -> ConstMapKey | #none = match iv_as_singleton(dom.interval) {
+  #none -> #none,
+  n -> #intVal(n),
+};
+
+/// Extracts an exact [ConstMapKey] from an optional key expression and its type.
+///
+/// Mirrors `extract_const_map_key` in `crates/zed-check/src/coll_ops/const_map.rs`.
+extract_const_map_key(
+  arena: TypeArena,
+  ast: AstArena,
+  it: StringInterner,
+  expr_opt: ExprId | #none,
+  ty: TypeId,
+) -> ConstMapKey | #none {
+  unwrapped: ExprId | #none = match expr_opt { #none -> #none, eid -> peel_annot(ast, eid) };
+  match arena_get(arena, ty) {
+    #unit -> #unit,
+    #boolLit(b) -> #boolVal(b),
+    #atom(sym) -> #atom(sym),
+    #int(dom) -> extract_int_key(dom),
+    #utf8String -> match unwrapped {
+      #none -> #none,
+      eid -> match arena_expr(ast, eid) {
+        #string(sym) -> match interner_resolve(it, sym) { #none -> #none, s -> #strVal(s) },
+        _ -> #none,
+      },
+    },
+    #tuple(elem_tys) -> {
+      res = loop i {
+        initial .out: [ConstMapKey] = [];
+        initial .ok = true;
+        while i < elem_tys.len && ok;
+        et = elem_tys[i] else #outOfBounds -> TypeId(raw: 0);
+        match extract_const_map_key(arena, ast, it, #none, et) {
+          #none -> {
+            ok' = false;
+          },
+          ck -> {
+            out' = out.push(ck);
+          },
+        };
+      };
+      if res.ok then #tuple(res.out) else #none
+    },
+    _ -> #none,
+  }
+}
+
+/// Attempts an exact per-key (or finite exact-union) lookup in a statically tracked constant map.
+///
+/// Mirrors `try_lookup_const_map` in `crates/zed-check/src/coll_ops/const_map.rs`.
+try_lookup_const_map(
+  tbl: ConstMapTable,
+  arena: TypeArena,
+  ast: AstArena,
+  it: StringInterner,
+  expr_defs: Map(ExprId, int),
+  narrowed_defs: Map(int, bool),
+  recv_expr: ExprId,
+  key_expr_opt: ExprId | #none,
+  key_ty: TypeId,
+) -> (TypeArena, ConstMapLookupOutcome) {
+  is_narrowed = match expr_defs.get(peel_annot(ast, recv_expr)) {
+    #notFound -> false,
+    d -> narrowed_defs.get(d) else #notFound -> false,
+  };
+  if is_narrowed { (arena, #unknown) } else {
+    match const_map_lookup_expr(tbl, ast, expr_defs, recv_expr) {
+      #none -> (arena, #unknown),
+      info -> match extract_const_map_key(arena, ast, it, key_expr_opt, key_ty) {
+        #none -> try_lookup_union_const_map(info, arena, ast, it, key_ty),
+        ck -> match info.entries.get(ck) {
+          #notFound -> (arena, if info.exact_domain then #alwaysMiss else #unknown),
+          val_ty -> (arena, #total(val_ty)),
+        },
+      },
+    }
+  }
+}
+
+/// Handles finite exact-union keys (`#bic | #orn`) against a tracked [ConstMapInfo].
+local try_lookup_union_const_map(
+  info: ConstMapInfo,
+  arena: TypeArena,
+  ast: AstArena,
+  it: StringInterner,
+  key_ty: TypeId,
+) -> (TypeArena, ConstMapLookupOutcome) = match arena_get(arena, key_ty) {
+  #union(members) -> if members.len == 0 { (arena, #unknown) } else {
+    st = loop i {
+      initial .matched: [TypeId] = [];
+      initial .any_miss = false;
+      initial .ok = true;
+      while i < members.len && ok;
+      m = members[i] else #outOfBounds -> TypeId(raw: 0);
+      match extract_const_map_key(arena, ast, it, #none, m) {
+        #none -> {
+          ok' = false;
+        },
+        ck -> match info.entries.get(ck) {
+          #notFound -> {
+            any_miss' = true;
+          },
+          vty -> {
+            matched' = matched.push(vty);
+          },
+        },
+      };
+    };
+    if !st.ok { (arena, #unknown) } else if !st.any_miss {
+      u = ty_union(arena, st.matched);
+      (u.arena, #total(u.id))
+    } else if st.matched.len == 0 && info.exact_domain { (arena, #alwaysMiss) } else {
+      (arena, #unknown)
+    }
+  },
+  _ -> (arena, #unknown),
+};

@@ -2,22 +2,32 @@
 //!
 //! Mirrors: crates/zed-check/src/contracts/members.rs
 
-import syntax.ast.expr_ops.{Param};
 import check.contracts.require.{integer_domain, require_bound};
 import check.erased.purity.scan.{push_non_block_children};
 import domains.interval.{Interval};
 import intern.interner.{StringInterner, SymId};
 import span.types.{Span};
 import syntax.ast.{AstArena, arena_decl, arena_expr};
-import syntax.ast.ids.{DeclId, ExprId, TypeId};
+import syntax.ast.expr_ops.{Param};
+import syntax.ast.ids.{DeclId, ExprId};
+import syntax.ast.spec_meta_arena.{arena_struct_laws};
+import types.arena_ctors.{arena_int_interval};
+import types.arena_node.{TypeArena, TypeId};
+
+/// Alias for `syntax.ast.ids.TypeId` to avoid colliding with `types.arena_node.TypeId`.
+type AstTypeId = int;
+
+/// Alias for `types.arena_node.TypeId`.
+type TyId = TypeId;
+import types.arena_ops.{ty_inter};
 
 /// Collects `(name, ty, span)` for every typed field of struct or interface [owner].
-local owner_typed_fields(ast: AstArena, owner: DeclId) -> [(SymId, TypeId, Span)] = match arena_decl(
+local owner_typed_fields(ast: AstArena, owner: DeclId) -> [(SymId, AstTypeId, Span)] = match arena_decl(
   ast,
   owner,
 ) {
   #struct(sd) -> loop i {
-    initial .out: [(SymId, TypeId, Span)] = [];
+    initial .out: [(SymId, AstTypeId, Span)] = [];
     while i < sd.fields.len;
     out' = match sd.fields[i] {
       #outOfBounds -> out,
@@ -26,7 +36,7 @@ local owner_typed_fields(ast: AstArena, owner: DeclId) -> [(SymId, TypeId, Span)
     };
   }.out,
   #interface(id) -> loop i {
-    initial .out: [(SymId, TypeId, Span)] = [];
+    initial .out: [(SymId, AstTypeId, Span)] = [];
     while i < id.members.len;
     out' = match id.members[i] {
       #outOfBounds -> out,
@@ -83,7 +93,7 @@ law_params(ast: AstArena, owner: DeclId, params: [Param], body: ExprId) -> [Para
 
 /// Checks if a member law body is a single integer field bound enforceable by structural subtyping.
 field_bound(ast: AstArena, it: StringInterner, owner: DeclId, params: [Param], body: ExprId) -> (
-  TypeId,
+  AstTypeId,
   Interval,
 )
   | #none = match require_bound(ast, it, body) {
@@ -97,8 +107,8 @@ field_bound(ast: AstArena, it: StringInterner, owner: DeclId, params: [Param], b
     }.f;
     if shadowed { #none } else {
       fields = owner_typed_fields(ast, owner);
-      fty: TypeId | #none = loop i {
-        initial .found: TypeId | #none = #none;
+      fty: AstTypeId | #none = loop i {
+        initial .found: AstTypeId | #none = #none;
         while i < fields.len && found is #none;
         match fields[i] {
           #outOfBounds -> {
@@ -114,5 +124,93 @@ field_bound(ast: AstArena, it: StringInterner, owner: DeclId, params: [Param], b
         tid -> match integer_domain(ast, it, tid) { #none -> #none, _ -> (tid, bnd[1]) },
       }
     }
+  },
+};
+
+/// Applies a single law's field bound into `(arena, member_bounds)`.
+local apply_law_bound(
+  ast: AstArena,
+  it: StringInterner,
+  arena: TypeArena,
+  bounds: Map(AstTypeId, TyId),
+  owner: DeclId,
+  params: [Param],
+  body: ExprId,
+) -> (TypeArena, Map(AstTypeId, TyId)) = match field_bound(ast, it, owner, params, body) {
+  #none -> (arena, bounds),
+  fb -> {
+    r_iv = arena_int_interval(arena, fb[1]);
+    prior = bounds.get(fb[0]) else #notFound -> r_iv.arena.any;
+    r_in = ty_inter(r_iv.arena, [prior, r_iv.id]);
+    (r_in.arena, bounds.set(fb[0], r_in.id))
+  },
+};
+
+/// Registers all structural integer field bounds declared by struct/interface laws on [owner].
+///
+/// Mirrors `contracts::members::register` in `crates/zed-check/src/contracts/members.rs`.
+register_member_bounds(
+  ast: AstArena,
+  it: StringInterner,
+  arena: TypeArena,
+  bounds: Map(AstTypeId, TyId),
+  owner: DeclId,
+) -> (TypeArena, Map(AstTypeId, TyId)) {
+  laws = arena_struct_laws(ast, owner);
+  st1 = loop i {
+    initial .a = arena;
+    initial .b = bounds;
+    while i < laws.len;
+    match laws[i] {
+      #outOfBounds -> {
+        break;
+      },
+      lw -> {
+        res = apply_law_bound(ast, it, a, b, owner, lw.params, lw.body);
+        a' = res[0];
+        b' = res[1];
+      },
+    };
+  };
+  match arena_decl(ast, owner) {
+    #interface(id) -> {
+      st2 = loop i {
+        initial .a = st1.a;
+        initial .b = st1.b;
+        while i < id.members.len;
+        next = match id.members[i] {
+          #law(lw) -> apply_law_bound(ast, it, a, b, owner, lw.params, lw.body),
+          _ -> (a, b),
+        };
+        a' = next[0];
+        b' = next[1];
+      };
+      (st2.a, st2.b)
+    },
+    _ -> (st1.a, st1.b),
+  }
+}
+
+/// Returns `true` iff [ty] carries registered member bounds or surface bracket/where refinements.
+///
+/// Mirrors `TypeEnv::has_type_refinements` in `crates/zed-check/src/contracts/members.rs`.
+has_type_refinements(
+  bounds: Map(AstTypeId, TyId),
+  has_bracket: bool,
+  has_where: bool,
+  ty: AstTypeId,
+) -> bool = bounds.contains(ty) || has_bracket || has_where;
+
+/// Restricts [base] by any structural member law bound registered on [ty].
+///
+/// Mirrors `TypeEnv::restrict_member` in `crates/zed-check/src/contracts/members.rs`.
+restrict_member(arena: TypeArena, bounds: Map(AstTypeId, TyId), ty: AstTypeId, base: TyId) -> (
+  TypeArena,
+  TyId,
+) = match bounds.get(ty) {
+  #notFound -> (arena, base),
+  bnd -> {
+    res = ty_inter(arena, [base, bnd]);
+    (res.arena, res.id)
   },
 };

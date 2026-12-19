@@ -1,0 +1,381 @@
+//! Mirrors: crates/zed-rt/src/port_mock/net_proc_double.rs
+
+import rt.port_cap.{PortError, normalize_port_path};
+import rt.port_io_reason.{PortAck};
+import rt.port_mock_cap.fault.{
+  FaultScript,
+  fault_script_next_fault,
+  mock_fault_to_net_error,
+  mock_fault_to_port_ack,
+  mock_fault_to_proc_error,
+  mock_fault_to_store_error,
+};
+import rt.port_mock_cap.narrow.{
+  ExtPortCaps,
+  ext_caps_check_net_connect_addr,
+  ext_caps_check_net_listen_addr,
+  ext_caps_check_proc_spawn,
+  ext_caps_check_read_path,
+};
+import rt.port_mock_cap.types.{NetError, ProcError, RunOutput, SpawnSpec, StoreError, StoreRow};
+
+/// Grouped constants for network, process, and store test doubles.
+local NP_K = { #zero -> 0, #one -> 1 };
+
+/// Maps a [PortError] into a [NetError].
+local map_net_cap_err(err: PortError) -> NetError = match err {
+  #permissionDenied(cap, target) -> #permissionDenied(cap, target),
+  #io(_, detail) -> #permissionDenied("net", detail),
+  _ -> #permissionDenied("net", "denied"),
+};
+
+/// Maps a [PortError] into a [ProcError].
+local map_proc_cap_err(err: PortError) -> ProcError = match err {
+  #permissionDenied(cap, target) -> #permissionDenied(cap, target),
+  _ -> #io("proc.cap", "", #badName, "invalid process capability path"),
+};
+
+/// Head-indexed FIFO queue of byte frames (`O(1)` amortized pop).
+struct BytesQueue { items: [[int]], head: int }
+
+/// Head-indexed FIFO queue of `(peer, bytes)` UDP datagrams.
+struct UdpQueue { items: [(Utf8String, [int])], head: int }
+
+/// Deterministic in-memory TCP/UDP network port test double.
+struct MockNet {
+  listeners: Set(Utf8String),
+  connected: Set(Utf8String),
+  inbound_tcp: Map(Utf8String, BytesQueue),
+  inbound_udp: Map(Utf8String, UdpQueue),
+  sent_tcp: [(Utf8String, [int])],
+  sent_udp: [(Utf8String, [int])],
+}
+
+/// Creates an empty in-memory [MockNet].
+mock_net_new() -> MockNet = MockNet(
+  listeners: Set(),
+  connected: Set(),
+  inbound_tcp: Map(),
+  inbound_udp: Map(),
+  sent_tcp: [],
+  sent_udp: [],
+);
+
+/// Enqueues an inbound TCP payload to be served to [mock_net_tcp_recv].
+mock_net_enqueue_tcp_recv(net: MockNet, addr: Utf8String, bytes: [int]) -> MockNet {
+  empty_bs: [[int]] = [];
+  q = net.inbound_tcp.get(addr) else #notFound -> BytesQueue(items: empty_bs, head: NP_K[#zero]);
+  net with { inbound_tcp = net.inbound_tcp.set(addr, q with { items = q.items.push(bytes) }) }
+}
+
+/// Enqueues an inbound UDP datagram `(peer, bytes)` for [mock_net_udp_recv].
+mock_net_enqueue_udp_recv(net: MockNet, local_addr: Utf8String, peer: Utf8String, bytes: [int]) -> MockNet {
+  empty_udp: [(Utf8String, [int])] = [];
+  q = net.inbound_udp.get(local_addr) else #notFound -> UdpQueue(items: empty_udp, head: NP_K[#zero]);
+  net with { inbound_udp = net.inbound_udp.set(local_addr, q with { items = q.items.push((peer, bytes)) }) }
+}
+
+/// Records a capability-checked local TCP listener bind on [addr].
+mock_net_tcp_listen(net: MockNet, caps: ExtPortCaps, addr: Utf8String, faults: FaultScript) -> (
+  MockNet,
+  FaultScript,
+  PortAck,
+)
+  | NetError = match ext_caps_check_net_listen_addr(caps, addr) {
+  (e is PortError) -> map_net_cap_err(e),
+  #ok -> {
+    (f2, fault) = fault_script_next_fault(faults, #netListen);
+    match fault {
+      #none -> (net with { listeners = net.listeners.insert(addr) }, f2, #ok),
+      mf -> mock_fault_to_net_error(mf, "net.listen", addr),
+    }
+  },
+};
+
+/// Records a capability-checked outbound TCP connection to [addr].
+mock_net_tcp_connect(net: MockNet, caps: ExtPortCaps, addr: Utf8String, faults: FaultScript) -> (
+  MockNet,
+  FaultScript,
+  PortAck,
+)
+  | NetError = match ext_caps_check_net_connect_addr(caps, addr) {
+  (e is PortError) -> map_net_cap_err(e),
+  #ok -> {
+    (f2, fault) = fault_script_next_fault(faults, #netConnect);
+    match fault {
+      #none -> (net with { connected = net.connected.insert(addr) }, f2, #ok),
+      mf -> mock_fault_to_net_error(mf, "net.connect", addr),
+    }
+  },
+};
+
+/// Sends outbound TCP payload bytes to [addr], returning a [PortAck].
+mock_net_tcp_send(net: MockNet, caps: ExtPortCaps, addr: Utf8String, bytes: [int], faults: FaultScript) -> (
+  MockNet,
+  FaultScript,
+  PortAck,
+)
+  | NetError = match ext_caps_check_net_connect_addr(caps, addr) {
+  (e is PortError) -> map_net_cap_err(e),
+  #ok -> {
+    (f2, fault) = fault_script_next_fault(faults, #netSend);
+    match fault {
+      #none -> (net with { sent_tcp = net.sent_tcp.push((addr, bytes)) }, f2, #ok),
+      mf -> (net, f2, mock_fault_to_port_ack(mf)),
+    }
+  },
+};
+
+/// Receives the next scripted inbound TCP frame from [addr], enforcing [max_bytes].
+mock_net_tcp_recv(net: MockNet, caps: ExtPortCaps, addr: Utf8String, max_bytes: int, faults: FaultScript) -> (
+  MockNet,
+  FaultScript,
+  [int],
+)
+  | NetError = match ext_caps_check_net_connect_addr(caps, addr) {
+  (e is PortError) -> map_net_cap_err(e),
+  #ok -> {
+    (f2, fault) = fault_script_next_fault(faults, #netRecv);
+    match fault {
+      #none -> match net.inbound_tcp.get(addr) {
+        #notFound -> (net, f2, []),
+        q -> if q.head >= q.items.len { (net, f2, []) } else {
+          frame = q.items[q.head] else #outOfBounds -> [];
+          nxt_h = q.head + NP_K[#one];
+          net2 = if nxt_h >= q.items.len { net with { inbound_tcp = net.inbound_tcp.remove(addr) } } else {
+            net with { inbound_tcp = net.inbound_tcp.set(addr, q with { head = nxt_h }) }
+          };
+          if frame.len > max_bytes { #budgetExceeded(frame.len, max_bytes) } else { (net2, f2, frame) }
+        },
+      },
+      mf -> mock_fault_to_net_error(mf, "net.recv", addr),
+    }
+  },
+};
+
+/// Sends an outbound UDP datagram to [addr], returning a [PortAck].
+mock_net_udp_send(net: MockNet, caps: ExtPortCaps, addr: Utf8String, bytes: [int], faults: FaultScript) -> (
+  MockNet,
+  FaultScript,
+  PortAck,
+)
+  | NetError = match ext_caps_check_net_connect_addr(caps, addr) {
+  (e is PortError) -> map_net_cap_err(e),
+  #ok -> {
+    (f2, fault) = fault_script_next_fault(faults, #netSend);
+    match fault {
+      #none -> (net with { sent_udp = net.sent_udp.push((addr, bytes)) }, f2, #ok),
+      mf -> (net, f2, mock_fault_to_port_ack(mf)),
+    }
+  },
+};
+
+/// Receives the next scripted inbound UDP datagram on [local_addr], enforcing [max_bytes].
+mock_net_udp_recv(
+  net: MockNet,
+  caps: ExtPortCaps,
+  local_addr: Utf8String,
+  max_bytes: int,
+  faults: FaultScript,
+) -> (MockNet, FaultScript, (Utf8String, [int])) | NetError = match ext_caps_check_net_listen_addr(
+  caps,
+  local_addr,
+) {
+  (e is PortError) -> map_net_cap_err(e),
+  #ok -> {
+    (f2, fault) = fault_script_next_fault(faults, #netRecv);
+    match fault {
+      #none -> match net.inbound_udp.get(local_addr) {
+        #notFound -> #io("net.udp_recv", local_addr, #busy, "no scripted UDP datagram queued"),
+        q -> if q.head >= q.items.len {
+          #io("net.udp_recv", local_addr, #busy, "no scripted UDP datagram queued")
+        } else {
+          (peer, frame) = q.items[q.head] else #outOfBounds -> ("", []);
+          nxt_h = q.head + NP_K[#one];
+          net2 = if nxt_h >= q.items.len {
+            net with { inbound_udp = net.inbound_udp.remove(local_addr) }
+          } else { net with { inbound_udp = net.inbound_udp.set(local_addr, q with { head = nxt_h }) } };
+          if frame.len > max_bytes { #budgetExceeded(frame.len, max_bytes) } else {
+            (net2, f2, (peer, frame))
+          }
+        },
+      },
+      mf -> mock_fault_to_net_error(mf, "net.udp_recv", local_addr),
+    }
+  },
+};
+
+/// Returns `true` iff [addr] is bound as a mock TCP listener.
+mock_net_is_listening(net: MockNet, addr: Utf8String) -> bool = net.listeners.contains(addr);
+
+/// Returns `true` iff [addr] was connected via [mock_net_tcp_connect].
+mock_net_is_connected(net: MockNet, addr: Utf8String) -> bool = net.connected.contains(addr);
+
+/// Head-indexed FIFO queue of scripted [RunOutput] responses.
+struct ProcOutQueue { items: [RunOutput], head: int }
+
+/// Deterministic in-memory direct child process (`proc`) test double.
+struct MockProc { scripted: Map(Utf8String, ProcOutQueue), history: [(Utf8String, [Utf8String])] }
+
+/// Canonical map key for `(executable, args)` in [MockProc].
+local proc_script_key(exe: Utf8String, args: [Utf8String]) -> Utf8String = exe
+  ++ "\u{0000}"
+  ++ args.concat("\u{0000}");
+
+/// Creates an empty in-memory [MockProc].
+mock_proc_new() -> MockProc = MockProc(scripted: Map(), history: []);
+
+/// Scripts one deterministic [RunOutput] response for `(executable, args)`.
+mock_proc_script_run(
+  mp: MockProc,
+  executable: Utf8String,
+  args: [Utf8String],
+  output: RunOutput,
+) -> MockProc {
+  exe = match normalize_port_path(executable) { (_e is PortError) -> executable, norm -> norm };
+  k = proc_script_key(exe, args);
+  empty_outs: [RunOutput] = [];
+  q = mp.scripted.get(k) else #notFound -> ProcOutQueue(items: empty_outs, head: NP_K[#zero]);
+  mp with { scripted = mp.scripted.set(k, q with { items = q.items.push(output) }) }
+}
+
+/// Runs a capability-checked direct child process against scripted responses.
+mock_proc_run(mp: MockProc, caps: ExtPortCaps, spec: SpawnSpec, faults: FaultScript) -> (
+  MockProc,
+  FaultScript,
+  RunOutput,
+)
+  | ProcError {
+  env_keys = spec.env.keys();
+  match ext_caps_check_proc_spawn(caps, spec.executable, env_keys) {
+    (e is PortError) -> map_proc_cap_err(e),
+    norm_exe -> {
+      cwd_ok: #ok | ProcError = match spec.cwd {
+        #none -> #ok,
+        cwd -> match ext_caps_check_read_path(caps, cwd) {
+          (e is PortError) -> map_proc_cap_err(e),
+          _ -> #ok,
+        },
+      };
+      match cwd_ok {
+        (e is ProcError) -> e,
+        #ok -> {
+          (f2, fault) = fault_script_next_fault(faults, #procRun);
+          match fault {
+            #none -> {
+              k = proc_script_key(norm_exe, spec.args);
+              match mp.scripted.get(k) {
+                #notFound -> #io(
+                  "proc.run",
+                  norm_exe,
+                  #notFound,
+                  "no scripted child process output registered",
+                ),
+                q -> if q.head >= q.items.len {
+                  #io("proc.run", norm_exe, #notFound, "no scripted child process output registered")
+                } else {
+                  out = q.items[q.head] else #outOfBounds -> RunOutput(stdout: [], stderr: [], status: #ok);
+                  total = out.stdout.len + out.stderr.len;
+                  over = match spec.max_output_bytes { #none -> false, limit -> total > limit };
+                  if over {
+                    limit_val = match spec.max_output_bytes { #none -> 0, l -> l };
+                    #budgetExceeded(total, limit_val)
+                  } else {
+                    nxt_h = q.head + NP_K[#one];
+                    s2 = if nxt_h >= q.items.len { mp.scripted.remove(k) } else {
+                      mp.scripted.set(k, q with { head = nxt_h })
+                    };
+                    (MockProc(scripted: s2, history: mp.history.push((norm_exe, spec.args))), f2, out)
+                  }
+                },
+              }
+            },
+            mf -> mock_fault_to_proc_error(mf, "proc.run", norm_exe),
+          }
+        },
+      }
+    },
+  }
+}
+
+/// Staged write operation inside an open [MockStoreTxn].
+type StoreWriteOp = #put(StoreRow) | #delete;
+
+/// Linear optimistic transaction handle for [MockStore].
+struct MockStoreTxn { txn_id: int, base_generation: int, staged: Map(Utf8String, StoreWriteOp) }
+
+/// Deterministic fault-injecting transactional key-value store double.
+struct MockStore { rows: Map(Utf8String, StoreRow), generation: int, next_txn_id: int, open_txns: Set(int) }
+
+/// Creates an empty in-memory [MockStore] at generation `0`.
+mock_store_new() -> MockStore = MockStore(
+  rows: Map(),
+  generation: NP_K[#zero],
+  next_txn_id: NP_K[#one],
+  open_txns: Set(),
+);
+
+/// Reads [key] from [st], honoring any scripted `#storeGet` fault.
+mock_store_get(st: MockStore, key: Utf8String, faults: FaultScript) -> (FaultScript, StoreRow) | StoreError {
+  (f2, fault) = fault_script_next_fault(faults, #storeGet);
+  match fault {
+    #none -> match st.rows.get(key) { #notFound -> #notFound(key), row -> (f2, row) },
+    mf -> mock_fault_to_store_error(mf, key),
+  }
+}
+
+/// Begins a linear [MockStoreTxn] registered in `st.open_txns`.
+mock_store_begin_txn(st: MockStore) -> (MockStore, MockStoreTxn) {
+  tid = st.next_txn_id;
+  txn = MockStoreTxn(txn_id: tid, base_generation: st.generation, staged: Map());
+  (st with { next_txn_id = tid + NP_K[#one], open_txns = st.open_txns.insert(tid) }, txn)
+}
+
+/// Stages a row write inside [txn].
+mock_store_txn_put(txn: MockStoreTxn, key: Utf8String, row: StoreRow) -> MockStoreTxn = txn with {
+  staged = txn.staged.set(key, #put(row)),
+};
+
+/// Stages a row deletion inside [txn].
+mock_store_txn_delete(txn: MockStoreTxn, key: Utf8String) -> MockStoreTxn = txn with {
+  staged = txn.staged.set(key, #delete),
+};
+
+/// Explicitly rolls back [txn] and unregisters it from `st.open_txns`.
+mock_store_rollback_txn(st: MockStore, txn: MockStoreTxn) -> MockStore = st with {
+  open_txns = st.open_txns.remove(txn.txn_id),
+};
+
+/// Commits [txn] atomically with optimistic concurrency control and `#storeCommit` fault injection.
+mock_store_commit_txn(st: MockStore, txn: MockStoreTxn, faults: FaultScript) -> (MockStore, FaultScript, int)
+  | StoreError {
+  (f2, fault) = fault_script_next_fault(faults, #storeCommit);
+  match fault {
+    #none -> if !st.open_txns.contains(txn.txn_id) {
+      #contractMismatch("transaction already closed or aborted")
+    } else if txn.base_generation != st.generation {
+      #collision("generation", "optimistic store generation collision")
+    } else {
+      ks = txn.staged.keys();
+      new_rows = loop i {
+        initial .m = st.rows;
+        while i < ks.len;
+        k = ks[i] else #outOfBounds -> "";
+        m' = match txn.staged.get(k) { #put(row) -> m.set(k, row), #delete -> m.remove(k), #notFound -> m };
+      }.m;
+      new_gen = st.generation + NP_K[#one];
+      (
+        st with { rows = new_rows, generation = new_gen, open_txns = st.open_txns.remove(txn.txn_id) },
+        f2,
+        new_gen,
+      )
+    },
+    mf -> mock_fault_to_store_error(mf, "scripted"),
+  }
+}
+
+/// Executes Step-2 zero-allocation `onAbort(rollback)` across all open transactions, returning count.
+mock_store_abort_all(st: MockStore) -> (MockStore, int) {
+  n = st.open_txns.len;
+  (st with { open_txns = Set() }, n)
+}

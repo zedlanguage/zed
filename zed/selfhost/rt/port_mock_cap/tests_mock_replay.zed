@@ -1,0 +1,126 @@
+//! Mirrors: crates/zed-rt/src/port_mock/cov_tests.rs, crates/zed-rt/src/port_mock/replay_v3.rs
+
+import rt.port_cap.{PortError};
+import rt.port_mock_cap.fault.{fault_script_new};
+import rt.port_mock_cap.fs_double.{
+  mock_fs_contains,
+  mock_fs_delete_file,
+  mock_fs_new,
+  mock_fs_read_file,
+  mock_fs_seed_file,
+  mock_fs_seed_symlink,
+};
+import rt.port_mock_cap.grants.{net_grant_loopback_v4, port_range_any, proc_grant_new};
+import rt.port_mock_cap.host_impl.{host_clock_now, host_stdin_read_line_bounded};
+import rt.port_mock_cap.mock_host.{
+  mock_host_draw_random,
+  mock_host_new,
+  mock_host_queue_signal,
+  mock_host_with_stdin,
+};
+import rt.port_mock_cap.narrow.{
+  ext_caps_allow_net_connect,
+  ext_caps_allow_net_listen,
+  ext_caps_allow_proc_spawn,
+  ext_caps_allow_read,
+  ext_caps_allow_write,
+  ext_caps_stdio,
+  ext_caps_with_clock,
+  ext_caps_with_log,
+  ext_caps_with_signal,
+};
+import rt.port_mock_cap.net_proc_double.{
+  mock_net_enqueue_tcp_recv,
+  mock_net_new,
+  mock_net_tcp_connect,
+  mock_net_tcp_recv,
+  mock_proc_new,
+  mock_proc_run,
+  mock_proc_script_run,
+  mock_store_abort_all,
+  mock_store_begin_txn,
+  mock_store_commit_txn,
+  mock_store_get,
+  mock_store_new,
+  mock_store_txn_put,
+};
+import rt.port_mock_cap.replay_v3.{replay_expect_wave_boundary, replay_v3_host_new};
+import rt.port_mock_cap.types.{
+  FsError,
+  NetError,
+  ProcError,
+  RunOutput,
+  StoreError,
+  spawn_spec_new,
+  store_row_new,
+  store_row_set,
+};
+import rt.port_mock_cap.wire.{wave_stamp_new};
+
+/// Verifies [MockFs], [MockNet], [MockProc], [MockStore], [MockPortHost], and [ReplayV3Host].
+test_doubles_and_replay_v3() -> int {
+  c0 = ext_caps_with_signal(ext_caps_with_log(ext_caps_with_clock(ext_caps_stdio(), true), true), true);
+  c1 = match ext_caps_allow_read(c0, "work") { (_e is PortError) -> c0, c -> c };
+  c2 = match ext_caps_allow_write(c1, "work") { (_e is PortError) -> c1, c -> c };
+  ng = net_grant_loopback_v4(port_range_any());
+  c3 = ext_caps_allow_net_listen(ext_caps_allow_net_connect(c2, ng), ng);
+  c4 = match proc_grant_new("/bin/echo") { (_e is PortError) -> c3, pg -> ext_caps_allow_proc_spawn(c3, pg) };
+  fs0 = mock_fs_new();
+  fs1 = match mock_fs_seed_file(fs0, "work/a.txt", [65, 66]) { (_e is FsError) -> fs0, f -> f };
+  fs2 = match mock_fs_seed_symlink(fs1, "work/link", "a.txt") { (_e is FsError) -> fs1, f -> f };
+  fs_ok = match mock_fs_read_file(fs2, c4, "work/link", 16) {
+    (_e is PortError) -> 0,
+    bs -> if bs.len == 2 && mock_fs_contains(fs2, "work/a.txt") then 1 else 0,
+  };
+  del_dir_err = match mock_fs_delete_file(fs2, c4, "work") { #io(_, _, #notAFile, _) -> 1, _ -> 0 };
+  net0 = mock_net_enqueue_tcp_recv(mock_net_new(), "127.0.0.1:8080", [7, 8]);
+  net_ok = match mock_net_tcp_connect(net0, c4, "127.0.0.1:8080", fault_script_new()) {
+    (_e is NetError) -> 0,
+    (net1, fl1, _) -> match mock_net_tcp_recv(net1, c4, "127.0.0.1:8080", 8, fl1) {
+      (_e is NetError) -> 0,
+      (_, _, bs) -> if bs.len == 2 then 1 else 0,
+    },
+  };
+  mp0 = mock_proc_script_run(
+    mock_proc_new(),
+    "/bin/echo",
+    ["ok"],
+    RunOutput(stdout: [111, 107], stderr: [], status: #ok),
+  );
+  sp = spawn_spec_new("/bin/echo") with { args = ["ok"] };
+  proc_ok = match mock_proc_run(mp0, c4, sp, fault_script_new()) {
+    (_e is ProcError) -> 0,
+    (_, _, out) -> if out.stdout.len == 2 then 1 else 0,
+  };
+  (st1, tx1) = mock_store_begin_txn(mock_store_new());
+  tx2 = mock_store_txn_put(tx1, "k1", store_row_set(store_row_new(), "v", #intVal(7)));
+  store_ok = match mock_store_commit_txn(st1, tx2, fault_script_new()) {
+    (_e is StoreError) -> 0,
+    (st2, fl2, gen) -> match mock_store_get(st2, "k1", fl2) {
+      (_e is StoreError) -> 0,
+      (_, _) -> {
+        (_, ab) = mock_store_abort_all(st2);
+        if gen == 1 && ab == 0 then 1 else 0
+      },
+    },
+  };
+  h0 = mock_host_queue_signal(mock_host_with_stdin(mock_host_new(c4), "hello\r\n"), #sigInt);
+  h_ok = match host_stdin_read_line_bounded(h0, 16) {
+    (_e is PortError) -> 0,
+    (h1, line) -> if line == "hello" {
+      match host_clock_now(h1) {
+        (_e is PortError) -> 0,
+        (h2, _) -> {
+          (_, idx, rbs) = mock_host_draw_random(h2, [1, 2], 16);
+          if idx == 0 && rbs.len == 16 then 1 else 0
+        },
+      }
+    } else { 0 },
+  };
+  rh0 = replay_v3_host_new(c4, [#waveBoundary(wave_stamp_new(1, 0), 77)], 0);
+  rep_ok = match replay_expect_wave_boundary(rh0, wave_stamp_new(1, 0), 77) {
+    (_e is PortError) -> 0,
+    rh1 -> if rh1.cursor == 1 then 1 else 0,
+  };
+  fs_ok + del_dir_err + net_ok + proc_ok + store_ok + h_ok + rep_ok
+}

@@ -1,0 +1,489 @@
+//! Mirrors: crates/zed-rt/src/pam_split.rs
+
+import rt.pam_join.pam_iter.{unpack_unique_node};
+import rt.pam_join.pam_join.{join_owned};
+import rt.pam_monoid.{PamMonoid};
+import rt.pam_node.{is_unique_ptr, node_ref, release_opt, retain_live_opt, retain_live_ptr};
+import rt.pam_node_budget.{OptBudget, PamArena, opt_node_is_none, opt_node_none};
+import rt.pam_types.{PamError, PamOrdFn, PamVal};
+import rt.word_atoms.{Ord};
+
+/// Result of splitting a PAM tree around a pivot key, preserving the matched `(key, val)` pair.
+///
+/// ## Fields
+/// - [left]: Optional root of all entries strictly less than `pivot`.
+/// - [found]: Matched `(key, val)` pair, or `#none`.
+/// - [right]: Optional root of all entries strictly greater than `pivot`.
+struct SplitKv { left: int, found: (PamVal, PamVal) | #none, right: int }
+
+/// Result of splitting a PAM tree around a pivot key, returning only the matched value.
+///
+/// ## Fields
+/// - [left]: Optional root of all entries strictly less than `pivot`.
+/// - [found]: Matched value, or `#none`.
+/// - [right]: Optional root of all entries strictly greater than `pivot`.
+struct SplitVal { left: int, found: PamVal | #none, right: int }
+
+/// Rejoins borrowed left and right ancestor frames around `(l_seed, r_seed)`.
+local rejoin_borrowed_pair(
+  arena: PamArena,
+  m: PamMonoid,
+  left_frames: [int],
+  left_len: int,
+  right_frames: [int],
+  right_len: int,
+  l_seed: int,
+  r_seed: int,
+  budget: OptBudget,
+) -> (PamArena, OptBudget, (int, int) | PamError) {
+  l_pass = loop {
+    initial .a = arena;
+    initial .b = budget;
+    initial i = left_len;
+    initial .l_acc = l_seed;
+    initial .err: PamError | #none = #none;
+    while i > 0 && match err { #none -> true, _ -> false };
+    i_next = i - 1;
+    ptr = left_frames[i_next] else #outOfBounds -> opt_node_none();
+    n = node_ref(a, ptr);
+    a1 = retain_live_opt(a, n.left);
+    (a2, b2, res) = join_owned(a1, m, n.left, n.key, n.val, l_acc, b);
+    match res {
+      #pamErr(e) -> {
+        a' = release_opt(a2, r_seed);
+        b' = b2;
+        err' = #pamErr(e);
+        i' = i_next;
+      },
+      p -> {
+        a' = a2;
+        b' = b2;
+        l_acc' = p;
+        i' = i_next;
+      },
+    };
+  };
+  match l_pass.err {
+    #pamErr(e) -> (l_pass.a, l_pass.b, #pamErr(e)),
+    #none -> {
+      r_pass = loop {
+        initial .a = l_pass.a;
+        initial .b = l_pass.b;
+        initial i = right_len;
+        initial .r_acc = r_seed;
+        initial .err: PamError | #none = #none;
+        while i > 0 && match err { #none -> true, _ -> false };
+        i_next = i - 1;
+        ptr = right_frames[i_next] else #outOfBounds -> opt_node_none();
+        n = node_ref(a, ptr);
+        a1 = retain_live_opt(a, n.right);
+        (a2, b2, res) = join_owned(a1, m, r_acc, n.key, n.val, n.right, b);
+        match res {
+          #pamErr(e) -> {
+            a' = release_opt(a2, l_pass.l_acc);
+            b' = b2;
+            err' = #pamErr(e);
+            i' = i_next;
+          },
+          p -> {
+            a' = a2;
+            b' = b2;
+            r_acc' = p;
+            i' = i_next;
+          },
+        };
+      };
+      match r_pass.err {
+        #pamErr(e) -> (r_pass.a, r_pass.b, #pamErr(e)),
+        #none -> (r_pass.a, r_pass.b, (l_pass.l_acc, r_pass.r_acc)),
+      }
+    },
+  }
+}
+
+/// Splits a borrowed tree [root] around [pivot], preserving `(key, val)` on a hit and short-circuiting
+/// unchanged subtrees below the deepest cut without reallocating.
+///
+/// ## Params
+/// - [arena]: Owned [PamArena].
+/// - [m]: Active [PamMonoid].
+/// - [root]: Borrowed optional root handle.
+/// - [ord]: Key comparator.
+/// - [pivot]: Pivot key.
+/// - [budget]: Optional `PamBudget`.
+///
+/// ## Returns
+/// `(arena, budget, SplitKv | PamError)`.
+split_kv_borrowed(
+  arena: PamArena,
+  m: PamMonoid,
+  root: int,
+  ord: PamOrdFn,
+  pivot: PamVal,
+  budget: OptBudget,
+) -> (PamArena, OptBudget, SplitKv | PamError) {
+  if opt_node_is_none(root) {
+    (arena, budget, SplitKv(left: opt_node_none(), found: #none, right: opt_node_none()))
+  } else {
+    walk = loop {
+      initial .a = arena;
+      initial cur = root;
+      initial .left_frames: [int] = [];
+      initial .right_frames: [int] = [];
+      initial .found: (PamVal, PamVal) | #none = #none;
+      initial .l_seed = opt_node_none();
+      initial .r_seed = opt_node_none();
+      initial .last_dir: Ord | #none = #none;
+      initial .run_len = 0;
+      initial .err: PamError | #none = #none;
+      initial done = false;
+      while !opt_node_is_none(cur) && !done;
+      n = node_ref(a, cur);
+      match ord(pivot, n.key) {
+        #pamErr(e) -> {
+          err' = #pamErr(e);
+          done' = true;
+        },
+        #eq -> {
+          a' = retain_live_opt(retain_live_opt(a, n.left), n.right);
+          found' = (n.key, n.val);
+          l_seed' = n.left;
+          r_seed' = n.right;
+          done' = true;
+        },
+        #lt -> {
+          right_frames' = right_frames.push(cur);
+          cur' = n.left;
+          run_len' = match last_dir { #lt -> run_len + 1, _ -> 1 };
+          last_dir' = #lt;
+        },
+        #gt -> {
+          left_frames' = left_frames.push(cur);
+          cur' = n.right;
+          run_len' = match last_dir { #gt -> run_len + 1, _ -> 1 };
+          last_dir' = #gt;
+        },
+      };
+    };
+    match walk.err {
+      #pamErr(e) -> (walk.a, budget, #pamErr(e)),
+      #none -> finish_borrowed_split(
+        walk.a,
+        m,
+        root,
+        walk.left_frames,
+        walk.right_frames,
+        walk.found,
+        walk.l_seed,
+        walk.r_seed,
+        walk.last_dir,
+        walk.run_len,
+        budget,
+      ),
+    }
+  }
+}
+
+/// Applies the missed-split short-circuit and rejoins borrowed ancestor frames.
+local finish_borrowed_split(
+  arena: PamArena,
+  m: PamMonoid,
+  root: int,
+  left_frames: [int],
+  right_frames: [int],
+  found: (PamVal, PamVal) | #none,
+  l_seed: int,
+  r_seed: int,
+  last_dir: Ord | #none,
+  run_len: int,
+  budget: OptBudget,
+) -> (PamArena, OptBudget, SplitKv | PamError) {
+  is_miss = match found { #none -> true, _ -> false };
+  if is_miss && left_frames.len == 0 {
+    (retain_live_ptr(arena, root), budget, SplitKv(left: opt_node_none(), found: #none, right: root))
+  } else if is_miss && right_frames.len == 0 {
+    (retain_live_ptr(arena, root), budget, SplitKv(left: root, found: #none, right: opt_node_none()))
+  } else {
+    (a_sc, l_len, r_len, l_sd, r_sd) = if is_miss && run_len > 0 {
+      match last_dir {
+        #gt -> {
+          trim = left_frames.len - run_len;
+          intact = left_frames[trim] else #outOfBounds -> opt_node_none();
+          (retain_live_ptr(arena, intact), trim, right_frames.len, intact, r_seed)
+        },
+        #lt -> {
+          trim = right_frames.len - run_len;
+          intact = right_frames[trim] else #outOfBounds -> opt_node_none();
+          (retain_live_ptr(arena, intact), left_frames.len, trim, l_seed, intact)
+        },
+        _ -> (arena, left_frames.len, right_frames.len, l_seed, r_seed),
+      }
+    } else { (arena, left_frames.len, right_frames.len, l_seed, r_seed) };
+    (a_out, b_out, pair_res) = rejoin_borrowed_pair(
+      a_sc,
+      m,
+      left_frames,
+      l_len,
+      right_frames,
+      r_len,
+      l_sd,
+      r_sd,
+      budget,
+    );
+    match pair_res {
+      #pamErr(e) -> (a_out, b_out, #pamErr(e)),
+      (lo, ro) -> (a_out, b_out, SplitKv(left: lo, found:, right: ro)),
+    }
+  }
+}
+
+/// Splits a borrowed tree [root] around [pivot], returning `(left, val | #none, right)`.
+split_borrowed(arena: PamArena, m: PamMonoid, root: int, ord: PamOrdFn, pivot: PamVal, budget: OptBudget) -> (
+  PamArena,
+  OptBudget,
+  SplitVal | PamError,
+) {
+  (a1, b1, res) = split_kv_borrowed(arena, m, root, ord, pivot, budget);
+  match res {
+    #pamErr(e) -> (a1, b1, #pamErr(e)),
+    SplitKv(left:, found:, right:) -> {
+      fv: PamVal | #none = match found { #none -> #none, (_k, v) -> v };
+      (a1, b1, SplitVal(left:, found: fv, right:))
+    },
+  }
+}
+
+/// Releases all pending owned split frames on an error path.
+local release_split_frames(
+  arena: PamArena,
+  frames: [(PamVal, PamVal, int)],
+  from_len: int,
+) -> PamArena = loop {
+  initial .a = arena;
+  initial i = from_len;
+  while i > 0;
+  i_next = i - 1;
+  (_k, _v, sib) = frames[i_next] else #outOfBounds -> (#unit, #unit, opt_node_none());
+  a' = release_opt(a, sib);
+  i' = i_next;
+}.a;
+
+/// Rejoins owned unique-prefix frames after [split_kv_owned] descent.
+local rejoin_owned_frames(
+  arena: PamArena,
+  m: PamMonoid,
+  left_frames: [(PamVal, PamVal, int)],
+  right_frames: [(PamVal, PamVal, int)],
+  l_seed: int,
+  r_seed: int,
+  budget: OptBudget,
+) -> (PamArena, OptBudget, (int, int) | PamError) {
+  l_pass = loop {
+    initial .a = arena;
+    initial .b = budget;
+    initial i = left_frames.len;
+    initial .l_acc = l_seed;
+    initial .err: PamError | #none = #none;
+    while i > 0 && match err { #none -> true, _ -> false };
+    i_next = i - 1;
+    (k, v, sib) = left_frames[i_next] else #outOfBounds -> (#unit, #unit, opt_node_none());
+    (a1, b1, res) = join_owned(a, m, sib, k, v, l_acc, b);
+    match res {
+      #pamErr(e) -> {
+        a' = release_split_frames(
+          release_split_frames(release_opt(a1, r_seed), left_frames, i_next),
+          right_frames,
+          right_frames.len,
+        );
+        b' = b1;
+        err' = #pamErr(e);
+        i' = i_next;
+      },
+      p -> {
+        a' = a1;
+        b' = b1;
+        l_acc' = p;
+        i' = i_next;
+      },
+    };
+  };
+  match l_pass.err {
+    #pamErr(e) -> (l_pass.a, l_pass.b, #pamErr(e)),
+    #none -> {
+      r_pass = loop {
+        initial .a = l_pass.a;
+        initial .b = l_pass.b;
+        initial i = right_frames.len;
+        initial .r_acc = r_seed;
+        initial .err: PamError | #none = #none;
+        while i > 0 && match err { #none -> true, _ -> false };
+        i_next = i - 1;
+        (k, v, sib) = right_frames[i_next] else #outOfBounds -> (#unit, #unit, opt_node_none());
+        (a1, b1, res) = join_owned(a, m, r_acc, k, v, sib, b);
+        match res {
+          #pamErr(e) -> {
+            a' = release_split_frames(release_opt(a1, l_pass.l_acc), right_frames, i_next);
+            b' = b1;
+            err' = #pamErr(e);
+            i' = i_next;
+          },
+          p -> {
+            a' = a1;
+            b' = b1;
+            r_acc' = p;
+            i' = i_next;
+          },
+        };
+      };
+      match r_pass.err {
+        #pamErr(e) -> (r_pass.a, r_pass.b, #pamErr(e)),
+        #none -> (r_pass.a, r_pass.b, (l_pass.l_acc, r_pass.r_acc)),
+      }
+    },
+  }
+}
+
+/// Splits an owned tree [root] around [pivot], unpacking unique (`rc == 1`) prefix nodes in place and
+/// delegating any shared suffix to [split_kv_borrowed].
+///
+/// ## Params
+/// - [arena]: Owned [PamArena].
+/// - [m]: Active [PamMonoid].
+/// - [root]: Owned optional root handle.
+/// - [ord]: Key comparator.
+/// - [pivot]: Pivot key.
+/// - [budget]: Optional `PamBudget`.
+///
+/// ## Returns
+/// `(arena, budget, SplitKv | PamError)`.
+release_both_split_frames(
+  a: PamArena,
+  left_frames: [(PamVal, PamVal, int)],
+  right_frames: [(PamVal, PamVal, int)],
+) -> PamArena = release_split_frames(
+  release_split_frames(a, left_frames, left_frames.len),
+  right_frames,
+  right_frames.len,
+);
+
+struct SplitWalkOut {
+  a: PamArena,
+  b: OptBudget,
+  lf: [(PamVal, PamVal, int)],
+  rf: [(PamVal, PamVal, int)],
+  la: int,
+  ra: int,
+  fd: (PamVal, PamVal) | #none,
+  err: PamError | #none,
+}
+
+local walk_split_owned(
+  arena: PamArena,
+  m: PamMonoid,
+  root: int,
+  ord: PamOrdFn,
+  pivot: PamVal,
+  budget: OptBudget,
+) -> SplitWalkOut {
+  w = loop {
+    initial .a = arena;
+    initial .b = budget;
+    initial cur = root;
+    initial .lf: [(PamVal, PamVal, int)] = [];
+    initial .rf: [(PamVal, PamVal, int)] = [];
+    initial .la = opt_node_none();
+    initial .ra = opt_node_none();
+    initial .fd: (PamVal, PamVal) | #none = #none;
+    initial .err: PamError | #none = #none;
+    initial done = false;
+    while !opt_node_is_none(cur) && !done;
+    if !is_unique_ptr(a, cur) {
+      (a1, b1, sub_res) = split_kv_borrowed(a, m, cur, ord, pivot, b);
+      a2 = release_opt(a1, cur);
+      match sub_res {
+        #pamErr(e) -> {
+          a' = release_both_split_frames(a2, lf, rf);
+          b' = b1;
+          err' = #pamErr(e);
+          done' = true;
+        },
+        SplitKv(left:, found:, right:) -> {
+          a' = a2;
+          b' = b1;
+          la' = left;
+          ra' = right;
+          fd' = found;
+          done' = true;
+        },
+      };
+    } else {
+      match ord(pivot, node_ref(a, cur).key) {
+        #pamErr(e) -> {
+          a' = release_both_split_frames(release_opt(a, cur), lf, rf);
+          err' = #pamErr(e);
+          done' = true;
+        },
+        dir -> {
+          (a1, b1, u) = unpack_unique_node(a, cur, b);
+          a' = a1;
+          b' = b1;
+          match dir {
+            #eq -> {
+              la' = u.left;
+              ra' = u.right;
+              fd' = (u.key, u.val);
+              done' = true;
+            },
+            #lt -> {
+              rf' = rf.push((u.key, u.val, u.right));
+              cur' = u.left;
+            },
+            #gt -> {
+              lf' = lf.push((u.key, u.val, u.left));
+              cur' = u.right;
+            },
+          };
+        },
+      };
+    };
+  };
+  SplitWalkOut(a: w.a, b: w.b, lf: w.lf, rf: w.rf, la: w.la, ra: w.ra, fd: w.fd, err: w.err)
+}
+
+split_kv_owned(arena: PamArena, m: PamMonoid, root: int, ord: PamOrdFn, pivot: PamVal, budget: OptBudget) -> (
+  PamArena,
+  OptBudget,
+  SplitKv | PamError,
+) {
+  if opt_node_is_none(root) {
+    (arena, budget, SplitKv(left: opt_node_none(), found: #none, right: opt_node_none()))
+  } else {
+    w = walk_split_owned(arena, m, root, ord, pivot, budget);
+    match w.err {
+      #pamErr(e) -> (w.a, w.b, #pamErr(e)),
+      #none -> {
+        (a_out, b_out, pair_res) = rejoin_owned_frames(w.a, m, w.lf, w.rf, w.la, w.ra, w.b);
+        match pair_res {
+          #pamErr(e) -> (a_out, b_out, #pamErr(e)),
+          (lo, ro) -> (a_out, b_out, SplitKv(left: lo, found: w.fd, right: ro)),
+        }
+      },
+    }
+  }
+}
+
+/// Splits an owned tree [root] around [pivot], returning `(left, val | #none, right)`.
+split_owned(arena: PamArena, m: PamMonoid, root: int, ord: PamOrdFn, pivot: PamVal, budget: OptBudget) -> (
+  PamArena,
+  OptBudget,
+  SplitVal | PamError,
+) {
+  (a1, b1, res) = split_kv_owned(arena, m, root, ord, pivot, budget);
+  match res {
+    #pamErr(e) -> (a1, b1, #pamErr(e)),
+    SplitKv(left:, found:, right:) -> {
+      fv: PamVal | #none = match found { #none -> #none, (_k, v) -> v };
+      (a1, b1, SplitVal(left:, found: fv, right:))
+    },
+  }
+}

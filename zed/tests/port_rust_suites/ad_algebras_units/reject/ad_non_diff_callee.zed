@@ -1,0 +1,8 @@
+//! expect-reject: E_AD_NON_DIFFERENTIABLE_CALLEE
+//!
+//! Automatic differentiation requires a function callee; passing a scalar fails closed.
+//!
+//! - Ports: crates/zed-driver/tests/r6_ad.rs
+
+/// Passes a numeric constant where `grad` expects a differentiable function.
+bad_ad_non_fn() -> f64 = grad(4.0, 1.0);

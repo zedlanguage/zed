@@ -1,0 +1,347 @@
+//! Regression, isolation, boundary, and ELF-shrinkage test suite for `icf_relax.zed` (`PortCaps = []`).
+//!
+//! Verifies `MergeFunctions` ICF (`@cryptosafe` & exported address-taken isolation, chained folding,
+//! measurable ELF64 `.text` and binary-size shrinkage), x86-64 `rel8`/`rel32` and ARM64
+//! `B.cond`/`CBZ`/`CBNZ`/`B` relaxation boundaries, cascading convergence, and fail-closed negative controls.
+
+import elf64_link.{elf64_link};
+import icf_relax.{
+  a64_buf_b,
+  a64_buf_bcond,
+  a64_buf_bytes,
+  a64_buf_cbnz,
+  a64_buf_cbz,
+  a64_buf_label,
+  a64_buf_new,
+  a64_buf_nops,
+  a64_buf_plan,
+  a64_buf_relax,
+  a64_buf_to_text_atom,
+  a64_buf_verify,
+  icf_policy_empty,
+  icf_policy_new,
+  link_elf64_with_icf,
+  lower_x64_atom,
+  merge_functions_icf,
+  relax_x64,
+  text_section_bytes,
+  verify_icf_invariants,
+  verify_x64_relax,
+};
+import link_bytes.{fill, gb, push_u32};
+import mach_buffer.{mach_buf_bytes, mach_buf_jcc, mach_buf_jmp, mach_buf_label, mach_buf_new, mach_buf_nops};
+import unit_image.{
+  UI_RELOC,
+  UI_SEC,
+  UI_TGT,
+  UnitImage,
+  ui_add_atom,
+  ui_add_reloc,
+  ui_gc_sections,
+  ui_layout_section,
+  ui_set_entry,
+  unit_image_new,
+};
+
+local TEST_CFG = {
+  #x64Ret -> 0xC3,
+  #x64Call -> 0xE8,
+  #x64MovEax -> 0xB8,
+  #x64Nop -> 0x90,
+  #a64Ret -> 0xD65F03C0,
+  #a64Bl -> 0x94000000,
+  #align16 -> 16,
+  #layoutBase -> 4096,
+  #rel8FwdMax -> 127,
+  #rel8FwdOver -> 128,
+  #rel8BwdMaxNops -> 126,
+  #rel8BwdOverNops -> 127,
+  #imm19FwdMaxNops -> 262142,
+  #imm19FwdOverNops -> 262143,
+  #imm19BwdMaxNops -> 262144,
+  #imm19BwdOverNops -> 262145,
+  #imm26FwdMaxNops -> 33554430,
+  #imm26FwdOverNops -> 33554431,
+  #imm26TrampOverNops -> 33554434,
+  #condEq -> 0,
+  #condNe -> 1,
+  #condLt -> 11,
+  #badCond -> 16,
+  #badReg -> 32,
+  #x64CcEq -> 4,
+  #x64CcNe -> 5,
+  #x64BadCc -> 16,
+};
+
+local mk_x64_dup_img() -> UnitImage {
+  entry = [0xE8, 0, 0, 0, 0, 0xE8, 0, 0, 0, 0, 0xE8, 0, 0, 0, 0, 0xC3];
+  wrap = [0x48, 0x83, 0xEC, 8, 0xE8, 0, 0, 0, 0, 0x48, 0x83, 0xC4, 8, 0xC3];
+  leaf = [0xB8, 42, 0, 0, 0, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0xC3];
+  i0 = ui_add_atom(unit_image_new(#x86_64), "_start", UI_SEC[#text], entry, TEST_CFG[#align16], 0);
+  i1 = ui_add_atom(i0, "wrap_a", UI_SEC[#text], wrap, TEST_CFG[#align16], 0);
+  i2 = ui_add_atom(i1, "wrap_b", UI_SEC[#text], wrap, TEST_CFG[#align16], 0);
+  i3 = ui_add_atom(i2, "leaf_1", UI_SEC[#text], leaf, TEST_CFG[#align16], 0);
+  i4 = ui_add_atom(i3, "leaf_2", UI_SEC[#text], leaf, TEST_CFG[#align16], 0);
+  i5 = ui_add_atom(i4, "leaf_3", UI_SEC[#text], leaf, TEST_CFG[#align16], 0);
+  i6 = ui_add_reloc(i5, 0, 1, UI_RELOC[#x64Pc32], 1, UI_TGT[#atom], -4);
+  i7 = ui_add_reloc(i6, 0, 6, UI_RELOC[#x64Pc32], 2, UI_TGT[#atom], -4);
+  i8 = ui_add_reloc(i7, 0, 11, UI_RELOC[#x64Pc32], 5, UI_TGT[#atom], -4);
+  i9 = ui_add_reloc(i8, 1, 5, UI_RELOC[#x64Pc32], 3, UI_TGT[#atom], -4);
+  i10 = ui_add_reloc(i9, 2, 5, UI_RELOC[#x64Pc32], 4, UI_TGT[#atom], -4);
+  ui_set_entry(i10, 0)
+}
+
+/// Verifies `MergeFunctions` ICF chained folding, invariant verification, and measurable ELF64 shrinkage.
+test_icf_merge_functions_and_elf_shrinkage() -> bool {
+  img = mk_x64_dup_img();
+  pol = icf_policy_empty();
+  t_before = text_section_bytes(img);
+  match elf64_link(img) {
+    #linkError -> false,
+    raw_elf -> match link_elf64_with_icf(img, pol) {
+      #linkError -> false,
+      (icf_elf, res) -> {
+        t_after = text_section_bytes(res.image);
+        verify_icf_invariants(img, pol, res)
+          && res.folded_count == 3
+          && res.bytes_saved == 46
+          && res.passes >= 2
+          && t_after < t_before
+          && icf_elf.len < raw_elf.len
+      },
+    },
+  }
+}
+
+/// Verifies `@cryptosafe` functions and exported address-taken symbols are strictly isolated by ICF, while
+/// ordinary identical helpers still fold, and malformed images fail closed.
+test_icf_cryptosafe_and_exported_addr_taken_isolation() -> bool {
+  entry = [0xE8, 0, 0, 0, 0, 0xE8, 0, 0, 0, 0, 0xE8, 0, 0, 0, 0, 0xE8, 0, 0, 0, 0, 0xE8, 0, 0, 0, 0, 0xC3];
+  leaf = [0xB8, 7, 0, 0, 0, 0xC3];
+  i0 = ui_add_atom(unit_image_new(#x86_64), "_start", UI_SEC[#text], entry, TEST_CFG[#align16], 0);
+  i1 = ui_add_atom(i0, "crypto_a", UI_SEC[#text], leaf, TEST_CFG[#align16], 0);
+  i2 = ui_add_atom(i1, "crypto_b", UI_SEC[#text], leaf, TEST_CFG[#align16], 0);
+  i3 = ui_add_atom(i2, "exp_addr", UI_SEC[#text], leaf, TEST_CFG[#align16], 0);
+  i4 = ui_add_atom(i3, "plain_1", UI_SEC[#text], leaf, TEST_CFG[#align16], 0);
+  i5 = ui_add_atom(i4, "plain_2", UI_SEC[#text], leaf, TEST_CFG[#align16], 0);
+  i6 = ui_add_reloc(i5, 0, 1, UI_RELOC[#x64Pc32], 1, UI_TGT[#atom], -4);
+  i7 = ui_add_reloc(i6, 0, 6, UI_RELOC[#x64Pc32], 2, UI_TGT[#atom], -4);
+  i8 = ui_add_reloc(i7, 0, 11, UI_RELOC[#x64Pc32], 3, UI_TGT[#atom], -4);
+  i9 = ui_add_reloc(i8, 0, 16, UI_RELOC[#x64Pc32], 4, UI_TGT[#atom], -4);
+  img = ui_set_entry(ui_add_reloc(i9, 0, 21, UI_RELOC[#x64Pc32], 5, UI_TGT[#atom], -4), 0);
+  pol = icf_policy_new([], [1, 2], [3]);
+  ok_iso = match merge_functions_icf(img, pol) {
+    #invalidImage -> false,
+    res -> {
+      gc = ui_gc_sections(res.image);
+      lay = ui_layout_section(res.image, gc, UI_SEC[#text], TEST_CFG[#layoutBase], fill(6, 0));
+      verify_icf_invariants(img, pol, res)
+        && res.folded_count == 1
+        && gb(res.canon_map, 1) == 1
+        && gb(res.canon_map, 2) == 2
+        && gb(res.canon_map, 3) == 3
+        && gb(res.canon_map, 4) == 4
+        && gb(res.canon_map, 5) == 4
+        && gb(lay.addr, 1) != gb(lay.addr, 2)
+        && gb(lay.addr, 2) != gb(lay.addr, 3)
+        && gb(lay.addr, 3) != gb(lay.addr, 4)
+    },
+  };
+  bad_img = match merge_functions_icf(unit_image_new(#x86_64), pol) { #invalidImage -> true, _ -> false };
+  ok_iso && bad_img
+}
+
+/// Verifies x86-64 `rel8`/`rel32` exact boundaries, cascading pass-2 convergence, ELF lowering, and
+/// fail-closed negative controls.
+test_x64_relax_boundaries_cascade_and_elf() -> bool {
+  chk_fwd = (n: int, expect_long: bool) -> {
+    b = mach_buf_label(mach_buf_nops(mach_buf_jmp(mach_buf_new(1), 0), n), 0);
+    match relax_x64(b) {
+      #invalidBranch -> false,
+      r -> verify_x64_relax(b, r) && (r.long_count == 1) == expect_long,
+    }
+  };
+  chk_bwd = (n: int, expect_long: bool) -> {
+    b = mach_buf_jmp(mach_buf_nops(mach_buf_label(mach_buf_new(1), 0), n), 0);
+    match relax_x64(b) {
+      #invalidBranch -> false,
+      r -> verify_x64_relax(b, r) && (r.long_count == 1) == expect_long,
+    }
+  };
+  b_cas = mach_buf_label(
+    mach_buf_nops(
+      mach_buf_label(
+        mach_buf_nops(mach_buf_jcc(mach_buf_jmp(mach_buf_new(2), 0), TEST_CFG[#x64CcEq], 1), 124),
+        0,
+      ),
+      4,
+    ),
+    1,
+  );
+  ok_cas = match relax_x64(b_cas) {
+    #invalidBranch -> false,
+    r -> verify_x64_relax(b_cas, r) && r.passes >= 2 && r.long_count == 2 && r.short_count == 0,
+  };
+  b_hot = mach_buf_bytes(
+    mach_buf_label(
+      mach_buf_jmp(
+        mach_buf_nops(mach_buf_jcc(mach_buf_label(mach_buf_new(2), 0), TEST_CFG[#x64CcNe], 1), 16),
+        0,
+      ),
+      1,
+    ),
+    [TEST_CFG[#x64Ret]],
+  );
+  ok_elf = match lower_x64_atom(unit_image_new(#x86_64), "_start", b_hot, TEST_CFG[#align16]) {
+    #invalidBranch -> false,
+    (img, aid, r) -> match elf64_link(ui_set_entry(img, aid)) {
+      #linkError -> false,
+      elf -> elf.len > 400 && r.short_count == 2 && r.bytes_saved == 7,
+    },
+  };
+  bad_lbl = match relax_x64(mach_buf_jmp(mach_buf_new(1), 0)) { #invalidBranch -> true, _ -> false };
+  bad_cc = match relax_x64(mach_buf_label(mach_buf_jcc(mach_buf_new(1), TEST_CFG[#x64BadCc], 0), 0)) {
+    #invalidBranch -> true,
+    _ -> false,
+  };
+  chk_fwd(TEST_CFG[#rel8FwdMax], false)
+    && chk_fwd(TEST_CFG[#rel8FwdOver], true)
+    && chk_bwd(TEST_CFG[#rel8BwdMaxNops], false)
+    && chk_bwd(TEST_CFG[#rel8BwdOverNops], true)
+    && ok_cas
+    && ok_elf
+    && bad_lbl
+    && bad_cc
+}
+
+/// Verifies ARM64 `B.cond`/`CBZ`/`CBNZ`/`B` exact `imm19` (`±1 MiB`) and `imm26` (`±128 MiB`) boundaries,
+/// cascading pass-2 promotion, and fail-closed overflow rejection.
+test_a64_relax_bcond_cbz_b_exact_boundaries() -> bool {
+  chk_bcond_fwd = (n: int, expect_long: bool) -> {
+    b = a64_buf_label(a64_buf_nops(a64_buf_bcond(a64_buf_new(1), TEST_CFG[#condEq], 0), n), 0);
+    match a64_buf_plan(b) { #invalidBranch -> false, p -> (p.long_count == 1) == expect_long }
+  };
+  chk_cbz_bwd = (n: int, expect_long: bool) -> {
+    b = a64_buf_cbz(a64_buf_nops(a64_buf_label(a64_buf_new(1), 0), n), 0, 0);
+    match a64_buf_plan(b) { #invalidBranch -> false, p -> (p.long_count == 1) == expect_long }
+  };
+  // Cascading pass-2: outer B.cond is at exact +262143 insns (1 inner CBZ + 262141 nops); inner CBZ reaches
+  // label 1 at +262144 insns -> inner expands +4 B -> outer pushed to +262144 insns -> pass 2 promotes outer!
+  b_cas = a64_buf_label(
+    a64_buf_nops(
+      a64_buf_label(
+        a64_buf_nops(
+          a64_buf_cbz(a64_buf_bcond(a64_buf_new(2), TEST_CFG[#condNe], 0), 1, 1),
+          TEST_CFG[#imm19FwdMaxNops] - 1,
+        ),
+        0,
+      ),
+      2,
+    ),
+    1,
+  );
+  ok_cas = match a64_buf_plan(b_cas) {
+    #invalidBranch -> false,
+    p -> p.passes >= 2 && p.long_count == 2 && p.short_count == 0,
+  };
+  ok_b26_max = match a64_buf_plan(
+    a64_buf_label(a64_buf_nops(a64_buf_b(a64_buf_new(1), 0), TEST_CFG[#imm26FwdMaxNops]), 0),
+  ) {
+    #invalidBranch -> false,
+    p -> p.passes == 1,
+  };
+  bad_b26_over = match a64_buf_plan(
+    a64_buf_label(a64_buf_nops(a64_buf_b(a64_buf_new(1), 0), TEST_CFG[#imm26FwdOverNops]), 0),
+  ) {
+    #invalidBranch -> true,
+    _ -> false,
+  };
+  bad_tramp_over = match a64_buf_plan(
+    a64_buf_label(a64_buf_nops(a64_buf_cbnz(a64_buf_new(1), 2, 0), TEST_CFG[#imm26TrampOverNops]), 0),
+  ) {
+    #invalidBranch -> true,
+    _ -> false,
+  };
+  chk_bcond_fwd(TEST_CFG[#imm19FwdMaxNops], false)
+    && chk_bcond_fwd(TEST_CFG[#imm19FwdOverNops], true)
+    && chk_cbz_bwd(TEST_CFG[#imm19BwdMaxNops], false)
+    && chk_cbz_bwd(TEST_CFG[#imm19BwdOverNops], true)
+    && ok_cas
+    && ok_b26_max
+    && bad_b26_over
+    && bad_tramp_over
+}
+
+/// Verifies ARM64 `a64_buf_relax` + `a64_buf_verify` byte-level decoding, combined ARM64 relaxation + ICF
+/// ELF64 shrinkage, and fail-closed invalid-input controls.
+test_a64_relax_emit_verify_and_elf64_shrink() -> bool {
+  ret_bs = push_u32([], TEST_CFG[#a64Ret]);
+  b_hot = a64_buf_bytes(
+    a64_buf_label(
+      a64_buf_b(
+        a64_buf_cbnz(
+          a64_buf_nops(
+            a64_buf_cbz(a64_buf_bcond(a64_buf_label(a64_buf_new(2), 0), TEST_CFG[#condLt], 1), 0, 1),
+            4,
+          ),
+          3,
+          0,
+        ),
+        0,
+      ),
+      1,
+    ),
+    ret_bs,
+  );
+  ok_hot = match a64_buf_relax(b_hot) {
+    #invalidBranch -> false,
+    r -> a64_buf_verify(b_hot, r) && r.short_count == 3 && r.long_count == 0 && r.bytes_saved == 12,
+  };
+  // Lower two identical relaxed ARM64 helpers + entry calling both, then verify ICF + ELF64 shrinkage!
+  entry_bs = push_u32(push_u32(push_u32([], TEST_CFG[#a64Bl]), TEST_CFG[#a64Bl]), TEST_CFG[#a64Ret]);
+  i0 = ui_add_atom(unit_image_new(#aarch64), "_start", UI_SEC[#text], entry_bs, TEST_CFG[#align16], 0);
+  ok_elf = match a64_buf_to_text_atom(i0, "h1", b_hot, TEST_CFG[#align16]) {
+    #invalidBranch -> false,
+    (i1, a1, _r1) -> match a64_buf_to_text_atom(i1, "h2", b_hot, TEST_CFG[#align16]) {
+      #invalidBranch -> false,
+      (i2, a2, _r2) -> {
+        i3 = ui_add_reloc(
+          ui_add_reloc(i2, 0, 0, UI_RELOC[#a64Call26], a1, UI_TGT[#atom], 0),
+          0,
+          4,
+          UI_RELOC[#a64Call26],
+          a2,
+          UI_TGT[#atom],
+          0,
+        );
+        img = ui_set_entry(i3, 0);
+        match elf64_link(img) {
+          #linkError -> false,
+          raw_elf -> match link_elf64_with_icf(img, icf_policy_empty()) {
+            #linkError -> false,
+            (icf_elf, r) -> r.folded_count == 1
+              && text_section_bytes(r.image) < text_section_bytes(img)
+              && icf_elf.len < raw_elf.len,
+          },
+        }
+      },
+    },
+  };
+  bad_align = match a64_buf_plan(a64_buf_bytes(a64_buf_new(0), [1, 2, 3])) {
+    #invalidBranch -> true,
+    _ -> false,
+  };
+  bad_dup = match a64_buf_plan(a64_buf_label(a64_buf_label(a64_buf_new(1), 0), 0)) {
+    #invalidBranch -> true,
+    _ -> false,
+  };
+  bad_cond = match a64_buf_plan(a64_buf_label(a64_buf_bcond(a64_buf_new(1), TEST_CFG[#badCond], 0), 0)) {
+    #invalidBranch -> true,
+    _ -> false,
+  };
+  bad_reg = match a64_buf_plan(a64_buf_label(a64_buf_cbz(a64_buf_new(1), TEST_CFG[#badReg], 0), 0)) {
+    #invalidBranch -> true,
+    _ -> false,
+  };
+  ok_hot && ok_elf && bad_align && bad_dup && bad_cond && bad_reg
+}

@@ -1,0 +1,120 @@
+import rt.pam.{pam_tree_len};
+import rt.pam_join.join_interval.{
+  canonical_half_open_ranges,
+  range_algebra_difference,
+  range_algebra_intersect,
+  range_algebra_union,
+};
+import rt.pam_join.join_interval_sweep.{intervals_overlap};
+import rt.pam_join.join_policy.{classify_join3, join3_kind_all_meaningful, policy_for_kind};
+import rt.pam_join.join_trie.{leapfrog_triejoin};
+import rt.pam_join.join_trie_rel.{trie_relation_from_tuples};
+import rt.pam_node.{release_opt};
+import rt.pam_node_budget.{pam_arena_with_node_bytes, pam_node_layout_bytes};
+import rt.pam_types.{PamVal};
+
+main() -> int {
+  kinds = join3_kind_all_meaningful();
+  ok_rt = loop i {
+    initial .cnt = 0;
+    while i < kinds.len;
+    k = kinds[i] else #outOfBounds -> #inner;
+    cnt' = if k == classify_join3(policy_for_kind(k)) then cnt + 1 else cnt;
+  }.cnt;
+  a0 = pam_arena_with_node_bytes(pam_node_layout_bytes());
+  (a1, _b0, ra_res) = canonical_half_open_ranges(a0, [(#int(1), #int(5)), (#int(4), #int(8))], #none);
+  match ra_res {
+    #pamErr(_) -> -1,
+    ra -> {
+      (a2, _b1, rb_res) = canonical_half_open_ranges(a1, [(#int(3), #int(6)), (#int(10), #int(12))], #none);
+      match rb_res {
+        #pamErr(_) -> -2,
+        rb -> {
+          (a3, _b2, ru_res) = range_algebra_union(a2, ra, rb, #none);
+          match ru_res {
+            #pamErr(_) -> -3,
+            ru -> {
+              (a4, _b3, ri_res) = range_algebra_intersect(a3, ra, rb, #none);
+              match ri_res {
+                #pamErr(_) -> -4,
+                ri -> {
+                  (a5, _b4, rd_res) = range_algebra_difference(a4, ra, rb, #none);
+                  match rd_res {
+                    #pamErr(_) -> -5,
+                    rd -> {
+                      edges: [[PamVal]] = [
+                        [#int(1), #int(2)],
+                        [#int(2), #int(3)],
+                        [#int(1), #int(3)],
+                        [#int(2), #int(4)],
+                      ];
+                      (a6, _b5, r1_res) = trie_relation_from_tuples(a5, [0, 1], edges, #none);
+                      match r1_res {
+                        #trieErr(_) -> -6,
+                        r1 -> {
+                          (a7, _b6, r2_res) = trie_relation_from_tuples(a6, [1, 2], edges, #none);
+                          match r2_res {
+                            #trieErr(_) -> -7,
+                            r2 -> {
+                              (a8, _b7, r3_res) = trie_relation_from_tuples(a7, [0, 2], edges, #none);
+                              match r3_res {
+                                #trieErr(_) -> -8,
+                                r3 -> {
+                                  tri_cnt = match leapfrog_triejoin(a8, 3, [r1, r2, r3]) {
+                                    #trieErr(_) -> -10,
+                                    rows -> rows.len,
+                                  };
+                                  ov = if intervals_overlap(#int(1), #int(5), #int(5), #int(8), #closed)
+                                    && !intervals_overlap(
+                                      #int(1),
+                                      #int(5),
+                                      #int(5),
+                                      #int(8),
+                                      #halfOpen,
+                                    ) then 1 else 0;
+                                  chk = ok_rt * 10000
+                                    + ov * 1000
+                                    + tri_cnt * 100
+                                    + pam_tree_len(a8, ru) * 10
+                                    + pam_tree_len(a8, ri)
+                                    + pam_tree_len(a8, rd);
+                                  a9 = release_opt(
+                                    release_opt(
+                                      release_opt(
+                                        release_opt(
+                                          release_opt(
+                                            release_opt(
+                                              release_opt(
+                                                release_opt(a8, r3.tuples.tree.root),
+                                                r2.tuples.tree.root,
+                                              ),
+                                              r1.tuples.tree.root,
+                                            ),
+                                            rd.root,
+                                          ),
+                                          ri.root,
+                                        ),
+                                        ru.root,
+                                      ),
+                                      rb.root,
+                                    ),
+                                    ra.root,
+                                  );
+                                  if a9.nodes.len - a9.free_list.len == 0 then chk else -9
+                                },
+                              }
+                            },
+                          }
+                        },
+                      }
+                    },
+                  }
+                },
+              }
+            },
+          }
+        },
+      }
+    },
+  }
+}

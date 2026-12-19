@@ -1,0 +1,490 @@
+//! Pure-Zed Linker Identical Code Folding (`MergeFunctions`) & `MachBuffer` Short-Branch Relaxation
+//! (`rel8`/`rel32` for x86-64 and `B.cond`/`CBZ`/`CBNZ`/`B` for ARM64) (`docs/TODO.md` §6.1,
+//! `PortCaps = []`).
+//!
+//! Deduplicates bit-identical `.text` atoms and relocation graphs while strictly isolating `@cryptosafe`
+//! functions and preserving distinct addresses for exported/address-taken symbols, and relaxes intra-function
+//! branches via monotone `O(N)` fixed-point iteration with fail-closed displacement fit checks.
+
+import elf64_link.{elf64_link};
+import icf.{IcfResult, ui_safe_icf};
+import link_bytes.{append, append_range, fill, gb, push_u32, read_u32, sb};
+import mach_buffer.{MachBuffer, MachRelaxResult, mach_buf_relax, mach_buf_to_text_atom, mach_buf_verify};
+import unit_image.{UI_SEC, UI_TGT, UnitImage, ui_add_atom, ui_gc_sections, ui_layout_section, ui_validate};
+
+/// AArch64 `MachBuffer` item kind tags (`#bytes`, `#nops`, `#label`, `#bCond`, `#cbz`, `#cbnz`, `#bUncond`).
+A64_BR_KIND = { #bytes -> 0, #nops -> 1, #label -> 2, #bCond -> 3, #cbz -> 4, #cbnz -> 5, #bUncond -> 6 };
+
+/// AArch64 branch instruction opcodes, masks, `NOP` word, and `+8`-byte trampoline skip immediate.
+A64_BR_OPC = {
+  #bCondBase -> 0x54000000,
+  #bCondMask -> 0xFF000010,
+  #cbzBase -> 0xB4000000,
+  #cbnzBase -> 0xB5000000,
+  #cbzMask -> 0xFF000000,
+  #bUncondBase -> 0x14000000,
+  #bUncondMask -> 0xFC000000,
+  #nopWord -> 0xD503201F,
+  #skipTwoImm19 -> 0x40,
+};
+
+/// AArch64 branch geometry, signed `imm19` (`±1 MiB`) / `imm26` (`±128 MiB`) bounds, and field masks.
+A64_BR_GEOM = {
+  #insnBytes -> 4,
+  #longBytes -> 8,
+  #alignMask -> 3,
+  #imm19Min -> -262144,
+  #imm19Max -> 262143,
+  #imm19Mask -> 0x7FFFF,
+  #imm19Shift -> 5,
+  #imm19SignBit -> 262144,
+  #imm19Mod -> 524288,
+  #imm26Min -> -33554432,
+  #imm26Max -> 33554431,
+  #imm26Mask -> 0x03FFFFFF,
+  #imm26SignBit -> 33554432,
+  #imm26Mod -> 67108864,
+  #condMax -> 15,
+  #regMax -> 31,
+  #invertBit -> 1,
+  #undefLabel -> -1,
+  #layoutBase -> 4096,
+};
+
+/// Isolation policy for `MergeFunctions` ICF preserving `@cryptosafe` and distinct exported/address-taken
+/// atoms.
+struct IcfPolicy { addr_taken: [int], cryptosafe: [int], exported_addr_taken: [int] }
+
+/// Flat-arena ARM64 `MachBuffer` holding 4-byte-aligned code spans, `NOP` spans, labels, and relaxable
+/// branches.
+struct A64MachBuffer { kinds: [int], arg0: [int], arg1: [int], raw_bytes: [int], num_labels: int }
+
+/// Layout plan produced by `O(N)` monotone ARM64 branch relaxation prior to byte emission.
+struct A64RelaxPlan {
+  label_offs: [int],
+  branch_is_long: [int],
+  passes: int,
+  short_count: int,
+  long_count: int,
+  bytes_saved: int,
+  total_bytes: int,
+}
+
+/// Finalized ARM64 machine bytes and relaxation metrics emitted by [a64_buf_relax].
+struct A64RelaxResult {
+  bytes: [int],
+  label_offs: [int],
+  branch_is_long: [int],
+  passes: int,
+  short_count: int,
+  long_count: int,
+  bytes_saved: int,
+}
+
+/// Constructs an empty [IcfPolicy] with no extra pinned atoms.
+icf_policy_empty() -> IcfPolicy = IcfPolicy(addr_taken: [], cryptosafe: [], exported_addr_taken: []);
+
+/// Constructs an [IcfPolicy] from explicit [addr_taken], [cryptosafe], and [exported_addr_taken] atom id
+/// lists.
+icf_policy_new(addr_taken: [int], cryptosafe: [int], exported_addr_taken: [int]) -> IcfPolicy = IcfPolicy(
+  addr_taken:,
+  cryptosafe:,
+  exported_addr_taken:,
+);
+
+/// Runs `MergeFunctions` Identical Code Folding on [img] under [policy], failing closed on invalid images.
+merge_functions_icf(img: UnitImage, policy: IcfPolicy) -> IcfResult | #invalidImage = match ui_validate(img) {
+  #invalidImage -> #invalidImage,
+  #ok -> ui_safe_icf(img, append(append(policy.addr_taken, policy.cryptosafe), policy.exported_addr_taken)),
+};
+
+local check_atoms_pinned(canon: [int], ids: [int]) -> bool = loop i {
+  initial .ok = true;
+  while i < ids.len && ok;
+  a = gb(ids, i);
+  ok' = a < 0 || a >= canon.len || gb(canon, a) == a;
+}.ok;
+
+local atom_bytes_eq(img: UnitImage, a: int, b: int) -> bool {
+  sz = gb(img.atom_size, a);
+  if sz != gb(img.atom_size, b) then false else loop i {
+    initial .ok = true;
+    while i < sz && ok;
+    ok' = gb(img.bytes, gb(img.atom_start, a) + i) == gb(img.bytes, gb(img.atom_start, b) + i);
+  }.ok
+}
+
+/// Independent `O(N + R)` verifier checking `@cryptosafe` isolation, exported address-taken preservation,
+/// bit-identical folded `.text` bytes, canonical relocation targets, and exact folding counters.
+verify_icf_invariants(img: UnitImage, policy: IcfPolicy, res: IcfResult) -> bool {
+  na = img.atom_sect.len;
+  pins_ok = res.canon_map.len == na
+    && check_atoms_pinned(res.canon_map, policy.addr_taken)
+    && check_atoms_pinned(res.canon_map, policy.cryptosafe)
+    && check_atoms_pinned(res.canon_map, policy.exported_addr_taken)
+    && (img.entry < 0 || img.entry >= na || gb(res.canon_map, img.entry) == img.entry);
+  fc_chk = loop a {
+    initial .ok = pins_ok;
+    initial .fc = 0;
+    initial .bs = 0;
+    while a < na && ok;
+    c = gb(res.canon_map, a);
+    if c != a {
+      ok' = c >= 0
+        && c < na
+        && gb(res.canon_map, c) == c
+        && gb(img.atom_sect, a) == UI_SEC[#text]
+        && gb(img.atom_sect, c) == UI_SEC[#text]
+        && atom_bytes_eq(img, a, c);
+      fc' = fc + 1;
+      bs' = bs + gb(img.atom_size, a);
+    };
+  };
+  loop r {
+    initial .ok = fc_chk.ok && fc_chk.fc == res.folded_count && fc_chk.bs == res.bytes_saved;
+    while r < res.image.rel_tgt.len && ok;
+    if gb(res.image.rel_ext, r) == UI_TGT[#atom] {
+      t = gb(res.image.rel_tgt, r);
+      ok' = t >= 0 && t < na && gb(res.canon_map, t) == t;
+    };
+  }.ok
+}
+
+/// Runs `MergeFunctions` ICF under [policy], verifies all invariants, and emits a stripped ELF64 executable.
+link_elf64_with_icf(img: UnitImage, policy: IcfPolicy) -> ([int], IcfResult)
+  | #linkError = match merge_functions_icf(img, policy) {
+  #invalidImage -> #linkError,
+  res -> if !verify_icf_invariants(img, policy, res) then #linkError else match elf64_link(res.image) {
+    #linkError -> #linkError,
+    elf_bs -> (elf_bs, res),
+  },
+};
+
+/// Computes total live `.text` byte size of [img] after `--gc-sections` layout.
+text_section_bytes(img: UnitImage) -> int {
+  gc = ui_gc_sections(img);
+  ui_layout_section(img, gc, UI_SEC[#text], A64_BR_GEOM[#layoutBase], fill(img.atom_sect.len, 0)).size
+}
+
+/// Runs x86-64 `rel8`/`rel32` iterative short-branch relaxation on [buf].
+relax_x64(buf: MachBuffer) -> MachRelaxResult | #invalidBranch = mach_buf_relax(buf);
+
+/// Independently verifies every x86-64 branch displacement in [res] against [buf].
+verify_x64_relax(buf: MachBuffer, res: MachRelaxResult) -> bool = mach_buf_verify(buf, res);
+
+/// Relaxes x86-64 [buf] and lowers its machine bytes directly into a `SEC_TEXT` atom of [img].
+lower_x64_atom(img: UnitImage, name: Utf8String, buf: MachBuffer, align: int) -> (
+  UnitImage,
+  int,
+  MachRelaxResult,
+)
+  | #invalidBranch = mach_buf_to_text_atom(img, name, buf, align);
+
+/// Constructs an empty [A64MachBuffer] with [num_labels] label slots.
+a64_buf_new(num_labels: int) -> A64MachBuffer = A64MachBuffer(
+  kinds: [],
+  arg0: [],
+  arg1: [],
+  raw_bytes: [],
+  num_labels:,
+);
+
+/// Appends 4-byte-aligned fixed AArch64 machine bytes [bs] to [buf].
+a64_buf_bytes(buf: A64MachBuffer, bs: [int]) -> A64MachBuffer = buf with {
+  kinds = buf.kinds.push(A64_BR_KIND[#bytes]),
+  arg0 = buf.arg0.push(bs.len),
+  arg1 = buf.arg1.push(buf.raw_bytes.len),
+  raw_bytes = append(buf.raw_bytes, bs),
+};
+
+local a64_push(buf: A64MachBuffer, k: int, a0: int, a1: int) -> A64MachBuffer = buf with {
+  kinds = buf.kinds.push(k),
+  arg0 = buf.arg0.push(a0),
+  arg1 = buf.arg1.push(a1),
+};
+
+/// Appends [n] zero-storage AArch64 `NOP` instructions (`n * 4` bytes) to [b].
+a64_buf_nops(b: A64MachBuffer, n: int) -> A64MachBuffer = a64_push(b, A64_BR_KIND[#nops], n, 0);
+
+/// Binds label [l] at the current cursor of [b].
+a64_buf_label(b: A64MachBuffer, l: int) -> A64MachBuffer = a64_push(b, A64_BR_KIND[#label], l, 0);
+
+/// Appends a relaxable AArch64 `B.cond` branch ([c] in `0..=15`) targeting [t].
+a64_buf_bcond(b: A64MachBuffer, c: int, t: int) -> A64MachBuffer = a64_push(b, A64_BR_KIND[#bCond], t, c);
+
+/// Appends a relaxable AArch64 64-bit `CBZ Xt` branch ([r] in `0..=31`) targeting [t].
+a64_buf_cbz(b: A64MachBuffer, r: int, t: int) -> A64MachBuffer = a64_push(b, A64_BR_KIND[#cbz], t, r);
+
+/// Appends a relaxable AArch64 64-bit `CBNZ Xt` branch ([r] in `0..=31`) targeting [t].
+a64_buf_cbnz(b: A64MachBuffer, r: int, t: int) -> A64MachBuffer = a64_push(b, A64_BR_KIND[#cbnz], t, r);
+
+/// Appends an unconditional AArch64 `B` (`imm26`, `±128 MiB`) targeting [t].
+a64_buf_b(b: A64MachBuffer, t: int) -> A64MachBuffer = a64_push(b, A64_BR_KIND[#bUncond], t, 0);
+
+local fits_imm19(disp: int) -> bool {
+  w = disp div A64_BR_GEOM[#insnBytes];
+  bitAnd(disp, A64_BR_GEOM[#alignMask]) == 0 && w >= A64_BR_GEOM[#imm19Min] && w <= A64_BR_GEOM[#imm19Max]
+}
+
+local fits_imm26(disp: int) -> bool {
+  w = disp div A64_BR_GEOM[#insnBytes];
+  bitAnd(disp, A64_BR_GEOM[#alignMask]) == 0 && w >= A64_BR_GEOM[#imm26Min] && w <= A64_BR_GEOM[#imm26Max]
+}
+
+local is_a64_cond_br(k: int) -> bool = k == A64_BR_KIND[#bCond]
+  || k == A64_BR_KIND[#cbz]
+  || k == A64_BR_KIND[#cbnz];
+
+local a64_item_len(k: int, a0: int, is_long: int) -> int = if k == A64_BR_KIND[#bytes] then a0 else if k
+  == A64_BR_KIND[#nops] then a0 * A64_BR_GEOM[#insnBytes] else if k
+  == A64_BR_KIND[#label] then 0 else if is_a64_cond_br(k)
+  && is_long != 0 then A64_BR_GEOM[#longBytes] else A64_BR_GEOM[#insnBytes];
+
+local enc_b_uncond(disp: int) -> int = bitOr(
+  A64_BR_OPC[#bUncondBase],
+  bitAnd(disp div A64_BR_GEOM[#insnBytes], A64_BR_GEOM[#imm26Mask]),
+);
+
+local enc_cond_short(k: int, a1: int, disp: int) -> int {
+  imm = shl(bitAnd(disp div A64_BR_GEOM[#insnBytes], A64_BR_GEOM[#imm19Mask]), A64_BR_GEOM[#imm19Shift]);
+  base = if k == A64_BR_KIND[#bCond] then A64_BR_OPC[#bCondBase] else if k
+    == A64_BR_KIND[#cbz] then A64_BR_OPC[#cbzBase] else A64_BR_OPC[#cbnzBase];
+  mask = if k == A64_BR_KIND[#bCond] then A64_BR_GEOM[#condMax] else A64_BR_GEOM[#regMax];
+  bitOr(bitOr(base, imm), bitAnd(a1, mask))
+}
+
+local enc_cond_skip(k: int, a1: int) -> int = if k == A64_BR_KIND[#bCond] then bitOr(
+  bitOr(A64_BR_OPC[#bCondBase], A64_BR_OPC[#skipTwoImm19]),
+  bitXor(bitAnd(a1, A64_BR_GEOM[#condMax]), A64_BR_GEOM[#invertBit]),
+) else bitOr(
+  bitOr(
+    if k == A64_BR_KIND[#cbz] then A64_BR_OPC[#cbnzBase] else A64_BR_OPC[#cbzBase],
+    A64_BR_OPC[#skipTwoImm19],
+  ),
+  bitAnd(a1, A64_BR_GEOM[#regMax]),
+);
+
+local a64_item_valid(k: int, a0: int, a1: int, nl: int, rlen: int) -> bool = if k
+  == A64_BR_KIND[#bytes] then a0 >= 0
+  && bitAnd(a0, A64_BR_GEOM[#alignMask]) == 0
+  && a1 >= 0
+  && a1 + a0 <= rlen else if k == A64_BR_KIND[#nops] then a0 >= 0 else if k == A64_BR_KIND[#label]
+  || k == A64_BR_KIND[#bUncond] then a0 >= 0 && a0 < nl else if k == A64_BR_KIND[#bCond] then a0 >= 0
+  && a0 < nl
+  && a1 >= 0
+  && a1 <= A64_BR_GEOM[#condMax] else if k == A64_BR_KIND[#cbz] || k == A64_BR_KIND[#cbnz] then a0 >= 0
+  && a0 < nl
+  && a1 >= 0
+  && a1 <= A64_BR_GEOM[#regMax] else false;
+
+local a64_validate_init(buf: A64MachBuffer) -> ([int], bool) {
+  n = buf.kinds.len;
+  if buf.num_labels < 0 || buf.arg0.len != n || buf.arg1.len != n { ([], false) } else {
+    st = loop i {
+      initial .loffs = fill(buf.num_labels, A64_BR_GEOM[#undefLabel]);
+      initial off = 0;
+      initial .ok = true;
+      while i < n && ok;
+      k = gb(buf.kinds, i);
+      a0 = gb(buf.arg0, i);
+      a1 = gb(buf.arg1, i);
+      valid_item = a64_item_valid(k, a0, a1, buf.num_labels, buf.raw_bytes.len);
+      dup_lbl = k == A64_BR_KIND[#label] && gb(loffs, a0) != A64_BR_GEOM[#undefLabel];
+      ok' = valid_item && !dup_lbl;
+      loffs' = if valid_item && !dup_lbl && k == A64_BR_KIND[#label] then sb(loffs, a0, off) else loffs;
+      off' = if valid_item && !dup_lbl then off + a64_item_len(k, a0, 0) else off;
+    };
+    bound = loop i {
+      initial .ok = st.ok;
+      while i < n && ok;
+      k = gb(buf.kinds, i);
+      if is_a64_cond_br(k) || k == A64_BR_KIND[#bUncond] {
+        ok' = gb(st.loffs, gb(buf.arg0, i)) != A64_BR_GEOM[#undefLabel];
+      };
+    }.ok;
+    (st.loffs, bound)
+  }
+}
+
+local a64_relayout(buf: A64MachBuffer, is_long: [int], loffs_in: [int]) -> ([int], int) {
+  st = loop i {
+    initial .loffs = loffs_in;
+    initial .off = 0;
+    while i < buf.kinds.len;
+    k = gb(buf.kinds, i);
+    a0 = gb(buf.arg0, i);
+    loffs' = if k == A64_BR_KIND[#label] then sb(loffs, a0, off) else loffs;
+    off' = off + a64_item_len(k, a0, gb(is_long, i));
+  };
+  (st.loffs, st.off)
+}
+
+/// Runs monotone `O(N)` ARM64 branch relaxation (`B.cond`/`CBZ`/`CBNZ`/`B`) and returns the exact layout plan
+/// without materializing `NOP` spans. Fails closed with `#invalidBranch` if any displacement exceeds `imm26`.
+a64_buf_plan(buf: A64MachBuffer) -> A64RelaxPlan | #invalidBranch {
+  (loffs0, valid) = a64_validate_init(buf);
+  if !valid { #invalidBranch } else {
+    n = buf.kinds.len;
+    fix = loop {
+      initial .il = fill(n, 0);
+      initial .loffs = loffs0;
+      initial .ps = 0;
+      initial .ok = true;
+      initial .done = false;
+      while !done && ok && ps <= n + 1;
+      step = loop i {
+        initial .il2 = il;
+        initial off = 0;
+        initial .changed = false;
+        initial .step_ok = true;
+        while i < n && step_ok;
+        k = gb(buf.kinds, i);
+        a0 = gb(buf.arg0, i);
+        cur = gb(il2, i);
+        sz = a64_item_len(k, a0, cur);
+        if is_a64_cond_br(k) {
+          if cur == 0 && !fits_imm19(gb(loffs, a0) - off) {
+            il2' = sb(il2, i, 1);
+            changed' = true;
+          } else if cur != 0 && !fits_imm26(gb(loffs, a0) - (off + A64_BR_GEOM[#insnBytes])) {
+            step_ok' = false;
+          };
+        } else if k == A64_BR_KIND[#bUncond] && !fits_imm26(gb(loffs, a0) - off) {
+          step_ok' = false;
+        };
+        off' = off + sz;
+      };
+      il' = step.il2;
+      ps' = ps + 1;
+      ok' = step.step_ok;
+      done' = step.step_ok && !step.changed;
+      (nl, _t) = if step.step_ok && step.changed then a64_relayout(buf, step.il2, loffs) else (loffs, 0);
+      loffs' = nl;
+    };
+    if !fix.ok || !fix.done { #invalidBranch } else {
+      (_lo, tot) = a64_relayout(buf, fix.il, fix.loffs);
+      cnt = loop i {
+        initial .sc = 0;
+        initial .lc = 0;
+        while i < n;
+        is_c = is_a64_cond_br(gb(buf.kinds, i));
+        lng = gb(fix.il, i) != 0;
+        sc' = sc + (if is_c && !lng then 1 else 0);
+        lc' = lc + (if is_c && lng then 1 else 0);
+      };
+      A64RelaxPlan(
+        label_offs: fix.loffs,
+        branch_is_long: fix.il,
+        passes: fix.ps,
+        short_count: cnt.sc,
+        long_count: cnt.lc,
+        bytes_saved: cnt.sc * A64_BR_GEOM[#insnBytes],
+        total_bytes: tot,
+      )
+    }
+  }
+}
+
+/// Materializes exact little-endian AArch64 machine-code bytes from [buf] and a finalized [plan].
+a64_buf_emit(buf: A64MachBuffer, plan: A64RelaxPlan) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < buf.kinds.len;
+  k = gb(buf.kinds, i);
+  a0 = gb(buf.arg0, i);
+  a1 = gb(buf.arg1, i);
+  out' = if k == A64_BR_KIND[#bytes] then append_range(out, buf.raw_bytes, a1, a0) else if k
+    == A64_BR_KIND[#nops] then loop j {
+    initial .o = out;
+    while j < a0;
+    o' = push_u32(o, A64_BR_OPC[#nopWord]);
+  }.o else if is_a64_cond_br(k) && gb(plan.branch_is_long, i) != 0 then push_u32(
+    push_u32(out, enc_cond_skip(k, a1)),
+    enc_b_uncond(gb(plan.label_offs, a0) - (out.len + A64_BR_GEOM[#insnBytes])),
+  ) else if is_a64_cond_br(k) then push_u32(
+    out,
+    enc_cond_short(k, a1, gb(plan.label_offs, a0) - out.len),
+  ) else if k == A64_BR_KIND[#bUncond] then push_u32(
+    out,
+    enc_b_uncond(gb(plan.label_offs, a0) - out.len),
+  ) else out;
+}.out;
+
+/// Runs monotone ARM64 short-branch relaxation on [buf] and emits finalized AArch64 machine bytes.
+a64_buf_relax(buf: A64MachBuffer) -> A64RelaxResult | #invalidBranch = match a64_buf_plan(buf) {
+  #invalidBranch -> #invalidBranch,
+  plan -> A64RelaxResult(
+    bytes: a64_buf_emit(buf, plan),
+    label_offs: plan.label_offs,
+    branch_is_long: plan.branch_is_long,
+    passes: plan.passes,
+    short_count: plan.short_count,
+    long_count: plan.long_count,
+    bytes_saved: plan.bytes_saved,
+  ),
+};
+
+local decode_imm19_bytes(w: int) -> int {
+  raw = bitAnd(shr(w, A64_BR_GEOM[#imm19Shift]), A64_BR_GEOM[#imm19Mask]);
+  (if raw >= A64_BR_GEOM[#imm19SignBit] then raw - A64_BR_GEOM[#imm19Mod] else raw) * A64_BR_GEOM[#insnBytes]
+}
+
+local decode_imm26_bytes(w: int) -> int {
+  raw = bitAnd(w, A64_BR_GEOM[#imm26Mask]);
+  (if raw >= A64_BR_GEOM[#imm26SignBit] then raw - A64_BR_GEOM[#imm26Mod] else raw) * A64_BR_GEOM[#insnBytes]
+}
+
+local verify_a64_short_cond(k: int, a1: int, w: int, pos: int, tgt: int) -> bool {
+  opc_ok = if k == A64_BR_KIND[#bCond] then bitAnd(w, A64_BR_OPC[#bCondMask]) == A64_BR_OPC[#bCondBase]
+    && bitAnd(w, A64_BR_GEOM[#condMax]) == a1 else if k == A64_BR_KIND[#cbz] then bitAnd(
+    w,
+    A64_BR_OPC[#cbzMask],
+  )
+    == A64_BR_OPC[#cbzBase]
+    && bitAnd(w, A64_BR_GEOM[#regMax]) == a1 else bitAnd(w, A64_BR_OPC[#cbzMask]) == A64_BR_OPC[#cbnzBase]
+    && bitAnd(w, A64_BR_GEOM[#regMax]) == a1;
+  opc_ok && pos + decode_imm19_bytes(w) == tgt
+}
+
+/// Independent `O(N)` AArch64 decoder/verifier proving every emitted `B.cond`/`CBZ`/`CBNZ`/`B` and relaxed
+/// trampoline in [res] lands on the exact target label offset in [buf].
+a64_buf_verify(buf: A64MachBuffer, res: A64RelaxResult) -> bool {
+  n = buf.kinds.len;
+  st = loop i {
+    initial .pos = 0;
+    initial .ok = res.branch_is_long.len == n && res.label_offs.len == buf.num_labels;
+    while i < n && ok;
+    k = gb(buf.kinds, i);
+    a0 = gb(buf.arg0, i);
+    a1 = gb(buf.arg1, i);
+    lng = gb(res.branch_is_long, i);
+    if k == A64_BR_KIND[#label] {
+      ok' = gb(res.label_offs, a0) == pos;
+    } else if is_a64_cond_br(k) {
+      tgt = gb(res.label_offs, a0);
+      ok' = if lng != 0 then read_u32(res.bytes, pos) == enc_cond_skip(k, a1)
+        && bitAnd(read_u32(res.bytes, pos + A64_BR_GEOM[#insnBytes]), A64_BR_OPC[#bUncondMask])
+          == A64_BR_OPC[#bUncondBase]
+        && pos
+          + A64_BR_GEOM[#insnBytes]
+          + decode_imm26_bytes(read_u32(res.bytes, pos + A64_BR_GEOM[#insnBytes]))
+          == tgt else verify_a64_short_cond(k, a1, read_u32(res.bytes, pos), pos, tgt);
+    } else if k == A64_BR_KIND[#bUncond] {
+      w = read_u32(res.bytes, pos);
+      ok' = bitAnd(w, A64_BR_OPC[#bUncondMask]) == A64_BR_OPC[#bUncondBase]
+        && pos + decode_imm26_bytes(w) == gb(res.label_offs, a0);
+    };
+    pos' = pos + a64_item_len(k, a0, lng);
+  };
+  st.ok && st.pos == res.bytes.len
+}
+
+/// Relaxes ARM64 [buf] and lowers its machine bytes directly into a `SEC_TEXT` atom of [img].
+a64_buf_to_text_atom(img: UnitImage, name: Utf8String, buf: A64MachBuffer, align: int) -> (
+  UnitImage,
+  int,
+  A64RelaxResult,
+)
+  | #invalidBranch = match a64_buf_relax(buf) {
+  #invalidBranch -> #invalidBranch,
+  res -> (ui_add_atom(img, name, UI_SEC[#text], res.bytes, align, 0), img.atom_name.len, res),
+};

@@ -1,0 +1,345 @@
+//! Mirrors: crates/zed-rt/src/port_cap/grants.rs
+
+import num.error.{int_dec_str};
+
+/// Grouped constants for IPv4/IPv6 parsing, masking, and formatting.
+local IP_K = {
+  #zero -> 0,
+  #one -> 1,
+  #four -> 4,
+  #eight -> 8,
+  #ten -> 10,
+  #sixteen -> 16,
+  #thirtyTwo -> 32,
+  #oneTwentyEight -> 128,
+  #byteMax -> 255,
+  #u16Max -> 65535,
+  #ipv4Parts -> 4,
+  #ipv6Groups -> 8,
+  #ascii0 -> 48,
+  #ascii9 -> 57,
+  #asciiUpperA -> 65,
+  #asciiUpperF -> 70,
+  #asciiUpperZ -> 90,
+  #asciiLowerA -> 97,
+  #asciiLowerF -> 102,
+  #asciiLowerZ -> 122,
+  #asciiDot -> 46,
+  #asciiDash -> 45,
+  #asciiUnderscore -> 95,
+  #asciiColon -> 58,
+  #asciiCaseDelta -> 32,
+};
+
+/// Returns the 32-bit unsigned IPv4 CIDR bitmask for prefix length [prefix_len].
+ipv4_cidr_mask(prefix_len: int) -> int {
+  u32_all = shl(1, 32) - 1;
+  if prefix_len <= 0 { 0 } else if prefix_len >= 32 { u32_all } else {
+    bitAnd(shl(u32_all, 32 - prefix_len), u32_all)
+  }
+}
+
+/// Returns the 128-bit unsigned IPv6 CIDR bitmask for prefix length [prefix_len].
+ipv6_cidr_mask(prefix_len: int) -> int {
+  u128_all = shl(1, 128) - 1;
+  if prefix_len <= 0 { 0 } else if prefix_len >= 128 { u128_all } else {
+    bitAnd(shl(u128_all, 128 - prefix_len), u128_all)
+  }
+}
+
+/// Packs four IPv4 octets `[a, b, c, d]` into a big-endian 32-bit unsigned integer.
+ipv4_from_octets(a: int, b: int, c: int, d: int) -> int = bitOr(
+  bitOr(shl(bitAnd(a, IP_K[#byteMax]), 24), shl(bitAnd(b, IP_K[#byteMax]), 16)),
+  bitOr(shl(bitAnd(c, IP_K[#byteMax]), 8), bitAnd(d, IP_K[#byteMax])),
+);
+
+/// Parses a non-empty unsigned decimal integer in `[0, max_val]` without leading sign.
+parse_dec_bounded(raw: Utf8String, max_val: int) -> int | #none = if raw.byte_len == IP_K[#zero] {
+  #none
+} else {
+  st = loop i {
+    initial .acc = IP_K[#zero];
+    initial .ok = true;
+    while i < raw.byte_len && ok;
+    b = raw.byte_at(i) else #outOfBounds -> -1;
+    if b < IP_K[#ascii0] || b > IP_K[#ascii9] {
+      ok' = false;
+    } else {
+      nxt = acc * IP_K[#ten] + (b - IP_K[#ascii0]);
+      if nxt > max_val {
+        ok' = false;
+      } else {
+        acc' = nxt;
+      };
+    };
+  };
+  if st.ok then st.acc else #none
+};
+
+/// Parses a strict dotted-quad IPv4 address into a 32-bit unsigned integer.
+parse_ipv4_addr(raw: Utf8String) -> int | #none {
+  parts = raw.split(".");
+  if parts.len != IP_K[#ipv4Parts] { #none } else {
+    st = loop i {
+      initial .acc = IP_K[#zero];
+      initial .ok = true;
+      while i < IP_K[#ipv4Parts] && ok;
+      seg = parts[i] else #outOfBounds -> "";
+      has_lead_zero = seg.byte_len > IP_K[#one] && (seg.byte_at(0) else #outOfBounds -> 0) == IP_K[#ascii0];
+      if has_lead_zero {
+        ok' = false;
+      } else {
+        match parse_dec_bounded(seg, IP_K[#byteMax]) {
+          #none -> {
+            ok' = false;
+          },
+          v -> {
+            acc' = bitOr(shl(acc, IP_K[#eight]), v);
+          },
+        };
+      };
+    };
+    if st.ok then st.acc else #none
+  }
+}
+
+/// Formats a 32-bit unsigned IPv4 integer as canonical dotted-quad text.
+format_ipv4_addr(addr: int) -> Utf8String {
+  a = bitAnd(shr(addr, 24), IP_K[#byteMax]);
+  b = bitAnd(shr(addr, 16), IP_K[#byteMax]);
+  c = bitAnd(shr(addr, 8), IP_K[#byteMax]);
+  d = bitAnd(addr, IP_K[#byteMax]);
+  [int_dec_str(a), int_dec_str(b), int_dec_str(c), int_dec_str(d)].concat(".")
+}
+
+/// Parses 1..=4 hexadecimal digits into a 16-bit group value.
+local parse_hex_u16(seg: Utf8String) -> int | #none = if seg.byte_len == IP_K[#zero]
+  || seg.byte_len > IP_K[#four] { #none } else {
+  st = loop i {
+    initial .acc = IP_K[#zero];
+    initial .ok = true;
+    while i < seg.byte_len && ok;
+    b = seg.byte_at(i) else #outOfBounds -> -1;
+    digit = if b >= IP_K[#ascii0] && b <= IP_K[#ascii9] { b - IP_K[#ascii0] } else if b >= IP_K[#asciiLowerA]
+      && b <= IP_K[#asciiLowerF] { b - IP_K[#asciiLowerA] + IP_K[#ten] } else if b >= IP_K[#asciiUpperA]
+      && b <= IP_K[#asciiUpperF] { b - IP_K[#asciiUpperA] + IP_K[#ten] } else { -1 };
+    if digit < IP_K[#zero] {
+      ok' = false;
+    } else {
+      acc' = bitOr(shl(acc, IP_K[#four]), digit);
+    };
+  };
+  if st.ok then st.acc else #none
+};
+
+/// Parses a slice of colon-separated hex groups into `[int]`.
+local parse_v6_half(half: Utf8String) -> [int] | #none = if half.byte_len == IP_K[#zero] { [] } else {
+  segs = half.split(":");
+  st = loop i {
+    initial .out: [int] = [];
+    initial .ok = true;
+    while i < segs.len && ok;
+    match parse_hex_u16(segs[i] else #outOfBounds -> "") {
+      #none -> {
+        ok' = false;
+      },
+      v -> {
+        out' = out.push(v);
+      },
+    };
+  };
+  if st.ok then st.out else #none
+};
+
+/// Packs 8 16-bit IPv6 groups into a 128-bit unsigned integer.
+local pack_v6_groups(gs: [int]) -> int = loop i {
+  initial .acc = IP_K[#zero];
+  while i < gs.len;
+  acc' = bitOr(shl(acc, IP_K[#sixteen]), bitAnd(gs[i] else #outOfBounds -> 0, IP_K[#u16Max]));
+}.acc;
+
+/// Parses a standard IPv6 literal (including `::` zero compression) into a 128-bit integer.
+parse_ipv6_addr(raw: Utf8String) -> int | #none {
+  halves = raw.split("::");
+  if halves.len > 2 { #none } else if halves.len == IP_K[#one] {
+    match parse_v6_half(raw) {
+      #none -> #none,
+      gs -> if gs.len == IP_K[#ipv6Groups] then pack_v6_groups(gs) else #none,
+    }
+  } else {
+    left_res = parse_v6_half(halves[0] else #outOfBounds -> "");
+    right_res = parse_v6_half(halves[1] else #outOfBounds -> "");
+    match left_res {
+      #none -> #none,
+      ls -> match right_res {
+        #none -> #none,
+        rs -> if ls.len + rs.len >= IP_K[#ipv6Groups] { #none } else {
+          zeros = IP_K[#ipv6Groups] - ls.len - rs.len;
+          mid = loop i {
+            initial .out = ls;
+            while i < zeros;
+            out' = out.push(IP_K[#zero]);
+          }.out;
+          full = loop i {
+            initial .out = mid;
+            while i < rs.len;
+            out' = out.push(rs[i] else #outOfBounds -> 0);
+          }.out;
+          pack_v6_groups(full)
+        },
+      },
+    }
+  }
+}
+
+/// Formats a single non-negative 16-bit integer as lowercase hex without leading zeros.
+local hex_u16_str(v: int) -> Utf8String = if v == IP_K[#zero] { "0" } else {
+  rev = loop {
+    initial rem = v;
+    initial .ds: [Utf8String] = [];
+    while rem > IP_K[#zero];
+    d = bitAnd(rem, 15);
+    cp = if d < IP_K[#ten] then IP_K[#ascii0] + d else IP_K[#asciiLowerA] + (d - IP_K[#ten]);
+    ds' = ds.push(if cp >= 0 && cp <= 127 then from_codepoint(cp) else "");
+    rem' = shr(rem, IP_K[#four]);
+  }.ds;
+  loop i {
+    initial .out: [Utf8String] = [];
+    while i < rev.len;
+    out' = out.push(rev[rev.len - IP_K[#one] - i] else #outOfBounds -> "");
+  }.out.concat("")
+};
+
+/// Finds the longest run of `>= 2` consecutive zero 16-bit groups for RFC 5952 IPv6 compression.
+local find_longest_zero_run(gs: [int]) -> (int, int) {
+  st = loop i {
+    initial .best_start = -1;
+    initial .best_len = IP_K[#zero];
+    initial .cur_start = -1;
+    initial .cur_len = IP_K[#zero];
+    while i < gs.len;
+    if (gs[i] else #outOfBounds -> 1) == IP_K[#zero] {
+      ns = if cur_start < IP_K[#zero] then i else cur_start;
+      nl = cur_len + IP_K[#one];
+      cur_start' = ns;
+      cur_len' = nl;
+      if nl > best_len {
+        best_start' = ns;
+        best_len' = nl;
+      };
+    } else {
+      cur_start' = -1;
+      cur_len' = IP_K[#zero];
+    };
+  };
+  if st.best_len >= 2 then (st.best_start, st.best_len) else (-1, IP_K[#zero])
+}
+
+/// Formats a 128-bit unsigned IPv6 integer in RFC 5952 canonical lowercase form.
+format_ipv6_addr(addr: int) -> Utf8String {
+  gs = loop i {
+    initial .out: [int] = [];
+    while i < IP_K[#ipv6Groups];
+    shift = if i < 8 then (7 - i) * 16 else 0;
+    out' = out.push(bitAnd(shr(addr, shift), IP_K[#u16Max]));
+  }.out;
+  (zstart, zlen) = find_longest_zero_run(gs);
+  if zstart < IP_K[#zero] {
+    loop i {
+      initial .parts: [Utf8String] = [];
+      while i < IP_K[#ipv6Groups];
+      parts' = parts.push(hex_u16_str(gs[i] else #outOfBounds -> 0));
+    }.parts.concat(":")
+  } else {
+    left = loop i {
+      initial .parts: [Utf8String] = [];
+      while i < zstart;
+      parts' = parts.push(hex_u16_str(gs[i] else #outOfBounds -> 0));
+    }.parts.concat(":");
+    right = loop i {
+      initial .parts: [Utf8String] = [];
+      while i < IP_K[#ipv6Groups] - (zstart + zlen);
+      parts' = parts.push(hex_u16_str(gs[zstart + zlen + i] else #outOfBounds -> 0));
+    }.parts.concat(":");
+    left ++ "::" ++ right
+  }
+}
+
+/// Returns `true` iff [b] is a valid hostname byte (`[A-Za-z0-9._-]`).
+is_valid_host_byte(b: int) -> bool = b >= IP_K[#ascii0] && b <= IP_K[#ascii9]
+  || b >= IP_K[#asciiUpperA] && b <= IP_K[#asciiUpperZ]
+  || b >= IP_K[#asciiLowerA] && b <= IP_K[#asciiLowerZ]
+  || b == IP_K[#asciiDot]
+  || b == IP_K[#asciiDash]
+  || b == IP_K[#asciiUnderscore];
+
+/// Lowercases an ASCII string in `O(n)`.
+ascii_to_lower(s: Utf8String) -> Utf8String = loop i {
+  initial .parts: [Utf8String] = [];
+  while i < s.byte_len;
+  b = s.byte_at(i) else #outOfBounds -> 0;
+  lo = if b >= IP_K[#asciiUpperA] && b <= IP_K[#asciiUpperZ] then b + IP_K[#asciiCaseDelta] else b;
+  piece = if lo >= 0 && lo <= 127 then from_codepoint(lo) else "";
+  parts' = parts.push(piece);
+}.parts.concat("");
+
+/// Splits [raw] on the first occurrence of single-byte ASCII [sep_byte], or returns `#none`.
+split_once_byte(raw: Utf8String, sep_byte: int) -> (Utf8String, Utf8String) | #none {
+  idx = loop i {
+    initial .hit = -1;
+    while i < raw.byte_len && hit < IP_K[#zero];
+    if (raw.byte_at(i) else #outOfBounds -> -1) == sep_byte {
+      hit' = i;
+    };
+  }.hit;
+  if idx < IP_K[#zero] { #none } else {
+    left = loop i {
+      initial .parts: [Utf8String] = [];
+      while i < idx;
+      b = raw.byte_at(i) else #outOfBounds -> 0;
+      parts' = parts.push(if b >= 0 && b <= 127 then from_codepoint(b) else "");
+    }.parts.concat("");
+    right = loop i {
+      initial .parts: [Utf8String] = [];
+      while i < raw.byte_len - idx - IP_K[#one];
+      b = raw.byte_at(idx + IP_K[#one] + i) else #outOfBounds -> 0;
+      parts' = parts.push(if b >= 0 && b <= 127 then from_codepoint(b) else "");
+    }.parts.concat("");
+    (left, right)
+  }
+}
+
+/// Parses a `host:port` or `[ipv6]:port` socket address string into `(host, port)`.
+parse_socket_addr_str(raw: Utf8String) -> (Utf8String, int) | #none {
+  last_colon = loop i {
+    initial .hit = -1;
+    while i < raw.byte_len;
+    if (raw.byte_at(i) else #outOfBounds -> -1) == IP_K[#asciiColon] {
+      hit' = i;
+    };
+  }.hit;
+  if last_colon <= IP_K[#zero] || last_colon + IP_K[#one] >= raw.byte_len { #none } else {
+    port_str = loop i {
+      initial .parts: [Utf8String] = [];
+      while i < raw.byte_len - last_colon - IP_K[#one];
+      b = raw.byte_at(last_colon + IP_K[#one] + i) else #outOfBounds -> 0;
+      parts' = parts.push(if b >= 0 && b <= 127 then from_codepoint(b) else "");
+    }.parts.concat("");
+    match parse_dec_bounded(port_str, IP_K[#u16Max]) {
+      #none -> #none,
+      port -> {
+        is_brack = (raw.byte_at(0) else #outOfBounds -> 0) == 91
+          && (raw.byte_at(last_colon - IP_K[#one]) else #outOfBounds -> 0) == 93;
+        start = if is_brack then IP_K[#one] else IP_K[#zero];
+        end = if is_brack then last_colon - IP_K[#one] else last_colon;
+        host = loop i {
+          initial .parts: [Utf8String] = [];
+          while i < end - start;
+          b = raw.byte_at(start + i) else #outOfBounds -> 0;
+          parts' = parts.push(if b >= 0 && b <= 127 then from_codepoint(b) else "");
+        }.parts.concat("");
+        if host.byte_len == IP_K[#zero] then #none else (host, port)
+      },
+    }
+  }
+}

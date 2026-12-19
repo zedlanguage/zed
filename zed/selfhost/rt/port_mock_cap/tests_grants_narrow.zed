@@ -1,0 +1,96 @@
+//! Mirrors: crates/zed-rt/src/port_cap/grants.rs, crates/zed-rt/src/port_cap/narrow.rs
+
+import rt.port_cap.{PortError};
+import rt.port_mock_cap.grants.{
+  host_pattern_encode_str,
+  host_pattern_exact_host,
+  host_pattern_ipv4_cidr,
+  host_pattern_loopback_v4,
+  host_pattern_loopback_v6,
+  host_pattern_matches_host,
+  host_pattern_parse_str,
+  net_grant_loopback_v4,
+  port_range_contains,
+  port_range_intersect,
+  port_range_new,
+  port_range_single,
+  proc_grant_allow_env,
+  proc_grant_new,
+  validate_env_name,
+};
+import rt.port_mock_cap.grants_ip.{ipv4_from_octets};
+import rt.port_mock_cap.narrow.{
+  ext_caps_allow_net_connect,
+  ext_caps_allow_proc_spawn,
+  ext_caps_allow_write,
+  ext_caps_check_net_connect_host,
+  ext_caps_check_proc_spawn,
+  ext_caps_check_write_path,
+  ext_caps_deny_all,
+  ext_caps_intersect,
+  ext_caps_stdio,
+  is_protected_manifest_basename,
+};
+
+/// Verifies [PortRange], [HostPattern], [NetGrant], [ProcGrant], and [ExtPortCaps] narrowing.
+test_grants_and_narrow() -> int {
+  bad_pr = match port_range_new(80, 20) { #invalidPath(_) -> 1, _ -> 0 };
+  ok_pr = match port_range_new(8000, 8100) {
+    (_pr is PortError) -> 0,
+    pr -> if port_range_contains(pr, 8080) && !port_range_contains(pr, 9000) then 1 else 0,
+  };
+  inter_pr = match port_range_intersect(port_range_single(8080), port_range_single(8080)) {
+    #none -> 0,
+    p -> if p.start == 8080 && p.end == 8080 then 1 else 0,
+  };
+  lb4 = host_pattern_loopback_v4();
+  lb6 = host_pattern_loopback_v6();
+  enc4 = host_pattern_encode_str(lb4);
+  enc6 = host_pattern_encode_str(lb6);
+  round4 = match host_pattern_parse_str(enc4) {
+    (_e is PortError) -> 0,
+    p -> if host_pattern_encode_str(p) == "v4:127.0.0.1/32" then 1 else 0,
+  };
+  round6 = match host_pattern_parse_str(enc6) {
+    (_e is PortError) -> 0,
+    p -> if host_pattern_encode_str(p) == "v6:::1/128" then 1 else 0,
+  };
+  cidr_match = match host_pattern_ipv4_cidr(ipv4_from_octets(10, 0, 5, 9), 16) {
+    (_e is PortError) -> 0,
+    net16 -> if host_pattern_matches_host(net16, "10.0.255.1")
+      && !host_pattern_matches_host(net16, "10.1.0.1") { 1 } else { 0 },
+  };
+  host_ci = match host_pattern_exact_host("API.Example.COM") {
+    (_e is PortError) -> 0,
+    h -> if host_pattern_matches_host(h, "api.example.com") then 1 else 0,
+  };
+  bad_env = match validate_env_name("BAD=KEY") { #invalidPath(_) -> 1, _ -> 0 };
+  c0 = ext_caps_stdio();
+  c1 = match ext_caps_allow_write(c0, "/work") { (_e is PortError) -> c0, c -> c };
+  prot = if is_protected_manifest_basename("zed.manifest")
+    && match ext_caps_check_write_path(c1, "/work/zed.manifest") {
+      #permissionDenied(_, _) -> true,
+      _ -> false,
+    } { 1 } else { 0 };
+  g1 = net_grant_loopback_v4(port_range_single(8080));
+  c2 = ext_caps_allow_net_connect(c1, g1);
+  c3 = ext_caps_intersect(c2, ext_caps_deny_all());
+  narrow_ok = match ext_caps_check_net_connect_host(c3, "127.0.0.1", 8080) {
+    #permissionDenied(_, _) -> 1,
+    _ -> 0,
+  };
+  proc_ok = match proc_grant_new("/bin/echo") {
+    (_e is PortError) -> 0,
+    pg0 -> match proc_grant_allow_env(pg0, "LANG") {
+      (_e is PortError) -> 0,
+      pg1 -> {
+        cp = ext_caps_allow_proc_spawn(c1, pg1);
+        match ext_caps_check_proc_spawn(cp, "/bin/echo", ["LANG"]) {
+          (_e is PortError) -> 0,
+          p -> if p == "/bin/echo" then 1 else 0,
+        }
+      },
+    },
+  };
+  bad_pr + ok_pr + inter_pr + round4 + round6 + cidr_match + host_ci + bad_env + prot + narrow_ok + proc_ok
+}

@@ -1,0 +1,42 @@
+import rt.pam.{PamTree, pam_tree_len};
+import rt.pam_join.pam_bulk.{union_with_raw};
+import rt.pam_join.pam_join.{join_owned};
+import rt.pam_monoid.{PamMonoid, monoid_sum_i64};
+import rt.pam_node.{release_opt};
+import rt.pam_node_budget.{PamArena, opt_node_none, pam_arena_with_node_bytes, pam_node_layout_bytes};
+import rt.pam_types.{PamVal, pam_std_ord};
+
+local build_seq(arena: PamArena, m: PamMonoid, start: int, count: int, step: int) -> (PamArena, int) {
+  res = loop i {
+    initial .a = arena;
+    initial .root = opt_node_none();
+    while i < count;
+    k = start + i * step;
+    (a1, _b, r1) = join_owned(a, m, root, #int(k), #int(k), opt_node_none(), #none);
+    a' = a1;
+    root' = match r1 { #pamErr(_) -> opt_node_none(), p -> p };
+  };
+  (res.a, res.root)
+}
+
+local sum_vals(_k: PamVal, v1: PamVal, v2: PamVal) -> PamVal = match v1 {
+  #int(x) -> match v2 { #int(y) -> #int(x + y), _ -> v1 },
+  _ -> v1,
+};
+
+main() -> int {
+  a0 = pam_arena_with_node_bytes(pam_node_layout_bytes());
+  m = monoid_sum_i64();
+  (a1, ra) = build_seq(a0, m, 2, 10, 2);
+  (a2, rb) = build_seq(a1, m, 6, 10, 2);
+  (a3, _b2, ru_res) = union_with_raw(a2, m, ra, rb, pam_std_ord(), sum_vals, #none);
+  match ru_res {
+    #pamErr(_) -> -3,
+    ru -> {
+      tu = PamTree(root: ru, monoid: m);
+      chk = pam_tree_len(a3, tu);
+      a4 = release_opt(release_opt(release_opt(a3, ru), rb), ra);
+      if a4.nodes.len - a4.free_list.len == 0 then chk else -9
+    },
+  }
+}

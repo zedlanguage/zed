@@ -1,0 +1,449 @@
+//! Mirrors: crates/zed-rt/src/pam_scan.rs
+
+import rt.pam_join.pam_bulk.{drain_set_tasks};
+import rt.pam_join.pam_iter.{pam_iter_new, pam_iter_next};
+import rt.pam_join.pam_join.{join2_owned, join_owned};
+import rt.pam_monoid.{
+  PamMonoid,
+  PamSummary,
+  canonical_f64_sum_finish,
+  canonical_f64_sum_new,
+  canonical_f64_sum_push,
+};
+import rt.pam_node.{alloc_node, node_ref, node_summary_ref, release_opt, retain_live_ptr};
+import rt.pam_node_budget.{OptBudget, PamArena, opt_node_is_none, opt_node_none};
+import rt.pam_types.{PamError, PamOrdFn, PamVal};
+
+/// Build step for iterative $O(n)$ bottom-up exact-balanced `WB(3, 2)` tree construction.
+type BuildStep = #subtree(int) | #takeMid(int) | #combine(key: PamVal, val: PamVal);
+
+/// Iterative $O(n)$ bottom-up exact-balanced `WB(3, 2)` tree builder from pre-sorted [entries].
+from_sorted_raw(arena: PamArena, m: PamMonoid, entries: [(PamVal, PamVal)], budget: OptBudget) -> (
+  PamArena,
+  OptBudget,
+  int | PamError,
+) {
+  if entries.len == 0 { (arena, budget, opt_node_none()) } else {
+    res = loop {
+      initial .a = arena;
+      initial .b = budget;
+      initial cursor = 0;
+      initial steps: [BuildStep] = [#subtree(entries.len)];
+      initial .nodes: [int] = [];
+      initial .err: PamError | #none = #none;
+      while steps.len > 0 && match err { #none -> true, _ -> false };
+      (s_raw, step) = steps.pop() else #empty -> ([], #subtree(0));
+      s_rest: [BuildStep] = s_raw;
+      match step {
+        #subtree(len) -> if len == 0 {
+          steps' = s_rest;
+          nodes' = nodes.push(opt_node_none());
+        } else {
+          left_len = len / 2;
+          right_len = len - 1 - left_len;
+          steps' = s_rest.push(#takeMid(right_len)).push(#subtree(left_len));
+        },
+        #takeMid(right_len) -> if cursor >= entries.len {
+          a' = drain_set_tasks(a, [], nodes);
+          steps' = [];
+          nodes' = [];
+          err' = #pamErr(#unsortedInput);
+        } else {
+          (k, v) = entries[cursor] else #outOfBounds -> (#unit, #unit);
+          cursor' = cursor + 1;
+          steps' = s_rest.push(#combine(key: k, val: v)).push(#subtree(right_len));
+        },
+        #combine(key:, val:) -> {
+          (n1_raw, right) = nodes.pop() else #empty -> ([], opt_node_none());
+          n1: [int] = n1_raw;
+          (n2_raw, left) = n1.pop() else #empty -> ([], opt_node_none());
+          n2: [int] = n2_raw;
+          (a1, b1, p_res) = alloc_node(a, m, key, val, left, right, b);
+          match p_res {
+            #pamErr(e) -> {
+              a' = drain_set_tasks(a1, [], n2);
+              b' = b1;
+              steps' = [];
+              nodes' = [];
+              err' = #pamErr(e);
+            },
+            p -> {
+              a' = a1;
+              b' = b1;
+              steps' = s_rest;
+              nodes' = n2.push(p);
+            },
+          };
+        },
+      };
+    };
+    match res.err {
+      #pamErr(e) -> (res.a, res.b, #pamErr(e)),
+      #none -> {
+        (_rem, out) = res.nodes.pop() else #empty -> ([], opt_node_none());
+        (res.a, res.b, out)
+      },
+    }
+  }
+}
+
+/// Iterative $O(n)$ bottom-up exact-balanced `WB(3, 2)` tree builder that verifies strictly ascending
+/// adjacent key order under [ord].
+from_sorted_checked_raw(
+  arena: PamArena,
+  m: PamMonoid,
+  ord: PamOrdFn,
+  entries: [(PamVal, PamVal)],
+  budget: OptBudget,
+) -> (PamArena, OptBudget, int | PamError) {
+  (a1, b1, root_res) = from_sorted_raw(arena, m, entries, budget);
+  match root_res {
+    #pamErr(e) -> (a1, b1, #pamErr(e)),
+    root -> {
+      chk = loop {
+        initial it = pam_iter_new(a1, root);
+        initial prev: PamVal | #none = #none;
+        initial .err: PamError | #none = #none;
+        initial active = true;
+        while active && match err { #none -> true, _ -> false };
+        (it2, item) = pam_iter_next(a1, it);
+        match item {
+          #none -> {
+            it' = it2;
+            active' = false;
+          },
+          (k, _v) -> {
+            it' = it2;
+            match prev {
+              #none -> {
+                prev' = k;
+              },
+              p -> match ord(p, k) {
+                #pamErr(e) -> {
+                  err' = #pamErr(e);
+                },
+                #lt -> {
+                  prev' = k;
+                },
+                _ -> {
+                  err' = #pamErr(#unsortedInput);
+                },
+              },
+            };
+          },
+        };
+      }.err;
+      match chk { #pamErr(e) -> (release_opt(a1, root), b1, #pamErr(e)), #none -> (a1, b1, root) }
+    },
+  }
+}
+
+/// Task discriminant for iterative post-order tree reduction.
+type ReduceTask = #visit(int) | #merge(PamVal);
+
+/// Iterative post-order tree reduction in $O(n)$ work and $O(\log n)$ stack with zero node allocations.
+map_reduce_raw(
+  arena: PamArena,
+  root: int,
+  map_fn: (PamVal, PamVal) -> PamVal,
+  identity: PamVal,
+  combine: (PamVal, PamVal) -> PamVal,
+) -> PamVal {
+  if opt_node_is_none(root) { identity } else {
+    accs = loop {
+      initial tasks: [ReduceTask] = [#visit(root)];
+      initial .out: [PamVal | #none] = [];
+      while tasks.len > 0;
+      (t_raw, task) = tasks.pop() else #empty -> ([], #visit(opt_node_none()));
+      t_rest: [ReduceTask] = t_raw;
+      match task {
+        #visit(ptr) -> if opt_node_is_none(ptr) {
+          tasks' = t_rest;
+          out' = out.push(#none);
+        } else {
+          n = node_ref(arena, ptr);
+          mid = map_fn(n.key, n.val);
+          tasks' = t_rest.push(#merge(mid)).push(#visit(n.right)).push(#visit(n.left));
+        },
+        #merge(mid) -> {
+          (o1_raw, right) = out.pop() else #empty -> ([], #none);
+          o1: [PamVal | #none] = o1_raw;
+          (o2_raw, left) = o1.pop() else #empty -> ([], #none);
+          o2: [PamVal | #none] = o2_raw;
+          combined = match (left, right) {
+            (#none, #none) -> mid,
+            (l, #none) -> combine(l, mid),
+            (#none, r) -> combine(mid, r),
+            (l, r) -> combine(combine(l, mid), r),
+          };
+          tasks' = t_rest;
+          out' = o2.push(combined);
+        },
+      };
+    }.out;
+    (_rem, top) = accs.pop() else #empty -> ([], #none);
+    match top { #none -> identity, v -> v }
+  }
+}
+
+/// Task discriminant for iterative inclusive/exclusive monoid prefix scan.
+type ScanTask = #visit(node: int, prefix: PamSummary) | #build(key: PamVal, val: PamVal);
+
+/// Iterative $O(n)$ top-down + post-order inclusive or exclusive monoid prefix scan.
+///
+/// Encodes each node's running [PamSummary] into a [PamVal] via [encode_summary].
+prefix_scan_raw(
+  arena: PamArena,
+  m_in: PamMonoid,
+  m_out: PamMonoid,
+  root: int,
+  inclusive: bool,
+  encode_summary: PamSummary -> PamVal,
+  budget: OptBudget,
+) -> (PamArena, OptBudget, int | PamError) {
+  if opt_node_is_none(root) { (arena, budget, opt_node_none()) } else {
+    id_fn = m_in.identity;
+    from_e = m_in.from_entry;
+    comb = m_in.combine;
+    res = loop {
+      initial .a = arena;
+      initial .b = budget;
+      initial tasks: [ScanTask] = [#visit(node: root, prefix: id_fn())];
+      initial .nodes: [int] = [];
+      initial .err: PamError | #none = #none;
+      while tasks.len > 0 && match err { #none -> true, _ -> false };
+      (t_raw, task) = tasks.pop() else #empty -> ([], #visit(node: opt_node_none(), prefix: id_fn()));
+      t_rest: [ScanTask] = t_raw;
+      match task {
+        #visit(node: ptr, prefix:) -> if opt_node_is_none(ptr) {
+          tasks' = t_rest;
+          nodes' = nodes.push(opt_node_none());
+        } else {
+          n = node_ref(a, ptr);
+          excl_at = match node_summary_ref(a, n.left) { #none -> prefix, l_sum -> comb(prefix, l_sum) };
+          incl_at = comb(excl_at, from_e(n.key, n.val));
+          emitted = encode_summary(if inclusive then incl_at else excl_at);
+          tasks' = t_rest
+            .push(#build(key: n.key, val: emitted))
+            .push(#visit(node: n.right, prefix: incl_at))
+            .push(#visit(node: n.left, prefix:));
+        },
+        #build(key:, val:) -> {
+          (n1_raw, right) = nodes.pop() else #empty -> ([], opt_node_none());
+          n1: [int] = n1_raw;
+          (n2_raw, left) = n1.pop() else #empty -> ([], opt_node_none());
+          n2: [int] = n2_raw;
+          (a1, b1, p_res) = alloc_node(a, m_out, key, val, left, right, b);
+          match p_res {
+            #pamErr(e) -> {
+              a' = drain_set_tasks(a1, [], n2);
+              b' = b1;
+              tasks' = [];
+              nodes' = [];
+              err' = #pamErr(e);
+            },
+            p -> {
+              a' = a1;
+              b' = b1;
+              tasks' = t_rest;
+              nodes' = n2.push(p);
+            },
+          };
+        },
+      };
+    };
+    match res.err {
+      #pamErr(e) -> (res.a, res.b, #pamErr(e)),
+      #none -> {
+        (_rem, out) = res.nodes.pop() else #empty -> ([], opt_node_none());
+        (res.a, res.b, out)
+      },
+    }
+  }
+}
+
+/// Task discriminant for iterative join-based `where` filtering with zero-allocation subtree sharing.
+type WhereTask = #visit(int) | #keep(int) | #drop;
+
+/// Releases all owned roots in a `(root, unchanged)` build stack on error.
+local drain_where_built(arena: PamArena, built: [(int, bool)]) -> PamArena = loop i {
+  initial .a = arena;
+  while i < built.len;
+  (ptr, _same) = built[i] else #outOfBounds -> (opt_node_none(), false);
+  a' = release_opt(a, ptr);
+}.a;
+
+/// Iterative join-based $O(n)$ predicate filter (`where`) with $O(\log n)$ stack space and zero-allocation
+/// structural sharing for unchanged subtrees.
+step_where_pop_pair(built: [(int, bool)]) -> ([(int, bool)], int, bool, int, bool) {
+  (b1_raw, r_pair) = built.pop() else #empty -> ([], (opt_node_none(), false));
+  (right, r_same) = r_pair;
+  b1_s: [(int, bool)] = b1_raw;
+  (b2_raw, l_pair) = b1_s.pop() else #empty -> ([], (opt_node_none(), false));
+  (left, l_same) = l_pair;
+  b2_s: [(int, bool)] = b2_raw;
+  (b2_s, left, l_same, right, r_same)
+}
+
+step_where_finish(
+  a: PamArena,
+  m: PamMonoid,
+  orig_opt: int | #none,
+  t_rest: [WhereTask],
+  built: [(int, bool)],
+  b: OptBudget,
+) -> (PamArena, OptBudget, [WhereTask], [(int, bool)], PamError | #none) {
+  (b2_s, left, l_same, right, r_same) = step_where_pop_pair(built);
+  match orig_opt {
+    #none -> {
+      (a1, bud1, j_res) = join2_owned(a, m, left, right, b);
+      match j_res {
+        #pamErr(e) -> (drain_where_built(a1, b2_s), bud1, [], [], #pamErr(e)),
+        opt -> (a1, bud1, t_rest, b2_s.push((opt, false)), #none),
+      }
+    },
+    orig -> if r_same && l_same {
+      a1 = retain_live_ptr(release_opt(release_opt(a, left), right), orig);
+      (a1, b, t_rest, b2_s.push((orig, true)), #none)
+    } else {
+      n = node_ref(a, orig);
+      (a1, bud1, j_res) = join_owned(a, m, left, n.key, n.val, right, b);
+      match j_res {
+        #pamErr(e) -> (drain_where_built(a1, b2_s), bud1, [], [], #pamErr(e)),
+        ptr -> (a1, bud1, t_rest, b2_s.push((ptr, false)), #none),
+      }
+    },
+  }
+}
+
+where_raw(arena: PamArena, m: PamMonoid, root: int, pred: (PamVal, PamVal) -> bool, budget: OptBudget) -> (
+  PamArena,
+  OptBudget,
+  int | PamError,
+) {
+  if opt_node_is_none(root) { (arena, budget, opt_node_none()) } else {
+    res = loop {
+      initial .a = arena;
+      initial .b = budget;
+      initial tasks: [WhereTask] = [#visit(root)];
+      initial .built: [(int, bool)] = [];
+      initial .err: PamError | #none = #none;
+      while tasks.len > 0 && match err { #none -> true, _ -> false };
+      (t_raw, task) = tasks.pop() else #empty -> ([], #drop);
+      t_rest: [WhereTask] = t_raw;
+      match task {
+        #visit(ptr) -> if opt_node_is_none(ptr) {
+          tasks' = t_rest;
+          built' = built.push((opt_node_none(), true));
+        } else {
+          n = node_ref(a, ptr);
+          act: WhereTask = if pred(n.key, n.val) then #keep(ptr) else #drop;
+          tasks' = t_rest.push(act).push(#visit(n.right)).push(#visit(n.left));
+        },
+        #keep(orig) -> {
+          (a1, b1, tn, bn, en) = step_where_finish(a, m, orig, t_rest, built, b);
+          a' = a1;
+          b' = b1;
+          tasks' = tn;
+          built' = bn;
+          err' = en;
+        },
+        #drop -> {
+          (a1, b1, tn, bn, en) = step_where_finish(a, m, #none, t_rest, built, b);
+          a' = a1;
+          b' = b1;
+          tasks' = tn;
+          built' = bn;
+          err' = en;
+        },
+      };
+    };
+    match res.err {
+      #pamErr(e) -> (res.a, res.b, #pamErr(e)),
+      #none -> {
+        (_rem, out_pair) = res.built.pop() else #empty -> ([], (opt_node_none(), false));
+        (out, _same) = out_pair;
+        (res.a, res.b, out)
+      },
+    }
+  }
+}
+
+/// Exact `design/03-03 §3.4` right-to-left binary-decomposition range `f64` sum over `[lo, hi]`.
+range_canonical_f64_raw(
+  arena: PamArena,
+  root: int,
+  ord: PamOrdFn,
+  lo: PamVal,
+  hi: PamVal,
+  extract: (PamVal, PamVal) -> f64,
+) -> f64 | PamError {
+  match ord(lo, hi) {
+    #pamErr(e) -> #pamErr(e),
+    #gt -> -0.0,
+    _ -> {
+      seek = loop {
+        initial cur = root;
+        initial .stack: [int] = [];
+        initial .err: PamError | #none = #none;
+        initial done = false;
+        while !opt_node_is_none(cur) && !done;
+        n = node_ref(arena, cur);
+        match ord(n.key, lo) {
+          #pamErr(e) -> {
+            err' = #pamErr(e);
+            done' = true;
+          },
+          #lt -> {
+            cur' = n.right;
+          },
+          #eq -> {
+            stack' = stack.push(cur);
+            done' = true;
+          },
+          #gt -> {
+            stack' = stack.push(cur);
+            cur' = n.left;
+          },
+        };
+      };
+      match seek.err {
+        #pamErr(e) -> #pamErr(e),
+        #none -> {
+          walk = loop {
+            initial stack = seek.stack;
+            initial .acc = canonical_f64_sum_new();
+            initial .err: PamError | #none = #none;
+            initial done = false;
+            while stack.len > 0 && !done;
+            (s_raw, ptr) = stack.pop() else #empty -> ([], opt_node_none());
+            s_rest: [int] = s_raw;
+            n = node_ref(arena, ptr);
+            match ord(n.key, hi) {
+              #pamErr(e) -> {
+                stack' = s_rest;
+                err' = #pamErr(e);
+                done' = true;
+              },
+              #gt -> {
+                stack' = s_rest;
+                done' = true;
+              },
+              _ -> {
+                acc' = canonical_f64_sum_push(acc, extract(n.key, n.val));
+                stack' = loop {
+                  initial .st = s_rest;
+                  initial nxt = n.right;
+                  while !opt_node_is_none(nxt);
+                  st' = st.push(nxt);
+                  nxt' = node_ref(arena, nxt).left;
+                }.st;
+              },
+            };
+          };
+          match walk.err { #pamErr(e) -> #pamErr(e), #none -> canonical_f64_sum_finish(walk.acc) }
+        },
+      }
+    },
+  }
+}

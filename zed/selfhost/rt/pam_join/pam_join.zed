@@ -1,0 +1,484 @@
+//! Mirrors: crates/zed-rt/src/pam_join.rs
+
+import rt.pam.{PamTree};
+import rt.pam_balance.{wb_balance_owned};
+import rt.pam_join.pam_iter.{UnpackedNode, max_key_ref, min_key_ref, unpack_unique_node};
+import rt.pam_monoid.{PamMonoid};
+import rt.pam_node.{
+  alloc_node,
+  is_unique_ptr,
+  node_ref,
+  node_set,
+  node_size,
+  refresh_node,
+  release_opt,
+  retain_live_opt,
+};
+import rt.pam_node_budget.{OptBudget, PamArena, opt_node_is_none, opt_node_none, record_reuse_opt};
+import rt.pam_types.{PamError, PamOrdFn, PamVal, wb_delta};
+
+/// Descends along the inner spine of [heavy_ptr] until its size falls below `WB_DELTA * light_w`.
+local descend_join_spine(arena: PamArena, heavy_ptr: int, light_w: int, heavy_is_left: bool) -> (
+  [int],
+  int,
+  int,
+) {
+  res = loop {
+    initial .spine: [int] = [];
+    initial .unique_prefix = 0;
+    initial still_unique = true;
+    initial .cur = heavy_ptr;
+    initial done = false;
+    while !opt_node_is_none(cur) && !done;
+    n = node_ref(arena, cur);
+    if n.size < wb_delta() * light_w {
+      done' = true;
+    } else {
+      (u_next, s_next) = if still_unique {
+        if is_unique_ptr(arena, cur) then (unique_prefix + 1, true) else (unique_prefix, false)
+      } else { (unique_prefix, false) };
+      unique_prefix' = u_next;
+      still_unique' = s_next;
+      spine' = spine.push(cur);
+      cur' = if heavy_is_left then n.right else n.left;
+    };
+  };
+  (res.spine, res.unique_prefix, res.cur)
+}
+
+/// Detaches the inner child of a fully unique spine or retains [cur] when any ancestor is shared.
+local detach_or_retain_inner(
+  arena: PamArena,
+  spine: [int],
+  unique_prefix: int,
+  cur: int,
+  heavy_is_left: bool,
+) -> (PamArena, int) {
+  if unique_prefix == spine.len && spine.len > 0 {
+    last_ptr = spine[spine.len - 1] else #outOfBounds -> opt_node_none();
+    last = node_ref(arena, last_ptr);
+    updated = if heavy_is_left { last with { right = opt_node_none() } } else {
+      last with { left = opt_node_none() }
+    };
+    (node_set(arena, last_ptr, updated), cur)
+  } else { (retain_live_opt(arena, cur), cur) }
+}
+
+/// Rebuilds one shared copy-on-write ancestor frame on the way back up from a heavy-side join.
+local rebuild_join_cow_step(
+  arena: PamArena,
+  m: PamMonoid,
+  ptr: int,
+  acc: int,
+  heavy_is_left: bool,
+  budget: OptBudget,
+) -> (PamArena, OptBudget, int | PamError) {
+  n = node_ref(arena, ptr);
+  sib = if heavy_is_left then n.left else n.right;
+  a1 = retain_live_opt(arena, sib);
+  (l, r) = if heavy_is_left then (sib, acc) else (acc, sib);
+  (a2, b2, res) = alloc_node(a1, m, n.key, n.val, l, r, budget);
+  match res { #pamErr(e) -> (a2, b2, #pamErr(e)), built -> wb_balance_owned(a2, m, built, b2) }
+}
+
+/// Reuses uniquely owned spine frames in place from bottom to top, rebalancing each frame.
+local rebuild_join_unique_prefix(
+  arena: PamArena,
+  m: PamMonoid,
+  root_ptr: int,
+  spine: [int],
+  unique_prefix: int,
+  acc_in: int,
+  heavy_is_left: bool,
+  budget: OptBudget,
+) -> (PamArena, OptBudget, int | PamError) {
+  res = loop {
+    initial .a = arena;
+    initial .b = budget;
+    initial d = unique_prefix;
+    initial .acc = acc_in;
+    initial .err: PamError | #none = #none;
+    while d > 0 && match err { #none -> true, _ -> false };
+    d_next = d - 1;
+    ptr = spine[d_next] else #outOfBounds -> opt_node_none();
+    a1 = if d_next > 0 {
+      parent_ptr = spine[d_next - 1] else #outOfBounds -> opt_node_none();
+      parent = node_ref(a, parent_ptr);
+      p_upd = if heavy_is_left { parent with { right = opt_node_none() } } else {
+        parent with { left = opt_node_none() }
+      };
+      node_set(a, parent_ptr, p_upd)
+    } else { a };
+    n = node_ref(a1, ptr);
+    n_upd = if heavy_is_left then n with { right = acc } else n with { left = acc };
+    a2 = refresh_node(node_set(a1, ptr, n_upd), m, ptr);
+    (a3, b3) = record_reuse_opt(a2, b);
+    (a4, b4, bal_res) = wb_balance_owned(a3, m, ptr, b3);
+    match bal_res {
+      #pamErr(e) -> {
+        a' = if d_next > 0 then release_opt(a4, root_ptr) else a4;
+        b' = b4;
+        err' = #pamErr(e);
+        d' = d_next;
+      },
+      p -> {
+        a' = a4;
+        b' = b4;
+        acc' = p;
+        d' = d_next;
+      },
+    };
+  };
+  match res.err { #pamErr(e) -> (res.a, res.b, #pamErr(e)), #none -> (res.a, res.b, res.acc) }
+}
+
+/// Joins [heavy_ptr] with lighter subtree [light] along the inner spine iteratively.
+local join_heavy_side(
+  arena: PamArena,
+  m: PamMonoid,
+  heavy_ptr: int,
+  key: PamVal,
+  val: PamVal,
+  light: int,
+  light_w: int,
+  heavy_is_left: bool,
+  budget: OptBudget,
+) -> (PamArena, OptBudget, int | PamError) {
+  (spine, unique_prefix, cur) = descend_join_spine(arena, heavy_ptr, light_w, heavy_is_left);
+  (a1, bottom_inner) = detach_or_retain_inner(arena, spine, unique_prefix, cur, heavy_is_left);
+  (nl, nr) = if heavy_is_left then (bottom_inner, light) else (light, bottom_inner);
+  (a2, b2, seed_res) = alloc_node(a1, m, key, val, nl, nr, budget);
+  match seed_res {
+    #pamErr(e) -> (release_opt(a2, heavy_ptr), b2, #pamErr(e)),
+    seed_ptr -> {
+      cow = loop {
+        initial .a = a2;
+        initial .b = b2;
+        initial d = spine.len;
+        initial .acc = seed_ptr;
+        initial .err: PamError | #none = #none;
+        while d > unique_prefix && match err { #none -> true, _ -> false };
+        d_next = d - 1;
+        ptr = spine[d_next] else #outOfBounds -> opt_node_none();
+        (a_step, b_step, step_res) = rebuild_join_cow_step(a, m, ptr, acc, heavy_is_left, b);
+        match step_res {
+          #pamErr(e) -> {
+            a' = release_opt(a_step, heavy_ptr);
+            b' = b_step;
+            err' = #pamErr(e);
+            d' = d_next;
+          },
+          p -> {
+            a' = a_step;
+            b' = b_step;
+            acc' = p;
+            d' = d_next;
+          },
+        };
+      };
+      match cow.err {
+        #pamErr(e) -> (cow.a, cow.b, #pamErr(e)),
+        #none -> if unique_prefix == 0 { (release_opt(cow.a, heavy_ptr), cow.b, cow.acc) } else {
+          a_det = if unique_prefix < spine.len {
+            p_ptr = spine[unique_prefix - 1] else #outOfBounds -> opt_node_none();
+            p_node = node_ref(cow.a, p_ptr);
+            old_child = if heavy_is_left then p_node.right else p_node.left;
+            p_upd = if heavy_is_left { p_node with { right = opt_node_none() } } else {
+              p_node with { left = opt_node_none() }
+            };
+            release_opt(node_set(cow.a, p_ptr, p_upd), old_child)
+          } else { cow.a };
+          rebuild_join_unique_prefix(a_det, m, heavy_ptr, spine, unique_prefix, cow.acc, heavy_is_left, cow.b)
+        },
+      }
+    },
+  }
+}
+
+/// Joins two owned `WB(3, 2)` subtrees [left] and [right] around `(key, val)` in $O(|\log(w(L)/w(R))| + 1)$
+/// time iteratively with Perceus spine reuse.
+///
+/// ## Params
+/// - [arena]: Owned [PamArena].
+/// - [m]: Active [PamMonoid].
+/// - [left]: Owned optional left subtree handle.
+/// - [key]: Pivot key (`keys(left) < key < keys(right)`).
+/// - [val]: Pivot value.
+/// - [right]: Owned optional right subtree handle.
+/// - [budget]: Optional `PamBudget`.
+///
+/// ## Returns
+/// `(arena, budget, new_root)` or `(arena, budget, PamError)` on OOM.
+join_owned(
+  arena: PamArena,
+  m: PamMonoid,
+  left: int,
+  key: PamVal,
+  val: PamVal,
+  right: int,
+  budget: OptBudget,
+) -> (PamArena, OptBudget, int | PamError) {
+  lw = node_size(arena, left) + 1;
+  rw = node_size(arena, right) + 1;
+  if lw > wb_delta() * rw && !opt_node_is_none(left) {
+    join_heavy_side(arena, m, left, key, val, right, rw, true, budget)
+  } else if rw > wb_delta() * lw && !opt_node_is_none(right) {
+    join_heavy_side(arena, m, right, key, val, left, lw, false, budget)
+  } else { alloc_node(arena, m, key, val, left, right, budget) }
+}
+
+/// Rebuilds the left spine after removing the minimum node in [pop_min_owned].
+local rebuild_pop_min_unique(
+  a_det: PamArena,
+  m: PamMonoid,
+  root_ptr: int,
+  spine: [int],
+  unique_prefix: int,
+  child_in: int,
+  budget: OptBudget,
+) -> (PamArena, OptBudget, int | PamError) {
+  uniq = loop {
+    initial .a = a_det;
+    initial .b = budget;
+    initial u = unique_prefix;
+    initial .child = child_in;
+    initial .err: PamError | #none = #none;
+    while u > 0 && match err { #none -> true, _ -> false };
+    u_next = u - 1;
+    ptr = spine[u_next] else #outOfBounds -> opt_node_none();
+    a1 = if u_next > 0 {
+      parent_ptr = spine[u_next - 1] else #outOfBounds -> opt_node_none();
+      node_set(a, parent_ptr, node_ref(a, parent_ptr) with { left = opt_node_none() })
+    } else { a };
+    a2 = refresh_node(node_set(a1, ptr, node_ref(a1, ptr) with { left = child }), m, ptr);
+    (a3, b3) = record_reuse_opt(a2, b);
+    (a4, b4, bal_res) = wb_balance_owned(a3, m, ptr, b3);
+    match bal_res {
+      #pamErr(e) -> {
+        a' = if u_next > 0 then release_opt(a4, root_ptr) else a4;
+        b' = b4;
+        err' = #pamErr(e);
+        u' = u_next;
+      },
+      p -> {
+        a' = a4;
+        b' = b4;
+        child' = p;
+        u' = u_next;
+      },
+    };
+  };
+  match uniq.err { #pamErr(e) -> (uniq.a, uniq.b, #pamErr(e)), #none -> (uniq.a, uniq.b, uniq.child) }
+}
+
+local rebuild_pop_min_spine(
+  arena: PamArena,
+  m: PamMonoid,
+  root_ptr: int,
+  spine: [int],
+  unique_prefix: int,
+  min_unique: bool,
+  child_in: int,
+  budget: OptBudget,
+) -> (PamArena, OptBudget, int | PamError) {
+  cow = loop {
+    initial .a = arena;
+    initial .b = budget;
+    initial d = spine.len;
+    initial .child = child_in;
+    initial .err: PamError | #none = #none;
+    while d > unique_prefix && match err { #none -> true, _ -> false };
+    d_next = d - 1;
+    ptr = spine[d_next] else #outOfBounds -> opt_node_none();
+    n = node_ref(a, ptr);
+    (a2, b2, alloc_res) = alloc_node(retain_live_opt(a, n.right), m, n.key, n.val, child, n.right, b);
+    (a3, b3, bal_res) = match alloc_res {
+      #pamErr(e) -> (a2, b2, #pamErr(e)),
+      p -> wb_balance_owned(a2, m, p, b2),
+    };
+    match bal_res {
+      #pamErr(e) -> {
+        a' = release_opt(a3, root_ptr);
+        b' = b3;
+        err' = #pamErr(e);
+        d' = d_next;
+      },
+      p -> {
+        a' = a3;
+        b' = b3;
+        child' = p;
+        d' = d_next;
+      },
+    };
+  };
+  match cow.err {
+    #pamErr(e) -> (cow.a, cow.b, #pamErr(e)),
+    #none -> if unique_prefix == 0 {
+      (if !min_unique then release_opt(cow.a, root_ptr) else cow.a, cow.b, cow.child)
+    } else {
+      a_det = if !min_unique {
+        p_ptr = spine[unique_prefix - 1] else #outOfBounds -> opt_node_none();
+        p_node = node_ref(cow.a, p_ptr);
+        release_opt(node_set(cow.a, p_ptr, p_node with { left = opt_node_none() }), p_node.left)
+      } else { cow.a };
+      rebuild_pop_min_unique(a_det, m, root_ptr, spine, unique_prefix, cow.child, cow.b)
+    },
+  }
+}
+
+/// Removes and returns `(min_key, min_val, remaining_root)` from an owned non-empty tree [root_ptr], reusing
+/// uniquely owned spine nodes with zero allocations.
+///
+/// ## Params
+/// - [arena]: Owned [PamArena].
+/// - [m]: Active [PamMonoid].
+/// - [root_ptr]: Non-empty owned root handle.
+/// - [budget]: Optional `PamBudget`.
+///
+/// ## Returns
+/// `(arena, budget, (min_key, min_val, rest_root) | PamError)`.
+pop_min_owned(arena: PamArena, m: PamMonoid, root_ptr: int, budget: OptBudget) -> (
+  PamArena,
+  OptBudget,
+  (PamVal, PamVal, int) | PamError,
+) {
+  walk = loop {
+    initial .spine: [int] = [];
+    initial .unique_prefix = 0;
+    initial .still_unique = true;
+    initial .cur = root_ptr;
+    while !opt_node_is_none(node_ref(arena, cur).left);
+    (u_next, s_next) = if still_unique {
+      if is_unique_ptr(arena, cur) then (unique_prefix + 1, true) else (unique_prefix, false)
+    } else { (unique_prefix, false) };
+    unique_prefix' = u_next;
+    still_unique' = s_next;
+    spine' = spine.push(cur);
+    cur' = node_ref(arena, cur).left;
+  };
+  min_unique = walk.still_unique && is_unique_ptr(arena, walk.cur);
+  (a1, b1, min_k, min_v, child) = if min_unique {
+    a_det = if walk.spine.len > 0 {
+      p_ptr = walk.spine[walk.spine.len - 1] else #outOfBounds -> opt_node_none();
+      p_node = node_ref(arena, p_ptr);
+      node_set(arena, p_ptr, p_node with { left = opt_node_none() })
+    } else { arena };
+    (a_u, b_u, u) = unpack_unique_node(a_det, walk.cur, budget);
+    (a_u, b_u, u.key, u.val, u.right)
+  } else {
+    n = node_ref(arena, walk.cur);
+    (retain_live_opt(arena, n.right), budget, n.key, n.val, n.right)
+  };
+  (a2, b2, rest_res) = rebuild_pop_min_spine(
+    a1,
+    m,
+    root_ptr,
+    walk.spine,
+    walk.unique_prefix,
+    min_unique,
+    child,
+    b1,
+  );
+  match rest_res { #pamErr(e) -> (a2, b2, #pamErr(e)), rest -> (a2, b2, (min_k, min_v, rest)) }
+}
+
+/// Joins two owned `WB(3, 2)` subtrees with `keys(left) < keys(right)` without a pivot.
+///
+/// ## Params
+/// - [arena]: Owned [PamArena].
+/// - [m]: Active [PamMonoid].
+/// - [left]: Owned optional left root.
+/// - [right]: Owned optional right root.
+/// - [budget]: Optional `PamBudget`.
+///
+/// ## Returns
+/// `(arena, budget, merged_root | PamError)`.
+join2_owned(arena: PamArena, m: PamMonoid, left: int, right: int, budget: OptBudget) -> (
+  PamArena,
+  OptBudget,
+  int | PamError,
+) {
+  if opt_node_is_none(left) { (arena, budget, right) } else if opt_node_is_none(right) {
+    (arena, budget, left)
+  } else {
+    (a1, b1, pop_res) = pop_min_owned(arena, m, right, budget);
+    match pop_res {
+      #pamErr(e) -> (release_opt(a1, left), b1, #pamErr(e)),
+      (k, v, rest_right) -> join_owned(a1, m, left, k, v, rest_right, b1),
+    }
+  }
+}
+
+/// Verifies `keys(left) < pivot < keys(right)` (or `keys(left) < keys(right)` when [pivot] is `#none`) in
+/// $O(\log n)$ time before a public safe `join`/`join2`.
+///
+/// ## Params
+/// - [arena]: PAM arena.
+/// - [left]: Optional left root.
+/// - [pivot]: Optional pivot key.
+/// - [right]: Optional right root.
+/// - [ord]: Key comparator.
+///
+/// ## Returns
+/// `#ok` or [PamError] (`#unsortedInput` or `#keyCompare`).
+check_join_order(arena: PamArena, left: int, pivot: PamVal | #none, right: int, ord: PamOrdFn) -> #ok
+  | PamError {
+  l_max = max_key_ref(arena, left);
+  r_min = min_key_ref(arena, right);
+  match pivot {
+    #none -> match (l_max, r_min) {
+      (#none, _) -> #ok,
+      (_, #none) -> #ok,
+      (l, r) -> match ord(l, r) { #pamErr(e) -> #pamErr(e), #lt -> #ok, _ -> #pamErr(#unsortedInput) },
+    },
+    k -> {
+      left_ok: #ok | PamError = match l_max {
+        #none -> #ok,
+        l -> match ord(l, k) { #pamErr(e) -> #pamErr(e), #lt -> #ok, _ -> #pamErr(#unsortedInput) },
+      };
+      match left_ok {
+        #pamErr(e) -> #pamErr(e),
+        #ok -> match r_min {
+          #none -> #ok,
+          r -> match ord(k, r) { #pamErr(e) -> #pamErr(e), #lt -> #ok, _ -> #pamErr(#unsortedInput) },
+        },
+      }
+    },
+  }
+}
+
+/// Safe checked `PamTree` join verifying `keys(left) < key < keys(right)` before joining.
+pam_tree_join_by_budgeted(
+  arena: PamArena,
+  left: PamTree,
+  key: PamVal,
+  val: PamVal,
+  right: PamTree,
+  ord: PamOrdFn,
+  budget: OptBudget,
+) -> (PamArena, OptBudget, PamTree | PamError) {
+  match check_join_order(arena, left.root, key, right.root, ord) {
+    #pamErr(e) -> (release_opt(release_opt(arena, left.root), right.root), budget, #pamErr(e)),
+    #ok -> {
+      (a1, b1, res) = join_owned(arena, left.monoid, left.root, key, val, right.root, budget);
+      match res { #pamErr(e) -> (a1, b1, #pamErr(e)), root -> (a1, b1, PamTree(root:, monoid: left.monoid)) }
+    },
+  }
+}
+
+/// Safe checked `PamTree` pivotless join verifying `keys(left) < keys(right)` before joining.
+pam_tree_join2_by_budgeted(
+  arena: PamArena,
+  left: PamTree,
+  right: PamTree,
+  ord: PamOrdFn,
+  budget: OptBudget,
+) -> (PamArena, OptBudget, PamTree | PamError) {
+  match check_join_order(arena, left.root, #none, right.root, ord) {
+    #pamErr(e) -> (release_opt(release_opt(arena, left.root), right.root), budget, #pamErr(e)),
+    #ok -> {
+      (a1, b1, res) = join2_owned(arena, left.monoid, left.root, right.root, budget);
+      match res { #pamErr(e) -> (a1, b1, #pamErr(e)), root -> (a1, b1, PamTree(root:, monoid: left.monoid)) }
+    },
+  }
+}

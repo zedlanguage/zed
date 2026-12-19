@@ -1,0 +1,172 @@
+import rt.pam.{pam_tree_len};
+import rt.pam_join.join_leapfrog.{leapfrog_intersect_seq, leapfrog_join_pam};
+import rt.pam_join.join_leapfrog_cursor.{
+  pam_cursor_current,
+  pam_cursor_new,
+  pam_cursor_next,
+  pam_cursor_seek_by,
+  seq_cursor_current,
+  seq_cursor_new,
+  seq_cursor_seek_by,
+  seq_tree_from_sorted,
+  seq_tree_len,
+  seq_tree_to_list,
+};
+import rt.pam_join.join_trie.{leapfrog_triejoin};
+import rt.pam_join.join_trie_rel.{trie_relation_from_tuples, trie_relation_len};
+import rt.pam_join.pam_ops.{pam_from_sorted_checked_by_budgeted};
+import rt.pam_monoid.{monoid_size_only};
+import rt.pam_node.{release_opt};
+import rt.pam_node_budget.{PamArena, pam_arena_with_node_bytes, pam_node_layout_bytes};
+import rt.pam_types.{PamVal, pam_std_ord};
+
+live_nodes(a: PamArena) -> int = a.nodes.len - a.free_list.len;
+
+mk_arena() -> PamArena = pam_arena_with_node_bytes(pam_node_layout_bytes());
+
+@test
+test_join_leapfrog_pam_and_seq() -> bool {
+  a0 = mk_arena();
+  m = monoid_size_only();
+  p1: [(PamVal, PamVal)] = [(#int(1), #int(1)), (#int(3), #int(3)), (#int(5), #int(5)), (#int(7), #int(7))];
+  p2: [(PamVal, PamVal)] = [(#int(2), #int(2)), (#int(3), #int(30)), (#int(5), #int(50)), (#int(8), #int(8))];
+  p3: [(PamVal, PamVal)] = [(#int(3), #int(300)), (#int(5), #int(500)), (#int(9), #int(9))];
+  (a1, _b0, t1_res) = pam_from_sorted_checked_by_budgeted(a0, m, pam_std_ord(), p1, #none);
+  match t1_res {
+    #pamErr(_) -> false,
+    t1 -> {
+      (a2, _b1, t2_res) = pam_from_sorted_checked_by_budgeted(a1, m, pam_std_ord(), p2, #none);
+      match t2_res {
+        #pamErr(_) -> false,
+        t2 -> {
+          (a3, _b2, t3_res) = pam_from_sorted_checked_by_budgeted(a2, m, pam_std_ord(), p3, #none);
+          match t3_res {
+            #pamErr(_) -> false,
+            t3 -> {
+              c0 = pam_cursor_new(a3, t1);
+              c1 = pam_cursor_next(a3, c0);
+              c2 = pam_cursor_seek_by(a3, c1, pam_std_ord(), #int(5));
+              ok_cur = match pam_cursor_current(a3, c2) { (#int(5), #int(5)) -> true, _ -> false };
+              (a4, lf_res) = leapfrog_join_pam(a3, [t1, t2, t3], (_k: PamVal, vs: [PamVal]) -> #int(vs.len));
+              match lf_res {
+                #pamErr(_) -> false,
+                tlf -> {
+                  ok_lf = pam_tree_len(a4, tlf) == 2;
+                  (a5, _b3, s1_res) = seq_tree_from_sorted(
+                    a4,
+                    [#int(1), #int(3), #int(5)],
+                    #ascending,
+                    #none,
+                  );
+                  match s1_res {
+                    #seqErr(_) -> false,
+                    s1 -> {
+                      (a6, _b4, s2_res) = seq_tree_from_sorted(
+                        a5,
+                        [#int(3), #int(5), #int(7)],
+                        #ascending,
+                        #none,
+                      );
+                      match s2_res {
+                        #seqErr(_) -> false,
+                        s2 -> {
+                          (a7, _b5, s_desc_res) = seq_tree_from_sorted(
+                            a6,
+                            [#int(7), #int(5), #int(3)],
+                            #descending,
+                            #none,
+                          );
+                          match s_desc_res {
+                            #seqErr(_) -> false,
+                            s_desc -> {
+                              ok_sc = match seq_cursor_new(a7, s1) {
+                                #seqErr(_) -> false,
+                                sc -> match seq_cursor_current(
+                                  a7,
+                                  seq_cursor_seek_by(a7, sc, pam_std_ord(), #int(3)),
+                                ) {
+                                  #int(3) -> true,
+                                  _ -> false,
+                                },
+                              };
+                              (a8, si_res) = leapfrog_intersect_seq(a7, [s1, s2]);
+                              match si_res {
+                                #seqErr(_) -> false,
+                                si -> {
+                                  (a9, bad_ord) = leapfrog_intersect_seq(a8, [s1, s_desc]);
+                                  ok_incompat = match bad_ord {
+                                    #seqErr(#incompatibleOrder(_)) -> true,
+                                    _ -> false,
+                                  };
+                                  ok_si = seq_tree_len(a9, si) == 2 && seq_tree_to_list(a9, si).len == 2;
+                                  a10 = release_opt(
+                                    release_opt(
+                                      release_opt(
+                                        release_opt(
+                                          release_opt(
+                                            release_opt(
+                                              release_opt(release_opt(a9, si.tree.root), s_desc.tree.root),
+                                              s2.tree.root,
+                                            ),
+                                            s1.tree.root,
+                                          ),
+                                          tlf.root,
+                                        ),
+                                        t3.root,
+                                      ),
+                                      t2.root,
+                                    ),
+                                    t1.root,
+                                  );
+                                  ok_cur && ok_lf && ok_sc && ok_si && ok_incompat && live_nodes(a10) == 0
+                                },
+                              }
+                            },
+                          }
+                        },
+                      }
+                    },
+                  }
+                },
+              }
+            },
+          }
+        },
+      }
+    },
+  }
+}
+
+@test
+test_join_trie_triangle_and_errors() -> bool {
+  a0 = mk_arena();
+  edges: [[PamVal]] = [[#int(1), #int(2)], [#int(2), #int(3)], [#int(1), #int(3)], [#int(2), #int(4)]];
+  (a1, _b0, r1_res) = trie_relation_from_tuples(a0, [0, 1], edges, #none);
+  match r1_res {
+    #trieErr(_) -> false,
+    r1 -> {
+      (a2, _b1, r2_res) = trie_relation_from_tuples(a1, [1, 2], edges, #none);
+      match r2_res {
+        #trieErr(_) -> false,
+        r2 -> {
+          (a3, _b2, r3_res) = trie_relation_from_tuples(a2, [0, 2], edges, #none);
+          match r3_res {
+            #trieErr(_) -> false,
+            r3 -> {
+              tris = leapfrog_triejoin(a3, 3, [r1, r2, r3]);
+              ok_tri = match tris { #trieErr(_) -> false, rows -> rows.len == 1 };
+              (a4, _b3, bad_order) = trie_relation_from_tuples(a3, [1, 0], edges, #none);
+              ok_bad = match bad_order { #trieErr(#invalidSchema) -> true, _ -> false };
+              ok_len = trie_relation_len(a4, r1) == 4;
+              a5 = release_opt(
+                release_opt(release_opt(a4, r3.tuples.tree.root), r2.tuples.tree.root),
+                r1.tuples.tree.root,
+              );
+              ok_tri && ok_bad && ok_len && live_nodes(a5) == 0
+            },
+          }
+        },
+      }
+    },
+  }
+}

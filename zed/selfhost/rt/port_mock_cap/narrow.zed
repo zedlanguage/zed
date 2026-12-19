@@ -1,0 +1,421 @@
+//! Mirrors: crates/zed-rt/src/port_cap/narrow.rs
+
+import num.error.{int_dec_str};
+import rt.port_cap.{PortError, normalize_port_path};
+import rt.port_mock_cap.grants.{
+  NetGrant,
+  PortRange,
+  ProcGrant,
+  host_pattern_encode_str,
+  net_grant_intersect,
+  net_grant_matches_host_port,
+  proc_grant_intersect,
+  validate_env_name,
+};
+import rt.port_mock_cap.grants_ip.{parse_socket_addr_str};
+
+/// Grouped constants for extended capability checks and narrowing.
+local NARROW_K = { #zero -> 0, #one -> 1, #asciiSlash -> 47 };
+
+/// Returns `true` iff [name] is a protected manifest basename (`zed.manifest` or `zed.pins`).
+is_protected_manifest_basename(name: Utf8String) -> bool = name == "zed.manifest" || name == "zed.pins";
+
+/// Extracts the final path component after the last `/` (or [norm] itself).
+local path_basename(norm: Utf8String) -> Utf8String {
+  last_slash = loop i {
+    initial .hit = -1;
+    while i < norm.byte_len;
+    if (norm.byte_at(i) else #outOfBounds -> -1) == NARROW_K[#asciiSlash] {
+      hit' = i;
+    };
+  }.hit;
+  if last_slash < NARROW_K[#zero] { norm } else {
+    loop i {
+      initial .parts: [Utf8String] = [];
+      while i < norm.byte_len - last_slash - NARROW_K[#one];
+      b = norm.byte_at(last_slash + NARROW_K[#one] + i) else #outOfBounds -> 0;
+      parts' = parts.push(if b >= 0 && b <= 127 then from_codepoint(b) else "");
+    }.parts.concat("")
+  }
+}
+
+/// Returns `true` iff writing [norm] targets a protected manifest without an exact-path grant.
+is_protected_manifest_write(
+  norm: Utf8String,
+  grants: Map(Utf8String, bool),
+) -> bool = is_protected_manifest_basename(path_basename(norm))
+  && !(grants.get(norm) else #notFound -> false);
+
+/// Returns prefix slice `s[0..len)` for ASCII path prefixes.
+local ascii_prefix(s: Utf8String, len: int) -> Utf8String = loop i {
+  initial .parts: [Utf8String] = [];
+  while i < len;
+  b = s.byte_at(i) else #outOfBounds -> 0;
+  parts' = parts.push(if b >= 0 && b <= 127 then from_codepoint(b) else "");
+}.parts.concat("");
+
+/// Returns `true` iff normalized [target] is covered by [grants] (`O(path_depth)`).
+path_covered_by_set(target: Utf8String, grants: Map(Utf8String, bool)) -> bool = if target.byte_len
+  == NARROW_K[#zero] { false } else if grants.get(target) else #notFound -> false {
+  true
+} else if (target.byte_at(0) else #outOfBounds -> 0) == NARROW_K[#asciiSlash]
+  && (grants.get("/") else #notFound -> false) { true } else if (target.byte_at(0) else #outOfBounds -> 0)
+  != NARROW_K[#asciiSlash]
+  && (grants.get(".") else #notFound -> false) { true } else {
+  loop {
+    initial cur_len = target.byte_len;
+    initial .hit = false;
+    while cur_len > NARROW_K[#one] && !hit;
+    slash = loop {
+      initial .j = cur_len - NARROW_K[#one];
+      initial .found = -1;
+      while j > NARROW_K[#zero] && found < NARROW_K[#zero];
+      if (target.byte_at(j) else #outOfBounds -> -1) == NARROW_K[#asciiSlash] {
+        found' = j;
+      };
+      j' = j - NARROW_K[#one];
+    }.found;
+    if slash <= NARROW_K[#zero] {
+      cur_len' = NARROW_K[#zero];
+    } else {
+      pfx = ascii_prefix(target, slash);
+      if grants.get(pfx) else #notFound -> false {
+        hit' = true;
+      };
+      cur_len' = slash;
+    };
+  }.hit
+};
+
+/// Exact intersection of two normalized path prefix sets.
+intersect_path_sets(a: Map(Utf8String, bool), b: Map(Utf8String, bool)) -> Map(Utf8String, bool) {
+  as_arr = a.keys();
+  s1 = loop i {
+    initial .out: Map(Utf8String, bool) = Map();
+    while i < as_arr.len;
+    p = as_arr[i] else #outOfBounds -> "";
+    if path_covered_by_set(p, b) {
+      out' = out.set(p, true);
+    };
+  }.out;
+  bs_arr = b.keys();
+  loop i {
+    initial .out = s1;
+    while i < bs_arr.len;
+    q = bs_arr[i] else #outOfBounds -> "";
+    if path_covered_by_set(q, a) {
+      out' = out.set(q, true);
+    };
+  }.out
+}
+
+/// Canonical string key for deduplicating [NetGrant] entries.
+local net_grant_key(g: NetGrant) -> Utf8String = host_pattern_encode_str(g.host)
+  ++ ":"
+  ++ int_dec_str(g.ports.start)
+  ++ "-"
+  ++ int_dec_str(g.ports.end);
+
+/// Exact intersection of two [NetGrant] lists (deduplicated).
+intersect_net_grants(a: [NetGrant], b: [NetGrant]) -> [NetGrant] {
+  st = loop i {
+    initial .out: [NetGrant] = [];
+    initial .seen: Map(Utf8String, bool) = Map();
+    while i < a.len;
+    ga = a[i] else #outOfBounds -> NetGrant(host: #exactHost(""), ports: PortRange(start: 0, end: 0));
+    inner = loop j {
+      initial .o2 = out;
+      initial .s2 = seen;
+      while j < b.len;
+      gb = b[j] else #outOfBounds -> NetGrant(host: #exactHost(""), ports: PortRange(start: 0, end: 0));
+      (o2', s2') = match net_grant_intersect(ga, gb) {
+        #none -> (o2, s2),
+        ng -> {
+          k = net_grant_key(ng);
+          if !(s2.get(k) else #notFound -> false) { (o2.push(ng), s2.set(k, true)) } else { (o2, s2) }
+        },
+      };
+    };
+    out' = inner.o2;
+    seen' = inner.s2;
+  };
+  st.out
+}
+
+/// Exact intersection of two [ProcGrant] lists keyed by normalized executable path (`O(n + m)`).
+intersect_proc_grants(a: [ProcGrant], b: [ProcGrant]) -> [ProcGrant] {
+  by_exe = loop i {
+    initial .m: Map(Utf8String, [ProcGrant]) = Map();
+    while i < b.len;
+    gb = b[i] else #outOfBounds -> ProcGrant(executable: "", allowed_env: Map());
+    empty_pg: [ProcGrant] = [];
+    prev = m.get(gb.executable) else #notFound -> empty_pg;
+    m' = m.set(gb.executable, prev.push(gb));
+  }.m;
+  loop i {
+    initial .out: [ProcGrant] = [];
+    while i < a.len;
+    ga = a[i] else #outOfBounds -> ProcGrant(executable: "", allowed_env: Map());
+    empty_cands: [ProcGrant] = [];
+    cands = by_exe.get(ga.executable) else #notFound -> empty_cands;
+    out' = loop j {
+      initial .o2 = out;
+      while j < cands.len;
+      gb = cands[j] else #outOfBounds -> ProcGrant(executable: "", allowed_env: Map());
+      o2' = match proc_grant_intersect(ga, gb) { #none -> o2, ng -> o2.push(ng) };
+    }.o2;
+  }.out
+}
+
+/// Full R5 extended capability set with default-deny enforcement and exact intersectional narrowing.
+struct ExtPortCaps {
+  stdin: bool,
+  stdout: bool,
+  stderr: bool,
+  clock: bool,
+  read_paths: Map(Utf8String, bool),
+  write_paths: Map(Utf8String, bool),
+  net_connect: [NetGrant],
+  net_listen: [NetGrant],
+  proc_spawn: [ProcGrant],
+  env_vars: Map(Utf8String, bool),
+  log: bool,
+  pmu: bool,
+  signal: bool,
+}
+
+/// Creates a deny-all [ExtPortCaps].
+ext_caps_deny_all() -> ExtPortCaps = ExtPortCaps(
+  stdin: false,
+  stdout: false,
+  stderr: false,
+  clock: false,
+  read_paths: Map(),
+  write_paths: Map(),
+  net_connect: [],
+  net_listen: [],
+  proc_spawn: [],
+  env_vars: Map(),
+  log: false,
+  pmu: false,
+  signal: false,
+);
+
+/// Creates a stdio-only [ExtPortCaps].
+ext_caps_stdio() -> ExtPortCaps = ext_caps_deny_all() with { stdin = true, stdout = true, stderr = true };
+
+/// Sets `clock` capability on [caps].
+ext_caps_with_clock(caps: ExtPortCaps, allow: bool) -> ExtPortCaps = caps with { clock = allow };
+
+/// Sets structured `log` capability on [caps].
+ext_caps_with_log(caps: ExtPortCaps, allow: bool) -> ExtPortCaps = caps with { log = allow };
+
+/// Sets hardware PMU telemetry capability on [caps].
+ext_caps_with_pmu(caps: ExtPortCaps, allow: bool) -> ExtPortCaps = caps with { pmu = allow };
+
+/// Sets POSIX `signal` capability on [caps].
+ext_caps_with_signal(caps: ExtPortCaps, allow: bool) -> ExtPortCaps = caps with { signal = allow };
+
+/// Grants read path prefix [raw] on [caps].
+ext_caps_allow_read(caps: ExtPortCaps, raw: Utf8String) -> ExtPortCaps
+  | PortError = match normalize_port_path(raw) {
+  (err is PortError) -> err,
+  norm -> caps with { read_paths = caps.read_paths.set(norm, true) },
+};
+
+/// Grants write path prefix [raw] on [caps].
+ext_caps_allow_write(caps: ExtPortCaps, raw: Utf8String) -> ExtPortCaps
+  | PortError = match normalize_port_path(raw) {
+  (err is PortError) -> err,
+  norm -> caps with { write_paths = caps.write_paths.set(norm, true) },
+};
+
+/// Grants access to environment variable [name].
+ext_caps_allow_env(caps: ExtPortCaps, name: Utf8String) -> ExtPortCaps | PortError = match validate_env_name(
+  name,
+) {
+  (err is PortError) -> err,
+  valid -> caps with { env_vars = caps.env_vars.set(valid, true) },
+};
+
+/// Grants outbound TCP/UDP connect/send capability matched_grants [grant].
+ext_caps_allow_net_connect(caps: ExtPortCaps, grant: NetGrant) -> ExtPortCaps = caps with {
+  net_connect = caps.net_connect.push(grant),
+};
+
+/// Grants local TCP listen / UDP bind capability matched_grants [grant].
+ext_caps_allow_net_listen(caps: ExtPortCaps, grant: NetGrant) -> ExtPortCaps = caps with {
+  net_listen = caps.net_listen.push(grant),
+};
+
+/// Grants child process spawning matched_grants [grant].
+ext_caps_allow_proc_spawn(caps: ExtPortCaps, grant: ProcGrant) -> ExtPortCaps = caps with {
+  proc_spawn = caps.proc_spawn.push(grant),
+};
+
+/// Validates a boolean capability flag, returning `#ok` or `#permissionDenied`.
+local check_cap_flag(allowed: bool, cap: Utf8String) -> #ok | PortError = if allowed { #ok } else {
+  #permissionDenied(cap, cap)
+};
+
+/// Validates `stdin` capability.
+ext_caps_check_stdin(caps: ExtPortCaps) -> #ok | PortError = check_cap_flag(caps.stdin, "stdin");
+
+/// Validates `stdout` capability.
+ext_caps_check_stdout(caps: ExtPortCaps) -> #ok | PortError = check_cap_flag(caps.stdout, "stdout");
+
+/// Validates `stderr` capability.
+ext_caps_check_stderr(caps: ExtPortCaps) -> #ok | PortError = check_cap_flag(caps.stderr, "stderr");
+
+/// Validates `clock` capability.
+ext_caps_check_clock(caps: ExtPortCaps) -> #ok | PortError = check_cap_flag(caps.clock, "clock");
+
+/// Validates structured `log` capability.
+ext_caps_check_log(caps: ExtPortCaps) -> #ok | PortError = check_cap_flag(caps.log, "log");
+
+/// Validates hardware PMU telemetry capability.
+ext_caps_check_pmu(caps: ExtPortCaps) -> #ok | PortError = check_cap_flag(caps.pmu, "pmu");
+
+/// Validates POSIX `signal` capability.
+ext_caps_check_signal(caps: ExtPortCaps) -> #ok | PortError = check_cap_flag(caps.signal, "signal");
+
+/// Validates read path access against `caps.read_paths`.
+ext_caps_check_read_path(caps: ExtPortCaps, raw: Utf8String) -> Utf8String
+  | PortError = match normalize_port_path(raw) {
+  (err is PortError) -> err,
+  norm -> if path_covered_by_set(norm, caps.read_paths) { norm } else { #permissionDenied("fs.read", norm) },
+};
+
+/// Validates write path access against `caps.write_paths`, enforcing protected manifest checks.
+ext_caps_check_write_path(caps: ExtPortCaps, raw: Utf8String) -> Utf8String
+  | PortError = match normalize_port_path(raw) {
+  (err is PortError) -> err,
+  norm -> if is_protected_manifest_write(norm, caps.write_paths) {
+    #permissionDenied("fs.write", norm)
+  } else if path_covered_by_set(norm, caps.write_paths) { norm } else { #permissionDenied("fs.write", norm) },
+};
+
+/// Validates environment variable read permission for [name].
+ext_caps_check_env(caps: ExtPortCaps, name: Utf8String) -> #ok | PortError = match validate_env_name(name) {
+  (err is PortError) -> err,
+  valid -> if caps.env_vars.get(valid) else #notFound -> false then #ok else #permissionDenied("env", valid),
+};
+
+/// Validates outbound network connect permission for `(host, port)`.
+ext_caps_check_net_connect_host(caps: ExtPortCaps, host: Utf8String, port: int) -> #ok | PortError {
+  ok = loop i {
+    initial .hit = false;
+    while i < caps.net_connect.len && !hit;
+    g = caps.net_connect[i]
+      else #outOfBounds -> NetGrant(host: #exactHost(""), ports: PortRange(start: 0, end: 0));
+    if net_grant_matches_host_port(g, host, port) {
+      hit' = true;
+    };
+  }.hit;
+  if ok then #ok else #permissionDenied("net.connect", host ++ ":" ++ int_dec_str(port))
+}
+
+/// Validates outbound network connect permission for socket address string [addr].
+ext_caps_check_net_connect_addr(caps: ExtPortCaps, addr: Utf8String) -> #ok
+  | PortError = match parse_socket_addr_str(addr) {
+  #none -> #io("net", "invalid socket address `" ++ addr ++ "`"),
+  (host, port) -> ext_caps_check_net_connect_host(caps, host, port),
+};
+
+/// Validates local network bind/listen permission for `(host, port)`.
+ext_caps_check_net_listen_host(caps: ExtPortCaps, host: Utf8String, port: int) -> #ok | PortError {
+  ok = loop i {
+    initial .hit = false;
+    while i < caps.net_listen.len && !hit;
+    g = caps.net_listen[i]
+      else #outOfBounds -> NetGrant(host: #exactHost(""), ports: PortRange(start: 0, end: 0));
+    if net_grant_matches_host_port(g, host, port) {
+      hit' = true;
+    };
+  }.hit;
+  if ok then #ok else #permissionDenied("net.listen", host ++ ":" ++ int_dec_str(port))
+}
+
+/// Validates local network bind/listen permission for socket address string [addr].
+ext_caps_check_net_listen_addr(caps: ExtPortCaps, addr: Utf8String) -> #ok
+  | PortError = match parse_socket_addr_str(addr) {
+  #none -> #io("net", "invalid socket address `" ++ addr ++ "`"),
+  (host, port) -> ext_caps_check_net_listen_host(caps, host, port),
+};
+
+/// Validates child process spawn permission for [executable] and all requested [env_keys].
+ext_caps_check_proc_spawn(caps: ExtPortCaps, executable: Utf8String, env_keys: [Utf8String]) -> Utf8String
+  | PortError = match normalize_port_path(executable) {
+  (err is PortError) -> err,
+  norm -> if (norm.byte_at(0) else #outOfBounds -> 0) != NARROW_K[#asciiSlash] || norm == "/" {
+    #invalidPath(executable)
+  } else {
+    bad_env = loop i {
+      initial .bad: PortError | #none = #none;
+      while i < env_keys.len && bad == #none;
+      bad' = match validate_env_name(env_keys[i] else #outOfBounds -> "") {
+        (err is PortError) -> err,
+        _ -> bad,
+      };
+    }.bad;
+    match bad_env {
+      (err is PortError) -> err,
+      #none -> {
+        matched_grants = loop i {
+          initial .ms: [ProcGrant] = [];
+          while i < caps.proc_spawn.len;
+          g = caps.proc_spawn[i] else #outOfBounds -> ProcGrant(executable: "", allowed_env: Map());
+          if g.executable == norm {
+            ms' = ms.push(g);
+          };
+        }.ms;
+        if matched_grants.len == NARROW_K[#zero] { #permissionDenied("proc.spawn", norm) } else {
+          env_ok = loop i {
+            initial .ok = false;
+            while i < matched_grants.len && !ok;
+            g = matched_grants[i] else #outOfBounds -> ProcGrant(executable: "", allowed_env: Map());
+            all_k = loop j {
+              initial .has = true;
+              while j < env_keys.len && has;
+              if !(g.allowed_env.get(env_keys[j] else #outOfBounds -> "") else #notFound -> false) {
+                has' = false;
+              };
+            }.has;
+            if all_k {
+              ok' = true;
+            };
+          }.ok;
+          if env_ok then norm else #permissionDenied("proc.env", norm ++ " (" ++ env_keys.concat(",") ++ ")")
+        }
+      },
+    }
+  },
+};
+
+/// Exact intersectional capability narrowing across all 13 axes (`design/03-06 §6.10`).
+ext_caps_intersect(a: ExtPortCaps, b: ExtPortCaps) -> ExtPortCaps {
+  e_arr = a.env_vars.keys();
+  env_inter = loop i {
+    initial .out: Map(Utf8String, bool) = Map();
+    while i < e_arr.len;
+    k = e_arr[i] else #outOfBounds -> "";
+    if b.env_vars.get(k) else #notFound -> false {
+      out' = out.set(k, true);
+    };
+  }.out;
+  ExtPortCaps(
+    stdin: a.stdin && b.stdin,
+    stdout: a.stdout && b.stdout,
+    stderr: a.stderr && b.stderr,
+    clock: a.clock && b.clock,
+    read_paths: intersect_path_sets(a.read_paths, b.read_paths),
+    write_paths: intersect_path_sets(a.write_paths, b.write_paths),
+    net_connect: intersect_net_grants(a.net_connect, b.net_connect),
+    net_listen: intersect_net_grants(a.net_listen, b.net_listen),
+    proc_spawn: intersect_proc_grants(a.proc_spawn, b.proc_spawn),
+    env_vars: env_inter,
+    log: a.log && b.log,
+    pmu: a.pmu && b.pmu,
+    signal: a.signal && b.signal,
+  )
+}

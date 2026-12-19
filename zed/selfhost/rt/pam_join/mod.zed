@@ -1,0 +1,119 @@
+//! Mirrors: crates/zed-rt/src/join.rs
+//!
+//! Self-contained pure-Zed selfhost runtime mirror package for PAM bulk/join/split/scan operations and
+//! binary, diff, interval, leapfrog, and trie join engines.
+
+import rt.pam_join.join_binary.{OwnedJoin3Opts, SameKeyCombine, join3_owned, join3_owned_by_budgeted};
+import rt.pam_join.join_diff.{
+  DiffEntry,
+  DiffMode,
+  DiffStats,
+  apply_diff,
+  apply_diff_by_budgeted,
+  diff,
+  diff_by_budgeted,
+  trees_equal_by,
+};
+import rt.pam_join.join_interval.{
+  canonical_half_open_ranges,
+  interval_overlap_join,
+  query_overlaps,
+  range_algebra_difference,
+  range_algebra_intersect,
+  range_algebra_union,
+};
+import rt.pam_join.join_interval_sweep.{
+  IntervalKey,
+  OverlapKind,
+  OverlapMatch,
+  interval_key_decode,
+  interval_key_encode,
+  interval_key_new,
+  intervals_overlap,
+  monoid_max_end,
+  sweep_overlap_join,
+};
+import rt.pam_join.join_leapfrog.{
+  leapfrog_intersect_seq,
+  leapfrog_intersect_seq_by_budgeted,
+  leapfrog_join_pam,
+  leapfrog_join_pam_by_budgeted,
+};
+import rt.pam_join.join_leapfrog_cursor.{
+  OrderTag,
+  PamCursor,
+  SeqCursor,
+  SeqErr,
+  SeqError,
+  SeqTree,
+  pam_cursor_new,
+  seq_cursor_new,
+  seq_tree_from_sorted,
+};
+import rt.pam_join.join_policy.{
+  Join3Kind,
+  JoinEntry,
+  canonicalize_region_error_by,
+  classify_join3,
+  join3_entries,
+  join3_entries_by_budgeted,
+  join3_kind_all_meaningful,
+  policy_for_kind,
+};
+import rt.pam_join.join_trie.{leapfrog_triejoin};
+import rt.pam_join.join_trie_rel.{
+  TrieJoinErr,
+  TrieJoinError,
+  TrieRelation,
+  trie_relation_col_of,
+  trie_relation_from_tuples,
+  trie_relation_is_empty,
+  trie_relation_len,
+};
+import rt.pam_join.pam_bulk.{map_entries_raw, union_with_raw};
+import rt.pam_join.pam_bulk_diff.{difference_raw, sym_diff_raw};
+import rt.pam_join.pam_iter.{PamIter, pam_iter_collect, pam_iter_new, pam_iter_next, verify_tree_invariants};
+import rt.pam_join.pam_join.{
+  join2_owned,
+  join_owned,
+  pam_tree_join2_by_budgeted,
+  pam_tree_join_by_budgeted,
+  pop_min_owned,
+};
+import rt.pam_join.pam_join3.{Join3Policy, RegionPolicy, intersect_with_raw, join3_raw};
+import rt.pam_join.pam_ops.{
+  pam_canonical_f64_prefix_scan_exclusive,
+  pam_canonical_f64_prefix_scan_inclusive,
+  pam_canonical_f64_sum,
+  pam_difference_by_budgeted,
+  pam_from_sorted,
+  pam_from_sorted_checked_by_budgeted,
+  pam_intersect_with_by_budgeted,
+  pam_join3_by_budgeted,
+  pam_map_reduce,
+  pam_map_values_budgeted,
+  pam_prefix_scan_budgeted,
+  pam_range_canonical_f64_sum,
+  pam_range_canonical_f64_sum_by,
+  pam_sym_diff_by_budgeted,
+  pam_union_with_by_budgeted,
+  pam_where_budgeted,
+};
+import rt.pam_join.pam_scan.{
+  from_sorted_checked_raw,
+  from_sorted_raw,
+  map_reduce_raw,
+  prefix_scan_raw,
+  range_canonical_f64_raw,
+  where_raw,
+};
+import rt.pam_join.pam_split.{split_borrowed, split_kv_borrowed, split_kv_owned, split_owned};
+import rt.pam_join.pam_split_summary.{
+  pam_tree_prefix_summary_by,
+  pam_tree_range_summary_by,
+  prefix_summary_raw,
+  range_summary_raw,
+};
+
+/// Returns the count of mirrored Rust runtime modules in `zed/selfhost/rt/pam_join/`.
+pam_join_module_count() -> int = 15;

@@ -1,0 +1,8 @@
+//! expect-reject: E_UNIT_CONVERSION_REJECTED
+//!
+//! Converting metres into seconds via `.to("s")` is dimensionally impossible.
+//!
+//! - Ports: crates/zed-driver/tests/r6_units_edges.rs
+
+/// Requests an impossible unit conversion from metres to seconds.
+bad_unit_convert(d: f64 with units("m")) -> f64 with units("s") = d.to("s");

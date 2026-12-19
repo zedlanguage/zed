@@ -1,0 +1,423 @@
+//! Mirrors: crates/zed-rt/src/join/leapfrog.rs
+
+import rt.pam.{PamTree, pam_tree_is_empty, pam_tree_new};
+import rt.pam_join.join_leapfrog_cursor.{
+  IndexedPamCursor,
+  PamCursor,
+  SeqCursor,
+  SeqError,
+  SeqTree,
+  pam_cursor_current,
+  pam_cursor_new,
+  pam_cursor_next,
+  pam_cursor_seek_by,
+  seq_cursor_current,
+  seq_cursor_new,
+  seq_cursor_next,
+  seq_cursor_seek_by,
+  seq_tree_from_sorted,
+  seq_tree_is_empty,
+  seq_tree_new,
+};
+import rt.pam_join.pam_scan.{from_sorted_raw};
+import rt.pam_monoid.{PamMonoid, monoid_size_only};
+import rt.pam_node_budget.{OptBudget, PamArena};
+import rt.pam_types.{PamError, PamOrdFn, PamVal, pam_std_ord};
+import rt.word_atoms.{Ord};
+
+/// Wraps cyclic index `p + 1` modulo `k`.
+local next_ring(p: int, k: int) -> int = if p + 1 == k then 0 else p + 1;
+
+/// Wraps cyclic index `p - 1` modulo `k`.
+local prev_ring(p: int, k: int) -> int = if p == 0 then k - 1 else p - 1;
+
+/// Compares two [IndexedPamCursor] entries by current key under [ord].
+local cmp_pam_cursor_entry(arena: PamArena, a: IndexedPamCursor, b: IndexedPamCursor, ord: PamOrdFn) -> Ord
+  | PamError = match pam_cursor_current(arena, a.cursor) {
+  #none -> #eq,
+  (ka, _) -> match pam_cursor_current(arena, b.cursor) { #none -> #eq, (kb, _) -> ord(ka, kb) },
+};
+
+/// Iterative bottom-up `O(k log k)` fallible merge sort for [IndexedPamCursor] entries.
+local sort_pam_cursors(arena: PamArena, items: [IndexedPamCursor], ord: PamOrdFn) -> [IndexedPamCursor]
+  | PamError {
+  n = items.len;
+  if n <= 1 { items } else {
+    res = loop {
+      initial .cur: [IndexedPamCursor] = items;
+      initial .width = 1;
+      initial .err: PamError | #none = #none;
+      while width < n && match err { #none -> true, _ -> false };
+      pass = loop {
+        initial .start = 0;
+        initial .dst: [IndexedPamCursor] = [];
+        initial .perr: PamError | #none = #none;
+        while start < n && match perr { #none -> true, _ -> false };
+        mid = if start + width < n then start + width else n;
+        end = if start + 2 * width < n then start + 2 * width else n;
+        merged = loop {
+          initial .i = start;
+          initial .j = mid;
+          initial .acc: [IndexedPamCursor] = dst;
+          initial .merr: PamError | #none = #none;
+          while (i < mid || j < end) && match merr { #none -> true, _ -> false };
+          if i >= mid {
+            acc' = acc.push(
+              cur[j] else #outOfBounds -> IndexedPamCursor(orig_idx: 0, cursor: PamCursor(stack: [])),
+            );
+            j' = j + 1;
+          } else if j >= end {
+            acc' = acc.push(
+              cur[i] else #outOfBounds -> IndexedPamCursor(orig_idx: 0, cursor: PamCursor(stack: [])),
+            );
+            i' = i + 1;
+          } else {
+            ai = cur[i] else #outOfBounds -> IndexedPamCursor(orig_idx: 0, cursor: PamCursor(stack: []));
+            bj = cur[j] else #outOfBounds -> IndexedPamCursor(orig_idx: 0, cursor: PamCursor(stack: []));
+            match cmp_pam_cursor_entry(arena, ai, bj, ord) {
+              #pamErr(e) -> {
+                merr' = #pamErr(e);
+              },
+              #gt -> {
+                acc' = acc.push(bj);
+                j' = j + 1;
+              },
+              _ -> {
+                acc' = acc.push(ai);
+                i' = i + 1;
+              },
+            };
+          };
+        };
+        perr' = merged.merr;
+        dst' = merged.acc;
+        start' = start + 2 * width;
+      };
+      err' = pass.perr;
+      cur' = pass.dst;
+      width' = width * 2;
+    };
+    match res.err { #pamErr(e) -> #pamErr(e), #none -> res.cur }
+  }
+}
+
+/// Iterative bottom-up `O(k log k)` fallible merge sort for [SeqCursor] entries.
+local sort_seq_cursors(arena: PamArena, items: [SeqCursor], ord: PamOrdFn) -> [SeqCursor] | SeqError {
+  n = items.len;
+  if n <= 1 { items } else {
+    res = loop {
+      initial .cur: [SeqCursor] = items;
+      initial .width = 1;
+      initial .err: SeqError | #none = #none;
+      while width < n && match err { #none -> true, _ -> false };
+      pass = loop {
+        initial .start = 0;
+        initial .dst: [SeqCursor] = [];
+        initial .perr: SeqError | #none = #none;
+        while start < n && match perr { #none -> true, _ -> false };
+        mid = if start + width < n then start + width else n;
+        end = if start + 2 * width < n then start + 2 * width else n;
+        merged = loop {
+          initial .i = start;
+          initial .j = mid;
+          initial .acc: [SeqCursor] = dst;
+          initial .merr: SeqError | #none = #none;
+          while (i < mid || j < end) && match merr { #none -> true, _ -> false };
+          if i >= mid {
+            acc' = acc.push(cur[j] else #outOfBounds -> SeqCursor(stack: []));
+            j' = j + 1;
+          } else if j >= end {
+            acc' = acc.push(cur[i] else #outOfBounds -> SeqCursor(stack: []));
+            i' = i + 1;
+          } else {
+            ai = cur[i] else #outOfBounds -> SeqCursor(stack: []);
+            bj = cur[j] else #outOfBounds -> SeqCursor(stack: []);
+            cmp = match seq_cursor_current(arena, ai) {
+              #none -> #eq,
+              va -> match seq_cursor_current(arena, bj) { #none -> #eq, vb -> ord(va, vb) },
+            };
+            match cmp {
+              #pamErr(e) -> {
+                merr' = #seqErr(#pam(e));
+              },
+              #gt -> {
+                acc' = acc.push(bj);
+                j' = j + 1;
+              },
+              _ -> {
+                acc' = acc.push(ai);
+                i' = i + 1;
+              },
+            };
+          };
+        };
+        perr' = merged.merr;
+        dst' = merged.acc;
+        start' = start + 2 * width;
+      };
+      err' = pass.perr;
+      cur' = pass.dst;
+      width' = width * 2;
+    };
+    match res.err { #seqErr(e) -> #seqErr(e), #none -> res.cur }
+  }
+}
+
+/// Collects values from [entries] aligned to original relation order `0..k`.
+local collect_aligned_pam_vals(
+  arena: PamArena,
+  entries: [IndexedPamCursor],
+  k: int,
+  fallback: PamVal,
+) -> [PamVal] {
+  init = loop i {
+    initial .buf: [PamVal] = [];
+    while i < k;
+    buf' = buf.push(fallback);
+  };
+  filled = loop i {
+    initial .buf: [PamVal] = init.buf;
+    while i < entries.len;
+    e = entries[i] else #outOfBounds -> IndexedPamCursor(orig_idx: 0, cursor: PamCursor(stack: []));
+    v = match pam_cursor_current(arena, e.cursor) { #none -> fallback, (_, val) -> val };
+    buf' = buf.set(e.orig_idx, v) else #outOfBounds -> buf;
+  };
+  filled.buf
+}
+
+/// Runs the core Veldhuizen leapfrog loop across sorted [PamCursor] entries.
+local run_pam_leapfrog(
+  arena: PamArena,
+  sorted_entries: [IndexedPamCursor],
+  ord: PamOrdFn,
+  combine: (PamVal, [PamVal]) -> PamVal,
+) -> [(PamVal, PamVal)] | PamError {
+  k = sorted_entries.len;
+  step = loop {
+    initial .entries: [IndexedPamCursor] = sorted_entries;
+    initial .matched: [(PamVal, PamVal)] = [];
+    initial .p = 0;
+    initial .done = false;
+    initial .err: PamError | #none = #none;
+    while !done && match err { #none -> true, _ -> false };
+    ep = entries[p] else #outOfBounds -> IndexedPamCursor(orig_idx: 0, cursor: PamCursor(stack: []));
+    emax = entries[prev_ring(p, k)]
+      else #outOfBounds -> IndexedPamCursor(orig_idx: 0, cursor: PamCursor(stack: []));
+    match pam_cursor_current(arena, ep.cursor) {
+      #none -> {
+        done' = true;
+      },
+      (min_k, min_v) -> match pam_cursor_current(arena, emax.cursor) {
+        #none -> {
+          done' = true;
+        },
+        (max_k, _) -> match ord(min_k, max_k) {
+          #pamErr(e) -> {
+            err' = #pamErr(e);
+          },
+          #eq -> {
+            vals = collect_aligned_pam_vals(arena, entries, k, min_v);
+            matched' = matched.push((min_k, combine(min_k, vals)));
+            next_ep = IndexedPamCursor(orig_idx: ep.orig_idx, cursor: pam_cursor_next(arena, ep.cursor));
+            entries' = entries.set(p, next_ep) else #outOfBounds -> entries;
+            p' = next_ring(p, k);
+          },
+          _ -> match pam_cursor_seek_by(arena, ep.cursor, ord, max_k) {
+            #pamErr(e) -> {
+              err' = #pamErr(e);
+            },
+            sought -> {
+              next_ep = IndexedPamCursor(orig_idx: ep.orig_idx, cursor: sought);
+              entries' = entries.set(p, next_ep) else #outOfBounds -> entries;
+              p' = next_ring(p, k);
+            },
+          },
+        },
+      },
+    };
+  };
+  match step.err { #pamErr(e) -> #pamErr(e), #none -> step.matched }
+}
+
+/// N-way Veldhuizen Leapfrog Join intersecting `k` [PamTree] relations under [ord].
+leapfrog_join_pam_by_budgeted(
+  arena: PamArena,
+  relations: [PamTree],
+  ord: PamOrdFn,
+  combine: (PamVal, [PamVal]) -> PamVal,
+  out_monoid: PamMonoid,
+  budget: OptBudget,
+) -> (PamArena, OptBudget, PamTree | PamError) {
+  k = relations.len;
+  empty_check = loop i {
+    initial .has_empty = k == 0;
+    while i < k && !has_empty;
+    rel = relations[i] else #outOfBounds -> pam_tree_new(monoid_size_only());
+    if pam_tree_is_empty(arena, rel) {
+      has_empty' = true;
+    };
+  };
+  if empty_check.has_empty { (arena, budget, pam_tree_new(out_monoid)) } else {
+    built = loop i {
+      initial .acc: [IndexedPamCursor] = [];
+      while i < k;
+      rel = relations[i] else #outOfBounds -> pam_tree_new(monoid_size_only());
+      acc' = acc.push(IndexedPamCursor(orig_idx: i, cursor: pam_cursor_new(arena, rel)));
+    };
+    match sort_pam_cursors(arena, built.acc, ord) {
+      #pamErr(e) -> (arena, budget, #pamErr(e)),
+      sorted_entries -> match run_pam_leapfrog(arena, sorted_entries, ord, combine) {
+        #pamErr(e) -> (arena, budget, #pamErr(e)),
+        matched -> {
+          (a1, b1, root_res) = from_sorted_raw(arena, out_monoid, matched, budget);
+          match root_res {
+            #pamErr(e) -> (a1, b1, #pamErr(e)),
+            root -> (a1, b1, PamTree(root:, monoid: out_monoid)),
+          }
+        },
+      },
+    }
+  }
+}
+
+/// N-way Veldhuizen Leapfrog Join intersecting `k` [PamTree] relations under [pam_std_ord].
+leapfrog_join_pam(arena: PamArena, relations: [PamTree], combine: (PamVal, [PamVal]) -> PamVal) -> (
+  PamArena,
+  PamTree | PamError,
+) {
+  (a1, _b, res) = leapfrog_join_pam_by_budgeted(
+    arena,
+    relations,
+    pam_std_ord(),
+    combine,
+    monoid_size_only(),
+    #none,
+  );
+  (a1, res)
+}
+
+/// Advances [cursor] past all consecutive elements equal to [hit] under [ord].
+local skip_seq_duplicates(arena: PamArena, cursor: SeqCursor, ord: PamOrdFn, hit: PamVal) -> SeqCursor
+  | SeqError {
+  res = loop {
+    initial .c = cursor;
+    initial .done = false;
+    initial .err: SeqError | #none = #none;
+    while !done && match err { #none -> true, _ -> false };
+    match seq_cursor_current(arena, c) {
+      #none -> {
+        done' = true;
+      },
+      cv -> match ord(cv, hit) {
+        #pamErr(e) -> {
+          err' = #seqErr(#pam(e));
+        },
+        #eq -> {
+          c' = seq_cursor_next(arena, c);
+        },
+        _ -> {
+          done' = true;
+        },
+      },
+    };
+  };
+  match res.err { #seqErr(e) -> #seqErr(e), #none -> res.c }
+}
+
+/// Runs the core Veldhuizen leapfrog intersection loop across sorted [SeqCursor] entries.
+local run_seq_leapfrog(arena: PamArena, sorted_c: [SeqCursor], ord: PamOrdFn) -> [PamVal] | SeqError {
+  k = sorted_c.len;
+  step = loop {
+    initial .cursors: [SeqCursor] = sorted_c;
+    initial .matched: [PamVal] = [];
+    initial .p = 0;
+    initial .done = false;
+    initial .err: SeqError | #none = #none;
+    while !done && match err { #none -> true, _ -> false };
+    cp = cursors[p] else #outOfBounds -> SeqCursor(stack: []);
+    cmax = cursors[prev_ring(p, k)] else #outOfBounds -> SeqCursor(stack: []);
+    match seq_cursor_current(arena, cp) {
+      #none -> {
+        done' = true;
+      },
+      min_v -> match seq_cursor_current(arena, cmax) {
+        #none -> {
+          done' = true;
+        },
+        max_v -> match ord(min_v, max_v) {
+          #pamErr(e) -> {
+            err' = #seqErr(#pam(e));
+          },
+          #eq -> {
+            matched' = matched.push(min_v);
+            match skip_seq_duplicates(arena, cp, ord, min_v) {
+              #seqErr(e) -> {
+                err' = #seqErr(e);
+              },
+              next_c -> {
+                cursors' = cursors.set(p, next_c) else #outOfBounds -> cursors;
+                p' = next_ring(p, k);
+              },
+            };
+          },
+          _ -> match seq_cursor_seek_by(arena, cp, ord, max_v) {
+            #seqErr(e) -> {
+              err' = #seqErr(e);
+            },
+            sought -> {
+              cursors' = cursors.set(p, sought) else #outOfBounds -> cursors;
+              p' = next_ring(p, k);
+            },
+          },
+        },
+      },
+    };
+  };
+  match step.err { #seqErr(e) -> #seqErr(e), #none -> step.matched }
+}
+
+/// N-way Veldhuizen Leapfrog intersection over `k` ascending [SeqTree] relations under [ord].
+leapfrog_intersect_seq_by_budgeted(
+  arena: PamArena,
+  relations: [SeqTree],
+  ord: PamOrdFn,
+  budget: OptBudget,
+) -> (PamArena, OptBudget, SeqTree | SeqError) {
+  k = relations.len;
+  init = loop i {
+    initial .cursors: [SeqCursor] = [];
+    initial .has_empty = k == 0;
+    initial .err: SeqError | #none = #none;
+    while i < k && match err { #none -> true, _ -> false };
+    rel = relations[i] else #outOfBounds -> seq_tree_new(#unordered);
+    match seq_cursor_new(arena, rel) {
+      #seqErr(e) -> {
+        err' = #seqErr(e);
+      },
+      c -> {
+        cursors' = cursors.push(c);
+        if seq_tree_is_empty(arena, rel) {
+          has_empty' = true;
+        };
+      },
+    };
+  };
+  match init.err {
+    #seqErr(e) -> (arena, budget, #seqErr(e)),
+    #none -> if init.has_empty { (arena, budget, seq_tree_new(#strictlyAscending)) } else {
+      match sort_seq_cursors(arena, init.cursors, ord) {
+        #seqErr(e) -> (arena, budget, #seqErr(e)),
+        sorted_c -> match run_seq_leapfrog(arena, sorted_c, ord) {
+          #seqErr(e) -> (arena, budget, #seqErr(e)),
+          matched -> seq_tree_from_sorted(arena, matched, #strictlyAscending, budget),
+        },
+      }
+    },
+  }
+}
+
+/// N-way Leapfrog intersection over `k` ascending [SeqTree] relations under [pam_std_ord].
+leapfrog_intersect_seq(arena: PamArena, relations: [SeqTree]) -> (PamArena, SeqTree | SeqError) {
+  (a1, _b, res) = leapfrog_intersect_seq_by_budgeted(arena, relations, pam_std_ord(), #none);
+  (a1, res)
+}

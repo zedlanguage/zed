@@ -1,0 +1,377 @@
+//! Mirrors: crates/zed-rt/src/port_mock/codec_v3.rs
+
+import rt.port_cap.{PortError};
+import rt.port_mock_cap.codec_v3_io.{
+  v3_decode_fs_dir,
+  v3_decode_net,
+  v3_encode_fs_dir,
+  v3_encode_net,
+  v3_push_io_reason,
+  v3_push_store_row,
+  v3_push_u64_slice,
+  v3_read_io_reason,
+  v3_read_store_row,
+  v3_read_u64_vec,
+};
+import rt.port_mock_cap.port_log.{LogMode};
+import rt.port_mock_cap.types.{OomCause, ProcStatus, StoreRow};
+import rt.port_mock_cap.wire.{
+  FsDirEvent,
+  LogEvent,
+  NetEvent,
+  PolicyEvent,
+  ProcEvent,
+  RandomEvent,
+  ReplayPolicyKind,
+  ReplayPolicyOutcome,
+  ReplayStoreOp,
+  ReplayWaveStamp,
+  StoreEvent,
+  WireDecoder,
+  wire_push_bytes,
+  wire_push_i32_le,
+  wire_push_str,
+  wire_push_u64_le,
+  wire_read_checked_count,
+  wire_read_flag,
+  wire_read_i32,
+  wire_read_string,
+  wire_read_u64,
+  wire_read_u8,
+  wire_read_vec,
+};
+import rt.word_atoms.{mask_u64};
+
+/// Grouped constants for `ZEDRLOG3` event tags and 64-bit integrity checksum.
+local V3_K = {
+  #zero -> 0,
+  #one -> 1,
+  #tagWaveBoundary -> 11,
+  #tagFsDir -> 12,
+  #tagNet -> 13,
+  #tagProc -> 14,
+  #tagStore -> 15,
+  #tagLog -> 16,
+  #tagRandom -> 17,
+  #tagPolicy -> 18,
+  #byteMask -> 255,
+  #fnvOffset -> 14695981039346656037,
+  #fnvPrime -> 1099511628211,
+  #smMul1 -> 13787848793156543929,
+  #smMul2 -> 10723151780598845931,
+};
+
+/// Union of `ZEDRLOG3` wave-boundary and R5 capability port/policy replay events (`tags 11..=18`).
+type ReplayEventV3 = #waveBoundary(ReplayWaveStamp, int)
+  | #fsDir(FsDirEvent)
+  | #net(NetEvent)
+  | #proc(ProcEvent)
+  | #store(StoreEvent)
+  | #log(LogEvent)
+  | #random(RandomEvent)
+  | #policy(PolicyEvent);
+
+/// Returns `true` iff [tag] is a valid `ZEDRLOG3` event tag (`11..=18`).
+is_v3_tag(tag: int) -> bool = tag >= V3_K[#tagWaveBoundary] && tag <= V3_K[#tagPolicy];
+
+/// Deterministic 64-bit integrity checksum appended to every `ZEDRLOG3` frame.
+zedrlog3_checksum(bytes: [int]) -> int {
+  h0 = loop i {
+    initial .h = V3_K[#fnvOffset];
+    while i < bytes.len;
+    b = bitAnd(bytes[i] else #outOfBounds -> 0, V3_K[#byteMask]);
+    h' = mask_u64(bitXor(h, b) * V3_K[#fnvPrime]);
+  }.h;
+  h1 = mask_u64(bitXor(h0, shr(h0, 30)) * V3_K[#smMul1]);
+  h2 = mask_u64(bitXor(h1, shr(h1, 27)) * V3_K[#smMul2]);
+  mask_u64(bitXor(h2, shr(h2, 31)))
+}
+
+/// Encodes a [ProcEvent] (tag 14) onto [out].
+local v3_encode_proc(out: [int], ev: ProcEvent) -> [int] {
+  o1 = wire_push_u64_le(wire_push_str(out.push(V3_K[#tagProc]), ev.executable), ev.args.len);
+  o2 = loop i {
+    initial .acc = o1;
+    while i < ev.args.len;
+    acc' = wire_push_str(acc, ev.args[i] else #outOfBounds -> "");
+  }.acc;
+  o3 = wire_push_bytes(wire_push_bytes(o2, ev.stdout), ev.stderr);
+  match ev.status {
+    #ok -> o3.push(0),
+    #exit(code) -> o3.push(1).push(bitAnd(code, V3_K[#byteMask])),
+    #signal(sig) -> wire_push_i32_le(o3.push(2), sig),
+    #outOfMemory(#limit) -> o3.push(3).push(0),
+    #outOfMemory(#system) -> o3.push(3).push(1),
+    #timeout -> o3.push(4),
+  }
+}
+
+/// Decodes a [ProcStatus] from [dec].
+local v3_decode_proc_status(dec: WireDecoder) -> (WireDecoder, ProcStatus) | PortError {
+  st_pos = dec.pos;
+  match wire_read_u8(dec, "missing proc status tag") {
+    (err is PortError) -> err,
+    (d1, tag) -> match tag {
+      0 -> (d1, #ok),
+      1 -> match wire_read_u8(d1, "truncated proc exit code") {
+        (e is PortError) -> e,
+        (d2, code) -> (d2, #exit(code)),
+      },
+      2 -> match wire_read_i32(d1, "truncated proc signal") {
+        (e is PortError) -> e,
+        (d2, sig) -> (d2, #signal(sig)),
+      },
+      3 -> {
+        cpos = d1.pos;
+        match wire_read_u8(d1, "missing oom cause tag") {
+          (e is PortError) -> e,
+          (d2, ctag) -> match ctag {
+            0 -> (d2, #outOfMemory(#limit)),
+            1 -> (d2, #outOfMemory(#system)),
+            _ -> #corruptReplayLog(cpos, "unknown oom cause tag"),
+          },
+        }
+      },
+      4 -> (d1, #timeout),
+      _ -> #corruptReplayLog(st_pos, "unknown proc status tag"),
+    },
+  }
+}
+
+/// Decodes a [ProcEvent] body (after tag 14) from [dec].
+local v3_decode_proc(dec: WireDecoder) -> (WireDecoder, ProcEvent) | PortError = match wire_read_string(
+  dec,
+  "truncated proc executable",
+) {
+  (err is PortError) -> err,
+  (d1, executable) -> match wire_read_checked_count(d1, 8, "proc arg count exceeds remaining input") {
+    (e is PortError) -> e,
+    (d2, argc) -> {
+      st = loop i {
+        initial .cur = d2;
+        initial .args: [Utf8String] = [];
+        initial .err: PortError | #none = #none;
+        while i < argc && err == #none;
+        match wire_read_string(cur, "truncated proc arg") {
+          (e is PortError) -> {
+            err' = e;
+          },
+          (d3, arg) -> {
+            cur' = d3;
+            args' = args.push(arg);
+          },
+        };
+      };
+      match st.err {
+        (e is PortError) -> e,
+        #none -> match wire_read_vec(st.cur, "truncated proc stdout") {
+          (e is PortError) -> e,
+          (d4, stdout) -> match wire_read_vec(d4, "truncated proc stderr") {
+            (e is PortError) -> e,
+            (d5, stderr) -> match v3_decode_proc_status(d5) {
+              (e is PortError) -> e,
+              (d6, status) -> (d6, ProcEvent(executable:, args: st.args, stdout:, stderr:, status:)),
+            },
+          },
+        },
+      }
+    },
+  },
+};
+
+/// Encodes a [StoreEvent] (tag 15) onto [out].
+local v3_encode_store(out: [int], ev: StoreEvent) -> [int] {
+  op_tag = match ev.op { #get -> 0, #commitPut -> 1, #commitDelete -> 2, #rollback -> 3 };
+  o1 = wire_push_u64_le(wire_push_str(out.push(V3_K[#tagStore]).push(op_tag), ev.key), ev.generation);
+  o2 = match ev.row { #none -> o1.push(0), row -> v3_push_store_row(o1.push(1), row) };
+  o2.push(if ev.collision then 1 else 0)
+}
+
+/// Decodes a [StoreEvent] body (after tag 15) from [dec].
+local v3_decode_store(dec: WireDecoder) -> (WireDecoder, StoreEvent) | PortError {
+  op_pos = dec.pos;
+  match wire_read_u8(dec, "missing store op tag") {
+    (err is PortError) -> err,
+    (d1, op_tag) -> {
+      op: ReplayStoreOp | PortError = match op_tag {
+        0 -> #get,
+        1 -> #commitPut,
+        2 -> #commitDelete,
+        3 -> #rollback,
+        _ -> #corruptReplayLog(op_pos, "unknown store op tag"),
+      };
+      match op {
+        (e is PortError) -> e,
+        valid_op -> match wire_read_string(d1, "truncated store key") {
+          (e is PortError) -> e,
+          (d2, key) -> match wire_read_u64(d2, "truncated store generation") {
+            (e is PortError) -> e,
+            (d3, generation) -> match wire_read_flag(d3, "missing store row flag") {
+              (e is PortError) -> e,
+              (d4, has_row) -> {
+                row_res: (WireDecoder, StoreRow | #none) | PortError = if !has_row { (d4, #none) } else {
+                  v3_read_store_row(d4)
+                };
+                match row_res {
+                  (e is PortError) -> e,
+                  (d5, row) -> match wire_read_flag(d5, "missing store collision flag") {
+                    (e is PortError) -> e,
+                    (d6, collision) -> (d6, StoreEvent(op: valid_op, key:, generation:, row:, collision:)),
+                  },
+                }
+              },
+            },
+          },
+        },
+      }
+    },
+  }
+}
+
+/// Encodes a [PolicyEvent] (tag 18) onto [out].
+local v3_encode_policy(out: [int], ev: PolicyEvent) -> [int] {
+  ktag = match ev.kind {
+    #timeout -> 0,
+    #retry -> 1,
+    #hedge -> 2,
+    #breaker -> 3,
+    #rateLimit -> 4,
+    #bound -> 5,
+  };
+  o1 = wire_push_u64_le(wire_push_str(out.push(V3_K[#tagPolicy]).push(ktag), ev.target), ev.clock_ns);
+  match ev.outcome {
+    #ok -> o1.push(0),
+    #timeout -> o1.push(1),
+    #full -> o1.push(2),
+    #breakerOpen -> o1.push(3),
+    #rateLimited -> o1.push(4),
+    #ioError(r) -> v3_push_io_reason(o1.push(5), r),
+    #contractMismatch -> o1.push(6),
+  }
+}
+
+/// Decodes a [PolicyEvent] body (after tag 18) from [dec].
+local v3_decode_policy(dec: WireDecoder) -> (WireDecoder, PolicyEvent) | PortError {
+  kpos = dec.pos;
+  match wire_read_u8(dec, "missing policy kind tag") {
+    (err is PortError) -> err,
+    (d1, ktag) -> {
+      kind: ReplayPolicyKind | PortError = match ktag {
+        0 -> #timeout,
+        1 -> #retry,
+        2 -> #hedge,
+        3 -> #breaker,
+        4 -> #rateLimit,
+        5 -> #bound,
+        _ -> #corruptReplayLog(kpos, "unknown policy kind tag"),
+      };
+      match kind {
+        (e is PortError) -> e,
+        valid_kind -> match wire_read_string(d1, "truncated policy target") {
+          (e is PortError) -> e,
+          (d2, target) -> match wire_read_u64(d2, "truncated policy clock_ns") {
+            (e is PortError) -> e,
+            (d3, clock_ns) -> {
+              opos = d3.pos;
+              match wire_read_u8(d3, "missing policy outcome tag") {
+                (e is PortError) -> e,
+                (d4, otag) -> match otag {
+                  0 -> (d4, PolicyEvent(kind: valid_kind, target:, clock_ns:, outcome: #ok)),
+                  1 -> (d4, PolicyEvent(kind: valid_kind, target:, clock_ns:, outcome: #timeout)),
+                  2 -> (d4, PolicyEvent(kind: valid_kind, target:, clock_ns:, outcome: #full)),
+                  3 -> (d4, PolicyEvent(kind: valid_kind, target:, clock_ns:, outcome: #breakerOpen)),
+                  4 -> (d4, PolicyEvent(kind: valid_kind, target:, clock_ns:, outcome: #rateLimited)),
+                  5 -> match v3_read_io_reason(d4) {
+                    (e is PortError) -> e,
+                    (d5, r) -> (d5, PolicyEvent(kind: valid_kind, target:, clock_ns:, outcome: #ioError(r))),
+                  },
+                  6 -> (d4, PolicyEvent(kind: valid_kind, target:, clock_ns:, outcome: #contractMismatch)),
+                  _ -> #corruptReplayLog(opos, "unknown policy outcome tag"),
+                },
+              }
+            },
+          },
+        },
+      }
+    },
+  }
+}
+
+/// Encodes one `ZEDRLOG3` [ReplayEventV3] onto [out].
+encode_v3_event(out: [int], ev: ReplayEventV3) -> [int] = match ev {
+  #waveBoundary(stamp, digest) -> wire_push_u64_le(
+    wire_push_u64_le(wire_push_u64_le(out.push(V3_K[#tagWaveBoundary]), stamp.wave_epoch), stamp.arrival_seq),
+    digest,
+  ),
+  #fsDir(fe) -> v3_encode_fs_dir(out, fe),
+  #net(ne) -> v3_encode_net(out, ne),
+  #proc(pe) -> v3_encode_proc(out, pe),
+  #store(se) -> v3_encode_store(out, se),
+  #log(le) -> {
+    mtag = match le.mode { #precise -> 0, #asObserved -> 1 };
+    o1 = v3_push_u64_slice(out.push(V3_K[#tagLog]).push(mtag), le.keypath);
+    wire_push_str(o1, le.rendered).push(if le.discarded then 1 else 0)
+  },
+  #random(re) -> wire_push_bytes(
+    wire_push_u64_le(v3_push_u64_slice(out.push(V3_K[#tagRandom]), re.keypath), re.draw_index),
+    re.bytes,
+  ),
+  #policy(pe) -> v3_encode_policy(out, pe),
+};
+
+/// Decodes one `ZEDRLOG3` [ReplayEventV3] given its already-read [tag] and [tag_pos].
+decode_v3_event(tag: int, tag_pos: int, dec: WireDecoder) -> (WireDecoder, ReplayEventV3)
+  | PortError = match tag {
+  11 -> match wire_read_u64(dec, "truncated wave_epoch") {
+    (e is PortError) -> e,
+    (d1, wave_epoch) -> match wire_read_u64(d1, "truncated arrival_seq") {
+      (e is PortError) -> e,
+      (d2, arrival_seq) -> match wire_read_u64(d2, "truncated wave input_digest") {
+        (e is PortError) -> e,
+        (d3, digest) -> (d3, #waveBoundary(ReplayWaveStamp(wave_epoch:, arrival_seq:), digest)),
+      },
+    },
+  },
+  12 -> match v3_decode_fs_dir(dec) { (e is PortError) -> e, (d1, fe) -> (d1, #fsDir(fe)) },
+  13 -> match v3_decode_net(dec) { (e is PortError) -> e, (d1, ne) -> (d1, #net(ne)) },
+  14 -> match v3_decode_proc(dec) { (e is PortError) -> e, (d1, pe) -> (d1, #proc(pe)) },
+  15 -> match v3_decode_store(dec) { (e is PortError) -> e, (d1, se) -> (d1, #store(se)) },
+  16 -> {
+    mpos = dec.pos;
+    match wire_read_u8(dec, "missing log mode tag") {
+      (e is PortError) -> e,
+      (d1, mtag) -> {
+        mode: LogMode | PortError = match mtag {
+          0 -> #precise,
+          1 -> #asObserved,
+          _ -> #corruptReplayLog(mpos, "unknown log mode tag"),
+        };
+        match mode {
+          (e is PortError) -> e,
+          valid_mode -> match v3_read_u64_vec(d1, "log keypath length exceeds remaining input") {
+            (e is PortError) -> e,
+            (d2, keypath) -> match wire_read_string(d2, "truncated log rendered line") {
+              (e is PortError) -> e,
+              (d3, rendered) -> match wire_read_flag(d3, "missing log discarded flag") {
+                (e is PortError) -> e,
+                (d4, discarded) -> (d4, #log(LogEvent(mode: valid_mode, keypath:, rendered:, discarded:))),
+              },
+            },
+          },
+        }
+      },
+    }
+  },
+  17 -> match v3_read_u64_vec(dec, "random keypath length exceeds remaining input") {
+    (e is PortError) -> e,
+    (d1, keypath) -> match wire_read_u64(d1, "truncated random draw_index") {
+      (e is PortError) -> e,
+      (d2, draw_index) -> match wire_read_vec(d2, "truncated random draw bytes") {
+        (e is PortError) -> e,
+        (d3, bytes) -> (d3, #random(RandomEvent(keypath:, draw_index:, bytes:))),
+      },
+    },
+  },
+  18 -> match v3_decode_policy(dec) { (e is PortError) -> e, (d1, pe) -> (d1, #policy(pe)) },
+  _ -> #corruptReplayLog(tag_pos, "unknown replay event tag"),
+};

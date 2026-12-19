@@ -1,0 +1,285 @@
+//! Mirrors: crates/zed-rt/src/port_mock/fs_double.rs
+
+import rt.port_cap.{PortError, normalize_port_path};
+import rt.port_mock_cap.fs_double_path.{
+  fs_check_path,
+  fs_immediate_child_name,
+  fs_is_descendant,
+  fs_leaf_name,
+  fs_map_path_err,
+  fs_parent_path,
+  fs_starts_with,
+  sort_dir_entries,
+  validate_entry_name,
+};
+import rt.port_mock_cap.narrow.{ExtPortCaps, ext_caps_check_read_path, ext_caps_check_write_path};
+import rt.port_mock_cap.types.{DirEdit, DirEntry, FileKind, FsError, fs_error_to_string};
+
+/// Grouped constants for virtual filesystem double.
+local FS_K = { #zero -> 0, #one -> 1, #maxSymlinkHops -> 8 };
+
+/// Virtual filesystem tree node stored inside [MockFs].
+type MockFsNode = #file([int]) | #dir | #symlink(Utf8String) | #other;
+
+/// Maps a [MockFsNode] to its [FileKind].
+local mock_fs_node_kind(n: MockFsNode) -> FileKind = match n {
+  #file(_) -> #file,
+  #dir -> #dir,
+  #symlink(_) -> #link,
+  #other -> #other,
+};
+
+/// Deterministic in-memory virtual filesystem supporting files, directories, and symlinks.
+struct MockFs { nodes: Map(Utf8String, MockFsNode) }
+
+/// Creates a virtual filesystem containing root directories `.` and `/`.
+mock_fs_new() -> MockFs {
+  m0: Map(Utf8String, MockFsNode) = Map();
+  MockFs(nodes: m0.set(".", #dir).set("/", #dir))
+}
+
+/// Ensures all ancestor directories of [norm] exist and are `#dir`.
+local mock_fs_ensure_parents(fs: MockFs, norm: Utf8String, op: Utf8String) -> MockFs | FsError {
+  ancs_rev = loop {
+    initial cur: Utf8String | #none = fs_parent_path(norm);
+    initial .acc: [Utf8String] = [];
+    while cur != #none;
+    (acc', cur') = match cur { #none -> (acc, #none), p -> (acc.push(p), fs_parent_path(p)) };
+  }.acc;
+  st = loop i {
+    initial .nodes = fs.nodes;
+    initial .err: FsError | #none = #none;
+    while i < ancs_rev.len && err == #none;
+    anc = ancs_rev[ancs_rev.len - FS_K[#one] - i] else #outOfBounds -> ".";
+    (nodes', err') = match nodes.get(anc) {
+      #notFound -> (nodes.set(anc, #dir), err),
+      #dir -> (nodes, err),
+      _ -> (nodes, #io(op, anc, #notADirectory, "ancestor component is not a directory")),
+    };
+  };
+  match st.err { (e is FsError) -> e, #none -> MockFs(nodes: st.nodes) }
+}
+
+/// Seeds a regular file at [path], creating missing parent directories.
+mock_fs_seed_file(fs: MockFs, path: Utf8String, bytes: [int]) -> MockFs | FsError = match normalize_port_path(
+  path,
+) {
+  (err is PortError) -> fs_map_path_err("fs.seed", err),
+  norm -> match mock_fs_ensure_parents(fs, norm, "fs.seed") {
+    (e is FsError) -> e,
+    fs2 -> MockFs(nodes: fs2.nodes.set(norm, #file(bytes))),
+  },
+};
+
+/// Seeds a directory at [path], creating missing parent directories.
+mock_fs_seed_dir(fs: MockFs, path: Utf8String) -> MockFs | FsError = match normalize_port_path(path) {
+  (err is PortError) -> fs_map_path_err("fs.seed", err),
+  norm -> match mock_fs_ensure_parents(fs, norm, "fs.seed") {
+    (e is FsError) -> e,
+    fs2 -> MockFs(nodes: fs2.nodes.set(norm, #dir)),
+  },
+};
+
+/// Seeds a symbolic link at [path] pointing to [target].
+mock_fs_seed_symlink(fs: MockFs, path: Utf8String, target: Utf8String) -> MockFs
+  | FsError = match normalize_port_path(path) {
+  (err is PortError) -> fs_map_path_err("fs.seed", err),
+  norm -> match mock_fs_ensure_parents(fs, norm, "fs.seed") {
+    (e is FsError) -> e,
+    fs2 -> MockFs(nodes: fs2.nodes.set(norm, #symlink(target))),
+  },
+};
+
+/// Seeds a non-regular `#other` entry at [path].
+mock_fs_seed_other(fs: MockFs, path: Utf8String) -> MockFs | FsError = match normalize_port_path(path) {
+  (err is PortError) -> fs_map_path_err("fs.seed", err),
+  norm -> match mock_fs_ensure_parents(fs, norm, "fs.seed") {
+    (e is FsError) -> e,
+    fs2 -> MockFs(nodes: fs2.nodes.set(norm, #other)),
+  },
+};
+
+/// Returns stored bytes of regular file [path], if present.
+mock_fs_file_bytes(fs: MockFs, path: Utf8String) -> [int] | #none = match normalize_port_path(path) {
+  (_e is PortError) -> #none,
+  norm -> match fs.nodes.get(norm) { #file(bs) -> bs, _ -> #none },
+};
+
+/// Returns `true` iff any node exists at [path].
+mock_fs_contains(fs: MockFs, path: Utf8String) -> bool = match normalize_port_path(path) {
+  (_e is PortError) -> false,
+  norm -> match fs.nodes.get(norm) { #notFound -> false, _ -> true },
+};
+
+/// Resolves up to `MAX_SYMLINK_HOPS` symlinks for reads while re-checking `caps.read_paths`.
+local mock_fs_resolve_read(fs: MockFs, caps: ExtPortCaps, start: Utf8String) -> Utf8String | PortError {
+  st = loop hop {
+    initial .cur = start;
+    initial .done = false;
+    initial .err: PortError | #none = #none;
+    while hop < FS_K[#maxSymlinkHops] && !done && err == #none;
+    match fs.nodes.get(cur) {
+      #symlink(target) -> {
+        resolved = if fs_starts_with(target, "/") { target } else {
+          match fs_parent_path(cur) {
+            (#none | ".") -> target,
+            "/" -> "/" ++ target,
+            parent -> parent ++ "/" ++ target,
+          }
+        };
+        match ext_caps_check_read_path(caps, resolved) {
+          (e is PortError) -> {
+            err' = e;
+          },
+          norm -> {
+            cur' = norm;
+          },
+        };
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  };
+  match st.err {
+    (e is PortError) -> e,
+    #none -> if st.done then st.cur else #permissionDenied("fs.read", start),
+  }
+}
+
+/// Reads a regular file enforcing `caps.read_paths` and optional [max_bytes].
+mock_fs_read_file(fs: MockFs, caps: ExtPortCaps, path: Utf8String, max_bytes: int | #none) -> [int]
+  | PortError = match ext_caps_check_read_path(caps, path) {
+  (e is PortError) -> e,
+  norm -> match mock_fs_resolve_read(fs, caps, norm) {
+    (e is PortError) -> e,
+    resolved -> match fs.nodes.get(resolved) {
+      #file(bytes) -> match max_bytes {
+        #none -> bytes,
+        limit -> if bytes.len > limit then #budgetExceeded(bytes.len, limit) else bytes,
+      },
+      #dir -> #io("fs.read", "#notAFile: `" ++ resolved ++ "` is a directory"),
+      (#other | #symlink(_)) -> #io("fs.read", "#unsupported: `" ++ resolved ++ "` is not a regular file"),
+      #notFound -> #notFound(resolved),
+    },
+  },
+};
+
+/// Writes a regular file enforcing `caps.write_paths` (never overwriting a directory or symlink).
+mock_fs_write_file(fs: MockFs, caps: ExtPortCaps, path: Utf8String, bytes: [int]) -> MockFs
+  | PortError = match ext_caps_check_write_path(caps, path) {
+  (e is PortError) -> e,
+  norm -> match fs.nodes.get(norm) {
+    #dir -> #io("fs.write", "#notAFile: `" ++ norm ++ "` is a directory"),
+    #symlink(_) -> #permissionDenied("fs.write", norm),
+    #other -> #io("fs.write", "#notAFile: `" ++ norm ++ "` is not a regular file"),
+    _ -> match mock_fs_ensure_parents(fs, norm, "fs.write") {
+      (e is FsError) -> #io("fs.write", fs_error_to_string(e)),
+      fs2 -> MockFs(nodes: fs2.nodes.set(norm, #file(bytes))),
+    },
+  },
+};
+
+/// Lists immediate directory entries in sorted UTF-8 order without following symlinks.
+mock_fs_list_dir(fs: MockFs, caps: ExtPortCaps, path: Utf8String) -> [DirEntry]
+  | FsError = match fs_check_path(caps, path, false, "fs.list_dir") {
+  (e is FsError) -> e,
+  norm -> match fs.nodes.get(norm) {
+    #notFound -> #io("fs.list_dir", norm, #notFound, "directory not found"),
+    #dir -> {
+      ks = fs.nodes.keys();
+      st = loop i {
+        initial .entries: [DirEntry] = [];
+        initial .err: FsError | #none = #none;
+        while i < ks.len && err == #none;
+        cand = ks[i] else #outOfBounds -> "";
+        (entries', err') = match fs_immediate_child_name(norm, cand) {
+          #none -> (entries, err),
+          name -> match validate_entry_name(name) {
+            (e is FsError) -> (entries, e),
+            #ok -> match fs.nodes.get(cand) {
+              #notFound -> (entries, err),
+              node -> (entries.push(DirEntry(name:, kind: mock_fs_node_kind(node))), err),
+            },
+          },
+        };
+      };
+      match st.err { (e is FsError) -> e, #none -> sort_dir_entries(st.entries) }
+    },
+    _ -> #io("fs.list_dir", norm, #notADirectory, "target is not a directory (symlinks are not followed)"),
+  },
+};
+
+/// Applies a [DirEdit] (`#create`, `#createParents`, `#remove`, `#removeTree`) on [fs].
+mock_fs_edit_dir(fs: MockFs, caps: ExtPortCaps, path: Utf8String, edit: DirEdit) -> MockFs
+  | FsError = match fs_check_path(caps, path, true, "fs.dir_edit") {
+  (e is FsError) -> e,
+  norm -> match validate_entry_name(fs_leaf_name(norm)) {
+    (e is FsError) -> e,
+    #ok -> match edit {
+      #create -> match fs.nodes.get(norm) {
+        #notFound -> match fs_parent_path(norm) {
+          #none -> MockFs(nodes: fs.nodes.set(norm, #dir)),
+          parent -> match fs.nodes.get(parent) {
+            #dir -> MockFs(nodes: fs.nodes.set(norm, #dir)),
+            #notFound -> #io("fs.create_dir", parent, #notFound, "parent directory does not exist"),
+            _ -> #io("fs.create_dir", parent, #notADirectory, "parent path is not a directory"),
+          },
+        },
+        _ -> #io("fs.create_dir", norm, #exists, "path already exists"),
+      },
+      #createParents -> match fs.nodes.get(norm) {
+        #dir -> fs,
+        #notFound -> match mock_fs_ensure_parents(fs, norm, "fs.create_dir_all") {
+          (e is FsError) -> e,
+          fs2 -> MockFs(nodes: fs2.nodes.set(norm, #dir)),
+        },
+        _ -> #io("fs.create_dir_all", norm, #notADirectory, "existing entry is not a directory"),
+      },
+      #remove -> match fs.nodes.get(norm) {
+        #notFound -> #io("fs.remove_dir", norm, #notFound, "directory does not exist"),
+        #dir -> {
+          ks = fs.nodes.keys();
+          has_child = loop i {
+            initial .hit = false;
+            while i < ks.len && !hit;
+            if fs_immediate_child_name(norm, ks[i] else #outOfBounds -> "") != #none {
+              hit' = true;
+            };
+          }.hit;
+          if has_child { #io("fs.remove_dir", norm, #exists, "directory is not empty") } else {
+            MockFs(nodes: fs.nodes.remove(norm))
+          }
+        },
+        _ -> #io("fs.remove_dir", norm, #notADirectory, "target is not a directory"),
+      },
+      #removeTree -> match fs.nodes.get(norm) {
+        #notFound -> #io("fs.remove_tree", norm, #notFound, "directory does not exist"),
+        #dir -> {
+          ks = fs.nodes.keys();
+          new_nodes = loop i {
+            initial .m = fs.nodes;
+            while i < ks.len;
+            k = ks[i] else #outOfBounds -> "";
+            if fs_is_descendant(norm, k) {
+              m' = m.remove(k);
+            };
+          }.m;
+          MockFs(nodes: new_nodes)
+        },
+        _ -> #io("fs.remove_tree", norm, #notADirectory, "target is not a directory"),
+      },
+    },
+  },
+};
+
+/// Deletes a regular file or unlinks a symlink without touching its target (`#notAFile` for dirs).
+mock_fs_delete_file(fs: MockFs, caps: ExtPortCaps, path: Utf8String) -> MockFs
+  | FsError = match fs_check_path(caps, path, true, "fs.delete") {
+  (e is FsError) -> e,
+  norm -> match fs.nodes.get(norm) {
+    #notFound -> #io("fs.delete", norm, #notFound, "file does not exist"),
+    #dir -> #io("fs.delete", norm, #notAFile, "cannot delete directory via file #delete"),
+    _ -> MockFs(nodes: fs.nodes.remove(norm)),
+  },
+};

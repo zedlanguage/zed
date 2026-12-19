@@ -1,0 +1,282 @@
+//! Mirrors: crates/zed-rt/src/join/binary.rs
+
+import rt.pam.{PamTree};
+import rt.pam_join.pam_bulk.{SetTask, drain_set_tasks, finish_join_task, map_entries_raw};
+import rt.pam_join.pam_iter.{unpack_unique_node};
+import rt.pam_join.pam_join3.{Join3Policy, RegionPolicy, canonicalize_empty_region_err};
+import rt.pam_join.pam_split.{SplitKv, split_kv_owned};
+import rt.pam_monoid.{PamMonoid};
+import rt.pam_node.{is_unique_ptr, node_ref, node_size, release_opt, retain_live_opt};
+import rt.pam_node_budget.{OptBudget, PamArena, opt_node_is_none, opt_node_none};
+import rt.pam_types.{JoinRegion, PamError, PamOrdFn, PamVal, pam_std_ord};
+
+/// Strategy for combining values on keys present in both inputs during [join3_owned_by_budgeted].
+///
+/// ## Variants
+/// - [#keepLeft]: Always keep the left value (`O(1)` shared subtree reuse).
+/// - [#keepRight]: Always keep the right value (`O(1)` shared subtree reuse).
+/// - [#custom]: Invoke the caller's custom combiner callback on every shared key.
+type SameKeyCombine = #keepLeft | #keepRight | #custom;
+
+/// Runtime options for [join3_owned_by_budgeted].
+struct OwnedJoin3Opts {
+  ord: PamOrdFn,
+  policy: Join3Policy,
+  combine_mode: SameKeyCombine,
+  on_both: (PamVal, PamVal, PamVal) -> PamVal,
+}
+
+/// Applies one-sided [policy] to owned [node] in an owned homogeneous join (`O(1)` zero-copy on `#keep`).
+local finish_one_sided_owned(arena: PamArena, node: int, policy: RegionPolicy, region: JoinRegion) -> (
+  PamArena,
+  int | PamError,
+) = match policy {
+  #keep -> (arena, node),
+  #drop -> (release_opt(arena, node), opt_node_none()),
+  #assertEmpty -> (release_opt(arena, node), #pamErr(#regionNotEmpty(region:))),
+};
+
+/// Handles physical pointer identity (`a_ptr == b_ptr`) in $O(1)$ time for `#drop`, `#assertEmpty`,
+/// `#keepLeft`, and `#keepRight`, or maps entries under `#custom`.
+local finish_identical_owned(
+  arena: PamArena,
+  m: PamMonoid,
+  a_ptr: int,
+  b_ptr: int,
+  opts: OwnedJoin3Opts,
+  budget: OptBudget,
+) -> (PamArena, OptBudget, int | PamError) = match opts.policy.both {
+  #drop -> (release_opt(release_opt(arena, a_ptr), b_ptr), budget, opt_node_none()),
+  #assertEmpty -> (
+    release_opt(release_opt(arena, a_ptr), b_ptr),
+    budget,
+    #pamErr(#regionNotEmpty(region: #both)),
+  ),
+  #keep -> match opts.combine_mode {
+    (#keepLeft | #keepRight) -> (release_opt(arena, b_ptr), budget, a_ptr),
+    #custom -> {
+      cb = opts.on_both;
+      (a1, b1, mapped) = map_entries_raw(arena, m, a_ptr, (k: PamVal, v: PamVal) -> cb(k, v, v), budget);
+      (release_opt(release_opt(a1, a_ptr), b_ptr), b1, mapped)
+    },
+  },
+};
+
+/// Unpacks an owned pivot node in place when unique (`rc == 1`), or retains its children and releases it.
+local unpack_pivot_owned(arena: PamArena, pivot: int, budget: OptBudget) -> (
+  PamArena,
+  OptBudget,
+  PamVal,
+  PamVal,
+  int,
+  int,
+) {
+  if is_unique_ptr(arena, pivot) {
+    (a1, b1, u) = unpack_unique_node(arena, pivot, budget);
+    (a1, b1, u.key, u.val, u.left, u.right)
+  } else {
+    n = node_ref(arena, pivot);
+    a1 = retain_live_opt(retain_live_opt(arena, n.left), n.right);
+    a2 = release_opt(a1, pivot);
+    (a2, budget, n.key, n.val, n.left, n.right)
+  }
+}
+
+/// Resolves the pivot join task for an owned homogeneous join step.
+local schedule_owned_pivot(
+  split_a: bool,
+  pk: PamVal,
+  pv: PamVal,
+  ov: PamVal | #none,
+  opts: OwnedJoin3Opts,
+) -> SetTask | PamError = match ov {
+  #none -> {
+    (pol, region) = if split_a then (opts.policy.right_only, #rightOnly) else (
+      opts.policy.left_only,
+      #leftOnly,
+    );
+    match pol {
+      #keep -> #joinWith(key: pk, val: pv),
+      #drop -> #join2,
+      #assertEmpty -> #pamErr(#regionNotEmpty(region:)),
+    }
+  },
+  other_v -> {
+    (va, vb) = if split_a then (other_v, pv) else (pv, other_v);
+    match opts.policy.both {
+      #keep -> {
+        cb = opts.on_both;
+        val = match opts.combine_mode { #keepLeft -> va, #keepRight -> vb, #custom -> cb(pk, va, vb) };
+        #joinWith(key: pk, val:)
+      },
+      #drop -> #join2,
+      #assertEmpty -> #pamErr(#regionNotEmpty(region: #both)),
+    }
+  },
+};
+
+/// Splits the larger owned tree around the smaller owned pivot and pushes child `#run` tasks.
+local split_and_push_owned(
+  arena: PamArena,
+  m: PamMonoid,
+  a_ptr: int,
+  b_ptr: int,
+  opts: OwnedJoin3Opts,
+  t_rest: [SetTask],
+  budget: OptBudget,
+) -> (PamArena, OptBudget, [SetTask] | PamError) {
+  split_a = node_size(arena, a_ptr) >= node_size(arena, b_ptr);
+  (other, pivot) = if split_a then (a_ptr, b_ptr) else (b_ptr, a_ptr);
+  (a1, b1, pk, pv, pl, pr) = unpack_pivot_owned(arena, pivot, budget);
+  (a2, b2, sp_res) = split_kv_owned(a1, m, other, opts.ord, pk, b1);
+  match sp_res {
+    #pamErr(e) -> (release_opt(release_opt(a2, pl), pr), b2, #pamErr(e)),
+    SplitKv(left: ol, found: ov_kv, right: or_n) -> {
+      j_idx = t_rest.len;
+      t_with_runs = if split_a {
+        t_rest.push(#join2).push(#run(a: or_n, b: pr)).push(#run(a: ol, b: pl))
+      } else { t_rest.push(#join2).push(#run(a: pr, b: or_n)).push(#run(a: pl, b: ol)) };
+      ov: PamVal | #none = match ov_kv { #none -> #none, (_k, v) -> v };
+      match schedule_owned_pivot(split_a, pk, pv, ov, opts) {
+        #pamErr(e) -> (drain_set_tasks(a2, t_with_runs, []), b2, #pamErr(e)),
+        jt -> (a2, b2, t_with_runs.set(j_idx, jt) else #outOfBounds -> []),
+      }
+    },
+  }
+}
+
+/// Canonicalizes an `#assertEmpty` error against remaining pending subtrees of an owned join in
+/// `#leftOnly < #both < #rightOnly` priority order without retaining input roots.
+local canonicalize_owned_err(
+  arena: PamArena,
+  tasks: [SetTask],
+  ord: PamOrdFn,
+  policy: Join3Policy,
+  hit: JoinRegion,
+) -> JoinRegion | PamError {
+  if hit == #leftOnly || policy.left_only != #assertEmpty && (hit == #both || policy.both != #assertEmpty) {
+    hit
+  } else {
+    scan = loop i {
+      initial .best = hit;
+      initial .err: PamError | #none = #none;
+      while i < tasks.len && best != #leftOnly && match err { #none -> true, _ -> false };
+      t = tasks[i] else #outOfBounds -> #join2;
+      (next_best, next_err): (JoinRegion, PamError | #none) = match t {
+        #run(a: ra, b: rb) -> match canonicalize_empty_region_err(arena, ra, rb, ord, policy, best) {
+          #pamErr(e) -> (best, #pamErr(e)),
+          r -> (r, err),
+        },
+        _ -> (best, err),
+      };
+      best' = next_best;
+      err' = next_err;
+    };
+    match scan.err { #pamErr(e) -> #pamErr(e), #none -> scan.best }
+  }
+}
+
+/// Owned persistent iterative three-region join over homogeneous [PamTree]s with $O(1)$ unmatched subtree
+/// sharing, $O(1)$ pointer-identity fast paths, and Perceus `rc == 1` in-place reuse.
+step_join3_owned_run(
+  ar: PamArena,
+  m: PamMonoid,
+  ra: int,
+  rb: int,
+  opts: OwnedJoin3Opts,
+  t_rest: [SetTask],
+  results: [int],
+  bud: OptBudget,
+) -> (PamArena, OptBudget, [SetTask], [int], PamError | #none) = if opt_node_is_none(ra)
+  && opt_node_is_none(rb) {
+  (ar, bud, t_rest, results.push(opt_node_none()), #none)
+} else if opt_node_is_none(ra) {
+  (a1, o_res) = finish_one_sided_owned(ar, rb, opts.policy.right_only, #rightOnly);
+  match o_res {
+    #pamErr(e) -> (a1, bud, t_rest, results, #pamErr(e)),
+    out_n -> (a1, bud, t_rest, results.push(out_n), #none),
+  }
+} else if opt_node_is_none(rb) {
+  (a1, o_res) = finish_one_sided_owned(ar, ra, opts.policy.left_only, #leftOnly);
+  match o_res {
+    #pamErr(e) -> (a1, bud, t_rest, results, #pamErr(e)),
+    out_n -> (a1, bud, t_rest, results.push(out_n), #none),
+  }
+} else if ra == rb {
+  (a1, b1, i_res) = finish_identical_owned(ar, m, ra, rb, opts, bud);
+  match i_res {
+    #pamErr(e) -> (a1, b1, t_rest, results, #pamErr(e)),
+    out_n -> (a1, b1, t_rest, results.push(out_n), #none),
+  }
+} else {
+  (a1, b1, sp_res) = split_and_push_owned(ar, m, ra, rb, opts, t_rest, bud);
+  match sp_res { #pamErr(e) -> (a1, b1, [], results, #pamErr(e)), next_t -> (a1, b1, next_t, results, #none) }
+};
+
+join3_owned_by_budgeted(arena: PamArena, a: PamTree, b: PamTree, opts: OwnedJoin3Opts, budget: OptBudget) -> (
+  PamArena,
+  OptBudget,
+  PamTree | PamError,
+) {
+  m = a.monoid;
+  res = loop {
+    initial .ar = arena;
+    initial .bud = budget;
+    initial .tasks: [SetTask] = [#run(a: a.root, b: b.root)];
+    initial .results: [int] = [];
+    initial .err: PamError | #none = #none;
+    while tasks.len > 0 && match err { #none -> true, _ -> false };
+    (t_raw, task) = tasks.pop() else #empty -> ([], #join2);
+    t_rest: [SetTask] = t_raw;
+    (a1, b1, tn, rn, en) = match task {
+      #join2 -> {
+        (a2, b2, r_res) = finish_join_task(ar, m, #none, results, bud);
+        match r_res {
+          #pamErr(e) -> (a2, b2, t_rest, [], #pamErr(e)),
+          r_next -> (a2, b2, t_rest, r_next, #none),
+        }
+      },
+      #joinWith(key:, val:) -> {
+        (a2, b2, r_res) = finish_join_task(ar, m, (key, val), results, bud);
+        match r_res {
+          #pamErr(e) -> (a2, b2, t_rest, [], #pamErr(e)),
+          r_next -> (a2, b2, t_rest, r_next, #none),
+        }
+      },
+      #run(a: ra, b: rb) -> step_join3_owned_run(ar, m, ra, rb, opts, t_rest, results, bud),
+    };
+    ar' = a1;
+    bud' = b1;
+    tasks' = tn;
+    results' = rn;
+    err' = en;
+  };
+  match res.err {
+    #pamErr(#regionNotEmpty(region:)) -> {
+      final_err: PamError = match canonicalize_owned_err(res.ar, res.tasks, opts.ord, opts.policy, region) {
+        #pamErr(e) -> #pamErr(e),
+        canon -> #pamErr(#regionNotEmpty(region: canon)),
+      };
+      (drain_set_tasks(res.ar, res.tasks, res.results), res.bud, final_err)
+    },
+    #pamErr(e) -> (drain_set_tasks(res.ar, res.tasks, res.results), res.bud, #pamErr(e)),
+    #none -> {
+      (_rem, out) = res.results.pop() else #empty -> ([], opt_node_none());
+      (res.ar, res.bud, PamTree(root: out, monoid: m))
+    },
+  }
+}
+
+/// Owned homogeneous three-region join under `StdOrd`.
+join3_owned(
+  arena: PamArena,
+  a: PamTree,
+  b: PamTree,
+  policy: Join3Policy,
+  combine_mode: SameKeyCombine,
+  on_both: (PamVal, PamVal, PamVal) -> PamVal,
+) -> (PamArena, PamTree | PamError) {
+  opts = OwnedJoin3Opts(ord: pam_std_ord(), policy:, combine_mode:, on_both:);
+  (a1, _b, res) = join3_owned_by_budgeted(arena, a, b, opts, #none);
+  (a1, res)
+}

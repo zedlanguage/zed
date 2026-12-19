@@ -1,0 +1,313 @@
+//! Mirrors: crates/zed-rt/src/port_mock/wire.rs
+
+import rt.port_cap.{PortError};
+import rt.port_io_reason.{IoReason, PortAck};
+import rt.port_mock_cap.port_log.{LogMode};
+import rt.port_mock_cap.types.{DirEdit, DirEntry, ProcStatus, StoreRow};
+import rt.word_atoms.{mask_u64, u64_bits_to_i64};
+
+/// Grouped constants for `ZEDRLOG1`/`ZEDRLOG2`/`ZEDRLOG3` binary wire framing.
+local WIRE_K = {
+  #zero -> 0,
+  #one -> 1,
+  #byteMask -> 255,
+  #i32Bits -> 32,
+  #portErrIo -> 1,
+  #portErrReplayMismatch -> 6,
+};
+
+/// Wire framing version of a binary replay log.
+type ReplayFormatVersion = #v1 | #v2 | #v3;
+
+/// Deterministic wave-boundary stamp `(wave_epoch, arrival_seq)` recorded in `ZEDRLOG3`.
+struct ReplayWaveStamp { wave_epoch: int, arrival_seq: int }
+
+/// Constructs a [ReplayWaveStamp] from `(wave_epoch, arrival_seq)`.
+wave_stamp_new(wave_epoch: int, arrival_seq: int) -> ReplayWaveStamp = ReplayWaveStamp(
+  wave_epoch:,
+  arrival_seq:,
+);
+
+/// Returns `true` iff [a] is lexicographically `<=` [b].
+wave_stamp_le(a: ReplayWaveStamp, b: ReplayWaveStamp) -> bool = if a.wave_epoch < b.wave_epoch {
+  true
+} else if a.wave_epoch > b.wave_epoch { false } else { a.arrival_seq <= b.arrival_seq };
+
+/// Directory and file-deletion operation kind captured in `ZEDRLOG3`.
+type ReplayFsDirOp = #list | #edit(DirEdit) | #delete;
+
+/// Recorded R5 filesystem directory/delete event (`ZEDRLOG3` tag 12).
+struct FsDirEvent { op: ReplayFsDirOp, path: Utf8String, entries: [DirEntry], reason: IoReason | #none }
+
+/// Network socket operation kind captured in `ZEDRLOG3`.
+type ReplayNetOp = #tcpConnect | #tcpListen | #tcpSend | #tcpRecv | #udpSend | #udpRecv;
+
+/// Recorded R5 network operation event (`ZEDRLOG3` tag 13).
+struct NetEvent { op: ReplayNetOp, addr: Utf8String, payload: [int], ack: PortAck }
+
+/// Recorded R5 child process execution event (`ZEDRLOG3` tag 14).
+struct ProcEvent {
+  executable: Utf8String,
+  args: [Utf8String],
+  stdout: [int],
+  stderr: [int],
+  status: ProcStatus,
+}
+
+/// Store operation kind captured in `ZEDRLOG3`.
+type ReplayStoreOp = #get | #commitPut | #commitDelete | #rollback;
+
+/// Recorded R5 transactional store event (`ZEDRLOG3` tag 15).
+struct StoreEvent {
+  op: ReplayStoreOp,
+  key: Utf8String,
+  generation: int,
+  row: StoreRow | #none,
+  collision: bool,
+}
+
+/// Recorded R5 structured log emission or cancellation marker (`ZEDRLOG3` tag 16).
+struct LogEvent { mode: LogMode, keypath: [int], rendered: Utf8String, discarded: bool }
+
+/// Recorded deterministic `seededRandom` Threefish-256 draw (`ZEDRLOG3` tag 17).
+struct RandomEvent { keypath: [int], draw_index: int, bytes: [int] }
+
+/// Port resilience combinator kind captured in `ZEDRLOG3`.
+type ReplayPolicyKind = #timeout | #retry | #hedge | #breaker | #rateLimit | #bound;
+
+/// Deterministic resilience policy outcome captured in `ZEDRLOG3`.
+type ReplayPolicyOutcome = #ok
+  | #timeout
+  | #full
+  | #breakerOpen
+  | #rateLimited
+  | #ioError(IoReason)
+  | #contractMismatch;
+
+/// Recorded R5 port resilience policy event (`ZEDRLOG3` tag 18).
+struct PolicyEvent { kind: ReplayPolicyKind, target: Utf8String, clock_ns: int, outcome: ReplayPolicyOutcome }
+
+/// Appends [v] as 8 little-endian bytes onto [out].
+wire_push_u64_le(out: [int], v: int) -> [int] {
+  u = mask_u64(v);
+  loop i {
+    initial .acc = out;
+    while i < 8;
+    acc' = acc.push(bitAnd(shr(u, i * 8), WIRE_K[#byteMask]));
+  }.acc
+}
+
+/// Appends [v] as 4 little-endian signed 32-bit bytes onto [out].
+wire_push_i32_le(out: [int], v: int) -> [int] {
+  u = if v < WIRE_K[#zero] then v + shl(WIRE_K[#one], WIRE_K[#i32Bits]) else v;
+  loop i {
+    initial .acc = out;
+    while i < 4;
+    acc' = acc.push(bitAnd(shr(u, i * 8), WIRE_K[#byteMask]));
+  }.acc
+}
+
+/// Appends raw bytes [data] prefixed by its 64-bit little-endian byte length.
+wire_push_bytes(out: [int], data: [int]) -> [int] {
+  with_len = wire_push_u64_le(out, data.len);
+  loop i {
+    initial .acc = with_len;
+    while i < data.len;
+    acc' = acc.push(bitAnd(data[i] else #outOfBounds -> 0, WIRE_K[#byteMask]));
+  }.acc
+}
+
+/// Appends UTF-8 string [s] prefixed by its 64-bit little-endian byte length.
+wire_push_str(out: [int], s: Utf8String) -> [int] {
+  with_len = wire_push_u64_le(out, s.byte_len);
+  loop i {
+    initial .acc = with_len;
+    while i < s.byte_len;
+    acc' = acc.push(s.byte_at(i) else #outOfBounds -> 0);
+  }.acc
+}
+
+/// Appends an optional byte slice (`0` for `#none`, `1 || len || bytes` for present).
+wire_push_opt_bytes(out: [int], opt: [int] | #none) -> [int] = match opt {
+  #none -> out.push(WIRE_K[#zero]),
+  data -> wire_push_bytes(out.push(WIRE_K[#one]), data),
+};
+
+/// Appends a tagged pair `(tag, a, b)` onto [out].
+wire_push_tag_pair(out: [int], tag: int, a: [int], b: [int]) -> [int] {
+  t1 = wire_push_bytes(out.push(bitAnd(tag, WIRE_K[#byteMask])), a);
+  wire_push_bytes(t1, b)
+}
+
+/// Bounds-checked binary cursor used across `ZEDRLOG1`, `ZEDRLOG2`, and `ZEDRLOG3`.
+struct WireDecoder { bytes: [int], pos: int }
+
+/// Creates a [WireDecoder] positioned at offset `0`.
+wire_decoder_new(bytes: [int]) -> WireDecoder = WireDecoder(bytes:, pos: WIRE_K[#zero]);
+
+/// Returns unread byte count remaining in [dec].
+wire_decoder_remaining(dec: WireDecoder) -> int = if dec.bytes.len > dec.pos {
+  dec.bytes.len - dec.pos
+} else { WIRE_K[#zero] };
+
+/// Reads one unsigned byte from [dec].
+wire_read_u8(dec: WireDecoder, detail: Utf8String) -> (WireDecoder, int) | PortError = if dec.pos
+  >= dec.bytes.len { #corruptReplayLog(dec.pos, detail) } else {
+  b = bitAnd(dec.bytes[dec.pos] else #outOfBounds -> 0, WIRE_K[#byteMask]);
+  (dec with { pos = dec.pos + WIRE_K[#one] }, b)
+};
+
+/// Reads one little-endian signed 32-bit integer from [dec].
+wire_read_i32(dec: WireDecoder, detail: Utf8String) -> (WireDecoder, int)
+  | PortError = if wire_decoder_remaining(dec) < 4 { #corruptReplayLog(dec.pos, detail) } else {
+  u = loop i {
+    initial .acc = WIRE_K[#zero];
+    while i < 4;
+    b = bitAnd(dec.bytes[dec.pos + i] else #outOfBounds -> 0, WIRE_K[#byteMask]);
+    acc' = bitOr(acc, shl(b, i * 8));
+  }.acc;
+  signed = if u >= shl(WIRE_K[#one], 31) then u - shl(WIRE_K[#one], WIRE_K[#i32Bits]) else u;
+  (dec with { pos = dec.pos + 4 }, signed)
+};
+
+/// Reads one little-endian unsigned 64-bit integer from [dec].
+wire_read_u64(dec: WireDecoder, detail: Utf8String) -> (WireDecoder, int)
+  | PortError = if wire_decoder_remaining(dec) < 8 { #corruptReplayLog(dec.pos, detail) } else {
+  u = loop i {
+    initial .acc = WIRE_K[#zero];
+    while i < 8;
+    b = bitAnd(dec.bytes[dec.pos + i] else #outOfBounds -> 0, WIRE_K[#byteMask]);
+    acc' = bitOr(acc, shl(b, i * 8));
+  }.acc;
+  (dec with { pos = dec.pos + 8 }, u)
+};
+
+/// Reads one little-endian signed 64-bit integer from [dec].
+wire_read_i64(dec: WireDecoder, detail: Utf8String) -> (WireDecoder, int) | PortError = match wire_read_u64(
+  dec,
+  detail,
+) {
+  (err is PortError) -> err,
+  (dec2, u) -> (dec2, u64_bits_to_i64(u)),
+};
+
+/// Reads a 64-bit count with anti-OOM check (`count * min_item_bytes <= remaining`).
+wire_read_checked_count(dec: WireDecoder, min_item_bytes: int, detail: Utf8String) -> (WireDecoder, int)
+  | PortError {
+  start = dec.pos;
+  match wire_read_u64(dec, detail) {
+    (err is PortError) -> err,
+    (dec2, count) -> if count * min_item_bytes > wire_decoder_remaining(dec2) {
+      #corruptReplayLog(start, detail)
+    } else { (dec2, count) },
+  }
+}
+
+/// Reads a length-prefixed byte vector from [dec].
+wire_read_vec(dec: WireDecoder, detail: Utf8String) -> (WireDecoder, [int]) | PortError = match wire_read_u64(
+  dec,
+  detail,
+) {
+  (err is PortError) -> err,
+  (dec2, len) -> if len > wire_decoder_remaining(dec2) { #corruptReplayLog(dec2.pos, detail) } else {
+    out = loop i {
+      initial .acc: [int] = [];
+      while i < len;
+      acc' = acc.push(bitAnd(dec2.bytes[dec2.pos + i] else #outOfBounds -> 0, WIRE_K[#byteMask]));
+    }.acc;
+    (dec2 with { pos = dec2.pos + len }, out)
+  },
+};
+
+/// Decodes strict UTF-8 bytes into a [Utf8String], rejecting overlong, surrogate, or truncated sequences.
+wire_decode_utf8_bytes(raw: [int]) -> Utf8String | #invalidUtf8 {
+  st = loop {
+    initial pos = WIRE_K[#zero];
+    initial .parts: [Utf8String] = [];
+    initial .ok = true;
+    while pos < raw.len && ok;
+    b0 = raw[pos] else #outOfBounds -> 256;
+    if b0 >= 0 && b0 < 128 {
+      parts' = parts.push(from_codepoint(b0));
+      pos' = pos + 1;
+    } else if b0 >= 194 && b0 <= 223 && pos + 1 < raw.len {
+      b1 = raw[pos + 1] else #outOfBounds -> 0;
+      if b1 < 128 || b1 > 191 {
+        ok' = false;
+      } else {
+        cp = bitOr(shl(bitAnd(b0, 31), 6), bitAnd(b1, 63));
+        piece2 = if cp >= 0 && cp <= 55295 then from_codepoint(cp) else "";
+        parts' = parts.push(piece2);
+        pos' = pos + 2;
+      };
+    } else if b0 >= 224 && b0 <= 239 && pos + 2 < raw.len {
+      b1 = raw[pos + 1] else #outOfBounds -> 0;
+      b2 = raw[pos + 2] else #outOfBounds -> 0;
+      cont_ok = b1 >= 128 && b1 <= 191 && b2 >= 128 && b2 <= 191;
+      cp = bitOr(bitOr(shl(bitAnd(b0, 15), 12), shl(bitAnd(b1, 63), 6)), bitAnd(b2, 63));
+      valid_cp = cont_ok && cp >= 2048 && (cp < 55296 || cp > 57343);
+      if !valid_cp {
+        ok' = false;
+      } else {
+        piece3 = if cp >= 0 && cp <= 55295 { from_codepoint(cp) } else if cp >= 57344 && cp <= 1114111 {
+          from_codepoint(cp)
+        } else { "" };
+        parts' = parts.push(piece3);
+        pos' = pos + 3;
+      };
+    } else if b0 >= 240 && b0 <= 244 && pos + 3 < raw.len {
+      b1 = raw[pos + 1] else #outOfBounds -> 0;
+      b2 = raw[pos + 2] else #outOfBounds -> 0;
+      b3 = raw[pos + 3] else #outOfBounds -> 0;
+      cont_ok = b1 >= 128 && b1 <= 191 && b2 >= 128 && b2 <= 191 && b3 >= 128 && b3 <= 191;
+      cp = bitOr(
+        bitOr(shl(bitAnd(b0, 7), 18), shl(bitAnd(b1, 63), 12)),
+        bitOr(shl(bitAnd(b2, 63), 6), bitAnd(b3, 63)),
+      );
+      if !cont_ok || cp < 65536 || cp > 1114111 {
+        ok' = false;
+      } else {
+        piece4 = if cp >= 57344 && cp <= 1114111 then from_codepoint(cp) else "";
+        parts' = parts.push(piece4);
+        pos' = pos + 4;
+      };
+    } else {
+      ok' = false;
+    };
+  };
+  if st.ok then st.parts.concat("") else #invalidUtf8
+}
+
+/// Reads a length-prefixed valid UTF-8 string from [dec].
+wire_read_string(dec: WireDecoder, detail: Utf8String) -> (WireDecoder, Utf8String) | PortError {
+  start = dec.pos;
+  match wire_read_vec(dec, detail) {
+    (err is PortError) -> err,
+    (dec2, raw) -> match wire_decode_utf8_bytes(raw) {
+      #invalidUtf8 -> #corruptReplayLog(start, "invalid UTF-8 string in replay log"),
+      s -> (dec2, s),
+    },
+  }
+}
+
+/// Reads a strict boolean flag (`0` or `1`) from [dec].
+wire_read_flag(dec: WireDecoder, detail: Utf8String) -> (WireDecoder, bool) | PortError {
+  start = dec.pos;
+  match wire_read_u8(dec, detail) {
+    (err is PortError) -> err,
+    (dec2, b) -> if b == WIRE_K[#zero] { (dec2, false) } else if b == WIRE_K[#one] { (dec2, true) } else {
+      #corruptReplayLog(start, "invalid boolean flag in replay log")
+    },
+  }
+}
+
+/// Reads a validated `port_error` kind tag (`1..=6`) from [dec].
+wire_read_err_kind(dec: WireDecoder) -> (WireDecoder, int) | PortError {
+  start = dec.pos;
+  match wire_read_u8(dec, "missing port_error kind") {
+    (err is PortError) -> err,
+    (dec2, kind) -> if kind >= WIRE_K[#portErrIo] && kind <= WIRE_K[#portErrReplayMismatch] {
+      (dec2, kind)
+    } else { #corruptReplayLog(start, "unknown port_error kind") },
+  }
+}

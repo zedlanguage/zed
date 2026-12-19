@@ -1,0 +1,380 @@
+//! Mirrors: crates/zed-rt/src/join/interval.rs
+
+import rt.pam.{PamTree, pam_tree_len};
+import rt.pam_join.join_interval_sweep.{
+  IntervalKey,
+  OverlapKind,
+  OverlapMatch,
+  endpoint_overlaps,
+  interval_key_decode,
+  interval_key_encode,
+  interval_key_new,
+  intervals_overlap,
+  is_nonempty_interval,
+  make_overlap_match,
+  monoid_max_end,
+  sweep_overlap_join,
+};
+import rt.pam_join.pam_iter.{PamIter, pam_iter_collect, pam_iter_new, pam_iter_next};
+import rt.pam_join.pam_scan.{from_sorted_raw};
+import rt.pam_node.{node_ref, node_summary_ref};
+import rt.pam_node_budget.{OptBudget, PamArena, opt_node_is_none};
+import rt.pam_types.{PamError, PamVal, pam_val_cmp};
+
+/// Stack frame for iterative `MaxEnd`-pruned overlap queries.
+struct QueryFrame { ptr: int, emit_self: bool }
+
+/// Returns `true` iff the subtree rooted at [node_ptr] has `MaxEnd` compatible with [lo] under [kind].
+local subtree_can_overlap(arena: PamArena, node_ptr: int, lo: PamVal, kind: OverlapKind) -> bool {
+  if opt_node_is_none(node_ptr) { false } else {
+    match node_summary_ref(arena, node_ptr) {
+      #minMax(lo: _, hi: max_hi) -> endpoint_overlaps(lo, max_hi, kind),
+      _ -> false,
+    }
+  }
+}
+
+/// Queries all intervals in [tree] overlapping `[lo, hi]` under [kind] in output-sensitive `O(k + log n)`
+/// time using iterative `MaxEnd` pruning.
+query_overlaps(arena: PamArena, tree: PamTree, lo: PamVal, hi: PamVal, kind: OverlapKind) -> [(
+  IntervalKey,
+  PamVal,
+)] {
+  if !is_nonempty_interval(lo, hi, kind) || opt_node_is_none(tree.root) { [] } else {
+    init_stack: [QueryFrame] = [QueryFrame(ptr: tree.root, emit_self: false)];
+    res = loop {
+      initial .stack: [QueryFrame] = init_stack;
+      initial .out: [(IntervalKey, PamVal)] = [];
+      while stack.len > 0;
+      (rest_raw, fr) = stack.pop() else #empty -> ([], QueryFrame(ptr: -1, emit_self: false));
+      rest: [QueryFrame] = rest_raw;
+      n = node_ref(arena, fr.ptr);
+      nk = interval_key_decode(n.key);
+      if fr.emit_self {
+        out' = out.push((nk, n.val));
+        stack' = rest;
+      } else if !subtree_can_overlap(arena, fr.ptr, lo, kind) {
+        stack' = rest;
+      } else {
+        can_right = endpoint_overlaps(nk.lo, hi, kind);
+        st1: [QueryFrame] = if can_right
+          && !opt_node_is_none(n.right)
+          && subtree_can_overlap(arena, n.right, lo, kind) {
+          rest.push(QueryFrame(ptr: n.right, emit_self: false))
+        } else { rest };
+        st2: [QueryFrame] = if intervals_overlap(nk.lo, nk.hi, lo, hi, kind) {
+          st1.push(QueryFrame(ptr: fr.ptr, emit_self: true))
+        } else { st1 };
+        stack' = if !opt_node_is_none(n.left) && subtree_can_overlap(arena, n.left, lo, kind) {
+          st2.push(QueryFrame(ptr: n.left, emit_self: false))
+        } else { st2 };
+      };
+    };
+    res.out
+  }
+}
+
+/// Probes each interval of [left] into [right] via `MaxEnd`-pruned [query_overlaps].
+local probe_left_into_right(
+  arena: PamArena,
+  left: PamTree,
+  right: PamTree,
+  kind: OverlapKind,
+) -> [OverlapMatch] {
+  entries = pam_iter_collect(arena, left.root);
+  res = loop i {
+    initial .out: [OverlapMatch] = [];
+    while i < entries.len;
+    entry = entries[i] else #outOfBounds -> (#unit, #unit);
+    (lk_raw, lv) = entry;
+    lk = interval_key_decode(lk_raw);
+    hits = query_overlaps(arena, right, lk.lo, lk.hi, kind);
+    app = loop j {
+      initial .acc: [OverlapMatch] = out;
+      while j < hits.len;
+      hit = hits[j] else #outOfBounds -> (IntervalKey(lo: #unit, hi: #unit, id: 0), #unit);
+      (rk, rv) = hit;
+      acc' = acc.push(make_overlap_match(lk, lv, rk, rv));
+    };
+    out' = app.acc;
+  };
+  res.out
+}
+
+/// Overlap join between two `MaxEnd`-augmented interval trees emitting all matches directly in canonical
+/// `(left_key, right_key)` order with zero output comparison sorting.
+interval_overlap_join(arena: PamArena, left: PamTree, right: PamTree, kind: OverlapKind) -> [OverlapMatch] {
+  nl = pam_tree_len(arena, left);
+  nr = pam_tree_len(arena, right);
+  if nl == 0 || nr == 0 { [] } else if nl * 16 < nr { probe_left_into_right(arena, left, right, kind) } else {
+    sweep_overlap_join(arena, left, right, kind, nr * 16 < nl)
+  }
+}
+
+/// Lexicographic comparison for `(lo, hi)` span pairs.
+local span_le(a: (PamVal, PamVal), b: (PamVal, PamVal)) -> bool {
+  (alo, ahi) = a;
+  (blo, bhi) = b;
+  match pam_val_cmp(alo, blo) { #lt -> true, #gt -> false, #eq -> pam_val_cmp(ahi, bhi) != #gt }
+}
+
+/// Iterative bottom-up `O(n log n)` merge sort for `(lo, hi)` span pairs.
+local sort_spans(spans: [(PamVal, PamVal)]) -> [(PamVal, PamVal)] {
+  n = spans.len;
+  if n <= 1 { spans } else {
+    res = loop {
+      initial .cur: [(PamVal, PamVal)] = spans;
+      initial .width = 1;
+      while width < n;
+      pass = loop {
+        initial .start = 0;
+        initial .dst: [(PamVal, PamVal)] = [];
+        while start < n;
+        mid = if start + width < n then start + width else n;
+        end = if start + 2 * width < n then start + 2 * width else n;
+        merged = loop {
+          initial .i = start;
+          initial .j = mid;
+          initial .acc: [(PamVal, PamVal)] = dst;
+          while i < mid || j < end;
+          if i >= mid {
+            bj = cur[j] else #outOfBounds -> (#unit, #unit);
+            acc' = acc.push(bj);
+            j' = j + 1;
+          } else if j >= end {
+            ai = cur[i] else #outOfBounds -> (#unit, #unit);
+            acc' = acc.push(ai);
+            i' = i + 1;
+          } else {
+            ai = cur[i] else #outOfBounds -> (#unit, #unit);
+            bj = cur[j] else #outOfBounds -> (#unit, #unit);
+            if span_le(ai, bj) {
+              acc' = acc.push(ai);
+              i' = i + 1;
+            } else {
+              acc' = acc.push(bj);
+              j' = j + 1;
+            };
+          };
+        };
+        dst' = merged.acc;
+        start' = start + 2 * width;
+      };
+      cur' = pass.dst;
+      width' = width * 2;
+    };
+    res.cur
+  }
+}
+
+/// Converts a list of disjoint coalesced `(lo, hi)` spans into an encoded `MaxEnd`-augmented tree.
+local build_range_tree(arena: PamArena, spans: [(PamVal, PamVal)], budget: OptBudget) -> (
+  PamArena,
+  OptBudget,
+  PamTree | PamError,
+) {
+  entries = loop i {
+    initial .acc: [(PamVal, PamVal)] = [];
+    while i < spans.len;
+    sp = spans[i] else #outOfBounds -> (#unit, #unit);
+    (lo, hi) = sp;
+    ek = interval_key_encode(interval_key_new(lo, hi, i));
+    acc' = acc.push((ek, #unit));
+  };
+  monoid = monoid_max_end();
+  (a1, b1, root_res) = from_sorted_raw(arena, monoid, entries.acc, budget);
+  match root_res { #pamErr(e) -> (a1, b1, #pamErr(e)), root -> (a1, b1, PamTree(root:, monoid:)) }
+}
+
+/// Canonicalizes a slice of half-open `[lo, hi)` intervals into disjoint, sorted, coalesced intervals stored
+/// in a `MaxEnd`-augmented [PamTree].
+canonical_half_open_ranges(arena: PamArena, spans: [(PamVal, PamVal)], budget: OptBudget) -> (
+  PamArena,
+  OptBudget,
+  PamTree | PamError,
+) {
+  valid = loop i {
+    initial .acc: [(PamVal, PamVal)] = [];
+    while i < spans.len;
+    sp = spans[i] else #outOfBounds -> (#unit, #unit);
+    (lo, hi) = sp;
+    if pam_val_cmp(lo, hi) == #lt {
+      acc' = acc.push((lo, hi));
+    };
+  };
+  sorted = sort_spans(valid.acc);
+  coalesced = loop i {
+    initial .merged: [(PamVal, PamVal)] = [];
+    while i < sorted.len;
+    sp = sorted[i] else #outOfBounds -> (#unit, #unit);
+    (lo, hi) = sp;
+    if merged.len > 0 {
+      last_idx = merged.len - 1;
+      last = merged[last_idx] else #outOfBounds -> (#unit, #unit);
+      (last_lo, last_hi) = last;
+      if pam_val_cmp(lo, last_hi) != #gt {
+        if pam_val_cmp(hi, last_hi) == #gt {
+          merged' = merged.set(last_idx, (last_lo, hi)) else #outOfBounds -> merged;
+        };
+      } else {
+        merged' = merged.push((lo, hi));
+      };
+    } else {
+      merged' = merged.push((lo, hi));
+    };
+  };
+  build_range_tree(arena, coalesced.merged, budget)
+}
+
+/// Advances a [PamIter] and decodes the next [IntervalKey] if present.
+local next_interval_key(arena: PamArena, it: PamIter) -> (PamIter, IntervalKey | #none) {
+  (it1, item) = pam_iter_next(arena, it);
+  match item { #none -> (it1, #none), (k, _) -> (it1, interval_key_decode(k)) }
+}
+
+/// Exact `O(n + m)` range-algebra intersection of two canonical half-open interval trees.
+range_algebra_intersect(arena: PamArena, a: PamTree, b: PamTree, budget: OptBudget) -> (
+  PamArena,
+  OptBudget,
+  PamTree | PamError,
+) {
+  (ia0, ka0) = next_interval_key(arena, pam_iter_new(arena, a.root));
+  (ib0, kb0) = next_interval_key(arena, pam_iter_new(arena, b.root));
+  res = loop {
+    initial .ia = ia0;
+    initial .ib = ib0;
+    initial .cur_a: IntervalKey | #none = ka0;
+    initial .cur_b: IntervalKey | #none = kb0;
+    initial .out: [(PamVal, PamVal)] = [];
+    while match cur_a { #none -> false, _ -> match cur_b { #none -> false, _ -> true } };
+    ka = match cur_a { #none -> IntervalKey(lo: #unit, hi: #unit, id: 0), k -> k };
+    kb = match cur_b { #none -> IntervalKey(lo: #unit, hi: #unit, id: 0), k -> k };
+    lo = if pam_val_cmp(ka.lo, kb.lo) != #lt then ka.lo else kb.lo;
+    hi = if pam_val_cmp(ka.hi, kb.hi) != #gt then ka.hi else kb.hi;
+    if pam_val_cmp(lo, hi) == #lt {
+      out' = out.push((lo, hi));
+    };
+    match pam_val_cmp(ka.hi, kb.hi) {
+      #lt -> {
+        (ia1, ka1) = next_interval_key(arena, ia);
+        ia' = ia1;
+        cur_a' = ka1;
+      },
+      #gt -> {
+        (ib1, kb1) = next_interval_key(arena, ib);
+        ib' = ib1;
+        cur_b' = kb1;
+      },
+      #eq -> {
+        (ia1, ka1) = next_interval_key(arena, ia);
+        (ib1, kb1) = next_interval_key(arena, ib);
+        ia' = ia1;
+        cur_a' = ka1;
+        ib' = ib1;
+        cur_b' = kb1;
+      },
+    };
+  };
+  build_range_tree(arena, res.out, budget)
+}
+
+/// Exact `O(n + m)` range-algebra union (coalesced) of two canonical half-open interval trees.
+range_algebra_union(arena: PamArena, a: PamTree, b: PamTree, budget: OptBudget) -> (
+  PamArena,
+  OptBudget,
+  PamTree | PamError,
+) {
+  (ia0, ka0) = next_interval_key(arena, pam_iter_new(arena, a.root));
+  (ib0, kb0) = next_interval_key(arena, pam_iter_new(arena, b.root));
+  res = loop {
+    initial .ia = ia0;
+    initial .ib = ib0;
+    initial .cur_a: IntervalKey | #none = ka0;
+    initial .cur_b: IntervalKey | #none = kb0;
+    initial .out: [(PamVal, PamVal)] = [];
+    while match cur_a { #none -> match cur_b { #none -> false, _ -> true }, _ -> true };
+    take_a = match cur_a {
+      #none -> false,
+      ka -> match cur_b { #none -> true, kb -> pam_val_cmp(ka.lo, kb.lo) != #gt },
+    };
+    nxt = if take_a {
+      ka = match cur_a { #none -> IntervalKey(lo: #unit, hi: #unit, id: 0), k -> k };
+      (ia1, ka1) = next_interval_key(arena, ia);
+      ia' = ia1;
+      cur_a' = ka1;
+      ka
+    } else {
+      kb = match cur_b { #none -> IntervalKey(lo: #unit, hi: #unit, id: 0), k -> k };
+      (ib1, kb1) = next_interval_key(arena, ib);
+      ib' = ib1;
+      cur_b' = kb1;
+      kb
+    };
+    if out.len > 0 {
+      last_idx = out.len - 1;
+      last = out[last_idx] else #outOfBounds -> (#unit, #unit);
+      (last_lo, last_hi) = last;
+      if pam_val_cmp(nxt.lo, last_hi) != #gt {
+        if pam_val_cmp(nxt.hi, last_hi) == #gt {
+          out' = out.set(last_idx, (last_lo, nxt.hi)) else #outOfBounds -> out;
+        };
+      } else {
+        out' = out.push((nxt.lo, nxt.hi));
+      };
+    } else {
+      out' = out.push((nxt.lo, nxt.hi));
+    };
+  };
+  build_range_tree(arena, res.out, budget)
+}
+
+/// Exact `O(n + m)` range-algebra difference (`a \ b`) of two canonical half-open interval trees.
+range_algebra_difference(arena: PamArena, a: PamTree, b: PamTree, budget: OptBudget) -> (
+  PamArena,
+  OptBudget,
+  PamTree | PamError,
+) {
+  a_entries = pam_iter_collect(arena, a.root);
+  (ib0, kb0) = next_interval_key(arena, pam_iter_new(arena, b.root));
+  res = loop i {
+    initial .ib = ib0;
+    initial .cur_b: IntervalKey | #none = kb0;
+    initial .out: [(PamVal, PamVal)] = [];
+    while i < a_entries.len;
+    entry = a_entries[i] else #outOfBounds -> (#unit, #unit);
+    (ka_raw, _) = entry;
+    ka = interval_key_decode(ka_raw);
+    inner = loop {
+      initial .lo = ka.lo;
+      initial .ib_in = ib;
+      initial .cb = cur_b;
+      initial .acc: [(PamVal, PamVal)] = out;
+      while match cb { #none -> false, _ -> true };
+      kb = match cb { #none -> IntervalKey(lo: #unit, hi: #unit, id: 0), k -> k };
+      if pam_val_cmp(kb.hi, lo) != #gt {
+        (ib1, kb1) = next_interval_key(arena, ib_in);
+        ib_in' = ib1;
+        cb' = kb1;
+      } else if pam_val_cmp(kb.lo, ka.hi) != #lt {
+        break;
+      } else {
+        acc1 = if pam_val_cmp(kb.lo, lo) == #gt then acc.push((lo, kb.lo)) else acc;
+        if pam_val_cmp(kb.hi, ka.hi) != #lt {
+          lo' = ka.hi;
+          acc' = acc1;
+          break;
+        } else {
+          lo' = kb.hi;
+          acc' = acc1;
+          (ib1, kb1) = next_interval_key(arena, ib_in);
+          ib_in' = ib1;
+          cb' = kb1;
+        };
+      };
+    };
+    ib' = inner.ib_in;
+    cur_b' = inner.cb;
+    out' = if pam_val_cmp(inner.lo, ka.hi) == #lt { inner.acc.push((inner.lo, ka.hi)) } else { inner.acc };
+  };
+  build_range_tree(arena, res.out, budget)
+}

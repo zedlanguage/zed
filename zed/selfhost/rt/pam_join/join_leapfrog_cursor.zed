@@ -1,0 +1,276 @@
+//! Mirrors: crates/zed-rt/src/join/leapfrog.rs (cursors and ordered SeqTree)
+
+import rt.pam.{PamTree, pam_tree_is_empty, pam_tree_len, pam_tree_new};
+import rt.pam_join.pam_iter.{pam_iter_collect};
+import rt.pam_join.pam_scan.{from_sorted_raw};
+import rt.pam_monoid.{monoid_size_only};
+import rt.pam_node.{node_ref, node_val_ref};
+import rt.pam_node_budget.{OptBudget, PamArena, opt_node_is_none, opt_node_none};
+import rt.pam_types.{PamErr, PamError, PamOrdFn, PamVal};
+
+/// Order metadata tracked on a persistent [SeqTree].
+type OrderTag = #unordered | #ascending | #strictlyAscending | #descending | #strictlyDescending;
+
+/// Error payload for sequence-backed leapfrog operations.
+type SeqErr = #incompatibleOrder(actual: OrderTag, expected: OrderTag) | #pam(PamErr);
+
+/// Wrapped sequence error matching Rust `SeqError`.
+type SeqError = #seqErr(SeqErr);
+
+/// Persistent `WB(3, 2)` sequence tree storing elements as `(#unit, val)` entries with order metadata.
+struct SeqTree { tree: PamTree, order: OrderTag }
+
+/// Zero-allocation iterative `WB(3, 2)` finger-search cursor over a [PamTree].
+struct PamCursor { stack: [int] }
+
+/// Tagged entry pairing an original relation index with its [PamCursor].
+struct IndexedPamCursor { orig_idx: int, cursor: PamCursor }
+
+/// Zero-allocation iterative `WB(3, 2)` finger-search cursor over an ascending [SeqTree].
+struct SeqCursor { stack: [int] }
+
+/// Returns `true` iff [tag] guarantees non-decreasing element order.
+order_tag_is_ascending(tag: OrderTag) -> bool = match tag {
+  (#ascending | #strictlyAscending) -> true,
+  _ -> false,
+};
+
+/// Creates an empty [SeqTree] tagged with [order].
+seq_tree_new(order: OrderTag) -> SeqTree = SeqTree(tree: pam_tree_new(monoid_size_only()), order:);
+
+/// Builds a [SeqTree] from an already-ordered value list [vals] in `O(n)` time.
+seq_tree_from_sorted(arena: PamArena, vals: [PamVal], order: OrderTag, budget: OptBudget) -> (
+  PamArena,
+  OptBudget,
+  SeqTree | SeqError,
+) {
+  entries = loop i {
+    initial .acc: [(PamVal, PamVal)] = [];
+    while i < vals.len;
+    v = vals[i] else #outOfBounds -> #unit;
+    acc' = acc.push((#unit, v));
+  };
+  monoid = monoid_size_only();
+  (a1, b1, root_res) = from_sorted_raw(arena, monoid, entries.acc, budget);
+  match root_res {
+    #pamErr(e) -> (a1, b1, #seqErr(#pam(e))),
+    root -> (a1, b1, SeqTree(tree: PamTree(root:, monoid:), order:)),
+  }
+}
+
+/// Returns the number of elements in [seq].
+seq_tree_len(arena: PamArena, seq: SeqTree) -> int = pam_tree_len(arena, seq.tree);
+
+/// Returns `true` iff [seq] contains zero elements.
+seq_tree_is_empty(arena: PamArena, seq: SeqTree) -> bool = pam_tree_is_empty(arena, seq.tree);
+
+/// Collects all elements of [seq] in rank order.
+seq_tree_to_list(arena: PamArena, seq: SeqTree) -> [PamVal] {
+  pairs = pam_iter_collect(arena, seq.tree.root);
+  res = loop i {
+    initial .out: [PamVal] = [];
+    while i < pairs.len;
+    pair = pairs[i] else #outOfBounds -> (#unit, #unit);
+    (_, v) = pair;
+    out' = out.push(v);
+  };
+  res.out
+}
+
+/// Pushes the left spine starting at [start_ptr] onto [stack].
+local push_left_spine(arena: PamArena, stack: [int], start_ptr: int) -> [int] {
+  res = loop {
+    initial .st: [int] = stack;
+    initial .cur = start_ptr;
+    while !opt_node_is_none(cur);
+    st' = st.push(cur);
+    cur' = node_ref(arena, cur).left;
+  };
+  res.st
+}
+
+/// Creates a [PamCursor] positioned at the minimum key of [tree].
+pam_cursor_new(arena: PamArena, tree: PamTree) -> PamCursor = PamCursor(
+  stack: push_left_spine(arena, [], tree.root),
+);
+
+/// Returns `true` when [cursor] has moved past the last entry.
+pam_cursor_at_end(cursor: PamCursor) -> bool = cursor.stack.len == 0;
+
+/// Returns the current `(key, val)` entry of [cursor], or `#none` when at end.
+pam_cursor_current(arena: PamArena, cursor: PamCursor) -> (PamVal, PamVal) | #none {
+  if cursor.stack.len == 0 { #none } else {
+    ptr = cursor.stack[cursor.stack.len - 1] else #outOfBounds -> opt_node_none();
+    (node_ref(arena, ptr).key, node_val_ref(arena, ptr))
+  }
+}
+
+/// Advances [cursor] to the next strictly greater key in `O(1)` amortized.
+pam_cursor_next(arena: PamArena, cursor: PamCursor) -> PamCursor {
+  if cursor.stack.len == 0 { cursor } else {
+    (rest_raw, ptr) = cursor.stack.pop() else #empty -> ([], opt_node_none());
+    rest: [int] = rest_raw;
+    PamCursor(stack: push_left_spine(arena, rest, node_ref(arena, ptr).right))
+  }
+}
+
+/// Advances [cursor] to the least entry with `key >= target` under [ord] in `O(log d)` finger-search time.
+pam_cursor_seek_by(arena: PamArena, cursor: PamCursor, ord: PamOrdFn, target: PamVal) -> PamCursor
+  | PamError {
+  match pam_cursor_current(arena, cursor) {
+    #none -> cursor,
+    (cur_k, _) -> match ord(cur_k, target) {
+      #pamErr(e) -> #pamErr(e),
+      #eq -> cursor,
+      #gt -> cursor,
+      #lt -> {
+        up = loop {
+          initial .st: [int] = cursor.stack;
+          initial .last_lt = opt_node_none();
+          initial .done = false;
+          initial .err: PamError | #none = #none;
+          while !done && st.len > 0 && match err { #none -> true, _ -> false };
+          top = st[st.len - 1] else #outOfBounds -> opt_node_none();
+          match ord(node_ref(arena, top).key, target) {
+            #pamErr(e) -> {
+              err' = #pamErr(e);
+            },
+            #lt -> {
+              (rest_raw, _) = st.pop() else #empty -> ([], opt_node_none());
+              rest: [int] = rest_raw;
+              st' = rest;
+              last_lt' = top;
+            },
+            _ -> {
+              done' = true;
+            },
+          };
+        };
+        match up.err {
+          #pamErr(e) -> #pamErr(e),
+          #none -> {
+            start_r = if opt_node_is_none(up.last_lt) then opt_node_none() else node_ref(
+              arena,
+              up.last_lt,
+            ).right;
+            down = loop {
+              initial .st: [int] = up.st;
+              initial .cur = start_r;
+              initial .done = false;
+              initial .err: PamError | #none = #none;
+              while !done && !opt_node_is_none(cur) && match err { #none -> true, _ -> false };
+              n = node_ref(arena, cur);
+              match ord(n.key, target) {
+                #pamErr(e) -> {
+                  err' = #pamErr(e);
+                },
+                #lt -> {
+                  cur' = n.right;
+                },
+                #eq -> {
+                  st' = st.push(cur);
+                  done' = true;
+                },
+                #gt -> {
+                  st' = st.push(cur);
+                  cur' = n.left;
+                },
+              };
+            };
+            match down.err { #pamErr(e) -> #pamErr(e), #none -> PamCursor(stack: down.st) }
+          },
+        }
+      },
+    },
+  }
+}
+
+/// Creates a [SeqCursor] positioned at rank 0 of ascending [seq], rejecting non-ascending sequences.
+seq_cursor_new(arena: PamArena, seq: SeqTree) -> SeqCursor | SeqError {
+  if !order_tag_is_ascending(seq.order) {
+    #seqErr(#incompatibleOrder(actual: seq.order, expected: #ascending))
+  } else { SeqCursor(stack: push_left_spine(arena, [], seq.tree.root)) }
+}
+
+/// Returns the current element of [cursor], or `#none` when at end.
+seq_cursor_current(arena: PamArena, cursor: SeqCursor) -> PamVal | #none {
+  if cursor.stack.len == 0 { #none } else {
+    ptr = cursor.stack[cursor.stack.len - 1] else #outOfBounds -> opt_node_none();
+    node_val_ref(arena, ptr)
+  }
+}
+
+/// Advances [cursor] to the next element in `O(1)` amortized.
+seq_cursor_next(arena: PamArena, cursor: SeqCursor) -> SeqCursor {
+  if cursor.stack.len == 0 { cursor } else {
+    (rest_raw, ptr) = cursor.stack.pop() else #empty -> ([], opt_node_none());
+    rest: [int] = rest_raw;
+    SeqCursor(stack: push_left_spine(arena, rest, node_ref(arena, ptr).right))
+  }
+}
+
+/// Advances [cursor] to the first element `>= target` under [ord] in `O(log d)` finger-search time.
+seq_cursor_seek_by(arena: PamArena, cursor: SeqCursor, ord: PamOrdFn, target: PamVal) -> SeqCursor
+  | SeqError {
+  match seq_cursor_current(arena, cursor) {
+    #none -> cursor,
+    cur_v -> match ord(cur_v, target) {
+      #pamErr(e) -> #seqErr(#pam(e)),
+      #eq -> cursor,
+      #gt -> cursor,
+      #lt -> {
+        up = loop {
+          initial .st: [int] = cursor.stack;
+          initial .last_lt = opt_node_none();
+          initial .done = false;
+          initial .err: SeqError | #none = #none;
+          while !done && st.len > 0 && match err { #none -> true, _ -> false };
+          top = st[st.len - 1] else #outOfBounds -> opt_node_none();
+          match ord(node_val_ref(arena, top), target) {
+            #pamErr(e) -> {
+              err' = #seqErr(#pam(e));
+            },
+            #lt -> {
+              (rest_raw, _) = st.pop() else #empty -> ([], opt_node_none());
+              rest: [int] = rest_raw;
+              st' = rest;
+              last_lt' = top;
+            },
+            _ -> {
+              done' = true;
+            },
+          };
+        };
+        match up.err {
+          #seqErr(e) -> #seqErr(e),
+          #none -> {
+            start_r = if opt_node_is_none(up.last_lt) then opt_node_none() else node_ref(
+              arena,
+              up.last_lt,
+            ).right;
+            down = loop {
+              initial .st: [int] = up.st;
+              initial .cur = start_r;
+              initial .err: SeqError | #none = #none;
+              while !opt_node_is_none(cur) && match err { #none -> true, _ -> false };
+              n = node_ref(arena, cur);
+              match ord(n.val, target) {
+                #pamErr(e) -> {
+                  err' = #seqErr(#pam(e));
+                },
+                #lt -> {
+                  cur' = n.right;
+                },
+                (#eq | #gt) -> {
+                  st' = st.push(cur);
+                  cur' = n.left;
+                },
+              };
+            };
+            match down.err { #seqErr(e) -> #seqErr(e), #none -> SeqCursor(stack: down.st) }
+          },
+        }
+      },
+    },
+  }
+}

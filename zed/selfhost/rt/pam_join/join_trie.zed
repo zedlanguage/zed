@@ -1,0 +1,295 @@
+//! Mirrors: crates/zed-rt/src/join/trie.rs
+
+import rt.pam_join.join_leapfrog_cursor.{seq_tree_new};
+import rt.pam_join.join_trie_rel.{
+  LevelCursor,
+  PrefixSpan,
+  TrieFrame,
+  TrieJoinError,
+  TrieRelation,
+  bound_col_in_slice,
+  cursor_key,
+  sort_level_cursors,
+  trie_relation_col_of,
+  trie_relation_is_empty,
+  trie_relation_len,
+};
+import rt.pam_node_budget.{PamArena};
+import rt.pam_types.{PamVal, pam_val_cmp};
+
+/// Wraps cyclic index `p + 1` modulo `k`.
+local next_ring(p: int, k: int) -> int = if p + 1 == k then 0 else p + 1;
+
+/// Wraps cyclic index `p - 1` modulo `k`.
+local prev_ring(p: int, k: int) -> int = if p == 0 then k - 1 else p - 1;
+
+/// Constructs an empty fallback [TrieRelation] lazily.
+local empty_trie_rel() -> TrieRelation = TrieRelation(
+  vars: [],
+  rows: [],
+  tuples: seq_tree_new(#strictlyAscending),
+);
+
+/// Validates that `num_vars > 0`, `relations` is non-empty, all schema vars `< num_vars`, and all vars
+/// covered.
+local validate_query(num_vars: int, relations: [TrieRelation]) -> TrieJoinError | #ok {
+  if num_vars <= 0 || relations.len == 0 { #trieErr(#uncoveredVariable(var: 0)) } else {
+    schema_chk = loop i {
+      initial .ok = true;
+      while i < relations.len && ok;
+      rel = relations[i] else #outOfBounds -> empty_trie_rel();
+      inner = loop j {
+        initial .vok = true;
+        while j < rel.vars.len && vok;
+        v = rel.vars[j] else #outOfBounds -> num_vars;
+        if v < 0 || v >= num_vars {
+          vok' = false;
+        };
+      };
+      if !inner.vok {
+        ok' = false;
+      };
+    };
+    if !schema_chk.ok { #trieErr(#invalidSchema) } else {
+      cov = loop v {
+        initial .missing = -1;
+        while v < num_vars && missing < 0;
+        has = loop r {
+          initial .found = false;
+          while r < relations.len && !found;
+          rel = relations[r] else #outOfBounds -> empty_trie_rel();
+          if match trie_relation_col_of(rel, v) { #none -> false, _ -> true } {
+            found' = true;
+          };
+        };
+        if !has.found {
+          missing' = v;
+        };
+      };
+      if cov.missing >= 0 then #trieErr(#uncoveredVariable(var: cov.missing)) else #ok
+    }
+  }
+}
+
+/// Opens a new [TrieFrame] for variable depth [var].
+local open_level(var: int, rel_cols: [(int, int)], spans: [PrefixSpan]) -> TrieFrame {
+  cs = loop i {
+    initial .acc: [LevelCursor] = [];
+    while i < rel_cols.len;
+    rc = rel_cols[i] else #outOfBounds -> (0, 0);
+    (r_idx, col) = rc;
+    sp = spans[r_idx] else #outOfBounds -> PrefixSpan(lo: 0, hi: 0);
+    acc' = acc.push(LevelCursor(rel_idx: r_idx, col:, pos: sp.lo, hi: sp.hi));
+  };
+  TrieFrame(var:, cursors: cs.acc, pivot: 0, initialized: false, saved_spans: [])
+}
+
+/// Restores any prefix spans saved by [frame] when backtracking to this level.
+local restore_saved_spans(spans: [PrefixSpan], saved: [(int, PrefixSpan)]) -> [PrefixSpan] {
+  res = loop i {
+    initial .sp: [PrefixSpan] = spans;
+    while i < saved.len;
+    entry = saved[i] else #outOfBounds -> (0, PrefixSpan(lo: 0, hi: 0));
+    (r_idx, prev) = entry;
+    sp' = sp.set(r_idx, prev) else #outOfBounds -> sp;
+  };
+  res.sp
+}
+
+/// Advances [frame] to the next common key across all cursors at `frame.var`.
+local advance_level(arena: PamArena, frame: TrieFrame, relations: [TrieRelation]) -> (
+  TrieFrame,
+  PamVal | #none,
+) {
+  k = frame.cursors.len;
+  (cs0_raw, p0, exhausted0) = if !frame.initialized {
+    (sort_level_cursors(arena, frame.cursors, relations), 0, false)
+  } else {
+    cp = frame.cursors[frame.pivot] else #outOfBounds -> LevelCursor(rel_idx: 0, col: 0, pos: 0, hi: 0);
+    match cursor_key(arena, cp, relations) {
+      #none -> (frame.cursors, frame.pivot, true),
+      cur_k -> {
+        rel = relations[cp.rel_idx] else #outOfBounds -> empty_trie_rel();
+        next_pos = bound_col_in_slice(arena, rel, cp.pos, cp.hi, cp.col, cur_k, true);
+        cs1 = frame.cursors.set(
+          frame.pivot,
+          LevelCursor(rel_idx: cp.rel_idx, col: cp.col, pos: next_pos, hi: cp.hi),
+        )
+          else #outOfBounds -> frame.cursors;
+        if next_pos >= cp.hi then (cs1, frame.pivot, true) else (cs1, next_ring(frame.pivot, k), false)
+      },
+    }
+  };
+  cs0: [LevelCursor] = cs0_raw;
+  if exhausted0 {
+    (TrieFrame(var: frame.var, cursors: cs0, pivot: p0, initialized: true, saved_spans: []), #none)
+  } else {
+    max_c = cs0[prev_ring(p0, k)] else #outOfBounds -> LevelCursor(rel_idx: 0, col: 0, pos: 0, hi: 0);
+    match cursor_key(arena, max_c, relations) {
+      #none -> (
+        TrieFrame(var: frame.var, cursors: cs0, pivot: p0, initialized: true, saved_spans: []),
+        #none,
+      ),
+      mk0 -> {
+        leap = loop {
+          initial .cs: [LevelCursor] = cs0;
+          initial .p = p0;
+          initial .max_k = mk0;
+          initial .done = false;
+          initial .matched: PamVal | #none = #none;
+          while !done && match matched { #none -> true, _ -> false };
+          cp = cs[p] else #outOfBounds -> LevelCursor(rel_idx: 0, col: 0, pos: 0, hi: 0);
+          match cursor_key(arena, cp, relations) {
+            #none -> {
+              done' = true;
+            },
+            min_k -> if pam_val_cmp(min_k, max_k) == #eq {
+              matched' = max_k;
+            } else {
+              rel = relations[cp.rel_idx] else #outOfBounds -> empty_trie_rel();
+              next_pos = bound_col_in_slice(arena, rel, cp.pos, cp.hi, cp.col, max_k, false);
+              nc = LevelCursor(rel_idx: cp.rel_idx, col: cp.col, pos: next_pos, hi: cp.hi);
+              cs' = cs.set(p, nc) else #outOfBounds -> cs;
+              if next_pos >= cp.hi {
+                done' = true;
+              } else {
+                match cursor_key(arena, nc, relations) {
+                  #none -> {
+                    done' = true;
+                  },
+                  nk -> {
+                    max_k' = nk;
+                    p' = next_ring(p, k);
+                  },
+                };
+              };
+            },
+          };
+        };
+        (
+          TrieFrame(var: frame.var, cursors: leap.cs, pivot: leap.p, initialized: true, saved_spans: []),
+          leap.matched,
+        )
+      },
+    }
+  }
+}
+
+/// Narrows active prefix spans for every cursor in [frame] to the slice matching [matched_key].
+local narrow_spans_for_match(
+  arena: PamArena,
+  frame: TrieFrame,
+  relations: [TrieRelation],
+  matched_key: PamVal,
+  spans: [PrefixSpan],
+) -> (TrieFrame, [PrefixSpan]) {
+  res = loop i {
+    initial .sp: [PrefixSpan] = spans;
+    initial .saved: [(int, PrefixSpan)] = [];
+    while i < frame.cursors.len;
+    c = frame.cursors[i] else #outOfBounds -> LevelCursor(rel_idx: 0, col: 0, pos: 0, hi: 0);
+    rel = relations[c.rel_idx] else #outOfBounds -> empty_trie_rel();
+    hi_eq = bound_col_in_slice(arena, rel, c.pos, c.hi, c.col, matched_key, true);
+    old_sp = sp[c.rel_idx] else #outOfBounds -> PrefixSpan(lo: 0, hi: 0);
+    saved' = saved.push((c.rel_idx, old_sp));
+    sp' = sp.set(c.rel_idx, PrefixSpan(lo: c.pos, hi: hi_eq)) else #outOfBounds -> sp;
+  };
+  (
+    TrieFrame(
+      var: frame.var,
+      cursors: frame.cursors,
+      pivot: frame.pivot,
+      initialized: frame.initialized,
+      saved_spans: res.saved,
+    ),
+    res.sp,
+  )
+}
+
+/// Precomputes the `(rel_idx, col)` list for each variable `0..num_vars`.
+local build_var_rels(num_vars: int, relations: [TrieRelation]) -> [[(int, int)]] {
+  res = loop v {
+    initial .acc: [[(int, int)]] = [];
+    while v < num_vars;
+    inner = loop r {
+      initial .cols: [(int, int)] = [];
+      while r < relations.len;
+      rel = relations[r] else #outOfBounds -> empty_trie_rel();
+      cols' = match trie_relation_col_of(rel, v) { #none -> cols, col -> cols.push((r, col)) };
+    };
+    acc' = acc.push(inner.cols);
+  };
+  res.acc
+}
+
+/// Executes an iterative Worst-Case Optimal multi-attribute Leapfrog Triejoin across [relations] over
+/// variables `0..num_vars`, emitting all satisfying assignments in exact lexicographic order.
+leapfrog_triejoin(arena: PamArena, num_vars: int, relations: [TrieRelation]) -> [[PamVal]] | TrieJoinError {
+  match validate_query(num_vars, relations) {
+    #trieErr(e) -> #trieErr(e),
+    #ok -> {
+      empty_chk = loop i {
+        initial .any_empty = false;
+        while i < relations.len && !any_empty;
+        rel = relations[i] else #outOfBounds -> empty_trie_rel();
+        if trie_relation_is_empty(arena, rel) {
+          any_empty' = true;
+        };
+      };
+      if empty_chk.any_empty { [] } else {
+        var_rels = build_var_rels(num_vars, relations);
+        init_spans = loop r {
+          initial .sp: [PrefixSpan] = [];
+          while r < relations.len;
+          rel = relations[r] else #outOfBounds -> empty_trie_rel();
+          sp' = sp.push(PrefixSpan(lo: 0, hi: trie_relation_len(arena, rel)));
+        };
+        init_bind = loop v {
+          initial .b: [PamVal] = [];
+          while v < num_vars;
+          b' = b.push(#unit);
+        };
+        vr0 = var_rels[0] else #outOfBounds -> [];
+        init_stack: [TrieFrame] = [open_level(0, vr0, init_spans.sp)];
+        run = loop {
+          initial .stack: [TrieFrame] = init_stack;
+          initial .spans: [PrefixSpan] = init_spans.sp;
+          initial .binding: [PamVal] = init_bind.b;
+          initial .out: [[PamVal]] = [];
+          while stack.len > 0;
+          (rest_raw, fr0) = stack.pop()
+            else #empty -> (
+              [],
+              TrieFrame(var: 0, cursors: [], pivot: 0, initialized: false, saved_spans: []),
+            );
+          rest: [TrieFrame] = rest_raw;
+          spans1 = restore_saved_spans(spans, fr0.saved_spans);
+          (fr1, match_res) = advance_level(arena, fr0, relations);
+          match match_res {
+            #none -> {
+              spans' = spans1;
+              stack' = rest;
+            },
+            mk -> {
+              bind1 = binding.set(fr1.var, mk) else #outOfBounds -> binding;
+              binding' = bind1;
+              if fr1.var + 1 == num_vars {
+                out' = out.push(bind1);
+                spans' = spans1;
+                stack' = rest.push(fr1);
+              } else {
+                (fr2, spans2) = narrow_spans_for_match(arena, fr1, relations, mk, spans1);
+                vr_next = var_rels[fr2.var + 1] else #outOfBounds -> [];
+                next_fr = open_level(fr2.var + 1, vr_next, spans2);
+                spans' = spans2;
+                st1: [TrieFrame] = rest.push(fr2);
+                stack' = st1.push(next_fr);
+              };
+            },
+          };
+        };
+        run.out
+      }
+    },
+  }
+}

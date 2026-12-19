@@ -1,0 +1,223 @@
+//! Mirrors: crates/zed-rt/src/pam_split.rs
+
+import rt.pam.{PamTree};
+import rt.pam_monoid.{PamMonoid, PamSummary};
+import rt.pam_node.{node_ref, node_summary_ref};
+import rt.pam_node_budget.{PamArena, opt_node_is_none, opt_node_none};
+import rt.pam_types.{PamError, PamOrdFn, PamVal};
+
+/// Combines [prefix] on the left of optional accumulator [acc].
+local combine_opt_left(m: PamMonoid, prefix: PamSummary, acc: PamSummary | #none) -> PamSummary = match acc {
+  #none -> prefix,
+  prev -> {
+    comb = m.combine;
+    comb(prefix, prev)
+  },
+};
+
+/// Combines [suffix] on the right of optional accumulator [acc].
+local combine_opt_right(m: PamMonoid, acc: PamSummary | #none, suffix: PamSummary) -> PamSummary = match acc {
+  #none -> suffix,
+  prev -> {
+    comb = m.combine;
+    comb(prev, suffix)
+  },
+};
+
+/// Computes `combine(from_entry(n.key, n.val), summary(n.right))`.
+local entry_with_right(arena: PamArena, m: PamMonoid, ptr: int) -> PamSummary {
+  n = node_ref(arena, ptr);
+  from_e = m.from_entry;
+  mid = from_e(n.key, n.val);
+  match node_summary_ref(arena, n.right) {
+    #none -> mid,
+    r -> {
+      comb = m.combine;
+      comb(mid, r)
+    },
+  }
+}
+
+/// Computes `combine(summary(n.left), from_entry(n.key, n.val))`.
+local left_with_entry(arena: PamArena, m: PamMonoid, ptr: int) -> PamSummary {
+  n = node_ref(arena, ptr);
+  from_e = m.from_entry;
+  mid = from_e(n.key, n.val);
+  match node_summary_ref(arena, n.left) {
+    #none -> mid,
+    l -> {
+      comb = m.combine;
+      comb(l, mid)
+    },
+  }
+}
+
+/// Accumulates the exact monoid summary of all entries in [start] with `key >= lo`.
+local suffix_from_lo(arena: PamArena, m: PamMonoid, start: int, ord: PamOrdFn, lo: PamVal) -> PamSummary
+  | #none
+  | PamError {
+  res = loop {
+    initial cur = start;
+    initial .acc: PamSummary | #none = #none;
+    initial .err: PamError | #none = #none;
+    initial done = false;
+    while !opt_node_is_none(cur) && !done;
+    n = node_ref(arena, cur);
+    match ord(n.key, lo) {
+      #pamErr(e) -> {
+        err' = #pamErr(e);
+        done' = true;
+      },
+      #lt -> {
+        cur' = n.right;
+      },
+      #eq -> {
+        acc' = combine_opt_left(m, entry_with_right(arena, m, cur), acc);
+        done' = true;
+      },
+      #gt -> {
+        acc' = combine_opt_left(m, entry_with_right(arena, m, cur), acc);
+        cur' = n.left;
+      },
+    };
+  };
+  match res.err { #pamErr(e) -> #pamErr(e), #none -> res.acc }
+}
+
+/// Accumulates the exact monoid summary of all entries in [start] with `key <= hi`.
+local prefix_to_hi(arena: PamArena, m: PamMonoid, start: int, ord: PamOrdFn, hi: PamVal) -> PamSummary
+  | #none
+  | PamError {
+  res = loop {
+    initial cur = start;
+    initial .acc: PamSummary | #none = #none;
+    initial .err: PamError | #none = #none;
+    initial done = false;
+    while !opt_node_is_none(cur) && !done;
+    n = node_ref(arena, cur);
+    match ord(n.key, hi) {
+      #pamErr(e) -> {
+        err' = #pamErr(e);
+        done' = true;
+      },
+      #gt -> {
+        cur' = n.left;
+      },
+      #eq -> {
+        acc' = combine_opt_right(m, acc, left_with_entry(arena, m, cur));
+        done' = true;
+      },
+      #lt -> {
+        acc' = combine_opt_right(m, acc, left_with_entry(arena, m, cur));
+        cur' = n.right;
+      },
+    };
+  };
+  match res.err { #pamErr(e) -> #pamErr(e), #none -> res.acc }
+}
+
+/// Computes the exact associative monoid summary over all entries with `lo <= key <= hi` in $O(\log n)$ time
+/// and zero node allocations, preserving strict left-to-right order.
+///
+/// ## Params
+/// - [arena]: PAM arena.
+/// - [m]: Active [PamMonoid].
+/// - [root]: Optional root handle.
+/// - [ord]: Key comparator.
+/// - [lo]: Inclusive lower bound.
+/// - [hi]: Inclusive upper bound.
+///
+/// ## Returns
+/// Aggregated [PamSummary] or [PamError].
+range_summary_raw(
+  arena: PamArena,
+  m: PamMonoid,
+  root: int,
+  ord: PamOrdFn,
+  lo: PamVal,
+  hi: PamVal,
+) -> PamSummary | PamError {
+  id_fn = m.identity;
+  match ord(lo, hi) {
+    #pamErr(e) -> #pamErr(e),
+    #gt -> id_fn(),
+    _ -> {
+      lca_res = loop {
+        initial cur = root;
+        initial .lca = opt_node_none();
+        initial .err: PamError | #none = #none;
+        initial done = false;
+        while !opt_node_is_none(cur) && !done;
+        n = node_ref(arena, cur);
+        match ord(n.key, lo) {
+          #pamErr(e) -> {
+            err' = #pamErr(e);
+            done' = true;
+          },
+          #lt -> {
+            cur' = n.right;
+          },
+          _ -> match ord(n.key, hi) {
+            #pamErr(e) -> {
+              err' = #pamErr(e);
+              done' = true;
+            },
+            #gt -> {
+              cur' = n.left;
+            },
+            _ -> {
+              lca' = cur;
+              done' = true;
+            },
+          },
+        };
+      };
+      match lca_res.err {
+        #pamErr(e) -> #pamErr(e),
+        #none -> if opt_node_is_none(lca_res.lca) { id_fn() } else {
+          ln = node_ref(arena, lca_res.lca);
+          match suffix_from_lo(arena, m, ln.left, ord, lo) {
+            #pamErr(e) -> #pamErr(e),
+            left_acc -> {
+              from_e = m.from_entry;
+              comb = m.combine;
+              mid = from_e(ln.key, ln.val);
+              with_left = match left_acc { #none -> mid, l -> comb(l, mid) };
+              match prefix_to_hi(arena, m, ln.right, ord, hi) {
+                #pamErr(e) -> #pamErr(e),
+                #none -> with_left,
+                r -> comb(with_left, r),
+              }
+            },
+          }
+        },
+      }
+    },
+  }
+}
+
+/// Computes the exact associative monoid summary over all entries with `key <= hi` in $O(\log n)$ time and
+/// zero node allocations.
+///
+/// ## Params
+/// - [arena]: PAM arena.
+/// - [m]: Active [PamMonoid].
+/// - [root]: Optional root handle.
+/// - [ord]: Key comparator.
+/// - [hi]: Inclusive upper bound.
+///
+/// ## Returns
+/// Aggregated [PamSummary] or [PamError].
+prefix_summary_raw(arena: PamArena, m: PamMonoid, root: int, ord: PamOrdFn, hi: PamVal) -> PamSummary
+  | PamError {
+  id_fn = m.identity;
+  match prefix_to_hi(arena, m, root, ord, hi) { #pamErr(e) -> #pamErr(e), #none -> id_fn(), s -> s }
+}
+
+/// Public [PamTree] wrapper for [range_summary_raw].
+pam_tree_range_summary_by(arena: PamArena, tree: PamTree, ord: PamOrdFn, lo: PamVal, hi: PamVal) -> PamSummary
+  | PamError = range_summary_raw(arena, tree.monoid, tree.root, ord, lo, hi);
+
+/// Public [PamTree] wrapper for [prefix_summary_raw].
+pam_tree_prefix_summary_by(arena: PamArena, tree: PamTree, ord: PamOrdFn, hi: PamVal) -> PamSummary
+  | PamError = prefix_summary_raw(arena, tree.monoid, tree.root, ord, hi);

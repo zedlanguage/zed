@@ -1,0 +1,298 @@
+//! Mirrors: crates/zed-rt/src/pam_bulk.rs
+
+import rt.pam_join.pam_join.{join2_owned, join_owned};
+import rt.pam_join.pam_split.{SplitVal, split_borrowed};
+import rt.pam_monoid.{PamMonoid};
+import rt.pam_node.{alloc_node, node_ref, node_size, release_opt, retain_live_opt};
+import rt.pam_node_budget.{OptBudget, PamArena, opt_node_is_none, opt_node_none};
+import rt.pam_types.{PamError, PamOrdFn, PamVal};
+
+/// Explicit work-stack frame for iterative join-based set and relational algebra.
+///
+/// ## Variants
+/// - [#run]: Subproblem operating on owned optional roots `(a, b)`.
+/// - [#joinWith]: Rejoin two child results around `(key, val)`.
+/// - [#join2]: Rejoin two child results without a pivot.
+type SetTask = #run(a: int, b: int) | #joinWith(key: PamVal, val: PamVal) | #join2;
+
+/// Split of `other` around `pivot`'s root key with `pivot`'s children retained.
+struct SplitPivotResult {
+  pivot_key: PamVal,
+  pivot_val: PamVal,
+  pivot_left: int,
+  pivot_right: int,
+  other_left: int,
+  other_val: PamVal | #none,
+  other_right: int,
+}
+
+/// Releases all owned tree handles still held on [tasks] and [results] when aborting on error.
+///
+/// ## Params
+/// - [arena]: Owned [PamArena].
+/// - [tasks]: Remaining task stack.
+/// - [results]: Partial result stack.
+///
+/// ## Returns
+/// Updated [PamArena] with all intermediate nodes released.
+drain_set_tasks(arena: PamArena, tasks: [SetTask], results: [int]) -> PamArena {
+  a1 = loop i {
+    initial .a = arena;
+    while i < results.len;
+    r = results[i] else #outOfBounds -> opt_node_none();
+    a' = release_opt(a, r);
+  }.a;
+  loop i {
+    initial .a = a1;
+    while i < tasks.len;
+    t = tasks[i] else #outOfBounds -> #join2;
+    a' = match t { #run(a: ra, b: rb) -> release_opt(release_opt(a, ra), rb), _ -> a };
+  }.a
+}
+
+/// Pops `(right, left)` from [results], joins them around optional `(key, val)`, and pushes the merged root.
+finish_join_task(
+  arena: PamArena,
+  m: PamMonoid,
+  key_val: (PamVal, PamVal) | #none,
+  results: [int],
+  budget: OptBudget,
+) -> (PamArena, OptBudget, [int] | PamError) {
+  (r1_raw, right) = results.pop() else #empty -> ([], opt_node_none());
+  r1: [int] = r1_raw;
+  (r2_raw, left) = r1.pop() else #empty -> ([], opt_node_none());
+  r2: [int] = r2_raw;
+  (a1, b1, merged_res) = match key_val {
+    #none -> join2_owned(arena, m, left, right, budget),
+    (k, v) -> join_owned(arena, m, left, k, v, right, budget),
+  };
+  match merged_res {
+    #pamErr(e) -> (drain_set_tasks(a1, [], r2), b1, #pamErr(e)),
+    merged -> (a1, b1, r2.push(merged)),
+  }
+}
+
+/// Splits owned [other] around owned [pivot]'s root key, retains [pivot]'s children, and releases both
+/// original handles (`other` and `pivot`) on both success and error.
+split_around_pivot(
+  arena: PamArena,
+  m_other: PamMonoid,
+  other: int,
+  pivot: int,
+  ord: PamOrdFn,
+  budget: OptBudget,
+) -> (PamArena, OptBudget, SplitPivotResult | PamError) {
+  pn = node_ref(arena, pivot);
+  (a1, b1, sp_res) = split_borrowed(arena, m_other, other, ord, pn.key, budget);
+  match sp_res {
+    #pamErr(e) -> (release_opt(release_opt(a1, other), pivot), b1, #pamErr(e)),
+    SplitVal(left: ol, found: opt_ov, right: or_n) -> {
+      a2 = retain_live_opt(retain_live_opt(a1, pn.left), pn.right);
+      a3 = release_opt(release_opt(a2, other), pivot);
+      (
+        a3,
+        b1,
+        SplitPivotResult(
+          pivot_key: pn.key,
+          pivot_val: pn.val,
+          pivot_left: pn.left,
+          pivot_right: pn.right,
+          other_left: ol,
+          other_val: opt_ov,
+          other_right: or_n,
+        ),
+      )
+    },
+  }
+}
+
+/// Retains a pair of borrowed optional roots `(a, b)` for iterative bulk work.
+retain_root_pair(arena: PamArena, a: int, b: int) -> (PamArena, int, int) = (
+  retain_live_opt(retain_live_opt(arena, a), b),
+  a,
+  b,
+);
+
+/// Task discriminant for iterative tree-isomorphic value mapping.
+type MapTask = #visit(int) | #build(key: PamVal, val: PamVal);
+
+/// Iterative tree-isomorphic map over a borrowed optional root [src].
+map_entries_raw(
+  arena: PamArena,
+  m_out: PamMonoid,
+  src: int,
+  f: (PamVal, PamVal) -> PamVal,
+  budget: OptBudget,
+) -> (PamArena, OptBudget, int | PamError) {
+  res = loop {
+    initial .a = arena;
+    initial .b = budget;
+    initial tasks: [MapTask] = [#visit(src)];
+    initial .built: [int] = [];
+    initial .err: PamError | #none = #none;
+    while tasks.len > 0 && match err { #none -> true, _ -> false };
+    (t_raw, task) = tasks.pop() else #empty -> ([], #visit(opt_node_none()));
+    t_rest: [MapTask] = t_raw;
+    match task {
+      #visit(ptr) -> if opt_node_is_none(ptr) {
+        tasks' = t_rest;
+        built' = built.push(opt_node_none());
+      } else {
+        n = node_ref(a, ptr);
+        val = f(n.key, n.val);
+        tasks' = t_rest.push(#build(key: n.key, val:)).push(#visit(n.right)).push(#visit(n.left));
+      },
+      #build(key:, val:) -> {
+        (b1_raw, right) = built.pop() else #empty -> ([], opt_node_none());
+        b1_s: [int] = b1_raw;
+        (b2_raw, left) = b1_s.pop() else #empty -> ([], opt_node_none());
+        b2_s: [int] = b2_raw;
+        (a1, bud1, alloc_res) = alloc_node(a, m_out, key, val, left, right, b);
+        match alloc_res {
+          #pamErr(e) -> {
+            a' = drain_set_tasks(a1, [], b2_s);
+            b' = bud1;
+            tasks' = t_rest;
+            built' = [];
+            err' = #pamErr(e);
+          },
+          p -> {
+            a' = a1;
+            b' = bud1;
+            tasks' = t_rest;
+            built' = b2_s.push(p);
+          },
+        };
+      },
+    };
+  };
+  match res.err {
+    #pamErr(e) -> (res.a, res.b, #pamErr(e)),
+    #none -> {
+      (_rem, out) = res.built.pop() else #empty -> ([], opt_node_none());
+      (res.a, res.b, out)
+    },
+  }
+}
+
+/// Helper applying `#join2` or `#joinWith` and draining remaining tasks on error.
+apply_join_step(
+  arena: PamArena,
+  m: PamMonoid,
+  kv: (PamVal, PamVal) | #none,
+  t_rest: [SetTask],
+  results: [int],
+  budget: OptBudget,
+) -> (PamArena, OptBudget, [SetTask], [int], PamError | #none) {
+  (a1, b1, r_res) = finish_join_task(arena, m, kv, results, budget);
+  match r_res {
+    #pamErr(e) -> (drain_set_tasks(a1, t_rest, []), b1, [], [], #pamErr(e)),
+    r_next -> (a1, b1, t_rest, r_next, #none),
+  }
+}
+
+/// Pushes right and left `#run` subproblems onto [tasks] respecting which operand was split.
+push_same_split_runs(
+  tasks: [SetTask],
+  split_a: bool,
+  other_left: int,
+  other_right: int,
+  pivot_left: int,
+  pivot_right: int,
+) -> [SetTask] {
+  (ar, br, al, bl) = if split_a { (other_right, pivot_right, other_left, pivot_left) } else {
+    (pivot_right, other_right, pivot_left, other_left)
+  };
+  tasks.push(#run(a: ar, b: br)).push(#run(a: al, b: bl))
+}
+
+/// Extracts the final root from a completed set-operation loop result.
+finalize_set_root(a: PamArena, b: OptBudget, results: [int], err: PamError | #none) -> (
+  PamArena,
+  OptBudget,
+  int | PamError,
+) = match err {
+  #pamErr(e) -> (a, b, #pamErr(e)),
+  #none -> {
+    (_rem, out) = results.pop() else #empty -> ([], opt_node_none());
+    (a, b, out)
+  },
+};
+
+/// Iterative $O(m \log(n/m + 1))$ union with custom collision combiner [combine].
+union_with_raw(
+  arena: PamArena,
+  m: PamMonoid,
+  a_root: int,
+  b_root: int,
+  ord: PamOrdFn,
+  combine: (PamVal, PamVal, PamVal) -> PamVal,
+  budget: OptBudget,
+) -> (PamArena, OptBudget, int | PamError) {
+  (a0, ra, rb) = retain_root_pair(arena, a_root, b_root);
+  res = loop {
+    initial .a = a0;
+    initial .b = budget;
+    initial tasks: [SetTask] = [#run(a: ra, b: rb)];
+    initial .results: [int] = [];
+    initial .err: PamError | #none = #none;
+    while tasks.len > 0 && match err { #none -> true, _ -> false };
+    (t_raw, task) = tasks.pop() else #empty -> ([], #join2);
+    t_rest: [SetTask] = t_raw;
+    match task {
+      #join2 -> {
+        tasks' = t_rest;
+      },
+      #joinWith(key:, val:) -> {
+        (a1, b1, tn, rn, en) = apply_join_step(a, m, (key, val), t_rest, results, b);
+        a' = a1;
+        b' = b1;
+        tasks' = tn;
+        results' = rn;
+        err' = en;
+      },
+      #run(a: na, b: nb) -> if opt_node_is_none(na) {
+        tasks' = t_rest;
+        results' = results.push(nb);
+      } else if opt_node_is_none(nb) {
+        tasks' = t_rest;
+        results' = results.push(na);
+      } else {
+        split_a = node_size(a, na) >= node_size(a, nb);
+        (other, pivot) = if split_a then (na, nb) else (nb, na);
+        (a1, b1, sp_res) = split_around_pivot(a, m, other, pivot, ord, b);
+        match sp_res {
+          #pamErr(e) -> {
+            a' = drain_set_tasks(a1, t_rest, results);
+            b' = b1;
+            tasks' = [];
+            results' = [];
+            err' = #pamErr(e);
+          },
+          sp -> {
+            merged_val = match sp.other_val {
+              #none -> sp.pivot_val,
+              ov -> if split_a then combine(sp.pivot_key, ov, sp.pivot_val) else combine(
+                sp.pivot_key,
+                sp.pivot_val,
+                ov,
+              ),
+            };
+            t1 = t_rest.push(#joinWith(key: sp.pivot_key, val: merged_val));
+            a' = a1;
+            b' = b1;
+            tasks' = push_same_split_runs(
+              t1,
+              split_a,
+              sp.other_left,
+              sp.other_right,
+              sp.pivot_left,
+              sp.pivot_right,
+            );
+          },
+        };
+      },
+    };
+  };
+  finalize_set_root(res.a, res.b, res.results, res.err)
+}

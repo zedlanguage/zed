@@ -1,0 +1,449 @@
+//! Mirrors: crates/zed-rt/src/port_log.rs
+
+import num.error.{int_dec_str};
+import rt.port_cap.{ClockReading, PortError};
+import rt.port_io_reason.{IoReason, io_reason_display};
+import rt.port_mock_cap.narrow.{ExtPortCaps, ext_caps_check_log};
+import rt.port_mock_cap.threefish.{SeededRandom, seeded_random_draw_bytes};
+import rt.word.{Word, word_atom};
+import rt.word_atoms.{atom_alloc_failed, atom_io_error, atom_permission_denied, mask_u64, u64_max};
+
+/// Grouped constants for structured logging and canonical `escaped()` encoding.
+local LOG_K = {
+  #zero -> 0,
+  #one -> 1,
+  #asciiTab -> 9,
+  #asciiLf -> 10,
+  #asciiCr -> 13,
+  #asciiSpace -> 32,
+  #asciiBackslash -> 92,
+  #asciiDel -> 127,
+  #c1Start -> 128,
+  #c1End -> 159,
+  #bidiStart -> 8232,
+  #bidiEnd -> 8238,
+  #isolateStart -> 8294,
+  #isolateEnd -> 8297,
+  #noncharStart -> 64976,
+  #noncharEnd -> 65007,
+  #planeMask -> 65535,
+  #planeNonchar -> 65534,
+  #ascii0 -> 48,
+  #asciiLowerA -> 97,
+};
+
+/// Error returned by structured logging or budgeted random byte generation.
+type LogError = #permissionDenied | #budgetExceeded(int, int) | #io(Utf8String, IoReason, Utf8String);
+
+/// Maps [err] to its canonical built-in failure atom [Word].
+log_error_to_atom(err: LogError) -> Word = match err {
+  #permissionDenied -> word_atom(atom_permission_denied()),
+  #budgetExceeded(_, _) -> word_atom(atom_alloc_failed()),
+  #io(_, _, _) -> word_atom(atom_io_error()),
+};
+
+/// Converts [err] into the crate-wide [PortError] representation.
+log_error_to_port_error(err: LogError) -> PortError = match err {
+  #permissionDenied -> #permissionDenied("log", "log"),
+  #budgetExceeded(bytes, limit) -> #budgetExceeded(bytes, limit),
+  #io(op, reason, text) -> #io(op, io_reason_display(reason) ++ ": " ++ text),
+};
+
+/// Budgeted random byte draw mirroring `SeededRandom::bytes_bounded`.
+seeded_random_bytes_bounded(rng: SeededRandom, len: int, remaining_budget: int | #none) -> (
+  SeededRandom,
+  [int],
+)
+  | LogError = match remaining_budget {
+  #none -> seeded_random_draw_bytes(rng, len),
+  limit -> if len > limit then #budgetExceeded(len, limit) else seeded_random_draw_bytes(rng, len),
+};
+
+/// Structured logging emission discipline (`design/03-06 §6.7`).
+type LogMode = #precise | #asObserved;
+
+/// Total keypath identifying a log call site and enclosing frame coordinates.
+struct LogKeypath { coords: [int] }
+
+/// Creates a [LogKeypath] from coordinate sequence [coords].
+log_keypath_new(coords: [int]) -> LogKeypath = LogKeypath(coords:);
+
+/// Returns `true` iff [kp] begins with all coordinates of [prefix].
+log_keypath_starts_with(kp: LogKeypath, prefix: LogKeypath) -> bool = if prefix.coords.len > kp.coords.len {
+  false
+} else {
+  loop i {
+    initial .ok = true;
+    while i < prefix.coords.len && ok;
+    if (kp.coords[i] else #outOfBounds -> -1) != (prefix.coords[i] else #outOfBounds -> -2) {
+      ok' = false;
+    };
+  }.ok
+};
+
+/// Formats [kp] as canonical dotted coordinates, or `"root"` when empty.
+log_keypath_format(kp: LogKeypath) -> Utf8String = if kp.coords.len == LOG_K[#zero] { "root" } else {
+  loop i {
+    initial .parts: [Utf8String] = [];
+    while i < kp.coords.len;
+    parts' = parts.push(int_dec_str(kp.coords[i] else #outOfBounds -> 0));
+  }.parts.concat(".")
+};
+
+/// Lexicographic comparator over [LogKeypath] (`-1`, `0`, or `1`).
+log_keypath_cmp(a: LogKeypath, b: LogKeypath) -> int {
+  min_len = if a.coords.len < b.coords.len then a.coords.len else b.coords.len;
+  diff = loop i {
+    initial .res = LOG_K[#zero];
+    while i < min_len && res == LOG_K[#zero];
+    va = a.coords[i] else #outOfBounds -> 0;
+    vb = b.coords[i] else #outOfBounds -> 0;
+    if va < vb {
+      res' = -1;
+    } else if va > vb {
+      res' = LOG_K[#one];
+    };
+  }.res;
+  if diff != LOG_K[#zero] { diff } else if a.coords.len < b.coords.len { -1 } else if a.coords.len
+    > b.coords.len { LOG_K[#one] } else { LOG_K[#zero] }
+}
+
+/// Deterministic injected clock source for structured log timestamps.
+struct LogClock { wall_ns: int, monotonic_ns: int, step_ns: int, ticked: bool }
+
+/// Creates a deterministic injected [LogClock] starting at [initial] advancing by [step_ns].
+log_clock_injected(init_rd: ClockReading, step_ns: int) -> LogClock = LogClock(
+  wall_ns: init_rd.wall_ns,
+  monotonic_ns: init_rd.monotonic_ns,
+  step_ns:,
+  ticked: false,
+);
+
+/// Saturating unsigned 64-bit addition helper.
+local log_sat_add_u64(a: int, b: int) -> int {
+  m = u64_max();
+  s = a + b;
+  if s > m then m else s
+}
+
+/// Reads the next [ClockReading] from [clk], returning `(updated_clk, reading)`.
+log_clock_read(clk: LogClock) -> (LogClock, ClockReading) = if clk.ticked {
+  nw = log_sat_add_u64(clk.wall_ns, clk.step_ns);
+  nm = log_sat_add_u64(clk.monotonic_ns, clk.step_ns);
+  (clk with { wall_ns = nw, monotonic_ns = nm }, ClockReading(wall_ns: nw, monotonic_ns: nm))
+} else { (clk with { ticked = true }, ClockReading(wall_ns: clk.wall_ns, monotonic_ns: clk.monotonic_ns)) };
+
+/// Deterministically advances [clk] by [delta_ns].
+log_clock_advance(clk: LogClock, delta_ns: int) -> LogClock = clk with {
+  wall_ns = log_sat_add_u64(clk.wall_ns, delta_ns),
+  monotonic_ns = log_sat_add_u64(clk.monotonic_ns, delta_ns),
+};
+
+/// Returns `true` iff Unicode scalar [cp] must be escaped by canonical `escaped()`.
+log_needs_escape(cp: int) -> bool = cp == LOG_K[#asciiBackslash]
+  || cp < LOG_K[#asciiSpace]
+  || cp == LOG_K[#asciiDel]
+  || cp >= LOG_K[#c1Start] && cp <= LOG_K[#c1End]
+  || cp >= LOG_K[#bidiStart] && cp <= LOG_K[#bidiEnd]
+  || cp >= LOG_K[#isolateStart] && cp <= LOG_K[#isolateEnd]
+  || cp >= LOG_K[#noncharStart] && cp <= LOG_K[#noncharEnd]
+  || bitAnd(cp, LOG_K[#planeMask]) >= LOG_K[#planeNonchar];
+
+/// Formats a Unicode scalar [cp] as lowercase hex (at least 4 digits for BMP scalars).
+local hex_escape_cp(cp: int) -> Utf8String {
+  min_digits = if cp <= LOG_K[#planeMask] then 4 else LOG_K[#one];
+  rev = loop {
+    initial rem = cp;
+    initial .ds: [Utf8String] = [];
+    while rem > LOG_K[#zero] || ds.len < min_digits;
+    d = bitAnd(rem, 15);
+    c = if d < 10 then LOG_K[#ascii0] + d else LOG_K[#asciiLowerA] + (d - 10);
+    ds' = ds.push(if c >= 0 && c <= 127 then from_codepoint(c) else "");
+    rem' = shr(rem, 4);
+  }.ds;
+  body = loop i {
+    initial .out: [Utf8String] = [];
+    while i < rev.len;
+    out' = out.push(rev[rev.len - LOG_K[#one] - i] else #outOfBounds -> "");
+  }.out.concat("");
+  "\\u{" ++ body ++ "}"
+}
+
+/// Decodes one UTF-8 scalar codepoint at byte offset [pos] of [raw], returning `(cp, byte_width)`.
+local decode_utf8_at(raw: Utf8String, pos: int) -> (int, int) {
+  b0 = raw.byte_at(pos) else #outOfBounds -> 0;
+  if b0 < 128 { (b0, 1) } else if b0 < 224 {
+    b1 = raw.byte_at(pos + 1) else #outOfBounds -> 128;
+    (bitOr(shl(bitAnd(b0, 31), 6), bitAnd(b1, 63)), 2)
+  } else if b0 < 240 {
+    b1 = raw.byte_at(pos + 1) else #outOfBounds -> 128;
+    b2 = raw.byte_at(pos + 2) else #outOfBounds -> 128;
+    (bitOr(bitOr(shl(bitAnd(b0, 15), 12), shl(bitAnd(b1, 63), 6)), bitAnd(b2, 63)), 3)
+  } else {
+    b1 = raw.byte_at(pos + 1) else #outOfBounds -> 128;
+    b2 = raw.byte_at(pos + 2) else #outOfBounds -> 128;
+    b3 = raw.byte_at(pos + 3) else #outOfBounds -> 128;
+    cp = bitOr(
+      bitOr(shl(bitAnd(b0, 7), 18), shl(bitAnd(b1, 63), 12)),
+      bitOr(shl(bitAnd(b2, 63), 6), bitAnd(b3, 63)),
+    );
+    (cp, 4)
+  }
+}
+
+/// Returns canonical `escaped()` sanitization of [raw] (`O(n)`).
+escaped(raw: Utf8String) -> Utf8String {
+  loop {
+    initial pos = LOG_K[#zero];
+    initial .parts: [Utf8String] = [];
+    while pos < raw.byte_len;
+    (cp, width) = decode_utf8_at(raw, pos);
+    piece = if cp == LOG_K[#asciiBackslash] { "\\\\" } else if cp == LOG_K[#asciiLf] { "\\n" } else if cp
+      == LOG_K[#asciiCr] { "\\r" } else if cp == LOG_K[#asciiTab] { "\\t" } else if cp == LOG_K[#zero] {
+      "\\0"
+    } else if log_needs_escape(cp) { hex_escape_cp(cp) } else if cp >= 0 && cp <= 55295 {
+      from_codepoint(cp)
+    } else if cp >= 57344 && cp <= 1114111 { from_codepoint(cp) } else { "" };
+    parts' = parts.push(piece);
+    pos' = pos + width;
+  }.parts.concat("")
+}
+
+/// Renders one `<keypath> <escaped>\n` structured log line.
+format_prefixed_line(kp: LogKeypath, raw: Utf8String) -> Utf8String = log_keypath_format(kp)
+  ++ " "
+  ++ escaped(raw)
+  ++ "\n";
+
+/// Structured log record retaining keypath, deterministic timestamp, and sanitized line.
+struct LogEntry { keypath: LogKeypath, clock: ClockReading, seq: int, rendered: Utf8String, discarded: bool }
+
+/// Compares two [LogEntry] values canonically by `(keypath, seq)`.
+local log_entry_le(a: LogEntry, b: LogEntry) -> bool {
+  c = log_keypath_cmp(a.keypath, b.keypath);
+  if c < LOG_K[#zero] then true else if c > LOG_K[#zero] then false else a.seq <= b.seq
+}
+
+/// Bottom-up `O(n log n)` merge sort for [LogEntry] slices.
+local sort_log_entries(xs: [LogEntry]) -> [LogEntry] {
+  n = xs.len;
+  if n <= LOG_K[#one] { xs } else {
+    dummy = LogEntry(
+      keypath: log_keypath_new([]),
+      clock: ClockReading(wall_ns: 0, monotonic_ns: 0),
+      seq: 0,
+      rendered: "",
+      discarded: false,
+    );
+    loop {
+      initial width = LOG_K[#one];
+      initial .cur = xs;
+      while width < n;
+      merged = loop {
+        initial start = LOG_K[#zero];
+        initial .out: [LogEntry] = [];
+        while start < n;
+        mid = if start + width < n then start + width else n;
+        end = if start + width * 2 < n then start + width * 2 else n;
+        out' = loop {
+          initial .i = start;
+          initial .j = mid;
+          initial .acc = out;
+          while i < mid || j < end;
+          if j >= end
+            || i < mid && log_entry_le(cur[i] else #outOfBounds -> dummy, cur[j] else #outOfBounds -> dummy) {
+            acc' = acc.push(cur[i] else #outOfBounds -> dummy);
+            i' = i + LOG_K[#one];
+          } else {
+            acc' = acc.push(cur[j] else #outOfBounds -> dummy);
+            j' = j + LOG_K[#one];
+          };
+        }.acc;
+        start' = end;
+      }.out;
+      cur' = merged;
+      width' = width * 2;
+    }.cur
+  }
+}
+
+/// Capability-checked structured logger supporting `#precise` and `#asObserved` modes.
+struct StructuredLogger {
+  caps: ExtPortCaps,
+  mode: LogMode,
+  clock: LogClock,
+  next_seq: int,
+  pending: [LogEntry],
+  emitted: [LogEntry],
+}
+
+/// Creates a [StructuredLogger] enforcing `caps.log` with [mode] and deterministic [clock].
+logger_new(caps: ExtPortCaps, mode: LogMode, clock: LogClock) -> StructuredLogger = StructuredLogger(
+  caps:,
+  mode:,
+  clock:,
+  next_seq: LOG_K[#zero],
+  pending: [],
+  emitted: [],
+);
+
+/// Narrows `caps.log` via logical AND with [allow].
+logger_restrict_log(lg: StructuredLogger, allow: bool) -> StructuredLogger = lg with {
+  caps = lg.caps with { log = lg.caps.log && allow },
+};
+
+/// Emits a single sanitized `<keypath> <escaped>\n` entry (`log <- msg`).
+logger_log(lg: StructuredLogger, keypath: LogKeypath, message: Utf8String) -> StructuredLogger
+  | LogError = match ext_caps_check_log(lg.caps) {
+  #ok -> {
+    (clk2, reading) = log_clock_read(lg.clock);
+    entry = LogEntry(
+      keypath:,
+      clock: reading,
+      seq: lg.next_seq,
+      rendered: format_prefixed_line(keypath, message),
+      discarded: false,
+    );
+    nxt_seq = mask_u64(lg.next_seq + LOG_K[#one]);
+    match lg.mode {
+      #precise -> lg with { clock = clk2, next_seq = nxt_seq, pending = lg.pending.push(entry) },
+      #asObserved -> lg with { clock = clk2, next_seq = nxt_seq, emitted = lg.emitted.push(entry) },
+    }
+  },
+  _ -> #permissionDenied,
+};
+
+/// Extracts an ASCII/UTF-8 substring `[start, end)` from [s].
+local slice_utf8_range(s: Utf8String, start: int, end: int) -> Utf8String = loop {
+  initial pos = start;
+  initial .parts: [Utf8String] = [];
+  while pos < end;
+  (cp, w) = decode_utf8_at(s, pos);
+  piece = if cp >= 0 && cp <= 55295 { from_codepoint(cp) } else if cp >= 57344 && cp <= 1114111 {
+    from_codepoint(cp)
+  } else { "" };
+  parts' = parts.push(piece);
+  pos' = pos + w;
+}.parts.concat("");
+
+/// Splits [multiline] across `\r\n`, `\n`, and `\r` and logs each line independently.
+logger_log_lines(lg: StructuredLogger, keypath: LogKeypath, multiline: Utf8String) -> StructuredLogger
+  | LogError = match ext_caps_check_log(lg.caps) {
+  #ok -> {
+    st = loop {
+      initial pos = LOG_K[#zero];
+      initial .cur = lg;
+      initial .err: LogError | #none = #none;
+      initial .done = false;
+      while !done && err == #none;
+      nl = loop {
+        initial .k = pos;
+        initial .hit = -1;
+        while k < multiline.byte_len && hit < LOG_K[#zero];
+        b = multiline.byte_at(k) else #outOfBounds -> 0;
+        if b == LOG_K[#asciiLf] || b == LOG_K[#asciiCr] {
+          hit' = k;
+        };
+        k' = k + LOG_K[#one];
+      }.hit;
+      if nl < LOG_K[#zero] {
+        seg = slice_utf8_range(multiline, pos, multiline.byte_len);
+        match logger_log(cur, keypath, seg) {
+          (e is LogError) -> {
+            err' = e;
+          },
+          nxt -> {
+            cur' = nxt;
+          },
+        };
+        done' = true;
+      } else {
+        seg = slice_utf8_range(multiline, pos, nl);
+        match logger_log(cur, keypath, seg) {
+          (e is LogError) -> {
+            err' = e;
+          },
+          nxt -> {
+            cur' = nxt;
+          },
+        };
+        is_crlf = (multiline.byte_at(nl) else #outOfBounds -> 0) == LOG_K[#asciiCr]
+          && nl + LOG_K[#one] < multiline.byte_len
+          && (multiline.byte_at(nl + LOG_K[#one]) else #outOfBounds -> 0) == LOG_K[#asciiLf];
+        nxt_pos = nl + (if is_crlf then 2 else LOG_K[#one]);
+        pos' = nxt_pos;
+        if nxt_pos >= multiline.byte_len {
+          done' = true;
+        };
+      };
+    };
+    match st.err { (e is LogError) -> e, #none -> st.cur }
+  },
+  _ -> #permissionDenied,
+};
+
+/// Handles cancellation of a speculated region (`design/03-06 §6.7`).
+logger_discard_region(lg: StructuredLogger, region_keypath: LogKeypath) -> StructuredLogger
+  | LogError = match ext_caps_check_log(lg.caps) {
+  #ok -> match lg.mode {
+    #precise -> {
+      kept = loop i {
+        initial .out: [LogEntry] = [];
+        while i < lg.pending.len;
+        e = lg.pending[i]
+          else #outOfBounds -> LogEntry(
+            keypath: log_keypath_new([]),
+            clock: ClockReading(wall_ns: 0, monotonic_ns: 0),
+            seq: 0,
+            rendered: "",
+            discarded: false,
+          );
+        if !log_keypath_starts_with(e.keypath, region_keypath) {
+          out' = out.push(e);
+        };
+      }.out;
+      lg with { pending = kept }
+    },
+    #asObserved -> {
+      (clk2, reading) = log_clock_read(lg.clock);
+      entry = LogEntry(
+        keypath: region_keypath,
+        clock: reading,
+        seq: lg.next_seq,
+        rendered: format_prefixed_line(region_keypath, "discarded"),
+        discarded: true,
+      );
+      lg with {
+        clock = clk2,
+        next_seq = mask_u64(lg.next_seq + LOG_K[#one]),
+        emitted = lg.emitted.push(entry),
+      }
+    },
+  },
+  _ -> #permissionDenied,
+};
+
+/// Finalizes buffered entries (sorted canonically by `(keypath, seq)` in `#precise`) and drains all.
+logger_drain_entries(lg: StructuredLogger) -> (StructuredLogger, [LogEntry]) {
+  all = match lg.mode {
+    #precise -> {
+      sorted = sort_log_entries(lg.pending);
+      loop i {
+        initial .acc = lg.emitted;
+        while i < sorted.len;
+        acc' = acc.push(
+          sorted[i]
+            else #outOfBounds -> LogEntry(
+              keypath: log_keypath_new([]),
+              clock: ClockReading(wall_ns: 0, monotonic_ns: 0),
+              seq: 0,
+              rendered: "",
+              discarded: false,
+            ),
+        );
+      }.acc
+    },
+    #asObserved -> lg.emitted,
+  };
+  (lg with { pending = [], emitted = [] }, all)
+}

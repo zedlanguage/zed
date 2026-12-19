@@ -1,0 +1,179 @@
+//! Pure-Zed test port: built-in forward-mode `jvp`, reverse-mode `vjp`/`grad`, and second-order `hvp`.
+//!
+//! - Ports: crates/zed-driver/tests/r6_ad.rs
+//! - Ports: crates/zed-driver/tests/r6_ad_jvp.rs
+//! - Ports: crates/zed-driver/tests/r6_ad_jvp_parity.rs
+//! - Ports: crates/zed-driver/tests/r6_ad_vjp.rs
+//! - Ports: crates/zed-driver/tests/r6_ad_vjp_parity.rs
+//! - Ports: crates/zed-driver/tests/r6_ad_vjp_r2_regressions.rs
+
+/// Absolute floating-point closeness helper.
+local close(a: f64, b: f64, tol: f64) -> bool = fabs(a - b) <= tol;
+
+/// Counts `true` entries without `.where` so the kernel oracle matches all 4 tiers.
+local count_true(bs: [bool]) -> int = loop i {
+  initial acc = 0;
+  while i < bs.len;
+  b = bs[i] else #outOfBounds -> false;
+  if b {
+    acc' = acc + 1;
+  };
+  acc'
+};
+
+/// Smooth univariate cubic: `f(x) = x^3 + 2x - 5`.
+cubic(x: f64) -> f64 = x * x * x + 2.0 * x - 5.0;
+
+/// Multivariate smooth polynomial: `f(x, y) = x^2 * y + 3 * y^2 - x`.
+poly2(x: f64, y: f64) -> f64 = x * x * y + 3.0 * y * y - x;
+
+/// Classic 2D Rosenbrock function: `(1 - x)^2 + 100 * (y - x^2)^2`.
+rosenbrock(x: f64, y: f64) -> f64 {
+  a = 1.0 - x;
+  b = y - x * x;
+  a * a + 100.0 * b * b
+}
+
+/// Rational trivariate polynomial for exact zero-rounding AD checks.
+poly3_rat(x: rat, y: rat, z: rat) -> rat = x * x * y + 2r * y * z * z - 3r * x * z;
+
+/// Transcendental composition: `exp(x) * sin(y) + sqrt(x * x + 1.0)`.
+trans_fn(x: f64, y: f64) -> f64 = exp(x) * sin(y) + sqrt(x * x + 1.0);
+
+/// Loop-based smooth contraction for checkpointed reverse-mode AD.
+iter_map(x: f64, steps: int) -> f64 = loop k {
+  initial s = x;
+  while k < steps;
+  s' = 0.7 * s + 0.12 * s * s + 0.2;
+  s'
+};
+
+/// Inline `jvp` derivative table for `cubic`.
+cubic_jvp_tan(x: f64) -> f64 {
+  _, dx = jvp(cubic, x, 1.0);
+  dx
+} test { 0.0 -> 2.0, 1.0 -> 5.0, 2.0 -> 14.0, -2.0 -> 14.0 }
+
+/// Inline `grad` table for `cubic`.
+cubic_grad_val(x: f64) -> f64 = grad(cubic, x) test { 0.0 -> 2.0, 1.0 -> 5.0, -1.0 -> 5.0, 3.0 -> 29.0 }
+
+/// Inline `hvp` table for `cubic` (`f''(x) = 6x`).
+cubic_hvp_val(x: f64) -> f64 = hvp(cubic, x, 1.0) test { 0.0 -> 0.0, 1.0 -> 6.0, 2.0 -> 12.0, -1.5 -> -9.0 }
+
+/// Inline exact rational `grad` table for `poly3_rat`.
+poly3_rat_grad(x: rat, y: rat, z: rat) -> (rat, rat, rat) = grad(poly3_rat, x, y, z) test {
+  (1r, 2r, 3r) -> (-5r, 19r, 21r),
+  (0r, 1r, 0r) -> (0r, 0r, 0r),
+}
+
+/// Forward-mode `jvp` matches analytic directional derivative and scales linearly in tangent seed.
+test_jvp_linearity_and_chain() -> bool {
+  (y1, t1) = jvp(poly2, 2.0, 3.0, 1.0, 0.0);
+  (y2, t2) = jvp(poly2, 2.0, 3.0, 0.0, 1.0);
+  (y3, t3) = jvp(poly2, 2.0, 3.0, 2.5, -1.5);
+  close(y1, 37.0, 1.0e-12)
+    && close(y2, 37.0, 1.0e-12)
+    && close(y3, 37.0, 1.0e-12)
+    && close(t1, 11.0, 1.0e-12)
+    && close(t2, 22.0, 1.0e-12)
+    && close(t3, 2.5 * t1 - 1.5 * t2, 1.0e-12)
+}
+
+/// Reverse-mode `vjp` scales linearly with cotangent seed and satisfies the adjoint identity with `jvp`.
+test_vjp_adjoint_identity() -> bool {
+  (x, y) = (1.3, -0.7);
+  (vx, vy) = (0.6, -1.4);
+  (py, dt) = jvp(rosenbrock, x, y, vx, vy);
+  (ry, g1) = vjp(rosenbrock, x, y, 1.0);
+  (gx, gy) = g1;
+  (_, g3) = vjp(rosenbrock, x, y, 3.0);
+  (gx3, gy3) = g3;
+  adj = gx * vx + gy * vy;
+  close(py, ry, 1.0e-12)
+    && close(dt, adj, 1.0e-11)
+    && close(gx3, 3.0 * gx, 1.0e-11)
+    && close(gy3, 3.0 * gy, 1.0e-11)
+}
+
+/// Rosenbrock gradient vanishes at the global minimum `(1, 1)` and matches analytic formulas elsewhere.
+test_rosenbrock_grad_and_min() -> bool {
+  (g0x, g0y) = grad(rosenbrock, 1.0, 1.0);
+  (x, y) = (-1.2, 1.0);
+  (gx, gy) = grad(rosenbrock, x, y);
+  want_gx = -2.0 * (1.0 - x) - 400.0 * x * (y - x * x);
+  want_gy = 200.0 * (y - x * x);
+  close(g0x, 0.0, 1.0e-12)
+    && close(g0y, 0.0, 1.0e-12)
+    && close(gx, want_gx, 1.0e-10)
+    && close(gy, want_gy, 1.0e-10)
+}
+
+/// Transcendental `grad` matches analytic derivatives of `exp`, `sin`, and `sqrt`.
+test_transcendental_grad() -> bool {
+  x = 0.7;
+  y = 1.1;
+  (gx, gy) = grad(trans_fn, x, y);
+  want_gx = exp(x) * sin(y) + x / sqrt(x * x + 1.0);
+  want_gy = exp(x) * cos(y);
+  close(gx, want_gx, 1.0e-11) && close(gy, want_gy, 1.0e-11)
+}
+
+/// Hessian-vector products satisfy symmetry (`H_xy == H_yx`) and agree with `jvp(grad(f))`.
+test_hvp_symmetry_and_jvp_of_grad() -> bool {
+  x = 1.2;
+  y = 0.85;
+  (hxx, hxy) = hvp(rosenbrock, x, y, 1.0, 0.0);
+  (hyx, hyy) = hvp(rosenbrock, x, y, 0.0, 1.0);
+  _, d2 = jvp(grad(cubic), 2.5, 1.0);
+  want_hxx = 2.0 - 400.0 * (y - 3.0 * x * x);
+  want_hxy = -400.0 * x;
+  want_hyy = 200.0;
+  close(hxy, hyx, 1.0e-10)
+    && close(hxx, want_hxx, 1.0e-10)
+    && close(hxy, want_hxy, 1.0e-10)
+    && close(hyy, want_hyy, 1.0e-10)
+    && close(d2, hvp(cubic, 2.5, 1.0), 1.0e-12)
+}
+
+/// Exact rational `jvp`, `vjp`, `grad`, and `hvp` have zero rounding error.
+test_exact_rat_ad_all_modes() -> bool {
+  (x, y, z) = (1r, 2r, 3r);
+  (py, dt) = jvp(poly3_rat, x, y, z, 2r, -1r, 3r);
+  (gx, gy, gz) = grad(poly3_rat, x, y, z);
+  (hxx, hxy, hxz) = hvp(poly3_rat, x, y, z, 1r, 0r, 0r);
+  (hyx, hyy, hyz) = hvp(poly3_rat, x, y, z, 0r, 1r, 0r);
+  (hzx, hzy, hzz) = hvp(poly3_rat, x, y, z, 0r, 0r, 1r);
+  py == 29r
+    && dt == gx * 2r + gy * -1r + gz * 3r
+    && hxx == 4r
+    && hxy == 2r
+    && hxz == -3r
+    && hyx == hxy
+    && hyy == 0r
+    && hyz == 12r
+    && hzx == hxz
+    && hzy == hyz
+    && hzz == 8r
+}
+
+/// Loop-based forward `jvp` matches central finite differences and scales linearly in tangent seed.
+test_loop_jvp_and_grad_parity() -> bool {
+  x = 0.4;
+  (y0, dt1) = jvp(iter_map, x, 8, 1.0, ());
+  (_, dt3) = jvp(iter_map, x, 8, 3.0, ());
+  fd = (iter_map(x + 1.0e-6, 8) - iter_map(x - 1.0e-6, 8)) / 2.0e-6;
+  close(y0, iter_map(x, 8), 1.0e-12) && close(dt1, fd, 1.0e-6) && close(dt3, 3.0 * dt1, 1.0e-11)
+}
+
+/// Runs all AD predicates and returns the passing count.
+main() -> int = count_true(
+  [
+    test_jvp_linearity_and_chain(),
+    test_vjp_adjoint_identity(),
+    test_rosenbrock_grad_and_min(),
+    test_transcendental_grad(),
+    test_hvp_symmetry_and_jvp_of_grad(),
+    test_exact_rat_ad_all_modes(),
+    test_loop_jvp_and_grad_parity(),
+  ],
+);

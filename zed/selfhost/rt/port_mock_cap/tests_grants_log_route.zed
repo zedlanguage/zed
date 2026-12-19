@@ -1,0 +1,94 @@
+//! Mirrors: crates/zed-rt/src/port_log.rs, crates/zed-rt/src/port_log/threefish.rs,
+//! crates/zed-rt/src/port_policy_route.rs
+
+import rt.port_cap.{ClockReading};
+import rt.port_mock_cap.narrow.{ext_caps_deny_all, ext_caps_with_log};
+import rt.port_mock_cap.policy_route.{
+  coalescer_active_requests,
+  coalescer_cancel_waiter,
+  coalescer_complete,
+  coalescer_join,
+  coalescer_new,
+  jump_consistent_hash,
+  peer_router_new,
+  peer_router_select_by_bytes,
+  peer_router_select_by_key,
+};
+import rt.port_mock_cap.port_log.{
+  LogError,
+  escaped,
+  log_clock_injected,
+  log_keypath_format,
+  log_keypath_new,
+  logger_discard_region,
+  logger_drain_entries,
+  logger_log,
+  logger_new,
+  seeded_random_bytes_bounded,
+};
+import rt.port_mock_cap.threefish.{
+  TfBlock,
+  TfTweak,
+  encode_keypath_leb128,
+  seeded_random_below,
+  seeded_random_from_u64,
+  seeded_random_next_u64,
+  threefish256_decrypt,
+  threefish256_encrypt,
+};
+import rt.port_policy.{PolicyError};
+
+/// Verifies 72-round Threefish-256 invertibility, `SeededRandom`, and `StructuredLogger`.
+test_threefish_and_log() -> int {
+  key = TfBlock(w0: 1, w1: 2, w2: 3, w3: 4);
+  tweak = TfTweak(t0: 5, t1: 6);
+  pt = TfBlock(w0: 11, w1: 22, w2: 33, w3: 44);
+  ct = threefish256_encrypt(key, tweak, pt);
+  rt = threefish256_decrypt(key, tweak, ct);
+  tf_ok = if rt.w0 == pt.w0 && rt.w1 == pt.w1 && rt.w2 == pt.w2 && rt.w3 == pt.w3 then 1 else 0;
+  leb = encode_keypath_leb128([1, 128]);
+  leb_ok = if leb.len == 4 then 1 else 0;
+  r0 = seeded_random_from_u64(42, [7, 9]);
+  (r1, v0) = seeded_random_next_u64(r0);
+  (r2, b0) = seeded_random_below(r1, 100);
+  rng_ok = match b0 { #none -> 0, x -> if v0 >= 0 && x >= 0 && x < 100 then 1 else 0 };
+  budget_err = match seeded_random_bytes_bounded(r2, 64, 16) { #budgetExceeded(64, 16) -> 1, _ -> 0 };
+  esc_ok = if escaped("a\nb\\c") == "a\\nb\\\\c" then 1 else 0;
+  caps = ext_caps_with_log(ext_caps_deny_all(), true);
+  clk = log_clock_injected(ClockReading(wall_ns: 100, monotonic_ns: 0), 10);
+  lg0 = logger_new(caps, #precise, clk);
+  lg1 = match logger_log(lg0, log_keypath_new([2, 1]), "second") { (_e is LogError) -> lg0, l -> l };
+  lg2 = match logger_log(lg1, log_keypath_new([1, 0]), "first") { (_e is LogError) -> lg1, l -> l };
+  lg3 = match logger_discard_region(lg2, log_keypath_new([2])) { (_e is LogError) -> lg2, l -> l };
+  (_, drained) = logger_drain_entries(lg3);
+  drain_ok = if drained.len == 1 && log_keypath_format(log_keypath_new([])) == "root" then 1 else 0;
+  tf_ok + leb_ok + rng_ok + budget_err + esc_ok + drain_ok
+}
+
+/// Verifies [InFlightCoalescer], [PeerRouter], and [jump_consistent_hash].
+test_policy_route() -> int {
+  c0 = coalescer_new();
+  (c1, j1) = coalescer_join(c0, "k1");
+  (c2, j2) = coalescer_join(c1, "k1");
+  roles_ok = match (j1, j2) { (#leader(1), #follower(2)) -> 1, _ -> 0 };
+  (c3, cancelled) = coalescer_cancel_waiter(c2, "k1", 2);
+  (c4, waiters) = coalescer_complete(c3, "k1");
+  comp_ok = if cancelled && coalescer_active_requests(c4) == 0 {
+    match waiters { #none -> 0, ws -> if ws.len == 1 then 1 else 0 }
+  } else { 0 };
+  no_peers = match peer_router_new([], #consistentHash) { #policyErr(#noPeers) -> 1, _ -> 0 };
+  dup_peers = match peer_router_new(["a", "a"], #consistentHash) {
+    #policyErr(#invalidConfig(_)) -> 1,
+    _ -> 0,
+  };
+  sel_ok = match peer_router_new(["p0", "p1", "p2", "p3"], #consistentHash) {
+    (_e is PolicyError) -> 0,
+    r -> {
+      p = peer_router_select_by_bytes(r, [104, 101, 108, 108, 111]);
+      pk = peer_router_select_by_key(r, 12345);
+      b = jump_consistent_hash(12345, 4);
+      if p.byte_len == 2 && pk.byte_len == 2 && b >= 0 && b < 4 then 1 else 0
+    },
+  };
+  roles_ok + comp_ok + no_peers + dup_peers + sel_ok
+}

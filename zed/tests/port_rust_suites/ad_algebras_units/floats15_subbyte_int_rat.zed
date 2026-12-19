@@ -1,0 +1,169 @@
+//! Pure-Zed test port: all 15 GPU/CPU float formats, sub-byte & wide integers (`i1..i128`, `u1..u128`,
+//! `t1_58`), arbitrary-precision `int`, exact `rat`, RNE ties, and `#notFinite`/`#divByZero` guards.
+//!
+//! - Ports: crates/zed-driver/tests/r10_gpu_fp_int_types_parity.rs
+//! - Ports: crates/zed-driver/tests/r10_float15_selfhost_4way_audit.rs
+//! - Ports: crates/zed-num/tests/low_float_ocp_mx.rs
+//! - Ports: crates/zed-num/tests/int_rat.rs
+//! - Ports: crates/zed-num/tests/rat_hardening.rs
+//! - Ports: crates/zed-num/tests/rat_round.rs
+
+/// Absolute floating-point closeness helper.
+local close(a: f64, b: f64, tol: f64) -> bool = fabs(a - b) <= tol;
+
+/// Counts `true` entries without `.where` so the kernel oracle matches all 4 tiers.
+local count_true(bs: [bool]) -> int = loop i {
+  initial acc = 0;
+  while i < bs.len;
+  b = bs[i] else #outOfBounds -> false;
+  if b {
+    acc' = acc + 1;
+  };
+  acc'
+};
+
+/// Returns `true` iff [x] is IEEE-754 positive zero (`+0.0`).
+local is_pos_zero(x: f64) -> bool = x == 0.0 && 1.0 / x > 0.0;
+
+/// Returns `true` iff [x] is IEEE-754 negative zero (`-0.0`).
+local is_neg_zero(x: f64) -> bool = x == 0.0 && 1.0 / x < 0.0;
+
+/// Combines sub-byte signed, unsigned, and ternary `t1_58` carriers.
+sum_subbyte(a: i1, b: u1, c: i2, d: u2, e: i4, f: u4, g: i7, h: u7, k: i12, m: u24, t: t1_58) -> int = a
+  + b
+  + c
+  + d
+  + e
+  + f
+  + g
+  + h
+  + k
+  + m
+  + t;
+
+/// Combines wide 64-bit and 128-bit signed/unsigned integer carriers.
+sum_wide_ints(a: i64, b: u64, c: i128, d: u128) -> int = a + b + c + d;
+
+/// Safe float-to-integer conversion mapping `#notFinite` to `-777777`.
+checked_to_int(x: f64) -> int = int(x) else #notFinite -> -777777;
+
+/// Exact rational division guarded against `#divByZero`.
+safe_rat_div(a: rat, b: rat) -> rat = a / b else #divByZero -> -1r test {
+  (15r, 20r) -> 0.75r,
+  (5r, 0r) -> -1r,
+  (3r, 4r) -> 0.75r,
+}
+
+/// Saturating signed 4-bit nibble (`i4` `[-8..=7]`) addition.
+sat_add_i4(a: int[-8..=7], b: int[-8..=7]) -> int[-8..=7] {
+  s = a + b;
+  if s > 7 then 7 else if s < -8 then -8 else s
+} test { (5, 6) -> 7, (-5, -6) -> -8, (-3, 7) -> 4 }
+
+/// Verifies all 15 GPU/CPU floating-point formats, saturation maxima, and FNUZ `-0.0 -> +0.0`.
+test_all_15_float_formats() -> bool {
+  v1 = f64(f4e2m1(1.75));
+  v1_sat = f64(f4e2m1(999.0));
+  v2 = f64(f6e2m3(999.0));
+  v3 = f64(f6e3m2(-999.0));
+  v4 = f64(f8e4m3fn(448.0));
+  v5 = f64(f8e4m3(240.0));
+  v6 = f64(f8e4m3fnuz(-0.0));
+  v7 = f64(f8e5m2(-3.5));
+  v8 = f64(f8e5m2fnuz(-0.0));
+  v9 = f64(e8m0(1.5));
+  v10 = f64(f16(65504.0));
+  v11 = f64(bf16(-2.5));
+  v12 = f64(tf32(3.5));
+  v13 = f64(f32(4.25));
+  v14 = f64(5.5);
+  v15 = f64(f128(6.125));
+  ok_lo = close(v1, 2.0, 1.0e-9)
+    && close(v1_sat, 6.0, 1.0e-9)
+    && close(v2, 7.5, 1.0e-9)
+    && close(v3, -28.0, 1.0e-9);
+  ok_f8 = close(v4, 448.0, 1.0e-9)
+    && close(v5, 240.0, 1.0e-9)
+    && is_pos_zero(v6)
+    && close(v7, -3.5, 1.0e-9)
+    && is_pos_zero(v8)
+    && close(v9, 2.0, 1.0e-9);
+  ok_hi = close(v10, 65504.0, 1.0e-9)
+    && close(v11, -2.5, 1.0e-9)
+    && close(v12, 3.5, 1.0e-9)
+    && close(v13, 4.25, 1.0e-9)
+    && close(v14, 5.5, 1.0e-9)
+    && close(v15, 6.125, 1.0e-9);
+  ok_lo && ok_f8 && ok_hi
+}
+
+/// Verifies typed float literal suffixes (`f4e2m1`, `f6e2m3`, `e8m0`, `tf32`, `f128`) and RNE ties.
+test_float_suffixes_rne_and_not_finite() -> bool {
+  p4: f4e2m1 = 2.5f4e2m1;
+  p6: f6e2m3 = 7.5f6e2m3;
+  sc: e8m0 = 4.0e8m0;
+  t32: tf32 = 1.25tf32;
+  q128: f128 = 1.5f128;
+  ok_suf = close(f64(p4), 2.0, 1.0e-9)
+    && close(f64(p6), 7.5, 1.0e-9)
+    && close(f64(sc), 4.0, 1.0e-9)
+    && close(f64(t32), 1.25, 1.0e-9)
+    && close(f64(q128), 1.5, 1.0e-9);
+  ok_rne = round_even(2.5) == 2.0
+    && round_even(3.5) == 4.0
+    && round_even(-2.5) == -2.0
+    && is_neg_zero(-0.0)
+    && is_pos_zero(fabs(-0.0));
+  nan = 0.0 / 0.0;
+  inf = 1.0 / 0.0;
+  ok_nf = checked_to_int(19.9) == 19
+    && checked_to_int(-19.9) == -19
+    && checked_to_int(nan) == -777777
+    && checked_to_int(inf) == -777777
+    && checked_to_int(-inf) == -777777;
+  ok_suf && ok_rne && ok_nf
+}
+
+/// Verifies sub-byte (`i1..u24`, `t1_58`) and wide (`i64..u128`) integer boundaries.
+test_subbyte_and_wide_integers() -> bool {
+  s_min = sum_subbyte(-1, 0, -2, 0, -8, 0, -64, 0, -2048, 0, -1);
+  s_max = sum_subbyte(0, 1, 1, 3, 7, 15, 63, 127, 2047, 1000, 1);
+  w = sum_wide_ints(-1000, 2500, -50000, 75000);
+  s_min == -2124 && s_max == 3265 && w == 26500 && sat_add_i4(6, 5) == 7 && sat_sub(8, 20) == 0
+}
+
+/// Verifies arbitrary-precision `int` (> 256-bit), `isqrt`, `iroot`, `ilog2`, and `ilog`.
+test_exact_bigint_and_integer_roots() -> bool {
+  p130 = shl(1, 130);
+  diff_sq = (p130 + 1) * (p130 - 1);
+  ok_big = diff_sq == shl(1, 260) - 1 && (p130 * 13 + 5) div 13 == p130 && (p130 * 13 + 5) mod 13 == 5;
+  ok_roots = isqrt(1000000) == 1000
+    && isqrt(999999) == 999
+    && iroot(3, 27000) == 30
+    && ilog2(1024) == 10
+    && ilog(10, 100000) == 5;
+  ok_big && ok_roots
+}
+
+/// Verifies exact `rat` arithmetic, base-10 decimal exactness, Farey mediant ordering, and field laws.
+test_exact_rat_laws() -> bool {
+  ok_dec = 0.1r + 0.2r == 0.3r && 1.25r * 0.4r == 0.5r && 10.01r - 10.0r == 0.01r;
+  r1 = safe_rat_div(14r, 21r);
+  r2 = safe_rat_div(2r, 3r);
+  r3 = safe_rat_div(3r, 4r);
+  med = safe_rat_div(2r + 3r, 3r + 4r);
+  dist_lhs = r1 * (r2 + r3);
+  dist_rhs = r1 * r2 + r1 * r3;
+  ok_dec && r1 == r2 && r2 < med && med < r3 && (r2 + r3) * 12r == 17r && dist_lhs == dist_rhs
+}
+
+/// Runs all 15-float, sub-byte, exact `int`, and `rat` predicates and returns the passing count.
+main() -> int = count_true(
+  [
+    test_all_15_float_formats(),
+    test_float_suffixes_rne_and_not_finite(),
+    test_subbyte_and_wide_integers(),
+    test_exact_bigint_and_integer_roots(),
+    test_exact_rat_laws(),
+  ],
+);

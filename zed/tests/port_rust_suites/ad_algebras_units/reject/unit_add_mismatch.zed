@@ -1,0 +1,8 @@
+//! expect-reject: E_UNIT_MISMATCH
+//!
+//! Adding a length in metres to a duration in seconds is dimensionally invalid.
+//!
+//! - Ports: crates/zed-driver/tests/r6_units_edges.rs
+
+/// Attempts to add incompatible dimensions (`m + s`).
+bad_unit_add(a: f64 with units("m"), b: f64 with units("s")) -> f64 = a + b;

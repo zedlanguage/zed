@@ -1,0 +1,312 @@
+//! Mirrors: crates/zed-rt/src/port_mock.rs
+
+import num.error.{int_dec_str};
+import rt.port_cap.{ClockReading};
+import rt.port_io_reason.{PortAck};
+import rt.port_mock_cap.fault.{
+  FaultScript,
+  fault_script_new,
+  fault_script_next_fault,
+  mock_fault_to_fs_error,
+  mock_fault_to_port_ack,
+};
+import rt.port_mock_cap.fs_double.{
+  MockFs,
+  mock_fs_delete_file,
+  mock_fs_edit_dir,
+  mock_fs_list_dir,
+  mock_fs_new,
+  mock_fs_seed_file,
+};
+import rt.port_mock_cap.narrow.{ExtPortCaps, ext_caps_intersect};
+import rt.port_mock_cap.net_proc_double.{
+  MockNet,
+  MockProc,
+  mock_net_new,
+  mock_net_tcp_connect,
+  mock_net_tcp_listen,
+  mock_net_tcp_recv,
+  mock_net_tcp_send,
+  mock_net_udp_recv,
+  mock_net_udp_send,
+  mock_proc_new,
+  mock_proc_run,
+};
+import rt.port_mock_cap.port_log.{
+  LogError,
+  LogKeypath,
+  LogMode,
+  StructuredLogger,
+  log_clock_advance,
+  log_clock_injected,
+  logger_log,
+  logger_new,
+  logger_restrict_log,
+};
+import rt.port_mock_cap.threefish.{SeededRandom, seeded_random_draw_bytes, seeded_random_new};
+import rt.port_mock_cap.types.{DirEdit, DirEntry, FsError, NetError, ProcError, RunOutput, SpawnSpec};
+import rt.port_policy.{ManualClock, manual_clock_advance_ns, manual_clock_now_ns};
+import rt.port_signal.{MockSignalPort, SignalKind, mock_signal_port_new, mock_signal_queue};
+import rt.word_atoms.{u64_max};
+
+/// Grouped constants for [MockPortHost] defaults.
+local MH_K = { #zero -> 0, #one -> 1, #defaultWallNs -> 1000000000, #seedBytes -> 32, #asciiCr -> 13 };
+
+/// Per-keypath Threefish stream entry in [MockPortHost].
+struct RandomStreamEntry { rng: SeededRandom, draw_index: int }
+
+/// Unified deterministic in-memory port host covering all R1 and R5 capability ports.
+struct MockPortHost {
+  caps: ExtPortCaps,
+  stdin_lines: [Utf8String],
+  stdin_head: int,
+  stdout: [int],
+  stderr: [int],
+  clock: ManualClock,
+  clock_step_ns: int,
+  clock_ticked: bool,
+  clock_queue: [ClockReading],
+  clock_q_head: int,
+  fs: MockFs,
+  net: MockNet,
+  proc: MockProc,
+  logger: StructuredLogger,
+  random_seed: [int],
+  random_streams: Map(Utf8String, RandomStreamEntry),
+  faults: FaultScript,
+  signal: MockSignalPort,
+}
+
+/// Returns a 32-byte all-zero default Threefish seed.
+local zero_seed_32() -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < MH_K[#seedBytes];
+  out' = out.push(MH_K[#zero]);
+}.out;
+
+/// Creates a deterministic in-memory [MockPortHost] anchored at `(wall_ns=1e9, monotonic_ns=0)`.
+mock_host_new(caps: ExtPortCaps) -> MockPortHost {
+  init_rd = ClockReading(wall_ns: MH_K[#defaultWallNs], monotonic_ns: MH_K[#zero]);
+  MockPortHost(
+    caps:,
+    stdin_lines: [],
+    stdin_head: MH_K[#zero],
+    stdout: [],
+    stderr: [],
+    clock: ManualClock(wall_ns: init_rd.wall_ns, monotonic_ns: init_rd.monotonic_ns),
+    clock_step_ns: MH_K[#one],
+    clock_ticked: false,
+    clock_queue: [],
+    clock_q_head: MH_K[#zero],
+    fs: mock_fs_new(),
+    net: mock_net_new(),
+    proc: mock_proc_new(),
+    logger: logger_new(caps, #precise, log_clock_injected(init_rd, MH_K[#one])),
+    random_seed: zero_seed_32(),
+    random_streams: Map(),
+    faults: fault_script_new(),
+    signal: mock_signal_port_new(),
+  )
+}
+
+/// Intersects the host's grants with [ceiling] while preserving all double state.
+mock_host_restrict_to(h: MockPortHost, ceiling: ExtPortCaps) -> MockPortHost {
+  narrowed = ext_caps_intersect(h.caps, ceiling);
+  h with { caps = narrowed, logger = logger_restrict_log(h.logger, narrowed.log) }
+}
+
+/// Configures scripted `stdin` lines split on `\n` (stripping trailing `\r`).
+mock_host_with_stdin(h: MockPortHost, input: Utf8String) -> MockPortHost {
+  empty_lines: [Utf8String] = [];
+  raw_lines = if input.byte_len == MH_K[#zero] then empty_lines else input.split("\n");
+  cleaned = loop i {
+    initial .out: [Utf8String] = [];
+    while i < raw_lines.len;
+    line = raw_lines[i] else #outOfBounds -> "";
+    is_last_empty = i + MH_K[#one] == raw_lines.len && line.byte_len == MH_K[#zero];
+    if !is_last_empty {
+      has_cr = line.byte_len > MH_K[#zero]
+        && (line.byte_at(line.byte_len - MH_K[#one]) else #outOfBounds -> 0) == MH_K[#asciiCr];
+      trimmed = if has_cr {
+        loop k {
+          initial .ps: [Utf8String] = [];
+          while k < line.byte_len - MH_K[#one];
+          b = line.byte_at(k) else #outOfBounds -> 0;
+          ps' = ps.push(if b >= 0 && b <= 127 then from_codepoint(b) else "");
+        }.ps.concat("")
+      } else { line };
+      out' = out.push(trimmed);
+    };
+  }.out;
+  h with { stdin_lines = cleaned, stdin_head = MH_K[#zero] }
+}
+
+/// Configures deterministic virtual clock `(wall_ns, monotonic_ns, step_ns)`.
+mock_host_with_clock(h: MockPortHost, wall_ns: int, monotonic_ns: int, step_ns: int) -> MockPortHost {
+  reading = ClockReading(wall_ns:, monotonic_ns:);
+  h with {
+    clock = ManualClock(wall_ns:, monotonic_ns:),
+    clock_step_ns = step_ns,
+    clock_ticked = false,
+    logger = logger_new(h.caps, h.logger.mode, log_clock_injected(reading, step_ns)),
+  }
+}
+
+/// Configures the structured logger's [LogMode].
+mock_host_with_log_mode(h: MockPortHost, mode: LogMode) -> MockPortHost {
+  reading = ClockReading(wall_ns: h.clock.wall_ns, monotonic_ns: h.clock.monotonic_ns);
+  h with { logger = logger_new(h.caps, mode, log_clock_injected(reading, h.clock_step_ns)) }
+}
+
+/// Configures the 256-bit `seededRandom` Threefish-256 root seed and clears cached streams.
+mock_host_with_random_seed(h: MockPortHost, seed: [int]) -> MockPortHost = h with {
+  random_seed = seed,
+  random_streams = Map(),
+};
+
+/// Seeds a regular file into the virtual filesystem.
+mock_host_with_file(h: MockPortHost, path: Utf8String, bytes: [int]) -> MockPortHost
+  | FsError = match mock_fs_seed_file(h.fs, path, bytes) { (e is FsError) -> e, fs2 -> h with { fs = fs2 } };
+
+/// Advances both the host's virtual clock and structured logger clock by [delta_ns].
+mock_host_advance_ns(h: MockPortHost, delta_ns: int) -> MockPortHost {
+  clk2 = manual_clock_advance_ns(h.clock, delta_ns);
+  lg2 = h.logger with { clock = log_clock_advance(h.logger.clock, delta_ns) };
+  h with { clock = clk2, logger = lg2 }
+}
+
+/// Queues one deterministic signal at the current virtual monotonic timestamp.
+mock_host_queue_signal(h: MockPortHost, kind: SignalKind) -> MockPortHost = h with {
+  signal = mock_signal_queue(h.signal, kind, manual_clock_now_ns(h.clock)),
+};
+
+/// Lists a virtual directory honoring `caps` and `#fsDir` faults.
+mock_host_list_dir(h: MockPortHost, path: Utf8String) -> (MockPortHost, [DirEntry]) | FsError {
+  (f2, fault) = fault_script_next_fault(h.faults, #fsDir);
+  match fault {
+    #none -> match mock_fs_list_dir(h.fs, h.caps, path) {
+      (e is FsError) -> e,
+      entries -> (h with { faults = f2 }, entries),
+    },
+    mf -> mock_fault_to_fs_error(mf, "fs.list_dir", path),
+  }
+}
+
+/// Edits a virtual directory honoring `caps` and `#fsDir` faults.
+mock_host_edit_dir(h: MockPortHost, path: Utf8String, edit: DirEdit) -> MockPortHost | FsError {
+  (f2, fault) = fault_script_next_fault(h.faults, #fsDir);
+  match fault {
+    #none -> match mock_fs_edit_dir(h.fs, h.caps, path, edit) {
+      (e is FsError) -> e,
+      fs2 -> h with { faults = f2, fs = fs2 },
+    },
+    mf -> mock_fault_to_fs_error(mf, "fs.dir_edit", path),
+  }
+}
+
+/// Deletes a virtual file or symlink honoring `caps` and `#fsDelete` faults.
+mock_host_delete_file(h: MockPortHost, path: Utf8String) -> MockPortHost | FsError {
+  (f2, fault) = fault_script_next_fault(h.faults, #fsDelete);
+  match fault {
+    #none -> match mock_fs_delete_file(h.fs, h.caps, path) {
+      (e is FsError) -> e,
+      fs2 -> h with { faults = f2, fs = fs2 },
+    },
+    mf -> mock_fault_to_fs_error(mf, "fs.delete", path),
+  }
+}
+
+/// Emits a structured log line honoring `caps.log` and `#log` faults.
+mock_host_log_message(h: MockPortHost, keypath: LogKeypath, message: Utf8String) -> MockPortHost | LogError {
+  (f2, fault) = fault_script_next_fault(h.faults, #log);
+  match fault {
+    #none -> match logger_log(h.logger, keypath, message) {
+      (e is LogError) -> e,
+      lg2 -> h with { faults = f2, logger = lg2 },
+    },
+    #permissionDenied(_, _) -> #permissionDenied,
+    #budgetExceeded(bytes, limit) -> #budgetExceeded(bytes, limit),
+    other -> {
+      reason = match mock_fault_to_port_ack(other) {
+        #ioError(r) -> r,
+        #timeout -> #lost,
+        (#full | #ok) -> #limit,
+      };
+      #io("log.write", reason, "injected fault")
+    },
+  }
+}
+
+/// Canonical string key for a `[int]` Threefish keypath.
+local kp_map_key(keypath: [int]) -> Utf8String = loop i {
+  initial .ps: [Utf8String] = [];
+  while i < keypath.len;
+  ps' = ps.push(int_dec_str(keypath[i] else #outOfBounds -> 0));
+}.ps.concat(".");
+
+/// Draws [len] deterministic Threefish-256 bytes for [keypath], returning `(host, draw_index, bytes)`.
+mock_host_draw_random(h: MockPortHost, keypath: [int], len: int) -> (MockPortHost, int, [int]) {
+  k = kp_map_key(keypath);
+  entry = h.random_streams.get(k)
+    else #notFound -> RandomStreamEntry(
+      rng: seeded_random_new(h.random_seed, keypath),
+      draw_index: MH_K[#zero],
+    );
+  (rng2, bytes) = seeded_random_draw_bytes(entry.rng, len);
+  m = u64_max();
+  nxt_idx = if entry.draw_index >= m then m else entry.draw_index + MH_K[#one];
+  h2 = h with { random_streams = h.random_streams.set(k, RandomStreamEntry(rng: rng2, draw_index: nxt_idx)) };
+  (h2, entry.draw_index, bytes)
+}
+
+/// Executes a scripted direct child process honoring `caps.proc_spawn` and `#procRun` faults.
+mock_host_run_proc(h: MockPortHost, spec: SpawnSpec) -> (MockPortHost, RunOutput)
+  | ProcError = match mock_proc_run(h.proc, h.caps, spec, h.faults) {
+  (e is ProcError) -> e,
+  (p2, f2, out) -> (h with { proc = p2, faults = f2 }, out),
+};
+
+/// Binds a mock TCP listener honoring `caps.net_listen` and `#netListen` faults.
+mock_host_tcp_listen(h: MockPortHost, addr: Utf8String) -> (MockPortHost, PortAck)
+  | NetError = match mock_net_tcp_listen(h.net, h.caps, addr, h.faults) {
+  (e is NetError) -> e,
+  (n2, f2, ack) -> (h with { net = n2, faults = f2 }, ack),
+};
+
+/// Opens a mock outbound TCP connection honoring `caps.net_connect` and `#netConnect` faults.
+mock_host_tcp_connect(h: MockPortHost, addr: Utf8String) -> (MockPortHost, PortAck)
+  | NetError = match mock_net_tcp_connect(h.net, h.caps, addr, h.faults) {
+  (e is NetError) -> e,
+  (n2, f2, ack) -> (h with { net = n2, faults = f2 }, ack),
+};
+
+/// Sends a mock TCP frame honoring `caps.net_connect` and `#netSend` faults.
+mock_host_tcp_send(h: MockPortHost, addr: Utf8String, bytes: [int]) -> (MockPortHost, PortAck)
+  | NetError = match mock_net_tcp_send(h.net, h.caps, addr, bytes, h.faults) {
+  (e is NetError) -> e,
+  (n2, f2, ack) -> (h with { net = n2, faults = f2 }, ack),
+};
+
+/// Receives a mock TCP frame honoring `caps.net_connect`, `#netRecv` faults, and [max_bytes].
+mock_host_tcp_recv(h: MockPortHost, addr: Utf8String, max_bytes: int) -> (MockPortHost, [int])
+  | NetError = match mock_net_tcp_recv(h.net, h.caps, addr, max_bytes, h.faults) {
+  (e is NetError) -> e,
+  (n2, f2, bs) -> (h with { net = n2, faults = f2 }, bs),
+};
+
+/// Sends a mock UDP datagram honoring `caps.net_connect` and `#netSend` faults.
+mock_host_udp_send(h: MockPortHost, addr: Utf8String, bytes: [int]) -> (MockPortHost, PortAck)
+  | NetError = match mock_net_udp_send(h.net, h.caps, addr, bytes, h.faults) {
+  (e is NetError) -> e,
+  (n2, f2, ack) -> (h with { net = n2, faults = f2 }, ack),
+};
+
+/// Receives a mock UDP datagram honoring `caps.net_listen`, `#netRecv` faults, and [max_bytes].
+mock_host_udp_recv(h: MockPortHost, local_addr: Utf8String, max_bytes: int) -> (
+  MockPortHost,
+  (Utf8String, [int]),
+)
+  | NetError = match mock_net_udp_recv(h.net, h.caps, local_addr, max_bytes, h.faults) {
+  (e is NetError) -> e,
+  (n2, f2, dg) -> (h with { net = n2, faults = f2 }, dg),
+};

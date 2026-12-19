@@ -1,0 +1,14 @@
+//! expect-reject: E_AD_IMPURE_CALLEE
+//!
+//! Automatic differentiation rejects impure callees that perform I/O.
+//!
+//! - Ports: crates/zed-driver/tests/r6_ad.rs
+
+/// Impure function performing I/O before squaring its input.
+impure_sq(x: f64) -> f64 {
+  print("ad");
+  x * x
+}
+
+/// Attempts to differentiate the impure function.
+bad_ad_impure() -> f64 = grad(impure_sq, 1.0);

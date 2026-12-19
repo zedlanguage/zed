@@ -1,0 +1,111 @@
+import rt.pam.{pam_tree_len};
+import rt.pam_join.join_interval.{
+  canonical_half_open_ranges,
+  interval_overlap_join,
+  query_overlaps,
+  range_algebra_difference,
+  range_algebra_intersect,
+  range_algebra_union,
+};
+import rt.pam_join.join_interval_sweep.{
+  interval_key_cmp,
+  interval_key_decode,
+  interval_key_encode,
+  interval_key_new,
+  intervals_overlap,
+  monoid_max_end,
+};
+import rt.pam_join.pam_ops.{pam_from_sorted_checked_by_budgeted};
+import rt.pam_node.{release_opt};
+import rt.pam_node_budget.{PamArena, pam_arena_with_node_bytes, pam_node_layout_bytes};
+import rt.pam_types.{PamVal, pam_std_ord};
+
+live_nodes(a: PamArena) -> int = a.nodes.len - a.free_list.len;
+
+mk_arena() -> PamArena = pam_arena_with_node_bytes(pam_node_layout_bytes());
+
+@test
+test_join_interval_and_range_algebra() -> bool {
+  ik = interval_key_new(#int(2), #int(6), 1);
+  ik2 = interval_key_decode(interval_key_encode(ik));
+  ok_ik = match interval_key_cmp(ik, ik2) { #eq -> true, _ -> false }
+    && intervals_overlap(#int(1), #int(5), #int(5), #int(8), #closed)
+    && !intervals_overlap(#int(1), #int(5), #int(5), #int(8), #halfOpen);
+  a0 = mk_arena();
+  m = monoid_max_end();
+  l_e: [(PamVal, PamVal)] = [
+    (interval_key_encode(interval_key_new(#int(1), #int(4), 0)), #int(10)),
+    (interval_key_encode(interval_key_new(#int(6), #int(10), 1)), #int(20)),
+  ];
+  r_e: [(PamVal, PamVal)] = [
+    (interval_key_encode(interval_key_new(#int(3), #int(7), 0)), #int(100)),
+    (interval_key_encode(interval_key_new(#int(12), #int(15), 1)), #int(200)),
+  ];
+  (a1, _b0, tl_res) = pam_from_sorted_checked_by_budgeted(a0, m, pam_std_ord(), l_e, #none);
+  match tl_res {
+    #pamErr(_) -> false,
+    tl -> {
+      (a2, _b1, tr_res) = pam_from_sorted_checked_by_budgeted(a1, m, pam_std_ord(), r_e, #none);
+      match tr_res {
+        #pamErr(_) -> false,
+        tr -> {
+          q_hits = query_overlaps(a2, tl, #int(3), #int(7), #halfOpen);
+          j_hits = interval_overlap_join(a2, tl, tr, #halfOpen);
+          (a3, _b2, ra_res) = canonical_half_open_ranges(a2, [(#int(1), #int(5)), (#int(4), #int(8))], #none);
+          match ra_res {
+            #pamErr(_) -> false,
+            ra -> {
+              (a4, _b3, rb_res) = canonical_half_open_ranges(
+                a3,
+                [(#int(3), #int(6)), (#int(10), #int(12))],
+                #none,
+              );
+              match rb_res {
+                #pamErr(_) -> false,
+                rb -> {
+                  (a5, _b4, ru_res) = range_algebra_union(a4, ra, rb, #none);
+                  match ru_res {
+                    #pamErr(_) -> false,
+                    ru -> {
+                      (a6, _b5, ri_res) = range_algebra_intersect(a5, ra, rb, #none);
+                      match ri_res {
+                        #pamErr(_) -> false,
+                        ri -> {
+                          (a7, _b6, rd_res) = range_algebra_difference(a6, ra, rb, #none);
+                          match rd_res {
+                            #pamErr(_) -> false,
+                            rd -> {
+                              ok_r = q_hits.len == 2
+                                && j_hits.len == 2
+                                && pam_tree_len(a7, ru) == 2
+                                && pam_tree_len(a7, ri) == 1
+                                && pam_tree_len(a7, rd) == 2;
+                              a8 = release_opt(
+                                release_opt(
+                                  release_opt(
+                                    release_opt(
+                                      release_opt(release_opt(release_opt(a7, rd.root), ri.root), ru.root),
+                                      rb.root,
+                                    ),
+                                    ra.root,
+                                  ),
+                                  tr.root,
+                                ),
+                                tl.root,
+                              );
+                              ok_ik && ok_r && live_nodes(a8) == 0
+                            },
+                          }
+                        },
+                      }
+                    },
+                  }
+                },
+              }
+            },
+          }
+        },
+      }
+    },
+  }
+}

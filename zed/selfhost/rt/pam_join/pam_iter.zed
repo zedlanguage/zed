@@ -1,0 +1,264 @@
+//! Mirrors: crates/zed-rt/src/pam_iter.rs
+
+import rt.pam.{PamTree};
+import rt.pam_monoid.{PamSummary, combine_node_summary};
+import rt.pam_node.{is_unique_ptr, node_rc, node_ref, node_set, node_size, node_summary_ref, release_opt};
+import rt.pam_node_budget.{
+  OptBudget,
+  PamArena,
+  PamNode,
+  opt_node_is_none,
+  opt_node_none,
+  pam_account_record_free,
+  pam_node_empty,
+};
+import rt.pam_types.{PamOrdFn, PamVal, wb_delta};
+
+/// Iterative in-order cursor over a [PamTree] using an explicit ancestor stack.
+///
+/// ## Fields
+/// - [stack]: Ancestor node handles with the current entry at the top.
+struct PamIter { stack: [int] }
+
+/// Unpacked payload extracted from a uniquely owned (`rc == 1`) PAM node shell.
+///
+/// ## Fields
+/// - [key]: Owned entry key.
+/// - [val]: Owned entry value.
+/// - [left]: Owned optional left child handle.
+/// - [right]: Owned optional right child handle.
+struct UnpackedNode { key: PamVal, val: PamVal, left: int, right: int }
+
+/// Pushes the entire left spine starting at [start] onto [stack].
+local push_left_spine(arena: PamArena, stack: [int], start: int) -> [int] = loop {
+  initial cur = start;
+  initial .st = stack;
+  while !opt_node_is_none(cur);
+  n = node_ref(arena, cur);
+  st' = st.push(cur);
+  cur' = n.left;
+}.st;
+
+/// Creates an iterative in-order [PamIter] positioned at the minimum key of [root].
+///
+/// ## Params
+/// - [arena]: PAM arena.
+/// - [root]: Optional root node handle (`-1` when empty).
+///
+/// ## Returns
+/// Initialized [PamIter].
+pam_iter_new(arena: PamArena, root: int) -> PamIter = PamIter(stack: push_left_spine(arena, [], root));
+
+/// Advances [it] by one entry in ascending key order.
+///
+/// ## Params
+/// - [arena]: PAM arena.
+/// - [it]: Owned [PamIter].
+///
+/// ## Returns
+/// `(next_iter, (key, val) | #none)`.
+pam_iter_next(arena: PamArena, it: PamIter) -> (PamIter, (PamVal, PamVal) | #none) = match it {
+  PamIter(stack:) -> match stack.pop() {
+    #empty -> (PamIter(stack: []), #none),
+    (rest, ptr) -> {
+      n = node_ref(arena, ptr);
+      next_st = push_left_spine(arena, rest, n.right);
+      (PamIter(stack: next_st), (n.key, n.val))
+    },
+  },
+};
+
+/// Collects all remaining `(key, val)` entries from [root] in ascending key order.
+///
+/// ## Params
+/// - [arena]: PAM arena.
+/// - [root]: Optional root node handle.
+///
+/// ## Returns
+/// Sorted list of `(key, val)` pairs.
+pam_iter_collect(arena: PamArena, root: int) -> [(PamVal, PamVal)] = loop {
+  initial it = pam_iter_new(arena, root);
+  initial .out: [(PamVal, PamVal)] = [];
+  initial active = true;
+  while active;
+  (it2, item) = pam_iter_next(arena, it);
+  match item {
+    #none -> {
+      it' = it2;
+      active' = false;
+    },
+    kv -> {
+      it' = it2;
+      out' = out.push(kv);
+    },
+  };
+}.out;
+
+/// Returns `true` iff subtree sizes [left_size] and [right_size] satisfy `WB(3, 2)`.
+///
+/// ## Params
+/// - [left_size]: Left subtree cardinality.
+/// - [right_size]: Right subtree cardinality.
+///
+/// ## Returns
+/// `true` when balanced.
+is_wb_balanced(left_size: int, right_size: int) -> bool {
+  lw = left_size + 1;
+  rw = right_size + 1;
+  lw <= wb_delta() * rw && rw <= wb_delta() * lw
+}
+
+/// Returns the minimum key stored in subtree [root], or [#none] when empty.
+///
+/// ## Params
+/// - [arena]: PAM arena.
+/// - [root]: Optional root node handle.
+///
+/// ## Returns
+/// Minimum [PamVal] key, or [#none].
+min_key_ref(arena: PamArena, root: int) -> PamVal | #none = if opt_node_is_none(root) { #none } else {
+  ptr = loop {
+    initial .cur = root;
+    initial next_l = node_ref(arena, root).left;
+    while !opt_node_is_none(next_l);
+    cur' = next_l;
+    next_l' = node_ref(arena, next_l).left;
+  }.cur;
+  node_ref(arena, ptr).key
+};
+
+/// Returns the maximum key stored in subtree [root], or [#none] when empty.
+///
+/// ## Params
+/// - [arena]: PAM arena.
+/// - [root]: Optional root node handle.
+///
+/// ## Returns
+/// Maximum [PamVal] key, or [#none].
+max_key_ref(arena: PamArena, root: int) -> PamVal | #none = if opt_node_is_none(root) { #none } else {
+  ptr = loop {
+    initial .cur = root;
+    initial next_r = node_ref(arena, root).right;
+    while !opt_node_is_none(next_r);
+    cur' = next_r;
+    next_r' = node_ref(arena, next_r).right;
+  }.cur;
+  node_ref(arena, ptr).key
+};
+
+/// Unpacks a uniquely owned (`rc == 1`) node [ptr], freeing its shell and returning its payload.
+///
+/// ## Params
+/// - [arena]: Owned [PamArena].
+/// - [ptr]: Uniquely owned node handle.
+/// - [budget]: Optional `PamBudget`.
+///
+/// ## Returns
+/// `(updated_arena, budget, UnpackedNode)`.
+unpack_unique_node(arena: PamArena, ptr: int, budget: OptBudget) -> (PamArena, OptBudget, UnpackedNode) {
+  n = node_ref(arena, ptr);
+  unpacked = UnpackedNode(key: n.key, val: n.val, left: n.left, right: n.right);
+  a1 = node_set(arena, ptr, pam_node_empty());
+  a2 = match a1 {
+    PamArena(nodes:, free_list:, accounts:, node_bytes:) -> PamArena(
+      nodes:,
+      free_list: free_list.push(ptr),
+      accounts:,
+      node_bytes:,
+    ),
+  };
+  a3 = pam_account_record_free(a2, n.owner_account_id, a2.node_bytes);
+  (a3, budget, unpacked)
+}
+
+/// Checks structural `WB(3, 2)` balance, `rc > 0`, exact size, and exact monoid summary across [tree].
+local check_tree_nodes(arena: PamArena, tree: PamTree, eq_sum: (PamSummary, PamSummary) -> bool) -> #ok
+  | Utf8String {
+  if opt_node_is_none(tree.root) { #ok } else {
+    err_msg = loop {
+      initial work: [int] = [tree.root];
+      initial .msg = "";
+      while work.len > 0 && msg == "";
+      (rest_raw, ptr) = work.pop() else #empty -> ([], opt_node_none());
+      rest: [int] = rest_raw;
+      n = node_ref(arena, ptr);
+      ls = node_size(arena, n.left);
+      rs = node_size(arena, n.right);
+      expected = combine_node_summary(
+        tree.monoid,
+        node_summary_ref(arena, n.left),
+        n.key,
+        n.val,
+        node_summary_ref(arena, n.right),
+      );
+      if node_rc(arena, ptr) == 0
+        || n.size != 1 + ls + rs
+        || !is_wb_balanced(ls, rs)
+        || !eq_sum(n.summary, expected) {
+        msg' = "PAM node structural or monoid invariant violated";
+        work' = rest;
+      } else {
+        w1 = if opt_node_is_none(n.right) then rest else rest.push(n.right);
+        work' = if opt_node_is_none(n.left) then w1 else w1.push(n.left);
+      };
+    }.msg;
+    if err_msg == "" then #ok else err_msg
+  }
+}
+
+/// Iteratively verifies every `WB(3, 2)` balance, size, monoid summary, and strict ascending key-order
+/// invariant across [tree].
+///
+/// ## Params
+/// - [arena]: PAM arena.
+/// - [tree]: [PamTree] to verify.
+/// - [ord]: Key comparator.
+/// - [eq_sum]: Summary equality predicate.
+///
+/// ## Returns
+/// `#ok` when all invariants hold, or a diagnostic reason string.
+verify_tree_invariants(
+  arena: PamArena,
+  tree: PamTree,
+  ord: PamOrdFn,
+  eq_sum: (PamSummary, PamSummary) -> bool,
+) -> #ok | Utf8String {
+  match check_tree_nodes(arena, tree, eq_sum) {
+    #ok -> {
+      ord_msg = loop {
+        initial it = pam_iter_new(arena, tree.root);
+        initial prev: PamVal | #none = #none;
+        initial .msg = "";
+        initial active = true;
+        while active && msg == "";
+        (it2, item) = pam_iter_next(arena, it);
+        match item {
+          #none -> {
+            it' = it2;
+            active' = false;
+          },
+          (k, _v) -> {
+            it' = it2;
+            match prev {
+              #none -> {
+                prev' = k;
+              },
+              p -> {
+                match ord(p, k) {
+                  #lt -> {
+                    prev' = k;
+                  },
+                  _ -> {
+                    msg' = "strict ascending key order violated";
+                  },
+                };
+              },
+            };
+          },
+        };
+      }.msg;
+      if ord_msg == "" then #ok else ord_msg
+    },
+    err -> err,
+  }
+}

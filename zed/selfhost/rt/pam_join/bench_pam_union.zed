@@ -1,0 +1,46 @@
+import rt.pam.{pam_tree_len};
+import rt.pam_join.pam_ops.{pam_from_sorted_checked_by_budgeted, pam_union_with_by_budgeted};
+import rt.pam_monoid.{monoid_size_only};
+import rt.pam_node.{release_opt};
+import rt.pam_node_budget.{pam_arena_with_node_bytes, pam_node_layout_bytes};
+import rt.pam_types.{PamVal, pam_std_ord};
+
+local mk_pairs(start: int, count: int, step: int) -> [(PamVal, PamVal)] = loop i {
+  initial .out: [(PamVal, PamVal)] = [];
+  while i < count;
+  k = start + i * step;
+  out' = out.push((#int(k), #int(k)));
+}.out;
+
+local sum_vals(_k: PamVal, v1: PamVal, v2: PamVal) -> PamVal = match v1 {
+  #int(x) -> match v2 { #int(y) -> #int(x + y), _ -> v1 },
+  _ -> v1,
+};
+
+bench_pam_union(n: int) -> int {
+  a0 = pam_arena_with_node_bytes(pam_node_layout_bytes());
+  m = monoid_size_only();
+  (a1, _b0, ta_res) = pam_from_sorted_checked_by_budgeted(a0, m, pam_std_ord(), mk_pairs(0, n, 2), #none);
+  match ta_res {
+    #pamErr(_) -> -1,
+    ta -> {
+      (a2, _b1, tb_res) = pam_from_sorted_checked_by_budgeted(a1, m, pam_std_ord(), mk_pairs(1, n, 2), #none);
+      match tb_res {
+        #pamErr(_) -> -2,
+        tb -> {
+          (a3, _b2, tu_res) = pam_union_with_by_budgeted(a2, ta, tb, pam_std_ord(), sum_vals, #none);
+          match tu_res {
+            #pamErr(_) -> -3,
+            tu -> {
+              len = pam_tree_len(a3, tu);
+              a4 = release_opt(release_opt(release_opt(a3, tu.root), tb.root), ta.root);
+              if a4.nodes.len - a4.free_list.len == 0 then len else -9
+            },
+          }
+        },
+      }
+    },
+  }
+}
+
+main() -> int = bench_pam_union(16);

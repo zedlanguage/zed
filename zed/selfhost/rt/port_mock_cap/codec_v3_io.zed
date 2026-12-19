@@ -1,0 +1,394 @@
+//! Mirrors: crates/zed-rt/src/port_mock/codec_v3_io.rs
+
+import rt.port_cap.{PortError};
+import rt.port_io_reason.{IoReason, PortAck};
+import rt.port_mock_cap.types.{
+  DirEdit,
+  DirEntry,
+  FileKind,
+  StoreCol,
+  StoreRow,
+  StoreValue,
+  store_row_new,
+  store_row_set,
+};
+import rt.port_mock_cap.wire.{
+  FsDirEvent,
+  NetEvent,
+  ReplayFsDirOp,
+  ReplayNetOp,
+  WireDecoder,
+  wire_push_bytes,
+  wire_push_i32_le,
+  wire_push_str,
+  wire_push_u64_le,
+  wire_read_checked_count,
+  wire_read_flag,
+  wire_read_i32,
+  wire_read_i64,
+  wire_read_string,
+  wire_read_u64,
+  wire_read_u8,
+  wire_read_vec,
+};
+
+/// Grouped tag constants for `ZEDRLOG3` I/O event framing.
+local IO3_K = { #zero -> 0, #one -> 1, #tagFsDir -> 12, #tagNet -> 13, #ioOtherTag -> 16 };
+
+/// Maps a unit [IoReason] variant to its canonical `ZEDRLOG3` tag (`0..=15`).
+local io_reason_unit_tag(r: IoReason) -> int = match r {
+  #notFound -> 0,
+  #notAFile -> 1,
+  #notADirectory -> 2,
+  #denied -> 3,
+  #exists -> 4,
+  #busy -> 5,
+  #noSpace -> 6,
+  #limit -> 7,
+  #tooLarge -> 8,
+  #badName -> 9,
+  #notExecutable -> 10,
+  #refused -> 11,
+  #unreachable -> 12,
+  #lost -> 13,
+  #deviceError -> 14,
+  #unsupported -> 15,
+  #other(_) -> 16,
+};
+
+/// Maps a `ZEDRLOG3` tag (`0..=15`) to its unit [IoReason] variant, or `#none`.
+local io_reason_from_unit_tag(tag: int) -> IoReason | #none = match tag {
+  0 -> #notFound,
+  1 -> #notAFile,
+  2 -> #notADirectory,
+  3 -> #denied,
+  4 -> #exists,
+  5 -> #busy,
+  6 -> #noSpace,
+  7 -> #limit,
+  8 -> #tooLarge,
+  9 -> #badName,
+  10 -> #notExecutable,
+  11 -> #refused,
+  12 -> #unreachable,
+  13 -> #lost,
+  14 -> #deviceError,
+  15 -> #unsupported,
+  _ -> #none,
+};
+
+/// Appends canonical `ZEDRLOG3` encoding of [reason] onto [out].
+v3_push_io_reason(out: [int], reason: IoReason) -> [int] = match reason {
+  #other(code) -> wire_push_i32_le(out.push(IO3_K[#ioOtherTag]), code),
+  unit -> out.push(io_reason_unit_tag(unit)),
+};
+
+/// Decodes a canonical `ZEDRLOG3` [IoReason] from [dec].
+v3_read_io_reason(dec: WireDecoder) -> (WireDecoder, IoReason) | PortError {
+  start = dec.pos;
+  match wire_read_u8(dec, "missing io_reason tag") {
+    (err is PortError) -> err,
+    (dec2, tag) -> match io_reason_from_unit_tag(tag) {
+      #none -> if tag == IO3_K[#ioOtherTag] {
+        match wire_read_i32(dec2, "truncated io_reason code") {
+          (err is PortError) -> err,
+          (dec3, code) -> (dec3, #other(code)),
+        }
+      } else { #corruptReplayLog(start, "unknown io_reason tag") },
+      unit -> (dec2, unit),
+    },
+  }
+}
+
+/// Appends a length-prefixed slice of 64-bit little-endian words onto [out].
+v3_push_u64_slice(out: [int], items: [int]) -> [int] {
+  o0 = wire_push_u64_le(out, items.len);
+  loop i {
+    initial .acc = o0;
+    while i < items.len;
+    acc' = wire_push_u64_le(acc, items[i] else #outOfBounds -> 0);
+  }.acc
+}
+
+/// Reads a bounds-checked length-prefixed `[int]` of 64-bit unsigned words from [dec].
+v3_read_u64_vec(dec: WireDecoder, detail: Utf8String) -> (WireDecoder, [int])
+  | PortError = match wire_read_checked_count(dec, 8, detail) {
+  (err is PortError) -> err,
+  (dec2, count) -> {
+    st = loop i {
+      initial .cur = dec2;
+      initial .items: [int] = [];
+      initial .err: PortError | #none = #none;
+      while i < count && err == #none;
+      match wire_read_u64(cur, detail) {
+        (e is PortError) -> {
+          err' = e;
+        },
+        (nxt, v) -> {
+          cur' = nxt;
+          items' = items.push(v);
+        },
+      };
+    };
+    match st.err { (e is PortError) -> e, #none -> (st.cur, st.items) }
+  },
+};
+
+/// Appends canonical `ZEDRLOG3` encoding of [row] onto [out].
+v3_push_store_row(out: [int], row: StoreRow) -> [int] {
+  o0 = wire_push_u64_le(out, row.cols.len);
+  loop i {
+    initial .acc = o0;
+    while i < row.cols.len;
+    col = row.cols[i] else #outOfBounds -> StoreCol(name: "", value: #null);
+    o1 = wire_push_str(acc, col.name);
+    acc' = match col.value {
+      #null -> o1.push(0),
+      #boolVal(b) -> o1.push(1).push(if b then 1 else 0),
+      #intVal(n) -> wire_push_u64_le(o1.push(2), n),
+      #f64Bits(bits) -> wire_push_u64_le(o1.push(3), bits),
+      #utf8Val(s) -> wire_push_str(o1.push(4), s),
+      #bytesVal(bs) -> wire_push_bytes(o1.push(5), bs),
+      #timestamp(ts) -> wire_push_u64_le(o1.push(6), ts),
+    };
+  }.acc
+}
+
+/// Decodes one [StoreValue] from [dec].
+local v3_read_store_val(dec: WireDecoder) -> (WireDecoder, StoreValue) | PortError {
+  tag_pos = dec.pos;
+  match wire_read_u8(dec, "missing store value tag") {
+    (err is PortError) -> err,
+    (dec2, tag) -> match tag {
+      0 -> (dec2, #null),
+      1 -> match wire_read_flag(dec2, "invalid store bool") {
+        (e is PortError) -> e,
+        (d3, b) -> (d3, #boolVal(b)),
+      },
+      2 -> match wire_read_i64(dec2, "truncated store int") {
+        (e is PortError) -> e,
+        (d3, n) -> (d3, #intVal(n)),
+      },
+      3 -> match wire_read_u64(dec2, "truncated store f64") {
+        (e is PortError) -> e,
+        (d3, bits) -> (d3, #f64Bits(bits)),
+      },
+      4 -> match wire_read_string(dec2, "truncated store utf8") {
+        (e is PortError) -> e,
+        (d3, s) -> (d3, #utf8Val(s)),
+      },
+      5 -> match wire_read_vec(dec2, "truncated store bytes") {
+        (e is PortError) -> e,
+        (d3, bs) -> (d3, #bytesVal(bs)),
+      },
+      6 -> match wire_read_i64(dec2, "truncated store timestamp") {
+        (e is PortError) -> e,
+        (d3, ts) -> (d3, #timestamp(ts)),
+      },
+      _ -> #corruptReplayLog(tag_pos, "unknown store value tag"),
+    },
+  }
+}
+
+/// Decodes a bounds-checked [StoreRow] from [dec].
+v3_read_store_row(dec: WireDecoder) -> (WireDecoder, StoreRow) | PortError = match wire_read_checked_count(
+  dec,
+  9,
+  "store row column count exceeds remaining input",
+) {
+  (err is PortError) -> err,
+  (dec2, count) -> {
+    st = loop i {
+      initial .cur = dec2;
+      initial .row = store_row_new();
+      initial .err: PortError | #none = #none;
+      while i < count && err == #none;
+      match wire_read_string(cur, "truncated store column name") {
+        (e is PortError) -> {
+          err' = e;
+        },
+        (d2, name) -> match v3_read_store_val(d2) {
+          (e is PortError) -> {
+            err' = e;
+          },
+          (d3, val) -> {
+            cur' = d3;
+            row' = store_row_set(row, name, val);
+          },
+        },
+      };
+    };
+    match st.err { (e is PortError) -> e, #none -> (st.cur, st.row) }
+  },
+};
+
+/// Encodes an [FsDirEvent] (tag 12) onto [out].
+v3_encode_fs_dir(out: [int], ev: FsDirEvent) -> [int] {
+  op_tag = match ev.op {
+    #list -> 0,
+    #edit(#create) -> 1,
+    #edit(#createParents) -> 2,
+    #edit(#remove) -> 3,
+    #edit(#removeTree) -> 4,
+    #delete -> 5,
+  };
+  o1 = wire_push_u64_le(wire_push_str(out.push(IO3_K[#tagFsDir]).push(op_tag), ev.path), ev.entries.len);
+  o2 = loop i {
+    initial .acc = o1;
+    while i < ev.entries.len;
+    e = ev.entries[i] else #outOfBounds -> DirEntry(name: "", kind: #file);
+    ktag = match e.kind { #file -> 0, #dir -> 1, #link -> 2, #other -> 3 };
+    acc' = wire_push_str(acc, e.name).push(ktag);
+  }.acc;
+  match ev.reason {
+    #none -> o2.push(IO3_K[#zero]),
+    reason -> v3_push_io_reason(o2.push(IO3_K[#one]), reason),
+  }
+}
+
+/// Decodes an [FsDirEvent] body (after tag byte 12) from [dec].
+v3_decode_fs_dir(dec: WireDecoder) -> (WireDecoder, FsDirEvent) | PortError {
+  op_pos = dec.pos;
+  match wire_read_u8(dec, "missing fs_dir op tag") {
+    (err is PortError) -> err,
+    (d1, op_tag) -> {
+      op: ReplayFsDirOp | PortError = match op_tag {
+        0 -> #list,
+        1 -> #edit(#create),
+        2 -> #edit(#createParents),
+        3 -> #edit(#remove),
+        4 -> #edit(#removeTree),
+        5 -> #delete,
+        _ -> #corruptReplayLog(op_pos, "unknown fs_dir op tag"),
+      };
+      match op {
+        (e is PortError) -> e,
+        valid_op -> match wire_read_string(d1, "truncated fs_dir path") {
+          (e is PortError) -> e,
+          (d2, path) -> match wire_read_checked_count(d2, 9, "fs_dir entry count exceeds remaining input") {
+            (e is PortError) -> e,
+            (d3, count) -> {
+              st = loop i {
+                initial .cur = d3;
+                initial .entries: [DirEntry] = [];
+                initial .err: PortError | #none = #none;
+                while i < count && err == #none;
+                match wire_read_string(cur, "truncated dir entry name") {
+                  (e is PortError) -> {
+                    err' = e;
+                  },
+                  (d4, name) -> {
+                    kpos = d4.pos;
+                    match wire_read_u8(d4, "missing dir entry kind") {
+                      (e is PortError) -> {
+                        err' = e;
+                      },
+                      (d5, ktag) -> match ktag {
+                        0 -> {
+                          cur' = d5;
+                          entries' = entries.push(DirEntry(name:, kind: #file));
+                        },
+                        1 -> {
+                          cur' = d5;
+                          entries' = entries.push(DirEntry(name:, kind: #dir));
+                        },
+                        2 -> {
+                          cur' = d5;
+                          entries' = entries.push(DirEntry(name:, kind: #link));
+                        },
+                        3 -> {
+                          cur' = d5;
+                          entries' = entries.push(DirEntry(name:, kind: #other));
+                        },
+                        _ -> {
+                          err' = #corruptReplayLog(kpos, "unknown dir entry kind");
+                        },
+                      },
+                    };
+                  },
+                };
+              };
+              match st.err {
+                (e is PortError) -> e,
+                #none -> match wire_read_flag(st.cur, "missing fs_dir reason flag") {
+                  (e is PortError) -> e,
+                  (d6, has_r) -> if !has_r {
+                    (d6, FsDirEvent(op: valid_op, path:, entries: st.entries, reason: #none))
+                  } else {
+                    match v3_read_io_reason(d6) {
+                      (e is PortError) -> e,
+                      (d7, r) -> (d7, FsDirEvent(op: valid_op, path:, entries: st.entries, reason: r)),
+                    }
+                  },
+                },
+              }
+            },
+          },
+        },
+      }
+    },
+  }
+}
+
+/// Encodes a [NetEvent] (tag 13) onto [out].
+v3_encode_net(out: [int], ev: NetEvent) -> [int] {
+  op_tag = match ev.op {
+    #tcpConnect -> 0,
+    #tcpListen -> 1,
+    #tcpSend -> 2,
+    #tcpRecv -> 3,
+    #udpSend -> 4,
+    #udpRecv -> 5,
+  };
+  o1 = wire_push_bytes(wire_push_str(out.push(IO3_K[#tagNet]).push(op_tag), ev.addr), ev.payload);
+  match ev.ack {
+    #ok -> o1.push(0),
+    #ioError(r) -> v3_push_io_reason(o1.push(1), r),
+    #timeout -> o1.push(2),
+    #full -> o1.push(3),
+  }
+}
+
+/// Decodes a [NetEvent] body (after tag byte 13) from [dec].
+v3_decode_net(dec: WireDecoder) -> (WireDecoder, NetEvent) | PortError {
+  op_pos = dec.pos;
+  match wire_read_u8(dec, "missing net op tag") {
+    (err is PortError) -> err,
+    (d1, op_tag) -> {
+      op: ReplayNetOp | PortError = match op_tag {
+        0 -> #tcpConnect,
+        1 -> #tcpListen,
+        2 -> #tcpSend,
+        3 -> #tcpRecv,
+        4 -> #udpSend,
+        5 -> #udpRecv,
+        _ -> #corruptReplayLog(op_pos, "unknown net op tag"),
+      };
+      match op {
+        (e is PortError) -> e,
+        valid_op -> match wire_read_string(d1, "truncated net addr") {
+          (e is PortError) -> e,
+          (d2, addr) -> match wire_read_vec(d2, "truncated net payload") {
+            (e is PortError) -> e,
+            (d3, payload) -> {
+              apos = d3.pos;
+              match wire_read_u8(d3, "missing net ack tag") {
+                (e is PortError) -> e,
+                (d4, atag) -> match atag {
+                  0 -> (d4, NetEvent(op: valid_op, addr:, payload:, ack: #ok)),
+                  1 -> match v3_read_io_reason(d4) {
+                    (e is PortError) -> e,
+                    (d5, r) -> (d5, NetEvent(op: valid_op, addr:, payload:, ack: #ioError(r))),
+                  },
+                  2 -> (d4, NetEvent(op: valid_op, addr:, payload:, ack: #timeout)),
+                  3 -> (d4, NetEvent(op: valid_op, addr:, payload:, ack: #full)),
+                  _ -> #corruptReplayLog(apos, "unknown net ack tag"),
+                },
+              }
+            },
+          },
+        },
+      }
+    },
+  }
+}

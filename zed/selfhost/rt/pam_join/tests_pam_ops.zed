@@ -1,0 +1,437 @@
+import rt.pam.{PamTree, pam_tree_is_empty, pam_tree_len, pam_tree_share, pam_tree_to_entries};
+import rt.pam.{pam_tree_singleton_budgeted};
+import rt.pam_join.pam_iter.{
+  is_wb_balanced,
+  max_key_ref,
+  min_key_ref,
+  pam_iter_collect,
+  pam_iter_new,
+  pam_iter_next,
+  verify_tree_invariants,
+};
+import rt.pam_join.pam_join.{
+  check_join_order,
+  join2_owned,
+  join_owned,
+  pam_tree_join2_by_budgeted,
+  pam_tree_join_by_budgeted,
+  pop_min_owned,
+};
+import rt.pam_join.pam_join3.{Join3Policy};
+import rt.pam_join.pam_ops.{
+  pam_from_sorted_checked_by_budgeted,
+  pam_canonical_f64_prefix_scan_exclusive,
+  pam_canonical_f64_prefix_scan_inclusive,
+  pam_canonical_f64_sum,
+  pam_difference_by_budgeted,
+  pam_intersect_with_by_budgeted,
+  pam_join3_by_budgeted,
+  pam_map_reduce,
+  pam_map_values_budgeted,
+  pam_prefix_scan_budgeted,
+  pam_range_canonical_f64_sum,
+  pam_sym_diff_by_budgeted,
+  pam_union_with_by_budgeted,
+  pam_where_budgeted,
+};
+import rt.pam_join.pam_split.{split_borrowed, split_kv_borrowed, split_kv_owned, split_owned};
+import rt.pam_join.pam_split_summary.{pam_tree_prefix_summary_by, pam_tree_range_summary_by};
+import rt.pam_monoid.{PamSummary, monoid_size_only, monoid_sum_i64};
+import rt.pam_node.{release_opt};
+import rt.pam_node_budget.{OptBudget, PamArena, pam_arena_with_node_bytes, pam_node_layout_bytes};
+import rt.pam_types.{PamVal, pam_budget_with_limit, pam_std_ord};
+
+live_nodes(a: PamArena) -> int = a.nodes.len - a.free_list.len;
+
+mk_arena() -> PamArena = pam_arena_with_node_bytes(pam_node_layout_bytes());
+
+mk_pairs(start: int, count: int, step: int, val_mul: int) -> [(PamVal, PamVal)] = loop i {
+  initial .out: [(PamVal, PamVal)] = [];
+  while i < count;
+  k = start + i * step;
+  out' = out.push((#int(k), #int(k * val_mul)));
+}.out;
+
+sum_i64_eq(a: PamSummary, b: PamSummary) -> bool = match a {
+  #sumI64(x) -> match b { #sumI64(y) -> x == y, _ -> false },
+  #unit -> match b { #unit -> true, _ -> false },
+  _ -> false,
+};
+
+sum_vals(_k: PamVal, v1: PamVal, v2: PamVal) -> PamVal = match v1 {
+  #int(x) -> match v2 { #int(y) -> #int(x + y), _ -> v1 },
+  _ -> v1,
+};
+
+extract_f64(_k: PamVal, v: PamVal) -> f64 = match v { #f64(x) -> x, _ -> 0.0 };
+
+@test
+test_pam_iter_join_and_balance() -> bool {
+  a0 = mk_arena();
+  m = monoid_sum_i64();
+  (a1, _b0, t_res) = pam_from_sorted_checked_by_budgeted(a0, m, pam_std_ord(), mk_pairs(1, 12, 1, 10), #none);
+  match t_res {
+    #pamErr(_) -> false,
+    t -> {
+      ok_inv = match verify_tree_invariants(a1, t, pam_std_ord(), sum_i64_eq) { #ok -> true, _ -> false };
+      ok_bal = is_wb_balanced(4, 4) && !is_wb_balanced(0, 10);
+      ok_min = match min_key_ref(a1, t.root) { #int(1) -> true, _ -> false };
+      ok_max = match max_key_ref(a1, t.root) { #int(12) -> true, _ -> false };
+      collected = pam_iter_collect(a1, t.root);
+      it0 = pam_iter_new(a1, t.root);
+      (_it1, first_e) = pam_iter_next(a1, it0);
+      ok_first = match first_e { (#int(1), #int(10)) -> true, _ -> false };
+      (a2, _b1, pop_res) = pop_min_owned(a1, m, t.root, #none);
+      match pop_res {
+        #pamErr(_) -> false,
+        (pk, pv, prest) -> {
+          (a3, _b2, j_res) = join_owned(a2, m, -1, pk, pv, prest, #none);
+          match j_res {
+            #pamErr(_) -> false,
+            r_joined -> {
+              (a4, _b3, j2_res) = join2_owned(a3, m, r_joined, -1, #none);
+              match j2_res {
+                #pamErr(_) -> false,
+                r_final -> {
+                  a5 = release_opt(a4, r_final);
+                  ok_inv
+                    && ok_bal
+                    && ok_min
+                    && ok_max
+                    && collected.len == 12
+                    && ok_first
+                    && live_nodes(a5) == 0
+                },
+              }
+            },
+          }
+        },
+      }
+    },
+  }
+}
+
+@test
+test_pam_join_order_and_tree_joins() -> bool {
+  a0 = mk_arena();
+  m = monoid_size_only();
+  (a1, _b0, l_res) = pam_from_sorted_checked_by_budgeted(a0, m, pam_std_ord(), mk_pairs(1, 4, 1, 1), #none);
+  match l_res {
+    #pamErr(_) -> false,
+    tl -> {
+      (a2, _b1, r_res) = pam_from_sorted_checked_by_budgeted(
+        a1,
+        m,
+        pam_std_ord(),
+        mk_pairs(10, 4, 1, 1),
+        #none,
+      );
+      match r_res {
+        #pamErr(_) -> false,
+        tr -> {
+          ok_ord = match check_join_order(a2, tl.root, #int(5), tr.root, pam_std_ord()) {
+            #ok -> true,
+            _ -> false,
+          };
+          bad_ord = match check_join_order(a2, tr.root, #int(5), tl.root, pam_std_ord()) {
+            #pamErr(#unsortedInput) -> true,
+            _ -> false,
+          };
+          (a3, _b2, j1_res) = pam_tree_join_by_budgeted(a2, tl, #int(5), #int(5), tr, pam_std_ord(), #none);
+          match j1_res {
+            #pamErr(_) -> false,
+            tj1 -> {
+              (a4, _b3, empty_res) = pam_from_sorted_checked_by_budgeted(a3, m, pam_std_ord(), [], #none);
+              match empty_res {
+                #pamErr(_) -> false,
+                te -> {
+                  (a5, _b4, j2_res) = pam_tree_join2_by_budgeted(a4, tj1, te, pam_std_ord(), #none);
+                  match j2_res {
+                    #pamErr(_) -> false,
+                    tj2 -> {
+                      ok_len = pam_tree_len(a5, tj2) == 9 && !pam_tree_is_empty(a5, tj2);
+                      a6 = release_opt(a5, tj2.root);
+                      ok_ord && bad_ord && ok_len && live_nodes(a6) == 0
+                    },
+                  }
+                },
+              }
+            },
+          }
+        },
+      }
+    },
+  }
+}
+
+@test
+test_pam_split_and_summaries() -> bool {
+  a0 = mk_arena();
+  m = monoid_sum_i64();
+  (a1, _b0, t_res) = pam_from_sorted_checked_by_budgeted(a0, m, pam_std_ord(), mk_pairs(2, 10, 2, 1), #none);
+  match t_res {
+    #pamErr(_) -> false,
+    t -> {
+      rs = pam_tree_range_summary_by(a1, t, pam_std_ord(), #int(4), #int(10));
+      ps = pam_tree_prefix_summary_by(a1, t, pam_std_ord(), #int(6));
+      ok_rs = match rs { #sumI64(28) -> true, _ -> false };
+      ok_ps = match ps { #sumI64(12) -> true, _ -> false };
+      (a2, _b1, sp_b) = split_kv_borrowed(a1, m, t.root, pam_std_ord(), #int(10), #none);
+      match sp_b {
+        #pamErr(_) -> false,
+        sb -> {
+          ok_b = match sb.found { (_k, #int(10)) -> true, _ -> false };
+          a3 = release_opt(release_opt(a2, sb.left), sb.right);
+          (a4, _b2, sp_s) = split_borrowed(a3, m, t.root, pam_std_ord(), #int(11), #none);
+          match sp_s {
+            #pamErr(_) -> false,
+            ss -> {
+              ok_s = match ss.found { #none -> true, _ -> false };
+              a5 = release_opt(release_opt(a4, ss.left), ss.right);
+              (a6, _b3, sp_o) = split_kv_owned(a5, m, t.root, pam_std_ord(), #int(10), #none);
+              match sp_o {
+                #pamErr(_) -> false,
+                so -> {
+                  ok_o = match so.found { (_k, #int(10)) -> true, _ -> false };
+                  (a7, _b4, so2_res) = split_owned(a6, m, so.left, pam_std_ord(), #int(6), #none);
+                  match so2_res {
+                    #pamErr(_) -> false,
+                    so2 -> {
+                      a8 = release_opt(release_opt(release_opt(a7, so2.left), so2.right), so.right);
+                      ok_rs && ok_ps && ok_b && ok_s && ok_o && live_nodes(a8) == 0
+                    },
+                  }
+                },
+              }
+            },
+          }
+        },
+      }
+    },
+  }
+}
+
+@test
+test_pam_from_sorted_errors_and_singleton() -> bool {
+  a0 = mk_arena();
+  m = monoid_size_only();
+  (a1, _b0, bad) = pam_from_sorted_checked_by_budgeted(
+    a0,
+    m,
+    pam_std_ord(),
+    [(#int(5), #int(1)), (#int(2), #int(2))],
+    #none,
+  );
+  ok_unsorted = match bad { #pamErr(#unsortedInput) -> true, _ -> false };
+  (a2, _b1, dup) = pam_from_sorted_checked_by_budgeted(
+    a1,
+    m,
+    pam_std_ord(),
+    [(#int(5), #int(1)), (#int(5), #int(2))],
+    #none,
+  );
+  ok_dup = match dup { #pamErr(#unsortedInput) -> true, _ -> false };
+  (a3, _b2, s1_res) = pam_tree_singleton_budgeted(a2, m, #int(10), #int(100), #none);
+  match s1_res {
+    #pamErr(_) -> false,
+    s1 -> {
+      ok_len = pam_tree_len(a3, s1) == 1;
+      a4 = release_opt(a3, s1.root);
+      ok_unsorted && ok_dup && ok_len && live_nodes(a4) == 0
+    },
+  }
+}
+
+@test
+test_pam_set_algebra_and_join3_errors() -> bool {
+  a0 = mk_arena();
+  m = monoid_sum_i64();
+  (a1, _b0, ta_res) = pam_from_sorted_checked_by_budgeted(a0, m, pam_std_ord(), mk_pairs(1, 10, 1, 1), #none);
+  match ta_res {
+    #pamErr(_) -> false,
+    ta -> {
+      (a2, _b1, tb_res) = pam_from_sorted_checked_by_budgeted(
+        a1,
+        m,
+        pam_std_ord(),
+        mk_pairs(6, 10, 1, 1),
+        #none,
+      );
+      match tb_res {
+        #pamErr(_) -> false,
+        tb -> {
+          (a3, _b2, u_res) = pam_union_with_by_budgeted(a2, ta, tb, pam_std_ord(), sum_vals, #none);
+          match u_res {
+            #pamErr(_) -> false,
+            tu -> {
+              (a4, _b3, i_res) = pam_intersect_with_by_budgeted(
+                a3,
+                ta,
+                tb,
+                m,
+                pam_std_ord(),
+                sum_vals,
+                #none,
+              );
+              match i_res {
+                #pamErr(_) -> false,
+                ti -> {
+                  (a5, _b4, d_res) = pam_difference_by_budgeted(a4, ta, tb, pam_std_ord(), #none);
+                  match d_res {
+                    #pamErr(_) -> false,
+                    td -> {
+                      (a6, _b5, s_res) = pam_sym_diff_by_budgeted(a5, ta, tb, pam_std_ord(), #none);
+                      match s_res {
+                        #pamErr(_) -> false,
+                        ts -> {
+                          strict = Join3Policy(left_only: #assertEmpty, both: #keep, right_only: #drop);
+                          (a7, _b6, j_err) = pam_join3_by_budgeted(
+                            a6,
+                            ta,
+                            tb,
+                            m,
+                            pam_std_ord(),
+                            strict,
+                            (_k: PamVal, v: PamVal) -> v,
+                            sum_vals,
+                            (_k: PamVal, v: PamVal) -> v,
+                            #none,
+                          );
+                          ok_err = match j_err { #pamErr(#regionNotEmpty(#leftOnly)) -> true, _ -> false };
+                          ok_sz = pam_tree_len(a7, tu) == 15
+                            && pam_tree_len(a7, ti) == 5
+                            && pam_tree_len(a7, td) == 5
+                            && pam_tree_len(a7, ts) == 10;
+                          a8 = release_opt(
+                            release_opt(
+                              release_opt(
+                                release_opt(release_opt(release_opt(a7, tu.root), ti.root), td.root),
+                                ts.root,
+                              ),
+                              ta.root,
+                            ),
+                            tb.root,
+                          );
+                          ok_err && ok_sz && live_nodes(a8) == 0
+                        },
+                      }
+                    },
+                  }
+                },
+              }
+            },
+          }
+        },
+      }
+    },
+  }
+}
+
+@test
+test_pam_scan_map_where_and_budget() -> bool {
+  a0 = mk_arena();
+  m = monoid_sum_i64();
+  f_entries: [(PamVal, PamVal)] = [
+    (#int(1), #f64(1.0)),
+    (#int(2), #f64(2.0)),
+    (#int(3), #f64(3.0)),
+    (#int(4), #f64(4.0)),
+    (#int(5), #f64(5.0)),
+    (#int(6), #f64(6.0)),
+  ];
+  (a1, _b0, tf_res) = pam_from_sorted_checked_by_budgeted(
+    a0,
+    monoid_size_only(),
+    pam_std_ord(),
+    f_entries,
+    #none,
+  );
+  match tf_res {
+    #pamErr(_) -> false,
+    tf -> {
+      total_f = pam_canonical_f64_sum(a1, tf, extract_f64);
+      rng_f = pam_range_canonical_f64_sum(a1, tf, #int(2), #int(5), extract_f64);
+      ok_f = total_f == 21.0 && rng_f == 14.0;
+      (a2, ti_res) = pam_canonical_f64_prefix_scan_inclusive(a1, tf, extract_f64);
+      match ti_res {
+        #pamErr(_) -> false,
+        ti -> {
+          (a3, te_res) = pam_canonical_f64_prefix_scan_exclusive(a2, tf, extract_f64);
+          match te_res {
+            #pamErr(_) -> false,
+            te -> {
+              (a4, _b1, tm_res) = pam_map_values_budgeted(
+                a3,
+                tf,
+                m,
+                (k: PamVal, _v: PamVal) -> match k { #int(x) -> #int(x * 10), _ -> #int(0) },
+                #none,
+              );
+              match tm_res {
+                #pamErr(_) -> false,
+                tm -> {
+                  (a5, _b2, tw_res) = pam_where_budgeted(
+                    a4,
+                    tm,
+                    (k: PamVal, _v: PamVal) -> match k { #int(x) -> x - x / 2 * 2 == 0, _ -> false },
+                    #none,
+                  );
+                  match tw_res {
+                    #pamErr(_) -> false,
+                    tw -> {
+                      (a6, _b3, tp_res) = pam_prefix_scan_budgeted(
+                        a5,
+                        tw,
+                        monoid_size_only(),
+                        true,
+                        (s: PamSummary) -> match s { #sumI64(x) -> #int(x), _ -> #int(0) },
+                        #none,
+                      );
+                      match tp_res {
+                        #pamErr(_) -> false,
+                        tp -> {
+                          mr = pam_map_reduce(
+                            a6,
+                            tw,
+                            (_k: PamVal, v: PamVal) -> v,
+                            #int(0),
+                            (x: PamVal, y: PamVal) -> sum_vals(#unit, x, y),
+                          );
+                          ok_mr = match mr { #int(120) -> true, _ -> false };
+                          ok_sz = pam_tree_len(a6, ti) == 6
+                            && pam_tree_len(a6, te) == 6
+                            && pam_tree_len(a6, tw) == 3
+                            && pam_tree_len(a6, tp) == 3;
+                          tiny_opt: OptBudget = pam_budget_with_limit(1);
+                          (a8, _b4, oom) = pam_from_sorted_checked_by_budgeted(
+                            a6,
+                            m,
+                            pam_std_ord(),
+                            mk_pairs(1, 5, 1, 1),
+                            tiny_opt,
+                          );
+                          ok_oom = match oom { #pamErr(#outOfMemory(_)) -> true, _ -> false };
+                          a9 = release_opt(
+                            release_opt(
+                              release_opt(
+                                release_opt(release_opt(release_opt(a8, tp.root), tw.root), tm.root),
+                                te.root,
+                              ),
+                              ti.root,
+                            ),
+                            tf.root,
+                          );
+                          ok_f && ok_mr && ok_sz && ok_oom && live_nodes(a9) == 0
+                        },
+                      }
+                    },
+                  }
+                },
+              }
+            },
+          }
+        },
+      }
+    },
+  }
+}

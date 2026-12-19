@@ -1,0 +1,168 @@
+//! AST-level `BiMap` static literal extraction, exact-singleton totality, duplicate checking,
+//! and `.inv` chain lowering planning (`zed/selfhost/check/bimap_inv.zed`).
+//!
+//! Mirrors: crates/zed-check/src/bimap.rs (`static_bimap_lit`, `is_exact_singleton_type`,
+//! `static_bimap_pairs`, `plan_bimap_inv`, `check_dup_bimap_entries`).
+
+import check.bimap.{BiMapDupResult, BiMapLitEntry, BiMapLitVal, check_dup_bimap_entries};
+import check.contracts.require.{eval_const_int};
+import domains.interval.{iv_as_singleton};
+import intern.interner.{StringInterner, SymId, interner_resolve};
+import syntax.ast.{AstArena, arena_expr};
+import syntax.ast.ids.{ExprId};
+import syntax.ast.side_bimap.{arena_is_bimap_expr};
+import types.arena_node.{TypeArena, TypeId, arena_get};
+
+/// Peels nested `#annotated` wrappers from [expr].
+local peel_annotated(ast: AstArena, expr: ExprId) -> ExprId = loop {
+  initial .cur = expr;
+  initial done = false;
+  while !done;
+  match arena_expr(ast, cur) {
+    #annotated(ae) -> {
+      cur' = ae.expr;
+    },
+    _ -> {
+      done' = true;
+    },
+  };
+}.cur;
+
+/// Extracts a canonical [BiMapLitVal] from [expr] (peeling type annotations).
+///
+/// Mirrors `static_bimap_lit` in `crates/zed-check/src/bimap.rs`.
+static_bimap_lit(ast: AstArena, it: StringInterner, expr: ExprId) -> BiMapLitVal | #none {
+  e = peel_annotated(ast, expr);
+  match eval_const_int(ast, it, e) {
+    #none -> match arena_expr(ast, e) {
+      #string(sym) -> match interner_resolve(it, sym) { #none -> #none, s -> #strVal(s) },
+      #bool(b) -> #boolVal(b),
+      #atom(sym) -> #atom(sym.raw),
+      _ -> #none,
+    },
+    n -> #intVal(n),
+  }
+}
+
+/// Returns `true` iff [ty] denotes a single exact runtime value (unit, singleton bool, bare atom,
+/// singleton integer, or tuple of exact singletons).
+///
+/// Mirrors `is_exact_singleton_type` in `crates/zed-check/src/bimap.rs`.
+is_exact_singleton_type(arena: TypeArena, ty: TypeId) -> bool = match arena_get(arena, ty) {
+  #unit -> true,
+  #boolLit(_) -> true,
+  #atom(_) -> true,
+  #int(dom) -> !(iv_as_singleton(dom.interval) is #none),
+  #tuple(items) -> loop i {
+    initial .ok = true;
+    while i < items.len && ok;
+    it_ty = items[i] else #outOfBounds -> TypeId(raw: 0);
+    ok' = is_exact_singleton_type(arena, it_ty);
+  }.ok,
+  _ -> false,
+};
+
+/// Checks `[(ExprId, ExprId)]` AST bijective map display entries in `O(n)` for duplicate static keys
+/// or duplicate static values.
+check_dup_bimap_ast(ast: AstArena, it: StringInterner, entries: [(ExprId, ExprId)]) -> BiMapDupResult {
+  lits = loop i {
+    initial .out: [BiMapLitEntry] = [];
+    while i < entries.len;
+    pair = entries[i] else #outOfBounds -> (-1, -1);
+    k = match static_bimap_lit(ast, it, pair[0]) { #none -> #dynamic, v -> v };
+    v = match static_bimap_lit(ast, it, pair[1]) { #none -> #dynamic, val -> val };
+    out' = out.push(BiMapLitEntry(key: k, val: v));
+  }.out;
+  check_dup_bimap_entries(lits)
+}
+
+/// Extracts `(k, v)` pairs iff [expr] is a static literal `{ k <-> v, ... }` display where every
+/// key and every value is a compile-time literal.
+///
+/// Mirrors `static_bimap_pairs` in `crates/zed-check/src/bimap.rs`.
+static_bimap_pairs(ast: AstArena, it: StringInterner, expr: ExprId) -> [(ExprId, ExprId)] | #none {
+  e = peel_annotated(ast, expr);
+  if !arena_is_bimap_expr(ast, e) { #none } else {
+    match arena_expr(ast, e) {
+      #display(d) -> match d {
+        #map(pairs) -> {
+          all_static = loop i {
+            initial .ok = true;
+            while i < pairs.len && ok;
+            p = pairs[i] else #outOfBounds -> (-1, -1);
+            k_ok = !(static_bimap_lit(ast, it, p[0]) is #none);
+            v_ok = !(static_bimap_lit(ast, it, p[1]) is #none);
+            ok' = k_ok && v_ok;
+          }.ok;
+          if all_static then pairs else #none
+        },
+        _ -> #none,
+      },
+      _ -> #none,
+    }
+  }
+}
+
+/// Lowering strategy for a `BiMap` `.inv` chain rooted at an AST expression.
+///
+/// Mirrors `BiMapInvPlan` in `crates/zed-check/src/bimap.rs`.
+type BiMapInvPlan = #identity(ExprId) | #swappedLit([(ExprId, ExprId)]) | #dynamic(ExprId);
+
+/// Plans lowering for a `BiMap` `.inv` chain rooted at [eid], returning `#none` if [eid] is not a
+/// `BiMap` `.inv` projection.
+///
+/// Mirrors `plan_bimap_inv` in `crates/zed-check/src/bimap.rs`.
+plan_bimap_inv(
+  ast: AstArena,
+  it: StringInterner,
+  bimap_exprs: Map(ExprId, bool),
+  top_binds: Map(ExprId, ExprId),
+  eid: ExprId,
+) -> BiMapInvPlan | #none {
+  st = loop {
+    initial .cur = eid;
+    initial .inv_count = 0;
+    initial done = false;
+    while !done;
+    match arena_expr(ast, cur) {
+      #annotated(ae) -> {
+        cur' = ae.expr;
+      },
+      #field(ef) -> {
+        is_inv = match interner_resolve(it, ef.field) { "inv" -> true, _ -> false };
+        is_bm = bimap_exprs.get(ef.receiver) else #notFound -> false;
+        if is_inv && is_bm {
+          inv_count' = inv_count + 1;
+          cur' = ef.receiver;
+        } else {
+          done' = true;
+        };
+      },
+      #safeField(sf) -> {
+        is_inv = match interner_resolve(it, sf.field) { "inv" -> true, _ -> false };
+        is_bm = bimap_exprs.get(sf.receiver) else #notFound -> false;
+        if is_inv && is_bm {
+          inv_count' = inv_count + 1;
+          cur' = sf.receiver;
+        } else {
+          done' = true;
+        };
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  };
+  if st.inv_count == 0 { #none } else if st.inv_count mod 2 == 0 { #identity(st.cur) } else {
+    match static_bimap_pairs(ast, it, st.cur) {
+      #none -> match top_binds.get(st.cur) {
+        #notFound -> #dynamic(st.cur),
+        bound_e -> match static_bimap_pairs(ast, it, bound_e) {
+          #none -> #dynamic(st.cur),
+          ps -> #swappedLit(ps),
+        },
+      },
+      ps -> #swappedLit(ps),
+    }
+  }
+}

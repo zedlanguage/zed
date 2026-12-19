@@ -1,0 +1,144 @@
+//! Mirrors: crates/zed-rt/src/port_mock/wire.rs
+
+import rt.port_io_reason.{IoReason, io_reason_display};
+
+/// Directory mutation kind (`port_fs::DirEdit`).
+type DirEdit = #create | #createParents | #remove | #removeTree;
+
+/// Filesystem entry classification (`port_fs::FileKind`).
+type FileKind = #file | #dir | #link | #other;
+
+/// Single directory listing entry (`port_fs::DirEntry`).
+struct DirEntry { name: Utf8String, kind: FileKind }
+
+/// Structured filesystem error (`port_fs::FsError`).
+type FsError = #permissionDenied(Utf8String, Utf8String)
+  | #budgetExceeded(int, int)
+  | #io(Utf8String, Utf8String, IoReason, Utf8String);
+
+/// Constructs a `#badName` [FsError].
+fs_error_bad_name(op: Utf8String, path: Utf8String, text: Utf8String) -> FsError = #io(
+  op,
+  path,
+  #badName,
+  text,
+);
+
+/// Human-readable rendering of an [FsError].
+fs_error_to_string(err: FsError) -> Utf8String = match err {
+  #permissionDenied(cap, target) -> "permission denied (" ++ cap ++ "): " ++ target,
+  #budgetExceeded(_, _) -> "budget exceeded",
+  #io(op, path, reason, text) -> op ++ " `" ++ path ++ "` (" ++ io_reason_display(reason) ++ "): " ++ text,
+};
+
+/// Structured network error (`port_net::NetError`).
+type NetError = #permissionDenied(Utf8String, Utf8String)
+  | #timeout(Utf8String, Utf8String)
+  | #budgetExceeded(int, int)
+  | #io(Utf8String, Utf8String, IoReason, Utf8String);
+
+/// Out-of-memory termination cause (`port_proc::OomCause`).
+type OomCause = #limit | #system;
+
+/// Normative child process termination status (`port_proc::ProcStatus`).
+type ProcStatus = #ok | #exit(int) | #signal(int) | #outOfMemory(OomCause) | #timeout;
+
+/// Maps [ProcStatus] to a numeric exit status code (`port_host_ext::proc_status_code`).
+proc_status_code(st: ProcStatus) -> int = match st {
+  #ok -> 0,
+  #exit(c) -> c,
+  #signal(sig) -> 128 + sig,
+  #outOfMemory(_) -> 137,
+  #timeout -> 124,
+};
+
+/// Captured child process execution output (`port_proc::RunOutput`).
+struct RunOutput { stdout: [int], stderr: [int], status: ProcStatus }
+
+/// Direct child process spawn specification (`port_proc::SpawnSpec`).
+struct SpawnSpec {
+  executable: Utf8String,
+  args: [Utf8String],
+  env: Map(Utf8String, Utf8String),
+  cwd: Utf8String | #none,
+  max_output_bytes: int | #none,
+}
+
+/// Constructs a [SpawnSpec] targeting [executable] with empty args/env.
+spawn_spec_new(executable: Utf8String) -> SpawnSpec = SpawnSpec(
+  executable:,
+  args: [],
+  env: Map(),
+  cwd: #none,
+  max_output_bytes: #none,
+);
+
+/// Structured child process error (`port_proc::ProcError`).
+type ProcError = #permissionDenied(Utf8String, Utf8String)
+  | #budgetExceeded(int, int)
+  | #io(Utf8String, Utf8String, IoReason, Utf8String);
+
+/// Typed column value stored in a transactional [StoreRow].
+type StoreValue = #null
+  | #boolVal(bool)
+  | #intVal(int)
+  | #f64Bits(int)
+  | #utf8Val(Utf8String)
+  | #bytesVal([int])
+  | #timestamp(int);
+
+/// Single named column inside a [StoreRow].
+struct StoreCol { name: Utf8String, value: StoreValue }
+
+/// Ordered column map representing one row in a transactional store.
+struct StoreRow { cols: [StoreCol] }
+
+/// Constructs an empty [StoreRow].
+store_row_new() -> StoreRow = StoreRow(cols: []);
+
+/// Sets or updates column [name] in [row] maintaining sorted column order.
+store_row_set(row: StoreRow, name: Utf8String, value: StoreValue) -> StoreRow {
+  st = loop i {
+    initial .out: [StoreCol] = [];
+    initial .placed = false;
+    while i < row.cols.len;
+    c = row.cols[i] else #outOfBounds -> StoreCol(name: "", value: #null);
+    if !placed && c.name == name {
+      out' = out.push(StoreCol(name:, value:));
+      placed' = true;
+    } else if !placed && name < c.name {
+      out' = out.push(StoreCol(name:, value:)).push(c);
+      placed' = true;
+    } else {
+      out' = out.push(c);
+    };
+  };
+  final_cols = if st.placed then st.out else st.out.push(StoreCol(name:, value:));
+  StoreRow(cols: final_cols)
+}
+
+/// Looks up column [name] in [row], or returns `#none`.
+store_row_get(row: StoreRow, name: Utf8String) -> StoreValue | #none = loop i {
+  initial .ans: StoreValue | #none = #none;
+  while i < row.cols.len && ans == #none;
+  c = row.cols[i] else #outOfBounds -> StoreCol(name: "", value: #null);
+  if c.name == name {
+    ans' = c.value;
+  };
+}.ans;
+
+/// Returns `true` iff two [StoreRow] values are bit-for-bit identical.
+store_row_eq(a: StoreRow, b: StoreRow) -> bool = if a.cols.len != b.cols.len { false } else {
+  loop i {
+    initial .eq = true;
+    while i < a.cols.len && eq;
+    ca = a.cols[i] else #outOfBounds -> StoreCol(name: "", value: #null);
+    cb = b.cols[i] else #outOfBounds -> StoreCol(name: "", value: #null);
+    if ca.name != cb.name || ca.value != cb.value {
+      eq' = false;
+    };
+  }.eq
+};
+
+/// Transactional store error (`store::StoreError`).
+type StoreError = #collision(Utf8String, Utf8String) | #notFound(Utf8String) | #contractMismatch(Utf8String);

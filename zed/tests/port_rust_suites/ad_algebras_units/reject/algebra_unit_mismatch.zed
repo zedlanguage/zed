@@ -1,0 +1,8 @@
+//! expect-reject: E_ALG_UNIT_MISMATCH
+//!
+//! Constructing a Hurwitz `complex(re, im)` with mismatched physical units (`V` vs `A`) is rejected.
+//!
+//! - Ports: crates/zed-driver/tests/facets/algebras_unit_mismatch.zed
+
+/// Attempts to pair voltage (`V`) and current (`A`) into a single `complex` value.
+bad_complex_units(v: f64 with units("V"), i: f64 with units("A")) = complex(v, i);

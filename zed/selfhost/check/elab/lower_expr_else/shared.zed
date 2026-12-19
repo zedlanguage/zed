@@ -1,23 +1,19 @@
-//! Shared `else` atom-tag extraction and payload-binder helpers backing `lower_expr_else`.
+//! Shared `else` atom-tag extraction, payloadless-tag analysis, `return`-presence scanning,
+//! and payload-binder helpers backing `lower_expr_else`.
 //!
 //! Mirrors: crates/zed-check/src/elab/lower_expr_else/shared.rs
 
-import intern.interner.{SymId};
-import syntax.ast.{AstArena, arena_pat, arena_ty};
-import syntax.ast.expr_ops.{ElseArm};
-import syntax.ast.ids.{PatId};
+import check.erased.purity.scan.{push_non_block_children};
 import check.s4_core.zir_step_types.{PendingElseTag};
+import intern.interner.{SymId};
+import syntax.ast.{AstArena, arena_expr, arena_pat, arena_stmt, arena_ty};
+import syntax.ast.expr_ops.{ElseArm};
+import syntax.ast.ids.{ExprId, PatId};
+import types.arena_node.{TypeArena, TypeId, arena_get};
 
 /// Collects all `#atom` tag entries (plus optional single-payload binder pairs) matched by an `else` arm.
 ///
 /// Mirrors `crates/zed-check/src/elab/lower_expr_else/shared.rs::collect_else_arm_tags`.
-///
-/// ## Params
-/// - [ast]: Parsed AST arena.
-/// - [arm]: Surface `ElseArm`.
-///
-/// ## Returns
-/// Ordered `[PendingElseTag]` entries (empty when wildcard `_`).
 collect_else_arm_tags(ast: AstArena, arm: ElseArm) -> [PendingElseTag] = match arm.pat {
   #none -> [],
   root_pat -> {
@@ -65,3 +61,127 @@ else_arm_is_default(ast: AstArena, arm: ElseArm) -> bool = match arm.pat {
     _ -> false,
   },
 };
+
+/// Precomputes the set of atom tag IDs in [root] guaranteed to carry no payload in a single `O(|root|)` pass.
+/// Returns `#none` conservatively when [root] contains `#anyAtom`, `#any`, or `#neg`.
+///
+/// Mirrors `collect_payloadless_tags` in `crates/zed-check/src/elab/lower_expr_else/shared.rs`.
+collect_payloadless_tags(arena: TypeArena, root: TypeId) -> Map(int, bool) | #none {
+  st = loop {
+    initial stk: [TypeId] = [root];
+    initial .bare: Map(int, bool) = Map();
+    initial .with_pay: [int] = [];
+    initial .conservative = false;
+    while stk.len > 0 && !conservative;
+    match stk.pop() {
+      #empty -> {
+        break;
+      },
+      (rest, id) -> match arena_get(arena, id) {
+        #atom(tag) -> {
+          stk' = rest;
+          bare' = bare.set(tag, true);
+        },
+        #atomPayload(tag, _) -> {
+          stk' = rest;
+          with_pay' = with_pay.push(tag);
+        },
+        #anyAtom -> {
+          conservative' = true;
+          stk' = rest;
+        },
+        #any -> {
+          conservative' = true;
+          stk' = rest;
+        },
+        #neg(_) -> {
+          conservative' = true;
+          stk' = rest;
+        },
+        #union(items) -> {
+          stk' = loop i {
+            initial .s = rest;
+            while i < items.len;
+            s' = s.push(items[i] else #outOfBounds -> TypeId(raw: 0));
+          }.s;
+        },
+        #inter(items) -> {
+          stk' = loop i {
+            initial .s = rest;
+            while i < items.len;
+            s' = s.push(items[i] else #outOfBounds -> TypeId(raw: 0));
+          }.s;
+        },
+        #diff(lhs, _) -> {
+          stk' = rest.push(lhs);
+        },
+        _ -> {
+          stk' = rest;
+        },
+      },
+    };
+  };
+  if st.conservative { #none } else {
+    loop i {
+      initial .b = st.bare;
+      while i < st.with_pay.len;
+      tag = st.with_pay[i] else #outOfBounds -> -1;
+      b' = b.remove(tag);
+    }.b
+  }
+}
+
+/// Returns `true` iff [target] is statically guaranteed payloadless in [root].
+///
+/// Mirrors `tag_is_statically_payloadless` in `crates/zed-check/src/elab/lower_expr_else/shared.rs`.
+tag_is_statically_payloadless(arena: TypeArena, root: TypeId, target: int) -> bool =
+  match collect_payloadless_tags(arena, root) {
+  #none -> false,
+  bare -> bare.contains(target),
+};
+
+/// Returns `true` when [root] contains a `#return` statement targeting the enclosing function
+/// (skipping nested `#lambda` and local `#decl` scopes).
+///
+/// Mirrors `expr_contains_return` in `crates/zed-check/src/elab/lower_expr_else/shared.rs`.
+expr_contains_return(ast: AstArena, root: ExprId) -> bool = loop {
+  initial stk: [ExprId] = [root];
+  initial .found = false;
+  while stk.len > 0 && !found;
+  match stk.pop() {
+    #empty -> {
+      break;
+    },
+    (rest, eid) -> match arena_expr(ast, eid) {
+      #lambda(_) -> {
+        stk' = rest;
+      },
+      #block(bl) -> {
+        s0 = match bl.tail { #none -> rest, t -> rest.push(t) };
+        scan = loop i {
+          initial .s = s0;
+          initial .hit = false;
+          while i < bl.stmts.len && !hit;
+          sid = bl.stmts[i] else #outOfBounds -> -1;
+          next = match arena_stmt(ast, sid) {
+            #return(_) -> (true, s),
+            #bind(sb) -> (false, s.push(sb.value)),
+            #expr(ve) -> (false, s.push(ve)),
+            #while(ve) -> (false, s.push(ve)),
+            #until(ve) -> (false, s.push(ve)),
+            #push(sp) -> (false, s.push(sp.value)),
+            #emit(se) -> (false, s.push(se.value)),
+            _ -> (false, s),
+          };
+          hit' = next[0];
+          s' = next[1];
+        };
+        found' = scan.hit;
+        stk' = scan.s;
+      },
+      _ -> {
+        stk' = push_non_block_children(ast, eid, rest);
+      },
+    },
+  };
+}.found;

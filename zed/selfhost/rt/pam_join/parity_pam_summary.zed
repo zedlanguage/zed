@@ -1,0 +1,33 @@
+import rt.pam.{PamTree};
+import rt.pam_join.pam_scan.{from_sorted_checked_raw};
+import rt.pam_join.pam_split_summary.{pam_tree_prefix_summary_by, pam_tree_range_summary_by};
+import rt.pam_monoid.{monoid_sum_i64};
+import rt.pam_node.{release_opt};
+import rt.pam_node_budget.{pam_arena_with_node_bytes, pam_node_layout_bytes};
+import rt.pam_types.{PamVal, pam_std_ord};
+
+local mk_pairs(start: int, count: int, step: int) -> [(PamVal, PamVal)] = loop i {
+  initial .out: [(PamVal, PamVal)] = [];
+  while i < count;
+  k = start + i * step;
+  out' = out.push((#int(k), #int(k)));
+}.out;
+
+main() -> int {
+  a0 = pam_arena_with_node_bytes(pam_node_layout_bytes());
+  m = monoid_sum_i64();
+  (a1, _b0, ra_res) = from_sorted_checked_raw(a0, m, pam_std_ord(), mk_pairs(2, 10, 2), #none);
+  match ra_res {
+    #pamErr(_) -> -1,
+    ra -> {
+      ta = PamTree(root: ra, monoid: m);
+      rs = match pam_tree_range_summary_by(a1, ta, pam_std_ord(), #int(4), #int(10)) {
+        #sumI64(x) -> x,
+        _ -> -100,
+      };
+      ps = match pam_tree_prefix_summary_by(a1, ta, pam_std_ord(), #int(6)) { #sumI64(x) -> x, _ -> -200 };
+      a2 = release_opt(a1, ra);
+      if a2.nodes.len - a2.free_list.len == 0 then rs * 100 + ps else -9
+    },
+  }
+}

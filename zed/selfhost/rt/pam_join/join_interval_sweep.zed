@@ -1,0 +1,406 @@
+//! Mirrors: crates/zed-rt/src/join/interval/sweep.rs
+
+import rt.pam.{PamTree, pam_tree_is_empty};
+import rt.pam_join.pam_iter.{pam_iter_collect};
+import rt.pam_monoid.{PamMonoid, PamSummary};
+import rt.pam_node.{node_ref, node_summary_ref};
+import rt.pam_node_budget.{PamArena, opt_node_is_none};
+import rt.pam_types.{PamVal, pam_val_cmp};
+import rt.word_atoms.{Ord, cmp_int};
+
+/// Sentinel index for empty intrusive doubly-linked list links.
+local LIST_NONE = -1;
+
+/// Closed or half-open interval boundary convention for overlap tests.
+type OverlapKind = #closed | #halfOpen;
+
+/// Ordered key for an interval `[lo, hi]` with deterministic tie-breaker [id].
+struct IntervalKey { lo: PamVal, hi: PamVal, id: int }
+
+/// One matched pair emitted by an interval overlap join.
+struct OverlapMatch {
+  left_key: IntervalKey,
+  left_val: PamVal,
+  right_key: IntervalKey,
+  right_val: PamVal,
+  overlap_lo: PamVal,
+  overlap_hi: PamVal,
+}
+
+/// Min-heap entry for active right-side interval expiry ordered by `(hi, idx)`.
+struct ExpiryEntry { hi: PamVal, idx: int }
+
+/// One decoded interval entry `(key, val)` collected from an interval tree.
+struct SweepItem { key: IntervalKey, val: PamVal }
+
+/// Active right-side sweep state using an intrusive doubly-linked list for exact ascending `right_key`
+/// iteration plus a binary min-heap for `O(log m)` expiry.
+struct ActiveRightSweep {
+  items: [SweepItem],
+  prefix_max_hi: [PamVal],
+  prev: [int],
+  next: [int],
+  head: int,
+  tail: int,
+  cursor: int,
+  expiry: [ExpiryEntry],
+  kind: OverlapKind,
+}
+
+/// Stack frame for pruned in-order traversal of the left interval tree.
+struct PruneFrame { ptr: int, lo_bound: PamVal | #none, emit_self: bool }
+
+/// Creates an [IntervalKey].
+interval_key_new(lo: PamVal, hi: PamVal, id: int) -> IntervalKey = IntervalKey(lo:, hi:, id:);
+
+/// Encodes an [IntervalKey] as a [PamVal] preserving lexicographic `(lo, hi, id)` order.
+interval_key_encode(k: IntervalKey) -> PamVal = #pair(k.lo, #pair(k.hi, #int(k.id)));
+
+/// Decodes a [PamVal] produced by [interval_key_encode] back into an [IntervalKey].
+interval_key_decode(v: PamVal) -> IntervalKey = match v {
+  #pair(lo, #pair(hi, #int(id))) -> IntervalKey(lo:, hi:, id:),
+  other -> IntervalKey(lo: other, hi: other, id: 0),
+};
+
+/// Lexicographic comparison for two [IntervalKey] values.
+interval_key_cmp(a: IntervalKey, b: IntervalKey) -> Ord = match pam_val_cmp(a.lo, b.lo) {
+  #eq -> match pam_val_cmp(a.hi, b.hi) { #eq -> cmp_int(a.id, b.id), ord -> ord },
+  ord -> ord,
+};
+
+/// Returns `true` iff `lo` and `hi` satisfy the endpoint overlap inequality under [kind].
+endpoint_overlaps(lo: PamVal, hi: PamVal, kind: OverlapKind) -> bool = match kind {
+  #closed -> pam_val_cmp(lo, hi) != #gt,
+  #halfOpen -> pam_val_cmp(lo, hi) == #lt,
+};
+
+/// Returns `true` iff `[lo, hi]` is non-empty under [kind].
+is_nonempty_interval(lo: PamVal, hi: PamVal, kind: OverlapKind) -> bool = endpoint_overlaps(lo, hi, kind);
+
+/// Returns `true` iff `[lo1, hi1]` and `[lo2, hi2]` overlap under [kind].
+intervals_overlap(
+  lo1: PamVal,
+  hi1: PamVal,
+  lo2: PamVal,
+  hi2: PamVal,
+  kind: OverlapKind,
+) -> bool = is_nonempty_interval(lo1, hi1, kind)
+  && is_nonempty_interval(lo2, hi2, kind)
+  && endpoint_overlaps(lo1, hi2, kind)
+  && endpoint_overlaps(lo2, hi1, kind);
+
+/// Associative `MaxEnd` monoid tracking the maximum upper endpoint `hi` across every subtree.
+monoid_max_end() -> PamMonoid = PamMonoid(
+  identity: () -> #minMaxEmpty,
+  from_entry: (k: PamVal, _v: PamVal) -> {
+    ik = interval_key_decode(k);
+    #minMax(lo: ik.hi, hi: ik.hi)
+  },
+  combine: (a: PamSummary, b: PamSummary) -> match a {
+    #minMaxEmpty -> b,
+    #minMax(lo: _, hi: ah) -> match b {
+      #minMaxEmpty -> a,
+      #minMax(lo: _, hi: bh) -> {
+        mx = if pam_val_cmp(ah, bh) != #lt then ah else bh;
+        #minMax(lo: mx, hi: mx)
+      },
+      _ -> a,
+    },
+    _ -> b,
+  },
+);
+
+/// Constructs an [OverlapMatch] with exact intersection bounds `[max(lk.lo, rk.lo), min(lk.hi, rk.hi)]`.
+make_overlap_match(lk: IntervalKey, lv: PamVal, rk: IntervalKey, rv: PamVal) -> OverlapMatch {
+  olo = if pam_val_cmp(lk.lo, rk.lo) != #lt then lk.lo else rk.lo;
+  ohi = if pam_val_cmp(lk.hi, rk.hi) != #gt then lk.hi else rk.hi;
+  OverlapMatch(left_key: lk, left_val: lv, right_key: rk, right_val: rv, overlap_lo: olo, overlap_hi: ohi)
+}
+
+/// Returns `true` iff [a] sorts strictly before [b] in the expiry min-heap.
+local expiry_lt(a: ExpiryEntry, b: ExpiryEntry) -> bool = match pam_val_cmp(a.hi, b.hi) {
+  #lt -> true,
+  #gt -> false,
+  #eq -> a.idx < b.idx,
+};
+
+/// Pushes [entry] onto the binary min-heap [heap] in `O(log m)` with in-place `.set` swaps.
+local expiry_push(heap: [ExpiryEntry], entry: ExpiryEntry) -> [ExpiryEntry] {
+  h0: [ExpiryEntry] = heap.push(entry);
+  res = loop {
+    initial .h: [ExpiryEntry] = h0;
+    initial .i = h0.len - 1;
+    while i > 0;
+    p = (i - 1) / 2;
+    cur = h[i] else #outOfBounds -> entry;
+    par = h[p] else #outOfBounds -> entry;
+    if !expiry_lt(cur, par) {
+      break;
+    };
+    h1 = h.set(i, par) else #outOfBounds -> h;
+    h' = h1.set(p, cur) else #outOfBounds -> h1;
+    i' = p;
+  };
+  res.h
+}
+
+/// Pops the minimum [ExpiryEntry] from non-empty binary min-heap [heap] in `O(log m)`.
+local expiry_pop(heap: [ExpiryEntry]) -> [ExpiryEntry] {
+  if heap.len <= 1 { [] } else {
+    (rest_raw, last) = heap.pop() else #empty -> ([], ExpiryEntry(hi: #unit, idx: 0));
+    rest: [ExpiryEntry] = rest_raw;
+    h0 = rest.set(0, last) else #outOfBounds -> rest;
+    n = h0.len;
+    res = loop {
+      initial .h: [ExpiryEntry] = h0;
+      initial .i = 0;
+      while 2 * i + 1 < n;
+      l = 2 * i + 1;
+      r = l + 1;
+      cur = h[i] else #outOfBounds -> last;
+      lv = h[l] else #outOfBounds -> last;
+      (best_idx, best_val) = if r < n {
+        rv = h[r] else #outOfBounds -> last;
+        if expiry_lt(rv, lv) then (r, rv) else (l, lv)
+      } else { (l, lv) };
+      if !expiry_lt(best_val, cur) {
+        break;
+      };
+      h1: [ExpiryEntry] = h.set(i, best_val) else #outOfBounds -> h;
+      h' = h1.set(best_idx, cur) else #outOfBounds -> h1;
+      i' = best_idx;
+    };
+    res.h
+  }
+}
+
+/// Initializes an [ActiveRightSweep] from [right] under [kind].
+local active_sweep_new(arena: PamArena, right: PamTree, kind: OverlapKind) -> ActiveRightSweep {
+  raw = pam_iter_collect(arena, right.root);
+  built = loop i {
+    initial .items: [SweepItem] = [];
+    initial .prefix: [PamVal] = [];
+    initial .cur_max: PamVal | #none = #none;
+    initial .prev: [int] = [];
+    initial .next: [int] = [];
+    while i < raw.len;
+    entry = raw[i] else #outOfBounds -> (#unit, #unit);
+    (ek, ev) = entry;
+    rk = interval_key_decode(ek);
+    if is_nonempty_interval(rk.lo, rk.hi, kind) {
+      next_max = match cur_max {
+        #none -> rk.hi,
+        prev_hi -> if pam_val_cmp(prev_hi, rk.hi) != #lt then prev_hi else rk.hi,
+      };
+      items' = items.push(SweepItem(key: rk, val: ev));
+      prefix' = prefix.push(next_max);
+      cur_max' = next_max;
+      prev' = prev.push(LIST_NONE);
+      next' = next.push(LIST_NONE);
+    };
+  };
+  ActiveRightSweep(
+    items: built.items,
+    prefix_max_hi: built.prefix,
+    prev: built.prev,
+    next: built.next,
+    head: LIST_NONE,
+    tail: LIST_NONE,
+    cursor: 0,
+    expiry: [],
+    kind:,
+  )
+}
+
+/// Binary-searches `items` to check if a left subtree with `[lo_bound, sub_max_hi]` can overlap `right`.
+local sweep_subtree_can_overlap(
+  sweep: ActiveRightSweep,
+  sub_max_hi: PamVal,
+  lo_bound: PamVal | #none,
+) -> bool {
+  bp = loop {
+    initial .lo = 0;
+    initial .hi = sweep.items.len;
+    while lo < hi;
+    mid = lo + (hi - lo) / 2;
+    it = sweep.items[mid]
+      else #outOfBounds -> SweepItem(key: IntervalKey(lo: #unit, hi: #unit, id: 0), val: #unit);
+    if endpoint_overlaps(it.key.lo, sub_max_hi, sweep.kind) {
+      lo' = mid + 1;
+    } else {
+      hi' = mid;
+    };
+  };
+  if bp.lo == 0 { false } else {
+    match lo_bound {
+      #none -> true,
+      lb -> {
+        pm = sweep.prefix_max_hi[bp.lo - 1] else #outOfBounds -> #unit;
+        endpoint_overlaps(lb, pm, sweep.kind)
+      },
+    }
+  }
+}
+
+/// Appends [idx] to the tail of the intrusive doubly-linked active list.
+local sweep_push_back(sweep: ActiveRightSweep, idx: int) -> ActiveRightSweep {
+  prev1 = sweep.prev.set(idx, sweep.tail) else #outOfBounds -> sweep.prev;
+  next1 = sweep.next.set(idx, LIST_NONE) else #outOfBounds -> sweep.next;
+  (head1, next2) = if sweep.tail != LIST_NONE {
+    (sweep.head, next1.set(sweep.tail, idx) else #outOfBounds -> next1)
+  } else { (idx, next1) };
+  ActiveRightSweep(
+    items: sweep.items,
+    prefix_max_hi: sweep.prefix_max_hi,
+    prev: prev1,
+    next: next2,
+    head: head1,
+    tail: idx,
+    cursor: sweep.cursor,
+    expiry: sweep.expiry,
+    kind: sweep.kind,
+  )
+}
+
+/// Unlinks [idx] from the intrusive doubly-linked active list in `O(1)`.
+local sweep_unlink(sweep: ActiveRightSweep, idx: int) -> ActiveRightSweep {
+  p = sweep.prev[idx] else #outOfBounds -> LIST_NONE;
+  n = sweep.next[idx] else #outOfBounds -> LIST_NONE;
+  (head1, next1) = if p != LIST_NONE {
+    (sweep.head, sweep.next.set(p, n) else #outOfBounds -> sweep.next)
+  } else { (n, sweep.next) };
+  (tail1, prev1) = if n != LIST_NONE {
+    (sweep.tail, sweep.prev.set(n, p) else #outOfBounds -> sweep.prev)
+  } else { (p, sweep.prev) };
+  ActiveRightSweep(
+    items: sweep.items,
+    prefix_max_hi: sweep.prefix_max_hi,
+    prev: prev1,
+    next: next1,
+    head: head1,
+    tail: tail1,
+    cursor: sweep.cursor,
+    expiry: sweep.expiry,
+    kind: sweep.kind,
+  )
+}
+
+/// Advances cursor, expires ended intervals, and emits all matches for one left interval `(lk, lv)`.
+local sweep_emit_for_left(sweep: ActiveRightSweep, lk: IntervalKey, lv: PamVal, out: [OverlapMatch]) -> (
+  ActiveRightSweep,
+  [OverlapMatch],
+) {
+  s1 = loop {
+    initial .sw = sweep;
+    while sw.cursor < sw.items.len;
+    idx = sw.cursor;
+    it = sw.items[idx]
+      else #outOfBounds -> SweepItem(key: IntervalKey(lo: #unit, hi: #unit, id: 0), val: #unit);
+    if pam_val_cmp(it.key.lo, lk.lo) == #gt {
+      break;
+    };
+    sw_step = sw with { cursor = idx + 1 };
+    sw' = if endpoint_overlaps(lk.lo, it.key.hi, sw_step.kind) {
+      sw_linked = sweep_push_back(sw_step, idx);
+      sw_linked with { expiry = expiry_push(sw_linked.expiry, ExpiryEntry(hi: it.key.hi, idx:)) }
+    } else { sw_step };
+  };
+  s2 = loop {
+    initial .sw = s1.sw;
+    while sw.expiry.len > 0;
+    top = sw.expiry[0] else #outOfBounds -> ExpiryEntry(hi: #unit, idx: 0);
+    if endpoint_overlaps(lk.lo, top.hi, sw.kind) {
+      break;
+    };
+    sw' = sweep_unlink(sw with { expiry = expiry_pop(sw.expiry) }, top.idx);
+  };
+  out1 = loop {
+    initial .cur = s2.sw.head;
+    initial .acc: [OverlapMatch] = out;
+    while cur != LIST_NONE;
+    it = s2.sw.items[cur]
+      else #outOfBounds -> SweepItem(key: IntervalKey(lo: #unit, hi: #unit, id: 0), val: #unit);
+    acc' = acc.push(make_overlap_match(lk, lv, it.key, it.val));
+    cur' = s2.sw.next[cur] else #outOfBounds -> LIST_NONE;
+  };
+  out2 = loop {
+    initial .j = s2.sw.cursor;
+    initial .acc: [OverlapMatch] = out1.acc;
+    while j < s2.sw.items.len;
+    it = s2.sw.items[j]
+      else #outOfBounds -> SweepItem(key: IntervalKey(lo: #unit, hi: #unit, id: 0), val: #unit);
+    if !endpoint_overlaps(it.key.lo, lk.hi, s2.sw.kind) {
+      break;
+    };
+    acc' = acc.push(make_overlap_match(lk, lv, it.key, it.val));
+    j' = j + 1;
+  };
+  (s2.sw, out2.acc)
+}
+
+/// Linear-emission left-major sweep emitting directly in canonical `(left_key, right_key)` order without
+/// sorting output pairs (`O(nl + nr log nr + K)` or pruned `O(nr log nl + nr log nr + K)`).
+sweep_overlap_join(
+  arena: PamArena,
+  left: PamTree,
+  right: PamTree,
+  kind: OverlapKind,
+  prune_left: bool,
+) -> [OverlapMatch] {
+  sweep0 = active_sweep_new(arena, right, kind);
+  if sweep0.items.len == 0 || pam_tree_is_empty(arena, left) { [] } else if !prune_left {
+    left_entries = pam_iter_collect(arena, left.root);
+    res = loop i {
+      initial .sw = sweep0;
+      initial .out: [OverlapMatch] = [];
+      while i < left_entries.len;
+      entry = left_entries[i] else #outOfBounds -> (#unit, #unit);
+      (lk_raw, lv) = entry;
+      lk = interval_key_decode(lk_raw);
+      if is_nonempty_interval(lk.lo, lk.hi, kind) {
+        (sw1, out1) = sweep_emit_for_left(sw, lk, lv, out);
+        sw' = sw1;
+        out' = out1;
+      };
+    };
+    res.out
+  } else {
+    init_stack: [PruneFrame] = [PruneFrame(ptr: left.root, lo_bound: #none, emit_self: false)];
+    res = loop {
+      initial .stack: [PruneFrame] = init_stack;
+      initial .sw = sweep0;
+      initial .out: [OverlapMatch] = [];
+      while stack.len > 0;
+      (rest_raw, fr) = stack.pop()
+        else #empty -> ([], PruneFrame(ptr: -1, lo_bound: #none, emit_self: false));
+      rest: [PruneFrame] = rest_raw;
+      n = node_ref(arena, fr.ptr);
+      lk = interval_key_decode(n.key);
+      if fr.emit_self {
+        if is_nonempty_interval(lk.lo, lk.hi, kind) {
+          (sw1, out1) = sweep_emit_for_left(sw, lk, n.val, out);
+          sw' = sw1;
+          out' = out1;
+        };
+        stack' = rest;
+      } else {
+        can_visit = match node_summary_ref(arena, fr.ptr) {
+          #minMax(lo: _, hi: sub_max_hi) -> sweep_subtree_can_overlap(sw, sub_max_hi, fr.lo_bound),
+          _ -> false,
+        };
+        if !can_visit {
+          stack' = rest;
+        } else {
+          st1: [PruneFrame] = if !opt_node_is_none(n.right) {
+            rest.push(PruneFrame(ptr: n.right, lo_bound: lk.lo, emit_self: false))
+          } else { rest };
+          st2: [PruneFrame] = st1.push(PruneFrame(ptr: fr.ptr, lo_bound: fr.lo_bound, emit_self: true));
+          stack' = if !opt_node_is_none(n.left) {
+            st2.push(PruneFrame(ptr: n.left, lo_bound: fr.lo_bound, emit_self: false))
+          } else { st2 };
+        };
+      };
+    };
+    res.out
+  }
+}

@@ -1,0 +1,156 @@
+//! Mirrors: crates/zed-rt/src/port_mock/fs_double.rs
+
+import rt.port_cap.{PortError};
+import rt.port_mock_cap.narrow.{ExtPortCaps, ext_caps_check_read_path, ext_caps_check_write_path};
+import rt.port_mock_cap.types.{DirEntry, FsError, fs_error_bad_name};
+
+/// Grouped constants for virtual filesystem path helpers.
+local FSP_K = { #zero -> 0, #one -> 1, #asciiNul -> 0, #asciiSlash -> 47, #asciiBackslash -> 92 };
+
+/// Validates a single directory entry name (`port_fs::validate_entry_name`).
+validate_entry_name(name: Utf8String) -> #ok | FsError {
+  bad_bytes = loop i {
+    initial .bad = false;
+    while i < name.byte_len && !bad;
+    b = name.byte_at(i) else #outOfBounds -> 0;
+    if b == FSP_K[#asciiNul] || b == FSP_K[#asciiSlash] || b == FSP_K[#asciiBackslash] {
+      bad' = true;
+    };
+  }.bad;
+  if name.byte_len == FSP_K[#zero] || name == "." || name == ".." || bad_bytes {
+    fs_error_bad_name(
+      "fs.name",
+      name,
+      "entry name must be non-empty and exclude `.`, `..`, NUL, `/`, and `\\`",
+    )
+  } else { #ok }
+}
+
+/// Slices ASCII bytes `[start, end)` from normalized path [s].
+fs_substr_ascii(s: Utf8String, start: int, end: int) -> Utf8String = loop i {
+  initial .parts: [Utf8String] = [];
+  while i < end - start;
+  b = s.byte_at(start + i) else #outOfBounds -> 0;
+  parts' = parts.push(if b >= 0 && b <= 127 then from_codepoint(b) else "");
+}.parts.concat("");
+
+/// Returns the parent directory of normalized path [norm], or `#none` for `/` and `.`.
+fs_parent_path(norm: Utf8String) -> Utf8String | #none = if norm == "/" || norm == "." { #none } else {
+  last = loop i {
+    initial .hit = -1;
+    while i < norm.byte_len;
+    if (norm.byte_at(i) else #outOfBounds -> -1) == FSP_K[#asciiSlash] {
+      hit' = i;
+    };
+  }.hit;
+  if last < FSP_K[#zero] { "." } else if last == FSP_K[#zero] { "/" } else {
+    fs_substr_ascii(norm, FSP_K[#zero], last)
+  }
+};
+
+/// Returns the final component of normalized path [norm].
+fs_leaf_name(norm: Utf8String) -> Utf8String {
+  last = loop i {
+    initial .hit = -1;
+    while i < norm.byte_len;
+    if (norm.byte_at(i) else #outOfBounds -> -1) == FSP_K[#asciiSlash] {
+      hit' = i;
+    };
+  }.hit;
+  if last < FSP_K[#zero] then norm else fs_substr_ascii(norm, last + FSP_K[#one], norm.byte_len)
+}
+
+/// Returns `true` iff [s] starts with prefix [pfx].
+fs_starts_with(s: Utf8String, pfx: Utf8String) -> bool = if s.byte_len < pfx.byte_len { false } else {
+  loop i {
+    initial .eq = true;
+    while i < pfx.byte_len && eq;
+    if (s.byte_at(i) else #outOfBounds -> -1) != (pfx.byte_at(i) else #outOfBounds -> -2) {
+      eq' = false;
+    };
+  }.eq
+};
+
+/// Returns immediate child name if [candidate] is a direct child of [dir], else `#none`.
+fs_immediate_child_name(dir: Utf8String, candidate: Utf8String) -> Utf8String | #none = if candidate == dir {
+  #none
+} else {
+  rest: Utf8String | #none = if dir == "/" {
+    if fs_starts_with(candidate, "/") { fs_substr_ascii(candidate, FSP_K[#one], candidate.byte_len) } else {
+      #none
+    }
+  } else if dir == "." { if fs_starts_with(candidate, "/") then #none else candidate } else {
+    pfx = dir ++ "/";
+    if fs_starts_with(candidate, pfx) { fs_substr_ascii(candidate, pfx.byte_len, candidate.byte_len) } else {
+      #none
+    }
+  };
+  match rest {
+    #none -> #none,
+    r -> {
+      has_slash = loop i {
+        initial .hit = false;
+        while i < r.byte_len && !hit;
+        if (r.byte_at(i) else #outOfBounds -> 0) == FSP_K[#asciiSlash] {
+          hit' = true;
+        };
+      }.hit;
+      if r.byte_len == FSP_K[#zero] || has_slash then #none else r
+    },
+  }
+};
+
+/// Returns `true` iff [candidate] equals [dir] or lies strictly under [dir].
+fs_is_descendant(dir: Utf8String, candidate: Utf8String) -> bool = candidate == dir
+  || fs_starts_with(candidate, dir ++ "/");
+
+/// Maps a [PortError] into a structured [FsError].
+fs_map_path_err(op: Utf8String, err: PortError) -> FsError = match err {
+  #permissionDenied(cap, target) -> #permissionDenied(cap, target),
+  #invalidPath(path) -> fs_error_bad_name(op, path, "invalid normalized filesystem path"),
+  _ -> fs_error_bad_name(op, "", "invalid filesystem path"),
+};
+
+/// Checks capability-gated read or write path on [caps].
+fs_check_path(caps: ExtPortCaps, path: Utf8String, write: bool, op: Utf8String) -> Utf8String | FsError {
+  res = if write then ext_caps_check_write_path(caps, path) else ext_caps_check_read_path(caps, path);
+  match res { (err is PortError) -> fs_map_path_err(op, err), norm -> norm }
+}
+
+/// Bottom-up `O(n log n)` merge sort for [DirEntry] by UTF-8 name.
+sort_dir_entries(xs: [DirEntry]) -> [DirEntry] {
+  n = xs.len;
+  if n <= FSP_K[#one] { xs } else {
+    dummy = DirEntry(name: "", kind: #file);
+    loop {
+      initial width = FSP_K[#one];
+      initial .cur = xs;
+      while width < n;
+      merged = loop {
+        initial start = FSP_K[#zero];
+        initial .out: [DirEntry] = [];
+        while start < n;
+        mid = if start + width < n then start + width else n;
+        end = if start + width * 2 < n then start + width * 2 else n;
+        out' = loop {
+          initial .i = start;
+          initial .j = mid;
+          initial .acc = out;
+          while i < mid || j < end;
+          if j >= end
+            || i < mid
+              && (cur[i] else #outOfBounds -> dummy).name <= (cur[j] else #outOfBounds -> dummy).name {
+            acc' = acc.push(cur[i] else #outOfBounds -> dummy);
+            i' = i + FSP_K[#one];
+          } else {
+            acc' = acc.push(cur[j] else #outOfBounds -> dummy);
+            j' = j + FSP_K[#one];
+          };
+        }.acc;
+        start' = end;
+      }.out;
+      cur' = merged;
+      width' = width * 2;
+    }.cur
+  }
+}

@@ -1,0 +1,23 @@
+//! Mirrors: crates/zed-rt/src/port_mock.rs, crates/zed-rt/src/port_cap/grants.rs,
+//! crates/zed-rt/src/port_cap/narrow.rs, crates/zed-rt/src/port_log.rs,
+//! crates/zed-rt/src/port_log/threefish.rs, crates/zed-rt/src/port_policy_route.rs
+
+/// Package manifest for `zed/selfhost/rt/port_mock_cap/` (14 Rust runtime modules mirrored in pure Zed).
+port_mock_cap_module_manifest() -> [Utf8String] = [
+  "grants_ip",
+  "grants",
+  "narrow",
+  "threefish",
+  "port_log",
+  "policy_route",
+  "types",
+  "wire",
+  "fault",
+  "codec_v3_io",
+  "codec_v3",
+  "fs_double",
+  "net_proc_double",
+  "replay_v3",
+  "mock_host",
+  "host_impl",
+];

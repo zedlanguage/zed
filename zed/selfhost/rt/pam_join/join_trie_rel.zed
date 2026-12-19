@@ -1,0 +1,312 @@
+//! Mirrors: crates/zed-rt/src/join/trie.rs (TrieRelation and WB(3, 2) bound descent)
+
+import rt.pam_join.join_leapfrog_cursor.{
+  SeqErr,
+  SeqTree,
+  seq_tree_from_sorted,
+  seq_tree_is_empty,
+  seq_tree_len,
+  seq_tree_new,
+};
+import rt.pam_node.{node_ref, node_size};
+import rt.pam_node_budget.{OptBudget, PamArena, opt_node_is_none, opt_node_none};
+import rt.pam_types.{PamVal, pam_val_cmp};
+import rt.word_atoms.{Ord};
+
+/// Errors returned by [trie_relation_from_tuples] and `leapfrog_triejoin`.
+type TrieJoinErr = #seq(SeqErr)
+  | #invalidSchema
+  | #arityMismatch(expected: int, found: int)
+  | #uncoveredVariable(var: int);
+
+/// Wrapped triejoin error matching Rust `TrieJoinError`.
+type TrieJoinError = #trieErr(TrieJoinErr);
+
+/// One sorted multi-attribute relation participating in a `leapfrog_triejoin`.
+struct TrieRelation { vars: [int], rows: [[PamVal]], tuples: SeqTree }
+
+/// Per-relation active prefix slice `[lo, hi)` at a given trie level.
+struct PrefixSpan { lo: int, hi: int }
+
+/// One active cursor participating in a single variable level's leapfrog loop.
+struct LevelCursor { rel_idx: int, col: int, pos: int, hi: int }
+
+/// Explicit stack frame for one variable depth [var] in `leapfrog_triejoin`.
+struct TrieFrame {
+  var: int,
+  cursors: [LevelCursor],
+  pivot: int,
+  initialized: bool,
+  saved_spans: [(int, PrefixSpan)],
+}
+
+/// Lexicographic comparison of two equal-arity tuple rows.
+local row_cmp(a: [PamVal], b: [PamVal]) -> Ord {
+  n = if a.len < b.len then a.len else b.len;
+  res = loop i {
+    initial .ord: Ord = #eq;
+    while i < n && ord == #eq;
+    va = a[i] else #outOfBounds -> #unit;
+    vb = b[i] else #outOfBounds -> #unit;
+    ord' = pam_val_cmp(va, vb);
+  };
+  if res.ord != #eq { res.ord } else if a.len < b.len { #lt } else if a.len > b.len { #gt } else { #eq }
+}
+
+/// Iterative bottom-up `O(n log n)` merge sort for tuple rows.
+local sort_rows(rows: [[PamVal]]) -> [[PamVal]] {
+  n = rows.len;
+  if n <= 1 { rows } else {
+    res = loop {
+      initial .cur: [[PamVal]] = rows;
+      initial .width = 1;
+      while width < n;
+      pass = loop {
+        initial .start = 0;
+        initial .dst: [[PamVal]] = [];
+        while start < n;
+        mid = if start + width < n then start + width else n;
+        end = if start + 2 * width < n then start + 2 * width else n;
+        merged = loop {
+          initial .i = start;
+          initial .j = mid;
+          initial .acc: [[PamVal]] = dst;
+          while i < mid || j < end;
+          if i >= mid {
+            acc' = acc.push(cur[j] else #outOfBounds -> []);
+            j' = j + 1;
+          } else if j >= end {
+            acc' = acc.push(cur[i] else #outOfBounds -> []);
+            i' = i + 1;
+          } else {
+            ai = cur[i] else #outOfBounds -> [];
+            bj = cur[j] else #outOfBounds -> [];
+            if row_cmp(ai, bj) != #gt {
+              acc' = acc.push(ai);
+              i' = i + 1;
+            } else {
+              acc' = acc.push(bj);
+              j' = j + 1;
+            };
+          };
+        };
+        dst' = merged.acc;
+        start' = start + 2 * width;
+      };
+      cur' = pass.dst;
+      width' = width * 2;
+    };
+    res.cur
+  }
+}
+
+/// Builds a deduplicated, lexicographically sorted [TrieRelation] from raw tuples matching [vars].
+trie_relation_from_tuples(arena: PamArena, vars: [int], rows: [[PamVal]], budget: OptBudget) -> (
+  PamArena,
+  OptBudget,
+  TrieRelation | TrieJoinError,
+) {
+  schema_ok = if vars.len == 0 { false } else {
+    chk = loop i {
+      initial .ok = true;
+      while i + 1 < vars.len && ok;
+      v0 = vars[i] else #outOfBounds -> 0;
+      v1 = vars[i + 1] else #outOfBounds -> 0;
+      if v0 >= v1 {
+        ok' = false;
+      };
+    };
+    chk.ok
+  };
+  if !schema_ok { (arena, budget, #trieErr(#invalidSchema)) } else {
+    arity = vars.len;
+    arity_chk = loop i {
+      initial .bad: int = -1;
+      while i < rows.len && bad < 0;
+      row = rows[i] else #outOfBounds -> [];
+      if row.len != arity {
+        bad' = row.len;
+      };
+    };
+    if arity_chk.bad >= 0 {
+      (arena, budget, #trieErr(#arityMismatch(expected: arity, found: arity_chk.bad)))
+    } else {
+      sorted = sort_rows(rows);
+      deduped = loop i {
+        initial .acc: [[PamVal]] = [];
+        while i < sorted.len;
+        row = sorted[i] else #outOfBounds -> [];
+        keep = if acc.len == 0 { true } else {
+          prev = acc[acc.len - 1] else #outOfBounds -> [];
+          row_cmp(prev, row) != #eq
+        };
+        if keep {
+          acc' = acc.push(row);
+        };
+      };
+      idx_vals = loop i {
+        initial .vals: [PamVal] = [];
+        while i < deduped.acc.len;
+        vals' = vals.push(#int(i));
+      };
+      (a1, b1, seq_res) = seq_tree_from_sorted(arena, idx_vals.vals, #strictlyAscending, budget);
+      match seq_res {
+        #seqErr(se) -> (a1, b1, #trieErr(#seq(se))),
+        seq -> (a1, b1, TrieRelation(vars:, rows: deduped.acc, tuples: seq)),
+      }
+    }
+  }
+}
+
+/// Returns the number of distinct tuples stored in [rel].
+trie_relation_len(arena: PamArena, rel: TrieRelation) -> int = seq_tree_len(arena, rel.tuples);
+
+/// Returns `true` iff [rel] contains zero tuples.
+trie_relation_is_empty(arena: PamArena, rel: TrieRelation) -> bool = seq_tree_is_empty(arena, rel.tuples);
+
+/// Returns the column position of [var] in [rel]'s schema via binary search, or `#none`.
+trie_relation_col_of(rel: TrieRelation, var: int) -> int | #none {
+  res = loop {
+    initial .lo = 0;
+    initial .hi = rel.vars.len;
+    initial .found: int | #none = #none;
+    while lo < hi && match found { #none -> true, _ -> false };
+    mid = lo + (hi - lo) / 2;
+    mv = rel.vars[mid] else #outOfBounds -> -1;
+    if mv == var {
+      found' = mid;
+    } else if mv < var {
+      lo' = mid + 1;
+    } else {
+      hi' = mid;
+    };
+  };
+  res.found
+}
+
+/// Decodes a row index stored in a [TrieRelation] `tuples` node and extracts column [col].
+row_col_val(rel: TrieRelation, row_tag: PamVal, col: int) -> PamVal | #none = match row_tag {
+  #int(ridx) -> {
+    row: [PamVal] = rel.rows[ridx] else #outOfBounds -> [];
+    if col < row.len then (row[col] else #outOfBounds -> #none) else #none
+  },
+  _ -> #none,
+};
+
+/// Returns the attribute value at cursor [c]'s rank in `relations[c.rel_idx]` via `O(log n)` descent.
+cursor_key(arena: PamArena, c: LevelCursor, relations: [TrieRelation]) -> PamVal | #none {
+  rel = relations[c.rel_idx]
+    else #outOfBounds -> TrieRelation(vars: [], rows: [], tuples: seq_tree_new(#strictlyAscending));
+  res = loop {
+    initial .rem = c.pos;
+    initial .cur = rel.tuples.tree.root;
+    initial .found: PamVal | #none = #none;
+    while !opt_node_is_none(cur) && match found { #none -> true, _ -> false };
+    n = node_ref(arena, cur);
+    left_sz = node_size(arena, n.left);
+    if rem < left_sz {
+      cur' = n.left;
+    } else if rem == left_sz {
+      found' = row_col_val(rel, n.val, c.col);
+      cur' = opt_node_none();
+    } else {
+      rem' = rem - left_sz - 1;
+      cur' = n.right;
+    };
+  };
+  res.found
+}
+
+/// Binary searches `[lo, hi)` directly on the `WB(3, 2)` PAM tree in `O(log n)` total node visits.
+bound_col_in_slice(
+  arena: PamArena,
+  rel: TrieRelation,
+  lo: int,
+  hi: int,
+  col: int,
+  target: PamVal,
+  include_eq: bool,
+) -> int {
+  if lo >= hi { lo } else {
+    res = loop {
+      initial .base = 0;
+      initial .cur = rel.tuples.tree.root;
+      initial .ans = hi;
+      while !opt_node_is_none(cur);
+      n = node_ref(arena, cur);
+      left_sz = node_size(arena, n.left);
+      rank = base + left_sz;
+      if rank < lo {
+        base' = rank + 1;
+        cur' = n.right;
+      } else if rank >= hi {
+        cur' = n.left;
+      } else {
+        cmp = match row_col_val(rel, n.val, col) { #none -> #lt, v -> pam_val_cmp(v, target) };
+        go_right = cmp == #lt || include_eq && cmp == #eq;
+        if go_right {
+          base' = rank + 1;
+          cur' = n.right;
+        } else {
+          ans' = rank;
+          cur' = n.left;
+        };
+      };
+    };
+    res.ans
+  }
+}
+
+/// Sorts [cursors] at a variable level by current attribute key in `O(k log k)` time.
+sort_level_cursors(arena: PamArena, cursors: [LevelCursor], relations: [TrieRelation]) -> [LevelCursor] {
+  n = cursors.len;
+  if n <= 1 { cursors } else {
+    res = loop {
+      initial .cur: [LevelCursor] = cursors;
+      initial .width = 1;
+      while width < n;
+      pass = loop {
+        initial .start = 0;
+        initial .dst: [LevelCursor] = [];
+        while start < n;
+        mid = if start + width < n then start + width else n;
+        end = if start + 2 * width < n then start + 2 * width else n;
+        merged = loop {
+          initial .i = start;
+          initial .j = mid;
+          initial .acc: [LevelCursor] = dst;
+          while i < mid || j < end;
+          if i >= mid {
+            acc' = acc.push(cur[j] else #outOfBounds -> LevelCursor(rel_idx: 0, col: 0, pos: 0, hi: 0));
+            j' = j + 1;
+          } else if j >= end {
+            acc' = acc.push(cur[i] else #outOfBounds -> LevelCursor(rel_idx: 0, col: 0, pos: 0, hi: 0));
+            i' = i + 1;
+          } else {
+            ai = cur[i] else #outOfBounds -> LevelCursor(rel_idx: 0, col: 0, pos: 0, hi: 0);
+            bj = cur[j] else #outOfBounds -> LevelCursor(rel_idx: 0, col: 0, pos: 0, hi: 0);
+            take_a = match cursor_key(arena, ai, relations) {
+              #none -> true,
+              ka -> match cursor_key(arena, bj, relations) {
+                #none -> true,
+                kb -> pam_val_cmp(ka, kb) != #gt,
+              },
+            };
+            if take_a {
+              acc' = acc.push(ai);
+              i' = i + 1;
+            } else {
+              acc' = acc.push(bj);
+              j' = j + 1;
+            };
+          };
+        };
+        dst' = merged.acc;
+        start' = start + 2 * width;
+      };
+      cur' = pass.dst;
+      width' = width * 2;
+    };
+    res.cur
+  }
+}

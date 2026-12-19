@@ -1,0 +1,154 @@
+//! Mirrors: crates/zed-rt/src/port_policy_route.rs
+
+import rt.port_policy.{PolicyError};
+import rt.word_atoms.{mask_u64, u64_max};
+
+/// Grouped constants for FNV-1a, SplitMix64, and Lamping-Veach Jump Consistent Hash.
+local ROUTE_K = {
+  #zero -> 0,
+  #one -> 1,
+  #fnvOffset -> 14695981039346656037,
+  #fnvPrime -> 1099511628211,
+  #smAdd -> 11400714819323198485,
+  #smMul1 -> 13787848793156543929,
+  #smMul2 -> 10723151780598845931,
+  #jumpMult -> 2862933555777941757,
+  #byteMask -> 255,
+};
+
+/// Role returned by [coalescer_join].
+type CoalesceJoin = #leader(int) | #follower(int);
+
+/// Deterministic in-flight request coalescer collapsing identical concurrent reads.
+struct InFlightCoalescer { active: Map(Utf8String, [int]), next_waiter_id: int }
+
+/// Creates an empty [InFlightCoalescer] starting waiter IDs at `1`.
+coalescer_new() -> InFlightCoalescer = InFlightCoalescer(active: Map(), next_waiter_id: ROUTE_K[#one]);
+
+/// Number of distinct upstream requests currently in flight.
+coalescer_active_requests(c: InFlightCoalescer) -> int = c.active.len;
+
+/// Saturating unsigned 64-bit increment for waiter IDs.
+local sat_inc_u64(v: int) -> int {
+  m = u64_max();
+  if v >= m then m else v + ROUTE_K[#one]
+}
+
+/// Joins an in-flight read for [key], becoming `#leader(id)` or `#follower(id)`.
+coalescer_join(c: InFlightCoalescer, key: Utf8String) -> (InFlightCoalescer, CoalesceJoin) {
+  wid = c.next_waiter_id;
+  nxt_id = sat_inc_u64(wid);
+  match c.active.get(key) {
+    #notFound -> (InFlightCoalescer(active: c.active.set(key, [wid]), next_waiter_id: nxt_id), #leader(wid)),
+    waiters -> (
+      InFlightCoalescer(active: c.active.set(key, waiters.push(wid)), next_waiter_id: nxt_id),
+      #follower(wid),
+    ),
+  }
+}
+
+/// Completes the upstream request for [key], returning all waiters in arrival order.
+coalescer_complete(c: InFlightCoalescer, key: Utf8String) -> (
+  InFlightCoalescer,
+  [int] | #none,
+) = match c.active.get(key) {
+  #notFound -> (c, #none),
+  waiters -> (c with { active = c.active.remove(key) }, waiters),
+};
+
+/// Cancels a single waiter (e.g. on `@timeout`); removes [key] if empty.
+coalescer_cancel_waiter(c: InFlightCoalescer, key: Utf8String, waiter_id: int) -> (
+  InFlightCoalescer,
+  bool,
+) = match c.active.get(key) {
+  #notFound -> (c, false),
+  waiters -> {
+    st = loop i {
+      initial .found = false;
+      initial .rest: [int] = [];
+      while i < waiters.len;
+      w = waiters[i] else #outOfBounds -> -1;
+      if !found && w == waiter_id {
+        found' = true;
+      } else {
+        rest' = rest.push(w);
+      };
+    };
+    if !st.found { (c, false) } else if st.rest.len == ROUTE_K[#zero] {
+      (c with { active = c.active.remove(key) }, true)
+    } else { (c with { active = c.active.set(key, st.rest) }, true) }
+  },
+};
+
+/// Assignment strategy for [PeerRouter] (`peers(list, assign:)` in `design/05-05 §6.2`).
+type PeerAssignMode = #consistentHash | #keyedMod;
+
+/// Deterministic multi-endpoint router (`peers(list, assign:)`).
+struct PeerRouter { peers: [Utf8String], mode: PeerAssignMode }
+
+/// Creates a [PeerRouter] over a non-empty list of unique endpoint names.
+peer_router_new(peers: [Utf8String], mode: PeerAssignMode) -> PeerRouter | PolicyError = if peers.len
+  == ROUTE_K[#zero] { #policyErr(#noPeers) } else {
+  st = loop i {
+    initial .seen: Set(Utf8String) = Set();
+    initial .err: PolicyError | #none = #none;
+    while i < peers.len && err == #none;
+    p = peers[i] else #outOfBounds -> "";
+    if p.byte_len == ROUTE_K[#zero] {
+      err' = #policyErr(#invalidConfig("peer endpoint name cannot be empty"));
+    } else if seen.contains(p) {
+      err' = #policyErr(#invalidConfig("duplicate peer endpoint in peer list"));
+    } else {
+      seen' = seen.insert(p);
+    };
+  };
+  match st.err { (e is PolicyError) -> e, #none -> PeerRouter(peers:, mode:) }
+};
+
+/// Exact SplitMix64 mixer matching `zed-rt::port_policy::splitmix64`.
+route_splitmix64(x: int) -> int {
+  z0 = mask_u64(mask_u64(x) + ROUTE_K[#smAdd]);
+  z1 = mask_u64(bitXor(z0, shr(z0, 30)) * ROUTE_K[#smMul1]);
+  z2 = mask_u64(bitXor(z1, shr(z1, 27)) * ROUTE_K[#smMul2]);
+  mask_u64(bitXor(z2, shr(z2, 31)))
+}
+
+/// FNV-1a 64-bit hash followed by SplitMix64 finalizer (matches `port_policy_route.rs::fnv1a_64`).
+route_fnv1a_64(bytes: [int]) -> int {
+  h = loop i {
+    initial .acc = ROUTE_K[#fnvOffset];
+    while i < bytes.len;
+    b = bitAnd(bytes[i] else #outOfBounds -> 0, ROUTE_K[#byteMask]);
+    acc' = mask_u64(bitXor(acc, b) * ROUTE_K[#fnvPrime]);
+  }.acc;
+  route_splitmix64(h)
+}
+
+/// Exact-integer Lamping-Veach jump consistent hash (`O(ln(num_buckets))`, zero alloc).
+jump_consistent_hash(key: int, num_buckets: int) -> int = loop {
+  initial .k = mask_u64(key);
+  initial .b = ROUTE_K[#zero];
+  initial .j = ROUTE_K[#zero];
+  while j < num_buckets;
+  b' = j;
+  nk = mask_u64(k * ROUTE_K[#jumpMult] + ROUTE_K[#one]);
+  k' = nk;
+  denom = shr(nk, 33) + ROUTE_K[#one];
+  j' = shl(j + ROUTE_K[#one], 31) / denom else #divByZero -> 0;
+}.b;
+
+/// Selects a deterministic peer for an explicit numeric [assign_key].
+peer_router_select_by_key(r: PeerRouter, assign_key: int) -> Utf8String {
+  k = mask_u64(assign_key);
+  idx = match r.mode {
+    #consistentHash -> jump_consistent_hash(k, r.peers.len),
+    #keyedMod -> k mod r.peers.len else #divByZero -> 0,
+  };
+  r.peers[idx] else #outOfBounds -> ""
+}
+
+/// Selects a deterministic peer for raw byte key [key].
+peer_router_select_by_bytes(r: PeerRouter, key: [int]) -> Utf8String = peer_router_select_by_key(
+  r,
+  route_fnv1a_64(key),
+);

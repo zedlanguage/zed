@@ -1,0 +1,8 @@
+//! expect-reject: E_UNIT_COMPARISON_REJECTED
+//!
+//! Ordering comparison between incompatible physical dimensions (`m < kg`) is rejected.
+//!
+//! - Ports: crates/zed-driver/tests/r6_units_edges.rs
+
+/// Compares a length against a mass.
+bad_unit_cmp(a: f64 with units("m"), b: f64 with units("kg")) -> bool = a < b;

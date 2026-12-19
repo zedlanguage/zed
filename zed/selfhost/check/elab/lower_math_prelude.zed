@@ -1,0 +1,56 @@
+//! ZIR and `zed-kernel` lowering plans for prelude `f64 -> int` rounding functions
+//! (`trunc`, `floor`, `ceil`) preserving 4-way differential parity using scalar
+//! `CastToInt` / `CastToF64` / comparison / `Gamma` ops.
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_math_prelude.rs
+
+/// Prelude `f64 -> int` rounding operation kind.
+///
+/// Mirrors `MathRoundOp` in `crates/zed-check/src/elab/lower_math_prelude.rs`.
+type MathRoundOp = #trunc | #floor | #ceil;
+
+/// Single scalar lowering step emitted for a prelude rounding function.
+type MathRoundStep = #castToInt
+  | #castToF64
+  | #constOne
+  | #cmpLt
+  | #cmpGt
+  | #subOne
+  | #addOne
+  | #selectInt;
+
+/// Classifies a prelude rounding function name (`"trunc"`, `"floor"`, `"ceil"`).
+///
+/// Mirrors `classify_math_round` in `crates/zed-check/src/elab/lower_math_prelude.rs`.
+classify_math_round(name: Utf8String) -> MathRoundOp | #none = match name {
+  "trunc" -> #trunc,
+  "floor" -> #floor,
+  "ceil" -> #ceil,
+  _ -> #none,
+} test {
+  "trunc" -> #trunc,
+  "floor" -> #floor,
+  "ceil" -> #ceil,
+  "round" -> #none,
+}
+
+/// Returns the exact sequence of scalar ZIR/kernel lowering steps for a 1-arg prelude rounding call.
+///
+/// Mirrors `try_emit_zir_math_round` and `try_emit_kernel_math_round` in
+/// `crates/zed-check/src/elab/lower_math_prelude.rs`.
+plan_math_round_steps(name: Utf8String, arg_count: int) -> [MathRoundStep] | #none = if arg_count != 1 {
+  #none
+} else {
+  match classify_math_round(name) {
+    #none -> #none,
+    #trunc -> [#castToInt],
+    #floor -> [#castToInt, #castToF64, #constOne, #cmpLt, #subOne, #selectInt],
+    #ceil -> [#castToInt, #castToF64, #constOne, #cmpGt, #addOne, #selectInt],
+  }
+} test {
+  ("trunc", 1) -> [#castToInt],
+  ("floor", 1) -> [#castToInt, #castToF64, #constOne, #cmpLt, #subOne, #selectInt],
+  ("ceil", 1) -> [#castToInt, #castToF64, #constOne, #cmpGt, #addOne, #selectInt],
+  ("floor", 2) -> #none,
+  ("sin", 1) -> #none,
+}

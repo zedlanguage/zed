@@ -1,0 +1,8 @@
+//! expect-reject: E_UNIT_COMPARISON_REJECTED
+//!
+//! Cross-unit float comparison (`m < km`) without explicit `.to(...)` conversion is rejected.
+//!
+//! - Ports: crates/zed-driver/tests/r6_units_edges.rs
+
+/// Compares metres against kilometres without explicit conversion.
+bad_cross_scale_cmp(a: f64 with units("m"), b: f64 with units("km")) -> bool = a < b;

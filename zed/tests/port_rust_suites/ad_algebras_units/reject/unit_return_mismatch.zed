@@ -1,0 +1,8 @@
+//! expect-reject: E_UNIT_MISMATCH
+//!
+//! Returning a duration where a length is declared fails dimensional checking.
+//!
+//! - Ports: crates/zed-driver/tests/r6_units_edges.rs
+
+/// Returns seconds where metres are declared.
+bad_unit_return(t: f64 with units("s")) -> f64 with units("m") = t;

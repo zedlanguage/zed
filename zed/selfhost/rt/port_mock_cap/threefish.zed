@@ -1,0 +1,356 @@
+//! Mirrors: crates/zed-rt/src/port_log/threefish.rs
+
+import rt.word_atoms.{mask_u64};
+
+/// Grouped constants for 72-round Threefish-256 and LEB128-framed `SeededRandom`.
+local TF_K = {
+  #zero -> 0,
+  #one -> 1,
+  #blockBytes -> 32,
+  #rounds -> 72,
+  #bits64 -> 64,
+  #byteMask -> 255,
+  #lebLowMask -> 127,
+  #lebContBit -> 128,
+  #lebShift -> 7,
+  #c240 -> 2004413935125273122,
+  #tweakKeypathType -> 48,
+  #tweakCounterType -> 63,
+  #tweakSeedU64Type -> 4,
+};
+
+/// Wrapping 64-bit unsigned addition.
+local tf_add64(a: int, b: int) -> int = mask_u64(a + b);
+
+/// Wrapping 64-bit unsigned subtraction.
+local tf_sub64(a: int, b: int) -> int = mask_u64(a - b + shl(TF_K[#one], TF_K[#bits64]));
+
+/// 64-bit unsigned rotate-left by `r` bits (`1..=63`).
+local tf_rotl64(x: int, r: int[1..=63]) -> int {
+  u = mask_u64(x);
+  mask_u64(bitOr(shl(u, r), shr(u, 64 - r)))
+}
+
+/// 64-bit unsigned rotate-right by `r` bits (`1..=63`).
+local tf_rotr64(x: int, r: int[1..=63]) -> int {
+  u = mask_u64(x);
+  mask_u64(bitOr(shr(u, r), shl(u, 64 - r)))
+}
+
+/// Returns the `(r0, r1)` rotation constants for Threefish-256 round `d mod 8`.
+local tf_rot_pair(d_mod_8: int) -> (int[1..=63], int[1..=63]) = match d_mod_8 {
+  0 -> (14, 16),
+  1 -> (52, 57),
+  2 -> (23, 40),
+  3 -> (5, 37),
+  4 -> (25, 33),
+  5 -> (46, 12),
+  6 -> (58, 22),
+  _ -> (32, 32),
+};
+
+/// Four-word 256-bit block for Threefish-256.
+struct TfBlock { w0: int, w1: int, w2: int, w3: int }
+
+/// Two-word 128-bit tweak for Threefish-256.
+struct TfTweak { t0: int, t1: int }
+
+/// Injects or subtracts a Threefish-256 subkey at index [s].
+local tf_subkey_add(v: TfBlock, k: [int], t: [int], s: int) -> TfBlock {
+  k0 = k[s mod 5] else #outOfBounds -> 0;
+  k1 = k[(s + 1) mod 5] else #outOfBounds -> 0;
+  k2 = k[(s + 2) mod 5] else #outOfBounds -> 0;
+  k3 = k[(s + 3) mod 5] else #outOfBounds -> 0;
+  t0 = t[s mod 3] else #outOfBounds -> 0;
+  t1 = t[(s + 1) mod 3] else #outOfBounds -> 0;
+  TfBlock(
+    w0: tf_add64(v.w0, k0),
+    w1: tf_add64(tf_add64(v.w1, k1), t0),
+    w2: tf_add64(tf_add64(v.w2, k2), t1),
+    w3: tf_add64(tf_add64(v.w3, k3), s),
+  )
+}
+
+/// Subtracts a Threefish-256 subkey at index [s] for decryption.
+local tf_subkey_sub(v: TfBlock, k: [int], t: [int], s: int) -> TfBlock {
+  k0 = k[s mod 5] else #outOfBounds -> 0;
+  k1 = k[(s + 1) mod 5] else #outOfBounds -> 0;
+  k2 = k[(s + 2) mod 5] else #outOfBounds -> 0;
+  k3 = k[(s + 3) mod 5] else #outOfBounds -> 0;
+  t0 = t[s mod 3] else #outOfBounds -> 0;
+  t1 = t[(s + 1) mod 3] else #outOfBounds -> 0;
+  TfBlock(
+    w0: tf_sub64(v.w0, k0),
+    w1: tf_sub64(tf_sub64(v.w1, k1), t0),
+    w2: tf_sub64(tf_sub64(v.w2, k2), t1),
+    w3: tf_sub64(tf_sub64(v.w3, k3), s),
+  )
+}
+
+/// Encrypts one 256-bit block with exact 72-round Threefish-256 (Skein 1.3 spec).
+threefish256_encrypt(key: TfBlock, tweak: TfTweak, plaintext: TfBlock) -> TfBlock {
+  k4 = bitXor(bitXor(bitXor(bitXor(TF_K[#c240], key.w0), key.w1), key.w2), key.w3);
+  ks = [mask_u64(key.w0), mask_u64(key.w1), mask_u64(key.w2), mask_u64(key.w3), mask_u64(k4)];
+  ts = [mask_u64(tweak.t0), mask_u64(tweak.t1), mask_u64(bitXor(tweak.t0, tweak.t1))];
+  end_v = loop d {
+    initial .v = TfBlock(
+      w0: mask_u64(plaintext.w0),
+      w1: mask_u64(plaintext.w1),
+      w2: mask_u64(plaintext.w2),
+      w3: mask_u64(plaintext.w3),
+    );
+    while d < TF_K[#rounds];
+    cur = if d mod 4 == TF_K[#zero] then tf_subkey_add(v, ks, ts, d / 4) else v;
+    (r0, r1) = tf_rot_pair(d mod 8);
+    x0 = tf_add64(cur.w0, cur.w1);
+    x1 = bitXor(tf_rotl64(cur.w1, r0), x0);
+    x2 = tf_add64(cur.w2, cur.w3);
+    x3 = bitXor(tf_rotl64(cur.w3, r1), x2);
+    v' = TfBlock(w0: x0, w1: x3, w2: x2, w3: x1);
+  }.v;
+  tf_subkey_add(end_v, ks, ts, 18)
+}
+
+/// Decrypts one 256-bit block with exact 72-round Threefish-256 (inverse of [threefish256_encrypt]).
+threefish256_decrypt(key: TfBlock, tweak: TfTweak, ciphertext: TfBlock) -> TfBlock {
+  k4 = bitXor(bitXor(bitXor(bitXor(TF_K[#c240], key.w0), key.w1), key.w2), key.w3);
+  ks = [mask_u64(key.w0), mask_u64(key.w1), mask_u64(key.w2), mask_u64(key.w3), mask_u64(k4)];
+  ts = [mask_u64(tweak.t0), mask_u64(tweak.t1), mask_u64(bitXor(tweak.t0, tweak.t1))];
+  v0 = tf_subkey_sub(
+    TfBlock(
+      w0: mask_u64(ciphertext.w0),
+      w1: mask_u64(ciphertext.w1),
+      w2: mask_u64(ciphertext.w2),
+      w3: mask_u64(ciphertext.w3),
+    ),
+    ks,
+    ts,
+    18,
+  );
+  loop i {
+    initial .v = v0;
+    while i < TF_K[#rounds];
+    d = TF_K[#rounds] - TF_K[#one] - i;
+    unp = TfBlock(w0: v.w0, w1: v.w3, w2: v.w2, w3: v.w1);
+    (r0, r1) = tf_rot_pair(d mod 8);
+    y1 = tf_rotr64(bitXor(unp.w1, unp.w0), r0);
+    y0 = tf_sub64(unp.w0, y1);
+    y3 = tf_rotr64(bitXor(unp.w3, unp.w2), r1);
+    y2 = tf_sub64(unp.w2, y3);
+    mixed = TfBlock(w0: y0, w1: y1, w2: y2, w3: y3);
+    v' = if d mod 4 == TF_K[#zero] then tf_subkey_sub(mixed, ks, ts, d / 4) else mixed;
+  }.v
+}
+
+/// Appends canonical unsigned LEB128 encoding of [value] onto [out].
+encode_leb128_u64(value: int, out: [int]) -> [int] {
+  u0 = mask_u64(value);
+  loop {
+    initial rem = u0;
+    initial .acc = out;
+    initial .done = false;
+    while !done;
+    lo = bitAnd(rem, TF_K[#lebLowMask]);
+    nxt = shr(rem, TF_K[#lebShift]);
+    byte = if nxt != TF_K[#zero] then bitOr(lo, TF_K[#lebContBit]) else lo;
+    acc' = acc.push(byte);
+    rem' = nxt;
+    if nxt == TF_K[#zero] {
+      done' = true;
+    };
+  }.acc
+}
+
+/// Length-prefixed LEB128 framing of a keypath coordinate slice (`design/03-06 §6.6`).
+encode_keypath_leb128(keypath: [int]) -> [int] {
+  init = encode_leb128_u64(keypath.len, []);
+  loop i {
+    initial .out = init;
+    while i < keypath.len;
+    out' = encode_leb128_u64(keypath[i] else #outOfBounds -> 0, out);
+  }.out
+}
+
+/// Reads one little-endian 64-bit word from `bs[off..off+8]` (zero-padded past end).
+local tf_read_le64(bs: [int], off: int) -> int = loop j {
+  initial .w = TF_K[#zero];
+  while j < 8;
+  b = bitAnd(bs[off + j] else #outOfBounds -> 0, TF_K[#byteMask]);
+  w' = bitOr(w, shl(b, j * 8));
+}.w;
+
+/// Unpacks 32 little-endian bytes starting at [off] into a [TfBlock].
+local tf_bytes_to_block(bs: [int], off: int) -> TfBlock = TfBlock(
+  w0: tf_read_le64(bs, off),
+  w1: tf_read_le64(bs, off + 8),
+  w2: tf_read_le64(bs, off + 16),
+  w3: tf_read_le64(bs, off + 24),
+);
+
+/// Appends one little-endian 64-bit word [w] as 8 bytes onto [out].
+local tf_push_le64(out: [int], w: int) -> [int] = loop j {
+  initial .acc = out;
+  while j < 8;
+  acc' = acc.push(bitAnd(shr(w, j * 8), TF_K[#byteMask]));
+}.acc;
+
+/// Serializes a [TfBlock] into 32 little-endian bytes.
+local tf_block_to_bytes(blk: TfBlock) -> [int] {
+  b0 = tf_push_le64([], blk.w0);
+  b1 = tf_push_le64(b0, blk.w1);
+  b2 = tf_push_le64(b1, blk.w2);
+  tf_push_le64(b2, blk.w3)
+}
+
+/// Computes Skein UBI tweak flags word for type `ty`, `is_first`, and `is_final`.
+local tf_tweak_flags(ty: int, is_first: bool, is_final: bool) -> int {
+  f0 = shl(ty, 56);
+  f1 = if is_first then bitOr(f0, shl(TF_K[#one], 62)) else f0;
+  if is_final then bitOr(f1, shl(TF_K[#one], 63)) else f1
+}
+
+/// Derives the 256-bit per-draw key from [seed_words] and [framed_keypath] via UBI chaining.
+local derive_draw_key(seed_words: TfBlock, framed_keypath: [int]) -> TfBlock {
+  total = framed_keypath.len;
+  if total == TF_K[#zero] {
+    tw = TfTweak(t0: TF_K[#zero], t1: tf_tweak_flags(TF_K[#tweakKeypathType], true, true));
+    threefish256_encrypt(seed_words, tw, TfBlock(w0: 0, w1: 0, w2: 0, w3: 0))
+  } else {
+    loop {
+      initial off = TF_K[#zero];
+      initial .cv = seed_words;
+      while off < total;
+      end = if off + TF_K[#blockBytes] < total then off + TF_K[#blockBytes] else total;
+      chunk = loop k {
+        initial .b: [int] = [];
+        while k < TF_K[#blockBytes];
+        v = if off + k < end then bitAnd(
+          framed_keypath[off + k] else #outOfBounds -> 0,
+          TF_K[#byteMask],
+        ) else 0;
+        b' = b.push(v);
+      }.b;
+      msg = tf_bytes_to_block(chunk, TF_K[#zero]);
+      tw = TfTweak(t0: end, t1: tf_tweak_flags(TF_K[#tweakKeypathType], off == TF_K[#zero], end == total));
+      enc = threefish256_encrypt(cv, tw, msg);
+      cv' = TfBlock(
+        w0: bitXor(enc.w0, msg.w0),
+        w1: bitXor(enc.w1, msg.w1),
+        w2: bitXor(enc.w2, msg.w2),
+        w3: bitXor(enc.w3, msg.w3),
+      );
+      off' = end;
+    }.cv
+  }
+}
+
+/// Deterministic counter-based PRNG keyed by a 256-bit seed and LEB128-framed keypath.
+struct SeededRandom { key: TfBlock, counter: int, buf: [int], buf_pos: int }
+
+/// Creates a [SeededRandom] stream from raw 32-byte [seed] and pre-framed keypath bytes.
+seeded_random_from_framed_keypath(seed: [int], framed_keypath: [int]) -> SeededRandom {
+  seed_words = tf_bytes_to_block(seed, TF_K[#zero]);
+  key = derive_draw_key(seed_words, framed_keypath);
+  SeededRandom(key:, counter: TF_K[#zero], buf: [], buf_pos: TF_K[#blockBytes])
+}
+
+/// Creates a [SeededRandom] stream from 32-byte [seed] and [keypath] coordinates.
+seeded_random_new(seed: [int], keypath: [int]) -> SeededRandom = seeded_random_from_framed_keypath(
+  seed,
+  encode_keypath_leb128(keypath),
+);
+
+/// Creates a [SeededRandom] stream from a 64-bit [seed] and [keypath] coordinates.
+seeded_random_from_u64(seed: int, keypath: [int]) -> SeededRandom {
+  tw = TfTweak(t0: 8, t1: tf_tweak_flags(TF_K[#tweakSeedU64Type], true, true));
+  msg = TfBlock(w0: mask_u64(seed), w1: 0, w2: 0, w3: 0);
+  enc = threefish256_encrypt(TfBlock(w0: 0, w1: 0, w2: 0, w3: 0), tw, msg);
+  expanded = tf_block_to_bytes(
+    TfBlock(
+      w0: bitXor(enc.w0, msg.w0),
+      w1: bitXor(enc.w1, msg.w1),
+      w2: bitXor(enc.w2, msg.w2),
+      w3: bitXor(enc.w3, msg.w3),
+    ),
+  );
+  seeded_random_new(expanded, keypath)
+}
+
+/// Returns the derived 256-bit per-draw Threefish key words.
+seeded_random_per_draw_key(rng: SeededRandom) -> TfBlock = rng.key;
+
+/// Generates the next 32-byte counter block and returns `(updated_rng, block_bytes)`.
+local seeded_random_next_block(rng: SeededRandom) -> (SeededRandom, [int]) {
+  ctr = rng.counter;
+  tw = TfTweak(t0: 8, t1: tf_tweak_flags(TF_K[#tweakCounterType], true, true));
+  out = threefish256_encrypt(rng.key, tw, TfBlock(w0: ctr, w1: 0, w2: 0, w3: 0));
+  (rng with { counter = mask_u64(ctr + TF_K[#one]) }, tf_block_to_bytes(out))
+}
+
+/// Draws [len] deterministic pseudorandom bytes, returning `(updated_rng, bytes)`.
+seeded_random_draw_bytes(rng: SeededRandom, len: int) -> (SeededRandom, [int]) {
+  st = loop {
+    initial .cur = rng;
+    initial .out: [int] = [];
+    while out.len < len;
+    if cur.buf_pos < TF_K[#blockBytes] {
+      need = len - out.len;
+      avail = TF_K[#blockBytes] - cur.buf_pos;
+      take = if avail < need then avail else need;
+      copied = loop k {
+        initial .acc = out;
+        while k < take;
+        acc' = acc.push(cur.buf[cur.buf_pos + k] else #outOfBounds -> 0);
+      }.acc;
+      out' = copied;
+      cur' = cur with { buf_pos = cur.buf_pos + take };
+    } else {
+      (nxt_rng, blk) = seeded_random_next_block(cur);
+      need = len - out.len;
+      if need >= TF_K[#blockBytes] {
+        copied = loop k {
+          initial .acc = out;
+          while k < TF_K[#blockBytes];
+          acc' = acc.push(blk[k] else #outOfBounds -> 0);
+        }.acc;
+        out' = copied;
+        cur' = nxt_rng;
+      } else {
+        copied = loop k {
+          initial .acc = out;
+          while k < need;
+          acc' = acc.push(blk[k] else #outOfBounds -> 0);
+        }.acc;
+        out' = copied;
+        cur' = nxt_rng with { buf = blk, buf_pos = need };
+      };
+    };
+  };
+  (st.cur, st.out)
+}
+
+/// Draws one uniform 64-bit unsigned integer in little-endian byte order.
+seeded_random_next_u64(rng: SeededRandom) -> (SeededRandom, int) {
+  (nxt, bs) = seeded_random_draw_bytes(rng, 8);
+  (nxt, tf_read_le64(bs, TF_K[#zero]))
+}
+
+/// Draws an unbiased uniform integer in `0..bound` via rejection sampling (`#none` when `bound <= 0`).
+seeded_random_below(rng: SeededRandom, bound: int) -> (SeededRandom, int | #none) = if bound <= TF_K[#zero] {
+  (rng, #none)
+} else {
+  b = mask_u64(bound);
+  neg_b = mask_u64(shl(TF_K[#one], TF_K[#bits64]) - b);
+  threshold = neg_b mod b else #divByZero -> 0;
+  st = loop {
+    initial .cur = rng;
+    initial .ans = -1;
+    while ans < TF_K[#zero];
+    (nxt, x) = seeded_random_next_u64(cur);
+    cur' = nxt;
+    if x >= threshold {
+      ans' = x mod b else #divByZero -> 0;
+    };
+  };
+  (st.cur, st.ans)
+};

@@ -1,0 +1,98 @@
+//! Mirrors: crates/zed-rt/src/port_mock/fault.rs, crates/zed-rt/src/port_mock/wire.rs,
+//! crates/zed-rt/src/port_mock/codec_v3.rs, crates/zed-rt/src/port_mock/codec_v3_io.rs
+
+import rt.port_cap.{PortError};
+import rt.port_mock_cap.codec_v3.{
+  ReplayEventV3,
+  decode_v3_event,
+  encode_v3_event,
+  is_v3_tag,
+  zedrlog3_checksum,
+};
+import rt.port_mock_cap.fault.{
+  fault_script_new,
+  fault_script_next_fault,
+  fault_script_pending_len,
+  fault_script_push_fault,
+  fault_script_push_ok,
+  mock_fault_to_atom_word,
+  mock_fault_to_port_ack,
+};
+import rt.port_mock_cap.types.{DirEntry, store_row_new, store_row_set};
+import rt.port_mock_cap.wire.{
+  FsDirEvent,
+  LogEvent,
+  NetEvent,
+  PolicyEvent,
+  ProcEvent,
+  RandomEvent,
+  StoreEvent,
+  wave_stamp_new,
+  wire_decoder_new,
+  wire_read_flag,
+  wire_read_string,
+  wire_read_u8,
+};
+
+/// Verifies [FaultScript], `ZEDRLOG3` codec roundtrips, anti-OOM checks, and checksums.
+test_fault_and_codec_v3() -> int {
+  f0 = fault_script_push_ok(fault_script_push_fault(fault_script_new(), #netSend, #timeout), #netSend);
+  pend_ok = if fault_script_pending_len(f0, #netSend) == 2 then 1 else 0;
+  (f1, first) = fault_script_next_fault(f0, #netSend);
+  (f2, second) = fault_script_next_fault(f1, #netSend);
+  fifo_ok = match (first, second) {
+    (#timeout, #none) -> if fault_script_pending_len(f2, #netSend) == 0 then 1 else 0,
+    _ -> 0,
+  };
+  ack_ok = match mock_fault_to_port_ack(#full) { #full -> 1, _ -> 0 };
+  atom_ok = if mock_fault_to_atom_word(#timeout).payload == 10 then 1 else 0;
+  row = store_row_set(store_row_new(), "id", #intVal(42));
+  evs: [ReplayEventV3] = [
+    #waveBoundary(wave_stamp_new(1, 0), 99),
+    #fsDir(FsDirEvent(op: #list, path: "work", entries: [DirEntry(name: "a", kind: #file)], reason: #none)),
+    #net(NetEvent(op: #tcpSend, addr: "127.0.0.1:8080", payload: [1, 2, 3], ack: #ok)),
+    #proc(ProcEvent(executable: "/bin/echo", args: ["hi"], stdout: [104, 105], stderr: [], status: #ok)),
+    #store(StoreEvent(op: #commitPut, key: "k1", generation: 1, row:, collision: false)),
+    #log(LogEvent(mode: #precise, keypath: [1, 2], rendered: "1.2 ok\n", discarded: false)),
+    #random(RandomEvent(keypath: [3], draw_index: 0, bytes: [9, 8, 7])),
+    #policy(PolicyEvent(kind: #breaker, target: "net", clock_ns: 500, outcome: #ok)),
+  ];
+  encoded = loop i {
+    initial .bs: [int] = [];
+    while i < evs.len;
+    bs' = encode_v3_event(bs, evs[i] else #outOfBounds -> #waveBoundary(wave_stamp_new(0, 0), 0));
+  }.bs;
+  ck = zedrlog3_checksum(encoded);
+  rt_count = loop {
+    initial .dec = wire_decoder_new(encoded);
+    initial .cnt = 0;
+    initial .ok = true;
+    while dec.pos < dec.bytes.len && ok;
+    tpos = dec.pos;
+    match wire_read_u8(dec, "tag") {
+      (_e is PortError) -> {
+        ok' = false;
+      },
+      (d1, tag) -> if !is_v3_tag(tag) {
+        ok' = false;
+      } else {
+        match decode_v3_event(tag, tpos, d1) {
+          (_e is PortError) -> {
+            ok' = false;
+          },
+          (d2, _) -> {
+            dec' = d2;
+            cnt' = cnt + 1;
+          },
+        };
+      },
+    };
+  };
+  bad_flag = match wire_read_flag(wire_decoder_new([2]), "flag") { #corruptReplayLog(_, _) -> 1, _ -> 0 };
+  bad_utf8 = match wire_read_string(wire_decoder_new([2, 0, 0, 0, 0, 0, 0, 0, 255, 254]), "u8") {
+    #corruptReplayLog(_, _) -> 1,
+    _ -> 0,
+  };
+  rt_ok = if rt_count.ok && rt_count.cnt == 8 && ck != 0 then 1 else 0;
+  pend_ok + fifo_ok + ack_ok + atom_ok + rt_ok + bad_flag + bad_utf8
+}

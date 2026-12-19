@@ -1,0 +1,276 @@
+//! Mirrors: crates/zed-rt/src/port_mock/replay_v3.rs
+
+import rt.port_cap.{PortError};
+import rt.port_io_reason.{IoReason, PortAck};
+import rt.port_mock_cap.codec_v3.{ReplayEventV3};
+import rt.port_mock_cap.narrow.{
+  ExtPortCaps,
+  ext_caps_check_log,
+  ext_caps_check_net_connect_addr,
+  ext_caps_check_net_listen_addr,
+  ext_caps_check_proc_spawn,
+  ext_caps_check_read_path,
+  ext_caps_check_write_path,
+};
+import rt.port_mock_cap.port_log.{LogMode};
+import rt.port_mock_cap.types.{DirEntry, RunOutput, StoreRow, store_row_eq};
+import rt.port_mock_cap.wire.{
+  ReplayFsDirOp,
+  ReplayNetOp,
+  ReplayPolicyKind,
+  ReplayPolicyOutcome,
+  ReplayStoreOp,
+  ReplayWaveStamp,
+  wave_stamp_le,
+};
+import rt.word_atoms.{u64_max};
+
+/// Grouped constants for `ZEDRLOG3` replay verification.
+local RV3_K = { #zero -> 0, #one -> 1 };
+
+/// Result replayed for a `ZEDRLOG3` transactional store interaction.
+struct StoreReplayResult { generation: int, row: StoreRow | #none, collision: bool }
+
+/// Deterministic `ZEDRLOG3` replay verifier with latched mismatch and virtual monotonic clock.
+struct ReplayV3Host {
+  caps: ExtPortCaps,
+  events: [ReplayEventV3],
+  cursor: int,
+  current_wave: ReplayWaveStamp | #none,
+  monotonic_ns: int,
+  latched_mismatch: PortError | #none,
+}
+
+/// Creates a [ReplayV3Host] positioned at event index `0`.
+replay_v3_host_new(
+  caps: ExtPortCaps,
+  events: [ReplayEventV3],
+  initial_monotonic_ns: int,
+) -> ReplayV3Host = ReplayV3Host(
+  caps:,
+  events:,
+  cursor: RV3_K[#zero],
+  current_wave: #none,
+  monotonic_ns: initial_monotonic_ns,
+  latched_mismatch: #none,
+);
+
+/// Advances the virtual monotonic clock by [delta_ns] (saturating at `u64::MAX`).
+replay_v3_advance_ns(h: ReplayV3Host, delta_ns: int) -> ReplayV3Host {
+  m = u64_max();
+  nxt = h.monotonic_ns + delta_ns;
+  h with { monotonic_ns = if nxt > m then m else nxt }
+}
+
+/// Synchronizes the virtual monotonic clock to [clock_ns] (monotonic non-decreasing).
+replay_v3_sync_monotonic_ns(h: ReplayV3Host, clock_ns: int) -> ReplayV3Host = if clock_ns > h.monotonic_ns {
+  h with { monotonic_ns = clock_ns }
+} else { h };
+
+/// Peeks the next recorded event or returns a `#replayMismatch` error.
+local replay_peek(h: ReplayV3Host, op: Utf8String) -> (int, ReplayEventV3)
+  | PortError = match h.latched_mismatch {
+  (err is PortError) -> err,
+  #none -> if h.cursor >= h.events.len {
+    #replayMismatch(h.cursor, op ++ " reached end of replay log")
+  } else {
+    (
+      h.cursor,
+      h.events[h.cursor]
+        else #outOfBounds -> #waveBoundary(ReplayWaveStamp(wave_epoch: 0, arrival_seq: 0), 0),
+    )
+  },
+};
+
+/// Returns `true` iff two `[int]` arrays have identical elements.
+local int_arr_eq(a: [int], b: [int]) -> bool = if a.len != b.len { false } else {
+  loop i {
+    initial .eq = true;
+    while i < a.len && eq;
+    if (a[i] else #outOfBounds -> -1) != (b[i] else #outOfBounds -> -2) {
+      eq' = false;
+    };
+  }.eq
+};
+
+/// Returns `true` iff two `[Utf8String]` arrays have identical elements.
+local str_arr_eq(a: [Utf8String], b: [Utf8String]) -> bool = if a.len != b.len { false } else {
+  loop i {
+    initial .eq = true;
+    while i < a.len && eq;
+    if (a[i] else #outOfBounds -> "") != (b[i] else #outOfBounds -> "") {
+      eq' = false;
+    };
+  }.eq
+};
+
+/// Verifies and consumes a strictly monotonic wave-boundary marker `(stamp, input_digest)`.
+replay_expect_wave_boundary(h: ReplayV3Host, stamp: ReplayWaveStamp, input_digest: int) -> ReplayV3Host
+  | PortError = match replay_peek(h, "wave.boundary") {
+  (err is PortError) -> err,
+  (idx, ev) -> {
+    non_mono = match h.current_wave { #none -> false, prev -> wave_stamp_le(stamp, prev) };
+    if non_mono { #replayMismatch(idx, "wave.boundary is not strictly monotonic") } else {
+      match ev {
+        #waveBoundary(rec_stamp, rec_digest) -> if rec_stamp.wave_epoch == stamp.wave_epoch
+          && rec_stamp.arrival_seq == stamp.arrival_seq
+          && rec_digest == input_digest {
+          h with { current_wave = stamp, cursor = h.cursor + RV3_K[#one] }
+        } else { #replayMismatch(idx, "wave.boundary diverged from recorded trace") },
+        _ -> #replayMismatch(idx, "wave.boundary diverged from recorded event kind"),
+      }
+    }
+  },
+};
+
+/// Outcome returned by [replay_fs_dir].
+type ReplayFsDirOutcome = #entries([DirEntry]) | #ioReason(IoReason);
+
+/// Replays a capability-checked directory listing/edit or file deletion event.
+replay_fs_dir(h: ReplayV3Host, op: ReplayFsDirOp, path: Utf8String) -> (ReplayV3Host, ReplayFsDirOutcome)
+  | PortError {
+  norm_res = match op {
+    #list -> ext_caps_check_read_path(h.caps, path),
+    (#edit(_) | #delete) -> ext_caps_check_write_path(h.caps, path),
+  };
+  match norm_res {
+    (err is PortError) -> err,
+    norm -> match replay_peek(h, "fs.dir") {
+      (err is PortError) -> err,
+      (idx, ev) -> match ev {
+        #fsDir(rec) -> if rec.op == op && rec.path == norm {
+          outcome: ReplayFsDirOutcome = match rec.reason {
+            #none -> #entries(rec.entries),
+            r -> #ioReason(r),
+          };
+          (h with { cursor = h.cursor + RV3_K[#one] }, outcome)
+        } else { #replayMismatch(idx, "fs.dir diverged from recorded trace") },
+        _ -> #replayMismatch(idx, "fs.dir diverged from recorded event kind"),
+      },
+    },
+  }
+}
+
+/// Replays a capability-checked network event, verifying optional outbound payload bytes.
+replay_net(h: ReplayV3Host, op: ReplayNetOp, addr: Utf8String, outbound: [int] | #none) -> (
+  ReplayV3Host,
+  [int],
+  PortAck,
+)
+  | PortError {
+  cap_res = match op {
+    (#tcpListen | #udpRecv) -> ext_caps_check_net_listen_addr(h.caps, addr),
+    (#tcpConnect | #tcpSend | #tcpRecv | #udpSend) -> ext_caps_check_net_connect_addr(h.caps, addr),
+  };
+  match cap_res {
+    (err is PortError) -> err,
+    #ok -> match replay_peek(h, "net") {
+      (err is PortError) -> err,
+      (idx, ev) -> match ev {
+        #net(rec) -> {
+          out_ok = match outbound { #none -> true, sent -> int_arr_eq(sent, rec.payload) };
+          if rec.op == op && rec.addr == addr && out_ok {
+            (h with { cursor = h.cursor + RV3_K[#one] }, rec.payload, rec.ack)
+          } else { #replayMismatch(idx, "net diverged from recorded trace") }
+        },
+        _ -> #replayMismatch(idx, "net diverged from recorded event kind"),
+      },
+    },
+  }
+}
+
+/// Replays a capability-checked child process invocation, verifying executable path and argv.
+replay_proc(h: ReplayV3Host, executable: Utf8String, args: [Utf8String]) -> (ReplayV3Host, RunOutput)
+  | PortError = match ext_caps_check_proc_spawn(h.caps, executable, []) {
+  (err is PortError) -> err,
+  norm_exe -> match replay_peek(h, "proc.run") {
+    (err is PortError) -> err,
+    (idx, ev) -> match ev {
+      #proc(rec) -> if rec.executable == norm_exe && str_arr_eq(rec.args, args) {
+        (
+          h with { cursor = h.cursor + RV3_K[#one] },
+          RunOutput(stdout: rec.stdout, stderr: rec.stderr, status: rec.status),
+        )
+      } else { #replayMismatch(idx, "proc.run diverged from recorded trace") },
+      _ -> #replayMismatch(idx, "proc.run diverged from recorded event kind"),
+    },
+  },
+};
+
+/// Replays a transactional store operation, verifying expected written rows bit-for-bit.
+replay_store(h: ReplayV3Host, op: ReplayStoreOp, key: Utf8String, expected_row: StoreRow | #none) -> (
+  ReplayV3Host,
+  StoreReplayResult,
+)
+  | PortError = match replay_peek(h, "store") {
+  (err is PortError) -> err,
+  (idx, ev) -> match ev {
+    #store(rec) -> {
+      row_ok = match expected_row {
+        #none -> true,
+        exp -> match rec.row { #none -> false, actual -> store_row_eq(exp, actual) },
+      };
+      if rec.op == op && rec.key == key && row_ok {
+        (
+          h with { cursor = h.cursor + RV3_K[#one] },
+          StoreReplayResult(generation: rec.generation, row: rec.row, collision: rec.collision),
+        )
+      } else { #replayMismatch(idx, "store diverged from recorded trace") }
+    },
+    _ -> #replayMismatch(idx, "store diverged from recorded event kind"),
+  },
+};
+
+/// Verifies a structured log emission or speculative discard line bit-for-bit.
+replay_log(
+  h: ReplayV3Host,
+  mode: LogMode,
+  keypath: [int],
+  rendered: Utf8String,
+  discarded: bool,
+) -> ReplayV3Host | PortError = match ext_caps_check_log(h.caps) {
+  (err is PortError) -> err,
+  #ok -> match replay_peek(h, "log") {
+    (err is PortError) -> err,
+    (idx, ev) -> match ev {
+      #log(rec) -> if rec.mode == mode
+        && int_arr_eq(rec.keypath, keypath)
+        && rec.rendered == rendered
+        && rec.discarded == discarded { h with { cursor = h.cursor + RV3_K[#one] } } else {
+        #replayMismatch(idx, "log diverged from recorded trace")
+      },
+      _ -> #replayMismatch(idx, "log diverged from recorded event kind"),
+    },
+  },
+};
+
+/// Replays a deterministic `seededRandom` draw, verifying keypath, draw index, and byte length.
+replay_random(h: ReplayV3Host, keypath: [int], draw_index: int, len: int) -> (ReplayV3Host, [int])
+  | PortError = match replay_peek(h, "random") {
+  (err is PortError) -> err,
+  (idx, ev) -> match ev {
+    #random(rec) -> if int_arr_eq(rec.keypath, keypath)
+      && rec.draw_index == draw_index
+      && rec.bytes.len == len { (h with { cursor = h.cursor + RV3_K[#one] }, rec.bytes) } else {
+      #replayMismatch(idx, "random diverged from recorded trace")
+    },
+    _ -> #replayMismatch(idx, "random diverged from recorded event kind"),
+  },
+};
+
+/// Replays a resilience policy decision and synchronizes the virtual monotonic clock.
+replay_policy(h: ReplayV3Host, kind: ReplayPolicyKind, target: Utf8String) -> (
+  ReplayV3Host,
+  int,
+  ReplayPolicyOutcome,
+)
+  | PortError = match replay_peek(h, "policy") {
+  (err is PortError) -> err,
+  (idx, ev) -> match ev {
+    #policy(rec) -> if rec.kind == kind && rec.target == target {
+      h2 = replay_v3_sync_monotonic_ns(h with { cursor = h.cursor + RV3_K[#one] }, rec.clock_ns);
+      (h2, rec.clock_ns, rec.outcome)
+    } else { #replayMismatch(idx, "policy diverged from recorded trace") },
+    _ -> #replayMismatch(idx, "policy diverged from recorded event kind"),
+  },
+};

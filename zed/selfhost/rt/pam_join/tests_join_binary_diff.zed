@@ -1,0 +1,104 @@
+import rt.pam.{pam_tree_len};
+import rt.pam_join.join_binary.{join3_owned};
+import rt.pam_join.join_diff.{apply_diff, diff, trees_equal_by};
+import rt.pam_join.join_policy.{classify_join3, join3_entries, join3_kind_all_meaningful, policy_for_kind};
+import rt.pam_join.pam_ops.{pam_from_sorted_checked_by_budgeted};
+import rt.pam_monoid.{monoid_size_only};
+import rt.pam_node.{release_opt};
+import rt.pam_node_budget.{PamArena, pam_arena_with_node_bytes, pam_node_layout_bytes};
+import rt.pam_types.{PamVal, pam_std_ord, pam_val_cmp};
+
+live_nodes(a: PamArena) -> int = a.nodes.len - a.free_list.len;
+
+mk_arena() -> PamArena = pam_arena_with_node_bytes(pam_node_layout_bytes());
+
+val_eq_std(a: PamVal, b: PamVal) -> bool = match pam_val_cmp(a, b) { #eq -> true, _ -> false };
+
+sum_vals(_k: PamVal, v1: PamVal, v2: PamVal) -> PamVal = match v1 {
+  #int(x) -> match v2 { #int(y) -> #int(x + y), _ -> v1 },
+  _ -> v1,
+};
+
+@test
+test_join_policy_and_binary() -> bool {
+  kinds = join3_kind_all_meaningful();
+  ok_rt = loop i {
+    initial .ok = kinds.len == 15;
+    while i < kinds.len;
+    k = kinds[i] else #outOfBounds -> #inner;
+    p = policy_for_kind(k);
+    k2 = classify_join3(p);
+    ok' = ok && k == k2;
+  }.ok;
+  a0 = mk_arena();
+  m = monoid_size_only();
+  pa: [(PamVal, PamVal)] = [(#int(1), #int(10)), (#int(2), #int(20)), (#int(3), #int(30))];
+  pb: [(PamVal, PamVal)] = [(#int(2), #int(200)), (#int(3), #int(300)), (#int(4), #int(400))];
+  (a1, _b0, ta_res) = pam_from_sorted_checked_by_budgeted(a0, m, pam_std_ord(), pa, #none);
+  match ta_res {
+    #pamErr(_) -> false,
+    ta -> {
+      (a2, _b1, tb_res) = pam_from_sorted_checked_by_budgeted(a1, m, pam_std_ord(), pb, #none);
+      match tb_res {
+        #pamErr(_) -> false,
+        tb -> {
+          (a3, je_res) = join3_entries(a2, ta, tb, policy_for_kind(#outer));
+          match je_res {
+            #pamErr(_) -> false,
+            je -> {
+              (a4, jo_res) = join3_owned(a3, ta, tb, policy_for_kind(#inner), #custom, sum_vals);
+              match jo_res {
+                #pamErr(_) -> false,
+                jo -> {
+                  ok_sz = pam_tree_len(a4, je) == 4 && pam_tree_len(a4, jo) == 2;
+                  a5 = release_opt(release_opt(a4, je.root), jo.root);
+                  ok_rt && ok_sz && live_nodes(a5) == 0
+                },
+              }
+            },
+          }
+        },
+      }
+    },
+  }
+}
+
+@test
+test_join_diff_and_apply() -> bool {
+  a0 = mk_arena();
+  m = monoid_size_only();
+  old_e: [(PamVal, PamVal)] = [(#int(1), #int(10)), (#int(2), #int(20)), (#int(3), #int(30))];
+  new_e: [(PamVal, PamVal)] = [(#int(2), #int(25)), (#int(3), #int(30)), (#int(4), #int(40))];
+  (a1, _b0, to_res) = pam_from_sorted_checked_by_budgeted(a0, m, pam_std_ord(), old_e, #none);
+  match to_res {
+    #pamErr(_) -> false,
+    to -> {
+      (a2, _b1, tn_res) = pam_from_sorted_checked_by_budgeted(a1, m, pam_std_ord(), new_e, #none);
+      match tn_res {
+        #pamErr(_) -> false,
+        tn -> {
+          (a3, d_res) = diff(a2, to, tn, #symmetric);
+          match d_res {
+            #pamErr(_) -> false,
+            (delta, stats) -> {
+              ok_st = pam_tree_len(a3, delta) == 3 && stats.compared_entries >= 1;
+              (a4, applied_res) = apply_diff(a3, to, delta);
+              match applied_res {
+                #pamErr(_) -> false,
+                applied -> {
+                  (a5, eq_res) = trees_equal_by(a4, applied, tn, pam_std_ord(), val_eq_std);
+                  ok_eq = match eq_res { #pamErr(_) -> false, (eq, _st) -> eq };
+                  a6 = release_opt(
+                    release_opt(release_opt(release_opt(a5, applied.root), delta.root), to.root),
+                    tn.root,
+                  );
+                  ok_st && ok_eq && live_nodes(a6) == 0
+                },
+              }
+            },
+          }
+        },
+      }
+    },
+  }
+}
