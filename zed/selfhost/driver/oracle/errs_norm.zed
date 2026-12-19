@@ -73,7 +73,7 @@ local finish_errs_frame(
   has_close_paren = str_byte(canon, pos + 1) == ERR_BYTE[#rparen];
   if f1.valid && has_close_paren {
     kept = loop idx {
-      initial .acc = "";
+      initial .acc: [Utf8String] = [];
       while idx < f1.lhs_ranges.len;
       piece = match f1.lhs_ranges[idx] {
         #outOfBounds -> "",
@@ -82,8 +82,8 @@ local finish_errs_frame(
           str_slice_bytes(out, s, e)
         },
       };
-      acc' = if idx == 0 then piece else acc ++ "," ++ piece;
-    }.acc;
+      acc' = acc.push(piece);
+    }.acc.concat(",");
     next_out = str_slice_bytes(out, 0, f1.map_pos) ++ set_prefix ++ kept ++ "})";
     (next_out, pos + 2, stack)
   } else if has_close_paren { (out ++ "})", pos + 2, stack) } else {

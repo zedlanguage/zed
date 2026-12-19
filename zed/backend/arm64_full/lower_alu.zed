@@ -2,30 +2,27 @@
 
 import consts.{A64_REG, A64_ENC, A64_OP};
 import encode.{ArmInst, encode_inst, mk_inst};
+import encode_clever.{A64_CLEVER_COND, A64_CLEVER_OP};
 import ir_consts.{IR_OP, IR_INTRIN_ID};
 import isa_tiers.{cond_eq, cond_gt, cond_le, cond_lt, cond_mi, cond_ne};
 import regalloc.{RegAllocResult};
 
-/// Signed division overflow guard sign-bit and branch-skip offsets.
-local ALU_DIV = { #sign_bit_hi16 -> 32768, #skip_zero -> 12, #skip_ovf -> 24 };
+/// Signed division overflow guard branch-skip offset (3 words = 12 bytes).
+local ALU_DIV = { #skip_trap -> 12 };
 
 local ew(ws: [int], inst: ArmInst) -> [int] = ws.push(encode_inst(inst));
 
-/// Emits the computed 10-word trap guard before `SDIV x16, x16, x17` (`divByZero` + `i64::MIN / -1`).
+/// Emits the 8-word `CCMP` trap guard before `SDIV x16, x16, x17` (`divByZero` + `i64::MIN / -1`):
+/// `cbnz x17, +12; movz; brk; cmn x17, #1; ccmp x16, #1, #0, eq; b.vc +12; movz; brk`.
 local emit_div_guard(ws: [int]) -> [int] {
-  w0 = ew(ws, mk_inst(A64_OP[#cbnz], A64_REG[#x17], 0, 0, 0, ALU_DIV[#skip_zero], 0, 0));
+  w0 = ew(ws, mk_inst(A64_OP[#cbnz], A64_REG[#x17], 0, 0, 0, ALU_DIV[#skip_trap], 0, 0));
   w1 = ew(w0, mk_inst(A64_OP[#movz], A64_REG[#x0], 0, 0, 0, A64_ENC[#trap_div_zero], 0, 0));
   w2 = ew(w1, mk_inst(A64_OP[#brk], 0, 0, 0, 0, A64_ENC[#trap_div_zero], 0, 0));
   w3 = ew(w2, mk_inst(A64_OP[#adds_imm], A64_REG[#x8], A64_REG[#x17], 0, 0, 1, 0, 0));
-  w4 = ew(w3, mk_inst(A64_OP[#b_cond], 0, 0, 0, 0, ALU_DIV[#skip_ovf], cond_ne(), 0));
-  w5 = ew(
-    w4,
-    mk_inst(A64_OP[#movz], A64_REG[#x8], 0, 0, 0, ALU_DIV[#sign_bit_hi16], 0, A64_ENC[#hw_shift_48]),
-  );
-  w6 = ew(w5, mk_inst(A64_OP[#cmp_reg], A64_REG[#zr], A64_REG[#x16], A64_REG[#x8], 0, 0, 0, 0));
-  w7 = ew(w6, mk_inst(A64_OP[#b_cond], 0, 0, 0, 0, ALU_DIV[#skip_zero], cond_ne(), 0));
-  w8 = ew(w7, mk_inst(A64_OP[#movz], A64_REG[#x0], 0, 0, 0, A64_ENC[#trap_div_overflow], 0, 0));
-  ew(w8, mk_inst(A64_OP[#brk], 0, 0, 0, 0, A64_ENC[#trap_div_overflow], 0, 0))
+  w4 = ew(w3, mk_inst(A64_CLEVER_OP[#ccmp_imm], 0, A64_REG[#x16], 0, 0, 1, cond_eq(), 0));
+  w5 = ew(w4, mk_inst(A64_OP[#b_cond], 0, 0, 0, 0, ALU_DIV[#skip_trap], A64_CLEVER_COND[#vc], 0));
+  w6 = ew(w5, mk_inst(A64_OP[#movz], A64_REG[#x0], 0, 0, 0, A64_ENC[#trap_div_overflow], 0, 0));
+  ew(w6, mk_inst(A64_OP[#brk], 0, 0, 0, 0, A64_ENC[#trap_div_overflow], 0, 0))
 }
 
 /// Lowers the core instruction word(s) for a 64-bit integer ALU/compare/select op whose operands are

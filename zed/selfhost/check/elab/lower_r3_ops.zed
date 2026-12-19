@@ -71,15 +71,13 @@ NWAY_MODE_RANGE_INTERSECT = 5;
 /// N-way join mode code for range difference.
 NWAY_MODE_RANGE_DIFF = 6;
 
-/// Minimum argument-source count for a 3-region binary join with 3 explicit handler closures.
-local JOIN3_HANDLER_MIN_SOURCES = 8;
-
-/// Indices of the three handler closures `(left_only, both, right_only)` in full `join3` call args.
-local JOIN3_HANDLER_IDX_LEFT = 5;
-
-local JOIN3_HANDLER_IDX_BOTH = 6;
-
-local JOIN3_HANDLER_IDX_RIGHT = 7;
+/// Auto-total constant map of local numeric constants.
+local C = {
+  #join3HandlerMinSources -> 8,
+  #join3HandlerIdxLeft -> 5,
+  #join3HandlerIdxBoth -> 6,
+  #join3HandlerIdxRight -> 7,
+};
 
 /// Slice mode distinguishing rank-indexed vs key-range sequence slicing.
 ///
@@ -325,13 +323,13 @@ enter_r3_join(
   work: [LowerStep],
 ) -> (ZirLowerer, [LowerStep]) {
   all = raw_arg_sources(call_id, receiver, args);
-  srcs = if plan.is_nway { all } else if all.len >= JOIN3_HANDLER_MIN_SOURCES {
+  srcs = if plan.is_nway { all } else if all.len >= C[#join3HandlerMinSources] {
     [
       get_src_or(all, 0),
       get_src_or(all, 1),
-      get_src_or(all, JOIN3_HANDLER_IDX_LEFT),
-      get_src_or(all, JOIN3_HANDLER_IDX_BOTH),
-      get_src_or(all, JOIN3_HANDLER_IDX_RIGHT),
+      get_src_or(all, C[#join3HandlerIdxLeft]),
+      get_src_or(all, C[#join3HandlerIdxBoth]),
+      get_src_or(all, C[#join3HandlerIdxRight]),
     ]
   } else if all.len >= 2 { [get_src_or(all, 0), get_src_or(all, 1)] } else { all };
   push_eval_args(ctx, work, #r3(#join(call_id, plan, srcs.len, fact, span)), srcs)

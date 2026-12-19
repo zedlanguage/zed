@@ -14,6 +14,8 @@ import opt.interproc_sroa.shape.{
 import verify.interproc_sroa_check.{SroaAggShape, sroa_shape_field_count};
 import zir.facts.{EdgeFact, edge_fact_unknown};
 import zir.ir.{
+  Region,
+  Node,
   ValueDef,
   ValueOrigin,
   ZirModule,
@@ -85,12 +87,16 @@ local alloc_val(m: ZirModule, region: RegionId, origin: ValueOrigin, fact: EdgeF
 
 local set_val_origin(m: ZirModule, vid: ValueId, origin: ValueOrigin) -> ZirModule = match m.values[vid] {
   #outOfBounds -> m,
-  vd -> m with { values = m.values.set(vid, vd with { origin = origin }) else #outOfBounds -> m.values },
+  vd -> {
+    empty_vs: [ValueDef] = [];
+    m with { values = m.values.set(vid, vd with { origin = origin }) else #outOfBounds -> empty_vs }
+  },
 };
 
 local set_val_fact(m: ZirModule, vid: ValueId, fact: EdgeFact) -> ZirModule = if vid >= 0
   && vid < m.edge_facts.len {
-  m with { edge_facts = m.edge_facts.set(vid, fact) else #outOfBounds -> m.edge_facts }
+  empty_ef: [EdgeFact] = [];
+  m with { edge_facts = m.edge_facts.set(vid, fact) else #outOfBounds -> empty_ef }
 } else { m };
 
 /// Returns `true` iff [vid] has exactly one use and it is `#regionResult`.
@@ -325,8 +331,9 @@ local expand_ctrl_outputs(m: ZirModule, ctrl_nid: NodeId, out_idx: int, field_fa
   (m1, out_sp) = push_vpool(st.cm, st.new_o);
   m2 = match m1.nodes[ctrl_nid] {
     #outOfBounds -> m1,
-    nd -> m1 with {
-      nodes = m1.nodes.set(ctrl_nid, nd with { outputs = out_sp }) else #outOfBounds -> m1.nodes,
+    nd -> {
+      empty_ns: [Node] = [];
+      m1 with { nodes = m1.nodes.set(ctrl_nid, nd with { outputs = out_sp }) else #outOfBounds -> empty_ns }
     },
   };
   (m2, st.exp)
@@ -350,9 +357,10 @@ expand_return_source(
       cm2 = match cm1.regions[crid] {
         #outOfBounds -> cm1,
         creg -> {
+          empty_rs: [Region] = [];
           new_res = splice_slot(creg.results, out_idx, cscalars);
           cm1 with {
-            regions = cm1.regions.set(crid, creg with { results = new_res }) else #outOfBounds -> cm1.regions,
+            regions = cm1.regions.set(crid, creg with { results = new_res }) else #outOfBounds -> empty_rs,
           }
         },
       };

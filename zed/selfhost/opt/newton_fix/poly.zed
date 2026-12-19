@@ -39,16 +39,18 @@ poly_var_from_u32(raw: int) -> PolyVar = PolyVar(id: raw);
 local format_nonneg_int(n: int) -> Utf8String {
   digits: [Utf8String] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"];
   if n <= 0 { "0" } else {
-    // Peel least-significant decimal digits iteratively and prepend each character.
-    loop {
+    // Peel least-significant decimal digits iteratively and join in O(d) via `.concat("")`.
+    rev = loop {
       initial cur = n;
-      initial .out = "";
+      initial .acc: [Utf8String] = [];
       while cur > 0;
       d = cur mod 10;
       ch = digits[d] else #outOfBounds -> "0";
-      out' = ch ++ out;
+      acc' = acc.push(ch);
       cur' = cur div 10;
-    }.out
+    }.acc;
+    parts = for i in 0..<rev.len { rev[rev.len - 1 - i] else #outOfBounds -> "0" };
+    parts.concat("")
   }
 }
 

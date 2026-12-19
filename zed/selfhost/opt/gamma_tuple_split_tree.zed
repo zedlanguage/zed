@@ -97,6 +97,9 @@ local index_region_nodes(
 ) -> UseIndex {
   empty_v: [ValueId] = [];
   empty_s: [TupleProjSite] = [];
+  empty_i: [int] = [];
+  empty_b: [bool] = [];
+  empty_ps: [[TupleProjSite]] = [];
   st = loop i {
     initial .uc = use_counts;
     initial .esc = escaped;
@@ -116,14 +119,19 @@ local index_region_nodes(
       initial .p = ps;
       while j < ins.len;
       v = get_int(ins, j, K[#invalid]);
-      u' = u.set(v, get_int(u, v, K[#zero]) + K[#one]) else #outOfBounds -> u;
+      nv = get_int(u, v, K[#zero]) + K[#one];
+      u' = if v >= K[#zero] && v < u.len { u.set(v, nv) else #outOfBounds -> empty_i } else { u };
       (e', p') = if !get_bool(is_tup, v, false) { (e, p) } else if tg_slot >= K[#zero] {
-        (
-          e,
-          p.set(v, (p[v] else #outOfBounds -> empty_s).push(TupleProjSite(nid:, out_vid:, slot: tg_slot)))
-            else #outOfBounds -> p,
-        )
-      } else { (e.set(v, true) else #outOfBounds -> e, p) };
+        p1 = if v >= K[#zero] && v < p.len {
+          cur_p = p[v] else #outOfBounds -> empty_s;
+          p0 = p.set(v, empty_s) else #outOfBounds -> empty_ps;
+          p0.set(v, cur_p.push(TupleProjSite(nid:, out_vid:, slot: tg_slot))) else #outOfBounds -> empty_ps
+        } else { p };
+        (e, p1)
+      } else {
+        e1 = if v >= K[#zero] && v < e.len { e.set(v, true) else #outOfBounds -> empty_b } else { e };
+        (e1, p)
+      };
     };
     uc' = inner.u;
     esc' = inner.e;
@@ -136,6 +144,8 @@ local index_region_nodes(
 use_index_build(m: ZirModule, preorder: [RegionId], in_crypto: [bool]) -> UseIndex {
   vlen = m.values.len;
   empty_s: [TupleProjSite] = [];
+  empty_i: [int] = [];
+  empty_b: [bool] = [];
   init = loop i {
     initial .uc: [int] = [];
     initial .esc: [bool] = [];
@@ -164,8 +174,9 @@ use_index_build(m: ZirModule, preorder: [RegionId], in_crypto: [bool]) -> UseInd
       initial .e = esc;
       while j < reg.results.len;
       v = get_int(reg.results, j, K[#invalid]);
-      u' = u.set(v, get_int(u, v, K[#zero]) + K[#one]) else #outOfBounds -> u;
-      e' = e.set(v, true) else #outOfBounds -> e;
+      nv = get_int(u, v, K[#zero]) + K[#one];
+      u' = if v >= K[#zero] && v < u.len { u.set(v, nv) else #outOfBounds -> empty_i } else { u };
+      e' = if v >= K[#zero] && v < e.len { e.set(v, true) else #outOfBounds -> empty_b } else { e };
     };
     after_nodes = index_region_nodes(m, reg.nodes, crypto, init.it, after_res.u, after_res.e, ps);
     uc' = after_nodes.use_counts;

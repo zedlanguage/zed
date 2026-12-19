@@ -1,0 +1,301 @@
+//! Unit, determinism, `@preallocated` RAM ceiling, and fail-closed negative-control test suite for
+//! `zed/backend/mcu_cortex_m/elf_vector_link.zed` (`PortCaps = []`).
+
+import elf_vector_link.{
+  ARM_ELF32,
+  CORTEX_VEC_IDX,
+  CortexLinkOutput,
+  CortexMImage,
+  CortexMMemMap,
+  CortexVectors,
+  cortex_elf_digest,
+  cortex_m_mem_map,
+  link_cortex_m_elf32,
+  verify_cortex_elf32,
+};
+
+/// Minimal Thumb-2 ARMv7E-M `.text` bytes (`Reset_Handler` @ 0, `HardFault` @ 8, `SysTick` @ 12, `Default` @
+/// 16, `IRQ0` @ 20: `MOVS r0, #42; B .; BKPT #0; BX lr; B .; BX lr`).
+local sample_thumb2_text() -> [int] = [
+  0x2A,
+  0x20,
+  0xFE,
+  0xE7,
+  0x00,
+  0xBF,
+  0x00,
+  0xBF,
+  0x00,
+  0xBE,
+  0xFE,
+  0xE7,
+  0x70,
+  0x47,
+  0x00,
+  0xBF,
+  0xFE,
+  0xE7,
+  0x00,
+  0xBF,
+  0x70,
+  0x47,
+  0x00,
+  0xBF,
+];
+
+local sample_vectors() -> CortexVectors = CortexVectors(
+  reset_off: 0,
+  hard_fault_off: 8,
+  systick_off: 12,
+  default_off: 16,
+  irq_offsets: [20, 20],
+);
+
+local with_elf(out: CortexLinkOutput, elf32: [int]) -> CortexLinkOutput = CortexLinkOutput(
+  elf32:,
+  raw_bin: out.raw_bin,
+  initial_msp: out.initial_msp,
+  entry_va: out.entry_va,
+  hard_fault_va: out.hard_fault_va,
+  systick_va: out.systick_va,
+  vec_bytes: out.vec_bytes,
+  text_va: out.text_va,
+  rodata_va: out.rodata_va,
+  data_lma: out.data_lma,
+  data_va: out.data_va,
+  bss_va: out.bss_va,
+  flash_used: out.flash_used,
+  sram_used: out.sram_used,
+  digest: cortex_elf_digest(elf32),
+);
+
+/// Verifies ELF32 headers, Cortex-M vector table (MSP, Thumb LSB=1), determinism, and multi-board parity.
+test_cortex_m_vector_table_and_elf32(_k: int) -> (bool, bool, bool, bool) {
+  txt = sample_thumb2_text();
+  vecs = sample_vectors();
+  stm = cortex_m_mem_map(#stm32f407);
+  img = CortexMImage(
+    mem: stm,
+    vectors: vecs,
+    text: txt,
+    rodata: [1, 2, 3, 4, 5],
+    data: [0xCA, 0xFE, 0xBA, 0xBE],
+    bss_size: 256,
+  );
+  stm_ok = match link_cortex_m_elf32(img) {
+    #linkErr(_) -> false,
+    out -> match link_cortex_m_elf32(img) {
+      #linkErr(_) -> false,
+      out2 -> verify_cortex_elf32(out)
+        && out.digest == out2.digest
+        && out.initial_msp == 0x20020000
+        && out.vec_bytes == 72
+        && out.text_va == 0x08000048
+        && out.entry_va == 0x08000049
+        && out.hard_fault_va == 0x08000051
+        && out.systick_va == 0x08000055
+        && out.data_va == 0x20000000
+        && out.sram_used == 4 + 256 + 8192
+        && out.flash_used == out.raw_bin.len,
+    },
+  };
+  rp_ok = match link_cortex_m_elf32(
+    CortexMImage(
+      mem: cortex_m_mem_map(#rp2350M33),
+      vectors: vecs,
+      text: txt,
+      rodata: [9, 8],
+      data: [1, 2, 3, 4],
+      bss_size: 128,
+    ),
+  ) {
+    #linkErr(_) -> false,
+    out -> verify_cortex_elf32(out) && out.initial_msp == 0x20082000 && out.entry_va == 0x10000049,
+  };
+  nrf_ok = match link_cortex_m_elf32(
+    CortexMImage(
+      mem: cortex_m_mem_map(#nrf52840),
+      vectors: vecs,
+      text: txt,
+      rodata: [],
+      data: [],
+      bss_size: 64,
+    ),
+  ) {
+    #linkErr(_) -> false,
+    out -> verify_cortex_elf32(out) && out.entry_va == 0x00000049,
+  };
+  bimap_ok = CORTEX_VEC_IDX.inv[CORTEX_VEC_IDX[#initialMsp]] == #initialMsp
+    && CORTEX_VEC_IDX.inv[CORTEX_VEC_IDX[#resetHandler]] == #resetHandler
+    && CORTEX_VEC_IDX.inv[CORTEX_VEC_IDX[#hardFaultHandler]] == #hardFaultHandler
+    && CORTEX_VEC_IDX.inv[CORTEX_VEC_IDX[#sysTickHandler]] == #sysTickHandler
+    && ARM_ELF32[#emArm] == 40;
+  (stm_ok, rp_ok, nrf_ok, bimap_ok)
+} test { 0 -> (true, true, true, true) }
+
+/// Verifies exact `@preallocated` total RAM ceiling boundary vs `#preallocCeilingExceeded` & `#sramOverflow`.
+test_preallocated_ram_ceiling_and_sram_overflow(_k: int) -> (bool, bool, bool) {
+  txt = sample_thumb2_text();
+  vecs = sample_vectors();
+  capped = CortexMMemMap(
+    flash_base: 0x00000000,
+    flash_size: 262144,
+    sram_base: 0x20000000,
+    sram_size: 32768,
+    stack_reserve: 2048,
+    prealloc_ram_ceiling: 4096,
+    e_flags: ARM_ELF32[#efEabi5Soft],
+  );
+  at_ceiling_ok = match link_cortex_m_elf32(
+    CortexMImage(mem: capped, vectors: vecs, text: txt, rodata: [], data: [1, 2, 3, 4], bss_size: 2044),
+  ) {
+    #linkErr(_) -> false,
+    out -> verify_cortex_elf32(out) && out.sram_used == 4096,
+  };
+  over_ceiling_rej = match link_cortex_m_elf32(
+    CortexMImage(mem: capped, vectors: vecs, text: txt, rodata: [], data: [1, 2, 3, 4], bss_size: 2048),
+  ) {
+    #linkErr(#preallocCeilingExceeded) -> true,
+    _ -> false,
+  };
+  over_sram_rej = match link_cortex_m_elf32(
+    CortexMImage(
+      mem: cortex_m_mem_map(#samd21),
+      vectors: vecs,
+      text: txt,
+      rodata: [],
+      data: [1, 2, 3, 4],
+      bss_size: 32768,
+    ),
+  ) {
+    #linkErr(#sramOverflow) -> true,
+    _ -> false,
+  };
+  (at_ceiling_ok, over_ceiling_rej, over_sram_rej)
+} test { 0 -> (true, true, true) }
+
+/// Fail-closed negative controls for alignment, handler offsets, flash overflow, and ELF corruption.
+test_cortex_m_negative_controls(_k: int) -> (bool, bool, bool, bool) {
+  txt = sample_thumb2_text();
+  vecs = sample_vectors();
+  sam = cortex_m_mem_map(#samd21);
+  empty_and_size = match link_cortex_m_elf32(
+    CortexMImage(mem: sam, vectors: vecs, text: [], rodata: [], data: [], bss_size: 0),
+  ) {
+    #linkErr(#emptyText) -> true,
+    _ -> false,
+  }
+    && match link_cortex_m_elf32(
+      CortexMImage(mem: sam, vectors: vecs, text: txt, rodata: [], data: [], bss_size: -4),
+    ) {
+      #linkErr(#invalidSize) -> true,
+      _ -> false,
+    };
+  misaligned_rej = match link_cortex_m_elf32(
+    CortexMImage(
+      mem: CortexMMemMap(
+        flash_base: 0x08000040,
+        flash_size: 65536,
+        sram_base: 0x20000000,
+        sram_size: 32768,
+        stack_reserve: 2048,
+        prealloc_ram_ceiling: 32768,
+        e_flags: ARM_ELF32[#efEabi5Soft],
+      ),
+      vectors: vecs,
+      text: txt,
+      rodata: [],
+      data: [],
+      bss_size: 0,
+    ),
+  ) {
+    #linkErr(#misalignedFlashOrSram) -> true,
+    _ -> false,
+  };
+  odd_handler_and_flash = match link_cortex_m_elf32(
+    CortexMImage(
+      mem: sam,
+      vectors: CortexVectors(
+        reset_off: 1,
+        hard_fault_off: 8,
+        systick_off: 12,
+        default_off: 16,
+        irq_offsets: [],
+      ),
+      text: txt,
+      rodata: [],
+      data: [],
+      bss_size: 0,
+    ),
+  ) {
+    #linkErr(#badHandlerOffset) -> true,
+    _ -> false,
+  }
+    && match link_cortex_m_elf32(
+      CortexMImage(
+        mem: CortexMMemMap(
+          flash_base: 0x08000000,
+          flash_size: 64,
+          sram_base: 0x20000000,
+          sram_size: 32768,
+          stack_reserve: 2048,
+          prealloc_ram_ceiling: 32768,
+          e_flags: ARM_ELF32[#efEabi5Soft],
+        ),
+        vectors: vecs,
+        text: txt,
+        rodata: [],
+        data: [],
+        bss_size: 0,
+      ),
+    ) {
+      #linkErr(#flashOverflow) -> true,
+      _ -> false,
+    };
+  corrupt_rej = match link_cortex_m_elf32(
+    CortexMImage(mem: sam, vectors: vecs, text: txt, rodata: [], data: [1, 2, 3, 4], bss_size: 16),
+  ) {
+    #linkErr(_) -> false,
+    out -> {
+      bad_em = out.elf32.set(18, 0) else #outOfBounds -> [];
+      bad_thumb_entry = out.elf32.set(24, bitAnd(out.entry_va, 254)) else #outOfBounds -> [];
+      bad_rsv_vec = out.elf32.set(116 + 28, 1) else #outOfBounds -> [];
+      !verify_cortex_elf32(with_elf(out, bad_em))
+        && !verify_cortex_elf32(with_elf(out, bad_thumb_entry))
+        && !verify_cortex_elf32(with_elf(out, bad_rsv_vec))
+    },
+  };
+  (empty_and_size, misaligned_rej, odd_handler_and_flash, corrupt_rej)
+} test { 0 -> (true, true, true, true) }
+
+/// Deterministic `O(n)` Cortex-M ELF32 linking workload for 4-way parity and scaling checks.
+bench_cortex_m_link(iters: int) -> int {
+  txt = sample_thumb2_text();
+  vecs = sample_vectors();
+  stm = cortex_m_mem_map(#stm32f407);
+  loop i {
+    while i < iters;
+    initial .acc = 0;
+    img = CortexMImage(
+      mem: stm,
+      vectors: vecs,
+      text: txt,
+      rodata: [1, 2, 3, 4],
+      data: [i mod 251, 2, 3, 4],
+      bss_size: 128,
+    );
+    acc' = match link_cortex_m_elf32(img) {
+      #linkErr(_) -> acc,
+      out -> if verify_cortex_elf32(out) then (acc + out.digest) mod 1000000007 else acc,
+    };
+  }.acc
+}
+
+/// Entrypoint for 4-way differential parity (`--interp == --opt off == --opt release == stripped AOT ELF`).
+main() -> int {
+  (a0, a1, a2, a3) = test_cortex_m_vector_table_and_elf32(0);
+  (b0, b1, b2) = test_preallocated_ram_ceiling_and_sram_overflow(0);
+  (c0, c1, c2, c3) = test_cortex_m_negative_controls(0);
+  all_ok = a0 && a1 && a2 && a3 && b0 && b1 && b2 && c0 && c1 && c2 && c3;
+  if !all_ok { 0 } else { 1000000 + bench_cortex_m_link(4) mod 1000000 }
+}

@@ -111,8 +111,11 @@ sroa_shape_eq(a: SroaAggShape, b: SroaAggShape) -> bool = match (a, b) {
 
 /// Swaps indices `pos - 1` and `pos` in [arr] safely.
 local swap_kv(arr: [KeyValPair], pos: int, prev: KeyValPair, cur: KeyValPair) -> [KeyValPair] {
-  a1 = arr.set(pos, prev) else #outOfBounds -> arr;
-  a1.set(pos - 1, cur) else #outOfBounds -> a1
+  if pos < 1 || pos >= arr.len { arr } else {
+    empty_kv: [KeyValPair] = [];
+    a1 = arr.set(pos, prev) else #outOfBounds -> empty_kv;
+    a1.set(pos - 1, cur) else #outOfBounds -> empty_kv
+  }
 }
 
 /// Insertion-sorts [pairs] (`len <= 16`) ascending by [sroa_map_key_cmp].

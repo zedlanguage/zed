@@ -18,6 +18,7 @@ import check.elab.lower_coll_corpus.{
   guard_non_atom,
   int_f,
   key_at,
+  maybe_seq_ordered_values,
 };
 import check.elab.lower_coll_corpus.extrema.{
   emit_zir_extrema_by,
@@ -203,7 +204,7 @@ local emit_zir_only_zero(ctx: ZirLowerer, coll: ValueId, fact: EdgeFact, span: S
     fact,
     span,
     (c, br) -> {
-      (c1, vals) = zir_emit_prim(c, br, #seqOrderedValues, [coll], edge_fact_unknown(), span);
+      (c1, vals) = maybe_seq_ordered_values(c, br, coll, edge_fact_unknown(), span);
       (c2, len) = zir_emit_prim(c1, br, #arrayLen, [vals], int_f(), span);
       (c3, zero) = emit_int(c2, br, 0, span);
       (c4, one) = emit_int(c3, br, 1, span);
@@ -361,7 +362,7 @@ emit_zir_search_op(
       a0,
       fact,
       span,
-      (c, br) -> zir_emit_prim(c, br, #seqOrderedValues, [a0], fact, span),
+      (c, br) -> maybe_seq_ordered_values(c, br, a0, fact, span),
     ),
   }
 }

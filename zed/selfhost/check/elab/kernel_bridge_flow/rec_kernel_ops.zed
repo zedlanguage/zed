@@ -15,14 +15,8 @@ import check.s4_core.plan_types.{AbortAtomCheck, RecShapeGraph, ShapeNode};
 /// Total singleton-key map for iterative recursion-kernel frame opcodes (`0..=4`).
 REC_KERNEL_OP = { #enter -> 0, #rebuild -> 1, #applyAlg -> 2, #arrCollect -> 3, #mapCollect -> 4 };
 
-/// Zero integer constant for tuple slot 0.
-local ZERO_INT = 0;
-
-/// One integer constant for tuple slot 1 and index increments.
-local ONE_INT = 1;
-
-/// Two integer constant for tuple slot 2.
-local TWO_INT = 2;
+/// Auto-total constant map of local numeric constants.
+local C = { #zeroInt -> 0, #oneInt -> 1, #twoInt -> 2 };
 
 /// Six synthetic symbols threaded through one step of the Z-combinator worklist driver.
 ///
@@ -129,7 +123,7 @@ wrap_kabort_check(ctx: KernelLowerer, out_sym: SymId, chk: AbortAtomCheck, ok_co
         initial .c = c1;
         initial .arms: [MatchArm] = [];
         while i < tags.len;
-        tag = tags[i] else #outOfBounds -> SymId(raw: ZERO_INT);
+        tag = tags[i] else #outOfBounds -> SymId(raw: C[#zeroInt]);
         (ar1, p0) = pat_alloc(c.arena, #atom(tag, []));
         (ar2, pw_in) = pat_alloc(ar1, #wildcard);
         (ar3, p1) = pat_alloc(ar2, #atom(tag, [pw_in]));
@@ -180,8 +174,8 @@ pop_k_res_prep(ctx: KernelLowerer, r_sym: SymId, k: int, span: Span) -> (
     initial .c = st.c;
     initial .out: [TermId] = [];
     while j < st.rev_syms.len;
-    idx = st.rev_syms.len - ONE_INT - j;
-    s = st.rev_syms[idx] else #outOfBounds -> SymId(raw: ZERO_INT);
+    idx = st.rev_syms.len - C[#oneInt] - j;
+    s = st.rev_syms[idx] else #outOfBounds -> SymId(raw: C[#zeroInt]);
     (c1, sv) = kvar(c, s, span);
     c' = c1;
     out' = out.push(sv);
@@ -196,15 +190,15 @@ pop_k_res_wrap(ctx: KernelLowerer, binds: [PopResBind], body: TermId, span: Span
     initial .c = ctx;
     initial .cur = body;
     while k < binds.len;
-    idx = binds.len - ONE_INT - k;
+    idx = binds.len - C[#oneInt] - k;
     (c_n, cur_n) = match binds[idx] {
       #outOfBounds -> (c, cur),
       b -> {
         (c1, pv1) = kvar(c, b.p_sym, span);
-        (c2, g1) = ktuple_get(c1, pv1, ONE_INT, span);
+        (c2, g1) = ktuple_get(c1, pv1, C[#oneInt], span);
         (c3, b2) = klet(c2, b.item_sym, g1, cur, span);
         (c4, pv0) = kvar(c3, b.p_sym, span);
-        (c5, g0) = ktuple_get(c4, pv0, ZERO_INT, span);
+        (c5, g0) = ktuple_get(c4, pv0, C[#zeroInt], span);
         (c6, b1) = klet(c5, b.next_r, g0, b2, span);
         klet(c6, b.p_sym, b.p_term, b1, span)
       },
@@ -269,8 +263,8 @@ local emit_krebuild_node(ctx: KernelLowerer, snode: ShapeNode, ssyms: RecStepSym
     pairs = loop i {
       initial .out: [{ name: SymId, term: TermId }] = [];
       while i < fields.len;
-      (fname, _) = fields[i] else #outOfBounds -> (SymId(raw: ZERO_INT), ZERO_INT);
-      it = items[i] else #outOfBounds -> TermId(raw: ZERO_INT);
+      (fname, _) = fields[i] else #outOfBounds -> (SymId(raw: C[#zeroInt]), C[#zeroInt]);
+      it = items[i] else #outOfBounds -> TermId(raw: C[#zeroInt]);
       out' = out.push({ name: fname, term: it });
     }.out;
     (c2, built) = kalloc(c1, #record(pairs), span);
@@ -301,8 +295,8 @@ build_kalg_dispatch(
     initial .arms: [MatchArm] = [];
     while m_idx < shape.members.len;
     alg_s = cb_syms[m_idx] else #outOfBounds -> ssyms.r_sym;
-    (c1, cur_r, items, binds) = pop_k_res_prep(c, ssyms.r_sym, ONE_INT, span);
-    lv = items[ZERO_INT] else #outOfBounds -> cur_r;
+    (c1, cur_r, items, binds) = pop_k_res_prep(c, ssyms.r_sym, C[#oneInt], span);
+    lv = items[C[#zeroInt]] else #outOfBounds -> cur_r;
     (c2, out_s) = kfresh_sym(c1);
     (c3, callee) = kvar(c2, alg_s, span);
     (c4, app_t) = kalloc(c3, #app(callee, [lv]), span);
@@ -336,18 +330,18 @@ build_kalg_dispatch(
 ///
 /// Mirrors `build_karr_collect_arm` in `rec_kernel_ops.rs`.
 build_karr_collect_arm(ctx: KernelLowerer, ssyms: RecStepSyms, span: Span) -> (KernelLowerer, TermId) {
-  (c1, cur_r, items, binds) = pop_k_res_prep(ctx, ssyms.r_sym, ONE_INT, span);
-  item_r = items[ZERO_INT] else #outOfBounds -> cur_r;
+  (c1, cur_r, items, binds) = pop_k_res_prep(ctx, ssyms.r_sym, C[#oneInt], span);
+  item_r = items[C[#zeroInt]] else #outOfBounds -> cur_r;
   (c2, acc_s) = kfresh_sym(c1);
   (c3, vv0) = kvar(c2, ssyms.val_sym, span);
-  (c4, arr_v) = ktuple_get(c3, vv0, ZERO_INT, span);
+  (c4, arr_v) = ktuple_get(c3, vv0, C[#zeroInt], span);
   (c5, vv1) = kvar(c4, ssyms.val_sym, span);
-  (c6, idx) = ktuple_get(c5, vv1, ONE_INT, span);
+  (c6, idx) = ktuple_get(c5, vv1, C[#oneInt], span);
   (c7, len) = kprim(c6, #arrayLen, [arr_v], span);
   (c8, more) = kprim(c7, #lt, [idx, len], span);
   (va1, uv) = val_unit(c8.va);
   (c9, unit_t) = kalloc(c8 with { va = va1 }, #lit(uv), span);
-  (c10, one_t) = kint(c9, ONE_INT, span);
+  (c10, one_t) = kint(c9, C[#oneInt], span);
   (c11, idx1) = kprim(c10, #add, [idx, one_t], span);
   (c12, st1) = kalloc(c11, #tuple([arr_v, idx1]), span);
   (c13, c_op) = kint(c12, REC_KERNEL_OP[#arrCollect], span);
@@ -374,23 +368,23 @@ build_karr_collect_arm(ctx: KernelLowerer, ssyms: RecStepSyms, span: Span) -> (K
 ///
 /// Mirrors `build_kmap_collect_arm` in `rec_kernel_ops.rs`.
 build_kmap_collect_arm(ctx: KernelLowerer, ssyms: RecStepSyms, span: Span) -> (KernelLowerer, TermId) {
-  (c1, cur_r, items, binds) = pop_k_res_prep(ctx, ssyms.r_sym, ONE_INT, span);
-  val_r = items[ZERO_INT] else #outOfBounds -> cur_r;
+  (c1, cur_r, items, binds) = pop_k_res_prep(ctx, ssyms.r_sym, C[#oneInt], span);
+  val_r = items[C[#zeroInt]] else #outOfBounds -> cur_r;
   (c2, map_s) = kfresh_sym(c1);
   (c3, vv0) = kvar(c2, ssyms.val_sym, span);
-  (c4, keys) = ktuple_get(c3, vv0, ZERO_INT, span);
+  (c4, keys) = ktuple_get(c3, vv0, C[#zeroInt], span);
   (c5, vv1) = kvar(c4, ssyms.val_sym, span);
-  (c6, mvals) = ktuple_get(c5, vv1, ONE_INT, span);
+  (c6, mvals) = ktuple_get(c5, vv1, C[#oneInt], span);
   (c7, vv2) = kvar(c6, ssyms.val_sym, span);
-  (c8, idx) = ktuple_get(c7, vv2, TWO_INT, span);
-  (c9, one_a) = kint(c8, ONE_INT, span);
+  (c8, idx) = ktuple_get(c7, vv2, C[#twoInt], span);
+  (c9, one_a) = kint(c8, C[#oneInt], span);
   (c10, prev_i) = kprim(c9, #sub, [idx, one_a], span);
   (c11, key_v) = kprim(c10, #tupleGet, [keys, prev_i], span);
   (c12, len) = kprim(c11, #arrayLen, [keys], span);
   (c13, more) = kprim(c12, #lt, [idx, len], span);
   (va1, uv) = val_unit(c13.va);
   (c14, unit_t) = kalloc(c13 with { va = va1 }, #lit(uv), span);
-  (c15, one_b) = kint(c14, ONE_INT, span);
+  (c15, one_b) = kint(c14, C[#oneInt], span);
   (c16, idx1) = kprim(c15, #add, [idx, one_b], span);
   (c17, st1) = kalloc(c16, #tuple([keys, mvals, idx1]), span);
   (c18, c_op) = kint(c17, REC_KERNEL_OP[#mapCollect], span);

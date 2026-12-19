@@ -102,6 +102,9 @@ local emit_lea2(dst: int, src: int, s1: int, mode2: int, arg2: int) -> [int] | #
   }
 }
 
+/// SIB scale shift constants (`1x`, `2x`, `4x`, `8x`) for `LEA` strength reduction.
+local LEA_SCALE = { #x1 -> 0, #x2 -> 1, #x4 -> 2, #x8 -> 3 };
+
 /// Lowers `dst = src * c` to a Z3-proved 1-to-2 instruction `LEA` / `LEA+SHL` byte sequence.
 ///
 /// Covers all 18 high-ROI small constants `{2, 3, 5, 9}` (1 `LEA`) and
@@ -120,22 +123,21 @@ x64_lower_mul_const(dst: int, src: int, c: int) -> [int] | #noMatch | #invalidIn
     == LEA_MUL[#x2] { x64_encode_lea_sib(dst, src, src, 0, 0) } else if c == LEA_MUL[#x3] {
     x64_encode_lea_sib(dst, src, src, 1, 0)
   } else if c == LEA_MUL[#x5] { x64_encode_lea_sib(dst, src, src, 2, 0) } else if c == LEA_MUL[#x9] {
-    x64_encode_lea_sib(dst, src, src, 3, 0)
+    x64_encode_lea_sib(dst, src, src, LEA_SCALE[#x8], 0)
   } else if c == LEA_MUL[#x6] { emit_lea2(dst, src, 1, 0, 0) } else if c == LEA_MUL[#x10] {
     emit_lea2(dst, src, 2, 0, 0)
   } else if c == LEA_MUL[#x12] { emit_lea2(dst, src, 1, 1, 2) } else if c == LEA_MUL[#x15] {
     emit_lea2(dst, src, 1, 0, 2)
-  } else if c == LEA_MUL[#x18] { emit_lea2(dst, src, 3, 0, 0) } else if c == LEA_MUL[#x20] {
+  } else if c == LEA_MUL[#x18] { emit_lea2(dst, src, LEA_SCALE[#x8], 0, 0) } else if c == LEA_MUL[#x20] {
     emit_lea2(dst, src, 2, 1, 2)
-  } else if c == LEA_MUL[#x24] { emit_lea2(dst, src, 1, 1, 3) } else if c == LEA_MUL[#x25] {
+  } else if c == LEA_MUL[#x24] { emit_lea2(dst, src, 1, 1, LEA_SCALE[#x8]) } else if c == LEA_MUL[#x25] {
     emit_lea2(dst, src, 2, 0, 2)
-  } else if c == LEA_MUL[#x27] { emit_lea2(dst, src, 1, 0, 3) } else if c == LEA_MUL[#x36] {
-    emit_lea2(dst, src, 3, 1, 2)
-  } else if c == LEA_MUL[#x40] { emit_lea2(dst, src, 2, 1, 3) } else if c == LEA_MUL[#x45] {
-    emit_lea2(dst, src, 2, 0, 3)
-  } else if c == LEA_MUL[#x72] { emit_lea2(dst, src, 3, 1, 3) } else if c == LEA_MUL[#x81] {
-    emit_lea2(dst, src, 3, 0, 3)
-  } else { #noMatch }
+  } else if c == LEA_MUL[#x27] { emit_lea2(dst, src, 1, 0, LEA_SCALE[#x8]) } else if c == LEA_MUL[#x36] {
+    emit_lea2(dst, src, LEA_SCALE[#x8], 1, 2)
+  } else if c == LEA_MUL[#x40] { emit_lea2(dst, src, 2, 1, LEA_SCALE[#x8]) } else if c == LEA_MUL[#x45] {
+    emit_lea2(dst, src, 2, 0, LEA_SCALE[#x8])
+  } else if c == LEA_MUL[#x72] { emit_lea2(dst, src, LEA_SCALE[#x8], 1, LEA_SCALE[#x8]) } else if c
+    == LEA_MUL[#x81] { emit_lea2(dst, src, LEA_SCALE[#x8], 0, LEA_SCALE[#x8]) } else { #noMatch }
 }
 
 /// Lowers 3-operand `dst = a + b + disp` into a single flag-preserving `lea dst, [base + index + disp]`.

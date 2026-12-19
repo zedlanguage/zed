@@ -6,21 +6,13 @@
 //! import ids; reachability is an `O(atoms + relocs)` CSR worklist mark-sweep from the entry and exports.
 
 import abi_spec.{IsaKind};
-import link_bytes.{align_up, append, append_range, argsort, fill, gb, sb};
+import link_bytes.{align_up, append, append_range, argsort, fill, gb, push_zeros, sb};
 
 /// Section class: executable code.
 UI_SEC = { #text -> 0, #rodata -> 1, #data -> 2, #bss -> 3 };
 
-/// Section class: read-only constants.
-
-/// Section class: initialized writable data.
-
-/// Section class: zero-initialized writable data (no file bytes).
-
 /// Relocation target namespace: another atom of the image.
 UI_TGT = { #atom -> 0, #import -> 1 };
-
-/// Relocation target namespace: an external OS import.
 
 /// `R_X86_64_PC32`: 32-bit `S + A - P` (imports resolve to their GOT/IAT slot for `call [rip + slot]`).
 UI_RELOC = {
@@ -41,46 +33,8 @@ UI_RELOC = {
   #wasmAddrI32 -> 15,
 };
 
-/// `R_X86_64_PLT32`: 32-bit `S + A - P` branch (imports resolve to a synthesized stub/thunk).
-
-/// `R_X86_64_64`: absolute 64-bit `S + A` (emits ASLR base relocations / chained rebases).
-
-/// `R_X86_64_GOTPCREL`: 32-bit `G + A - P` through a synthesized GOT slot.
-
-/// `R_AARCH64_CALL26`: `BL` imm26 (veneer when beyond `±128 MiB`).
-
-/// `R_AARCH64_JUMP26`: `B` imm26 (veneer when beyond `±128 MiB`).
-
-/// `R_AARCH64_ADR_PREL_PG_HI21` / `ARM64_RELOC_PAGE21`: `ADRP` page delta.
-
-/// `R_AARCH64_ADD_ABS_LO12_NC` / `ARM64_RELOC_PAGEOFF12`: `ADD` low 12 bits.
-
-/// `ARM64_RELOC_GOT_LOAD_PAGE21`: `ADRP` page delta of a GOT slot.
-
-/// `ARM64_RELOC_GOT_LOAD_PAGEOFF12`: scaled `LDR x` low 12 bits of a GOT slot.
-
-/// `R_AARCH64_ABS64`: absolute 64-bit `S + A`.
-
-/// `R_AARCH64_LDST64_ABS_LO12_NC`: scaled `LDR`/`STR x` low 12 bits.
-
-/// `R_WASM_FUNCTION_INDEX_LEB`: 5-byte padded ULEB function index.
-
-/// `R_WASM_MEMORY_ADDR_SLEB`: 5-byte padded SLEB linear-memory address.
-
-/// `R_WASM_MEMORY_ADDR_I32`: 4-byte little-endian linear-memory address inside data.
-
 /// Import library: `kernel32.dll`.
 UI_LIB = { #kernel32 -> 0, #ws2_32 -> 1, #bcrypt -> 2, #ntdll -> 3, #libsystem -> 4, #wasi -> 5 };
-
-/// Import library: `ws2_32.dll`.
-
-/// Import library: `bcrypt.dll`.
-
-/// Import library: `ntdll.dll`.
-
-/// Import library: `/usr/lib/libSystem.B.dylib`.
-
-/// Import module: `wasi_snapshot_preview1`.
 
 /// Composite sort-key stride separating library id from import id in `ui_import_order`.
 local UI_CFG = { #importKeyStride -> 1048576 };
@@ -251,26 +205,28 @@ ui_set_entry(img: UnitImage, atom: int) -> UnitImage = img with {
 /// Marks [atom] as an exported reachability root (`@export` / `--gc-sections` keep set).
 ui_add_root(img: UnitImage, atom: int) -> UnitImage = img with { roots = img.roots.push(atom) };
 
-/// Whether every element of [xs] equals [v].
-local all_eq(xs: [int], v: int) -> bool = loop i {
-  initial .ok = true;
-  while i < xs.len && ok;
-  ok' = gb(xs, i) == v;
-}.ok;
-
-/// Checks every atom range, relocation site, and target id (`#invalidImage` fails closed).
+/// Whether every element of [xs] equals [v]. Checks every atom range, relocation site, and target id
+/// (`#invalidImage` fails closed).
 ui_validate(img: UnitImage) -> #ok | #invalidImage {
   na = img.atom_sect.len;
   nr = img.rel_kind.len;
   ni = img.imp_lib.len;
   nu = img.unw_atom.len;
-  lens_ok = all_eq(
-    [img.atom_start.len, img.atom_size.len, img.atom_align.len, img.atom_name.len, img.atom_wasm_type.len],
-    na,
-  )
-    && all_eq([img.rel_atom.len, img.rel_off.len, img.rel_tgt.len, img.rel_ext.len, img.rel_add.len], nr)
-    && all_eq([img.imp_name.len, img.imp_wasm_type.len], ni)
-    && all_eq([img.unw_prolog.len, img.unw_frame.len, img.unw_fp.len], nu);
+  lens_ok = img.atom_start.len == na
+    && img.atom_size.len == na
+    && img.atom_align.len == na
+    && img.atom_name.len == na
+    && img.atom_wasm_type.len == na
+    && img.rel_atom.len == nr
+    && img.rel_off.len == nr
+    && img.rel_tgt.len == nr
+    && img.rel_ext.len == nr
+    && img.rel_add.len == nr
+    && img.imp_name.len == ni
+    && img.imp_wasm_type.len == ni
+    && img.unw_prolog.len == nu
+    && img.unw_frame.len == nu
+    && img.unw_fp.len == nu;
   atoms_ok = loop i {
     initial .ok = lens_ok
       && na > 0
@@ -354,6 +310,7 @@ ui_gc_sections(img: UnitImage) -> GcResult {
   marked = loop step {
     initial .live = fill(na, 0);
     initial .imps = fill(img.imp_lib.len, 0);
+    initial .total = 0;
     initial stack = seeds;
     initial sp = seeds.len;
     while sp > 0 && step < na + seeds.len + nr + 1;
@@ -368,8 +325,7 @@ ui_gc_sections(img: UnitImage) -> GcResult {
       while lo + e < hi;
       r = gb(csr.edges, lo + e);
       t = gb(img.rel_tgt, r);
-      ext = gb(img.rel_ext, r) == UI_TGT[#import];
-      if ext {
+      if gb(img.rel_ext, r) == UI_TGT[#import] {
         im' = sb(im, t, 1);
       } else {
         st' = if n < st.len then sb(st, n, t) else st.push(t);
@@ -377,16 +333,12 @@ ui_gc_sections(img: UnitImage) -> GcResult {
       };
     };
     live' = if fresh then sb(live, top, 1) else live;
+    total' = if fresh then total + 1 else total;
     imps' = scan.im;
     stack' = scan.st;
     sp' = scan.n;
   };
-  total = loop i {
-    initial .n = 0;
-    while i < na;
-    n' = n + gb(marked.live, i);
-  }.n;
-  GcResult(atom_live: marked.live, imp_live: marked.imps, live_count: total)
+  GcResult(atom_live: marked.live, imp_live: marked.imps, live_count: marked.total)
 }
 
 /// Lays out the live atoms of one section class at [base], in atom-id order, honouring alignment.
@@ -398,15 +350,15 @@ ui_layout_section(img: UnitImage, gc: GcResult, sect: int, base: int, addr_in: [
     initial .size = 0;
     while i < img.atom_sect.len;
     take = gb(gc.atom_live, i) == 1 && gb(img.atom_sect, i) == sect;
-    at = align_up(base + size, gb(img.atom_align, i)) - base;
-    padded = if take && sect != UI_SEC[#bss] then append(bytes, fill(at - size, 0)) else bytes;
-    st = gb(img.atom_start, i);
-    sz = gb(img.atom_size, i);
-    copied = if take && sect != UI_SEC[#bss] then append_range(padded, img.bytes, st, sz) else padded;
     if take {
+      at = align_up(base + size, gb(img.atom_align, i)) - base;
+      st = gb(img.atom_start, i);
+      sz = gb(img.atom_size, i);
       order' = order.push(i);
       addr' = sb(addr, i, base + at);
-      bytes' = copied;
+      bytes' = if sect != UI_SEC[#bss] {
+        append_range(push_zeros(bytes, at - size), img.bytes, st, sz)
+      } else { bytes };
       size' = at + sz;
     };
   };
@@ -425,22 +377,20 @@ struct ImportOrder { order: [int], rank: [int] }
 
 /// Orders the live imports by library then id (deterministic IAT / GOT / chained-import ordinals).
 ui_import_order(img: UnitImage, gc: GcResult) -> ImportOrder {
-  ids = loop i {
-    initial .out: [int] = [];
+  live = loop i {
+    initial .ids: [int] = [];
+    initial .keys: [int] = [];
     while i < img.imp_lib.len;
-    out' = if gb(gc.imp_live, i) == 1 then out.push(i) else out;
-  }.out;
-  keys = loop i {
-    initial .out: [int] = [];
-    while i < ids.len;
-    out' = out.push(gb(img.imp_lib, gb(ids, i)) * UI_CFG[#importKeyStride] + gb(ids, i));
-  }.out;
-  perm = argsort(keys);
+    take = gb(gc.imp_live, i) == 1;
+    ids' = if take then ids.push(i) else ids;
+    keys' = if take then keys.push(gb(img.imp_lib, i) * UI_CFG[#importKeyStride] + i) else keys;
+  };
+  perm = argsort(live.keys);
   r = loop k {
     initial .order: [int] = [];
     initial .rank = fill(img.imp_lib.len, 0);
     while k < perm.len;
-    id = gb(ids, gb(perm, k));
+    id = gb(live.ids, gb(perm, k));
     order' = order.push(id);
     rank' = sb(rank, id, k);
   };

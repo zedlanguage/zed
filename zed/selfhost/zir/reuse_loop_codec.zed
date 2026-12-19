@@ -7,7 +7,6 @@
 //!
 //! Mirrors: crates/zed-zir/src/reuse_loop_codec.rs
 
-import zir.bytes.{int_to_le_bytes};
 import zir.hash.{alpha_hash_module};
 import zir.ir.{ZirModule};
 import zir.rc_reuse.layout.{ReuseLayout, ReuseSizeClass};
@@ -39,6 +38,7 @@ local K = {
   #key_tag_40_shift -> 40,
   #key_size_16_shift -> 16,
   #key_byte_shift -> 8,
+  #byte_mask -> 255,
 };
 
 /// Current binary schema version for `ReuseLoopPlan`.
@@ -314,7 +314,7 @@ local has_sentinel(c: FrameCallableSite) -> bool = match c.refcount_sentinel {
 /// ## Returns
 /// Magic, version, the four length-prefixed record lists and the 32-byte digest.
 encode_reuse_loop_plan(plan: ReuseLoopPlan) -> [int] {
-  head = REUSE_LOOP_CODEC_MAGIC ++ int_to_le_bytes(REUSE_LOOP_CODEC_VERSION, 2);
+  head = push_le_bytes(REUSE_LOOP_CODEC_MAGIC, REUSE_LOOP_CODEC_VERSION, 2);
   b1 = loop i {
     initial .buf = push_u32(head, plan.reuse_sites.len);
     while i < plan.reuse_sites.len;
@@ -344,8 +344,7 @@ encode_reuse_loop_plan(plan: ReuseLoopPlan) -> [int] {
     initial .buf = push_u32(b2, plan.func_escapes.len);
     while i < plan.func_escapes.len;
     e = plan.func_escapes[i] else #outOfBounds -> no_escape();
-    buf' = push_raw_u32(push_raw_u32(buf, e.func), e.param_count)
-      ++ int_to_le_bytes(e.nonescaping_fn_params, 8);
+    buf' = push_le_bytes(push_raw_u32(push_raw_u32(buf, e.func), e.param_count), e.nonescaping_fn_params, 8);
   }.buf;
   b4 = loop i {
     initial .buf = push_u32(b3, plan.closure_sites.len);
@@ -430,4 +429,22 @@ local push_u32(buf: [int], len: int) -> [int] = push_raw_u32(buf, if len > u32_m
 ///
 /// ## Returns
 /// [buf] followed by 4 bytes.
-local push_raw_u32(buf: [int], val: int) -> [int] = buf ++ int_to_le_bytes(val, 4);
+local push_raw_u32(buf: [int], val: int) -> [int] = push_le_bytes(buf, val, 4);
+
+/// Appends [val] as [width] little-endian bytes directly onto [buf] in O(width).
+///
+/// ## Params
+/// - [buf]: Output bytes.
+/// - [val]: Integer value.
+/// - [width]: Byte width.
+///
+/// ## Returns
+/// [buf] extended by [width] little-endian bytes.
+local push_le_bytes(buf: [int], val: int, width: int[0..]) -> [int] {
+  u = if val < 0 then val + shl(1, width * K[#key_byte_shift]) else val;
+  loop i {
+    initial .out = buf;
+    while i < width;
+    out' = out.push(bitAnd(shr(u, i * K[#key_byte_shift]), K[#byte_mask]));
+  }.out
+}

@@ -1,0 +1,488 @@
+//! Pure-Zed ARM Cortex-M (Thumb-2 ARMv7E-M) static ELF32 section layout and interrupt vector-table linker
+//! (`PortCaps = []`, zero external toolchain).
+//!
+//! Emits a valid `ELFCLASS32` / `EM_ARM (40)` bare-metal executable with a VTOR-aligned Cortex-M vector table
+//! (initial 8-byte-aligned MSP, `Reset_Handler` with Thumb LSB=1, `HardFault_Handler`, `SysTick_Handler`,
+//! zeroed architectural reserved slots, optional external IRQs), static
+//! `.isr_vector`/`.text`/`.rodata`/`.data`/`.bss` placement with `@preallocated` total RAM ceiling
+//! enforcement, a contiguous raw Flash BIN image, and a deterministic structural ELF32 verifier.
+
+/// Supported ARM Cortex-M microcontroller board memory-map presets.
+type CortexMBoard = #stm32f407 | #rp2350M33 | #nrf52840 | #samd21;
+
+/// Fail-closed Cortex-M static linker error atoms.
+type CortexLinkErr = #emptyText
+  | #invalidSize
+  | #misalignedFlashOrSram
+  | #badHandlerOffset
+  | #flashOverflow
+  | #sramOverflow
+  | #preallocCeilingExceeded;
+
+/// Static Flash/SRAM memory map, `@preallocated` RAM ceiling, and ARM EABI `e_flags`.
+struct CortexMMemMap {
+  flash_base: int,
+  flash_size: int,
+  sram_base: int,
+  sram_size: int,
+  stack_reserve: int,
+  prealloc_ram_ceiling: int,
+  e_flags: int,
+}
+
+/// Cortex-M exception handler byte offsets relative to `.text` start (must be even and in bounds).
+struct CortexVectors {
+  reset_off: int,
+  hard_fault_off: int,
+  systick_off: int,
+  default_off: int,
+  irq_offsets: [int],
+}
+
+/// Bare-metal ARM Cortex-M firmware sections ready for static placement.
+struct CortexMImage {
+  mem: CortexMMemMap,
+  vectors: CortexVectors,
+  text: [int],
+  rodata: [int],
+  data: [int],
+  bss_size: int,
+}
+
+/// Linked Cortex-M firmware outputs (`ELF32` + raw Flash `BIN`) and resolved addresses.
+struct CortexLinkOutput {
+  elf32: [int],
+  raw_bin: [int],
+  initial_msp: int,
+  entry_va: int,
+  hard_fault_va: int,
+  systick_va: int,
+  vec_bytes: int,
+  text_va: int,
+  rodata_va: int,
+  data_lma: int,
+  data_va: int,
+  bss_va: int,
+  flash_used: int,
+  sram_used: int,
+  digest: int,
+}
+
+/// ELF32 & ARMv7E-M architectural constants (`EM_ARM = 40`, `EF_ARM_EABI_VER5`).
+ARM_ELF32 = {
+  #mag0 -> 0x7F,
+  #mag1 -> 0x45,
+  #mag2 -> 0x4C,
+  #mag3 -> 0x46,
+  #class32 -> 1,
+  #dataLsb -> 1,
+  #evCurrent -> 1,
+  #etExec -> 2,
+  #emArm -> 40,
+  #ehdrSize -> 52,
+  #phdrSize -> 32,
+  #shdrSize -> 40,
+  #phnum -> 2,
+  #shnum -> 7,
+  #ptLoad -> 1,
+  #pfRx -> 5,
+  #pfRw -> 6,
+  #shtNull -> 0,
+  #shtProgbits -> 1,
+  #shtStrtab -> 3,
+  #shtNobits -> 8,
+  #shfAlloc -> 2,
+  #shfWriteAlloc -> 3,
+  #shfAllocExec -> 6,
+  #efEabi5Soft -> 0x05000200,
+  #efEabi5Hard -> 0x05000400,
+  #coreVecWords -> 16,
+  #vtorAlign -> 128,
+};
+
+/// Bijective ARMv7E-M core exception vector slot indices (`BiMap`, slots `0..=15`).
+CORTEX_VEC_IDX = {
+  #initialMsp <-> 0,
+  #resetHandler <-> 1,
+  #nmiHandler <-> 2,
+  #hardFaultHandler <-> 3,
+  #memManageHandler <-> 4,
+  #busFaultHandler <-> 5,
+  #usageFaultHandler <-> 6,
+  #svCallHandler <-> 11,
+  #debugMonHandler <-> 12,
+  #pendSvHandler <-> 14,
+  #sysTickHandler <-> 15,
+};
+
+/// Returns the canonical Flash/SRAM [CortexMMemMap] preset for [board].
+cortex_m_mem_map(board: CortexMBoard) -> CortexMMemMap = match board {
+  #stm32f407 -> CortexMMemMap(
+    flash_base: 0x08000000,
+    flash_size: 1048576,
+    sram_base: 0x20000000,
+    sram_size: 131072,
+    stack_reserve: 8192,
+    prealloc_ram_ceiling: 131072,
+    e_flags: ARM_ELF32[#efEabi5Hard],
+  ),
+  #rp2350M33 -> CortexMMemMap(
+    flash_base: 0x10000000,
+    flash_size: 4194304,
+    sram_base: 0x20000000,
+    sram_size: 532480,
+    stack_reserve: 16384,
+    prealloc_ram_ceiling: 532480,
+    e_flags: ARM_ELF32[#efEabi5Hard],
+  ),
+  #nrf52840 -> CortexMMemMap(
+    flash_base: 0x00000000,
+    flash_size: 1048576,
+    sram_base: 0x20000000,
+    sram_size: 262144,
+    stack_reserve: 8192,
+    prealloc_ram_ceiling: 262144,
+    e_flags: ARM_ELF32[#efEabi5Hard],
+  ),
+  #samd21 -> CortexMMemMap(
+    flash_base: 0x00000000,
+    flash_size: 262144,
+    sram_base: 0x20000000,
+    sram_size: 32768,
+    stack_reserve: 2048,
+    prealloc_ram_ceiling: 32768,
+    e_flags: ARM_ELF32[#efEabi5Soft],
+  ),
+};
+
+local gb(xs: [int], i: int) -> int = xs[i] else #outOfBounds -> 0;
+
+local ub(w: int, sh: int[0..=31], m: int) -> int = bitAnd(shr(w, sh), m);
+
+local align4(x: int) -> int = (x + 3) div 4 * 4;
+
+local rd_u16(xs: [int], off: int) -> int = bitOr(gb(xs, off), shl(gb(xs, off + 1), 8));
+
+local rd_u32(xs: [int], off: int) -> int = bitOr(
+  bitOr(gb(xs, off), shl(gb(xs, off + 1), 8)),
+  bitOr(shl(gb(xs, off + 2), 16), shl(gb(xs, off + 3), 24)),
+);
+
+local push_u16(xs: [int], v: int) -> [int] = xs.push(bitAnd(v, 255)).push(ub(v, 8, 255));
+
+local push_u32(xs: [int], v: int) -> [int] = xs
+  .push(bitAnd(v, 255))
+  .push(ub(v, 8, 255))
+  .push(ub(v, 16, 255))
+  .push(ub(v, 24, 255));
+
+local push_u32s(dst: [int], ws: [int]) -> [int] = loop i {
+  while i < ws.len;
+  initial .out = dst;
+  out' = push_u32(out, gb(ws, i));
+}.out;
+
+local append(dst: [int], src: [int]) -> [int] = loop i {
+  while i < src.len;
+  initial .out = dst;
+  out' = out.push(gb(src, i));
+}.out;
+
+local push_zeros(dst: [int], n: int) -> [int] = loop i {
+  while i < n;
+  initial .out = dst;
+  out' = out.push(0);
+}.out;
+
+/// Deterministic rolling integrity digest over an emitted ELF32 byte stream.
+cortex_elf_digest(bs: [int]) -> int = loop i {
+  while i < bs.len;
+  initial .acc = 2166136261;
+  acc' = (acc * 16777619 + gb(bs, i) + 17) mod 1000000007;
+}.acc;
+
+local valid_handler_off(off: int, text_len: int) -> bool = off >= 0 && off < text_len && bitAnd(off, 1) == 0;
+
+local validate_vectors(v: CortexVectors, text_len: int) -> bool {
+  core_ok = valid_handler_off(v.reset_off, text_len)
+    && valid_handler_off(v.hard_fault_off, text_len)
+    && valid_handler_off(v.systick_off, text_len)
+    && valid_handler_off(v.default_off, text_len);
+  if !core_ok { false } else {
+    loop i {
+      while i < v.irq_offsets.len;
+      initial .ok = true;
+      ok' = ok && valid_handler_off(gb(v.irq_offsets, i), text_len);
+    }.ok
+  }
+}
+
+/// Builds the Cortex-M vector table bytes: initial MSP + 15 core exception vectors + external IRQs.
+local build_vector_table(msp: int, text_va: int, v: CortexVectors) -> [int] {
+  rst = bitOr(text_va + v.reset_off, 1);
+  hf = bitOr(text_va + v.hard_fault_off, 1);
+  st = bitOr(text_va + v.systick_off, 1);
+  def = bitOr(text_va + v.default_off, 1);
+  core: [int] = [msp, rst, def, hf, def, def, def, 0, 0, 0, 0, def, def, 0, def, st];
+  b0 = push_u32s([], core);
+  loop j {
+    while j < v.irq_offsets.len;
+    initial .out = b0;
+    out' = push_u32(out, bitOr(text_va + gb(v.irq_offsets, j), 1));
+  }.out
+}
+
+local emit_ehdr(entry: int, shoff: int, e_flags: int) -> [int] {
+  b0 = push_zeros([ARM_ELF32[#mag0], ARM_ELF32[#mag1], ARM_ELF32[#mag2], ARM_ELF32[#mag3], 1, 1, 1], 9);
+  b1 = push_u32s(
+    push_u16(push_u16(b0, ARM_ELF32[#etExec]), ARM_ELF32[#emArm]),
+    [1, entry, 52, shoff, e_flags],
+  );
+  b2 = push_u16(push_u16(push_u16(b1, 52), 32), ARM_ELF32[#phnum]);
+  push_u16(push_u16(push_u16(b2, 40), ARM_ELF32[#shnum]), 6)
+}
+
+local emit_phdr(off: int, vaddr: int, paddr: int, filesz: int, memsz: int, flags: int) -> [int] = push_u32s(
+  [],
+  [ARM_ELF32[#ptLoad], off, vaddr, paddr, filesz, memsz, flags, 4],
+);
+
+local emit_shdr(
+  name: int,
+  typ: int,
+  flags: int,
+  addr: int,
+  off: int,
+  sz: int,
+  align: int,
+) -> [int] = push_u32s([], [name, typ, flags, addr, off, sz, 0, 0, align, 0]);
+
+/// Fixed `.shstrtab` bytes: `"\0.isr_vector\0.text\0.rodata\0.data\0.bss\0.shstrtab\0"` (48 bytes).
+local shstrtab_bytes() -> [int] = push_u32s(
+  [],
+  [
+    0x73692E00,
+    0x65765F72,
+    0x726F7463,
+    0x65742E00,
+    0x2E007478,
+    0x61646F72,
+    0x2E006174,
+    0x61746164,
+    0x73622E00,
+    0x732E0073,
+    0x72747368,
+    0x00626174,
+  ],
+);
+
+local emit_shdrs(
+  img: CortexMImage,
+  vec_bytes: int,
+  rx_off: int,
+  data_off: int,
+  shstr_off: int,
+  shstr_len: int,
+) -> [int] {
+  m = img.mem;
+  text_va = m.flash_base + vec_bytes;
+  rodata_va = text_va + align4(img.text.len);
+  bss_va = m.sram_base + align4(img.data.len);
+  s0 = emit_shdr(0, ARM_ELF32[#shtNull], 0, 0, 0, 0, 0);
+  s1 = emit_shdr(1, ARM_ELF32[#shtProgbits], ARM_ELF32[#shfAlloc], m.flash_base, rx_off, vec_bytes, 128);
+  s2 = emit_shdr(
+    13,
+    ARM_ELF32[#shtProgbits],
+    ARM_ELF32[#shfAllocExec],
+    text_va,
+    rx_off + vec_bytes,
+    img.text.len,
+    4,
+  );
+  s3 = emit_shdr(
+    19,
+    ARM_ELF32[#shtProgbits],
+    ARM_ELF32[#shfAlloc],
+    rodata_va,
+    rx_off + vec_bytes + align4(img.text.len),
+    img.rodata.len,
+    4,
+  );
+  s4 = emit_shdr(
+    27,
+    ARM_ELF32[#shtProgbits],
+    ARM_ELF32[#shfWriteAlloc],
+    m.sram_base,
+    data_off,
+    img.data.len,
+    4,
+  );
+  s5 = emit_shdr(
+    33,
+    ARM_ELF32[#shtNobits],
+    ARM_ELF32[#shfWriteAlloc],
+    bss_va,
+    data_off + img.data.len,
+    img.bss_size,
+    4,
+  );
+  s6 = emit_shdr(38, ARM_ELF32[#shtStrtab], 0, 0, shstr_off, shstr_len, 1);
+  append(append(append(append(append(append(s0, s1), s2), s3), s4), s5), s6)
+}
+
+/// Validates static Flash/SRAM alignment, handler bounds, and `@preallocated` RAM ceiling fail-closed.
+local check_cortex_layout(img: CortexMImage) -> CortexLinkErr | #ok {
+  m = img.mem;
+  if img.text.len == 0 { #emptyText } else if m.flash_size <= 0
+    || m.sram_size <= 0
+    || m.stack_reserve < 0
+    || img.bss_size < 0
+    || m.prealloc_ram_ceiling <= 0
+    || m.prealloc_ram_ceiling > m.sram_size { #invalidSize } else if bitAnd(
+    m.flash_base,
+    ARM_ELF32[#vtorAlign] - 1,
+  )
+    != 0
+    || bitAnd(m.sram_base, 7) != 0
+    || bitAnd(m.sram_size, 7) != 0
+    || bitAnd(m.stack_reserve, 7) != 0 { #misalignedFlashOrSram } else if !validate_vectors(
+    img.vectors,
+    img.text.len,
+  ) { #badHandlerOffset } else {
+    vec_bytes = (ARM_ELF32[#coreVecWords] + img.vectors.irq_offsets.len) * 4;
+    flash_used = vec_bytes + align4(img.text.len) + align4(img.rodata.len) + img.data.len;
+    sram_used = align4(img.data.len) + align4(img.bss_size) + m.stack_reserve;
+    if flash_used > m.flash_size { #flashOverflow } else if sram_used > m.sram_size {
+      #sramOverflow
+    } else if sram_used > m.prealloc_ram_ceiling { #preallocCeilingExceeded } else { #ok }
+  }
+}
+
+/// Links [img] into a bare-metal ARMv7E-M `ELF32` executable and contiguous raw Flash `BIN`.
+link_cortex_m_elf32(img: CortexMImage) -> CortexLinkOutput
+  | #linkErr(CortexLinkErr) = match check_cortex_layout(img) {
+  #ok -> {
+    m = img.mem;
+    vec_bytes = (ARM_ELF32[#coreVecWords] + img.vectors.irq_offsets.len) * 4;
+    text_va = m.flash_base + vec_bytes;
+    rodata_va = text_va + align4(img.text.len);
+    rx_sz = vec_bytes + align4(img.text.len) + align4(img.rodata.len);
+    data_lma = m.flash_base + rx_sz;
+    data_va = m.sram_base;
+    bss_va = data_va + align4(img.data.len);
+    initial_msp = m.sram_base + m.sram_size;
+    entry_va = bitOr(text_va + img.vectors.reset_off, 1);
+    hard_fault_va = bitOr(text_va + img.vectors.hard_fault_off, 1);
+    systick_va = bitOr(text_va + img.vectors.systick_off, 1);
+    vecs = build_vector_table(initial_msp, text_va, img.vectors);
+    rx_bytes = push_zeros(
+      append(push_zeros(append(vecs, img.text), align4(img.text.len) - img.text.len), img.rodata),
+      align4(img.rodata.len) - img.rodata.len,
+    );
+    raw_bin = append(rx_bytes, img.data);
+    rx_off = ARM_ELF32[#ehdrSize] + ARM_ELF32[#phnum] * ARM_ELF32[#phdrSize];
+    data_off = rx_off + rx_sz;
+    shstr = shstrtab_bytes();
+    shstr_off = data_off + img.data.len;
+    shoff = align4(shstr_off + shstr.len);
+    e0 = append(
+      emit_ehdr(entry_va, shoff, m.e_flags),
+      emit_phdr(rx_off, m.flash_base, m.flash_base, rx_sz, rx_sz, ARM_ELF32[#pfRx]),
+    );
+    e1 = append(
+      e0,
+      emit_phdr(
+        data_off,
+        data_va,
+        data_lma,
+        img.data.len,
+        align4(img.data.len) + img.bss_size,
+        ARM_ELF32[#pfRw],
+      ),
+    );
+    e2 = push_zeros(append(append(e1, raw_bin), shstr), shoff - (shstr_off + shstr.len));
+    elf32 = append(e2, emit_shdrs(img, vec_bytes, rx_off, data_off, shstr_off, shstr.len));
+    CortexLinkOutput(
+      elf32:,
+      raw_bin:,
+      initial_msp:,
+      entry_va:,
+      hard_fault_va:,
+      systick_va:,
+      vec_bytes:,
+      text_va:,
+      rodata_va:,
+      data_lma:,
+      data_va:,
+      bss_va:,
+      flash_used: rx_sz + img.data.len,
+      sram_used: align4(img.data.len) + align4(img.bss_size) + m.stack_reserve,
+      digest: cortex_elf_digest(elf32),
+    )
+  },
+  e -> #linkErr(e),
+};
+
+local verify_vector_slots(out: CortexLinkOutput, vec_off: int) -> bool {
+  e = out.elf32;
+  msp_ok = rd_u32(e, vec_off + CORTEX_VEC_IDX[#initialMsp] * 4) == out.initial_msp
+    && bitAnd(out.initial_msp, 7) == 0;
+  rst_w = rd_u32(e, vec_off + CORTEX_VEC_IDX[#resetHandler] * 4);
+  hf_w = rd_u32(e, vec_off + CORTEX_VEC_IDX[#hardFaultHandler] * 4);
+  st_w = rd_u32(e, vec_off + CORTEX_VEC_IDX[#sysTickHandler] * 4);
+  thumb_ok = rst_w == out.entry_va
+    && bitAnd(rst_w, 1) == 1
+    && hf_w == out.hard_fault_va
+    && bitAnd(hf_w, 1) == 1
+    && st_w == out.systick_va
+    && bitAnd(st_w, 1) == 1;
+  rsv_ok = rd_u32(e, vec_off + 28) == 0
+    && rd_u32(e, vec_off + 32) == 0
+    && rd_u32(e, vec_off + 36) == 0
+    && rd_u32(e, vec_off + 40) == 0
+    && rd_u32(e, vec_off + 52) == 0;
+  msp_ok && thumb_ok && rsv_ok
+}
+
+/// Deterministically verifies ELF32 headers, `PT_LOAD` segments, Cortex-M vector slots, and BIN parity.
+verify_cortex_elf32(out: CortexLinkOutput) -> bool {
+  e = out.elf32;
+  min_hdr = ARM_ELF32[#ehdrSize] + ARM_ELF32[#phnum] * ARM_ELF32[#phdrSize];
+  if e.len < min_hdr + 64 { false } else {
+    hdr_ok = gb(e, 0) == ARM_ELF32[#mag0]
+      && gb(e, 1) == ARM_ELF32[#mag1]
+      && gb(e, 2) == ARM_ELF32[#mag2]
+      && gb(e, 3) == ARM_ELF32[#mag3]
+      && gb(e, 4) == ARM_ELF32[#class32]
+      && gb(e, 5) == ARM_ELF32[#dataLsb]
+      && rd_u16(e, 16) == ARM_ELF32[#etExec]
+      && rd_u16(e, 18) == ARM_ELF32[#emArm]
+      && rd_u32(e, 24) == out.entry_va
+      && bitAnd(rd_u32(e, 24), 1) == 1
+      && rd_u16(e, 40) == ARM_ELF32[#ehdrSize]
+      && rd_u16(e, 42) == ARM_ELF32[#phdrSize]
+      && rd_u16(e, 44) == ARM_ELF32[#phnum]
+      && rd_u16(e, 46) == ARM_ELF32[#shdrSize]
+      && rd_u16(e, 48) == ARM_ELF32[#shnum];
+    p0_off = rd_u32(e, 56);
+    p0_fsz = rd_u32(e, 68);
+    p1_va = rd_u32(e, 92);
+    p1_pa = rd_u32(e, 96);
+    p1_fsz = rd_u32(e, 100);
+    ph_ok = rd_u32(e, 52) == ARM_ELF32[#ptLoad]
+      && rd_u32(e, 84) == ARM_ELF32[#ptLoad]
+      && p1_va == out.data_va
+      && p1_pa == out.data_lma
+      && p0_fsz + p1_fsz == out.raw_bin.len
+      && p0_off + out.raw_bin.len <= e.len;
+    vec_ok = ph_ok && verify_vector_slots(out, p0_off);
+    bin_ok = if !vec_ok { false } else {
+      loop i {
+        while i < out.raw_bin.len;
+        initial .eq = true;
+        eq' = eq && gb(e, p0_off + i) == gb(out.raw_bin, i);
+      }.eq
+    };
+    hdr_ok && ph_ok && vec_ok && bin_ok && cortex_elf_digest(e) == out.digest
+  }
+}

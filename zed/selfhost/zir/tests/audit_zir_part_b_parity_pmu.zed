@@ -1,0 +1,155 @@
+//! 4-way differential parity and Core-0 Hardware-PMU `1x -> 8x` scaling driver for `zed/selfhost/zir/` Part B
+//! (`rec`, `remap`, `remap_text`, `reuse_loop`, `scan`, `share`, `stream_ir`, `tree_shake`, `type_test`).
+
+import hash.digest.{digest_from_bytes, digest_zero};
+import intern.interner.{interner_new};
+import zir.rec.types.{euler_op_kind_tag, stack_bound_constant_euler, stack_bound_is_constant_stack};
+import zir.remap.{
+  ZirInjectivityCert,
+  zir_catalog_entry_from_number,
+  zir_injectivity_catalog_version,
+  zir_proof_grade_is_proof_grade,
+};
+import zir.remap_text.{write_cert_text_iter};
+import zir.reuse_loop_types.{
+  closure_alloc_mode_from_tag,
+  closure_alloc_mode_tag,
+  reuse_scope_from_tag,
+  reuse_scope_tag,
+};
+import zir.scan.{
+  scan_plan_accumulator_arity,
+  scan_plan_is_parallelizable,
+  scan_plan_new,
+  scan_plan_verify_digest,
+  scan_scalar_carrier_is_exact,
+};
+import zir.scan_plan.{ScanAlgebraicProof};
+import zir.share.{share_mode_is_local, share_mode_join, share_mode_tag, share_roots_new};
+import zir.stream_ir.{
+  invertibility_meet,
+  preserves_key_uniqueness,
+  stream_witness_from_remap_cert,
+  stream_witness_is_sound_for_distinct_elision,
+};
+import zir.tree_shake.types.{tree_shake_roots_entry_and_exported, tree_shake_roots_explicit};
+import zir.type_test_types.{is_type_test_spec_bytes, type_test_carrier_tag, type_test_spec_magic_bytes};
+
+local K = { #min_n -> 16, #catalog_v2 -> 2, #entry_id -> 1, #entry_perm -> 3, #entry_oob -> 999 };
+
+/// Builds a canonical bijective permutation [ZirInjectivityCert](remap.zed) of length [n] for zero-noise PMU
+/// benchmarking of `write_cert_text_iter`.
+make_perm_cert(n: int) -> ZirInjectivityCert {
+  cnt = if n < K[#min_n] { K[#min_n] } else { n };
+  order = loop i {
+    initial .xs: [int] = [];
+    while i < cnt;
+    xs' = xs.push(i);
+  }.xs;
+  ZirInjectivityCert(
+    catalog_version: zir_injectivity_catalog_version(),
+    entry: #tuplePermute,
+    invertibility: #bijective,
+    requires_collision_atom: false,
+    digest: digest_from_bytes([1]),
+    detail: #permutation(order),
+    sub_witnesses: [],
+  )
+}
+
+/// Measures only `write_cert_text_iter` on a pre-built permutation certificate (`O(n)` via `StrJoin`).
+bench_remap_cert_text_only(cert: ZirInjectivityCert) -> int {
+  txt = write_cert_text_iter(cert, interner_new());
+  txt.byte_len
+}
+
+/// Linear `O(n)` benchmark combining Part B `stream_ir`, `share`, and `remap` catalog checks.
+bench_part_b_linear(n: int[0..]) -> int {
+  cnt = if n < K[#min_n] { K[#min_n] } else { n };
+  st = loop i {
+    initial .tags: [int] = [];
+    initial .acc = 0;
+    while i < cnt;
+    entry_num = K[#entry_id] + i mod K[#entry_perm];
+    ok = match zir_catalog_entry_from_number(entry_num) { #some(_) -> 1, #none -> 0 };
+    tier = invertibility_meet(#bijective, #injective);
+    uniq = if preserves_key_uniqueness(tier) { 1 } else { 0 };
+    tags' = tags.push(entry_num);
+    acc' = acc + ok + uniq;
+  };
+  st.acc + st.tags.len
+}
+
+/// Zero-allocation `O(1)` probe across `share`, `stream_ir`, `scan`, and `remap` (`<= 1.5x`, `ExpectZero`).
+bench_part_b_o1_probe(n: int) -> int {
+  m_tag = share_mode_tag(share_mode_join(#local, #maybeShared));
+  exact = if scan_scalar_carrier_is_exact(#int) { 1 } else { 0 };
+  tier_ok = if preserves_key_uniqueness(invertibility_meet(#bijective, #bijective)) { 1 } else { 0 };
+  entry_num = K[#entry_id] + abs(n) mod K[#entry_perm];
+  cat_ok = match zir_catalog_entry_from_number(entry_num) { #some(_) -> 1, #none -> 0 };
+  m_tag + exact + tier_ok + cat_ok
+}
+
+/// Checks `tree_shake`, `reuse_loop_types`, `rec.types`, and `type_test_types` invariants.
+local check_types_and_bounds() -> int {
+  ok_ts = match tree_shake_roots_entry_and_exported() {
+    #entryAndExported -> match tree_shake_roots_explicit([0]) { #explicit(_) -> 1, _ -> 0 },
+    _ -> 0,
+  };
+  s_tag = reuse_scope_tag(#thetaLoop);
+  c_tag = closure_alloc_mode_tag(#frameCallable);
+  s_rt = match reuse_scope_from_tag(s_tag) { #some(#thetaLoop) -> true, _ -> false };
+  c_rt = match closure_alloc_mode_from_tag(c_tag) { #some(#frameCallable) -> true, _ -> false };
+  ok_rl = if s_rt && c_rt { 1 } else { 0 };
+  sb = stack_bound_constant_euler();
+  ok_rc = if euler_op_kind_tag(#fusedMapFold) == 3 && stack_bound_is_constant_stack(sb) { 1 } else { 0 };
+  magic = type_test_spec_magic_bytes();
+  ok_tt = if is_type_test_spec_bytes(magic) && type_test_carrier_tag(#int) >= 0 { 1 } else { 0 };
+  ok_ts * 1000 + ok_rl * 100 + ok_rc * 10 + ok_tt
+}
+
+/// Checks `share`, `scan`, `stream_ir`, `remap`, and `remap_text` end-to-end.
+local check_plan_and_remap_passes() -> int {
+  sr = share_roots_new();
+  ok_sh = if share_mode_is_local(#local)
+    && !share_mode_is_local(share_mode_join(#local, #maybeShared))
+    && sr.parallel_funcs.len == 0 { 1 } else { 0 };
+  alg_proof = ScanAlgebraicProof(
+    associative: true,
+    commutative: true,
+    idempotent: false,
+    has_identity: true,
+    monotone_non_decreasing: false,
+    strictly_increasing: false,
+  );
+  sp = scan_plan_new(#inclusive, #single(#directMonoid(#add, #int)), #blellochParallel, #intZero, alg_proof);
+  ok_sc = if scan_plan_verify_digest(sp)
+    && scan_plan_accumulator_arity(sp) == 1
+    && scan_plan_is_parallelizable(sp) { 1 } else { 0 };
+  cert = make_perm_cert(K[#min_n]);
+  sw = stream_witness_from_remap_cert(cert);
+  sw_zero = stream_witness_from_remap_cert(
+    ZirInjectivityCert(
+      catalog_version: cert.catalog_version,
+      entry: cert.entry,
+      invertibility: cert.invertibility,
+      requires_collision_atom: cert.requires_collision_atom,
+      digest: digest_zero(),
+      detail: cert.detail,
+      sub_witnesses: [],
+    ),
+  );
+  ok_st = if stream_witness_is_sound_for_distinct_elision(sw)
+    && !stream_witness_is_sound_for_distinct_elision(sw_zero)
+    && preserves_key_uniqueness(invertibility_meet(#bijective, #bijective)) { 1 } else { 0 };
+  txt = write_cert_text_iter(cert, interner_new());
+  neg_cat = match zir_catalog_entry_from_number(K[#entry_oob]) { #none -> true, #some(_) -> false };
+  ok_rm = if zir_injectivity_catalog_version() == K[#catalog_v2]
+    && zir_proof_grade_is_proof_grade(#proved)
+    && txt.byte_len > 0
+    && neg_cat { 1 } else { 0 };
+  ok_sh * 1000 + ok_sc * 100 + ok_st * 10 + ok_rm
+}
+
+/// 4-way differential parity entrypoint returning `11111111` when all 8 Part B checks pass.
+main() -> int = check_types_and_bounds() * 10000 + check_plan_and_remap_passes();

@@ -1,0 +1,199 @@
+//! Pure-Zed circular ring-buffer `Deque` (`zed/prelude/containers/deque.zed`, DOCS/TODO §9.2).
+//!
+//! Zero-wrapper double-ended queue backed by a power-of-2 flat `[int]` ring buffer with Perceus `RC == 1`
+//! in-place slot mutation (`buf.set(slot, val) else #outOfBounds -> []`), amortized `O(1)` push/pop at both
+//! ends, `O(1)` random access (`deque_get`/`deque_set`), and automatic 2x growth + quarter-load compaction.
+
+/// Double-ended circular ring-buffer queue over `int`.
+struct Deque {
+  /// Power-of-2 ring capacity (`cap >= 8`, always `cap == buf.len`).
+  cap: int,
+  /// Ring index of the front element (`0 <= head < cap`).
+  head: int,
+  /// Number of live elements (`0 <= len <= cap`).
+  len: int,
+  /// Flat backing ring buffer.
+  buf: [int],
+}
+
+/// Result of popping an element from a non-empty `Deque`.
+struct DequePop {
+  /// Removed element value.
+  val: int,
+  /// Updated deque after removal.
+  deque: Deque,
+}
+
+local dq_get(xs: [int], idx: int) -> int = xs[idx] else #outOfBounds -> 0;
+
+local dq_set(xs: [int], idx: int, val: int) -> [int] = xs.set(idx, val) else #outOfBounds -> [];
+
+local dq_zero_buf(n: int) -> [int] = loop i {
+  initial .acc: [int] = [];
+  while i < n;
+  acc' = acc.push(0);
+}.acc;
+
+local dq_next_pow2(min_cap: int) -> int = loop step {
+  initial .c = 8;
+  while c < min_cap;
+  c' = c * 2;
+}.c;
+
+local dq_mod_pos(x: int, m: int) -> int = x mod m else #divByZero -> 0;
+
+local dq_slot(head: int, idx: int, cap: int) -> int = dq_mod_pos(head + idx, cap);
+
+/// Returns an empty `Deque` with initial capacity `8`.
+deque_empty() -> Deque = Deque(cap: 8, head: 0, len: 0, buf: dq_zero_buf(8));
+
+/// Returns an empty `Deque` pre-allocated to at least [min_cap] slots (rounded to power of 2, min `8`).
+deque_with_cap(min_cap: int) -> Deque {
+  c = dq_next_pow2(min_cap);
+  Deque(cap: c, head: 0, len: 0, buf: dq_zero_buf(c))
+}
+
+/// Returns the number of elements in [d] (`O(1)`).
+deque_len(d: Deque) -> int = d.len;
+
+/// Returns the current ring capacity of [d] (`O(1)`).
+deque_cap(d: Deque) -> int = d.cap;
+
+/// Returns `true` iff [d] has zero elements (`O(1)`).
+deque_is_empty(d: Deque) -> bool = d.len == 0;
+
+/// Linearizes [d] into a freshly sized power-of-2 ring buffer of capacity [new_cap] (`O(len)`).
+local dq_resize(d: Deque, new_cap: int) -> Deque {
+  nb = loop i {
+    initial .b = dq_zero_buf(new_cap);
+    while i < d.len;
+    v = dq_get(d.buf, dq_slot(d.head, i, d.cap));
+    b' = dq_set(b, i, v);
+  }.b;
+  Deque(cap: new_cap, head: 0, len: d.len, buf: nb)
+}
+
+/// Appends [val] to the back of [d] in amortized `O(1)` time (Perceus `RC == 1` in-place write).
+deque_push_back(d: Deque, val: int) -> Deque {
+  g = if d.len >= d.cap then dq_resize(d, d.cap * 2) else d;
+  slot = dq_slot(g.head, g.len, g.cap);
+  nb = dq_set(g.buf, slot, val);
+  Deque(cap: g.cap, head: g.head, len: g.len + 1, buf: nb)
+}
+
+/// Prepends [val] to the front of [d] in amortized `O(1)` time (Perceus `RC == 1` in-place write).
+deque_push_front(d: Deque, val: int) -> Deque {
+  g = if d.len >= d.cap then dq_resize(d, d.cap * 2) else d;
+  new_head = dq_mod_pos(g.head + g.cap - 1, g.cap);
+  nb = dq_set(g.buf, new_head, val);
+  Deque(cap: g.cap, head: new_head, len: g.len + 1, buf: nb)
+}
+
+/// Peeks the front element of [d], or `#empty` (`O(1)`).
+deque_peek_front(d: Deque) -> int | #empty = if d.len == 0 then #empty else dq_get(d.buf, d.head);
+
+/// Peeks the back element of [d], or `#empty` (`O(1)`).
+deque_peek_back(d: Deque) -> int | #empty = if d.len == 0 then #empty else dq_get(
+  d.buf,
+  dq_slot(d.head, d.len - 1, d.cap),
+);
+
+/// Shrinks [d] by half when `cap > 8` and `len * 4 <= cap` to maintain `O(len)` space.
+local dq_maybe_shrink(d: Deque) -> Deque = if d.cap > 8 && d.len * 4 <= d.cap then dq_resize(
+  d,
+  d.cap div 2,
+) else d;
+
+/// Pops the front element of [d] in amortized `O(1)` time, or `#empty` when empty.
+deque_pop_front(d: Deque) -> DequePop | #empty {
+  if d.len == 0 { #empty } else {
+    v = dq_get(d.buf, d.head);
+    next_head = dq_mod_pos(d.head + 1, d.cap);
+    next_d = dq_maybe_shrink(Deque(cap: d.cap, head: next_head, len: d.len - 1, buf: d.buf));
+    DequePop(val: v, deque: next_d)
+  }
+}
+
+/// Pops the back element of [d] in amortized `O(1)` time, or `#empty` when empty.
+deque_pop_back(d: Deque) -> DequePop | #empty {
+  if d.len == 0 { #empty } else {
+    slot = dq_slot(d.head, d.len - 1, d.cap);
+    v = dq_get(d.buf, slot);
+    next_d = dq_maybe_shrink(Deque(cap: d.cap, head: d.head, len: d.len - 1, buf: d.buf));
+    DequePop(val: v, deque: next_d)
+  }
+}
+
+/// Random-access read at logical index [idx] (`0 <= idx < len`), failing closed with `#outOfBounds`.
+deque_get(d: Deque, idx: int) -> int | #outOfBounds = if idx < 0
+  || idx >= d.len then #outOfBounds else dq_get(d.buf, dq_slot(d.head, idx, d.cap));
+
+/// Random-access in-place update at logical index [idx] (`O(1)`), failing closed with `#outOfBounds`.
+deque_set(d: Deque, idx: int, val: int) -> Deque | #outOfBounds {
+  if idx < 0 || idx >= d.len { #outOfBounds } else {
+    slot = dq_slot(d.head, idx, d.cap);
+    nb = dq_set(d.buf, slot, val);
+    Deque(cap: d.cap, head: d.head, len: d.len, buf: nb)
+  }
+}
+
+/// Rotates [d] left by [k] positions (`O(k mod len)` amortized via front-pop/back-push).
+deque_rotate_left(d: Deque, k: int) -> Deque {
+  if d.len <= 1 { d } else {
+    steps = dq_mod_pos(dq_mod_pos(k, d.len) + d.len, d.len);
+    loop i {
+      initial .cur = d;
+      while i < steps;
+      cur' = match deque_pop_front(cur) { #empty -> cur, p -> deque_push_back(p.deque, p.val) };
+    }.cur
+  }
+}
+
+/// Rotates [d] right by [k] positions (`O(k mod len)` amortized via back-pop/front-push).
+deque_rotate_right(d: Deque, k: int) -> Deque {
+  if d.len <= 1 { d } else {
+    steps = dq_mod_pos(dq_mod_pos(k, d.len) + d.len, d.len);
+    loop i {
+      initial .cur = d;
+      while i < steps;
+      cur' = match deque_pop_back(cur) { #empty -> cur, p -> deque_push_front(p.deque, p.val) };
+    }.cur
+  }
+}
+
+/// Converts [d] into a flat logical-order `[int]` array (`O(len)`).
+deque_to_array(d: Deque) -> [int] = loop i {
+  initial .acc: [int] = [];
+  while i < d.len;
+  acc' = acc.push(dq_get(d.buf, dq_slot(d.head, i, d.cap)));
+}.acc;
+
+/// Builds a `Deque` from [xs] in `O(xs.len)` time.
+deque_from_array(xs: [int]) -> Deque {
+  c = dq_next_pow2(xs.len);
+  b = loop i {
+    initial .arr = dq_zero_buf(c);
+    while i < xs.len;
+    arr' = dq_set(arr, i, dq_get(xs, i));
+  }.arr;
+  Deque(cap: c, head: 0, len: xs.len, buf: b)
+}
+
+local dq_is_pow2(n: int) -> bool {
+  if n < 8 { false } else {
+    st = loop step {
+      initial .x = n;
+      while x > 1 && x mod 2 == 0;
+      x' = x div 2;
+    };
+    st.x == 1
+  }
+}
+
+/// Verifies all ring-buffer invariants: power-of-2 capacity `>= 8`, `buf.len == cap`, valid `head`/`len`.
+deque_check_invariants(d: Deque) -> bool = dq_is_pow2(d.cap)
+  && d.buf.len == d.cap
+  && d.head >= 0
+  && d.head < d.cap
+  && d.len >= 0
+  && d.len <= d.cap;

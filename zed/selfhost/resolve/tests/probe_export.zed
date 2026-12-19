@@ -150,13 +150,11 @@ probe_export() -> Utf8String {
   fx = export_fixture();
   it: StringInterner = intern_names(export_names());
   sums = compute_export_summaries(fx[0], fx[1], it);
-  body = loop i {
-    initial .acc = "";
-    while i < sums.len;
+  parts = for i in 0..<sums.len {
     e = sums[i] else #outOfBounds -> ExportSummary(name: "", kind: "", digest: digest_zero());
-    acc' = acc ++ e.name ++ ":" ++ e.kind ++ ":" ++ e.digest.to_hex ++ ";";
-  }.acc;
-  body ++ "@" ++ compute_unit_export_address(fx[0], fx[1], it).to_hex
+    e.name ++ ":" ++ e.kind ++ ":" ++ e.digest.to_hex ++ ";"
+  };
+  parts.concat("") ++ "@" ++ compute_unit_export_address(fx[0], fx[1], it).to_hex
 }
 
 /// Checksum of [probe_export] for the 4-way run.

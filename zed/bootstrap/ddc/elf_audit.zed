@@ -4,20 +4,14 @@
 //! 2. Instruction-boundary-aware x86-64 decoder for SysV TCB routines (`zed-rt` / `zed-verify`)
 //! 3. Fail-closed verification of prologues, forbidden opcodes, terminators, and branch bounds
 
-/// ELF64 header and program-header constants (`PT_LOAD`, `PT_GNU_STACK`, `EM_X86_64`).
-local ELF_HDR = { #ptLoad -> 1, #ptGnuStack -> 1685382481, #emX8664 -> 62 };
+/// ELF64 header, program-header, and machine constants.
+local ELF_H1 = { #ptLoad -> 1, #ptGnuStack -> 1685382481, #emX8664 -> 62, #ehdrMin -> 64, #phentMin -> 56 };
 
-/// ELF64 audit error codes (`0=ok`, `1=badHeader`, `2=badPhdrOrRwx`, `3=execStack`, `4=badText`, `5=debug`,
-/// `6=badShdr`).
-local EA_ERR = {
-  #ok -> 0,
-  #badHeader -> 1,
-  #badPhdrOrRwx -> 2,
-  #execStack -> 3,
-  #badText -> 4,
-  #debug -> 5,
-  #badShdr -> 6,
-};
+/// ELF64 size cap and segment/section permission bitmasks.
+local ELF_H2 = { #elfMax -> 16777216, #pfX -> 1, #pfW -> 2, #shfWrite -> 1, #shfExec -> 4 };
+
+/// ELF64 audit error codes (`0=ok`, `1=hdr`, `2=phdr`, `3=stk`, `4=txt`, `5=dbg`, `6=shdr`).
+local EA_ERR = { #ok -> 0, #hdr -> 1, #phdr -> 2, #stk -> 3, #txt -> 4, #dbg -> 5, #shdr -> 6 };
 
 /// Safe byte lookup returning `0` on `#outOfBounds`.
 local ea_gb(b: Bytes, i: int) -> int[0..=255] = b[i] else #outOfBounds -> 0;
@@ -48,11 +42,8 @@ local ea_bytes_eq_at(buf: Bytes, off: int, pat: [int]) -> bool = if off < 0
   || off + pat.len > buf.len then false else loop i {
   while i < pat.len;
   initial .ok = true;
-  want = pat[i] else #outOfBounds -> -1;
-  ok' = ok && ea_gb(buf, off + i) == want;
+  ok' = ok && ea_gb(buf, off + i) == (pat[i] else #outOfBounds -> -1);
 }.ok;
-
-// --- 1. Post-Link ELF64 Header, Segment W^X & Section Verifier ---
 
 /// Structured ELF64 header, `PT_LOAD` W^X, stack NX, and `.text`/`.debug_*` verdict from
 /// [ddc_audit_elf64_image].
@@ -83,14 +74,14 @@ local ea_scan_phdrs(img: Bytes, phoff: int, phentsize: int, phnum: int) -> (bool
     p_flags = ea_u32(img, off + 4);
     p_off = ea_u64(img, off + 8);
     p_filesz = ea_u64(img, off + 32);
-    is_load = p_type == ELF_HDR[#ptLoad];
-    is_stack = p_type == ELF_HDR[#ptGnuStack];
+    is_load = p_type == ELF_H1[#ptLoad];
+    is_stack = p_type == ELF_H1[#ptGnuStack];
     bounds_ok = !is_load || p_off >= 0 && p_filesz >= 0 && p_off + p_filesz <= img.len;
-    is_rwx = is_load && bitAnd(p_flags, 2) != 0 && bitAnd(p_flags, 1) != 0;
+    is_rwx = is_load && bitAnd(p_flags, ELF_H2[#pfW]) != 0 && bitAnd(p_flags, ELF_H2[#pfX]) != 0;
     valid' = valid && bounds_ok;
     loads' = loads + (if is_load then 1 else 0);
     rwx' = rwx + (if is_rwx then 1 else 0);
-    xstack' = xstack || is_stack && bitAnd(p_flags, 1) != 0;
+    xstack' = xstack || is_stack && bitAnd(p_flags, ELF_H2[#pfX]) != 0;
   };
   (sim.valid, sim.loads, sim.rwx, sim.xstack)
 }
@@ -117,28 +108,17 @@ local ea_scan_shdrs(img: Bytes, shoff: int, shentsize: int, shnum: int, shstr_of
     is_text = str_ok && ea_bytes_eq_at(img, shstr_off + name_off, text_pat);
     is_dbg = str_ok && ea_bytes_eq_at(img, shstr_off + name_off, dbg_pat);
     t_found' = t_found || is_text;
-    t_wr' = t_wr || is_text && bitAnd(sh_flags, 1) != 0;
-    t_ex' = t_ex || is_text && bitAnd(sh_flags, 4) != 0;
+    t_wr' = t_wr || is_text && bitAnd(sh_flags, ELF_H2[#shfWrite]) != 0;
+    t_ex' = t_ex || is_text && bitAnd(sh_flags, ELF_H2[#shfExec]) != 0;
     dbg' = dbg + (if is_dbg then 1 else 0);
   };
   (sim.t_found, sim.t_wr, sim.t_ex, sim.dbg)
 }
 
 /// Fail-closed post-link ELF64 binary verifier over [img].
-///
-/// Error codes: `0=OK`, `1=bad ELF64 header/size/machine`, `2=RWX PT_LOAD or OOB bounds`,
-/// `3=exec PT_GNU_STACK`, `4=.text missing/writable/non-exec`, `5=.debug_* present`,
-/// `6=bad PT_LOAD/shdr table`.
 ddc_audit_elf64_image(img: Bytes) -> DdcElfAuditResult {
   n = img.len;
-  magic_ok = n >= 64
-    && n < 16777216
-    && ea_gb(img, 0) == 127
-    && ea_gb(img, 1) == 69
-    && ea_gb(img, 2) == 76
-    && ea_gb(img, 3) == 70
-    && ea_gb(img, 4) == 2
-    && ea_gb(img, 5) == 1;
+  magic_ok = n >= ELF_H1[#ehdrMin] && n < ELF_H2[#elfMax] && ea_bytes_eq_at(img, 0, [127, 69, 76, 70, 2, 1]);
   machine = if magic_ok then ea_u16(img, 18) else 0;
   phoff = if magic_ok then ea_u64(img, 32) else 0;
   shoff = if magic_ok then ea_u64(img, 40) else 0;
@@ -148,16 +128,16 @@ ddc_audit_elf64_image(img: Bytes) -> DdcElfAuditResult {
   shnum = if magic_ok then ea_u16(img, 60) else 0;
   shstrndx = if magic_ok then ea_u16(img, 62) else 0;
   ph_ok = magic_ok
-    && machine == ELF_HDR[#emX8664]
-    && phentsize >= 56
+    && machine == ELF_H1[#emX8664]
+    && phentsize >= ELF_H1[#phentMin]
     && phnum > 0
-    && phoff >= 64
+    && phoff >= ELF_H1[#ehdrMin]
     && phoff + phnum * phentsize <= n;
   sh_ok = ph_ok
-    && shentsize >= 64
+    && shentsize >= ELF_H1[#ehdrMin]
     && shnum > 0
     && shstrndx < shnum
-    && shoff >= 64
+    && shoff >= ELF_H1[#ehdrMin]
     && shoff + shnum * shentsize <= n;
   pr = if ph_ok then ea_scan_phdrs(img, phoff, phentsize, phnum) else (false, 0, 0, false);
   shstr_hdr = if sh_ok then shoff + shstrndx * shentsize else 0;
@@ -170,12 +150,11 @@ ddc_audit_elf64_image(img: Bytes) -> DdcElfAuditResult {
     false,
     0,
   );
-  ec = if !magic_ok || machine != ELF_HDR[#emX8664] { EA_ERR[#badHeader] } else if !ph_ok
-    || !pr[0]
-    || pr[2] != 0 { EA_ERR[#badPhdrOrRwx] } else if pr[3] { EA_ERR[#execStack] } else if !sh_ok
-    || !shstr_ok
-    || pr[1] <= 0 { EA_ERR[#badShdr] } else if !sr[0] || sr[1] || !sr[2] { EA_ERR[#badText] } else if sr[3]
-    != 0 { EA_ERR[#debug] } else { EA_ERR[#ok] };
+  ec = if !magic_ok || machine != ELF_H1[#emX8664] { EA_ERR[#hdr] } else if !ph_ok || !pr[0] || pr[2] != 0 {
+    EA_ERR[#phdr]
+  } else if pr[3] { EA_ERR[#stk] } else if !sh_ok || !shstr_ok || pr[1] <= 0 { EA_ERR[#shdr] } else if !sr[0]
+    || sr[1]
+    || !sr[2] { EA_ERR[#txt] } else if sr[3] != 0 { EA_ERR[#dbg] } else { EA_ERR[#ok] };
   DdcElfAuditResult(
     ok: ec == EA_ERR[#ok],
     error_code: ec,
@@ -190,8 +169,6 @@ ddc_audit_elf64_image(img: Bytes) -> DdcElfAuditResult {
     debug_sections: sr[3],
   )
 }
-
-// --- 2. Instruction-Boundary x86-64 Machine-Code Decoder & TCB Routine Verifier ---
 
 /// Structured x86-64 instruction-boundary verification verdict returned by [ddc_audit_x86_64_routine].
 struct DdcCodeAuditResult {
@@ -232,52 +209,52 @@ local ea_is_0f_invalid(
   op2: int[0..=255],
 ) -> bool = op2 is int[4, 10, 12, 14..=15, 36..=39, 54..=55, 57, 59..=63, 166..=167];
 
-/// Named x86-64 `0x0F` escape opcode and decode-kind constants for [ea_decode_0f].
-local EA_0F_PREFIX = 0x0F00;
+/// Two-byte `0x0F` escape opcode and prefix constants for `ea_decode_0f`.
+local EA_0F = { #prefix -> 0x0F00, #ud2 -> 0x0B, #esc38 -> 0x38, #esc3A -> 0x3A };
 
-local EA_OP_UD2 = 0x0B;
+/// Decoded x86-64 instruction kind tags (`0..=4`).
+local EA_K1 = { #norm -> 0, #nop -> 1, #term -> 2, #br -> 3, #jmp -> 4 };
 
-local EA_OP_0F38 = 0x38;
+/// Decoded x86-64 call, forbidden, error, and indirect-jump kind tags (`5..=8`).
+local EA_K2 = { #call -> 5, #forb -> 6, #err -> 7, #ijmp -> 8 };
 
-local EA_OP_0F3A = 0x3A;
-
-/// Decoded x86-64 instruction kind tags.
-local EA_KIND = { #norm -> 0, #term -> 2, #branch -> 3, #forbidden -> 6, #err -> 7 };
+/// Routine machine-code audit error codes (`0..=5`).
+local EA_CERR = { #ok -> 0, #emp -> 1, #dec -> 2, #forb -> 3, #br -> 4, #term -> 5 };
 
 /// Decodes two-byte `0x0F` escape opcode at [pos] in [code], returning `(next, kind, branch_rel, bad_op)`.
 local ea_decode_0f(code: Bytes, pos: int) -> (int, int, int, int) = if pos >= code.len {
-  (-1, EA_KIND[#err], 0, 0)
+  (-1, EA_K2[#err], 0, 0)
 } else {
   op2 = ea_gb(code, pos);
-  if ea_is_0f_forbidden(op2) {
-    (pos + 1, EA_KIND[#forbidden], 0, EA_0F_PREFIX + op2)
-  } else if ea_is_0f_invalid(op2) { (-1, EA_KIND[#err], 0, 0) } else if op2 == EA_OP_UD2 {
-    (pos + 1, EA_KIND[#term], 0, 0)
+  if ea_is_0f_forbidden(op2) { (pos + 1, EA_K2[#forb], 0, EA_0F[#prefix] + op2) } else if ea_is_0f_invalid(
+    op2,
+  ) { (-1, EA_K2[#err], 0, 0) } else if op2 == EA_0F[#ud2] {
+    (pos + 1, EA_K1[#term], 0, 0)
   } else if op2 is int[128..=143] {
-    if pos + 5 > code.len then (-1, EA_KIND[#err], 0, 0) else (
-      pos + 5,
-      EA_KIND[#branch],
-      ea_i32(code, pos + 1),
-      0,
-    )
-  } else if op2 == EA_OP_0F38 {
+    if pos + 5 > code.len then (-1, EA_K2[#err], 0, 0) else (pos + 5, EA_K1[#br], ea_i32(code, pos + 1), 0)
+  } else if op2 == EA_0F[#esc38] {
     ml = ea_modrm_len(code, pos + 2);
-    if pos + 2 >= code.len || ml < 0 then (-1, EA_KIND[#err], 0, 0) else (pos + 2 + ml, EA_KIND[#norm], 0, 0)
-  } else if op2 == EA_OP_0F3A {
+    if pos + 2 >= code.len || ml < 0 then (-1, EA_K2[#err], 0, 0) else (pos + 2 + ml, EA_K1[#norm], 0, 0)
+  } else if op2 == EA_0F[#esc3A] {
     ml = ea_modrm_len(code, pos + 2);
-    if pos + 2 >= code.len || ml < 0 || pos + 3 + ml > code.len then (-1, EA_KIND[#err], 0, 0) else (
+    if pos + 2 >= code.len || ml < 0 || pos + 3 + ml > code.len then (-1, EA_K2[#err], 0, 0) else (
       pos + 3 + ml,
-      EA_KIND[#norm],
+      EA_K1[#norm],
       0,
       0,
     )
   } else if op2 is int[30..=31] {
     ml = ea_modrm_len(code, pos + 1);
-    if ml < 0 then (-1, 7, 0, 0) else (pos + 1 + ml, 1, 0, 0)
-  } else if op2 is int[49, 119, 160..=162, 168..=169, 200..=207] { (pos + 1, 0, 0, 0) } else {
+    if ml < 0 then (-1, EA_K2[#err], 0, 0) else (pos + 1 + ml, EA_K1[#nop], 0, 0)
+  } else if op2 is int[49, 119, 160..=162, 168..=169, 200..=207] { (pos + 1, EA_K1[#norm], 0, 0) } else {
     ml = ea_modrm_len(code, pos + 1);
     imm = if op2 is int[112..=115, 164, 172, 186, 194, 196..=198] then 1 else 0;
-    if ml < 0 || pos + 1 + ml + imm > code.len then (-1, 7, 0, 0) else (pos + 1 + ml + imm, 0, 0, 0)
+    if ml < 0 || pos + 1 + ml + imm > code.len then (-1, EA_K2[#err], 0, 0) else (
+      pos + 1 + ml + imm,
+      EA_K1[#norm],
+      0,
+      0,
+    )
   }
 };
 
@@ -293,8 +270,7 @@ local ea_modrm_imm_size(
   if has_66 && !rex_w then 2 else 4
 } else { 0 };
 
-/// Decodes ModRM-bearing 1-byte opcode [op] at [pos] in [code], flagging indirect `jmp` (`FF /4`) as kind
-/// `8`.
+/// Decodes ModRM-bearing 1-byte opcode [op] at [pos] in [code], flagging indirect `jmp` (`FF /4`).
 local ea_decode_modrm_op(code: Bytes, pos: int, op: int[0..=255], rex_w: bool, has_66: bool) -> (
   int,
   int,
@@ -302,16 +278,15 @@ local ea_decode_modrm_op(code: Bytes, pos: int, op: int[0..=255], rex_w: bool, h
   int,
 ) {
   ml = ea_modrm_len(code, pos + 1);
-  if ml < 0 { (-1, 7, 0, 0) } else {
+  if ml < 0 { (-1, EA_K2[#err], 0, 0) } else {
     ext = bitAnd(shr(ea_gb(code, pos + 1), 3), 7);
-    imm = ea_modrm_imm_size(op, ext, rex_w, has_66);
-    next = pos + 1 + ml + imm;
-    if next > code.len then (-1, 7, 0, 0) else if op == 255 && ext == 4 then (next, 8, 0, 0) else (
+    next = pos + 1 + ml + ea_modrm_imm_size(op, ext, rex_w, has_66);
+    if next > code.len then (-1, EA_K2[#err], 0, 0) else if op == 255 && ext == 4 then (
       next,
+      EA_K2[#ijmp],
       0,
       0,
-      0,
-    )
+    ) else (next, EA_K1[#norm], 0, 0)
   }
 }
 
@@ -327,19 +302,29 @@ local ea_is_1b_invalid64(
 
 /// Decodes 3-byte (`0xC4=196`) and 2-byte (`0xC5=197`) VEX-prefixed AVX instructions at [pos] in [code].
 local ea_decode_vex(code: Bytes, pos: int, op: int[196..=197]) -> (int, int, int, int) = if op == 196 {
-  if pos + 4 >= code.len { (-1, 7, 0, 0) } else {
+  if pos + 4 >= code.len { (-1, EA_K2[#err], 0, 0) } else {
     mp = bitAnd(ea_gb(code, pos + 1), 31);
-    if !(mp is int[1..=3]) { (-1, 7, 0, 0) } else {
+    if !(mp is int[1..=3]) { (-1, EA_K2[#err], 0, 0) } else {
       ml = ea_modrm_len(code, pos + 4);
       imm = if mp == 3 then 1 else 0;
-      if ml < 0 || pos + 4 + ml + imm > code.len then (-1, 7, 0, 0) else (pos + 4 + ml + imm, 0, 0, 0)
+      if ml < 0 || pos + 4 + ml + imm > code.len then (-1, EA_K2[#err], 0, 0) else (
+        pos + 4 + ml + imm,
+        EA_K1[#norm],
+        0,
+        0,
+      )
     }
   }
-} else if pos + 3 >= code.len { (-1, 7, 0, 0) } else {
+} else if pos + 3 >= code.len { (-1, EA_K2[#err], 0, 0) } else {
   vop = ea_gb(code, pos + 2);
   ml = ea_modrm_len(code, pos + 3);
   imm = if vop is int[112..=115, 194, 196..=198] then 1 else 0;
-  if ml < 0 || pos + 3 + ml + imm > code.len then (-1, 7, 0, 0) else (pos + 3 + ml + imm, 0, 0, 0)
+  if ml < 0 || pos + 3 + ml + imm > code.len then (-1, EA_K2[#err], 0, 0) else (
+    pos + 3 + ml + imm,
+    EA_K1[#norm],
+    0,
+    0,
+  )
 };
 
 /// Decodes primary 1-byte x86-64 opcode at [pos] in [code] under active prefix flags.
@@ -350,35 +335,49 @@ local ea_decode_1byte(code: Bytes, pos: int, rex_w: bool, has_66: bool, has_67: 
   int,
 ) {
   op = ea_gb(code, pos);
-  if ea_is_1b_forbidden(op) { (pos + 1, 6, 0, op) } else if ea_is_1b_invalid64(op) {
-    (-1, 7, 0, 0)
-  } else if op == 15 { ea_decode_0f(code, pos + 1) } else if op == 195 { (pos + 1, 2, 0, 0) } else if op
-    == 194 { if pos + 3 > code.len then (-1, 7, 0, 0) else (pos + 3, 2, 0, 0) } else if op is int[144, 204] {
-    (pos + 1, 1, 0, 0)
-  } else if op is int[80..=95, 145..=153, 155..=159, 164..=167]
-    || op is int[170..=175, 201, 215, 245, 248..=249, 252..=253] {
-    (pos + 1, 0, 0, 0)
+  if ea_is_1b_forbidden(op) { (pos + 1, EA_K2[#forb], 0, op) } else if ea_is_1b_invalid64(op) {
+    (-1, EA_K2[#err], 0, 0)
+  } else if op == 15 { ea_decode_0f(code, pos + 1) } else if op == 195 {
+    (pos + 1, EA_K1[#term], 0, 0)
+  } else if op == 194 {
+    if pos + 3 > code.len then (-1, EA_K2[#err], 0, 0) else (pos + 3, EA_K1[#term], 0, 0)
+  } else if op is int[144, 204] {
+    (pos + 1, EA_K1[#nop], 0, 0)
+  } else if op is int[80..=95, 145..=153, 155..=159, 164..=167] {
+    (pos + 1, EA_K1[#norm], 0, 0)
+  } else if op is int[170..=175, 201, 215, 245, 248..=249, 252..=253] {
+    (pos + 1, EA_K1[#norm], 0, 0)
   } else if op is int[196..=197] { ea_decode_vex(code, pos, op) } else if op == 200 {
-    if pos + 4 > code.len then (-1, 7, 0, 0) else (pos + 4, 0, 0, 0)
+    if pos + 4 > code.len then (-1, EA_K2[#err], 0, 0) else (pos + 4, EA_K1[#norm], 0, 0)
   } else if op is int[160..=163] {
     msz = if has_67 then 4 else 8;
-    if pos + 1 + msz > code.len then (-1, 7, 0, 0) else (pos + 1 + msz, 0, 0, 0)
+    if pos + 1 + msz > code.len then (-1, EA_K2[#err], 0, 0) else (pos + 1 + msz, EA_K1[#norm], 0, 0)
   } else if op is int[112..=127, 224..=227] {
-    if pos + 2 > code.len then (-1, 7, 0, 0) else (pos + 2, 3, ea_i8(ea_gb(code, pos + 1)), 0)
+    if pos + 2 > code.len then (-1, EA_K2[#err], 0, 0) else (
+      pos + 2,
+      EA_K1[#br],
+      ea_i8(ea_gb(code, pos + 1)),
+      0,
+    )
   } else if op == 235 {
-    if pos + 2 > code.len then (-1, 7, 0, 0) else (pos + 2, 4, ea_i8(ea_gb(code, pos + 1)), 0)
+    if pos + 2 > code.len then (-1, EA_K2[#err], 0, 0) else (
+      pos + 2,
+      EA_K1[#jmp],
+      ea_i8(ea_gb(code, pos + 1)),
+      0,
+    )
   } else if op == 233 {
-    if pos + 5 > code.len then (-1, 7, 0, 0) else (pos + 5, 4, ea_i32(code, pos + 1), 0)
+    if pos + 5 > code.len then (-1, EA_K2[#err], 0, 0) else (pos + 5, EA_K1[#jmp], ea_i32(code, pos + 1), 0)
   } else if op == 232 {
-    if pos + 5 > code.len then (-1, 7, 0, 0) else (pos + 5, 5, ea_i32(code, pos + 1), 0)
+    if pos + 5 > code.len then (-1, EA_K2[#err], 0, 0) else (pos + 5, EA_K2[#call], ea_i32(code, pos + 1), 0)
   } else if op is int[4, 12, 20, 28, 36, 44, 52, 60, 106, 168, 176..=183] {
-    if pos + 2 > code.len then (-1, 7, 0, 0) else (pos + 2, 0, 0, 0)
+    if pos + 2 > code.len then (-1, EA_K2[#err], 0, 0) else (pos + 2, EA_K1[#norm], 0, 0)
   } else if op is int[184..=191] {
     imm = if rex_w then 8 else if has_66 then 2 else 4;
-    if pos + 1 + imm > code.len then (-1, 7, 0, 0) else (pos + 1 + imm, 0, 0, 0)
+    if pos + 1 + imm > code.len then (-1, EA_K2[#err], 0, 0) else (pos + 1 + imm, EA_K1[#norm], 0, 0)
   } else if op is int[5, 13, 21, 29, 37, 45, 53, 61, 104, 169] {
     imm = if has_66 && !rex_w then 2 else 4;
-    if pos + 1 + imm > code.len then (-1, 7, 0, 0) else (pos + 1 + imm, 0, 0, 0)
+    if pos + 1 + imm > code.len then (-1, EA_K2[#err], 0, 0) else (pos + 1 + imm, EA_K1[#norm], 0, 0)
   } else { ea_decode_modrm_op(code, pos, op, rex_w, has_66) }
 }
 
@@ -394,12 +393,12 @@ local ea_decode_insn(code: Bytes, start: int) -> (int, int, int, int) {
     p' = p + 1;
   };
   p1 = pref.p;
-  if p1 >= code.len { (-1, 7, 0, 0) } else {
+  if p1 >= code.len { (-1, EA_K2[#err], 0, 0) } else {
     b1 = ea_gb(code, p1);
     has_rex = b1 is int[64..=79];
     rex_w = has_rex && bitAnd(b1, 8) != 0;
     op_pos = if has_rex then p1 + 1 else p1;
-    if op_pos >= code.len then (-1, 7, 0, 0) else ea_decode_1byte(
+    if op_pos >= code.len then (-1, EA_K2[#err], 0, 0) else ea_decode_1byte(
       code,
       op_pos,
       rex_w,
@@ -425,67 +424,66 @@ local ea_check_targets(boundary: [int], tgts: [int]) -> int = loop i {
   bad' = if bad < 0 && !ok then t else bad;
 }.bad;
 
+/// Constructs a [DdcCodeAuditResult] from status [ec], counts, bad opcode, terminator flag, and bad target.
+local ea_code_res(
+  ec: int,
+  ins: int,
+  br: int,
+  fop: int,
+  tok: bool,
+  bt: int,
+) -> DdcCodeAuditResult = DdcCodeAuditResult(
+  ok: ec == EA_CERR[#ok],
+  error_code: ec,
+  insn_count: ins,
+  branch_count: br,
+  forbidden_opcode: fop,
+  has_valid_terminator: tok,
+  bad_branch_target: bt,
+);
+
 /// Fail-closed post-link x86-64 TCB routine verifier over [code] at `.text` offset [fn_text_off].
-///
-/// Error codes: `0=OK`, `1=empty routine`, `2=truncated/malformed/invalid64 encoding`,
-/// `3=forbidden privileged opcode`, `4=OOB or mid-instruction branch target`, `5=missing terminator`.
 ddc_audit_x86_64_routine(code: Bytes, fn_text_off: int, text_len: int) -> DdcCodeAuditResult = if code.len
-  <= 0 {
-  DdcCodeAuditResult(
-    ok: false,
-    error_code: 1,
-    insn_count: 0,
-    branch_count: 0,
-    forbidden_opcode: 0,
-    has_valid_terminator: false,
-    bad_branch_target: 0,
-  )
-} else {
+  <= 0 { ea_code_res(EA_CERR[#emp], 0, 0, 0, false, 0) } else {
   sim = loop {
     initial pos = 0;
     initial .insns = 0;
     initial .branches = 0;
-    initial .err = 0;
+    initial .err = EA_CERR[#ok];
     initial .bad_op = 0;
     initial .bad_tgt = 0;
-    initial .last_real_kind = 0;
+    initial .last_real_kind = EA_K1[#norm];
     initial .bnd: [int] = [];
     initial .tgts: [int] = [];
-    while pos < code.len && err == 0;
+    while pos < code.len && err == EA_CERR[#ok];
     dec = ea_decode_insn(code, pos);
     next = dec[0];
     kind = dec[1];
-    rel = dec[2];
-    fop = dec[3];
-    intra_tgt = next + rel;
-    global_tgt = fn_text_off + next + rel;
-    jcc_bad = kind == 3 && (intra_tgt < 0 || intra_tgt >= code.len);
-    jmp_bad = kind == 4
+    intra_tgt = next + dec[2];
+    global_tgt = fn_text_off + intra_tgt;
+    jcc_bad = kind == EA_K1[#br] && (intra_tgt < 0 || intra_tgt >= code.len);
+    jmp_bad = kind == EA_K1[#jmp]
       && (if text_len > 0 then global_tgt < 0 || global_tgt >= text_len else intra_tgt < 0
         || intra_tgt >= code.len);
-    check_intra = kind == 3 || kind == 4 && (text_len <= 0 || intra_tgt >= 0 && intra_tgt < code.len);
-    err' = if next <= pos || kind == 7 then 2 else if kind == 6 then 3 else if jcc_bad
-      || jmp_bad then 4 else 0;
-    bad_op' = if kind == 6 then fop else bad_op;
+    check_intra = kind == EA_K1[#br]
+      || kind == EA_K1[#jmp] && (text_len <= 0 || intra_tgt >= 0 && intra_tgt < code.len);
+    err' = if next <= pos || kind == EA_K2[#err] then EA_CERR[#dec] else if kind
+      == EA_K2[#forb] then EA_CERR[#forb] else if jcc_bad || jmp_bad then EA_CERR[#br] else EA_CERR[#ok];
+    bad_op' = if kind == EA_K2[#forb] then dec[3] else bad_op;
     bad_tgt' = if jcc_bad then intra_tgt else if jmp_bad then global_tgt else bad_tgt;
-    last_real_kind' = if kind == 1 then last_real_kind else kind;
+    last_real_kind' = if kind == EA_K1[#nop] then last_real_kind else kind;
     bnd' = if next > pos then ea_mark_boundary(bnd, next - pos) else bnd;
     tgts' = if check_intra && !jcc_bad && !jmp_bad then tgts.push(intra_tgt) else tgts;
     insns' = insns + 1;
-    branches' = branches + (if kind == 3 || kind == 4 then 1 else 0);
+    branches' = branches + (if kind == EA_K1[#br] || kind == EA_K1[#jmp] then 1 else 0);
     pos' = if next > pos then next else code.len;
   };
-  mid_bad = if sim.err == 0 then ea_check_targets(sim.bnd, sim.tgts) else -1;
-  term_ok = sim.last_real_kind is int[2, 4, 8];
-  final_ec = if sim.err != 0 then sim.err else if mid_bad >= 0 then 4 else if !term_ok then 5 else 0;
-  final_tgt = if sim.err != 0 then sim.bad_tgt else if mid_bad >= 0 then mid_bad else 0;
-  DdcCodeAuditResult(
-    ok: final_ec == 0,
-    error_code: final_ec,
-    insn_count: sim.insns,
-    branch_count: sim.branches,
-    forbidden_opcode: sim.bad_op,
-    has_valid_terminator: term_ok,
-    bad_branch_target: final_tgt,
-  )
+  mid_bad = if sim.err == EA_CERR[#ok] then ea_check_targets(sim.bnd, sim.tgts) else -1;
+  term_ok = sim.last_real_kind == EA_K1[#term]
+    || sim.last_real_kind == EA_K1[#jmp]
+    || sim.last_real_kind == EA_K2[#ijmp];
+  final_ec = if sim.err != EA_CERR[#ok] then sim.err else if mid_bad
+    >= 0 then EA_CERR[#br] else if !term_ok then EA_CERR[#term] else EA_CERR[#ok];
+  final_tgt = if sim.err != EA_CERR[#ok] then sim.bad_tgt else if mid_bad >= 0 then mid_bad else 0;
+  ea_code_res(final_ec, sim.insns, sim.branches, sim.bad_op, term_ok, final_tgt)
 };

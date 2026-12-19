@@ -104,17 +104,17 @@ local next_grant_string(bytes: [int], pos: int) -> #none | #some((Utf8String, in
   }.hit;
   if nul < 0 { #none } else {
     st = loop i {
-      initial .s = "";
+      initial .s: [Utf8String] = [];
       initial .ok = true;
       while pos + i < nul && ok;
       b = bytes[pos + i] else #outOfBounds -> -1;
       if b < 0 || b > ASCII_MAX {
         ok' = false;
       } else {
-        s' = s ++ from_codepoint(b);
+        s' = s.push(from_codepoint(b));
       };
     };
-    if st.ok then #some((st.s, nul + 1)) else #none
+    if st.ok then #some((st.s.concat(""), nul + 1)) else #none
   }
 }
 

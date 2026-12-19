@@ -4,9 +4,10 @@
 //! 3. Full `encode_inst` -> `decode_inst` round-trips for 128/256/512-bit masked & zeroing EVEX +
 //!    `OP[#pshufb]`.
 
+import bytes_util.{EXT_OP};
 import decode.{decode_inst};
 import encode.{encode_inst};
-import inst.{OP, REG, X64Inst, inst_evex, inst_rr};
+import inst.{OP, REG, X64Inst, inst_evex, inst_ri, inst_rr};
 import isa_tiers.{
   FEAT,
   TIER,
@@ -16,6 +17,7 @@ import isa_tiers.{
   TIER_V4_PLUS_MASK,
   TIER_V4_SKYLAKE_MASK,
   isa_allows_evex_inst,
+  isa_allows_swizzle_u8x16,
   isa_allows_evex_vl,
   isa_allows_zmm512,
   isa_evex_inst_req_features,
@@ -25,6 +27,7 @@ import isa_tiers.{
   isa_select_tier,
 };
 import x64_enc_consts.{EVEX};
+import x64_op_bimap.{x64_op_bimap_self_check};
 
 /// EVEX predication mode, sample opmask, and immediate test constants.
 local TIER_TEST_K = { #merge -> 0, #zero -> 1, #k2 -> 2, #k3 -> 3, #k4 -> 4, #gfni_imm -> 15 };
@@ -50,7 +53,10 @@ x64_full_pshufb_ssse3_gating() -> bool {
   ssse3_only = bitOr(FEAT[#sse2], FEAT[#ssse3]);
   sse41_only = bitOr(FEAT[#sse2], FEAT[#sse41]);
   pshufb_ins = inst_rr(OP[#pshufb], REG[#rcx], REG[#rdx]);
-  isa_has_features(ssse3_only, isa_inst_req_features(OP[#pshufb]))
+  isa_allows_swizzle_u8x16(ssse3_only)
+    && !isa_allows_swizzle_u8x16(sse41_only)
+    && !isa_allows_swizzle_u8x16(TIER_BASELINE_MASK)
+    && isa_has_features(ssse3_only, isa_inst_req_features(OP[#pshufb]))
     && !isa_has_features(sse41_only, isa_inst_req_features(OP[#pshufb]))
     && !isa_has_features(TIER_BASELINE_MASK, isa_inst_req_features(OP[#pshufb]))
     && isa_has_features(TIER_V3_CORE_MASK, isa_inst_req_features(OP[#pshufb]))
@@ -279,8 +285,40 @@ x64_full_evex_invalid_ll_and_non_evex_rejected() -> bool {
     && !isa_allows_evex_inst(TIER_V4_PLUS_MASK, non_evex)
 } test { x64_full_evex_invalid_ll_and_non_evex_rejected() -> true }
 
-/// Deterministic parity entrypoint returning `1` iff all Lemire `AVX512VL`/`SSSE3` checks pass.
+/// Verifies bijective opcode/extension map involutions and round-trip encode/decode across BiMap families.
+x64_full_bimap_involution_and_roundtrip() -> bool = x64_op_bimap_self_check()
+  && roundtrip_ok(inst_rr(OP[#add_rr], REG[#rax], REG[#rdi]))
+  && roundtrip_ok(inst_rr(OP[#sub_rr], REG[#rcx], REG[#rdx]))
+  && roundtrip_ok(inst_rr(OP[#and_rr], REG[#r8], REG[#r9]))
+  && roundtrip_ok(inst_rr(OP[#or_rr], REG[#r10], REG[#r11]))
+  && roundtrip_ok(inst_rr(OP[#xor_rr], REG[#rbx], REG[#rsi]))
+  && roundtrip_ok(inst_rr(OP[#cmp_rr], REG[#r12], REG[#r14]))
+  && roundtrip_ok(inst_rr(OP[#test_rr], REG[#rax], REG[#rax]))
+  && roundtrip_ok(inst_ri(OP[#add_ri], REG[#rax], TIER_TEST_K[#gfni_imm]))
+  && roundtrip_ok(inst_ri(OP[#sub_ri], REG[#rcx], TIER_TEST_K[#gfni_imm]))
+  && roundtrip_ok(inst_ri(OP[#cmp_ri], REG[#rdx], TIER_TEST_K[#gfni_imm]))
+  && roundtrip_ok(inst_ri(OP[#and_ri], REG[#rbx], TIER_TEST_K[#gfni_imm]))
+  && roundtrip_ok(inst_ri(OP[#xor_ri], REG[#rsi], TIER_TEST_K[#gfni_imm]))
+  && roundtrip_ok(inst_ri(OP[#shl_ri], REG[#rax], TIER_TEST_K[#k3]))
+  && roundtrip_ok(inst_ri(OP[#shr_ri], REG[#rcx], TIER_TEST_K[#k2]))
+  && roundtrip_ok(inst_ri(OP[#sar_ri], REG[#rdx], TIER_TEST_K[#k4]))
+  && roundtrip_ok(inst_rr(OP[#addsd], REG[#rax], REG[#rcx]))
+  && roundtrip_ok(inst_rr(OP[#subsd], REG[#rdx], REG[#rbx]))
+  && roundtrip_ok(inst_rr(OP[#mulsd], REG[#rsi], REG[#rdi]))
+  && roundtrip_ok(inst_rr(OP[#divsd], REG[#r8], REG[#r9]))
+  && roundtrip_ok(inst_rr(OP[#sqrtsd], REG[#r10], REG[#r11]))
+  && roundtrip_ok(inst_rr(OP[#popcnt], REG[#rax], REG[#rdi]))
+  && roundtrip_ok(inst_rr(OP[#lzcnt], REG[#rcx], REG[#rdx]))
+  && roundtrip_ok(inst_rr(OP[#tzcnt], REG[#rsi], REG[#rbx]))
+  && roundtrip_ok(inst_rr(EXT_OP[#bmi_blsi], REG[#rax], REG[#rdi]))
+  && roundtrip_ok(inst_rr(EXT_OP[#bmi_blsr], REG[#rcx], REG[#rdx]))
+  && roundtrip_ok(inst_rr(EXT_OP[#bmi_blsmsk], REG[#rsi], REG[#rbx])) test {
+  x64_full_bimap_involution_and_roundtrip() -> true,
+}
+
+/// Deterministic parity entrypoint returning `1` iff all Lemire `AVX512VL`/`SSSE3` & BiMap checks pass.
 main() -> int = if x64_full_pshufb_ssse3_gating()
   && x64_full_evex_vl_decoupled_from_zmm512()
   && x64_full_evex_vl_encode_decode_roundtrip()
-  && x64_full_evex_invalid_ll_and_non_evex_rejected() then 1 else 0;
+  && x64_full_evex_invalid_ll_and_non_evex_rejected()
+  && x64_full_bimap_involution_and_roundtrip() then 1 else 0;

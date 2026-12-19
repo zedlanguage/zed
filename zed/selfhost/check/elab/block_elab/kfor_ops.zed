@@ -22,14 +22,8 @@ import check.elab.block_elab.kfor_wrap.{
 import check.elab.kernel_bridge_step.{KernelLowerer, kalloc, kbind_scope, kbinder_or_fresh, kfresh_sym};
 import check.elab.lower_gen_for_ops.{ForIterKind};
 
-/// Increment constant `1` for advancing `for`-loop indices.
-local STEP_INC = 1;
-
-/// Tuple index `0` for key arrays in prepared map iterators and accumulator in step triples.
-local SLOT_ZERO = 0;
-
-/// Tuple index `1` for value arrays in prepared map iterators and stop flag in step triples.
-local SLOT_ONE = 1;
+/// Auto-total constant map of local numeric constants.
+local C = { #stepInc -> 1, #slotZero -> 0, #slotOne -> 1 };
 
 /// Active state for lowering one `for` comprehension into kernel `Term::Fam` / `Term::Gen`.
 ///
@@ -178,9 +172,9 @@ bind_kfor_elem(
     },
     #map -> {
       (ca, sv1) = kfor_var(ctx, src_sym, span);
-      (cb, ks) = kfor_tuple_get(ca, sv1, SLOT_ZERO, span);
+      (cb, ks) = kfor_tuple_get(ca, sv1, C[#slotZero], span);
       (cc, sv2) = kfor_var(cb, src_sym, span);
-      (cd, vs) = kfor_tuple_get(cc, sv2, SLOT_ONE, span);
+      (cd, vs) = kfor_tuple_get(cc, sv2, C[#slotOne], span);
       (ce, iv1) = kfor_var(cd, i_sym, span);
       (cf, kt) = kfor_prim(ce, #tupleGet, [ks, iv1], span);
       (cg, iv2) = kfor_var(cf, i_sym, span);
@@ -225,13 +219,13 @@ build_kfor_nested_step_body(
   span: Span,
 ) -> (KernelLowerer, TermId) {
   (c1, iv2) = kfor_var(ctx, i_sym, span);
-  (c2, one) = kfor_int(c1, STEP_INC, span);
+  (c2, one) = kfor_int(c1, C[#stepInc], span);
   (c3, next_i) = kfor_prim(c2, #add, [iv2, one], span);
   (c4, res_sym) = kfresh_sym(c3);
   (c5, rv0) = kfor_var(c4, res_sym, span);
-  (c6, next_acc) = kfor_tuple_get(c5, rv0, SLOT_ZERO, span);
+  (c6, next_acc) = kfor_tuple_get(c5, rv0, C[#slotZero], span);
   (c7, rv1) = kfor_var(c6, res_sym, span);
-  (c8, stopped) = kfor_tuple_get(c7, rv1, SLOT_ONE, span);
+  (c8, stopped) = kfor_tuple_get(c7, rv1, C[#slotOne], span);
   (c9, callee) = kfor_var(c8, step_sym, span);
   (c10, cont_call) = kalloc(c9, #app(callee, [next_i, next_acc]), span);
   (c11, rv_ret) = kfor_var(c10, res_sym, span);
@@ -290,7 +284,7 @@ finish_kfor_inner_step(
 ) -> (KernelLowerer, TermId) {
   span = fold.span;
   (c1, iv2) = kfor_var(ctx, fold.i_sym, span);
-  (c2, one) = kfor_int(c1, STEP_INC, span);
+  (c2, one) = kfor_int(c1, C[#stepInc], span);
   (c3, next_i) = kfor_prim(c2, #add, [iv2, one], span);
   (c4, av) = kfor_var(c3, fold.acc_sym, span);
   (va1, uv) = val_unit(c4.va);

@@ -1,0 +1,329 @@
+//! Pure-Zed static linter rule detecting multi-clause conflated assertions
+//! (`zed/tooling/lint/split_assert.zed`, `PortCaps = []`, `docs/TODO.md` §10.2).
+//!
+//! Scans Zed source in a single `O(n)` lexical pass, ignoring string literals, line/block comments, and
+//! nested grouping delimiters, and flags `assert(...)` calls containing two or more top-level `&&` clauses
+//! with exact byte/line/col spans and per-clause split recommendations.
+
+/// Diagnostic rule code emitted for conflated multi-clause assertions.
+split_assert_code() -> Utf8String = "W_LINT_SPLIT_ASSERT";
+
+/// Exact source span of one individual assertion clause inside `assert(...)`.
+struct SplitClauseSpan { start: int, end: int, line: int, col: int }
+
+/// Structured lint diagnostic recommending splitting a conflated assertion.
+struct SplitAssertDiag {
+  code: Utf8String,
+  severity: Utf8String,
+  span_start: int,
+  span_end: int,
+  line: int,
+  col: int,
+  clause_count: int,
+  clauses: [SplitClauseSpan],
+  message: Utf8String,
+  suggestion: Utf8String,
+}
+
+/// Complete report returned by [lint_split_asserts].
+struct SplitAssertReport { ok: bool, checked_asserts: int, diags: [SplitAssertDiag] }
+
+local sa_byte(src: Utf8String, i: int) -> int[-1..=255] = if i < 0 || i >= src.byte_len { -1 } else {
+  src.byte_at(i) else #outOfBounds -> -1
+};
+
+local sa_is_ident(b: int) -> bool = b is int[48..=57] || b is int[65..=90] || b is int[97..=122] || b == 95;
+
+local sa_is_ws(b: int) -> bool = b == 32 || b == 9 || b == 10 || b == 13;
+
+local sa_int_str(n: int) -> Utf8String = if n == 0 { "0" } else if n == -9223372036854775807 - 1 {
+  "-9223372036854775808"
+} else {
+  neg = n < 0;
+  s = loop {
+    initial x = if neg then 0 - n else n;
+    initial .out = "";
+    while x > 0;
+    out' = from_codepoint(48 + x mod 10) ++ out;
+    x' = x div 10;
+  }.out;
+  if neg then "-" ++ s else s
+};
+
+/// Returns `true` when `src` starts with `assert(` at byte offset [pos] on an identifier boundary.
+local sa_match_assert_call(src: Utf8String, pos: int) -> bool {
+  prev_ok = pos == 0 || !sa_is_ident(sa_byte(src, pos - 1));
+  prev_ok
+    && sa_byte(src, pos) == 97
+    && sa_byte(src, pos + 1) == 115
+    && sa_byte(src, pos + 2) == 115
+    && sa_byte(src, pos + 3) == 101
+    && sa_byte(src, pos + 4) == 114
+    && sa_byte(src, pos + 5) == 116
+    && sa_byte(src, pos + 6) == 40
+}
+
+struct SaSkip { pos: int, line: int, col: int }
+
+/// Advances past a quoted string literal starting at `src[pos] == '"'`.
+local sa_skip_string(src: Utf8String, pos0: int, line0: int, col0: int) -> SaSkip {
+  lp = loop {
+    initial .p = pos0 + 1;
+    initial .ln = line0;
+    initial .cl = col0 + 1;
+    initial .esc = false;
+    initial .done = false;
+    while p < src.byte_len && !done;
+    b = sa_byte(src, p);
+    if esc {
+      esc' = false;
+      p' = p + 1;
+      if b == 10 {
+        ln' = ln + 1;
+        cl' = 1;
+      } else {
+        cl' = cl + 1;
+      };
+    } else if b == 92 {
+      esc' = true;
+      p' = p + 1;
+      cl' = cl + 1;
+    } else if b == 34 {
+      done' = true;
+      p' = p + 1;
+      cl' = cl + 1;
+    } else {
+      p' = p + 1;
+      if b == 10 {
+        ln' = ln + 1;
+        cl' = 1;
+      } else {
+        cl' = cl + 1;
+      };
+    };
+  };
+  SaSkip(pos: lp.p, line: lp.ln, col: lp.cl)
+}
+
+/// Advances past a `//` line comment starting at [pos0].
+local sa_skip_line_comment(src: Utf8String, pos0: int, line0: int, col0: int) -> SaSkip {
+  lp = loop {
+    initial .p = pos0 + 2;
+    initial .ln = line0;
+    initial .cl = col0 + 2;
+    initial .done = false;
+    while p < src.byte_len && !done;
+    b = sa_byte(src, p);
+    p' = p + 1;
+    if b == 10 {
+      ln' = ln + 1;
+      cl' = 1;
+      done' = true;
+    } else {
+      cl' = cl + 1;
+    };
+  };
+  SaSkip(pos: lp.p, line: lp.ln, col: lp.cl)
+}
+
+/// Advances past a `/* ... */` block comment starting at [pos0].
+local sa_skip_block_comment(src: Utf8String, pos0: int, line0: int, col0: int) -> SaSkip {
+  lp = loop {
+    initial .p = pos0 + 2;
+    initial .ln = line0;
+    initial .cl = col0 + 2;
+    initial .done = false;
+    while p < src.byte_len && !done;
+    b = sa_byte(src, p);
+    if b == 42 && sa_byte(src, p + 1) == 47 {
+      p' = p + 2;
+      cl' = cl + 2;
+      done' = true;
+    } else if b == 10 {
+      p' = p + 1;
+      ln' = ln + 1;
+      cl' = 1;
+    } else {
+      p' = p + 1;
+      cl' = cl + 1;
+    };
+  };
+  SaSkip(pos: lp.p, line: lp.ln, col: lp.cl)
+}
+
+/// Trims leading and trailing ASCII whitespace from a clause span `[lo, hi)`.
+local sa_trim_clause(src: Utf8String, lo: int, hi: int, line0: int, col0: int) -> SplitClauseSpan {
+  fwd = loop {
+    initial .p = lo;
+    initial .ln = line0;
+    initial .cl = col0;
+    while p < hi && sa_is_ws(sa_byte(src, p));
+    b = sa_byte(src, p);
+    p' = p + 1;
+    if b == 10 {
+      ln' = ln + 1;
+      cl' = 1;
+    } else {
+      cl' = cl + 1;
+    };
+  };
+  bwd = loop {
+    initial .e = hi;
+    while e > fwd.p && sa_is_ws(sa_byte(src, e - 1));
+    e' = e - 1;
+  };
+  SplitClauseSpan(start: fwd.p, end: bwd.e, line: fwd.ln, col: fwd.cl)
+}
+
+struct SaCallScan { closed: bool, end_pos: int, end_line: int, end_col: int, clauses: [SplitClauseSpan] }
+
+/// Scans one `assert(...)` argument list starting right after `assert(`.
+local sa_scan_assert_args(src: Utf8String, pos0: int, line0: int, col0: int) -> SaCallScan {
+  lp = loop {
+    initial .p = pos0;
+    initial .ln = line0;
+    initial .cl = col0;
+    initial .depth = 0;
+    initial .c_start = pos0;
+    initial .c_line = line0;
+    initial .c_col = col0;
+    initial .saw_comma = false;
+    initial .closed = false;
+    initial .clauses: [SplitClauseSpan] = [];
+    while p < src.byte_len && !closed;
+    b = sa_byte(src, p);
+    if b == 34 {
+      sk = sa_skip_string(src, p, ln, cl);
+      p' = sk.pos;
+      ln' = sk.line;
+      cl' = sk.col;
+    } else if b == 47 && sa_byte(src, p + 1) == 47 {
+      sk = sa_skip_line_comment(src, p, ln, cl);
+      p' = sk.pos;
+      ln' = sk.line;
+      cl' = sk.col;
+    } else if b == 47 && sa_byte(src, p + 1) == 42 {
+      sk = sa_skip_block_comment(src, p, ln, cl);
+      p' = sk.pos;
+      ln' = sk.line;
+      cl' = sk.col;
+    } else if b == 40 || b == 91 || b == 123 {
+      depth' = depth + 1;
+      p' = p + 1;
+      cl' = cl + 1;
+    } else if b == 41 || b == 93 || b == 125 {
+      if b == 41 && depth == 0 {
+        if !saw_comma {
+          clauses' = clauses.push(sa_trim_clause(src, c_start, p, c_line, c_col));
+        };
+        closed' = true;
+        p' = p + 1;
+        cl' = cl + 1;
+      } else {
+        depth' = if depth > 0 then depth - 1 else 0;
+        p' = p + 1;
+        cl' = cl + 1;
+      };
+    } else if b == 44 && depth == 0 && !saw_comma {
+      clauses' = clauses.push(sa_trim_clause(src, c_start, p, c_line, c_col));
+      saw_comma' = true;
+      p' = p + 1;
+      cl' = cl + 1;
+    } else if b == 38 && sa_byte(src, p + 1) == 38 && depth == 0 && !saw_comma {
+      clauses' = clauses.push(sa_trim_clause(src, c_start, p, c_line, c_col));
+      p' = p + 2;
+      cl' = cl + 2;
+      c_start' = p + 2;
+      c_line' = ln;
+      c_col' = cl + 2;
+    } else if b == 10 {
+      p' = p + 1;
+      ln' = ln + 1;
+      cl' = 1;
+    } else {
+      p' = p + 1;
+      cl' = cl + 1;
+    };
+  };
+  SaCallScan(closed: lp.closed, end_pos: lp.p, end_line: lp.ln, end_col: lp.cl, clauses: lp.clauses)
+}
+
+/// Runs the split-assertion static linter over Zed source text [src].
+lint_split_asserts(src: Utf8String) -> SplitAssertReport {
+  lp = loop {
+    initial .p = 0;
+    initial .ln = 1;
+    initial .cl = 1;
+    initial .checked = 0;
+    initial .diags: [SplitAssertDiag] = [];
+    while p < src.byte_len;
+    b = sa_byte(src, p);
+    if b == 34 {
+      sk = sa_skip_string(src, p, ln, cl);
+      p' = sk.pos;
+      ln' = sk.line;
+      cl' = sk.col;
+    } else if b == 47 && sa_byte(src, p + 1) == 47 {
+      sk = sa_skip_line_comment(src, p, ln, cl);
+      p' = sk.pos;
+      ln' = sk.line;
+      cl' = sk.col;
+    } else if b == 47 && sa_byte(src, p + 1) == 42 {
+      sk = sa_skip_block_comment(src, p, ln, cl);
+      p' = sk.pos;
+      ln' = sk.line;
+      cl' = sk.col;
+    } else if sa_match_assert_call(src, p) {
+      scan = sa_scan_assert_args(src, p + 7, ln, cl + 7);
+      checked' = checked + 1;
+      if scan.closed && scan.clauses.len >= 2 {
+        n_str = sa_int_str(scan.clauses.len);
+        d = SplitAssertDiag(
+          code: split_assert_code(),
+          severity: "warning",
+          span_start: p,
+          span_end: scan.end_pos,
+          line: ln,
+          col: cl,
+          clause_count: scan.clauses.len,
+          clauses: scan.clauses,
+          message: "conflated assertion combines " ++ n_str ++ " clauses with `&&`",
+          suggestion: "split into " ++ n_str ++ " independent `assert(...)` statements",
+        );
+        diags' = diags.push(d);
+      };
+      p' = scan.end_pos;
+      ln' = scan.end_line;
+      cl' = scan.end_col;
+    } else if b == 10 {
+      p' = p + 1;
+      ln' = ln + 1;
+      cl' = 1;
+    } else {
+      p' = p + 1;
+      cl' = cl + 1;
+    };
+  };
+  SplitAssertReport(ok: lp.diags.len == 0, checked_asserts: lp.checked, diags: lp.diags)
+}
+
+/// Formats one [SplitAssertDiag] as a deterministic RFC-8259 JSON diagnostic object.
+split_assert_format_diag(d: SplitAssertDiag) -> Utf8String = "{\"code\":\""
+  ++ d.code
+  ++ "\",\"severity\":\""
+  ++ d.severity
+  ++ "\",\"span_start\":"
+  ++ sa_int_str(d.span_start)
+  ++ ",\"span_end\":"
+  ++ sa_int_str(d.span_end)
+  ++ ",\"line\":"
+  ++ sa_int_str(d.line)
+  ++ ",\"col\":"
+  ++ sa_int_str(d.col)
+  ++ ",\"clause_count\":"
+  ++ sa_int_str(d.clause_count)
+  ++ ",\"message\":\""
+  ++ d.message
+  ++ "\",\"suggestion\":\""
+  ++ d.suggestion
+  ++ "\"}";

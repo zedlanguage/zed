@@ -186,51 +186,39 @@ fn prim_borrowed_slot_may_retain(
 ) -> bool {
     if matches!(
         op,
-        PrimOp::ArrayLen
-            | PrimOp::ArrayGet
-            | PrimOp::TupleGet(_)
-            | PrimOp::RecordGet(_)
-            | PrimOp::MapLen
-            | PrimOp::MapGet
-            | PrimOp::MapContains
-            | PrimOp::SetLen
-            | PrimOp::SetContains
-            | PrimOp::BytesLen
-            | PrimOp::BytesGet
-            | PrimOp::StrLen
-            | PrimOp::RangeLen
-            | PrimOp::RangeContains
-            | PrimOp::RangeGet
-            | PrimOp::Eq
-            | PrimOp::Ne
-            | PrimOp::Lt
-            | PrimOp::Le
-            | PrimOp::Gt
-            | PrimOp::Ge
-            | PrimOp::AtomIs(_)
-            | PrimOp::IsAnyAtom
-            | PrimOp::AtomTag
-            | PrimOp::AtomPayload
-            | PrimOp::GrammarParseRecover
+        PrimOp::Eq | PrimOp::Ne | PrimOp::AtomIs(_) | PrimOp::IsAnyAtom | PrimOp::AtomTag
     ) {
         return false;
     }
     let Some(&v) = ins.get(slot) else {
         return true;
     };
+    if value_may_be_atom(module, v) {
+        return true;
+    }
     match op {
-        PrimOp::GrammarParse => {
-            !(slot < 2
-                || module
-                    .edge_fact(v)
-                    .is_some_and(|f| matches!(f.ty, ZirType::Bytes))
-                || outs
-                    .first()
-                    .and_then(|&ov| module.edge_fact(ov))
-                    .is_some_and(|f| is_struct_grammar_output_ty(&f.ty)))
-        }
-        PrimOp::GrammarSerialize => !(slot < 2 || (slot == 2 && is_record_only_ty(module, v))),
-        PrimOp::StrByteLen
+        PrimOp::ArrayLen
+        | PrimOp::ArrayGet
+        | PrimOp::TupleGet(_)
+        | PrimOp::RecordGet(_)
+        | PrimOp::MapLen
+        | PrimOp::MapGet
+        | PrimOp::MapContains
+        | PrimOp::SetLen
+        | PrimOp::SetContains
+        | PrimOp::BytesLen
+        | PrimOp::BytesGet
+        | PrimOp::StrLen
+        | PrimOp::RangeLen
+        | PrimOp::RangeContains
+        | PrimOp::RangeGet
+        | PrimOp::Lt
+        | PrimOp::Le
+        | PrimOp::Gt
+        | PrimOp::Ge
+        | PrimOp::AtomPayload
+        | PrimOp::GrammarParseRecover
+        | PrimOp::StrByteLen
         | PrimOp::StrByteAt
         | PrimOp::StrCharAt
         | PrimOp::StrBytes
@@ -246,7 +234,18 @@ fn prim_borrowed_slot_may_retain(
         | PrimOp::StrNfkc
         | PrimOp::StrNfkd
         | PrimOp::ParFold
-        | PrimOp::KeypathShard => value_may_be_atom(module, v),
+        | PrimOp::KeypathShard => false,
+        PrimOp::GrammarParse => {
+            !(slot < 2
+                || module
+                    .edge_fact(v)
+                    .is_some_and(|f| matches!(f.ty, ZirType::Bytes))
+                || outs
+                    .first()
+                    .and_then(|&ov| module.edge_fact(ov))
+                    .is_some_and(|f| is_struct_grammar_output_ty(&f.ty)))
+        }
+        PrimOp::GrammarSerialize => !(slot < 2 || (slot == 2 && is_record_only_ty(module, v))),
         _ => true,
     }
 }
@@ -408,42 +407,20 @@ mod tests {
         assert!(!allows_branch_drop_stack_local(&m, ValueId(9999)));
         assert!(!allows_branch_drop_stack_local(&m, rps[0]));
         assert!(allows_branch_drop_stack_local(&m, gp));
+        let bmr = |op, s, i: &[ValueId], o: &[ValueId]| {
+            borrowed_slot_may_retain(&m, NK::Prim(op), s, i, o)
+        };
         assert!(!borrowed_slot_may_retain(&m, NK::Return, 0, &[aw], &[]));
-        assert!(borrowed_slot_may_retain(
-            &m,
-            NK::Prim(P::StrByteLen),
-            9,
-            &[lp],
-            &[]
-        ));
-        assert!(!borrowed_slot_may_retain(
-            &m,
-            NK::Prim(P::GrammarParse),
-            2,
-            &[c0, c0, sb],
-            &[gp]
-        ));
-        assert!(!borrowed_slot_may_retain(
-            &m,
-            NK::Prim(P::GrammarParse),
-            2,
-            &[c0, c0, lp],
-            &[gp]
-        ));
-        assert!(!borrowed_slot_may_retain(
-            &m,
-            NK::Prim(P::GrammarSerialize),
-            2,
-            &[c0, c0, gp],
-            &[gs]
-        ));
-        assert!(borrowed_slot_may_retain(
-            &m,
-            NK::Prim(P::StrByteLen),
-            0,
-            &[kx],
-            &[]
-        ));
+        assert!(bmr(P::StrByteLen, 9, &[lp], &[]));
+        assert!(!bmr(P::GrammarParse, 2, &[c0, c0, sb], &[gp]));
+        assert!(!bmr(P::GrammarParse, 2, &[c0, c0, lp], &[gp]));
+        assert!(!bmr(P::GrammarSerialize, 2, &[c0, c0, gp], &[gs]));
+        assert!(bmr(P::StrByteLen, 0, &[kx], &[]));
+        assert!(bmr(P::RecordGet(fx), 0, &[kx], &[]));
+        assert!(!bmr(P::RecordGet(fx), 0, &[gp], &[]));
+        assert!(bmr(P::ArrayLen, 0, &[kx], &[]));
+        assert!(bmr(P::Lt, 0, &[kx, c0], &[]));
+        assert!(!bmr(P::Eq, 0, &[kx, c0], &[]));
         let mut rc = ok(plan_module_rc(&m));
         let mut plan = ok(plan_static_memory(&m, &rc));
         let tn = match m.nodes.iter_enumerated().next() {

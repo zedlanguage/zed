@@ -36,7 +36,7 @@ type RtParBoolOp = #parAnd | #parOr;
 /// - [#boolVal]: Lane evaluated to a boolean truth value.
 /// - [#boolErr]: Lane failed with error code.
 /// - [#boolCancelled]: Lane observed cancellation.
-type ParBoolLaneResult = #boolVal(bool) | #boolErr(int) | #boolCancelled;
+type DagParBoolLaneResult = #boolVal(bool) | #boolErr(int) | #boolCancelled;
 
 /// Final outcome of `eval_par_fork_cancel`.
 ///
@@ -44,7 +44,7 @@ type ParBoolLaneResult = #boolVal(bool) | #boolErr(int) | #boolCancelled;
 /// - [#decided]: Short-circuited or full boolean result.
 /// - [#failed]: Lowest-index failure before any earlier short-circuit.
 /// - [#cancelled]: Enclosing cancellation before decision.
-type ParBoolOutcome = #decided(bool) | #failed(int) | #cancelled;
+type DagParBoolOutcome = #decided(bool) | #failed(int) | #cancelled;
 
 /// Speculative port write transaction buffer (`SpecPortTx`).
 ///
@@ -179,22 +179,22 @@ eval_par_fork_all(results: [SpecBranchResult], parent_cancelled: bool) -> (ParFo
 ///
 /// ## Params
 /// - [op]: `#parAnd` (`CancelOnFalse`) or `#parOr` (`CancelOnTrue`).
-/// - [results]: Per-lane [ParBoolLaneResult] values in ascending lane order.
+/// - [results]: Per-lane [DagParBoolLaneResult] values in ascending lane order.
 /// - [parent_cancelled]: `true` when enclosing cancellation fired before evaluation.
 ///
 /// ## Returns
-/// Deterministic [ParBoolOutcome].
+/// Deterministic [DagParBoolOutcome].
 eval_par_fork_cancel(
   op: RtParBoolOp,
-  results: [ParBoolLaneResult],
+  results: [DagParBoolLaneResult],
   parent_cancelled: bool,
-) -> ParBoolOutcome {
+) -> DagParBoolOutcome {
   if parent_cancelled { #cancelled } else {
     short_val = match op { #parAnd -> false, #parOr -> true };
     default_val = match op { #parAnd -> true, #parOr -> false };
     st = loop i {
       initial .done = false;
-      initial .out: ParBoolOutcome = #decided(default_val);
+      initial .out: DagParBoolOutcome = #decided(default_val);
       while i < results.len && !done;
       r = results[i] else #outOfBounds -> #boolCancelled;
       match r {

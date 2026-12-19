@@ -124,53 +124,49 @@ str_cmp(a: Utf8String, b: Utf8String) -> int {
 }
 
 /// Joins [parts] with separator [sep] in linear time.
-str_join(parts: [Utf8String], sep: Utf8String) -> Utf8String {
-  loop i {
-    initial .out = "";
-    while i < parts.len;
-    item = get_str(parts, i, "");
-    out' = if i == 0 then item else out ++ sep ++ item;
-  }.out
-}
+str_join(parts: [Utf8String], sep: Utf8String) -> Utf8String = parts.concat(sep);
 
 /// Converts ASCII lowercase letters in [s] to uppercase, leaving other bytes unchanged.
 str_to_upper_ascii(s: Utf8String) -> Utf8String {
   n = s.byte_len;
-  loop i {
-    initial .out = "";
+  parts = loop i {
+    initial .out: [Utf8String] = [];
     while i < n;
     b = s.byte_at(i) else #outOfBounds -> 0;
     u = if b is int[97..=122] then b - HEX_FMT[#asciiCaseDelta] else b;
     ch = if u is int[0..=127] then from_codepoint(u) else "?";
-    out' = out ++ ch;
-  }.out
+    out' = out.push(ch);
+  }.out;
+  parts.concat("")
 }
 
 /// Formats [val] as lowercase `0x` + 8-digit hex string (32-bit unsigned).
 fmt_hex_u32(val: int) -> Utf8String {
   u = bitAnd(val, HEX_FMT[#u32Mask]);
-  loop i {
-    initial .out = "0x";
+  parts = loop i {
+    initial .out: [Utf8String] = ["0x"];
     while i < HEX_FMT[#u32Digits];
     shift = (HEX_FMT[#u32MaxIdx] - i) * HEX_FMT[#nibbleBits];
     s = max(shift, 0);
     nib = bitAnd(shr(u, s), HEX_FMT[#nibbleMask]);
-    out' = out ++ nibble_hex(nib);
-  }.out
+    out' = out.push(nibble_hex(nib));
+  }.out;
+  parts.concat("")
 }
 
 /// Formats [val] as lowercase `0x` + 16-digit hex string (64-bit unsigned).
 fmt_hex_u64(val: int) -> Utf8String {
   mask = shl(1, HEX_FMT[#u64Bits]) - 1;
   u = bitAnd(val, mask);
-  loop i {
-    initial .out = "0x";
+  parts = loop i {
+    initial .out: [Utf8String] = ["0x"];
     while i < HEX_FMT[#u64Digits];
     shift = (HEX_FMT[#u64MaxIdx] - i) * HEX_FMT[#nibbleBits];
     s = max(shift, 0);
     nib = bitAnd(shr(u, s), HEX_FMT[#nibbleMask]);
-    out' = out ++ nibble_hex(nib);
-  }.out
+    out' = out.push(nibble_hex(nib));
+  }.out;
+  parts.concat("")
 }
 
 /// Formats signed integer [n] in base-10 decimal.

@@ -310,6 +310,9 @@ fn dec_header_nonatomic_raw(
     ptr: NonNull<RcHeader>,
     raw: u64,
 ) -> Result<Option<(ObjTag, Layout)>, RtError> {
+    if (RtHeap::header_flags_raw(ptr) & crate::rc_fast::DEAD_SLAB_FLAG) != 0 {
+        return Err(crate::rc_fast::dead_slab_uaf_err());
+    }
     check_rc_live(raw, "double free detected (refcount already zero)")?;
     if crate::heap::region_arena::is_region_arena_ptr(ptr) {
         return Err(RtError::RefCount {

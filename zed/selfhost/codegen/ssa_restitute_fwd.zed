@@ -182,20 +182,23 @@ func_is_acyclic_direct_dag(zir: ZirModule, start_fid: FuncId) -> bool {
     while i < zir.funcs.len;
     acc' = acc.push(DFS_STATE[#unvisited]);
   }.acc;
+  empty_state: [int] = [];
+  empty_dfs: [(FuncId, bool)] = [];
   res = loop {
     initial .state = init_state;
     initial .dfs: [(FuncId, bool)] = [(start_fid, false)];
     initial .ok = true;
     while dfs.len > 0 && ok;
-    top = dfs.len - 1;
-    (fid, exiting) = dfs[top] else #outOfBounds -> (-1, false);
-    popped = dfs.slice(0, top);
+    (popped, top_item) = dfs.pop() else #empty -> (empty_dfs, (-1, false));
+    (fid, exiting) = top_item;
     (next_ok, next_state, next_dfs) = if fid < 0 || fid >= state.len {
       (false, state, popped)
-    } else if exiting { (true, state.set(fid, DFS_STATE[#done]) else #outOfBounds -> state, popped) } else {
+    } else if exiting {
+      (true, state.set(fid, DFS_STATE[#done]) else #outOfBounds -> empty_state, popped)
+    } else {
       cur = state[fid] else #outOfBounds -> DFS_STATE[#done];
       if cur == DFS_STATE[#done] { (true, state, popped) } else {
-        st1 = state.set(fid, DFS_STATE[#visiting]) else #outOfBounds -> state;
+        st1 = state.set(fid, DFS_STATE[#visiting]) else #outOfBounds -> empty_state;
         dfs1 = popped.push((fid, true));
         match collect_func_callees(zir, fid) {
           #none -> (false, st1, dfs1),

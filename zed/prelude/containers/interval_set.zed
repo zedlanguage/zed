@@ -1,0 +1,315 @@
+//! Pure-Zed `IntIntervalSet` container (`zed/prelude/containers/interval_set.zed`, DOCS/TODO §9.2).
+//!
+//! Zero-wrapper canonical sorted disjoint closed-interval set `[lo, hi]` stored as flat parallel `los`/`his`
+//! arrays (`his[i] + 1 < los[i + 1]`). Uses Perceus `RC == 1` in-place array mutation
+//! (`xs.set(i, v) else #outOfBounds -> []`), `O(log k)` binary-search membership, `O(n + m)` sweep-line set
+//! algebra (`union`, `intersect`, `diff`, `sym_diff`), and `O(n log n)` merge-sort construction.
+
+/// Canonical sorted disjoint closed-interval set over `int` (SoA layout: `los[i] <= his[i]`).
+struct IntIntervalSet {
+  /// Inclusive lower bounds of canonical disjoint intervals.
+  los: [int],
+  /// Inclusive upper bounds of canonical disjoint intervals.
+  his: [int],
+}
+
+local is_get(xs: [int], idx: int) -> int = xs[idx] else #outOfBounds -> 0;
+
+local is_set(xs: [int], idx: int, val: int) -> [int] = xs.set(idx, val) else #outOfBounds -> [];
+
+local is_min2(a: int, b: int) -> int = if a < b then a else b;
+
+local is_max2(a: int, b: int) -> int = if a > b then a else b;
+
+/// Returns an empty `IntIntervalSet`.
+iset_empty() -> IntIntervalSet = IntIntervalSet(los: [], his: []);
+
+/// Returns a singleton `IntIntervalSet` containing only `[x, x]`.
+iset_singleton(x: int) -> IntIntervalSet = IntIntervalSet(los: [x], his: [x]);
+
+/// Constructs a single closed interval `[lo, hi]`, failing closed with `#invalidRange` when `lo > hi`.
+iset_from_range(lo: int, hi: int) -> IntIntervalSet | #invalidRange = if lo
+  > hi then #invalidRange else IntIntervalSet(los: [lo], his: [hi]);
+
+/// Returns the number of canonical disjoint intervals in [s].
+iset_len(s: IntIntervalSet) -> int = s.los.len;
+
+/// Returns `true` iff [s] contains no elements.
+iset_is_empty(s: IntIntervalSet) -> bool = s.los.len == 0;
+
+/// Returns the total number of integers contained in [s] (`O(k)`).
+iset_cardinality(s: IntIntervalSet) -> int = loop i {
+  initial .acc = 0;
+  while i < s.los.len;
+  acc' = acc + (is_get(s.his, i) - is_get(s.los, i) + 1);
+}.acc;
+
+/// Returns the minimum integer in [s], or `#empty` (`O(1)`).
+iset_min(s: IntIntervalSet) -> int | #empty = if s.los.len == 0 then #empty else is_get(s.los, 0);
+
+/// Returns the maximum integer in [s], or `#empty` (`O(1)`).
+iset_max(s: IntIntervalSet) -> int | #empty = if s.his.len == 0 then #empty else is_get(s.his, s.his.len - 1);
+
+/// Returns `true` iff [x] belongs to [s] using `O(log k)` binary search.
+iset_contains(s: IntIntervalSet, x: int) -> bool {
+  n = s.los.len;
+  if n == 0 { false } else {
+    st = loop step {
+      initial .lo = 0;
+      initial .hi = n - 1;
+      initial .found = false;
+      while lo <= hi && !found;
+      mid = lo + (hi - lo) div 2;
+      mlo = is_get(s.los, mid);
+      mhi = is_get(s.his, mid);
+      found' = x >= mlo && x <= mhi;
+      lo' = if x > mhi then mid + 1 else lo;
+      hi' = if x < mlo then mid - 1 else hi;
+    };
+    st.found
+  }
+}
+
+/// Appends `(lo, hi)` onto a sorted canonical accumulator `(alos, ahis)` with Perceus `RC == 1` coalesce.
+local is_push_coalesced(alos: [int], ahis: [int], lo: int, hi: int) -> IntIntervalSet {
+  if lo > hi { IntIntervalSet(los: alos, his: ahis) } else if alos.len == 0 {
+    IntIntervalSet(los: [lo], his: [hi])
+  } else {
+    last = ahis.len - 1;
+    prev_hi = is_get(ahis, last);
+    if lo <= prev_hi + 1 {
+      new_hi = is_max2(prev_hi, hi);
+      IntIntervalSet(los: alos, his: is_set(ahis, last, new_hi))
+    } else { IntIntervalSet(los: alos.push(lo), his: ahis.push(hi)) }
+  }
+}
+
+/// Merges two sorted runs `[left..mid)` and `[mid..right)` into `(dst_l, dst_h)` (`O(right - left)`).
+local is_merge_run(
+  src_l: [int],
+  src_h: [int],
+  dst_l: [int],
+  dst_h: [int],
+  left: int,
+  mid: int,
+  right: int,
+) -> IntIntervalSet {
+  st = loop step {
+    initial .i = left;
+    initial .j = mid;
+    initial .k = left;
+    initial .ol = dst_l;
+    initial .oh = dst_h;
+    while k < right;
+    take_left = if i >= mid { false } else if j >= right { true } else {
+      li = is_get(src_l, i);
+      lj = is_get(src_l, j);
+      if li != lj then li < lj else is_get(src_h, i) <= is_get(src_h, j)
+    };
+    vl = if take_left then is_get(src_l, i) else is_get(src_l, j);
+    vh = if take_left then is_get(src_h, i) else is_get(src_h, j);
+    ol' = is_set(ol, k, vl);
+    oh' = is_set(oh, k, vh);
+    i' = if take_left then i + 1 else i;
+    j' = if take_left then j else j + 1;
+    k' = k + 1;
+  };
+  IntIntervalSet(los: st.ol, his: st.oh)
+}
+
+/// Builds a canonical `IntIntervalSet` from arbitrary unsorted `(los, his)` pairs in `O(n log n)` time.
+/// Invalid pairs (`lo > hi`) are discarded; mismatched lengths truncate to `min(los.len, his.len)`.
+iset_from_pairs(los: [int], his: [int]) -> IntIntervalSet {
+  m = is_min2(los.len, his.len);
+  filt = loop i {
+    initial .fl: [int] = [];
+    initial .fh: [int] = [];
+    while i < m;
+    a = is_get(los, i);
+    b = is_get(his, i);
+    fl' = if a <= b then fl.push(a) else fl;
+    fh' = if a <= b then fh.push(b) else fh;
+  };
+  n = filt.fl.len;
+  if n == 0 { iset_empty() } else if n == 1 { IntIntervalSet(los: filt.fl, his: filt.fh) } else {
+    sorted = loop pass {
+      initial .width = 1;
+      initial .cl = filt.fl;
+      initial .ch = filt.fh;
+      while width < n;
+      merged = loop start {
+        initial .pos = 0;
+        initial .dl = cl;
+        initial .dh = ch;
+        while pos < n;
+        mid = is_min2(pos + width, n);
+        right = is_min2(pos + width * 2, n);
+        r = if mid < right { is_merge_run(cl, ch, dl, dh, pos, mid, right) } else {
+          IntIntervalSet(los: dl, his: dh)
+        };
+        dl' = r.los;
+        dh' = r.his;
+        pos' = pos + width * 2;
+      };
+      cl' = merged.dl;
+      ch' = merged.dh;
+      width' = width * 2;
+    };
+    loop i {
+      initial .acc = iset_empty();
+      while i < n;
+      acc' = is_push_coalesced(acc.los, acc.his, is_get(sorted.cl, i), is_get(sorted.ch, i));
+    }.acc
+  }
+}
+
+/// Inserts closed interval `[lo, hi]` into [s] in `O(k)` time; no-op when `lo > hi`.
+iset_insert(s: IntIntervalSet, lo: int, hi: int) -> IntIntervalSet = if lo > hi then s else iset_union(
+  s,
+  IntIntervalSet(los: [lo], his: [hi]),
+);
+
+/// Computes `a U b` in `O(n + m)` time using a canonical two-pointer sweep.
+iset_union(a: IntIntervalSet, b: IntIntervalSet) -> IntIntervalSet {
+  na = a.los.len;
+  nb = b.los.len;
+  st = loop step {
+    initial .i = 0;
+    initial .j = 0;
+    initial .acc = iset_empty();
+    while i < na || j < nb;
+    take_a = if i >= na { false } else if j >= nb { true } else { is_get(a.los, i) <= is_get(b.los, j) };
+    lo = if take_a then is_get(a.los, i) else is_get(b.los, j);
+    hi = if take_a then is_get(a.his, i) else is_get(b.his, j);
+    acc' = is_push_coalesced(acc.los, acc.his, lo, hi);
+    i' = if take_a then i + 1 else i;
+    j' = if take_a then j else j + 1;
+  };
+  st.acc
+}
+
+/// Computes `a ∩ b` in `O(n + m)` time using a two-pointer sweep.
+iset_intersect(a: IntIntervalSet, b: IntIntervalSet) -> IntIntervalSet {
+  na = a.los.len;
+  nb = b.los.len;
+  st = loop step {
+    initial .i = 0;
+    initial .j = 0;
+    initial .ol: [int] = [];
+    initial .oh: [int] = [];
+    while i < na && j < nb;
+    alo = is_get(a.los, i);
+    ahi = is_get(a.his, i);
+    blo = is_get(b.los, j);
+    bhi = is_get(b.his, j);
+    lo = is_max2(alo, blo);
+    hi = is_min2(ahi, bhi);
+    ol' = if lo <= hi then ol.push(lo) else ol;
+    oh' = if lo <= hi then oh.push(hi) else oh;
+    i' = if ahi <= bhi then i + 1 else i;
+    j' = if ahi <= bhi then j else j + 1;
+  };
+  IntIntervalSet(los: st.ol, his: st.oh)
+}
+
+/// Computes set difference `a \ b` in `O(n + m)` time using a two-pointer sweep.
+iset_diff(a: IntIntervalSet, b: IntIntervalSet) -> IntIntervalSet {
+  na = a.los.len;
+  nb = b.los.len;
+  if na == 0 || nb == 0 { a } else {
+    st = loop step {
+      initial .i = 0;
+      initial .j = 0;
+      initial .cur_lo = is_get(a.los, 0);
+      initial .ol: [int] = [];
+      initial .oh: [int] = [];
+      while i < na;
+      ahi = is_get(a.his, i);
+      alo = cur_lo;
+      if j >= nb {
+        ol' = ol.push(alo);
+        oh' = oh.push(ahi);
+        i' = i + 1;
+        cur_lo' = if i + 1 < na then is_get(a.los, i + 1) else 0;
+      } else {
+        blo = is_get(b.los, j);
+        bhi = is_get(b.his, j);
+        if bhi < alo {
+          j' = j + 1;
+        } else if blo > ahi {
+          ol' = ol.push(alo);
+          oh' = oh.push(ahi);
+          i' = i + 1;
+          cur_lo' = if i + 1 < na then is_get(a.los, i + 1) else 0;
+        } else {
+          ol' = if blo > alo then ol.push(alo) else ol;
+          oh' = if blo > alo then oh.push(blo - 1) else oh;
+          if bhi < ahi {
+            j' = j + 1;
+            cur_lo' = bhi + 1;
+          } else {
+            i' = i + 1;
+            cur_lo' = if i + 1 < na then is_get(a.los, i + 1) else 0;
+          }
+        }
+      }
+    };
+    IntIntervalSet(los: st.ol, his: st.oh)
+  }
+}
+
+/// Computes symmetric difference `(a \ b) U (b \ a)` in `O(n + m)` time.
+iset_sym_diff(a: IntIntervalSet, b: IntIntervalSet) -> IntIntervalSet = iset_union(
+  iset_diff(a, b),
+  iset_diff(b, a),
+);
+
+/// Returns `true` iff every integer in [a] also belongs to [b] (`O(n + m)`).
+iset_is_subset(a: IntIntervalSet, b: IntIntervalSet) -> bool = iset_is_empty(iset_diff(a, b));
+
+/// Returns `true` iff [a] and [b] share no integers (`O(n + m)`).
+iset_is_disjoint(a: IntIntervalSet, b: IntIntervalSet) -> bool = iset_is_empty(iset_intersect(a, b));
+
+/// Returns `true` iff [a] and [b] represent the exact same set of integers (`O(n)`).
+iset_eq(a: IntIntervalSet, b: IntIntervalSet) -> bool {
+  if a.los.len != b.los.len { false } else {
+    loop i {
+      initial .ok = true;
+      while i < a.los.len && ok;
+      ok' = is_get(a.los, i) == is_get(b.los, i) && is_get(a.his, i) == is_get(b.his, i);
+    }.ok
+  }
+}
+
+/// Counts overlapping canonical interval pairs between [a] and [b] via an `O(n + m)` sweep join.
+iset_sweep_overlaps(a: IntIntervalSet, b: IntIntervalSet) -> int {
+  na = a.los.len;
+  nb = b.los.len;
+  loop step {
+    initial .i = 0;
+    initial .j = 0;
+    initial .hits = 0;
+    while i < na && j < nb;
+    alo = is_get(a.los, i);
+    ahi = is_get(a.his, i);
+    blo = is_get(b.los, j);
+    bhi = is_get(b.his, j);
+    hits' = if is_max2(alo, blo) <= is_min2(ahi, bhi) then hits + 1 else hits;
+    i' = if ahi <= bhi then i + 1 else i;
+    j' = if ahi <= bhi then j else j + 1;
+  }.hits
+}
+
+/// Verifies all canonical invariants: equal lengths, `lo <= hi`, and strict gap `his[i] + 1 < los[i + 1]`.
+iset_is_canonical(s: IntIntervalSet) -> bool {
+  if s.los.len != s.his.len { false } else {
+    loop i {
+      initial .ok = true;
+      while i < s.los.len && ok;
+      lo = is_get(s.los, i);
+      hi = is_get(s.his, i);
+      gap_ok = if i == 0 then true else is_get(s.his, i - 1) + 1 < lo;
+      ok' = lo <= hi && gap_ok;
+    }.ok
+  }
+}

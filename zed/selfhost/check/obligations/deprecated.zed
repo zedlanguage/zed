@@ -374,7 +374,14 @@ check_deprecated_uses(
       initial .all_sites: [DeprecatedSite] = [];
       while di < top_decls.len;
       inner = peel_annots(ast, top_decls[di] else #outOfBounds -> -1)[1];
-      all_sites' = all_sites ++ scan_one_dep_decl(ast, it, source, dep_map, inner);
+      all_sites' = push_all_dep_sites(all_sites, scan_one_dep_decl(ast, it, source, dep_map, inner));
     }.all_sites
   }
 }
+
+/// Appends all deprecated sites in [src] onto [dst] in `O(src.len)` time.
+local push_all_dep_sites(dst: [DeprecatedSite], src: [DeprecatedSite]) -> [DeprecatedSite] = loop i {
+  initial .out = dst;
+  while i < src.len;
+  out' = match src[i] { #outOfBounds -> out, x -> out.push(x) };
+}.out;

@@ -1,0 +1,367 @@
+//! Pure-Zed ARM64 (`arm64_full`) NEON (`TBL`, `LD4`/`ST4`, `FADD.2D`, `FMUL.2D`, `PMULL`, `SDOT`) and SVE2
+//! predicated loop-vector encoders with exact 32-bit little-endian instruction-word verification, strict-IEEE
+//! default (no FMA contraction unless opted in), and fail-closed `#secret` guard (`PortCaps = []`).
+
+import encode_ext.{bf, in_signed, ok_r, ok_r30, sbf};
+import isa_tiers.{
+  feat_crypto_pmull,
+  feat_dotprod,
+  feat_fp,
+  feat_neon,
+  feat_sve2,
+  gi,
+  push_u32,
+  read_u32_le,
+  tier_has_features,
+};
+
+// --- 1. Policy, Status Codes & Kernel Result Types ---
+
+/// Status code: encoding and policy verification succeeded (`0`).
+vec_ok() -> int = 0;
+
+/// Status code: invalid register index or out-of-range immediate (`-1`).
+vec_err_operand() -> int = -1;
+
+/// Status code: fail-closed `#secret` guard rejected SIMD/NEON/SVE2 emission (`-2`).
+vec_err_secret() -> int = -2;
+
+/// Status code: required ARM64 ISA feature bit missing from `host_features` (`-3`).
+vec_err_isa() -> int = -3;
+
+/// Status code: strict-IEEE default forbids FMA contraction (`FMLA`) without explicit opt-in (`-4`).
+vec_err_strict_ieee_fma() -> int = -4;
+
+/// Emission policy controlling target ISA features, strict-IEEE FMA gating, and `#secret` guard.
+struct VecPolicy { host_features: int, allow_fma_contract: bool, is_secret: bool }
+
+/// Encoded AArch64 vector kernel with exact 32-bit words and little-endian byte stream.
+struct VecKernel { status: int, words: [int], bytes: [int], uses_fma: bool, uses_sve2: bool }
+
+/// Constructs the default strict-IEEE policy (`allow_fma_contract = false`, `is_secret = false`).
+strict_ieee_policy(host_features: int) -> VecPolicy = VecPolicy(
+  host_features:,
+  allow_fma_contract: false,
+  is_secret: false,
+);
+
+/// Constructs an explicit opt-in FMA contraction policy (`allow_fma_contract = true`, `is_secret = false`).
+opt_in_fma_policy(host_features: int) -> VecPolicy = VecPolicy(
+  host_features:,
+  allow_fma_contract: true,
+  is_secret: false,
+);
+
+/// Constructs a `#secret`-tainted policy that fails closed on all NEON/SVE2 vector emitters.
+secret_policy(host_features: int) -> VecPolicy = VecPolicy(
+  host_features:,
+  allow_fma_contract: false,
+  is_secret: true,
+);
+
+/// Validates [p] against `#secret`, strict-IEEE FMA contraction, and required [req_feat] bits.
+check_vec_policy(p: VecPolicy, req_feat: int, needs_fma: bool) -> int = if p.is_secret {
+  vec_err_secret()
+} else if needs_fma && !p.allow_fma_contract { vec_err_strict_ieee_fma() } else if !tier_has_features(
+  p.host_features,
+  req_feat,
+) { vec_err_isa() } else { vec_ok() };
+
+/// Validates an SVE governing predicate register index (`P0..P7`).
+ok_pg(pg: int) -> bool = pg >= 0 && pg <= 7;
+
+/// Validates an SVE destination predicate register index (`P0..P15`).
+ok_pd(pd: int) -> bool = pd >= 0 && pd <= 15;
+
+// --- 2. AArch64 NEON Exact 32-Bit Instruction Encoders ---
+
+/// Encodes `TBL Vd.16B, {Vn.16B}, Vm.16B` (`0x4E000000 | Vm<<16 | Vn<<5 | Vd`).
+enc_neon_tbl_16b(vd: int, vn: int, vm: int) -> int = if !ok_r(vd) || !ok_r(vn) || !ok_r(vm) {
+  vec_err_operand()
+} else { bitOr(bf(78, 24, 8), bitOr(bf(vm, 16, 5), bitOr(bf(vn, 5, 5), bf(vd, 0, 5)))) };
+
+/// Encodes `LD4 {Vt.16B..Vt+3.16B}, [Xn]` or post-index `[Xn], #64` (`0x4C400000` / `0x4CDF0000`).
+enc_neon_ld4_16b(vt: int, rn: int, post_inc64: bool) -> int = if !ok_r(vt) || !ok_r(rn) {
+  vec_err_operand()
+} else {
+  hi = if post_inc64 then 19679 else 19520;
+  bitOr(bf(hi, 16, 16), bitOr(bf(rn, 5, 5), bf(vt, 0, 5)))
+};
+
+/// Encodes `ST4 {Vt.16B..Vt+3.16B}, [Xn]` or post-index `[Xn], #64` (`0x4C000000` / `0x4C9F0000`).
+enc_neon_st4_16b(vt: int, rn: int, post_inc64: bool) -> int = if !ok_r(vt) || !ok_r(rn) {
+  vec_err_operand()
+} else {
+  hi = if post_inc64 then 19615 else 19456;
+  bitOr(bf(hi, 16, 16), bitOr(bf(rn, 5, 5), bf(vt, 0, 5)))
+};
+
+/// Encodes `FADD Vd.2D, Vn.2D, Vm.2D` (`0x4E60D400 | Vm<<16 | Vn<<5 | Vd`).
+enc_neon_fadd_2d(vd: int, vn: int, vm: int) -> int = if !ok_r(vd) || !ok_r(vn) || !ok_r(vm) {
+  vec_err_operand()
+} else {
+  bitOr(bf(20064, 16, 16), bitOr(bf(vm, 16, 5), bitOr(bf(53, 10, 6), bitOr(bf(vn, 5, 5), bf(vd, 0, 5)))))
+};
+
+/// Encodes `FMUL Vd.2D, Vn.2D, Vm.2D` (`0x6E60DC00 | Vm<<16 | Vn<<5 | Vd`).
+enc_neon_fmul_2d(vd: int, vn: int, vm: int) -> int = if !ok_r(vd) || !ok_r(vn) || !ok_r(vm) {
+  vec_err_operand()
+} else {
+  bitOr(bf(28256, 16, 16), bitOr(bf(vm, 16, 5), bitOr(bf(55, 10, 6), bitOr(bf(vn, 5, 5), bf(vd, 0, 5)))))
+};
+
+/// Encodes `FMLA Vd.2D, Vn.2D, Vm.2D` (`0x4E60CC00 | Vm<<16 | Vn<<5 | Vd`); gated by policy.
+enc_neon_fmla_2d(vd: int, vn: int, vm: int) -> int = if !ok_r(vd) || !ok_r(vn) || !ok_r(vm) {
+  vec_err_operand()
+} else {
+  bitOr(bf(20064, 16, 16), bitOr(bf(vm, 16, 5), bitOr(bf(51, 10, 6), bitOr(bf(vn, 5, 5), bf(vd, 0, 5)))))
+};
+
+/// Encodes `PMULL Vd.1Q, Vn.1D, Vm.1D` (`0x0EE0E000 | Vm<<16 | Vn<<5 | Vd`, requires `FEAT_PMULL`).
+enc_neon_pmull_1d(vd: int, vn: int, vm: int) -> int = if !ok_r(vd) || !ok_r(vn) || !ok_r(vm) {
+  vec_err_operand()
+} else {
+  bitOr(bf(3808, 16, 16), bitOr(bf(vm, 16, 5), bitOr(bf(56, 10, 6), bitOr(bf(vn, 5, 5), bf(vd, 0, 5)))))
+};
+
+/// Encodes `SDOT Vd.4S, Vn.16B, Vm.16B` (`0x4E809400 | Vm<<16 | Vn<<5 | Vd`, requires `FEAT_DotProd`).
+enc_neon_sdot_4s(vd: int, vn: int, vm: int) -> int = if !ok_r(vd) || !ok_r(vn) || !ok_r(vm) {
+  vec_err_operand()
+} else {
+  bitOr(bf(20096, 16, 16), bitOr(bf(vm, 16, 5), bitOr(bf(37, 10, 6), bitOr(bf(vn, 5, 5), bf(vd, 0, 5)))))
+};
+
+// --- 3. AArch64 SVE2 Predicated Loop-Vector Exact 32-Bit Encoders ---
+
+/// Encodes `WHILELO Pd.D, Xn, Xm` (`0x25E01C00 | Xm<<16 | Xn<<5 | Pd`).
+enc_sve_whilelo_d(pd: int, rn: int, rm: int) -> int = if !ok_pd(pd) || !ok_r(rn) || !ok_r(rm) {
+  vec_err_operand()
+} else {
+  bitOr(bf(9696, 16, 16), bitOr(bf(rm, 16, 5), bitOr(bf(7, 10, 6), bitOr(bf(rn, 5, 5), bf(pd, 0, 4)))))
+};
+
+/// Encodes `LD1D {Zt.D}, Pg/Z, [Xn, Xm, LSL #3]` (`0xA5E04000 | Xm<<16 | Pg<<10 | Xn<<5 | Zt`).
+enc_sve_ld1d_reg(zt: int, pg: int, rn: int, rm: int) -> int = if !ok_r(zt)
+  || !ok_pg(pg)
+  || !ok_r(rn)
+  || !ok_r30(rm) { vec_err_operand() } else {
+  bitOr(
+    bf(42464, 16, 16),
+    bitOr(bf(rm, 16, 5), bitOr(bf(16, 10, 6), bitOr(bf(pg, 10, 3), bitOr(bf(rn, 5, 5), bf(zt, 0, 5))))),
+  )
+};
+
+/// Encodes `ST1D {Zt.D}, Pg, [Xn, Xm, LSL #3]` (`0xE5E04000 | Xm<<16 | Pg<<10 | Xn<<5 | Zt`).
+enc_sve_st1d_reg(zt: int, pg: int, rn: int, rm: int) -> int = if !ok_r(zt)
+  || !ok_pg(pg)
+  || !ok_r(rn)
+  || !ok_r30(rm) { vec_err_operand() } else {
+  bitOr(
+    bf(58848, 16, 16),
+    bitOr(bf(rm, 16, 5), bitOr(bf(16, 10, 6), bitOr(bf(pg, 10, 3), bitOr(bf(rn, 5, 5), bf(zt, 0, 5))))),
+  )
+};
+
+/// Encodes `FADD Zd.D, Pg/M, Zd.D, Zm.D` (`0x65C08000 | Pg<<10 | Zm<<5 | Zd`).
+enc_sve_fadd_d(zd: int, pg: int, zm: int) -> int = if !ok_r(zd) || !ok_pg(pg) || !ok_r(zm) {
+  vec_err_operand()
+} else {
+  bitOr(bf(26048, 16, 16), bitOr(bf(32, 10, 6), bitOr(bf(pg, 10, 3), bitOr(bf(zm, 5, 5), bf(zd, 0, 5)))))
+};
+
+/// Encodes `FMUL Zd.D, Pg/M, Zd.D, Zm.D` (`0x65C28000 | Pg<<10 | Zm<<5 | Zd`).
+enc_sve_fmul_d(zd: int, pg: int, zm: int) -> int = if !ok_r(zd) || !ok_pg(pg) || !ok_r(zm) {
+  vec_err_operand()
+} else {
+  bitOr(bf(26050, 16, 16), bitOr(bf(32, 10, 6), bitOr(bf(pg, 10, 3), bitOr(bf(zm, 5, 5), bf(zd, 0, 5)))))
+};
+
+/// Encodes `FMLA Zd.D, Pg/M, Zn.D, Zm.D` (`0x65E00000 | Zm<<16 | Pg<<10 | Zn<<5 | Zd`); gated by policy.
+enc_sve_fmla_d(zd: int, pg: int, zn: int, zm: int) -> int = if !ok_r(zd)
+  || !ok_pg(pg)
+  || !ok_r(zn)
+  || !ok_r(zm) { vec_err_operand() } else {
+  bitOr(bf(26080, 16, 16), bitOr(bf(zm, 16, 5), bitOr(bf(pg, 10, 3), bitOr(bf(zn, 5, 5), bf(zd, 0, 5)))))
+};
+
+/// Encodes `INCD Xd` (ALL pattern, mul #1: `0x04F0E3E0 | Xd`).
+enc_sve_incd_x(xd: int) -> int = if !ok_r30(xd) { vec_err_operand() } else {
+  bitOr(bf(1264, 16, 16), bitOr(bf(58336, 0, 16), bf(xd, 0, 5)))
+};
+
+/// Encodes `B.MI <imm_bytes>` (`B.FIRST`, condition `4`: `0x54000004 | imm19<<5`).
+enc_a64_b_mi(imm_bytes: int) -> int = if imm_bytes mod 4 != 0 || !in_signed(imm_bytes div 4, 19) {
+  vec_err_operand()
+} else { bitOr(bf(84, 24, 8), bitOr(sbf(imm_bytes div 4, 5, 19), bf(4, 0, 4))) };
+
+/// Encodes SVE2 `PMULLB Zd.H, Zn.B, Zm.B` (`0x45406800 | Zm<<16 | Zn<<5 | Zd`).
+enc_sve2_pmullb_h(zd: int, zn: int, zm: int) -> int = if !ok_r(zd) || !ok_r(zn) || !ok_r(zm) {
+  vec_err_operand()
+} else {
+  bitOr(bf(17728, 16, 16), bitOr(bf(zm, 16, 5), bitOr(bf(26, 10, 6), bitOr(bf(zn, 5, 5), bf(zd, 0, 5)))))
+};
+
+/// Encodes SVE/SVE2 `SDOT Zd.S, Zn.B, Zm.B` (`0x44800000 | Zm<<16 | Zn<<5 | Zd`).
+enc_sve_sdot_s(zd: int, zn: int, zm: int) -> int = if !ok_r(zd) || !ok_r(zn) || !ok_r(zm) {
+  vec_err_operand()
+} else { bitOr(bf(17536, 16, 16), bitOr(bf(zm, 16, 5), bitOr(bf(zn, 5, 5), bf(zd, 0, 5)))) };
+
+// --- 4. Little-Endian 32-Bit Stream Serialization & Exact Verification ---
+
+/// Serializes 32-bit instruction [words] into a flat little-endian byte buffer in `$O(n)$`.
+words_to_le32_bytes(words: [int]) -> [int] = loop i {
+  initial .buf: [int] = [];
+  while i < words.len;
+  buf' = push_u32(buf, gi(words, i, 0));
+}.buf;
+
+/// Verifies exact 1-to-1 little-endian 32-bit word round-trip between [words] and [bytes].
+verify_le32_stream(words: [int], bytes: [int]) -> bool = if bytes.len != words.len * 4 { false } else {
+  loop i {
+    initial .ok = true;
+    while i < words.len && ok;
+    w = gi(words, i, -1);
+    if w < 0 || w > 4294967295 || read_u32_le(bytes, i * 4) != w {
+      ok' = false;
+    };
+  }.ok
+};
+
+/// Returns an error [VecKernel] with empty instruction stream.
+local err_kernel(code: int) -> VecKernel = VecKernel(
+  status: code,
+  words: [],
+  bytes: [],
+  uses_fma: false,
+  uses_sve2: false,
+);
+
+/// Validates every encoded word is non-negative and serializes to little-endian bytes.
+local finalize_kernel(words: [int], uses_fma: bool, uses_sve2: bool) -> VecKernel {
+  valid = loop i {
+    initial .ok = true;
+    while i < words.len && ok;
+    if gi(words, i, -1) < 0 {
+      ok' = false;
+    };
+  }.ok;
+  if !valid { err_kernel(vec_err_operand()) } else {
+    VecKernel(status: vec_ok(), words:, bytes: words_to_le32_bytes(words), uses_fma:, uses_sve2:)
+  }
+}
+
+// --- 5. Policy-Checked NEON & SVE2 Kernel Emitters ---
+
+/// Emits a policy-checked NEON 2-lane `f64` AXPY (`acc = acc + a * x`).
+///
+/// Strict-IEEE default emits separate `FMUL.2D` + `FADD.2D` (two roundings); only emits `FMLA.2D` when
+/// `p.allow_fma_contract` is explicitly `true`. Fails closed on `#secret` or missing FP+NEON.
+emit_neon_axpy_2d_kernel(p: VecPolicy, v_acc: int, v_a: int, v_x: int, v_tmp: int) -> VecKernel {
+  req = bitOr(feat_fp(), feat_neon());
+  chk = check_vec_policy(p, req, p.allow_fma_contract);
+  if chk != vec_ok() { err_kernel(chk) } else if p.allow_fma_contract {
+    finalize_kernel([enc_neon_fmla_2d(v_acc, v_a, v_x)], true, false)
+  } else {
+    finalize_kernel([enc_neon_fmul_2d(v_tmp, v_a, v_x), enc_neon_fadd_2d(v_acc, v_acc, v_tmp)], false, false)
+  }
+}
+
+/// Emits a policy-checked explicit NEON `FMLA.2D` instruction; fails closed under strict-IEEE default.
+emit_neon_fmla_checked(p: VecPolicy, vd: int, vn: int, vm: int) -> VecKernel {
+  chk = check_vec_policy(p, bitOr(feat_fp(), feat_neon()), true);
+  if chk != vec_ok() { err_kernel(chk) } else { finalize_kernel([enc_neon_fmla_2d(vd, vn, vm)], true, false) }
+}
+
+/// Emits a NEON SWAR AoS-to-SoA + `TBL` + `PMULL` + `SDOT` + `ST4` kernel sequence.
+emit_neon_swar_kernel(
+  p: VecPolicy,
+  vt: int,
+  rn_in: int,
+  rn_out: int,
+  v_idx: int,
+  v_pm: int,
+  v_dot: int,
+) -> VecKernel {
+  req = bitOr(feat_neon(), bitOr(feat_dotprod(), feat_crypto_pmull()));
+  chk = check_vec_policy(p, req, false);
+  if chk != vec_ok() { err_kernel(chk) } else {
+    words = [
+      enc_neon_ld4_16b(vt, rn_in, true),
+      enc_neon_tbl_16b(vt, vt, v_idx),
+      enc_neon_pmull_1d(v_pm, vt, v_idx),
+      enc_neon_sdot_4s(v_dot, vt, v_idx),
+      enc_neon_st4_16b(vt, rn_out, true),
+    ];
+    finalize_kernel(words, false, false)
+  }
+}
+
+/// Emits an SVE2 predicated `f64` AXPY loop (`WHILELO`, `LD1D`, `FMUL`/`FADD` or `FMLA`, `ST1D`, `INCD`,
+/// `WHILELO`, `B.MI`).
+///
+/// Strict-IEEE default emits separate `FMUL` + `FADD` (`B.MI #-28`); opt-in FMA emits `FMLA` (`B.MI #-24`).
+/// Fails closed on `#secret` or missing `FEAT_SVE2 | FEAT_FP`.
+emit_sve2_predicated_axpy_loop(
+  p: VecPolicy,
+  x_i: int,
+  x_n: int,
+  x_x: int,
+  x_y: int,
+  pg: int,
+  z_a: int,
+  z_x: int,
+  z_y: int,
+) -> VecKernel {
+  req = bitOr(feat_sve2(), feat_fp());
+  chk = check_vec_policy(p, req, p.allow_fma_contract);
+  if chk != vec_ok() { err_kernel(chk) } else if p.allow_fma_contract {
+    words = [
+      enc_sve_whilelo_d(pg, x_i, x_n),
+      enc_sve_ld1d_reg(z_x, pg, x_x, x_i),
+      enc_sve_ld1d_reg(z_y, pg, x_y, x_i),
+      enc_sve_fmla_d(z_y, pg, z_a, z_x),
+      enc_sve_st1d_reg(z_y, pg, x_y, x_i),
+      enc_sve_incd_x(x_i),
+      enc_sve_whilelo_d(pg, x_i, x_n),
+      enc_a64_b_mi(-24),
+    ];
+    finalize_kernel(words, true, true)
+  } else {
+    words = [
+      enc_sve_whilelo_d(pg, x_i, x_n),
+      enc_sve_ld1d_reg(z_x, pg, x_x, x_i),
+      enc_sve_ld1d_reg(z_y, pg, x_y, x_i),
+      enc_sve_fmul_d(z_x, pg, z_a),
+      enc_sve_fadd_d(z_y, pg, z_x),
+      enc_sve_st1d_reg(z_y, pg, x_y, x_i),
+      enc_sve_incd_x(x_i),
+      enc_sve_whilelo_d(pg, x_i, x_n),
+      enc_a64_b_mi(-28),
+    ];
+    finalize_kernel(words, false, true)
+  }
+}
+
+/// Emits an SVE2 polynomial-multiply + int8 dot-product kernel (`PMULLB` + `SDOT`).
+emit_sve2_poly_dot_kernel(p: VecPolicy, zd_p: int, zd_d: int, zn: int, zm: int) -> VecKernel {
+  chk = check_vec_policy(p, feat_sve2(), false);
+  if chk != vec_ok() { err_kernel(chk) } else {
+    finalize_kernel([enc_sve2_pmullb_h(zd_p, zn, zm), enc_sve_sdot_s(zd_d, zn, zm)], false, true)
+  }
+}
+
+/// Linear `$O(n)` emission + LE32 round-trip checksum for Core-0 hardware-PMU `1x -> 8x` scaling.
+emit_batch_scaling_checksum(n: int) -> int {
+  host = bitOr(feat_fp(), bitOr(feat_neon(), bitOr(feat_dotprod(), bitOr(feat_crypto_pmull(), feat_sve2()))));
+  pol = strict_ieee_policy(host);
+  loop i {
+    initial .acc = 0;
+    while i < n;
+    r = i mod 16;
+    pg = i mod 8;
+    k1 = emit_neon_axpy_2d_kernel(pol, r, (r + 1) mod 32, (r + 2) mod 32, (r + 3) mod 32);
+    k2 = emit_sve2_predicated_axpy_loop(pol, 2, 3, 0, 1, pg, r, (r + 1) mod 32, (r + 2) mod 32);
+    ok_b = if verify_le32_stream(k1.words, k1.bytes) && verify_le32_stream(k2.words, k2.bytes) then 1 else 0;
+    acc' = bitXor(acc, bitXor(gi(k1.words, 0, 0), gi(k2.words, 3, 0)) + i + ok_b);
+  }.acc
+}

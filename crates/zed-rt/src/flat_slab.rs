@@ -60,10 +60,37 @@ pub(crate) const fn bucket_for_size(bytes: usize) -> Option<usize> {
     }
 }
 
+/// Single exact-size `FlatSlab` bucket storing dead nodes with bit-62 tagged intrusive links.
+#[derive(Debug, Default)]
+struct SlabBucket {
+    head: Option<NonNull<RcHeader>>,
+    len: usize,
+}
+
+impl SlabBucket {
+    const fn new() -> Self {
+        Self { head: None, len: 0 }
+    }
+    const fn is_empty(&self) -> bool {
+        self.head.is_none()
+    }
+    const fn len(&self) -> usize {
+        self.len
+    }
+    #[inline(always)]
+    fn push_dead(&mut self, ptr: NonNull<RcHeader>) {
+        crate::rc_fast::slab_push_dead(&mut self.head, &mut self.len, ptr);
+    }
+    #[inline(always)]
+    fn pop_dead(&mut self) -> Option<NonNull<RcHeader>> {
+        crate::rc_fast::slab_pop_dead(&mut self.head, &mut self.len)
+    }
+}
+
 /// Per-[`RtHeap`] intrusive freelist pool for small `FlatI64` / `FlatF64` blocks.
 #[derive(Debug)]
 pub(crate) struct FlatSlab {
-    buckets: [IntrusiveDropQueue; BUCKET_COUNT],
+    buckets: [SlabBucket; BUCKET_COUNT],
 }
 
 impl Default for FlatSlab {
@@ -77,7 +104,7 @@ impl FlatSlab {
     #[must_use]
     pub(crate) const fn new() -> Self {
         Self {
-            buckets: [const { IntrusiveDropQueue::new() }; BUCKET_COUNT],
+            buckets: [const { SlabBucket::new() }; BUCKET_COUNT],
         }
     }
 
@@ -165,7 +192,7 @@ impl FlatSlab {
     /// Total number of blocks currently cached across all buckets (for tests/diagnostics).
     #[cfg(test)]
     pub(crate) fn pooled_len(&self) -> usize {
-        self.buckets.iter().map(IntrusiveDropQueue::len).sum()
+        self.buckets.iter().map(SlabBucket::len).sum()
     }
 }
 

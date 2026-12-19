@@ -1,0 +1,400 @@
+//! Pure-Zed Self-Host Mirror of UMP M1-M4 Producer/Consumer Deforestation for lists/arrays, strings/ropes,
+//! streams, and multi-stage codecs (`SyntaxMode::DotAssign`, `PortCaps = []`).
+//!
+//! Fuses multi-stage pipelines `Producer |> Stage_1 |> ... |> Sink` into a single-pass, zero-heap register
+//! state machine when `RC == 1` uniqueness & linearity certificates hold, failing closed whenever an
+//! intermediate carrier is aliased, non-linearly used, escaping, fallible before an early-exit sink, or
+//! guarded by a `@cryptosafe` secret-dependent branch.
+//!
+//! Mirrors: crates/zed-opt/src/{cross_fn_fuse,sm_fuse,codec_fuse,stream_fuse}.
+
+/// Structural budgets and hash constants for UMP M1-M4 deforestation.
+local UMP_K = {
+  #maxStages -> 16,
+  #maxStateSlots -> 16,
+  #hashSeed -> 1469598103,
+  #hashPrime -> 16777619,
+  #hashMod -> 2147483647,
+  #rleCap -> 4,
+  #utf8Mask -> 127,
+  #notFound -> -1,
+};
+
+/// Intermediate container carrier class eliminated by UMP deforestation.
+type CarrierKind = #array | #list | #string | #rope | #stream | #codecBytes;
+
+/// UMP deforestation law classifying the fused producer-consumer topology.
+type UmpLaw = #m1PointInversion
+  | #m2aInjectiveFold
+  | #m2bIdempotentFold
+  | #m2cPipelineFuse
+  | #m3SetElision
+  | #m4StateMachineProduct;
+
+/// Push-automaton role of one pipeline stage.
+type StageRole = #producer1ToN | #transform1To1 | #consumerNTo1 | #terminalSink;
+
+/// Pure stage operation lowered into the fused single-pass state machine.
+type StageOp = #mapAdd(int)
+  | #mapMul(int)
+  | #whereEven
+  | #whereGt(int)
+  | #rleExpand
+  | #utf8ByteStep
+  | #sumSink
+  | #xorSink
+  | #countSink
+  | #findFirstGt(int);
+
+/// Uniqueness (`RC == 1`), linearity, escape, and `@cryptosafe` certificate for one carrier edge.
+struct UniquenessCert {
+  rc_proven_one: bool,
+  linear_use_count: int,
+  escapes_region: bool,
+  aliased_elsewhere: bool,
+  cryptosafe_secret_branch: bool,
+}
+
+/// One stage in a candidate producer-consumer pipeline.
+struct PipelineStage {
+  stage_id: int,
+  role: StageRole,
+  carrier: CarrierKind,
+  op: StageOp,
+  state_slots: int,
+  proved_total: bool,
+  has_early_exit: bool,
+  cert: UniquenessCert,
+}
+
+/// Configuration budgets for the UMP M1-M4 deforestation pass.
+struct UmpDeforestConfig { enabled: bool, max_stages: int, max_state_slots: int }
+
+/// Fail-closed rejection reason when deforestation cannot soundly eliminate intermediate containers.
+type DeforestReject = #ok
+  | #disabled
+  | #emptyPipeline
+  | #missingSink
+  | #rcNotUnique
+  | #nonLinearUse
+  | #escapingCarrier
+  | #aliasedCarrier
+  | #cryptosafeForbidden
+  | #stageBudgetExceeded
+  | #stateBudgetExceeded
+  | #fallibleEarlyExit;
+
+/// Verified single-pass state machine synthesized by UMP M1-M4 deforestation.
+struct FusedStateMachine {
+  ump_law: UmpLaw,
+  carriers_eliminated: int,
+  stages: [PipelineStage],
+  total_state_slots: int,
+  short_circuit_enabled: bool,
+  cert_hash: int,
+}
+
+/// Outcome of running UMP M1-M4 deforestation on a candidate pipeline.
+struct DeforestResult {
+  fused: bool,
+  reject: DeforestReject,
+  machine: FusedStateMachine,
+  allocs_before: int,
+  allocs_after: int,
+}
+
+/// Default release configuration for UMP M1-M4 deforestation.
+ump_deforest_default_config() -> UmpDeforestConfig = UmpDeforestConfig(
+  enabled: true,
+  max_stages: UMP_K[#maxStages],
+  max_state_slots: UMP_K[#maxStateSlots],
+);
+
+/// Disabled configuration for negative-control testing.
+ump_deforest_disabled_config() -> UmpDeforestConfig = UmpDeforestConfig(
+  enabled: false,
+  max_stages: UMP_K[#maxStages],
+  max_state_slots: UMP_K[#maxStateSlots],
+);
+
+/// Constructs a valid `RC == 1`, single-use, non-escaping, non-aliased uniqueness certificate.
+cert_unique_linear() -> UniquenessCert = UniquenessCert(
+  rc_proven_one: true,
+  linear_use_count: 1,
+  escapes_region: false,
+  aliased_elsewhere: false,
+  cryptosafe_secret_branch: false,
+);
+
+/// Fallback sentinel [PipelineStage] for total bounds-safe indexing.
+local default_stage() -> PipelineStage = PipelineStage(
+  stage_id: -1,
+  role: #terminalSink,
+  carrier: #array,
+  op: #sumSink,
+  state_slots: 0,
+  proved_total: false,
+  has_early_exit: false,
+  cert: cert_unique_linear(),
+);
+
+/// Total bounds-safe stage lookup.
+local get_stage(stages: [PipelineStage], idx: int) -> PipelineStage = stages[idx]
+  else #outOfBounds -> default_stage();
+
+/// Total bounds-safe integer element lookup.
+local get_elem(xs: [int], idx: int) -> int = xs[idx] else #outOfBounds -> 0;
+
+/// Zero-allocation scalar predicate mirroring [verify_uniqueness_cert] for `O(1)` fast-path checks.
+verify_cert_flags(
+  rc_proven_one: bool,
+  linear_use_count: int,
+  escapes_region: bool,
+  aliased_elsewhere: bool,
+  cryptosafe_secret_branch: bool,
+) -> bool = rc_proven_one
+  && linear_use_count == 1
+  && !escapes_region
+  && !aliased_elsewhere
+  && !cryptosafe_secret_branch;
+
+/// Verifies one carrier edge's `RC == 1` uniqueness, linearity, escape, and `@cryptosafe` guard.
+verify_uniqueness_cert(cert: UniquenessCert) -> DeforestReject = if !cert.rc_proven_one {
+  #rcNotUnique
+} else if cert.linear_use_count != 1 { #nonLinearUse } else if cert.escapes_region {
+  #escapingCarrier
+} else if cert.aliased_elsewhere { #aliasedCarrier } else if cert.cryptosafe_secret_branch {
+  #cryptosafeForbidden
+} else { #ok };
+
+/// Numeric tag for [CarrierKind] used in deterministic certificate hashing.
+local carrier_tag(c: CarrierKind) -> int = match c {
+  #array -> 1,
+  #list -> 2,
+  #string -> 3,
+  #rope -> 4,
+  #stream -> 5,
+  #codecBytes -> 6,
+};
+
+/// Numeric tag for [UmpLaw] used in deterministic certificate hashing.
+local law_tag(ump_law: UmpLaw) -> int = match ump_law {
+  #m1PointInversion -> 11,
+  #m2aInjectiveFold -> 21,
+  #m2bIdempotentFold -> 22,
+  #m2cPipelineFuse -> 23,
+  #m3SetElision -> 31,
+  #m4StateMachineProduct -> 41,
+};
+
+/// Numeric tag for [StageOp] used in deterministic certificate hashing.
+local op_tag(op: StageOp) -> int = match op {
+  #mapAdd(k) -> 100 + k,
+  #mapMul(k) -> 200 + k,
+  #whereEven -> 301,
+  #whereGt(k) -> 400 + k,
+  #rleExpand -> 501,
+  #utf8ByteStep -> 601,
+  #sumSink -> 701,
+  #xorSink -> 702,
+  #countSink -> 703,
+  #findFirstGt(k) -> 800 + k,
+};
+
+/// Mixes one integer token into rolling FNV-1a-style certificate hash [h].
+local mix_hash(h: int, tok: int) -> int {
+  x = bitXor(h, tok);
+  p = x * UMP_K[#hashPrime] mod UMP_K[#hashMod];
+  if p < 0 then p + UMP_K[#hashMod] else p
+}
+
+/// Classifies the UMP M1-M4 law governing a validated pipeline ending in [sink].
+classify_ump_law(stages: [PipelineStage], sink: PipelineStage) -> UmpLaw {
+  has_multi = loop i {
+    initial .found = false;
+    while i + 1 < stages.len && !found;
+    st = get_stage(stages, i);
+    is_sm = match st.role { #producer1ToN -> true, #consumerNTo1 -> true, _ -> false };
+    if is_sm || st.has_early_exit {
+      found' = true;
+    };
+  }.found;
+  if has_multi || sink.has_early_exit {
+    if stages.len == 2 && !has_multi then #m1PointInversion else #m4StateMachineProduct
+  } else if stages.len > 2 { #m2cPipelineFuse } else {
+    match sink.op { #xorSink -> #m2bIdempotentFold, #countSink -> #m3SetElision, _ -> #m2aInjectiveFold }
+  }
+}
+
+/// Computes a deterministic structural certificate hash over [ump_law] and [stages].
+local compute_cert_hash(ump_law: UmpLaw, stages: [PipelineStage]) -> int = loop i {
+  initial .h = mix_hash(UMP_K[#hashSeed], law_tag(ump_law));
+  while i < stages.len;
+  st = get_stage(stages, i);
+  h1 = mix_hash(h, st.stage_id);
+  h2 = mix_hash(h1, carrier_tag(st.carrier));
+  h' = mix_hash(h2, op_tag(st.op));
+}.h;
+
+/// Returns an empty sentinel [FusedStateMachine] for rejected pipelines.
+local empty_machine() -> FusedStateMachine = FusedStateMachine(
+  ump_law: #m4StateMachineProduct,
+  carriers_eliminated: 0,
+  stages: [],
+  total_state_slots: 0,
+  short_circuit_enabled: false,
+  cert_hash: 0,
+);
+
+/// Helper constructing a rejected [DeforestResult] preserving unfused allocation count.
+local reject_res(reason: DeforestReject, n_stages: int) -> DeforestResult {
+  allocs = if n_stages > 1 then n_stages - 1 else 0;
+  DeforestResult(
+    fused: false,
+    reject: reason,
+    machine: empty_machine(),
+    allocs_before: allocs,
+    allocs_after: allocs,
+  )
+}
+
+/// Runs UMP M1-M4 producer-consumer deforestation on [stages] under [cfg].
+///
+/// Verifies `RC == 1` uniqueness & linearity certificates on every intermediate carrier edge, enforces
+/// state/stage budgets and totality-checked early-exit soundness, and synthesizes a zero-allocation
+/// [FusedStateMachine] when all invariants hold.
+ump_fuse_pipeline(cfg: UmpDeforestConfig, stages: [PipelineStage]) -> DeforestResult {
+  n = stages.len;
+  if !cfg.enabled { reject_res(#disabled, n) } else if n < 2 { reject_res(#emptyPipeline, n) } else if n
+    > cfg.max_stages { reject_res(#stageBudgetExceeded, n) } else {
+    sink = get_stage(stages, n - 1);
+    is_sink = match sink.role { #terminalSink -> true, _ -> false };
+    if !is_sink { reject_res(#missingSink, n) } else {
+      scan = loop i {
+        initial .err: DeforestReject = #ok;
+        initial .slots = sink.state_slots;
+        initial .all_total = true;
+        while i + 1 < n && match err { #ok -> true, _ -> false };
+        st = get_stage(stages, i);
+        err' = verify_uniqueness_cert(st.cert);
+        slots' = slots + st.state_slots;
+        if !st.proved_total {
+          all_total' = false;
+        };
+      };
+      ok_scan = match scan.err { #ok -> true, _ -> false };
+      if !ok_scan { reject_res(scan.err, n) } else if sink.has_early_exit && !scan.all_total {
+        reject_res(#fallibleEarlyExit, n)
+      } else {
+        early_slot = if sink.has_early_exit then 1 else 0;
+        total_slots = scan.slots + early_slot;
+        if total_slots > cfg.max_state_slots { reject_res(#stateBudgetExceeded, n) } else {
+          ump_law = classify_ump_law(stages, sink);
+          ch = compute_cert_hash(ump_law, stages);
+          sm = FusedStateMachine(
+            ump_law:,
+            carriers_eliminated: n - 1,
+            stages:,
+            total_state_slots: total_slots,
+            short_circuit_enabled: sink.has_early_exit && scan.all_total,
+            cert_hash: ch,
+          );
+          DeforestResult(fused: true, reject: #ok, machine: sm, allocs_before: n - 1, allocs_after: 0)
+        }
+      }
+    }
+  }
+}
+
+/// Applies one terminal sink step to accumulator [acc] with element [x], returning `(new_acc, stop)`.
+local apply_sink_step(op: StageOp, acc: int, x: int) -> (int, bool) = match op {
+  #sumSink -> (acc + x, false),
+  #xorSink -> (bitXor(acc, x), false),
+  #countSink -> (acc + 1, false),
+  #findFirstGt(thresh) -> if x > thresh then (x, true) else (acc, false),
+  _ -> (acc, false),
+};
+
+/// Returns the initial accumulator value for terminal sink [op].
+local sink_init(op: StageOp) -> int = match op { #findFirstGt(_) -> UMP_K[#notFound], _ -> 0 };
+
+/// Unfused reference executor: materializes an intermediate `[int]` container after every stage.
+run_unfused_pipeline(stages: [PipelineStage], input: [int]) -> int {
+  n = stages.len;
+  if n == 0 { 0 } else {
+    mid = loop si {
+      initial .buf = input;
+      while si + 1 < n;
+      op = get_stage(stages, si).op;
+      next_buf = loop j {
+        initial .out: [int] = [];
+        while j < buf.len;
+        v = get_elem(buf, j);
+        out' = match op {
+          #mapAdd(k) -> out.push(v + k),
+          #mapMul(k) -> out.push(v * k),
+          #whereEven -> if v mod 2 == 0 then out.push(v) else out,
+          #whereGt(k) -> if v > k then out.push(v) else out,
+          #utf8ByteStep -> out.push(bitAnd(v, UMP_K[#utf8Mask])),
+          #rleExpand -> {
+            reps = (if v < 0 then -v else v) mod UMP_K[#rleCap] + 1;
+            loop r {
+              initial .o2 = out;
+              while r < reps;
+              o2' = o2.push(v + r);
+            }.o2
+          },
+          _ -> out.push(v),
+        };
+      }.out;
+      buf' = next_buf;
+    }.buf;
+    sink_op = get_stage(stages, n - 1).op;
+    loop k {
+      initial .acc = sink_init(sink_op);
+      initial .stopped = false;
+      while k < mid.len && !stopped;
+      (acc', stopped') = apply_sink_step(sink_op, acc, get_elem(mid, k));
+    }.acc
+  }
+}
+
+/// Pushes one scalar element [x] through transform stages `idx..n-1` directly into the sink (`0 B`).
+local push_elem_fused(stages: [PipelineStage], idx: int, x: int, acc: int, stopped: bool) -> (int, bool) {
+  if stopped { (acc, true) } else if idx + 1 >= stages.len {
+    apply_sink_step(get_stage(stages, stages.len - 1).op, acc, x)
+  } else {
+    match get_stage(stages, idx).op {
+      #mapAdd(k) -> push_elem_fused(stages, idx + 1, x + k, acc, false),
+      #mapMul(k) -> push_elem_fused(stages, idx + 1, x * k, acc, false),
+      #whereEven -> if x mod 2 == 0 then push_elem_fused(stages, idx + 1, x, acc, false) else (acc, false),
+      #whereGt(k) -> if x > k then push_elem_fused(stages, idx + 1, x, acc, false) else (acc, false),
+      #utf8ByteStep -> push_elem_fused(stages, idx + 1, bitAnd(x, UMP_K[#utf8Mask]), acc, false),
+      #rleExpand -> {
+        reps = (if x < 0 then -x else x) mod UMP_K[#rleCap] + 1;
+        res = loop r {
+          initial .a = acc;
+          initial .st = false;
+          while r < reps && !st;
+          (a', st') = push_elem_fused(stages, idx + 1, x + r, a, false);
+        };
+        (res.a, res.st)
+      },
+      _ -> push_elem_fused(stages, idx + 1, x, acc, false),
+    }
+  }
+}
+
+/// Executes a verified [FusedStateMachine] over [input] in a single allocation-less pass (`0 B` heap).
+run_fused_state_machine(sm: FusedStateMachine, input: [int]) -> int {
+  n = sm.stages.len;
+  if n == 0 { 0 } else {
+    sink_op = get_stage(sm.stages, n - 1).op;
+    loop i {
+      initial .acc = sink_init(sink_op);
+      initial .stopped = false;
+      while i < input.len && !stopped;
+      (acc', stopped') = push_elem_fused(sm.stages, 0, get_elem(input, i), acc, stopped);
+    }.acc
+  }
+}

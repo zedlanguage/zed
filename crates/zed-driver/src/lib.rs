@@ -1,9 +1,6 @@
-//! End-to-end interleaved compilation pipeline driver for Zed (`R1-09`).
-//!
-//! Connects all strictly acyclic compiler layers without hidden global state:
-//! `SourceMap -> zed-syntax -> zed-resolve -> zed-stage (Check <-> PE DAG) ->
-//! ResidualZir + ModuleRcPlan -> zed-codegen (Cranelift JIT / DWARF5 AOT ELF)`
-//! alongside the permanent differential oracle (`JIT == AOT == zed-kernel`).
+//! End-to-end interleaved compilation pipeline driver for Zed (`R1-09`):
+//! `SourceMap -> zed-syntax -> zed-resolve -> zed-stage -> ResidualZir -> zed-codegen`
+//! plus the permanent differential oracle (`JIT == AOT == zed-kernel`).
 
 #![forbid(unsafe_code)]
 
@@ -350,7 +347,6 @@ pub use zed_rt::{
 pub use zed_syntax::SyntaxMode;
 pub use zedi_cache::*;
 pub use zedi_codec::*;
-
 /// Execution backend selected for `zedc run`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum RunBackend {
@@ -359,7 +355,6 @@ pub enum RunBackend {
     /// Run in the trusted reference kernel interpreter.
     Interpreter,
 }
-
 /// Pipeline error aggregated cleanly from lower library layers.
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
 pub enum DriverError {
@@ -425,6 +420,9 @@ pub(crate) fn io_err(err: impl std::fmt::Display) -> DriverError {
     DriverError::Io(err.to_string())
 }
 pub(crate) fn check_zero_leaks(rt: &zed_rt::RtContext) -> Result<u64, DriverError> {
+    if rt.heap.unique_poison_trips() != 0 {
+        return Err(rt_err("poisoned-heap uniqueness violation"));
+    }
     let live_objects = rt.heap.live_objects();
     if live_objects != 0 {
         return Err(DriverError::HeapLeak { live_objects });

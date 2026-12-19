@@ -1,0 +1,330 @@
+//! Self-checking unit and fail-closed negative-control test suite for `footprint_step.zed` and
+//! `cryptosafe_doit.zed` (`docs/TODO.md` §6.2).
+//!
+//! Covers:
+//! 1. Opaque deterministic FP/SIMD `unmodeledStep` frame preservation, determinism, and memory-footprint
+//!    isolation.
+//! 2. x86-64 DOIT, ARM64 DIT, and RISC-V `Zkt` constant-time opcode whitelists, DIT/DOIT toggling, and
+//!    call-site DIT clearing.
+//! 3. 1-bit `#secret` PC/address non-interference static verification paired with dynamic 2-run trace
+//!    equivalence and fail-closed negative controls. Pure module (`PortCaps = []`).
+
+import consts.{BRANCH_OP, CT_SPEC, MOP_WIRE, SET_REG_OP, UNMODELED_OP};
+import cryptosafe_doit.{
+  DOIT_OP,
+  DoitError,
+  DoitStep,
+  DoitTraceReport,
+  check_trace_noninterference,
+  mk_doit_step,
+  mk_fp_doit_step,
+  verify_doit_trace,
+};
+import footprint_step.{
+  MachineState,
+  check_unmodeled_determinism,
+  mk_mem_footprint,
+  mk_reg_only_footprint,
+  unmodeled_step,
+  unmodeled_step_from_mop,
+  unmodeled_taint_transfer,
+  verify_footprint_frame,
+};
+import mop.{MOP_KIND, MOp, SYS_FLAG, mk_mop};
+
+/// Test fixture register/memory dimensions and expected pass counts.
+local TEST_CFG = { #fuel -> 64, #secA -> 17, #secB -> 991, #totalTests -> 12 };
+
+/// Builds a fresh 8-register, 4-word [MachineState] for footprint tests.
+local sample_state() -> MachineState = MachineState(
+  pc: 10,
+  regs: [3, 7, 11, 13, 17, 19, 23, 29],
+  mem: [100, 200, 300, 400],
+  trace: [],
+);
+
+/// Returns `true` iff [res] is a [DoitTraceReport] matching expected counters.
+local report_matches(
+  res: DoitTraceReport | DoitError,
+  steps: int,
+  sels: int,
+  dops: int,
+  fps: int,
+) -> bool = match res {
+  #nonConstantTimeOpcode -> false,
+  #ditRequired -> false,
+  #secretBranch -> false,
+  #secretAddress -> false,
+  #secretGuard -> false,
+  #invalidReg -> false,
+  #invalidFootprint -> false,
+  r -> r.steps == steps && r.secret_selects == sels && r.dit_guarded_ops == dops && r.unmodeled_fp_ops == fps,
+};
+
+/// Test 1: Register-only FP/SIMD `unmodeledStep` preserves memory, untouched regs, PC, and determinism.
+test_unmodeled_reg_only_frame() -> bool {
+  st0 = sample_state();
+  fp = mk_reg_only_footprint(bitOr(shl(1, 1), shl(1, 2)), shl(1, 4), false, DOIT_OP[#simdAdd]);
+  det_ok = check_unmodeled_determinism(st0, fp);
+  match unmodeled_step(st0, fp) {
+    #footprintError -> false,
+    st1 -> match verify_footprint_frame(st0, st1, fp) {
+      #footprintViolation -> false,
+      chk -> det_ok
+        && chk.reg_only
+        && chk.mem_untouched
+        && chk.pc_deterministic
+        && chk.frame_preserved
+        && st1.trace.len == 1,
+    },
+  }
+}
+
+/// Test 2: Memory-reading/writing `unmodeledStep` touches only target word and logs `-1 - addr`.
+test_unmodeled_mem_footprint() -> bool {
+  st0 = sample_state();
+  fp = mk_mem_footprint(shl(1, 0), shl(1, 3), 8, 16, 2, false, DOIT_OP[#aesenc]);
+  match unmodeled_step(st0, fp) {
+    #footprintError -> false,
+    st1 -> match verify_footprint_frame(st0, st1, fp) {
+      #footprintViolation -> false,
+      chk -> !chk.reg_only
+        && chk.mem_untouched
+        && chk.pc_deterministic
+        && chk.frame_preserved
+        && st1.trace.len == 3
+        && (st1.trace[1] else #outOfBounds -> 0) == -9
+        && (st1.trace[2] else #outOfBounds -> 0) == -17,
+    },
+  }
+}
+
+/// Test 3: Lifting a `MOP_KIND[#unmodeled]` micro-op via `unmodeled_step_from_mop` preserves memory.
+test_unmodeled_mop_lift() -> bool {
+  st0 = sample_state();
+  m = mk_mop(MOP_KIND[#unmodeled], 5, 1, 2, DOIT_OP[#simdXor], UNMODELED_OP[#fixedLat]);
+  fp = mk_reg_only_footprint(bitOr(shl(1, 1), shl(1, 2)), shl(1, 5), false, DOIT_OP[#simdXor]);
+  match unmodeled_step_from_mop(st0, m) {
+    #footprintError -> false,
+    st1 -> match verify_footprint_frame(st0, st1, fp) {
+      #footprintViolation -> false,
+      chk -> chk.reg_only && chk.frame_preserved && st1.pc == 11,
+    },
+  }
+}
+
+/// Test 4: x86-64 DOIT branchless `@cryptosafe` trace (`cmov`, DOIT `mul`, `aesenc`, FP `unmodeled`) passes
+/// static check and 2-run relational non-interference.
+test_x86_doit_branchless_trace() -> bool {
+  nr = MOP_WIRE[#noReg];
+  m0 = mk_mop(MOP_KIND[#sys], nr, nr, nr, CT_SPEC[#ditOn], SYS_FLAG[#dit]);
+  m1 = mk_mop(MOP_KIND[#setReg], 2, 0, 1, 0, SET_REG_OP[#mul]);
+  m2 = mk_mop(MOP_KIND[#flags], nr, 2, 1, 0, 0);
+  m3 = mk_mop(MOP_KIND[#ite], 3, 2, 1, 0, 0);
+  m4 = mk_mop(MOP_KIND[#unmodeled], 4, 3, 1, DOIT_OP[#aesenc], UNMODELED_OP[#fixedLat]);
+  m5 = mk_mop(MOP_KIND[#sys], nr, nr, nr, 0, SYS_FLAG[#ret]);
+  steps = [
+    mk_doit_step(m0, 0),
+    mk_doit_step(m1, DOIT_OP[#mul]),
+    mk_doit_step(m2, DOIT_OP[#cmp]),
+    mk_doit_step(m3, DOIT_OP[#cmov]),
+    mk_fp_doit_step(m4, DOIT_OP[#aesenc], bitOr(shl(1, 3), shl(1, 1)), shl(1, 4)),
+    mk_doit_step(m5, 0),
+  ];
+  static_ok = report_matches(verify_doit_trace(#x86Doit, steps, shl(1, 0)), 6, 1, 1, 1);
+  prog = [m0, m1, m2, m3, m4, m5];
+  dyn_ok = check_trace_noninterference(
+    prog,
+    [0, 5, 0, 0, 0, 0, 0, 0],
+    0,
+    TEST_CFG[#secA],
+    TEST_CFG[#secB],
+    [10, 20, 30, 40],
+    TEST_CFG[#fuel],
+  );
+  static_ok && dyn_ok
+}
+
+/// Test 5: ARM64 DIT trace with `csel`, `MSR DIT=1`, and secret `mul` passes cleanly.
+test_arm64_dit_trace() -> bool {
+  nr = MOP_WIRE[#noReg];
+  steps = [
+    mk_doit_step(mk_mop(MOP_KIND[#sys], nr, nr, nr, CT_SPEC[#ditOn], SYS_FLAG[#dit]), 0),
+    mk_doit_step(mk_mop(MOP_KIND[#setReg], 2, 0, 1, 0, SET_REG_OP[#mul]), DOIT_OP[#mul]),
+    mk_doit_step(mk_mop(MOP_KIND[#flags], nr, 2, 1, 0, 0), DOIT_OP[#cmp]),
+    mk_doit_step(mk_mop(MOP_KIND[#ite], 3, 2, 1, 0, 0), DOIT_OP[#csel]),
+    mk_doit_step(mk_mop(MOP_KIND[#sys], nr, nr, nr, 0, SYS_FLAG[#ret]), 0),
+  ];
+  report_matches(verify_doit_trace(#arm64Dit, steps, shl(1, 0)), 5, 1, 1, 0)
+}
+
+/// Test 6: RISC-V `Zkt` trace allows secret `mul` and `sha256` without requiring an MSR DIT toggle.
+test_riscv_zkt_trace() -> bool {
+  nr = MOP_WIRE[#noReg];
+  steps = [
+    mk_doit_step(mk_mop(MOP_KIND[#setReg], 2, 0, 1, 0, SET_REG_OP[#mul]), DOIT_OP[#mul]),
+    mk_doit_step(
+      mk_mop(MOP_KIND[#unmodeled], 3, 2, 1, DOIT_OP[#sha256], UNMODELED_OP[#fixedLat]),
+      DOIT_OP[#sha256],
+    ),
+    mk_doit_step(mk_mop(MOP_KIND[#sys], nr, nr, nr, 0, SYS_FLAG[#ret]), 0),
+  ];
+  report_matches(verify_doit_trace(#riscvZkt, steps, shl(1, 0)), 3, 0, 0, 1)
+}
+
+/// Test 7 (Negative): Invalid PC delta, unaligned/OOB memory address, and non-`#unmodeled` lift fail closed.
+test_neg_footprint_errors() -> bool {
+  st0 = sample_state();
+  bad_pc = mk_mem_footprint(1, 2, -1, -1, 0, false, DOIT_OP[#add]);
+  bad_align = mk_mem_footprint(1, 2, 3, -1, 1, false, DOIT_OP[#add]);
+  bad_oob = mk_mem_footprint(1, 2, -1, 64, 1, false, DOIT_OP[#add]);
+  wrong_mop = mk_mop(MOP_KIND[#setReg], 1, 0, -1, 1, SET_REG_OP[#aluImm]);
+  r1 = match unmodeled_step(st0, bad_pc) { #footprintError -> true, _ -> false };
+  r2 = match unmodeled_step(st0, bad_align) { #footprintError -> true, _ -> false };
+  r3 = match unmodeled_step(st0, bad_oob) { #footprintError -> true, _ -> false };
+  r4 = match unmodeled_step_from_mop(st0, wrong_mop) { #footprintError -> true, _ -> false };
+  r1 && r2 && r3 && r4
+}
+
+/// Test 8 (Negative): Tampering with an unmentioned register or memory word fails `verify_footprint_frame`.
+test_neg_footprint_frame_tamper() -> bool {
+  st0 = sample_state();
+  fp = mk_reg_only_footprint(shl(1, 0), shl(1, 1), false, DOIT_OP[#simdAdd]);
+  match unmodeled_step(st0, fp) {
+    #footprintError -> false,
+    st1 -> {
+      tamper_reg = MachineState(
+        pc: st1.pc,
+        regs: st1.regs.set(7, 9999) else #outOfBounds -> st1.regs,
+        mem: st1.mem,
+        trace: st1.trace,
+      );
+      tamper_mem = MachineState(
+        pc: st1.pc,
+        regs: st1.regs,
+        mem: st1.mem.set(0, 9999) else #outOfBounds -> st1.mem,
+        trace: st1.trace,
+      );
+      t1 = match verify_footprint_frame(st0, tamper_reg, fp) { #footprintViolation -> true, _ -> false };
+      t2 = match verify_footprint_frame(st0, tamper_mem, fp) { #footprintViolation -> true, _ -> false };
+      t1 && t2
+    },
+  }
+}
+
+/// Test 9 (Negative): Secret `mul` without DOIT/DIT (or after a call clears DIT) fails with `#ditRequired`.
+test_neg_dit_required() -> bool {
+  nr = MOP_WIRE[#noReg];
+  mul_only = [mk_doit_step(mk_mop(MOP_KIND[#setReg], 2, 0, 1, 0, SET_REG_OP[#mul]), DOIT_OP[#mul])];
+  r_x86 = match verify_doit_trace(#x86Doit, mul_only, shl(1, 0)) { #ditRequired -> true, _ -> false };
+  r_arm = match verify_doit_trace(#arm64Dit, mul_only, shl(1, 0)) { #ditRequired -> true, _ -> false };
+  after_call = [
+    mk_doit_step(mk_mop(MOP_KIND[#sys], nr, nr, nr, CT_SPEC[#ditOn], SYS_FLAG[#dit]), 0),
+    mk_doit_step(mk_mop(MOP_KIND[#sys], 4, nr, nr, 0, SYS_FLAG[#call]), 0),
+    mk_doit_step(mk_mop(MOP_KIND[#setReg], 2, 0, 1, 0, SET_REG_OP[#mul]), DOIT_OP[#mul]),
+  ];
+  r_call = match verify_doit_trace(#x86Doit, after_call, shl(1, 0)) { #ditRequired -> true, _ -> false };
+  var_fp = mk_reg_only_footprint(shl(1, 0), shl(1, 2), true, DOIT_OP[#fdiv]);
+  r_fp = match unmodeled_taint_transfer(var_fp, shl(1, 0), false) { #ctViolation -> true, _ -> false };
+  r_x86 && r_arm && r_call && r_fp
+}
+
+/// Test 10 (Negative): Variable-time and unlisted opcodes on secrets fail closed across all 3 ISAs.
+test_neg_non_ct_opcodes() -> bool {
+  div_step = [mk_doit_step(mk_mop(MOP_KIND[#setReg], 2, 0, 1, 0, SET_REG_OP[#aluReg]), DOIT_OP[#div])];
+  fdiv_step = [
+    mk_doit_step(
+      mk_mop(MOP_KIND[#unmodeled], 2, 0, 1, DOIT_OP[#fdiv], UNMODELED_OP[#varLat]),
+      DOIT_OP[#fdiv],
+    ),
+  ];
+  vsh_step = [mk_doit_step(mk_mop(MOP_KIND[#setReg], 2, 0, 1, 0, SET_REG_OP[#aluReg]), DOIT_OP[#varShift])];
+  unk_step = [mk_doit_step(mk_mop(MOP_KIND[#setReg], 2, 0, 1, 0, SET_REG_OP[#aluReg]), DOIT_OP[#unlisted])];
+  a = match verify_doit_trace(#x86Doit, div_step, shl(1, 0)) { #nonConstantTimeOpcode -> true, _ -> false };
+  b = match verify_doit_trace(#arm64Dit, fdiv_step, shl(1, 0)) { #nonConstantTimeOpcode -> true, _ -> false };
+  c = match verify_doit_trace(#riscvZkt, vsh_step, shl(1, 0)) { #nonConstantTimeOpcode -> true, _ -> false };
+  d = match verify_doit_trace(#riscvZkt, unk_step, shl(1, 0)) { #nonConstantTimeOpcode -> true, _ -> false };
+  a && b && c && d
+}
+
+/// Test 11 (Negative): Secret-dependent conditional branch and guard fail closed (and diverge dynamically).
+test_neg_secret_branch_and_guard() -> bool {
+  nr = MOP_WIRE[#noReg];
+  m0 = mk_mop(MOP_KIND[#flags], nr, 0, 1, 0, 0);
+  m1 = mk_mop(MOP_KIND[#branch], nr, nr, nr, 3, BRANCH_OP[#cond]);
+  m2 = mk_mop(MOP_KIND[#setReg], 2, nr, nr, 1, SET_REG_OP[#const]);
+  m3 = mk_mop(MOP_KIND[#sys], nr, nr, nr, 0, SYS_FLAG[#ret]);
+  br_steps = [
+    mk_doit_step(m0, DOIT_OP[#cmp]),
+    mk_doit_step(m1, 0),
+    mk_doit_step(m2, DOIT_OP[#mov]),
+    mk_doit_step(m3, 0),
+  ];
+  br_rej = match verify_doit_trace(#x86Doit, br_steps, shl(1, 0)) { #secretBranch -> true, _ -> false };
+  div_obs = !check_trace_noninterference(
+    [m0, m1, m2, m3],
+    [0, 100, 0, 0, 0, 0, 0, 0],
+    0,
+    TEST_CFG[#secA],
+    TEST_CFG[#secB],
+    [10, 20, 30, 40],
+    TEST_CFG[#fuel],
+  );
+  gd_steps = [mk_doit_step(m0, DOIT_OP[#cmp]), mk_doit_step(mk_mop(MOP_KIND[#guard], nr, nr, nr, 0, 0), 0)];
+  gd_rej = match verify_doit_trace(#arm64Dit, gd_steps, shl(1, 0)) { #secretGuard -> true, _ -> false };
+  br_rej && div_obs && gd_rej
+}
+
+/// Test 12 (Negative): Secret-indexed load and store fail closed with `#secretAddress` (and diverge).
+test_neg_secret_load_store_addr() -> bool {
+  nr = MOP_WIRE[#noReg];
+  ld = mk_mop(MOP_KIND[#load], 2, 0, nr, 0, 0);
+  st = mk_mop(MOP_KIND[#store], nr, 0, 1, 0, 0);
+  rt = mk_mop(MOP_KIND[#sys], nr, nr, nr, 0, SYS_FLAG[#ret]);
+  ld_rej = match verify_doit_trace(#x86Doit, [mk_doit_step(ld, 0), mk_doit_step(rt, 0)], shl(1, 0)) {
+    #secretAddress -> true,
+    _ -> false,
+  };
+  st_rej = match verify_doit_trace(#riscvZkt, [mk_doit_step(st, 0), mk_doit_step(rt, 0)], shl(1, 0)) {
+    #secretAddress -> true,
+    _ -> false,
+  };
+  div_obs = !check_trace_noninterference(
+    [ld, rt],
+    [0, 0, 0, 0, 0, 0, 0, 0],
+    0,
+    0,
+    16,
+    [10, 20, 30, 40],
+    TEST_CFG[#fuel],
+  );
+  ld_rej && st_rej && div_obs
+}
+
+/// Executes all 12 unit and fail-closed negative-control tests; returns `12` on full pass or `-1`.
+run_all_mop_verify_tests() -> int {
+  results = [
+    test_unmodeled_reg_only_frame(),
+    test_unmodeled_mem_footprint(),
+    test_unmodeled_mop_lift(),
+    test_x86_doit_branchless_trace(),
+    test_arm64_dit_trace(),
+    test_riscv_zkt_trace(),
+    test_neg_footprint_errors(),
+    test_neg_footprint_frame_tamper(),
+    test_neg_dit_required(),
+    test_neg_non_ct_opcodes(),
+    test_neg_secret_branch_and_guard(),
+    test_neg_secret_load_store_addr(),
+  ];
+  passed = loop i {
+    initial .cnt = 0;
+    while i < results.len;
+    ok = results[i] else #outOfBounds -> false;
+    cnt' = cnt + (if ok then 1 else 0);
+  }.cnt;
+  if passed == TEST_CFG[#totalTests] then passed else -1
+}
+
+/// CLI entrypoint returning `0` when all 12 tests pass and `1` otherwise.
+main() -> int = if run_all_mop_verify_tests() == TEST_CFG[#totalTests] then 0 else 1;

@@ -12,7 +12,7 @@
 
 import consts.{WASM_EXT, WASM_FLAGS, WASM_OP, WASM_VAL};
 import leb128.{WASM_MIN_I64, append_bytes, get_byte, push_sleb_unchecked, push_uleb_unchecked};
-import lower_ir.{ZIR_INT_CHECKED, ZIR_OP, ZirFunc, map_simple_core_op, zb_finish, zb_new};
+import lower_ir.{ZIR_INT_MODE, ZIR_OP, ZirFunc, map_simple_core_op, zb_finish, zb_new};
 import sections.{BLOCK_VOID, emit_import_section, encode_func_import, encode_func_type, encode_wasm_name};
 
 // --- 1. Imported Function / Global Indices & ABI Constants ---
@@ -20,17 +20,8 @@ import sections.{BLOCK_VOID, emit_import_section, encode_func_import, encode_fun
 /// Imported Wasm function indices for `env.s1_int_*_slow` helpers (`0..=6`).
 WASM_BI_FN = { #add -> 0, #sub -> 1, #mul -> 2, #neg -> 3, #div -> 4, #mod -> 5, #cmp -> 6 };
 
-/// Number of imported BigInt helper functions (`7`), shifting defined function indices when active.
-WASM_BI_IMPORT_FN_COUNT = 7;
-
-/// Number of extra Type section entries emitted when BigInt imports are active (`3`).
-WASM_BI_EXTRA_TYPE_COUNT = 3;
-
-/// Number of scratch `i64` locals appended to each function containing checked-int ops (`3`).
-WASM_BI_SCRATCH_LOCALS = 3;
-
-/// Imported Wasm global index for `env.g_s1_bigint_active` (`0`, mutable `i32`).
-local WASM_BI_GLOBAL_ACTIVE = 0;
+/// BigInt import, type-slot, scratch-local, and active-flag global layout constants.
+WASM_BI_CFG = { #importFnCount -> 7, #extraTypeCount -> 3, #scratchLocals -> 3, #globalActive -> 0 };
 
 /// Canonical `s1_int_cmp_slow` ABI condition codes (`eq/ne/lt/ge/le/gt`).
 local ABI_CC = { #eq -> 4, #ne -> 5, #lt -> 12, #ge -> 13, #le -> 14, #gt -> 15 };
@@ -45,7 +36,7 @@ local ABI_CC = { #eq -> 4, #ne -> 5, #lt -> 12, #ge -> 13, #le -> 14, #gt -> 15 
 ///
 /// ## Returns
 /// `true` iff [op] must be lowered through the `S1BigInt` overflow-checked fast/slow path.
-zir_op_is_checked_int(op: int, a1: int) -> bool = a1 == ZIR_INT_CHECKED
+zir_op_is_checked_int(op: int, a1: int) -> bool = a1 == ZIR_INT_MODE[#checked]
   && (op == ZIR_OP[#i64Add]
     || op == ZIR_OP[#i64Sub]
     || op == ZIR_OP[#i64Mul]
@@ -106,7 +97,7 @@ emit_bigint_import_section(bi_ty_base: int[0..]) -> [int] {
   e5 = append_bytes(e4, encode_func_import("env", "s1_int_mod_slow", ty_bin));
   e6 = append_bytes(e5, encode_func_import("env", "s1_int_cmp_slow", ty_cmp));
   e7 = append_bytes(e6, encode_bigint_active_global_import());
-  emit_import_section(WASM_BI_IMPORT_FN_COUNT + 1, e7)
+  emit_import_section(WASM_BI_CFG[#importFnCount] + 1, e7)
 }
 
 // --- 3. Exact Wasm32 Overflow-Checked Instruction Emitters ---
@@ -123,7 +114,7 @@ local push_i64c(buf: [int], v: int) -> [int] = push_sleb_unchecked(buf.push(WASM
 
 local push_bi_active_if(buf: [int], res_ty: int) -> [int] = push_uleb_unchecked(
   buf.push(WASM_OP[#globalGet]),
-  WASM_BI_GLOBAL_ACTIVE,
+  WASM_BI_CFG[#globalActive],
 )
   .push(WASM_OP[#if])
   .push(res_ty);

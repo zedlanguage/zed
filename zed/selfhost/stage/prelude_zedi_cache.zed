@@ -1,0 +1,228 @@
+//! Bounded `O(1)` LRU cache for precompiled alpha-content-addressed `S0` prelude `.zedi` summaries
+//! (`zed/selfhost/stage/prelude_zedi_cache.zed`, `docs/TODO.md` §9.2).
+//!
+//! Uses a hash-indexed slot map paired with an amortized `O(1)` lazy-tombstone logical-clock LRU queue so
+//! warm-compile prelude lookups stay `O(1)` with fail-closed validation and automatic corrupt-frame eviction.
+
+import hash.digest.{Digest};
+import stage.prelude_zedi_codec.{
+  PRELUDE_ZEDI_VERSION,
+  PreludeZediSummary,
+  decode_prelude_zedi,
+  encode_prelude_zedi,
+};
+
+local COMPACT_MIN_HEAD = 64;
+
+/// Default byte budget (`256 MiB`) for cached precompiled `S0` prelude `.zedi` frames.
+DEFAULT_PRELUDE_MAX_BYTES = 268435456;
+
+/// Default maximum entry count (`4096`) for cached precompiled `S0` prelude `.zedi` frames.
+DEFAULT_PRELUDE_MAX_ENTRIES = 4096;
+
+/// Reason a prelude cache lookup did not return a verified summary.
+type PreludeMissReason = #bypassed | #notFound | #corrupt;
+
+/// Outcome of a bounded-LRU prelude cache lookup.
+type PreludeCacheLookup = #hit(PreludeZediSummary) | #miss(PreludeMissReason);
+
+/// Deterministic telemetry counters for [PreludeZediCache].
+struct PreludeCacheStats {
+  hits: int,
+  misses: int,
+  lru_evictions: int,
+  corrupt_evictions: int,
+  entry_count: int,
+  total_bytes: int,
+}
+
+/// Internal cache slot holding a serialized `.zedi` frame and optional verified summary.
+struct PreludeCacheSlot {
+  summary: PreludeZediSummary | #none,
+  frame: [int],
+  frame_bytes: int,
+  last_tick: int,
+}
+
+/// Logical-clock recency event in the amortized `O(1)` lazy-tombstone LRU queue.
+struct PreludeLruEvent { key_hex: Utf8String, tick: int }
+
+/// Bounded-LRU alpha-content-addressed `S0` prelude `.zedi` summary cache with `O(1)` warm lookup.
+struct PreludeZediCache {
+  max_bytes: int,
+  max_entries: int,
+  no_cache: bool,
+  tick: int,
+  total_bytes: int,
+  lru_head: int,
+  lru_queue: [PreludeLruEvent],
+  entries: Map(Utf8String, PreludeCacheSlot),
+  stats: PreludeCacheStats,
+}
+
+/// Creates an empty bounded-LRU [PreludeZediCache].
+prelude_cache_new(max_bytes: int, max_entries: int, no_cache: bool) -> PreludeZediCache = PreludeZediCache(
+  max_bytes:,
+  max_entries:,
+  no_cache:,
+  tick: 0,
+  total_bytes: 0,
+  lru_head: 0,
+  lru_queue: [],
+  entries: Map(),
+  stats: PreludeCacheStats(
+    hits: 0,
+    misses: 0,
+    lru_evictions: 0,
+    corrupt_evictions: 0,
+    entry_count: 0,
+    total_bytes: 0,
+  ),
+);
+
+/// Creates a [PreludeZediCache] with specification defaults (`256 MiB`, `4096` entries).
+prelude_cache_default() -> PreludeZediCache = prelude_cache_new(
+  DEFAULT_PRELUDE_MAX_BYTES,
+  DEFAULT_PRELUDE_MAX_ENTRIES,
+  false,
+);
+
+/// Zero-allocation, zero-mutation `O(1)` warm-compile probe by pre-formatted hex cache key.
+prelude_cache_peek_hex(cache: PreludeZediCache, key_hex: Utf8String) -> PreludeZediSummary
+  | #none = if cache.no_cache { #none } else {
+  match cache.entries.get(key_hex) { #notFound -> #none, s -> s.summary }
+};
+
+/// Returns `true` iff [key] is currently resident in [cache] (`O(1)`).
+prelude_cache_contains(cache: PreludeZediCache, key: Digest) -> bool = if cache.no_cache { false } else {
+  cache.entries.contains(key.to_hex)
+};
+
+local compact_lru(c: PreludeZediCache) -> PreludeZediCache = if c.lru_head >= c.lru_queue.len {
+  c with { lru_head = 0, lru_queue = [] }
+} else if c.lru_head >= COMPACT_MIN_HEAD && c.lru_head * 2 >= c.lru_queue.len {
+  rem = loop i {
+    initial .out: [PreludeLruEvent] = [];
+    while i < c.lru_queue.len - c.lru_head;
+    out' = out.push(c.lru_queue[c.lru_head + i] else #outOfBounds -> PreludeLruEvent(key_hex: "", tick: 0));
+  }.out;
+  c with { lru_head = 0, lru_queue = rem }
+} else { c };
+
+local sync_stats(c: PreludeZediCache) -> PreludeZediCache = c with {
+  stats = c.stats with { entry_count = c.entries.len, total_bytes = c.total_bytes },
+};
+
+local evict_to_budget(c0: PreludeZediCache) -> PreludeZediCache {
+  ev = loop {
+    initial .c = c0;
+    while (c.entries.len > c.max_entries || c.total_bytes > c.max_bytes) && c.lru_head < c.lru_queue.len;
+    item = c.lru_queue[c.lru_head] else #outOfBounds -> PreludeLruEvent(key_hex: "", tick: -1);
+    c1 = c with { lru_head = c.lru_head + 1 };
+    c' = match c1.entries.get(item.key_hex) {
+      #notFound -> c1,
+      sl -> if sl.last_tick != item.tick { c1 } else {
+        c1 with {
+          entries = c1.entries.remove(item.key_hex),
+          total_bytes = c1.total_bytes - sl.frame_bytes,
+          stats = c1.stats with { lru_evictions = c1.stats.lru_evictions + 1 },
+        }
+      },
+    };
+  }.c;
+  sync_stats(compact_lru(ev))
+}
+
+local insert_slot(
+  c: PreludeZediCache,
+  khex: Utf8String,
+  summary: PreludeZediSummary | #none,
+  frame: [int],
+) -> PreludeZediCache {
+  if c.no_cache || c.max_entries <= 0 || frame.len > c.max_bytes {
+    match c.entries.get(khex) {
+      #notFound -> sync_stats(c),
+      old -> sync_stats(
+        c with { entries = c.entries.remove(khex), total_bytes = c.total_bytes - old.frame_bytes },
+      ),
+    }
+  } else {
+    old_b = match c.entries.get(khex) { #notFound -> 0, old -> old.frame_bytes };
+    nt = c.tick + 1;
+    sl = PreludeCacheSlot(summary:, frame:, frame_bytes: frame.len, last_tick: nt);
+    evict_to_budget(
+      c with {
+        tick = nt,
+        total_bytes = c.total_bytes - old_b + frame.len,
+        entries = c.entries.set(khex, sl),
+        lru_queue = c.lru_queue.push(PreludeLruEvent(key_hex: khex, tick: nt)),
+      },
+    )
+  }
+}
+
+/// Encodes and inserts a verified [PreludeZediSummary] under [key] with bounded-LRU eviction.
+prelude_cache_put(
+  cache: PreludeZediCache,
+  key: Digest,
+  summary: PreludeZediSummary,
+) -> PreludeZediCache = insert_slot(cache, key.to_hex, summary, encode_prelude_zedi(summary));
+
+/// Loads a raw `.zedi` wire [frame] under [key]; verified fail-closed on first [prelude_cache_get].
+prelude_cache_put_raw_frame(
+  cache: PreludeZediCache,
+  key: Digest,
+  frame: [int],
+) -> PreludeZediCache = insert_slot(cache, key.to_hex, #none, frame);
+
+local touch_hit(c: PreludeZediCache, khex: Utf8String, sl: PreludeCacheSlot, s: PreludeZediSummary) -> (
+  PreludeZediCache,
+  PreludeCacheLookup,
+) {
+  nt = c.tick + 1;
+  upd = sl with { summary = s, last_tick = nt };
+  c1 = c with {
+    tick = nt,
+    entries = c.entries.set(khex, upd),
+    lru_queue = c.lru_queue.push(PreludeLruEvent(key_hex: khex, tick: nt)),
+    stats = c.stats with { hits = c.stats.hits + 1 },
+  };
+  (sync_stats(compact_lru(c1)), #hit(s))
+}
+
+/// `O(1)` warm lookup with LRU recency promotion and fail-closed validation of raw frames.
+prelude_cache_get(cache: PreludeZediCache, key: Digest) -> (PreludeZediCache, PreludeCacheLookup) {
+  if cache.no_cache {
+    (cache with { stats = cache.stats with { misses = cache.stats.misses + 1 } }, #miss(#bypassed))
+  } else {
+    khex = key.to_hex;
+    match cache.entries.get(khex) {
+      #notFound -> (
+        cache with { stats = cache.stats with { misses = cache.stats.misses + 1 } },
+        #miss(#notFound),
+      ),
+      sl -> match sl.summary {
+        #none -> match decode_prelude_zedi(sl.frame) {
+          #ok(s) -> touch_hit(cache, khex, sl, s),
+          _ -> (
+            sync_stats(
+              cache with {
+                entries = cache.entries.remove(khex),
+                total_bytes = cache.total_bytes - sl.frame_bytes,
+                stats = cache.stats with {
+                  misses = cache.stats.misses + 1,
+                  corrupt_evictions = cache.stats.corrupt_evictions + 1,
+                },
+              },
+            ),
+            #miss(#corrupt),
+          ),
+        },
+        s -> touch_hit(cache, khex, sl, s),
+      },
+    }
+  }
+}
+
+/// Returns the `.zedi` wire format version supported by [PreludeZediCache].
+prelude_cache_codec_version() -> int = PRELUDE_ZEDI_VERSION;

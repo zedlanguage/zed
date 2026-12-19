@@ -206,16 +206,6 @@ pub(crate) fn analyze_func_tail_calls_with_plan(
     )
 }
 
-pub(crate) fn analyze_func_tail_calls_unopt(
-    zir: &ZirModule,
-    rc: &ModuleRcPlan,
-    borrow: &TailBorrowPlan,
-    fid: FuncId,
-    body_rid: RegionId,
-) -> FuncTailPlan {
-    analyze_tail_calls_inner(zir, rc, None, Some(borrow), None, Some(fid), body_rid)
-}
-
 /// Self-tail-only `O(|nodes_in_func|)` analyzer used by backends (e.g. Wasm)
 /// that lower only intra-function loop back-edges without cross-function `return_call`.
 pub(crate) fn analyze_func_self_tail_calls_unopt(

@@ -1,0 +1,310 @@
+//! Pure-Zed co-indexed dynamic `BiMap` (`zed/prelude/containers/bimap_dyn.zed`, DOCS/TODO §9.2).
+//!
+//! Zero-wrapper dynamic bijection (`int <-> int`) backed by two synchronized open-addressed power-of-2
+//! linear-probing flat tables (`fwd: K -> V` and `inv: V -> K`) with Perceus `RC == 1` in-place slot mutation
+//! (`xs.set(i, v) else #outOfBounds -> []`), `O(1)` expected lookup/insert/remove, `O(1)` involutive
+//! `.invert()`, and `O(n)` rehash compaction at `50%` occupancy (`<= O(n log n)` total).
+
+/// Co-indexed dynamic bijection (`int <-> int`) preserving `m[k] == v <=> m.inv[v] == k`.
+struct BiMap {
+  /// Number of active `(k, v)` pairs.
+  len: int,
+  /// Occupied + tombstone slots in `fwd` (rehashed when `f_used * 2 >= cap`).
+  f_used: int,
+  /// Occupied + tombstone slots in `inv` (rehashed when `i_used * 2 >= cap`).
+  i_used: int,
+  /// Power-of-2 table capacity (`cap >= 8`, shared by `fwd` and `inv`).
+  cap: int,
+  /// Forward slot states (`0 = empty`, `1 = occupied`, `2 = tombstone`).
+  f_state: [int],
+  /// Forward slot keys.
+  f_keys: [int],
+  /// Forward slot values.
+  f_vals: [int],
+  /// Inverse slot states (`0 = empty`, `1 = occupied`, `2 = tombstone`).
+  i_state: [int],
+  /// Inverse slot keys (values of the forward map).
+  i_keys: [int],
+  /// Inverse slot values (keys of the forward map).
+  i_vals: [int],
+}
+
+local bm_get(xs: [int], idx: int) -> int = xs[idx] else #outOfBounds -> 0;
+
+local bm_set(xs: [int], idx: int, val: int) -> [int] = xs.set(idx, val) else #outOfBounds -> [];
+
+local bm_zeros(n: int) -> [int] = loop i {
+  initial .acc: [int] = [];
+  while i < n;
+  acc' = acc.push(0);
+}.acc;
+
+local bm_mod_pos(x: int, m: int) -> int = x mod m else #divByZero -> 0;
+
+/// Deterministic multiplicative hash mapping `int` to `[0, cap)` (`cap >= 8`).
+local bm_hash_slot(x: int, cap: int) -> int {
+  h0 = x * 2654435761 + 1013904223;
+  h1 = h0 div 65536 + h0 * 31;
+  bm_mod_pos(h1, cap)
+}
+
+/// Returns an empty dynamic `BiMap` with initial capacity `8`.
+bimap_empty() -> BiMap = BiMap(
+  len: 0,
+  f_used: 0,
+  i_used: 0,
+  cap: 8,
+  f_state: bm_zeros(8),
+  f_keys: bm_zeros(8),
+  f_vals: bm_zeros(8),
+  i_state: bm_zeros(8),
+  i_keys: bm_zeros(8),
+  i_vals: bm_zeros(8),
+);
+
+/// Returns the number of bijective pairs in [m] (`O(1)`).
+bimap_len(m: BiMap) -> int = m.len;
+
+/// Returns `true` iff [m] contains zero pairs (`O(1)`).
+bimap_is_empty(m: BiMap) -> bool = m.len == 0;
+
+/// Probes an open-addressed flat table for [key], returning its slot index or `-1`.
+local bm_find_slot(states: [int], keys: [int], cap: int, key: int) -> int {
+  start = bm_hash_slot(key, cap);
+  st = loop step {
+    initial .off = 0;
+    initial .found = -1;
+    initial .done = false;
+    while off < cap && !done;
+    slot = bm_mod_pos(start + off, cap);
+    s = bm_get(states, slot);
+    hit = s == 1 && bm_get(keys, slot) == key;
+    found' = if hit then slot else found;
+    done' = hit || s == 0;
+    off' = off + 1;
+  };
+  st.found
+}
+
+/// Finds the insertion slot for a new [key] (reusing first tombstone if present).
+local bm_insert_slot(states: [int], keys: [int], cap: int, key: int) -> int {
+  start = bm_hash_slot(key, cap);
+  st = loop step {
+    initial .off = 0;
+    initial .first_tomb = -1;
+    initial .res = -1;
+    initial .done = false;
+    while off < cap && !done;
+    slot = bm_mod_pos(start + off, cap);
+    s = bm_get(states, slot);
+    if s == 0 {
+      res' = if first_tomb >= 0 then first_tomb else slot;
+      done' = true;
+      off' = off + 1;
+    } else if s == 1 && bm_get(keys, slot) == key {
+      res' = slot;
+      done' = true;
+      off' = off + 1;
+    } else {
+      first_tomb' = if s == 2 && first_tomb < 0 then slot else first_tomb;
+      off' = off + 1;
+    }
+  };
+  st.res
+}
+
+/// Looks up [k] in the forward direction (`O(1)` expected), returning `#notFound` if absent.
+bimap_get(m: BiMap, k: int) -> int | #notFound {
+  slot = bm_find_slot(m.f_state, m.f_keys, m.cap, k);
+  if slot < 0 then #notFound else bm_get(m.f_vals, slot)
+}
+
+/// Looks up [v] in the inverse direction (`O(1)` expected), returning `#notFound` if absent.
+bimap_get_inv(m: BiMap, v: int) -> int | #notFound {
+  slot = bm_find_slot(m.i_state, m.i_keys, m.cap, v);
+  if slot < 0 then #notFound else bm_get(m.i_vals, slot)
+}
+
+/// Returns `true` iff key [k] is present in [m] (`O(1)` expected).
+bimap_contains_key(m: BiMap, k: int) -> bool = bm_find_slot(m.f_state, m.f_keys, m.cap, k) >= 0;
+
+/// Returns `true` iff value [v] is present in [m] (`O(1)` expected).
+bimap_contains_val(m: BiMap, v: int) -> bool = bm_find_slot(m.i_state, m.i_keys, m.cap, v) >= 0;
+
+/// Returns the `O(1)` involutive inverse `BiMap` (`bimap_invert(bimap_invert(m)) == m`).
+bimap_invert(m: BiMap) -> BiMap = BiMap(
+  len: m.len,
+  f_used: m.i_used,
+  i_used: m.f_used,
+  cap: m.cap,
+  f_state: m.i_state,
+  f_keys: m.i_keys,
+  f_vals: m.i_vals,
+  i_state: m.f_state,
+  i_keys: m.f_keys,
+  i_vals: m.f_vals,
+);
+
+/// Inserts a brand-new `(k, v)` pair into both tables assuming capacity is sufficient and neither exists.
+local bm_put_fresh(m: BiMap, k: int, v: int) -> BiMap {
+  fs = bm_insert_slot(m.f_state, m.f_keys, m.cap, k);
+  f_was_empty = bm_get(m.f_state, fs) == 0;
+  nf_s = bm_set(m.f_state, fs, 1);
+  nf_k = bm_set(m.f_keys, fs, k);
+  nf_v = bm_set(m.f_vals, fs, v);
+  inv_s = bm_insert_slot(m.i_state, m.i_keys, m.cap, v);
+  i_was_empty = bm_get(m.i_state, inv_s) == 0;
+  ni_s = bm_set(m.i_state, inv_s, 1);
+  ni_k = bm_set(m.i_keys, inv_s, v);
+  ni_v = bm_set(m.i_vals, inv_s, k);
+  BiMap(
+    len: m.len + 1,
+    f_used: if f_was_empty then m.f_used + 1 else m.f_used,
+    i_used: if i_was_empty then m.i_used + 1 else m.i_used,
+    cap: m.cap,
+    f_state: nf_s,
+    f_keys: nf_k,
+    f_vals: nf_v,
+    i_state: ni_s,
+    i_keys: ni_k,
+    i_vals: ni_v,
+  )
+}
+
+/// Rehashes both `fwd` and `inv` tables into a fresh power-of-2 table of size [new_cap] (`O(cap)`).
+local bm_rehash(m: BiMap, new_cap: int) -> BiMap {
+  fresh = BiMap(
+    len: 0,
+    f_used: 0,
+    i_used: 0,
+    cap: new_cap,
+    f_state: bm_zeros(new_cap),
+    f_keys: bm_zeros(new_cap),
+    f_vals: bm_zeros(new_cap),
+    i_state: bm_zeros(new_cap),
+    i_keys: bm_zeros(new_cap),
+    i_vals: bm_zeros(new_cap),
+  );
+  loop i {
+    initial .acc = fresh;
+    while i < m.cap;
+    acc' = if bm_get(m.f_state, i) == 1 { bm_put_fresh(acc, bm_get(m.f_keys, i), bm_get(m.f_vals, i)) } else {
+      acc
+    };
+  }.acc
+}
+
+/// Ensures both tables stay below `50%` used load (including tombstones), growing or compacting in `O(n)`.
+local bm_ensure_cap(m: BiMap) -> BiMap {
+  need_rehash = (m.f_used + 1) * 2 >= m.cap || (m.i_used + 1) * 2 >= m.cap;
+  if !need_rehash { m } else {
+    next_cap = if (m.len + 1) * 4 >= m.cap then m.cap * 2 else m.cap;
+    bm_rehash(m, next_cap)
+  }
+}
+
+/// Removes key [k] (and its co-indexed inverse entry) in `O(1)` expected time.
+bimap_remove_key(m: BiMap, k: int) -> BiMap {
+  fs = bm_find_slot(m.f_state, m.f_keys, m.cap, k);
+  if fs < 0 { m } else {
+    v = bm_get(m.f_vals, fs);
+    inv_s = bm_find_slot(m.i_state, m.i_keys, m.cap, v);
+    nf_s = bm_set(m.f_state, fs, 2);
+    ni_s = if inv_s >= 0 then bm_set(m.i_state, inv_s, 2) else m.i_state;
+    BiMap(
+      len: m.len - 1,
+      f_used: m.f_used,
+      i_used: m.i_used,
+      cap: m.cap,
+      f_state: nf_s,
+      f_keys: m.f_keys,
+      f_vals: m.f_vals,
+      i_state: ni_s,
+      i_keys: m.i_keys,
+      i_vals: m.i_vals,
+    )
+  }
+}
+
+/// Removes value [v] (and its co-indexed forward entry) in `O(1)` expected time.
+bimap_remove_val(m: BiMap, v: int) -> BiMap {
+  inv_s = bm_find_slot(m.i_state, m.i_keys, m.cap, v);
+  if inv_s < 0 { m } else {
+    k = bm_get(m.i_vals, inv_s);
+    bimap_remove_key(m, k)
+  }
+}
+
+/// Fail-closed strict bijective insert: returns `#duplicateKey` or `#duplicateVal` on any collision.
+/// Re-inserting an identical existing `(k, v)` pair is an idempotent no-op.
+bimap_insert_strict(m: BiMap, k: int, v: int) -> BiMap | #duplicateKey | #duplicateVal {
+  fs = bm_find_slot(m.f_state, m.f_keys, m.cap, k);
+  if fs >= 0 { if bm_get(m.f_vals, fs) == v then m else #duplicateKey } else if bm_find_slot(
+    m.i_state,
+    m.i_keys,
+    m.cap,
+    v,
+  )
+    >= 0 { #duplicateVal } else { bm_put_fresh(bm_ensure_cap(m), k, v) }
+}
+
+/// Upserts `(k, v)` while preserving the bijection invariant by evicting conflicting `(k, *)` and `(*, v)`.
+bimap_upsert(m: BiMap, k: int, v: int) -> BiMap {
+  m1 = bimap_remove_key(m, k);
+  m2 = bimap_remove_val(m1, v);
+  bm_put_fresh(bm_ensure_cap(m2), k, v)
+}
+
+local bm_is_pow2(n: int) -> bool {
+  if n < 8 { false } else {
+    st = loop step {
+      initial .x = n;
+      while x > 1 && x mod 2 == 0;
+      x' = x div 2;
+    };
+    st.x == 1
+  }
+}
+
+/// Verifies full co-indexed bijection invariants (`fwd[k] == v <=> inv[v] == k` and exact `len`).
+bimap_check_bijection(m: BiMap) -> bool {
+  lens_ok = m.f_state.len == m.cap
+    && m.f_keys.len == m.cap
+    && m.f_vals.len == m.cap
+    && m.i_state.len == m.cap
+    && m.i_keys.len == m.cap
+    && m.i_vals.len == m.cap;
+  if !bm_is_pow2(m.cap) || !lens_ok { false } else {
+    fwd_st = loop i {
+      initial .cnt = 0;
+      initial .ok = true;
+      while i < m.cap && ok;
+      s = bm_get(m.f_state, i);
+      if s == 1 {
+        k = bm_get(m.f_keys, i);
+        v = bm_get(m.f_vals, i);
+        inv_slot = bm_find_slot(m.i_state, m.i_keys, m.cap, v);
+        ok' = inv_slot >= 0 && bm_get(m.i_vals, inv_slot) == k;
+        cnt' = cnt + 1;
+      } else {
+        ok' = s == 0 || s == 2;
+      }
+    };
+    inv_st = loop i {
+      initial .cnt = 0;
+      initial .ok = true;
+      while i < m.cap && ok;
+      s = bm_get(m.i_state, i);
+      if s == 1 {
+        v = bm_get(m.i_keys, i);
+        k = bm_get(m.i_vals, i);
+        fwd_slot = bm_find_slot(m.f_state, m.f_keys, m.cap, k);
+        ok' = fwd_slot >= 0 && bm_get(m.f_vals, fwd_slot) == v;
+        cnt' = cnt + 1;
+      } else {
+        ok' = s == 0 || s == 2;
+      }
+    };
+    fwd_st.ok && inv_st.ok && fwd_st.cnt == m.len && inv_st.cnt == m.len
+  }
+}

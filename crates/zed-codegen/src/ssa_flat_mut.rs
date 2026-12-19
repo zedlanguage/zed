@@ -30,7 +30,7 @@ const REC_PAYLOAD_OFF: i32 = 24;
 const REC_FIELD_STRIDE: i64 = 24;
 const REC_VAL_TAG_OFF: i32 = 32;
 const REC_VAL_PAY_OFF: i32 = 40;
-const NON_ATOMIC_RC_LIMIT: i64 = i64::MAX - 1;
+const NON_ATOMIC_RC_LIMIT: i64 = (1i64 << 62) - 2;
 const LARGE_MODULE_INLINE_CAP: usize = 64;
 const LARGE_MODULE_NODE_CAP: usize = 2048;
 

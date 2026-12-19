@@ -334,7 +334,7 @@ run_corpus_30_wired_transport(
   st = loop i {
     initial .cb = rpc_bus_new(plan);
     initial .srv = wired_server_new(plan, sanitize_policy, #none);
-    initial .out = "";
+    initial .out: [Utf8String] = [];
     initial .rpc_reqs = 0;
     initial .syn_errs = 0;
     initial .err: DriverError | #none = #none;
@@ -343,7 +343,7 @@ run_corpus_30_wired_transport(
     match parse_corpus_30_line(line) {
       #c30Bad(pos) -> {
         syn_errs' = syn_errs + 1;
-        out' = out ++ "bad request at " ++ int_to_str(pos) ++ "\n";
+        out' = out.push("bad request at " ++ int_to_str(pos) ++ "\n");
       },
       _ -> {
         rpc_reqs' = rpc_reqs + 1;
@@ -358,7 +358,7 @@ run_corpus_30_wired_transport(
         srv' = srv1;
         match res {
           #ok(resp_text) -> {
-            out' = out ++ resp_text ++ "\n";
+            out' = out.push(resp_text ++ "\n");
           },
           #err(code) -> {
             err' = #errRuntime(
@@ -375,7 +375,7 @@ run_corpus_30_wired_transport(
     #none -> #ok(
       WiredCorpus30Report(
         transport:,
-        output: st.out,
+        output: st.out.concat(""),
         rpc_requests: st.rpc_reqs,
         local_syntax_errors: st.syn_errs,
         client_live_objects: 0,

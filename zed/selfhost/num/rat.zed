@@ -26,6 +26,7 @@ import num.int.{
 };
 import num.int.convert.{int_pow_checked};
 import num.int.ops.{int_div_floor_nonzero, int_gcd};
+import num.rat.fast.{RatParts, rat_add_small_signed, rat_mul_small_signed, rat_new_small};
 
 /// Exact canonical rational number $\text{num} / \text{den}$ mirroring `zed_num::Rat`.
 ///
@@ -75,18 +76,25 @@ rat_from_int(n: Int) -> Rat = Rat(num: n, den: int_one());
 /// - [#divByZero]: Raised when [den] is zero.
 rat_new(num: Int, den: Int) -> Rat | NumError {
   if int_is_zero(den) { #divByZero } else if int_is_zero(num) { rat_zero() } else {
-    // Flip both signs if denominator is negative so canonical denominator is always > 0.
-    norm = if int_is_negative(den) {
-      .n = int_neg(num);
-      .d = int_neg(den);
-    } else {
-      .n = num;
-      .d = den;
-    };
-    g = int_gcd(norm.n, norm.d);
-    if int_eq(g, int_one()) { Rat(num: norm.n, den: norm.d) } else {
-      Rat(num: int_div_floor_nonzero(norm.n, g), den: int_div_floor_nonzero(norm.d, g))
-    }
+    // Fast inline path when both operands are small integers (mirrors `rat::fast::new_small`).
+    n = int_as_small(num);
+    d = int_as_small(den);
+    if n is int && d is int { from_parts(rat_new_small(n, d)) } else { rat_new_wide(num, den) }
+  }
+}
+
+/// Wide-integer fallback for [rat_new] when either operand is `#big`.
+local rat_new_wide(num: Int, den: Int) -> Rat {
+  norm = if int_is_negative(den) {
+    .n = int_neg(num);
+    .d = int_neg(den);
+  } else {
+    .n = num;
+    .d = den;
+  };
+  g = int_gcd(norm.n, norm.d);
+  if int_eq(g, int_one()) { Rat(num: norm.n, den: norm.d) } else {
+    Rat(num: int_div_floor_nonzero(norm.n, g), den: int_div_floor_nonzero(norm.d, g))
   }
 }
 
@@ -171,24 +179,42 @@ rat_abs(r: Rat) -> Rat = Rat(num: int_abs(r.num), den: r.den);
 /// - [b]: Right rational operand.
 ///
 /// ## Returns
-/// Canonical reduced [Rat] equal to $a + b$.
+/// Canonical reduced [Rat] equal to $a + b$. Wraps canonical [RatParts] into a [Rat].
+local from_parts(p: RatParts) -> Rat = Rat(num: p.num, den: p.den);
+
+/// Extracts all four components of `(a, b)` when every component is `#small`.
+local rat_small4(a: Rat, b: Rat) -> (int, int, int, int) | #none {
+  an = int_as_small(a.num);
+  ad = int_as_small(a.den);
+  bn = int_as_small(b.num);
+  bd = int_as_small(b.den);
+  if an is int && ad is int && bn is int && bd is int { (an, ad, bn, bd) } else { #none }
+}
+
 rat_add(a: Rat, b: Rat) -> Rat {
   if rat_is_zero(a) { b } else if rat_is_zero(b) { a } else {
-    g = int_gcd(a.den, b.den);
-    if int_eq(g, int_one()) {
-      // Coprime denominators: gcd(a*d + c*b, b*d) == 1 automatically (A1-31).
-      num = int_add(int_mul(a.num, b.den), int_mul(b.num, a.den));
-      if int_is_zero(num) then rat_zero() else Rat(num:, den: int_mul(a.den, b.den))
-    } else {
-      a_den = int_div_floor_nonzero(a.den, g);
-      b_den = int_div_floor_nonzero(b.den, g);
-      num = int_add(int_mul(a.num, b_den), int_mul(b.num, a_den));
-      if int_is_zero(num) { rat_zero() } else {
-        den = int_mul(a_den, b.den);
-        g2 = int_gcd(num, g);
-        if int_eq(g2, int_one()) { Rat(num:, den:) } else {
-          Rat(num: int_div_floor_nonzero(num, g2), den: int_div_floor_nonzero(den, g2))
-        }
+    match rat_small4(a, b) {
+      #none -> rat_add_wide(a, b),
+      (an, ad, bn, bd) -> from_parts(rat_add_small_signed(an, ad, bn, bd)),
+    }
+  }
+}
+
+/// Wide-integer fallback for [rat_add] with the `A1-31` coprime fast path.
+local rat_add_wide(a: Rat, b: Rat) -> Rat {
+  g = int_gcd(a.den, b.den);
+  if int_eq(g, int_one()) {
+    num = int_add(int_mul(a.num, b.den), int_mul(b.num, a.den));
+    if int_is_zero(num) then rat_zero() else Rat(num:, den: int_mul(a.den, b.den))
+  } else {
+    a_den = int_div_floor_nonzero(a.den, g);
+    b_den = int_div_floor_nonzero(b.den, g);
+    num = int_add(int_mul(a.num, b_den), int_mul(b.num, a_den));
+    if int_is_zero(num) { rat_zero() } else {
+      den = int_mul(a_den, b.den);
+      g2 = int_gcd(num, g);
+      if int_eq(g2, int_one()) { Rat(num:, den:) } else {
+        Rat(num: int_div_floor_nonzero(num, g2), den: int_div_floor_nonzero(den, g2))
       }
     }
   }
@@ -202,7 +228,14 @@ rat_add(a: Rat, b: Rat) -> Rat {
 ///
 /// ## Returns
 /// Canonical reduced [Rat] equal to $a - b$.
-rat_sub(a: Rat, b: Rat) -> Rat = rat_add(a, rat_neg(b));
+rat_sub(a: Rat, b: Rat) -> Rat {
+  if rat_is_zero(b) { a } else if rat_is_zero(a) { rat_neg(b) } else {
+    match rat_small4(a, b) {
+      #none -> rat_add_wide(a, rat_neg(b)),
+      (an, ad, bn, bd) -> from_parts(rat_add_small_signed(an, ad, -bn, bd)),
+    }
+  }
+}
 
 /// Exact product $a \cdot b$ using cross-cancellation to avoid unnecessary growth.
 ///
@@ -219,14 +252,22 @@ rat_mul(a: Rat, b: Rat) -> Rat {
     && int_eq(a.den, int_one()) { b } else if int_eq(b.num, int_one()) && int_eq(b.den, int_one()) {
     a
   } else {
-    g1 = int_gcd(a.num, b.den);
-    g2 = int_gcd(b.num, a.den);
-    an = if int_eq(g1, int_one()) then a.num else int_div_floor_nonzero(a.num, g1);
-    bd = if int_eq(g1, int_one()) then b.den else int_div_floor_nonzero(b.den, g1);
-    bn = if int_eq(g2, int_one()) then b.num else int_div_floor_nonzero(b.num, g2);
-    ad = if int_eq(g2, int_one()) then a.den else int_div_floor_nonzero(a.den, g2);
-    Rat(num: int_mul(an, bn), den: int_mul(ad, bd))
+    match rat_small4(a, b) {
+      #none -> rat_mul_wide(a, b),
+      (an, ad, bn, bd) -> from_parts(rat_mul_small_signed(an, ad, bn, bd)),
+    }
   }
+}
+
+/// Wide-integer fallback for [rat_mul] using cross-cancellation.
+local rat_mul_wide(a: Rat, b: Rat) -> Rat {
+  g1 = int_gcd(a.num, b.den);
+  g2 = int_gcd(b.num, a.den);
+  an = if int_eq(g1, int_one()) then a.num else int_div_floor_nonzero(a.num, g1);
+  bd = if int_eq(g1, int_one()) then b.den else int_div_floor_nonzero(b.den, g1);
+  bn = if int_eq(g2, int_one()) then b.num else int_div_floor_nonzero(b.num, g2);
+  ad = if int_eq(g2, int_one()) then a.den else int_div_floor_nonzero(a.den, g2);
+  Rat(num: int_mul(an, bn), den: int_mul(ad, bd))
 }
 
 /// Exact multiplicative inverse $1 / r$.
@@ -255,18 +296,22 @@ rat_recip(r: Rat) -> Rat | NumError {
 /// Canonical reduced [Rat] equal to $a / b$, or `#divByZero`.
 ///
 /// ## Fails
-/// - [#divByZero]: Raised when $b = 0$.
-rat_div(a: Rat, b: Rat) -> Rat | NumError = match rat_recip(b) {
-  #divByZero -> #divByZero,
-  #nonPositiveModulus -> #nonPositiveModulus,
-  #negativeExponent -> #negativeExponent,
-  #negativeRoot -> #negativeRoot,
-  #nonPositiveDegree -> #nonPositiveDegree,
-  #exponentOverflow(m) -> #exponentOverflow(m),
-  #modulusOverflow(m) -> #modulusOverflow(m),
-  #invalidFloat -> #invalidFloat,
-  inv -> rat_mul(a, inv),
-};
+/// - [#divByZero]: Raised when $b = 0$. Wide-integer fallback for [rat_div] assuming `b != 0`.
+local rat_div_wide(a: Rat, b: Rat) -> Rat {
+  inv = if int_is_negative(b.num) { Rat(num: int_neg(b.den), den: int_neg(b.num)) } else {
+    Rat(num: b.den, den: b.num)
+  };
+  rat_mul_wide(a, inv)
+}
+
+rat_div(a: Rat, b: Rat) -> Rat | NumError {
+  if rat_is_zero(b) { #divByZero } else if rat_is_zero(a) { rat_zero() } else {
+    match rat_small4(a, b) {
+      #none -> rat_div_wide(a, b),
+      (an, ad, bn, bd) -> from_parts(rat_mul_small_signed(an, ad, if bn < 0 then -bd else bd, abs(bn))),
+    }
+  }
+}
 
 /// Exact integer power $r^{exp}$ with explicit bit-width cap on numerator and denominator.
 ///
@@ -385,20 +430,10 @@ rat_cmp_int(r: Rat, rhs: Int) -> Ord = int_cmp(r.num, int_mul(rhs, r.den));
 /// ## Returns
 /// Exact mathematical `Ord`.
 rat_cmp(a: Rat, b: Rat) -> Ord {
-  // Fast inline i128 cross-multiplication when all four components fit in i64.
-  small_ord = match int_as_small(a.num) {
-    #none -> #wide,
-    an -> match int_as_small(a.den) {
-      #none -> #wide,
-      ad -> match int_as_small(b.num) {
-        #none -> #wide,
-        bn -> match int_as_small(b.den) { #none -> #wide, bd -> #done(ord_cmp_int(an * bd, bn * ad)) },
-      },
-    },
-  };
-  match small_ord {
-    #done(o) -> o,
-    #wide -> {
+  // Fast inline cross-multiplication when all four components fit in `#small`.
+  match rat_small4(a, b) {
+    (an, ad, bn, bd) -> ord_cmp_int(an * bd, bn * ad),
+    #none -> {
       sa = int_signum(a.num);
       sb = int_signum(b.num);
       if sa != sb { ord_cmp_int(sa, sb) } else if int_eq(a.den, b.den) { int_cmp(a.num, b.num) } else {

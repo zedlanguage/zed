@@ -103,8 +103,10 @@ local build_value_uses(zir: ZirModule) -> [[NodeId]] {
       while j < ins.len;
       iv = ins[j] else #outOfBounds -> -1;
       u' = if iv >= 0 && iv < u.len {
-        cur: [NodeId] = u[iv] else #outOfBounds -> [];
-        u.set(iv, cur.push(nid)) else #outOfBounds -> u
+        empty_row: [NodeId] = [];
+        cur: [NodeId] = u[iv] else #outOfBounds -> empty_row;
+        u1: [[NodeId]] = u.set(iv, empty_row) else #outOfBounds -> [];
+        u1.set(iv, cur.push(nid)) else #outOfBounds -> []
       } else { u };
     }.u;
   }.uses

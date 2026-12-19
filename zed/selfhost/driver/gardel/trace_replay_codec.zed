@@ -175,7 +175,7 @@ local parse_json_str(s: Utf8String, start: int) -> StrParseOut {
   if b0 != K[#asciiQuote] { StrParseOut(ok: false, text: "", next_idx: start) } else {
     fin = loop step {
       initial .pos = start + 1;
-      initial .acc = "";
+      initial .acc: [Utf8String] = [];
       initial .ok = false;
       initial done = false;
       while !done && pos < n && step < n;
@@ -191,15 +191,15 @@ local parse_json_str(s: Utf8String, start: int) -> StrParseOut {
           == K[#asciiBackslash] { "\\" } else {
           from_codepoint(if esc >= 0 && esc <= K[#asciiMax] { esc } else { K[#asciiSpace] })
         };
-        acc' = acc ++ ch;
+        acc' = acc.push(ch);
         pos' = pos + 2;
       } else {
         c = if b >= 0 && b <= K[#asciiMax] { b } else { K[#asciiSpace] };
-        acc' = acc ++ from_codepoint(c);
+        acc' = acc.push(from_codepoint(c));
         pos' = pos + 1;
       };
     };
-    StrParseOut(ok: fin.ok, text: fin.acc, next_idx: fin.pos)
+    StrParseOut(ok: fin.ok, text: fin.acc.concat(""), next_idx: fin.pos)
   }
 }
 
@@ -208,7 +208,7 @@ local parse_json_bare(s: Utf8String, start: int) -> StrParseOut {
   n = s.len();
   fin = loop step {
     initial .pos = start;
-    initial .acc = "";
+    initial .acc: [Utf8String] = [];
     initial done = false;
     while !done && pos < n && step < n;
     b = s.byte_at(pos) else #outOfBounds -> 0;
@@ -221,11 +221,12 @@ local parse_json_bare(s: Utf8String, start: int) -> StrParseOut {
       done' = true;
     } else {
       c = if b >= 0 && b <= K[#asciiMax] { b } else { K[#asciiSpace] };
-      acc' = acc ++ from_codepoint(c);
+      acc' = acc.push(from_codepoint(c));
       pos' = pos + 1;
     };
   };
-  StrParseOut(ok: fin.acc.len() > 0, text: fin.acc, next_idx: fin.pos)
+  txt = fin.acc.concat("");
+  StrParseOut(ok: txt.len() > 0, text: txt, next_idx: fin.pos)
 }
 
 /// Parses one flat single-line JSON object `{"k":v,...}` into ordered [JsonKv] fields.

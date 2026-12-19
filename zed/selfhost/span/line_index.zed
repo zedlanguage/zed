@@ -20,21 +20,16 @@ import span.utf8.{
 
 local K = {
   #block_shift -> 7,
-  #block_mask -> 127,
+  #block_size -> 128,
+  #ascii_limit -> 128,
+  #linear_window -> 8,
   #ascii_lf -> 10,
   #ascii_cr -> 13,
   #utf8_4byte_lead -> 0xF0,
   #utf16_surrogate_units -> 2,
 };
 
-/// Returns the smaller of two integers.
-///
-/// ## Params
-/// - [a]: First integer.
-/// - [b]: Second integer.
-///
-/// ## Returns
-/// `a` when `a <= b`, else `b`.
+/// Returns the smaller of [a] and [b].
 local min_int(a: int, b: int) -> int = if a <= b then a else b;
 
 /// Precomputed table of line start offsets, sparse UTF-8 continuation bytes, and 128-byte coarse block
@@ -59,13 +54,6 @@ struct LineIndex {
 }
 
 /// Builds the 128-byte coarse continuation-byte directory for non-ASCII files in $O(B + C)$.
-///
-/// ## Params
-/// - [cont_bytes]: Sorted UTF-8 continuation byte offsets.
-/// - [num_blocks]: Number of 128-byte coarse blocks covering the file.
-///
-/// ## Returns
-/// Directory mapping each block `b` to `|{ p in cont_bytes : p < b * 128 }|`.
 local build_cont_blocks(cont_bytes: [int], num_blocks: int) -> [int] {
   if cont_bytes.len == 0 { [] } else {
     c_len = cont_bytes.len;
@@ -117,29 +105,35 @@ line_index_try_new(source: Utf8String) -> LineIndex | SpanError {
 line_index_from_bytes(bs: Bytes) -> LineIndex {
   clamped_len = clamp_source_len_bytes(bs, max_source_len());
   num_blocks = shr(clamped_len, K[#block_shift]) + 1;
-  // Single linear pass: record block directory entries, line starts, and UTF-8 cont bytes.
-  scan = loop idx {
+  // 128-byte block-chunked scan: record block entry once per block and skip UTF-8 checks on ASCII bytes.
+  scan = loop {
+    initial block_start = 0;
     initial .line_starts: [int] = [0];
     initial .line_blocks: [int] = [];
     initial .cont_bytes: [int] = [];
-    while idx < clamped_len;
-    byte = bs.get(idx) else #outOfBounds -> 0;
-    // Invariant: before inspecting `bytes[idx]`, `line_starts` contains every start <= `idx`.
-    next_lb = if bitAnd(idx, K[#block_mask]) == 0 { line_blocks.push(line_starts.len - 1) } else {
-      line_blocks
+    while block_start < clamped_len;
+    block_end = min_int(block_start + K[#block_size], clamped_len);
+    lb_next = line_blocks.push(line_starts.len - 1);
+    inner = loop {
+      initial idx = block_start;
+      initial .ls = line_starts;
+      initial .cb = cont_bytes;
+      while idx < block_end;
+      byte = bs.get(idx) else #outOfBounds -> 0;
+      if byte == K[#ascii_lf] {
+        ls' = ls.push(idx + 1);
+      } else if byte == K[#ascii_cr]
+        && (idx + 1 >= clamped_len || (bs.get(idx + 1) else #outOfBounds -> 0) != K[#ascii_lf]) {
+        ls' = ls.push(idx + 1);
+      } else if byte >= K[#ascii_limit] && is_utf8_cont_byte(byte) {
+        cb' = cb.push(idx);
+      };
+      idx' = idx + 1;
     };
-    is_lf = byte == K[#ascii_lf];
-    is_bare_cr = byte == K[#ascii_cr]
-      && (idx + 1 >= clamped_len || (bs.get(idx + 1) else #outOfBounds -> 0) != K[#ascii_lf]);
-    if is_lf || is_bare_cr {
-      line_starts' = line_starts.push(idx + 1);
-      line_blocks' = next_lb;
-    } else if is_utf8_cont_byte(byte) {
-      cont_bytes' = cont_bytes.push(idx);
-      line_blocks' = next_lb;
-    } else {
-      line_blocks' = next_lb;
-    };
+    line_starts' = inner.ls;
+    line_blocks' = lb_next;
+    cont_bytes' = inner.cb;
+    block_start' = block_end;
   };
   // Cover empty files (`text_len == 0`) and files whose length is an exact multiple of 128.
   padded_lb = loop {
@@ -207,18 +201,7 @@ LineIndex.line_start(line: int) -> BytePos | #none {
   }
 }
 
-/// Binary searches sorted slice `arr[lo..hi]` for the first index `m` where `arr[m] > target`.
-///
-/// Mirrors `slice::partition_point(|&start| start <= target)` shifted by [lo].
-///
-/// ## Params
-/// - [arr]: Sorted array of byte offsets.
-/// - [lo]: Inclusive window lower bound.
-/// - [hi]: Exclusive window upper bound.
-/// - [target]: Query threshold.
-///
-/// ## Returns
-/// Partition index in `lo..=hi`.
+/// Binary searches `arr[lo..hi]` for the first index `m` where `arr[m] > target`.
 local partition_point_le(arr: [int], lo: int, hi: int, target: int) -> int {
   loop {
     initial .left = lo;
@@ -234,18 +217,7 @@ local partition_point_le(arr: [int], lo: int, hi: int, target: int) -> int {
   }.left
 }
 
-/// Binary searches sorted slice `arr[lo..hi]` for the first index `m` where `arr[m] >= target`.
-///
-/// Mirrors `slice::partition_point(|&p| p < target)` shifted by [lo].
-///
-/// ## Params
-/// - [arr]: Sorted array of byte offsets.
-/// - [lo]: Inclusive window lower bound.
-/// - [hi]: Exclusive window upper bound.
-/// - [target]: Query threshold.
-///
-/// ## Returns
-/// Partition index in `lo..=hi`.
+/// Binary searches `arr[lo..hi]` for the first index `m` where `arr[m] >= target`.
 local partition_point_lt(arr: [int], lo: int, hi: int, target: int) -> int {
   loop {
     initial .left = lo;
@@ -278,9 +250,18 @@ local line_index_of(idx: LineIndex, clamped: int) -> int {
   hi = if block + 1 < idx.line_blocks.len {
     min_int((idx.line_blocks[block + 1] else #outOfBounds -> 0) + 1, idx.line_starts.len)
   } else { idx.line_starts.len };
-  pp = partition_point_le(idx.line_starts, lo, hi, clamped);
-  // Equivalent to `lo + window_pp.saturating_sub(1)`.
-  if pp > lo then pp - 1 else lo
+  // Single-line block fast path and small-window linear scan (mirrors #123).
+  if hi <= lo + 1 { lo } else if hi - lo <= K[#linear_window] {
+    pp = loop {
+      initial .k = lo + 1;
+      while k < hi && (idx.line_starts[k] else #outOfBounds -> clamped + 1) <= clamped;
+      k' = k + 1;
+    }.k;
+    pp - 1
+  } else {
+    pp = partition_point_le(idx.line_starts, lo, hi, clamped);
+    if pp > lo then pp - 1 else lo
+  }
 }
 
 /// Returns $|\{ p \in \text{cont\_bytes} : p < \text{pos} \}|$ for `pos <= text_len` in worst-case $O(1)$

@@ -207,7 +207,7 @@ local reg(regs: [int], r: int) -> int = regs[r] else #outOfBounds -> 0;
 
 /// Writes register [r] in place (`RC=1`), ignoring `-1`.
 local set_reg(regs: [int], r: int, v: int) -> [int] = if r >= 0 && r < regs.len {
-  regs.set(r, v) else #outOfBounds -> regs
+  regs.set(r, v) else #outOfBounds -> []
 } else { regs };
 
 /// Concrete deterministic `MOp` interpreter producing the `(pc, address)` observation trace.
@@ -255,7 +255,7 @@ mop_run(prog: [MOp], regs0: [int], mem0: [int], fuel: int) -> RunOut {
       || m.kind == MOP_KIND[#unmodeled];
     regs' = if bad_mem { regs } else if writes { set_reg(regs, m.dst, val) } else if m.kind == MOP_KIND[#sys]
       && m.flag == SYS_FLAG[#call] { set_reg(regs, m.dst, 0) } else { regs };
-    mem' = if m.kind == MOP_KIND[#store] && !bad_mem { mem.set(widx, b) else #outOfBounds -> mem } else {
+    mem' = if m.kind == MOP_KIND[#store] && !bad_mem { mem.set(widx, b) else #outOfBounds -> [] } else {
       mem
     };
     flag' = if m.kind == MOP_KIND[#flags] then a < b else flag;

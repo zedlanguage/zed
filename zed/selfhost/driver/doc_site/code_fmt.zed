@@ -129,20 +129,20 @@ local is_type_like_ident(name: Utf8String) -> bool {
 local render_gap_comments(gap: Utf8String) -> Utf8String {
   loop {
     initial rest = gap;
-    initial .out = "";
+    initial .out: [Utf8String] = [];
     while rest.byte_len > 0;
     pos = str_find_sub_from(rest, "//", 0);
     if pos < 0 {
-      out' = out ++ xml_escape(rest);
+      out' = out.push(xml_escape(rest));
       rest' = "";
     } else {
-      o1 = if pos > 0 then out ++ xml_escape(str_slice_byte(rest, 0, pos)) else out;
+      o1 = if pos > 0 then out.push(xml_escape(str_slice_byte(rest, 0, pos))) else out;
       after = str_slice_byte(rest, pos, rest.byte_len);
       nl = bytes_find_byte_from(after.bytes(), 10, 0);
       end = if nl < 0 then after.byte_len else nl;
       cmt = str_slice_byte(after, 0, end);
-      out' = o1 ++ "<span class=\"zed-cmt\">" ++ xml_escape(cmt) ++ "</span>";
+      out' = o1.push("<span class=\"zed-cmt\">" ++ xml_escape(cmt) ++ "</span>");
       rest' = str_slice_byte(after, end, after.byte_len);
     };
-  }.out
+  }.out.concat("")
 }

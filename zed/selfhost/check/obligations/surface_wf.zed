@@ -106,7 +106,7 @@ local collect_handled_pat_atoms(
           m' = m.set(sym_name(it, ap.name), true);
         },
         #or(xs) -> {
-          stk' = rest ++ xs;
+          stk' = push_all_pats(rest, xs);
         },
         _ -> {
           stk' = rest;
@@ -370,3 +370,10 @@ check_prop_well_formed(ast: AstArena, root: ExprId, it: StringInterner, is_ensur
     };
   }.issues
 }
+
+/// Appends all pattern ids in [src] onto [dst] in `O(src.len)` time.
+local push_all_pats(dst: [PatId], src: [PatId]) -> [PatId] = loop i {
+  initial .out = dst;
+  while i < src.len;
+  out' = match src[i] { #outOfBounds -> out, x -> out.push(x) };
+}.out;

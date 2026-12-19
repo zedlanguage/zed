@@ -232,7 +232,11 @@ local collect_decl_node(gb: GraphBuild, raw_did: DeclId, expr_work: [ExprId]) ->
     while !done;
     match arena_decl(gb.ast, did) {
       #annotated(an) -> {
-        annots' = annots ++ an.annots;
+        annots' = loop k {
+          initial .acc = annots;
+          while k < an.annots.len;
+          acc' = match an.annots[k] { #outOfBounds -> acc, x -> acc.push(x) };
+        }.acc;
         did' = an.decl;
       },
       _ -> {

@@ -144,6 +144,18 @@ WASM_ALIGN = { #a1 -> 0, #a4 -> 2, #a8 -> 3 };
 /// Core WebAssembly binary header magic and version bytes (`\0asm\1`).
 WASM_HDR = { #magic0 -> 0x00, #magic1 -> 0x61, #magic2 -> 0x73, #magic3 -> 0x6d, #ver0 -> 0x01 };
 
-/// Number of standard Zed WasmGC heap types emitted in the `rec` group (`$ZedPair`, `$ZedArrI64`,
-/// `$ZedArrU8`).
-ZED_STD_GC_TYPE_COUNT = 3;
+/// WebAssembly module, SIMD128, WasmGC, and integer-width limits and encoding bounds.
+WASM_LIMITS = {
+  #stdGcTypes -> 3,
+  #hdrBytes -> 8,
+  #defaultMaxMemPages -> 16,
+  #simdV128Bytes -> 16,
+  #simdShuffleMax -> 31,
+  #i64ShiftMax -> 63,
+  #i64Bits -> 64,
+  #maxByte -> 255,
+  #gcStructPackBase -> 2048,
+  #maxLocals -> 65536,
+  #s32Sign -> 2147483648,
+  #u32Mod -> 4294967296,
+};

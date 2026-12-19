@@ -55,7 +55,7 @@ local emit_member_offset_asserts(
   label: Utf8String,
 ) -> Utf8String = match ty {
   #cStruct(_) -> loop i {
-    initial .acc = "";
+    initial .acc: [Utf8String] = [];
     while i < fields.len;
     f = fields[i] else #outOfBounds -> empty_fl();
     ln = match f.bit_field {
@@ -83,8 +83,8 @@ local emit_member_offset_asserts(
         ++ f.name
         ++ "\");\n",
     };
-    acc' = acc ++ ln;
-  }.acc,
+    acc' = acc.push(ln);
+  }.acc.concat(""),
   #taggedUnion(_) -> {
     t_ln = akw
       ++ "(offsetof("

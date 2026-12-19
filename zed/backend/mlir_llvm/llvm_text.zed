@@ -73,28 +73,7 @@ local lt_int_str(val: int) -> Utf8String {
   }
 }
 
-local lt_join_balanced(lines: Vec(Utf8String)) -> Utf8String {
-  if lines.len == 0 { "" } else {
-    reduced = loop {
-      initial .cur = lines;
-      while cur.len > 1;
-      pairs = cur.len div 2;
-      rem = cur.len mod 2;
-      next_v = loop i {
-        while i < pairs;
-        initial .out: Vec(Utf8String) = [];
-        a = cur[i * 2] else #outOfBounds -> "";
-        b = cur[i * 2 + 1] else #outOfBounds -> "";
-        out' = out.push(a ++ b);
-      }.out;
-      cur' = if rem == 1 {
-        last = cur[cur.len - 1] else #outOfBounds -> "";
-        next_v.push(last)
-      } else { next_v };
-    }.cur;
-    reduced[0] else #outOfBounds -> ""
-  }
-}
+local lt_join_balanced(lines: Vec(Utf8String)) -> Utf8String = lines.concat("");
 
 local lt_cryptosafe_target_ok(t: int) -> bool = t >= LLT[#tgt_x86_avx2] && t <= LLT[#tgt_wasm_scalar]
   || t == LLT[#tgt_mcu_rv32im];

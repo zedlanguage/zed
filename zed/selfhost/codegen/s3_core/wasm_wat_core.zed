@@ -7,13 +7,7 @@
 ///
 /// ## Returns
 /// Concatenated string.
-join_wat_chunks(xs: [Utf8String]) -> Utf8String {
-  loop i {
-    initial .out = "";
-    while i < xs.len;
-    out' = out ++ (xs[i] else #outOfBounds -> "");
-  }.out
-}
+join_wat_chunks(xs: [Utf8String]) -> Utf8String = xs.concat("");
 
 /// Returns part 0 of `runtime.wat`.
 ///

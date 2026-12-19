@@ -1,0 +1,374 @@
+//! Standalone 4-space canonical indentation `CanonFmt` prep module (`zed/selfhost/syntax/fmt_indent4.zed`).
+//!
+//! Prepares the pure-Zed canonical formatter for DOCS/TODO §1.2 (4-space indentation, 110-column wrapping,
+//! packed consecutive top-level imports, and fail-closed AST + comment-anchor verification) without altering
+//! existing 2-space repo formatting until the repo-wide switch lands.
+
+import intern.interner.{StringInterner, interner_new};
+import span.types.{FileId, file_id_new};
+import syntax.ast.{AstArena, arena_expr_span};
+import syntax.ast.dot_assign.{SyntaxMode};
+import syntax.ast.dot_assign_arena.{arena_syntax_mode};
+import syntax.ast.ids.{DeclId};
+import syntax.ast_eq.{check_modules_structurally_equal_with_mode};
+import syntax.diag.{diag_stable_order};
+import syntax.format.canon.{CanonicalFormatOutput};
+import syntax.format.canon_anchors.{first_anchor_mismatch};
+import syntax.format.canon_core.{
+  BuildTask,
+  CanonFmt,
+  canon_close_frame,
+  canon_emit_doc,
+  canon_finish_root,
+  canon_flush_pending,
+  canon_new,
+  canon_sym,
+};
+import syntax.format.canon_decl.{canon_expand_decl, canon_expand_module, canon_expand_stmt};
+import syntax.format.canon_error.{
+  CanonicalFormatError,
+  CanonicalFormatErrorAstMismatch,
+  CanonicalFormatErrorCommentRelocated,
+  CanonicalFormatErrorReparseFailed,
+};
+import syntax.format.canon_expr.{canon_expand_expr};
+import syntax.format.canon_pat.{canon_expand_pat};
+import syntax.format.canon_trivia.{
+  canon_drain_before_expr,
+  canon_exec_drain_between,
+  canon_exec_drain_dangling,
+  canon_exec_drain_if_else,
+  canon_exec_drain_leading,
+  canon_exec_drain_remaining,
+  canon_exec_drain_trailing,
+};
+import syntax.format.canon_ty_pat.{canon_expand_ty};
+import syntax.format.doc.{
+  canon_indent_width,
+  canon_line_width,
+  doc_hard_line,
+  doc_if_break,
+  doc_line,
+  doc_soft_line,
+  doc_text,
+};
+import syntax.format.doc_render.{doc_render};
+import syntax.format.trivia.{
+  SourceTrivia,
+  comment_anchors,
+  comment_anchors_excluding,
+  source_trivia_empty,
+  source_trivia_extract,
+};
+import syntax.lexer.{lex_recovering};
+import syntax.parser.{parse_module_with_mode};
+
+/// Canonical 4-space block and continuation indentation width (`4`).
+canon4_indent_width() -> int = 4;
+
+/// Canonical target line width in Unicode scalar columns (`110`).
+canon4_line_width() -> int = canon_line_width();
+
+/// Configuration options for 4-space canonical formatting.
+///
+/// ## Fields
+/// - [mode]: Surface syntax polarity (`#dotAssign` or `#legacy`).
+/// - [line_width]: Target line width in Unicode scalar columns (defaults to `110`).
+/// - [indent_width]: Spaces per indentation level (defaults to `4`).
+struct Canon4Options { mode: SyntaxMode, line_width: int, indent_width: int }
+
+/// Default 4-space canonical formatting options (`#dotAssign`, 110 columns, 4-space indent).
+canon4_options_default() -> Canon4Options = Canon4Options(
+  mode: #dotAssign,
+  line_width: canon4_line_width(),
+  indent_width: canon4_indent_width(),
+);
+
+/// 4-space canonical formatting options for explicit syntax [mode] at 110 columns.
+canon4_options_for_mode(mode: SyntaxMode) -> Canon4Options = Canon4Options(
+  mode:,
+  line_width: canon4_line_width(),
+  indent_width: canon4_indent_width(),
+);
+
+/// Custom canonical formatting options with explicit [mode], [line_width], and [indent_width].
+canon4_options_custom(mode: SyntaxMode, line_width: int, indent_width: int) -> Canon4Options = Canon4Options(
+  mode:,
+  line_width: if line_width > 0 then line_width else canon4_line_width(),
+  indent_width: if indent_width > 0 then indent_width else canon4_indent_width(),
+);
+
+/// Scales a base-width `#endNest` step [raw_indent] into [target_indent] spaces per level.
+canon4_scale_indent(raw_indent: int, target_indent: int) -> int {
+  base = canon_indent_width();
+  eff_target = if target_indent > 0 then target_indent else canon4_indent_width();
+  if raw_indent <= 0 { 0 } else if raw_indent == base { eff_target } else {
+    raw_indent * eff_target / base else #divByZero -> raw_indent
+  }
+}
+
+/// Executes one popped [BuildTask] on [c], scaling `#endNest` steps to [indent_width].
+local canon4_step_task(c: CanonFmt, task: BuildTask, indent_width: int) -> CanonFmt = match task {
+  #text(s) -> {
+    (d1, doc) = doc_text(c.docs, s);
+    canon_emit_doc(c with { docs = d1 }, doc)
+  },
+  #sym(s) -> {
+    (d1, doc) = doc_text(c.docs, canon_sym(c, s));
+    canon_emit_doc(c with { docs = d1 }, doc)
+  },
+  #line -> canon_emit_doc(c, doc_line(c.docs)),
+  #softLine -> canon_emit_doc(c, doc_soft_line(c.docs)),
+  #hardLine -> canon_emit_doc(c, doc_hard_line(c.docs)),
+  #trailingComma -> {
+    (d1, comma) = doc_text(c.docs, ",");
+    empty = d1.empty_id;
+    (d2, doc) = doc_if_break(d1, comma, empty);
+    canon_emit_doc(c with { docs = d2 }, doc)
+  },
+  #beginFrame -> c with { frames = c.frames.push([]) },
+  #endGroup -> canon_close_frame(c, true, 0),
+  #endNest(ind) -> canon_close_frame(c, false, canon4_scale_indent(ind, indent_width)),
+  #drainLeading(dl) -> canon_exec_drain_leading(
+    c,
+    dl.before_pos,
+    dl.blank_before_first,
+    dl.prev_end,
+    dl.inline_ok,
+  ),
+  #drainTrailing(dt) -> canon_exec_drain_trailing(c, dt.item_end, dt.next_bound, dt.force_break),
+  #drainDangling(dd) -> canon_exec_drain_dangling(c, dd.before_pos, dd.prev_end),
+  #drainIfElse(die) -> canon_exec_drain_if_else(c, die.then_end, die.else_start),
+  #drainBetween(db) -> canon_exec_drain_between(c, db.prev_end, db.before_pos),
+  #drainRemaining -> canon_exec_drain_remaining(c),
+  #decl(id) -> canon_expand_decl(c, id),
+  #stmt(id) -> canon_expand_stmt(c, id),
+  #expr(e) -> {
+    c1 = match arena_expr_span(c.arena, e.id) { #none -> c, sp -> canon_drain_before_expr(c, sp.start.raw) };
+    canon_expand_expr(c1, e.id, e.min_prec, e.in_head, e.force_multiline_block, e.in_match_arm)
+  },
+  #ty(t) -> canon_expand_ty(c, t.id, t.min_prec),
+  #pat(pid) -> canon_expand_pat(c, pid),
+};
+
+/// Runs the iterative 2-stack AST-to-Doc builder with [indent_width] spaces per nest level.
+local canon4_run(c_init: CanonFmt, indent_width: int) -> CanonFmt {
+  c0 = canon_flush_pending(c_init);
+  loop {
+    initial .c = c0;
+    initial done = false;
+    while !done;
+    popped = c.tasks.pop();
+    match popped {
+      #empty -> {
+        done' = true;
+      },
+      (rest, task) -> {
+        c' = canon_flush_pending(canon4_step_task(c with { tasks = rest }, task, indent_width));
+      },
+    };
+  }.c
+}
+
+/// Builds and renders a 4-space canonical document for [decls], returning `(formatted, punned_val_starts)`.
+local canon4_build_and_render(
+  arena: AstArena,
+  interner: StringInterner,
+  decls: [DeclId],
+  trivia: SourceTrivia,
+  options: Canon4Options,
+) -> (Utf8String, [int]) {
+  b0 = canon_expand_module(canon_new(arena, interner, trivia, options.mode), decls);
+  b1 = canon4_run(b0, options.indent_width);
+  (docs, root) = canon_finish_root(b1);
+  (doc_render(docs, root, options.line_width), b1.punned_val_starts)
+}
+
+/// Sorts an integer array in ascending order using `diag_stable_order`.
+local sort_ints_asc(xs: [int]) -> [int] = if xs.len <= 1 { xs } else {
+  order = diag_stable_order(
+    xs.len,
+    (a: int, b: int) -> {
+      va = xs[a] else #outOfBounds -> 0;
+      vb = xs[b] else #outOfBounds -> 0;
+      if va < vb then -1 else if va > vb then 1 else 0
+    },
+  );
+  loop k {
+    initial .out: [int] = [];
+    while k < order.len;
+    out' = out.push(xs[order[k] else #outOfBounds -> 0] else #outOfBounds -> 0);
+  }.out
+};
+
+/// Formats a parsed module directly using 4-space indentation at 110 columns under `arena`'s syntax mode.
+format_module_canon4(arena: AstArena, interner: StringInterner, decls: [DeclId]) -> Utf8String {
+  (rendered, _) = canon4_build_and_render(
+    arena,
+    interner,
+    decls,
+    source_trivia_empty(),
+    canon4_options_for_mode(arena_syntax_mode(arena)),
+  );
+  rendered
+}
+
+/// Formats a parsed module directly using 4-space indentation at 110 columns under explicit syntax [mode].
+format_module_canon4_with_mode(
+  arena: AstArena,
+  interner: StringInterner,
+  decls: [DeclId],
+  mode: SyntaxMode,
+) -> Utf8String {
+  (rendered, _) = canon4_build_and_render(
+    arena,
+    interner,
+    decls,
+    source_trivia_empty(),
+    canon4_options_for_mode(mode),
+  );
+  rendered
+}
+
+/// Canonically formats [source] with 4-space indentation at 110 columns under `#dotAssign` with fail-closed
+/// structural AST equality and comment anchor verification.
+format_source_canon4(file: FileId, source: Utf8String) -> CanonicalFormatOutput
+  | CanonicalFormatError = format_source_canon4_with_options(file, source, canon4_options_default());
+
+/// Canonically formats [source] with 4-space indentation at 110 columns under explicit syntax [mode].
+format_source_canon4_with_mode(file: FileId, source: Utf8String, mode: SyntaxMode) -> CanonicalFormatOutput
+  | CanonicalFormatError = format_source_canon4_with_options(file, source, canon4_options_for_mode(mode));
+
+/// Canonically formats [source] under explicit [options], proving fail-closed structural AST equality and
+/// comment anchor preservation.
+format_source_canon4_with_options(
+  file: FileId,
+  source: Utf8String,
+  options: Canon4Options,
+) -> CanonicalFormatOutput | CanonicalFormatError {
+  (it1, lexed) = lex_recovering(file, source, interner_new());
+  if lexed.errors.len > 0 { #parseFailed(lexed.errors) } else {
+    trivia = source_trivia_extract(source, lexed.tokens);
+    (it2, parsed) = parse_module_with_mode(file, source, it1, options.mode);
+    if parsed.errors.len > 0 { #parseFailed(parsed.errors) } else {
+      (formatted, punned_raw) = canon4_build_and_render(parsed.arena, it2, parsed.top_decls, trivia, options);
+      punned_starts = sort_ints_asc(punned_raw);
+      (it3, reparsed) = parse_module_with_mode(file, formatted, interner_new(), options.mode);
+      if reparsed.errors.len > 0 {
+        #reparseFailed(CanonicalFormatErrorReparseFailed(formatted:, errors: reparsed.errors))
+      } else {
+        match check_modules_structurally_equal_with_mode(
+          parsed.arena,
+          it2,
+          parsed.top_decls,
+          reparsed.arena,
+          it3,
+          reparsed.top_decls,
+          options.mode,
+        ) {
+          #err(mismatch) -> #astMismatch(CanonicalFormatErrorAstMismatch(formatted:, mismatch:)),
+          #ok -> {
+            (_, relexed) = lex_recovering(file, formatted, it3);
+            orig_anchors = comment_anchors_excluding(trivia, lexed.tokens, punned_starts);
+            new_anchors = comment_anchors(formatted, relexed.tokens);
+            match first_anchor_mismatch(orig_anchors, new_anchors) {
+              #none -> CanonicalFormatOutput(formatted:, changed: formatted != source),
+              index -> #commentRelocated(CanonicalFormatErrorCommentRelocated(formatted:, index:)),
+            }
+          },
+        }
+      }
+    }
+  }
+}
+
+/// Formats [source] using canonical 4-space indentation (`#dotAssign`, 110 columns), returning the formatted
+/// text directly for concise `canon4(canon4(x)) == canon4(x)` checks.
+canon4(source: Utf8String) -> Utf8String | CanonicalFormatError = match format_source_canon4(
+  file_id_new(0),
+  source,
+) {
+  #parseFailed(e) -> #parseFailed(e),
+  #reparseFailed(e) -> #reparseFailed(e),
+  #astMismatch(e) -> #astMismatch(e),
+  #commentRelocated(e) -> #commentRelocated(e),
+  out -> out.formatted,
+};
+
+/// Returns `true` iff formatting [source] under [options] succeeds and is strictly idempotent
+/// (`canon4(canon4(source)) == canon4(source)` with `changed == false` on the second pass).
+canon4_is_idempotent(
+  file: FileId,
+  source: Utf8String,
+  options: Canon4Options,
+) -> bool = match format_source_canon4_with_options(file, source, options) {
+  #parseFailed(_) -> false,
+  #reparseFailed(_) -> false,
+  #astMismatch(_) -> false,
+  #commentRelocated(_) -> false,
+  first -> match format_source_canon4_with_options(file, first.formatted, options) {
+    #parseFailed(_) -> false,
+    #reparseFailed(_) -> false,
+    #astMismatch(_) -> false,
+    #commentRelocated(_) -> false,
+    second -> !second.changed && second.formatted == first.formatted,
+  },
+};
+
+/// Returns the maximum scalar column width across all LF-separated lines in [text].
+canon4_max_line_cols(text: Utf8String) -> int {
+  lines = text.split("\n");
+  loop i {
+    initial .best = 0;
+    while i < lines.len;
+    line = lines[i] else #outOfBounds -> "";
+    best' = max(best, line.len);
+  }.best
+}
+
+/// Returns `true` iff [line] starts with `"import "` at column 0.
+local is_top_import_line(line: Utf8String) -> bool {
+  bs = line.bytes();
+  // "import " = [105, 109, 112, 111, 114, 116, 32]
+  bs.len >= 7
+    && (bs[0] else #outOfBounds -> 0) == 105
+    && (bs[1] else #outOfBounds -> 0) == 109
+    && (bs[2] else #outOfBounds -> 0) == 112
+    && (bs[3] else #outOfBounds -> 0) == 111
+    && (bs[4] else #outOfBounds -> 0) == 114
+    && (bs[5] else #outOfBounds -> 0) == 116
+    && (bs[6] else #outOfBounds -> 0) == 32
+}
+
+/// Returns `true` iff consecutive top-level `import` declarations in [text] have zero blank lines between
+/// them (supporting wrapped multiline `import ... { ... };` items).
+canon4_imports_packed(text: Utf8String) -> bool {
+  lines = text.split("\n");
+  // state: 0 = not after import, 1 = immediately after import line/block, 2 = saw blank after import
+  loop i {
+    initial state = 0;
+    initial .ok = true;
+    while i < lines.len && ok;
+    line = lines[i] else #outOfBounds -> "";
+    if line == "" {
+      state' = if state == 1 then 2 else state;
+    } else if is_top_import_line(line) {
+      if state == 2 {
+        ok' = false;
+      } else {
+        state' = 1;
+      };
+    } else if state == 1 {
+      // Continuation lines of a wrapped multiline import start with spaces or `}`.
+      bs = line.bytes();
+      b0 = bs[0] else #outOfBounds -> 0;
+      if b0 == 32 || b0 == 125 {
+        state' = 1;
+      } else {
+        state' = 0;
+      };
+    } else {
+      state' = 0;
+    };
+  }.ok
+}

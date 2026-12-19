@@ -1,0 +1,328 @@
+//! Exact repeating-element ARM64 Logical Bitmask Immediate (`N:immr:imms`) codec (`PortCaps = []`).
+//!
+//! Implements ARMv8-A `DecodeBitMasks(N, imms, immr)` and its exact inverse for both 64-bit (`sf=1`, 5,334
+//! valid encodings) and 32-bit (`sf=0`, 1,302 valid encodings) logical immediates (`AND`/`ORR`/
+//! `EOR`/`ANDS`), using `O(log esize)` bit-level rotation computation with zero linear rotation search and
+//! fail-closed validation on every reserved or unencodable pattern.
+
+/// Architectural constants for ARM64 `N:immr:imms` logical bitmask immediates.
+BM = {
+  #w64 -> 64,
+  #w32 -> 32,
+  #min_esize -> 2,
+  #mask6 -> 63,
+  #mask13 -> 8191,
+  #n_shift -> 12,
+  #immr_shift -> 6,
+  #total13 -> 8192,
+  #total12 -> 4096,
+  #valid64 -> 5334,
+  #valid32 -> 1302,
+  #log_fixed_28_23 -> 36,
+  #max_reg -> 31,
+  #max_opc -> 3,
+};
+
+/// Decoded ARM64 logical bitmask immediate fields (`N:immr:imms`) with element geometry.
+///
+/// ## Fields
+/// - [n]: 1-bit `N` field (`1` for 64-bit element, `0` for `2..=32`-bit repeating element).
+/// - [immr]: 6-bit right-rotation amount (`0..<esize`).
+/// - [imms]: 6-bit encoded element size and contiguous run length (`ones - 1`).
+/// - [esize]: Repeating element width in bits (`2`, `4`, `8`, `16`, `32`, or `64`).
+/// - [ones]: Number of contiguous `1` bits inside each element (`1..<esize`).
+struct BitmaskImm { n: int, immr: int, imms: int, esize: int, ones: int }
+
+/// Returns a bitmask with the lowest [k] bits set (`0` for `k <= 0`, `2^64 - 1` for `k >= 64`).
+local low_ones(k: int) -> int = if k <= 0 then 0 else if k >= BM[#w64] then shl(1, BM[#w64]) - 1 else shl(
+  1,
+  k,
+)
+  - 1;
+
+/// Returns the 64-bit all-ones unsigned mask (`2^64 - 1`).
+local u64_mask() -> int = low_ones(BM[#w64]);
+
+/// Returns the 32-bit all-ones unsigned mask (`2^32 - 1`).
+local u32_mask() -> int = low_ones(BM[#w32]);
+
+/// Counts trailing zero bits in positive integer [x] (`x > 0`, bounded by [limit]).
+local ctz_pos(x: int, limit: int) -> int = loop {
+  initial .v = x;
+  initial .cnt = 0;
+  while cnt < limit && bitAnd(v, 1) == 0;
+  v' = shr(v, 1);
+  cnt' = cnt + 1;
+}.cnt;
+
+/// Non-negative guarded left shift helper.
+local safe_shl(x: int, k: int) -> int = if k <= 0 { x } else { shl(x, k) };
+
+/// Non-negative guarded logical right shift helper.
+local safe_shr(x: int, k: int) -> int = if k <= 0 { x } else { shr(x, k) };
+
+/// Guarded positive modulo helper.
+local safe_mod(a: int, b: int) -> int = if b <= 0 { 0 } else { a mod b };
+
+/// Rotates an [esize]-bit unsigned element [elem] right by [r] bits (`esize in {2,4,8,16,32,64}`).
+local ror_elem(elem: int, esize: int, r: int) -> int {
+  m = low_ones(esize);
+  v = bitAnd(elem, m);
+  rot = safe_mod(r, esize);
+  rem = esize - rot;
+  if rot <= 0 || rem <= 0 { v } else {
+    lo = bitAnd(safe_shr(v, rot), low_ones(rem));
+    hi = bitAnd(safe_shl(v, rem), m);
+    bitOr(lo, hi)
+  }
+}
+
+/// Replicates an [esize]-bit element [elem] across [total_bits] (`32` or `64`).
+local replicate_bits(elem: int, esize: int, total_bits: int) -> int = loop {
+  initial .acc = bitAnd(elem, low_ones(esize));
+  initial cur = esize;
+  while cur < total_bits;
+  acc' = bitOr(acc, safe_shl(acc, cur));
+  cur' = cur * 2;
+}.acc;
+
+/// Finds the smallest repeating element width in `{2, 4, 8, 16, 32, 64}` for [val] of width [max_w].
+local smallest_repeat_esize(val: int, max_w: int) -> int = loop {
+  initial .sz = max_w;
+  initial .done = false;
+  while sz > BM[#min_esize] && !done;
+  half = sz div 2;
+  lo = bitAnd(val, low_ones(half));
+  hi = bitAnd(safe_shr(val, half), low_ones(half));
+  if lo == hi {
+    sz' = half;
+  } else {
+    done' = true;
+  };
+}.sz;
+
+/// Packs [b] into the canonical 13-bit `(N << 12) | (immr << 6) | imms` integer (`0..=8191`).
+pack_bitmask_imm(b: BitmaskImm) -> int = bitOr(
+  shl(b.n, BM[#n_shift]),
+  bitOr(shl(b.immr, BM[#immr_shift]), b.imms),
+);
+
+/// Unpacks and validates a 13-bit `(N << 12) | (immr << 6) | imms` encoding (`sf = 1` for 64-bit, `0` for
+/// 32-bit). Fails closed returning `#invalidMask` on any reserved encoding.
+unpack_bitmask_imm(enc13: int, is_64: bool) -> BitmaskImm | #invalidMask {
+  if enc13 < 0 || enc13 > BM[#mask13] { #invalidMask } else {
+    n = bitAnd(shr(enc13, BM[#n_shift]), 1);
+    immr = bitAnd(shr(enc13, BM[#immr_shift]), BM[#mask6]);
+    imms = bitAnd(enc13, BM[#mask6]);
+    if !is_64 && n != 0 { #invalidMask } else {
+      esize = if n == 1 then BM[#w64] else if bitAnd(imms, 32) == 0 then 32 else if bitAnd(imms, 16)
+        == 0 then 16 else if bitAnd(imms, 8) == 0 then 8 else if bitAnd(imms, 4) == 0 then 4 else if bitAnd(
+        imms,
+        2,
+      )
+        == 0 then 2 else 0;
+      if esize == 0 { #invalidMask } else {
+        levels = esize - 1;
+        s_bits = bitAnd(imms, levels);
+        if s_bits == levels || immr >= esize { #invalidMask } else {
+          BitmaskImm(n:, immr:, imms:, esize:, ones: s_bits + 1)
+        }
+      }
+    }
+  }
+}
+
+/// Computes `(immr, ones)` for a single contiguous cyclic run of `1`s in [elem] of width [esize], or
+/// `(-1, 0)` if [elem] is not a single cyclic run.
+local cyclic_run_params(elem: int, esize: int) -> (int, int) {
+  mask = low_ones(esize);
+  v = bitAnd(elem, mask);
+  if v <= 0 || v >= mask { (-1, 0) } else {
+    wraps = bitAnd(v, 1) == 1 && bitAnd(safe_shr(v, esize - 1), 1) == 1;
+    if wraps {
+      inv = bitXor(v, mask);
+      tz = ctz_pos(inv, esize);
+      shifted = safe_shr(inv, tz);
+      zeros = ctz_pos(shifted + 1, esize);
+      if safe_shl(low_ones(zeros), tz) != inv { (-1, 0) } else {
+        ones = esize - zeros;
+        start = safe_mod(tz + zeros, esize);
+        immr = safe_mod(esize - start, esize);
+        (immr, ones)
+      }
+    } else {
+      tz = ctz_pos(v, esize);
+      shifted = safe_shr(v, tz);
+      ones = ctz_pos(shifted + 1, esize);
+      if safe_shl(low_ones(ones), tz) != v { (-1, 0) } else {
+        immr = safe_mod(esize - tz, esize);
+        (immr, ones)
+      }
+    }
+  }
+}
+
+/// Builds a canonical [BitmaskImm] from verified `(esize, immr, ones)`.
+local build_bitmask_imm(esize: int, immr: int, ones: int) -> BitmaskImm {
+  n = if esize == BM[#w64] then 1 else 0;
+  imms_hdr = if esize == BM[#w64] then 0 else bitAnd(bitXor(esize * 2 - 1, BM[#mask6]), BM[#mask6]);
+  imms = bitOr(imms_hdr, ones - 1);
+  BitmaskImm(n:, immr:, imms:, esize:, ones:)
+}
+
+/// Encodes a 64-bit unsigned bitmask [val] (`1..=2^64-2`) into its canonical ARM64 [BitmaskImm].
+///
+/// Fails closed returning `#invalidMask` for `0`, `2^64 - 1`, out-of-range values, or any pattern that is not
+/// a single contiguous cyclic run of `1`s replicated across a power-of-2 element width in `{2,4,8,16,32,64}`.
+encode_bitmask_imm64(val: int) -> BitmaskImm | #invalidMask {
+  if val <= 0 || val >= u64_mask() { #invalidMask } else {
+    esize = smallest_repeat_esize(val, BM[#w64]);
+    elem = bitAnd(val, low_ones(esize));
+    (immr, ones) = cyclic_run_params(elem, esize);
+    if immr < 0 { #invalidMask } else { build_bitmask_imm(esize, immr, ones) }
+  }
+}
+
+/// Encodes a signed two's-complement 64-bit integer [val] (`-2^63..=2^63-1`) into a canonical [BitmaskImm].
+encode_bitmask_imm64_signed(val: int) -> BitmaskImm | #invalidMask {
+  lo = -shl(1, BM[#w64] - 1);
+  hi = shl(1, BM[#w64] - 1) - 1;
+  if val < lo || val > hi { #invalidMask } else {
+    uval = if val < 0 then val + shl(1, BM[#w64]) else val;
+    encode_bitmask_imm64(uval)
+  }
+}
+
+/// Encodes a 64-bit unsigned bitmask [val] into packed 13-bit `N:immr:imms` (`0..=8191`), or `-1` on failure.
+encode_bitmask_imm64_packed(val: int) -> int = match encode_bitmask_imm64(val) {
+  #invalidMask -> -1,
+  b -> pack_bitmask_imm(b),
+};
+
+/// Decodes a validated 64-bit [BitmaskImm] back to its exact unsigned 64-bit value.
+decode_bitmask_imm64(b: BitmaskImm) -> int | #invalidMask = match unpack_bitmask_imm(
+  pack_bitmask_imm(b),
+  true,
+) {
+  #invalidMask -> #invalidMask,
+  u -> replicate_bits(ror_elem(low_ones(u.ones), u.esize, u.immr), u.esize, BM[#w64]),
+};
+
+/// Decodes a packed 13-bit `N:immr:imms` encoding into its exact unsigned 64-bit value, or `#invalidMask`.
+decode_bitmask_imm64_packed(enc13: int) -> int | #invalidMask = match unpack_bitmask_imm(enc13, true) {
+  #invalidMask -> #invalidMask,
+  u -> replicate_bits(ror_elem(low_ones(u.ones), u.esize, u.immr), u.esize, BM[#w64]),
+};
+
+/// Encodes a 32-bit unsigned bitmask [val] (`1..=2^32-2`) into its canonical ARM64 [BitmaskImm] (`N = 0`).
+encode_bitmask_imm32(val: int) -> BitmaskImm | #invalidMask {
+  if val <= 0 || val >= u32_mask() { #invalidMask } else {
+    esize = smallest_repeat_esize(val, BM[#w32]);
+    elem = bitAnd(val, low_ones(esize));
+    (immr, ones) = cyclic_run_params(elem, esize);
+    if immr < 0 { #invalidMask } else { build_bitmask_imm(esize, immr, ones) }
+  }
+}
+
+/// Encodes a 32-bit unsigned bitmask [val] into packed 13-bit `0:immr:imms`, or `-1` on failure.
+encode_bitmask_imm32_packed(val: int) -> int = match encode_bitmask_imm32(val) {
+  #invalidMask -> -1,
+  b -> pack_bitmask_imm(b),
+};
+
+/// Decodes a validated 32-bit [BitmaskImm] (`N = 0`) back to its exact unsigned 32-bit value.
+decode_bitmask_imm32(b: BitmaskImm) -> int | #invalidMask = match unpack_bitmask_imm(
+  pack_bitmask_imm(b),
+  false,
+) {
+  #invalidMask -> #invalidMask,
+  u -> replicate_bits(ror_elem(low_ones(u.ones), u.esize, u.immr), u.esize, BM[#w32]),
+};
+
+/// Decodes a packed 13-bit `0:immr:imms` encoding into its exact unsigned 32-bit value, or `#invalidMask`.
+decode_bitmask_imm32_packed(enc13: int) -> int | #invalidMask = match unpack_bitmask_imm(enc13, false) {
+  #invalidMask -> #invalidMask,
+  u -> replicate_bits(ror_elem(low_ones(u.ones), u.esize, u.immr), u.esize, BM[#w32]),
+};
+
+/// Encodes a single-instruction ARM64 logical-immediate word (`AND`/`ORR`/`EOR`/`ANDS`, `opc in 0..=3`,
+/// `sf in 0..=1`, `rd/rn in 0..=31`) directly from bitmask [val], or `-1` if invalid/unencodable.
+encode_logical_imm_word(sf: int, opc: int, rd: int, rn: int, val: int) -> int {
+  bad = sf != 0 && sf != 1
+    || opc < 0
+    || opc > BM[#max_opc]
+    || rd < 0
+    || rd > BM[#max_reg]
+    || rn < 0
+    || rn > BM[#max_reg];
+  if bad { -1 } else {
+    enc13 = if sf == 1 then encode_bitmask_imm64_packed(val) else encode_bitmask_imm32_packed(val);
+    if enc13 < 0 { -1 } else {
+      n = bitAnd(shr(enc13, BM[#n_shift]), 1);
+      immr = bitAnd(shr(enc13, BM[#immr_shift]), BM[#mask6]);
+      imms = bitAnd(enc13, BM[#mask6]);
+      bitOr(
+        shl(sf, 31),
+        bitOr(
+          shl(opc, 29),
+          bitOr(
+            shl(BM[#log_fixed_28_23], 23),
+            bitOr(shl(n, 22), bitOr(shl(immr, 16), bitOr(shl(imms, 10), bitOr(shl(rn, 5), rd)))),
+          ),
+        ),
+      )
+    }
+  }
+}
+
+/// Exhaustively verifies all `8,192` 13-bit `(N, immr, imms)` encodings in 64-bit mode (`sf = 1`).
+///
+/// Returns `(valid_count, fail_count)`. Exact ARMv8-A invariant: `(5334, 0)`.
+verify_exhaustive_bitmask64() -> (int, int) {
+  res = loop enc {
+    initial .valid = 0;
+    initial .fails = 0;
+    while enc < BM[#total13];
+    (dv, df) = match decode_bitmask_imm64_packed(enc) {
+      #invalidMask -> (0, 0),
+      v -> {
+        re = encode_bitmask_imm64_packed(v);
+        rt = match decode_bitmask_imm64_packed(re) { #invalidMask -> -1, v2 -> v2 };
+        if re == enc && rt == v { (1, 0) } else { (0, 1) }
+      },
+    };
+    if dv != 0 {
+      valid' = valid + dv;
+    };
+    if df != 0 {
+      fails' = fails + df;
+    };
+  };
+  (res.valid, res.fails)
+}
+
+/// Exhaustively verifies all `4,096` `N = 0` 12-bit `(0, immr, imms)` encodings in 32-bit mode (`sf = 0`).
+///
+/// Returns `(valid_count, fail_count)`. Exact ARMv8-A invariant: `(1302, 0)`.
+verify_exhaustive_bitmask32() -> (int, int) {
+  res = loop enc {
+    initial .valid = 0;
+    initial .fails = 0;
+    while enc < BM[#total12];
+    (dv, df) = match decode_bitmask_imm32_packed(enc) {
+      #invalidMask -> (0, 0),
+      v -> {
+        re = encode_bitmask_imm32_packed(v);
+        rt = match decode_bitmask_imm32_packed(re) { #invalidMask -> -1, v2 -> v2 };
+        if re == enc && rt == v { (1, 0) } else { (0, 1) }
+      },
+    };
+    if dv != 0 {
+      valid' = valid + dv;
+    };
+    if df != 0 {
+      fails' = fails + df;
+    };
+  };
+  (res.valid, res.fails)
+}

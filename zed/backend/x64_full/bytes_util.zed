@@ -137,7 +137,7 @@ patch_i32(buf: [int], off: int, v: int) -> [int] {
   b0 = si(buf, off, bitAnd(v, WIDTH[#byte_mask]));
   b1 = si(b0, off + 1, bitAnd(shr(v, WIDTH[#shift_byte1]), WIDTH[#byte_mask]));
   b2 = si(b1, off + 2, bitAnd(shr(v, WIDTH[#shift_byte2]), WIDTH[#byte_mask]));
-  si(b2, off + 3, bitAnd(shr(v, WIDTH[#shift_byte3]), WIDTH[#byte_mask]))
+  si(b2, off + WIDTH[#byte3_off], bitAnd(shr(v, WIDTH[#shift_byte3]), WIDTH[#byte_mask]))
 }
 
 /// Overwrites 8 little-endian bytes at [off] in [buf] with [v] in-place (`RC=1`).
@@ -176,7 +176,7 @@ read_i32_le(buf: [int], off: int) -> int {
   b0 = bitAnd(gi(buf, off, 0), WIDTH[#byte_mask]);
   b1 = bitAnd(gi(buf, off + 1, 0), WIDTH[#byte_mask]);
   b2 = bitAnd(gi(buf, off + 2, 0), WIDTH[#byte_mask]);
-  b3 = bitAnd(gi(buf, off + 3, 0), WIDTH[#byte_mask]);
+  b3 = bitAnd(gi(buf, off + WIDTH[#byte3_off], 0), WIDTH[#byte_mask]);
   u = b0 + shl(b1, WIDTH[#shift_byte1]) + shl(b2, WIDTH[#shift_byte2]) + shl(b3, WIDTH[#shift_byte3]);
   if b3 >= WIDTH[#byte_sign_bit] then u - WIDTH[#u32_radix] else u
 }
@@ -193,7 +193,7 @@ read_u32_le(buf: [int], off: int) -> int {
   b0 = bitAnd(gi(buf, off, 0), WIDTH[#byte_mask]);
   b1 = bitAnd(gi(buf, off + 1, 0), WIDTH[#byte_mask]);
   b2 = bitAnd(gi(buf, off + 2, 0), WIDTH[#byte_mask]);
-  b3 = bitAnd(gi(buf, off + 3, 0), WIDTH[#byte_mask]);
+  b3 = bitAnd(gi(buf, off + WIDTH[#byte3_off], 0), WIDTH[#byte_mask]);
   b0 + shl(b1, WIDTH[#shift_byte1]) + shl(b2, WIDTH[#shift_byte2]) + shl(b3, WIDTH[#shift_byte3])
 }
 

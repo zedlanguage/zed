@@ -299,8 +299,9 @@ local lattice_terms(root: ProofExpr, ops: OperatorSyms) -> OptLatticeTerms {
   fin = loop {
     initial .st = LatState(stk: [def_f], kind: #symNone, terms: [], ok: true);
     while st.ok && st.stk.len > 0;
-    top = st.stk[st.stk.len - 1] else #outOfBounds -> def_f;
-    popped = st with { stk = st.stk.slice(0, st.stk.len - 1) };
+    empty_stk: [LatFrame] = [];
+    (stk_rest, top) = st.stk.pop() else #empty -> (empty_stk, def_f);
+    popped = st with { stk = stk_rest };
     st' = match top.node {
       #call(c) -> if is_lattice_sym(c.func, ops) && c.args.len == 2 {
         step_lat_call(popped, c.func, c.args, top.shift)

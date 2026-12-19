@@ -13,16 +13,7 @@ import zir.validate_ports.type_check_ext.{
   solver_is_bad_concrete_val,
   solver_is_pair_state_err,
 };
-import zir.validate_ports.types.{
-  MSG_ALIAS_CHILD,
-  MSG_BAD_IN,
-  MSG_BAD_OUT,
-  MSG_FORK,
-  MSG_GAMMA_PRED,
-  ParametricSolver,
-  PolyViolTable,
-  port_err,
-};
+import zir.validate_ports.types.{ParametricSolver, PolyViolTable, port_err, port_msg};
 import zir.validate_ports.types_lin.{LinCtx, lin_ctx_record_poly_viol};
 import zir.arr.{get_bool, get_int};
 import zir.ir_ids.{NodeId, RegionId, ValueId};
@@ -73,7 +64,7 @@ solver_check_par_or_dag_state_types(
 ) -> #ok | #err(ZirError) {
   in0 = get_int(ins, 0, -1);
   if is_guarded_par_node(kind) && ins.len > 0 && get_bool(s.state, in0, false) {
-    #err(port_err(rid, nid, in0, MSG_GAMMA_PRED))
+    #err(port_err(rid, nid, in0, port_msg(#gammaPred)))
   } else {
     match check_branch_result_states(s, rid, nid, kind) {
       #err(e) -> #err(e),
@@ -115,7 +106,7 @@ local check_branch_result_states(s: ParametricSolver, rid: RegionId, nid: NodeId
       hit' = if res0 >= 0 && get_bool(s.state, res0, false) then res0 else -1;
       hit'
     };
-    if bad >= 0 { #err(port_err(rid, nid, bad, MSG_BAD_OUT)) } else { #ok }
+    if bad >= 0 { #err(port_err(rid, nid, bad, port_msg(#badOut))) } else { #ok }
   },
   _ -> #ok,
 };
@@ -145,8 +136,8 @@ local check_directed_edges(s: ParametricSolver, rid: RegionId, nid: NodeId, edge
       #ok -> if !solver_is_pair_state_err(s, e.src, e.dst) { #none } else if e.is_output_edge {
         // On an output edge blame the destination when it is the concrete non-state side.
         bad = if solver_is_bad_concrete_val(s, e.dst) then e.dst else e.src;
-        #some(port_err(rid, nid, bad, MSG_BAD_OUT))
-      } else { #some(port_err(rid, nid, e.src, MSG_BAD_IN)) },
+        #some(port_err(rid, nid, bad, port_msg(#badOut)))
+      } else { #some(port_err(rid, nid, e.src, port_msg(#badIn))) },
     };
     err'
   };
@@ -171,7 +162,7 @@ check_guard_poly_viol(
   pv: PolyViolTable,
 ) -> PolyViolTable = if is_guarded_par_node(kind) && ins.len > 0 {
   // The record call ignores values without a polymorphic slot.
-  lin_ctx_record_poly_viol(c, pv, get_int(ins, 0, -1), MSG_GAMMA_PRED)
+  lin_ctx_record_poly_viol(c, pv, get_int(ins, 0, -1), port_msg(#gammaPred))
 } else { pv };
 
 /// Checks linear token use across a `#parFork` node, mirroring `check_par_fork_lin`. All branches of an
@@ -239,9 +230,9 @@ absorb_branches(c: LinCtx, st: LinState, brs: [RegionId], fwd: [ValueId], is_boo
       match region_get(c.m, br) { #some(r) -> get_int(r.results, 0, -1), #none -> -1 }
     } else { -1 };
     cur1 = if bres >= 0 then cur with {
-      pv = lin_ctx_record_poly_viol(c, cur.pv, bres, MSG_BAD_OUT),
+      pv = lin_ctx_record_poly_viol(c, cur.pv, bres, port_msg(#badOut)),
     } else cur;
-    match lin_absorb_child(c, cur1, br, fwd, MSG_FORK) {
+    match lin_absorb_child(c, cur1, br, fwd, port_msg(#fork)) {
       #err(e) -> {
         err' = #some(e);
       },
@@ -273,10 +264,10 @@ local check_spec_select_lin(c: LinCtx, st: LinState, brs: [RegionId], fwd: [Valu
   cond_br = get_int(brs, 0, -1);
   cond_res = match region_get(c.m, cond_br) { #some(r) -> get_int(r.results, 0, -1), #none -> -1 };
   st0 = if cond_res >= 0 then st with {
-    pv = lin_ctx_record_poly_viol(c, st.pv, cond_res, MSG_BAD_OUT),
+    pv = lin_ctx_record_poly_viol(c, st.pv, cond_res, port_msg(#badOut)),
   } else st;
-  match lin_absorb_child(c, st0, cond_br, fwd, MSG_FORK) {
+  match lin_absorb_child(c, st0, cond_br, fwd, port_msg(#fork)) {
     #err(e) -> #err(e),
-    #ok(st1) -> lin_absorb_exclusive(c, st1, brs.slice(1, brs.len), fwd, MSG_FORK),
+    #ok(st1) -> lin_absorb_exclusive(c, st1, brs.slice(1, brs.len), fwd, port_msg(#fork)),
   }
 };

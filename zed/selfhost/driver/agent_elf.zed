@@ -132,13 +132,12 @@ local read_cstr(bytes: [int], tab_lo: int, tab_hi: int, off: int) -> Utf8String 
     if end <= start { "" } else {
       raw_bs = bytes.slice(start, end);
       loop i {
-        initial acc = "";
+        initial .acc: [Utf8String] = [];
         while i < raw_bs.len;
         b = raw_bs[i] else #outOfBounds -> 0;
         ch = if b is int[0..=127] then from_codepoint(b) else "?";
-        acc' = acc ++ ch;
-        acc'
-      }
+        acc' = acc.push(ch);
+      }.acc.concat("")
     }
   }
 }

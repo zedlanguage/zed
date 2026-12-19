@@ -1,0 +1,325 @@
+//! Static-shape SDF balance solver, `O(V + E)` deadlock-free bounded-queue sizing, and Bluespec guarded
+//! atomic rule synthesis (`zed/backend/hdl_full/sdf_core.zed`, `PortCaps = []`, `docs/TODO.md` §10.1).
+
+import sdf_types.{
+  GuardedRule,
+  RuleConflict,
+  SdfActor,
+  SdfChannel,
+  SdfError,
+  SdfGraph,
+  SdfSynthPlan,
+  dummy_actor,
+  dummy_ch,
+  get_i,
+  infer_bit_widths,
+  make_i_vec,
+  sdf_gcd,
+  sdf_lcm,
+  set_i,
+};
+
+/// Total constant map for SDF rate solver iterations.
+local CORE_C = { #max_iters -> 128 };
+
+/// `O(V + E)` linked-list adjacency index over SDF channels for linear-time scheduling and rule gen.
+local struct SdfAdj { in_head: [int], in_next: [int], out_head: [int], out_next: [int] }
+
+/// Builds `O(V + E)` incoming and outgoing edge linked lists for [n_actors] and [channels].
+local build_sdf_adj(n_actors: int, channels: [SdfChannel]) -> SdfAdj {
+  res = loop e {
+    initial .ih = make_i_vec(n_actors, -1);
+    initial .inxt: [int] = [];
+    initial .oh = make_i_vec(n_actors, -1);
+    initial .onxt: [int] = [];
+    while e < channels.len;
+    ch = channels[e] else #outOfBounds -> dummy_ch();
+    inxt' = inxt.push(get_i(ih, ch.dst, -1));
+    ih' = if ch.dst >= 0 && ch.dst < n_actors { set_i(ih, ch.dst, e) } else { ih };
+    onxt' = onxt.push(get_i(oh, ch.src, -1));
+    oh' = if ch.src >= 0 && ch.src < n_actors { set_i(oh, ch.src, e) } else { oh };
+  };
+  SdfAdj(in_head: res.ih, in_next: res.inxt, out_head: res.oh, out_next: res.onxt)
+}
+
+/// Validates all channel rates are strictly positive (`> 0`).
+local check_positive_rates(channels: [SdfChannel]) -> bool = loop i {
+  initial .ok = true;
+  while i < channels.len && ok;
+  ch = channels[i] else #outOfBounds -> dummy_ch();
+  if ch.prod_rate <= 0 || ch.cons_rate <= 0 {
+    ok' = false;
+  };
+}.ok;
+
+/// Normalizes a positive repetition vector by dividing every entry by their overall GCD.
+local normalize_rep_vec(q: [int]) -> [int] {
+  g = loop i {
+    initial .acc = 0;
+    while i < q.len;
+    acc' = sdf_gcd(acc, get_i(q, i, 1));
+  }.acc;
+  d = if g > 0 { g } else { 1 };
+  loop i {
+    initial out: [int] = [];
+    while i < q.len;
+    out' = out.push(get_i(q, i, 1) div d);
+    out'
+  }
+}
+
+/// Propagates exact SDF balance equations `q[src] * prod == q[dst] * cons` over [channels].
+local propagate_rep_vec(n_actors: int, channels: [SdfChannel]) -> [int] {
+  res = loop _iter {
+    initial .q = make_i_vec(n_actors, 1);
+    initial .changed = true;
+    while _iter < CORE_C[#max_iters] && changed;
+    step = loop e {
+      initial .cur = q;
+      initial .chg = false;
+      while e < channels.len;
+      ch = channels[e] else #outOfBounds -> dummy_ch();
+      qs = get_i(cur, ch.src, 1);
+      qd = get_i(cur, ch.dst, 1);
+      lhs = qs * ch.prod_rate;
+      rhs = qd * ch.cons_rate;
+      if lhs != rhs {
+        target = sdf_lcm(lhs, rhs);
+        c1 = set_i(cur, ch.src, target div ch.prod_rate else #divByZero -> 1);
+        cur' = set_i(c1, ch.dst, target div ch.cons_rate else #divByZero -> 1);
+        chg' = true;
+      };
+    };
+    q' = step.cur;
+    changed' = step.chg;
+  };
+  normalize_rep_vec(res.q)
+}
+
+/// Verifies every edge satisfies `q[src] * prod_rate == q[dst] * cons_rate`.
+local verify_balance_equations(q: [int], channels: [SdfChannel]) -> bool = loop e {
+  initial .ok = true;
+  while e < channels.len && ok;
+  ch = channels[e] else #outOfBounds -> dummy_ch();
+  if get_i(q, ch.src, 0) * ch.prod_rate != get_i(q, ch.dst, 0) * ch.cons_rate {
+    ok' = false;
+  };
+}.ok;
+
+/// Solves static-shape SDF balance equations, returning normalized repetition vector or `SdfError`.
+solve_sdf_repetition_vector(g: SdfGraph) -> [int] | SdfError {
+  if g.actors.len == 0 { #emptyGraph } else if !check_positive_rates(g.channels) { #zeroRate } else {
+    q = propagate_rep_vec(g.actors.len, g.channels);
+    if verify_balance_equations(q, g.channels) { q } else { #inconsistentRates }
+  }
+}
+
+/// Returns `true` if actor [a] has enough tokens on its incoming adjacency list to fire.
+local actor_can_fire_adj(a: int, channels: [SdfChannel], adj: SdfAdj, toks: [int]) -> bool = loop _s {
+  initial .e = get_i(adj.in_head, a, -1);
+  initial .ok = true;
+  while e >= 0 && ok;
+  ch = channels[e] else #outOfBounds -> dummy_ch();
+  if get_i(toks, e, 0) < ch.cons_rate {
+    ok' = false;
+  };
+  e' = get_i(adj.in_next, e, -1);
+}.ok;
+
+/// Applies one firing of actor [a] using `O(deg(a))` adjacency lists and enqueues newly ready actors.
+local fire_actor_adj(
+  a: int,
+  channels: [SdfChannel],
+  adj: SdfAdj,
+  toks: [int],
+  rem: [int],
+  in_q: [int],
+  qbuf: [int],
+) -> ([int], [int], [int]) {
+  t1 = loop _s {
+    initial .e = get_i(adj.in_head, a, -1);
+    initial .buf = toks;
+    while e >= 0;
+    ch = channels[e] else #outOfBounds -> dummy_ch();
+    buf' = set_i(buf, e, get_i(buf, e, 0) - ch.cons_rate);
+    e' = get_i(adj.in_next, e, -1);
+  }.buf;
+  step = loop _s {
+    initial .e = get_i(adj.out_head, a, -1);
+    initial .buf = t1;
+    initial .iq = in_q;
+    initial .qb = qbuf;
+    while e >= 0;
+    ch = channels[e] else #outOfBounds -> dummy_ch();
+    nbuf = set_i(buf, e, get_i(buf, e, 0) + ch.prod_rate);
+    buf' = nbuf;
+    dst = ch.dst;
+    if get_i(rem, dst, 0) > 0 && get_i(iq, dst, 0) == 0 && actor_can_fire_adj(dst, channels, adj, nbuf) {
+      iq' = set_i(iq, dst, 1);
+      qb' = qb.push(dst);
+    };
+    e' = get_i(adj.out_next, e, -1);
+  };
+  (step.buf, step.iq, step.qb)
+}
+
+/// Checks in `O(V + E)` worklist time whether a static firing schedule completes without deadlocking.
+local check_deadlock_free(n_actors: int, channels: [SdfChannel], adj: SdfAdj, q: [int]) -> bool {
+  init_toks = loop e {
+    initial out: [int] = [];
+    while e < channels.len;
+    out' = out.push((channels[e] else #outOfBounds -> dummy_ch()).init_tokens);
+    out'
+  };
+  total_firings = loop i {
+    initial acc = 0;
+    while i < n_actors;
+    acc' = acc + get_i(q, i, 0);
+    acc'
+  };
+  seed = loop a {
+    initial .iq = make_i_vec(n_actors, 0);
+    initial .qb: [int] = [];
+    while a < n_actors;
+    if get_i(q, a, 0) > 0 && actor_can_fire_adj(a, channels, adj, init_toks) {
+      iq' = set_i(iq, a, 1);
+      qb' = qb.push(a);
+    };
+  };
+  sim = loop _step {
+    initial .head = 0;
+    initial .rem = q;
+    initial .toks = init_toks;
+    initial .iq = seed.iq;
+    initial .qb = seed.qb;
+    initial .fired = 0;
+    while head < qb.len && fired < total_firings;
+    a = get_i(qb, head, 0);
+    head' = head + 1;
+    iq0 = set_i(iq, a, 0);
+    if get_i(rem, a, 0) > 0 && actor_can_fire_adj(a, channels, adj, toks) {
+      nrem = set_i(rem, a, get_i(rem, a, 0) - 1);
+      (ntoks, iq1, qb1) = fire_actor_adj(a, channels, adj, toks, nrem, iq0, qb);
+      rem' = nrem;
+      toks' = ntoks;
+      fired' = fired + 1;
+      if get_i(nrem, a, 0) > 0 && get_i(iq1, a, 0) == 0 && actor_can_fire_adj(a, channels, adj, ntoks) {
+        iq' = set_i(iq1, a, 1);
+        qb' = qb1.push(a);
+      } else {
+        iq' = iq1;
+        qb' = qb1;
+      };
+    } else {
+      iq' = iq0;
+    };
+  };
+  sim.fired == total_firings
+}
+
+/// Synthesizes one Bluespec guarded atomic rule per SDF actor in `O(V + E)` time using [adj].
+local synth_guarded_rules_adj(
+  actors: [SdfActor],
+  channels: [SdfChannel],
+  adj: SdfAdj,
+) -> [GuardedRule] = loop i {
+  initial out: [GuardedRule] = [];
+  while i < actors.len;
+  a = actors[i] else #outOfBounds -> dummy_actor();
+  in_w = loop _s {
+    initial .e = get_i(adj.in_head, a.id, -1);
+    initial .in_ca = -1;
+    initial .in_cb = -1;
+    initial .ca = 0;
+    initial .cb = 0;
+    while e >= 0;
+    ch = channels[e] else #outOfBounds -> dummy_ch();
+    if ch.src == a.in_a && in_ca < 0 {
+      in_ca' = ch.id;
+      ca' = ch.cons_rate;
+    } else if ch.src == a.in_b && in_cb < 0 {
+      in_cb' = ch.id;
+      cb' = ch.cons_rate;
+    };
+    e' = get_i(adj.in_next, e, -1);
+  };
+  oe = get_i(adj.out_head, a.id, -1);
+  och = if oe >= 0 { channels[oe] else #outOfBounds -> dummy_ch() } else { dummy_ch() };
+  out' = out.push(
+    GuardedRule(
+      rule_id: i,
+      actor_id: a.id,
+      priority: actors.len - i,
+      in_ch_a: in_w.in_ca,
+      in_ch_b: in_w.in_cb,
+      out_ch: if oe >= 0 { och.id } else { -1 },
+      cons_rate_a: in_w.ca,
+      cons_rate_b: in_w.cb,
+      prod_rate: if oe >= 0 { och.prod_rate } else { 0 },
+    ),
+  );
+  out'
+};
+
+/// Synthesizes one Bluespec guarded atomic rule per SDF actor with static priority ordering.
+synth_guarded_rules(actors: [SdfActor], channels: [SdfChannel]) -> [GuardedRule] = synth_guarded_rules_adj(
+  actors,
+  channels,
+  build_sdf_adj(actors.len, channels),
+);
+
+/// Classifies the Bluespec conflict relation between two guarded atomic rules [r1] and [r2].
+classify_rule_pair(r1: GuardedRule, r2: GuardedRule) -> RuleConflict {
+  same_out = r1.out_ch >= 0 && r1.out_ch == r2.out_ch;
+  same_in = r1.in_ch_a >= 0 && (r1.in_ch_a == r2.in_ch_a || r1.in_ch_a == r2.in_ch_b)
+    || r1.in_ch_b >= 0 && (r1.in_ch_b == r2.in_ch_a || r1.in_ch_b == r2.in_ch_b);
+  if same_out || same_in { #conflict } else {
+    r1_to_r2 = r1.out_ch >= 0 && (r1.out_ch == r2.in_ch_a || r1.out_ch == r2.in_ch_b);
+    r2_to_r1 = r2.out_ch >= 0 && (r2.out_ch == r1.in_ch_a || r2.out_ch == r1.in_ch_b);
+    if r1_to_r2 || r2_to_r1 { #seqComposable } else { #conflictFree }
+  }
+}
+
+/// Full static-shape SDF synthesis pipeline: balance equations, deadlock check, width inference, FIFO sizing,
+/// and Bluespec guarded atomic rule synthesis in `O(V + E)` time.
+synthesize_sdf_pipeline(g: SdfGraph) -> SdfSynthPlan | SdfError = match solve_sdf_repetition_vector(g) {
+  #emptyGraph -> #emptyGraph,
+  #zeroRate -> #zeroRate,
+  #inconsistentRates -> #inconsistentRates,
+  #deadlock -> #deadlock,
+  q -> {
+    adj = build_sdf_adj(g.actors.len, g.channels);
+    if !check_deadlock_free(g.actors.len, g.channels, adj, q) { #deadlock } else {
+      sized_actors = infer_bit_widths(g.actors);
+      ch_res = loop e {
+        initial .chs: [SdfChannel] = [];
+        initial .bits = 0;
+        while e < g.channels.len;
+        ch = g.channels[e] else #outOfBounds -> dummy_ch();
+        src_actor = sized_actors[ch.src] else #outOfBounds -> dummy_actor();
+        w = src_actor.final_bits;
+        depth = max(ch.init_tokens + get_i(q, ch.src, 1) * ch.prod_rate, 1);
+        chs' = chs.push(
+          SdfChannel(
+            id: ch.id,
+            src: ch.src,
+            dst: ch.dst,
+            prod_rate: ch.prod_rate,
+            cons_rate: ch.cons_rate,
+            init_tokens: ch.init_tokens,
+            width_bits: w,
+            fifo_depth: depth,
+          ),
+        );
+        bits' = bits + w * depth;
+      };
+      SdfSynthPlan(
+        actors: sized_actors,
+        channels: ch_res.chs,
+        rep_vec: q,
+        rules: synth_guarded_rules_adj(sized_actors, ch_res.chs, adj),
+        total_fifo_bits: ch_res.bits,
+      )
+    }
+  },
+};

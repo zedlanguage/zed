@@ -244,7 +244,7 @@ sanitize_pin_pkg(raw: Utf8String) -> Utf8String {
   cleaned = loop {
     initial pos = 0;
     initial chars = 0;
-    initial .out = "";
+    initial .out: [Utf8String] = [];
     while pos < raw.byte_len && chars < 64;
     w = utf8_width_at(raw, pos);
     step = if w > 0 then w else 1;
@@ -252,10 +252,10 @@ sanitize_pin_pkg(raw: Utf8String) -> Utf8String {
     ch = if step == 1 && (is_ascii_alnum(b) || b == 95 || b == 45) {
       str_slice_bytes(raw, pos, pos + 1)
     } else { "_" };
-    out' = out ++ ch;
+    out' = out.push(ch);
     pos' = pos + step;
     chars' = chars + 1;
-  }.out;
+  }.out.concat("");
   if cleaned.byte_len == 0 then "zed_self_proof" else cleaned
 }
 

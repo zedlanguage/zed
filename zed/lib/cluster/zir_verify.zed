@@ -1,0 +1,241 @@
+//! `zed::lib::cluster::zir_verify` (`zed/lib/cluster/zir_verify.zed`, `PortCaps = []`). Content-addressed
+//! SHA-256 hashing, open-addressed `O(N)` hash-set helpers, and fail-closed 5-check `zed-verify`
+//! pre-execution gate (`ZirChunk -> UnitImage`).
+
+import crypto.{sha256_bytes};
+
+/// Total constant map for cluster verification bounds and hash-set sizing.
+local VCFG = {
+  #maxNodes -> 4096,
+  #maxZirBytes -> 65536,
+  #clusterTarget -> 14,
+  #maxGrantMask -> 63,
+  #minTabCap -> 16,
+  #loadDen -> 2,
+  #hashMul -> 2654435761,
+};
+
+/// Total constant map for verified ZIR SSA opcodes.
+local ZIR_OP = {
+  #constScalar -> 0,
+  #addScalar -> 1,
+  #allocHeap -> 2,
+  #dupHeap -> 3,
+  #consumeHeap -> 4,
+  #dropHeap -> 5,
+  #returnVal -> 6,
+};
+
+/// Fail-closed error atoms for cluster shipping, verification, frontier, and fault handling.
+type ShipError = #hashMismatch
+  | #corruptZir
+  | #invalidRcBalance
+  | #grantEscalationDenied
+  | #secretExportDenied
+  | #frontierRegression
+  | #lost
+  | #invalidPartition
+  | #invalidWorkerCount;
+
+/// Content-addressed ZIR closure chunk shipped in Phase 2 after `MissingHashes` negotiation.
+struct ZirChunk {
+  hash: int,
+  zir_bytes: [int],
+  node_count: int,
+  ops: [int],
+  in0: [int],
+  in1: [int],
+  grant_mask: int,
+  has_secret: bool,
+  target_id: int,
+}
+
+/// Verified local native `UnitImage` installed in a worker's content-addressed cache.
+struct UnitImage { hash: int, target_id: int, code_len: int, grant_mask: int, verified: bool }
+
+/// Cold fallback sentinel `ZirChunk` (called only inside `#outOfBounds` branches).
+empty_chunk() -> ZirChunk {
+  e: [int] = [];
+  ZirChunk(
+    hash: 0,
+    zir_bytes: e,
+    node_count: 0,
+    ops: e,
+    in0: e,
+    in1: e,
+    grant_mask: 0,
+    has_secret: false,
+    target_id: 0,
+  )
+}
+
+/// Allocate an integer array of length `n` filled with `val`.
+local fill_ints(n: int, val: int) -> [int] = loop {
+  initial i = 0;
+  initial .out: [int] = [];
+  while i < n;
+  out' = out.push(val);
+  i' = i + 1;
+}.out;
+
+/// Return smallest power of two `>= max(minTabCap, n)`.
+local next_pow2(n: int) -> int = loop {
+  initial .cap = VCFG[#minTabCap];
+  while cap < n;
+  cap' = cap * 2;
+}.cap;
+
+/// Compute open-addressed hash slot in `[0..mask]` for integer key `key`.
+local hash_slot(key: int, mask: int) -> int {
+  k = if key < 0 { bitXor(key, -1) } else { key };
+  bitAnd(bitXor(k * VCFG[#hashMul], shr(k, 16)), mask)
+}
+
+/// Build an open-addressed integer hash set `(keys, used, mask)` from `items` in `O(items.len)`.
+build_hash_set(items: [int]) -> ([int], [int], int) {
+  n = items.len;
+  cap = next_pow2(n * VCFG[#loadDen] + VCFG[#minTabCap]);
+  mask = cap - 1;
+  built = loop {
+    initial i = 0;
+    initial .ks = fill_ints(cap, 0);
+    initial .us = fill_ints(cap, 0);
+    while i < n;
+    key = items[i] else #outOfBounds -> 0;
+    start = hash_slot(key, mask);
+    slot = loop {
+      initial step = 0;
+      initial .target = -1;
+      initial .done = false;
+      while step < cap && !done;
+      s = bitAnd(start + step, mask);
+      if (us[s] else #outOfBounds -> 0) == 0 {
+        target' = s;
+        done' = true;
+      } else if (ks[s] else #outOfBounds -> 0) == key {
+        done' = true;
+      };
+      step' = step + 1;
+    }.target;
+    if slot != -1 {
+      ks' = ks.set(slot, key) else #outOfBounds -> [];
+      us' = us.set(slot, 1) else #outOfBounds -> [];
+    };
+    i' = i + 1;
+  };
+  (built.ks, built.us, mask)
+}
+
+/// Probe open-addressed hash set `(ks, us, mask)` for `key` in expected `O(1)`.
+hash_set_contains(ks: [int], us: [int], mask: int, key: int) -> bool {
+  cap = ks.len;
+  if cap == 0 { false } else {
+    start = hash_slot(key, mask);
+    if (us[start] else #outOfBounds -> 0) == 0 { false } else if (ks[start] else #outOfBounds -> 0) == key {
+      true
+    } else {
+      loop {
+        initial step = 1;
+        initial .found = false;
+        initial .done = false;
+        while step < cap && !done;
+        s = bitAnd(start + step, mask);
+        if (us[s] else #outOfBounds -> 0) == 0 {
+          done' = true;
+        } else if (ks[s] else #outOfBounds -> 0) == key {
+          found' = true;
+          done' = true;
+        };
+        step' = step + 1;
+      }.found
+    }
+  }
+}
+
+/// Compute deterministic SHA-256 content-address digest folded to a 56-bit non-negative key.
+zir_content_hash(zir_bytes: [int]) -> int {
+  digest = sha256_bytes(zir_bytes);
+  loop {
+    initial i = 0;
+    initial .acc = 0;
+    while i < 7;
+    acc' = bitOr(shl(acc, 8), bitAnd(digest[i] else #outOfBounds -> 0, 255));
+    i' = i + 1;
+  }.acc
+}
+
+/// Verify SSA DAG acyclicity (`in0, in1 < i`) and exact Perceus RC balance (`live_total == 0`).
+local verify_zir_dag_rc(node_count: int, ops: [int], in0: [int], in1: [int]) -> #ok | #invalidRcBalance {
+  res = loop {
+    initial i = 0;
+    initial .rcs = fill_ints(node_count, 0);
+    initial .live = 0;
+    initial .ok = true;
+    while i < node_count && ok;
+    op = ops[i] else #outOfBounds -> -1;
+    a = in0[i] else #outOfBounds -> -1;
+    b = in1[i] else #outOfBounds -> -1;
+    if op == ZIR_OP[#constScalar] {
+      ok' = a == -1 && b == -1;
+    } else if op == ZIR_OP[#addScalar] {
+      ok' = a >= 0 && a < i && b >= 0 && b < i;
+    } else if op == ZIR_OP[#allocHeap] {
+      if a == -1 && b == -1 {
+        rcs' = rcs.set(i, 1) else #outOfBounds -> [];
+        live' = live + 1;
+      } else {
+        ok' = false;
+      };
+    } else if op == ZIR_OP[#dupHeap] {
+      cur_rc = if a >= 0 && a < i { rcs[a] else #outOfBounds -> 0 } else { 0 };
+      if cur_rc > 0 && b == -1 {
+        rcs' = rcs.set(a, cur_rc + 1) else #outOfBounds -> [];
+        live' = live + 1;
+      } else {
+        ok' = false;
+      };
+    } else if op == ZIR_OP[#consumeHeap] || op == ZIR_OP[#dropHeap] {
+      cur_rc = if a >= 0 && a < i { rcs[a] else #outOfBounds -> 0 } else { 0 };
+      if cur_rc > 0 && b == -1 {
+        rcs' = rcs.set(a, cur_rc - 1) else #outOfBounds -> [];
+        live' = live - 1;
+      } else {
+        ok' = false;
+      };
+    } else if op == ZIR_OP[#returnVal] {
+      ok' = a >= 0 && a < i && b == -1;
+    } else {
+      ok' = false;
+    };
+    i' = i + 1;
+  };
+  if res.ok && res.live == 0 { #ok } else { #invalidRcBalance }
+}
+
+/// Fail-closed 5-check `zed-verify` pre-execution gate before local `UnitImage` installation.
+zed_verify_zir_chunk(chunk: ZirChunk, allowed_grant_mask: int) -> UnitImage | ShipError {
+  if chunk.hash != zir_content_hash(chunk.zir_bytes) { #hashMismatch } else if chunk.node_count < 1
+    || chunk.node_count > VCFG[#maxNodes]
+    || chunk.zir_bytes.len > VCFG[#maxZirBytes]
+    || chunk.ops.len != chunk.node_count
+    || chunk.in0.len != chunk.node_count
+    || chunk.in1.len != chunk.node_count
+    || chunk.target_id != VCFG[#clusterTarget] { #corruptZir } else if chunk.has_secret {
+    #secretExportDenied
+  } else if chunk.grant_mask < 0
+    || chunk.grant_mask > VCFG[#maxGrantMask]
+    || bitAnd(chunk.grant_mask, bitXor(allowed_grant_mask, VCFG[#maxGrantMask])) != 0 {
+    #grantEscalationDenied
+  } else {
+    match verify_zir_dag_rc(chunk.node_count, chunk.ops, chunk.in0, chunk.in1) {
+      #invalidRcBalance -> #invalidRcBalance,
+      #ok -> UnitImage(
+        hash: chunk.hash,
+        target_id: chunk.target_id,
+        code_len: chunk.zir_bytes.len,
+        grant_mask: chunk.grant_mask,
+        verified: true,
+      ),
+    }
+  }
+}

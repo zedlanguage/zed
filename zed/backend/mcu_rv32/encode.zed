@@ -1,0 +1,426 @@
+//! Algorithmic pure-Zed RISC-V Embedded (`RV32IMAC` / `RV32E` + `Zba` / `Zbb`) instruction encoder and
+//! decoder (`PortCaps = []`).
+//!
+//! Paired with `isa.zed`, every 32-bit (`RV32IMA` + `Zba`/`Zbb`) and 16-bit (`RV32C`) instruction is
+//! assembled from architectural bitfields with strict validation so `decode_rv32(encode_rv32(i, p), p) == i`.
+
+import isa.{
+  RV_ALU_I,
+  RV_ALU_R,
+  RV_AMO_F5,
+  RV_BR_F3,
+  RV_FMT,
+  RV_LOAD_F3,
+  RV_OPC,
+  RV_STORE_F3,
+  RV_ZBB_UNARY,
+  RvEncErr,
+  RvEncResult,
+  RvInst,
+  RvProfile,
+  in_s,
+  mk_rv,
+  ok_r,
+  rv_has_bitmanip,
+  rv_is_bitmanip_op,
+  sext,
+  ub,
+};
+
+local c_imm6(w: int) -> int = sext(bitOr(shl(ub(w, 12, 1), 5), ub(w, 2, 31)), 6);
+
+local enc_r(opc: int, rd: int, f3: int, rs1: int, rs2: int, f7: int) -> int = bitOr(
+  bitOr(bitOr(opc, shl(rd, 7)), shl(f3, 12)),
+  bitOr(bitOr(shl(rs1, 15), shl(rs2, 20)), shl(f7, 25)),
+);
+
+local enc_i(opc: int, rd: int, f3: int, rs1: int, imm: int) -> int = bitOr(
+  bitOr(bitOr(opc, shl(rd, 7)), shl(f3, 12)),
+  bitOr(shl(rs1, 15), shl(bitAnd(imm, RV_FMT[#m12]), 20)),
+);
+
+local enc_s(f3: int, rs1: int, rs2: int, imm: int) -> int {
+  u = bitAnd(imm, RV_FMT[#m12]);
+  enc_r(RV_OPC[#store], bitAnd(u, 31), f3, rs1, rs2, bitAnd(shr(u, 5), 127))
+}
+
+local enc_b(f3: int, rs1: int, rs2: int, imm: int) -> int {
+  u = bitAnd(imm, 8191);
+  lo5 = bitOr(shl(ub(u, 1, 15), 1), ub(u, 11, 1));
+  hi7 = bitOr(shl(ub(u, 12, 1), 6), ub(u, 5, 63));
+  enc_r(RV_OPC[#branch], lo5, f3, rs1, rs2, hi7)
+}
+
+local enc_j(rd: int, imm: int) -> int {
+  u = bitAnd(imm, 2097151);
+  p = bitOr(
+    bitOr(shl(ub(u, 20, 1), 19), shl(ub(u, 1, 1023), 9)),
+    bitOr(shl(ub(u, 11, 1), 8), ub(u, 12, 255)),
+  );
+  bitOr(bitOr(RV_OPC[#jal], shl(rd, 7)), shl(p, 12))
+}
+
+local enc_ci(base: int, rd: int, imm: int) -> int {
+  u = bitAnd(imm, 63);
+  bitOr(bitOr(base, shl(bitAnd(u, 31), 2)), bitOr(shl(rd, 7), shl(shr(u, 5), 12)))
+}
+
+local enc_c(i: RvInst, p: RvProfile) -> RvEncResult = match i.op {
+  #cNop -> if i.rd == 0 && i.rs1 == 0 && i.rs2 == 0 && i.imm == 0 then #enc16(RV_FMT[#cNopWord]) else #encErr(
+    #reservedEncoding,
+  ),
+  #cEbreak -> if i.rd == 0 && i.rs1 == 0 && i.rs2 == 0 && i.imm == 0 then #enc16(
+    RV_FMT[#cEbreakWord],
+  ) else #encErr(#reservedEncoding),
+  #cAddi -> if !ok_r(i.rd, p) || i.rd == 0 || i.rs1 != i.rd || i.rs2 != 0 then #encErr(#badReg) else if !in_s(
+    i.imm,
+    6,
+  )
+    || i.imm == 0 then #encErr(#badImm) else #enc16(enc_ci(1, i.rd, i.imm)),
+  #cLi -> if !ok_r(i.rd, p) || i.rd == 0 || i.rs1 != 0 || i.rs2 != 0 then #encErr(#badReg) else if !in_s(
+    i.imm,
+    6,
+  ) then #encErr(#badImm) else #enc16(enc_ci(0x4001, i.rd, i.imm)),
+  #cAddi16sp -> if i.rd != 2 || i.rs1 != 2 || i.rs2 != 0 { #encErr(#badReg) } else if i.imm == 0
+    || bitAnd(i.imm, 15) != 0 { #encErr(#misalignedImm) } else if i.imm < -512 || i.imm > 496 {
+    #encErr(#badImm)
+  } else {
+    u = bitAnd(i.imm, 1023);
+    b = bitOr(
+      bitOr(shl(ub(u, 4, 1), 6), shl(ub(u, 6, 1), 5)),
+      bitOr(shl(ub(u, 7, 3), 3), shl(ub(u, 5, 1), 2)),
+    );
+    #enc16(bitOr(bitOr(0x6101, shl(ub(u, 9, 1), 12)), b))
+  },
+  #cLui -> if !ok_r(i.rd, p) || i.rd == 0 || i.rd == 2 || i.rs1 != 0 || i.rs2 != 0 then #encErr(
+    #badReg,
+  ) else if !in_s(i.imm, 6) || i.imm == 0 then #encErr(#badImm) else #enc16(enc_ci(0x6001, i.rd, i.imm)),
+  #cLwsp -> if !ok_r(i.rd, p) || i.rd == 0 || i.rs1 != 2 || i.rs2 != 0 then #encErr(#badReg) else if bitAnd(
+    i.imm,
+    3,
+  )
+    != 0 then #encErr(#misalignedImm) else if i.imm < 0 || i.imm > 252 then #encErr(#badImm) else #enc16(
+    bitOr(
+      bitOr(0x4002, shl(ub(i.imm, 5, 1), 12)),
+      bitOr(shl(i.rd, 7), bitOr(shl(ub(i.imm, 2, 7), 4), shl(ub(i.imm, 6, 3), 2))),
+    ),
+  ),
+  #cSwsp -> if i.rd != 0 || i.rs1 != 2 || !ok_r(i.rs2, p) then #encErr(#badReg) else if bitAnd(i.imm, 3)
+    != 0 then #encErr(#misalignedImm) else if i.imm < 0 || i.imm > 252 then #encErr(#badImm) else #enc16(
+    bitOr(bitOr(0xC002, shl(ub(i.imm, 2, 15), 9)), bitOr(shl(ub(i.imm, 6, 3), 7), shl(i.rs2, 2))),
+  ),
+  #cMv -> if !ok_r(i.rd, p)
+    || !ok_r(i.rs2, p)
+    || i.rd == 0
+    || i.rs2 == 0
+    || i.rs1 != 0
+    || i.imm != 0 then #encErr(#badReg) else #enc16(bitOr(bitOr(0x8002, shl(i.rd, 7)), shl(i.rs2, 2))),
+  #cAdd -> if !ok_r(i.rd, p)
+    || !ok_r(i.rs2, p)
+    || i.rd == 0
+    || i.rs2 == 0
+    || i.rs1 != i.rd
+    || i.imm != 0 then #encErr(#badReg) else #enc16(bitOr(bitOr(0x9002, shl(i.rd, 7)), shl(i.rs2, 2))),
+  #cJr -> if !ok_r(i.rs1, p) || i.rs1 == 0 || i.rd != 0 || i.rs2 != 0 || i.imm != 0 then #encErr(
+    #badReg,
+  ) else #enc16(bitOr(0x8002, shl(i.rs1, 7))),
+  #cJalr -> if !ok_r(i.rs1, p) || i.rs1 == 0 || i.rd != 1 || i.rs2 != 0 || i.imm != 0 then #encErr(
+    #badReg,
+  ) else #enc16(bitOr(0x9002, shl(i.rs1, 7))),
+  _ -> #encErr(#reservedEncoding),
+};
+
+/// Encodes one RV32IMAC/RV32E (+ optional Zba/Zbb) instruction with full operand & profile validation.
+encode_rv32(i: RvInst, p: RvProfile) -> RvEncResult = if rv_is_bitmanip_op(i.op) && !rv_has_bitmanip(p) {
+  #encErr(#unsupportedExt)
+} else if (RV_ALU_R[i.op] else #notFound -> -1) >= 0 {
+  c = RV_ALU_R[i.op] else #notFound -> 0;
+  if !ok_r(i.rd, p) || !ok_r(i.rs1, p) || !ok_r(i.rs2, p) then #encErr(#badReg) else if i.imm
+    != 0 then #encErr(#badImm) else #enc32(enc_r(RV_OPC[#op], i.rd, bitAnd(c, 7), i.rs1, i.rs2, shr(c, 3)))
+} else if (RV_ALU_I[i.op] else #notFound -> -1) >= 0 {
+  f3 = RV_ALU_I[i.op] else #notFound -> 0;
+  if !ok_r(i.rd, p) || !ok_r(i.rs1, p) || i.rs2 != 0 then #encErr(#badReg) else if !in_s(
+    i.imm,
+    12,
+  ) then #encErr(#badImm) else #enc32(enc_i(RV_OPC[#opImm], i.rd, f3, i.rs1, i.imm))
+} else if (RV_ZBB_UNARY[i.op] else #notFound -> -1) >= 0 {
+  c = RV_ZBB_UNARY[i.op] else #notFound -> 0;
+  if !ok_r(i.rd, p) || !ok_r(i.rs1, p) || i.rs2 != 0 then #encErr(#badReg) else if i.imm != 0 then #encErr(
+    #badImm,
+  ) else #enc32(enc_i(RV_OPC[#opImm], i.rd, bitAnd(c, 7), i.rs1, shr(c, 3)))
+} else if (RV_LOAD_F3[i.op] else #notFound -> -1) >= 0 {
+  f3 = RV_LOAD_F3[i.op] else #notFound -> 0;
+  if !ok_r(i.rd, p) || !ok_r(i.rs1, p) || i.rs2 != 0 then #encErr(#badReg) else if !in_s(
+    i.imm,
+    12,
+  ) then #encErr(#badImm) else #enc32(enc_i(RV_OPC[#load], i.rd, f3, i.rs1, i.imm))
+} else if (RV_STORE_F3[i.op] else #notFound -> -1) >= 0 {
+  f3 = RV_STORE_F3[i.op] else #notFound -> 0;
+  if i.rd != 0 || !ok_r(i.rs1, p) || !ok_r(i.rs2, p) then #encErr(#badReg) else if !in_s(
+    i.imm,
+    12,
+  ) then #encErr(#badImm) else #enc32(enc_s(f3, i.rs1, i.rs2, i.imm))
+} else if (RV_BR_F3[i.op] else #notFound -> -1) >= 0 {
+  f3 = RV_BR_F3[i.op] else #notFound -> 0;
+  if i.rd != 0 || !ok_r(i.rs1, p) || !ok_r(i.rs2, p) then #encErr(#badReg) else if bitAnd(i.imm, 1)
+    != 0 then #encErr(#misalignedImm) else if !in_s(i.imm, 13) then #encErr(#badImm) else #enc32(
+    enc_b(f3, i.rs1, i.rs2, i.imm),
+  )
+} else if (RV_AMO_F5[i.op] else #notFound -> -1) >= 0 {
+  f5 = RV_AMO_F5[i.op] else #notFound -> 0;
+  if !ok_r(i.rd, p) || !ok_r(i.rs1, p) || !ok_r(i.rs2, p) || i.op == #lrW && i.rs2 != 0 then #encErr(
+    #badReg,
+  ) else if i.imm < 0 || i.imm > 3 then #encErr(#badImm) else #enc32(
+    enc_r(RV_OPC[#amo], i.rd, 2, i.rs1, i.rs2, bitOr(shl(f5, 2), i.imm)),
+  )
+} else {
+  match i.op {
+    #slli -> if !ok_r(i.rd, p) || !ok_r(i.rs1, p) || i.rs2 != 0 then #encErr(#badReg) else if i.imm < 0
+      || i.imm > 31 then #encErr(#badImm) else #enc32(enc_i(RV_OPC[#opImm], i.rd, 1, i.rs1, i.imm)),
+    #srli -> if !ok_r(i.rd, p) || !ok_r(i.rs1, p) || i.rs2 != 0 then #encErr(#badReg) else if i.imm < 0
+      || i.imm > 31 then #encErr(#badImm) else #enc32(enc_i(RV_OPC[#opImm], i.rd, 5, i.rs1, i.imm)),
+    #srai -> if !ok_r(i.rd, p) || !ok_r(i.rs1, p) || i.rs2 != 0 then #encErr(#badReg) else if i.imm < 0
+      || i.imm > 31 then #encErr(#badImm) else #enc32(
+      enc_i(RV_OPC[#opImm], i.rd, 5, i.rs1, bitOr(0x400, i.imm)),
+    ),
+    #rori -> if !ok_r(i.rd, p) || !ok_r(i.rs1, p) || i.rs2 != 0 then #encErr(#badReg) else if i.imm < 0
+      || i.imm > 31 then #encErr(#badImm) else #enc32(
+      enc_i(RV_OPC[#opImm], i.rd, 5, i.rs1, bitOr(0x600, i.imm)),
+    ),
+    #lui -> if !ok_r(i.rd, p) || i.rs1 != 0 || i.rs2 != 0 then #encErr(#badReg) else if i.imm < 0
+      || i.imm > RV_FMT[#m20] then #encErr(#badImm) else #enc32(
+      bitOr(bitOr(RV_OPC[#lui], shl(i.rd, 7)), shl(i.imm, 12)),
+    ),
+    #auipc -> if !ok_r(i.rd, p) || i.rs1 != 0 || i.rs2 != 0 then #encErr(#badReg) else if i.imm < 0
+      || i.imm > RV_FMT[#m20] then #encErr(#badImm) else #enc32(
+      bitOr(bitOr(RV_OPC[#auipc], shl(i.rd, 7)), shl(i.imm, 12)),
+    ),
+    #jal -> if !ok_r(i.rd, p) || i.rs1 != 0 || i.rs2 != 0 then #encErr(#badReg) else if bitAnd(i.imm, 1)
+      != 0 then #encErr(#misalignedImm) else if !in_s(i.imm, 21) then #encErr(#badImm) else #enc32(
+      enc_j(i.rd, i.imm),
+    ),
+    #jalr -> if !ok_r(i.rd, p) || !ok_r(i.rs1, p) || i.rs2 != 0 then #encErr(#badReg) else if !in_s(
+      i.imm,
+      12,
+    ) then #encErr(#badImm) else #enc32(enc_i(RV_OPC[#jalr], i.rd, 0, i.rs1, i.imm)),
+    #ecall -> if i.rd == 0 && i.rs1 == 0 && i.rs2 == 0 && i.imm == 0 then #enc32(
+      RV_FMT[#ecallWord],
+    ) else #encErr(#reservedEncoding),
+    #ebreak -> if i.rd == 0 && i.rs1 == 0 && i.rs2 == 0 && i.imm == 0 then #enc32(
+      RV_FMT[#ebreakWord],
+    ) else #encErr(#reservedEncoding),
+    _ -> enc_c(i, p),
+  }
+};
+
+local dec_c(w: int, p: RvProfile) -> RvInst | #decErr(RvEncErr) {
+  q = bitAnd(w, 3);
+  f3 = ub(w, 13, 7);
+  rd = ub(w, 7, 31);
+  rs2 = ub(w, 2, 31);
+  if w == RV_FMT[#cNopWord] { mk_rv(#cNop, 0, 0, 0, 0) } else if w == RV_FMT[#cEbreakWord] {
+    mk_rv(#cEbreak, 0, 0, 0, 0)
+  } else if q == 1 && f3 == 0 {
+    imm = c_imm6(w);
+    if rd == 0 || imm == 0 || !ok_r(rd, p) then #decErr(#reservedEncoding) else mk_rv(#cAddi, rd, rd, 0, imm)
+  } else if q == 1 && f3 == 2 {
+    if rd == 0 || !ok_r(rd, p) then #decErr(#reservedEncoding) else mk_rv(#cLi, rd, 0, 0, c_imm6(w))
+  } else if q == 1 && f3 == 3 && rd == 2 {
+    u = bitOr(
+      bitOr(shl(ub(w, 12, 1), 9), shl(ub(w, 6, 1), 4)),
+      bitOr(shl(ub(w, 5, 1), 6), bitOr(shl(ub(w, 3, 3), 7), shl(ub(w, 2, 1), 5))),
+    );
+    imm = sext(u, 10);
+    if imm == 0 then #decErr(#reservedEncoding) else mk_rv(#cAddi16sp, 2, 2, 0, imm)
+  } else if q == 1 && f3 == 3 {
+    imm = c_imm6(w);
+    if rd == 0 || rd == 2 || imm == 0 || !ok_r(rd, p) then #decErr(#reservedEncoding) else mk_rv(
+      #cLui,
+      rd,
+      0,
+      0,
+      imm,
+    )
+  } else if q == 2 && f3 == 2 {
+    imm = bitOr(bitOr(shl(ub(w, 12, 1), 5), shl(ub(w, 4, 7), 2)), shl(ub(w, 2, 3), 6));
+    if rd == 0 || !ok_r(rd, p) then #decErr(#reservedEncoding) else mk_rv(#cLwsp, rd, 2, 0, imm)
+  } else if q == 2 && f3 == 6 {
+    imm = bitOr(shl(ub(w, 9, 15), 2), shl(ub(w, 7, 3), 6));
+    if !ok_r(rs2, p) then #decErr(#badReg) else mk_rv(#cSwsp, 0, 2, rs2, imm)
+  } else if q == 2 && f3 == 4 {
+    b12 = ub(w, 12, 1);
+    if rs2 == 0 {
+      if rd == 0 || !ok_r(rd, p) then #decErr(#reservedEncoding) else if b12 == 0 then mk_rv(
+        #cJr,
+        0,
+        rd,
+        0,
+        0,
+      ) else mk_rv(#cJalr, 1, rd, 0, 0)
+    } else if rd == 0 || !ok_r(rd, p) || !ok_r(rs2, p) { #decErr(#badReg) } else if b12 == 0 {
+      mk_rv(#cMv, rd, 0, rs2, 0)
+    } else { mk_rv(#cAdd, rd, rd, rs2, 0) }
+  } else { #decErr(#reservedEncoding) }
+}
+
+/// Decodes a 32-bit or 16-bit RISC-V instruction word under [p].
+decode_rv32(w: int, is_compressed: bool, p: RvProfile) -> RvInst | #decErr(RvEncErr) = if is_compressed {
+  dec_c(bitAnd(w, RV_FMT[#m16]), p)
+} else {
+  opc = bitAnd(w, RV_FMT[#m7]);
+  rd = ub(w, 7, 31);
+  f3 = ub(w, 12, 7);
+  rs1 = ub(w, 15, 31);
+  rs2 = ub(w, 20, 31);
+  f7 = ub(w, 25, 127);
+  if opc == RV_OPC[#op] {
+    match RV_ALU_R.inv[bitOr(shl(f7, 3), f3)] else #notFound -> #bad {
+      #bad -> #decErr(#reservedEncoding),
+      op -> if rv_is_bitmanip_op(op) && !rv_has_bitmanip(p) then #decErr(#unsupportedExt) else if !ok_r(rd, p)
+        || !ok_r(rs1, p)
+        || !ok_r(rs2, p) then #decErr(#badReg) else mk_rv(op, rd, rs1, rs2, 0),
+    }
+  } else if opc == RV_OPC[#opImm] {
+    if !ok_r(rd, p) || !ok_r(rs1, p) { #decErr(#badReg) } else if f3 == 1 || f3 == 5 {
+      imm12 = ub(w, 20, RV_FMT[#m12]);
+      match RV_ZBB_UNARY.inv[bitOr(shl(imm12, 3), f3)] else #notFound -> #none {
+        #none -> if f3 == 1 && f7 == 0 then mk_rv(#slli, rd, rs1, 0, rs2) else if f3 == 5
+          && f7 == 0 then mk_rv(#srli, rd, rs1, 0, rs2) else if f3 == 5 && f7 == 0x20 then mk_rv(
+          #srai,
+          rd,
+          rs1,
+          0,
+          rs2,
+        ) else if f3 == 5 && f7 == 0x30 then if !rv_has_bitmanip(p) then #decErr(#unsupportedExt) else mk_rv(
+          #rori,
+          rd,
+          rs1,
+          0,
+          rs2,
+        ) else #decErr(#reservedEncoding),
+        uop -> if !rv_has_bitmanip(p) then #decErr(#unsupportedExt) else mk_rv(uop, rd, rs1, 0, 0),
+      }
+    } else {
+      match RV_ALU_I.inv[f3] else #notFound -> #bad {
+        #bad -> #decErr(#reservedEncoding),
+        op -> mk_rv(op, rd, rs1, 0, sext(ub(w, 20, RV_FMT[#m12]), 12)),
+      }
+    }
+  } else if opc == RV_OPC[#load] {
+    match RV_LOAD_F3.inv[f3] else #notFound -> #bad {
+      #bad -> #decErr(#reservedEncoding),
+      op -> if !ok_r(rd, p) || !ok_r(rs1, p) then #decErr(#badReg) else mk_rv(
+        op,
+        rd,
+        rs1,
+        0,
+        sext(ub(w, 20, RV_FMT[#m12]), 12),
+      ),
+    }
+  } else if opc == RV_OPC[#store] {
+    match RV_STORE_F3.inv[f3] else #outOfBounds -> #bad {
+      #bad -> #decErr(#reservedEncoding),
+      op -> if !ok_r(rs1, p) || !ok_r(rs2, p) then #decErr(#badReg) else mk_rv(
+        op,
+        0,
+        rs1,
+        rs2,
+        sext(bitOr(shl(f7, 5), rd), 12),
+      ),
+    }
+  } else if opc == RV_OPC[#branch] {
+    match RV_BR_F3.inv[f3] else #notFound -> #bad {
+      #bad -> #decErr(#reservedEncoding),
+      op -> if !ok_r(rs1, p) || !ok_r(rs2, p) { #decErr(#badReg) } else {
+        u = bitOr(
+          bitOr(shl(ub(w, 31, 1), 12), shl(ub(w, 7, 1), 11)),
+          bitOr(shl(ub(w, 25, 63), 5), shl(ub(w, 8, 15), 1)),
+        );
+        mk_rv(op, 0, rs1, rs2, sext(u, 13))
+      },
+    }
+  } else if opc == RV_OPC[#amo] && f3 == 2 {
+    match RV_AMO_F5.inv[ub(w, 27, 31)] else #notFound -> #bad {
+      #bad -> #decErr(#reservedEncoding),
+      op -> if !ok_r(rd, p) || !ok_r(rs1, p) || !ok_r(rs2, p) || op == #lrW && rs2 != 0 then #decErr(
+        #badReg,
+      ) else mk_rv(op, rd, rs1, rs2, ub(w, 25, 3)),
+    }
+  } else if opc == RV_OPC[#lui] || opc == RV_OPC[#auipc] {
+    if !ok_r(rd, p) then #decErr(#badReg) else mk_rv(
+      if opc == RV_OPC[#lui] then #lui else #auipc,
+      rd,
+      0,
+      0,
+      ub(w, 12, RV_FMT[#m20]),
+    )
+  } else if opc == RV_OPC[#jal] {
+    if !ok_r(rd, p) { #decErr(#badReg) } else {
+      u = bitOr(
+        bitOr(shl(ub(w, 31, 1), 20), shl(ub(w, 12, 255), 12)),
+        bitOr(shl(ub(w, 20, 1), 11), shl(ub(w, 21, 1023), 1)),
+      );
+      mk_rv(#jal, rd, 0, 0, sext(u, 21))
+    }
+  } else if opc == RV_OPC[#jalr] && f3 == 0 {
+    if !ok_r(rd, p) || !ok_r(rs1, p) then #decErr(#badReg) else mk_rv(
+      #jalr,
+      rd,
+      rs1,
+      0,
+      sext(ub(w, 20, RV_FMT[#m12]), 12),
+    )
+  } else if w == RV_FMT[#ecallWord] { mk_rv(#ecall, 0, 0, 0, 0) } else if w == RV_FMT[#ebreakWord] {
+    mk_rv(#ebreak, 0, 0, 0, 0)
+  } else { #decErr(#reservedEncoding) }
+};
+
+/// Encodes a mixed 16-bit/32-bit instruction sequence into a little-endian byte array.
+encode_program(insts: [RvInst], prof: RvProfile) -> [int] | #encErr(RvEncErr) {
+  res = loop i {
+    while i < insts.len;
+    initial .out: [int] = [];
+    initial .err: RvEncErr | #ok = #ok;
+    inst = insts[i] else #outOfBounds -> mk_rv(#cNop, 0, 0, 0, 0);
+    (out', err') = match err {
+      #ok -> match encode_rv32(inst, prof) {
+        #enc16(w) -> (out.push(bitAnd(w, 255)).push(ub(w, 8, 255)), #ok),
+        #enc32(w) -> (
+          out.push(bitAnd(w, 255)).push(ub(w, 8, 255)).push(ub(w, 16, 255)).push(ub(w, 24, 255)),
+          #ok,
+        ),
+        #encErr(e) -> (out, e),
+      },
+      _ -> (out, err),
+    };
+  };
+  match res.err { #ok -> res.out, e -> #encErr(e) }
+}
+
+/// Decodes a mixed 16-bit/32-bit little-endian RISC-V byte stream back into [RvInst]s.
+decode_program(bs: [int], prof: RvProfile) -> [RvInst] | #decErr(RvEncErr) {
+  res = loop step {
+    while step < bs.len;
+    initial .pos = 0;
+    initial .out: [RvInst] = [];
+    initial .err: RvEncErr | #ok = #ok;
+    (pos', out', err') = if pos >= bs.len || err != #ok { (pos, out, err) } else {
+      b0 = bs[pos] else #outOfBounds -> 0;
+      is_32 = bitAnd(b0, 3) == 3;
+      need = if is_32 then 4 else 2;
+      if pos + need > bs.len { (bs.len, out, #truncatedStream) } else {
+        b1 = bs[pos + 1] else #outOfBounds -> 0;
+        w = if is_32 {
+          b2 = bs[pos + 2] else #outOfBounds -> 0;
+          b3 = bs[pos + 3] else #outOfBounds -> 0;
+          bitOr(bitOr(b0, shl(b1, 8)), bitOr(shl(b2, 16), shl(b3, 24)))
+        } else { bitOr(b0, shl(b1, 8)) };
+        match decode_rv32(w, !is_32, prof) {
+          #decErr(e) -> (bs.len, out, e),
+          inst -> (pos + need, out.push(inst), #ok),
+        }
+      }
+    };
+  };
+  match res.err { #ok -> res.out, e -> #decErr(e) }
+}

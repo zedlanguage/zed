@@ -137,8 +137,26 @@ local sample_deterministic_val(
     (rest, step) = stack.pop() else #empty -> (empty_stk, def_s);
     match step {
       #ssBuild(n) -> {
-        start = if out.len > n then out.len - n else 0;
-        out' = out.slice(0, start).push(#tuple(out.slice(start, out.len)));
+        popped = loop k {
+          initial .stk = out;
+          initial .rev: [ProofVal] = [];
+          while k < n && stk.len > 0;
+          match stk.pop() {
+            #empty -> {
+              break;
+            },
+            (s_rest, v) -> {
+              stk' = s_rest;
+              rev' = rev.push(v);
+            },
+          };
+        };
+        elems = loop k {
+          initial .acc: [ProofVal] = [];
+          while k < popped.rev.len;
+          acc' = acc.push(popped.rev[popped.rev.len - 1 - k] else #outOfBounds -> #bool(false));
+        }.acc;
+        out' = popped.stk.push(#tuple(elems));
         stack' = rest;
       },
       #ssEmit(dom, slot) -> match dom {

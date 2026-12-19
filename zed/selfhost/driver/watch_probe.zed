@@ -348,11 +348,11 @@ local eval_probe_batch(
   sep = if str_ends_with(source, "\n") then "" else "\n";
   def_s = WatchProbeSite(line: 0, col: 0, line_span: (0, 0), expr: "");
   combined = loop i {
-    initial .acc = source ++ sep;
+    initial .acc: [Utf8String] = [source ++ sep];
     while i < sites.len;
     s = sites[i] else #outOfBounds -> def_s;
-    acc' = acc ++ probe_prefix() ++ dec_str(i) ++ "() = " ++ s.expr ++ ";\n";
-  }.acc;
+    acc' = acc.push(probe_prefix() ++ dec_str(i) ++ "() = " ++ s.expr ++ ";\n");
+  }.acc.concat("");
   (it, parsed) = parse_module_with_mode(file_id_new(0), combined, interner_new(), mode);
   if parsed.errors.len > 0 {
     rep1 = if sites.len == 1 {

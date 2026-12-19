@@ -15,11 +15,8 @@ import check.elab.{unwrap_annotated};
 import check.s4_core.ast_walk.{push_expr_children};
 import check.s4_core.typed_unit.{TypedUnit};
 
-/// Sentinel raw `DefId` value used on impossible out-of-bounds paths.
-local INVALID_DEF_RAW = -1;
-
-/// Sentinel AST node ID used on impossible pop fallbacks.
-local INVALID_NODE_ID = -1;
+/// Auto-total constant map of local numeric constants.
+local C = { #invalidDefRaw -> -1, #invalidNodeId -> -1 };
 
 /// Direct dependency summary collected for one top-level function or binding expression.
 ///
@@ -64,11 +61,11 @@ collect_direct_callees_full(
     initial .puns: [SymId] = [];
     while ew.len > 0 || sw.len > 0;
     if sw.len > 0 {
-      (s_rest, sid) = sw.pop() else #empty -> (empty_s, INVALID_NODE_ID);
+      (s_rest, sid) = sw.pop() else #empty -> (empty_s, C[#invalidNodeId]);
       sw' = s_rest;
       ew' = push_stmt_children_ex(ast, sid, ew);
     } else {
-      (e_rest, eid) = ew.pop() else #empty -> (empty_e, INVALID_NODE_ID);
+      (e_rest, eid) = ew.pop() else #empty -> (empty_e, C[#invalidNodeId]);
       (defs1, seen1, ew1) = collect_expr_resolutions(typed, resolved, eid, defs, seen, e_rest);
       puns1 = collect_expr_puns(ast, eid, puns);
       (ew2, sw2) = push_expr_walk_children(ast, eid, ew1, sw);
@@ -289,7 +286,7 @@ local push_index_keys_ex(keys: [IndexKey], ew: [ExprId]) -> [ExprId] = loop i {
 
 /// Appends [did] to [defs] if its raw ID is not yet in [seen].
 local push_unique_def(defs: [DefId], seen: Map(int, bool), did: DefId) -> ([DefId], Map(int, bool)) {
-  if did.raw == INVALID_DEF_RAW || seen.contains(did.raw) { (defs, seen) } else {
+  if did.raw == C[#invalidDefRaw] || seen.contains(did.raw) { (defs, seen) } else {
     (defs.push(did), seen.set(did.raw, true))
   }
 }

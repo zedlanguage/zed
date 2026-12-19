@@ -1,0 +1,96 @@
+//! Stack-allocated small-integer fast paths for canonical `Rat` construction and arithmetic.
+//!
+//! Mirrors `crates/zed-num/src/rat/fast.rs` 1-to-1 when operands fit in inline `IntRepr::#small(int)`.
+//! Keeping arithmetic in native `int` with `gcd_u64` cross-cancellation avoids intermediate `Int` and
+//! multi-limb `BigInt` allocations on the common path.
+
+import num.int.{Int, int_from_zed, int_one, int_zero};
+import num.int.ops.{gcd_u64};
+
+/// Raw canonical numerator/denominator pair returned by small-integer fast paths.
+///
+/// ## Fields
+/// - [num]: Canonical signed numerator (`Int`).
+/// - [den]: Strictly positive coprime denominator (`Int`).
+struct RatParts { num: Int, den: Int }
+
+/// Canonicalizes `n / d` for small integer inputs without intermediate `Int` or limb allocations (`d != 0`,
+/// `n != 0`).
+///
+/// Mirrors `crates/zed-num/src/rat/fast.rs::new_small`.
+///
+/// ## Params
+/// - [n]: Non-zero signed numerator.
+/// - [d]: Non-zero signed denominator.
+///
+/// ## Returns
+/// Canonical reduced [RatParts] with strictly positive denominator.
+rat_new_small(n: int, d: int) -> RatParts {
+  // Normalize sign so denominator is strictly positive, then reduce by gcd(|n|, |d|).
+  n_signed = if d < 0 then -n else n;
+  d_u = abs(d);
+  g = gcd_u64(abs(n_signed), d_u);
+  if g == 1 { RatParts(num: int_from_zed(n_signed), den: int_from_zed(d_u)) } else {
+    RatParts(
+      num: int_from_zed(n_signed div g else #divByZero -> 0),
+      den: int_from_zed(d_u div g else #divByZero -> 1),
+    )
+  }
+}
+
+/// Computes `an / ad + bn / bd` in exact native integer arithmetic without intermediate `Int` allocations
+/// (`ad > 0`, `bd > 0`).
+///
+/// Mirrors `crates/zed-num/src/rat/fast.rs::add_small_signed`.
+///
+/// ## Params
+/// - [an]: Left numerator.
+/// - [ad]: Strictly positive left denominator.
+/// - [bn]: Right numerator (negated by caller for subtraction).
+/// - [bd]: Strictly positive right denominator.
+///
+/// ## Returns
+/// Canonical reduced [RatParts] equal to `an / ad + bn / bd`.
+rat_add_small_signed(an: int, ad: int, bn: int, bd: int) -> RatParts {
+  g = gcd_u64(ad, bd);
+  a_den = if g == 1 then ad else (ad div g else #divByZero -> 1);
+  b_den = if g == 1 then bd else (bd div g else #divByZero -> 1);
+  num = an * b_den + bn * a_den;
+  if num == 0 { RatParts(num: int_zero(), den: int_one()) } else {
+    den = a_den * bd;
+    if g == 1 { RatParts(num: int_from_zed(num), den: int_from_zed(den)) } else {
+      // Only factors of `g` can divide both `num` and `den`.
+      rem = abs(num) mod g else #divByZero -> 0;
+      g2 = gcd_u64(rem, g);
+      if g2 == 1 { RatParts(num: int_from_zed(num), den: int_from_zed(den)) } else {
+        RatParts(
+          num: int_from_zed(num div g2 else #divByZero -> 0),
+          den: int_from_zed(den div g2 else #divByZero -> 1),
+        )
+      }
+    }
+  }
+}
+
+/// Computes `(an / ad) * (bn / bd)` in exact native integer arithmetic with cross-cancellation (`ad > 0`,
+/// `bd > 0`).
+///
+/// Mirrors `crates/zed-num/src/rat/fast.rs::mul_small_signed`.
+///
+/// ## Params
+/// - [an]: Left numerator.
+/// - [ad]: Strictly positive left denominator.
+/// - [bn]: Right numerator.
+/// - [bd]: Strictly positive right denominator.
+///
+/// ## Returns
+/// Canonical reduced [RatParts] equal to `(an / ad) * (bn / bd)`.
+rat_mul_small_signed(an: int, ad: int, bn: int, bd: int) -> RatParts {
+  g1 = gcd_u64(abs(an), bd);
+  g2 = gcd_u64(abs(bn), ad);
+  an_r = if g1 == 1 then an else (an div g1 else #divByZero -> 0);
+  bd_r = if g1 == 1 then bd else (bd div g1 else #divByZero -> 1);
+  bn_r = if g2 == 1 then bn else (bn div g2 else #divByZero -> 0);
+  ad_r = if g2 == 1 then ad else (ad div g2 else #divByZero -> 1);
+  RatParts(num: int_from_zed(an_r * bn_r), den: int_from_zed(ad_r * bd_r))
+}

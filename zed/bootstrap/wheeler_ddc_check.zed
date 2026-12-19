@@ -1,0 +1,234 @@
+//! Deterministic pure-Zed Wheeler Diverse Double-Compiling (DDC) attestation verifier
+//! (`zed/bootstrap/wheeler_ddc_check.zed`, `PortCaps = []`):
+//! 1. Diverse host compiler path contract ([DdcCompilerPath], `stage1_A != stage1_B`)
+//! 2. Trusting-Trust trojan self-fixpoint witness contract ([TrojanProbeWitness])
+//! 3. Fail-closed Wheeler DDC + TCB scope verifier ([ddc_verify_wheeler_attestation])
+//! 4. Deterministic RFC-8259 `zed.bootstrap.wheeler_ddc.v1` JSON serializer ([ddc_render_wheeler_json])
+
+local K = {
+  .elf_max_bytes = 16777216;
+  .path_a_id = 1;
+  .path_b_id = 2;
+  .tcb_crates = 8;
+  .corpus_total = 31;
+  .corpus_units = 39;
+};
+
+/// Returns `true` iff [s] is 64 lowercase ASCII hex bytes (`0-9a-f`).
+wdc_is_hex64(s: Bytes) -> bool = if s.len != 64 then false else loop i {
+  while i < 64;
+  initial .ok = true;
+  ok' = ok && (s[i] else #outOfBounds -> 0) is int[48..=57, 97..=102];
+}.ok;
+
+/// Dual 256-bit cryptographic digest pair (lowercase 64-hex SHA-256 and BLAKE3-256).
+struct WdcDualDigest256 { sha256_hex: Bytes, blake3_hex: Bytes }
+
+/// Returns `true` iff both SHA-256 and BLAKE3-256 hex digests in [d] are valid 64-byte lowercase hex.
+wdc_dd_valid(d: WdcDualDigest256) -> bool = wdc_is_hex64(d.sha256_hex) && wdc_is_hex64(d.blake3_hex);
+
+/// Returns `true` iff [a] and [b] have identical SHA-256 and BLAKE3-256 hex digests.
+wdc_dd_eq(a: WdcDualDigest256, b: WdcDualDigest256) -> bool = a.sha256_hex == b.sha256_hex
+  && a.blake3_hex == b.blake3_hex;
+
+/// One host compilation path in a Wheeler Diverse Double-Compiling proof (`path_id` in `{1, 2}`).
+struct DdcCompilerPath {
+  path_id: int,
+  opt_profile: Utf8String,
+  linker_name: Utf8String,
+  proof_lowering_enabled: bool,
+  stage1_bytes: int,
+  stage1_digest: WdcDualDigest256,
+  stage2_obj_bytes: int,
+  stage2_obj_digest: WdcDualDigest256,
+  stage2_elf_bytes: int,
+  stage2_elf_digest: WdcDualDigest256,
+  hermetic_path: Utf8String,
+  env_cleared: bool,
+  source_date_epoch: int,
+}
+
+/// Trusting-Trust negative-control witness: a self-reproducing trojan fixpoint (`stage2_T == stage3_T`) that
+/// passes naive single-path fixpoint checks yet MUST diverge from clean diverse `stage2_B`.
+struct TrojanProbeWitness { stage2_trojan_digest: WdcDualDigest256, stage3_trojan_digest: WdcDualDigest256 }
+
+/// TCB proof, Lean `trust=0`, post-link ELF W^X, and 31/31 corpus parity scope audited with Wheeler DDC.
+struct WdcTcbScope {
+  tcb_crate_count: int,
+  lean_trust_level: int,
+  lean_axioms_clean: bool,
+  trace_order_proved: bool,
+  rwx_segments: int,
+  text_writable: bool,
+  tcb_routines_verified: int,
+  corpus_passed: int,
+  corpus_units: int,
+  assumed_waivers: int,
+}
+
+/// Complete Wheeler DDC attestation bundle audited by [ddc_verify_wheeler_attestation].
+struct WheelerDdcAttestation {
+  path_a: DdcCompilerPath,
+  path_b: DdcCompilerPath,
+  trojan_probe: TrojanProbeWitness,
+  compiler_sym_leaks: int,
+  host_rpath_count: int,
+  debug_bytes: int,
+  unexpected_dt_needed: int,
+  scope: WdcTcbScope,
+  kernel_parity_ok: bool,
+}
+
+/// Consolidated fail-closed Wheeler DDC verdict returned by [ddc_verify_wheeler_attestation].
+struct WheelerDdcVerdict {
+  ok: bool,
+  error_code: int,
+  hermetic_ok: bool,
+  stage1_diverse: bool,
+  stage2_obj_equal: bool,
+  stage2_elf_equal: bool,
+  trojan_detected: bool,
+  trojan_probe_valid: bool,
+  tcb_scope_ok: bool,
+  stage2_elf_bytes: int,
+  stage2_sha256_hex: Bytes,
+  stage2_blake3_hex: Bytes,
+}
+
+/// Verifies hermetic environment invariants (`PATH=/nonexistent`, cleared env, `SOURCE_DATE_EPOCH=0`) on [p].
+local ddc_path_hermetic_ok(p: DdcCompilerPath) -> bool = p.hermetic_path == "/nonexistent"
+  && p.env_cleared
+  && p.source_date_epoch == 0
+  && p.stage1_bytes > 0
+  && p.stage1_bytes < K.elf_max_bytes
+  && p.stage2_obj_bytes > 0
+  && p.stage2_obj_bytes < K.elf_max_bytes
+  && p.stage2_elf_bytes > 0
+  && p.stage2_elf_bytes < K.elf_max_bytes;
+
+/// Verifies that [pa] and [pb] represent genuinely distinct host compilation configurations and binaries.
+local ddc_paths_truly_diverse(pa: DdcCompilerPath, pb: DdcCompilerPath) -> bool = pa.path_id == K.path_a_id
+  && pb.path_id == K.path_b_id
+  && !wdc_dd_eq(pa.stage1_digest, pb.stage1_digest)
+  && (pa.opt_profile != pb.opt_profile
+    || pa.linker_name != pb.linker_name
+    || pa.proof_lowering_enabled != pb.proof_lowering_enabled);
+
+/// Verifies TCB proof, post-link W^X ELF, and 31/31 corpus parity scope invariants in [s].
+local ddc_tcb_scope_ok(s: WdcTcbScope) -> bool = s.tcb_crate_count == K.tcb_crates
+  && s.lean_trust_level == 0
+  && s.lean_axioms_clean
+  && s.trace_order_proved
+  && s.rwx_segments == 0
+  && !s.text_writable
+  && s.tcb_routines_verified >= K.corpus_total
+  && s.corpus_passed == K.corpus_total
+  && s.corpus_units >= K.corpus_units
+  && s.assumed_waivers == 0;
+
+/// Fail-closed Wheeler Diverse Double-Compiling & Trusting-Trust verifier for [att].
+///
+/// Error codes:
+/// - `0`: PASS (`stage1_A != stage1_B -> stage2_A == stage2_B`, trojan probe caught, TCB scope clean)
+/// - `1`: hermetic environment (`PATH=/nonexistent`) or binary hygiene failed
+/// - `2`: host compilation paths are not genuinely diverse (`stage1_A == stage1_B` or identical config)
+/// - `3`: invalid 64-hex SHA-256 or BLAKE3-256 digest
+/// - `4`: Trusting-Trust divergence (`stage2_A.o != stage2_B.o` or `stage2_A != stage2_B`)
+/// - `5`: trojan negative-control witness invalid (not a self-fixpoint or failed to diverge from `stage2_B`)
+/// - `6`: TCB / Lean `trust=0` / `TraceOrderCert` / ELF / kernel-parity scope check failed
+ddc_verify_wheeler_attestation(att: WheelerDdcAttestation) -> WheelerDdcVerdict {
+  pa = att.path_a;
+  pb = att.path_b;
+  herm_ok = ddc_path_hermetic_ok(pa)
+    && ddc_path_hermetic_ok(pb)
+    && att.compiler_sym_leaks == 0
+    && att.host_rpath_count == 0
+    && att.debug_bytes == 0
+    && att.unexpected_dt_needed == 0;
+  digs_ok = wdc_dd_valid(pa.stage1_digest)
+    && wdc_dd_valid(pb.stage1_digest)
+    && wdc_dd_valid(pa.stage2_obj_digest)
+    && wdc_dd_valid(pb.stage2_obj_digest)
+    && wdc_dd_valid(pa.stage2_elf_digest)
+    && wdc_dd_valid(pb.stage2_elf_digest)
+    && wdc_dd_valid(att.trojan_probe.stage2_trojan_digest)
+    && wdc_dd_valid(att.trojan_probe.stage3_trojan_digest);
+  diverse = digs_ok && ddc_paths_truly_diverse(pa, pb);
+  obj_eq = digs_ok
+    && pa.stage2_obj_bytes == pb.stage2_obj_bytes
+    && wdc_dd_eq(pa.stage2_obj_digest, pb.stage2_obj_digest);
+  elf_eq = digs_ok
+    && pa.stage2_elf_bytes == pb.stage2_elf_bytes
+    && wdc_dd_eq(pa.stage2_elf_digest, pb.stage2_elf_digest);
+  trojan_hit = diverse && (!obj_eq || !elf_eq);
+  probe_ok = digs_ok
+    && wdc_dd_eq(att.trojan_probe.stage2_trojan_digest, att.trojan_probe.stage3_trojan_digest)
+    && !wdc_dd_eq(att.trojan_probe.stage2_trojan_digest, pb.stage2_elf_digest);
+  tcb_ok = att.kernel_parity_ok && ddc_tcb_scope_ok(att.scope);
+  ec = if !herm_ok { 1 } else if !digs_ok { 3 } else if !diverse { 2 } else if !obj_eq || !elf_eq {
+    4
+  } else if !probe_ok { 5 } else if !tcb_ok { 6 } else { 0 };
+  WheelerDdcVerdict(
+    ok: ec == 0,
+    error_code: ec,
+    hermetic_ok: herm_ok,
+    stage1_diverse: diverse,
+    stage2_obj_equal: obj_eq,
+    stage2_elf_equal: elf_eq,
+    trojan_detected: trojan_hit,
+    trojan_probe_valid: probe_ok,
+    tcb_scope_ok: tcb_ok,
+    stage2_elf_bytes: pa.stage2_elf_bytes,
+    stage2_sha256_hex: pa.stage2_elf_digest.sha256_hex,
+    stage2_blake3_hex: pa.stage2_elf_digest.blake3_hex,
+  )
+}
+
+/// Converts a boolean [b] to JSON literal `"true"` or `"false"`.
+local ddc_bstr(b: bool) -> Utf8String = if b then "true" else "false";
+
+/// Converts a signed integer [n] to decimal ASCII text.
+local ddc_istr(n: int) -> Utf8String = if n == 0 { "0" } else {
+  neg = n < 0;
+  mag = if neg then -n else n;
+  ds = loop {
+    initial cur = mag;
+    initial .out = "";
+    while cur > 0;
+    out' = from_codepoint(48 + cur mod 10) ++ out;
+    cur' = cur / 10;
+  }.out;
+  if neg then "-" ++ ds else ds
+};
+
+/// Decodes ASCII hex [bs] into a `Utf8String`.
+local ddc_hex_str(bs: Bytes) -> Utf8String = str_from_bytes(bs) else #badEncoding -> "";
+
+/// Renders [v] as a deterministic RFC-8259 JSON attestation (`zed.bootstrap.wheeler_ddc.v1`).
+ddc_render_wheeler_json(v: WheelerDdcVerdict) -> Utf8String = "{"
+  ++ "\"schema\":\"zed.bootstrap.wheeler_ddc.v1\","
+  ++ "\"ok\":"
+  ++ ddc_bstr(v.ok)
+  ++ ",\"error_code\":"
+  ++ ddc_istr(v.error_code)
+  ++ ",\"hermetic_ok\":"
+  ++ ddc_bstr(v.hermetic_ok)
+  ++ ",\"stage1_diverse\":"
+  ++ ddc_bstr(v.stage1_diverse)
+  ++ ",\"stage2_obj_equal\":"
+  ++ ddc_bstr(v.stage2_obj_equal)
+  ++ ",\"stage2_elf_equal\":"
+  ++ ddc_bstr(v.stage2_elf_equal)
+  ++ ",\"trojan_detected\":"
+  ++ ddc_bstr(v.trojan_detected)
+  ++ ",\"trojan_probe_valid\":"
+  ++ ddc_bstr(v.trojan_probe_valid)
+  ++ ",\"tcb_scope_ok\":"
+  ++ ddc_bstr(v.tcb_scope_ok)
+  ++ ",\"stage2_elf_bytes\":"
+  ++ ddc_istr(v.stage2_elf_bytes)
+  ++ ",\"stage2_sha256\":\""
+  ++ ddc_hex_str(v.stage2_sha256_hex)
+  ++ "\",\"stage2_blake3\":\""
+  ++ ddc_hex_str(v.stage2_blake3_hex)
+  ++ "\"}";

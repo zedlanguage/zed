@@ -209,7 +209,7 @@ mark_live_and_fused(body: LoopBodyProgram) -> ([bool], [bool]) {
     while i < n;
     inst = body.insts[i] else #outOfBounds -> #constInt(0);
     inc = (u: [int], s: int) -> if s >= 0 && s < n {
-      u.set(s, (u[s] else #outOfBounds -> 0) + 1) else #outOfBounds -> u
+      u.set(s, (u[s] else #outOfBounds -> 0) + 1) else #outOfBounds -> []
     } else { u };
     (nu, nf) = match inst {
       #un(_, a) -> (inc(uses, a), cand_fused),
@@ -217,7 +217,7 @@ mark_live_and_fused(body: LoopBodyProgram) -> ([bool], [bool]) {
       #select(c, t, e) -> {
         u1 = inc(inc(inc(uses, c), t), e);
         cf1 = if match_minmax_select(body.insts, i) != #none && c >= 0 && c < n {
-          cand_fused.set(c, true) else #outOfBounds -> cand_fused
+          cand_fused.set(c, true) else #outOfBounds -> []
         } else { cand_fused };
         (u1, cf1)
       },
@@ -232,14 +232,14 @@ mark_live_and_fused(body: LoopBodyProgram) -> ([bool], [bool]) {
     while i < n;
     cf = counts.cand_fused[i] else #outOfBounds -> false;
     uc = counts.uses[i] else #outOfBounds -> 0;
-    f' = if cf && uc == 1 then (f.set(i, true) else #outOfBounds -> f) else f;
+    f' = if cf && uc == 1 then (f.set(i, true) else #outOfBounds -> []) else f;
   }.f;
   live = loop i {
     initial .l = init_b;
     while i < n;
     uc = counts.uses[i] else #outOfBounds -> 0;
     is_live = i == body.result_slot || uc > 0;
-    l' = if is_live then (l.set(i, true) else #outOfBounds -> l) else l;
+    l' = if is_live then (l.set(i, true) else #outOfBounds -> []) else l;
   }.l;
   (live, fused)
 }

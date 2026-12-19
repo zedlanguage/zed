@@ -90,12 +90,13 @@ probe_builtin_cap(name: Utf8String) -> Utf8String = match builtin_call_capabilit
 ///
 /// ## Returns
 /// The joined capabilities.
-local render_caps(caps: [Capability]) -> Utf8String = loop i {
-  initial .acc = "";
-  while i < caps.len;
-  c = caps[i] else #outOfBounds -> #capNamed("");
-  acc' = if i == 0 then capability_display(c) else acc ++ "," ++ capability_display(c);
-}.acc;
+local render_caps(caps: [Capability]) -> Utf8String {
+  parts = for i in 0..<caps.len {
+    c = caps[i] else #outOfBounds -> #capNamed("");
+    capability_display(c)
+  };
+  parts.concat(",")
+}
 
 /// Renders grant entries as `target=caps;` items.
 ///
@@ -104,12 +105,13 @@ local render_caps(caps: [Capability]) -> Utf8String = loop i {
 ///
 /// ## Returns
 /// The rendered entries.
-local render_grants(entries: [GrantEntry]) -> Utf8String = loop i {
-  initial .acc = "";
-  while i < entries.len;
-  g = entries[i] else #outOfBounds -> GrantEntry(target: [], capabilities: [], span: span_synthetic());
-  acc' = acc ++ str_join(g.target, ".") ++ "=" ++ render_caps(g.capabilities) ++ ";";
-}.acc;
+local render_grants(entries: [GrantEntry]) -> Utf8String {
+  parts = for i in 0..<entries.len {
+    g = entries[i] else #outOfBounds -> GrantEntry(target: [], capabilities: [], span: span_synthetic());
+    str_join(g.target, ".") ++ "=" ++ render_caps(g.capabilities) ++ ";"
+  };
+  parts.concat("")
+}
 
 /// Renders `parse_grants_str`.
 ///
@@ -174,13 +176,14 @@ local render_err(e: ManifestError) -> Utf8String = match e {
 ///
 /// ## Returns
 /// The rendered libraries.
-local render_libs(libs: [LibraryEntry], target: Utf8String) -> Utf8String = loop i {
-  initial .acc = "";
-  while i < libs.len;
-  l = libs[i] else #outOfBounds -> LibraryEntry(name: "", targets: Map(), span: span_synthetic());
-  file = l.targets.get(target) else #notFound -> "-";
-  acc' = acc ++ l.name ++ "[" ++ target ++ "]=" ++ file ++ ";";
-}.acc;
+local render_libs(libs: [LibraryEntry], target: Utf8String) -> Utf8String {
+  parts = for i in 0..<libs.len {
+    l = libs[i] else #outOfBounds -> LibraryEntry(name: "", targets: Map(), span: span_synthetic());
+    file = l.targets.get(target) else #notFound -> "-";
+    l.name ++ "[" ++ target ++ "]=" ++ file ++ ";"
+  };
+  parts.concat("")
+}
 
 /// Renders every manifest field.
 ///
@@ -218,12 +221,13 @@ probe_manifest(src: Utf8String, target: Utf8String) -> Utf8String = match parse_
   src,
 ) {
   #manifestOk(m) -> "ok:" ++ render_manifest(m, target),
-  #manifestErr(errs) -> loop i {
-    initial .acc = "err:";
-    while i < errs.len;
-    e = errs[i] else #outOfBounds -> #mErrSyntax("", span_synthetic());
-    acc' = acc ++ render_err(e) ++ ";";
-  }.acc,
+  #manifestErr(errs) -> {
+    parts = for i in 0..<errs.len {
+      e = errs[i] else #outOfBounds -> #mErrSyntax("", span_synthetic());
+      render_err(e) ++ ";"
+    };
+    "err:" ++ parts.concat("")
+  },
 };
 
 /// Checksum of fixed grant edits and the `connect` builtin capability, for the 4-way run.

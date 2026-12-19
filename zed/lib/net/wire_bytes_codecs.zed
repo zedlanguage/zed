@@ -1,0 +1,484 @@
+//! Unified `1 B/byte` `Bytes` / `SmallBytes` (`O(1)` `.slice`) and single-pass `RevBytesWriter` (`0 memmove`)
+//! wire codecs for Protobuf, gRPC, HTTP/2, QUIC, and ASN.1/DER (`zed/lib/net/wire_bytes_codecs.zed`,
+//! `PortCaps = []`), using total `K <-> V` BiMaps for wire-tag / frame-type dispatch. Pure, zero host I/O.
+
+import net.rev_bytes_writer.{
+  RevBytesWriter,
+  rev_finish,
+  rev_mark,
+  rev_put_bytes,
+  rev_put_der_tlv_head,
+  rev_put_grpc_frame_head,
+  rev_put_h2_frame_head,
+  rev_put_pb_len_head,
+  rev_put_pb_varint,
+  rev_put_quic_varint,
+  rev_put_u8,
+  rev_since,
+  rev_writer_new,
+};
+
+/// Grouped byte-mask, framing, and limit constants for `Bytes` wire codecs.
+local WBC = { #vMask -> 0x7F, #vCont -> 0x80, #wtMask -> 7, #tSh -> 3, #s8 -> 8, #s16 -> 16, #s24 -> 24 };
+
+local WBF = { #m31 -> 2147483647, #h2Hdr -> 9, #grpcHdr -> 5, #slash -> 47, #maxFnum -> 536870911 };
+
+local WBQ = { #qV6 -> 63, #qP2 -> 64, #qP4 -> 128, #qP8 -> 192, #qOff -> 4, #qLen -> 2, #qFin -> 1 };
+
+local WBD = { #derShort -> 127, #derLen1 -> 129, #derLen2 -> 130, #u8Mul -> 256 };
+
+/// Bijective Protobuf wire-type table (`K <-> V`).
+local PB_WT_BM = { #varint <-> 0, #fixed64 <-> 1, #len <-> 2, #sgroup <-> 3, #egroup <-> 4, #fixed32 <-> 5 };
+
+/// Bijective HTTP/2 RFC 9113 frame-type table (`K <-> V`).
+local H2_FT_BM = {
+  #da <-> 0,
+  #hd <-> 1,
+  #pr <-> 2,
+  #rs <-> 3,
+  #st <-> 4,
+  #pp <-> 5,
+  #pg <-> 6,
+  #ga <-> 7,
+  #wu <-> 8,
+  #ct <-> 9,
+};
+
+/// Bijective QUIC RFC 9000 frame-type table (`K <-> V`).
+local QUIC_FT_BM = {
+  #pa <-> 0,
+  #pi <-> 1,
+  #ak <-> 2,
+  #ae <-> 3,
+  #cr <-> 6,
+  #st <-> 8,
+  #md <-> 16,
+  #ms <-> 17,
+  #cc <-> 28,
+  #ac <-> 29,
+};
+
+/// Bijective ASN.1 DER universal & X.509 context tag table (`K <-> V`).
+local DER_TAG_BM = {
+  #bool <-> 1,
+  #int <-> 2,
+  #bits <-> 3,
+  #oct <-> 4,
+  #null <-> 5,
+  #oid <-> 6,
+  #utf8 <-> 12,
+  #utc <-> 23,
+  #gen <-> 24,
+  #seq <-> 48,
+  #set <-> 49,
+  #dns <-> 130,
+  #ver <-> 160,
+  #ext <-> 163,
+};
+
+/// Decoded varint value and next byte offset inside a `1 B/byte` `Bytes` buffer.
+struct BytesVarint { value: int = 0, next_off: int = 0 }
+
+/// Zero-copy `Bytes`-backed gRPC message frame.
+struct GrpcBytesMsg { compressed: bool = false, payload: Bytes = Bytes() }
+
+/// Decoded gRPC frame and next byte offset inside a `1 B/byte` `Bytes` buffer.
+struct GrpcBytesFrameOut { msg: GrpcBytesMsg = GrpcBytesMsg(), next_off: int = 0 }
+
+/// Zero-copy `Bytes`-backed gRPC `:path` route (`/<Service>/<Method>`).
+struct GrpcBytesRoute { service: Bytes = Bytes(), method: Bytes = Bytes() }
+
+/// Zero-copy `Bytes`-backed HTTP/2 frame.
+struct H2BytesFrame { frame_type: int = 0, flags: int = 0, stream_id: int = 0, payload: Bytes = Bytes() }
+
+/// Decoded HTTP/2 frame and next byte offset inside a `1 B/byte` `Bytes` buffer.
+struct H2BytesDecodeOut { frame: H2BytesFrame = H2BytesFrame(), next_off: int = 0 }
+
+/// Zero-copy `Bytes`-backed QUIC STREAM frame.
+struct QuicBytesStream {
+  stream_id: int = 0,
+  offset: int = 0,
+  fin: bool = false,
+  data: Bytes = Bytes(),
+  next_off: int = 0,
+}
+
+/// Zero-copy DER TLV cursor over a `1 B/byte` `Bytes` buffer.
+struct DerBytesItem { tag: int = -1, start: int = 0, end: int = 0 }
+
+local wb_at(buf: Bytes, i: int) -> int = buf[i] else #outOfBounds -> 0;
+
+local wb_u32be(buf: Bytes, o: int) -> int = shl(wb_at(buf, o), WBC[#s24])
+  + shl(wb_at(buf, o + 1), WBC[#s16])
+  + shl(wb_at(buf, o + 2), WBC[#s8])
+  + wb_at(buf, o + 3);
+
+// --- 1. Protobuf 1 B/byte `Bytes` & Single-Pass `RevBytesWriter` ---
+
+/// Decodes an unsigned 64-bit Protobuf base-128 varint from `1 B/byte` [buf] at [off].
+pb_b_decode_varint(buf: Bytes, off: int) -> BytesVarint | #protoTruncated | #protoVarintOverflow {
+  n = buf.len;
+  if off < 0 || off >= n { #protoTruncated } else {
+    b0 = wb_at(buf, off);
+    if b0 < WBC[#vCont] { BytesVarint(value: b0, next_off: off + 1) } else {
+      lp = loop step {
+        initial .val = bitAnd(b0, WBC[#vMask]);
+        initial .done = false;
+        initial .err = 0;
+        initial .end_off = off;
+        while !done && err == 0 && step < 9;
+        idx = step + 1;
+        p = off + idx;
+        eof = p >= n;
+        b = if !eof then wb_at(buf, p) else 0;
+        cont = bitAnd(b, WBC[#vCont]) != 0;
+        ovf = !eof && idx == 9 && (cont || b > 1);
+        err' = if eof then 1 else if ovf then 2 else 0;
+        val' = if !eof && !ovf then val + shl(bitAnd(b, WBC[#vMask]), idx * 7) else val;
+        done' = !eof && !ovf && !cont;
+        end_off' = if !eof && !ovf && !cont then p + 1 else end_off;
+      };
+      if lp.err == 1 { #protoTruncated } else if lp.err == 2 || !lp.done { #protoVarintOverflow } else {
+        BytesVarint(value: lp.val, next_off: lp.end_off)
+      }
+    }
+  }
+}
+
+/// Single-pass `O(N)` Protobuf field scanner directly over `1 B/byte` `Bytes` using `PB_WT_BM.inv`.
+pb_b_scan_fields(buf: Bytes) -> int
+  | #protoTruncated
+  | #protoInvalidTag
+  | #protoInvalidWireType
+  | #protoVarintOverflow {
+  n = buf.len;
+  lp = loop step {
+    initial .pos = 0;
+    initial .cnt = 0;
+    initial .err = 0;
+    while err == 0 && pos < n && step <= n;
+    (np, ne) = match pb_b_decode_varint(buf, pos) {
+      #protoTruncated -> (pos, 1),
+      #protoVarintOverflow -> (pos, 4),
+      tv -> {
+        fnum = shr(tv.value, WBC[#tSh]);
+        wt = bitAnd(tv.value, WBC[#wtMask]);
+        if fnum <= 0 || fnum > WBF[#maxFnum] { (pos, 2) } else {
+          match PB_WT_BM.inv[wt] else #outOfBounds -> #invalid {
+            #varint -> match pb_b_decode_varint(buf, tv.next_off) {
+              #protoTruncated -> (pos, 1),
+              #protoVarintOverflow -> (pos, 4),
+              vv -> (vv.next_off, 0),
+            },
+            #fixed64 -> if tv.next_off + 8 > n then (pos, 1) else (tv.next_off + 8, 0),
+            #fixed32 -> if tv.next_off + 4 > n then (pos, 1) else (tv.next_off + 4, 0),
+            #len -> match pb_b_decode_varint(buf, tv.next_off) {
+              #protoTruncated -> (pos, 1),
+              #protoVarintOverflow -> (pos, 4),
+              lv -> if lv.value < 0 || lv.value > n - lv.next_off then (pos, 1) else (
+                lv.next_off + lv.value,
+                0,
+              ),
+            },
+            (#sgroup | #egroup | #invalid) -> (pos, 3),
+          }
+        }
+      },
+    };
+    pos' = np;
+    err' = ne;
+    cnt' = if ne == 0 then cnt + 1 else cnt;
+  };
+  match lp.err {
+    1 -> #protoTruncated,
+    2 -> #protoInvalidTag,
+    3 -> #protoInvalidWireType,
+    4 -> #protoVarintOverflow,
+    _ -> lp.cnt,
+  }
+}
+
+/// Encodes a nested Protobuf length-delimited submessage `(field_num, varint_val, payload)` in one reverse
+/// pass (`0 memmove`).
+pb_b_rev_submessage(w: RevBytesWriter, field_num: int, varint_val: int, payload: Bytes) -> RevBytesWriter
+  | #revVarintOverflow {
+  mark = rev_mark(w);
+  w1 = rev_put_bytes(w, payload);
+  match rev_put_pb_len_head(w1, 2, payload.len) {
+    #revVarintOverflow -> #revVarintOverflow,
+    w2 -> match rev_put_pb_varint(w2, varint_val) {
+      #revVarintOverflow -> #revVarintOverflow,
+      w3 -> {
+        w4 = rev_put_u8(w3, shl(1, WBC[#tSh]) + PB_WT_BM[#varint]);
+        rev_put_pb_len_head(w4, field_num, rev_since(w4, mark))
+      },
+    },
+  }
+}
+
+// --- 2. gRPC 1 B/byte `Bytes` Framing (`O(1)` `.slice`) ---
+
+/// Encodes a 5-byte length-prefixed gRPC frame in one reverse pass (`0 memmove`).
+grpc_b_encode_frame(compressed: bool, payload: Bytes, max_msg_bytes: int) -> Bytes | #grpcResourceExhausted {
+  if payload.len > max_msg_bytes || payload.len > WBF[#m31] { #grpcResourceExhausted } else {
+    rev_finish(rev_put_grpc_frame_head(rev_put_bytes(rev_writer_new(), payload), compressed, payload.len))
+  }
+}
+
+/// Decodes a 5-byte gRPC frame directly from `1 B/byte` [buf] at [off] using `O(1)` `Bytes.slice`.
+grpc_b_decode_frame(buf: Bytes, off: int, max_msg_bytes: int) -> GrpcBytesFrameOut
+  | #incomplete
+  | #grpcInternal
+  | #grpcResourceExhausted {
+  if off < 0 || off + WBF[#grpcHdr] > buf.len { #incomplete } else {
+    flag = wb_at(buf, off);
+    mlen = wb_u32be(buf, off + 1);
+    if flag != 0 && flag != 1 { #grpcInternal } else if mlen > max_msg_bytes {
+      #grpcResourceExhausted
+    } else if mlen > buf.len - off - WBF[#grpcHdr] { #incomplete } else {
+      start = off + WBF[#grpcHdr];
+      GrpcBytesFrameOut(
+        msg: GrpcBytesMsg(compressed: flag == 1, payload: buf.slice(start, start + mlen)),
+        next_off: start + mlen,
+      )
+    }
+  }
+}
+
+/// Parses gRPC `:path` (`/<Service>/<Method>`) over `1 B/byte` `Bytes` with `O(1)` `Bytes.slice`.
+grpc_b_parse_route(path: Bytes) -> GrpcBytesRoute | #grpcUnimplemented {
+  if path.len < 4 || wb_at(path, 0) != WBF[#slash] { #grpcUnimplemented } else {
+    lp = loop i {
+      initial .sl = -1;
+      initial .extra = false;
+      while 1 + i < path.len && !extra;
+      is_sl = wb_at(path, 1 + i) == WBF[#slash];
+      extra' = is_sl && sl != -1;
+      sl' = if is_sl && sl == -1 then 1 + i else sl;
+    };
+    if lp.sl <= 1 || lp.sl + 1 >= path.len || lp.extra { #grpcUnimplemented } else {
+      GrpcBytesRoute(service: path.slice(1, lp.sl), method: path.slice(lp.sl + 1, path.len))
+    }
+  }
+}
+
+// --- 3. HTTP/2 1 B/byte `Bytes` Framing (`O(1)` `.slice` & `RevBytesWriter`) ---
+
+/// Encodes one RFC 9113 HTTP/2 frame in a single reverse pass (`0 memmove`, 9-byte inline `SmallBytes` hdr).
+h2_b_encode_frame(f: H2BytesFrame, mfs: int) -> Bytes | #h2FrameSizeError | #h2ProtocolError {
+  ft_ok = (H2_FT_BM.inv[f.frame_type] else #outOfBounds -> #unk) != #unk;
+  if f.payload.len > mfs || f.payload.len > 16777215 { #h2FrameSizeError } else if f.stream_id < 0
+    || f.stream_id > WBF[#m31]
+    || !ft_ok { #h2ProtocolError } else {
+    w0 = rev_put_bytes(rev_writer_new(), f.payload);
+    rev_finish(rev_put_h2_frame_head(w0, f.payload.len, f.frame_type, f.flags, f.stream_id))
+  }
+}
+
+/// Decodes one RFC 9113 HTTP/2 frame from `1 B/byte` [buf] at [off] using `O(1)` `Bytes.slice`.
+h2_b_decode_frame(buf: Bytes, off: int, mfs: int) -> H2BytesDecodeOut
+  | #incomplete
+  | #h2FrameSizeError
+  | #h2ProtocolError {
+  if off < 0 || off + WBF[#h2Hdr] > buf.len { #incomplete } else {
+    plen = shl(wb_at(buf, off), WBC[#s16]) + shl(wb_at(buf, off + 1), WBC[#s8]) + wb_at(buf, off + 2);
+    ft = wb_at(buf, off + 3);
+    fl = wb_at(buf, off + 4);
+    sid = bitAnd(wb_u32be(buf, off + 5), WBF[#m31]);
+    end = off + WBF[#h2Hdr] + plen;
+    if plen > mfs { #h2FrameSizeError } else if end > buf.len { #incomplete } else if (H2_FT_BM.inv[ft]
+      else #outOfBounds -> #unk)
+      == #unk { #h2ProtocolError } else {
+      H2BytesDecodeOut(
+        frame: H2BytesFrame(
+          frame_type: ft,
+          flags: fl,
+          stream_id: sid,
+          payload: buf.slice(off + WBF[#h2Hdr], end),
+        ),
+        next_off: end,
+      )
+    }
+  }
+}
+
+// --- 4. QUIC 1 B/byte `Bytes` Varint & STREAM Frame (`O(1)` `.slice`) ---
+
+/// Decodes an RFC 9000 §16 QUIC variable-length integer directly from `1 B/byte` [buf] at [off].
+quic_b_decode_varint(buf: Bytes, off: int) -> BytesVarint | #incomplete = if off < 0 || off >= buf.len {
+  #incomplete
+} else {
+  b0 = wb_at(buf, off);
+  if b0 < WBQ[#qP2] { BytesVarint(value: b0, next_off: off + 1) } else {
+    v0 = bitAnd(b0, WBQ[#qV6]);
+    if b0 < WBQ[#qP4] {
+      if off + 2 > buf.len then #incomplete else BytesVarint(
+        value: shl(v0, WBC[#s8]) + wb_at(buf, off + 1),
+        next_off: off + 2,
+      )
+    } else if b0 < WBQ[#qP8] {
+      if off + 4 > buf.len then #incomplete else BytesVarint(
+        value: shl(v0, WBC[#s24])
+          + shl(wb_at(buf, off + 1), WBC[#s16])
+          + shl(wb_at(buf, off + 2), WBC[#s8])
+          + wb_at(buf, off + 3),
+        next_off: off + 4,
+      )
+    } else if off + 8 > buf.len { #incomplete } else {
+      hi = shl(v0, WBC[#s24])
+        + shl(wb_at(buf, off + 1), WBC[#s16])
+        + shl(wb_at(buf, off + 2), WBC[#s8])
+        + wb_at(buf, off + 3);
+      BytesVarint(value: shl(hi, 32) + wb_u32be(buf, off + 4), next_off: off + 8)
+    }
+  }
+};
+
+/// Encodes a QUIC STREAM frame onto `RevBytesWriter` in a single reverse pass (`0 memmove`).
+quic_b_rev_stream_frame(
+  w: RevBytesWriter,
+  stream_id: int,
+  offset: int,
+  fin: bool,
+  data: Bytes,
+) -> RevBytesWriter | #revVarintOverflow {
+  ft = bitOr(
+    QUIC_FT_BM[#st],
+    bitOr(if offset > 0 then WBQ[#qOff] else 0, bitOr(WBQ[#qLen], if fin then WBQ[#qFin] else 0)),
+  );
+  w1 = rev_put_bytes(w, data);
+  match rev_put_quic_varint(w1, data.len) {
+    #revVarintOverflow -> #revVarintOverflow,
+    w2 -> match if offset > 0 then rev_put_quic_varint(w2, offset) else w2 {
+      #revVarintOverflow -> #revVarintOverflow,
+      w3 -> match rev_put_quic_varint(w3, stream_id) {
+        #revVarintOverflow -> #revVarintOverflow,
+        w4 -> rev_put_u8(w4, ft),
+      },
+    },
+  }
+}
+
+/// Decodes a QUIC STREAM frame from `1 B/byte` [buf] at [off] with `O(1)` `Bytes.slice` payload.
+quic_b_decode_stream_frame(buf: Bytes, off: int) -> QuicBytesStream | #incomplete | #quicProtocolError {
+  if off < 0 || off >= buf.len { #incomplete } else {
+    ft = wb_at(buf, off);
+    if ft < QUIC_FT_BM[#st] || ft > 15 { #quicProtocolError } else {
+      match quic_b_decode_varint(buf, off + 1) {
+        #incomplete -> #incomplete,
+        sv -> {
+          has_off = bitAnd(ft, WBQ[#qOff]) != 0;
+          (p1, soff) = if !has_off then (sv.next_off, 0) else match quic_b_decode_varint(buf, sv.next_off) {
+            #incomplete -> (-1, 0),
+            ov -> (ov.next_off, ov.value),
+          };
+          if p1 < 0 { #incomplete } else {
+            has_len = bitAnd(ft, WBQ[#qLen]) != 0;
+            (p2, dlen) = if !has_len then (p1, buf.len - p1) else match quic_b_decode_varint(buf, p1) {
+              #incomplete -> (-1, 0),
+              lv -> (lv.next_off, lv.value),
+            };
+            en = p2 + dlen;
+            if p2 < 0 || en > buf.len { #incomplete } else {
+              QuicBytesStream(
+                stream_id: sv.value,
+                offset: soff,
+                fin: bitAnd(ft, WBQ[#qFin]) != 0,
+                data: buf.slice(p2, en),
+                next_off: en,
+              )
+            }
+          }
+        },
+      }
+    }
+  }
+}
+
+// --- 5. ASN.1/DER 1 B/byte `Bytes` Reader & Single-Pass `RevBytesWriter` ---
+
+/// Reads one canonical ASN.1 DER TLV cursor directly from `1 B/byte` [buf] at [p] within [limit].
+der_b_read(buf: Bytes, p: int, limit: int) -> DerBytesItem {
+  if p < 0 || p + 2 > limit || limit > buf.len { DerBytesItem(tag: -1, start: limit, end: limit) } else {
+    tag = wb_at(buf, p);
+    lead = wb_at(buf, p + 1);
+    count = if lead <= WBD[#derShort] then 0 else lead - 128;
+    hi = wb_at(buf, p + 2);
+    n = if count == 0 then lead else if count == 1 then hi else hi * WBD[#u8Mul] + wb_at(buf, p + 3);
+    start = p + 2 + count;
+    len_ok = lead <= WBD[#derShort]
+      || lead == WBD[#derLen1] && n >= 128
+      || lead == WBD[#derLen2] && n >= WBD[#u8Mul];
+    if tag > 0 && bitAnd(tag, 31) != 31 && len_ok && start + n <= limit {
+      DerBytesItem(tag:, start:, end: start + n)
+    } else { DerBytesItem(tag: -1, start: limit, end: limit) }
+  }
+}
+
+/// Extracts the content slice of a validated [DerBytesItem] in `O(1)` via zero-copy `Bytes.slice`.
+der_b_slice(buf: Bytes, v: DerBytesItem) -> Bytes = if v.tag < 0 || v.start > v.end || v.end > buf.len {
+  Bytes()
+} else { buf.slice(v.start, v.end) };
+
+/// Emits one canonical ASN.1 DER TLV `(tag, body)` in reverse order (`0 memmove`).
+der_b_rev_tlv(w: RevBytesWriter, tag: int, body: Bytes) -> RevBytesWriter | #revDerLenOverflow {
+  w1 = rev_put_bytes(w, body);
+  rev_put_der_tlv_head(w1, tag, body.len)
+}
+
+// --- 6. Linear Scaling Benchmarks & Self-Check ---
+
+/// Strictly `O(N)` `Bytes` + `RevBytesWriter` Protobuf/HTTP2/QUIC/DER round-trip benchmark over [n] frames.
+wire_bytes_bench_roundtrip_linear(n: int) -> int {
+  pl = Bytes(0x41, 0x42, 0x43, 0x44);
+  w_end = loop i {
+    initial .w = rev_writer_new();
+    while i < n;
+    w1 = pb_b_rev_submessage(w, 2, i mod 256 + 1, pl) else #revVarintOverflow -> w;
+    w' = w1;
+  }.w;
+  pb_wire = rev_finish(w_end);
+  pb_cnt = pb_b_scan_fields(pb_wire) else _ -> 0;
+  h2_wire = h2_b_encode_frame(
+    H2BytesFrame(frame_type: H2_FT_BM[#da], flags: 1, stream_id: 3, payload: pb_wire),
+    pb_wire.len + 16,
+  )
+    else _ -> Bytes();
+  h2_dec = h2_b_decode_frame(h2_wire, 0, pb_wire.len + 16) else _ -> H2BytesDecodeOut();
+  pb_cnt + h2_dec.frame.payload.len
+}
+
+/// Verifies all 5 `1 B/byte` `Bytes` + `RevBytesWriter` + BiMap wire codecs and returns `42` on pass.
+wire_bytes_codecs_self_check() -> int {
+  pl = Bytes(0x68, 0x69);
+  pb_w = pb_b_rev_submessage(rev_writer_new(), 2, 150, pl) else #revVarintOverflow -> rev_writer_new();
+  pb = rev_finish(pb_w);
+  pb_cnt = pb_b_scan_fields(pb) else _ -> 0;
+  gr_raw = grpc_b_encode_frame(false, pl, 1024) else #grpcResourceExhausted -> Bytes();
+  gr_dec = grpc_b_decode_frame(gr_raw, 0, 1024) else _ -> GrpcBytesFrameOut();
+  rt = grpc_b_parse_route(Bytes(47, 83, 47, 77)) else #grpcUnimplemented -> GrpcBytesRoute();
+  h2_raw = h2_b_encode_frame(
+    H2BytesFrame(frame_type: H2_FT_BM[#da], flags: 1, stream_id: 5, payload: pl),
+    16384,
+  )
+    else _ -> Bytes();
+  h2_dec = h2_b_decode_frame(h2_raw, 0, 16384) else _ -> H2BytesDecodeOut();
+  q_raw = rev_finish(
+    quic_b_rev_stream_frame(rev_writer_new(), 4, 12, true, pl) else #revVarintOverflow -> rev_writer_new(),
+  );
+  q_dec = quic_b_decode_stream_frame(q_raw, 0) else _ -> QuicBytesStream();
+  d_raw = rev_finish(
+    der_b_rev_tlv(rev_writer_new(), DER_TAG_BM[#seq], Bytes(0x04, 0x02, 0x61, 0x62))
+      else #revDerLenOverflow -> rev_writer_new(),
+  );
+  d_item = der_b_read(d_raw, 0, d_raw.len);
+  d_inner = der_b_slice(d_raw, d_item);
+  ok1 = pb_cnt == 1 && gr_dec.msg.payload.len == 2 && rt.service.len == 1 && rt.method.len == 1;
+  ok2 = h2_dec.frame.stream_id == 5 && h2_dec.frame.payload.len == 2 && q_dec.stream_id == 4 && q_dec.fin;
+  d_kind = DER_TAG_BM.inv[d_item.tag] else #notFound -> #other;
+  ok3 = d_item.tag == DER_TAG_BM[#seq] && d_inner.len == 4 && d_kind == #seq;
+  if ok1 && ok2 && ok3 then 42 else 0
+}
+
+/// Entrypoint running the unified `Bytes` + `RevBytesWriter` wire codec self-check.
+main() -> int = wire_bytes_codecs_self_check();

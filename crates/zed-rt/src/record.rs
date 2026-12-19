@@ -109,6 +109,25 @@ fn canonicalize_record_fields(fields: &[(u32, Word)]) -> SmallRecordBuf {
                 .collect(),
         );
     }
+    if fields.len() <= INLINE_RECORD_CAP {
+        let n = fields.len();
+        let mut indexed = [(0u32, 0usize, Word::unit()); INLINE_RECORD_CAP];
+        for (i, &(k, v)) in fields.iter().enumerate() {
+            indexed[i] = (k, i, v);
+        }
+        sort_indexed_fields(&mut indexed[..n]);
+        let mut buf = [RecordField::new(0, Word::unit()); INLINE_RECORD_CAP];
+        let mut out_len = 0usize;
+        for &(k, _, v) in &indexed[..n] {
+            if out_len > 0 && buf[out_len - 1].key == k {
+                buf[out_len - 1].value = v;
+            } else {
+                buf[out_len] = RecordField::new(k, v);
+                out_len += 1;
+            }
+        }
+        return SmallRecordBuf::Inline(buf, out_len);
+    }
     let mut indexed: Vec<(u32, usize, Word)> = fields
         .iter()
         .enumerate()

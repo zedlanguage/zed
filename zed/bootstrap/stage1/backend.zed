@@ -4,10 +4,7 @@
 //! - Stage 6: Trap-safe algebraic optimizer ([s1_opt_zir]: const-folding, identities, Euclidean `div`/`mod`)
 //! - Stage 7: Independent sealed certificate verifier ([s1_verify_zir_cert]: SSA rank, types, CFG, RC)
 //! - Stage 8: CLIF emission + stripped ELF64 layout plan (`< 1 MB`, `0` compiler symbols) + canonical bytes
-//! - Stage 9: Step-bounded exact ZIR evaluator ([s1_eval_zir]) with lazy `if` control flow matching
-//!   `zed-kernel`
-
-// --- 1. Flat SSA ZIR Data Model & Elaboration (Stage 5) ---
+//! - Stage 9: Step-bounded exact ZIR evaluator ([s1_eval_zir]) with lazy `if` control flow
 
 /// Stage-1 backend scalar type tags (`1 = int`, `2 = bool`).
 local BTY = { #int -> 1, #bool -> 2 };
@@ -30,8 +27,8 @@ local BZ3 = { #sel -> 16, #call -> 17, #ret -> 18, #copy -> 19, #brFalse -> 20, 
 /// Stage-1 flat metadata strides, call-immediate packing, arity cap, and obligation weight.
 local BLAY = { #fnStride -> 10, #astStride -> 6, #callShift -> 4, #maxParams -> 2, #oblsPerNode -> 2 };
 
-/// Stage-1 ELF64 layout, artifact framing, error codes, and evaluator depth limits.
-local S1_BE = { #u8Mask -> 255, #byteShift -> 8, #emX86_64 -> 62, #errCodegen -> 7, #errSymLeak -> 10 };
+/// Stage-1 ELF64 layout, artifact framing, error codes, and 64-bit signed bound.
+local S1_BE = { #u8 -> 255, #bsh -> 8, #x64 -> 62, #eCg -> 7, #eSym -> 10, #i64Max -> 9223372036854775807 };
 
 /// Stage-1 ELF64 section sizes, size cap, and recursion depth limit.
 local S1_ELF = { #errSizeCap -> 11, #elfMax -> 1000000, #inst -> 16, #ehdr -> 160, #ro -> 256 };
@@ -41,9 +38,6 @@ local S1_ALN = { #rela -> 24, #note -> 32, #shdr -> 320, #a4 -> 4, #a8 -> 8, #a1
 
 /// Canonical `"S1AR"` Stage-1 artifact domain magic bytes.
 local S1_AR_MAGIC = [83, 49, 65, 82];
-
-/// Signed 64-bit minimum value (`INT64_MIN`) used for division/negation overflow guards.
-local S1_BE_I64_MIN = -9223372036854775807 - 1;
 
 /// Direct AST-tag to ZIR-opcode table indexed by flat AST tag (`0..=13`).
 local BE_AST_ZOP = [0, 1, 2, 3, 4, 0, 16, 17, 0, 0, 0, 0, 20, 21];
@@ -69,10 +63,10 @@ local bm(a: [int], i: int) -> int = a[i] else #outOfBounds -> -1;
 /// Safe boolean array lookup returning `false` on `#outOfBounds`.
 local bp(a: [bool], i: int) -> bool = a[i] else #outOfBounds -> false;
 
-/// Safe ZIR node lookup returning [s1_zero_node] on `#outOfBounds`.
+/// Safe ZIR node lookup returning `s1_zero_node` on `#outOfBounds`.
 local bn(a: [S1ZirNode], i: int) -> S1ZirNode = a[i] else #outOfBounds -> s1_zero_node();
 
-/// Safe ZIR function lookup returning [s1_zero_fn] on `#outOfBounds`.
+/// Safe ZIR function lookup returning `s1_zero_fn` on `#outOfBounds`.
 local bf(a: [S1ZirFunc], i: int) -> S1ZirFunc = a[i] else #outOfBounds -> s1_zero_fn();
 
 /// Safe integer map lookup returning `-1` on `#notFound`.
@@ -111,6 +105,59 @@ local mget(m: Map(int, int), k: int, lo: int) -> (bool, int) = if k >= lo && k i
   mv(m, k),
 ) else (false, 0);
 
+/// Emits and backpatches one flat AST node [aid] for function [fi] during [s1_elab_to_zir].
+local s1_emit_zir_node(
+  fi: int,
+  aid: int,
+  ast_flat: [int],
+  ns: [S1ZirNode],
+  amap: Map(int, int),
+  stk: [int],
+) -> ([S1ZirNode], Map(int, int), [int]) {
+  b = aid * BLAY[#astStride];
+  tag = bg(ast_flat, b);
+  ty = bg(ast_flat, b + 1);
+  op = bg(ast_flat, b + 2);
+  na = bm(ast_flat, b + 3);
+  nb = bm(ast_flat, b + 4);
+  nc = bm(ast_flat, b + 5);
+  za = if na >= 0 then mm(amap, na) else -1;
+  zb = if nb >= 0 then mm(amap, nb) else -1;
+  zc = if tag == BA[#if] && nc >= 0 then mm(amap, nc) else -1;
+  is_alias = tag == BAS[#var] || tag == BAS[#localDef] || tag == BAS[#scopeExit];
+  is_br = tag == BAS[#ifThen] || tag == BAS[#ifElse];
+  popped = if tag == BAS[#ifElse] || tag == BA[#if] then (stk.pop() else #empty -> (stk, -1)) else (stk, -1);
+  z_cur = ns.len;
+  ns_pre = if tag == BA[#if] && popped[1] >= 0 then set_node(
+    ns,
+    popped[1],
+    bn(ns, popped[1]) with { imm = z_cur },
+  ) else ns;
+  do_emit = tag != BAS[#scopeEnter] && !is_alias;
+  zop = if tag == BA[#binop] then BZ1[#neg] + op else bg(BE_AST_ZOP, tag);
+  zty = if tag == BAS[#ifThen] then BTY[#bool] else if tag == BAS[#ifElse] then BTY[#int] else ty;
+  zimm = if tag == BA[#if] || is_br then 0 else if tag == BA[#call] then op * BLAY[#callShift] + nc else op;
+  z0 = if tag == BAS[#ifElse] then -1 else za;
+  z1 = if is_br then -1 else zb;
+  z2 = if tag == BA[#if] then zc else -1;
+  ns_pushed = if do_emit then ns_pre.push(
+    S1ZirNode(func_id: fi, op: zop, ty: zty, imm: zimm, in0: z0, in1: z1, in2: z2),
+  ) else ns_pre;
+  ns_out = if tag == BAS[#ifElse] && popped[1] >= 0 then set_node(
+    ns_pushed,
+    popped[1],
+    bn(ns_pushed, popped[1]) with { imm = z_cur + 1 },
+  ) else ns_pushed;
+  amap_out = if tag == BAS[#scopeEnter] || is_br then amap else if is_alias then amap.set(
+    aid,
+    za,
+  ) else amap.set(aid, z_cur);
+  stk_out = if tag == BAS[#ifThen] then stk.push(z_cur) else if tag == BAS[#ifElse] then popped[0].push(
+    z_cur,
+  ) else if tag == BA[#if] then popped[0] else stk;
+  (ns_out, amap_out, stk_out)
+}
+
 /// Lowers flat typed AST ([ast_flat] + [fn_meta]) to SSA [S1ZirNode]s, backpatching `BR_FALSE`/`JMP`.
 s1_elab_to_zir(fn_count: int, fn_meta: [int], ast_flat: [int], main_fn_id: int) -> S1ZirModule {
   outer = loop fi {
@@ -120,67 +167,30 @@ s1_elab_to_zir(fn_count: int, fn_meta: [int], ast_flat: [int], main_fn_id: int) 
     fb = fi * BLAY[#fnStride];
     pcnt = bg(fn_meta, fb + 1);
     rty = bg(fn_meta, fb + 2);
-    root_ast = bg(fn_meta, fb + 3);
     n_start = bg(fn_meta, fb + 4);
-    n_end = bg(fn_meta, fb + 5);
     p0t = if pcnt >= 1 then bg(fn_meta, fb + 7) else 0;
     p1t = if pcnt >= BLAY[#maxParams] then bg(fn_meta, fb + 9) else 0;
     z_start = nodes.len;
     sim = loop k {
-      while k < n_end - n_start;
+      while k < bg(fn_meta, fb + 5) - n_start;
       initial .ns = nodes;
       initial .amap: Map(int, int) = Map();
       initial stk: [int] = [];
-      aid = n_start + k;
-      b = aid * BLAY[#astStride];
-      tag = bg(ast_flat, b);
-      ty = bg(ast_flat, b + 1);
-      op = bg(ast_flat, b + 2);
-      na = bm(ast_flat, b + 3);
-      nb = bm(ast_flat, b + 4);
-      nc = bm(ast_flat, b + 5);
-      za = if na >= 0 then mm(amap, na) else -1;
-      zb = if nb >= 0 then mm(amap, nb) else -1;
-      zc = if tag == BA[#if] && nc >= 0 then mm(amap, nc) else -1;
-      is_alias = tag == BAS[#var] || tag == BAS[#localDef] || tag == BAS[#scopeExit];
-      is_br = tag == BAS[#ifThen] || tag == BAS[#ifElse];
-      popped = if tag == BAS[#ifElse] || tag == BA[#if] then (stk.pop() else #empty -> (stk, -1)) else (
-        stk,
-        -1,
-      );
-      z_cur = ns.len;
-      ns_pre = if tag == BA[#if] && popped[1] >= 0 then set_node(
-        ns,
-        popped[1],
-        bn(ns, popped[1]) with { imm = z_cur },
-      ) else ns;
-      do_emit = tag != BAS[#scopeEnter] && !is_alias;
-      zop = if tag == BA[#binop] then BZ1[#neg] + op else bg(BE_AST_ZOP, tag);
-      zty = if tag == BAS[#ifThen] then BTY[#bool] else if tag == BAS[#ifElse] then BTY[#int] else ty;
-      zimm = if tag == BA[#if] || is_br then 0 else if tag == BA[#call] then op * BLAY[#callShift]
-        + nc else op;
-      z0 = if tag == BAS[#ifElse] then -1 else za;
-      z1 = if is_br then -1 else zb;
-      z2 = if tag == BA[#if] then zc else -1;
-      ns_pushed = if do_emit then ns_pre.push(
-        S1ZirNode(func_id: fi, op: zop, ty: zty, imm: zimm, in0: z0, in1: z1, in2: z2),
-      ) else ns_pre;
-      ns' = if tag == BAS[#ifElse] && popped[1] >= 0 then set_node(
-        ns_pushed,
-        popped[1],
-        bn(ns_pushed, popped[1]) with { imm = z_cur + 1 },
-      ) else ns_pushed;
-      amap' = if tag == BAS[#scopeEnter] || is_br then amap else if is_alias then amap.set(
-        aid,
-        za,
-      ) else amap.set(aid, z_cur);
-      stk' = if tag == BAS[#ifThen] then stk.push(z_cur) else if tag == BAS[#ifElse] then popped[0].push(
-        z_cur,
-      ) else if tag == BA[#if] then popped[0] else stk;
+      st = s1_emit_zir_node(fi, n_start + k, ast_flat, ns, amap, stk);
+      ns' = st[0];
+      amap' = st[1];
+      stk' = st[2];
     };
-    z_root = mm(sim.amap, root_ast);
     ns_fin = sim.ns.push(
-      S1ZirNode(func_id: fi, op: BZ3[#ret], ty: rty, imm: 0, in0: z_root, in1: -1, in2: -1),
+      S1ZirNode(
+        func_id: fi,
+        op: BZ3[#ret],
+        ty: rty,
+        imm: 0,
+        in0: mm(sim.amap, bg(fn_meta, fb + 3)),
+        in1: -1,
+        in2: -1,
+      ),
     );
     nodes' = ns_fin;
     funcs' = funcs.push(
@@ -289,11 +299,9 @@ local s1_check_zir_all(m: S1ZirModule) -> (int, int) = if m.funcs.len == 0
 /// Validates [S1ZirModule] [m], returning `0` on pass or a positive failing index/error code.
 s1_validate_zir(m: S1ZirModule) -> int = s1_check_zir_all(m)[0];
 
-// --- 2. Optimizer (Stage 6: Trap-Safe Constant Folding + Pure Identities + Euclidean `div`/`mod`) ---
-
 /// Folds arithmetic/comparison [op] on [a] and [b]; refuses `div`/`mod` by 0 or `INT64_MIN / -1`.
 local s1_fold_binop(op: int, a: int, b: int) -> (bool, int, int) {
-  db = b == 0 || a == S1_BE_I64_MIN && b == -1;
+  db = b == 0 || a == -S1_BE[#i64Max] - 1 && b == -1;
   ti = BTY[#int];
   tb = BTY[#bool];
   if op == BZ1[#add] { (true, ti, a + b) } else if op == BZ1[#sub] { (true, ti, a - b) } else if op
@@ -310,6 +318,7 @@ local s1_fold_binop(op: int, a: int, b: int) -> (bool, int, int) {
 
 /// Single-pass `O(N)` trap-safe algebraic simplifier and constant folder over [m] preserving SSA and CFG.
 s1_opt_zir(m: S1ZirModule) -> S1ZirModule {
+  i64_min = -S1_BE[#i64Max] - 1;
   sim = loop i {
     while i < m.nodes.len;
     initial .out: [S1ZirNode] = [];
@@ -323,7 +332,7 @@ s1_opt_zir(m: S1ZirModule) -> S1ZirModule {
     p2 = if nd.in2 >= 0 then bp(pure, nd.in2) else false;
     c0 = nd.in0 >= 0 && (n0.op == BZ1[#cInt] || n0.op == BZ1[#cBool]);
     c1 = nd.in1 >= 0 && (n1.op == BZ1[#cInt] || n1.op == BZ1[#cBool]);
-    rw = if op == BZ1[#neg] && c0 && n0.op == BZ1[#cInt] && n0.imm != S1_BE_I64_MIN {
+    rw = if op == BZ1[#neg] && c0 && n0.op == BZ1[#cInt] && n0.imm != i64_min {
       (true, BZ1[#cInt], BTY[#int], -n0.imm, -1)
     } else if op >= BZ1[#add] && op <= BZ2[#ge] && c0 && c1 {
       fl = s1_fold_binop(op, n0.imm, n1.imm);
@@ -360,15 +369,9 @@ s1_opt_zir(m: S1ZirModule) -> S1ZirModule {
   S1ZirModule(funcs: m.funcs, nodes: sim.out, main_fn_id: m.main_fn_id)
 }
 
-// --- 3. Independent Sealed Proof-Kernel Verifier (Stage 7) ---
-
 /// Re-verifies topological SSA monotonicity, type preservation, branch targets, and Perceus scalar RC for
 /// [m].
-///
-/// Returns count of verified proof obligations (`> 0`), or `0` on verification failure.
 s1_verify_zir_cert(m: S1ZirModule) -> int = s1_check_zir_all(m)[1];
-
-// --- 4. CLIF Lowering, Stripped ELF64 Plan & Canonical Artifact Bytes (Stage 8) ---
 
 /// Stage-8 CLIF lowering, stripped ELF64 size budget, and framed artifact bytes returned by
 /// [s1_codegen_clif_and_elf].
@@ -397,15 +400,13 @@ s1_codegen_clif_and_elf(
   m: S1ZirModule,
   compiler_sym_leaks: int,
   extra_code_bytes: int,
-) -> S1CodegenOut = if compiler_sym_leaks != 0 { s1_cg_err(S1_BE[#errSymLeak]) } else if extra_code_bytes
-  < 0 { s1_cg_err(S1_BE[#errCodegen]) } else {
+) -> S1CodegenOut = if compiler_sym_leaks != 0 { s1_cg_err(S1_BE[#eSym]) } else if extra_code_bytes < 0 {
+  s1_cg_err(S1_BE[#eCg])
+} else {
+  u8m = S1_BE[#u8];
+  bsh = S1_BE[#bsh];
   hdr = S1_AR_MAGIC
-    ++ [
-      bitAnd(m.funcs.len, S1_BE[#u8Mask]),
-      bitAnd(m.nodes.len, S1_BE[#u8Mask]),
-      bitAnd(shr(m.nodes.len, S1_BE[#byteShift]), S1_BE[#u8Mask]),
-      S1_BE[#emX86_64],
-    ];
+    ++ [bitAnd(m.funcs.len, u8m), bitAnd(m.nodes.len, u8m), bitAnd(shr(m.nodes.len, bsh), u8m), S1_BE[#x64]];
   low = loop i {
     while i < m.nodes.len;
     initial .buf = hdr;
@@ -415,17 +416,18 @@ s1_codegen_clif_and_elf(
     valid = cc > 0;
     bad' = bad || !valid;
     buf' = if valid then buf
-      .push(cc div S1_BE[#byteShift])
-      .push(cc mod S1_BE[#byteShift])
-      .push(bitAnd(nd.imm, S1_BE[#u8Mask]))
-      .push(bitAnd(nd.in0 + 1, S1_BE[#u8Mask])) else buf;
+      .push(cc div bsh)
+      .push(cc mod bsh)
+      .push(bitAnd(nd.imm, u8m))
+      .push(bitAnd(nd.in0 + 1, u8m)) else buf;
   };
-  if low.bad { s1_cg_err(S1_BE[#errCodegen]) } else {
-    code_sz = m.nodes.len * S1_ELF[#inst] + extra_code_bytes;
-    ro_off = align_up(S1_ELF[#ehdr] + code_sz, S1_ALN[#a16]);
+  if low.bad { s1_cg_err(S1_BE[#eCg]) } else {
+    ro_off = align_up(S1_ELF[#ehdr] + m.nodes.len * S1_ELF[#inst] + extra_code_bytes, S1_ALN[#a16]);
     rela_off = align_up(ro_off + S1_ELF[#ro], S1_ALN[#a8]);
-    note_off = align_up(rela_off + m.funcs.len * S1_ALN[#rela], S1_ALN[#a4]);
-    shdr_off = align_up(note_off + S1_ALN[#note], S1_ALN[#a8]);
+    shdr_off = align_up(
+      align_up(rela_off + m.funcs.len * S1_ALN[#rela], S1_ALN[#a4]) + S1_ALN[#note],
+      S1_ALN[#a8],
+    );
     total = shdr_off + S1_ALN[#shdr];
     if total >= S1_ELF[#elfMax] then s1_cg_err(S1_ELF[#errSizeCap]) with {
       clif_inst_count = m.nodes.len,
@@ -440,8 +442,6 @@ s1_codegen_clif_and_elf(
   }
 };
 
-// --- 5. Step-Bounded Exact ZIR Reference Evaluator (Stage 9) ---
-
 /// Executes one ZIR call [frame] (`[fid, arg0, arg1, depth]`) with depth cap 32 and lazy branching.
 local s1_eval_fn_bounded(m: S1ZirModule, frame: [int]) -> (bool, int) {
   fid = bg(frame, 0);
@@ -450,6 +450,7 @@ local s1_eval_fn_bounded(m: S1ZirModule, frame: [int]) -> (bool, int) {
   depth = bg(frame, 3);
   if depth > S1_ALN[#depth] || fid < 0 || fid >= m.funcs.len { (false, 0) } else {
     f = bf(m.funcs, fid);
+    i64_min = -S1_BE[#i64Max] - 1;
     sim = loop {
       initial pc = f.start;
       initial vals: Map(int, int) = Map();
@@ -465,7 +466,7 @@ local s1_eval_fn_bounded(m: S1ZirModule, frame: [int]) -> (bool, int) {
       step = if op == BZ1[#cInt] || op == BZ1[#cBool] { (true, nd.imm) } else if op == BZ1[#param] {
         (true, if nd.imm == 0 then arg0 else arg1)
       } else if op == BZ1[#neg] {
-        if !r0[0] || r0[1] == S1_BE_I64_MIN then (false, 0) else (true, -r0[1])
+        if !r0[0] || r0[1] == i64_min then (false, 0) else (true, -r0[1])
       } else if op == BZ3[#sel] { if !r0[0] then (false, 0) else if r0[1] != 0 then r1 else r2 } else if op
         == BZ3[#call] {
         ar = nd.imm mod BLAY[#callShift];

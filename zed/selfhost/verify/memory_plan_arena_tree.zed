@@ -179,7 +179,7 @@ verify_region_index_build(module: ZirModule) -> VerifyRegionIndex {
     if ri < 0 || ri >= nr {
       stk' = rest;
     } else if f.exiting {
-      tout' = tout.set(ri, timer) else #outOfBounds -> tout;
+      tout' = tout.set(ri, timer) else #outOfBounds -> [];
       stk' = rest;
     } else {
       t1 = timer + 1;
@@ -188,11 +188,11 @@ verify_region_index_build(module: ZirModule) -> VerifyRegionIndex {
         || match reg.kind { #parBoolBranch -> true, #parForkBranch -> true, #dagChunk -> true, _ -> false };
       th = match reg.kind { #thetaBody -> #some(ri), _ -> f.theta };
       timer' = t1;
-      tin' = tin.set(ri, t1) else #outOfBounds -> tin;
-      depth' = depth.set(ri, f.depth) else #outOfBounds -> depth;
-      in_crypto' = in_crypto.set(ri, f.crypto) else #outOfBounds -> in_crypto;
-      in_par' = in_par.set(ri, is_par) else #outOfBounds -> in_par;
-      nearest_theta' = nearest_theta.set(ri, th) else #outOfBounds -> nearest_theta;
+      tin' = tin.set(ri, t1) else #outOfBounds -> [];
+      depth' = depth.set(ri, f.depth) else #outOfBounds -> [];
+      in_crypto' = in_crypto.set(ri, f.crypto) else #outOfBounds -> [];
+      in_par' = in_par.set(ri, is_par) else #outOfBounds -> [];
+      nearest_theta' = nearest_theta.set(ri, th) else #outOfBounds -> [];
       s1 = rest.push(f with { exiting = true, par = is_par, theta = th });
       stk' = push_region_children(module, f with { depth = f.depth + 1, par = is_par, theta = th }, s1);
     };

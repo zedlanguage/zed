@@ -16,59 +16,43 @@ import domains.injective.types.{InjectivityWitness, catalog_entry_number};
 import types.arena.{ty_arena_new, ty_array, ty_intern};
 import types.arena_node.{TypeId};
 
-local EXPECTED_SORT_NONE = 0;
-
-local EXPECTED_SORT_DESC = 1;
-
-local EXPECTED_SORT_KEY = 2;
-
-local EXPECTED_SORT_REV = 4;
-
-local EXPECTED_SORT_ALL = 7;
-
-local EXPECTED_SLICE_NONE = 0;
-
-local EXPECTED_SLICE_DESC = 1;
-
-local EXPECTED_SLICE_INC = 2;
-
-local EXPECTED_SLICE_RANGE = 4;
-
-local EXPECTED_SLICE_KEY = 8;
-
-local EXPECTED_SLICE_ALL = 15;
-
-local CATALOG_VERSION_V2 = 2;
-
-local WIDEN_ARITY_TWO = 2;
-
-local AFFINE_SLOPE_ONE = 1;
-
-local AFFINE_OFFSET_ZERO = 0;
-
-local MOD_TWO = 2;
-
-local MOD_THREE = 3;
-
-local MOD_FIVE = 5;
-
-local MOD_SEVEN = 7;
-
-local EXPECTED_CHECKSUM = 7;
+/// Auto-total constant map of local numeric constants.
+local C = {
+  #expectedSortNone -> 0,
+  #expectedSortDesc -> 1,
+  #expectedSortKey -> 2,
+  #expectedSortRev -> 4,
+  #expectedSortAll -> 7,
+  #expectedSliceNone -> 0,
+  #expectedSliceDesc -> 1,
+  #expectedSliceInc -> 2,
+  #expectedSliceRange -> 4,
+  #expectedSliceKey -> 8,
+  #expectedSliceAll -> 15,
+  #catalogVersionV2 -> 2,
+  #widenArityTwo -> 2,
+  #affineSlopeOne -> 1,
+  #affineOffsetZero -> 0,
+  #modTwo -> 2,
+  #modThree -> 3,
+  #modFive -> 5,
+  #modSeven -> 7,
+  #expectedChecksum -> 7,
+};
 
 /// Verifies `encode_ksort_flags` and `encode_kslice_key_flags` bitmask parity with Rust.
 test_r3_flag_encoding() -> bool {
-  s0 = encode_ksort_flags(false, false, false) == EXPECTED_SORT_NONE;
-  s1 = encode_ksort_flags(true, false, false) == EXPECTED_SORT_DESC;
-  s2 = encode_ksort_flags(false, true, false) == EXPECTED_SORT_KEY;
-  s3 = encode_ksort_flags(false, false, true) == EXPECTED_SORT_REV;
-  s4 = encode_ksort_flags(true, true, true) == EXPECTED_SORT_ALL;
-  k0 = encode_kslice_key_flags(false, false, false, false) == EXPECTED_SLICE_NONE;
-  k1 = encode_kslice_key_flags(true, false, false, false) == EXPECTED_SLICE_DESC;
-  k2 = encode_kslice_key_flags(false, true, false, false) == EXPECTED_SLICE_INC;
-  k3 = encode_kslice_key_flags(false, false, true, false) == EXPECTED_SLICE_RANGE;
-  k4 = encode_kslice_key_flags(false, false, false, true) == EXPECTED_SLICE_KEY;
-  k5 = encode_kslice_key_flags(true, true, true, true) == EXPECTED_SLICE_ALL;
+  s0 = encode_ksort_flags(false, false, false) == C[#expectedSortNone];
+  s1 = encode_ksort_flags(true, false, false) == C[#expectedSortDesc];
+  s2 = encode_ksort_flags(false, true, false) == C[#expectedSortKey];
+  s3 = encode_ksort_flags(false, false, true) == C[#expectedSortRev];
+  s4 = encode_ksort_flags(true, true, true) == C[#expectedSortAll];
+  k0 = encode_kslice_key_flags(false, false, false, false) == C[#expectedSliceNone];
+  k1 = encode_kslice_key_flags(true, false, false, false) == C[#expectedSliceDesc];
+  k2 = encode_kslice_key_flags(false, true, false, false) == C[#expectedSliceInc];
+  k3 = encode_kslice_key_flags(false, false, true, false) == C[#expectedSliceRange];
+  k4 = encode_kslice_key_flags(false, false, false, true) == C[#expectedSliceKey];
+  k5 = encode_kslice_key_flags(true, true, true, true) == C[#expectedSliceAll];
   s0 && s1 && s2 && s3 && s4 && k0 && k1 && k2 && k3 && k4 && k5
 } test { () -> true }
 
@@ -124,16 +108,16 @@ test_remap_plan_witness_all_arms() -> bool {
   ok_none = remap_plan_kernel_witness(make_test_remap_plan(t_int, #none)) is #residue;
   ok_id = remap_plan_kernel_witness(make_test_remap_plan(t_int, synthesize_identity_cert())) is #identity;
   ok_widen = remap_plan_kernel_witness(
-    make_test_remap_plan(t_int, build_widen_certificate(WIDEN_ARITY_TWO)),
+    make_test_remap_plan(t_int, build_widen_certificate(C[#widenArityTwo])),
   ) is #residue;
 
   w_cat = InjectivityWitness(
-    catalog_version: CATALOG_VERSION_V2,
+    catalog_version: C[#catalogVersionV2],
     entry: #strictMonotone,
     invertibility: #bijective,
     requires_collision_atom: false,
     sub_witnesses: [],
-    detail: #dMonotoneIntAffine(AFFINE_SLOPE_ONE, AFFINE_OFFSET_ZERO),
+    detail: #dMonotoneIntAffine(C[#affineSlopeOne], C[#affineOffsetZero]),
   );
   cat_cert = InjectivityCertificate(
     witness: w_cat,
@@ -154,12 +138,12 @@ bench_r3_flag_encoding(n: int) -> int = loop {
   initial .i = 0;
   initial .acc = 0;
   while i < n;
-  sf = encode_ksort_flags(i mod MOD_TWO == 0, i mod MOD_THREE == 0, i mod MOD_FIVE == 0);
+  sf = encode_ksort_flags(i mod C[#modTwo] == 0, i mod C[#modThree] == 0, i mod C[#modFive] == 0);
   kf = encode_kslice_key_flags(
-    i mod MOD_TWO == 0,
-    i mod MOD_THREE == 0,
-    i mod MOD_FIVE == 0,
-    i mod MOD_SEVEN == 0,
+    i mod C[#modTwo] == 0,
+    i mod C[#modThree] == 0,
+    i mod C[#modFive] == 0,
+    i mod C[#modSeven] == 0,
   );
   acc' = acc + sf + kf;
   i' = i + 1;
@@ -168,5 +152,5 @@ bench_r3_flag_encoding(n: int) -> int = loop {
 /// Runs all pure-Zed kernel bridge parity checks and returns a deterministic checksum.
 kernel_bridge_parity_checksum() -> int {
   ok = test_r3_flag_encoding() && test_reduce_policy_and_concat() && test_remap_plan_witness_all_arms();
-  if ok then EXPECTED_CHECKSUM else 0
+  if ok then C[#expectedChecksum] else 0
 } test { () -> 7 }

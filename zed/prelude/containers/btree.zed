@@ -1,0 +1,449 @@
+//! Pure-Zed flat-arena `BTree` ordered map (`zed/prelude/containers/btree.zed`, DOCS/TODO §9.2).
+//!
+//! Zero-wrapper order-4 (`t = 4`, `MAX_KEYS = 7`, `MAX_CHILDREN = 8`) B-Tree map (`int -> int`) stored in
+//! flat SoA arena arrays with Perceus `RC == 1` in-place slot mutation
+//! (`xs.set(i, v) else #outOfBounds -> []`), `O(log n)` lookup/insert/delete/min/max, and `O(log n + k)`
+//! in-order range queries (`<= O(n log n)` for `n` operations).
+
+/// Order-4 flat-arena B-Tree map (`int -> int`).
+struct BTree {
+  root: int,
+  len: int,
+  node_count: int,
+  n_len: [int],
+  n_leaf: [int],
+  keys: [int],
+  vals: [int],
+  children: [int],
+}
+
+local struct BtUpdate { found: bool, tree: BTree }
+
+local struct BtRich { tree: BTree, child: int }
+
+local struct BtKv { ks: [int], vs: [int] }
+
+local bt_get(xs: [int], idx: int) -> int = xs[idx] else #outOfBounds -> 0;
+
+local bt_set(xs: [int], idx: int, val: int) -> [int] = xs.set(idx, val) else #outOfBounds -> [];
+
+local bt_push_n(xs: [int], n: int, val: int) -> [int] = loop i {
+  initial .acc = xs;
+  while i < n;
+  acc' = acc.push(val);
+}.acc;
+
+local bt_mk(r: int, l: int, nc: int, nl: [int], lf: [int], ks: [int], vs: [int], ch: [int]) -> BTree = BTree(
+  root: r,
+  len: l,
+  node_count: nc,
+  n_len: nl,
+  n_leaf: lf,
+  keys: ks,
+  vals: vs,
+  children: ch,
+);
+
+local bt_alloc_node(t: BTree, leaf: int) -> BTree = bt_mk(
+  t.root,
+  t.len,
+  t.node_count + 1,
+  t.n_len.push(0),
+  t.n_leaf.push(leaf),
+  bt_push_n(t.keys, 7, 0),
+  bt_push_n(t.vals, 7, 0),
+  bt_push_n(t.children, 8, -1),
+);
+
+local bt_shift_kv_right(ks0: [int], vs0: [int], base: int, from: int, last: int) -> BtKv {
+  st = loop s {
+    initial .j = last;
+    initial .ks = ks0;
+    initial .vs = vs0;
+    while j >= from;
+    ks' = bt_set(ks, base + j + 1, bt_get(ks, base + j));
+    vs' = bt_set(vs, base + j + 1, bt_get(vs, base + j));
+    j' = j - 1;
+  };
+  BtKv(ks: st.ks, vs: st.vs)
+}
+
+local bt_shift_kv_left(ks0: [int], vs0: [int], base: int, from: int, end_excl: int) -> BtKv {
+  st = loop s {
+    initial .j = from;
+    initial .ks = ks0;
+    initial .vs = vs0;
+    while j < end_excl;
+    ks' = bt_set(ks, base + j, bt_get(ks, base + j + 1));
+    vs' = bt_set(vs, base + j, bt_get(vs, base + j + 1));
+    j' = j + 1;
+  };
+  BtKv(ks: st.ks, vs: st.vs)
+}
+
+local bt_shift_ch_right(ch0: [int], base: int, from: int, last: int) -> [int] = loop s {
+  initial .j = last;
+  initial .ch = ch0;
+  while j >= from;
+  ch' = bt_set(ch, base + j + 1, bt_get(ch, base + j));
+  j' = j - 1;
+}.ch;
+
+local bt_shift_ch_left(ch0: [int], base: int, from: int, end_excl: int) -> [int] = loop s {
+  initial .j = from;
+  initial .ch = ch0;
+  while j < end_excl;
+  ch' = bt_set(ch, base + j, bt_get(ch, base + j + 1));
+  j' = j + 1;
+}.ch;
+
+/// Returns an empty `BTree`.
+btree_empty() -> BTree = bt_mk(-1, 0, 0, [], [], [], [], []);
+
+/// Returns the number of entries in [t] (`O(1)`).
+btree_len(t: BTree) -> int = t.len;
+
+/// Returns `true` iff [t] has zero entries (`O(1)`).
+btree_is_empty(t: BTree) -> bool = t.len == 0;
+
+/// Returns the smallest slot `i in 0..n` in [node] with `key <= keys[node*7 + i]`.
+local bt_lower_bound(t: BTree, node: int, key: int) -> int {
+  n = bt_get(t.n_len, node);
+  base = node * 7;
+  loop step {
+    initial .lo = 0;
+    initial .hi = n;
+    while lo < hi;
+    mid = lo + (hi - lo) div 2;
+    lo' = if bt_get(t.keys, base + mid) < key then mid + 1 else lo;
+    hi' = if bt_get(t.keys, base + mid) < key then hi else mid;
+  }.lo
+}
+
+/// Looks up [key] in [t] in `O(log n)` time, returning `#notFound` if absent.
+btree_get(t: BTree, key: int) -> int | #notFound {
+  if t.root < 0 { #notFound } else {
+    st = loop step {
+      initial .cur = t.root;
+      initial .found = false;
+      initial .ans = 0;
+      initial .done = false;
+      while !done;
+      n = bt_get(t.n_len, cur);
+      idx = bt_lower_bound(t, cur, key);
+      if idx < n && bt_get(t.keys, cur * 7 + idx) == key {
+        found' = true;
+        ans' = bt_get(t.vals, cur * 7 + idx);
+        done' = true;
+      } else if bt_get(t.n_leaf, cur) == 1 {
+        done' = true;
+      } else {
+        cur' = bt_get(t.children, cur * 8 + idx);
+      }
+    };
+    if st.found then st.ans else #notFound
+  }
+}
+
+/// Returns `true` iff [key] is stored in [t] (`O(log n)`).
+btree_contains(t: BTree, key: int) -> bool = match btree_get(t, key) { #notFound -> false, _ -> true };
+
+/// Returns the minimum key in [t], or `#empty` (`O(log n)`).
+btree_min_key(t: BTree) -> int | #empty {
+  if t.root < 0 { #empty } else {
+    leaf = loop step {
+      initial .cur = t.root;
+      while bt_get(t.n_leaf, cur) == 0;
+      cur' = bt_get(t.children, cur * 8);
+    }.cur;
+    bt_get(t.keys, leaf * 7)
+  }
+}
+
+/// Returns the maximum key in [t], or `#empty` (`O(log n)`).
+btree_max_key(t: BTree) -> int | #empty {
+  if t.root < 0 { #empty } else {
+    leaf = loop step {
+      initial .cur = t.root;
+      while bt_get(t.n_leaf, cur) == 0;
+      cur' = bt_get(t.children, cur * 8 + bt_get(t.n_len, cur));
+    }.cur;
+    bt_get(t.keys, leaf * 7 + bt_get(t.n_len, leaf) - 1)
+  }
+}
+
+/// Splits full child `children[parent*8 + c_idx]` (`7` keys) into two `3`-key nodes, promoting key `3`.
+local bt_split_child(t: BTree, parent: int, c_idx: int) -> BTree {
+  child = bt_get(t.children, parent * 8 + c_idx);
+  c_leaf = bt_get(t.n_leaf, child);
+  right = t.node_count;
+  t1 = bt_alloc_node(t, c_leaf);
+  med_k = bt_get(t1.keys, child * 7 + 3);
+  med_v = bt_get(t1.vals, child * 7 + 3);
+  cp_kv = loop j {
+    initial .ks = t1.keys;
+    initial .vs = t1.vals;
+    while j < 3;
+    ks' = bt_set(ks, right * 7 + j, bt_get(ks, child * 7 + 4 + j));
+    vs' = bt_set(vs, right * 7 + j, bt_get(vs, child * 7 + 4 + j));
+  };
+  cp_ch = if c_leaf == 0 {
+    loop j {
+      initial .ch = t1.children;
+      while j < 4;
+      ch' = bt_set(ch, right * 8 + j, bt_get(ch, child * 8 + 4 + j));
+    }.ch
+  } else { t1.children };
+  p_len = bt_get(t1.n_len, parent);
+  ch_done = bt_set(bt_shift_ch_right(cp_ch, parent * 8, c_idx + 1, p_len), parent * 8 + c_idx + 1, right);
+  sh_kv = bt_shift_kv_right(cp_kv.ks, cp_kv.vs, parent * 7, c_idx, p_len - 1);
+  nl3 = bt_set(bt_set(bt_set(t1.n_len, child, 3), right, 3), parent, p_len + 1);
+  bt_mk(
+    t1.root,
+    t1.len,
+    t1.node_count,
+    nl3,
+    t1.n_leaf,
+    bt_set(sh_kv.ks, parent * 7 + c_idx, med_k),
+    bt_set(sh_kv.vs, parent * 7 + c_idx, med_v),
+    ch_done,
+  )
+}
+
+/// Updates [key] in place if already present in [t]; returns `BtUpdate`.
+local bt_update_existing(t: BTree, key: int, val: int) -> BtUpdate {
+  if t.root < 0 { BtUpdate(found: false, tree: t) } else {
+    st = loop step {
+      initial .cur = t.root;
+      initial .found = false;
+      initial .slot = -1;
+      initial .done = false;
+      while !done;
+      n = bt_get(t.n_len, cur);
+      idx = bt_lower_bound(t, cur, key);
+      if idx < n && bt_get(t.keys, cur * 7 + idx) == key {
+        found' = true;
+        slot' = cur * 7 + idx;
+        done' = true;
+      } else if bt_get(t.n_leaf, cur) == 1 {
+        done' = true;
+      } else {
+        cur' = bt_get(t.children, cur * 8 + idx);
+      }
+    };
+    if !st.found { BtUpdate(found: false, tree: t) } else {
+      nvs = bt_set(t.vals, st.slot, val);
+      tr1 = bt_mk(t.root, t.len, t.node_count, t.n_len, t.n_leaf, t.keys, nvs, t.children);
+      BtUpdate(found: true, tree: tr1)
+    }
+  }
+}
+
+/// Inserts a new [key] (known absent) into a non-full subtree rooted at [start_node] (`O(log n)`).
+local bt_insert_nonfull(t: BTree, start_node: int, key: int, val: int) -> BTree {
+  st = loop step {
+    initial .cur = start_node;
+    initial .tr = t;
+    initial .done = false;
+    while !done;
+    if bt_get(tr.n_leaf, cur) == 1 {
+      n = bt_get(tr.n_len, cur);
+      idx = bt_lower_bound(tr, cur, key);
+      sh = bt_shift_kv_right(tr.keys, tr.vals, cur * 7, idx, n - 1);
+      tr' = bt_mk(
+        tr.root,
+        tr.len + 1,
+        tr.node_count,
+        bt_set(tr.n_len, cur, n + 1),
+        tr.n_leaf,
+        bt_set(sh.ks, cur * 7 + idx, key),
+        bt_set(sh.vs, cur * 7 + idx, val),
+        tr.children,
+      );
+      done' = true;
+    } else {
+      c0 = bt_lower_bound(tr, cur, key);
+      ch0 = bt_get(tr.children, cur * 8 + c0);
+      full = bt_get(tr.n_len, ch0) == 7;
+      tr1 = if full then bt_split_child(tr, cur, c0) else tr;
+      c1 = if full && key > bt_get(tr1.keys, cur * 7 + c0) then c0 + 1 else c0;
+      tr' = tr1;
+      cur' = bt_get(tr1.children, cur * 8 + c1);
+    }
+  };
+  st.tr
+}
+
+/// Inserts or updates `(key, val)` in [t] in `O(log n)` time using proactive top-down splitting.
+btree_insert(t: BTree, key: int, val: int) -> BTree {
+  if t.root < 0 {
+    t1 = bt_alloc_node(t, 1);
+    bt_mk(
+      0,
+      1,
+      1,
+      bt_set(t1.n_len, 0, 1),
+      t1.n_leaf,
+      bt_set(t1.keys, 0, key),
+      bt_set(t1.vals, 0, val),
+      t1.children,
+    )
+  } else {
+    upd = bt_update_existing(t, key, val);
+    tr0 = upd.tree;
+    if upd.found { tr0 } else if bt_get(tr0.n_len, tr0.root) == 7 {
+      old_root = tr0.root;
+      new_root = tr0.node_count;
+      t1 = bt_alloc_node(tr0, 0);
+      ch1 = bt_set(t1.children, new_root * 8, old_root);
+      t2 = bt_mk(new_root, t1.len, t1.node_count, t1.n_len, t1.n_leaf, t1.keys, t1.vals, ch1);
+      t3 = bt_split_child(t2, new_root, 0);
+      bt_insert_nonfull(t3, new_root, key, val)
+    } else { bt_insert_nonfull(tr0, tr0.root, key, val) }
+  }
+}
+
+/// Merges child `c_idx` (3 keys), separator `parent[c_idx]`, and child `c_idx + 1` (3 keys) into `c_idx`.
+local bt_merge_children(t: BTree, parent: int, c_idx: int) -> BTree {
+  left = bt_get(t.children, parent * 8 + c_idx);
+  right = bt_get(t.children, parent * 8 + c_idx + 1);
+  p_len = bt_get(t.n_len, parent);
+  ks1 = bt_set(t.keys, left * 7 + 3, bt_get(t.keys, parent * 7 + c_idx));
+  vs1 = bt_set(t.vals, left * 7 + 3, bt_get(t.vals, parent * 7 + c_idx));
+  cp_kv = loop j {
+    initial .ks = ks1;
+    initial .vs = vs1;
+    while j < 3;
+    ks' = bt_set(ks, left * 7 + 4 + j, bt_get(ks, right * 7 + j));
+    vs' = bt_set(vs, left * 7 + 4 + j, bt_get(vs, right * 7 + j));
+  };
+  cp_ch = if bt_get(t.n_leaf, left) == 0 {
+    loop j {
+      initial .ch = t.children;
+      while j < 4;
+      ch' = bt_set(ch, left * 8 + 4 + j, bt_get(ch, right * 8 + j));
+    }.ch
+  } else { t.children };
+  sh_kv = bt_shift_kv_left(cp_kv.ks, cp_kv.vs, parent * 7, c_idx, p_len - 1);
+  sh_ch = bt_shift_ch_left(cp_ch, parent * 8, c_idx + 1, p_len);
+  nl2 = bt_set(bt_set(t.n_len, left, 7), parent, p_len - 1);
+  new_root = if parent == t.root && p_len - 1 == 0 then left else t.root;
+  bt_mk(new_root, t.len, t.node_count, nl2, t.n_leaf, sh_kv.ks, sh_kv.vs, sh_ch)
+}
+
+/// Ensures child `c_idx` of [parent] has at least `4` keys by borrowing from a sibling or merging.
+local bt_ensure_child_rich(t: BTree, parent: int, c_idx: int) -> BtRich {
+  p_len = bt_get(t.n_len, parent);
+  child = bt_get(t.children, parent * 8 + c_idx);
+  if bt_get(t.n_len, child) >= 4 { BtRich(tree: t, child:) } else if c_idx > 0
+    && bt_get(t.n_len, bt_get(t.children, parent * 8 + c_idx - 1)) >= 4 {
+    left = bt_get(t.children, parent * 8 + c_idx - 1);
+    l_len = bt_get(t.n_len, left);
+    c_len = bt_get(t.n_len, child);
+    sh_kv = bt_shift_kv_right(t.keys, t.vals, child * 7, 0, c_len - 1);
+    ks1 = bt_set(sh_kv.ks, child * 7, bt_get(sh_kv.ks, parent * 7 + c_idx - 1));
+    vs1 = bt_set(sh_kv.vs, child * 7, bt_get(sh_kv.vs, parent * 7 + c_idx - 1));
+    ks2 = bt_set(ks1, parent * 7 + c_idx - 1, bt_get(ks1, left * 7 + l_len - 1));
+    vs2 = bt_set(vs1, parent * 7 + c_idx - 1, bt_get(vs1, left * 7 + l_len - 1));
+    ch_done = if bt_get(t.n_leaf, child) == 0 {
+      sh_c = bt_shift_ch_right(t.children, child * 8, 0, c_len);
+      bt_set(sh_c, child * 8, bt_get(t.children, left * 8 + l_len))
+    } else { t.children };
+    nl2 = bt_set(bt_set(t.n_len, child, c_len + 1), left, l_len - 1);
+    BtRich(tree: bt_mk(t.root, t.len, t.node_count, nl2, t.n_leaf, ks2, vs2, ch_done), child:)
+  } else if c_idx < p_len && bt_get(t.n_len, bt_get(t.children, parent * 8 + c_idx + 1)) >= 4 {
+    right = bt_get(t.children, parent * 8 + c_idx + 1);
+    r_len = bt_get(t.n_len, right);
+    c_len = bt_get(t.n_len, child);
+    ks1 = bt_set(t.keys, child * 7 + c_len, bt_get(t.keys, parent * 7 + c_idx));
+    vs1 = bt_set(t.vals, child * 7 + c_len, bt_get(t.vals, parent * 7 + c_idx));
+    ks2 = bt_set(ks1, parent * 7 + c_idx, bt_get(ks1, right * 7));
+    vs2 = bt_set(vs1, parent * 7 + c_idx, bt_get(vs1, right * 7));
+    sh_kv = bt_shift_kv_left(ks2, vs2, right * 7, 0, r_len - 1);
+    ch_done = if bt_get(t.n_leaf, child) == 0 {
+      ch1 = bt_set(t.children, child * 8 + c_len + 1, bt_get(t.children, right * 8));
+      bt_shift_ch_left(ch1, right * 8, 0, r_len)
+    } else { t.children };
+    nl2 = bt_set(bt_set(t.n_len, child, c_len + 1), right, r_len - 1);
+    tr1 = bt_mk(t.root, t.len, t.node_count, nl2, t.n_leaf, sh_kv.ks, sh_kv.vs, ch_done);
+    BtRich(tree: tr1, child:)
+  } else {
+    m_idx = if c_idx < p_len then c_idx else c_idx - 1;
+    BtRich(tree: bt_merge_children(t, parent, m_idx), child: bt_get(t.children, parent * 8 + m_idx))
+  }
+}
+
+/// Deletes [key] from [start_node] assuming `start_node == root` or `n_len[start_node] >= 4` (`O(log n)`).
+local bt_delete_from(t: BTree, start_node: int, key: int) -> BTree {
+  st = loop step {
+    initial .cur = start_node;
+    initial .k = key;
+    initial .tr = t;
+    initial .done = false;
+    while !done;
+    n = bt_get(tr.n_len, cur);
+    idx = bt_lower_bound(tr, cur, k);
+    hit = idx < n && bt_get(tr.keys, cur * 7 + idx) == k;
+    if bt_get(tr.n_leaf, cur) == 1 {
+      if !hit {
+        done' = true;
+      } else {
+        sh = bt_shift_kv_left(tr.keys, tr.vals, cur * 7, idx, n - 1);
+        nr = if cur == tr.root && n - 1 == 0 then -1 else tr.root;
+        tr' = bt_mk(
+          nr,
+          tr.len - 1,
+          tr.node_count,
+          bt_set(tr.n_len, cur, n - 1),
+          tr.n_leaf,
+          sh.ks,
+          sh.vs,
+          tr.children,
+        );
+        done' = true;
+      }
+    } else if hit {
+      left = bt_get(tr.children, cur * 8 + idx);
+      right = bt_get(tr.children, cur * 8 + idx + 1);
+      if bt_get(tr.n_len, left) >= 4 {
+        pred = loop p {
+          initial .nd = left;
+          while bt_get(tr.n_leaf, nd) == 0;
+          nd' = bt_get(tr.children, nd * 8 + bt_get(tr.n_len, nd));
+        }.nd;
+        ps = pred * 7 + bt_get(tr.n_len, pred) - 1;
+        pk = bt_get(tr.keys, ps);
+        pv = bt_get(tr.vals, ps);
+        ks2 = bt_set(tr.keys, cur * 7 + idx, pk);
+        vs2 = bt_set(tr.vals, cur * 7 + idx, pv);
+        tr' = bt_mk(tr.root, tr.len, tr.node_count, tr.n_len, tr.n_leaf, ks2, vs2, tr.children);
+        cur' = left;
+        k' = pk;
+      } else if bt_get(tr.n_len, right) >= 4 {
+        succ = loop p {
+          initial .nd = right;
+          while bt_get(tr.n_leaf, nd) == 0;
+          nd' = bt_get(tr.children, nd * 8);
+        }.nd;
+        sk = bt_get(tr.keys, succ * 7);
+        sv = bt_get(tr.vals, succ * 7);
+        ks2 = bt_set(tr.keys, cur * 7 + idx, sk);
+        vs2 = bt_set(tr.vals, cur * 7 + idx, sv);
+        tr' = bt_mk(tr.root, tr.len, tr.node_count, tr.n_len, tr.n_leaf, ks2, vs2, tr.children);
+        cur' = right;
+        k' = sk;
+      } else {
+        tr' = bt_merge_children(tr, cur, idx);
+        cur' = left;
+      }
+    } else {
+      rich = bt_ensure_child_rich(tr, cur, idx);
+      tr' = rich.tree;
+      cur' = rich.child;
+    }
+  };
+  st.tr
+}
+
+/// Deletes [key] from [t] in `O(log n)` time, preserving all B-Tree invariants.
+btree_delete(t: BTree, key: int) -> BTree = if t.root < 0 then t else bt_delete_from(t, t.root, key);

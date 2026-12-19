@@ -214,9 +214,10 @@ local a64_decode_regs(w: int) -> A64Inst | #decodeError {
   rn = bitAnd(shr(w, A64_SHIFT[#rn]), A64_REG[#mask]);
   rm = bitAnd(shr(w, A64_SHIFT[#rm]), A64_REG[#mask]);
   hi10 = shr(w, A64_SHIFT[#hi10]);
-  if hi10 == A64_HI10[#addImm] || hi10 == A64_HI10[#subImm] {
+  hi10_op = A64_HI10.inv[hi10];
+  if hi10_op == #addImm || hi10_op == #subImm {
     a64_inst(
-      if hi10 == A64_HI10[#addImm] then #addImm else #subImm,
+      if hi10_op == #addImm then #addImm else #subImm,
       rd,
       rn,
       0,
@@ -228,9 +229,9 @@ local a64_decode_regs(w: int) -> A64Inst | #decodeError {
   } else if bitAnd(w, A64_MASK[#mul]) == A64_BASE[#mul]
     && bitAnd(shr(w, A64_SHIFT[#imm]), A64_REG[#mask]) == A64_REG[#xzr] {
     a64_inst(#mul, rd, rn, rm, 0, 0)
-  } else if hi10 == A64_HI10[#ldr] || hi10 == A64_HI10[#str] {
+  } else if hi10_op == #ldr || hi10_op == #str {
     a64_inst(
-      if hi10 == A64_HI10[#ldr] then #ldr else #str,
+      if hi10_op == #ldr then #ldr else #str,
       rd,
       rn,
       0,
@@ -259,14 +260,8 @@ local a64_decode_ctrl(w: int) -> A64Inst | #decodeError {
       bitAnd(w, A64_LIM[#condMask]),
     )
   } else if top6 == A64_TOP6[#b] || top6 == A64_TOP6[#bl] {
-    a64_inst(
-      if top6 == A64_TOP6[#b] then #b else #bl,
-      0,
-      0,
-      0,
-      sext(bitAnd(w, A64_LIM[#imm26Mask]), A64_LIM[#imm26Bits]),
-      0,
-    )
+    op = A64_TOP6.inv[top6] else #notFound -> #b;
+    a64_inst(op, 0, 0, 0, sext(bitAnd(w, A64_LIM[#imm26Mask]), A64_LIM[#imm26Bits]), 0)
   } else if w == A64_WORD[#ret] { a64_inst(#ret, 0, 0, 0, 0, 0) } else if bitAnd(w, A64_MASK[#brk])
     == A64_BASE[#brk] {
     a64_inst(#brk, 0, 0, 0, bitAnd(shr(w, A64_SHIFT[#rn]), A64_LIM[#imm16Max]), 0)

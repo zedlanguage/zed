@@ -409,12 +409,34 @@ local rules_part3_c8() -> [RuleExplain] = [
     "pub_api(x: int) -> int = helper(x); test_pub() -> int = pub_api(1);",
     #localControlOrFallback,
   ),
+  rule_explain_new(
+    "E_DUP_BIMAP_KEY",
+    "Duplicate static literal key in bidirectional map literal",
+    #error,
+    "A bidirectional map literal (`<->`) contains two or more entries with the same compile-time "
+      ++ "constant key, violating bijectivity.",
+    "design/03-core-calculus-and-semantics/03-collections-and-remapping.md \u{00a7}3.1",
+    "m = { #a <-> 1, #a <-> 2 };",
+    "Ensure every static key in a `<->` bimap literal is unique.",
+    #localControlOrFallback,
+  ),
+  rule_explain_new(
+    "E_DUP_BIMAP_VAL",
+    "Duplicate static literal value in bidirectional map literal",
+    #error,
+    "A bidirectional map literal (`<->`) contains two or more entries with the same compile-time "
+      ++ "constant value, violating reverse-lookup bijectivity.",
+    "design/03-core-calculus-and-semantics/03-collections-and-remapping.md \u{00a7}3.1",
+    "m = { #a <-> 1, #b <-> 1 };",
+    "Ensure every static value in a `<->` bimap literal is unique.",
+    #localControlOrFallback,
+  ),
 ];
 
-/// Returns all 28 offline [RuleExplain] entries in this catalog shard.
+/// Returns all 30 offline [RuleExplain] entries in this catalog shard.
 ///
 /// ## Returns
-/// 28-element array of [RuleExplain] records.
+/// 30-element array of [RuleExplain] records.
 rules_part3() -> [RuleExplain] = rules_part3_c1()
   ++ rules_part3_c2()
   ++ rules_part3_c3()

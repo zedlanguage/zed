@@ -210,15 +210,15 @@ format_native_bundle_lock(lock: NativeBundleLock) -> Utf8String {
   }.acc;
   sorted_keys = sort_dedup_strs(keys);
   loop i {
-    initial .out = "";
+    initial .out: [Utf8String] = [];
     while i < sorted_keys.len;
     k = sorted_keys[i] else #outOfBounds -> "";
     ps = k.split("\t");
     t = ps[0] else #outOfBounds -> "";
     l = ps[1] else #outOfBounds -> "";
     dig = lock.map.get(k) else #notFound -> digest_zero();
-    out' = out ++ "native " ++ t ++ " " ++ l ++ " " ++ dig.to_hex ++ "\n";
-  }.out
+    out' = out.push("native " ++ t ++ " " ++ l ++ " " ++ dig.to_hex ++ "\n");
+  }.out.concat("")
 }
 
 /// Computes the deterministic 32-byte BLAKE3 closure digest embedded into `.note.zed.native`.

@@ -127,20 +127,20 @@ render_index_page(modules: [DocModule]) -> Utf8String {
     ++ "<div class=\"layout\"><aside class=\"sidebar\">\n"
     ++ sidebar_search();
   nav = loop pi {
-    initial .acc = head;
+    initial .acc: [Utf8String] = [head];
     while pi < pkgs.len;
     pkg = pkgs[pi] else #outOfBounds -> "";
     lis = loop mi {
-      initial .l = "";
+      initial .l: [Utf8String] = [];
       while mi < modules.len;
       m = modules[mi] else #outOfBounds -> def_m;
       if m.pkg == pkg {
         href = module_href_from_root(m.pkg, m.mod_path);
-        l' = l ++ "<li><a href=\"" ++ xml_escape(href) ++ "\">" ++ xml_escape(m.mod_path) ++ "</a></li>\n";
+        l' = l.push("<li><a href=\"" ++ xml_escape(href) ++ "\">" ++ xml_escape(m.mod_path) ++ "</a></li>\n");
       };
-    }.l;
-    acc' = acc ++ "<h2>" ++ xml_escape(pkg) ++ "</h2><ul>\n" ++ lis ++ "</ul>\n";
-  }.acc;
+    }.l.concat("");
+    acc' = acc.push("<h2>" ++ xml_escape(pkg) ++ "</h2><ul>\n" ++ lis ++ "</ul>\n");
+  }.acc.concat("");
   intro = nav
     ++ "</aside><main class=\"content\">\n<h1>Zed Documentation</h1>\n<p>"
     ++ dec_str(pkgs.len)
@@ -266,7 +266,7 @@ local render_module_items(index: LinkIndex, m: DocModule, mode: SyntaxMode) -> U
     ("Methods", #docMethod),
   ];
   loop gi {
-    initial .out = "";
+    initial .out: [Utf8String] = [];
     while gi < groups.len;
     (heading, kind) = groups[gi] else #outOfBounds -> ("", #docFn);
     grp = loop i {
@@ -281,15 +281,15 @@ local render_module_items(index: LinkIndex, m: DocModule, mode: SyntaxMode) -> U
     }.acc;
     if grp.len > 0 {
       cards = loop ci {
-        initial .c = "<h2>" ++ heading ++ "</h2>\n";
+        initial .c: [Utf8String] = ["<h2>" ++ heading ++ "</h2>\n"];
         while ci < grp.len;
         it = grp[ci] else #outOfBounds -> def_it;
         meths: [DocItem] = if kind == #docStruct then collect_struct_methods(m.items, it.name) else [];
-        c' = c ++ render_item_card(index, m, it, meths, mode);
-      }.c;
-      out' = out ++ cards;
+        c' = c.push(render_item_card(index, m, it, meths, mode));
+      }.c.concat("");
+      out' = out.push(cards);
     };
-  }.out
+  }.out.concat("")
 }
 
 /// Collects methods attached to struct [struct_name].
@@ -318,11 +318,11 @@ local render_item_card(
   if methods.len == 0 { core ++ "</article>\n" } else {
     def_it = doc_item_sentinel();
     mhtml = loop i {
-      initial .acc = "<h3>Methods</h3>\n";
+      initial .acc: [Utf8String] = ["<h3>Methods</h3>\n"];
       while i < methods.len;
       meth = methods[i] else #outOfBounds -> def_it;
-      acc' = acc ++ render_single_item_body(index, m, meth, mode) ++ "</article>\n";
-    }.acc;
+      acc' = acc.push(render_single_item_body(index, m, meth, mode) ++ "</article>\n");
+    }.acc.concat("");
     core ++ mhtml ++ "</article>\n"
   }
 }

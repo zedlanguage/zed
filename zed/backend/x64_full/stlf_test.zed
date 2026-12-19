@@ -1,0 +1,259 @@
+//! Verification suite for `zed/backend/x64_full/stlf.zed`: exact-width (`1`/`2`/`4`/`8` B) straight-line
+//! store-to-load forwarding, byte-range overlap aliasing, unknown-base may-alias invalidation,
+//! barrier/call/wipe/block-boundary hazards, `IrFunc` integration, fail-closed negative controls, and `O(N)`
+//! scaling kernel.
+
+import bytes_util.{fill_ints, gi};
+import ir.{IR, IrFunc, TY};
+import stlf.{
+  STLF_K,
+  STLF_OP,
+  StlfStream,
+  bases_may_alias,
+  byte_ranges_overlap,
+  is_valid_stlf_width,
+  store_conflicts_entry,
+  x64_stlf_analyze_ir,
+  x64_stlf_analyze_ir_aliased,
+  x64_stlf_analyze_stream,
+  x64_stlf_count_forwarded,
+};
+
+local check_eq(actual: int, expected: int) -> int = if actual == expected { 0 } else { 1 };
+
+local check_bool(actual: bool, expected: bool) -> int = if actual == expected { 0 } else { 1 };
+
+/// Tests width validation, byte-range overlap, and alias predicates.
+local test_predicates() -> int {
+  e0 = check_bool(is_valid_stlf_width(1), true)
+    + check_bool(is_valid_stlf_width(2), true)
+    + check_bool(is_valid_stlf_width(4), true)
+    + check_bool(is_valid_stlf_width(8), true)
+    + check_bool(is_valid_stlf_width(0), false)
+    + check_bool(is_valid_stlf_width(3), false)
+    + check_bool(is_valid_stlf_width(16), false)
+    + check_bool(is_valid_stlf_width(-4), false);
+  e1 = check_bool(byte_ranges_overlap(0, 8, 8, 8), false)
+    + check_bool(byte_ranges_overlap(8, 8, 0, 8), false)
+    + check_bool(byte_ranges_overlap(0, 8, 7, 1), true)
+    + check_bool(byte_ranges_overlap(4, 4, 0, 8), true)
+    + check_bool(byte_ranges_overlap(0, 4, 2, 4), true)
+    + check_bool(byte_ranges_overlap(0, 1, 1, 1), false);
+  e2 = check_bool(bases_may_alias(1, 0, 1, 0), true)
+    + check_bool(bases_may_alias(1, 0, 2, 0), true)
+    + check_bool(bases_may_alias(1, 10, 2, 0), true)
+    + check_bool(bases_may_alias(1, 10, 2, 10), true)
+    + check_bool(bases_may_alias(1, 10, 2, 20), false)
+    + check_bool(bases_may_alias(-1, 10, 2, 20), true);
+  e3 = check_bool(store_conflicts_entry(1, 0, 8, 0, 1, 8, 8, 0), false)
+    + check_bool(store_conflicts_entry(1, 0, 8, 0, 1, 4, 4, 0), true)
+    + check_bool(store_conflicts_entry(2, 0, 8, 0, 1, 0, 8, 0), true)
+    + check_bool(store_conflicts_entry(2, 0, 8, 20, 1, 0, 8, 10), false);
+  e0 + e1 + e2 + e3
+}
+
+/// Tests exact-width forwarding across all 4 scalar widths (`1`, `2`, `4`, `8` bytes) on disjoint offsets of
+/// the same base register, plus store-overwrite-store updates.
+local test_exact_widths_and_multi_slot() -> int {
+  st = STLF_OP[#store];
+  ld = STLF_OP[#load];
+  s: StlfStream = {
+    .ops = [st, st, st, st, ld, ld, ld, ld, st, ld];
+    .bases = [1, 1, 1, 1, 1, 1, 1, 1, 1, 1];
+    .offsets = [0, 1, 2, 8, 0, 1, 2, 8, 8, 8];
+    .widths = [1, 1, 2, 8, 1, 1, 2, 8, 8, 8];
+    .vals = [101, 102, 103, 104, -1, -1, -1, -1, 204, -1];
+    .aliases = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    .blocks = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+  };
+  fwd = x64_stlf_analyze_stream(s);
+  check_eq(gi(fwd, 4, -9), 101)
+    + check_eq(gi(fwd, 5, -9), 102)
+    + check_eq(gi(fwd, 6, -9), 103)
+    + check_eq(gi(fwd, 7, -9), 104)
+    + check_eq(gi(fwd, 9, -9), 204)
+    + check_eq(x64_stlf_count_forwarded(fwd), 5)
+}
+
+/// Fail-closed negative controls: width mismatches (`8->4`, `4->8`, `2->1`, `1->2`) and partial byte-range
+/// overlap invalidations MUST NOT forward stale values.
+local test_width_mismatch_and_partial_overlap() -> int {
+  st = STLF_OP[#store];
+  ld = STLF_OP[#load];
+  nf = STLF_K[#no_fwd];
+  s: StlfStream = {
+    .ops = [st, ld, ld, st, ld, st, ld, st, ld, st, ld];
+    .bases = [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1];
+    .offsets = [0, 0, 4, 16, 16, 24, 24, 0, 0, 32, 32];
+    .widths = [8, 4, 4, 4, 8, 2, 1, 1, 8, 8, 4];
+    .vals = [10, -1, -1, 20, -1, 30, -1, 40, -1, 50, -1];
+    .aliases = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    .blocks = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+  };
+  fwd = x64_stlf_analyze_stream(s);
+  // Note: op 7 stores 1 byte at offset 0, partially overlapping op 0's 8-byte store at offset 0, so op 8
+  // (8-byte load at offset 0) MUST fail-closed to -1.
+  check_eq(gi(fwd, 1, -9), nf)
+    + check_eq(gi(fwd, 2, -9), nf)
+    + check_eq(gi(fwd, 4, -9), nf)
+    + check_eq(gi(fwd, 6, -9), nf)
+    + check_eq(gi(fwd, 8, -9), nf)
+    + check_eq(gi(fwd, 10, -9), nf)
+    + check_eq(x64_stlf_count_forwarded(fwd), 0)
+}
+
+/// Tests conservative may-alias invalidation vs proven disjoint positive alias classes.
+local test_aliasing_rules() -> int {
+  st = STLF_OP[#store];
+  ld = STLF_OP[#load];
+  nf = STLF_K[#no_fwd];
+  // 0: store base=1 off=0 w=8 val=500 alias=1 1: store base=2 off=0 w=8 val=600 alias=2 (disjoint positive
+  // alias -> keeps slot 0!) 2: load base=1 off=0 w=8 -> forwards 500 3: load base=2 off=0 w=8 -> forwards 600
+  // 4: store base=3 off=0 w=8 val=700 alias=0 (unknown alias -> kills slots 0 & 1!) 5: load base=1 off=0 w=8
+  // -> -1 6: load base=2 off=0 w=8 -> -1 7: load base=3 off=0 w=8 -> forwards 700
+  s: StlfStream = {
+    .ops = [st, st, ld, ld, st, ld, ld, ld];
+    .bases = [1, 2, 1, 2, 3, 1, 2, 3];
+    .offsets = [0, 0, 0, 0, 0, 0, 0, 0];
+    .widths = [8, 8, 8, 8, 8, 8, 8, 8];
+    .vals = [500, 600, -1, -1, 700, -1, -1, -1];
+    .aliases = [1, 2, 1, 2, 0, 1, 2, 0];
+    .blocks = [0, 0, 0, 0, 0, 0, 0, 0];
+  };
+  fwd = x64_stlf_analyze_stream(s);
+  check_eq(gi(fwd, 2, -9), 500)
+    + check_eq(gi(fwd, 3, -9), 600)
+    + check_eq(gi(fwd, 5, -9), nf)
+    + check_eq(gi(fwd, 6, -9), nf)
+    + check_eq(gi(fwd, 7, -9), 700)
+    + check_eq(x64_stlf_count_forwarded(fwd), 3)
+}
+
+/// Fail-closed hazard controls: call, barrier, wipe, unknown_store, block_end, and block change.
+local test_hazards_and_block_boundaries() -> int {
+  st = STLF_OP[#store];
+  ld = STLF_OP[#load];
+  nf = STLF_K[#no_fwd];
+  s: StlfStream = {
+    .ops = [
+      st,
+      STLF_OP[#call],
+      ld,
+      st,
+      STLF_OP[#barrier],
+      ld,
+      st,
+      STLF_OP[#wipe],
+      ld,
+      st,
+      STLF_OP[#unknown_store],
+      ld,
+      st,
+      STLF_OP[#block_end],
+      ld,
+      st,
+      ld,
+    ];
+    .bases = [1, -1, 1, 1, -1, 1, 1, -1, 1, 1, -1, 1, 1, -1, 1, 1, 1];
+    .offsets = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    .widths = [8, 0, 8, 8, 0, 8, 8, 0, 8, 8, 0, 8, 8, 0, 8, 8, 8];
+    .vals = [11, -1, -1, 22, -1, -1, 33, -1, -1, 44, -1, -1, 55, -1, -1, 66, -1];
+    .aliases = [1, 0, 1, 1, 0, 1, 1, 0, 1, 1, 0, 1, 1, 0, 1, 1, 1];
+    .blocks = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+  };
+  fwd = x64_stlf_analyze_stream(s);
+  check_eq(gi(fwd, 2, -9), nf)
+    + check_eq(gi(fwd, 5, -9), nf)
+    + check_eq(gi(fwd, 8, -9), nf)
+    + check_eq(gi(fwd, 11, -9), nf)
+    + check_eq(gi(fwd, 14, -9), nf)
+    + check_eq(gi(fwd, 16, -9), nf)
+    + check_eq(x64_stlf_count_forwarded(fwd), 0)
+}
+
+/// Tests direct `x64_full` `IrFunc` STLF integration with multi-slot disjoint offsets + call kill.
+local test_ir_func_integration() -> int {
+  nf = STLF_K[#no_fwd];
+  fn: IrFunc = {
+    .cryptosafe = false;
+    .host_features = 0;
+    .num_blocks = 1;
+    .block_start = [0];
+    .block_len = [9];
+    .ops = [
+      IR[#param],
+      IR[#const_i64],
+      IR[#const_i64],
+      IR[#store_i64],
+      IR[#store_i64],
+      IR[#load_i64],
+      IR[#load_i64],
+      IR[#call],
+      IR[#load_i64],
+    ];
+    .types = fill_ints(9, TY[#i64]);
+    .a0 = [0, 0, 0, 0, 0, 0, 0, 0, 0];
+    .a1 = [0, 0, 0, 1, 2, 0, 0, 0, 0];
+    .a2 = fill_ints(9, 0);
+    .imm = [0, 111, 222, 0, 8, 0, 8, 0, 0];
+    .secret = fill_ints(9, 0);
+    .call_args = [];
+    .phi_dsts = [];
+    .phi_srcs = [];
+  };
+  vblk = fill_ints(9, 0);
+  fwd = x64_stlf_analyze_ir(fn, vblk);
+  fwd_al = x64_stlf_analyze_ir_aliased(fn, vblk, fill_ints(9, 1));
+  check_eq(gi(fwd, 5, -9), 1)
+    + check_eq(gi(fwd, 6, -9), 2)
+    + check_eq(gi(fwd, 8, -9), nf)
+    + check_eq(gi(fwd_al, 5, -9), 1)
+    + check_eq(gi(fwd_al, 6, -9), 2)
+    + check_eq(gi(fwd_al, 8, -9), nf)
+}
+
+/// Linear `O(N)` scaling kernel for Core-0 hardware-PMU `1x -> 8x` verification.
+bench_stlf_linear(n: int) -> int {
+  st = STLF_OP[#store];
+  ld = STLF_OP[#load];
+  built = loop i {
+    initial .ops: [int] = [];
+    initial .bases: [int] = [];
+    initial .offsets: [int] = [];
+    initial .widths: [int] = [];
+    initial .vals: [int] = [];
+    initial .aliases: [int] = [];
+    initial .blocks: [int] = [];
+    while i < n;
+    slot = i mod 8 * 8;
+    ops' = ops.push(st).push(ld);
+    bases' = bases.push(1).push(1);
+    offsets' = offsets.push(slot).push(slot);
+    widths' = widths.push(8).push(8);
+    vals' = vals.push(i + 1).push(-1);
+    aliases' = aliases.push(1).push(1);
+    blocks' = blocks.push(0).push(0);
+  };
+  stream: StlfStream = {
+    .ops = built.ops;
+    .bases = built.bases;
+    .offsets = built.offsets;
+    .widths = built.widths;
+    .vals = built.vals;
+    .aliases = built.aliases;
+    .blocks = built.blocks;
+  };
+  fwd = x64_stlf_analyze_stream(stream);
+  x64_stlf_count_forwarded(fwd)
+}
+
+main() -> int {
+  errs = test_predicates()
+    + test_exact_widths_and_multi_slot()
+    + test_width_mismatch_and_partial_overlap()
+    + test_aliasing_rules()
+    + test_hazards_and_block_boundaries()
+    + test_ir_func_integration()
+    + check_eq(bench_stlf_linear(64), 64);
+  errs
+}

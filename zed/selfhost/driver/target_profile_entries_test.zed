@@ -1,0 +1,263 @@
+//! Unit and property tests for DOCS/TODO §10.0 Two-Axis `HostSpec x TargetProfile` modular compiler entry
+//! points (`target_profile_spec.zed` & `target_profile_entries.zed`).
+
+import driver.target_profile_entries.{
+  CompileArtifact,
+  CompileRequest,
+  DriverEntryResult,
+  artifacts_bit_identical,
+  compile_request_new,
+  compile_with_profile,
+  format_profile_gate_error,
+  format_profile_gate_error_json,
+  main_cpu_only,
+  main_full,
+  main_mcu_avr,
+  main_mcu_cortex_m,
+  main_mcu_rv32im,
+  main_self,
+  main_wasm_only,
+  profile_gate_exit_code,
+};
+import driver.target_profile_spec.{
+  CompileTargetKind,
+  HostSpec,
+  all_compile_targets,
+  all_host_triples,
+  compile_target_slug,
+  host_is_serial,
+  host_rc_mode,
+  host_spec_default,
+  host_spec_slug,
+  profile_all,
+  profile_allows_subsystem,
+  profile_allows_target,
+  profile_cpu_only,
+  profile_enabled_target_slugs,
+  profile_mcu_avr,
+  profile_mcu_cortex_m,
+  profile_mcu_rv32im,
+  profile_self_for,
+  profile_wasm_only,
+  release_triple_to_compile_target,
+};
+
+/// Returns `true` iff [haystack] contains [needle] as a contiguous byte substring.
+local str_contains(haystack: Utf8String, needle: Utf8String) -> bool {
+  hb = haystack.bytes();
+  nb = needle.bytes();
+  if nb.len == 0 { true } else if nb.len > hb.len { false } else {
+    limit = hb.len - nb.len + 1;
+    loop i {
+      initial .found = false;
+      while i < limit && !found;
+      matched = loop j {
+        initial .eq = true;
+        while j < nb.len && eq;
+        a = hb[i + j] else #outOfBounds -> -1;
+        b = nb[j] else #outOfBounds -> -2;
+        if a != b {
+          eq' = false;
+        };
+      }.eq;
+      if matched {
+        found' = true;
+      };
+    }.found
+  }
+}
+
+/// Checks that two [DriverEntryResult] values succeeded and produced bit-identical artifacts.
+local entries_bit_identical(a: DriverEntryResult, b: DriverEntryResult) -> bool = if a.exit_code != 0
+  || b.exit_code != 0 { false } else {
+  match a.artifact {
+    #none -> false,
+    art_a -> match b.artifact { #none -> false, art_b -> artifacts_bit_identical(art_a, art_b) },
+  }
+};
+
+/// Axis 1: `wasm32-wasi` is single-core non-atomic RC; all 6 native hosts are multi-core atomic.
+test_host_spec_axis1_properties() -> bool {
+  triples = all_host_triples();
+  loop i {
+    initial .ok = triples.len == 7;
+    while i < triples.len && ok;
+    tr = triples[i] else #outOfBounds -> #x86_64Linux;
+    h = host_spec_default(tr);
+    is_wasm = tr == #wasm32Wasi;
+    serial_ok = host_is_serial(h) == is_wasm;
+    rc_ok = if is_wasm then host_rc_mode(h) == #nonAtomic else host_rc_mode(h) == #atomic;
+    slug_ok = host_spec_slug(h).bytes().len > 0;
+    if !serial_ok || !rc_ok || !slug_ok {
+      ok' = false;
+    };
+  }.ok
+}
+
+/// Axis 2: verifies exact target counts and subsystem masks for all 7 profile presets.
+test_profile_presets_cardinality() -> bool {
+  all_p = profile_all();
+  cpu_p = profile_cpu_only();
+  wasm_p = profile_wasm_only();
+  cm_p = profile_mcu_cortex_m();
+  rv_p = profile_mcu_rv32im();
+  avr_p = profile_mcu_avr();
+  self_linux = profile_self_for(host_spec_default(#x86_64Linux));
+  self_wasm = profile_self_for(host_spec_default(#wasm32Wasi));
+
+  profile_enabled_target_slugs(all_p).len == 17
+    && profile_enabled_target_slugs(cpu_p).len == 6
+    && profile_enabled_target_slugs(wasm_p).len == 1
+    && profile_enabled_target_slugs(cm_p).len == 2
+    && profile_enabled_target_slugs(rv_p).len == 1
+    && profile_enabled_target_slugs(avr_p).len == 1
+    && profile_enabled_target_slugs(self_linux).len == 1
+    && profile_enabled_target_slugs(self_wasm).len == 1
+    && profile_allows_subsystem(self_linux, #jit)
+    && !profile_allows_subsystem(self_wasm, #jit)
+    && profile_allows_subsystem(cm_p, #numericEmulation)
+    && !profile_allows_subsystem(wasm_p, #dwarf)
+}
+
+/// Bit-exact equivalence: `main_self(host, req) == main_full(host, req)` across ALL 7 hosts.
+test_main_self_equals_main_full_all_hosts() -> bool {
+  triples = all_host_triples();
+  loop i {
+    initial .ok = true;
+    while i < triples.len && ok;
+    tr = triples[i] else #outOfBounds -> #x86_64Linux;
+    h = host_spec_default(tr);
+    target = release_triple_to_compile_target(tr);
+    req = compile_request_new("equiv_mod", "add(a: int, b: int) -> int = a + b;", target, 2);
+    r_full = main_full(h, req);
+    r_self = main_self(h, req);
+    if !entries_bit_identical(r_full, r_self) {
+      ok' = false;
+    };
+  }.ok
+}
+
+/// Cross-host determinism: compiling `wasm32-wasi` on different hosts yields bit-identical bytes.
+test_cross_host_bit_identity() -> bool {
+  req = compile_request_new("wasm_mod", "main() -> int = 7;", #wasm32Wasi, 3);
+  on_linux = main_wasm_only(host_spec_default(#x86_64Linux), req);
+  on_macos = main_wasm_only(host_spec_default(#aarch64Macos), req);
+  on_wasm_self = main_self(host_spec_default(#wasm32Wasi), req);
+  on_full_win = main_full(host_spec_default(#x86_64Windows), req);
+  entries_bit_identical(on_linux, on_macos)
+    && entries_bit_identical(on_linux, on_wasm_self)
+    && entries_bit_identical(on_linux, on_full_win)
+}
+
+/// Fail-closed `#targetNotCompiledIn` negative matrix for `main_wasm_only` (1 allowed, 16 denied).
+test_wasm_only_fail_closed_matrix() -> bool {
+  host = host_spec_default(#x86_64Linux);
+  all_t = all_compile_targets();
+  loop i {
+    initial .allowed_cnt = 0;
+    initial .denied_cnt = 0;
+    initial .ok = true;
+    while i < all_t.len && ok;
+    t = all_t[i] else #outOfBounds -> #x86_64Linux;
+    req = compile_request_new("matrix_mod", "main() -> int = 1;", t, 1);
+    res = main_wasm_only(host, req);
+    if t == #wasm32Wasi {
+      if res.exit_code == 0 {
+        allowed_cnt' = allowed_cnt + 1;
+      } else {
+        ok' = false;
+      };
+    } else {
+      if res.exit_code == profile_gate_exit_code()
+        && str_contains(res.diagnostic, "E-TARGET-NOT-COMPILED-IN") {
+        denied_cnt' = denied_cnt + 1;
+      } else {
+        ok' = false;
+      };
+    };
+  }.ok
+}
+
+/// Fail-closed matrix for `main_cpu_only`, `main_mcu_cortex_m`, `main_mcu_rv32im`, `main_mcu_avr`.
+test_cpu_and_mcu_entry_gates() -> bool {
+  host = host_spec_default(#x86_64Linux);
+  cpu_ok = main_cpu_only(host, compile_request_new("u", "s", #aarch64Macos, 2)).exit_code == 0;
+  cpu_deny = main_cpu_only(host, compile_request_new("u", "s", #wasm32Wasi, 2)).exit_code == 2;
+  cpu_deny_gpu = main_cpu_only(host, compile_request_new("u", "s", #gpuSpirv, 2)).exit_code == 2;
+
+  cm0_ok = main_mcu_cortex_m(host, compile_request_new("u", "s", #mcuCortexM0, 2)).exit_code == 0;
+  cm4_ok = main_mcu_cortex_m(host, compile_request_new("u", "s", #mcuCortexM4, 2)).exit_code == 0;
+  cm_deny = main_mcu_cortex_m(host, compile_request_new("u", "s", #mcuRv32im, 2)).exit_code == 2;
+
+  rv_ok = main_mcu_rv32im(host, compile_request_new("u", "s", #mcuRv32im, 2)).exit_code == 0;
+  rv_deny = main_mcu_rv32im(host, compile_request_new("u", "s", #mcuAvr, 2)).exit_code == 2;
+
+  avr_ok = main_mcu_avr(host, compile_request_new("u", "s", #mcuAvr, 2)).exit_code == 0;
+  avr_deny = main_mcu_avr(host, compile_request_new("u", "s", #x86_64Linux, 2)).exit_code == 2;
+
+  cpu_ok && cpu_deny && cpu_deny_gpu && cm0_ok && cm4_ok && cm_deny && rv_ok && rv_deny && avr_ok && avr_deny
+}
+
+/// Verifies plain-text and `zedc.error.v1` JSON diagnostics for `#targetNotCompiledIn` and
+/// `#subsystemNotCompiledIn`.
+test_diagnostics_plain_and_json() -> bool {
+  host = host_spec_default(#x86_64Linux);
+  req_target = CompileRequest(
+    unit_name: "diag_mod",
+    source: "main() -> int = 0;",
+    target: #mcuCortexM4,
+    opt_level: 2,
+    require_jit: false,
+    require_dwarf: false,
+    require_pgo: false,
+    require_ffi_headers: false,
+    json_diagnostics: true,
+  );
+  json_res = main_self(host, req_target);
+  json_ok = json_res.exit_code == 2
+    && str_contains(json_res.diagnostic, "\"schema\":\"zedc.error.v1\"")
+    && str_contains(json_res.diagnostic, "\"code\":\"E-TARGET-NOT-COMPILED-IN\"")
+    && str_contains(json_res.diagnostic, "\"requested_target\":\"thumbv7em-none-eabihf\"")
+    && str_contains(json_res.diagnostic, "\"suggested_profile\":\"mcu-cortex-m\"");
+
+  req_sub = CompileRequest(
+    unit_name: "jit_mod",
+    source: "main() -> int = 0;",
+    target: #wasm32Wasi,
+    opt_level: 2,
+    require_jit: true,
+    require_dwarf: false,
+    require_pgo: false,
+    require_ffi_headers: false,
+    json_diagnostics: false,
+  );
+  sub_res = main_wasm_only(host, req_sub);
+  sub_ok = sub_res.exit_code == 2
+    && str_contains(sub_res.diagnostic, "E-SUBSYSTEM-NOT-COMPILED-IN")
+    && str_contains(sub_res.diagnostic, "subsystem `jit`");
+
+  outcome = compile_with_profile(host, profile_wasm_only(), req_target);
+  fmt_ok = match outcome {
+    #ok(_) -> false,
+    #err(e) -> {
+      txt = format_profile_gate_error(e);
+      js = format_profile_gate_error_json(e);
+      str_contains(txt, "enabled targets: wasm32-wasi")
+        && str_contains(js, "\"kind\":\"targetNotCompiledIn\"")
+    },
+  };
+
+  json_ok && sub_ok && fmt_ok
+}
+
+/// Runs all two-axis profile entry tests and returns `0` iff every check passes.
+main() -> int {
+  ok = test_host_spec_axis1_properties()
+    && test_profile_presets_cardinality()
+    && test_main_self_equals_main_full_all_hosts()
+    && test_cross_host_bit_identity()
+    && test_wasm_only_fail_closed_matrix()
+    && test_cpu_and_mcu_entry_gates()
+    && test_diagnostics_plain_and_json();
+  if ok then 0 else 1
+}

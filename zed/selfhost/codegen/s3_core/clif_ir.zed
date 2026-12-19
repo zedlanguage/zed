@@ -204,19 +204,20 @@ ir_func_inst_count(f: IrFunc) -> int = loop i {
 /// Renders [f] into deterministic CLIF-like textual IR for inspection and parity checks.
 ir_func_dump(f: IrFunc) -> Utf8String {
   head = "function %" ++ f.name ++ "() {\n";
-  body = loop bi {
-    initial .out = head;
+  body_parts = loop bi {
+    initial .out: [Utf8String] = [head];
     while bi < f.blocks.len;
     blk = f.blocks[bi] else #outOfBounds -> ir_empty_block();
-    bhead = out ++ "block" ++ int_dec_str(blk.id) ++ ":\n";
+    bhead = "block" ++ int_dec_str(blk.id) ++ ":\n";
     btext = loop ii {
-      initial .cur = bhead;
+      initial .cur: [Utf8String] = [bhead];
       while ii < blk.insts.len;
       ins = blk.insts[ii] else #outOfBounds -> ir_empty_inst();
-      cur' = cur ++ "  " ++ ins.op ++ "." ++ ir_type_name(ins.ty) ++ "\n";
+      cur' = cur.push("  " ++ ins.op ++ "." ++ ir_type_name(ins.ty) ++ "\n");
     }.cur;
-    out' = btext;
+    out' = out.push(btext.concat(""));
   }.out;
+  body = body_parts.concat("");
   body ++ "}\n"
 }
 

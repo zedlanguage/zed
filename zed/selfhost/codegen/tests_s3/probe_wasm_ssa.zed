@@ -65,13 +65,13 @@ probe_tail_call_counts(bs: [int]) -> Utf8String {
       match plan_module_rc(zir) {
         #err(_) -> "err:rc",
         #ok(rc) -> loop fid {
-          initial .s = "";
+          initial .s: [Utf8String] = [];
           while fid < zir.funcs.len;
           fbody = s3_func_at(zir, fid).body;
           tp = analyze_func_tail_calls_unopt(zir, rc, fid, fbody);
           sep = if fid > 0 then "," else "";
-          s' = s ++ sep ++ int_dec_str(func_tail_plan_count(tp));
-        }.s,
+          s' = s.push(sep ++ int_dec_str(func_tail_plan_count(tp)));
+        }.s.concat(""),
       }
     },
   }
@@ -93,14 +93,14 @@ probe_fuel_scc(bs: [int], limit: int) -> Utf8String {
       fl = fuel_limits_insert(fuel_limits_new(), 0, limit);
       plan = fuel_scc_plan_build(zir, fl);
       loop fid {
-        initial .s = "";
+        initial .s: [Utf8String] = [];
         while fid < zir.funcs.len;
         eff = match fuel_scc_effective_limit(plan, fid) { #some(v) -> int_dec_str(v), #none -> "-" };
         same = if fuel_scc_in_same_scc(plan, 0, fid) then "1" else "0";
         sid = int_dec_str(fuel_scc_id_of(plan, fid));
         sep = if fid > 0 then ";" else "";
-        s' = s ++ sep ++ eff ++ ":" ++ same ++ ":" ++ sid;
-      }.s
+        s' = s.push(sep ++ eff ++ ":" ++ same ++ ":" ++ sid);
+      }.s.concat("")
     },
   }
 }
@@ -183,10 +183,10 @@ probe_static_syscall_elf(is_aarch64: bool, exit_code: int, payload: [int]) -> Ut
   writes = push_static_write(push_static_write([], 1, p_vec), 1, [10]);
   elf = emit_minimal_static_elf(MinimalStaticPlan(writes:, exit_code:), arch);
   loop i {
-    initial .out = "";
+    initial .out: [Utf8String] = [];
     while i < elf.len;
     b = elf[i] else #outOfBounds -> 0;
     sep = if i > 0 then "," else "";
-    out' = out ++ sep ++ int_dec_str(b);
-  }.out
+    out' = out.push(sep ++ int_dec_str(b));
+  }.out.concat("")
 }

@@ -1,6 +1,7 @@
 //! Deep parity, fail-closed soundness, and `O(1)` stack-pop regression tests for `zed/selfhost/verify/**`.
 
-import hash.digest.{digest_zero};
+import hash.digest.{digest_eq, digest_zero};
+import hash.hasher.{hasher_new};
 import intern.interner.{interner_new, sym_id};
 import span.types.{span_synthetic};
 import verify.contify_scc_check.{ContifySccCert, compute_contify_scc_cert_digest, verify_contify_scc_cert};
@@ -8,8 +9,18 @@ import verify.discharge.expr_ops.{expr_env_new, expr_env_set, pe_binary, pe_int,
 import verify.discharge.expr_util.{expr_ast_size, subst_expr};
 import verify.discharge.poly_norm.{normalize_poly};
 import verify.discharge.rung2_decide.{contains_nonlinear_poly};
+import verify.discharge.rung2_norm.{predict_expansion_work};
 import verify.egraph_verify.sort_uf.{sort_uf_new, sort_uf_resolve, sort_uf_set_class, sort_uf_union};
-import verify.proof_kernel.expr.{ProofExpr};
+import verify.proof_kernel.expr.{CallExpr, ProofExpr, ProofVal};
+import verify.proof_kernel.expr_clone.{expr_clone, val_clone};
+import verify.proof_kernel.expr_ops.{expr_eq};
+import verify.proof_replay.cache_key.{
+  proof_artifact_build,
+  proof_cache_key_new,
+  sort_dedup_digests,
+  strictly_ascending_digests,
+};
+import verify.proof_replay.types.{WitnessBlock};
 import verify.termination.{OptIntVal, TerminationSccCert};
 import verify.termination_codec.{
   encode_termination_cert,
@@ -38,7 +49,36 @@ local check_discharge_o1_pops() -> bool {
   sub = subst_expr(lin, env);
   sub_ok = expr_ast_size(sub) == expr_ast_size(lin);
   norm_ok = match normalize_poly(lin, 256) { #spNone -> false, #spSome(_) -> true };
-  nonlin_lin && nonlin_quad && sub_ok && norm_ok
+  work_ok = predict_expansion_work(lin, #symNone) == 65;
+  nonlin_lin && nonlin_quad && sub_ok && norm_ok && work_ok
+}
+
+/// Verifies `O(n log n)` `sort_dedup_digests`, `proof_artifact_build`, and `O(n)` `expr_clone`/`val_clone`.
+local check_tcb_scaling_regressions() -> bool {
+  d1 = hasher_new(#cert).write_u64(1).finish;
+  d2 = hasher_new(#cert).write_u64(2).finish;
+  d3 = hasher_new(#cert).write_u64(3).finish;
+  sd = sort_dedup_digests([d3, d1, d2, d1, d3]);
+  sort_ok = sd.len == 3 && strictly_ascending_digests(sd);
+  k1 = proof_cache_key_new(d1, 1, [d3, d2, d3], [d2, d1]);
+  k2 = proof_cache_key_new(d2, 1, [d1], []);
+  w = WitnessBlock(witness_digest: d3, kind: #proofKernel, payload: []);
+  build_ok = match proof_artifact_build(1, [(d2, k2, w), (d1, k1, w)]) {
+    #err(_) -> false,
+    #ok(art) -> art.subjects.len == 2 && art.witnesses.len == 1,
+  };
+  dup_rej = match proof_artifact_build(1, [(d1, k1, w), (d1, k1, w)]) {
+    #err(#duplicateSubject(d)) -> digest_eq(d, d1),
+    _ -> false,
+  };
+  bad_key_rej = match proof_artifact_build(1, [(d2, k1, w)]) {
+    #err(#nonCanonicalCacheKey(d)) -> digest_eq(d, d2),
+    _ -> false,
+  };
+  tup: ProofExpr = #tuple([pe_int(1), #call(CallExpr(func: sym_id(2), args: [pe_int(3), pe_int(4)]))]);
+  v: ProofVal = #tuple([#int(1), #tuple([#bool(true), #int(2)])]);
+  v_ok = match val_clone(v) { #tuple(xs) -> xs.len == 2, _ -> false };
+  sort_ok && build_ok && dup_rej && bad_key_rej && expr_eq(expr_clone(tup), tup) && v_ok
 }
 
 /// Verifies Perceus `RC=1` `sort_uf_set_class` / `sort_uf_union` and fail-closed sort conflict rejection.
@@ -116,6 +156,7 @@ local check_contify_scc_fail_closed() -> bool {
 /// Runs all deep parity and fail-closed soundness checks for `zed/selfhost/verify/**`.
 test_verify_deep_parity_all() -> bool {
   check_discharge_o1_pops()
+    && check_tcb_scaling_regressions()
     && check_sort_uf_parity()
     && check_termination_codec_parity()
     && check_euler_exit_parity()

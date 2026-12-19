@@ -82,7 +82,11 @@ local unwrap_decl_annots(ast: AstArena, did: DeclId) -> ([Annot], DeclId) {
     while !done;
     match arena_decl(ast, cur) {
       #annotated(a) -> {
-        annots' = annots ++ a.annots;
+        annots' = loop k {
+          initial .acc = annots;
+          while k < a.annots.len;
+          acc' = match a.annots[k] { #outOfBounds -> acc, x -> acc.push(x) };
+        }.acc;
         cur' = a.decl;
       },
       _ -> {

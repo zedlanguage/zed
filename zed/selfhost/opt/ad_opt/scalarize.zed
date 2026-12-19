@@ -73,6 +73,7 @@ local plan_is_empty(plan: ScalarizePlan) -> bool = plan.theta_slots.len == K[#ze
 /// Computes per-value boolean flags: `true` iff a value is consumed exclusively by `PrimOp::TupleGet`.
 local compute_tuple_get_only(src: ZirModule) -> [bool] {
   vlen = src.values.len;
+  empty_b: [bool] = [];
   init = loop i {
     initial .tg: [bool] = [];
     initial .ot: [bool] = [];
@@ -89,7 +90,7 @@ local compute_tuple_get_only(src: ZirModule) -> [bool] {
       initial .o = ot;
       while j < reg.results.len;
       rv = get_int(reg.results, j, K[#invalid]);
-      o' = o.set(rv, true) else #outOfBounds -> o;
+      o' = if rv >= K[#zero] && rv < o.len { o.set(rv, true) else #outOfBounds -> empty_b } else { o };
     }.o;
     after_n = loop j {
       initial .t = tg;
@@ -101,13 +102,16 @@ local compute_tuple_get_only(src: ZirModule) -> [bool] {
       is_tg = match nd.kind { #prim(#tupleGet(_)) -> ins.len == K[#one], _ -> false };
       (t', o') = if is_tg {
         v0 = get_int(ins, K[#zero], K[#invalid]);
-        (t.set(v0, true) else #outOfBounds -> t, o)
+        t1 = if v0 >= K[#zero] && v0 < t.len { t.set(v0, true) else #outOfBounds -> empty_b } else { t };
+        (t1, o)
       } else {
         o2 = loop k {
           initial .oo = o;
           while k < ins.len;
           iv = get_int(ins, k, K[#invalid]);
-          oo' = oo.set(iv, true) else #outOfBounds -> oo;
+          oo' = if iv >= K[#zero] && iv < oo.len { oo.set(iv, true) else #outOfBounds -> empty_b } else {
+            oo
+          };
         }.oo;
         (t, o2)
       };

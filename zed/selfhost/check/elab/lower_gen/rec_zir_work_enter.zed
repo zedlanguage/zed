@@ -17,9 +17,9 @@ import check.elab.lower_expr_step.{
 };
 import check.elab.lower_gen.rec_zir_work_ops.{push_frame, rec_op_collect, rec_op_enter};
 import check.elab.lower_gen.rec_zir_work_types.{
-  WORK_OP,
   ONE_INT,
   StepEnv,
+  WORK_OP,
   WorkTypes,
   ZERO_INT,
   emit_i64_wt,

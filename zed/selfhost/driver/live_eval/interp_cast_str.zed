@@ -325,7 +325,7 @@ local str_to_upper_ascii(s: Utf8String) -> Utf8String {
   st = loop {
     initial i = 0;
     initial .start = 0;
-    initial .acc = "";
+    initial .acc: [Utf8String] = [];
     while i < bs.len;
     b = bs[i] else #outOfBounds -> 0;
     if b >= K[#asciiLowerA] && b <= K[#asciiLowerZ] {
@@ -333,12 +333,12 @@ local str_to_upper_ascii(s: Utf8String) -> Utf8String {
       ch = if up >= K[#asciiUpperA] && up <= K[#asciiUpperZ] && up >= 0 && up <= 127 then from_codepoint(
         up,
       ) else "";
-      acc' = acc ++ bytes_slice_str(bs, start, i) ++ ch;
+      acc' = acc.push(bytes_slice_str(bs, start, i)).push(ch);
       start' = i + 1;
     };
     i' = i + 1;
   };
-  st.acc ++ bytes_slice_str(bs, st.start, bs.len)
+  st.acc.push(bytes_slice_str(bs, st.start, bs.len)).concat("")
 }
 
 /// Evaluates `StrUpper`.

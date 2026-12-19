@@ -2,6 +2,10 @@
 //! sint32/64, fixed32/64, length-delimited & packed fields, lossless unknown-field preservation, and O(F log
 //! F) canonical ascending field-number re-encoding. Pure, zero host I/O.
 
+local PBW_WT = { #vi <-> 0, #f64 <-> 1, #len <-> 2, #sg <-> 3, #eg <-> 4, #f32 <-> 5 };
+
+local PBW_C = { #b -> 0xFF, #vm -> 0x7F, #vc -> 0x80, #wm -> 7, #ts -> 3, #mf -> 536870911 };
+
 struct PbwVarint { val: int = 0, next_off: int = 0 }
 
 struct PbwFieldList {
@@ -62,9 +66,9 @@ pbw_zigzag_decode(u: int) -> int = if u mod 2 == 0 then u div 2 else 0 - (u + 1)
 
 /// Encodes `(fnum << 3) | wt`; rejects `fnum` outside `1..=536870911` or `19000..=19999` ([#pbwInvalidTag]).
 pbw_make_tag(fnum: int, wt: int) -> int | #pbwInvalidTag | #pbwInvalidWireType {
-  if fnum <= 0 || fnum > 536870911 || fnum is int[19000..=19999] {
+  if fnum <= 0 || fnum > PBW_C[#mf] || fnum is int[19000..=19999] {
     #pbwInvalidTag
-  } else if !(wt is int[0..=2, 5]) { #pbwInvalidWireType } else { shl(fnum, 3) + wt }
+  } else if !(wt is int[0..=2, 5]) { #pbwInvalidWireType } else { shl(fnum, PBW_C[#ts]) + wt }
 }
 
 pbw_enc_varint_into(out: [int], val: int) -> [int] | #pbwVarintOverflow {
@@ -73,9 +77,9 @@ pbw_enc_varint_into(out: [int], val: int) -> [int] | #pbwVarintOverflow {
       initial cur = val;
       initial .acc = out;
       while step < 10 && cur > 0;
-      low = bitAnd(cur, 0x7F);
+      low = bitAnd(cur, PBW_C[#vm]);
       nxt = shr(cur, 7);
-      acc' = acc.push(if nxt > 0 { bitOr(low, 0x80) } else { low });
+      acc' = acc.push(if nxt > 0 { bitOr(low, PBW_C[#vc]) } else { low });
       cur' = nxt;
     }.acc
   }
@@ -87,7 +91,7 @@ pbw_dec_varint(buf: [int], off: int) -> PbwVarint | #pbwTruncated | #pbwVarintOv
     b0 = pw_b(buf, off);
     if b0 < 128 { { val: b0, next_off: off + 1 } } else {
       lp = loop step {
-        initial .val = bitAnd(b0, 0x7F);
+        initial .val = bitAnd(b0, PBW_C[#vm]);
         initial .done = false;
         initial .err = 0;
         initial .end_off = off;
@@ -95,10 +99,10 @@ pbw_dec_varint(buf: [int], off: int) -> PbwVarint | #pbwTruncated | #pbwVarintOv
         idx = step + 1;
         p = off + idx;
         b = if p < n { pw_b(buf, p) } else { 0 };
-        cont = bitAnd(b, 0x80) != 0;
+        cont = bitAnd(b, PBW_C[#vc]) != 0;
         ovf = p < n && idx == 9 && (cont || b > 1);
         err' = if p >= n then 1 else if ovf then 2 else 0;
-        val' = if p < n && !ovf then val + shl(bitAnd(b, 0x7F), idx * 7) else val;
+        val' = if p < n && !ovf then val + shl(bitAnd(b, PBW_C[#vm]), idx * 7) else val;
         done' = p < n && !ovf && !cont;
         end_off' = if p < n && !ovf && !cont then p + 1 else end_off;
       };
@@ -150,14 +154,14 @@ local pw_tv(o: [int], f: int, wt: int, v: int) -> [int] | #pbwInvalidTag | #pbwV
 pbw_encode_varint_field(o: [int], f: int, v: int) -> [int] | #pbwInvalidTag | #pbwVarintOverflow = pw_tv(
   o,
   f,
-  0,
+  PBW_WT[#vi],
   v,
 );
 
 pbw_encode_sint_field(o: [int], f: int, v: int) -> [int] | #pbwInvalidTag | #pbwVarintOverflow = pw_tv(
   o,
   f,
-  0,
+  PBW_WT[#vi],
   pbw_zigzag_encode(v),
 );
 
@@ -169,13 +173,13 @@ local pw_fix(o: [int], f: int, wt: int, v: int) -> [int] | #pbwInvalidTag {
   }
 }
 
-pbw_encode_fixed32_field(o: [int], f: int, v: int) -> [int] | #pbwInvalidTag = pw_fix(o, f, 5, v);
+pbw_encode_fixed32_field(o: [int], f: int, v: int) -> [int] | #pbwInvalidTag = pw_fix(o, f, PBW_WT[#f32], v);
 
-pbw_encode_fixed64_field(o: [int], f: int, v: int) -> [int] | #pbwInvalidTag = pw_fix(o, f, 1, v);
+pbw_encode_fixed64_field(o: [int], f: int, v: int) -> [int] | #pbwInvalidTag = pw_fix(o, f, PBW_WT[#f64], v);
 
 pbw_encode_len_slice(out: [int], fnum: int, src: [int], off: int, len: int) -> [int]
   | #pbwInvalidTag
-  | #pbwVarintOverflow = match pw_tv(out, fnum, 2, len) {
+  | #pbwVarintOverflow = match pw_tv(out, fnum, PBW_WT[#len], len) {
   #pbwInvalidTag -> #pbwInvalidTag,
   #pbwVarintOverflow -> #pbwVarintOverflow,
   o2 -> pw_append_slice(o2, src, off, len),
@@ -193,7 +197,7 @@ pbw_encode_packed_varints(out: [int], fnum: int, vals: [int]) -> [int] | #pbwInv
     t' = if v < 0 || v >= shl(1, 64) then -1 else t + pw_varint_len(v);
   }.t;
   if tot < 0 { #pbwVarintOverflow } else {
-    match pw_tv(out, fnum, 2, tot) {
+    match pw_tv(out, fnum, PBW_WT[#len], tot) {
       #pbwInvalidTag -> #pbwInvalidTag,
       #pbwVarintOverflow -> #pbwVarintOverflow,
       o2 -> loop i {
@@ -234,11 +238,11 @@ local pw_skip_group(buf: [int], start_pos: int, open_fnum: int, n: int, max_d: i
     initial .err = 0;
     while sp > 0 && err == 0 && step <= n + 2;
     tv = if p < n then pw_dec_varint_raw(buf, p) else PbwVarint(val: -1, next_off: -1);
-    wt = bitAnd(tv.val, 7);
-    fn = shr(tv.val, 3);
+    wt = bitAnd(tv.val, PBW_C[#wm]);
+    fn = shr(tv.val, PBW_C[#ts]);
     (np, nstk, nsp, ne) = if tv.next_off < 0 { (p, stk, sp, if tv.next_off == -1 then 1 else 4) } else if fn
       <= 0
-      || fn > 536870911
+      || fn > PBW_C[#mf]
       || !allow_r && fn is int[19000..=19999] { (p, stk, sp, 2) } else {
       match wt {
         3 -> if sp >= max_d then (p, stk, sp, 5) else (
@@ -281,9 +285,11 @@ local pw_dec_step(buf: [int], n: int, max_f: int, max_d: int, allow_r: bool, s: 
   if s.cnt >= max_f { s with { err = 5 } } else {
     tv = pw_dec_varint_raw(buf, s.pos);
     if tv.next_off < 0 { s with { err = if tv.next_off == -1 then 1 else 4 } } else {
-      wt = bitAnd(tv.val, 7);
-      fnum = shr(tv.val, 3);
-      if fnum <= 0 || fnum > 536870911 || !allow_r && fnum is int[19000..=19999] { s with { err = 2 } } else {
+      wt = bitAnd(tv.val, PBW_C[#wm]);
+      fnum = shr(tv.val, PBW_C[#ts]);
+      if fnum <= 0 || fnum > PBW_C[#mf] || !allow_r && fnum is int[19000..=19999] {
+        s with { err = 2 }
+      } else {
         p0 = tv.next_off;
         match wt {
           0 -> {
@@ -458,42 +464,34 @@ pbw_encode_canonical(fl: PbwFieldList) -> [int] | #pbwInvalidTag | #pbwVarintOve
   if lp.err == 1 then #pbwInvalidTag else if lp.err == 2 then #pbwVarintOverflow else lp.out
 }
 
-local pw_dec_ok(buf: [int], m: int) -> PbwFieldList = pbw_decode_message(buf, m)
-  else (#pbwTruncated
-  | #pbwInvalidTag
-  | #pbwInvalidWireType
-  | #pbwVarintOverflow
-  | #pbwLimitExceeded) -> PbwFieldList();
+local pw_dec_ok(buf: [int], m: int) -> PbwFieldList = pbw_decode_message(buf, m) else _ -> PbwFieldList();
 
 pbw_bench_roundtrip_linear(n: int) -> int {
   msg = loop i {
     initial .acc: [int] = [];
     while i < n;
-    acc' = pbw_encode_varint_field(acc, i mod 15 + 1, i mod 256 * 17 + 1)
-      else (#pbwInvalidTag | #pbwVarintOverflow) -> acc;
+    acc' = pbw_encode_varint_field(acc, i mod 15 + 1, i mod 256 * 17 + 1) else _ -> acc;
   }.acc;
   pw_dec_ok(msg, n + 16).count
 }
 
 pbw_self_check() -> int {
-  sub = pbw_encode_varint_field([], 1, 150) else (#pbwInvalidTag | #pbwVarintOverflow) -> [];
-  m0 = pbw_encode_fixed32_field([], 99, 0x12345678) else #pbwInvalidTag -> [];
-  m1 = pbw_encode_packed_varints(m0, 3, [3, 270, 86942]) else (#pbwInvalidTag | #pbwVarintOverflow) -> m0;
-  m2 = pbw_encode_sint_field(m1, 1, -42) else (#pbwInvalidTag | #pbwVarintOverflow) -> m1;
-  m3 = pbw_encode_len_field(m2, 2, sub) else (#pbwInvalidTag | #pbwVarintOverflow) -> m2;
-  cfl = pw_dec_ok(
-    pbw_encode_canonical(pw_dec_ok(m3, 16)) else (#pbwInvalidTag | #pbwVarintOverflow) -> [],
-    16,
-  );
+  sub = pbw_encode_varint_field([], 1, 150) else _ -> [];
+  m0 = pbw_encode_fixed32_field([], 99, 0x12345678) else _ -> [];
+  m1 = pbw_encode_packed_varints(m0, 3, [3, 270, 86942]) else _ -> m0;
+  m2 = pbw_encode_sint_field(m1, 1, -42) else _ -> m1;
+  m3 = pbw_encode_len_field(m2, 2, sub) else _ -> m2;
+  cfl = pw_dec_ok(pbw_encode_canonical(pw_dec_ok(m3, 16)) else _ -> [], 16);
   vs = pbw_decode_packed_varints(cfl.raw_buf, pw_get(cfl.raw_offs, 2, 0), pw_get(cfl.raw_lens, 2, 0))
-    else (#pbwTruncated | #pbwVarintOverflow) -> [];
-  if cfl.count == 4
+    else _ -> [];
+  ok = cfl.count == 4
     && pw_get(cfl.fnums, 0, 0) == 1
     && pw_get(cfl.fnums, 3, 0) == 99
     && pbw_zigzag_decode(pw_get(cfl.ivals, 0, 0)) == -42
     && vs.len() == 3
     && pw_get(vs, 2, 0) == 86942
-    && pw_get(cfl.ivals, 3, 0) == 0x12345678 then 42 else 0
+    && pw_get(cfl.ivals, 3, 0) == 0x12345678;
+  if ok then 42 else 0
 }
 
 main() -> int = pbw_self_check();

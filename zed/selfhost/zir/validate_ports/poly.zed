@@ -10,7 +10,6 @@
 
 import zir.validate_ports.state_graph.{empty_callable_info};
 import zir.validate_ports.types.{
-  MSG_LAM_CAP,
   OptZirType,
   ParametricSolver,
   PolySlotAssign,
@@ -21,6 +20,7 @@ import zir.validate_ports.types.{
   poly_viol_table_empty,
   poly_viol_table_push,
   poly_viol_table_set_if_absent,
+  port_msg,
   solver_find,
 };
 import ds.id.{set_int};
@@ -251,7 +251,7 @@ local record_capture_viols(s: ParametricSolver, cid: int, viols: PolyViolTable) 
       initial vt = viols;
       while k < n_caps;
       cap_pv = get_int(breg.params, info.call_param_count + k, -1);
-      viol = PortViolation(region: lam_reg, node: lam_nid, value: cap_pv, reason: MSG_LAM_CAP);
+      viol = PortViolation(region: lam_reg, node: lam_nid, value: cap_pv, reason: port_msg(#lamCap));
       vt' = poly_viol_table_set_if_absent(vt, get_int(s.val_poly_slot, cap_pv, -1), viol);
       vt'
     }

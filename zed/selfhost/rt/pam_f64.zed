@@ -80,7 +80,7 @@ local add_shifted_mantissa(limbs: [int], mant: int, shift: int, neg: bool) -> [i
       addend = if idx == word + 1 then hi else 0;
       cur = arr[idx] else #outOfBounds -> 0;
       sum = cur + carry + addend;
-      arr' = arr.set(idx, mask_u64(sum)) else #outOfBounds -> arr;
+      arr' = arr.set(idx, mask_u64(sum)) else #outOfBounds -> [];
       carry' = shr(sum, PAM_F64_CFG[#limbBits]);
       idx' = idx + 1;
     }.arr
@@ -94,10 +94,10 @@ local add_shifted_mantissa(limbs: [int], mant: int, shift: int, neg: bool) -> [i
       sub = borrow + (if idx == word + 1 then hi else 0);
       cur = arr[idx] else #outOfBounds -> 0;
       if cur >= sub {
-        arr' = arr.set(idx, mask_u64(cur - sub)) else #outOfBounds -> arr;
+        arr' = arr.set(idx, mask_u64(cur - sub)) else #outOfBounds -> [];
         borrow' = 0;
       } else {
-        arr' = arr.set(idx, mask_u64(radix + cur - sub)) else #outOfBounds -> arr;
+        arr' = arr.set(idx, mask_u64(radix + cur - sub)) else #outOfBounds -> [];
         borrow' = 1;
       };
       idx' = idx + 1;

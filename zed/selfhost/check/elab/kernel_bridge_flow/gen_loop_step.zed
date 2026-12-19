@@ -15,11 +15,8 @@ import check.elab.kernel_bridge_rec.{wrap_z_combinator};
 import check.elab.kernel_bridge_step.{KernelLowerer, kalloc};
 import check.s4_core.plan_types.{GenLoopPlan};
 
-/// Zero integer constant for step clock start and slot 0.
-local ZERO_INT = 0;
-
-/// One integer constant for step clock increment and reverse indexing.
-local ONE_INT = 1;
+/// Auto-total constant map of local numeric constants.
+local C = { #zeroInt -> 0, #oneInt -> 1 };
 
 /// One checkpoint barrier level `(step_let_binds, break_cond, break_exit_tuple)`.
 ///
@@ -40,15 +37,15 @@ lower_kloop_tuple(
   pos: GuardPos,
   span: Span,
 ) -> (KernelLowerer, TermId) {
-  (c1, z_t) = kint(ctx, ZERO_INT, span);
-  (c2, one_t) = kint(c1, ONE_INT, span);
+  (c1, z_t) = kint(ctx, C[#zeroInt], span);
+  (c2, one_t) = kint(c1, C[#oneInt], span);
   (c3, st_v) = kvar(c2, state_sym, span);
   (c4, cur_t) = kprim(c3, #tupleGet, [st_v, z_t], span);
   (c5, next_t) = kprim(c4, #add, [cur_t, one_t], span);
   elems = loop i {
     initial .out: [TermId] = [next_t];
     while i < next_gvs.len;
-    out' = out.push(next_gvs[i] else #outOfBounds -> TermId(raw: ZERO_INT));
+    out' = out.push(next_gvs[i] else #outOfBounds -> TermId(raw: C[#zeroInt]));
   }.out;
   (c6, step_tup) = kalloc(c5, #tuple(elems), span);
   kalloc(c6, #gen(state_sym, step_sym, init_t, step_tup, guard_t, pos), span)
@@ -69,12 +66,12 @@ build_kloop_entry_core(
   oob_atom: SymId,
   span: Span,
 ) -> (KernelLowerer, TermId) {
-  (c0, z0) = kint(ctx, ZERO_INT, span);
+  (c0, z0) = kint(ctx, C[#zeroInt], span);
   arg_st = loop i {
     initial .c = c0;
     initial .args: [TermId] = [z0];
     while i < init_gv_syms.len;
-    gs = init_gv_syms[i] else #outOfBounds -> SymId(raw: ZERO_INT);
+    gs = init_gv_syms[i] else #outOfBounds -> SymId(raw: C[#zeroInt]);
     (c1, gv) = kvar(c, gs, span);
     c' = c1;
     args' = args.push(gv);
@@ -83,7 +80,7 @@ build_kloop_entry_core(
   call_args = arg_st.args.push(f0_v);
   (c2, callee) = kvar(c1, step_fn_sym, span);
   (c3, enter_step) = kalloc(c2, #app(callee, call_args), span);
-  if while_terms.len == ZERO_INT {
+  if while_terms.len == C[#zeroInt] {
     return (c3, enter_step);
   };
   (c4, zero_rec) = build_kloop_value(
@@ -97,7 +94,7 @@ build_kloop_entry_core(
     oob_atom,
     span,
   );
-  (c5, z_steps) = kint(c4, ZERO_INT, span);
+  (c5, z_steps) = kint(c4, C[#zeroInt], span);
   (c6, f0_v2) = kvar(c5, frames0_sym, span);
   (c7, zero_tup) = kalloc(c6, #tuple([zero_rec, z_steps, f0_v2]), span);
   emit_klazy_guards_from_terms(c7, while_terms, false, enter_step, zero_tup, z_steps, f0_v2, span)
@@ -121,7 +118,7 @@ build_kloop_step_fn(
     initial .c = ctx;
     initial .body = cont_no_break;
     while k < level_chunks.len;
-    idx = level_chunks.len - ONE_INT - k;
+    idx = level_chunks.len - C[#oneInt] - k;
     (c_n, b_n) = match level_chunks[idx] {
       #outOfBounds -> (c, body),
       chunk -> {
@@ -136,7 +133,7 @@ build_kloop_step_fn(
   params1 = loop i {
     initial .ps = params0;
     while i < gv_syms.len;
-    ps' = ps.push(gv_syms[i] else #outOfBounds -> SymId(raw: ZERO_INT));
+    ps' = ps.push(gv_syms[i] else #outOfBounds -> SymId(raw: C[#zeroInt]));
   }.ps;
   params = params1.push(fr_sym);
   (c1, lam) = kalloc(folded.c, #lambda(params, folded.body), span);
@@ -183,7 +180,7 @@ build_kpost_checkpoint_tail(
     initial .c = c2;
     initial .args: [TermId] = [nt_v];
     while i < next_gv_syms.len;
-    ngs = next_gv_syms[i] else #outOfBounds -> SymId(raw: ZERO_INT);
+    ngs = next_gv_syms[i] else #outOfBounds -> SymId(raw: C[#zeroInt]);
     (ca, nv) = kvar(c, ngs, span);
     c' = ca;
     args' = args.push(nv);
@@ -192,10 +189,10 @@ build_kpost_checkpoint_tail(
   (c4, callee) = kvar(c3, step_fn_sym, span);
   (c5, next_call) = kalloc(c4, #app(callee, rec_st.args.push(nf_v)), span);
   (c6, done_tup) = kalloc(c5, #tuple([done_rec, nt_v, nf_v]), span);
-  (c7, after_while) = if next_while_terms.len == ZERO_INT { (c6, next_call) } else {
+  (c7, after_while) = if next_while_terms.len == C[#zeroInt] { (c6, next_call) } else {
     emit_klazy_guards_from_terms(c6, next_while_terms, false, next_call, done_tup, nt_v, nf_v, span)
   };
-  (c8, after_until) = if until_terms.len == ZERO_INT { (c7, after_while) } else {
+  (c8, after_until) = if until_terms.len == C[#zeroInt] { (c7, after_while) } else {
     emit_klazy_guards_from_terms(c7, until_terms, true, after_while, done_tup, nt_v, nf_v, span)
   };
   wrap_klets(c8, binds1, after_until, span)

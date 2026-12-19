@@ -27,23 +27,15 @@ import check.elab.lower_expr_step.{
 };
 import check.s4_core.util.{get_int_or};
 
-/// Base synthetic symbol prefix for custom remap fold helper functions (`0x7100_0000`).
-local CUSTOM_FOLD_SYM_BASE = 1895825408;
-
-/// Bitmask for embedding `ExprId` into synthetic helper symbols (`0x000F_FFFF`).
-local CUSTOM_FOLD_EID_MASK = 1048575;
-
-/// Multiplier (`1 << 8 = 256`) for embedding `ExprId` into synthetic helper symbols.
-local CUSTOM_FOLD_EID_SCALE = 256;
-
-/// Integer zero constant for fold loop indices.
-local FOLD_ZERO = 0;
-
-/// Integer one constant for fold loop increments.
-local FOLD_ONE = 1;
-
-/// Minimum depth for single-level kernel fold reductions.
-local FOLD_MIN_DEPTH = 1;
+/// Auto-total constant map of local numeric constants.
+local C = {
+  #customFoldSymBase -> 1895825408,
+  #customFoldEidMask -> 1048575,
+  #customFoldEidScale -> 256,
+  #foldZero -> 0,
+  #foldOne -> 1,
+  #foldMinDepth -> 1,
+};
 
 /// Computes deterministic synthetic `SymId` names for all helper functions of a custom remap fold.
 local custom_fold_syms(eid: ExprId, out_count: int, total_levels: int) -> [SymId] {
@@ -54,7 +46,7 @@ local custom_fold_syms(eid: ExprId, out_count: int, total_levels: int) -> [SymId
     sum' = sum + d;
     d' = d + 1;
   }.sum;
-  base_sym = bitOr(CUSTOM_FOLD_SYM_BASE, bitAnd(eid, CUSTOM_FOLD_EID_MASK) * CUSTOM_FOLD_EID_SCALE);
+  base_sym = bitOr(C[#customFoldSymBase], bitAnd(eid, C[#customFoldEidMask]) * C[#customFoldEidScale]);
   loop i {
     initial .syms: [SymId] = [];
     while i < sym_count;
@@ -120,8 +112,8 @@ local emit_custom_reduced_folds(
   fold_syms: [SymId],
   span: Span,
 ) -> (ZirLowerer, ValueId) {
-  lo_depth = if out_count < in_count then out_count + 1 else FOLD_MIN_DEPTH;
-  hi_depth = if out_count < in_count then in_count else FOLD_MIN_DEPTH;
+  lo_depth = if out_count < in_count then out_count + 1 else C[#foldMinDepth];
+  hi_depth = if out_count < in_count then in_count else C[#foldMinDepth];
   st = loop {
     initial .c = ctx;
     initial .val = cur_val;
@@ -193,7 +185,7 @@ local emit_custom_fold_flat(
   red_fn = get_int_or(params, 1, 0);
   (c1, vals) = zir_emit_prim(c0, rid, #mapValues, [m_val], arr_f, span);
   (c2, len) = zir_emit_prim(c1, rid, #arrayLen, [vals], int_f, span);
-  (c3, zero) = zir_emit_const(c2, rid, #int(FOLD_ZERO), int_f, span);
+  (c3, zero) = zir_emit_const(c2, rid, #int(C[#foldZero]), int_f, span);
   (c4, is_empty) = zir_emit_prim(c3, rid, #eq, [len, zero], bool_f, span);
   (c5, ne_rid) = build_non_empty_custom_branch(c4, vals, len, zero, red_fn, leaf_fact, span);
   (c6, empty_rid, _) = zir_create_region(c5, #gammaBranch, []);
@@ -228,7 +220,7 @@ local build_non_empty_custom_branch(
   bool_f = edge_fact_typed(#bool);
   (c0, ne_rid, _) = zir_create_region(ctx, #gammaBranch, []);
   (c1, first) = zir_emit_prim(c0, ne_rid, #arrayGet, [vals, zero], leaf_fact, span);
-  (c2, one) = zir_emit_const(c1, ne_rid, #int(FOLD_ONE), int_f, span);
+  (c2, one) = zir_emit_const(c1, ne_rid, #int(C[#foldOne]), int_f, span);
   (c3, has_more) = zir_emit_prim(c2, ne_rid, #lt, [one, len], bool_f, span);
   (c4, single_rid, _) = zir_create_region(c3, #gammaBranch, []);
   c5 = zir_set_region_results(c4, single_rid, [first]);
@@ -293,13 +285,13 @@ local emit_custom_fold_map_level(
   red_fn = get_int_or(params, 1, 0);
   (c1, keys) = zir_emit_prim(c0, rid, #mapKeys, [m_val], keys_f, span);
   (c2, len) = zir_emit_prim(c1, rid, #arrayLen, [keys], int_f, span);
-  (c3, zero) = zir_emit_const(c2, rid, #int(FOLD_ZERO), int_f, span);
+  (c3, zero) = zir_emit_const(c2, rid, #int(C[#foldZero]), int_f, span);
   (c4, empty_map) = zir_emit_prim(c3, rid, #mapMake, [], out_map_f, span);
   (c5, has_any) = zir_emit_prim(c4, rid, #lt, [zero, len], bool_f, span);
   (c6, empty_rid, _) = zir_create_region(c5, #gammaBranch, []);
   c7 = zir_set_region_results(c6, empty_rid, [empty_map]);
   (c8, loop_rid, _) = zir_create_region(c7, #gammaBranch, []);
-  (c9, one) = zir_emit_const(c8, loop_rid, #int(FOLD_ONE), int_f, span);
+  (c9, one) = zir_emit_const(c8, loop_rid, #int(C[#foldOne]), int_f, span);
   (c10, th_rid) = build_custom_map_theta(
     c9,
     m_val,

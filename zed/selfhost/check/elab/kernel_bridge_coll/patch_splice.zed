@@ -25,17 +25,8 @@ import check.elab.kernel_bridge_coll.patch.{
 import check.elab.kernel_bridge_coll.patch_fn.{emit_karray_patch_full};
 import check.elab.kernel_bridge_step.{KernelLowerer, kalloc, kfresh_sym};
 
-/// Tuple index `0` for the alive flag in an entry-phase state pair `(alive, cur)`.
-local PAIR_ALIVE_IDX = 0;
-
-/// Tuple index `1` for the current value in an entry-phase state pair `(alive, cur)`.
-local PAIR_VAL_IDX = 1;
-
-/// Lower index bound `0` for splice OOB validation.
-local ZERO_BOUND = 0;
-
-/// Increment constant `1` for computing `len + 1` gap positions.
-local GAP_EXTRA_SLOT = 1;
+/// Auto-total constant map of local numeric constants.
+local C = { #pairAliveIdx -> 0, #pairValIdx -> 1, #zeroBound -> 0, #gapExtraSlot -> 1 };
 
 /// Normalizes a delta slot value into an ordered array of edit atoms.
 local kmaterialize_edits(ctx: KernelLowerer, raw_e: TermId, ranked: bool, array_edits: bool, span: Span) -> (
@@ -69,7 +60,7 @@ local emit_ksplice_oob_check(
       (cb, ksv) = kpatch_var(ca, ks_s, span);
       (cc, k_t) = kpatch_prim(cb, #tupleGet, [ksv, idx], span);
       (cd, kv0) = kpatch_var(cc, k_s, span);
-      (ce, z0) = kpatch_lit_int(cd, ZERO_BOUND, span);
+      (ce, z0) = kpatch_lit_int(cd, C[#zeroBound], span);
       (cf, ge0) = kpatch_prim(ce, #ge, [kv0, z0], span);
       (cg, len_le) = kpatch_prim2_vars(cf, #le, k_s, len_s, span);
       (ch, in_b) = kpatch_prim(cg, #and, [ge0, len_le], span);
@@ -98,7 +89,7 @@ local emit_ksplice_oob_check(
       );
       (co, end_br) = kpatch_let(cn, es_s, edits_t, end_ok, span);
       (cp, kv_e) = kpatch_var(co, k_s, span);
-      (cq, z_e) = kpatch_lit_int(cp, ZERO_BOUND, span);
+      (cq, z_e) = kpatch_lit_int(cp, C[#zeroBound], span);
       (cr, ge0_e) = kpatch_prim(cq, #ge, [kv_e, z_e], span);
       (cs, le_e) = kpatch_prim2_vars(cr, #le, k_s, len_s, span);
       (ct, in_b_else) = kpatch_prim(cs, #and, [ge0_e, le_e], span);
@@ -196,10 +187,10 @@ local emit_ksplice_entry_step(
   (c4, esv) = kpatch_var(c3, es_s, span);
   (c5, ed) = kpatch_prim(c4, #tupleGet, [esv, eidx], span);
   (c6, pv0) = kpatch_var(c5, p_s, span);
-  (c7, i0) = kpatch_lit_int(c6, PAIR_ALIVE_IDX, span);
+  (c7, i0) = kpatch_lit_int(c6, C[#pairAliveIdx], span);
   (c8, alive) = kpatch_prim(c7, #tupleGet, [pv0, i0], span);
   (c9, pv1) = kpatch_var(c8, p_s, span);
-  (c10, i1) = kpatch_lit_int(c9, PAIR_VAL_IDX, span);
+  (c10, i1) = kpatch_lit_int(c9, C[#pairValIdx], span);
   (c11, cur) = kpatch_prim(c10, #tupleGet, [pv1, i1], span);
   (c12, m_t) = emit_ksplice_edit_match(c11, ed, p_s, al_s, cu_s, atoms, span);
   (c13, b1) = kpatch_let(c12, cu_s, cur, m_t, span);
@@ -230,10 +221,10 @@ local emit_ksplice_entry_phase(
   );
   (c6, fp_s) = kfresh_sym(c5);
   (c7, fp0) = kpatch_var(c6, fp_s, span);
-  (c8, i0) = kpatch_lit_int(c7, PAIR_ALIVE_IDX, span);
+  (c8, i0) = kpatch_lit_int(c7, C[#pairAliveIdx], span);
   (c9, fin_al) = kpatch_prim(c8, #tupleGet, [fp0, i0], span);
   (c10, fp1) = kpatch_var(c9, fp_s, span);
-  (c11, i1) = kpatch_lit_int(c10, PAIR_VAL_IDX, span);
+  (c11, i1) = kpatch_lit_int(c10, C[#pairValIdx], span);
   (c12, fin_v) = kpatch_prim(c11, #tupleGet, [fp1, i1], span);
   (c13, ov_p) = kpatch_var(c12, out_s, span);
   (c14, pushed) = kpatch_prim(c13, #arrayPush, [ov_p, fin_v], span);
@@ -254,7 +245,7 @@ local emit_ksplice_build(
   span: Span,
 ) -> (KernelLowerer, TermId) {
   (c1, lv) = kpatch_var(ctx, len_s, span);
-  (c2, one) = kpatch_lit_int(c1, GAP_EXTRA_SLOT, span);
+  (c2, one) = kpatch_lit_int(c1, C[#gapExtraSlot], span);
   (c3, limit) = kpatch_prim(c2, #add, [lv, one], span);
   (c4, init_out) = kpatch_prim(c3, #seqMake, [], span);
   emit_kcounted_gen(

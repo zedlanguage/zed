@@ -3,6 +3,58 @@
 //! `popcnt`, `lzcnt`, `tzcnt`, `bswap`, `rorx`, `vfmadd213sd`, `sqrtsd`, `aesenc`, `pclmulqdq`, plus
 //! Intel/AMD ISA tier mask dispatch (`baseline` vs `v3` vs `avx512`) and `@cryptosafe` `DIT_DOIT` gating.
 
+/// x86-64 target-intrinsic identifiers (`#atom <-> intrinsic_id`) as a bidirectional map.
+X64T_ID = {
+  #popcnt <-> 0,
+  #lzcnt <-> 1,
+  #tzcnt <-> 2,
+  #rorx <-> 4,
+  #bswap <-> 5,
+  #sqrtsd <-> 7,
+  #vfmadd213sd <-> 8,
+  #aesenc <-> 18,
+  #pclmulqdq <-> 21,
+};
+
+local X64T_ISA = {
+  #baseline -> 0,
+  #sse2 -> 1,
+  #popcnt -> 8,
+  #lzcnt -> 16,
+  #bmi1 -> 32,
+  #bmi2 -> 64,
+  #fma3 -> 512,
+  #aes -> 2048,
+  #pclmulqdq -> 8192,
+  #tierV3 -> 1023,
+  #tierAvx512 -> 16383,
+};
+
+local X64T_ENC = {
+  #byteMask -> 255,
+  #sh8 -> 8,
+  #sh16 -> 16,
+  #sh24 -> 24,
+  #sh32 -> 32,
+  #maxShift -> 63,
+  #esc0f -> 15,
+  #pfx66 -> 102,
+  #pfxF2 -> 242,
+  #pfxF3 -> 243,
+  #rexW -> 72,
+  #rexWb -> 73,
+  #rexWr -> 76,
+  #vex3 -> 196,
+  #ret -> 195,
+  #opAnd -> 33,
+  #opXor -> 49,
+  #opCmp -> 57,
+  #opJne -> 133,
+  #opMov -> 137,
+  #opMovEax -> 184,
+  #opMovR10 -> 186,
+};
+
 local x64t_gi(v: [int], i: int, d: int) -> int = v[i] else #outOfBounds -> d;
 
 local x64t_si(v: [int], i: int, val: int) -> [int] = if i >= 0 && i < v.len {
@@ -10,116 +62,148 @@ local x64t_si(v: [int], i: int, val: int) -> [int] = if i >= 0 && i < v.len {
 } else { v };
 
 local x64t_push_u32(buf: [int], v: int) -> [int] = buf
-  .push(bitAnd(v, 255))
-  .push(bitAnd(shr(v, 8), 255))
-  .push(bitAnd(shr(v, 16), 255))
-  .push(bitAnd(shr(v, 24), 255));
+  .push(bitAnd(v, X64T_ENC[#byteMask]))
+  .push(bitAnd(shr(v, X64T_ENC[#sh8]), X64T_ENC[#byteMask]))
+  .push(bitAnd(shr(v, X64T_ENC[#sh16]), X64T_ENC[#byteMask]))
+  .push(bitAnd(shr(v, X64T_ENC[#sh24]), X64T_ENC[#byteMask]));
 
-local x64t_push_u64(buf: [int], v: int) -> [int] = x64t_push_u32(x64t_push_u32(buf, v), shr(v, 32));
+local x64t_push_u64(buf: [int], v: int) -> [int] = x64t_push_u32(
+  x64t_push_u32(buf, v),
+  shr(v, X64T_ENC[#sh32]),
+);
 
 local x64t_patch_i32(buf: [int], off: int, v: int) -> [int] {
-  c0 = x64t_si(buf, off, bitAnd(v, 255));
-  c1 = x64t_si(c0, off + 1, bitAnd(shr(v, 8), 255));
-  c2 = x64t_si(c1, off + 2, bitAnd(shr(v, 16), 255));
-  x64t_si(c2, off + 3, bitAnd(shr(v, 24), 255))
+  m = X64T_ENC[#byteMask];
+  c0 = x64t_si(buf, off, bitAnd(v, m));
+  c1 = x64t_si(c0, off + 1, bitAnd(shr(v, X64T_ENC[#sh8]), m));
+  c2 = x64t_si(c1, off + 2, bitAnd(shr(v, X64T_ENC[#sh16]), m));
+  x64t_si(c2, off + 3, bitAnd(shr(v, X64T_ENC[#sh24]), m))
 }
 
-// --- 1. Native x86-64 Scalar Bitwise Hardware Instructions ---
-
 /// Emits `popcnt rax, rdi; ret` (`F3 48 0F B8 C7 C3`, requires `POPCNT`).
-x64_emit_ti_popcnt_fn() -> [int] = [243, 72, 15, 184, 199, 195];
+x64_emit_ti_popcnt_fn() -> [int] = [
+  X64T_ENC[#pfxF3],
+  X64T_ENC[#rexW],
+  X64T_ENC[#esc0f],
+  184,
+  199,
+  X64T_ENC[#ret],
+];
 
 /// Emits `lzcnt rax, rdi; ret` (`F3 48 0F BD C7 C3`, requires `LZCNT`).
-x64_emit_ti_lzcnt_fn() -> [int] = [243, 72, 15, 189, 199, 195];
+x64_emit_ti_lzcnt_fn() -> [int] = [
+  X64T_ENC[#pfxF3],
+  X64T_ENC[#rexW],
+  X64T_ENC[#esc0f],
+  189,
+  199,
+  X64T_ENC[#ret],
+];
 
 /// Emits `tzcnt rax, rdi; ret` (`F3 48 0F BC C7 C3`, requires `BMI1`).
-x64_emit_ti_tzcnt_fn() -> [int] = [243, 72, 15, 188, 199, 195];
+x64_emit_ti_tzcnt_fn() -> [int] = [
+  X64T_ENC[#pfxF3],
+  X64T_ENC[#rexW],
+  X64T_ENC[#esc0f],
+  188,
+  199,
+  X64T_ENC[#ret],
+];
 
 /// Emits `mov rax, rdi; bswap rax; ret` (`48 89 F8 48 0F C8 C3`, baseline x86-64).
-x64_emit_ti_bswap_fn() -> [int] = [72, 137, 248, 72, 15, 200, 195];
+x64_emit_ti_bswap_fn() -> [int] = [
+  X64T_ENC[#rexW],
+  X64T_ENC[#opMov],
+  248,
+  X64T_ENC[#rexW],
+  X64T_ENC[#esc0f],
+  200,
+  X64T_ENC[#ret],
+];
 
 /// Emits `rorx rax, rdi, imm8; ret` (`C4 E3 FB F0 C7 imm8 C3`, BMI2), returning `[]` if [shift] is outside
 /// `0..=63`.
-x64_emit_ti_rorx_imm_fn(shift: int) -> [int] = if shift < 0 || shift > 63 then [] else [
-  196,
+x64_emit_ti_rorx_imm_fn(shift: int) -> [int] = if shift < 0 || shift > X64T_ENC[#maxShift] then [] else [
+  X64T_ENC[#vex3],
   227,
   251,
   240,
   199,
   shift,
-  195,
+  X64T_ENC[#ret],
 ];
 
-// --- 2. Native x86-64 Exact IEEE-754 FP Instructions ---
-
 /// Emits `sqrtsd xmm0, xmm0; ret` (`F2 0F 51 C0 C3`, baseline SSE2; non-CT variable latency).
-x64_emit_ti_sqrtsd_fn() -> [int] = [242, 15, 81, 192, 195];
+x64_emit_ti_sqrtsd_fn() -> [int] = [X64T_ENC[#pfxF2], X64T_ENC[#esc0f], 81, 192, X64T_ENC[#ret]];
 
 /// Emits `vfmadd213sd xmm0, xmm1, xmm2; ret` (`C4 E2 F1 A9 C2 C3`, FMA3).
-x64_emit_ti_vfmadd213sd_fn() -> [int] = [196, 226, 241, 169, 194, 195];
-
-// --- 3. Native x86-64 Hardware Crypto Instructions (AES-NI & PCLMULQDQ) ---
+x64_emit_ti_vfmadd213sd_fn() -> [int] = [X64T_ENC[#vex3], 226, 241, 169, 194, X64T_ENC[#ret]];
 
 /// Emits `aesenc xmm0, xmm1; ret` (`66 0F 38 DC C1 C3`, requires `AES`).
-x64_emit_ti_aesenc_fn() -> [int] = [102, 15, 56, 220, 193, 195];
+x64_emit_ti_aesenc_fn() -> [int] = [X64T_ENC[#pfx66], X64T_ENC[#esc0f], 56, 220, 193, X64T_ENC[#ret]];
 
 /// Emits `pclmulqdq xmm0, xmm1, 0; ret` (`66 0F 3A 44 C1 00 C3`, requires `PCLMULQDQ`).
-x64_emit_ti_pclmulqdq_fn() -> [int] = [102, 15, 58, 68, 193, 0, 195];
-
-// --- 4. Intel/AMD ISA Capability Bitmask Tier Dispatcher (`baseline=0, v3=1, avx512=2`) ---
+x64_emit_ti_pclmulqdq_fn() -> [int] = [X64T_ENC[#pfx66], X64T_ENC[#esc0f], 58, 68, 193, 0, X64T_ENC[#ret]];
 
 /// Emits `int64_t dispatch(int64_t host_mask)` selecting tier `2` ([avx512_mask]), `1` ([v3_mask]), or `0`
 /// (baseline), testing ISA capability bits strictly rather than CPU vendor strings.
 x64_emit_ti_tier_dispatch_fn(v3_mask: int, avx512_mask: int) -> [int] = if v3_mask < 0 || avx512_mask < 0 {
   []
 } else {
-  // Test `avx512_mask`: mov r10, mask; and/cmp rcx, r10; jne .try_v3; mov eax, 2; ret
-  b0 = x64t_push_u64([73, 186], avx512_mask)
-    .push(72)
-    .push(137)
+  b0 = x64t_push_u64([X64T_ENC[#rexWb], X64T_ENC[#opMovR10]], avx512_mask)
+    .push(X64T_ENC[#rexW])
+    .push(X64T_ENC[#opMov])
     .push(249)
-    .push(76)
-    .push(33)
+    .push(X64T_ENC[#rexWr])
+    .push(X64T_ENC[#opAnd])
     .push(209)
-    .push(76)
-    .push(57)
+    .push(X64T_ENC[#rexWr])
+    .push(X64T_ENC[#opCmp])
     .push(209);
   j1_off = b0.len + 2;
-  b1 = x64t_push_u32(b0.push(15).push(133), 0).push(184).push(2).push(0).push(0).push(0).push(195);
+  b1 = x64t_push_u32(b0.push(X64T_ENC[#esc0f]).push(X64T_ENC[#opJne]), 0)
+    .push(X64T_ENC[#opMovEax])
+    .push(2)
+    .push(0)
+    .push(0)
+    .push(0)
+    .push(X64T_ENC[#ret]);
   v3_lbl = b1.len;
   b2 = x64t_patch_i32(b1, j1_off, v3_lbl - (j1_off + 4));
-  // Test `v3_mask`: mov r10, mask; and/cmp rcx, r10; jne .base; mov eax, 1; ret
-  b3 = x64t_push_u64(b2.push(73).push(186), v3_mask)
-    .push(72)
-    .push(137)
+  b3 = x64t_push_u64(b2.push(X64T_ENC[#rexWb]).push(X64T_ENC[#opMovR10]), v3_mask)
+    .push(X64T_ENC[#rexW])
+    .push(X64T_ENC[#opMov])
     .push(249)
-    .push(76)
-    .push(33)
+    .push(X64T_ENC[#rexWr])
+    .push(X64T_ENC[#opAnd])
     .push(209)
-    .push(76)
-    .push(57)
+    .push(X64T_ENC[#rexWr])
+    .push(X64T_ENC[#opCmp])
     .push(209);
   j2_off = b3.len + 2;
-  b4 = x64t_push_u32(b3.push(15).push(133), 0).push(184).push(1).push(0).push(0).push(0).push(195);
+  b4 = x64t_push_u32(b3.push(X64T_ENC[#esc0f]).push(X64T_ENC[#opJne]), 0)
+    .push(X64T_ENC[#opMovEax])
+    .push(1)
+    .push(0)
+    .push(0)
+    .push(0)
+    .push(X64T_ENC[#ret]);
   base_lbl = b4.len;
   b5 = x64t_patch_i32(b4, j2_off, base_lbl - (j2_off + 4));
-  // `.base`: `xor eax, eax; ret`
-  b5.push(49).push(192).push(195)
+  b5.push(X64T_ENC[#opXor]).push(192).push(X64T_ENC[#ret])
 };
 
-// --- 5. Tier & `@cryptosafe` `DIT_DOIT` Gated Emitter Entry ---
-
-local x64t_req_mask(id: int) -> int = match id {
-  0 -> 8,
-  1 -> 16,
-  2 -> 32,
-  4 -> 64,
-  5 -> 0,
-  7 -> 1,
-  8 -> 512,
-  18 -> 2048,
-  21 -> 8192,
-  _ -> -1,
+local x64t_req_mask(id: int) -> int = match X64T_ID.inv[id] {
+  #popcnt -> X64T_ISA[#popcnt],
+  #lzcnt -> X64T_ISA[#lzcnt],
+  #tzcnt -> X64T_ISA[#bmi1],
+  #rorx -> X64T_ISA[#bmi2],
+  #bswap -> X64T_ISA[#baseline],
+  #sqrtsd -> X64T_ISA[#sse2],
+  #vfmadd213sd -> X64T_ISA[#fma3],
+  #aesenc -> X64T_ISA[#aes],
+  #pclmulqdq -> X64T_ISA[#pclmulqdq],
+  #notFound -> -1,
 };
 
 local x64t_ct_safe(id: int) -> bool = !(id is int[7..=8]);
@@ -131,17 +215,17 @@ x64_ti_emit_gated(id: int, tier_mask: int, ct_dit_active: bool, in_cryptosafe: b
   if req < 0 || bitAnd(tier_mask, req) != req || in_cryptosafe && (!x64t_ct_safe(id) || !ct_dit_active) {
     []
   } else {
-    match id {
-      0 -> x64_emit_ti_popcnt_fn(),
-      1 -> x64_emit_ti_lzcnt_fn(),
-      2 -> x64_emit_ti_tzcnt_fn(),
-      4 -> x64_emit_ti_rorx_imm_fn(7),
-      5 -> x64_emit_ti_bswap_fn(),
-      7 -> x64_emit_ti_sqrtsd_fn(),
-      8 -> x64_emit_ti_vfmadd213sd_fn(),
-      18 -> x64_emit_ti_aesenc_fn(),
-      21 -> x64_emit_ti_pclmulqdq_fn(),
-      _ -> [],
+    match X64T_ID.inv[id] {
+      #popcnt -> x64_emit_ti_popcnt_fn(),
+      #lzcnt -> x64_emit_ti_lzcnt_fn(),
+      #tzcnt -> x64_emit_ti_tzcnt_fn(),
+      #rorx -> x64_emit_ti_rorx_imm_fn(7),
+      #bswap -> x64_emit_ti_bswap_fn(),
+      #sqrtsd -> x64_emit_ti_sqrtsd_fn(),
+      #vfmadd213sd -> x64_emit_ti_vfmadd213sd_fn(),
+      #aesenc -> x64_emit_ti_aesenc_fn(),
+      #pclmulqdq -> x64_emit_ti_pclmulqdq_fn(),
+      #notFound -> [],
     }
   }
 }
@@ -155,14 +239,16 @@ x64_ti_emit_batch(ids: [int], tier_mask: int) -> int = loop i {
 
 /// Self-check verifying [x64_ti_emit_gated], [x64_emit_ti_rorx_imm_fn], and [x64_emit_ti_tier_dispatch_fn].
 x64_intrinsics_self_check() -> int {
-  d = x64_emit_ti_tier_dispatch_fn(1023, 16383);
-  ok = x64_ti_emit_gated(0, 1023, true, true).len == 6
-    && x64_ti_emit_gated(0, 1023, false, true).len == 0
-    && x64_ti_emit_gated(7, 1023, true, true).len == 0
-    && x64_ti_emit_gated(0, 1, true, false).len == 0
-    && x64_ti_emit_gated(8, 1023, true, false).len == 6
-    && x64_ti_emit_gated(18, 16383, true, true).len == 6
-    && x64_ti_emit_gated(21, 16383, true, true).len == 7
+  v3 = X64T_ISA[#tierV3];
+  a512 = X64T_ISA[#tierAvx512];
+  d = x64_emit_ti_tier_dispatch_fn(v3, a512);
+  ok = x64_ti_emit_gated(X64T_ID[#popcnt], v3, true, true).len == 6
+    && x64_ti_emit_gated(X64T_ID[#popcnt], v3, false, true).len == 0
+    && x64_ti_emit_gated(X64T_ID[#sqrtsd], v3, true, true).len == 0
+    && x64_ti_emit_gated(X64T_ID[#popcnt], X64T_ISA[#sse2], true, false).len == 0
+    && x64_ti_emit_gated(X64T_ID[#vfmadd213sd], v3, true, false).len == 6
+    && x64_ti_emit_gated(X64T_ID[#aesenc], a512, true, true).len == 6
+    && x64_ti_emit_gated(X64T_ID[#pclmulqdq], a512, true, true).len == 7
     && x64_emit_ti_rorx_imm_fn(64).len == 0
     && d.len > 32;
   if ok then 1 else 0

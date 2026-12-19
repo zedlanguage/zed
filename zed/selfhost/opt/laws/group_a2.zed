@@ -356,7 +356,8 @@ apply_discard_identity_fusion(m: ZirModule, idx: ModuleIndex, config: LawConfig,
   (res.cur_m, res.cur_b)
 }
 
-/// Law 5 (`DiscardReindexCommutation`): `discard(reindex(f, r, v'), p) ≡ reindex(discard(f, p ∘ r), r, v')`.
+/// Law 5 (`DiscardReindexCommutation`): `discard(reindex(f, r, v'), p)` equals
+/// `reindex(discard(f, p ∘ r), r, v')`.
 ///
 /// Mirrors `group_a2.rs::apply_discard_reindex_commutation`.
 ///

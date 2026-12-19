@@ -295,7 +295,7 @@ collect_pat_atoms(ast: AstArena, root: PatId, out: [SymId]) -> [SymId] = loop {
         acc' = acc.push(pa.name);
       },
       #or(ps) -> {
-        stk' = rest ++ ps;
+        stk' = push_all_pats(rest, ps);
       },
       _ -> {
         stk' = rest;
@@ -337,13 +337,13 @@ collect_pat_binders(ast: AstArena, root: PatId, out: [SymId]) -> [SymId] = loop 
         acc' = match pi.binder { #none -> acc, s -> acc.push(s) };
       },
       #tuple(ps) -> {
-        stk' = rest ++ ps;
+        stk' = push_all_pats(rest, ps);
       },
       #or(ps) -> {
-        stk' = rest ++ ps;
+        stk' = push_all_pats(rest, ps);
       },
       #list(pl) -> {
-        stk' = rest ++ pl.items;
+        stk' = push_all_pats(rest, pl.items);
         acc' = match pl.rest { #none -> acc, r -> acc.push(r) };
       },
       #record(fs) -> {
@@ -367,3 +367,10 @@ collect_pat_binders(ast: AstArena, root: PatId, out: [SymId]) -> [SymId] = loop 
     },
   };
 }.acc;
+
+/// Appends all pattern ids in [src] onto [dst] in `O(src.len)` time.
+local push_all_pats(dst: [PatId], src: [PatId]) -> [PatId] = loop i {
+  initial .out = dst;
+  while i < src.len;
+  out' = match src[i] { #outOfBounds -> out, x -> out.push(x) };
+}.out;

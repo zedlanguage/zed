@@ -78,11 +78,11 @@ clif_module_add_rodata(m: ClifModule, name: Utf8String, align: int, bytes: [int]
 clif_render_module(m: ClifModule) -> Utf8String {
   def_f = clif_func_new("", [], []);
   loop i {
-    initial .out = "";
+    initial .out: [Utf8String] = [];
     while i < m.funcs.len;
     f = m.funcs[i] else #outOfBounds -> def_f;
-    out' = out ++ clif_render_func(f);
-  }.out
+    out' = out.push(clif_render_func(f));
+  }.out.concat("")
 }
 
 /// Record field `(key_sym, value)` stored inside `SimHeap`.

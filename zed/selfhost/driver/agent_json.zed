@@ -64,7 +64,7 @@ encode_json_str(text: Utf8String) -> Utf8String {
   st = loop {
     initial i = 0;
     initial .start = 0;
-    initial .acc = "\"";
+    initial .acc: [Utf8String] = ["\""];
     while i < bs.len;
     b = bs[i] else #outOfBounds -> 0;
     esc = if b == JSON_ESC[#quote] { "\\\"" } else if b == JSON_ESC[#backslash] { "\\\\" } else if b
@@ -73,12 +73,12 @@ encode_json_str(text: Utf8String) -> Utf8String {
     } else if b == JSON_ESC[#cr] { "\\r" } else if b == JSON_ESC[#tab] { "\\t" } else if b
       < JSON_ESC[#ctrl_lim] { "\\u" ++ hex_u16_lower(b) } else { "" };
     if esc.byte_len > 0 {
-      acc' = acc ++ bytes_slice_str(bs, start, i) ++ esc;
+      acc' = acc.push(bytes_slice_str(bs, start, i)).push(esc);
       start' = i + 1;
     };
     i' = i + 1;
   };
-  st.acc ++ bytes_slice_str(bs, st.start, bs.len) ++ "\""
+  st.acc.push(bytes_slice_str(bs, st.start, bs.len)).push("\"").concat("")
 }
 
 /// Minimal deterministic JSON object/array writer with exact key ordering.

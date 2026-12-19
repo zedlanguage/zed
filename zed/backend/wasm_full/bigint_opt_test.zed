@@ -4,7 +4,7 @@
 
 import leb128.{get_byte, str_to_bytes};
 import lower.{lower_zir_module};
-import lower_ir.{ZIR_INT_CHECKED, ZIR_OP, ZirFunc, ZirModule};
+import lower_ir.{ZIR_INT_MODE, ZIR_OP, ZirFunc, ZirModule};
 import sections.{VAL_I32, VAL_I64, validate_core_module};
 
 /// Checks whether ASCII string [needle] occurs anywhere inside encoded Wasm byte buffer [hay].
@@ -68,18 +68,18 @@ local lower_and_validate(m: ZirModule) -> (bool, [int]) {
 /// core Wasm32 binaries with exact `"env"` BigInt imports (`g_s1_bigint_active` + 7 slow helpers).
 test_wasm_checked_all_seven_ops() -> bool {
   funcs = [
-    mk_bin_func("add", ZIR_OP[#i64Add], ZIR_INT_CHECKED, VAL_I64()),
-    mk_bin_func("sub", ZIR_OP[#i64Sub], ZIR_INT_CHECKED, VAL_I64()),
-    mk_bin_func("mul", ZIR_OP[#i64Mul], ZIR_INT_CHECKED, VAL_I64()),
-    mk_neg_func("neg", ZIR_INT_CHECKED),
-    mk_bin_func("div", ZIR_OP[#i64DivS], ZIR_INT_CHECKED, VAL_I64()),
-    mk_bin_func("rem", ZIR_OP[#i64RemS], ZIR_INT_CHECKED, VAL_I64()),
-    mk_bin_func("eq", ZIR_OP[#i64Eq], ZIR_INT_CHECKED, VAL_I32()),
-    mk_bin_func("ne", ZIR_OP[#i64Ne], ZIR_INT_CHECKED, VAL_I32()),
-    mk_bin_func("lt", ZIR_OP[#i64LtS], ZIR_INT_CHECKED, VAL_I32()),
-    mk_bin_func("gt", ZIR_OP[#i64GtS], ZIR_INT_CHECKED, VAL_I32()),
-    mk_bin_func("le", ZIR_OP[#i64LeS], ZIR_INT_CHECKED, VAL_I32()),
-    mk_bin_func("ge", ZIR_OP[#i64GeS], ZIR_INT_CHECKED, VAL_I32()),
+    mk_bin_func("add", ZIR_OP[#i64Add], ZIR_INT_MODE[#checked], VAL_I64()),
+    mk_bin_func("sub", ZIR_OP[#i64Sub], ZIR_INT_MODE[#checked], VAL_I64()),
+    mk_bin_func("mul", ZIR_OP[#i64Mul], ZIR_INT_MODE[#checked], VAL_I64()),
+    mk_neg_func("neg", ZIR_INT_MODE[#checked]),
+    mk_bin_func("div", ZIR_OP[#i64DivS], ZIR_INT_MODE[#checked], VAL_I64()),
+    mk_bin_func("rem", ZIR_OP[#i64RemS], ZIR_INT_MODE[#checked], VAL_I64()),
+    mk_bin_func("eq", ZIR_OP[#i64Eq], ZIR_INT_MODE[#checked], VAL_I32()),
+    mk_bin_func("ne", ZIR_OP[#i64Ne], ZIR_INT_MODE[#checked], VAL_I32()),
+    mk_bin_func("lt", ZIR_OP[#i64LtS], ZIR_INT_MODE[#checked], VAL_I32()),
+    mk_bin_func("gt", ZIR_OP[#i64GtS], ZIR_INT_MODE[#checked], VAL_I32()),
+    mk_bin_func("le", ZIR_OP[#i64LeS], ZIR_INT_MODE[#checked], VAL_I32()),
+    mk_bin_func("ge", ZIR_OP[#i64GeS], ZIR_INT_MODE[#checked], VAL_I32()),
   ];
   m = ZirModule(funcs:, use_gc: false, mem_pages: 0, data_bytes: [], br_tables: [], is_cryptosafe: false);
   (ok, wasm) = lower_and_validate(m);
@@ -96,7 +96,7 @@ test_wasm_checked_all_seven_ops() -> bool {
 
 /// Verifies multi-function `ZIR_CALL` target index shifting (`+7` for imported BigInt helpers) validates.
 test_wasm_multifunc_call_index_shift() -> bool {
-  f_add = mk_bin_func("add", ZIR_OP[#i64Add], ZIR_INT_CHECKED, VAL_I64());
+  f_add = mk_bin_func("add", ZIR_OP[#i64Add], ZIR_INT_MODE[#checked], VAL_I64());
   f_caller = ZirFunc(
     export_name: "caller",
     param_types: [VAL_I64(), VAL_I64()],
@@ -132,8 +132,8 @@ test_wasm_unchecked_and_cryptosafe() -> bool {
   (u_ok, u_wasm) = lower_and_validate(u_mod);
   cs_mod = ZirModule(
     funcs: [
-      mk_bin_func("add", ZIR_OP[#i64Add], ZIR_INT_CHECKED, VAL_I64()),
-      mk_neg_func("neg", ZIR_INT_CHECKED),
+      mk_bin_func("add", ZIR_OP[#i64Add], ZIR_INT_MODE[#checked], VAL_I64()),
+      mk_neg_func("neg", ZIR_INT_MODE[#checked]),
     ],
     use_gc: false,
     mem_pages: 0,
@@ -143,7 +143,7 @@ test_wasm_unchecked_and_cryptosafe() -> bool {
   );
   (cs_ok, cs_wasm) = lower_and_validate(cs_mod);
   bad_cs = ZirModule(
-    funcs: [mk_bin_func("div", ZIR_OP[#i64DivS], ZIR_INT_CHECKED, VAL_I64())],
+    funcs: [mk_bin_func("div", ZIR_OP[#i64DivS], ZIR_INT_MODE[#checked], VAL_I64())],
     use_gc: false,
     mem_pages: 0,
     data_bytes: [],

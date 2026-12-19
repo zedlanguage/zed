@@ -1,0 +1,362 @@
+//! Comprehensive pure-Zed unit, round-trip, integration, and fail-closed negative-control tests for the ARM
+//! Cortex-M (`Thumb-1`/`Thumb-2`/`Armv7E-M`) MCU backend (`PortCaps = []`).
+
+import encode.{
+  CM_BITS,
+  CM_COND,
+  CM_OP,
+  CM_REG,
+  CmInst,
+  cm_inst_eq,
+  decode_cm_stream,
+  encode_cm_inst,
+  encode_cm_stream,
+  invalid_cm_inst,
+  mk_cm_inst,
+  roundtrip_cm_ok,
+};
+import hex_uf2.{HEX_ERR, UF2_ERR, emit_ihex_bytes, emit_uf2_bytes, verify_ihex_bytes, verify_uf2_bytes};
+import linker.{CM_MCU, IrqOverride, LINK_ERR, VTOR_CFG, link_cortex_m_image, mcu_profile, read_u32_le};
+
+/// Architectural bit-pattern spot-check expected halfwords (ARMv7-M Architecture Reference Manual).
+local SPOT_HW = {
+  #movs_r0_42 -> 8234,
+  #bx_lr -> 18288,
+  #nop -> 48896,
+  #wfi -> 48944,
+  #push_r4_lr -> 46352,
+  #pop_r4_pc -> 48400,
+  #push_mask_r4_lr -> 272,
+  #imm_42 -> 42,
+};
+
+/// Test fixture parameters and bitmask flags for grouped suite verification.
+local TEST_CFG = {
+  #op_count -> 32,
+  #cond_count -> 14,
+  #mcu_count -> 5,
+  #stack_ok -> 4096,
+  #bss_ok -> 128,
+  #irq_override_num -> 3,
+  #irq_override_off -> 4,
+  #cross_64k_addr -> 134283248,
+  #cross_64k_len -> 48,
+  #uf2_pad_len -> 320,
+  #bit_roundtrip -> 1,
+  #bit_stream_spot -> 2,
+  #bit_linker -> 4,
+  #bit_ihex_uf2 -> 8,
+  #bit_neg_enc -> 16,
+  #bit_neg_link -> 32,
+  #bit_neg_img -> 64,
+};
+
+/// Adversarial negative-control test inputs (out-of-range registers, odd offsets, bad IDs).
+local NEG_VAL = {
+  #bad_target -> 99,
+  #bad_cond -> 14,
+  #odd_off_3 -> 3,
+  #odd_off_1 -> 1,
+  #unaligned_ldr_2 -> 2,
+  #bad_imm3_8 -> 8,
+  #unaligned_stack_100 -> 100,
+  #huge_bss -> 9999999,
+  #bad_irq_slot -> 200,
+  #corrupt_xor -> 1,
+  #eof_line_len -> 13,
+  #ascii_zero -> 48,
+  #hex_corrupt_pos -> 9,
+  #ascii_one -> 49,
+  #short_uf2_len -> 500,
+  #wrong_family -> 123456,
+  #sample_imm16_lo -> 4660,
+  #sample_imm16_hi -> 52719,
+  #bl_neg_4 -> -4,
+  #bl_pos_4 -> 4,
+  #bl_pos_4096 -> 4096,
+  #bcond_neg_16 -> -16,
+  #bcond_pos_24 -> 24,
+  #buncond_neg_128 -> -128,
+  #shift_5 -> 5,
+  #ldr_off_16 -> 16,
+  #bkpt_7 -> 7,
+  #fp_s3 -> 3,
+  #fp_s17 -> 17,
+  #fp_s31 -> 31,
+};
+
+/// Returns `true` when byte arrays [a] and [b] are identical in length and every element.
+local bytes_eq(a: [int], b: [int]) -> bool = if a.len != b.len { false } else {
+  loop i {
+    initial .ok = true;
+    while i < a.len && ok;
+    va = a[i] else #outOfBounds -> 0;
+    vb = b[i] else #outOfBounds -> 0;
+    ok' = va == vb;
+  }.ok
+};
+
+/// Generates a deterministic non-trivial byte pattern of length [n].
+local make_pattern_bytes(n: int) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < n;
+  out' = out.push((i * 37 + 13) mod 256);
+}.out;
+
+/// Builds a canonical representative [CmInst] for each of the 32 opcodes (`0..=31`).
+local sample_cm_inst(op: int) -> CmInst = if op == CM_OP[#mov_imm] {
+  mk_cm_inst(op, CM_REG[#r0], 0, 0, 0, SPOT_HW[#imm_42], 0)
+} else if op == CM_OP[#cmp_imm] { mk_cm_inst(op, 0, CM_REG[#r3], 0, 0, SPOT_HW[#imm_42], 0) } else if op
+  == CM_OP[#add_imm3]
+  || op == CM_OP[#sub_imm3] { mk_cm_inst(op, CM_REG[#r1], CM_REG[#r2], 0, 0, CM_BITS[#s5], 0) } else if op
+  == CM_OP[#add_reg]
+  || op == CM_OP[#sub_reg] { mk_cm_inst(op, CM_REG[#r1], CM_REG[#r2], CM_REG[#r3], 0, 0, 0) } else if op
+  == CM_OP[#lsl_imm]
+  || op == CM_OP[#lsr_imm]
+  || op == CM_OP[#asr_imm] { mk_cm_inst(op, CM_REG[#r2], 0, CM_REG[#r5], 0, NEG_VAL[#shift_5], 0) } else if op
+  == CM_OP[#and_reg]
+  || op == CM_OP[#eor_reg]
+  || op == CM_OP[#orr_reg]
+  || op == CM_OP[#mul_reg] { mk_cm_inst(op, CM_REG[#r4], 0, CM_REG[#r6], 0, 0, 0) } else if op
+  == CM_OP[#mov_hi] { mk_cm_inst(op, CM_REG[#r12], 0, CM_REG[#sp], 0, 0, 0) } else if op == CM_OP[#ldr_imm]
+  || op == CM_OP[#str_imm] {
+  mk_cm_inst(op, CM_REG[#r0], CM_REG[#r7], 0, 0, NEG_VAL[#ldr_off_16], 0)
+} else if op == CM_OP[#push] || op == CM_OP[#pop] {
+  mk_cm_inst(op, 0, 0, 0, 0, SPOT_HW[#push_mask_r4_lr], 0)
+} else if op == CM_OP[#bx] { mk_cm_inst(op, 0, 0, CM_REG[#lr], 0, 0, 0) } else if op == CM_OP[#b_cond] {
+  mk_cm_inst(op, 0, 0, 0, 0, NEG_VAL[#bcond_neg_16], CM_COND[#ne])
+} else if op == CM_OP[#b_uncond] { mk_cm_inst(op, 0, 0, 0, 0, NEG_VAL[#buncond_neg_128], 0) } else if op
+  == CM_OP[#nop]
+  || op == CM_OP[#wfi] { mk_cm_inst(op, 0, 0, 0, 0, 0, 0) } else if op == CM_OP[#bkpt] {
+  mk_cm_inst(op, 0, 0, 0, 0, NEG_VAL[#bkpt_7], 0)
+} else if op == CM_OP[#movw] {
+  mk_cm_inst(op, CM_REG[#r10], 0, 0, 0, NEG_VAL[#sample_imm16_lo], 0)
+} else if op == CM_OP[#movt] {
+  mk_cm_inst(op, CM_REG[#r10], 0, 0, 0, NEG_VAL[#sample_imm16_hi], 0)
+} else if op == CM_OP[#bl] { mk_cm_inst(op, 0, 0, 0, 0, NEG_VAL[#bl_pos_4096], 0) } else if op == CM_OP[#sdiv]
+  || op == CM_OP[#udiv] { mk_cm_inst(op, CM_REG[#r9], CM_REG[#r10], CM_REG[#r11], 0, 0, 0) } else if op
+  == CM_OP[#mla] { mk_cm_inst(op, CM_REG[#r8], CM_REG[#r9], CM_REG[#r10], CM_REG[#r11], 0, 0) } else {
+  mk_cm_inst(op, NEG_VAL[#fp_s31], NEG_VAL[#fp_s17], NEG_VAL[#fp_s3], 0, 0, 0)
+};
+
+/// Test 1: Verifies `decode(encode(i)) == i` across all 32 opcodes, 14 cond codes, and BL extremes.
+test_all_roundtrips() -> bool {
+  ops_ok = loop op {
+    initial .ok = true;
+    while op < TEST_CFG[#op_count] && ok;
+    ok' = roundtrip_cm_ok(sample_cm_inst(op));
+  }.ok;
+  conds_ok = loop c {
+    initial .ok = true;
+    while c < TEST_CFG[#cond_count] && ok;
+    ok' = roundtrip_cm_ok(mk_cm_inst(CM_OP[#b_cond], 0, 0, 0, 0, NEG_VAL[#bcond_neg_16], c))
+      && roundtrip_cm_ok(mk_cm_inst(CM_OP[#b_cond], 0, 0, 0, 0, NEG_VAL[#bcond_pos_24], c));
+  }.ok;
+  bl_ok = roundtrip_cm_ok(mk_cm_inst(CM_OP[#bl], 0, 0, 0, 0, CM_BITS[#bl_min], 0))
+    && roundtrip_cm_ok(mk_cm_inst(CM_OP[#bl], 0, 0, 0, 0, NEG_VAL[#bl_neg_4], 0))
+    && roundtrip_cm_ok(mk_cm_inst(CM_OP[#bl], 0, 0, 0, 0, 0, 0))
+    && roundtrip_cm_ok(mk_cm_inst(CM_OP[#bl], 0, 0, 0, 0, NEG_VAL[#bl_pos_4], 0))
+    && roundtrip_cm_ok(mk_cm_inst(CM_OP[#bl], 0, 0, 0, 0, CM_BITS[#bl_max], 0));
+  ops_ok && conds_ok && bl_ok
+}
+
+/// Test 2: Verifies architectural bit-pattern spot checks and mixed Thumb-1/Thumb-2 stream round-trip.
+test_stream_and_spot_checks() -> bool {
+  e_mov = encode_cm_inst(mk_cm_inst(CM_OP[#mov_imm], CM_REG[#r0], 0, 0, 0, SPOT_HW[#imm_42], 0));
+  e_bx = encode_cm_inst(mk_cm_inst(CM_OP[#bx], 0, 0, CM_REG[#lr], 0, 0, 0));
+  e_nop = encode_cm_inst(mk_cm_inst(CM_OP[#nop], 0, 0, 0, 0, 0, 0));
+  e_wfi = encode_cm_inst(mk_cm_inst(CM_OP[#wfi], 0, 0, 0, 0, 0, 0));
+  e_push = encode_cm_inst(mk_cm_inst(CM_OP[#push], 0, 0, 0, 0, SPOT_HW[#push_mask_r4_lr], 0));
+  e_pop = encode_cm_inst(mk_cm_inst(CM_OP[#pop], 0, 0, 0, 0, SPOT_HW[#push_mask_r4_lr], 0));
+  spots_ok = e_mov.hw1 == SPOT_HW[#movs_r0_42]
+    && e_bx.hw1 == SPOT_HW[#bx_lr]
+    && e_nop.hw1 == SPOT_HW[#nop]
+    && e_wfi.hw1 == SPOT_HW[#wfi]
+    && e_push.hw1 == SPOT_HW[#push_r4_lr]
+    && e_pop.hw1 == SPOT_HW[#pop_r4_pc];
+  prog = [
+    mk_cm_inst(CM_OP[#push], 0, 0, 0, 0, SPOT_HW[#push_mask_r4_lr], 0),
+    mk_cm_inst(CM_OP[#movw], CM_REG[#r0], 0, 0, 0, NEG_VAL[#sample_imm16_lo], 0),
+    mk_cm_inst(CM_OP[#movt], CM_REG[#r0], 0, 0, 0, NEG_VAL[#sample_imm16_hi], 0),
+    mk_cm_inst(CM_OP[#sdiv], CM_REG[#r1], CM_REG[#r0], CM_REG[#r2], 0, 0, 0),
+    mk_cm_inst(CM_OP[#vadd_f32], NEG_VAL[#fp_s31], NEG_VAL[#fp_s17], NEG_VAL[#fp_s3], 0, 0, 0),
+    mk_cm_inst(CM_OP[#bl], 0, 0, 0, 0, NEG_VAL[#bl_neg_4], 0),
+    mk_cm_inst(CM_OP[#pop], 0, 0, 0, 0, SPOT_HW[#push_mask_r4_lr], 0),
+  ];
+  bytes = encode_cm_stream(prog);
+  dec = decode_cm_stream(bytes);
+  stream_ok = dec.len == prog.len
+    && loop i {
+      initial .ok = true;
+      while i < prog.len && ok;
+      a = prog[i] else #outOfBounds -> invalid_cm_inst();
+      b = dec[i] else #outOfBounds -> invalid_cm_inst();
+      ok' = cm_inst_eq(a, b);
+    }.ok;
+  spots_ok && stream_ok
+}
+
+/// Test 3: Verifies bare-metal vector tables, VTOR alignment, Thumb bits, and budgets on all 5 MCUs.
+test_linker_all_targets() -> bool {
+  code = [
+    mk_cm_inst(CM_OP[#mov_imm], CM_REG[#r0], 0, 0, 0, SPOT_HW[#imm_42], 0),
+    mk_cm_inst(CM_OP[#nop], 0, 0, 0, 0, 0, 0),
+    mk_cm_inst(CM_OP[#wfi], 0, 0, 0, 0, 0, 0),
+    mk_cm_inst(CM_OP[#bx], 0, 0, CM_REG[#lr], 0, 0, 0),
+  ];
+  ro = make_pattern_bytes(TEST_CFG[#cross_64k_len]);
+  data = make_pattern_bytes(VTOR_CFG[#sys_exc_count]);
+  ovs = [IrqOverride(irq_num: TEST_CFG[#irq_override_num], text_offset: TEST_CFG[#irq_override_off])];
+  loop tid {
+    initial .ok = true;
+    while tid < TEST_CFG[#mcu_count] && ok;
+    prof = mcu_profile(tid);
+    img = link_cortex_m_image(tid, code, ro, data, TEST_CFG[#bss_ok], TEST_CFG[#stack_ok], ovs);
+    w0 = read_u32_le(img.rom_bytes, VTOR_CFG[#idx_estack] * VTOR_CFG[#word_bytes]);
+    w1 = read_u32_le(img.rom_bytes, VTOR_CFG[#idx_reset] * VTOR_CFG[#word_bytes]);
+    w7 = read_u32_le(img.rom_bytes, VTOR_CFG[#idx_res_lo] * VTOR_CFG[#word_bytes]);
+    w13 = read_u32_le(img.rom_bytes, VTOR_CFG[#idx_res_13] * VTOR_CFG[#word_bytes]);
+    irq_slot = VTOR_CFG[#sys_exc_count] + TEST_CFG[#irq_override_num];
+    w_irq = read_u32_le(img.rom_bytes, irq_slot * VTOR_CFG[#word_bytes]);
+    exp_irq = bitOr(prof.flash_origin + img.vector_bytes + TEST_CFG[#irq_override_off], VTOR_CFG[#thumb_bit]);
+    budget_ok = img.flash_used + img.flash_free == prof.flash_size
+      && img.sram_used + img.sram_free == prof.sram_size
+      && img.rom_bytes.len == img.flash_used;
+    ok' = img.ok
+      && img.err == LINK_ERR[#ok]
+      && w0 == img.estack
+      && w0 mod VTOR_CFG[#stack_align] == 0
+      && w1 == img.reset_addr
+      && bitAnd(w1, VTOR_CFG[#thumb_bit]) == VTOR_CFG[#thumb_bit]
+      && w7 == 0
+      && w13 == 0
+      && w_irq == exp_irq
+      && budget_ok;
+  }.ok
+}
+
+/// Test 4: Verifies Intel HEX (including 64 KiB boundary) and multi-block UF2 byte-for-byte round-trips.
+test_ihex_and_uf2_roundtrips() -> bool {
+  code = [
+    mk_cm_inst(CM_OP[#movw], CM_REG[#r0], 0, 0, 0, NEG_VAL[#sample_imm16_lo], 0),
+    mk_cm_inst(CM_OP[#bx], 0, 0, CM_REG[#lr], 0, 0, 0),
+  ];
+  ro = make_pattern_bytes(TEST_CFG[#uf2_pad_len]);
+  img = link_cortex_m_image(CM_MCU[#rp2040], code, ro, [], TEST_CFG[#bss_ok], TEST_CFG[#stack_ok], []);
+  ihex = emit_ihex_bytes(img.flash_origin, img.rom_bytes);
+  vh = verify_ihex_bytes(ihex);
+  ihex_ok = img.ok
+    && vh.ok
+    && vh.err == HEX_ERR[#ok]
+    && vh.base_addr == img.flash_origin
+    && bytes_eq(vh.data_bytes, img.rom_bytes);
+  // 64 KiB boundary crossing test (`0x0800_FFF0` -> `0x0801_0020`).
+  cross_rom = make_pattern_bytes(TEST_CFG[#cross_64k_len]);
+  cross_hex = emit_ihex_bytes(TEST_CFG[#cross_64k_addr], cross_rom);
+  vc = verify_ihex_bytes(cross_hex);
+  cross_ok = vc.ok
+    && vc.err == HEX_ERR[#ok]
+    && vc.base_addr == TEST_CFG[#cross_64k_addr]
+    && bytes_eq(vc.data_bytes, cross_rom);
+  // Multi-block UF2 test (ROM > 256 B => >= 2 UF2 blocks).
+  uf2 = emit_uf2_bytes(img.flash_origin, img.uf2_family_id, img.rom_bytes);
+  vu = verify_uf2_bytes(uf2, img.uf2_family_id);
+  uf2_ok = vu.ok
+    && vu.err == UF2_ERR[#ok]
+    && vu.block_count >= CM_BITS[#width_t16]
+    && vu.base_addr == img.flash_origin
+    && vu.family_id == img.uf2_family_id
+    && bytes_eq(vu.data_bytes, img.rom_bytes);
+  ihex_ok && cross_ok && uf2_ok
+}
+
+/// Test 5: Fail-closed negative controls for the Thumb-1/Thumb-2 instruction encoder.
+test_negative_encoder() -> bool {
+  bad_lo = !encode_cm_inst(mk_cm_inst(CM_OP[#mov_imm], CM_REG[#r8], 0, 0, 0, 1, 0)).ok;
+  bad_bcond_odd = !encode_cm_inst(
+    mk_cm_inst(CM_OP[#b_cond], 0, 0, 0, 0, NEG_VAL[#odd_off_3], CM_COND[#eq]),
+  ).ok;
+  bad_bcond_c = !encode_cm_inst(mk_cm_inst(CM_OP[#b_cond], 0, 0, 0, 0, 0, NEG_VAL[#bad_cond])).ok;
+  bad_bl_odd = !encode_cm_inst(mk_cm_inst(CM_OP[#bl], 0, 0, 0, 0, NEG_VAL[#odd_off_1], 0)).ok;
+  bad_ldr_align = !encode_cm_inst(
+    mk_cm_inst(CM_OP[#ldr_imm], CM_REG[#r0], CM_REG[#r1], 0, 0, NEG_VAL[#unaligned_ldr_2], 0),
+  ).ok;
+  bad_push_empty = !encode_cm_inst(mk_cm_inst(CM_OP[#push], 0, 0, 0, 0, 0, 0)).ok;
+  bad_imm3 = !encode_cm_inst(
+    mk_cm_inst(CM_OP[#add_imm3], CM_REG[#r0], CM_REG[#r1], 0, 0, NEG_VAL[#bad_imm3_8], 0),
+  ).ok;
+  bad_sdiv_pc = !encode_cm_inst(mk_cm_inst(CM_OP[#sdiv], CM_REG[#pc], CM_REG[#r0], CM_REG[#r1], 0, 0, 0)).ok;
+  bad_lo
+    && bad_bcond_odd
+    && bad_bcond_c
+    && bad_bl_odd
+    && bad_ldr_align
+    && bad_push_empty
+    && bad_imm3
+    && bad_sdiv_pc
+}
+
+/// Test 6: Fail-closed negative controls for the bare-metal Cortex-M linker.
+test_negative_linker() -> bool {
+  ok_code = [mk_cm_inst(CM_OP[#nop], 0, 0, 0, 0, 0, 0)];
+  e_unk = link_cortex_m_image(NEG_VAL[#bad_target], ok_code, [], [], 0, TEST_CFG[#stack_ok], []).err
+    == LINK_ERR[#unknown_target];
+  e_empty = link_cortex_m_image(CM_MCU[#samd21], [], [], [], 0, TEST_CFG[#stack_ok], []).err
+    == LINK_ERR[#empty_code];
+  e_stk = link_cortex_m_image(CM_MCU[#samd21], ok_code, [], [], 0, NEG_VAL[#unaligned_stack_100], []).err
+    == LINK_ERR[#stack_unaligned];
+  e_sram = link_cortex_m_image(
+    CM_MCU[#samd21],
+    ok_code,
+    [],
+    [],
+    NEG_VAL[#huge_bss],
+    TEST_CFG[#stack_ok],
+    [],
+  ).err
+    == LINK_ERR[#sram_overflow];
+  bad_code = [mk_cm_inst(CM_OP[#mov_imm], CM_REG[#r9], 0, 0, 0, 1, 0)];
+  e_inst = link_cortex_m_image(CM_MCU[#samd21], bad_code, [], [], 0, TEST_CFG[#stack_ok], []).err
+    == LINK_ERR[#invalid_inst];
+  bad_ov = [IrqOverride(irq_num: NEG_VAL[#bad_irq_slot], text_offset: 0)];
+  e_irq = link_cortex_m_image(CM_MCU[#samd21], ok_code, [], [], 0, TEST_CFG[#stack_ok], bad_ov).err
+    == LINK_ERR[#bad_irq_index];
+  e_unk && e_empty && e_stk && e_sram && e_inst && e_irq
+}
+
+/// Test 7: Fail-closed negative controls for Intel HEX and UF2 image verifiers.
+test_negative_ihex_uf2() -> bool {
+  rom = make_pattern_bytes(TEST_CFG[#cross_64k_len]);
+  hex = emit_ihex_bytes(0, rom);
+  // Flip one hex nibble in payload to a different valid hex digit to corrupt checksum.
+  orig_ch = hex[NEG_VAL[#hex_corrupt_pos]] else #outOfBounds -> NEG_VAL[#ascii_zero];
+  alt_ch = if orig_ch == NEG_VAL[#ascii_zero] { NEG_VAL[#ascii_one] } else { NEG_VAL[#ascii_zero] };
+  bad_ck = hex.set(NEG_VAL[#hex_corrupt_pos], alt_ch) else #outOfBounds -> hex;
+  e_ck = verify_ihex_bytes(bad_ck).err == HEX_ERR[#bad_checksum];
+  bad_st = hex.set(0, SPOT_HW[#imm_42]) else #outOfBounds -> hex;
+  e_st = verify_ihex_bytes(bad_st).err == HEX_ERR[#bad_start];
+  // Truncate exact 13-byte EOF record (:00000001FF\r\n) to trigger missing_eof.
+  trunc_hex = hex.slice(0, hex.len - NEG_VAL[#eof_line_len]);
+  e_eof = verify_ihex_bytes(trunc_hex).err == HEX_ERR[#missing_eof];
+  // UF2 negative controls: bad magic0, wrong family ID, and bad size.
+  prof = mcu_profile(CM_MCU[#rp2040]);
+  uf2 = emit_uf2_bytes(prof.flash_origin, prof.uf2_family_id, rom);
+  bad_m0 = uf2.set(0, bitXor(uf2[0] else #outOfBounds -> 0, NEG_VAL[#corrupt_xor])) else #outOfBounds -> uf2;
+  e_m0 = verify_uf2_bytes(bad_m0, prof.uf2_family_id).err == UF2_ERR[#bad_magic0];
+  e_fam = verify_uf2_bytes(uf2, NEG_VAL[#wrong_family]).err == UF2_ERR[#bad_family];
+  e_sz = verify_uf2_bytes(uf2.slice(0, NEG_VAL[#short_uf2_len]), prof.uf2_family_id).err
+    == UF2_ERR[#bad_size];
+  e_ck && e_st && e_eof && e_m0 && e_fam && e_sz
+}
+
+/// Runs all 7 test groups, returning `0` on full pass or a non-zero failure bitmask.
+main() -> int {
+  m0 = if test_all_roundtrips() { 0 } else { TEST_CFG[#bit_roundtrip] };
+  m1 = if test_stream_and_spot_checks() { 0 } else { TEST_CFG[#bit_stream_spot] };
+  m2 = if test_linker_all_targets() { 0 } else { TEST_CFG[#bit_linker] };
+  m3 = if test_ihex_and_uf2_roundtrips() { 0 } else { TEST_CFG[#bit_ihex_uf2] };
+  m4 = if test_negative_encoder() { 0 } else { TEST_CFG[#bit_neg_enc] };
+  m5 = if test_negative_linker() { 0 } else { TEST_CFG[#bit_neg_link] };
+  m6 = if test_negative_ihex_uf2() { 0 } else { TEST_CFG[#bit_neg_img] };
+  m0 + m1 + m2 + m3 + m4 + m5 + m6
+}

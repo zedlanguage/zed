@@ -174,7 +174,26 @@ step_empty_type_goal(
 /// - [sup]: Candidate supertype `TypeId`.
 ///
 /// ## Returns
-/// `(updated_coind, OptBool)`.
+/// `(updated_coind, OptBool)`. Binary-searches strictly ascending [sorted] for raw `TypeId` [target] in
+/// `$O(\log k)$`.
+local bsearch_type_id_raw(sorted: [TypeId], target: int) -> bool {
+  def_id = TypeId(raw: -1);
+  n = sorted.len;
+  idx = loop {
+    initial .lo = 0;
+    initial hi = n;
+    while lo < hi;
+    mid = lo + shr(hi - lo, 1);
+    v = (sorted[mid] else #outOfBounds -> def_id).raw;
+    if v < target {
+      lo' = mid + 1;
+    } else {
+      hi' = mid;
+    };
+  }.lo;
+  idx < n && (sorted[idx] else #outOfBounds -> def_id).raw == target
+}
+
 local try_fast_subtype(arena: TypeArena, coind: CoindState, sub: int, sup: int) -> (
   CoindState,
   OptBool,
@@ -190,6 +209,12 @@ local try_fast_subtype(arena: TypeArena, coind: CoindState, sub: int, sup: int) 
         arena_full_carriers(arena, TypeId(raw: sup)),
       ).bits
         == carrier_mask_empty().bits {
+        c1 = if !coind_has_active_hyps(coind) {
+          coind with { sub_memo = coind.sub_memo.set((sub, sup), true) }
+        } else { coind };
+        (c1, OptBool(has: true, val: true))
+      } else if match arena.nodes[sup] { #union(ms) -> bsearch_type_id_raw(ms, sub), _ -> false }
+        || match arena.nodes[sub] { #inter(ms) -> bsearch_type_id_raw(ms, sup), _ -> false } {
         c1 = if !coind_has_active_hyps(coind) {
           coind with { sub_memo = coind.sub_memo.set((sub, sup), true) }
         } else { coind };

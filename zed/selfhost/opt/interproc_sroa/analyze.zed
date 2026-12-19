@@ -56,11 +56,16 @@ local get_pcand(table: [[OptParamCand]], fid: FuncId, slot: int) -> OptParamCand
 
 /// Sets `table[fid][slot] = val` for [OptParamCand] with detached in-place update.
 local set_pcand(table: [[OptParamCand]], fid: FuncId, slot: int, val: OptParamCand) -> [[OptParamCand]] {
-  empty_row: [OptParamCand] = [];
-  row = table[fid] else #outOfBounds -> empty_row;
-  t0 = table.set(fid, empty_row) else #outOfBounds -> table;
-  r1 = row.set(slot, val) else #outOfBounds -> row;
-  t0.set(fid, r1) else #outOfBounds -> t0
+  if fid < 0 || fid >= table.len { table } else {
+    empty_row: [OptParamCand] = [];
+    empty_tbl: [[OptParamCand]] = [];
+    row = table[fid] else #outOfBounds -> empty_row;
+    if slot < 0 || slot >= row.len { table } else {
+      t0 = table.set(fid, empty_row) else #outOfBounds -> empty_tbl;
+      r1 = row.set(slot, val) else #outOfBounds -> empty_row;
+      t0.set(fid, r1) else #outOfBounds -> empty_tbl
+    }
+  }
 }
 
 /// Reads `table[fid][slot]` for [OptReturnCand].
@@ -72,11 +77,16 @@ local get_rcand(table: [[OptReturnCand]], fid: FuncId, slot: int) -> OptReturnCa
 
 /// Sets `table[fid][slot] = val` for [OptReturnCand] with detached in-place update.
 local set_rcand(table: [[OptReturnCand]], fid: FuncId, slot: int, val: OptReturnCand) -> [[OptReturnCand]] {
-  empty_row: [OptReturnCand] = [];
-  row = table[fid] else #outOfBounds -> empty_row;
-  t0 = table.set(fid, empty_row) else #outOfBounds -> table;
-  r1 = row.set(slot, val) else #outOfBounds -> row;
-  t0.set(fid, r1) else #outOfBounds -> t0
+  if fid < 0 || fid >= table.len { table } else {
+    empty_row: [OptReturnCand] = [];
+    empty_tbl: [[OptReturnCand]] = [];
+    row = table[fid] else #outOfBounds -> empty_row;
+    if slot < 0 || slot >= row.len { table } else {
+      t0 = table.set(fid, empty_row) else #outOfBounds -> empty_tbl;
+      r1 = row.set(slot, val) else #outOfBounds -> empty_row;
+      t0.set(fid, r1) else #outOfBounds -> empty_tbl
+    }
+  }
 }
 
 /// Runs the parameter-side step of Return->Parameter chain resolution.

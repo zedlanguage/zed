@@ -7,7 +7,7 @@
 //! - `O((N + C) log C)` call-boundary live-range splitting when callee-saved registers saturate;
 //! - Bidirectional SSA move/phi-backedge coalescing and independent `O(N)` result verification.
 
-import consts.{ABI_GEOM, NO_REG, RA_PACK};
+import consts.{ABI_GEOM, NO_REG, RA_PACK, RA_WEIGHT};
 import reg_model.{
   ArchRegModel,
   arch_fixed_clobber_mask,
@@ -17,31 +17,21 @@ import reg_model.{
   arch_is_destructive_op,
   arch_vec_is_allocatable,
 };
-import regalloc.{RaProgram, RaResult};
+import regalloc.{RaProgram, RaResult, ra_check_fixed_valid, ra_sort_intervals_min_heap};
 import regalloc_coalesce.{RaMoveHints, count_emitted_moves};
 import regalloc_heap.{
   build_phys_to_slot,
   compute_spill_layout,
   iheap_push,
   range_clobber_mask,
+  ra_collect_used_callee,
+  ra_expire_active,
+  ra_find_free_slot,
   range_hits_sorted,
   spill_slot_offset,
 };
-import regalloc_split.{
-  RaSpillPolicy,
-  check_opt_fixed_valid,
-  collect_opt_callee,
-  expire_opt_active,
-  find_opt_free_slot,
-  propagate_hints_bidir,
-  sort_opt_intervals_heap,
-  split_at_call_boundaries,
-  vreg_spill_cost,
-};
+import regalloc_split.{RaSpillPolicy, propagate_hints_bidir, split_at_call_boundaries, vreg_spill_cost};
 import util.{fill_i, gi, mask_has, mask_set, si};
-
-/// Sentinel cost above any valid spill weight (`1 << 20`).
-local RA_INF_COST = 1048576;
 
 /// Optimized register-allocation output with rematerialization, call-splitting, and coalescing metrics.
 struct RaOptResult {
@@ -86,7 +76,7 @@ local find_weighted_victim(
   initial .best_e = cur_end;
   while s < hi;
   if s >= lo && gi(av, s, NO_REG) >= 0 && !mask_has(avoid, gi(pool_regs, s, NO_REG)) {
-    c = gi(acost, s, RA_INF_COST);
+    c = gi(acost, s, RA_WEIGHT[#infCost]);
     e = gi(ae, s, NO_REG);
     if c < best_c || c == best_c && e > best_e {
       best_s' = s;
@@ -116,9 +106,9 @@ local pick_weighted_slot(
       if hs >= 0 && gi(av, hs, NO_REG) < 0 && (!crosses || hs >= caller_cnt) then hs else NO_REG
     } else { NO_REG };
     f_clr = if hslot >= 0 { hslot } else if !crosses {
-      find_opt_free_slot(av, pool_regs, 0, caller_cnt, avoid)
+      ra_find_free_slot(av, pool_regs, 0, caller_cnt, avoid)
     } else { NO_REG };
-    free_sl = if f_clr >= 0 then f_clr else find_opt_free_slot(
+    free_sl = if f_clr >= 0 then f_clr else ra_find_free_slot(
       av,
       pool_regs,
       caller_cnt,
@@ -186,13 +176,7 @@ local struct BankState {
   vp: [int],
   vs: [int],
   vr: [int],
-  hd: [int],
-  hl: int,
-  av: [int],
-  ae: [int],
-  acost: [int],
   su: [int],
-  ac: int,
   ml: int,
   sp: int,
   rm_cnt: int,
@@ -201,123 +185,109 @@ local struct BankState {
   fix_ok: int,
 }
 
-local record_unassigned(
-  st: BankState,
-  vid: int,
-  cur_c: int,
-  hd1: [int],
-  hl1: int,
-  av1: [int],
-  ae1: [int],
-  ac1: int,
-) -> BankState = if cur_c == 0 {
-  st with { vr = si(st.vr, vid, 1), rm_cnt = st.rm_cnt + 1, hd = hd1, hl = hl1, av = av1, ae = ae1, ac = ac1 }
-} else {
-  st with {
-    vs = si(st.vs, vid, st.sp),
-    sp = st.sp + 1,
-    wcost = st.wcost + cur_c,
-    hd = hd1,
-    hl = hl1,
-    av = av1,
-    ae = ae1,
-    ac = ac1,
-  }
-};
-
-local step_opt_vreg(cfg: OptCfg, st: BankState, vid: int) -> BankState {
-  (s_pos, e_pos, opc, crosses, req, avoid, hint, s0_r, s0_live) = query_opt(cfg, st.vp, vid);
-  cur_c = vreg_spill_cost(cfg.policy, vid);
-  (hd1, hl1, av1, ae1, ac1) = expire_opt_active(st.hd, st.hl, st.av, st.ae, st.ac, s_pos);
-  slot = pick_weighted_slot(
-    av1,
-    ae1,
-    st.acost,
-    cfg.p2s,
-    cfg.pool,
-    cfg.caller_cnt,
-    e_pos,
-    cur_c,
-    req,
-    hint,
-    crosses,
-    avoid,
-  );
-  if slot < 0 { record_unassigned(st, vid, cur_c, hd1, hl1, av1, ae1, ac1) } else {
-    phys = gi(cfg.pool, slot, NO_REG);
-    old_v = gi(av1, slot, NO_REG);
-    (hd2, hl2) = iheap_push(hd1, hl1, (e_pos * RA_PACK[#vidMult] + vid) * RA_PACK[#slotMult] + slot);
-    t2 = if arch_is_destructive_op(cfg.model, opc) && s0_live == 1 && phys != s0_r then 1 else 0;
-    fx = (if req >= 0 && phys == req then 1 else 0)
-      + (if !cfg.scan_vec
-        && arch_fixed_src1_reg(cfg.model, opc) >= 0
-        && gi(cfg.prog.src1_vreg, vid, NO_REG) >= 0 then 1 else 0);
-    if old_v < 0 {
-      nac = ac1 + 1;
-      st with {
-        vp = si(st.vp, vid, phys),
-        hd = hd2,
-        hl = hl2,
-        av = si(av1, slot, vid),
-        ae = si(ae1, slot, e_pos),
-        acost = si(st.acost, slot, cur_c),
-        su = si(st.su, slot, 1),
-        ac = nac,
-        ml = if nac > st.ml then nac else st.ml,
-        two_a = st.two_a + t2,
-        fix_ok = st.fix_ok + fx,
-      }
-    } else {
-      old_c = vreg_spill_cost(cfg.policy, old_v);
-      st with {
-        vp = si(si(st.vp, old_v, NO_REG), vid, phys),
-        vs = if old_c == 0 then st.vs else si(st.vs, old_v, st.sp),
-        vr = if old_c == 0 then si(st.vr, old_v, 1) else st.vr,
-        hd = hd2,
-        hl = hl2,
-        av = si(av1, slot, vid),
-        ae = si(ae1, slot, e_pos),
-        acost = si(st.acost, slot, cur_c),
-        su = si(st.su, slot, 1),
-        ac = ac1,
-        sp = if old_c == 0 then st.sp else st.sp + 1,
-        rm_cnt = if old_c == 0 then st.rm_cnt + 1 else st.rm_cnt,
-        wcost = st.wcost + old_c,
-        two_a = st.two_a + t2,
-        fix_ok = st.fix_ok + fx,
-      }
-    }
-  }
-}
-
 local scan_opt_bank(cfg: OptCfg, sorted_order: [int], vp_in: [int], vs_in: [int], vr_in: [int]) -> BankState {
   k = cfg.pool.len;
-  init_st = BankState(
-    vp: vp_in,
-    vs: vs_in,
-    vr: vr_in,
-    hd: [],
-    hl: 0,
-    av: fill_i(k, NO_REG),
-    ae: fill_i(k, NO_REG),
-    acost: fill_i(k, RA_INF_COST),
-    su: fill_i(k, 0),
-    ac: 0,
-    ml: 0,
-    sp: 0,
-    rm_cnt: 0,
-    wcost: 0,
-    two_a: 0,
-    fix_ok: 0,
-  );
-  loop idx {
-    initial .st = init_st;
+  fin = loop idx {
+    initial .vp = vp_in;
+    initial .vs = vs_in;
+    initial .vr = vr_in;
+    initial .hd: [int] = [];
+    initial .hl = 0;
+    initial .av = fill_i(k, NO_REG);
+    initial .ae = fill_i(k, NO_REG);
+    initial .acost = fill_i(k, RA_WEIGHT[#infCost]);
+    initial .su = fill_i(k, 0);
+    initial .ac = 0;
+    initial .ml = 0;
+    initial .sp = 0;
+    initial .rm_cnt = 0;
+    initial .wcost = 0;
+    initial .two_a = 0;
+    initial .fix_ok = 0;
     while idx < sorted_order.len;
     vid = gi(sorted_order, idx, 0);
     if (gi(cfg.prog.is_vec, vid, 0) != 0) == cfg.scan_vec {
-      st' = step_opt_vreg(cfg, st, vid);
+      (s_pos, e_pos, opc, crosses, req, avoid, hint, s0_r, s0_live) = query_opt(cfg, vp, vid);
+      cur_c = vreg_spill_cost(cfg.policy, vid);
+      (hd1, hl1, av1, ae1, ac1) = ra_expire_active(hd, hl, av, ae, ac, s_pos);
+      slot = pick_weighted_slot(
+        av1,
+        ae1,
+        acost,
+        cfg.p2s,
+        cfg.pool,
+        cfg.caller_cnt,
+        e_pos,
+        cur_c,
+        req,
+        hint,
+        crosses,
+        avoid,
+      );
+      if slot < 0 {
+        hd' = hd1;
+        hl' = hl1;
+        av' = av1;
+        ae' = ae1;
+        ac' = ac1;
+        if cur_c == 0 {
+          vr' = si(vr, vid, 1);
+          rm_cnt' = rm_cnt + 1;
+        } else {
+          vs' = si(vs, vid, sp);
+          sp' = sp + 1;
+          wcost' = wcost + cur_c;
+        };
+      } else {
+        phys = gi(cfg.pool, slot, NO_REG);
+        old_v = gi(av1, slot, NO_REG);
+        (hd2, hl2) = iheap_push(hd1, hl1, (e_pos * RA_PACK[#vidMult] + vid) * RA_PACK[#slotMult] + slot);
+        t2 = if arch_is_destructive_op(cfg.model, opc) && s0_live == 1 && phys != s0_r then 1 else 0;
+        fx = (if req >= 0 && phys == req then 1 else 0)
+          + (if !cfg.scan_vec
+            && arch_fixed_src1_reg(cfg.model, opc) >= 0
+            && gi(cfg.prog.src1_vreg, vid, NO_REG) >= 0 then 1 else 0);
+        hd' = hd2;
+        hl' = hl2;
+        av' = si(av1, slot, vid);
+        ae' = si(ae1, slot, e_pos);
+        acost' = si(acost, slot, cur_c);
+        su' = si(su, slot, 1);
+        two_a' = two_a + t2;
+        fix_ok' = fix_ok + fx;
+        if old_v < 0 {
+          nac = ac1 + 1;
+          vp' = si(vp, vid, phys);
+          ac' = nac;
+          ml' = if nac > ml then nac else ml;
+        } else {
+          old_c = vreg_spill_cost(cfg.policy, old_v);
+          vp' = si(si(vp, old_v, NO_REG), vid, phys);
+          ac' = ac1;
+          wcost' = wcost + old_c;
+          if old_c == 0 {
+            vr' = si(vr, old_v, 1);
+            rm_cnt' = rm_cnt + 1;
+          } else {
+            vs' = si(vs, old_v, sp);
+            sp' = sp + 1;
+          };
+        };
+      };
     };
-  }.st
+  };
+  BankState(
+    vp: fin.vp,
+    vs: fin.vs,
+    vr: fin.vr,
+    su: fin.su,
+    ml: fin.ml,
+    sp: fin.sp,
+    rm_cnt: fin.rm_cnt,
+    wcost: fin.wcost,
+    two_a: fin.two_a,
+    fix_ok: fin.fix_ok,
+  )
 }
 
 /// Runs loop-depth-weighted, rematerializing, call-splitting, move-coalescing Wimmer–Franz allocation in
@@ -328,10 +298,10 @@ wimmer_franz_alloc_opt(
   hints: RaMoveHints,
   policy: RaSpillPolicy,
 ) -> RaOptResult | #reservedRegViolation {
-  if !check_opt_fixed_valid(model, prog) { #reservedRegViolation } else {
+  if !ra_check_fixed_valid(model, prog) { #reservedRegViolation } else {
     (ep, eh, epol, split_v, split_c) = split_at_call_boundaries(model, prog, hints, policy);
     n = ep.num_vregs;
-    sord = sort_opt_intervals_heap(ep);
+    sord = ra_sort_intervals_min_heap(ep);
     (eff_pref, partner_src) = propagate_hints_bidir(ep, eh);
     g_cfg = OptCfg(
       model:,
@@ -373,8 +343,8 @@ wimmer_franz_alloc_opt(
       vreg_spill: vs.vs,
       vreg_spill_off: sp_offs,
       sorted_order: sord,
-      used_callee_gprs: collect_opt_callee(model.pool_gpr_regs, model.pool_gpr_is_callee, gs.su),
-      used_callee_vecs: collect_opt_callee(model.pool_vec_regs, model.pool_vec_is_callee, vs.su),
+      used_callee_gprs: ra_collect_used_callee(model.pool_gpr_regs, model.pool_gpr_is_callee, gs.su),
+      used_callee_vecs: ra_collect_used_callee(model.pool_vec_regs, model.pool_vec_is_callee, vs.su),
       two_addr_copies: gs.two_a + vs.two_a,
       fixed_constraints_satisfied: gs.fix_ok + vs.fix_ok,
       max_live_gpr: gs.ml,

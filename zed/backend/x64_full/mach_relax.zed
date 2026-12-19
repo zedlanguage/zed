@@ -1,0 +1,245 @@
+//! `MachBuffer` Short-Branch Relaxation Bridge for `zed/backend/x64_full/lower.zed` (§6.1).
+//!
+//! Converts intra-function `jmp rel32` (5 B) and `jcc rel32` (6 B) fixups emitted by `lower.zed` into an
+//! `X64BranchBuf`, runs monotone optimistic `rel8`/`rel32` fixed-point relaxation (`x64_relax_and_emit`), and
+//! remaps all external relocation offsets (`call_rel32`, `tail_call`, `lea rip`) in `O(N)`. Pure module
+//! (`PortCaps = []`).
+
+import branch_relax.{
+  BR_K,
+  X64BranchBuf,
+  x64_bbuf_jcc,
+  x64_bbuf_jmp,
+  x64_bbuf_label,
+  x64_bbuf_new,
+  x64_bbuf_push_bytes,
+  x64_relax_and_emit,
+};
+import bytes_util.{gi};
+import lower_ops.{patch_branch_fixups};
+import x64_enc_consts.{OPC, OPC_0F, PFX, REGBITS, WIDTH};
+
+/// Result of relaxing intra-function branches and remapping external relocations.
+struct MachRelaxOut { code: [int], reloc_offs: [int], short_count: int, long_count: int, bytes_saved: int }
+
+/// Decodes one intra-function branch site `(b_start, b_end, is_jcc, cc)` from [code] at fixup [fo].
+local classify_fixup_branch(code: [int], fo: int) -> (int, int, int, int) | #invalidIr {
+  end_off = fo + WIDTH[#imm32_bytes];
+  if fo < 1 || end_off > code.len { #invalidIr } else if gi(code, fo - 1, -1) == OPC[#jmp_rel32] {
+    (fo - 1, end_off, 0, 0)
+  } else if fo >= 2 && gi(code, fo - 2, -1) == PFX[#esc_0f] {
+    op2 = gi(code, fo - 1, -1);
+    if op2 >= OPC_0F[#jcc_rel32_base] && op2 <= OPC_0F[#jcc_rel32_base] + REGBITS[#cc_max] {
+      (fo - 2, end_off, 1, op2 - OPC_0F[#jcc_rel32_base])
+    } else { #invalidIr }
+  } else { #invalidIr }
+}
+
+/// Validates every branch fixup and extracts parallel `(starts, ends, is_jcc, ccs)` arrays in `O(F)`.
+local extract_branch_sites(code: [int], boffs: [int], fix_offs: [int], fix_blks: [int]) -> (
+  [int],
+  [int],
+  [int],
+  [int],
+)
+  | #invalidIr {
+  nf = fix_offs.len;
+  st = loop k {
+    initial .starts: [int] = [];
+    initial .ends: [int] = [];
+    initial .is_jcc: [int] = [];
+    initial .ccs: [int] = [];
+    initial prev_end = 0;
+    initial .ok = fix_blks.len == nf;
+    while k < nf && ok;
+    fo = gi(fix_offs, k, -1);
+    tb = gi(fix_blks, k, -1);
+    if tb < 0 || tb >= boffs.len || gi(boffs, tb, -1) < 0 {
+      ok' = false;
+    } else {
+      match classify_fixup_branch(code, fo) {
+        #invalidIr -> {
+          ok' = false;
+        },
+        (bs, be, ij, cc) -> if bs < prev_end {
+          ok' = false;
+        } else {
+          starts' = starts.push(bs);
+          ends' = ends.push(be);
+          is_jcc' = is_jcc.push(ij);
+          ccs' = ccs.push(cc);
+          prev_end' = be;
+        },
+      };
+    };
+  };
+  if !st.ok { #invalidIr } else { (st.starts, st.ends, st.is_jcc, st.ccs) }
+}
+
+/// Copies byte slice `code[lo..hi]` into a fresh `[int]` chunk.
+local copy_chunk(code: [int], lo: int, hi: int) -> [int] = loop i {
+  initial .out: [int] = [];
+  while lo + i < hi;
+  out' = out.push(gi(code, lo + i, 0));
+}.out;
+
+/// Collects emitted `(blk_id, offset)` pairs in ascending block order (verifying monotonic offsets).
+local collect_active_blocks(boffs: [int]) -> ([int], [int]) | #invalidIr {
+  st = loop b {
+    initial .bids: [int] = [];
+    initial .offs: [int] = [];
+    initial prev = -1;
+    initial .ok = true;
+    while b < boffs.len && ok;
+    o = gi(boffs, b, -1);
+    if o >= 0 {
+      if o < prev {
+        ok' = false;
+      } else {
+        bids' = bids.push(b);
+        offs' = offs.push(o);
+        prev' = o;
+      };
+    };
+  };
+  if !st.ok { #invalidIr } else { (st.bids, st.offs) }
+}
+
+/// Sweeps `code`, active block labels, and branch sites in `O(N)` to build an [X64BranchBuf].
+local build_relax_buf(
+  code: [int],
+  num_blks: int,
+  bids: [int],
+  boffs_a: [int],
+  starts: [int],
+  ends: [int],
+  is_jcc: [int],
+  ccs: [int],
+  fix_blks: [int],
+) -> (X64BranchBuf, [int]) {
+  nb = bids.len;
+  nf = starts.len;
+  st = loop {
+    initial .bb = x64_bbuf_new(num_blks);
+    initial .b_items: [int] = [];
+    initial cur = 0;
+    initial bi = 0;
+    initial fi = 0;
+    while bi < nb || fi < nf || cur < code.len;
+    next_b = if bi < nb then gi(boffs_a, bi, code.len) else code.len + 1;
+    next_f = if fi < nf then gi(starts, fi, code.len) else code.len + 1;
+    if bi < nb && next_b <= next_f {
+      bb1 = if next_b > cur then x64_bbuf_push_bytes(bb, copy_chunk(code, cur, next_b)) else bb;
+      bb' = x64_bbuf_label(bb1, gi(bids, bi, 0));
+      cur' = if next_b > cur then next_b else cur;
+      bi' = bi + 1;
+    } else if fi < nf {
+      bb1 = if next_f > cur then x64_bbuf_push_bytes(bb, copy_chunk(code, cur, next_f)) else bb;
+      b_items' = b_items.push(bb1.kinds.len);
+      tb = gi(fix_blks, fi, 0);
+      bb' = if gi(is_jcc, fi, 0) != 0 then x64_bbuf_jcc(bb1, gi(ccs, fi, 0), tb) else x64_bbuf_jmp(bb1, tb);
+      cur' = gi(ends, fi, next_f);
+      fi' = fi + 1;
+    } else {
+      bb' = x64_bbuf_push_bytes(bb, copy_chunk(code, cur, code.len));
+      cur' = code.len;
+    };
+  };
+  (st.bb, st.b_items)
+}
+
+/// Remaps ascending external relocation offsets [rel_offs] after branch shrinking in `O(R + F)`.
+local remap_relocs(
+  rel_offs: [int],
+  fix_offs: [int],
+  is_jcc: [int],
+  b_items: [int],
+  branch_is_long: [int],
+) -> [int] {
+  nf = fix_offs.len;
+  nr = rel_offs.len;
+  loop {
+    initial .out: [int] = [];
+    initial ri = 0;
+    initial fi = 0;
+    initial saved = 0;
+    while ri < nr;
+    r = gi(rel_offs, ri, 0);
+    if fi < nf && gi(fix_offs, fi, 0) < r {
+      il = if branch_is_long.len == 0 then 0 else gi(branch_is_long, gi(b_items, fi, 0), 0);
+      d = if il != 0 { 0 } else if gi(is_jcc, fi, 0) != 0 { BR_K[#jcc_short_saved] } else {
+        BR_K[#jmp_short_saved]
+      };
+      saved' = saved + d;
+      fi' = fi + 1;
+    } else {
+      out' = out.push(r - saved);
+      ri' = ri + 1;
+    };
+  }.out
+}
+
+/// Relaxes intra-function `jmp`/`jcc` branches in [raw_code] to `rel8` wherever displacement fits in
+/// `[-128..=127]` via [x64_relax_and_emit], and remaps external [rel_offs] to exact post-relaxation offsets.
+mach_relax_fixups(
+  raw_code: [int],
+  boffs: [int],
+  fix_offs: [int],
+  fix_blks: [int],
+  rel_offs: [int],
+) -> MachRelaxOut | #invalidIr {
+  if fix_offs.len == 0 {
+    MachRelaxOut(code: raw_code, reloc_offs: rel_offs, short_count: 0, long_count: 0, bytes_saved: 0)
+  } else {
+    match collect_active_blocks(boffs) {
+      #invalidIr -> #invalidIr,
+      (bids, boffs_a) -> match extract_branch_sites(raw_code, boffs, fix_offs, fix_blks) {
+        #invalidIr -> #invalidIr,
+        (starts, ends, is_jcc, ccs) -> {
+          (bb, b_items) = build_relax_buf(
+            raw_code,
+            boffs.len,
+            bids,
+            boffs_a,
+            starts,
+            ends,
+            is_jcc,
+            ccs,
+            fix_blks,
+          );
+          match x64_relax_and_emit(bb) {
+            #invalidBranch -> #invalidIr,
+            res -> MachRelaxOut(
+              code: res.bytes,
+              reloc_offs: remap_relocs(rel_offs, fix_offs, is_jcc, b_items, res.branch_is_long),
+              short_count: res.short_count,
+              long_count: res.long_count,
+              bytes_saved: res.bytes_saved,
+            ),
+          }
+        },
+      },
+    }
+  }
+}
+
+/// Finalizes intra-function branches: runs `MachBuffer` `rel8`/`rel32` relaxation when [enable_opt] is true,
+/// else patches fixed `rel32` displacements via [patch_branch_fixups].
+finalize_branch_fixups(
+  enable_opt: bool,
+  raw_code: [int],
+  boffs: [int],
+  fix_offs: [int],
+  fix_blks: [int],
+  rel_offs: [int],
+) -> ([int], [int]) | #invalidIr = if enable_opt {
+  match mach_relax_fixups(raw_code, boffs, fix_offs, fix_blks, rel_offs) {
+    #invalidIr -> #invalidIr,
+    rx -> (rx.code, rx.reloc_offs),
+  }
+} else {
+  match patch_branch_fixups(raw_code, boffs, fix_offs, fix_blks) {
+    #invalidIr -> #invalidIr,
+    code -> (code, rel_offs),
+  }
+};

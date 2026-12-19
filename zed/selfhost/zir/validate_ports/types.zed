@@ -20,61 +20,55 @@ import zir.ir.{ZirModule, zir_const_val, zir_edge_fact};
 import zir.validate_ports.state_graph_ext.{node_get, value_get};
 import zir.ir_ops.{PortOp};
 
-/// Diagnostic message when a `#portCall` input 0 is neither `State(port)` nor root `Unit`.
-MSG_BAD_IN = "port call input 0 must have type State(_) or root Unit constant";
+/// Diagnostic message category for port-linearity verification violations.
+type PortMsg = #badIn
+  | #gammaPred
+  | #opaqueFnState
+  | #escLamSig
+  | #badOut
+  | #stateOrigin
+  | #fork
+  | #rootDup
+  | #rootMulti
+  | #aliasChild
+  | #retUsed
+  | #retDup
+  | #primPack
+  | #thetaOuter
+  | #thetaDup
+  | #lamOuter
+  | #lamCap
+  | #elseBoth;
 
-/// Diagnostic message when a `#gamma` predicate or guarded fork predicate is a state token.
-MSG_GAMMA_PRED = "gamma predicate input 0 must not be a port state token";
-
-/// Diagnostic message when an opaque indirect call lacks explicit matching `Function` state slots.
-MSG_OPAQUE_FN_STATE = "opaque indirect call requires explicit Function type matching State positions";
-
-/// Diagnostic message when an escaping lambda lacks a concrete matching `Function` signature.
-MSG_ESC_LAM_SIG = "escaping lambda carrying or matching State must have concrete matching Function type";
-
-/// Diagnostic message when a `#portCall` state output does not carry `State(port)`.
-MSG_BAD_OUT = "port call state output must have type State(port)";
-
-/// Diagnostic message when a linear state token originates from a non-token producer.
-MSG_STATE_ORIGIN = "linear port state token cannot originate from a Prim, Lambda, Const, "
-  ++ "ElseHandler atom, or port data output";
-
-/// Diagnostic message when a linear state token is consumed more than once on one executable path.
-MSG_FORK = "linear port state token consumed more than once on an executable path";
-
-/// Diagnostic message when a root `Unit` port token is minted more than once on one path.
-MSG_ROOT_DUP = "root Unit port state token minted more than once on an executable path";
-
-/// Diagnostic message when a called function mints root tokens for more than one port.
-MSG_ROOT_MULTI = "called function mints root port state tokens for more than one port "
-  ++ "(mint in the uncalled entry function, or use one function per port)";
-
-/// Diagnostic message when an aliased state token is consumed twice in a child region.
-MSG_ALIAS_CHILD = "aliased linear port state token consumed twice in child region";
-
-/// Diagnostic message when a region returns an already-consumed linear state token.
-MSG_RET_USED = "region returns an already-consumed linear port state token";
-
-/// Diagnostic message when a region returns the same linear state token twice.
-MSG_RET_DUP = "region returns duplicate linear port state token";
-
-/// Diagnostic message when a linear state token is passed to a data primitive.
-MSG_PRIM_PACK = "linear port state token cannot be packed or operated on by data primitives";
-
-/// Diagnostic message when a `#theta` loop body consumes or aliases an outer state token.
-MSG_THETA_OUTER = "loop body cannot consume or alias outer linear port state token";
-
-/// Diagnostic message when a `#theta` node consumes a linear state token more than once.
-MSG_THETA_DUP = "linear port state token consumed more than once by theta";
-
-/// Diagnostic message when a `#lambda` body consumes or returns a captured outer state token.
-MSG_LAM_OUTER = "lambda body cannot consume or return captured outer linear port state token";
-
-/// Diagnostic message when a `#lambda` closure captures a linear state token.
-MSG_LAM_CAP = "lambda closure cannot capture a linear port state token";
-
-/// Diagnostic message when an `#elseHandle` token is consumed by both body and handler arm.
-MSG_ELSE_BOTH = "linear port state token consumed by both else-handle body and handler arm";
+/// Returns the canonical diagnostic message string for a [PortMsg] category.
+///
+/// ## Params
+/// - [kind]: Violation category atom.
+///
+/// ## Returns
+/// Canonical diagnostic text mirroring `crates/zed-zir/src/validate_ports.rs`.
+port_msg(kind: PortMsg) -> Utf8String = match kind {
+  #badIn -> "port call input 0 must have type State(_) or root Unit constant",
+  #gammaPred -> "gamma predicate input 0 must not be a port state token",
+  #opaqueFnState -> "opaque indirect call requires explicit Function type matching State positions",
+  #escLamSig -> "escaping lambda carrying or matching State must have concrete matching Function type",
+  #badOut -> "port call state output must have type State(port)",
+  #stateOrigin -> "linear port state token cannot originate from a Prim, Lambda, Const, "
+    ++ "ElseHandler atom, or port data output",
+  #fork -> "linear port state token consumed more than once on an executable path",
+  #rootDup -> "root Unit port state token minted more than once on an executable path",
+  #rootMulti -> "called function mints root port state tokens for more than one port "
+    ++ "(mint in the uncalled entry function, or use one function per port)",
+  #aliasChild -> "aliased linear port state token consumed twice in child region",
+  #retUsed -> "region returns an already-consumed linear port state token",
+  #retDup -> "region returns duplicate linear port state token",
+  #primPack -> "linear port state token cannot be packed or operated on by data primitives",
+  #thetaOuter -> "loop body cannot consume or alias outer linear port state token",
+  #thetaDup -> "linear port state token consumed more than once by theta",
+  #lamOuter -> "lambda body cannot consume or return captured outer linear port state token",
+  #lamCap -> "lambda closure cannot capture a linear port state token",
+  #elseBoth -> "linear port state token consumed by both else-handle body and handler arm",
+};
 
 /// Optional `ZirType` tag used across slot classifications and state type lookups.
 ///
@@ -177,7 +171,7 @@ check_port_call_types(
 ) -> #ok | #err(ZirError) {
   // Input 0 always carries the incoming state token.
   in0 = get_int(inputs, 0, -1);
-  if !is_valid_port_state_input(m, port, in0) { #err(port_err(rid, nid, in0, MSG_BAD_IN)) } else {
+  if !is_valid_port_state_input(m, port, in0) { #err(port_err(rid, nid, in0, port_msg(#badIn))) } else {
     // A read returns (data, state); push and sync return the state first.
     st_idx = match op { #read -> 1, #push -> 0, #sync -> 0 };
     st_out = get_int(outputs, st_idx, -1);
@@ -185,7 +179,7 @@ check_port_call_types(
       #some(f) -> match f.ty { #state(p) -> p.raw == port.raw, _ -> false },
       #none -> false,
     };
-    if out_ok { #ok } else { #err(port_err(rid, nid, st_out, MSG_BAD_OUT)) }
+    if out_ok { #ok } else { #err(port_err(rid, nid, st_out, port_msg(#badOut))) }
   }
 }
 

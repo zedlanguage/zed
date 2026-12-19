@@ -44,12 +44,13 @@ local render_pin_err(e: PinParseError) -> Utf8String = match e {
 /// `ok:` and the canonical text, or `err:` and `item;` per error.
 probe_pins(text: Utf8String) -> Utf8String = match pin_file_parse(file_id_new(0), text) {
   #pinsOk(pf) -> "ok:" ++ pin_file_format_canonical(pf),
-  #pinsErr(errs) -> loop i {
-    initial .acc = "err:";
-    while i < errs.len;
-    e = errs[i] else #outOfBounds -> #pinErrMalformed(0, span_synthetic(), "");
-    acc' = acc ++ render_pin_err(e) ++ ";";
-  }.acc,
+  #pinsErr(errs) -> {
+    parts = for i in 0..<errs.len {
+      e = errs[i] else #outOfBounds -> #pinErrMalformed(0, span_synthetic(), "");
+      render_pin_err(e) ++ ";"
+    };
+    "err:" ++ parts.concat("")
+  },
 };
 
 /// Renders `parse_strict_lowercase_hex`.

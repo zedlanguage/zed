@@ -4,7 +4,7 @@
 //! out of `lower.zed` so every module in `zed/backend/wasm_full/` stays compact and uses named WebAssembly
 //! opcode constants exclusively.
 
-import consts.{WASM_ALIGN, WASM_OP, ZED_STD_GC_TYPE_COUNT};
+import consts.{WASM_ALIGN, WASM_LIMITS, WASM_OP};
 import opcodes_ext.{GC_OP};
 import leb128.{
   WASM_MAX_I32,
@@ -21,11 +21,8 @@ import leb128.{
 import lower_ir.{LowerErr, ZIR_OP, is_valid_block_type, is_valid_gc_op_args, map_simple_core_op};
 import wasmgc.{GC_PREFIX};
 
-/// Canonical IEEE-754 quiet NaN (`0x7FF8_0000_0000_0000`) high-byte 6 (`0xF8`).
-local F64_QNAN_B6 = 248;
-
-/// Canonical IEEE-754 quiet NaN (`0x7FF8_0000_0000_0000`) high-byte 7 (`0x7F`).
-local F64_QNAN_B7 = 127;
+/// Canonical IEEE-754 quiet NaN (`0x7FF8_0000_0000_0000`) high bytes 6 (`0xF8`) and 7 (`0x7F`).
+local F64_QNAN = { #b6 -> 248, #b7 -> 127 };
 
 /// Lowers one WasmGC Low-ZIR opcode (`ZIR_GC_STRUCT_NEW..=ZIR_GC_REF_CAST`) onto [buf], requiring `use_gc`.
 local lower_gc_op(buf: [int], op: int, a0: int, a1: int, use_gc: bool) -> [int]
@@ -167,7 +164,7 @@ lower_one_op(
   } else if op >= ZIR_OP[#i64Load] && op <= ZIR_OP[#f64Store] {
     lower_mem_op(buf, op, a0, has_mem, is_cryptosafe)
   } else if op >= ZIR_OP[#block] && op <= ZIR_OP[#callIndirect] {
-    ty_off = if use_gc then ZED_STD_GC_TYPE_COUNT else 0;
+    ty_off = if use_gc then WASM_LIMITS[#stdGcTypes] else 0;
     lower_ctrl_op(buf, op, a0, a1, br_tables, is_cryptosafe, depth, num_funcs, ty_off, fn_offset)
   } else if op == ZIR_OP[#i32Const] || op == ZIR_OP[#i64Const] {
     lo = if op == ZIR_OP[#i32Const] then WASM_MIN_I32() else WASM_MIN_I64();
@@ -197,7 +194,7 @@ lower_one_op(
     append_bytes(buf, [WASM_OP[#i32Eqz], WASM_OP[#i64ExtendI32U], WASM_OP[#i64Const], 1, WASM_OP[#i64Sub]])
   } else if op == ZIR_OP[#f64CanonNan] {
     if is_cryptosafe { #cryptosafeViolation } else if a0 < 0 || a0 >= num_locals { #wasmInvalidZirOp } else {
-      b0 = append_bytes(buf, [WASM_OP[#f64Const], 0, 0, 0, 0, 0, 0, F64_QNAN_B6, F64_QNAN_B7]);
+      b0 = append_bytes(buf, [WASM_OP[#f64Const], 0, 0, 0, 0, 0, 0, F64_QNAN[#b6], F64_QNAN[#b7]]);
       b1 = push_uleb_unchecked(b0.push(WASM_OP[#localGet]), a0);
       b2 = push_uleb_unchecked(b1.push(WASM_OP[#localGet]), a0);
       push_uleb_unchecked(b2.push(WASM_OP[#localGet]), a0).push(WASM_OP[#f64Ne]).push(WASM_OP[#select])

@@ -1,0 +1,145 @@
+//! Unit and negative-control test suite for workspace tooling lint rules: split-assertion lint
+//! ([lint_split_asserts]) and structured JSON depth-cap diagnostics ([lint_json_depth],
+//! `zed/tooling/lint/tests.zed`, `PortCaps = []`).
+
+import lint.json_depth.{
+  JsonDepthDiag,
+  json_depth_default_max,
+  json_depth_err_code,
+  json_depth_format_diag,
+  lint_json_depth,
+};
+import lint.split_assert.{
+  SplitAssertDiag,
+  SplitClauseSpan,
+  lint_split_asserts,
+  split_assert_code,
+  split_assert_format_diag,
+};
+
+local empty_clause() -> SplitClauseSpan = SplitClauseSpan(start: -1, end: -1, line: 0, col: 0);
+
+local empty_split_diag() -> SplitAssertDiag = SplitAssertDiag(
+  code: "",
+  severity: "",
+  span_start: -1,
+  span_end: -1,
+  line: 0,
+  col: 0,
+  clause_count: 0,
+  clauses: [],
+  message: "",
+  suggestion: "",
+);
+
+local empty_json_diag() -> JsonDepthDiag = JsonDepthDiag(
+  code: "",
+  severity: "",
+  max_depth: 0,
+  observed_depth: 0,
+  span_start: -1,
+  span_end: -1,
+  line: 0,
+  col: 0,
+  message: "",
+);
+
+local str_eq(a: Utf8String, b: Utf8String) -> bool {
+  if a.byte_len != b.byte_len { false } else {
+    loop i {
+      initial .same = true;
+      while i < a.byte_len && same;
+      ba = a.byte_at(i) else #outOfBounds -> -1;
+      bb = b.byte_at(i) else #outOfBounds -> -2;
+      if ba != bb {
+        same' = false;
+      };
+    }.same
+  }
+}
+
+/// Positive test: flags 2-clause and 3-clause conflated assertions with exact spans.
+test_split_assert_detects_conflated() -> bool {
+  src = "f() -> bool {\n  assert(a == 1 && b == 2);\n  assert(x > 0 && y > 0 && z > 0);\n  true\n}";
+  rep = lint_split_asserts(src);
+  if rep.ok || rep.checked_asserts != 2 || rep.diags.len != 2 { false } else {
+    d0 = rep.diags[0] else #outOfBounds -> empty_split_diag();
+    d1 = rep.diags[1] else #outOfBounds -> empty_split_diag();
+    c0 = d0.clauses[0] else #outOfBounds -> empty_clause();
+    c1 = d0.clauses[1] else #outOfBounds -> empty_clause();
+    json0 = split_assert_format_diag(d0);
+    str_eq(d0.code, split_assert_code())
+      && d0.line == 2
+      && d0.col == 3
+      && d0.clause_count == 2
+      && c0.start == 23
+      && c0.end == 29
+      && c1.start == 33
+      && c1.end == 39
+      && d1.line == 3
+      && d1.col == 3
+      && d1.clause_count == 3
+      && json0.byte_len > 40
+  }
+}
+
+/// Negative control: clean single assertions, nested parens, strings, and comments MUST NOT flag.
+test_split_assert_negative_controls() -> bool {
+  src = "// assert(a && b)\n"
+    ++ "/* assert(c && d) */\n"
+    ++ "s = \"assert(e && f)\";\n"
+    ++ "my_assert(g && h);\n"
+    ++ "assert(x == 1);\n"
+    ++ "assert((a && b) || c);\n"
+    ++ "assert(ok, \"msg with && inside\");\n";
+  rep = lint_split_asserts(src);
+  rep.ok && rep.checked_asserts == 3 && rep.diags.len == 0
+}
+
+/// Positive test: JSON at exact depth cap succeeds; depth + 1 fails closed with E_JSON_DEPTH_EXCEEDED.
+test_json_depth_cap_and_fail_closed() -> bool {
+  at_cap = "{\"a\":[{\"b\":1}]}";
+  ok_rep = lint_json_depth(at_cap, 3);
+  over_rep = lint_json_depth(at_cap, 2);
+  if !ok_rep.ok || ok_rep.max_depth_seen != 3 || ok_rep.truncated { false } else if over_rep.ok
+    || !over_rep.truncated
+    || over_rep.diags.len != 1 { false } else {
+    d = over_rep.diags[0] else #outOfBounds -> empty_json_diag();
+    j = json_depth_format_diag(d);
+    str_eq(d.code, json_depth_err_code())
+      && d.max_depth == 2
+      && d.observed_depth == 3
+      && d.span_start == 6
+      && d.span_end == 7
+      && d.line == 1
+      && d.col == 7
+      && j.byte_len > 40
+      && json_depth_default_max() == 64
+  }
+}
+
+/// Negative control: braces/brackets inside escaped JSON strings MUST NOT inflate nesting depth, and
+/// non-positive max_depth (< 1) MUST fail closed immediately.
+test_json_depth_strings_and_invalid_limit() -> bool {
+  tricky = "{\"s\":\"{{{{[[[\\\"{\\\"]]]}}}}\",\"ok\":true}";
+  rep_str = lint_json_depth(tricky, 1);
+  rep_zero = lint_json_depth("{}", 0);
+  rep_neg = lint_json_depth("{}", -4);
+  rep_str.ok
+    && rep_str.max_depth_seen == 1
+    && !rep_zero.ok
+    && rep_zero.truncated
+    && rep_zero.diags.len == 1
+    && !rep_neg.ok
+    && rep_neg.truncated
+    && rep_neg.diags.len == 1
+}
+
+/// Runs all split-assertion and JSON depth-cap unit and negative-control tests.
+main() -> int {
+  ok1 = test_split_assert_detects_conflated();
+  ok2 = test_split_assert_negative_controls();
+  ok3 = test_json_depth_cap_and_fail_closed();
+  ok4 = test_json_depth_strings_and_invalid_limit();
+  if ok1 && ok2 && ok3 && ok4 then 0 else 1
+}

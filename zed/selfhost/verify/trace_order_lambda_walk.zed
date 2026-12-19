@@ -207,9 +207,8 @@ run_lambda_walk(module: ZirModule) -> LambdaWalk {
       initial .cur = lw;
       initial work: [WalkItem] = [WalkItem(rid: fn_.body, owner: fid)];
       while work.len > 0;
-      top = work.len - 1;
-      wi = work[top] else #outOfBounds -> def_wi;
-      w0 = work.slice(0, top);
+      empty_w: [WalkItem] = [];
+      (w0, wi) = work.pop() else #empty -> (empty_w, def_wi);
       if wi.rid >= 0 && wi.rid < module.regions.len {
         reg: Region = module.regions[wi.rid] else #outOfBounds -> def_reg;
         inner = loop i {

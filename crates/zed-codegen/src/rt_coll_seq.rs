@@ -30,12 +30,28 @@ pub(crate) unsafe extern "C" fn zed_jit_bytes_make_owned(
         if let Some(merged) = propagate_borrowed_atoms(c, tbl, items) {
             return merged;
         }
+        const INLINE_BYTES_CAP: usize = 64;
+        if items.len() <= INLINE_BYTES_CAP {
+            let mut buf = [0u8; INLINE_BYTES_CAP];
+            for (dst, &w) in buf.iter_mut().zip(items.iter()) {
+                let Some(byte) = w.as_int().and_then(|k| u8::try_from(k).ok()).or_else(|| {
+                    word_to_int(c, w)?
+                        .to_i64()
+                        .and_then(|k| u8::try_from(k).ok())
+                }) else {
+                    return Word::atom(tbl.invalid);
+                };
+                *dst = byte;
+            }
+            return or_rt_err(tbl, c.heap.alloc_bytes(&buf[..items.len()]));
+        }
         let mut buf = Vec::with_capacity(items.len());
         for &w in items {
-            let Some(byte) = word_to_int(c, w)
-                .and_then(|n| n.to_i64())
-                .and_then(|k| u8::try_from(k).ok())
-            else {
+            let Some(byte) = w.as_int().and_then(|k| u8::try_from(k).ok()).or_else(|| {
+                word_to_int(c, w)?
+                    .to_i64()
+                    .and_then(|k| u8::try_from(k).ok())
+            }) else {
                 return Word::atom(tbl.invalid);
             };
             buf.push(byte);

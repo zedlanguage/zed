@@ -20,11 +20,8 @@ import check.elab.block_plan.{expr_has_loose_atoms, wild_tuple_atom_slots};
 import check.elab.lower_expr_step.{ZirLowerer, zir_emit_const, zir_emit_prim};
 import check.s4_core.typed_unit.{TypedUnit, typed_block_form};
 
-/// Sentinel invalid AST node handle.
-local INVALID_NODE_ID = -1;
-
-/// Single-target bind arity.
-local SINGLE_TARGET_ARITY = 1;
+/// Auto-total constant map of local numeric constants.
+local C = { #invalidNodeId -> -1, #singleTargetArity -> 1 };
 
 /// Uniform block value mode of a `loop` or `for` body (`design/03-04 §4.4`).
 ///
@@ -78,7 +75,7 @@ find_bare_value_expr(
         initial .found: ExprId | #none = #none;
         while i < b.stmts.len && found is #none;
         idx = b.stmts.len - 1 - i;
-        sid = b.stmts[idx] else #outOfBounds -> INVALID_NODE_ID;
+        sid = b.stmts[idx] else #outOfBounds -> C[#invalidNodeId];
         found' = match arena_stmt(ast, sid) {
           #expr(e) -> if is_stmt_only_expr(ast, resolved, typed, interner, e) then #none else e,
           _ -> #none,
@@ -143,7 +140,7 @@ local expr_has_break(ast: AstArena, root: ExprId) -> bool {
     initial .hit = false;
     while stack.len > 0 && !hit;
     last = stack.len - 1;
-    eid = stack[last] else #outOfBounds -> INVALID_NODE_ID;
+    eid = stack[last] else #outOfBounds -> C[#invalidNodeId];
     rest = stack.slice(0, last);
     (next_stack, found) = match arena_expr(ast, eid) {
       #if(ie) -> {
@@ -156,7 +153,7 @@ local expr_has_break(ast: AstArena, root: ExprId) -> bool {
           initial .acc = rest;
           initial .brk = false;
           while j < b.stmts.len && !brk;
-          sid = b.stmts[j] else #outOfBounds -> INVALID_NODE_ID;
+          sid = b.stmts[j] else #outOfBounds -> C[#invalidNodeId];
           (a1, bk) = match arena_stmt(ast, sid) {
             #break -> (acc, true),
             #expr(e) -> (acc.push(e), false),
@@ -187,9 +184,9 @@ local promote_bare_for_item(
   body_tail0: ExprId | #none,
 ) -> ([ForBodyItem], [ForBodyItem], ExprId | #none) {
   bare_pos = loop j {
-    initial .idx = INVALID_NODE_ID;
+    initial .idx = C[#invalidNodeId];
     initial .expr: ExprId | #none = #none;
-    while j < items.len && idx == INVALID_NODE_ID;
+    while j < items.len && idx == C[#invalidNodeId];
     item = items[j] else #outOfBounds -> #bareBreak;
     (ni, ne) = match item {
       #stmt(sid) -> match arena_stmt(ast, sid) {
@@ -230,7 +227,7 @@ split_for_body_full(
       initial .items: [ForBodyItem] = [];
       initial .untils: [ExprId] = [];
       while i < b.stmts.len;
-      sid = b.stmts[i] else #outOfBounds -> INVALID_NODE_ID;
+      sid = b.stmts[i] else #outOfBounds -> C[#invalidNodeId];
       (w1, it1, u1) = match arena_stmt(ast, sid) {
         #while(c) -> (whiles.push(c), items, untils),
         #until(c) -> (whiles, items, untils.push(c)),
@@ -293,7 +290,7 @@ classify_for_bind_discard(
   value: ExprId,
   span: Span,
 ) -> ForDiscardPlan | #none {
-  if targets.len == SINGLE_TARGET_ARITY {
+  if targets.len == C[#singleTargetArity] {
     first = targets[0] else #outOfBounds -> #wild;
     if first is #wild && expr_has_loose_atoms(typed, value) { #single(value, span) } else { #none }
   } else {
@@ -353,7 +350,7 @@ for_body_has_fallible_discard(ast: AstArena, typed: TypedUnit, body_expr: ExprId
   #block(b) -> loop i {
     initial .hit = false;
     while i < b.stmts.len && !hit;
-    sid = b.stmts[i] else #outOfBounds -> INVALID_NODE_ID;
+    sid = b.stmts[i] else #outOfBounds -> C[#invalidNodeId];
     hit' = classify_for_stmt_discard(ast, typed, sid) is not #none;
   }.hit,
   _ -> false,

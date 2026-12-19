@@ -20,11 +20,8 @@ import check.elab.kernel_bridge_step.{KFuncInfo, KernelLowerer, kalloc, kfresh_s
 import check.elab.lower_local_decl.order.def_refs.{push_indexed_rhs_exprs, visit_expr_def_refs};
 import check.s4_core.ast_walk.{resolved_decl_def};
 
-/// Arity `(i, acc)` of the step lambda generated for each quantified indexed-definition axis.
-local KBOUND_STEP_ARITY = 2;
-
-/// Sentinel invalid index/handle used for out-of-bounds guards.
-local INVALID_ID = -1;
+/// Auto-total constant map of local numeric constants.
+local C = { #kboundStepArity -> 2, #invalidId -> -1 };
 
 /// Allocates a kernel primitive call `Term::Prim(prim, args)` at [span].
 kprim(ctx: KernelLowerer, prim: Prim, args: [TermId], span: Span) -> (KernelLowerer, TermId) = kalloc(
@@ -52,7 +49,7 @@ ensure_local_fn_infos_registered(
   needs_scan = loop i {
     initial .hit = false;
     while i < exprs.len && !hit;
-    eid = exprs[i] else #outOfBounds -> INVALID_ID;
+    eid = exprs[i] else #outOfBounds -> C[#invalidId];
     refs = visit_expr_def_refs(ctx.ast, ctx.resolved, ctx.typed, eid);
     hit' = has_unregistered_local_fn(ctx, refs);
   }.hit;
@@ -63,7 +60,7 @@ ensure_local_fn_infos_registered(
 local has_unregistered_local_fn(ctx: KernelLowerer, refs: [DefId]) -> bool = loop i {
   initial .found = false;
   while i < refs.len && !found;
-  d = refs[i] else #outOfBounds -> DefId(raw: INVALID_ID);
+  d = refs[i] else #outOfBounds -> DefId(raw: C[#invalidId]);
   is_missing = match ctx.func_infos.get(d.raw) { #notFound -> true, _ -> false };
   is_local_fn = if is_missing {
     match resolved_unit_def(ctx.resolved, d) { #none -> false, info -> !info.is_top && info.kind is #func }
@@ -156,7 +153,7 @@ finish_kbound_loop(
   (c6, acc_var2) = kalloc(c5, #var(acc_sym), span);
   (c7, body) = kalloc(c6, #ifExpr(cond, rec_call, acc_var2), span);
   (c8, lam) = kalloc(c7, #lambda([i_sym, acc_sym], body), span);
-  (c9, fixed) = wrap_z_combinator(c8, step_fn_sym, KBOUND_STEP_ARITY, lam, span);
+  (c9, fixed) = wrap_z_combinator(c8, step_fn_sym, C[#kboundStepArity], lam, span);
   (c10, call) = kalloc(c9, #app(fixed, [init_t, acc]), span);
   kalloc(c10, #letBind(bound_sym, bound_t, call), span)
 }

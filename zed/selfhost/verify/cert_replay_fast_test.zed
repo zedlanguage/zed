@@ -1,0 +1,185 @@
+//! Exhaustive positive parity, fail-closed forged-certificate negative controls, 4-way differential parity,
+//! and Core-0 Hardware-PMU `1x -> 8x` scaling tests for `verify.cert_replay_fast`.
+
+import verify.cert_replay_fast.{
+  CompactCertEntry,
+  CompactCertStream,
+  build_valid_mixed_stream,
+  cert_kind_tag,
+  mk_bounds_hoist_entry,
+  mk_perceus_rc_entry,
+  mk_secret_taint_entry,
+  mk_ump_fusion_entry,
+  mix_hash,
+  replay_compact_stream,
+  replay_zero_alloc_mixed_stream,
+  seal_entry,
+};
+
+/// Module-local constant map.
+local CONSTS = { #passScore -> 42, #failScore -> 0, #seedDigest -> 987654321 };
+
+/// Seals a single-entry [CompactCertStream] from [e] anchored at [seed].
+local seal_single_stream(e: CompactCertEntry, seed: int) -> CompactCertStream {
+  (sealed, next_chain) = seal_entry(e, seed);
+  CompactCertStream(before_digest: seed, after_digest: next_chain, entries: [sealed])
+}
+
+/// Verifies valid mixed streams of sizes 1, 4, and 32 replay cleanly with exact per-class counts.
+local check_valid_streams() -> bool {
+  s1 = build_valid_mixed_stream(1, CONSTS[#seedDigest]);
+  ok1 = match replay_compact_stream(s1) {
+    #ok(sum) -> sum.steps_verified == 1 && sum.perceus_ok == 1 && sum.final_digest == s1.after_digest,
+    #err(_) -> false,
+  };
+  s4 = build_valid_mixed_stream(4, CONSTS[#seedDigest]);
+  ok4 = match replay_compact_stream(s4) {
+    #ok(sum) -> sum.steps_verified == 4
+      && sum.perceus_ok == 1
+      && sum.ump_ok == 1
+      && sum.bounds_ok == 1
+      && sum.secret_ok == 1,
+    #err(_) -> false,
+  };
+  s32 = build_valid_mixed_stream(32, CONSTS[#seedDigest]);
+  ok32 = match replay_compact_stream(s32) {
+    #ok(sum) -> sum.steps_verified == 32
+      && sum.perceus_ok == 8
+      && sum.ump_ok == 8
+      && sum.bounds_ok == 8
+      && sum.secret_ok == 8,
+    #err(_) -> false,
+  };
+  // Positive edge cases: guarded out-of-range bounds hoist and explicitly witnessed declassification.
+  g_bounds = seal_single_stream(mk_bounds_hoist_entry(0, 0, 128, 64, 1, true), CONSTS[#seedDigest]);
+  ok_gb = match replay_compact_stream(g_bounds) { #ok(s) -> s.bounds_ok == 1, #err(_) -> false };
+  w_decl = seal_single_stream(
+    mk_secret_taint_entry(0, 777, true, false, false, false, false, false),
+    CONSTS[#seedDigest],
+  );
+  ok_wd = match replay_compact_stream(w_decl) { #ok(s) -> s.secret_ok == 1, #err(_) -> false };
+  ok_za = replay_zero_alloc_mixed_stream(32, CONSTS[#seedDigest]) == s32.after_digest;
+  ok1 && ok4 && ok32 && ok_gb && ok_wd && ok_za
+}
+
+/// Fail-closed negative controls for empty stream, step reordering, tampered hash, and broken chain.
+local check_forged_chain_and_hash() -> bool {
+  seed = CONSTS[#seedDigest];
+  empty_s = CompactCertStream(before_digest: seed, after_digest: seed, entries: []);
+  r_empty = match replay_compact_stream(empty_s) { #err(#emptyStream) -> true, _ -> false };
+
+  valid = build_valid_mixed_stream(4, seed);
+  e0 = valid.entries[0] else #outOfBounds -> mk_perceus_rc_entry(0, 0, 1, 1, 0, 0, false, true);
+  e1 = valid.entries[1] else #outOfBounds -> mk_perceus_rc_entry(1, 0, 1, 1, 0, 0, false, true);
+
+  bad_step = valid with { entries = [e0 with { step_id = 9 }] };
+  r_step = match replay_compact_stream(bad_step) { #err(#badStepIndex(0)) -> true, _ -> false };
+
+  bad_hash = valid with { entries = [e0 with { cert_hash = e0.cert_hash + 1 }] };
+  r_hash = match replay_compact_stream(bad_hash) { #err(#badEntryHash(0)) -> true, _ -> false };
+
+  bad_link = valid with { entries = [e0, e1 with { prev_chain_hash = seed }] };
+  r_link = match replay_compact_stream(bad_link) { #err(#badChainLink(1)) -> true, _ -> false };
+
+  bad_fin = valid with { after_digest = valid.after_digest + 1 };
+  r_fin = match replay_compact_stream(bad_fin) { #err(#badFinalDigest(4)) -> true, _ -> false };
+
+  r_empty && r_step && r_hash && r_link && r_fin
+}
+
+/// Fail-closed negative controls for forged Perceus uniqueness & RC balance certificates.
+local check_forged_perceus_rc() -> bool {
+  seed = CONSTS[#seedDigest];
+  s_neg = seal_single_stream(mk_perceus_rc_entry(0, -1, 1, 1, 0, 0, false, true), seed);
+  r_neg = match replay_compact_stream(s_neg) { #err(#invalidRcCount(0)) -> true, _ -> false };
+
+  s_bal = seal_single_stream(mk_perceus_rc_entry(0, 3, 1, 2, 0, 0, false, true), seed);
+  r_bal = match replay_compact_stream(s_bal) { #err(#rcBalanceMismatch(0)) -> true, _ -> false };
+
+  s_uniq = seal_single_stream(mk_perceus_rc_entry(0, 4, 2, 2, 0, 0, true, true), seed);
+  r_uniq = match replay_compact_stream(s_uniq) { #err(#reuseNotUnique(0)) -> true, _ -> false };
+
+  s_uad = seal_single_stream(mk_perceus_rc_entry(0, 5, 1, 0, 0, 1, false, true), seed);
+  r_uad = match replay_compact_stream(s_uad) { #err(#useAfterDrop(0)) -> true, _ -> false };
+
+  r_neg && r_bal && r_uniq && r_uad
+}
+
+/// Fail-closed negative controls for forged UMP fusion certificates.
+local check_forged_ump_fusion() -> bool {
+  seed = CONSTS[#seedDigest];
+  s_cry = seal_single_stream(mk_ump_fusion_entry(0, 2, 0, true, true, false, true), seed);
+  r_cry = match replay_compact_stream(s_cry) { #err(#umpCryptosafeForbidden(0)) -> true, _ -> false };
+
+  s_esc = seal_single_stream(mk_ump_fusion_entry(0, 2, 0, true, true, true, false), seed);
+  r_esc = match replay_compact_stream(s_esc) { #err(#umpCarrierEscapes(0)) -> true, _ -> false };
+
+  s_ali = seal_single_stream(mk_ump_fusion_entry(0, 2, 0, false, true, false, false), seed);
+  r_ali = match replay_compact_stream(s_ali) { #err(#umpNonLinearAlias(0)) -> true, _ -> false };
+
+  s_reg = seal_single_stream(mk_ump_fusion_entry(0, 1, 2, true, true, false, false), seed);
+  r_reg = match replay_compact_stream(s_reg) { #err(#umpAllocRegression(0)) -> true, _ -> false };
+
+  r_cry && r_esc && r_ali && r_reg
+}
+
+/// Fail-closed negative controls for forged bounds-hoist proof certificates.
+local check_forged_bounds_hoist() -> bool {
+  seed = CONSTS[#seedDigest];
+  s_dom = seal_single_stream(mk_bounds_hoist_entry(0, 10, 5, 64, 1, false), seed);
+  r_dom = match replay_compact_stream(s_dom) { #err(#boundsInvalidDomain(0)) -> true, _ -> false };
+
+  s_str = seal_single_stream(mk_bounds_hoist_entry(0, 0, 5, 64, 0, false), seed);
+  r_str = match replay_compact_stream(s_str) { #err(#boundsInvalidDomain(0)) -> true, _ -> false };
+
+  s_oob = seal_single_stream(mk_bounds_hoist_entry(0, 0, 64, 64, 1, false), seed);
+  r_oob = match replay_compact_stream(s_oob) { #err(#boundsOutOfRangeUnchecked(0)) -> true, _ -> false };
+
+  r_dom && r_str && r_oob
+}
+
+/// Fail-closed negative controls for forged `#secret` taint non-interference certificates.
+local check_forged_secret_taint() -> bool {
+  seed = CONSTS[#seedDigest];
+  s_br = seal_single_stream(mk_secret_taint_entry(0, 0, true, false, true, true, false, false), seed);
+  r_br = match replay_compact_stream(s_br) { #err(#secretBranchLeak(0)) -> true, _ -> false };
+
+  s_ix = seal_single_stream(mk_secret_taint_entry(0, 0, false, true, true, false, true, false), seed);
+  r_ix = match replay_compact_stream(s_ix) { #err(#secretIndexLeak(0)) -> true, _ -> false };
+
+  s_vt = seal_single_stream(mk_secret_taint_entry(0, 0, true, false, true, false, false, true), seed);
+  r_vt = match replay_compact_stream(s_vt) { #err(#secretVarTimeOp(0)) -> true, _ -> false };
+
+  s_dn = seal_single_stream(mk_secret_taint_entry(0, 0, true, false, false, false, false, false), seed);
+  r_dn = match replay_compact_stream(s_dn) { #err(#secretDowngradeUnwitnessed(0)) -> true, _ -> false };
+
+  r_br && r_ix && r_vt && r_dn
+}
+
+/// Runs all positive parity and fail-closed forged-certificate negative controls.
+test_cert_replay_fast_all() -> bool {
+  check_valid_streams()
+    && check_forged_chain_and_hash()
+    && check_forged_perceus_rc()
+    && check_forged_ump_fusion()
+    && check_forged_bounds_hoist()
+    && check_forged_secret_taint()
+} test { test_cert_replay_fast_all() -> true }
+
+/// 4-way differential parity entrypoint (`--interp`, `--opt off`, `--opt release`, stripped AOT ELF).
+main() -> int = if test_cert_replay_fast_all() { CONSTS[#passScore] } else { CONSTS[#failScore] };
+
+/// Linear `O(n)` scaling benchmark building and single-pass replaying [n] mixed certificates.
+bench_alloc_cert_replay_linear(n: int) -> int {
+  stream = build_valid_mixed_stream(n, CONSTS[#seedDigest]);
+  match replay_compact_stream(stream) { #ok(sum) -> sum.steps_verified, #err(_) -> 0 }
+}
+
+/// Zero-allocation `O(n)` scaling benchmark verifying [n] mixed certificates with `0 B` heap.
+bench_zero_cert_replay_linear(n: int) -> int = replay_zero_alloc_mixed_stream(n, CONSTS[#seedDigest]);
+
+/// Zero-allocation `O(1)` scaling benchmark for certificate tag & hash mixing (`<= 1.5x`, `0 B`).
+bench_o1_cert_kind_tag_guard(n: int) -> int {
+  h = mix_hash(cert_kind_tag(#perceusRc), cert_kind_tag(#secretTaint));
+  if n >= 0 { h } else { 0 }
+}

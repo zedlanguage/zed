@@ -5,7 +5,7 @@
 //! Memory (`5`), Global (`6`), Export (`7`), Start (`8`), Element (`9`), Code (`10`), Data (`11`), and
 //! DataCount (`12`).
 
-import consts.{WASM_EXT, WASM_FLAGS, WASM_HDR, WASM_OP, WASM_SEC, WASM_TY, WASM_VAL};
+import consts.{WASM_EXT, WASM_FLAGS, WASM_HDR, WASM_LIMITS, WASM_OP, WASM_SEC, WASM_TY, WASM_VAL};
 import leb128.{WASM_MAX_U32, append_bytes, get_byte, push_sleb_unchecked, push_uleb_unchecked, str_to_bytes};
 import validate_body.{verify_all_code_bodies};
 import validate_mod.{parse_wasm_module_meta};
@@ -105,10 +105,6 @@ local UTF8 = {
   #b4F0Min -> 0x90,
   #b4F4Max -> 0x8f,
 };
-
-local WASM_S32_SIGN = 2147483648;
-
-local WASM_U32_MOD = 4294967296;
 
 /// Returns the canonical 8-byte core WebAssembly binary header (`\0asm\x01\x00\x00\x00`).
 wasm_core_header() -> [int] = [0, WASM_HDR[#magic1], WASM_HDR[#magic2], WASM_HDR[#magic3], 1, 0, 0, 0];
@@ -235,7 +231,9 @@ emit_memory_section(min_pages: int[0..], max_pages: int) -> [int] {
   frame_section(WASM_SEC[#memory], pl) else #wasmSectionBounds -> []
 }
 
-local wrap_s32(v: int) -> int = if v >= WASM_S32_SIGN && v <= WASM_MAX_U32() then v - WASM_U32_MOD else v;
+local wrap_s32(v: int) -> int = if v >= WASM_LIMITS[#s32Sign] && v <= WASM_MAX_U32() {
+  v - WASM_LIMITS[#u32Mod]
+} else { v };
 
 /// Encodes one `i32` global entry (`mut`/`const`) initialized to [init_val].
 encode_i32_global(is_mut: bool, init_val: int) -> [int] {

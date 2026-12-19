@@ -1,4 +1,5 @@
-//! Inline SSA fast paths for `BytesGet`, fused `ElseHandle(BytesGet)`, and `BytesLen`.
+//! Inline SSA fast paths for `BytesGet`, fused `ElseHandle(BytesGet)`, and `BytesLen`, with `@cryptosafe`
+//! fail-closed gating and `O(1)` hoisted-view length reads (`Wave P4B`).
 //!
 //! Mirrors: crates/zed-codegen/src/ssa_bytes_fast.rs
 
@@ -67,6 +68,9 @@ bytes_buf_len_off() -> int = BYTES_FAST_CFG[#bytesBufLenOff];
 /// Byte offset of raw byte `0` inside a `BytesBuf` object (`24`).
 bytes_buf_data_off() -> int = BYTES_FAST_CFG[#bytesBufDataOff];
 
+/// Returns `true` iff inline speculative `Bytes` fast paths are allowed (`!is_cryptosafe`).
+can_use_bytes_fast_path(is_cryptosafe: bool) -> bool = !is_cryptosafe;
+
 /// Emits the C-ABI slow fallback for `BytesGet`.
 local emit_bytes_get_slow(
   f: IrFunc,
@@ -81,6 +85,15 @@ local emit_bytes_get_slow(
   (it, ip) = iw;
   (f2, rs) = ir_emit_inst(f1, "call", #i64, [ctx_reg, atoms_reg, bt, bp, it, ip], 0, "zed_jit_bytes_get", 2);
   unbox_from_word_ir(f2, rs[0] else #outOfBounds -> 0, rs[1] else #outOfBounds -> 0, out_repr)
+}
+
+/// Emits the C-ABI slow fallback for `BytesLen`.
+local emit_bytes_len_slow(f: IrFunc, ctx_reg: int, atoms_reg: int, bt: int, bp: int, out_repr: ValRepr) -> (
+  IrFunc,
+  SsaVal,
+) {
+  (f1, rs) = ir_emit_inst(f, "call", #i64, [ctx_reg, atoms_reg, bt, bp], 0, "zed_jit_bytes_len", 2);
+  unbox_from_word_ir(f1, rs[0] else #outOfBounds -> 0, rs[1] else #outOfBounds -> 0, out_repr)
 }
 
 /// Wraps a loaded byte register into the target [out_repr] jump argument list.
@@ -124,6 +137,31 @@ local emit_small_bytes_get(
   ir_emit0(f16, "jump", #i64, args, merge_blk, "")
 }
 
+/// Emits the inline `BytesBuf` bounds-checked raw `uload8` fast path into [merge_blk].
+local emit_bytes_buf_get(
+  f: IrFunc,
+  bp: int,
+  idx_reg: int,
+  is_buf: int,
+  out_repr: ValRepr,
+  elide_bounds: bool,
+  buf_blk: int,
+  merge_blk: int,
+) -> IrFunc {
+  f0 = ir_seal_block(ir_switch_to_block(f, buf_blk), buf_blk);
+  (f1, buf_ok) = if elide_bounds { (f0, is_buf) } else {
+    (fa, blen) = ir_emit1(f0, "uload32", #i64, [bp], BYTES_FAST_CFG[#bytesBufLenOff], "");
+    ir_emit1(fa, "icmp", #i8, [idx_reg, blen], 0, "ult")
+  };
+  (f2, buf_load_blk) = ir_create_block(f1);
+  f3 = ir_emit0(f2, "brif", #i8, [buf_ok], buf_load_blk, "slow");
+  f4 = ir_seal_block(ir_switch_to_block(f3, buf_load_blk), buf_load_blk);
+  (f5, buf_elem_ptr) = ir_emit1(f4, "iadd", #i64, [bp, idx_reg], 0, "");
+  (f6, buf_byte) = ir_emit1(f5, "uload8", #i64, [buf_elem_ptr], BYTES_FAST_CFG[#bytesBufDataOff], "");
+  (f7, buf_args) = wrap_byte_args(f6, buf_byte, out_repr);
+  ir_emit0(f7, "jump", #i64, buf_args, merge_blk, "")
+}
+
 /// Emits `BytesGet` with inline `SmallBytes` register extraction and `BytesSlice` raw `uload8` fast paths,
 /// plus cold C-ABI fallback for out-of-bounds or unexpected tags.
 emit_bytes_get_fast(
@@ -162,18 +200,7 @@ emit_bytes_get_fast(
     (f16b, buf_blk) = ir_create_block(f16a);
     (f16c, slc_blk) = ir_create_block(f16b);
     f16d = ir_emit0(f16c, "brif", #i8, [is_buf], buf_blk, "slice");
-    f16e = ir_seal_block(ir_switch_to_block(f16d, buf_blk), buf_blk);
-    (f16f, buf_ok) = if elide_bounds { (f16e, is_buf) } else {
-      (fa, blen) = ir_emit1(f16e, "uload32", #i64, [bp], BYTES_FAST_CFG[#bytesBufLenOff], "");
-      ir_emit1(fa, "icmp", #i8, [idx_reg, blen], 0, "ult")
-    };
-    (f16g, buf_load_blk) = ir_create_block(f16f);
-    f16h = ir_emit0(f16g, "brif", #i8, [buf_ok], buf_load_blk, "slow");
-    f16i = ir_seal_block(ir_switch_to_block(f16h, buf_load_blk), buf_load_blk);
-    (f16j, buf_elem_ptr) = ir_emit1(f16i, "iadd", #i64, [bp, idx_reg], 0, "");
-    (f16k, buf_byte) = ir_emit1(f16j, "uload8", #i64, [buf_elem_ptr], BYTES_FAST_CFG[#bytesBufDataOff], "");
-    (f16l, buf_args) = wrap_byte_args(f16k, buf_byte, out_repr);
-    f16m = ir_emit0(f16l, "jump", #i64, buf_args, merge_blk, "");
+    f16m = emit_bytes_buf_get(f16d, bp, idx_reg, is_buf, out_repr, elide_bounds, buf_blk, merge_blk);
     f16n = ir_seal_block(ir_switch_to_block(f16m, slc_blk), slc_blk);
     (f17, is_slice) = ir_emit1(f16n, "icmp_imm", #i8, [obj_tag], obj_tag_bytes_slice(), "eq");
     (f18, ok) = if elide_bounds { (f17, is_slice) } else {
@@ -207,6 +234,24 @@ emit_bytes_get_fast(
       },
     }
   }
+}
+
+/// Emits `BytesGet` failing closed to the C-ABI slow path under `@cryptosafe`.
+emit_bytes_get_safe(
+  f: IrFunc,
+  ctx_reg: int,
+  atoms_reg: int,
+  bytes_sv: SsaVal,
+  idx_sv: SsaVal,
+  out_repr: ValRepr,
+  elide_bounds: bool,
+  is_cryptosafe: bool,
+) -> (IrFunc, SsaVal) {
+  if !can_use_bytes_fast_path(is_cryptosafe) {
+    (f0, bw) = box_to_word_ir(f, bytes_sv);
+    (bt, bp) = bw;
+    emit_bytes_get_slow(f0, ctx_reg, atoms_reg, bt, bp, idx_sv, out_repr)
+  } else { emit_bytes_get_fast(f, ctx_reg, atoms_reg, bytes_sv, idx_sv, out_repr, elide_bounds) }
 }
 
 /// Emits `BytesLen` with an inline fast path for both `SmallBytes` (`tag >> 8 & 0xF`) and heap `BytesSlice`
@@ -257,6 +302,42 @@ emit_bytes_len_fast(f: IrFunc, ctx_reg: int, atoms_reg: int, bytes_sv: SsaVal, o
   f23 = ir_seal_block(ir_switch_to_block(f22, merge_blk), merge_blk);
   (f24, res_r) = ir_append_block_param(f23, merge_blk, #i64);
   convert_repr_ir(f24, #i64Reg(res_r), out_repr)
+}
+
+/// Emits `O(1)` hoisted-view `BytesLen` (`hoisted_ptr != 0` -> `hoisted_len`), failing closed under
+/// `@cryptosafe` and falling back to [emit_bytes_len_fast] when unhoisted.
+emit_bytes_len_hoisted(
+  f: IrFunc,
+  ctx_reg: int,
+  atoms_reg: int,
+  bytes_sv: SsaVal,
+  out_repr: ValRepr,
+  hoisted_ptr: int,
+  hoisted_len: int,
+  is_cryptosafe: bool,
+) -> (IrFunc, SsaVal) {
+  if !can_use_bytes_fast_path(is_cryptosafe) {
+    (f0, bw) = box_to_word_ir(f, bytes_sv);
+    (bt, bp) = bw;
+    emit_bytes_len_slow(f0, ctx_reg, atoms_reg, bt, bp, out_repr)
+  } else if hoisted_ptr >= 0 && hoisted_len >= 0 {
+    (f0, bw) = box_to_word_ir(f, bytes_sv);
+    (bt, bp) = bw;
+    (f1, fast_blk) = ir_create_block(f0);
+    (f2, slow_blk) = ir_create_block(f1);
+    (f3, merge_blk) = ir_create_block(f2);
+    (f4, ok) = ir_emit1(f3, "icmp_imm", #i8, [hoisted_ptr], 0, "ne");
+    f4a = ir_emit0(f4, "brif", #i8, [ok], fast_blk, "slow");
+    f4b = ir_seal_block(ir_switch_to_block(f4a, fast_blk), fast_blk);
+    f4c = ir_emit0(f4b, "jump", #i64, [hoisted_len], merge_blk, "");
+    f5 = ir_seal_block(ir_switch_to_block(f4c, slow_blk), slow_blk);
+    (f6, slow_i) = emit_bytes_len_slow(f5, ctx_reg, atoms_reg, bt, bp, #unboxedI64);
+    slow_r = match slow_i { #i64Reg(r) -> r, _ -> 0 };
+    f7 = ir_emit0(f6, "jump", #i64, [slow_r], merge_blk, "");
+    f8 = ir_seal_block(ir_switch_to_block(f7, merge_blk), merge_blk);
+    (f9, res_r) = ir_append_block_param(f8, merge_blk, #i64);
+    convert_repr_ir(f9, #i64Reg(res_r), out_repr)
+  } else { emit_bytes_len_fast(f, ctx_reg, atoms_reg, bytes_sv, out_repr) }
 }
 
 /// Returns `true` when [tag_lo] identifies a `SmallBytes` word eligible for preheader view hoisting.

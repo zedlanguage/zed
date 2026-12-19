@@ -28,20 +28,16 @@ import zir.facts.{ZirType};
 import zir.ir.{ZirModule, zir_edge_fact};
 import zir.ir_ops.{ConstVal, PrimOp};
 
-/// Minimum signed 64-bit integer (`-2^63`).
-local I64_MIN_VAL = -9223372036854775808;
+/// Grouped constants for 64-bit integer bounds and injective CSE key packing.
+local CSE_K = {
+  #i64Min -> -9223372036854775808,
+  #i64Max -> 9223372036854775807,
+  #unarySentinel -> -1,
+  #vidRadix -> 4294967296,
+};
 
-/// Maximum signed 64-bit integer (`2^63 - 1`).
-local I64_MAX_VAL = 9223372036854775807;
-
-/// Sentinel second operand for unary CSE keys (`UNARY_SENTINEL`).
-local UNARY_SENTINEL = -1;
-
-/// Shift multiplier for packing `(op_tag, lhs, rhs)` into an injective integer CSE key.
-local CSE_VID_RADIX = 4294967296;
-
-/// Returns `true` iff exact integer [x] fits in signed 64-bit range `[I64_MIN_VAL, I64_MAX_VAL]`.
-local fits_i64(x: int) -> bool = x >= I64_MIN_VAL && x <= I64_MAX_VAL;
+/// Returns `true` iff exact integer [x] fits in signed 64-bit range `[CSE_K[#i64Min], CSE_K[#i64Max]]`.
+local fits_i64(x: int) -> bool = x >= CSE_K[#i64Min] && x <= CSE_K[#i64Max];
 
 /// Encodes a `ConstVal` into a bit-exact collision-free integer deduplication key (`ConstKey::from_val`).
 ///
@@ -77,7 +73,7 @@ local is_known_non_nan_const(consts: Map(int, ConstVal), v: int) -> bool = if !c
 
 /// Packs `(op_tag, lhs, rhs)` into an injective exact integer CSE key.
 local pack_cse_key(op_tag: int, lhs: int, rhs: int) -> int = op_tag
-  + 16 * (lhs + 1 + CSE_VID_RADIX * (rhs + 1));
+  + 16 * (lhs + 1 + CSE_K[#vidRadix] * (rhs + 1));
 
 /// Orders commutative operands `(a, b)` canonically when sound under [mode] and [out_ty].
 local order_commutative(a: int, b: int, out_ty: ZirType, mode: JvpMode, consts: Map(int, ConstVal)) -> (
@@ -140,7 +136,7 @@ local fold_binary(op: PrimOp, a: ConstVal, b: ConstVal, out_ty: ZirType) -> #non
         #add -> if fits_i64(xv + yv) then #some(#int(xv + yv)) else #none,
         #sub -> if fits_i64(xv - yv) then #some(#int(xv - yv)) else #none,
         #mul -> if fits_i64(xv * yv) then #some(#int(xv * yv)) else #none,
-        #div -> if yv != 0 && !(xv == I64_MIN_VAL && yv == -1) {
+        #div -> if yv != 0 && !(xv == CSE_K[#i64Min] && yv == -1) {
           q = xv div yv;
           if fits_i64(q) then #some(#int(q)) else #none
         } else { #none },
@@ -204,8 +200,8 @@ build_cse_key(
       if ins.len == 1 {
         x = get_int(ins, 0, -1);
         match op {
-          #neg -> #some(pack_cse_key(1, x, UNARY_SENTINEL)),
-          #abs -> #some(pack_cse_key(2, x, UNARY_SENTINEL)),
+          #neg -> #some(pack_cse_key(1, x, CSE_K[#unarySentinel])),
+          #abs -> #some(pack_cse_key(2, x, CSE_K[#unarySentinel])),
           _ -> #none,
         }
       } else if ins.len == 2 {

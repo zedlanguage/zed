@@ -1,0 +1,360 @@
+//! Pure-Zed unit & negative-control tests for `zed/backend/arm64_full/loop_idioms.zed` (`PortCaps = []`).
+
+import consts.{A64_OP, A64_REG};
+import encode.{ArmInst, mk_inst};
+import ir.{IrFunc};
+import ir_consts.{IR_OP, VTY};
+import isa_tiers.{gi};
+import loop_idioms.{
+  arm64_detect_block_copy,
+  arm64_detect_const_fill,
+  arm64_detect_strided_fill,
+  arm64_detect_unroll_2x,
+  arm64_emit_block_copy_ldp_stp,
+  arm64_emit_const_fill_stp,
+  arm64_emit_strided_fill_4x,
+  arm64_emit_unroll_2x,
+  arm64_encode_and_verify_loop,
+};
+
+local fill_i(n: int, v: int) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < n;
+  out' = out.push(v);
+}.out;
+
+local mk_a64_loop_fn(
+  cryptosafe: bool,
+  body_ops: [int],
+  body_a0: [int],
+  body_a1: [int],
+  body_imm: [int],
+  pre_val: int,
+  pre_op: int,
+) -> IrFunc {
+  // Block 0: 0=param(dst), 1=param(src/cnt), 2=pre_op(const/param), 3=jmp(1) Block 1: 4=cmp_lt, 5=br_if(4,
+  // t=2, f=3) Block 2: 6.. = body_ops, then jmp(1) Block 3: ret
+  ops0 = [IR_OP[#param], IR_OP[#param], pre_op, IR_OP[#jmp], IR_OP[#cmp_lt], IR_OP[#br_if]];
+  blk0 = [0, 0, 0, 0, 1, 1];
+  a00 = [0, 0, 0, 1, 1, 4];
+  a10 = [0, 0, 0, 0, 0, 2];
+  a20 = [0, 0, 0, 0, 0, 3];
+  imm0 = [0, 1, pre_val, 0, 0, 0];
+  ops = loop i {
+    initial .o = ops0;
+    while i < body_ops.len;
+    o' = o.push(gi(body_ops, i, 0));
+  }.o
+    .push(IR_OP[#jmp])
+    .push(IR_OP[#ret]);
+  blk = loop i {
+    initial .o = blk0;
+    while i < body_ops.len;
+    o' = o.push(2);
+  }.o
+    .push(2)
+    .push(3);
+  a0 = loop i {
+    initial .o = a00;
+    while i < body_a0.len;
+    o' = o.push(gi(body_a0, i, 0));
+  }.o
+    .push(1)
+    .push(0);
+  a1 = loop i {
+    initial .o = a10;
+    while i < body_a1.len;
+    o' = o.push(gi(body_a1, i, 0));
+  }.o
+    .push(0)
+    .push(-1);
+  a2 = loop i {
+    initial .o = a20;
+    while i < body_ops.len;
+    o' = o.push(0);
+  }.o
+    .push(0)
+    .push(0);
+  imm = loop i {
+    initial .o = imm0;
+    while i < body_imm.len;
+    o' = o.push(gi(body_imm, i, 0));
+  }.o
+    .push(0)
+    .push(0);
+  n = ops.len;
+  IrFunc(
+    num_blocks: 4,
+    ops:,
+    vty: fill_i(n, VTY[#i64]),
+    blk:,
+    a0:,
+    a1:,
+    a2:,
+    imm:,
+    aux: fill_i(n, -1),
+    is_secret: fill_i(n, 0),
+    call_args: [],
+    edge_start: [],
+    edge_len: [],
+    edge_dsts: [],
+    edge_srcs: [],
+    switch_targets: [],
+    rodata_words: [],
+    cryptosafe:,
+    host_feats: 0,
+    max_gpr: 17,
+    max_fp: 21,
+  )
+}
+
+local has_inst_op(insts: [ArmInst], target_op: int) -> bool = loop i {
+  initial .found = false;
+  while i < insts.len && !found;
+  it = insts[i] else #_ -> mk_inst(-1, 0, 0, 0, 0, 0, 0, 0);
+  found' = it.op == target_op;
+}.found;
+
+/// Verifies AArch64 16-byte `stp xzr, xzr` / `stp xval, xval` constant-fill + round-trip & negative controls.
+test_arm64_const_fill_stp_and_neg() -> bool {
+  fn_zero = mk_a64_loop_fn(
+    false,
+    [IR_OP[#store_off], IR_OP[#add]],
+    [0, 0],
+    [2, 0],
+    [0, 8],
+    0,
+    IR_OP[#const_i64],
+  );
+  ok_zero = match arm64_detect_const_fill(fn_zero, A64_REG[#x0], A64_REG[#x1], A64_REG[#x2]) {
+    #noConstFill -> false,
+    p -> {
+      insns = arm64_emit_const_fill_stp(p);
+      stp_inst = insns[2] else #_ -> mk_inst(-1, 0, 0, 0, 0, 0, 0, 0);
+      uses_xzr = stp_inst.op == A64_OP[#stp_off]
+        && stp_inst.rd == A64_REG[#zr]
+        && stp_inst.ra == A64_REG[#zr];
+      p.is_zero
+        && uses_xzr
+        && match arm64_encode_and_verify_loop(insns) { #invalidInst -> false, ws -> ws.len == 10 }
+    },
+  };
+  fn_c = mk_a64_loop_fn(
+    false,
+    [IR_OP[#store_off], IR_OP[#add]],
+    [0, 0],
+    [2, 0],
+    [0, 8],
+    305419896,
+    IR_OP[#const_i64],
+  );
+  ok_c = match arm64_detect_const_fill(fn_c, A64_REG[#x0], A64_REG[#x1], A64_REG[#x2]) {
+    #noConstFill -> false,
+    p -> {
+      insns = arm64_emit_const_fill_stp(p);
+      !p.is_zero
+        && has_inst_op(insns, A64_OP[#movz])
+        && has_inst_op(insns, A64_OP[#movk])
+        && match arm64_encode_and_verify_loop(insns) { #invalidInst -> false, ws -> ws.len == 12 }
+    },
+  };
+  neg_ct = match arm64_detect_const_fill(
+    fn_zero with { cryptosafe = true },
+    A64_REG[#x0],
+    A64_REG[#x1],
+    A64_REG[#x2],
+  ) {
+    #noConstFill -> true,
+    _ -> false,
+  };
+  neg_zr = match arm64_detect_const_fill(fn_zero, A64_REG[#zr], A64_REG[#x1], A64_REG[#x2]) {
+    #noConstFill -> true,
+    _ -> false,
+  };
+  neg_alias = match arm64_detect_const_fill(fn_zero, A64_REG[#x0], A64_REG[#x0], A64_REG[#x2]) {
+    #noConstFill -> true,
+    _ -> false,
+  };
+  fn_rc = mk_a64_loop_fn(
+    false,
+    [IR_OP[#store_off], IR_OP[#rc_op], IR_OP[#add]],
+    [0, 0, 0],
+    [2, 0, 0],
+    [0, 0, 8],
+    0,
+    IR_OP[#const_i64],
+  );
+  neg_rc = match arm64_detect_const_fill(fn_rc, A64_REG[#x0], A64_REG[#x1], A64_REG[#x2]) {
+    #noConstFill -> true,
+    _ -> false,
+  };
+  ok_zero && ok_c && neg_ct && neg_zr && neg_alias && neg_rc
+}
+
+/// Verifies AArch64 4x-unrolled strided fill recognition, lowering, round-trip, and negative controls.
+test_arm64_strided_fill_4x_and_neg() -> bool {
+  fn_s24 = mk_a64_loop_fn(false, [IR_OP[#store_off], IR_OP[#add]], [0, 0], [2, 0], [0, 24], 0, IR_OP[#param]);
+  ok_s24 = match arm64_detect_strided_fill(fn_s24, A64_REG[#x0], A64_REG[#x1], A64_REG[#x2]) {
+    #noStridedFill -> false,
+    p -> p.stride_bytes == 24
+      && p.unroll_factor == 4
+      && match arm64_encode_and_verify_loop(arm64_emit_strided_fill_4x(p)) {
+        #invalidInst -> false,
+        ws -> ws.len == 14,
+      },
+  };
+  fn_unaligned = mk_a64_loop_fn(
+    false,
+    [IR_OP[#store_off], IR_OP[#add]],
+    [0, 0],
+    [2, 0],
+    [0, 12],
+    0,
+    IR_OP[#param],
+  );
+  neg_unaligned = match arm64_detect_strided_fill(fn_unaligned, A64_REG[#x0], A64_REG[#x1], A64_REG[#x2]) {
+    #noStridedFill -> true,
+    _ -> false,
+  };
+  // stride 1024 fails because 4 * 1024 = 4096 overflows add_imm 12-bit unsigned immediate (max 4095).
+  fn_big = mk_a64_loop_fn(
+    false,
+    [IR_OP[#store_off], IR_OP[#add]],
+    [0, 0],
+    [2, 0],
+    [0, 1024],
+    0,
+    IR_OP[#param],
+  );
+  neg_big = match arm64_detect_strided_fill(fn_big, A64_REG[#x0], A64_REG[#x1], A64_REG[#x2]) {
+    #noStridedFill -> true,
+    _ -> false,
+  };
+  neg_ct = match arm64_detect_strided_fill(
+    fn_s24 with { cryptosafe = true },
+    A64_REG[#x0],
+    A64_REG[#x1],
+    A64_REG[#x2],
+  ) {
+    #noStridedFill -> true,
+    _ -> false,
+  };
+  neg_alias = match arm64_detect_strided_fill(fn_s24, A64_REG[#x0], A64_REG[#x1], A64_REG[#x0]) {
+    #noStridedFill -> true,
+    _ -> false,
+  };
+  ok_s24 && neg_unaligned && neg_big && neg_ct && neg_alias
+}
+
+/// Verifies AArch64 16-byte `ldp`/`stp` block copy and 2x straight-line unrolling + negative controls.
+test_arm64_block_copy_ldp_stp_and_unroll_2x() -> bool {
+  // Body idx 6 = load_off(a0=1), idx 7 = store_off(a0=0, a1=6), idx 8 = add(imm=8).
+  fn_cp = mk_a64_loop_fn(
+    false,
+    [IR_OP[#load_off], IR_OP[#store_off], IR_OP[#add]],
+    [1, 0, 0],
+    [0, 6, 0],
+    [0, 0, 8],
+    0,
+    IR_OP[#param],
+  );
+  ok_cp = match arm64_detect_block_copy(
+    fn_cp,
+    A64_REG[#x0],
+    A64_REG[#x1],
+    A64_REG[#x2],
+    A64_REG[#x3],
+    A64_REG[#x4],
+  ) {
+    #noBlockCopy -> false,
+    p -> {
+      insns = arm64_emit_block_copy_ldp_stp(p);
+      has_inst_op(insns, A64_OP[#ldp_off])
+        && has_inst_op(insns, A64_OP[#stp_off])
+        && match arm64_encode_and_verify_loop(insns) { #invalidInst -> false, ws -> ws.len == 14 }
+    },
+  };
+  neg_cp_alias = match arm64_detect_block_copy(
+    fn_cp,
+    A64_REG[#x0],
+    A64_REG[#x0],
+    A64_REG[#x2],
+    A64_REG[#x3],
+    A64_REG[#x4],
+  ) {
+    #noBlockCopy -> true,
+    _ -> false,
+  };
+  // Architecturally invalid LDP with tmp0 == tmp1 must be rejected.
+  neg_cp_ldp_pair = match arm64_detect_block_copy(
+    fn_cp,
+    A64_REG[#x0],
+    A64_REG[#x1],
+    A64_REG[#x2],
+    A64_REG[#x3],
+    A64_REG[#x3],
+  ) {
+    #noBlockCopy -> true,
+    _ -> false,
+  };
+  fn_cp_same_ptr = mk_a64_loop_fn(
+    false,
+    [IR_OP[#load_off], IR_OP[#store_off], IR_OP[#add]],
+    [0, 0, 0],
+    [0, 6, 0],
+    [0, 0, 8],
+    0,
+    IR_OP[#param],
+  );
+  neg_cp_ptr = match arm64_detect_block_copy(
+    fn_cp_same_ptr,
+    A64_REG[#x0],
+    A64_REG[#x1],
+    A64_REG[#x2],
+    A64_REG[#x3],
+    A64_REG[#x4],
+  ) {
+    #noBlockCopy -> true,
+    _ -> false,
+  };
+  // 2x straight-line counted-loop unrolling: 2 pure imm ALU ops in body.
+  fn_u2 = mk_a64_loop_fn(false, [IR_OP[#add], IR_OP[#sub]], [0, 0], [0, 0], [5, 2], 0, IR_OP[#const_i64]);
+  ok_u2 = match arm64_detect_unroll_2x(fn_u2, A64_REG[#x1], A64_REG[#x0]) {
+    #noUnroll2x -> false,
+    p -> p.body_ops.len == 2
+      && match arm64_encode_and_verify_loop(arm64_emit_unroll_2x(p)) {
+        #invalidInst -> false,
+        ws -> ws.len == 12,
+      },
+  };
+  fn_u2_imm12 = mk_a64_loop_fn(false, [IR_OP[#add]], [0], [0], [4096], 0, IR_OP[#const_i64]);
+  neg_u2_imm12 = match arm64_detect_unroll_2x(fn_u2_imm12, A64_REG[#x1], A64_REG[#x0]) {
+    #noUnroll2x -> true,
+    _ -> false,
+  };
+  fn_u2_impure = mk_a64_loop_fn(
+    false,
+    [IR_OP[#add], IR_OP[#sdiv]],
+    [0, 0],
+    [0, 0],
+    [5, 2],
+    0,
+    IR_OP[#const_i64],
+  );
+  neg_u2_impure = match arm64_detect_unroll_2x(fn_u2_impure, A64_REG[#x1], A64_REG[#x0]) {
+    #noUnroll2x -> true,
+    _ -> false,
+  };
+  neg_u2_ct = match arm64_detect_unroll_2x(fn_u2 with { cryptosafe = true }, A64_REG[#x1], A64_REG[#x0]) {
+    #noUnroll2x -> true,
+    _ -> false,
+  };
+  ok_cp
+    && neg_cp_alias
+    && neg_cp_ldp_pair
+    && neg_cp_ptr
+    && ok_u2
+    && neg_u2_imm12
+    && neg_u2_impure
+    && neg_u2_ct
+}

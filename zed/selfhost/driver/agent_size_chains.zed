@@ -162,11 +162,11 @@ local format_hop_chain(
       };
     }.path;
     loop idx {
-      initial .out = hop.root_kind ++ " `" ++ root_name ++ "`";
+      initial .out: [Utf8String] = [hop.root_kind ++ " `" ++ root_name ++ "`"];
       while idx < rev.len - 1;
       node = rev[rev.len - 2 - idx] else #outOfBounds -> 0;
-      out' = out ++ " -> " ++ func_display(module, interner, node);
-    }.out
+      out' = out.push(" -> " ++ func_display(module, interner, node));
+    }.out.concat("")
   } else {
     first_id = if hop.first_hop >= 0 then hop.first_hop else hop.root;
     par_id = if hop.parent >= 0 then hop.parent else hop.root;

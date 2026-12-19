@@ -1,0 +1,293 @@
+//! Unit tests, fail-closed negative controls, and 4-way differential parity harness for
+//! `stage.prelude_zedi_cache` and `stage.prelude_zedi_codec` (`docs/TODO.md` §9.2).
+
+import ds.id.{int_to_str};
+import hash.digest.{Digest, digest_eq};
+import hash.hasher.{hasher_new};
+import stage.prelude_zedi_cache.{
+  DEFAULT_PRELUDE_MAX_BYTES,
+  DEFAULT_PRELUDE_MAX_ENTRIES,
+  PreludeZediCache,
+  prelude_cache_codec_version,
+  prelude_cache_contains,
+  prelude_cache_default,
+  prelude_cache_get,
+  prelude_cache_new,
+  prelude_cache_peek_hex,
+  prelude_cache_put,
+  prelude_cache_put_raw_frame,
+};
+import stage.prelude_zedi_codec.{
+  PRELUDE_ZEDI_ABI_TAG,
+  PRELUDE_ZEDI_VERSION,
+  PreludeS0Item,
+  PreludeZediError,
+  PreludeZediInput,
+  PreludeZediSummary,
+  alpha_normalize_signature,
+  build_prelude_zedi_summary,
+  compute_prelude_alpha_digest,
+  compute_prelude_cache_key,
+  decode_prelude_zedi,
+  encode_prelude_zedi,
+};
+import zir.arr.{get_int};
+
+local T = {
+  #tag_mac -> 82,
+  #dsz -> 32,
+  #bad_byte -> 255,
+  #bad_ver -> 99,
+  #parity_ok -> 920920,
+  #warm_iters -> 32,
+};
+
+local mk_hash(tag: Utf8String) -> Digest = hasher_new(#source).write_str(tag).finish;
+
+local mk_item(
+  name: Utf8String,
+  sig: Utf8String,
+  nodes: int,
+  thetas: int,
+  effs: Utf8String,
+) -> PreludeS0Item = PreludeS0Item(
+  name:,
+  signature: sig,
+  s0_ir_nodes: nodes,
+  s0_thetas: thetas,
+  s0_body_hash: mk_hash(name ++ ":" ++ int_to_str(nodes)),
+  effects_tag: effs,
+);
+
+local mk_summary(
+  mod_path: Utf8String,
+  items: [PreludeS0Item],
+  payload: [int],
+) -> PreludeZediSummary = build_prelude_zedi_summary(
+  PreludeZediInput(
+    module_path: mod_path,
+    abi_tag: PRELUDE_ZEDI_ABI_TAG,
+    source_digest: mk_hash("src:" ++ mod_path),
+    items:,
+    s0_payload: payload,
+  ),
+);
+
+local mk_simple(tag: Utf8String, nodes: int, payload: [int]) -> (PreludeZediSummary, Digest) {
+  s = mk_summary(
+    "zed/prelude/" ++ tag ++ ".zed",
+    [mk_item("f_" ++ tag, "(x: int) -> int", nodes, 0, "")],
+    payload,
+  );
+  (s, compute_prelude_cache_key(s.module_path, s.abi_tag, s.alpha_digest))
+}
+
+local set_byte(buf: [int], idx: int, val: int) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < buf.len;
+  out' = out.push(if i == idx then val else get_int(buf, i, 0));
+}.out;
+
+local slice_buf(buf: [int], lo: int, hi: int) -> [int] = buf.slice(lo, hi);
+
+local re_mac(body: [int]) -> [int] = body
+  ++ hasher_new(#cert).write_tag(T[#tag_mac]).write_bytes(body).finish.bytes;
+
+local check_err(frame: [int], want: PreludeZediError) -> bool = match decode_prelude_zedi(frame) {
+  #ok(_) -> false,
+  e -> e == want,
+};
+
+local put_batch(c0: PreludeZediCache, ks: [Digest], ss: [PreludeZediSummary]) -> PreludeZediCache = loop i {
+  initial .c = c0;
+  while i < ks.len;
+  c' = match ks[i] {
+    #outOfBounds -> c,
+    k -> match ss[i] { #outOfBounds -> c, s -> prelude_cache_put(c, k, s) },
+  };
+}.c;
+
+local test_alpha_content_addressing() -> bool {
+  n1 = alpha_normalize_signature("(xs: [int], pred: int -> bool) -> [int]");
+  n2 = alpha_normalize_signature("( arr : [int] ,  f : int -> bool ) -> [int]");
+  i_a1 = mk_item("where", "(xs: [int], pred: int -> bool) -> [int]", 8, 1, "alloc,pure");
+  i_a2 = mk_item("where", "(arr: [int], f: int -> bool) -> [int]", 8, 1, "alloc,pure");
+  i_b = mk_item("find", "(xs: [int], q: int -> bool) -> int | #none", 6, 1, "");
+  d1 = compute_prelude_alpha_digest("zed/prelude/coll.zed", PRELUDE_ZEDI_ABI_TAG, [i_a1, i_b]);
+  d2 = compute_prelude_alpha_digest("zed/prelude/coll.zed", PRELUDE_ZEDI_ABI_TAG, [i_b, i_a2]);
+  k1 = compute_prelude_cache_key("zed/prelude/coll.zed", PRELUDE_ZEDI_ABI_TAG, d1);
+  k2 = compute_prelude_cache_key("zed/prelude/coll.zed", PRELUDE_ZEDI_ABI_TAG, d2);
+  i_diff = mk_item("where", "(xs: [int], pred: int -> bool) -> [int]", 9, 1, "alloc,pure");
+  d_diff = compute_prelude_alpha_digest("zed/prelude/coll.zed", PRELUDE_ZEDI_ABI_TAG, [i_diff, i_b]);
+  d_abi = compute_prelude_alpha_digest("zed/prelude/coll.zed", "s0.prelude.zedi.v2", [i_a1, i_b]);
+  n1 == n2 && digest_eq(d1, d2) && digest_eq(k1, k2) && !digest_eq(d1, d_diff) && !digest_eq(d1, d_abi)
+}
+
+local test_binary_codec_roundtrip() -> bool {
+  it1 = mk_item("bimap_inv", "(m: BiMap) -> BiMap", 4, 0, "");
+  it2 = mk_item("where_map", "(xs: [int], f: int -> int) -> [int]", 10, 1, "pure");
+  s = mk_summary("zed/prelude/bimap.zed", [it2, it1], [1, 2, 42, 127, 255]);
+  f1 = encode_prelude_zedi(s);
+  f2 = encode_prelude_zedi(s);
+  same = f1.len == f2.len
+    && loop i {
+      initial .ok = true;
+      while i < f1.len && ok;
+      ok' = get_int(f1, i, -1) == get_int(f2, i, -2);
+    }.ok;
+  dec = match decode_prelude_zedi(f1) {
+    #ok(d) -> d.module_path == s.module_path
+      && d.abi_tag == s.abi_tag
+      && digest_eq(d.alpha_digest, s.alpha_digest)
+      && digest_eq(d.source_digest, s.source_digest)
+      && digest_eq(d.integrity_tag, s.integrity_tag)
+      && d.items.len == 2
+      && d.s0_payload.len == 5
+      && get_int(d.s0_payload, 4, -1) == 255,
+    _ -> false,
+  };
+  same && dec && prelude_cache_codec_version() == PRELUDE_ZEDI_VERSION
+}
+
+local test_fail_closed_corruption() -> bool {
+  (s, _) = mk_simple("map", 7, [10, 20, 30]);
+  frame = encode_prelude_zedi(s);
+  body = slice_buf(frame, 0, frame.len - T[#dsz]);
+  bad_frames: [[int]] = [
+    set_byte(frame, 0, 88),
+    set_byte(frame, 4, T[#bad_ver]),
+    [90, 69, 68, 73],
+    set_byte(frame, frame.len - 1, bitXor(get_int(frame, frame.len - 1, 0), 1)),
+    re_mac(body.push(0)),
+    re_mac(slice_buf(body, 0, body.len - 2)),
+    re_mac(set_byte(body, 55, bitXor(get_int(body, 55, 0), 1))),
+    re_mac(set_byte(body, 12, T[#bad_byte])),
+  ];
+  wants: [PreludeZediError] = [
+    #badMagic,
+    #unsupportedVersion,
+    #truncated,
+    #digestMismatch,
+    #trailingBytes,
+    #truncated,
+    #alphaDigestMismatch,
+    #invalidUtf8,
+  ];
+  loop i {
+    initial .ok = true;
+    while i < bad_frames.len && ok;
+    ok' = match bad_frames[i] {
+      #outOfBounds -> false,
+      f -> match wants[i] { #outOfBounds -> false, w -> check_err(f, w) },
+    };
+  }.ok
+}
+
+local test_bounded_lru_eviction() -> bool {
+  (s_a, k_a) = mk_simple("a", 3, [1, 2]);
+  (s_b, k_b) = mk_simple("b", 4, [3, 4]);
+  (s_c, k_c) = mk_simple("c", 5, [5, 6]);
+  c1 = put_batch(prelude_cache_new(DEFAULT_PRELUDE_MAX_BYTES, 2, false), [k_a, k_b], [s_a, s_b]);
+  (c2, hit_a) = prelude_cache_get(c1, k_a);
+  ok_a = match hit_a { #hit(h) -> digest_eq(h.alpha_digest, s_a.alpha_digest), _ -> false };
+  c3 = prelude_cache_put(c2, k_c, s_c);
+  ok_ord = prelude_cache_contains(c3, k_a)
+    && !prelude_cache_contains(c3, k_b)
+    && prelude_cache_contains(c3, k_c)
+    && c3.stats.entry_count == 2
+    && c3.stats.lru_evictions == 1;
+  (c4, miss_b) = prelude_cache_get(c3, k_b);
+  ok_mb = match miss_b { #miss(#notFound) -> true, _ -> false } && c4.stats.misses == 1;
+  fl = encode_prelude_zedi(s_a).len;
+  cb = put_batch(
+    prelude_cache_new(fl * 2, DEFAULT_PRELUDE_MAX_ENTRIES, false),
+    [k_a, k_b, k_c],
+    [s_a, s_b, s_c],
+  );
+  ok_a
+    && ok_ord
+    && ok_mb
+    && cb.total_bytes <= fl * 2
+    && cb.stats.entry_count == 2
+    && cb.stats.lru_evictions == 1
+}
+
+local test_no_cache_and_zero_cap() -> bool {
+  (s, k) = mk_simple("z", 2, [7]);
+  c_off = prelude_cache_put(prelude_cache_new(DEFAULT_PRELUDE_MAX_BYTES, 8, true), k, s);
+  (c_off2, r_off) = prelude_cache_get(c_off, k);
+  ok_off = match r_off { #miss(#bypassed) -> true, _ -> false } && c_off2.stats.entry_count == 0;
+  c_zero = prelude_cache_put(prelude_cache_new(DEFAULT_PRELUDE_MAX_BYTES, 0, false), k, s);
+  c_tiny = prelude_cache_put(prelude_cache_new(4, 8, false), k, s);
+  ok_off
+    && !prelude_cache_contains(c_zero, k)
+    && !prelude_cache_contains(c_tiny, k)
+    && c_tiny.total_bytes == 0
+}
+
+local test_raw_frame_fail_closed_eviction() -> bool {
+  (s, k) = mk_simple("raw", 5, [9, 8, 7]);
+  good = encode_prelude_zedi(s);
+  bad = set_byte(good, good.len - 1, bitXor(get_int(good, good.len - 1, 0), 1));
+  (c1, r1) = prelude_cache_get(prelude_cache_put_raw_frame(prelude_cache_default(), k, good), k);
+  ok_g = match r1 { #hit(h) -> h.module_path == s.module_path, _ -> false };
+  ok_p = match prelude_cache_peek_hex(c1, k.to_hex) {
+    #none -> false,
+    h -> digest_eq(h.alpha_digest, s.alpha_digest),
+  };
+  (cb1, rb1) = prelude_cache_get(prelude_cache_put_raw_frame(prelude_cache_default(), k, bad), k);
+  ok_c = match rb1 { #miss(#corrupt) -> true, _ -> false }
+    && !prelude_cache_contains(cb1, k)
+    && cb1.total_bytes == 0
+    && cb1.stats.corrupt_evictions == 1;
+  ok_g && ok_p && ok_c
+}
+
+local test_warm_lookup_smoke() -> bool {
+  (s, k) = mk_simple("hot", 3, [1, 2, 3, 4]);
+  khex = k.to_hex;
+  c = prelude_cache_put(prelude_cache_default(), k, s);
+  hits = loop i {
+    initial .acc = 0;
+    while i < T[#warm_iters];
+    acc' = match prelude_cache_peek_hex(c, khex) { #none -> acc, h -> acc + h.s0_payload.len };
+  }.acc;
+  hits == T[#warm_iters] * 4
+}
+
+/// Core-0 PMU `1x -> 8x` benchmark verifying `O(1)` warm-compile `.zedi` lookup latency.
+bench_warm_lookup_o1(n: int) -> int {
+  (s, k) = mk_simple("pmu_hot", 4, [1, 2, 3, 4]);
+  khex = k.to_hex;
+  c = prelude_cache_put(prelude_cache_default(), k, s);
+  loop i {
+    initial .acc = 0;
+    while i < n * 64;
+    acc' = match prelude_cache_peek_hex(c, khex) { #none -> acc, h -> acc + h.s0_payload.len };
+  }.acc
+}
+
+/// Core-0 PMU `1x -> 8x` benchmark verifying amortized `O(1)` bounded-LRU insert and eviction (`O(n)` total).
+bench_lru_evict_linear(n: int) -> int {
+  (s, _) = mk_simple("pmu_lru", 3, [5, 6]);
+  frame = encode_prelude_zedi(s);
+  c_end = loop i {
+    initial .c = prelude_cache_new(DEFAULT_PRELUDE_MAX_BYTES, 16, false);
+    while i < n;
+    k = mk_hash("lru:" ++ int_to_str(i));
+    c' = prelude_cache_put_raw_frame(c, k, frame);
+  }.c;
+  c_end.stats.lru_evictions + c_end.stats.entry_count
+}
+
+/// Runs all prelude `.zedi` cache checks and returns `920920` on success.
+main() -> int {
+  ok = test_alpha_content_addressing()
+    && test_binary_codec_roundtrip()
+    && test_fail_closed_corruption()
+    && test_bounded_lru_eviction()
+    && test_no_cache_and_zero_cap()
+    && test_raw_frame_fail_closed_eviction()
+    && test_warm_lookup_smoke();
+  if ok then T[#parity_ok] else -1
+} test { main() -> 920920 }

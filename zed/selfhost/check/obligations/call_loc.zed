@@ -296,7 +296,17 @@ check_call_locations(ast: AstArena, top_decls: [DeclId], it: StringInterner) -> 
     };
     fin = run_call_loc_walk(ast, it, seeded[0], seeded[1]);
     valid' = valid + fin.valid_uses;
-    viols' = viols ++ fin.violations;
+    viols' = push_all_viols(viols, fin.violations);
   };
   CallLocationReport(valid_uses: res.valid, violations: res.viols)
 }
+
+/// Appends all violations in [src] onto [dst] in `O(src.len)` time.
+local push_all_viols(
+  dst: [CallLocationViolation],
+  src: [CallLocationViolation],
+) -> [CallLocationViolation] = loop i {
+  initial .out = dst;
+  while i < src.len;
+  out' = match src[i] { #outOfBounds -> out, x -> out.push(x) };
+}.out;

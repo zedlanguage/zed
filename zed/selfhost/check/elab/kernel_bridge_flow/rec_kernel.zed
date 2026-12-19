@@ -25,17 +25,8 @@ import check.elab.kernel_bridge_rec.{wrap_z_combinator};
 import check.elab.kernel_bridge_step.{KernelLowerer, kalloc, kfresh_sym};
 import check.s4_core.plan_types.{RecShapeGraph, ShapeNode};
 
-/// Zero integer constant for empty worklist checks and slot 0.
-local ZERO_INT = 0;
-
-/// One integer constant for tuple slot 1 and reverse indexing.
-local ONE_INT = 1;
-
-/// Two integer constant for Z-combinator step arity `(work, res)` and slot 2.
-local TWO_INT = 2;
-
-/// Three integer constant for frame aux slot 3.
-local THREE_INT = 3;
+/// Auto-total constant map of local numeric constants.
+local C = { #zeroInt -> 0, #oneInt -> 1, #twoInt -> 2, #threeInt -> 3 };
 
 /// Synthetic variable symbols threaded through one step of the kernel recursive worklist driver.
 ///
@@ -75,8 +66,8 @@ finish_krec_fold_or_map_full(
     initial .c = c2;
     initial .body = body0;
     while k < cb_st.syms.len;
-    idx = cb_st.syms.len - ONE_INT - k;
-    cs = cb_st.syms[idx] else #outOfBounds -> SymId(raw: ZERO_INT);
+    idx = cb_st.syms.len - C[#oneInt] - k;
+    cs = cb_st.syms[idx] else #outOfBounds -> SymId(raw: C[#zeroInt]);
     (ca, cv) = kvar(c, cs, span);
     (cb, cs_v) = kvar(ca, cs, span);
     (ar1, pa) = pat_alloc(cb.arena, #anyAtom(#none));
@@ -93,9 +84,9 @@ finish_krec_fold_or_map_full(
     initial .c = c3;
     initial .body = body1;
     while k < cb_st.syms.len;
-    idx = cb_st.syms.len - ONE_INT - k;
-    cs = cb_st.syms[idx] else #outOfBounds -> SymId(raw: ZERO_INT);
-    ct = cb_terms[idx] else #outOfBounds -> TermId(raw: ZERO_INT);
+    idx = cb_st.syms.len - C[#oneInt] - k;
+    cs = cb_st.syms[idx] else #outOfBounds -> SymId(raw: C[#zeroInt]);
+    ct = cb_terms[idx] else #outOfBounds -> TermId(raw: C[#zeroInt]);
     (ca, nxt) = klet(c, cs, ct, body, span);
     c' = ca;
     body' = nxt;
@@ -117,7 +108,7 @@ wrap_krecv_loose_atom_guard(
     initial .c = ctx;
     initial .arms: [MatchArm] = [];
     while i < valid_tags.len;
-    tag = valid_tags[i] else #outOfBounds -> SymId(raw: ZERO_INT);
+    tag = valid_tags[i] else #outOfBounds -> SymId(raw: C[#zeroInt]);
     (ar1, p0) = pat_alloc(c.arena, #atom(tag, []));
     (ar2, pw_in) = pat_alloc(ar1, #wildcard);
     (ar3, p1) = pat_alloc(ar2, #atom(tag, [pw_in]));
@@ -147,16 +138,16 @@ emit_kdriver_body(
   (c3, r_sym) = kfresh_sym(c2);
   (c4, wv0) = kvar(c3, w_sym, span);
   (c5, w_len) = kprim(c4, #arrayLen, [wv0], span);
-  (c6, z0) = kint(c5, ZERO_INT, span);
+  (c6, z0) = kint(c5, C[#zeroInt], span);
   (c7, is_done) = kprim(c6, #eq, [w_len, z0], span);
   (c8, rv0) = kvar(c7, r_sym, span);
   (c9, popped_res) = kprim(c8, #arrayPop, [rv0], span);
-  (c10, done_val) = ktuple_get(c9, popped_res, ONE_INT, span);
+  (c10, done_val) = ktuple_get(c9, popped_res, C[#oneInt], span);
   (c11, step_non_empty) = build_kstep_non_empty(c10, shape, step_sym, w_sym, r_sym, cb_syms, span);
   (c12, step_body) = kalloc(c11, #ifExpr(is_done, done_val, step_non_empty), span);
   (c13, step_lam) = kalloc(c12, #lambda([w_sym, r_sym], step_body), span);
-  (c14, fixed_step) = wrap_z_combinator(c13, step_sym, TWO_INT, step_lam, span);
-  root_node = match shape.members[shape.root_member] { #outOfBounds -> ZERO_INT, m -> m.root_node };
+  (c14, fixed_step) = wrap_z_combinator(c13, step_sym, C[#twoInt], step_lam, span);
+  root_node = match shape.members[shape.root_member] { #outOfBounds -> C[#zeroInt], m -> m.root_node };
   (va1, uv) = val_unit(c14.va);
   (c15, unit_t) = kalloc(c14 with { va = va1 }, #lit(uv), span);
   (c16, rv) = kvar(c15, recv_sym, span);
@@ -205,22 +196,22 @@ local build_kstep_non_empty(
   (c17, op_v) = kvar(c16 with { arena = ar1 }, op_sym, span);
   (c18, dispatch) = kalloc(c17, #matchExpr(op_v, arms), span);
   (c19, fv3) = kvar(c18, fr_sym, span);
-  (c20, g3) = ktuple_get(c19, fv3, THREE_INT, span);
+  (c20, g3) = ktuple_get(c19, fv3, C[#threeInt], span);
   (c21, b6) = klet(c20, aux_sym, g3, dispatch, span);
   (c22, fv2) = kvar(c21, fr_sym, span);
-  (c23, g2) = ktuple_get(c22, fv2, TWO_INT, span);
+  (c23, g2) = ktuple_get(c22, fv2, C[#twoInt], span);
   (c24, b5) = klet(c23, val_sym, g2, b6, span);
   (c25, fv1) = kvar(c24, fr_sym, span);
-  (c26, g1) = ktuple_get(c25, fv1, ONE_INT, span);
+  (c26, g1) = ktuple_get(c25, fv1, C[#oneInt], span);
   (c27, b4) = klet(c26, id_sym, g1, b5, span);
   (c28, fv0) = kvar(c27, fr_sym, span);
-  (c29, g0) = ktuple_get(c28, fv0, ZERO_INT, span);
+  (c29, g0) = ktuple_get(c28, fv0, C[#zeroInt], span);
   (c30, b3) = klet(c29, op_sym, g0, b4, span);
   (c31, pv1) = kvar(c30, pop_sym, span);
-  (c32, p1) = ktuple_get(c31, pv1, ONE_INT, span);
+  (c32, p1) = ktuple_get(c31, pv1, C[#oneInt], span);
   (c33, b2) = klet(c32, fr_sym, p1, b3, span);
   (c34, pv0) = kvar(c33, pop_sym, span);
-  (c35, p0) = ktuple_get(c34, pv0, ZERO_INT, span);
+  (c35, p0) = ktuple_get(c34, pv0, C[#zeroInt], span);
   (c36, b1) = klet(c35, wr_sym, p0, b2, span);
   (c37, wv) = kvar(c36, w_sym, span);
   (c38, popped) = kprim(c37, #arrayPop, [wv], span);
@@ -279,7 +270,7 @@ local emit_kenter_node(
       tail_step_call(c5, ssyms.step_sym, wr, r1, span)
     },
     #memberRef(m) -> {
-      root_m = match shape.members[m] { #outOfBounds -> ZERO_INT, ms -> ms.root_node };
+      root_m = match shape.members[m] { #outOfBounds -> C[#zeroInt], ms -> ms.root_node };
       (c5, w0) = if shape.is_fold {
         kpush_frame4(c4, wr, REC_KERNEL_OP[#applyAlg], m, unit_t, unit_t, span)
       } else { (c4, wr) };
@@ -336,8 +327,8 @@ local emit_kenter_tuple(
     initial .c = c5;
     initial .w = w0;
     while k < elems.len;
-    j = elems.len - ONE_INT - k;
-    eid = elems[j] else #outOfBounds -> ZERO_INT;
+    j = elems.len - C[#oneInt] - k;
+    eid = elems[j] else #outOfBounds -> C[#zeroInt];
     (ca, ej) = ktuple_get(c, val_t, j, span);
     (cb, wn) = kpush_frame4(ca, w, REC_KERNEL_OP[#enter], eid, ej, unit_t, span);
     c' = cb;
@@ -363,8 +354,8 @@ local emit_kenter_record(
     initial .c = c5;
     initial .w = w0;
     while k < fields.len;
-    j = fields.len - ONE_INT - k;
-    (fname, fid) = fields[j] else #outOfBounds -> (SymId(raw: ZERO_INT), ZERO_INT);
+    j = fields.len - C[#oneInt] - k;
+    (fname, fid) = fields[j] else #outOfBounds -> (SymId(raw: C[#zeroInt]), C[#zeroInt]);
     (ca, fv) = kalloc(c, #field(val_t, fname), span);
     (cb, wn) = kpush_frame4(ca, w, REC_KERNEL_OP[#enter], fid, fv, unit_t, span);
     c' = cb;
@@ -387,7 +378,7 @@ local emit_kenter_atom(
   (c1, wr) = kvar(ctx, ssyms.wr_sym, span);
   (c2, res) = kvar(c1, ssyms.r_sym, span);
   (c3, val_t) = kvar(c2, ssyms.val_sym, span);
-  if slots.len == ZERO_INT {
+  if slots.len == C[#zeroInt] {
     (c4, r1) = kprim(c3, #arrayPush, [res, val_t], span);
     tail_step_call(c4, ssyms.step_sym, wr, r1, span)
   } else {
@@ -406,17 +397,17 @@ local emit_kenter_atom(
       initial .c = c5;
       initial .w = w0;
       while k < slots.len;
-      idx = slots.len - ONE_INT - k;
-      sid = slots[idx] else #outOfBounds -> ZERO_INT;
-      ps = pst.ps[idx] else #outOfBounds -> SymId(raw: ZERO_INT);
+      idx = slots.len - C[#oneInt] - k;
+      sid = slots[idx] else #outOfBounds -> C[#zeroInt];
+      ps = pst.ps[idx] else #outOfBounds -> SymId(raw: C[#zeroInt]);
       (ca, pv) = kvar(c, ps, span);
       (cb, wn) = kpush_frame4(ca, w, REC_KERNEL_OP[#enter], sid, pv, unit_t, span);
       c' = cb;
       w' = wn;
     };
     (c6, body) = tail_step_call(wst.c, ssyms.step_sym, wst.w, res, span);
-    (ar_f, payload_pats) = if pst.ps.len == ONE_INT {
-      p0 = pst.ps[ZERO_INT] else #outOfBounds -> SymId(raw: ZERO_INT);
+    (ar_f, payload_pats) = if pst.ps.len == C[#oneInt] {
+      p0 = pst.ps[C[#zeroInt]] else #outOfBounds -> SymId(raw: C[#zeroInt]);
       (ar1, bp) = pat_alloc(c6.arena, #bind(p0));
       (ar1, [bp])
     } else {
@@ -424,7 +415,7 @@ local emit_kenter_atom(
         initial .ar = c6.arena;
         initial .bps: [PatId] = [];
         while i < pst.ps.len;
-        p = pst.ps[i] else #outOfBounds -> SymId(raw: ZERO_INT);
+        p = pst.ps[i] else #outOfBounds -> SymId(raw: C[#zeroInt]);
         (ar1, bp) = pat_alloc(ar, #bind(p));
         ar' = ar1;
         bps' = bps.push(bp);

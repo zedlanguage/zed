@@ -198,10 +198,10 @@ wf_assign(st: WasmFuncState, dest: [ValueId], src: [ValueId]) -> WasmFuncState {
 /// Updated [WasmFuncState].
 wf_declare(st: WasmFuncState, vs: [ValueId]) -> WasmFuncState {
   locs = loop i {
-    initial .acc = st.locals;
+    initial .acc: [Utf8String] = [st.locals];
     while i < vs.len;
-    acc' = acc ++ " (local $" ++ value_id_show(vs[i] else #outOfBounds -> 0) ++ " i64)";
-  }.acc;
+    acc' = acc.push(" (local $" ++ value_id_show(vs[i] else #outOfBounds -> 0) ++ " i64)");
+  }.acc.concat("");
   st with { locals = locs }
 }
 

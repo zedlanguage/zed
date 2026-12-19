@@ -15,11 +15,11 @@ import check.elab.lower_expr_step.{
   zir_set_region_results,
 };
 import check.elab.lower_gen.rec_zir_work_types.{
-  WORK_OP,
   ONE_INT,
   POP_SLOT_ITEM,
   POP_SLOT_REST,
   StepEnv,
+  WORK_OP,
   WorkTypes,
   ZERO_INT,
   emit_i64_wt,
@@ -30,14 +30,8 @@ import check.elab.lower_gen.rec_zir_work_types.{
 import check.s4_core.plan_types.{RecShapeGraph, ShapeNode};
 import check.s4_core.util.{get_int_or};
 
-/// Tuple slot index for the array/keys field in a collection state tuple (`0`).
-local COLL_ST_SLOT_FIRST = 0;
-
-/// Tuple slot index for the index or map-values field in a collection state tuple (`1`).
-local COLL_ST_SLOT_SECOND = 1;
-
-/// Tuple slot index for the index field in a map-collection state tuple (`2`).
-local COLL_ST_SLOT_MAP_IDX = 2;
+/// Auto-total constant map of local numeric constants.
+local C = { #collStSlotFirst -> 0, #collStSlotSecond -> 1, #collStSlotMapIdx -> 2 };
 
 /// Opcode tag for entering a recursive node on the explicit ZIR work stack (`0`).
 rec_op_enter() -> int = WORK_OP[#enter];
@@ -332,8 +326,8 @@ build_arr_collect_branch(ctx: ZirLowerer, env: StepEnv, wt: WorkTypes, span: Spa
   (c2, cur_res, popped) = pop_k_res(c1, br, env.res, ONE_INT, wt, span);
   r_item = get_int_or(popped, ZERO_INT, env.aux);
   (c3, acc_next) = zir_emit_prim(c2, br, #arrayPush, [env.aux, r_item], wt.res_f, span);
-  (c4, arr_v) = zir_emit_prim(c3, br, #tupleGet(COLL_ST_SLOT_FIRST), [env.val], wt.res_f, span);
-  (c5, idx) = zir_emit_prim(c4, br, #tupleGet(COLL_ST_SLOT_SECOND), [env.val], wt.int_f, span);
+  (c4, arr_v) = zir_emit_prim(c3, br, #tupleGet(C[#collStSlotFirst]), [env.val], wt.res_f, span);
+  (c5, idx) = zir_emit_prim(c4, br, #tupleGet(C[#collStSlotSecond]), [env.val], wt.int_f, span);
   (c6, len_v) = zir_emit_prim(c5, br, #arrayLen, [arr_v], wt.int_f, span);
   (c7, more) = zir_emit_prim(c6, br, #lt, [idx, len_v], wt.bool_f, span);
   emit_collect_loop_gamma(
@@ -354,9 +348,9 @@ build_map_collect_branch(ctx: ZirLowerer, env: StepEnv, wt: WorkTypes, span: Spa
   (c1, br, _) = zir_create_region(ctx, #gammaBranch, []);
   (c2, cur_res, popped) = pop_k_res(c1, br, env.res, ONE_INT, wt, span);
   r_val = get_int_or(popped, ZERO_INT, env.aux);
-  (c3, keys) = zir_emit_prim(c2, br, #tupleGet(COLL_ST_SLOT_FIRST), [env.val], wt.res_f, span);
-  (c4, mvals) = zir_emit_prim(c3, br, #tupleGet(COLL_ST_SLOT_SECOND), [env.val], wt.res_f, span);
-  (c5, idx) = zir_emit_prim(c4, br, #tupleGet(COLL_ST_SLOT_MAP_IDX), [env.val], wt.int_f, span);
+  (c3, keys) = zir_emit_prim(c2, br, #tupleGet(C[#collStSlotFirst]), [env.val], wt.res_f, span);
+  (c4, mvals) = zir_emit_prim(c3, br, #tupleGet(C[#collStSlotSecond]), [env.val], wt.res_f, span);
+  (c5, idx) = zir_emit_prim(c4, br, #tupleGet(C[#collStSlotMapIdx]), [env.val], wt.int_f, span);
   (c6, one) = emit_i64_wt(c5, br, ONE_INT, wt, span);
   (c7, prev_i) = zir_emit_prim(c6, br, #sub, [idx, one], wt.int_f, span);
   (c8, key_v) = zir_emit_prim(c7, br, #arrayGet, [keys, prev_i], wt.unk_f, span);

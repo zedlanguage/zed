@@ -13,38 +13,14 @@ import span.types.{span_int_to_dec};
 import syntax.ast.{AstArena, arena_expr};
 import syntax.ast.ids.{ExprId};
 
-/// ASCII `'-'` byte code.
-local ASCII_MINUS = 45;
+/// Bijective ASCII byte codes and hex offsets for integer literal scanning.
+local ASCII_BYTE = { #minus <-> 45, #digit0 <-> 48, #hexUpper <-> 55, #hexLower <-> 87, #underscore <-> 95 };
 
-/// ASCII `'0'` byte code.
-local ASCII_DIGIT_0 = 48;
+/// Bijective supported integer radices.
+local RADIX = { #oct <-> 8, #dec <-> 10, #hex <-> 16 };
 
-/// ASCII `'_'` separator byte code.
-local ASCII_UNDERSCORE = 95;
-
-/// Uppercase hex offset (`'A' - 10 = 55`).
-local HEX_UPPER_OFFSET = 55;
-
-/// Lowercase hex offset (`'a' - 10 = 87`).
-local HEX_LOWER_OFFSET = 87;
-
-/// Octal radix (`8`).
-local RADIX_OCT = 8;
-
-/// Decimal radix (`10`).
-local RADIX_DEC = 10;
-
-/// Hexadecimal radix (`16`).
-local RADIX_HEX = 16;
-
-/// Multiplication operator tag in constant-fold dispatch.
-local OP_TAG_MUL = 3;
-
-/// Integer division operator tag in constant-fold dispatch.
-local OP_TAG_DIV = 4;
-
-/// Modulo operator tag in constant-fold dispatch.
-local OP_TAG_MOD = 5;
+/// Bijective operator tags for constant-fold dispatch.
+local OP_TAG = { #mul <-> 3, #div <-> 4, #mod <-> 5 };
 
 /// Signed 64-bit integer maximum (`2^63 - 1`).
 local I64_MAX_VAL = 9223372036854775807;
@@ -118,9 +94,9 @@ str_strip_suffix(s: Utf8String, suffix: Utf8String) -> Utf8String | #none {
 /// ## Returns
 /// Digit value `0..<radix`, or `-1`.
 local decode_digit(b: int, radix: int) -> int {
-  d = if b is int[48..=57] { b - ASCII_DIGIT_0 } else if b is int[97..=102] {
-    b - HEX_LOWER_OFFSET
-  } else if b is int[65..=70] { b - HEX_UPPER_OFFSET } else { -1 };
+  d = if b is int[48..=57] { b - ASCII_BYTE[#digit0] } else if b is int[97..=102] {
+    b - ASCII_BYTE[#hexLower]
+  } else if b is int[65..=70] { b - ASCII_BYTE[#hexUpper] } else { -1 };
   if d >= 0 && d < radix then d else -1
 }
 
@@ -136,14 +112,16 @@ local decode_digit(b: int, radix: int) -> int {
 parse_int_lexeme(raw: Utf8String) -> int | #none {
   n = raw.byte_len;
   if n == 0 { #none } else {
-    (start, neg) = if (raw.byte_at(0) else #outOfBounds -> 0) == ASCII_MINUS then (1, true) else (0, false);
+    b0 = raw.byte_at(0) else #outOfBounds -> 0;
+    (start, neg) = if b0 == ASCII_BYTE[#minus] then (1, true) else (0, false);
     rem_len = n - start;
-    (radix, body_start) = if rem_len >= 2 && (raw.byte_at(start) else #outOfBounds -> 0) == ASCII_DIGIT_0 {
+    bs = raw.byte_at(start) else #outOfBounds -> 0;
+    (radix, body_start) = if rem_len >= 2 && bs == ASCII_BYTE[#digit0] {
       p = raw.byte_at(start + 1) else #outOfBounds -> 0;
-      if p is int[88, 120] { (RADIX_HEX, start + 2) } else if p is int[66, 98] {
+      if p is int[88, 120] { (RADIX[#hex], start + 2) } else if p is int[66, 98] {
         (2, start + 2)
-      } else if p is int[79, 111] { (RADIX_OCT, start + 2) } else { (RADIX_DEC, start) }
-    } else { (RADIX_DEC, start) };
+      } else if p is int[79, 111] { (RADIX[#oct], start + 2) } else { (RADIX[#dec], start) }
+    } else { (RADIX[#dec], start) };
     st = loop {
       initial i = body_start;
       initial .acc = 0;
@@ -151,7 +129,7 @@ parse_int_lexeme(raw: Utf8String) -> int | #none {
       initial .ok = true;
       while i < n && ok;
       b = raw.byte_at(i) else #outOfBounds -> 0;
-      if b != ASCII_UNDERSCORE {
+      if b != ASCII_BYTE[#underscore] {
         d = decode_digit(b, radix);
         if d < 0 {
           ok' = false;
@@ -177,7 +155,7 @@ local type EvalStep = #enter(ExprId) | #neg | #bin(int);
 /// Evaluates one binary operator (`1=+`, `2=-`, `3=*`, `4=div`, `5=mod`), returning `#none` on invalid
 /// divisor.
 local apply_const_bin(tag: int, lhs: int, rhs: int) -> int | #none = if tag == 1 { lhs + rhs } else if tag
-  == 2 { lhs - rhs } else if tag == OP_TAG_MUL { lhs * rhs } else if tag == OP_TAG_DIV {
+  == 2 { lhs - rhs } else if tag == OP_TAG[#mul] { lhs * rhs } else if tag == OP_TAG[#div] {
   if rhs == 0 then #none else lhs div rhs
 } else if rhs <= 0 { #none } else { lhs mod rhs };
 
@@ -201,9 +179,9 @@ local step_enter_const_int(
     tag = match b.op {
       #add -> 1,
       #sub -> 2,
-      #mul -> OP_TAG_MUL,
-      #intDiv -> OP_TAG_DIV,
-      #mod -> OP_TAG_MOD,
+      #mul -> OP_TAG[#mul],
+      #intDiv -> OP_TAG[#div],
+      #mod -> OP_TAG[#mod],
       _ -> 0,
     };
     if tag == 0 { (wrest, vals, false) } else {

@@ -24,6 +24,30 @@ import intern.interner.{SymId};
 /// - [#buildTuple]: Pop `n` cloned elements and assemble `#tuple`.
 type ValCloneTask = #visit(ProofVal) | #buildTuple(int);
 
+/// Pops up to [count] values from [out] in $O(\text{count})$ preserving left-to-right order.
+local pop_n_vals(out: [ProofVal], count: int) -> ([ProofVal], [ProofVal]) {
+  popped = loop i {
+    initial .stk = out;
+    initial .rev: [ProofVal] = [];
+    while i < count && stk.len > 0;
+    match stk.pop() {
+      #empty -> {
+        break;
+      },
+      (rest, v) -> {
+        stk' = rest;
+        rev' = rev.push(v);
+      },
+    };
+  };
+  ordered = loop i {
+    initial .acc: [ProofVal] = [];
+    while i < popped.rev.len;
+    acc' = acc.push(popped.rev[popped.rev.len - 1 - i] else #outOfBounds -> #bool(false));
+  }.acc;
+  (popped.stk, ordered)
+}
+
 /// Strictly iterative deep clone of [val] mirroring `Clone for ProofVal`.
 ///
 /// ## Params
@@ -68,10 +92,9 @@ val_clone(val: ProofVal) -> ProofVal {
           },
         },
         #buildTuple(len) -> {
-          start = max(0, out.len - len);
-          elems = out.slice(start, out.len);
+          (base, elems) = pop_n_vals(out, len);
           tasks' = rest;
-          out' = out.slice(0, start).push(#tuple(elems));
+          out' = base.push(#tuple(elems));
         },
       },
     };
@@ -173,6 +196,30 @@ local pop_expr_pair(out: [ProofExpr]) -> ([ProofExpr], ProofExpr) = match out.po
   (rest, top) -> (rest, top),
 };
 
+/// Pops up to [count] expressions from [out] in $O(\text{count})$ preserving left-to-right order.
+local pop_n_exprs(out: [ProofExpr], count: int) -> ([ProofExpr], [ProofExpr]) {
+  popped = loop i {
+    initial .stk = out;
+    initial .rev: [ProofExpr] = [];
+    while i < count && stk.len > 0;
+    match stk.pop() {
+      #empty -> {
+        break;
+      },
+      (rest, e) -> {
+        stk' = rest;
+        rev' = rev.push(e);
+      },
+    };
+  };
+  ordered = loop i {
+    initial .acc: [ProofExpr] = [];
+    while i < popped.rev.len;
+    acc' = acc.push(popped.rev[popped.rev.len - 1 - i] else #outOfBounds -> expr_bool(false));
+  }.acc;
+  (popped.stk, ordered)
+}
+
 /// Strictly iterative deep clone of [expr] mirroring `Clone for ProofExpr`.
 ///
 /// ## Params
@@ -214,16 +261,14 @@ expr_clone(expr: ProofExpr) -> ProofExpr {
           out' = o3.push(expr_if(cond, then_b, else_b));
         },
         #buildTuple(len) -> {
-          start = max(0, out.len - len);
-          elems = out.slice(start, out.len);
+          (base, elems) = pop_n_exprs(out, len);
           tasks' = rest;
-          out' = out.slice(0, start).push(#tuple(elems));
+          out' = base.push(#tuple(elems));
         },
         #buildCall(func, len) -> {
-          start = max(0, out.len - len);
-          args = out.slice(start, out.len);
+          (base, args) = pop_n_exprs(out, len);
           tasks' = rest;
-          out' = out.slice(0, start).push(#call(CallExpr(func:, args:)));
+          out' = base.push(#call(CallExpr(func:, args:)));
         },
         #buildLet(name) -> {
           (o1, body) = pop_expr_pair(out);

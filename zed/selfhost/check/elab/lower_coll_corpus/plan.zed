@@ -1,0 +1,90 @@
+//! Exhaustive `CollectionOp` -> `CollPrimPlan` planner for `lower_coll_corpus.zed`.
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_coll_corpus.rs
+
+import check.s4_core.check_types.{CollectionOp};
+import zir.ir_ops.{PrimOp};
+
+/// Exhaustive ZIR lowering plan for every `CollectionOp` variant.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_coll_corpus.rs::CollPrimPlan`.
+type CollPrimPlan = #simple(PrimOp, bool)
+  | #seqRangeSummary
+  | #mapPatch(bool)
+  | #arrayPatch(bool, bool)
+  | #arraySplice(bool, bool, bool)
+  | #fnPatch(bool)
+  | #intervalSet
+  | #corpus;
+
+/// Maps every `CollectionOp` exhaustively to its [CollPrimPlan].
+///
+/// Mirrors `crates/zed-check/src/elab/lower_coll_corpus.rs::plan_coll_prim`.
+plan_coll_prim_impl(op: CollectionOp) -> CollPrimPlan = match op {
+  #arrayGet -> #simple(#arrayGet, false),
+  #arrayLen -> #simple(#arrayLen, false),
+  #arrayPush -> #simple(#arrayPush, false),
+  #arrayPop -> #simple(#arrayPop, false),
+  #arraySet -> #simple(#arraySet, false),
+  #arraySlice -> #simple(#arraySlice, false),
+  #arrayConcat -> #simple(#arrayConcat, false),
+  #mapMake -> #simple(#mapMake, false),
+  #mapGet -> #simple(#mapGet, false),
+  #setGet -> #simple(#mapGet, false),
+  #mapSet -> #simple(#mapSet, false),
+  #mapRemove -> #simple(#mapRemove, false),
+  #mapLen -> #simple(#mapLen, false),
+  #mapContains -> #simple(#mapContains, false),
+  #mapNotContains -> #simple(#mapContains, true),
+  #mapKeys -> #simple(#mapKeys, false),
+  #mapValues -> #simple(#mapValues, false),
+  #setMake -> #simple(#setMake, false),
+  #setInsert -> #simple(#setInsert, false),
+  #setRemove -> #simple(#setRemove, false),
+  #setLen -> #simple(#setLen, false),
+  #setContains -> #simple(#setContains, false),
+  #setNotContains -> #simple(#setContains, true),
+  #setUnion -> #simple(#setUnion, false),
+  #setInter -> #simple(#setInter, false),
+  #setDiff -> #simple(#setDiff, false),
+  #bytesMake -> #simple(#bytesMake, false),
+  #bytesGet -> #simple(#bytesGet, false),
+  #bytesLen -> #simple(#bytesLen, false),
+  #bytesSlice -> #simple(#bytesSlice, false),
+  #bytesConcat -> #simple(#bytesConcat, false),
+  #strLen -> #simple(#strLen, false),
+  #strByteLen -> #simple(#strByteLen, false),
+  #strCharAt -> #simple(#strCharAt, false),
+  #strSlice -> #simple(#strSlice, false),
+  #strByteAt -> #simple(#strByteAt, false),
+  #strBytes -> #simple(#strBytes, false),
+  #strCodepoints -> #simple(#strCodepoints, false),
+  #strSplit -> #simple(#strSplit, false),
+  #strLower -> #simple(#strLower, false),
+  #strUpper -> #simple(#strUpper, false),
+  #strTrim -> #simple(#strTrim, false),
+  #strNfc -> #simple(#strNfc, false),
+  #strNfd -> #simple(#strNfd, false),
+  #strNfkc -> #simple(#strNfkc, false),
+  #strNfkd -> #simple(#strNfkd, false),
+  #rangeGet -> #simple(#rangeGet, false),
+  #rangeLen -> #simple(#rangeLen, false),
+  #rangeContains -> #simple(#rangeContains, false),
+  #rangeNotContains -> #simple(#rangeContains, true),
+  #rangeSlice -> #simple(#rangeSlice, false),
+  #seqMake -> #simple(#seqMake, false),
+  #seqConcat -> #simple(#seqConcat, false),
+  #seqRangeSummary -> #seqRangeSummary,
+  #mapPatch(r) -> #mapPatch(r),
+  #arrayPatch(r, c) -> #arrayPatch(r, c),
+  #arraySplice(r, a, c) -> #arraySplice(r, a, c),
+  #fnPatch(r) -> #fnPatch(r),
+  #intervalSetEmpty -> #intervalSet,
+  #intervalSetMake -> #intervalSet,
+  #intervalSetFromRange -> #intervalSet,
+  #intervalSetContains -> #intervalSet,
+  #intervalSetNotContains -> #intervalSet,
+  #intervalSetUnion -> #intervalSet,
+  #intervalSetIntersect -> #intervalSet,
+  #intervalSetDiff -> #intervalSet,
+};

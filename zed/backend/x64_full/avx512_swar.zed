@@ -1,0 +1,499 @@
+//! Pure-Zed x86-64 `AVX2` and `AVX-512VL` SIMD/SWAR machine-code encoders, lowering helpers, and
+//! scalar-reference evaluators (`zed/backend/x64_full/avx512_swar.zed`, `PortCaps = []`).
+//!
+//! Encodes `VPMOVMSKB`, `VPSHUFB`, `VPERMB`, `VPGATHERDQ`, strict-IEEE `VMULPD`/`VADDPD` (default),
+//! fast-math-gated `VFMADD231PD`, and `VPCLMULQDQ` with fail-closed `#secret`/`@cryptosafe`,
+//! `#fastMathRequired`, and Lemire `AVX512VL` vs 512-bit ZMM ISA gating.
+
+import bytes_util.{fits_i32, fits_i8, push_u32};
+import encode_simd.{calc_modrm_rr, reg_ok};
+import isa_tiers.{FEAT, isa_allows_evex_vl, isa_allows_zmm512, isa_has_features};
+import x64_enc_consts.{EVEX, MODRM, OPC_EVEX, OPC_SSE, REGBITS, SIB, VEX, WIDTH};
+
+/// Closed union of SIMD/SWAR encoding and lowering failure atoms.
+type SwarError = #invalidInst | #unsupportedIsa | #fastMathRequired | #secretForbidden;
+
+/// Hardware opcode bytes and bitfield constants for AVX2 / AVX-512VL SWAR kernels.
+SWAR_OPC = {
+  #vpmovmskb -> 215,
+  #vpshufb -> 0,
+  #vpermb -> 141,
+  #vpgatherdq -> 144,
+  #vaddpd -> 88,
+  #vmulpd -> 89,
+  #vfmadd231pd -> 184,
+  #vpclmulqdq -> 68,
+};
+
+/// Constant bitfield masks and lane constants for SWAR encoders and evaluators.
+local SWAR_K = { #lane16 -> 16, #lane16_mask -> 15, #pred_max -> 15, #k_max -> 7, #bits64 -> 64 };
+
+/// Codegen policy controlling ISA mask, explicit `fast_math` opt-in, and `#secret`/`@cryptosafe` gating.
+struct SwarPolicy { host_mask: int, fast_math: bool, is_secret: bool, is_cryptosafe: bool }
+
+/// Constructs a [SwarPolicy] with explicit ISA mask, fast-math flag, and secret/cryptosafe flags.
+swar_policy(host_mask: int, fast_math: bool, is_secret: bool, is_cryptosafe: bool) -> SwarPolicy = SwarPolicy(
+  host_mask:,
+  fast_math:,
+  is_secret:,
+  is_cryptosafe:,
+);
+
+/// Default strict-IEEE public policy (`fast_math: false`, `is_secret: false`, `is_cryptosafe: false`).
+swar_policy_default(host_mask: int) -> SwarPolicy = swar_policy(host_mask, false, false, false);
+
+/// Constant-time `@cryptosafe` policy forbidding secret-indexed gathers and fast-math fusion.
+swar_policy_cryptosafe(host_mask: int) -> SwarPolicy = swar_policy(host_mask, false, true, true);
+
+/// Returns `true` iff [pol] is under `#secret` or `@cryptosafe` constant-time restrictions.
+swar_is_secret_gated(pol: SwarPolicy) -> bool = pol.is_secret || pol.is_cryptosafe;
+
+/// Validates EVEX vector length [ll] (`0=128, 1=256, 2=512`) against Lemire `AVX512VL`/ZMM gating.
+swar_evex_width_ok(host_mask: int, ll: int) -> bool = if ll == EVEX[#ll_128] || ll == EVEX[#ll_256] {
+  isa_allows_evex_vl(host_mask)
+} else if ll == EVEX[#ll_512] { isa_allows_zmm512(host_mask) } else { false };
+
+/// Validates packed EVEX opmask/zeroing byte `pred = aaa + 8 * z` (`z == 1` requires `aaa != 0`).
+swar_pred_ok(pred: int) -> bool = pred >= 0
+  && pred <= SWAR_K[#pred_max]
+  && (shr(pred, REGBITS[#hi_shift]) == 0 || bitAnd(pred, REGBITS[#low3_mask]) != 0);
+
+/// Emits canonical 2-byte (`0xC5`) or 3-byte (`0xC4`) VEX prefix including SIB/VSIB `X` extension bit.
+local emit_vex_x(
+  buf: [int],
+  reg: int,
+  vvvv: int,
+  idx: int,
+  rm: int,
+  map: int,
+  w: int,
+  l: int,
+  pp: int,
+) -> [int] {
+  r_inv = 1 - shr(reg, REGBITS[#hi_shift]);
+  x_inv = 1 - shr(idx, REGBITS[#hi_shift]);
+  b_inv = 1 - shr(rm, REGBITS[#hi_shift]);
+  v_inv = REGBITS[#reg4_mask] - bitAnd(vvvv, REGBITS[#reg4_mask]);
+  if map == VEX[#map_0f] && w == 0 && x_inv == 1 && b_inv == 1 {
+    buf.push(VEX[#vex2]).push(r_inv * VEX[#bit7] + v_inv * MODRM[#reg_step] + l * EVEX[#p1_fixed_bit] + pp)
+  } else {
+    p1 = r_inv * VEX[#bit7] + x_inv * VEX[#bit6] + b_inv * VEX[#bit5] + map;
+    p2 = w * VEX[#bit7] + v_inv * MODRM[#reg_step] + l * EVEX[#p1_fixed_bit] + pp;
+    buf.push(VEX[#vex3]).push(p1).push(p2)
+  }
+}
+
+/// Emits canonical 4-byte (`0x62`) EVEX prefix including SIB/VSIB `X` extension bit.
+local emit_evex_x(
+  buf: [int],
+  reg: int,
+  vvvv: int,
+  idx: int,
+  rm: int,
+  mmm: int,
+  w: int,
+  pp: int,
+  ll: int,
+  pred: int,
+) -> [int] {
+  r_inv = 1 - shr(reg, REGBITS[#hi_shift]);
+  x_inv = 1 - shr(idx, REGBITS[#hi_shift]);
+  b_inv = 1 - shr(rm, REGBITS[#hi_shift]);
+  v_inv = REGBITS[#reg4_mask] - bitAnd(vvvv, REGBITS[#reg4_mask]);
+  p0 = r_inv * VEX[#bit7] + x_inv * VEX[#bit6] + b_inv * VEX[#bit5] + EVEX[#rprime_bit] + mmm;
+  p1 = w * VEX[#bit7] + v_inv * MODRM[#reg_step] + EVEX[#p1_fixed_bit] + pp;
+  p2 = shr(pred, REGBITS[#hi_shift]) * VEX[#bit7]
+    + ll * VEX[#bit5]
+    + EVEX[#vprime_bit]
+    + bitAnd(pred, REGBITS[#low3_mask]);
+  buf.push(EVEX[#lead]).push(p0).push(p1).push(p2)
+}
+
+/// Emits canonical ModRM (`rm=4`) + VSIB byte + `disp0`/`disp8`/`disp32` (with EVEX compressed `disp8*N`).
+local emit_vsib(
+  buf: [int],
+  reg: int,
+  base: int,
+  vidx: int,
+  scale_pow2: int,
+  disp: int,
+  evex_qword: bool,
+) -> [int] {
+  reg3 = bitAnd(reg, REGBITS[#low3_mask]);
+  base3 = bitAnd(base, REGBITS[#low3_mask]);
+  idx3 = bitAnd(vidx, REGBITS[#low3_mask]);
+  sib = scale_pow2 * SIB[#scale_step] + idx3 * MODRM[#reg_step] + base3;
+  d8 = if evex_qword then shr(disp, 3) else disp;
+  scaled_ok = if evex_qword then bitAnd(disp, 7) == 0 && fits_i8(d8) else fits_i8(disp);
+  if disp == 0 && base3 != MODRM[#rm_rip] {
+    buf.push(reg3 * MODRM[#reg_step] + MODRM[#rm_sib]).push(sib)
+  } else if scaled_ok {
+    buf
+      .push(MODRM[#mod_disp8] + reg3 * MODRM[#reg_step] + MODRM[#rm_sib])
+      .push(sib)
+      .push(bitAnd(d8, WIDTH[#byte_mask]))
+  } else { push_u32(buf.push(MODRM[#mod_disp32] + reg3 * MODRM[#reg_step] + MODRM[#rm_sib]).push(sib), disp) }
+}
+
+/// Encodes `VPMOVMSKB r32/r64, xmm/ymm` (`l = 0` for 128-bit AVX, `l = 1` for 256-bit AVX2).
+enc_vpmovmskb(buf: [int], pol: SwarPolicy, dst_gpr: int, src_vec: int, l: int) -> [int] | SwarError {
+  if !reg_ok(dst_gpr) || !reg_ok(src_vec) || l != 0 && l != 1 { #invalidInst } else {
+    req = if l == 1 then FEAT[#avx2] else FEAT[#avx];
+    if !isa_has_features(pol.host_mask, req) { #unsupportedIsa } else {
+      emit_vex_x(buf, dst_gpr, 0, 0, src_vec, VEX[#map_0f], 0, l, VEX[#pp_66])
+        .push(SWAR_OPC[#vpmovmskb])
+        .push(calc_modrm_rr(dst_gpr, src_vec))
+    }
+  }
+}
+
+/// Encodes AVX/AVX2 VEX `VPSHUFB dst, src1, src2` (`l = 0` for 128-bit, `l = 1` for 256-bit).
+enc_vpshufb_vex(buf: [int], pol: SwarPolicy, dst: int, src1: int, src2: int, l: int) -> [int] | SwarError {
+  if !reg_ok(dst) || !reg_ok(src1) || !reg_ok(src2) || l != 0 && l != 1 { #invalidInst } else {
+    req = if l == 1 then FEAT[#avx2] else FEAT[#avx];
+    if !isa_has_features(pol.host_mask, req) { #unsupportedIsa } else {
+      emit_vex_x(buf, dst, src1, 0, src2, VEX[#map_0f38], 0, l, VEX[#pp_66])
+        .push(SWAR_OPC[#vpshufb])
+        .push(calc_modrm_rr(dst, src2))
+    }
+  }
+}
+
+/// Encodes AVX-512BW (+ VL/ZMM) EVEX `VPSHUFB dst{k}{z}, src1, src2`.
+enc_vpshufb_evex(buf: [int], pol: SwarPolicy, dst: int, src1: int, src2: int, ll: int, pred: int) -> [int]
+  | SwarError {
+  if !reg_ok(dst) || !reg_ok(src1) || !reg_ok(src2) || !swar_pred_ok(pred) {
+    #invalidInst
+  } else if !swar_evex_width_ok(pol.host_mask, ll) || !isa_has_features(pol.host_mask, FEAT[#avx512bw]) {
+    #unsupportedIsa
+  } else {
+    emit_evex_x(buf, dst, src1, 0, src2, VEX[#map_0f38], 0, VEX[#pp_66], ll, pred)
+      .push(SWAR_OPC[#vpshufb])
+      .push(calc_modrm_rr(dst, src2))
+  }
+}
+
+/// Encodes AVX-512VBMI (+ VL/ZMM) EVEX `VPERMB dst{k}{z}, src1, src2`.
+enc_vpermb_evex(buf: [int], pol: SwarPolicy, dst: int, src1: int, src2: int, ll: int, pred: int) -> [int]
+  | SwarError {
+  if !reg_ok(dst) || !reg_ok(src1) || !reg_ok(src2) || !swar_pred_ok(pred) {
+    #invalidInst
+  } else if !swar_evex_width_ok(pol.host_mask, ll) || !isa_has_features(pol.host_mask, FEAT[#avx512vbmi]) {
+    #unsupportedIsa
+  } else {
+    emit_evex_x(buf, dst, src1, 0, src2, VEX[#map_0f38], 0, VEX[#pp_66], ll, pred)
+      .push(OPC_EVEX[#vpermb])
+      .push(calc_modrm_rr(dst, src2))
+  }
+}
+
+/// Encodes AVX2 VEX `VPGATHERDQ dst, [base + vidx*2^scale + disp], mask_vec` (fail-closed under `#secret`).
+enc_vpgatherdq_vex(
+  buf: [int],
+  pol: SwarPolicy,
+  dst: int,
+  base: int,
+  vidx: int,
+  scale_pow2: int,
+  disp: int,
+  mask_vec: int,
+  l: int,
+) -> [int] | SwarError {
+  if swar_is_secret_gated(pol) { #secretForbidden } else if !reg_ok(dst)
+    || !reg_ok(base)
+    || !reg_ok(vidx)
+    || !reg_ok(mask_vec)
+    || dst == vidx
+    || dst == mask_vec
+    || vidx == mask_vec
+    || scale_pow2 < 0
+    || scale_pow2 > SIB[#scale_max]
+    || !fits_i32(disp)
+    || l != 0 && l != 1 { #invalidInst } else if !isa_has_features(pol.host_mask, FEAT[#avx2]) {
+    #unsupportedIsa
+  } else {
+    emit_vsib(
+      emit_vex_x(buf, dst, mask_vec, vidx, base, VEX[#map_0f38], 1, l, VEX[#pp_66]).push(
+        SWAR_OPC[#vpgatherdq],
+      ),
+      dst,
+      base,
+      vidx,
+      scale_pow2,
+      disp,
+      false,
+    )
+  }
+}
+
+/// Encodes AVX-512VL/F EVEX `VPGATHERDQ dst{k}, [base + vidx*2^scale + disp]` (fail-closed under `#secret`).
+enc_vpgatherdq_evex(
+  buf: [int],
+  pol: SwarPolicy,
+  dst: int,
+  base: int,
+  vidx: int,
+  scale_pow2: int,
+  disp: int,
+  k_reg: int,
+  ll: int,
+) -> [int] | SwarError {
+  if swar_is_secret_gated(pol) { #secretForbidden } else if !reg_ok(dst)
+    || !reg_ok(base)
+    || !reg_ok(vidx)
+    || dst == vidx
+    || k_reg < 1
+    || k_reg > SWAR_K[#k_max]
+    || scale_pow2 < 0
+    || scale_pow2 > SIB[#scale_max]
+    || !fits_i32(disp) { #invalidInst } else if !swar_evex_width_ok(pol.host_mask, ll) {
+    #unsupportedIsa
+  } else {
+    emit_vsib(
+      emit_evex_x(buf, dst, 0, vidx, base, VEX[#map_0f38], 1, VEX[#pp_66], ll, k_reg).push(
+        SWAR_OPC[#vpgatherdq],
+      ),
+      dst,
+      base,
+      vidx,
+      scale_pow2,
+      disp,
+      true,
+    )
+  }
+}
+
+/// Encodes strict-IEEE AVX VEX `VMULPD` (`is_mul = true`) or `VADDPD` (`is_mul = false`).
+enc_pd_arith_vex(buf: [int], pol: SwarPolicy, dst: int, src1: int, src2: int, l: int, is_mul: bool) -> [int]
+  | SwarError {
+  if !reg_ok(dst) || !reg_ok(src1) || !reg_ok(src2) || l != 0 && l != 1 {
+    #invalidInst
+  } else if !isa_has_features(pol.host_mask, FEAT[#avx]) { #unsupportedIsa } else {
+    opc = if is_mul then SWAR_OPC[#vmulpd] else SWAR_OPC[#vaddpd];
+    emit_vex_x(buf, dst, src1, 0, src2, VEX[#map_0f], 0, l, VEX[#pp_66])
+      .push(opc)
+      .push(calc_modrm_rr(dst, src2))
+  }
+}
+
+/// Encodes strict-IEEE AVX-512VL/F EVEX `VMULPD` (`is_mul = true`) or `VADDPD` (`is_mul = false`).
+enc_pd_arith_evex(
+  buf: [int],
+  pol: SwarPolicy,
+  dst: int,
+  src1: int,
+  src2: int,
+  ll: int,
+  pred: int,
+  is_mul: bool,
+) -> [int] | SwarError {
+  if !reg_ok(dst) || !reg_ok(src1) || !reg_ok(src2) || !swar_pred_ok(pred) {
+    #invalidInst
+  } else if !swar_evex_width_ok(pol.host_mask, ll) { #unsupportedIsa } else {
+    opc = if is_mul then SWAR_OPC[#vmulpd] else SWAR_OPC[#vaddpd];
+    emit_evex_x(buf, dst, src1, 0, src2, VEX[#map_0f], 1, VEX[#pp_66], ll, pred)
+      .push(opc)
+      .push(calc_modrm_rr(dst, src2))
+  }
+}
+
+/// Encodes FMA3 VEX `VFMADD231PD dst, src1, src2` — fail-closed `#fastMathRequired` without `pol.fast_math`.
+enc_vfmadd231pd_vex(buf: [int], pol: SwarPolicy, dst: int, src1: int, src2: int, l: int) -> [int]
+  | SwarError {
+  if !pol.fast_math { #fastMathRequired } else if !reg_ok(dst)
+    || !reg_ok(src1)
+    || !reg_ok(src2)
+    || l != 0 && l != 1 { #invalidInst } else if !isa_has_features(pol.host_mask, FEAT[#fma]) {
+    #unsupportedIsa
+  } else {
+    emit_vex_x(buf, dst, src1, 0, src2, VEX[#map_0f38], 1, l, VEX[#pp_66])
+      .push(SWAR_OPC[#vfmadd231pd])
+      .push(calc_modrm_rr(dst, src2))
+  }
+}
+
+/// Encodes AVX-512VL/F EVEX `VFMADD231PD dst{k}{z}, src1, src2` — fail-closed without `pol.fast_math`.
+enc_vfmadd231pd_evex(buf: [int], pol: SwarPolicy, dst: int, src1: int, src2: int, ll: int, pred: int) -> [int]
+  | SwarError {
+  if !pol.fast_math { #fastMathRequired } else if !reg_ok(dst)
+    || !reg_ok(src1)
+    || !reg_ok(src2)
+    || !swar_pred_ok(pred) { #invalidInst } else if !swar_evex_width_ok(pol.host_mask, ll) {
+    #unsupportedIsa
+  } else {
+    emit_evex_x(buf, dst, src1, 0, src2, VEX[#map_0f38], 1, VEX[#pp_66], ll, pred)
+      .push(SWAR_OPC[#vfmadd231pd])
+      .push(calc_modrm_rr(dst, src2))
+  }
+}
+
+/// Encodes AVX / VPCLMULQDQ VEX `VPCLMULQDQ dst, src1, src2, imm8` (`l = 0` for 128-bit, `l = 1` for
+/// 256-bit).
+enc_vpclmulqdq_vex(buf: [int], pol: SwarPolicy, dst: int, src1: int, src2: int, l: int, imm8: int) -> [int]
+  | SwarError {
+  if !reg_ok(dst)
+    || !reg_ok(src1)
+    || !reg_ok(src2)
+    || l != 0 && l != 1
+    || imm8 < 0
+    || imm8 > WIDTH[#byte_mask] { #invalidInst } else {
+    req = if l == 1 then bitOr(FEAT[#avx], FEAT[#vpclmulqdq]) else bitOr(FEAT[#avx], FEAT[#pclmulqdq]);
+    if !isa_has_features(pol.host_mask, req) { #unsupportedIsa } else {
+      emit_vex_x(buf, dst, src1, 0, src2, VEX[#map_0f3a], 0, l, VEX[#pp_66])
+        .push(OPC_SSE[#pclmulqdq])
+        .push(calc_modrm_rr(dst, src2))
+        .push(imm8)
+    }
+  }
+}
+
+/// Encodes AVX-512VL/F + VPCLMULQDQ EVEX `VPCLMULQDQ dst, src1, src2, imm8` (unmasked, `pred == 0`).
+enc_vpclmulqdq_evex(buf: [int], pol: SwarPolicy, dst: int, src1: int, src2: int, ll: int, imm8: int) -> [int]
+  | SwarError {
+  if !reg_ok(dst) || !reg_ok(src1) || !reg_ok(src2) || imm8 < 0 || imm8 > WIDTH[#byte_mask] {
+    #invalidInst
+  } else if !swar_evex_width_ok(pol.host_mask, ll) || !isa_has_features(pol.host_mask, FEAT[#vpclmulqdq]) {
+    #unsupportedIsa
+  } else {
+    emit_evex_x(buf, dst, src1, 0, src2, VEX[#map_0f3a], 0, VEX[#pp_66], ll, 0)
+      .push(OPC_SSE[#pclmulqdq])
+      .push(calc_modrm_rr(dst, src2))
+      .push(imm8)
+  }
+}
+
+/// Lowers `dst = src1 * src2 + dst`: strict-IEEE `VMULPD`+`VADDPD` by default, `VFMADD231PD` only under
+/// explicit `pol.fast_math`.
+lower_mul_add_pd(
+  buf: [int],
+  pol: SwarPolicy,
+  dst: int,
+  src1: int,
+  src2: int,
+  tmp: int,
+  ll: int,
+  use_evex: bool,
+) -> [int] | SwarError {
+  if pol.fast_math {
+    if use_evex then enc_vfmadd231pd_evex(buf, pol, dst, src1, src2, ll, 0) else enc_vfmadd231pd_vex(
+      buf,
+      pol,
+      dst,
+      src1,
+      src2,
+      ll,
+    )
+  } else if tmp == dst || tmp == src1 || tmp == src2 { #invalidInst } else if use_evex {
+    match enc_pd_arith_evex(buf, pol, tmp, src1, src2, ll, 0, true) {
+      #invalidInst -> #invalidInst,
+      #unsupportedIsa -> #unsupportedIsa,
+      #fastMathRequired -> #fastMathRequired,
+      #secretForbidden -> #secretForbidden,
+      b1 -> enc_pd_arith_evex(b1, pol, dst, dst, tmp, ll, 0, false),
+    }
+  } else {
+    match enc_pd_arith_vex(buf, pol, tmp, src1, src2, ll, true) {
+      #invalidInst -> #invalidInst,
+      #unsupportedIsa -> #unsupportedIsa,
+      #fastMathRequired -> #fastMathRequired,
+      #secretForbidden -> #secretForbidden,
+      b1 -> enc_pd_arith_vex(b1, pol, dst, dst, tmp, ll, false),
+    }
+  }
+}
+
+/// Lowers byte LUT shuffle: selects AVX-512VBMI `VPERMB` when supported, else falls back to AVX2 `VPSHUFB`.
+lower_byte_lut(buf: [int], pol: SwarPolicy, dst: int, tbl: int, idx: int, ll: int) -> [int]
+  | SwarError = if swar_evex_width_ok(pol.host_mask, ll)
+  && isa_has_features(pol.host_mask, FEAT[#avx512vbmi]) {
+  enc_vpermb_evex(buf, pol, dst, idx, tbl, ll, 0)
+} else if ll == EVEX[#ll_128] || ll == EVEX[#ll_256] { enc_vpshufb_vex(buf, pol, dst, tbl, idx, ll) } else {
+  #unsupportedIsa
+};
+
+/// Lowers indexed 64-bit gather: fail-closed `#secretForbidden` under `#secret`/`@cryptosafe`.
+lower_gather_dq(
+  buf: [int],
+  pol: SwarPolicy,
+  dst: int,
+  base: int,
+  vidx: int,
+  scale_pow2: int,
+  disp: int,
+  mask_or_k: int,
+  ll: int,
+) -> [int] | SwarError = if swar_is_secret_gated(pol) { #secretForbidden } else if swar_evex_width_ok(
+  pol.host_mask,
+  ll,
+) { enc_vpgatherdq_evex(buf, pol, dst, base, vidx, scale_pow2, disp, mask_or_k, ll) } else if ll
+  == EVEX[#ll_128]
+  || ll == EVEX[#ll_256] {
+  enc_vpgatherdq_vex(buf, pol, dst, base, vidx, scale_pow2, disp, mask_or_k, ll)
+} else { #unsupportedIsa };
+
+/// Reference lane evaluator for `VPMOVMSKB`: packs MSB (bit 7) of each byte in [bytes] into an integer mask.
+eval_vpmovmskb(bytes: [int]) -> int = loop i {
+  initial .mask = 0;
+  while i < bytes.len;
+  b = bitAnd(bytes[i] else #outOfBounds -> 0, WIDTH[#byte_mask]);
+  if bitAnd(b, WIDTH[#byte_sign_bit]) != 0 {
+    mask' = bitOr(mask, shl(1, i));
+  };
+}.mask;
+
+/// Reference lane evaluator for `VPSHUFB` (16-byte in-lane LUT; control bit 7 zeroes output byte).
+eval_vpshufb(tbl: [int], idx: [int]) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < idx.len;
+  lane_base = i div SWAR_K[#lane16] * SWAR_K[#lane16];
+  ctl = bitAnd(idx[i] else #outOfBounds -> 0, WIDTH[#byte_mask]);
+  v = if bitAnd(ctl, WIDTH[#byte_sign_bit]) != 0 { 0 } else {
+    bitAnd(tbl[lane_base + bitAnd(ctl, SWAR_K[#lane16_mask])] else #outOfBounds -> 0, WIDTH[#byte_mask])
+  };
+  out' = out.push(v);
+}.out;
+
+/// Reference lane evaluator for `VPERMB` (full cross-lane byte permutation modulo table length).
+eval_vpermb(tbl: [int], idx: [int]) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < idx.len;
+  mask = if tbl.len > 0 then tbl.len - 1 else 0;
+  sel = bitAnd(idx[i] else #outOfBounds -> 0, mask);
+  out' = out.push(bitAnd(tbl[sel] else #outOfBounds -> 0, WIDTH[#byte_mask]));
+}.out;
+
+/// Reference lane evaluator for `VPGATHERDQ`: loads `mem[idxs[i]]` where `mask[i] != 0`, else `passthru[i]`.
+eval_vpgatherdq(mem: [int], idxs: [int], mask: [int], passthru: [int]) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < idxs.len;
+  m = mask[i] else #outOfBounds -> 0;
+  v = if m != 0 { mem[idxs[i] else #outOfBounds -> 0] else #outOfBounds -> 0 } else {
+    passthru[i] else #outOfBounds -> 0
+  };
+  out' = out.push(v);
+}.out;
+
+/// Reference strict-IEEE `VMULPD` + `VADDPD` evaluator (`(a[i] * b[i]) + c[i]` with two roundings).
+eval_mul_add_pd_ieee(a: [f64], b: [f64], c: [f64]) -> [f64] = loop i {
+  initial .out: [f64] = [];
+  while i < a.len;
+  prod = (a[i] else #outOfBounds -> 0.0) * (b[i] else #outOfBounds -> 0.0);
+  out' = out.push(prod + (c[i] else #outOfBounds -> 0.0));
+}.out;
+
+/// Reference GF(2) 64x64 -> 128-bit carryless polynomial multiply `(lo, hi)` matching `VPCLMULQDQ`.
+eval_pclmulqdq_u64(a: int, b: int) -> (int, int) {
+  st = loop bit {
+    initial .lo = 0;
+    initial .hi = 0;
+    while bit < SWAR_K[#bits64];
+    if bitAnd(shr(b, bit), 1) != 0 {
+      lo' = bitXor(lo, shl(a, bit));
+      rsh = SWAR_K[#bits64] - bit;
+      if bit > 0 && rsh > 0 {
+        hi' = bitXor(hi, bitAnd(shr(a, rsh), shl(1, bit) - 1));
+      };
+    };
+  };
+  (st.lo, st.hi)
+}

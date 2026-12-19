@@ -32,11 +32,11 @@ overload_shim_registry_new() -> OverloadShimRegistry = OverloadShimRegistry(by_k
 
 /// Builds canonical comma-separated sorted key string for a candidate `DefId` list.
 local candidates_key(sorted: [int]) -> Utf8String = loop i {
-  initial .acc = "";
+  initial .acc: [Utf8String] = [];
   while i < sorted.len;
   s = int_to_str(get_int(sorted, i, 0));
-  acc' = if i == 0 then s else acc ++ "," ++ s;
-}.acc;
+  acc' = acc.push(s);
+}.acc.concat(",");
 
 /// Registers or reuses a collision-free overload group name `__zed_ov<idx>_<orig_name>` (`intern`).
 ///

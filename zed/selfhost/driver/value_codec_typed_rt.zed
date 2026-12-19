@@ -168,12 +168,12 @@ values_bit_identical_impl(va: ValArena, lhs: ValId, rhs: ValId) -> bool {
 /// Surface representation string.
 write_interval_set_surface_impl(ivs: [ClosedI64]) -> Utf8String {
   body = loop i {
-    initial .out = "";
+    initial .out: [Utf8String] = [];
     while i < ivs.len;
     iv = ivs[i] else #outOfBounds -> ClosedI64(lo: 0, hi: 0);
     piece = int_to_str(iv.lo) ++ "..=" ++ int_to_str(iv.hi);
-    out' = if i == 0 then piece else out ++ ", " ++ piece;
-  }.out;
+    out' = out.push(piece);
+  }.out.concat(", ");
   "IntervalSet([" ++ body ++ "])"
 }
 
@@ -186,12 +186,12 @@ write_interval_set_surface_impl(ivs: [ClosedI64]) -> Utf8String {
 /// Surface representation string.
 write_bytes_surface_impl(bs: [int]) -> Utf8String {
   body = loop i {
-    initial .out = "";
+    initial .out: [Utf8String] = [];
     while i < bs.len;
     b = bitAnd(get_int(bs, i, 0), 255);
     piece = int_to_str(b);
-    out' = if i == 0 then piece else out ++ ", " ++ piece;
-  }.out;
+    out' = out.push(piece);
+  }.out.concat(", ");
   "Bytes(" ++ body ++ ")"
 }
 

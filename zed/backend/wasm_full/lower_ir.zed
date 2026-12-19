@@ -297,8 +297,8 @@ ZIR_LOCAL_SET = ZIR_OP[#localSet];
 /// Compatibility alias for `ZIR_OP[#localTee]`.
 ZIR_LOCAL_TEE = ZIR_OP[#localTee];
 
-/// Secondary operand flag (`arg1 == 1`) enabling exact 64-bit `int` overflow promotion to `S1BigInt`.
-ZIR_INT_CHECKED = 1;
+/// Secondary immediate flags selecting unchecked (`0`) vs checked `int` (`1`, `i64` fast + BigInt slow).
+ZIR_INT_MODE = { #unchecked <-> 0, #checked <-> 1 };
 
 /// Maps zero-operand arithmetic/comparison/bitmanip Low-ZIR opcodes (`10..=52`, `92..=96`) to Wasm bytes.
 map_simple_core_op(op: int) -> int = if op == ZIR_OP[#i64Clz] { WASM_OP[#i64Clz] } else if op

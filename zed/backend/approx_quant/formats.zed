@@ -65,12 +65,15 @@ qfmt_has_inf(elem: int) -> bool = elem is int[12, 17..=18];
 
 qfmt_has_signed_zero(elem: int) -> bool = elem is int[8..=12, 15, 17..=18];
 
+/// Bijective NaN encoding discriminants (`0..=4`).
+local QFMT_NAN = { #none <-> 0, #fn <-> 1, #ieee <-> 2, #fnuz <-> 3, #e8m0 <-> 4 };
+
 qfmt_nan_encoding(elem: int) -> int | #unknownFormat = match elem {
-  (is int[0..=10, 19]) -> 0,
-  (11 | 15) -> 1,
-  (is int[12, 17..=18]) -> 2,
-  (is int[13..=14]) -> 3,
-  16 -> 4,
+  (is int[0..=10, 19]) -> QFMT_NAN[#none],
+  (11 | 15) -> QFMT_NAN[#fn],
+  (is int[12, 17..=18]) -> QFMT_NAN[#ieee],
+  (is int[13..=14]) -> QFMT_NAN[#fnuz],
+  16 -> QFMT_NAN[#e8m0],
   _ -> #unknownFormat,
 };
 

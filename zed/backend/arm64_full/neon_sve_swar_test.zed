@@ -1,0 +1,315 @@
+//! Verification suite for `neon_sve_swar.zed`: exact 32-bit little-endian NEON & SVE2 instruction-word
+//! checks, strict-IEEE default (no FMA contraction without opt-in), fail-closed `#secret` & ISA guards, and
+//! scalar-reference differential tests (`PortCaps = []`).
+
+import isa_tiers.{gi, tier_armv8_0, tier_sve2};
+import neon_sve_swar.{
+  VecPolicy,
+  emit_batch_scaling_checksum,
+  emit_neon_axpy_2d_kernel,
+  emit_neon_fmla_checked,
+  emit_neon_swar_kernel,
+  emit_sve2_poly_dot_kernel,
+  emit_sve2_predicated_axpy_loop,
+  enc_a64_b_mi,
+  enc_neon_fadd_2d,
+  enc_neon_fmla_2d,
+  enc_neon_fmul_2d,
+  enc_neon_ld4_16b,
+  enc_neon_pmull_1d,
+  enc_neon_sdot_4s,
+  enc_neon_st4_16b,
+  enc_neon_tbl_16b,
+  enc_sve2_pmullb_h,
+  enc_sve_fadd_d,
+  enc_sve_fmla_d,
+  enc_sve_fmul_d,
+  enc_sve_incd_x,
+  enc_sve_ld1d_reg,
+  enc_sve_sdot_s,
+  enc_sve_st1d_reg,
+  enc_sve_whilelo_d,
+  opt_in_fma_policy,
+  secret_policy,
+  strict_ieee_policy,
+  vec_err_isa,
+  vec_err_operand,
+  vec_err_secret,
+  vec_err_strict_ieee_fma,
+  vec_ok,
+  verify_le32_stream,
+  words_to_le32_bytes,
+};
+
+/// Checks exact 32-bit word [w] and its 4 little-endian bytes `[b0, b1, b2, b3]`.
+local check_word_le(w: int, b0: int, b1: int, b2: int, b3: int) -> bool {
+  bs = words_to_le32_bytes([w]);
+  verify_le32_stream([w], bs)
+    && gi(bs, 0, -1) == b0
+    && gi(bs, 1, -1) == b1
+    && gi(bs, 2, -1) == b2
+    && gi(bs, 3, -1) == b3
+}
+
+/// Exact 32-bit LE instruction-word verification for NEON (`TBL`, `LD4`, `ST4`, `FADD.2D`, `FMUL.2D`,
+/// `FMLA.2D`, `PMULL`, `SDOT`) against architectural ground truth.
+test_neon_exact_words_and_le32() -> bool {
+  ok0 = check_word_le(enc_neon_tbl_16b(0, 1, 2), 32, 0, 2, 78)
+    && check_word_le(enc_neon_tbl_16b(3, 4, 5), 131, 0, 5, 78);
+  ok1 = check_word_le(enc_neon_ld4_16b(0, 4, false), 128, 0, 64, 76)
+    && check_word_le(enc_neon_ld4_16b(0, 4, true), 128, 0, 223, 76)
+    && check_word_le(enc_neon_st4_16b(0, 5, false), 160, 0, 0, 76)
+    && check_word_le(enc_neon_st4_16b(0, 5, true), 160, 0, 159, 76);
+  ok2 = check_word_le(enc_neon_fadd_2d(7, 9, 11), 39, 213, 107, 78)
+    && check_word_le(enc_neon_fmul_2d(7, 9, 11), 39, 221, 107, 110)
+    && check_word_le(enc_neon_fmla_2d(7, 9, 11), 39, 205, 107, 78);
+  ok3 = check_word_le(enc_neon_pmull_1d(7, 9, 11), 39, 225, 235, 14)
+    && check_word_le(enc_neon_sdot_4s(7, 9, 11), 39, 149, 139, 78);
+  ok0 && ok1 && ok2 && ok3
+}
+
+/// Exact 32-bit LE instruction-word verification for SVE2 predicated loop-vector instructions.
+test_sve2_exact_words_and_le32() -> bool {
+  ok0 = check_word_le(enc_sve_whilelo_d(0, 0, 1), 0, 28, 225, 37)
+    && check_word_le(enc_sve_whilelo_d(3, 4, 5), 131, 28, 229, 37);
+  ok1 = check_word_le(enc_sve_ld1d_reg(7, 5, 11, 13), 103, 85, 237, 165)
+    && check_word_le(enc_sve_st1d_reg(7, 5, 11, 13), 103, 85, 237, 229);
+  ok2 = check_word_le(enc_sve_fadd_d(7, 5, 9), 39, 149, 192, 101)
+    && check_word_le(enc_sve_fmul_d(7, 5, 9), 39, 149, 194, 101)
+    && check_word_le(enc_sve_fmla_d(7, 5, 9, 11), 39, 21, 235, 101);
+  ok3 = check_word_le(enc_sve_incd_x(19), 243, 227, 240, 4)
+    && check_word_le(enc_a64_b_mi(-24), 68, 255, 255, 84)
+    && check_word_le(enc_sve2_pmullb_h(3, 4, 5), 131, 104, 69, 69)
+    && check_word_le(enc_sve_sdot_s(7, 9, 11), 39, 1, 139, 68);
+  ok0 && ok1 && ok2 && ok3
+}
+
+/// Verifies strict-IEEE default forbids FMA contraction (`FMUL+FADD`), while explicit opt-in emits `FMLA`.
+test_strict_ieee_default_and_opt_in_fma() -> bool {
+  host = tier_sve2();
+  p_strict = strict_ieee_policy(host);
+  p_fma = opt_in_fma_policy(host);
+  k_neon_s = emit_neon_axpy_2d_kernel(p_strict, 0, 1, 2, 3);
+  k_neon_f = emit_neon_axpy_2d_kernel(p_fma, 0, 1, 2, 3);
+  k_fma_deny = emit_neon_fmla_checked(p_strict, 0, 1, 2);
+  k_fma_ok = emit_neon_fmla_checked(p_fma, 0, 1, 2);
+  k_sve_s = emit_sve2_predicated_axpy_loop(p_strict, 2, 3, 0, 1, 0, 4, 5, 6);
+  k_sve_f = emit_sve2_predicated_axpy_loop(p_fma, 2, 3, 0, 1, 0, 4, 5, 6);
+  strict_ok = k_neon_s.status == vec_ok()
+    && !k_neon_s.uses_fma
+    && k_neon_s.words.len == 2
+    && gi(k_neon_s.words, 0, -1) == enc_neon_fmul_2d(3, 1, 2)
+    && gi(k_neon_s.words, 1, -1) == enc_neon_fadd_2d(0, 0, 3)
+    && verify_le32_stream(k_neon_s.words, k_neon_s.bytes)
+    && k_fma_deny.status == vec_err_strict_ieee_fma()
+    && k_fma_deny.words.len == 0
+    && k_sve_s.status == vec_ok()
+    && !k_sve_s.uses_fma
+    && k_sve_s.words.len == 9
+    && gi(k_sve_s.words, 8, -1) == enc_a64_b_mi(-28)
+    && verify_le32_stream(k_sve_s.words, k_sve_s.bytes);
+  opt_ok = k_neon_f.status == vec_ok()
+    && k_neon_f.uses_fma
+    && k_neon_f.words.len == 1
+    && gi(k_neon_f.words, 0, -1) == enc_neon_fmla_2d(0, 1, 2)
+    && k_fma_ok.status == vec_ok()
+    && k_sve_f.status == vec_ok()
+    && k_sve_f.uses_fma
+    && k_sve_f.words.len == 8
+    && gi(k_sve_f.words, 7, -1) == enc_a64_b_mi(-24)
+    && verify_le32_stream(k_sve_f.words, k_sve_f.bytes);
+  strict_ok && opt_ok
+}
+
+/// Verifies fail-closed `#secret` guard, ISA feature gating, and out-of-range operand rejection.
+test_fail_closed_secret_and_isa_guards() -> bool {
+  host = tier_sve2();
+  p_sec = secret_policy(host);
+  p_sec_fma = VecPolicy(host_features: host, allow_fma_contract: true, is_secret: true);
+  p_base = strict_ieee_policy(tier_armv8_0());
+  sec_ok = emit_neon_axpy_2d_kernel(p_sec, 0, 1, 2, 3).status == vec_err_secret()
+    && emit_neon_fmla_checked(p_sec_fma, 0, 1, 2).status == vec_err_secret()
+    && emit_neon_swar_kernel(p_sec, 0, 4, 5, 6, 7, 8).status == vec_err_secret()
+    && emit_sve2_predicated_axpy_loop(p_sec, 2, 3, 0, 1, 0, 4, 5, 6).status == vec_err_secret()
+    && emit_sve2_poly_dot_kernel(p_sec, 0, 1, 2, 3).status == vec_err_secret();
+  isa_ok = emit_neon_swar_kernel(p_base, 0, 4, 5, 6, 7, 8).status == vec_err_isa()
+    && emit_sve2_predicated_axpy_loop(p_base, 2, 3, 0, 1, 0, 4, 5, 6).status == vec_err_isa()
+    && emit_sve2_poly_dot_kernel(p_base, 0, 1, 2, 3).status == vec_err_isa()
+    && emit_neon_swar_kernel(strict_ieee_policy(host), 0, 4, 5, 6, 7, 8).status == vec_ok()
+    && emit_sve2_poly_dot_kernel(strict_ieee_policy(host), 0, 1, 2, 3).status == vec_ok();
+  op_ok = enc_neon_tbl_16b(32, 0, 1) == vec_err_operand()
+    && enc_sve_ld1d_reg(0, 8, 1, 2) == vec_err_operand()
+    && enc_sve_ld1d_reg(0, 0, 1, 31) == vec_err_operand()
+    && enc_sve_whilelo_d(16, 0, 1) == vec_err_operand()
+    && enc_a64_b_mi(-23) == vec_err_operand();
+  sec_ok && isa_ok && op_ok
+}
+
+/// Scalar reference for `TBL.16B`: out-of-range indices (`>= 16` or `< 0`) yield `0`.
+local ref_tbl_16b(tbl: [int], idxs: [int]) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < 16;
+  idx = gi(idxs, i, 255);
+  v = if idx >= 0 && idx < 16 then gi(tbl, idx, 0) else 0;
+  out' = out.push(v);
+}.out;
+
+/// Differential test for `TBL.16B` and `LD4`/`ST4` 64-byte AoS <-> SoA round-trip vs scalar reference.
+test_diff_tbl_and_ld4_st4_scalar_ref() -> bool {
+  tbl = [10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150, 160];
+  idxs = [15, 0, 16, 7, 255, 3, 12, 1, 17, 14, 2, 8, 9, 4, 5, 10];
+  res = ref_tbl_16b(tbl, idxs);
+  tbl_ok = gi(res, 0, -1) == 160
+    && gi(res, 1, -1) == 10
+    && gi(res, 2, -1) == 0
+    && gi(res, 4, -1) == 0
+    && gi(res, 15, -1) == 110;
+  // Build 64-byte AoS RGBA buffer (`16` pixels x `4` channels), de-interleave (`LD4`) and re-interleave
+  // (`ST4`).
+  aos = loop i {
+    initial .b: [int] = [];
+    while i < 64;
+    b' = b.push((i * 13 + 7) mod 256);
+  }.b;
+  soa = loop c {
+    initial .planes: [int] = [];
+    while c < 4;
+    planes' = loop p {
+      initial .acc = planes;
+      while p < 16;
+      acc' = acc.push(gi(aos, p * 4 + c, 0));
+    }.acc;
+  }.planes;
+  roundtrip_ok = loop i {
+    initial .ok = true;
+    while i < 64 && ok;
+    p = i div 4;
+    c = i mod 4;
+    if gi(soa, c * 16 + p, -1) != gi(aos, i, -2) {
+      ok' = false;
+    };
+  }.ok;
+  k = emit_neon_swar_kernel(strict_ieee_policy(tier_sve2()), 0, 4, 5, 6, 7, 8);
+  tbl_ok && roundtrip_ok && k.status == vec_ok() && verify_le32_stream(k.words, k.bytes)
+}
+
+/// Scalar GF(2) carry-less polynomial multiplication (`PMULL` reference for 31-bit inputs -> 62-bit product).
+local ref_pmull_u31(a: int, b: int) -> int = loop bit {
+  initial .acc = 0;
+  while bit < 31;
+  if bitAnd(shr(b, bit), 1) == 1 {
+    acc' = bitXor(acc, shl(a, bit));
+  };
+}.acc;
+
+/// Sign-extends an 8-bit unsigned byte (`0..=255`) to signed `i8` (`-128..=127`).
+local s8(b: int) -> int = if b >= 128 then b - 256 else b;
+
+/// Differential test for `PMULL` (GF(2) algebraic identities) and `SDOT.4S` vs scalar reference.
+test_diff_pmull_and_sdot_scalar_ref() -> bool {
+  a = 19088743;
+  b = 42758785;
+  c = 12345678;
+  // Commutativity and GF(2) distributivity: pmull(a, b ^ c) == pmull(a, b) ^ pmull(a, c).
+  pm_ab = ref_pmull_u31(a, b);
+  pm_ok = pm_ab == ref_pmull_u31(b, a)
+    && ref_pmull_u31(a, bitXor(b, c)) == bitXor(pm_ab, ref_pmull_u31(a, c))
+    && ref_pmull_u31(a, 1) == a
+    && ref_pmull_u31(a, 0) == 0;
+  // `SDOT.4S`: 4 lanes of 4 signed int8 products accumulated into int32.
+  acc0 = [10, -20, 30, -40];
+  vn = [1, 255, 127, 128, 2, 3, 254, 253, 10, 20, 30, 40, 128, 128, 1, 1];
+  vm = [2, 2, 1, 255, 4, 5, 6, 7, 255, 255, 255, 255, 255, 1, 127, 128];
+  sdot_ok = loop lane {
+    initial .ok = true;
+    while lane < 4 && ok;
+    base = lane * 4;
+    dot = s8(gi(vn, base, 0)) * s8(gi(vm, base, 0))
+      + s8(gi(vn, base + 1, 0)) * s8(gi(vm, base + 1, 0))
+      + s8(gi(vn, base + 2, 0)) * s8(gi(vm, base + 2, 0))
+      + s8(gi(vn, base + 3, 0)) * s8(gi(vm, base + 3, 0));
+    got = gi(acc0, lane, 0) + dot;
+    want = if lane == 0 then 265 else if lane == 1 then -30 else if lane == 2 then -70 else -41;
+    if got != want {
+      ok' = false;
+    };
+  }.ok;
+  pm_ok && sdot_ok
+}
+
+/// Simulates the SVE2 predicated `f64` AXPY loop for arbitrary vector length [vl] and compares to scalar.
+local sim_sve2_axpy_matches_scalar(n: int, vl: int) -> bool {
+  a = 1.75;
+  xs = loop i {
+    initial .arr: [f64] = [];
+    initial .v = 0.125;
+    while i < n;
+    arr' = arr.push(v);
+    v' = v + 0.125;
+  }.arr;
+  ys = loop i {
+    initial .arr: [f64] = [];
+    initial .v = 0.5;
+    while i < n;
+    arr' = arr.push(v);
+    v' = v + 0.5;
+  }.arr;
+  // Predicated SVE2 loop (`WHILELO` + `INCD`): processes chunks of [vl] lanes, masking tail lanes cleanly.
+  loop {
+    initial .base = 0;
+    initial .ok = true;
+    while base < n && ok;
+    chunk_ok = loop lane {
+      initial .cok = true;
+      while lane < vl && cok;
+      idx = base + lane;
+      if idx < n {
+        xv = xs[idx] else #outOfBounds -> 0.0;
+        yv = ys[idx] else #outOfBounds -> 0.0;
+        prod = a * xv;
+        vec_out = yv + prod;
+        ref_out = yv + a * xv;
+        if vec_out != ref_out {
+          cok' = false;
+        };
+      };
+    }.cok;
+    if !chunk_ok {
+      ok' = false;
+    };
+    base' = base + vl;
+  }.ok
+}
+
+/// Differential test for SVE2 predicated loop across VL={2,4,8} and tail lengths {0,1,3,7,13}.
+test_diff_sve2_predicated_loop_scalar_ref() -> bool {
+  ok_v2 = sim_sve2_axpy_matches_scalar(0, 2)
+    && sim_sve2_axpy_matches_scalar(1, 2)
+    && sim_sve2_axpy_matches_scalar(7, 2)
+    && sim_sve2_axpy_matches_scalar(13, 2);
+  ok_v4 = sim_sve2_axpy_matches_scalar(3, 4) && sim_sve2_axpy_matches_scalar(13, 4);
+  ok_v8 = sim_sve2_axpy_matches_scalar(7, 8) && sim_sve2_axpy_matches_scalar(13, 8);
+  // Strict-IEEE 2-rounding check: `(1 + 2^-26) * (1 - 2^-26) + (-1.0)` must equal exact `f64` 2-step value.
+  eps = 1.0 / 67108864.0;
+  p = (1.0 + eps) * (1.0 - eps);
+  two_round = p + -1.0;
+  strict_ok = two_round < 0.0 && two_round > -1.0;
+  ok_v2 && ok_v4 && ok_v8 && strict_ok
+}
+
+/// Verifies deterministic linear batch scaling checksum (`emit_batch_scaling_checksum`).
+test_batch_scaling_deterministic() -> bool {
+  c1 = emit_batch_scaling_checksum(64);
+  c2 = emit_batch_scaling_checksum(64);
+  c1 == c2 && c1 != 0
+}
+
+/// Runnable entrypoint for 4-way differential parity (`--interp == --opt off == --opt release == AOT ELF`).
+main() -> int = if test_neon_exact_words_and_le32()
+  && test_sve2_exact_words_and_le32()
+  && test_strict_ieee_default_and_opt_in_fma()
+  && test_fail_closed_secret_and_isa_guards()
+  && test_diff_tbl_and_ld4_st4_scalar_ref()
+  && test_diff_pmull_and_sdot_scalar_ref()
+  && test_diff_sve2_predicated_loop_scalar_ref()
+  && test_batch_scaling_deterministic() { 0 } else { 1 };

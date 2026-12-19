@@ -191,7 +191,7 @@ extract_watch_probe_lines(source: Utf8String) -> [(int, Utf8String)] {
 strip_main_for_watch(source: Utf8String) -> Utf8String {
   lines = split_lines_no_eol(source);
   loop i {
-    initial .out = "";
+    initial .out: [Utf8String] = [];
     initial skip = false;
     initial depth = 0;
     while i < lines.len;
@@ -216,10 +216,10 @@ strip_main_for_watch(source: Utf8String) -> Utf8String {
         depth' = depth1;
         skip' = !(depth1 <= 0 && str_ends_with(str_trim_end(line), ";"));
       } else {
-        out' = out ++ line ++ "\n";
+        out' = out.push(line ++ "\n");
       };
     };
-  }.out
+  }.out.concat("")
 }
 
 /// Evaluates a single pure watch [expr] against helper declarations [helper_src] under [mode].

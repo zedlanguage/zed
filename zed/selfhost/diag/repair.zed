@@ -254,45 +254,56 @@ local sort_edits_by_pos(edits: [TextEdit]) -> [TextEdit] {
   n = edits.len;
   if n <= 1 { edits } else {
     def = TextEdit(span: span_synthetic(), replacement: "");
-    loop {
-      initial .cur = edits;
-      initial width = 1;
-      while width < n;
-      nxt = loop {
-        initial start = 0;
-        initial .out: [TextEdit] = [];
-        while start < n;
-        mid = min(start + width, n);
-        end = min(start + width * 2, n);
-        merged = loop {
-          initial i = start;
-          initial j = mid;
-          initial .acc = out;
-          while i < mid || j < end;
-          if i >= mid {
-            acc' = acc.push(cur[j] else #outOfBounds -> def);
-            j' = j + 1;
-          } else if j >= end {
-            acc' = acc.push(cur[i] else #outOfBounds -> def);
-            i' = i + 1;
-          } else {
-            ai = cur[i] else #outOfBounds -> def;
-            bj = cur[j] else #outOfBounds -> def;
-            if edit_after_by_pos(ai, bj) {
-              acc' = acc.push(bj);
+    already_sorted = loop i {
+      initial .ok = true;
+      while i + 1 < n && ok;
+      a = edits[i] else #outOfBounds -> def;
+      b = edits[i + 1] else #outOfBounds -> def;
+      if edit_after_by_pos(a, b) {
+        ok' = false;
+      };
+    }.ok;
+    if already_sorted { edits } else {
+      loop {
+        initial .cur = edits;
+        initial width = 1;
+        while width < n;
+        nxt = loop {
+          initial start = 0;
+          initial .out: [TextEdit] = [];
+          while start < n;
+          mid = min(start + width, n);
+          end = min(start + width * 2, n);
+          merged = loop {
+            initial i = start;
+            initial j = mid;
+            initial .acc = out;
+            while i < mid || j < end;
+            if i >= mid {
+              acc' = acc.push(cur[j] else #outOfBounds -> def);
               j' = j + 1;
-            } else {
-              acc' = acc.push(ai);
+            } else if j >= end {
+              acc' = acc.push(cur[i] else #outOfBounds -> def);
               i' = i + 1;
+            } else {
+              ai = cur[i] else #outOfBounds -> def;
+              bj = cur[j] else #outOfBounds -> def;
+              if edit_after_by_pos(ai, bj) {
+                acc' = acc.push(bj);
+                j' = j + 1;
+              } else {
+                acc' = acc.push(ai);
+                i' = i + 1;
+              };
             };
-          };
-        }.acc;
-        out' = merged;
-        start' = end;
-      }.out;
-      cur' = nxt;
-      width' = width * 2;
-    }.cur
+          }.acc;
+          out' = merged;
+          start' = end;
+        }.out;
+        cur' = nxt;
+        width' = width * 2;
+      }.cur
+    }
   }
 }
 
@@ -317,7 +328,24 @@ local sort_edits_by_pos(edits: [TextEdit]) -> [TextEdit] {
 /// - [#invalidCharBoundary]: An edit splits a UTF-8 character.
 /// - [#overlappingEdits]: Two edits overlap.
 repair_apply(opt: RepairOption, source: Utf8String, file: FileId) -> Utf8String | DiagError {
-  if opt.edits.len == 0 { source } else {
+  if opt.edits.len == 0 { source } else if opt.edits.len == 1 {
+    def = TextEdit(span: span_synthetic(), replacement: "");
+    e = opt.edits[0] else #outOfBounds -> def;
+    s = e.span.start.raw;
+    end = e.span.end.raw;
+    if e.span.file.raw != file.raw { #fileMismatch(file, e.span.file) } else if s > end {
+      #invertedSpan(e.span)
+    } else if s < 0 || end > source.byte_len {
+      #outOfBounds(e.span, source.byte_len)
+    } else if !is_char_boundary(source, s) || !is_char_boundary(source, end) {
+      #invalidCharBoundary(e.span)
+    } else {
+      src_bytes = source.bytes();
+      head = bytes_utf8_slice(src_bytes, 0, s) else #none -> "";
+      tail = bytes_utf8_slice(src_bytes, end, source.byte_len) else #none -> "";
+      head ++ e.replacement ++ tail
+    }
+  } else {
     ordered = sort_edits_by_pos(opt.edits);
     def = TextEdit(span: span_synthetic(), replacement: "");
     // Validate every sorted edit before constructing the output string.

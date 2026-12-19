@@ -1,0 +1,487 @@
+//! Pure-Zed structured WebAssembly WAT emitter, byte-offset-to-span tracker, and VLQ-encoded SourceMap v3
+//! generator.
+
+/// Original source location attached to an emitted WAT line or Wasm instruction.
+struct SrcSpan { source_idx: int, line: int, col: int, name_idx: int }
+
+/// Deterministic mapping entry linking generated WAT and Wasm offsets to [SrcSpan].
+struct WatMapping {
+  gen_line: int,
+  gen_col: int,
+  wat_offset: int,
+  wat_len: int,
+  wasm_offset: int,
+  span: SrcSpan,
+}
+
+/// Structured WAT nesting frame kind tracked by [WatEmitter].
+type WatBlockKind = #mod | #func | #block | #loop | #if | #else;
+
+/// Fail-closed error returned by WAT emission, span queries, or VLQ/SourceMap ops.
+type WatEmitError = #unbalancedBlock(Utf8String)
+  | #invalidVlq(Utf8String)
+  | #invalidMapping(Utf8String)
+  | #invalidQuery(Utf8String);
+
+/// Incremental structured WAT emitter with indentation and offset-to-span state.
+struct WatEmitter {
+  lines: [Utf8String],
+  stack: [WatBlockKind],
+  mappings: [WatMapping],
+  line: int,
+  byte_offset: int,
+  wasm_offset: int,
+}
+
+/// Finalized WAT module text and deterministic byte-offset-to-span table.
+struct WatArtifact { wat: Utf8String, mappings: [WatMapping], byte_len: int, line_count: int }
+
+/// Result of decoding one signed Base64-VLQ value starting at a byte cursor.
+struct VlqDecodeStep { value: int, next_pos: int }
+
+/// Generated SourceMap v3 payload with raw `mappings` and serialized JSON.
+struct SourceMapV3 {
+  file: Utf8String,
+  source_root: Utf8String,
+  sources: [Utf8String],
+  names: [Utf8String],
+  mappings_vlq: Utf8String,
+  json: Utf8String,
+}
+
+local struct SmState {
+  tokens: [Utf8String],
+  prev_line: int,
+  prev_col: int,
+  prev_span: SrcSpan,
+  has_seg: bool,
+  err: Utf8String,
+}
+
+local VLQ_B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+local HEX_DIGITS = "0123456789abcdef";
+
+local VLQ_MAX_SIGNED = 2147483647;
+
+local dummy_mapping() -> WatMapping = WatMapping(
+  gen_line: -1,
+  gen_col: -1,
+  wat_offset: 0,
+  wat_len: 0,
+  wasm_offset: 0,
+  span: SrcSpan(source_idx: -1, line: -1, col: -1, name_idx: -1),
+);
+
+/// Formats a signed integer as base-10 ASCII text.
+int_to_dec(n: int) -> Utf8String = if n == 0 { "0" } else {
+  mag = if n < 0 then 0 - n else n;
+  digits = loop {
+    initial .x = mag;
+    initial .acc = "";
+    while x > 0;
+    acc' = from_codepoint(48 + x mod 10) ++ acc;
+    x' = x / 10;
+  }.acc;
+  if n < 0 then "-" ++ digits else digits
+};
+
+/// Joins [parts] with [sep] in O(N log N) via balanced pairwise merging.
+str_join(parts: [Utf8String], sep: Utf8String) -> Utf8String = if parts.len == 0 { "" } else {
+  cur = loop {
+    initial .arr = parts;
+    while arr.len > 1;
+    n = arr.len;
+    arr' = loop i {
+      initial .out = [];
+      while i * 2 < n;
+      idx = i * 2;
+      a = arr[idx] else #outOfBounds -> "";
+      out' = out.push(if idx + 1 < n then a ++ sep ++ (arr[idx + 1] else #outOfBounds -> "") else a);
+    }.out;
+  }.arr;
+  cur[0] else #outOfBounds -> ""
+};
+
+local repeat_str(tok: Utf8String, count: int) -> Utf8String = str_join(
+  loop i {
+    initial .out = [];
+    while i < count;
+    out' = out.push(tok);
+  }.out,
+  "",
+);
+
+/// Escapes a UTF-8 string as a JSON string literal (without surrounding quotes).
+json_escape(s: Utf8String) -> Utf8String = str_join(
+  loop i {
+    initial .out = [];
+    while i < s.byte_len;
+    b = s.byte_at(i) else #outOfBounds -> 0;
+    tok = if b == 34 then "\\\"" else if b == 92 then "\\\\" else if b == 10 then "\\n" else if b
+      == 13 then "\\r" else if b == 9 then "\\t" else if b < 32 then "\\u00"
+      ++ from_codepoint(HEX_DIGITS.byte_at(shr(b, 4)) else #outOfBounds -> 48)
+      ++ from_codepoint(HEX_DIGITS.byte_at(bitAnd(b, 15)) else #outOfBounds -> 48) else from_codepoint(b);
+    out' = out.push(tok);
+  }.out,
+  "",
+);
+
+local vlq_b64_decode_byte(b: int) -> int = if b >= 65 && b <= 90 then b - 65 else if b >= 97
+  && b <= 122 then b - 97 + 26 else if b >= 48 && b <= 57 then b - 48 + 52 else if b == 43 then 62 else if b
+  == 47 then 63 else -1;
+
+/// Encodes one signed 32-bit integer into canonical SourceMap Base64-VLQ.
+vlq_encode_signed(v: int) -> #ok(Utf8String) | #err(WatEmitError) = if v < 0 - VLQ_MAX_SIGNED
+  || v > VLQ_MAX_SIGNED { #err(#invalidVlq("signed value out of 32-bit VLQ range")) } else {
+  #ok(
+    loop {
+      initial .u = if v < 0 then (0 - v) * 2 + 1 else v * 2;
+      initial .acc = "";
+      initial .done = false;
+      while !done;
+      next_u = shr(u, 5);
+      digit = if next_u > 0 then bitOr(bitAnd(u, 31), 32) else bitAnd(u, 31);
+      acc' = acc ++ from_codepoint(VLQ_B64.byte_at(digit) else #outOfBounds -> 65);
+      u' = next_u;
+      done' = next_u == 0;
+    }.acc,
+  )
+};
+
+/// Decodes one signed Base64-VLQ integer from [s] starting at byte index [start].
+vlq_decode_one(s: Utf8String, start: int) -> #ok(VlqDecodeStep) | #err(WatEmitError) = if start < 0
+  || start >= s.byte_len { #err(#invalidVlq("empty or out-of-bounds VLQ input")) } else {
+  st = loop {
+    initial .pos = start;
+    initial .shift = 0;
+    initial .acc = 0;
+    initial .done = false;
+    initial .err = "";
+    while !done;
+    if pos >= s.byte_len {
+      err' = "truncated VLQ continuation at EOF";
+      done' = true;
+    } else if shift < 0 || shift >= 35 {
+      err' = "VLQ integer overflow (>32 bits)";
+      done' = true;
+    } else {
+      d = vlq_b64_decode_byte(s.byte_at(pos) else #outOfBounds -> -1);
+      if d < 0 {
+        err' = "illegal Base64 character in VLQ";
+        done' = true;
+      } else {
+        acc' = bitOr(acc, shl(bitAnd(d, 31), shift));
+        pos' = pos + 1;
+        shift' = shift + 5;
+        if bitAnd(d, 32) == 0 {
+          done' = true;
+        };
+      };
+    };
+  };
+  if st.err.byte_len > 0 { #err(#invalidVlq(st.err)) } else {
+    mag = shr(st.acc, 1);
+    if mag > VLQ_MAX_SIGNED { #err(#invalidVlq("decoded VLQ exceeds 32-bit signed range")) } else {
+      #ok(VlqDecodeStep(value: if bitAnd(st.acc, 1) == 1 then 0 - mag else mag, next_pos: st.pos))
+    }
+  }
+};
+
+/// Encodes a slice of signed integers as one concatenated Base64-VLQ segment.
+vlq_encode_segment(vals: [int]) -> #ok(Utf8String) | #err(WatEmitError) {
+  res = loop i {
+    initial .parts = [];
+    initial .err = "";
+    while i < vals.len && err.byte_len == 0;
+    match vlq_encode_signed(vals[i] else #outOfBounds -> 0) {
+      #ok(tok) -> {
+        parts' = parts.push(tok);
+      },
+      #err(#invalidVlq(msg)) -> {
+        err' = msg;
+      },
+      #err(_) -> {
+        err' = "VLQ encode failure";
+      },
+    };
+  };
+  if res.err.byte_len > 0 then #err(#invalidVlq(res.err)) else #ok(str_join(res.parts, ""))
+}
+
+/// Decodes a complete Base64-VLQ segment into its signed integer fields.
+vlq_decode_segment(seg: Utf8String) -> #ok([int]) | #err(WatEmitError) = if seg.byte_len == 0 {
+  #err(#invalidVlq("empty VLQ segment"))
+} else {
+  res = loop {
+    initial .pos = 0;
+    initial .vals = [];
+    initial .err = "";
+    while pos < seg.byte_len && err.byte_len == 0;
+    match vlq_decode_one(seg, pos) {
+      #ok(step) -> {
+        vals' = vals.push(step.value);
+        pos' = step.next_pos;
+      },
+      #err(#invalidVlq(msg)) -> {
+        err' = msg;
+      },
+      #err(_) -> {
+        err' = "VLQ decode failure";
+      },
+    };
+  };
+  if res.err.byte_len > 0 then #err(#invalidVlq(res.err)) else #ok(res.vals)
+};
+
+/// Creates a fresh empty [WatEmitter].
+wat_emitter_new() -> WatEmitter = WatEmitter(
+  lines: [],
+  stack: [],
+  mappings: [],
+  line: 0,
+  byte_offset: 0,
+  wasm_offset: 0,
+);
+
+local validate_open_kind(stack: [WatBlockKind], kind: WatBlockKind) -> #ok(bool) | #err(WatEmitError) {
+  depth = stack.len;
+  match kind {
+    #mod -> if depth == 0 then #ok(true) else #err(#unbalancedBlock("module must open at depth 0")),
+    #func -> if depth == 1 {
+      match stack[0] else #outOfBounds -> #block {
+        #mod -> #ok(true),
+        _ -> #err(#unbalancedBlock("func must be directly inside module")),
+      }
+    } else { #err(#unbalancedBlock("func must be at module depth 1")) },
+    #else -> #err(#unbalancedBlock("use wat_emit_else for else branch")),
+    _ -> if depth >= 2 then #ok(true) else #err(#unbalancedBlock("control block needs enclosing func")),
+  }
+}
+
+local append_wat_line(
+  em: WatEmitter,
+  depth: int,
+  text: Utf8String,
+  wasm_len: int,
+  span_opt: #none | #some(SrcSpan),
+) -> #ok(WatEmitter) | #err(WatEmitError) = if wasm_len < 0 {
+  #err(#invalidMapping("negative wasm byte length"))
+} else {
+  pad = repeat_str("  ", depth);
+  full = pad ++ text;
+  col = pad.byte_len;
+  base = em with {
+    lines = em.lines.push(full),
+    line = em.line + 1,
+    byte_offset = em.byte_offset + full.byte_len + 1,
+    wasm_offset = em.wasm_offset + wasm_len,
+  };
+  match span_opt {
+    #none -> #ok(base),
+    #some(sp) -> if sp.source_idx < 0 || sp.line < 0 || sp.col < 0 || sp.name_idx < -1 {
+      #err(#invalidMapping("negative SrcSpan field"))
+    } else {
+      m = WatMapping(
+        gen_line: em.line,
+        gen_col: col,
+        wat_offset: em.byte_offset + col,
+        wat_len: text.byte_len,
+        wasm_offset: em.wasm_offset,
+        span: sp,
+      );
+      #ok(base with { mappings = base.mappings.push(m) })
+    },
+  }
+};
+
+/// Opens a structured WAT block (`(module`, `(func ...`, `block`, `loop`, `if`).
+wat_open_block(
+  em: WatEmitter,
+  kind: WatBlockKind,
+  header: Utf8String,
+  wasm_len: int,
+  span_opt: #none | #some(SrcSpan),
+) -> #ok(WatEmitter) | #err(WatEmitError) = match validate_open_kind(em.stack, kind) {
+  #err(e) -> #err(e),
+  #ok(_) -> match append_wat_line(em, em.stack.len, header, wasm_len, span_opt) {
+    #err(e) -> #err(e),
+    #ok(em2) -> #ok(em2 with { stack = em2.stack.push(kind) }),
+  },
+};
+
+/// Emits an `else` branch matching the innermost open `if` block.
+wat_emit_else(em: WatEmitter, wasm_len: int, span_opt: #none | #some(SrcSpan)) -> #ok(WatEmitter)
+  | #err(WatEmitError) = if em.stack.len == 0 { #err(#unbalancedBlock("else without matching if")) } else {
+  depth = em.stack.len;
+  match em.stack[depth - 1] else #outOfBounds -> #mod {
+    #if -> match append_wat_line(em, depth - 1, "else", wasm_len, span_opt) {
+      #err(e) -> #err(e),
+      #ok(em2) -> #ok(em2 with { stack = em2.stack.set(depth - 1, #else) else #outOfBounds -> em2.stack }),
+    },
+    _ -> #err(#unbalancedBlock("else requires immediately enclosing if")),
+  }
+};
+
+/// Emits a single indented WAT statement or instruction inside an open block.
+wat_emit_line(em: WatEmitter, text: Utf8String, wasm_len: int, span_opt: #none | #some(SrcSpan)) -> #ok(
+  WatEmitter,
+)
+  | #err(WatEmitError) = if em.stack.len == 0 {
+  #err(#unbalancedBlock("cannot emit WAT line outside module"))
+} else { append_wat_line(em, em.stack.len, text, wasm_len, span_opt) };
+
+/// Closes the innermost open WAT block (`)` for module/func, `end` for control).
+wat_close_block(em: WatEmitter, close_tok: Utf8String, wasm_len: int) -> #ok(WatEmitter)
+  | #err(WatEmitError) = if em.stack.len == 0 {
+  #err(#unbalancedBlock("unexpected close token at depth 0"))
+} else {
+  depth = em.stack.len;
+  expected = match em.stack[depth - 1] else #outOfBounds -> #mod { #mod -> ")", #func -> ")", _ -> "end" };
+  if close_tok != expected { #err(#unbalancedBlock("mismatched close token: expected " ++ expected)) } else {
+    stk2 = loop i {
+      initial .out = [];
+      while i < depth - 1;
+      out' = out.push(em.stack[i] else #outOfBounds -> #mod);
+    }.out;
+    match append_wat_line(em, depth - 1, close_tok, wasm_len, #none) {
+      #err(e) -> #err(e),
+      #ok(em2) -> #ok(em2 with { stack = stk2 }),
+    }
+  }
+};
+
+/// Finalizes [em] into a [WatArtifact], failing closed if any block is unclosed.
+wat_finish(em: WatEmitter) -> #ok(WatArtifact) | #err(WatEmitError) = if em.stack.len != 0 {
+  #err(#unbalancedBlock("unclosed block(s) remaining: " ++ int_to_dec(em.stack.len)))
+} else {
+  body = if em.lines.len == 0 then "" else str_join(em.lines, "\n") ++ "\n";
+  #ok(WatArtifact(wat: body, mappings: em.mappings, byte_len: body.byte_len, line_count: em.line))
+};
+
+local bsearch_mapping(mappings: [WatMapping], key: int, by_wasm: bool) -> int = loop {
+  initial .lo = 0;
+  initial .hi = mappings.len;
+  while lo < hi;
+  mid = lo + (hi - lo) / 2;
+  m = mappings[mid] else #outOfBounds -> dummy_mapping();
+  off = if by_wasm then m.wasm_offset else m.wat_offset;
+  if off <= key {
+    lo' = mid + 1;
+  } else {
+    hi' = mid;
+  };
+}.lo
+  - 1;
+
+/// Looks up the [SrcSpan] covering [byte_offset] in the emitted WAT text (O(log N)).
+span_at_wat_offset(mappings: [WatMapping], byte_offset: int) -> #ok(#none | #some(SrcSpan))
+  | #err(WatEmitError) = if byte_offset < 0 {
+  #err(#invalidQuery("negative WAT byte offset"))
+} else if mappings.len == 0 { #ok(#none) } else {
+  idx = bsearch_mapping(mappings, byte_offset, false);
+  if idx < 0 { #ok(#none) } else {
+    m = mappings[idx] else #outOfBounds -> dummy_mapping();
+    if byte_offset >= m.wat_offset && byte_offset < m.wat_offset + m.wat_len then #ok(#some(m.span)) else #ok(
+      #none,
+    )
+  }
+};
+
+/// Looks up the [SrcSpan] for Wasm binary byte offset [wasm_offset] (O(log N)).
+span_at_wasm_offset(mappings: [WatMapping], wasm_offset: int) -> #ok(#none | #some(SrcSpan))
+  | #err(WatEmitError) = if wasm_offset < 0 {
+  #err(#invalidQuery("negative Wasm byte offset"))
+} else if mappings.len == 0 { #ok(#none) } else {
+  idx = bsearch_mapping(mappings, wasm_offset, true);
+  if idx < 0 then #ok(#none) else #ok(#some((mappings[idx] else #outOfBounds -> dummy_mapping()).span))
+};
+
+local json_str_array(items: [Utf8String]) -> Utf8String = "["
+  ++ str_join(
+    loop i {
+      initial .out = [];
+      while i < items.len;
+      out' = out.push("\"" ++ json_escape(items[i] else #outOfBounds -> "") ++ "\"");
+    }.out,
+    ",",
+  )
+  ++ "]";
+
+local sm_step(st: SmState, m: WatMapping, src_n: int, name_n: int) -> SmState {
+  sp = m.span;
+  ps = st.prev_span;
+  if m.gen_line < 0 || m.gen_col < 0 || sp.line < 0 || sp.col < 0 {
+    st with { err = "negative line or column in SourceMap mapping" }
+  } else if sp.source_idx < 0 || sp.source_idx >= src_n {
+    st with { err = "source index out of bounds" }
+  } else if sp.name_idx < -1 || sp.name_idx >= name_n {
+    st with { err = "name index out of bounds" }
+  } else if m.gen_line < st.prev_line {
+    st with { err = "non-monotonic generated line in SourceMap mappings" }
+  } else if m.gen_line == st.prev_line && st.has_seg && m.gen_col < st.prev_col {
+    st with { err = "non-monotonic generated column on same line" }
+  } else {
+    gap = m.gen_line - st.prev_line;
+    prefix = if gap > 0 then repeat_str(";", gap) else if st.has_seg then "," else "";
+    base_col = if gap > 0 then 0 else st.prev_col;
+    fields = if sp.name_idx >= 0 {
+      [
+        m.gen_col - base_col,
+        sp.source_idx - ps.source_idx,
+        sp.line - ps.line,
+        sp.col - ps.col,
+        sp.name_idx - ps.name_idx,
+      ]
+    } else { [m.gen_col - base_col, sp.source_idx - ps.source_idx, sp.line - ps.line, sp.col - ps.col] };
+    match vlq_encode_segment(fields) {
+      #ok(seg) -> st with {
+        tokens = st.tokens.push(prefix ++ seg),
+        prev_line = m.gen_line,
+        prev_col = m.gen_col,
+        prev_span = sp with { name_idx = if sp.name_idx >= 0 then sp.name_idx else ps.name_idx },
+        has_seg = true,
+      },
+      #err(#invalidVlq(msg)) -> st with { err = msg },
+      #err(_) -> st with { err = "VLQ segment encoding failed" },
+    }
+  }
+}
+
+/// Builds a deterministic VLQ-encoded SourceMap v3 JSON document from [mappings].
+sourcemap_v3_build(
+  file: Utf8String,
+  source_root: Utf8String,
+  sources: [Utf8String],
+  names: [Utf8String],
+  mappings: [WatMapping],
+) -> #ok(SourceMapV3) | #err(WatEmitError) {
+  init_st = SmState(
+    tokens: [],
+    prev_line: 0,
+    prev_col: 0,
+    prev_span: SrcSpan(source_idx: 0, line: 0, col: 0, name_idx: 0),
+    has_seg: false,
+    err: "",
+  );
+  res = loop i {
+    initial .st = init_st;
+    while i < mappings.len && st.err.byte_len == 0;
+    st' = sm_step(st, mappings[i] else #outOfBounds -> dummy_mapping(), sources.len, names.len);
+  }.st;
+  if res.err.byte_len > 0 { #err(#invalidMapping(res.err)) } else {
+    vlq = str_join(res.tokens, "");
+    json = "{\"version\":3,\"file\":\""
+      ++ json_escape(file)
+      ++ "\",\"sourceRoot\":\""
+      ++ json_escape(source_root)
+      ++ "\",\"sources\":"
+      ++ json_str_array(sources)
+      ++ ",\"names\":"
+      ++ json_str_array(names)
+      ++ ",\"mappings\":\""
+      ++ json_escape(vlq)
+      ++ "\"}";
+    #ok(SourceMapV3(file:, source_root:, sources:, names:, mappings_vlq: vlq, json:))
+  }
+}

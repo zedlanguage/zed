@@ -23,8 +23,8 @@ import reloc_apply.{
 };
 import sha256.{sha256_bytes};
 import unit_image.{
-  SectLayout,
   GcResult,
+  SectLayout,
   UI_LIB,
   UI_SEC,
   UI_TGT,
@@ -109,20 +109,28 @@ local collect_fixups(
       d' = d.push(if ext then gb(img.rel_add, r) else 0);
     };
   };
-  perm = argsort(all.a);
-  sorted = loop j {
-    initial .a: [int] = [];
-    initial .b: [int] = [];
-    initial .v: [int] = [];
-    initial .d: [int] = [];
-    while j < perm.len;
-    p = gb(perm, j);
-    a' = a.push(gb(all.a, p));
-    b' = b.push(gb(all.b, p));
-    v' = v.push(gb(all.v, p));
-    d' = d.push(gb(all.d, p));
-  };
-  ChainedFixups(addr: sorted.a, bind: sorted.b, value: sorted.v, addend: sorted.d)
+  already_sorted = all.a.len <= 1
+    || loop j {
+      initial .ok = true;
+      while j + 1 < all.a.len && ok;
+      ok' = gb(all.a, j) <= gb(all.a, j + 1);
+    }.ok;
+  if already_sorted { ChainedFixups(addr: all.a, bind: all.b, value: all.v, addend: all.d) } else {
+    perm = argsort(all.a);
+    sorted = loop j {
+      initial .a: [int] = [];
+      initial .b: [int] = [];
+      initial .v: [int] = [];
+      initial .d: [int] = [];
+      while j < perm.len;
+      p = gb(perm, j);
+      a' = a.push(gb(all.a, p));
+      b' = b.push(gb(all.b, p));
+      v' = v.push(gb(all.v, p));
+      d' = d.push(gb(all.d, p));
+    };
+    ChainedFixups(addr: sorted.a, bind: sorted.b, value: sorted.v, addend: sorted.d)
+  }
 }
 
 /// Validates chained-fixup alignment, non-overlap, page boundaries, and 8-bit bind addends.
@@ -171,17 +179,15 @@ local macho_build_syms(
   stub_sz: int,
   got_va: int,
 ) -> LinkSyms {
-  imp_call = loop i {
-    initial .out: [int] = [];
+  imps = loop i {
+    initial .call: [int] = [];
+    initial .slot: [int] = [];
     while i < img.imp_lib.len;
-    out' = out.push(MACHO_LAYOUT[#base] + stubs_off + stub_sz * gb(rank, i));
-  }.out;
-  imp_slot = loop i {
-    initial .out: [int] = [];
-    while i < img.imp_lib.len;
-    out' = out.push(got_va + 8 * gb(rank, i));
-  }.out;
-  LinkSyms(atom_addr:, atom_got: local_got, imp_call:, imp_slot:, veneer: fill(img.rel_kind.len, 0))
+    rk = gb(rank, i);
+    call' = call.push(MACHO_LAYOUT[#base] + stubs_off + stub_sz * rk);
+    slot' = slot.push(got_va + 8 * rk);
+  };
+  LinkSyms(atom_addr:, atom_got: local_got, imp_call: imps.call, imp_slot: imps.slot, veneer: [])
 }
 
 /// Returns Mach-O underscore-prefixed external symbol names in import-order.

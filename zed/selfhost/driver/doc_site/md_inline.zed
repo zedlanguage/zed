@@ -203,7 +203,7 @@ inlines_plain_text(inlines: [MdInline]) -> Utf8String {
   loop {
     initial stk = init_stk;
     initial cur_idx: [int] = [0];
-    initial .out = "";
+    initial .out: [Utf8String] = [];
     while stk.len > 0;
     top_n = stk.len - 1;
     slice: [MdInline] = stk[top_n] else #outOfBounds -> empty_inls;
@@ -217,15 +217,15 @@ inlines_plain_text(inlines: [MdInline]) -> Utf8String {
         else #outOfBounds -> empty_ints) else cur_idx;
       match node {
         #text(s) -> {
-          out' = out ++ s;
+          out' = out.push(s);
           cur_idx' = ci1;
         },
         #code(s) -> {
-          out' = out ++ s;
+          out' = out.push(s);
           cur_idx' = ci1;
         },
         #mathInline(s) -> {
-          out' = out ++ s;
+          out' = out.push(s);
           cur_idx' = ci1;
         },
         #emph(c) -> {
@@ -245,25 +245,25 @@ inlines_plain_text(inlines: [MdInline]) -> Utf8String {
           cur_idx' = ci1.push(0);
         },
         #crossLink(cl) -> {
-          out' = out ++ cl.label;
+          out' = out.push(cl.label);
           cur_idx' = ci1;
         },
         #directive(d) -> {
           suf = if d.arg.byte_len > 0 then " " ++ d.arg else "";
-          out' = out ++ "{@" ++ d.tag ++ suf ++ "}";
+          out' = out.push("{@" ++ d.tag ++ suf ++ "}");
           cur_idx' = ci1;
         },
         #softBreak -> {
-          out' = out ++ " ";
+          out' = out.push(" ");
           cur_idx' = ci1;
         },
         #hardBreak -> {
-          out' = out ++ " ";
+          out' = out.push(" ");
           cur_idx' = ci1;
         },
       };
     };
-  }.out
+  }.out.concat("")
 }
 
 /// Flushes buffered text and appends [node] to [fr].

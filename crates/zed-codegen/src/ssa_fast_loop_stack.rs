@@ -69,12 +69,13 @@ pub(crate) fn try_emit_stack_empty_array<M: Module>(
     let ptr = fl.builder.ins().stack_addr(types::I64, ss, 0);
     let mf = MachMemFlags::trusted();
     let two64 = fl.builder.ins().iconst(types::I64, STACK_UNIQ_RC);
-    let tag8 = fl.builder.ins().iconst(types::I8, ObjTag::Array as i64);
-    let zero32 = fl.builder.ins().iconst(types::I32, 0);
+    let tag_zero_len64 = fl.builder.ins().iconst(types::I64, ObjTag::Array as i64);
+    let zero64 = fl.builder.ins().iconst(types::I64, 0);
     fl.builder.ins().store(mf, two64, ptr, FLAT_RC_OFF);
-    fl.builder.ins().store(mf, tag8, ptr, FLAT_TAG_OFF);
-    fl.builder.ins().store(mf, zero32, ptr, FLAT_LEN_OFF);
-    fl.builder.ins().store(mf, zero32, ptr, FLAT_CAP_OFF);
+    fl.builder
+        .ins()
+        .store(mf, tag_zero_len64, ptr, FLAT_TAG_OFF);
+    fl.builder.ins().store(mf, zero64, ptr, FLAT_CAP_OFF);
     fl.mctx.ext.ump.mark_func_stack_resident(out_vid);
     let htag = fl.builder.ins().iconst(types::I64, tag::HEAP_PTR as i64);
     Some(SsaVal::Word(htag, ptr))
@@ -328,13 +329,15 @@ fn init_stack_1d_header<M: Module>(
     let stack_ptr = fl.builder.ins().stack_addr(types::I64, ss, 0);
     let mf = MachMemFlags::trusted();
     let rc64 = fl.builder.ins().iconst(types::I64, STACK_UNIQ_RC);
-    let tag8 = fl.builder.ins().iconst(types::I8, want_tag as i64);
+    let tag_flags32 = fl.builder.ins().iconst(types::I32, want_tag as i64);
     let len32 = fl.builder.ins().ireduce(types::I32, bound_excl);
-    let cap32 = fl.builder.ins().iconst(types::I32, MAX_STACK_1D_ELEMS);
+    let cap64 = fl.builder.ins().iconst(types::I64, MAX_STACK_1D_ELEMS);
     fl.builder.ins().store(mf, rc64, stack_ptr, FLAT_RC_OFF);
-    fl.builder.ins().store(mf, tag8, stack_ptr, FLAT_TAG_OFF);
+    fl.builder
+        .ins()
+        .store(mf, tag_flags32, stack_ptr, FLAT_TAG_OFF);
     fl.builder.ins().store(mf, len32, stack_ptr, FLAT_LEN_OFF);
-    fl.builder.ins().store(mf, cap32, stack_ptr, FLAT_CAP_OFF);
+    fl.builder.ins().store(mf, cap64, stack_ptr, FLAT_CAP_OFF);
     let heap_tag = fl.builder.ins().iconst(types::I64, tag::HEAP_PTR as i64);
     (heap_tag, stack_ptr)
 }

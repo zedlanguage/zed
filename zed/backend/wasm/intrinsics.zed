@@ -3,19 +3,50 @@
 //! `i64.popcnt (0x7b)`, `i64.clz (0x79)`, `i64.ctz (0x7a)`, `i64.rotl (0x89)`, `f64.sqrt (0x9f)`,
 //! `f64.abs (0x99)`, live SIMD128 `i8x16.swizzle` (`0xfd 0x0e`), and scalar vs SIMD128 tier mask dispatch.
 
-/// WebAssembly scalar/SIMD intrinsic opcodes and tier feature mask.
-local WASM_TI_K = {
-  #i64_clz -> 121,
-  #i64_ctz -> 122,
-  #i64_popcnt -> 123,
-  #i64_rotl -> 137,
-  #i64_rotr -> 138,
-  #f64_abs -> 153,
-  #f64_ceil -> 155,
-  #f64_floor -> 156,
-  #f64_trunc -> 157,
-  #f64_nearest -> 158,
-  #f64_sqrt -> 159,
+/// BiMap between Wasm32 target-intrinsic `#atom` names and canonical integer IDs.
+WST_ID = {
+  #popcnt <-> 0,
+  #clz <-> 1,
+  #ctz <-> 2,
+  #rotl <-> 3,
+  #rotr <-> 4,
+  #sqrt <-> 7,
+  #abs <-> 9,
+  #swizzle <-> 24,
+};
+
+local WST_SEC = { #type <-> 1, #func <-> 3, #mem <-> 5, #export <-> 7, #code <-> 10, #data <-> 11 };
+
+local WST_OP = {
+  #end <-> 11,
+  #local_get <-> 32,
+  #i32_load8_u <-> 45,
+  #i32_const <-> 65,
+  #i64_const <-> 66,
+  #i64_eq <-> 81,
+  #i32_add <-> 106,
+  #i64_clz <-> 121,
+  #i64_ctz <-> 122,
+  #i64_popcnt <-> 123,
+  #i64_and <-> 131,
+  #i64_rotl <-> 137,
+  #i64_rotr <-> 138,
+  #f64_abs <-> 153,
+  #f64_ceil <-> 155,
+  #f64_floor <-> 156,
+  #f64_trunc <-> 157,
+  #f64_nearest <-> 158,
+  #f64_sqrt <-> 159,
+  #simd_pfx <-> 253,
+};
+
+local WST_SIMD = { #v128_load <-> 0, #v128_store <-> 11, #i8x16_swizzle <-> 14 };
+
+local WST_K = {
+  #func_type -> 96,
+  #ty_f64 -> 124,
+  #ty_i64 -> 126,
+  #ty_i32 -> 127,
   #v128_lanes -> 16,
   #simd128_mask -> 1048576,
 };
@@ -61,17 +92,17 @@ local wst_sec(buf: [int], sec_id: int, body: [int]) -> [int] = wst_append(
 // Builds a minimal Wasm32 module exporting `"op"` (`[111, 112]`) with signature `ty_body`.
 local wst_build_mod(ty_body: [int], expr: [int], mem_bytes: [int]) -> [int] {
   hdr = [0, 97, 115, 109, 1, 0, 0, 0];
-  m1 = wst_sec(hdr, 1, ty_body);
-  m2 = wst_sec(m1, 3, [1, 0]);
+  m1 = wst_sec(hdr, WST_SEC[#type], ty_body);
+  m2 = wst_sec(m1, WST_SEC[#func], [1, 0]);
   has_mem = mem_bytes.len > 0;
-  m3 = if has_mem then wst_sec(m2, 5, [1, 0, 1]) else m2;
-  m4 = wst_sec(m3, 7, [1, 2, 111, 112, 0, 0]);
-  fn_body = wst_append([0], expr).push(11);
+  m3 = if has_mem then wst_sec(m2, WST_SEC[#mem], [1, 0, 1]) else m2;
+  m4 = wst_sec(m3, WST_SEC[#export], [1, 2, 111, 112, 0, 0]);
+  fn_body = wst_append([0], expr).push(WST_OP[#end]);
   code_sec = wst_append(wst_uleb([1], fn_body.len), fn_body);
-  m5 = wst_sec(m4, 10, code_sec);
+  m5 = wst_sec(m4, WST_SEC[#code], code_sec);
   if has_mem {
-    d0 = wst_uleb([1, 0, 65, 0, 11], mem_bytes.len);
-    wst_sec(m5, 11, wst_append(d0, mem_bytes))
+    d0 = wst_uleb([1, 0, WST_OP[#i32_const], 0, WST_OP[#end]], mem_bytes.len);
+    wst_sec(m5, WST_SEC[#data], wst_append(d0, mem_bytes))
   } else { m5 }
 }
 
@@ -79,39 +110,43 @@ local wst_build_mod(ty_body: [int], expr: [int], mem_bytes: [int]) -> [int] {
 
 /// Emits a `(i64) -> (i64)` Wasm32 module for unary [opcode] (`0x79` clz, `0x7a` ctz, `0x7b` popcnt), or
 /// `[]`.
-wasm_emit_ti_i64_unary_module(opcode: int) -> [int] = if opcode != WASM_TI_K[#i64_clz]
-  && opcode != WASM_TI_K[#i64_ctz]
-  && opcode != WASM_TI_K[#i64_popcnt] then [] else wst_build_mod(
-  [1, 96, 1, 126, 1, 126],
-  [32, 0, opcode],
+wasm_emit_ti_i64_unary_module(opcode: int) -> [int] = if opcode != WST_OP[#i64_clz]
+  && opcode != WST_OP[#i64_ctz]
+  && opcode != WST_OP[#i64_popcnt] then [] else wst_build_mod(
+  [1, WST_K[#func_type], 1, WST_K[#ty_i64], 1, WST_K[#ty_i64]],
+  [WST_OP[#local_get], 0, opcode],
   [],
 );
 
 /// Emits a `(i64, i64) -> (i64)` Wasm32 module for rotate [opcode] (`0x89` rotl, `0x8a` rotr), or `[]`.
-wasm_emit_ti_i64_rot_module(opcode: int) -> [int] = if opcode != WASM_TI_K[#i64_rotl]
-  && opcode != WASM_TI_K[#i64_rotr] then [] else wst_build_mod(
-  [1, 96, 2, 126, 126, 1, 126],
-  [32, 0, 32, 1, opcode],
+wasm_emit_ti_i64_rot_module(opcode: int) -> [int] = if opcode != WST_OP[#i64_rotl]
+  && opcode != WST_OP[#i64_rotr] then [] else wst_build_mod(
+  [1, WST_K[#func_type], 2, WST_K[#ty_i64], WST_K[#ty_i64], 1, WST_K[#ty_i64]],
+  [WST_OP[#local_get], 0, WST_OP[#local_get], 1, opcode],
   [],
 );
 
 /// Emits a `(f64) -> (f64)` Wasm32 module for exact IEEE-754 unary [opcode] (`0x99`, `0x9b..=0x9f`), or `[]`.
-wasm_emit_ti_f64_unary_module(opcode: int) -> [int] = if opcode != WASM_TI_K[#f64_abs]
-  && opcode != WASM_TI_K[#f64_ceil]
-  && opcode != WASM_TI_K[#f64_floor]
-  && opcode != WASM_TI_K[#f64_trunc]
-  && opcode != WASM_TI_K[#f64_nearest]
-  && opcode != WASM_TI_K[#f64_sqrt] then [] else wst_build_mod([1, 96, 1, 124, 1, 124], [32, 0, opcode], []);
+wasm_emit_ti_f64_unary_module(opcode: int) -> [int] = if opcode != WST_OP[#f64_abs]
+  && opcode != WST_OP[#f64_ceil]
+  && opcode != WST_OP[#f64_floor]
+  && opcode != WST_OP[#f64_trunc]
+  && opcode != WST_OP[#f64_nearest]
+  && opcode != WST_OP[#f64_sqrt] then [] else wst_build_mod(
+  [1, WST_K[#func_type], 1, WST_K[#ty_f64], 1, WST_K[#ty_f64]],
+  [WST_OP[#local_get], 0, opcode],
+  [],
+);
 
 // --- 2. Real Wasm SIMD128 (`0xfd 0x0e` `i8x16.swizzle`) Live-Executable Module ---
 
 /// Emits a live-executable Wasm SIMD128 `i8x16.swizzle` (`0xfd 0x0e`) module over 16-byte [table16] and
 /// [perm16].
 wasm_emit_ti_simd128_swizzle_module(table16: [int], perm16: [int]) -> [int] = if table16.len
-  != WASM_TI_K[#v128_lanes]
-  || perm16.len != WASM_TI_K[#v128_lanes] { [] } else {
+  != WST_K[#v128_lanes]
+  || perm16.len != WST_K[#v128_lanes] { [] } else {
   mem_ok = loop i {
-    while i < 16;
+    while i < WST_K[#v128_lanes];
     initial .ok = true;
     a = wst_gi(table16, i, -1);
     b = wst_gi(perm16, i, -1);
@@ -119,39 +154,42 @@ wasm_emit_ti_simd128_swizzle_module(table16: [int], perm16: [int]) -> [int] = if
   }.ok;
   if !mem_ok { [] } else {
     seg = wst_append(table16, perm16);
+    c32 = WST_OP[#i32_const];
+    pfx = WST_OP[#simd_pfx];
+    vld = WST_SIMD[#v128_load];
     // `i32.const 32; i32.const 0; v128.load 0 0; i32.const 16; v128.load 0 0;`
     // `i8x16.swizzle; v128.store 0 0; local.get 0; i32.const 32; i32.add; i32.load8_u 0 0`
     expr = [
-      65,
+      c32,
       32,
-      65,
+      c32,
       0,
-      253,
+      pfx,
+      vld,
       0,
       0,
-      0,
-      65,
+      c32,
       16,
-      253,
+      pfx,
+      vld,
       0,
       0,
+      pfx,
+      WST_SIMD[#i8x16_swizzle],
+      pfx,
+      WST_SIMD[#v128_store],
       0,
-      253,
-      14,
-      253,
-      11,
       0,
+      WST_OP[#local_get],
       0,
+      c32,
       32,
-      0,
-      65,
-      32,
-      106,
-      45,
+      WST_OP[#i32_add],
+      WST_OP[#i32_load8_u],
       0,
       0,
     ];
-    wst_build_mod([1, 96, 1, 127, 1, 127], expr, seg)
+    wst_build_mod([1, WST_K[#func_type], 1, WST_K[#ty_i32], 1, WST_K[#ty_i32]], expr, seg)
   }
 };
 
@@ -160,30 +198,30 @@ wasm_emit_ti_simd128_swizzle_module(table16: [int], perm16: [int]) -> [int] = if
 /// Emits a Wasm32 runtime capability dispatcher returning `1` iff host bits cover [simd128_mask], else `0`.
 wasm_emit_ti_tier_dispatch_module(simd128_mask: int) -> [int] = if simd128_mask < 0 { [] } else {
   // `(local.get 0 & simd128_mask) == simd128_mask` -> returns `i32` (`1` or `0`)
-  e0 = wst_sleb([32, 0, 66], simd128_mask).push(131);
-  e1 = wst_sleb(e0.push(66), simd128_mask).push(81);
-  wst_build_mod([1, 96, 1, 126, 1, 127], e1, [])
+  e0 = wst_sleb([WST_OP[#local_get], 0, WST_OP[#i64_const]], simd128_mask).push(WST_OP[#i64_and]);
+  e1 = wst_sleb(e0.push(WST_OP[#i64_const]), simd128_mask).push(WST_OP[#i64_eq]);
+  wst_build_mod([1, WST_K[#func_type], 1, WST_K[#ty_i64], 1, WST_K[#ty_i32]], e1, [])
 };
 
 // --- 4. Tier & `@cryptosafe` Gated Emitter ---
 
 /// Emits a Wasm32 module for intrinsic [id] gated on [tier_mask], [ct_dit], and [in_cs], returning `[]` on
 /// fallback.
-wasm_ti_emit_gated(id: int, tier_mask: int, ct_dit: bool, in_cs: bool) -> [int] = if id == 0 {
-  if in_cs && !ct_dit then [] else wasm_emit_ti_i64_unary_module(123)
-} else if id == 1 { if in_cs && !ct_dit then [] else wasm_emit_ti_i64_unary_module(121) } else if id == 2 {
-  if in_cs && !ct_dit then [] else wasm_emit_ti_i64_unary_module(122)
-} else if id == 3 { if in_cs && !ct_dit then [] else wasm_emit_ti_i64_rot_module(137) } else if id == 4 {
-  if in_cs && !ct_dit then [] else wasm_emit_ti_i64_rot_module(138)
-} else if id == 7 { if in_cs then [] else wasm_emit_ti_f64_unary_module(159) } else if id == 9 {
-  if in_cs then [] else wasm_emit_ti_f64_unary_module(153)
-} else if id == 24 {
-  if bitAnd(tier_mask, WASM_TI_K[#simd128_mask]) != WASM_TI_K[#simd128_mask]
+wasm_ti_emit_gated(id: int, tier_mask: int, ct_dit: bool, in_cs: bool) -> [int] = match WST_ID.inv[id] {
+  #popcnt -> if in_cs && !ct_dit then [] else wasm_emit_ti_i64_unary_module(WST_OP[#i64_popcnt]),
+  #clz -> if in_cs && !ct_dit then [] else wasm_emit_ti_i64_unary_module(WST_OP[#i64_clz]),
+  #ctz -> if in_cs && !ct_dit then [] else wasm_emit_ti_i64_unary_module(WST_OP[#i64_ctz]),
+  #rotl -> if in_cs && !ct_dit then [] else wasm_emit_ti_i64_rot_module(WST_OP[#i64_rotl]),
+  #rotr -> if in_cs && !ct_dit then [] else wasm_emit_ti_i64_rot_module(WST_OP[#i64_rotr]),
+  #sqrt -> if in_cs then [] else wasm_emit_ti_f64_unary_module(WST_OP[#f64_sqrt]),
+  #abs -> if in_cs then [] else wasm_emit_ti_f64_unary_module(WST_OP[#f64_abs]),
+  #swizzle -> if bitAnd(tier_mask, WST_K[#simd128_mask]) != WST_K[#simd128_mask]
     || in_cs && !ct_dit then [] else wasm_emit_ti_simd128_swizzle_module(
     [10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150, 160],
     [15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0],
-  )
-} else { [] };
+  ),
+  #notFound -> [],
+};
 
 /// Linear batch emitter summing Wasm module byte lengths across [ids] under [tier_mask] for PMU scaling.
 wasm_ti_emit_batch(ids: [int], tier_mask: int) -> int = loop i {
@@ -195,13 +233,14 @@ wasm_ti_emit_batch(ids: [int], tier_mask: int) -> int = loop i {
 /// Self-check verifying [wasm_ti_emit_gated], [wasm_emit_ti_tier_dispatch_module], and invalid-opcode
 /// rejection.
 wasm_intrinsics_self_check() -> int {
-  ok = wasm_ti_emit_gated(0, 0, true, true).len > 20
-    && wasm_ti_emit_gated(0, 0, false, true).len == 0
-    && wasm_ti_emit_gated(7, 0, true, false).len > 20
-    && wasm_ti_emit_gated(7, 0, true, true).len == 0
-    && wasm_ti_emit_gated(24, 0, true, false).len == 0
-    && wasm_ti_emit_gated(24, 1048576, true, true).len > 50
-    && wasm_emit_ti_tier_dispatch_module(1048576).len > 20
+  m_simd = WST_K[#simd128_mask];
+  ok = wasm_ti_emit_gated(WST_ID[#popcnt], 0, true, true).len > 20
+    && wasm_ti_emit_gated(WST_ID[#popcnt], 0, false, true).len == 0
+    && wasm_ti_emit_gated(WST_ID[#sqrt], 0, true, false).len > 20
+    && wasm_ti_emit_gated(WST_ID[#sqrt], 0, true, true).len == 0
+    && wasm_ti_emit_gated(WST_ID[#swizzle], 0, true, false).len == 0
+    && wasm_ti_emit_gated(WST_ID[#swizzle], m_simd, true, true).len > 50
+    && wasm_emit_ti_tier_dispatch_module(m_simd).len > 20
     && wasm_emit_ti_i64_unary_module(99).len == 0;
   if ok then 1 else 0
 }

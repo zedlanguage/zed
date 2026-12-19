@@ -1,9 +1,6 @@
 //! Self-hosted Stage-1 compiler frontend (`zed/bootstrap/stage1/frontend.zed`, `PortCaps = []`): Strictly
-//! bounded, fail-closed Stages 1–4 over raw Zed source `Bytes`:
-//! 1. Byte-exact lexer ([s1_lex]) -> tokens + overflow/illegal-byte checks
-//! 2. Precedence-climbing parser -> bottom-up SSA-ordered flat `ast_flat`
-//! 3. Lexical & top-level function resolver -> `O(N)` scope stack
-//! 4. Set-theoretic type checker (`int=1, bool=2`) -> call arity/type & return-type checks
+//! bounded, fail-closed Stages 1–4 over raw Zed source `Bytes`: Stages 1–4: lexer ([s1_lex]), Pratt parser,
+//! O(N) resolver, and set-theoretic typechecker.
 
 /// Token kind maps (literals/keywords, punctuation, and operators).
 local FK = { #eof -> 0, #int -> 1, #ident -> 2, #local -> 3, #if -> 4, #else -> 5, #true -> 6, #false -> 7 };
@@ -28,21 +25,22 @@ local FOP = { #add -> 1, #sub -> 2, #mul -> 3, #div -> 4, #mod -> 5 };
 
 local FCH = { #lf -> 10, #bang -> 33, #dash -> 45, #slash -> 47, #lt -> 60, #eq -> 61, #gt -> 62 };
 
-/// Single-byte punctuation/operator table mapping ASCII byte -> token kind.
-local FE_OP1: Map(int, int) = Map()
-  .set(40, FP[#lp])
-  .set(41, FP[#rp])
-  .set(42, FKO[#mul])
-  .set(43, FKO[#add])
-  .set(44, FP[#comma])
-  .set(45, FKO[#sub])
-  .set(58, FP[#colon])
-  .set(59, FP[#semi])
-  .set(60, FOC[#lt])
-  .set(61, FP[#eq])
-  .set(62, FOC[#gt])
-  .set(123, FP[#lb])
-  .set(125, FP[#rb]);
+/// Auto-total single-byte punctuation/operator table mapping ASCII byte -> token kind.
+local FE_OP1 = {
+  40 -> 12,
+  41 -> 13,
+  42 -> 23,
+  43 -> 21,
+  44 -> 16,
+  45 -> 22,
+  58 -> 17,
+  59 -> 18,
+  60 -> 26,
+  61 -> 19,
+  62 -> 28,
+  123 -> 14,
+  125 -> 15,
+};
 
 /// Keyword table mapping ASCII identifier bytes -> keyword token kind.
 local FE_KW: Map(Bytes, int) = Map()
@@ -97,9 +95,8 @@ local s1_lex_step(src: Bytes, i: int) -> (int, int, int, bool) {
       initial .acc = 0;
       initial .ov = false;
       while p < src.len && gb(src, p) is int[48..=57];
-      d = gb(src, p) - 48;
       ov' = ov || p - i >= FTL[#digits];
-      acc' = if p - i < FTL[#digits] then acc * 10 + d else acc;
+      acc' = if p - i < FTL[#digits] then acc * 10 + (gb(src, p) - 48) else acc;
       p' = p + 1;
     };
     if sc.ov then (FK[#eof], 0, i, false) else (FK[#int], sc.acc, sc.p, true)
@@ -266,9 +263,15 @@ local s1_parse_atom(toks: [S1Tok], st: S1PState) -> S1PState = if !st.ok || st.d
       depth = st.depth,
     }
   } else if k == FK[#ident] {
-    if s1_tok(toks, st.pos + 1).kind == FP[#lp] { s1_parse_call_args(toks, st, tk.val) } else {
-      s1_push_ast(s1_padv1(st), FAS[#var], 0, tk.val, -1, -1, -1)
-    }
+    if s1_tok(toks, st.pos + 1).kind == FP[#lp] then s1_parse_call_args(toks, st, tk.val) else s1_push_ast(
+      s1_padv1(st),
+      FAS[#var],
+      0,
+      tk.val,
+      -1,
+      -1,
+      -1,
+    )
   } else { s1_pfail(st, st.pos) }
 };
 
@@ -290,9 +293,8 @@ local s1_parse_expr(toks: [S1Tok], st0: S1PState) -> S1PState {
 }
 
 /// Decodes Stage-1 type keyword token [tk] (`KW_INT -> tyInt`, `KW_BOOL -> tyBool`, else `0`).
-local s1_parse_ty_tok(tk: int) -> int = if tk == FKO[#int] { FTL[#int] } else if tk == FKO[#bool] {
-  FTL[#bool]
-} else { 0 };
+local s1_parse_ty_tok(tk: int) -> int = if tk == FKO[#int] then FTL[#int] else if tk
+  == FKO[#bool] then FTL[#bool] else 0;
 
 /// Parses one `name: ty` parameter returning `(next_state, name_hash, ty_code)`.
 local s1_parse_param(toks: [S1Tok], st: S1PState) -> (S1PState, int, int) {
@@ -437,7 +439,7 @@ local s1_resolve_check_fn(ast0: [int], fn_meta: [int], fn_map: Map(int, int), fi
 }
 
 /// Constructs a failed [S1FrontendOut] carrying error code [ec] and position [ep].
-local s1_fe_err(ec: int, ep: int) -> S1FrontendOut = {
+local s1_fe_err(ec: int, ep: int) -> S1FrontendOut = S1FrontendOut(
   ok: false,
   error_code: ec,
   error_pos: ep,
@@ -445,7 +447,7 @@ local s1_fe_err(ec: int, ep: int) -> S1FrontendOut = {
   fn_meta: [],
   ast_flat: [],
   main_fn_id: -1,
-};
+);
 
 /// Full Stages 1–4 entrypoint (`lex -> parse -> resolve -> typecheck`) over [src].
 s1_frontend_compile(src: Bytes) -> S1FrontendOut {

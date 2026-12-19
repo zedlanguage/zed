@@ -91,7 +91,7 @@ try_fenced_code(lines: [Utf8String], start: int) -> (MdBlock, int) | #none {
     (lang, flags) = parse_fence_info(info);
     st = loop {
       initial .j = start + 1;
-      initial .code = "";
+      initial .code: [Utf8String] = [];
       initial done = false;
       while !done && j < lines.len;
       cur_line = lines[j] else #outOfBounds -> "";
@@ -101,11 +101,11 @@ try_fenced_code(lines: [Utf8String], start: int) -> (MdBlock, int) | #none {
         j' = j + 1;
         done' = true;
       } else {
-        code' = if code.byte_len == 0 then cur_line else code ++ "\n" ++ cur_line;
+        code' = code.push(cur_line);
         j' = j + 1;
       };
     };
-    (#codeBlock(MdCodeBlockData(lang:, flags:, code: st.code)), st.j)
+    (#codeBlock(MdCodeBlockData(lang:, flags:, code: st.code.concat("\n"))), st.j)
   }
 }
 
@@ -149,29 +149,30 @@ try_display_math(lines: [Utf8String], start: int) -> (MdBlock, int) | #none {
     after -> match str_strip_suffix(after, "$$") {
       #none -> {
         init_b = str_trim(after);
+        init_parts: [Utf8String] = if init_b.byte_len == 0 then [] else [init_b];
         st = loop {
           initial .j = start + 1;
-          initial .body = init_b;
+          initial .body = init_parts;
           initial done = false;
           while !done && j < lines.len;
           cur_line = lines[j] else #outOfBounds -> "";
           lt = str_trim(cur_line);
           match str_strip_suffix(lt, "$$") {
             #none -> {
-              body' = if body.byte_len == 0 then cur_line else body ++ "\n" ++ cur_line;
+              body' = body.push(cur_line);
               j' = j + 1;
             },
             before -> {
               bt = str_trim(before);
               if bt.byte_len > 0 {
-                body' = if body.byte_len == 0 then bt else body ++ "\n" ++ bt;
+                body' = body.push(bt);
               };
               j' = j + 1;
               done' = true;
             },
           };
         };
-        (#mathBlock(st.body), st.j)
+        (#mathBlock(st.body.concat("\n")), st.j)
       },
       inline_body -> if after.byte_len >= 2 then (#mathBlock(str_trim(inline_body)), start + 1) else (
         #mathBlock(""),
@@ -448,7 +449,7 @@ starts_new_block(lines: [Utf8String], idx: int) -> bool {
 parse_paragraph(lines: [Utf8String], start: int) -> (MdBlock, int) {
   st = loop {
     initial .j = start;
-    initial .text = "";
+    initial .text: [Utf8String] = [];
     initial done = false;
     while !done && j < lines.len;
     line = lines[j] else #outOfBounds -> "";
@@ -458,9 +459,9 @@ parse_paragraph(lines: [Utf8String], start: int) -> (MdBlock, int) {
       done' = true;
     } else {
       t = str_trim_start(line);
-      text' = if text.byte_len == 0 then t else text ++ "\n" ++ t;
+      text' = text.push(t);
       j' = j + 1;
     };
   };
-  (#paragraph(parse_inlines(st.text)), st.j)
+  (#paragraph(parse_inlines(st.text.concat("\n"))), st.j)
 }

@@ -1,0 +1,311 @@
+//! Unit, wired BEFORE/AFTER differential, negative-control, and `O(N)` scaling tests for
+//! `zed/backend/x64_full/shrink_wrap.zed` (`PortCaps = []`, DOCS/TODO §10.5).
+
+import bytes_util.{append_ints, fill_ints, gi};
+import decode.{decode_stream};
+import inst.{CC, OP, REG, inst_zero};
+import ir.{IR, IrFunc, TY};
+import ir_validate.{ir_build_block_map, ir_validate};
+import lower.{lower_plan, lower_plan_unopt};
+import mop_verify.{verify_machine_code};
+import regalloc.{regalloc_fn};
+import shrink_wrap.{x64_detect_early_return_prefix, x64_emit_early_return_prefix};
+
+/// Test constants for shrink-wrap verification and `O(N)` scaling.
+local SW_T = {
+  #ret_const -> 42,
+  #min_scale_n -> 4,
+  #reg_cap_callee -> 4,
+  #reg_cap_caller -> 4,
+  #reg_cap_xmm -> 4,
+};
+
+/// Concatenates three `[int]` arrays via `append_ints`.
+local cat3(a: [int], b: [int], c: [int]) -> [int] = append_ints(append_ints(a, b), c);
+
+/// Selects `(b1, b2)` ordered by [false_base] and appends after [b0].
+local join_blocks(b0: [int], base: [int], slow: [int], false_base: bool) -> [int] = if false_base then cat3(
+  b0,
+  slow,
+  base,
+) else cat3(b0, base, slow);
+
+/// Builds a configurable 3-block recursive-style x64 `IrFunc` for shrink-wrap positive & negative tests.
+local mk_x64_sw_fn(
+  cryptosafe: bool,
+  backedge0: bool,
+  swap_cmp: bool,
+  false_base: bool,
+  ret_mode: int,
+  p0_idx: int,
+  c_val: int,
+  impure_entry: bool,
+  multi_pred_base: bool,
+) -> IrFunc {
+  cmp_idx = if impure_entry then 4 else 3;
+  b0_ops: [int] = if impure_entry then [
+    IR[#param],
+    IR[#param],
+    IR[#const_i64],
+    IR[#store_i64],
+    IR[#cmp],
+    IR[#br_if],
+  ] else [IR[#param], IR[#param], IR[#const_i64], IR[#cmp], IR[#br_if]];
+  base_ops: [int] = if ret_mode == 0 then [IR[#const_i64], IR[#ret]] else [IR[#ret]];
+  slow_ops: [int] = if backedge0 || multi_pred_base then [IR[#add], IR[#jmp]] else [IR[#add], IR[#ret]];
+  all_ops = join_blocks(b0_ops, base_ops, slow_ops, false_base);
+  b1_len = if false_base then slow_ops.len else base_ops.len;
+  b2_len = if false_base then base_ops.len else slow_ops.len;
+  b1_st = b0_ops.len;
+  b2_st = b1_st + b1_len;
+  c_a0 = if swap_cmp then 2 else 0;
+  c_a1 = if swap_cmp then 0 else 2;
+  c_cc = if swap_cmp then CC[#ge] else CC[#le];
+  b0_a0: [int] = if impure_entry then [0, 0, 0, 0, c_a0, cmp_idx] else [0, 0, 0, c_a0, cmp_idx];
+  b0_a1: [int] = if impure_entry then [0, 0, 0, 1, c_a1, 1] else [0, 0, 0, c_a1, 1];
+  b0_a2: [int] = if impure_entry then [0, 0, 0, 0, c_cc, 2] else [0, 0, 0, c_cc, 2];
+  b0_im: [int] = if impure_entry then [p0_idx, 1, c_val, 0, 0, 0] else [p0_idx, 1, c_val, 0, 0];
+  base_st = if false_base then b2_st else b1_st;
+  slow_st = if false_base then b1_st else b2_st;
+  base_a0: [int] = if ret_mode == 0 then [0, base_st] else if ret_mode == 1 then [0] else [1];
+  base_z: [int] = if ret_mode == 0 then [0, 0] else [0];
+  base_im: [int] = if ret_mode == 0 then [SW_T[#ret_const], 0] else [0];
+  slow_tgt = if backedge0 then 0 else if false_base then 2 else 1;
+  slow_a0: [int] = if backedge0 || multi_pred_base then [0, slow_tgt] else [0, slow_st];
+  IrFunc(
+    num_blocks: 3,
+    block_start: [0, b1_st, b2_st],
+    block_len: [b0_ops.len, b1_len, b2_len],
+    cryptosafe:,
+    host_features: 0,
+    ops: all_ops,
+    types: fill_ints(all_ops.len, TY[#i64]),
+    a0: join_blocks(b0_a0, base_a0, slow_a0, false_base),
+    a1: join_blocks(b0_a1, base_z, [1, 0], false_base),
+    a2: join_blocks(b0_a2, base_z, [0, 0], false_base),
+    imm: join_blocks(b0_im, base_im, [0, 0], false_base),
+    secret: fill_ints(all_ops.len, 0),
+    call_args: [],
+    phi_dsts: [],
+    phi_srcs: [],
+  )
+}
+
+/// Returns the first decoded x86-64 opcode of [code], or `-1` on decode error / empty stream.
+local first_x64_op(code: [int]) -> int = match decode_stream(code) {
+  #decodeError -> -1,
+  ins -> if ins.len == 0 then -1 else (ins[0] else #outOfBounds -> inst_zero(OP[#nop])).op,
+};
+
+/// Finds the instruction index of the first occurrence of [want_op] in decoded [code], or `-1`.
+local find_x64_op_idx(code: [int], want_op: int) -> int = match decode_stream(code) {
+  #decodeError -> -1,
+  ins -> loop k {
+    initial .idx = -1;
+    while k < ins.len && idx < 0;
+    if (ins[k] else #outOfBounds -> inst_zero(OP[#nop])).op == want_op {
+      idx' = k;
+    };
+  }.idx,
+};
+
+/// Returns `true` iff [code] passes independent `mop_verify` checks.
+local x64_verify_ok(code: [int], relocs: [int]) -> bool = match verify_machine_code(
+  code,
+  relocs,
+  0,
+  false,
+  0,
+  0,
+) {
+  #decodeError -> false,
+  #isaViolation -> false,
+  #meetsViolation -> false,
+  #ctViolation -> false,
+  _ -> true,
+};
+
+/// Tests positive detection & emission: const return, same-param, other-param (`acc`), false-arm, swapped
+/// `C cmp arg`.
+test_x64_shrink_wrap_positive_variants() -> bool {
+  ok1 = match x64_detect_early_return_prefix(
+    mk_x64_sw_fn(false, false, false, false, 0, 0, 1, false, false),
+  ) {
+    #noShrinkWrap -> false,
+    p -> {
+      code = x64_emit_early_return_prefix(p);
+      p.arg_reg == REG[#rdi]
+        && p.cmp_imm == 1
+        && p.cc == CC[#le]
+        && p.ret_is_const
+        && p.ret_val == SW_T[#ret_const]
+        && first_x64_op(code) == OP[#cmp_ri]
+        && find_x64_op_idx(code, OP[#ret]) > 0
+        && find_x64_op_idx(code, OP[#push_r]) < 0
+    },
+  };
+  ok2 = match x64_detect_early_return_prefix(
+    mk_x64_sw_fn(false, false, false, false, 2, 0, 0, false, false),
+  ) {
+    #noShrinkWrap -> false,
+    p -> {
+      code = x64_emit_early_return_prefix(p);
+      !p.ret_is_const
+        && p.ret_reg == REG[#rsi]
+        && first_x64_op(code) == OP[#cmp_ri]
+        && find_x64_op_idx(code, OP[#mov_rr]) > 0
+    },
+  };
+  ok3 = match x64_detect_early_return_prefix(mk_x64_sw_fn(false, false, false, true, 0, 0, 1, false, false)) {
+    #noShrinkWrap -> false,
+    p -> p.base_blk == 2 && p.slow_blk == 1 && p.cc == CC[#g] && p.ret_is_const,
+  };
+  ok4 = match x64_detect_early_return_prefix(mk_x64_sw_fn(false, false, true, false, 1, 0, 1, false, false)) {
+    #noShrinkWrap -> false,
+    p -> p.arg_reg == REG[#rdi] && p.cc == CC[#le] && !p.ret_is_const && p.ret_reg == REG[#rdi],
+  };
+  ok1 && ok2 && ok3 && ok4
+}
+
+/// Tests fail-closed negative controls: `@cryptosafe`, backedge to 0, multi-pred base, impure entry, stack
+/// param, bad imm.
+test_x64_shrink_wrap_negative_controls() -> bool {
+  n_ct = match x64_detect_early_return_prefix(
+    mk_x64_sw_fn(true, false, false, false, 0, 0, 1, false, false),
+  ) {
+    #noShrinkWrap -> true,
+    _ -> false,
+  };
+  n_be = match x64_detect_early_return_prefix(
+    mk_x64_sw_fn(false, true, false, false, 0, 0, 1, false, false),
+  ) {
+    #noShrinkWrap -> true,
+    _ -> false,
+  };
+  n_mp = match x64_detect_early_return_prefix(
+    mk_x64_sw_fn(false, false, false, false, 0, 0, 1, false, true),
+  ) {
+    #noShrinkWrap -> true,
+    _ -> false,
+  };
+  n_imp = match x64_detect_early_return_prefix(
+    mk_x64_sw_fn(false, false, false, false, 0, 0, 1, true, false),
+  ) {
+    #noShrinkWrap -> true,
+    _ -> false,
+  };
+  n_stk = match x64_detect_early_return_prefix(
+    mk_x64_sw_fn(false, false, false, false, 0, 6, 1, false, false),
+  ) {
+    #noShrinkWrap -> true,
+    _ -> false,
+  };
+  n_imm = match x64_detect_early_return_prefix(
+    mk_x64_sw_fn(false, false, false, false, 0, 0, 5000000000, false, false),
+  ) {
+    #noShrinkWrap -> true,
+    _ -> false,
+  };
+  n_ct && n_be && n_mp && n_imp && n_stk && n_imm
+}
+
+/// Tests wired BEFORE (`lower_plan_unopt`) vs AFTER (`lower_plan`) differential lowering + `mop_verify`.
+test_x64_shrink_wrap_wired_before_after() -> bool {
+  fn = mk_x64_sw_fn(false, false, false, false, 0, 0, 1, false, false);
+  match ir_validate(fn) {
+    #invalidIr -> false,
+    #cryptoViolation -> false,
+    _ -> match ir_build_block_map(fn) {
+      #invalidIr -> false,
+      vblk -> {
+        ra = regalloc_fn(fn, vblk, SW_T[#reg_cap_callee], SW_T[#reg_cap_caller], SW_T[#reg_cap_xmm]);
+        match lower_plan_unopt(fn, vblk, ra) {
+          #invalidIr -> false,
+          u_bef -> match lower_plan(fn, vblk, ra) {
+            #invalidIr -> false,
+            u_aft -> {
+              bef_push = find_x64_op_idx(u_bef.code, OP[#push_r]);
+              aft_push = find_x64_op_idx(u_aft.code, OP[#push_r]);
+              aft_ret = find_x64_op_idx(u_aft.code, OP[#ret]);
+              bef_push == 0
+                && first_x64_op(u_aft.code) == OP[#cmp_ri]
+                && aft_ret > 0
+                && aft_push > aft_ret
+                && x64_verify_ok(u_bef.code, u_bef.reloc_offs)
+                && x64_verify_ok(u_aft.code, u_aft.reloc_offs)
+            },
+          },
+        }
+      },
+    },
+  }
+}
+
+/// Builds a scalable `n`-block x64 CFG with an early-return prefix + linear slow-path chain for `O(N)` PMU.
+local build_x64_sw_scaling_cfg(n: int) -> IrFunc {
+  nb = if n < SW_T[#min_scale_n] then SW_T[#min_scale_n] else n;
+  res = loop b {
+    initial .ops = [IR[#param], IR[#const_i64], IR[#cmp], IR[#br_if], IR[#const_i64], IR[#ret]];
+    initial .a0 = [0, 0, 0, 2, 0, 4];
+    initial .a1 = [0, 0, 1, 1, 0, 0];
+    initial .a2 = [0, 0, CC[#le], 2, 0, 0];
+    initial .imm = [0, 1, 0, 0, SW_T[#ret_const], 0];
+    initial .bst = [0, 4];
+    initial .bln = [4, 2];
+    initial cur_v = 0;
+    initial blk = 2;
+    while blk < nb;
+    st = ops.len;
+    is_last = blk == nb - 1;
+    ops' = ops.push(IR[#add]).push(if is_last then IR[#ret] else IR[#jmp]);
+    a0' = a0.push(cur_v).push(if is_last then st else blk + 1);
+    a1' = a1.push(1).push(0);
+    a2' = a2.push(0).push(0);
+    imm' = imm.push(0).push(0);
+    bst' = bst.push(st);
+    bln' = bln.push(2);
+    cur_v' = st;
+    blk' = blk + 1;
+  };
+  IrFunc(
+    num_blocks: nb,
+    block_start: res.bst,
+    block_len: res.bln,
+    cryptosafe: false,
+    host_features: 0,
+    ops: res.ops,
+    types: fill_ints(res.ops.len, TY[#i64]),
+    a0: res.a0,
+    a1: res.a1,
+    a2: res.a2,
+    imm: res.imm,
+    secret: fill_ints(res.ops.len, 0),
+    call_args: [],
+    phi_dsts: [],
+    phi_srcs: [],
+  )
+}
+
+/// Core-0 PMU `O(N)` scaling workload for x64 shrink-wrap detection + full lowering + `mop_verify`.
+bench_alloc_x64_shrink_wrap_scaling(n: int) -> int {
+  fn = build_x64_sw_scaling_cfg(n);
+  match ir_build_block_map(fn) {
+    #invalidIr -> 0,
+    vblk -> {
+      ra = regalloc_fn(fn, vblk, SW_T[#reg_cap_callee], SW_T[#reg_cap_caller], SW_T[#reg_cap_xmm]);
+      match lower_plan(fn, vblk, ra) {
+        #invalidIr -> 0,
+        u -> if x64_verify_ok(u.code, u.reloc_offs) then u.code.len else 0,
+      }
+    },
+  }
+}
+
+/// Self-check entrypoint for 4-way differential parity (`--interp == --opt off == --opt release == AOT ELF`).
+main() -> int {
+  t1 = if test_x64_shrink_wrap_positive_variants() then 1 else 0;
+  t2 = if test_x64_shrink_wrap_negative_controls() then 1 else 0;
+  t3 = if test_x64_shrink_wrap_wired_before_after() then 1 else 0;
+  s4 = bench_alloc_x64_shrink_wrap_scaling(8);
+  t1 * 100000 + t2 * 10000 + t3 * 1000 + s4
+}

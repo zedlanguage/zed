@@ -27,14 +27,8 @@ import check.elab.lower_gen_body.{BarrierGammaFrame, LoopLowerState};
 import check.elab.lower_gen_loop_ops.{emit_loop_step_inc, int_const_fact_local};
 import check.s4_core.util.{get_int_or};
 
-/// Sentinel invalid region or handle id.
-local INVALID_ID = -1;
-
-/// Step increment/decrement constant `1`.
-local STEP_ONE = 1;
-
-/// Number of fixed scalar/buffer slots forwarded through a checkpoint barrier `Gamma`.
-local BARRIER_FIXED_SLOTS = 5;
+/// Auto-total constant map of local numeric constants.
+local C = { #invalidId -> -1, #stepOne -> 1, #barrierFixedSlots -> 5 };
 
 /// Opens an `O(1)` checkpoint `Gamma` barrier forwarding the 5 scalar/buffer handles
 /// `[t, gen_state, locals_buf, frames_map, hist_state]` plus any threaded capability ports.
@@ -70,7 +64,7 @@ open_checkpoint_barrier(
   (c3, cont_false) = zir_emit_const(c2, brk_br, #bool(false), bool_f, st.span);
   (c4, broke_true) = zir_emit_const(c3, brk_br, #bool(true), bool_f, st.span);
   (c5, unit_atom) = zir_emit_const(c4, brk_br, #unit, fail_fact, st.span);
-  (c6, one) = zir_emit_const(c5, brk_br, #int(STEP_ONE), int_const_fact_local(STEP_ONE), st.span);
+  (c6, one) = zir_emit_const(c5, brk_br, #int(C[#stepOne]), int_const_fact_local(C[#stepOne]), st.span);
   (c7, next_t) = zir_emit_prim(c6, brk_br, #add, [get_int_or(pb, 0, 0), one], step_t_fact, st.span);
   bres0 = [
     cont_false,
@@ -86,10 +80,10 @@ open_checkpoint_barrier(
   bres = loop i {
     initial .acc = bres0;
     while i < st.port_syms.len;
-    acc' = acc.push(get_int_or(pb, BARRIER_FIXED_SLOTS + i, 0));
+    acc' = acc.push(get_int_or(pb, C[#barrierFixedSlots] + i, 0));
   }.acc;
   c8 = zir_set_region_results(c7, brk_br, bres);
-  c9 = seed_region_ports(c8, cont_br, st.port_syms, pc, BARRIER_FIXED_SLOTS) with { cur_region = cont_br };
+  c9 = seed_region_ports(c8, cont_br, st.port_syms, pc, C[#barrierFixedSlots]) with { cur_region = cont_br };
   fr = BarrierGammaFrame(
     level:,
     owner: st.cur_reg,
@@ -122,7 +116,7 @@ update_hist_rings(ctx: ZirLowerer, st: LoopLowerState, hist_state_fact: EdgeFact
       (c1, h1) = match st.ring_offsets[gv_idx] else #outOfBounds -> #none {
         #none -> (c, cur_hist),
         base_off -> {
-          depth = get_int_or(st.ring_depths, gv_idx, STEP_ONE);
+          depth = get_int_or(st.ring_depths, gv_idx, C[#stepOne]);
           (ca, d_val) = zir_emit_const(c, reg, #int(depth), int_f, st.span);
           (cb, rem) = zir_emit_prim(ca, reg, #mod, [st.step_val, d_val], int_f, st.span);
           (cc, pos) = if base_off == 0 { (cb, rem) } else {
@@ -176,11 +170,11 @@ unwind_checkpoint_barriers(ctx: ZirLowerer, st: LoopLowerState, res_facts: [Edge
   empty_bs: [BarrierGammaFrame] = [];
   dflt_b = BarrierGammaFrame(
     level: 0,
-    owner: INVALID_ID,
+    owner: C[#invalidId],
     broke_pred: 0,
-    pass_rid: INVALID_ID,
+    pass_rid: C[#invalidId],
     fwd: [],
-    brk_rid: INVALID_ID,
+    brk_rid: C[#invalidId],
   );
   loop {
     initial .c = ctx;
@@ -230,7 +224,7 @@ maybe_append_broken_frame(
     (c1, br_false, pf) = zir_create_region(ctx, #gammaBranch, specs);
     c2 = zir_set_region_results(c1, br_false, [get_int_or(pf, 3, frames_map)]);
     (c3, br_true, pt) = zir_create_region(c2, #gammaBranch, specs);
-    (c4, one) = zir_emit_const(c3, br_true, #int(STEP_ONE), int_f, st.span);
+    (c4, one) = zir_emit_const(c3, br_true, #int(C[#stepOne]), int_f, st.span);
     (c5, brk_key) = zir_emit_prim(c4, br_true, #sub, [get_int_or(pt, 0, steps), one], int_f, st.span);
     (c6, f_rec) = emit_loop_frame_record(c5, br_true, st, st.primed_vals);
     bound = match st.frame_bound { #none -> 0, b -> b };

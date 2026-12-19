@@ -102,9 +102,9 @@ check_wasip2_grant(cap_id: int, granted_mask: int, is_cryptosafe: bool) -> int
   | #targetBlocker
   | #cryptosafeViolation
   | #permissionDenied {
-  if cap_id >= 3 { #targetBlocker } else if is_cryptosafe { #cryptosafeViolation } else if cap_id < 0 {
-    #permissionDenied
-  } else {
+  if cap_id >= WASI_CFG[#capCount] { #targetBlocker } else if is_cryptosafe {
+    #cryptosafeViolation
+  } else if cap_id < 0 { #permissionDenied } else {
     bit = if cap_id == 0 then 1 else if cap_id == 1 then 2 else 4;
     if bitAnd(granted_mask, bit) == 0 { #permissionDenied } else { cap_id }
   }
@@ -266,9 +266,10 @@ local build_wasip2_import_prefix() -> [int] {
 emit_wasip2_component(granted_mask: int, is_cryptosafe: bool) -> [int]
   | #permissionDenied
   | #cryptosafeViolation {
-  if is_cryptosafe { #cryptosafeViolation } else if bitAnd(granted_mask, WASI_CAP_ALL) != WASI_CAP_ALL
+  if is_cryptosafe { #cryptosafeViolation } else if bitAnd(granted_mask, WASI_CFG[#capAll])
+    != WASI_CFG[#capAll]
     || granted_mask < 0
-    || granted_mask > WASI_CAP_ALL { #permissionDenied } else {
+    || granted_mask > WASI_CFG[#capAll] { #permissionDenied } else {
     prefix = build_wasip2_import_prefix();
     s1 = frame_component_section(1, build_wasip2_probe_core_module());
     ci_ns = append_bytes(
@@ -297,11 +298,8 @@ emit_wasip2_component(granted_mask: int, is_cryptosafe: bool) -> [int]
   }
 }
 
-/// Bitmask granting all three WASI Preview 2 capabilities (`clock | random | stdout = 7`).
-local WASI_CAP_ALL = 7;
-
-/// Component Model binary layer version byte (`0x0D = 13`).
-local COMP_LAYER = 0x0d;
+/// WASI Preview 2 capability mask/count and Component Model header constants.
+local WASI_CFG = { #capAll <-> 7, #capCount <-> 3, #compLayer <-> 0x0d, #hdrBytes <-> 8 };
 
 /// Component Model binary section IDs.
 local CM_SEC = { #min -> 0, #coreMod -> 1, #canon -> 8, #max -> 11 };
@@ -309,12 +307,12 @@ local CM_SEC = { #min -> 0, #coreMod -> 1, #canon -> 8, #max -> 11 };
 /// Validates a WebAssembly Component Model binary header, section framing, and embedded core modules.
 validate_component_binary(bytes: [int]) -> ComponentValidation | CompErr {
   n = bytes.len;
-  hdr_ok = n >= 8
+  hdr_ok = n >= WASI_CFG[#hdrBytes]
     && get_byte(bytes, 0, -1) == WASM_HDR[#magic0]
     && get_byte(bytes, 1, -1) == WASM_HDR[#magic1]
     && get_byte(bytes, 2, -1) == WASM_HDR[#magic2]
     && get_byte(bytes, 3, -1) == WASM_HDR[#magic3]
-    && get_byte(bytes, 4, -1) == COMP_LAYER
+    && get_byte(bytes, 4, -1) == WASI_CFG[#compLayer]
     && get_byte(bytes, 5, -1) == 0
     && get_byte(bytes, 6, -1) == 1
     && get_byte(bytes, 7, -1) == 0;

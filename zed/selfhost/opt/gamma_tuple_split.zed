@@ -143,8 +143,8 @@ local compute_region_preorder(m: ZirModule) -> [RegionId] {
 /// Updates the `EdgeFact` of [vid] in [m].
 local set_edge_fact(m: ZirModule, vid: ValueId, fact: EdgeFact) -> ZirModule {
   if vid < K[#zero] || vid >= m.edge_facts.len { m } else {
-    efs = m.edge_facts.set(vid, fact) else #outOfBounds -> m.edge_facts;
-    m with { edge_facts = efs }
+    empty_ef: [EdgeFact] = [];
+    m with { edge_facts = m.edge_facts.set(vid, fact) else #outOfBounds -> empty_ef }
   }
 }
 
@@ -172,9 +172,10 @@ local neutralize_dead_node(m: ZirModule, nid: NodeId, unit_cid: ConstId) -> ZirM
   empty_v: [ValueId] = [];
   outs = match zir_node_outputs(m, nid) { #none -> empty_v, #some(xs) -> xs };
   m1 = if nid < K[#zero] || nid >= m.nodes.len { m } else {
+    empty_ns: [Node] = [];
     nd = m.nodes[nid] else #outOfBounds -> empty_node();
     nd1 = nd with { kind = #constVal(unit_cid), inputs = id_span_empty() };
-    m with { nodes = m.nodes.set(nid, nd1) else #outOfBounds -> m.nodes }
+    m with { nodes = m.nodes.set(nid, nd1) else #outOfBounds -> empty_ns }
   };
   loop i {
     initial .cm = m1;
@@ -186,8 +187,9 @@ local neutralize_dead_node(m: ZirModule, nid: NodeId, unit_cid: ConstId) -> ZirM
 /// Sets region [rid]'s result list to [res] in [m].
 local set_region_results_in(m: ZirModule, rid: RegionId, res: [ValueId]) -> ZirModule {
   if rid < K[#zero] || rid >= m.regions.len { m } else {
+    empty_rs: [Region] = [];
     reg = m.regions[rid] else #outOfBounds -> empty_reg();
-    m with { regions = m.regions.set(rid, reg with { results = res }) else #outOfBounds -> m.regions }
+    m with { regions = m.regions.set(rid, reg with { results = res }) else #outOfBounds -> empty_rs }
   }
 }
 
@@ -212,10 +214,10 @@ local apply_gamma_node(
   };
   (m_pool, out_span) = push_value_pool(alloc_st.cm, alloc_st.outs);
   m_gn = if plan.gamma_nid < K[#zero] || plan.gamma_nid >= m_pool.nodes.len { m_pool } else {
+    empty_ns: [Node] = [];
     gn = m_pool.nodes[plan.gamma_nid] else #outOfBounds -> empty_node();
     m_pool with {
-      nodes = m_pool.nodes.set(plan.gamma_nid, gn with { outputs = out_span })
-        else #outOfBounds -> m_pool.nodes,
+      nodes = m_pool.nodes.set(plan.gamma_nid, gn with { outputs = out_span }) else #outOfBounds -> empty_ns,
     }
   };
   dummy_bp = #make(K[#invalid], K[#invalid], []);
@@ -261,8 +263,9 @@ local apply_gamma_split(
       else #outOfBounds -> TupleProjSite(nid: K[#invalid], out_vid: K[#invalid], slot: K[#zero]);
     cm' = neutralize_dead_node(cm, p.nid, unit_cid);
     target = get_int(root_outs, p.slot, K[#invalid]);
+    empty_i: [int] = [];
     s' = if p.out_vid >= K[#zero] && p.out_vid < s.len {
-      s.set(p.out_vid, target) else #outOfBounds -> s
+      s.set(p.out_vid, target) else #outOfBounds -> empty_i
     } else { s };
   };
   (st.cm, st.s, rep1 with { tuple_gets_folded = rep1.tuple_gets_folded + plan.projs.len })
@@ -270,6 +273,8 @@ local apply_gamma_split(
 
 /// Applies the accumulated [subst] map across all reachable region results and node input spans in one pass.
 local apply_subst_all(m: ZirModule, preorder: [RegionId], subst: [int]) -> ZirModule {
+  empty_rs: [Region] = [];
+  empty_vp: [ValueId] = [];
   st = loop r {
     initial .regs = m.regions;
     initial .vp = m.value_pool;
@@ -282,7 +287,7 @@ local apply_subst_all(m: ZirModule, preorder: [RegionId], subst: [int]) -> ZirMo
         while j < reg.results.len;
         rs' = rs.push(resolve_subst(subst, get_int(reg.results, j, K[#invalid])));
       }.rs;
-      regs' = regs.set(rid, reg with { results = new_res }) else #outOfBounds -> regs;
+      regs' = regs.set(rid, reg with { results = new_res }) else #outOfBounds -> empty_rs;
       vp' = loop j {
         initial .p = vp;
         while j < reg.nodes.len;
@@ -298,7 +303,7 @@ local apply_subst_all(m: ZirModule, preorder: [RegionId], subst: [int]) -> ZirMo
               idx = start + k;
               v = get_int(q, idx, K[#invalid]);
               nv = resolve_subst(subst, v);
-              q' = if nv == v { q } else { q.set(idx, nv) else #outOfBounds -> q };
+              q' = if nv == v { q } else { q.set(idx, nv) else #outOfBounds -> empty_vp };
             }.q
           }
         };

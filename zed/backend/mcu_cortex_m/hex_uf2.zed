@@ -1,0 +1,417 @@
+//! Pure-Zed Intel HEX (IHEX32) and Microsoft UF2 bare-metal firmware image emitters & round-trip verifiers
+//! (`PortCaps = []`). Emits exact checksummed IHEX32 records (including `0x04` Extended Linear Address
+//! records across 64 KiB boundaries) and 512-byte UF2 blocks with family IDs.
+
+import linker.{VTOR_CFG, push_u32_le, read_u32_le};
+
+/// Bijective map (`BiMap`) of Intel HEX (IHEX32) record types (`0..=5`).
+HEX_REC = { #data <-> 0, #eof <-> 1, #ext_seg <-> 2, #ext_lin <-> 4, #start_lin <-> 5 };
+
+/// Bijective map (`BiMap`) of fail-closed Intel HEX verification error codes (`0..=6`).
+HEX_ERR = {
+  #ok <-> 0,
+  #bad_start <-> 1,
+  #bad_hex <-> 2,
+  #bad_len <-> 3,
+  #bad_checksum <-> 4,
+  #missing_eof <-> 5,
+  #unsupported_rec <-> 6,
+};
+
+/// Bijective map (`BiMap`) of fail-closed UF2 verification error codes (`0..=9`).
+UF2_ERR = {
+  #ok <-> 0,
+  #bad_size <-> 1,
+  #bad_magic0 <-> 2,
+  #bad_magic1 <-> 3,
+  #bad_magic_end <-> 4,
+  #bad_flags <-> 5,
+  #bad_block_seq <-> 6,
+  #bad_payload_len <-> 7,
+  #bad_family <-> 8,
+  #empty_image <-> 9,
+};
+
+/// Intel HEX ASCII framing, nibble encoding, and record-sizing constants.
+IHEX_CFG = {
+  #colon -> 58,
+  #cr -> 13,
+  #lf -> 10,
+  #ascii_0 -> 48,
+  #ascii_9 -> 57,
+  #ascii_a_up -> 65,
+  #ascii_f_up -> 70,
+  #ascii_a_lo -> 97,
+  #ascii_f_lo -> 102,
+  #hex_base -> 10,
+  #nibble_mask -> 15,
+  #nibble_shift -> 4,
+  #byte_mask -> 255,
+  #byte_mod -> 256,
+  #u16_mask -> 65535,
+  #u16_shift -> 16,
+  #byte_shift -> 8,
+  #chunk_bytes -> 16,
+  #ext_lin_len -> 2,
+  #min_line_chars -> 11,
+  #hdr_bytes -> 4,
+  #hdr_plus_cksum -> 5,
+  #step_pair -> 2,
+  #bad_nibble -> -1,
+  #no_upper -> -1,
+};
+
+/// Microsoft UF2 512-byte block layout, magic numbers, and header byte offsets.
+UF2_CFG = {
+  #magic0 -> 171066965,
+  #magic1 -> 2656915799,
+  #magic_end -> 179396400,
+  #flag_family -> 8192,
+  #block_size -> 512,
+  #payload_max -> 256,
+  #data_field_len -> 476,
+  #off_magic0 -> 0,
+  #off_magic1 -> 4,
+  #off_flags -> 8,
+  #off_addr -> 12,
+  #off_payload_len -> 16,
+  #off_block_no -> 20,
+  #off_num_blocks -> 24,
+  #off_family -> 28,
+  #off_data -> 32,
+  #off_magic_end -> 508,
+};
+
+/// Verification and byte-reconstruction result for an Intel HEX (IHEX32) stream.
+struct IhexVerifyResult { ok: bool, err: int, base_addr: int, record_count: int, data_bytes: [int] }
+
+/// Verification and byte-reconstruction result for a Microsoft UF2 firmware image.
+struct Uf2VerifyResult {
+  ok: bool,
+  err: int,
+  base_addr: int,
+  family_id: int,
+  block_count: int,
+  data_bytes: [int],
+}
+
+/// Converts a 4-bit nibble (`0..=15`) to its uppercase ASCII hex character code.
+local hex_digit(n: int) -> int {
+  v = bitAnd(n, IHEX_CFG[#nibble_mask]);
+  if v < IHEX_CFG[#hex_base] { IHEX_CFG[#ascii_0] + v } else {
+    IHEX_CFG[#ascii_a_up] + (v - IHEX_CFG[#hex_base])
+  }
+}
+
+/// Decodes an ASCII hex character code to `0..=15` (or `-1` if invalid).
+local parse_hex_nibble(ch: int) -> int = if ch >= IHEX_CFG[#ascii_0] && ch <= IHEX_CFG[#ascii_9] {
+  ch - IHEX_CFG[#ascii_0]
+} else if ch >= IHEX_CFG[#ascii_a_up] && ch <= IHEX_CFG[#ascii_f_up] {
+  IHEX_CFG[#hex_base] + (ch - IHEX_CFG[#ascii_a_up])
+} else if ch >= IHEX_CFG[#ascii_a_lo] && ch <= IHEX_CFG[#ascii_f_lo] {
+  IHEX_CFG[#hex_base] + (ch - IHEX_CFG[#ascii_a_lo])
+} else { IHEX_CFG[#bad_nibble] };
+
+/// Appends one byte [b] as two uppercase ASCII hex digits onto [buf].
+local push_hex_byte(buf: [int], b: int) -> [int] = buf
+  .push(hex_digit(shr(b, IHEX_CFG[#nibble_shift])))
+  .push(hex_digit(b));
+
+/// Appends one complete Intel HEX record `:LLAAAATTDD...CC\r\n` onto [buf].
+local push_ihex_record(buf: [int], addr16: int, rec_type: int, payload: [int]) -> [int] {
+  a_hi = bitAnd(shr(addr16, IHEX_CFG[#byte_shift]), IHEX_CFG[#byte_mask]);
+  a_lo = bitAnd(addr16, IHEX_CFG[#byte_mask]);
+  b0 = buf.push(IHEX_CFG[#colon]);
+  b1 = push_hex_byte(b0, payload.len);
+  b2 = push_hex_byte(b1, a_hi);
+  b3 = push_hex_byte(b2, a_lo);
+  b4 = push_hex_byte(b3, rec_type);
+  hdr_sum = payload.len + a_hi + a_lo + rec_type;
+  res = loop i {
+    initial .out = b4;
+    initial .sum = hdr_sum;
+    while i < payload.len;
+    byte = bitAnd(payload[i] else #outOfBounds -> 0, IHEX_CFG[#byte_mask]);
+    out' = push_hex_byte(out, byte);
+    sum' = sum + byte;
+  };
+  cksum = bitAnd(IHEX_CFG[#byte_mod] - res.sum mod IHEX_CFG[#byte_mod], IHEX_CFG[#byte_mask]);
+  push_hex_byte(res.out, cksum).push(IHEX_CFG[#cr]).push(IHEX_CFG[#lf])
+}
+
+/// Emits a complete Intel HEX (IHEX32) firmware image as ASCII bytes for [rom] at [base_addr].
+emit_ihex_bytes(base_addr: int, rom: [int]) -> [int] {
+  body = loop {
+    initial pos = 0;
+    initial upper = IHEX_CFG[#no_upper];
+    initial .out: [int] = [];
+    while pos < rom.len;
+    addr = base_addr + pos;
+    hi16 = bitAnd(shr(addr, IHEX_CFG[#u16_shift]), IHEX_CFG[#u16_mask]);
+    lo16 = bitAnd(addr, IHEX_CFG[#u16_mask]);
+    out_ext = if hi16 != upper {
+      ext_pay = [
+        bitAnd(shr(hi16, IHEX_CFG[#byte_shift]), IHEX_CFG[#byte_mask]),
+        bitAnd(hi16, IHEX_CFG[#byte_mask]),
+      ];
+      push_ihex_record(out, 0, HEX_REC[#ext_lin], ext_pay)
+    } else { out };
+    rem_in_seg = IHEX_CFG[#byte_mod] * IHEX_CFG[#byte_mod] - lo16;
+    rem_total = rom.len - pos;
+    max_chunk = if rem_total < IHEX_CFG[#chunk_bytes] { rem_total } else { IHEX_CFG[#chunk_bytes] };
+    take = if max_chunk < rem_in_seg { max_chunk } else { rem_in_seg };
+    chunk = loop k {
+      initial .c: [int] = [];
+      while k < take;
+      c' = c.push(bitAnd(rom[pos + k] else #outOfBounds -> 0, IHEX_CFG[#byte_mask]));
+    }.c;
+    out' = push_ihex_record(out_ext, lo16, HEX_REC[#data], chunk);
+    upper' = hi16;
+    pos' = pos + take;
+  }.out;
+  push_ihex_record(body, 0, HEX_REC[#eof], [])
+}
+
+/// Parses two ASCII hex characters at [off] in [buf] into `0..=255` (or `-1` on invalid hex).
+local parse_hex_byte_at(buf: [int], off: int) -> int {
+  hi = parse_hex_nibble(buf[off] else #outOfBounds -> 0);
+  lo = parse_hex_nibble(buf[off + 1] else #outOfBounds -> 0);
+  if hi < 0 || lo < 0 { IHEX_CFG[#bad_nibble] } else { bitOr(shl(hi, IHEX_CFG[#nibble_shift]), lo) }
+}
+
+/// Decoded single Intel HEX line record.
+local struct ParsedHexLine { ok: bool, err: int, next_pos: int, addr16: int, rec_type: int, payload: [int] }
+
+/// Parses and checksum-verifies one Intel HEX line starting at [start] in [hex_bytes].
+local parse_ihex_line(hex_bytes: [int], start: int) -> ParsedHexLine {
+  eol = loop {
+    initial .p = start;
+    while p < hex_bytes.len;
+    ch = hex_bytes[p] else #outOfBounds -> 0;
+    if ch == IHEX_CFG[#cr] || ch == IHEX_CFG[#lf] {
+      break;
+    };
+    p' = p + 1;
+  }.p;
+  next_p = loop {
+    initial .p = eol;
+    while p < hex_bytes.len;
+    ch = hex_bytes[p] else #outOfBounds -> 0;
+    if ch != IHEX_CFG[#cr] && ch != IHEX_CFG[#lf] {
+      break;
+    };
+    p' = p + 1;
+  }.p;
+  line_len = eol - start;
+  first_ch = hex_bytes[start] else #outOfBounds -> 0;
+  if first_ch != IHEX_CFG[#colon] {
+    ParsedHexLine(ok: false, err: HEX_ERR[#bad_start], next_pos: next_p, addr16: 0, rec_type: 0, payload: [])
+  } else if line_len < IHEX_CFG[#min_line_chars] || (line_len - 1) mod IHEX_CFG[#step_pair] != 0 {
+    ParsedHexLine(ok: false, err: HEX_ERR[#bad_len], next_pos: next_p, addr16: 0, rec_type: 0, payload: [])
+  } else {
+    num_bytes = (line_len - 1) div IHEX_CFG[#step_pair];
+    raw = loop i {
+      initial .ok = true;
+      initial .sum = 0;
+      initial .bs: [int] = [];
+      while i < num_bytes;
+      v = parse_hex_byte_at(hex_bytes, start + 1 + i * IHEX_CFG[#step_pair]);
+      ok' = ok && v >= 0;
+      sum' = sum + if v >= 0 { v } else { 0 };
+      bs' = bs.push(if v >= 0 { v } else { 0 });
+    };
+    if !raw.ok {
+      ParsedHexLine(ok: false, err: HEX_ERR[#bad_hex], next_pos: next_p, addr16: 0, rec_type: 0, payload: [])
+    } else if raw.sum mod IHEX_CFG[#byte_mod] != 0 {
+      ParsedHexLine(
+        ok: false,
+        err: HEX_ERR[#bad_checksum],
+        next_pos: next_p,
+        addr16: 0,
+        rec_type: 0,
+        payload: [],
+      )
+    } else {
+      ll = raw.bs[0] else #outOfBounds -> 0;
+      if ll + IHEX_CFG[#hdr_plus_cksum] != num_bytes {
+        ParsedHexLine(
+          ok: false,
+          err: HEX_ERR[#bad_len],
+          next_pos: next_p,
+          addr16: 0,
+          rec_type: 0,
+          payload: [],
+        )
+      } else {
+        a_hi = raw.bs[1] else #outOfBounds -> 0;
+        a_lo = raw.bs[IHEX_CFG[#ext_lin_len]] else #outOfBounds -> 0;
+        rt = raw.bs[3] else #outOfBounds -> 0;
+        pay = loop k {
+          initial .out: [int] = [];
+          while k < ll;
+          out' = out.push(raw.bs[IHEX_CFG[#hdr_bytes] + k] else #outOfBounds -> 0);
+        }.out;
+        ParsedHexLine(
+          ok: true,
+          err: HEX_ERR[#ok],
+          next_pos: next_p,
+          addr16: bitOr(shl(a_hi, IHEX_CFG[#byte_shift]), a_lo),
+          rec_type: rt,
+          payload: pay,
+        )
+      }
+    }
+  }
+}
+
+/// Parses and verifies an entire Intel HEX (IHEX32) stream, reconstructing the raw firmware bytes.
+verify_ihex_bytes(hex_bytes: [int]) -> IhexVerifyResult {
+  st = loop {
+    initial pos = 0;
+    initial upper = 0;
+    initial seen_data = false;
+    initial .saw_eof = false;
+    initial .first_addr = 0;
+    initial .rec_cnt = 0;
+    initial .err = HEX_ERR[#ok];
+    initial .data: [int] = [];
+    while pos < hex_bytes.len && err == HEX_ERR[#ok] && !saw_eof;
+    ln = parse_ihex_line(hex_bytes, pos);
+    if !ln.ok {
+      err' = ln.err;
+      pos' = ln.next_pos;
+    } else if ln.rec_type == HEX_REC[#ext_lin] {
+      if ln.payload.len != IHEX_CFG[#ext_lin_len] {
+        err' = HEX_ERR[#bad_len];
+      } else {
+        hi = ln.payload[0] else #outOfBounds -> 0;
+        lo = ln.payload[1] else #outOfBounds -> 0;
+        upper' = shl(bitOr(shl(hi, IHEX_CFG[#byte_shift]), lo), IHEX_CFG[#u16_shift]);
+      };
+      rec_cnt' = rec_cnt + 1;
+      pos' = ln.next_pos;
+    } else if ln.rec_type == HEX_REC[#data] {
+      full_addr = upper + ln.addr16;
+      first_addr' = if !seen_data { full_addr } else { first_addr };
+      seen_data' = true;
+      data' = loop k {
+        initial .d = data;
+        while k < ln.payload.len;
+        d' = d.push(ln.payload[k] else #outOfBounds -> 0);
+      }.d;
+      rec_cnt' = rec_cnt + 1;
+      pos' = ln.next_pos;
+    } else if ln.rec_type == HEX_REC[#eof] {
+      saw_eof' = true;
+      rec_cnt' = rec_cnt + 1;
+      pos' = ln.next_pos;
+    } else {
+      err' = HEX_ERR[#unsupported_rec];
+      pos' = ln.next_pos;
+    };
+  };
+  final_err = if st.err != HEX_ERR[#ok] { st.err } else if !st.saw_eof { HEX_ERR[#missing_eof] } else {
+    HEX_ERR[#ok]
+  };
+  IhexVerifyResult(
+    ok: final_err == HEX_ERR[#ok],
+    err: final_err,
+    base_addr: st.first_addr,
+    record_count: st.rec_cnt,
+    data_bytes: st.data,
+  )
+}
+
+/// Emits a complete Microsoft UF2 firmware image (512-byte blocks) for [rom] at [base_addr].
+emit_uf2_bytes(base_addr: int, family_id: int, rom: [int]) -> [int] = if rom.len == 0 { [] } else {
+  num_blocks = (rom.len + UF2_CFG[#payload_max] - 1) div UF2_CFG[#payload_max];
+  loop blk {
+    initial .out: [int] = [];
+    while blk < num_blocks;
+    src_off = blk * UF2_CFG[#payload_max];
+    rem = rom.len - src_off;
+    pay_len = if rem < UF2_CFG[#payload_max] { rem } else { UF2_CFG[#payload_max] };
+    h0 = push_u32_le(out, UF2_CFG[#magic0]);
+    h1 = push_u32_le(h0, UF2_CFG[#magic1]);
+    h2 = push_u32_le(h1, UF2_CFG[#flag_family]);
+    h3 = push_u32_le(h2, base_addr + src_off);
+    h4 = push_u32_le(h3, pay_len);
+    h5 = push_u32_le(h4, blk);
+    h6 = push_u32_le(h5, num_blocks);
+    h7 = push_u32_le(h6, family_id);
+    with_data = loop i {
+      initial .d = h7;
+      while i < UF2_CFG[#data_field_len];
+      byte = if i < pay_len { bitAnd(rom[src_off + i] else #outOfBounds -> 0, VTOR_CFG[#byte_mask]) } else {
+        VTOR_CFG[#pad_byte]
+      };
+      d' = d.push(byte);
+    }.d;
+    out' = push_u32_le(with_data, UF2_CFG[#magic_end]);
+  }.out
+};
+
+/// Returns a fail-closed [Uf2VerifyResult] with [err] set.
+local uf2_err(err: int) -> Uf2VerifyResult = Uf2VerifyResult(
+  ok: false,
+  err:,
+  base_addr: 0,
+  family_id: 0,
+  block_count: 0,
+  data_bytes: [],
+);
+
+/// Verifies every 512-byte UF2 block's magic words, flags, sequence, and family ID, reconstructing ROM bytes.
+verify_uf2_bytes(uf2_bytes: [int], expected_family: int) -> Uf2VerifyResult = if uf2_bytes.len == 0 {
+  uf2_err(UF2_ERR[#empty_image])
+} else if uf2_bytes.len mod UF2_CFG[#block_size] != 0 { uf2_err(UF2_ERR[#bad_size]) } else {
+  n_blocks = uf2_bytes.len div UF2_CFG[#block_size];
+  st = loop blk {
+    initial .err = UF2_ERR[#ok];
+    initial .base_addr = 0;
+    initial .data: [int] = [];
+    while blk < n_blocks && err == UF2_ERR[#ok];
+    off = blk * UF2_CFG[#block_size];
+    m0 = read_u32_le(uf2_bytes, off + UF2_CFG[#off_magic0]);
+    m1 = read_u32_le(uf2_bytes, off + UF2_CFG[#off_magic1]);
+    flags = read_u32_le(uf2_bytes, off + UF2_CFG[#off_flags]);
+    addr = read_u32_le(uf2_bytes, off + UF2_CFG[#off_addr]);
+    pay_len = read_u32_le(uf2_bytes, off + UF2_CFG[#off_payload_len]);
+    bno = read_u32_le(uf2_bytes, off + UF2_CFG[#off_block_no]);
+    ntot = read_u32_le(uf2_bytes, off + UF2_CFG[#off_num_blocks]);
+    fam = read_u32_le(uf2_bytes, off + UF2_CFG[#off_family]);
+    mend = read_u32_le(uf2_bytes, off + UF2_CFG[#off_magic_end]);
+    if m0 != UF2_CFG[#magic0] {
+      err' = UF2_ERR[#bad_magic0];
+    } else if m1 != UF2_CFG[#magic1] {
+      err' = UF2_ERR[#bad_magic1];
+    } else if mend != UF2_CFG[#magic_end] {
+      err' = UF2_ERR[#bad_magic_end];
+    } else if flags != UF2_CFG[#flag_family] {
+      err' = UF2_ERR[#bad_flags];
+    } else if bno != blk || ntot != n_blocks {
+      err' = UF2_ERR[#bad_block_seq];
+    } else if pay_len <= 0 || pay_len > UF2_CFG[#payload_max] {
+      err' = UF2_ERR[#bad_payload_len];
+    } else if fam != expected_family {
+      err' = UF2_ERR[#bad_family];
+    } else {
+      base_addr' = if blk == 0 { addr } else { base_addr };
+      data' = loop i {
+        initial .d = data;
+        while i < pay_len;
+        d' = d.push(uf2_bytes[off + UF2_CFG[#off_data] + i] else #outOfBounds -> 0);
+      }.d;
+    };
+  };
+  if st.err != UF2_ERR[#ok] { uf2_err(st.err) } else {
+    Uf2VerifyResult(
+      ok: true,
+      err: UF2_ERR[#ok],
+      base_addr: st.base_addr,
+      family_id: expected_family,
+      block_count: n_blocks,
+      data_bytes: st.data,
+    )
+  }
+};

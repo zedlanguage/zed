@@ -18,6 +18,7 @@ local CONSTS = {
   #pruHexLowerA -> 97,
   #pruHexLowerF -> 102,
   #pruHexLowerOff -> 87,
+  #pruHexChunkSize -> 7,
   #pruNibbleShift -> 4,
   #pruNibbleMask -> 15,
   #pruDigestHexLen -> 64,
@@ -78,17 +79,29 @@ parse_uint_str(s: Utf8String) -> #some(int) | #none = if s.byte_len == 0 { #none
 /// - [bytes]: Byte array.
 ///
 /// ## Returns
-/// Lowercase hex string of length `2 * bytes.len`.
+/// Lowercase hex string of length `2 * bytes.len`. Static lowercase hexadecimal digit table avoiding
+/// per-nibble `char_at` allocations.
+local HEX_DIGITS = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"];
+
 encode_lower_hex(bytes: [int]) -> Utf8String {
-  hex = "0123456789abcdef";
-  parts = loop i {
+  chunk_sz = CONSTS[#pruHexChunkSize];
+  parts = loop {
+    initial pos = 0;
     initial .out: [Utf8String] = [];
-    while i < bytes.len;
-    b = get_int(bytes, i, 0);
-    hi = hex.char_at(bitAnd(shr(b, CONSTS[#pruNibbleShift]), CONSTS[#pruNibbleMask]))
-      else #outOfBounds -> "0";
-    lo = hex.char_at(bitAnd(b, CONSTS[#pruNibbleMask])) else #outOfBounds -> "0";
-    out' = out.push(hi).push(lo);
+    while pos < bytes.len;
+    end = if pos + chunk_sz < bytes.len then pos + chunk_sz else bytes.len;
+    chunk = loop {
+      initial j = pos;
+      initial .c = "";
+      while j < end;
+      b = get_int(bytes, j, 0);
+      hi = HEX_DIGITS[bitAnd(shr(b, CONSTS[#pruNibbleShift]), CONSTS[#pruNibbleMask])];
+      lo = HEX_DIGITS[bitAnd(b, CONSTS[#pruNibbleMask])];
+      c' = c ++ hi ++ lo;
+      j' = j + 1;
+    }.c;
+    out' = out.push(chunk);
+    pos' = end;
   }.out;
   parts.concat("")
 }

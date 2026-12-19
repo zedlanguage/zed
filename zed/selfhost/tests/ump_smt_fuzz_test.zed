@@ -224,14 +224,14 @@ local check_one_forgery_rejected(base: StaticMemoryPlan, valid_cert: MemoryPlanC
   } else if kind == 1 {
     // Forge Stronger StaticCard (#unique on scalar/dynamic/knownShared/borrowed).
     idx = t mod 4;
-    vc = base.value_card.set(idx, #unique) else #outOfBounds -> base.value_card;
+    vc = base.value_card.set(idx, #unique) else #outOfBounds -> [];
     fp = base with { value_card = vc };
     verify_forged_plan_rejected(zm, it, base, fp)
   } else if kind == 2 {
     // Forge StackLocal or RegionArena placement on Register/Heap value.
     idx = t mod 4;
     pl = if t mod 2 == 0 then #stackLocal(0) else #regionArena(0);
-    vp = base.value_placement.set(idx, pl) else #outOfBounds -> base.value_placement;
+    vp = base.value_placement.set(idx, pl) else #outOfBounds -> [];
     fp = base with { value_placement = vp };
     verify_forged_plan_rejected(zm, it, base, fp)
   } else if kind == 3 {
@@ -242,7 +242,7 @@ local check_one_forgery_rejected(base: StaticMemoryPlan, valid_cert: MemoryPlanC
     bad_el = if sub == 0 { def_el with { elide_cow_check = true } } else if sub == 1 {
       def_el with { unconditional_reuse = true }
     } else { def_el with { unconditional_dismantle = true } };
-    ne = base.node_elisions.set(idx, bad_el) else #outOfBounds -> base.node_elisions;
+    ne = base.node_elisions.set(idx, bad_el) else #outOfBounds -> [];
     fp = base with { node_elisions = ne };
     verify_forged_plan_rejected(zm, it, base, fp)
   } else if kind == 4 {
@@ -256,7 +256,7 @@ local check_one_forgery_rejected(base: StaticMemoryPlan, valid_cert: MemoryPlanC
     } else if sub == 2 { def_el with { shared_pre_drop_mask = bit } } else {
       def_el with { shared_post_drop_mask = bit }
     };
-    ne = base.node_elisions.set(idx, bad_el) else #outOfBounds -> base.node_elisions;
+    ne = base.node_elisions.set(idx, bad_el) else #outOfBounds -> [];
     fp = base with { node_elisions = ne };
     verify_forged_plan_rejected(zm, it, base, fp)
   } else if kind == 5 {
@@ -270,7 +270,7 @@ local check_one_forgery_rejected(base: StaticMemoryPlan, valid_cert: MemoryPlanC
     } else if sub == 2 { def_re with { unique_exit_drop_mask = bit } } else {
       def_re with { shared_exit_drop_mask = bit }
     };
-    re = base.region_elisions.set(idx, bad_re) else #outOfBounds -> base.region_elisions;
+    re = base.region_elisions.set(idx, bad_re) else #outOfBounds -> [];
     fp = base with { region_elisions = re };
     verify_forged_plan_rejected(zm, it, base, fp)
   } else {

@@ -1,0 +1,295 @@
+//! Single-pass reverse-buffer `1 B/byte` `Bytes` / `SmallBytes` wire encoder (`RevBytesWriter`,
+//! `zed/lib/net/rev_bytes_writer.zed`, `PortCaps = []`): `0 memmove`, strictly `O(N)` for length-delimited
+//! Protobuf `LEN`, gRPC, HTTP/2, QUIC, and ASN.1/DER frames, with `<= 14 B` inline `SmallBytes` coalescing
+//! (`0 B` heap). Pure, zero host I/O.
+
+/// Grouped byte-mask, shift, and inline `SmallBytes` capacity constants.
+local REV_C = {
+  #smallCap -> 14,
+  #bMask -> 0xFF,
+  #vMask -> 0x7F,
+  #vCont -> 0x80,
+  #s8 -> 8,
+  #s16 -> 16,
+  #s24 -> 24,
+  #s32 -> 32,
+  #m31 -> 2147483647,
+  #u16Max -> 65535,
+  #u24Max -> 16777215,
+};
+
+/// Bijective Protobuf wire-type map (`K <-> V`) for `O(1)` forward/inverse tag encoding.
+local REV_PB_WT = { #varint <-> 0, #fixed64 <-> 1, #len <-> 2, #sgroup <-> 3, #egroup <-> 4, #fixed32 <-> 5 };
+
+/// Grouped RFC 9000 QUIC varint thresholds and two-bit prefix masks.
+local REV_QUIC = {
+  #v6 -> 63,
+  #v14 -> 16383,
+  #v30 -> 1073741823,
+  #v62 -> 4611686018427387903,
+  #p2 -> 0x40,
+  #p4 -> 0x80,
+  #p8 -> 0xC0,
+};
+
+/// Grouped ASN.1 DER definite-length prefix constants (`<= 65535 B` bounded certificates/TLVs).
+local REV_DER = { #shortMax -> 127, #len1 -> 0x81, #len2 -> 0x82 };
+
+/// Single-pass reverse-buffer `1 B/byte` `Bytes` writer (`0 memmove`, inline `SmallBytes` coalescing).
+struct RevBytesWriter { chunks: [Bytes] = [], head: Bytes = Bytes(), len: int = 0 }
+
+/// Creates an empty [RevBytesWriter].
+rev_writer_new() -> RevBytesWriter = RevBytesWriter();
+
+/// Records the current written byte count so a parent frame/TLV can compute its payload length in `O(1)`.
+rev_mark(w: RevBytesWriter) -> int = w.len;
+
+/// Computes the exact byte length emitted since [mark] in `O(1)` without re-scanning child bytes.
+rev_since(w: RevBytesWriter, mark: int) -> int = w.len - mark;
+
+/// Joins forward-ordered `Bytes` [chunks] in `O(N)` amortized time via unique-buffer in-place append.
+rev_join_bytes(chunks: [Bytes]) -> Bytes = loop i {
+  initial .acc = Bytes();
+  while i < chunks.len();
+  acc' = acc ++ (chunks[i] else #outOfBounds -> Bytes());
+}.acc;
+
+/// Prepends forward-ordered [bs] onto reverse-buffer [w]; coalesces `<= 14 B` inline `SmallBytes` at `0 B`
+/// heap.
+rev_put_bytes(w: RevBytesWriter, bs: Bytes) -> RevBytesWriter = if bs.len == 0 { w } else if w.head.len
+  + bs.len
+  <= REV_C[#smallCap] { w with { head = bs ++ w.head, len = w.len + bs.len } } else {
+  h = w.head;
+  l = w.len + bs.len;
+  c = w.chunks;
+  if h.len == 0 { RevBytesWriter(chunks: c.push(bs), head: h, len: l) } else {
+    RevBytesWriter(chunks: c.push(h), head: bs, len: l)
+  }
+};
+
+/// Prepends one octet [b] onto [w].
+rev_put_u8(w: RevBytesWriter, b: int) -> RevBytesWriter = rev_put_bytes(w, Bytes(bitAnd(b, REV_C[#bMask])));
+
+/// Prepends a 16-bit big-endian integer [v] onto [w].
+rev_put_u16be(w: RevBytesWriter, v: int) -> RevBytesWriter = rev_put_bytes(
+  w,
+  Bytes(bitAnd(shr(v, REV_C[#s8]), REV_C[#bMask]), bitAnd(v, REV_C[#bMask])),
+);
+
+/// Prepends a 24-bit big-endian integer [v] onto [w].
+rev_put_u24be(w: RevBytesWriter, v: int) -> RevBytesWriter = rev_put_bytes(
+  w,
+  Bytes(
+    bitAnd(shr(v, REV_C[#s16]), REV_C[#bMask]),
+    bitAnd(shr(v, REV_C[#s8]), REV_C[#bMask]),
+    bitAnd(v, REV_C[#bMask]),
+  ),
+);
+
+/// Prepends a 32-bit big-endian integer [v] onto [w].
+rev_put_u32be(w: RevBytesWriter, v: int) -> RevBytesWriter = rev_put_bytes(
+  w,
+  Bytes(
+    bitAnd(shr(v, REV_C[#s24]), REV_C[#bMask]),
+    bitAnd(shr(v, REV_C[#s16]), REV_C[#bMask]),
+    bitAnd(shr(v, REV_C[#s8]), REV_C[#bMask]),
+    bitAnd(v, REV_C[#bMask]),
+  ),
+);
+
+/// Prepends a 32-bit little-endian integer [v] onto [w].
+rev_put_u32le(w: RevBytesWriter, v: int) -> RevBytesWriter = rev_put_bytes(
+  w,
+  Bytes(
+    bitAnd(v, REV_C[#bMask]),
+    bitAnd(shr(v, REV_C[#s8]), REV_C[#bMask]),
+    bitAnd(shr(v, REV_C[#s16]), REV_C[#bMask]),
+    bitAnd(shr(v, REV_C[#s24]), REV_C[#bMask]),
+  ),
+);
+
+/// Prepends a 64-bit little-endian integer [v] onto [w].
+rev_put_u64le(w: RevBytesWriter, v: int) -> RevBytesWriter = rev_put_u32le(
+  rev_put_u32le(w, shr(v, REV_C[#s32])),
+  v,
+);
+
+/// Encodes an unsigned 64-bit Protobuf base-128 varint as inline `SmallBytes` (`<= 10 B`, `0 B` heap).
+rev_encode_pb_varint(val: int) -> Bytes | #revVarintOverflow = if val < 0 || val >= shl(1, 64) {
+  #revVarintOverflow
+} else if val < REV_C[#vCont] { Bytes(bitAnd(val, REV_C[#vMask])) } else {
+  loop step {
+    initial cur = val;
+    initial .acc = Bytes();
+    while step < 10 && cur > 0;
+    low = bitAnd(cur, REV_C[#vMask]);
+    nxt = shr(cur, 7);
+    acc' = acc ++ Bytes(bitAnd(if nxt > 0 then bitOr(low, REV_C[#vCont]) else low, REV_C[#bMask]));
+    cur' = nxt;
+  }.acc
+};
+
+/// Prepends an unsigned 64-bit Protobuf base-128 varint [val] onto [w].
+rev_put_pb_varint(w: RevBytesWriter, val: int) -> RevBytesWriter
+  | #revVarintOverflow = match rev_encode_pb_varint(val) {
+  #revVarintOverflow -> #revVarintOverflow,
+  vb -> rev_put_bytes(w, vb),
+};
+
+/// Prepends a Protobuf length-delimited `[tag][payload_len]` header onto [w] after child bytes (`0 memmove`).
+rev_put_pb_len_head(w: RevBytesWriter, field_num: int, payload_len: int) -> RevBytesWriter
+  | #revVarintOverflow = match rev_put_pb_varint(w, payload_len) {
+  #revVarintOverflow -> #revVarintOverflow,
+  w1 -> rev_put_pb_varint(w1, shl(field_num, 3) + REV_PB_WT[#len]),
+};
+
+/// Encodes an RFC 9000 §16 QUIC variable-length integer as inline `SmallBytes` (`1..=8 B`, `0 B` heap).
+rev_encode_quic_varint(val: int) -> Bytes | #revVarintOverflow = if val < 0 || val > REV_QUIC[#v62] {
+  #revVarintOverflow
+} else if val <= REV_QUIC[#v6] { Bytes(bitAnd(val, REV_QUIC[#v6])) } else if val <= REV_QUIC[#v14] {
+  Bytes(
+    bitAnd(bitOr(REV_QUIC[#p2], bitAnd(shr(val, REV_C[#s8]), REV_QUIC[#v6])), REV_C[#bMask]),
+    bitAnd(val, REV_C[#bMask]),
+  )
+} else if val <= REV_QUIC[#v30] {
+  Bytes(
+    bitAnd(bitOr(REV_QUIC[#p4], bitAnd(shr(val, REV_C[#s24]), REV_QUIC[#v6])), REV_C[#bMask]),
+    bitAnd(shr(val, REV_C[#s16]), REV_C[#bMask]),
+    bitAnd(shr(val, REV_C[#s8]), REV_C[#bMask]),
+    bitAnd(val, REV_C[#bMask]),
+  )
+} else {
+  hi = shr(val, REV_C[#s32]);
+  Bytes(
+    bitAnd(bitOr(REV_QUIC[#p8], bitAnd(shr(hi, REV_C[#s24]), REV_QUIC[#v6])), REV_C[#bMask]),
+    bitAnd(shr(hi, REV_C[#s16]), REV_C[#bMask]),
+    bitAnd(shr(hi, REV_C[#s8]), REV_C[#bMask]),
+    bitAnd(hi, REV_C[#bMask]),
+    bitAnd(shr(val, REV_C[#s24]), REV_C[#bMask]),
+    bitAnd(shr(val, REV_C[#s16]), REV_C[#bMask]),
+    bitAnd(shr(val, REV_C[#s8]), REV_C[#bMask]),
+    bitAnd(val, REV_C[#bMask]),
+  )
+};
+
+/// Prepends an RFC 9000 §16 QUIC varint [val] onto [w].
+rev_put_quic_varint(w: RevBytesWriter, val: int) -> RevBytesWriter
+  | #revVarintOverflow = match rev_encode_quic_varint(val) {
+  #revVarintOverflow -> #revVarintOverflow,
+  qb -> rev_put_bytes(w, qb),
+};
+
+/// Prepends a canonical ASN.1 DER definite length [n] (`0..=65535`) onto [w].
+rev_put_der_len(w: RevBytesWriter, n: int) -> RevBytesWriter | #revDerLenOverflow = if n < 0
+  || n > REV_C[#u16Max] { #revDerLenOverflow } else if n <= REV_DER[#shortMax] { rev_put_u8(w, n) } else if n
+  <= REV_C[#bMask] { rev_put_bytes(w, Bytes(REV_DER[#len1], bitAnd(n, REV_C[#bMask]))) } else {
+  rev_put_bytes(w, Bytes(REV_DER[#len2], bitAnd(shr(n, REV_C[#s8]), REV_C[#bMask]), bitAnd(n, REV_C[#bMask])))
+};
+
+/// Prepends a canonical ASN.1 DER `[tag][length]` header onto [w] after TLV content (`0 memmove`).
+rev_put_der_tlv_head(w: RevBytesWriter, tag: int, payload_len: int) -> RevBytesWriter
+  | #revDerLenOverflow = match rev_put_der_len(w, payload_len) {
+  #revDerLenOverflow -> #revDerLenOverflow,
+  w1 -> rev_put_u8(w1, tag),
+};
+
+/// Prepends an RFC 9113 9-byte HTTP/2 frame header onto [w] after frame payload (`0 memmove`, inline `9 B`).
+rev_put_h2_frame_head(
+  w: RevBytesWriter,
+  payload_len: int,
+  frame_type: int,
+  flags: int,
+  stream_id: int,
+) -> RevBytesWriter {
+  sid = bitAnd(stream_id, REV_C[#m31]);
+  hdr = Bytes(
+    bitAnd(shr(payload_len, REV_C[#s16]), REV_C[#bMask]),
+    bitAnd(shr(payload_len, REV_C[#s8]), REV_C[#bMask]),
+    bitAnd(payload_len, REV_C[#bMask]),
+    bitAnd(frame_type, REV_C[#bMask]),
+    bitAnd(flags, REV_C[#bMask]),
+    bitAnd(shr(sid, REV_C[#s24]), REV_C[#bMask]),
+    bitAnd(shr(sid, REV_C[#s16]), REV_C[#bMask]),
+    bitAnd(shr(sid, REV_C[#s8]), REV_C[#bMask]),
+    bitAnd(sid, REV_C[#bMask]),
+  );
+  rev_put_bytes(w, hdr)
+}
+
+/// Prepends a 5-byte gRPC frame header (`compressed + u32be len`) onto [w] (`0 memmove`, inline `5 B`).
+rev_put_grpc_frame_head(w: RevBytesWriter, compressed: bool, payload_len: int) -> RevBytesWriter {
+  c = if compressed then 1 else 0;
+  hdr = Bytes(
+    c,
+    bitAnd(shr(payload_len, REV_C[#s24]), REV_C[#bMask]),
+    bitAnd(shr(payload_len, REV_C[#s16]), REV_C[#bMask]),
+    bitAnd(shr(payload_len, REV_C[#s8]), REV_C[#bMask]),
+    bitAnd(payload_len, REV_C[#bMask]),
+  );
+  rev_put_bytes(w, hdr)
+}
+
+/// Finalizes reverse-buffer [w] into a single forward `1 B/byte` `Bytes` buffer (`0 B` heap when `<= 14 B`).
+rev_finish(w: RevBytesWriter) -> Bytes = if w.chunks.len() == 0 { w.head } else {
+  n = w.chunks.len();
+  loop i {
+    initial .acc = w.head;
+    while i < n;
+    acc' = acc ++ (w.chunks[n - 1 - i] else #outOfBounds -> Bytes());
+  }.acc
+};
+
+/// Converts a legacy `8 B/byte` `[int]` buffer to compact `1 B/byte` `Bytes`.
+bytes_from_int_slice(buf: [int]) -> Bytes = rev_join_bytes(
+  for i in 0..<buf.len() { Bytes(bitAnd(buf[i] else #outOfBounds -> 0, REV_C[#bMask])) },
+);
+
+/// Converts a `1 B/byte` `Bytes` buffer back to a legacy `[int]` slice for differential parity checks.
+bytes_to_int_slice(raw: Bytes) -> [int] = for i in 0..<raw.len { raw[i] else #outOfBounds -> 0 };
+
+/// Zero-alloc (`0 B` heap) inline `SmallBytes` benchmark exercising single-pass `RevBytesWriter` headers.
+rev_bench_small_zero_alloc(n: int) -> int = loop i {
+  initial .acc = 0;
+  while i < n;
+  w0 = rev_put_u32le(rev_writer_new(), i * 17 + 3);
+  w1 = rev_put_pb_len_head(w0, 2, rev_since(w0, 0)) else #revVarintOverflow -> w0;
+  out = rev_finish(w1);
+  acc' = acc + out.len + (out[0] else #outOfBounds -> 0);
+}.acc;
+
+/// Strictly `O(N)` `RevBytesWriter` nested length-delimited encoding benchmark (`0 memmove`).
+rev_bench_nested_len_linear(n: int) -> int {
+  w_end = loop i {
+    initial .w = rev_writer_new();
+    while i < n;
+    m = rev_mark(w);
+    w1 = rev_put_pb_varint(w, i mod 256 * 13 + 1) else #revVarintOverflow -> rev_writer_new();
+    w2 = rev_put_u8(w1, shl(1, 3) + REV_PB_WT[#varint]);
+    w' = rev_put_pb_len_head(w2, 2, rev_since(w2, m)) else #revVarintOverflow -> rev_writer_new();
+  }.w;
+  out = rev_finish(w_end);
+  out.len + (out[0] else #outOfBounds -> 0)
+}
+
+/// Self-check verifying Protobuf `LEN`, HTTP/2, gRPC, QUIC varint, and DER TLV reverse encoding.
+rev_writer_self_check() -> int {
+  w0 = rev_put_bytes(rev_writer_new(), Bytes(0x68, 0x69));
+  w1 = rev_put_pb_len_head(w0, 2, rev_since(w0, 0)) else #revVarintOverflow -> w0;
+  pb = rev_finish(w1);
+  h2 = rev_finish(rev_put_h2_frame_head(rev_put_bytes(rev_writer_new(), Bytes(1, 2, 3)), 3, 0, 1, 7));
+  gr = rev_finish(rev_put_grpc_frame_head(rev_put_bytes(rev_writer_new(), Bytes(9, 8)), false, 2));
+  der = rev_finish(
+    rev_put_der_tlv_head(rev_put_bytes(rev_writer_new(), Bytes(5, 6)), 0x30, 2)
+      else #revDerLenOverflow -> rev_writer_new(),
+  );
+  qv = rev_encode_quic_varint(15293) else #revVarintOverflow -> Bytes();
+  ok_pb = pb.len == 4 && (pb[0] else #outOfBounds -> 0) == 0x12 && (pb[1] else #outOfBounds -> 0) == 2;
+  ok_h2 = h2.len == 12 && (h2[2] else #outOfBounds -> 0) == 3 && (h2[8] else #outOfBounds -> 0) == 7;
+  ok_gr = gr.len == 7 && (gr[4] else #outOfBounds -> 0) == 2 && (gr[5] else #outOfBounds -> 0) == 9;
+  ok_der = der.len == 4 && (der[0] else #outOfBounds -> 0) == 0x30 && (der[1] else #outOfBounds -> 0) == 2;
+  ok_qv = qv.len == 2 && (qv[0] else #outOfBounds -> 0) == 0x7B && (qv[1] else #outOfBounds -> 0) == 0xBD;
+  if ok_pb && ok_h2 && ok_gr && ok_der && ok_qv then 42 else 0
+}
+
+/// Entrypoint running the `RevBytesWriter` self-check.
+main() -> int = rev_writer_self_check();

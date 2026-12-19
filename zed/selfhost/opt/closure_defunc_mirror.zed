@@ -1,0 +1,497 @@
+//! Pure-Zed self-hosting optimizer mirror for Closure Defunctionalization, SCC Contification, and Union-Tag
+//! SROA over `zed/selfhost/zir/` (`ZirModule`).
+//!
+//! Emits a deterministic, independently checkable [MirrorOptCert] and fails closed on escaping closures,
+//! arity/capture-budget violations, non-tail SCC calls, dynamic union-tag joins, escaping union allocations,
+//! or tampered certificates. Pure module (`PortCaps = []`).
+
+import intern.interner.{sym_id};
+import span.types.{span_synthetic};
+import zir.arr.{contains_int};
+import zir.ir.{
+  FuncDef,
+  Node,
+  Region,
+  ZirModule,
+  zir_is_cryptosafe_func,
+  zir_node_inputs,
+  zir_node_outputs,
+  zir_region_pool_slice,
+};
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+
+/// Default bounds and FNV-1a digest constants for [MirrorOptConfig] and [MirrorOptCert].
+MIRROR_OPT_SPEC = {
+  #maxCaptures -> 8,
+  #maxSccFuncs -> 16,
+  #maxSroaSites -> 64,
+  #noTag -> -1,
+  #hashBias -> 2166136261,
+  #hashPrime -> 16777619,
+  #hashMod -> 4294967296,
+};
+
+/// Configuration bounds for [run_closure_defunc_mirror] and [verify_mirror_opt_cert].
+struct MirrorOptConfig {
+  max_captures: int,
+  max_scc_funcs: int,
+  max_sroa_sites: int,
+  strict_fail_closed: bool,
+}
+
+/// Default release configuration for [MirrorOptConfig].
+mirror_opt_config_release() -> MirrorOptConfig = MirrorOptConfig(
+  max_captures: MIRROR_OPT_SPEC[#maxCaptures],
+  max_scc_funcs: MIRROR_OPT_SPEC[#maxSccFuncs],
+  max_sroa_sites: MIRROR_OPT_SPEC[#maxSroaSites],
+  strict_fail_closed: true,
+);
+
+/// Certificate entry for one non-escaping closure defunctionalization site.
+struct DefuncCertEntry {
+  func_id: FuncId,
+  lambda_node: NodeId,
+  apply_node: NodeId,
+  capture_count: int,
+  param_count: int,
+  spec_arity: int,
+}
+
+/// Certificate entry for one mutual tail-recursive SCC contification group.
+struct ContifyCertEntry { scc_members: [FuncId], tail_edge_count: int, entry_func: FuncId, state_slots: int }
+
+/// Certificate entry for one statically-tagged union-tag SROA elimination site.
+struct UnionSroaCertEntry {
+  func_id: FuncId,
+  alloc_node: NodeId,
+  known_tag: int,
+  eliminated_tag_checks: int,
+  payload_uses: int,
+}
+
+/// Unified tiny-TCB verification certificate covering defunc, contification, and union-tag SROA.
+struct MirrorOptCert {
+  defunc_entries: [DefuncCertEntry],
+  contify_entries: [ContifyCertEntry],
+  sroa_entries: [UnionSroaCertEntry],
+  digest: int,
+}
+
+/// Fail-closed rejection codes for analysis and tiny-TCB certificate verification.
+type MirrorOptError = #escapingClosure(int)
+  | #arityMismatch(int)
+  | #captureBudgetExceeded(int)
+  | #nonTailSccCall(int)
+  | #dynamicTagJoin(int)
+  | #escapingUnion(int)
+  | #certDigestMismatch
+  | #certInvariantViolation;
+
+local empty_defunc() -> DefuncCertEntry = DefuncCertEntry(
+  func_id: -1,
+  lambda_node: -1,
+  apply_node: -1,
+  capture_count: 0,
+  param_count: 0,
+  spec_arity: -1,
+);
+
+local empty_contify() -> ContifyCertEntry = ContifyCertEntry(
+  scc_members: [],
+  tail_edge_count: 0,
+  entry_func: -1,
+  state_slots: -1,
+);
+
+local empty_sroa() -> UnionSroaCertEntry = UnionSroaCertEntry(
+  func_id: -1,
+  alloc_node: -1,
+  known_tag: -1,
+  eliminated_tag_checks: 0,
+  payload_uses: 0,
+);
+
+local mix_hash(acc: int, v: int) -> int = bitXor(acc, v)
+  * MIRROR_OPT_SPEC[#hashPrime]
+  mod MIRROR_OPT_SPEC[#hashMod];
+
+local mix3(h: int, a: int, b: int, c: int) -> int = mix_hash(mix_hash(mix_hash(h, a), b), c);
+
+/// Computes the canonical deterministic digest over all certificate entries.
+compute_mirror_cert_digest(ds: [DefuncCertEntry], cs: [ContifyCertEntry], ss: [UnionSroaCertEntry]) -> int {
+  h0 = mix3(MIRROR_OPT_SPEC[#hashBias], ds.len, cs.len, ss.len);
+  h1 = loop i {
+    initial .h = h0;
+    while i < ds.len;
+    e = ds[i] else #outOfBounds -> empty_defunc();
+    h' = mix3(mix3(h, e.func_id, e.lambda_node, e.apply_node), e.capture_count, e.param_count, e.spec_arity);
+  }.h;
+  h2 = loop i {
+    initial .h = h1;
+    while i < cs.len;
+    e = cs[i] else #outOfBounds -> empty_contify();
+    h' = mix_hash(mix3(h, e.scc_members.len, e.tail_edge_count, e.entry_func), e.state_slots);
+  }.h;
+  loop i {
+    initial .h = h2;
+    while i < ss.len;
+    e = ss[i] else #outOfBounds -> empty_sroa();
+    h' = mix_hash(
+      mix_hash(mix3(h, e.func_id, e.alloc_node, e.known_tag), e.eliminated_tag_checks),
+      e.payload_uses,
+    );
+  }.h
+}
+
+/// Safe lookup helpers for [ZirModule] arenas.
+local get_func(m: ZirModule, fid: FuncId) -> FuncDef = m.funcs[fid]
+  else #outOfBounds -> FuncDef(name: sym_id(0), body: 0, exported: true, span: span_synthetic());
+
+local get_region(m: ZirModule, rid: RegionId) -> Region = m.regions[rid]
+  else #outOfBounds -> Region(kind: #function, params: [], nodes: [], results: []);
+
+local get_node(m: ZirModule, nid: NodeId) -> Node = m.nodes[nid]
+  else #outOfBounds -> Node(
+    region: 0,
+    kind: #returnNode,
+    inputs: { start: 0, len: 0 },
+    outputs: { start: 0, len: 0 },
+  );
+
+local node_in(m: ZirModule, nid: NodeId) -> [ValueId] = match zir_node_inputs(m, nid) {
+  #none -> [],
+  #some(xs) -> xs,
+};
+
+local node_out(m: ZirModule, nid: NodeId) -> [ValueId] = match zir_node_outputs(m, nid) {
+  #none -> [],
+  #some(xs) -> xs,
+};
+
+local contains_from(xs: [ValueId], v: ValueId, start: int) -> bool = loop i {
+  initial .found = false;
+  while i < xs.len && !found;
+  found' = i >= start && (xs[i] else #outOfBounds -> -1) == v;
+}.found;
+
+local append_defunc(dst: [DefuncCertEntry], src: [DefuncCertEntry]) -> [DefuncCertEntry] = loop i {
+  initial .acc = dst;
+  while i < src.len;
+  acc' = acc.push(src[i] else #outOfBounds -> empty_defunc());
+}.acc;
+
+/// Audits every use of a `#lambda` output value [lam_val] inside region [r], failing closed on escape.
+local audit_lambda_uses(
+  m: ZirModule,
+  fid: FuncId,
+  r: Region,
+  lam_nid: NodeId,
+  lam_val: ValueId,
+  cap_cnt: int,
+  param_cnt: int,
+  cfg: MirrorOptConfig,
+) -> #ok([DefuncCertEntry]) | #err(MirrorOptError) {
+  if cap_cnt > cfg.max_captures { #err(#captureBudgetExceeded(lam_nid)) } else if contains_int(
+    r.results,
+    lam_val,
+  ) { #err(#escapingClosure(lam_nid)) } else {
+    st = loop i {
+      initial .entries: [DefuncCertEntry] = [];
+      initial .err: #none | #some(MirrorOptError) = #none;
+      while i < r.nodes.len && err == #none;
+      nid = r.nodes[i] else #outOfBounds -> -1;
+      ins = node_in(m, nid);
+      if contains_int(ins, lam_val) {
+        res = match get_node(m, nid).kind {
+          #apply(#indirect) -> {
+            callee = ins[0] else #outOfBounds -> -1;
+            if callee != lam_val || contains_from(ins, lam_val, 1) {
+              #err(#escapingClosure(lam_nid))
+            } else if ins.len - 1 != param_cnt { #err(#arityMismatch(nid)) } else {
+              #ok(
+                DefuncCertEntry(
+                  func_id: fid,
+                  lambda_node: lam_nid,
+                  apply_node: nid,
+                  capture_count: cap_cnt,
+                  param_count: param_cnt,
+                  spec_arity: param_cnt + cap_cnt,
+                ),
+              )
+            }
+          },
+          _ -> #err(#escapingClosure(lam_nid)),
+        };
+        entries' = match res { #ok(e) -> entries.push(e), #err(_) -> entries };
+        err' = match res { #ok(_) -> err, #err(e) -> #some(e) };
+      };
+    };
+    match st.err { #none -> #ok(st.entries), #some(e) -> #err(e) }
+  }
+}
+
+/// Runs Closure Defunctionalization analysis across all non-`@cryptosafe` functions in [m].
+analyze_closure_defunc(m: ZirModule, cfg: MirrorOptConfig) -> #ok([DefuncCertEntry]) | #err(MirrorOptError) {
+  st = loop fid {
+    initial .out: [DefuncCertEntry] = [];
+    initial .err: #none | #some(MirrorOptError) = #none;
+    while fid < m.funcs.len && err == #none;
+    if !zir_is_cryptosafe_func(m, fid) {
+      r = get_region(m, get_func(m, fid).body);
+      sub = loop j {
+        initial .acc = out;
+        initial .serr: #none | #some(MirrorOptError) = #none;
+        while j < r.nodes.len && serr == #none;
+        nid = r.nodes[j] else #outOfBounds -> -1;
+        step = match get_node(m, nid).kind {
+          #lambda(_, pcnt, _) -> {
+            lv = node_out(m, nid)[0] else #outOfBounds -> -1;
+            audit_lambda_uses(m, fid, r, nid, lv, node_in(m, nid).len, pcnt, cfg)
+          },
+          _ -> #ok([]),
+        };
+        acc' = match step { #ok(es) -> append_defunc(acc, es), #err(_) -> acc };
+        serr' = match step { #ok(_) -> serr, #err(e) -> #some(e) };
+      };
+      out' = sub.acc;
+      err' = sub.serr;
+    };
+  };
+  match st.err { #none -> #ok(st.out), #some(e) -> #err(e) }
+}
+
+/// Checks whether direct call node [nid] in region [r] is in strict tail position.
+local is_tail_call(m: ZirModule, r: Region, nid: NodeId) -> bool {
+  outs = node_out(m, nid);
+  if outs.len == 0 { false } else {
+    ov = outs[0] else #outOfBounds -> -1;
+    contains_int(r.results, ov)
+      && !loop i {
+        initial .bad = false;
+        while i < r.nodes.len && !bad;
+        other = r.nodes[i] else #outOfBounds -> -1;
+        bad' = other != nid
+          && contains_int(node_in(m, other), ov)
+          && match get_node(m, other).kind { #returnNode -> false, _ -> true };
+      }.bad
+  }
+}
+
+/// Collects direct callees `(tail_callees, non_tail_callees)` for function [fid].
+local scan_func_direct_calls(m: ZirModule, fid: FuncId) -> ([FuncId], [FuncId]) {
+  r = get_region(m, get_func(m, fid).body);
+  st = loop i {
+    initial .tail_cs: [FuncId] = [];
+    initial .nontail_cs: [FuncId] = [];
+    while i < r.nodes.len;
+    nid = r.nodes[i] else #outOfBounds -> -1;
+    callee = match get_node(m, nid).kind { #apply(#direct(c)) -> c, _ -> -1 };
+    if callee >= 0 {
+      if is_tail_call(m, r, nid) {
+        tail_cs' = if contains_int(tail_cs, callee) then tail_cs else tail_cs.push(callee);
+      } else {
+        nontail_cs' = if contains_int(nontail_cs, callee) then nontail_cs else nontail_cs.push(callee);
+      };
+    };
+  };
+  (st.tail_cs, st.nontail_cs)
+}
+
+/// Runs mutual tail-recursive SCC contification analysis over non-exported, non-`@cryptosafe` funcs.
+analyze_contify_sccs(m: ZirModule, cfg: MirrorOptConfig) -> #ok([ContifyCertEntry]) | #err(MirrorOptError) {
+  n = m.funcs.len;
+  st = loop i {
+    initial .entries: [ContifyCertEntry] = [];
+    initial .err: #none | #some(MirrorOptError) = #none;
+    while i < n && err == #none;
+    fi = get_func(m, i);
+    if !fi.exported && !zir_is_cryptosafe_func(m, i) {
+      (ti, nti) = scan_func_direct_calls(m, i);
+      inner = loop j {
+        initial .acc = entries;
+        initial .jerr: #none | #some(MirrorOptError) = #none;
+        while j < n && jerr == #none;
+        fj = get_func(m, j);
+        if j > i && !fj.exported && !zir_is_cryptosafe_func(m, j) {
+          (tj, ntj) = scan_func_direct_calls(m, j);
+          i_nt = contains_int(nti, j);
+          j_nt = contains_int(ntj, i);
+          if (contains_int(ti, j) || i_nt) && (contains_int(tj, i) || j_nt) {
+            if i_nt || j_nt {
+              jerr' = #some(#nonTailSccCall(if i_nt then i else j));
+            } else if acc.len < cfg.max_scc_funcs {
+              slots = max(get_region(m, fi.body).params.len, get_region(m, fj.body).params.len);
+              acc' = acc.push(
+                ContifyCertEntry(scc_members: [i, j], tail_edge_count: 2, entry_func: i, state_slots: slots),
+              );
+            };
+          };
+        };
+      };
+      entries' = inner.acc;
+      err' = inner.jerr;
+    };
+  };
+  match st.err { #none -> #ok(st.entries), #some(e) -> #err(e) }
+}
+
+/// Returns the static `#atomWrap(sym)` raw tag yielded by region [rid], or `#noTag`.
+local region_static_wrap_tag(m: ZirModule, rid: RegionId) -> int {
+  r = get_region(m, rid);
+  if r.results.len != 1 { MIRROR_OPT_SPEC[#noTag] } else {
+    rv = r.results[0] else #outOfBounds -> -1;
+    loop i {
+      initial .tag = MIRROR_OPT_SPEC[#noTag];
+      while i < r.nodes.len && tag == MIRROR_OPT_SPEC[#noTag];
+      nid = r.nodes[i] else #outOfBounds -> -1;
+      outs = node_out(m, nid);
+      if outs.len == 1 && (outs[0] else #outOfBounds -> -1) == rv {
+        tag' = match get_node(m, nid).kind { #prim(#atomWrap(sym)) -> sym.raw, _ -> MIRROR_OPT_SPEC[#noTag] };
+      };
+    }.tag
+  }
+}
+
+/// Returns `true` iff a `#gamma` node merges arms with distinct `#atomWrap` tags.
+local has_dynamic_tag_join(m: ZirModule, branches: [RegionId]) -> bool {
+  if branches.len < 2 { false } else {
+    first = region_static_wrap_tag(m, branches[0] else #outOfBounds -> 0);
+    first != MIRROR_OPT_SPEC[#noTag]
+      && loop i {
+        initial .diff = false;
+        while i < branches.len && !diff;
+        diff' = region_static_wrap_tag(m, branches[i] else #outOfBounds -> 0) != first;
+      }.diff
+  }
+}
+
+/// Audits uses of one `#atomWrap(tag)` allocation [alloc_val] in region [r] for Union-Tag SROA.
+local audit_union_uses(
+  m: ZirModule,
+  fid: FuncId,
+  r: Region,
+  alloc_nid: NodeId,
+  alloc_val: ValueId,
+  tag: int,
+) -> #ok(UnionSroaCertEntry) | #unused | #err(MirrorOptError) {
+  if contains_int(r.results, alloc_val) { #err(#escapingUnion(alloc_nid)) } else {
+    st = loop i {
+      initial .checks = 0;
+      initial .payloads = 0;
+      initial .escaped = false;
+      while i < r.nodes.len && !escaped;
+      nid = r.nodes[i] else #outOfBounds -> -1;
+      if nid != alloc_nid && contains_int(node_in(m, nid), alloc_val) {
+        cls = match get_node(m, nid).kind {
+          #prim(#atomTag) -> #chk,
+          #prim(#atomIs(_)) -> #chk,
+          #prim(#isAnyAtom) -> #chk,
+          #prim(#atomPayload) -> #pay,
+          _ -> #esc,
+        };
+        checks' = checks + (if cls == #chk then 1 else 0);
+        payloads' = payloads + (if cls == #pay then 1 else 0);
+        escaped' = cls == #esc;
+      };
+    };
+    if st.escaped { #err(#escapingUnion(alloc_nid)) } else if st.checks + st.payloads == 0 { #unused } else {
+      #ok(
+        UnionSroaCertEntry(
+          func_id: fid,
+          alloc_node: alloc_nid,
+          known_tag: tag,
+          eliminated_tag_checks: st.checks,
+          payload_uses: st.payloads,
+        ),
+      )
+    }
+  }
+}
+
+/// Runs Union-Tag SROA analysis across all non-`@cryptosafe` functions, failing closed on dynamic joins.
+analyze_union_tag_sroa(m: ZirModule, cfg: MirrorOptConfig) -> #ok([UnionSroaCertEntry])
+  | #err(MirrorOptError) {
+  st = loop fid {
+    initial .out: [UnionSroaCertEntry] = [];
+    initial .err: #none | #some(MirrorOptError) = #none;
+    while fid < m.funcs.len && err == #none;
+    if !zir_is_cryptosafe_func(m, fid) {
+      r = get_region(m, get_func(m, fid).body);
+      sub = loop j {
+        initial .acc = out;
+        initial .serr: #none | #some(MirrorOptError) = #none;
+        while j < r.nodes.len && serr == #none;
+        nid = r.nodes[j] else #outOfBounds -> -1;
+        step = match get_node(m, nid).kind {
+          #gamma(bspan) -> {
+            brs = match zir_region_pool_slice(m, bspan) { #none -> [], #some(xs) -> xs };
+            if has_dynamic_tag_join(m, brs) then #err(#dynamicTagJoin(nid)) else #unused
+          },
+          #prim(#atomWrap(sym)) -> {
+            av = node_out(m, nid)[0] else #outOfBounds -> -1;
+            audit_union_uses(m, fid, r, nid, av, sym.raw)
+          },
+          _ -> #unused,
+        };
+        acc' = match step { #ok(e) -> if acc.len < cfg.max_sroa_sites then acc.push(e) else acc, _ -> acc };
+        serr' = match step { #err(e) -> #some(e), _ -> serr };
+      };
+      out' = sub.acc;
+      err' = sub.serr;
+    };
+  };
+  match st.err { #none -> #ok(st.out), #some(e) -> #err(e) }
+}
+
+/// Runs the combined Closure Defunctionalization, SCC Contification, and Union-Tag SROA pass over [m].
+run_closure_defunc_mirror(m: ZirModule, cfg: MirrorOptConfig) -> #ok(MirrorOptCert)
+  | #err(MirrorOptError) = match analyze_closure_defunc(m, cfg) {
+  #err(e) -> #err(e),
+  #ok(ds) -> match analyze_contify_sccs(m, cfg) {
+    #err(e) -> #err(e),
+    #ok(cs) -> match analyze_union_tag_sroa(m, cfg) {
+      #err(e) -> #err(e),
+      #ok(ss) -> #ok(
+        MirrorOptCert(
+          defunc_entries: ds,
+          contify_entries: cs,
+          sroa_entries: ss,
+          digest: compute_mirror_cert_digest(ds, cs, ss),
+        ),
+      ),
+    },
+  },
+};
+
+/// Independently verifies a [MirrorOptCert] against [m] and [cfg] (tiny-TCB fail-closed audit).
+verify_mirror_opt_cert(m: ZirModule, cert: MirrorOptCert, cfg: MirrorOptConfig) -> #ok(bool)
+  | #err(MirrorOptError) {
+  if cert.digest != compute_mirror_cert_digest(cert.defunc_entries, cert.contify_entries, cert.sroa_entries) {
+    #err(#certDigestMismatch)
+  } else {
+    d_ok = loop i {
+      initial .ok = true;
+      while i < cert.defunc_entries.len && ok;
+      e = cert.defunc_entries[i] else #outOfBounds -> empty_defunc();
+      ok' = e.func_id >= 0
+        && e.func_id < m.funcs.len
+        && !zir_is_cryptosafe_func(m, e.func_id)
+        && e.capture_count >= 0
+        && e.capture_count <= cfg.max_captures
+        && e.spec_arity == e.param_count + e.capture_count;
+    }.ok;
+    c_ok = loop i {
+      initial .ok = true;
+      while i < cert.contify_entries.len && ok;
+      e = cert.contify_entries[i] else #outOfBounds -> empty_contify();
+      ok' = e.scc_members.len >= 2 && e.tail_edge_count >= e.scc_members.len && e.entry_func >= 0;
+    }.ok;
+    s_ok = loop i {
+      initial .ok = true;
+      while i < cert.sroa_entries.len && ok;
+      e = cert.sroa_entries[i] else #outOfBounds -> empty_sroa();
+      ok' = e.func_id >= 0 && e.func_id < m.funcs.len && e.eliminated_tag_checks + e.payload_uses >= 1;
+    }.ok;
+    if d_ok && c_ok && s_ok then #ok(true) else #err(#certInvariantViolation)
+  }
+}

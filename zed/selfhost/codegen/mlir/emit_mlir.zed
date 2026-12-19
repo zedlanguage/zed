@@ -100,11 +100,12 @@ local emit_function(st: MlirEmitState, f: MlirFunction, fn_idx: int) -> MlirEmit
     ps' = ps.push("%p" ++ int_str(r) ++ ": " ++ w);
   }.ps;
   o0 = st.out ++ "func.func @zir" ++ int_str(fn_idx) ++ "(" ++ str_join(pars, ", ") ++ ") -> " ++ w ++ " {\n";
-  o1 = loop r {
-    initial .cur = o0;
+  o1_parts = loop r {
+    initial .parts: [Utf8String] = [o0];
     while r < f.slots;
-    cur' = cur ++ "%s" ++ int_str(r) ++ " = memref.alloca() : memref<" ++ w ++ ">\n";
-  }.cur;
+    parts' = parts.push("%s" ++ int_str(r) ++ " = memref.alloca() : memref<" ++ w ++ ">\n");
+  }.parts;
+  o1 = o1_parts.concat("");
   o2 = loop i {
     initial .cur = o1;
     while i < f.params.len;
@@ -240,13 +241,16 @@ emit_mlir_module(p: MlirProgram) -> Utf8String {
   }.cur;
   sorted_names = sort_strs(st1.decl_names);
   w = word_mlir_ty();
-  o_fin = loop i {
-    initial .out = st1.out;
+  o_fin_parts = loop i {
+    initial .parts: [Utf8String] = [st1.out];
     while i < sorted_names.len;
     nm = sorted_names[i] else #outOfBounds -> "";
     arity = st1.decls.get(nm) else #notFound -> 0;
-    out' = out ++ "func.func private @" ++ nm ++ "(" ++ repeat_word_types(arity) ++ ") -> " ++ w ++ "\n";
-  }.out;
+    parts' = parts.push(
+      "func.func private @" ++ nm ++ "(" ++ repeat_word_types(arity) ++ ") -> " ++ w ++ "\n",
+    );
+  }.parts;
+  o_fin = o_fin_parts.concat("");
   o_fin ++ "}\n"
 }
 
@@ -255,20 +259,21 @@ emit_mlir_forks(p: MlirProgram) -> Utf8String {
   def_fn: MlirFunction = MlirFunction(params: [], slots: 0, ops: []);
   def_op: MlirInst = #jump(0);
   loop i {
-    initial .s = "";
+    initial .parts: [Utf8String] = [];
     while i < p.functions.len;
     f = p.functions[i] else #outOfBounds -> def_fn;
-    s' = loop j {
-      initial .acc = s;
+    parts' = loop j {
+      initial .acc = parts;
       while j < f.ops.len;
       op = f.ops[j] else #outOfBounds -> def_op;
       acc' = match op {
-        #fork(_, children, args, _) -> acc
-          ++ emit_one_fork("fork" ++ int_str(i) ++ "_" ++ int_str(j), children, args.len),
+        #fork(_, children, args, _) -> acc.push(
+          emit_one_fork("fork" ++ int_str(i) ++ "_" ++ int_str(j), children, args.len),
+        ),
         _ -> acc,
       };
     }.acc;
-  }.s
+  }.parts.concat("")
 }
 
 /// Emits one C++ fork dispatch wrapper function.
@@ -292,24 +297,30 @@ local emit_one_fork(name: Utf8String, children: [int], n: int) -> Utf8String {
   p_str = str_join(params, ",");
   f_str = str_join(fields, ",");
   v_str = str_join(vals, ",");
-  decls = loop ci {
-    initial .out = "struct " ++ name ++ "_job { W a[" ++ int_str(n_arr) ++ "]; W out; int branch; };\n";
+  decl_parts = loop ci {
+    initial .parts: [Utf8String] = [
+      "struct " ++ name ++ "_job { W a[" ++ int_str(n_arr) ++ "]; W out; int branch; };\n",
+    ];
     while ci < children.len;
     ch = children[ci] else #outOfBounds -> 0;
-    out' = out ++ "FN W zir" ++ int_str(ch) ++ "(" ++ p_str ++ ");\n";
-  }.out;
+    parts' = parts.push("FN W zir" ++ int_str(ch) ++ "(" ++ p_str ++ ");\n");
+  }.parts;
+  decls = decl_parts.concat("");
   run_hdr = decls
     ++ "static void* "
     ++ name
     ++ "_run(void* raw){auto j=("
     ++ name
     ++ "_job*)raw;switch(j->branch){\n";
-  cases = loop k {
-    initial .out = run_hdr;
+  case_parts = loop k {
+    initial .parts: [Utf8String] = [run_hdr];
     while k < children.len;
     ch = children[k] else #outOfBounds -> 0;
-    out' = out ++ "case " ++ int_str(k) ++ ":j->out=zir" ++ int_str(ch) ++ "(" ++ f_str ++ ");break;\n";
-  }.out;
+    parts' = parts.push(
+      "case " ++ int_str(k) ++ ":j->out=zir" ++ int_str(ch) ++ "(" ++ f_str ++ ");break;\n",
+    );
+  }.parts;
+  cases = case_parts.concat("");
   pars_g = str_join(params.push("W guard"), ",");
   ks = int_str(children.len);
   l1 = "}}return nullptr;}\nFN W "

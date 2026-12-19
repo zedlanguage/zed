@@ -80,12 +80,12 @@ local ty_expects_float(ty: TypeId | #none, arena: TypeArena) -> bool = match ty 
 /// - [tok]: Trimmed numeric scalar token.
 /// - [ty]: Optional static `TypeId`.
 /// - [arena]: Owning `TypeArena`.
-/// - [out]: Canonical output accumulator.
+/// - [out]: Canonical output piece accumulator.
 ///
 /// ## Returns
-/// `#ok(Utf8String)` updated output, or `#err(LlvmOracleError)`.
-local write_numeric_scalar(tok: Utf8String, ty: TypeId | #none, arena: TypeArena, out: Utf8String) -> #ok(
-  Utf8String,
+/// `#ok([Utf8String])` updated output pieces, or `#err(LlvmOracleError)`.
+local write_numeric_scalar(tok: Utf8String, ty: TypeId | #none, arena: TypeArena, out: [Utf8String]) -> #ok(
+  [Utf8String],
 )
   | #err(LlvmOracleError) {
   want_float = ty_expects_float(ty, arena)
@@ -99,12 +99,12 @@ local write_numeric_scalar(tok: Utf8String, ty: TypeId | #none, arena: TypeArena
   if want_float {
     match parse_f64_canonical_bits(tok) {
       #none -> #err(parse_err(tok, "invalid f64 literal")),
-      #some(bits) -> #ok(out ++ "f64:0x" ++ uint_to_hex_padded(bits, 16)),
+      #some(bits) -> #ok(out.push("f64:0x").push(uint_to_hex_padded(bits, 16))),
     }
   } else {
     match parse_i64_literal(tok) {
       #none -> #err(parse_err(tok, "invalid i64 literal")),
-      #some(n) -> #ok(out ++ "int:" ++ int_to_str(n)),
+      #some(n) -> #ok(out.push("int:").push(int_to_str(n))),
     }
   }
 }
@@ -116,19 +116,19 @@ local write_numeric_scalar(tok: Utf8String, ty: TypeId | #none, arena: TypeArena
 /// - [ty]: Optional static tuple `TypeId`.
 /// - [depth]: Incremented nesting depth.
 /// - [arena]: Owning `TypeArena`.
-/// - [out]: Canonical output accumulator.
+/// - [out]: Canonical output piece accumulator.
 /// - [stack]: Iterative work stack.
 ///
 /// ## Returns
-/// `#ok((Utf8String, [WorkStep]))` or `#err(LlvmOracleError)`.
+/// `#ok(([Utf8String], [WorkStep]))` or `#err(LlvmOracleError)`.
 local push_tuple_work(
   inner: Utf8String,
   ty: TypeId | #none,
   depth: int,
   arena: TypeArena,
-  out: Utf8String,
+  out: [Utf8String],
   stack: [WorkStep],
-) -> #ok((Utf8String, [WorkStep])) | #err(LlvmOracleError) {
+) -> #ok(([Utf8String], [WorkStep])) | #err(LlvmOracleError) {
   elem_tys: [TypeId] | #none = match ty {
     #none -> #none,
     id -> match arena_get(arena, id) { #tuple(ts) -> ts, _ -> #none },
@@ -150,7 +150,7 @@ local push_tuple_work(
         stk' = if idx > 0 then stk1.push(#wsStatic(",")) else stk1;
         idx' = idx - 1;
       }.stk;
-      #ok((out ++ "tuple:(", s1))
+      #ok((out.push("tuple:("), s1))
     },
   }
 }
@@ -162,19 +162,19 @@ local push_tuple_work(
 /// - [ty]: Optional static array `TypeId`.
 /// - [depth]: Incremented nesting depth.
 /// - [arena]: Owning `TypeArena`.
-/// - [out]: Canonical output accumulator.
+/// - [out]: Canonical output piece accumulator.
 /// - [stack]: Iterative work stack.
 ///
 /// ## Returns
-/// `#ok((Utf8String, [WorkStep]))` or `#err(LlvmOracleError)`.
+/// `#ok(([Utf8String], [WorkStep]))` or `#err(LlvmOracleError)`.
 local push_array_work(
   inner: Utf8String,
   ty: TypeId | #none,
   depth: int,
   arena: TypeArena,
-  out: Utf8String,
+  out: [Utf8String],
   stack: [WorkStep],
-) -> #ok((Utf8String, [WorkStep])) | #err(LlvmOracleError) {
+) -> #ok(([Utf8String], [WorkStep])) | #err(LlvmOracleError) {
   elem_ty: TypeId | #none = match ty {
     #none -> #none,
     id -> match arena_get(arena, id) { #array(el, _) -> el, _ -> #none },
@@ -192,7 +192,7 @@ local push_array_work(
         stk' = if idx > 0 then stk1.push(#wsStatic(",")) else stk1;
         idx' = idx - 1;
       }.stk;
-      #ok((out ++ "array:[", s1))
+      #ok((out.push("array:["), s1))
     },
   }
 }
@@ -243,20 +243,20 @@ local parse_record_entries(parts: [Utf8String], rec_ty: RecordType | #none, inte
 /// - [depth]: Incremented nesting depth.
 /// - [arena]: Owning `TypeArena`.
 /// - [interner]: Symbol interner resolving field names.
-/// - [out]: Canonical output accumulator.
+/// - [out]: Canonical output piece accumulator.
 /// - [stack]: Iterative work stack.
 ///
 /// ## Returns
-/// `#ok((Utf8String, [WorkStep]))` or `#err(LlvmOracleError)`.
+/// `#ok(([Utf8String], [WorkStep]))` or `#err(LlvmOracleError)`.
 local push_record_work(
   inner: Utf8String,
   ty: TypeId | #none,
   depth: int,
   arena: TypeArena,
   interner: StringInterner,
-  out: Utf8String,
+  out: [Utf8String],
   stack: [WorkStep],
-) -> #ok((Utf8String, [WorkStep])) | #err(LlvmOracleError) {
+) -> #ok(([Utf8String], [WorkStep])) | #err(LlvmOracleError) {
   rec_ty: RecordType | #none = match ty {
     #none -> #none,
     id -> match arena_get(arena, id) { #record(rec) -> rec, _ -> #none },
@@ -278,7 +278,7 @@ local push_record_work(
           stk' = if idx > 0 then stk1.push(#wsStatic(",")) else stk1;
           idx' = idx - 1;
         }.stk;
-        #ok((out ++ "record:{", s1))
+        #ok((out.push("record:{"), s1))
       },
     },
   }
@@ -304,24 +304,24 @@ local strip_delims(tok: Utf8String, open_s: Utf8String, close_s: Utf8String) -> 
 /// - [depth]: Current nesting depth.
 /// - [arena]: Owning `TypeArena`.
 /// - [interner]: Symbol interner.
-/// - [out]: Canonical output accumulator.
+/// - [out]: Canonical output piece accumulator.
 /// - [stack]: Iterative work stack.
 ///
 /// ## Returns
-/// `#ok((Utf8String, [WorkStep]))` or `#err(LlvmOracleError)`.
+/// `#ok(([Utf8String], [WorkStep]))` or `#err(LlvmOracleError)`.
 local process_value_step(
   tok: Utf8String,
   ty: TypeId | #none,
   depth: int,
   arena: TypeArena,
   interner: StringInterner,
-  out: Utf8String,
+  out: [Utf8String],
   stack: [WorkStep],
-) -> #ok((Utf8String, [WorkStep])) | #err(LlvmOracleError) {
+) -> #ok(([Utf8String], [WorkStep])) | #err(LlvmOracleError) {
   if depth > max_surface_depth() { #err(parse_err(tok, "surface nesting depth exceeded")) } else if tok
-    == "()" { #ok((out ++ "unit", stack)) } else if tok == "true" {
-    #ok((out ++ "bool:true", stack))
-  } else if tok == "false" { #ok((out ++ "bool:false", stack)) } else {
+    == "()" { #ok((out.push("unit"), stack)) } else if tok == "true" {
+    #ok((out.push("bool:true"), stack))
+  } else if tok == "false" { #ok((out.push("bool:false"), stack)) } else {
     match str_strip_prefix(tok, "#") {
       #none -> match strip_delims(tok, "(", ")") {
         #none -> match strip_delims(tok, "[", "]") {
@@ -338,7 +338,7 @@ local process_value_step(
       },
       atom_name -> match interner_get(interner, atom_name) {
         #none -> #err(parse_err(tok, "unknown interned atom name")),
-        sym -> #ok((out ++ "atom:" ++ int_to_str(sym.raw), stack)),
+        sym -> #ok((out.push("atom:").push(int_to_str(sym.raw)), stack)),
       },
     }
   }
@@ -363,7 +363,7 @@ mlir_surface_to_canonical(
 ) -> #ok(Utf8String) | #err(LlvmOracleError) {
   init_stack: [WorkStep] = [#wsValue(str_trim(surface), ret_ty, 0)];
   st = loop {
-    initial .out = "";
+    initial .out: [Utf8String] = [];
     initial .stack = init_stack;
     initial .err: LlvmOracleError | #none = #none;
     while stack.len > 0 && err is #none;
@@ -373,11 +373,11 @@ mlir_surface_to_canonical(
       },
       (rem, step) -> match step {
         #wsStatic(s) -> {
-          out' = out ++ s;
+          out' = out.push(s);
           stack' = rem;
         },
         #wsFieldPrefix(id) -> {
-          out' = out ++ int_to_str(id) ++ "=";
+          out' = out.push(int_to_str(id)).push("=");
           stack' = rem;
         },
         #wsValue(tok, ty, depth) -> match process_value_step(tok, ty, depth, arena, interner, out, rem) {
@@ -394,5 +394,5 @@ mlir_surface_to_canonical(
       },
     };
   };
-  match st.err { #none -> #ok(st.out), e -> #err(e) }
+  match st.err { #none -> #ok(st.out.concat("")), e -> #err(e) }
 }

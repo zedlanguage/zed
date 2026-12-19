@@ -16,41 +16,22 @@ import syntax.lexer.string_decode.{decode_string_literal};
 import types.float_domain.{FloatKind};
 import zir.codec_text_float_parse.{parse_f32_token, parse_f64_token, pow_int};
 
-/// ASCII `'0'` byte code.
-local ASCII_DIGIT_0 = 48;
+/// Bijective ASCII byte codes and hex offsets for numeric literal decoders.
+local ASCII_BYTE = {
+  #minus <-> 45,
+  #dot <-> 46,
+  #digit0 <-> 48,
+  #hexUpper <-> 55,
+  #hexLower <-> 87,
+  #underscore <-> 95,
+  #lowerR <-> 114,
+};
 
-/// ASCII `'-'` byte code.
-local ASCII_MINUS = 45;
+/// Bijective supported integer radices.
+local RADIX = { #oct <-> 8, #dec <-> 10, #hex <-> 16 };
 
-/// ASCII `'.'` byte code.
-local ASCII_DOT = 46;
-
-/// ASCII `'_'` byte code.
-local ASCII_UNDERSCORE = 95;
-
-/// ASCII `'r'` rational suffix byte code.
-local ASCII_LOWER_R = 114;
-
-/// Uppercase hex offset (`'A' - 10 = 55`).
-local HEX_UPPER_OFFSET = 55;
-
-/// Lowercase hex offset (`'a' - 10 = 87`).
-local HEX_LOWER_OFFSET = 87;
-
-/// Octal radix (`8`).
-local RADIX_OCT = 8;
-
-/// Decimal radix (`10`).
-local RADIX_DEC = 10;
-
-/// Hexadecimal radix (`16`).
-local RADIX_HEX = 16;
-
-/// Byte length of 3-character float suffixes (`"f16"`, `"f32"`, `"f64"`).
-local SUFFIX_LEN_FXX = 3;
-
-/// Byte length of the `"bf16"` float suffix.
-local SUFFIX_LEN_BF16 = 4;
+/// Bijective byte lengths of float literal suffixes (`"f16"`/`"f32"`/`"f64"` vs `"bf16"`).
+local SUFFIX_LEN = { #fxx <-> 3, #bf16 <-> 4 };
 
 /// Packs [sp] into a comparable `(file, start, end)` integer triple for `Map` keys.
 ///
@@ -199,7 +180,7 @@ strip_underscores(raw: Utf8String) -> Utf8String {
   has_u = loop i {
     initial .found = false;
     while i < n && !found;
-    found' = (raw.byte_at(i) else #outOfBounds -> 0) == ASCII_UNDERSCORE;
+    found' = (raw.byte_at(i) else #outOfBounds -> 0) == ASCII_BYTE[#underscore];
   }.found;
   if !has_u { raw } else {
     st = loop i {
@@ -207,7 +188,7 @@ strip_underscores(raw: Utf8String) -> Utf8String {
       initial .seg_start = 0;
       while i < n;
       b = raw.byte_at(i) else #outOfBounds -> 0;
-      if b == ASCII_UNDERSCORE {
+      if b == ASCII_BYTE[#underscore] {
         if i > seg_start {
           parts' = parts.push(raw.slice(seg_start, i));
         };
@@ -221,9 +202,9 @@ strip_underscores(raw: Utf8String) -> Utf8String {
 
 /// Decodes one ASCII digit byte in base [radix] (`2..=16`), returning `-1` if invalid.
 local decode_digit(b: int, radix: int) -> int {
-  d = if b is int[48..=57] { b - ASCII_DIGIT_0 } else if b is int[65..=70] {
-    b - HEX_UPPER_OFFSET
-  } else if b is int[97..=102] { b - HEX_LOWER_OFFSET } else { -1 };
+  d = if b is int[48..=57] { b - ASCII_BYTE[#digit0] } else if b is int[65..=70] {
+    b - ASCII_BYTE[#hexUpper]
+  } else if b is int[97..=102] { b - ASCII_BYTE[#hexLower] } else { -1 };
   if d >= 0 && d < radix then d else -1
 }
 
@@ -243,11 +224,11 @@ parse_int_lexeme(raw: Utf8String, neg: bool) -> int | #none {
   if n == 0 { #none } else {
     b0 = clean.byte_at(0) else #outOfBounds -> 0;
     b1 = clean.byte_at(1) else #outOfBounds -> 0;
-    (start, radix) = if n >= 2 && b0 == ASCII_DIGIT_0 && b1 is int[88, 120] { (2, RADIX_HEX) } else if n >= 2
-      && b0 == ASCII_DIGIT_0
-      && b1 is int[66, 98] { (2, 2) } else if n >= 2 && b0 == ASCII_DIGIT_0 && b1 is int[79, 111] {
-      (2, RADIX_OCT)
-    } else { (0, RADIX_DEC) };
+    (start, radix) = if n >= 2 && b0 == ASCII_BYTE[#digit0] && b1 is int[88, 120] {
+      (2, RADIX[#hex])
+    } else if n >= 2 && b0 == ASCII_BYTE[#digit0] && b1 is int[66, 98] { (2, 2) } else if n >= 2
+      && b0 == ASCII_BYTE[#digit0]
+      && b1 is int[79, 111] { (2, RADIX[#oct]) } else { (0, RADIX[#dec]) };
     if start >= n { #none } else {
       st = loop i {
         initial .acc = 0;
@@ -292,10 +273,9 @@ parse_rat_lit(raw: Utf8String) -> Rat | #none {
   clean = strip_underscores(raw);
   n0 = clean.byte_len;
   if n0 == 0 { #none } else {
-    end = if (clean.byte_at(n0 - 1) else #outOfBounds -> 0) == ASCII_LOWER_R then n0 - 1 else n0;
-    (start, neg) = if end > 0 && (clean.byte_at(0) else #outOfBounds -> 0) == ASCII_MINUS { (1, true) } else {
-      (0, false)
-    };
+    end = if (clean.byte_at(n0 - 1) else #outOfBounds -> 0) == ASCII_BYTE[#lowerR] then n0 - 1 else n0;
+    c0 = clean.byte_at(0) else #outOfBounds -> 0;
+    (start, neg) = if end > 0 && c0 == ASCII_BYTE[#minus] { (1, true) } else { (0, false) };
     if start >= end { #none } else {
       st = loop {
         initial i = start;
@@ -306,18 +286,18 @@ parse_rat_lit(raw: Utf8String) -> Rat | #none {
         initial .ok = true;
         while i < end && ok;
         b = clean.byte_at(i) else #outOfBounds -> 0;
-        if b == ASCII_DOT {
+        if b == ASCII_BYTE[#dot] {
           if seen_dot {
             ok' = false;
           } else {
             seen_dot' = true;
           };
         } else {
-          d = decode_digit(b, RADIX_DEC);
+          d = decode_digit(b, RADIX[#dec]);
           if d < 0 {
             ok' = false;
           } else {
-            num' = num * RADIX_DEC + d;
+            num' = num * RADIX[#dec] + d;
             digits' = digits + 1;
             if seen_dot {
               frac' = frac + 1;
@@ -329,7 +309,7 @@ parse_rat_lit(raw: Utf8String) -> Rat | #none {
       if !st.ok || st.digits == 0 { #none } else {
         num_i = int_from_zed(st.num);
         signed_num = if neg then int_neg(num_i) else num_i;
-        den_i = if st.frac == 0 then int_one() else int_from_zed(pow_int(RADIX_DEC, st.frac));
+        den_i = if st.frac == 0 then int_one() else int_from_zed(pow_int(RADIX[#dec], st.frac));
         match rat_new(signed_num, den_i) {
           #divByZero -> #none,
           #nonPositiveModulus -> #none,
@@ -355,14 +335,14 @@ parse_rat_lit(raw: Utf8String) -> Rat | #none {
 /// Pair `(core_text, optional_float_kind)`.
 split_float_suffix(clean: Utf8String) -> (Utf8String, FloatKind | #none) {
   n = clean.byte_len;
-  if n >= SUFFIX_LEN_BF16 && clean.slice(n - SUFFIX_LEN_BF16, n) == "bf16" {
-    (clean.slice(0, n - SUFFIX_LEN_BF16), #bf16)
-  } else if n >= SUFFIX_LEN_FXX && clean.slice(n - SUFFIX_LEN_FXX, n) == "f16" {
-    (clean.slice(0, n - SUFFIX_LEN_FXX), #f16)
-  } else if n >= SUFFIX_LEN_FXX && clean.slice(n - SUFFIX_LEN_FXX, n) == "f32" {
-    (clean.slice(0, n - SUFFIX_LEN_FXX), #f32)
-  } else if n >= SUFFIX_LEN_FXX && clean.slice(n - SUFFIX_LEN_FXX, n) == "f64" {
-    (clean.slice(0, n - SUFFIX_LEN_FXX), #f64)
+  if n >= SUFFIX_LEN[#bf16] && clean.slice(n - SUFFIX_LEN[#bf16], n) == "bf16" {
+    (clean.slice(0, n - SUFFIX_LEN[#bf16]), #bf16)
+  } else if n >= SUFFIX_LEN[#fxx] && clean.slice(n - SUFFIX_LEN[#fxx], n) == "f16" {
+    (clean.slice(0, n - SUFFIX_LEN[#fxx]), #f16)
+  } else if n >= SUFFIX_LEN[#fxx] && clean.slice(n - SUFFIX_LEN[#fxx], n) == "f32" {
+    (clean.slice(0, n - SUFFIX_LEN[#fxx]), #f32)
+  } else if n >= SUFFIX_LEN[#fxx] && clean.slice(n - SUFFIX_LEN[#fxx], n) == "f64" {
+    (clean.slice(0, n - SUFFIX_LEN[#fxx]), #f64)
   } else { (clean, #none) }
 }
 
@@ -392,12 +372,12 @@ parse_float_lexeme(raw: Utf8String, neg: bool) -> (CanonF64, FloatKind | #none) 
 /// introducing `FloatKind` atoms.
 local strip_float_suffix(clean: Utf8String) -> Utf8String {
   n = clean.byte_len;
-  t4 = if n >= SUFFIX_LEN_BF16 then clean.slice(n - SUFFIX_LEN_BF16, n) else "";
-  t3 = if n >= SUFFIX_LEN_FXX then clean.slice(n - SUFFIX_LEN_FXX, n) else "";
+  t4 = if n >= SUFFIX_LEN[#bf16] then clean.slice(n - SUFFIX_LEN[#bf16], n) else "";
+  t3 = if n >= SUFFIX_LEN[#fxx] then clean.slice(n - SUFFIX_LEN[#fxx], n) else "";
   is3 = t3 == "f16" || t3 == "f32" || t3 == "f64";
-  if t4 == "bf16" then clean.slice(0, n - SUFFIX_LEN_BF16) else if is3 then clean.slice(
+  if t4 == "bf16" then clean.slice(0, n - SUFFIX_LEN[#bf16]) else if is3 then clean.slice(
     0,
-    n - SUFFIX_LEN_FXX,
+    n - SUFFIX_LEN[#fxx],
   ) else clean
 }
 

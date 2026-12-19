@@ -1,0 +1,404 @@
+//! Full x86-64 DOIT / ARM64 DIT / RISC-V `Zkt` constant-time opcode whitelist and 1-bit `#secret` PC/address
+//! non-interference trace checker for `MOp` programs (`docs/TODO.md` §6.2).
+//!
+//! Enforces three hardware constant-time guarantees over [DoitStep] traces:
+//! 1. **ISA constant-time opcode whitelist:** Every micro-op's target ISA opcode must belong to the selected
+//!    ISA's constant-time subset (`#x86Doit`, `#arm64Dit`, or `#riscvZkt`). Variable-time opcodes (`div`,
+//!    `sdiv`, `udiv`, `rem`, `varShift`, `fdiv`, `fsqrt`, `simdShuffleVar`, or unlisted IDs) fail closed with
+//!    `#nonConstantTimeOpcode` whenever any operand is `#secret`. On x86-64 DOIT and ARM64 DIT, secret `mul`
+//!    requires hardware DOIT/DIT mode (`#ditRequired` otherwise); RISC-V `Zkt` guarantees data-independent
+//!    `mul` latency natively.
+//! 2. **PC-independence:** Conditional `#branch` and `#guard` instructions fail closed (`#secretBranch`,
+//!    `#secretGuard`) if flags/operands are `#secret`.
+//! 3. **Address-independence:** `#load` and `#store` instructions fail closed (`#secretAddress`) if the
+//!    base/address register is `#secret`. Pure module (`PortCaps = []`).
+
+import consts.{BRANCH_OP, CT_SPEC, MOP_WIRE, SET_REG_OP, UNMODELED_OP};
+import ct.{mop_run};
+import footprint_step.{mk_reg_only_footprint, unmodeled_taint_transfer};
+import mop.{MOP_KIND, MOp, SYS_FLAG};
+
+/// Target ISA constant-time execution profile.
+type CryptoIsa = #x86Doit | #arm64Dit | #riscvZkt;
+
+/// Classification of an ISA opcode with respect to constant-time execution.
+type DoitOpcodeClass = #ctFixed | #ctDitMul | #varTime | #unknownOp;
+
+/// Fail-closed verification error codes emitted by [verify_doit_trace].
+type DoitError = #nonConstantTimeOpcode
+  | #ditRequired
+  | #secretBranch
+  | #secretAddress
+  | #secretGuard
+  | #invalidReg
+  | #invalidFootprint;
+
+/// Canonical ISA opcode identifiers for x86-64 DOIT, ARM64 DIT, and RISC-V `Zkt`.
+DOIT_OP = {
+  #add -> 1,
+  #sub -> 2,
+  #and -> 3,
+  #or -> 4,
+  #xor -> 5,
+  #not -> 6,
+  #mov -> 7,
+  #cmp -> 8,
+  #cmov -> 9,
+  #csel -> 10,
+  #shiftImm -> 11,
+  #rolImm -> 12,
+  #simdAdd -> 13,
+  #simdXor -> 14,
+  #aesenc -> 15,
+  #sha256 -> 16,
+  #mul -> 20,
+  #div -> 100,
+  #sdiv -> 101,
+  #udiv -> 102,
+  #rem -> 103,
+  #varShift -> 104,
+  #fdiv -> 105,
+  #fsqrt -> 106,
+  #simdShuffleVar -> 107,
+  #unlisted -> 255,
+};
+
+/// One `MOp` trace step paired with its ISA opcode ID and optional FP/SIMD register footprint.
+///
+/// ## Fields
+/// - [mop]: Underlying ISA-generic [MOp].
+/// - [isa_op]: Target ISA opcode identifier from [DOIT_OP] (or `0` for `#sys`/`#branch`/`#guard`).
+/// - [fp_reads]: Optional register read mask for `MOP_KIND[#unmodeled]` (`0` to derive from `src1`/`src2`).
+/// - [fp_writes]: Optional register write mask for `MOP_KIND[#unmodeled]` (`0` to derive from `dst`).
+struct DoitStep { mop: MOp, isa_op: int, fp_reads: int, fp_writes: int }
+
+/// Successful `@cryptosafe` DOIT/DIT/`Zkt` trace verification summary.
+///
+/// ## Fields
+/// - [steps]: Total trace steps checked.
+/// - [isa_ops_checked]: Non-zero ISA opcodes validated against the target whitelist.
+/// - [secret_selects]: Branchless `#ite` (`cmov`/`csel`) selects on `#secret` flags.
+/// - [dit_guarded_ops]: Secret ops admitted under active DOIT/DIT mode.
+/// - [unmodeled_fp_ops]: Opaque FP/SIMD `unmodeledStep` footprints verified.
+/// - [final_secret_mask]: Final 1-bit `#secret` taint bitmask.
+struct DoitTraceReport {
+  steps: int,
+  isa_ops_checked: int,
+  secret_selects: int,
+  dit_guarded_ops: int,
+  unmodeled_fp_ops: int,
+  final_secret_mask: int,
+}
+
+/// Internal single-step taint and hardware DIT/DOIT state transition result.
+local struct StepPost { sec: int, dit: bool, is_sel: bool, is_dit_op: bool, is_fp: bool }
+
+/// Constructs a [DoitStep] for standard scalar/memory/control micro-ops.
+///
+/// ## Params
+/// - [mop]: Micro-op.
+/// - [isa_op]: Target ISA opcode identifier from [DOIT_OP].
+///
+/// ## Returns
+/// [DoitStep] with zero explicit FP/SIMD masks.
+mk_doit_step(mop: MOp, isa_op: int) -> DoitStep = DoitStep(mop:, isa_op:, fp_reads: 0, fp_writes: 0);
+
+/// Constructs a [DoitStep] for an opaque FP/SIMD `unmodeledStep` micro-op.
+///
+/// ## Params
+/// - [mop]: Micro-op (`MOP_KIND[#unmodeled]`).
+/// - [isa_op]: Target ISA opcode identifier from [DOIT_OP].
+/// - [fp_reads]: Register read bitmask.
+/// - [fp_writes]: Register write bitmask.
+///
+/// ## Returns
+/// Populated [DoitStep].
+mk_fp_doit_step(mop: MOp, isa_op: int, fp_reads: int, fp_writes: int) -> DoitStep = DoitStep(
+  mop:,
+  isa_op:,
+  fp_reads:,
+  fp_writes:,
+);
+
+/// Returns `true` iff taint bit [r] (`0..=33`) is set in [mask].
+local is_sec(mask: int, r: int) -> bool = r >= 0 && r <= CT_SPEC[#memBit] && bitAnd(shr(mask, r), 1) == 1;
+
+/// Sets taint bit [r] (`0..=33`) of [mask] to [t].
+local set_sec(mask: int, r: int, t: bool) -> int = if r < 0
+  || r > CT_SPEC[#memBit] then mask else if t then bitOr(mask, shl(1, r)) else mask - bitAnd(mask, shl(1, r));
+
+/// Returns `true` iff [r] is a valid GPR index (`0..=31`) or unused (`-1`).
+local gpr_ok(r: int) -> bool = r >= MOP_WIRE[#noReg] && r <= CT_SPEC[#maxGpr];
+
+/// Classifies [op_id] for target [isa] into `#ctFixed`, `#ctDitMul`, `#varTime`, or `#unknownOp`.
+///
+/// ## Params
+/// - [isa]: Target ISA profile (`#x86Doit`, `#arm64Dit`, `#riscvZkt`).
+/// - [op_id]: ISA opcode identifier from [DOIT_OP].
+///
+/// ## Returns
+/// [DoitOpcodeClass] classification.
+isa_opcode_class(isa: CryptoIsa, op_id: int) -> DoitOpcodeClass {
+  if op_id >= DOIT_OP[#add] && op_id <= DOIT_OP[#sha256] {
+    if op_id == DOIT_OP[#cmov] && isa == #arm64Dit { #unknownOp } else if op_id == DOIT_OP[#csel]
+      && isa == #x86Doit { #unknownOp } else { #ctFixed }
+  } else if op_id == DOIT_OP[#mul] { match isa { #riscvZkt -> #ctFixed, _ -> #ctDitMul } } else if op_id
+    >= DOIT_OP[#div]
+    && op_id <= DOIT_OP[#simdShuffleVar] { #varTime } else { #unknownOp }
+}
+
+/// Checks whether [op_id] is constant-time permitted under [isa], [secret_operand], and [dit_on].
+///
+/// ## Params
+/// - [isa]: Target ISA profile.
+/// - [op_id]: ISA opcode identifier from [DOIT_OP].
+/// - [secret_operand]: `true` iff any operand consumed by this instruction is `#secret`.
+/// - [dit_on]: `true` iff hardware DOIT/DIT mode is enabled.
+///
+/// ## Returns
+/// `true` if admitted under DOIT/DIT, `false` if admitted unconditionally, or `#nonConstantTimeOpcode` /
+/// `#ditRequired` fail-closed.
+isa_opcode_allowed(isa: CryptoIsa, op_id: int, secret_operand: bool, dit_on: bool) -> bool
+  | #nonConstantTimeOpcode
+  | #ditRequired {
+  match isa_opcode_class(isa, op_id) {
+    #ctFixed -> false,
+    #ctDitMul -> if !secret_operand { false } else if dit_on { true } else { #ditRequired },
+    #varTime -> if secret_operand then #nonConstantTimeOpcode else false,
+    #unknownOp -> #nonConstantTimeOpcode,
+  }
+}
+
+/// Checks one `MOP_KIND[#unmodeled]` step against both the ISA whitelist and [unmodeled_taint_transfer].
+local check_unmodeled_doit(isa: CryptoIsa, step: DoitStep, sec_mask: int, dit_on: bool) -> StepPost
+  | DoitError {
+  m = step.mop;
+  rm1 = if m.src1 >= 0 then shl(1, max(m.src1, 0)) else 0;
+  rm2 = if m.src2 >= 0 then shl(1, max(m.src2, 0)) else 0;
+  wm0 = if m.dst >= 0 then shl(1, max(m.dst, 0)) else 0;
+  reads = if step.fp_reads > 0 then step.fp_reads else bitOr(rm1, rm2);
+  writes = if step.fp_writes > 0 then step.fp_writes else wm0;
+  if step.fp_reads < 0 || step.fp_writes < 0 { #invalidFootprint } else {
+    in_sec = bitAnd(sec_mask, reads) != 0;
+    match isa_opcode_allowed(isa, step.isa_op, in_sec, dit_on) {
+      #nonConstantTimeOpcode -> #nonConstantTimeOpcode,
+      #ditRequired -> #ditRequired,
+      used_dit -> {
+        fp = mk_reg_only_footprint(reads, writes, m.flag == UNMODELED_OP[#varLat], step.isa_op);
+        match unmodeled_taint_transfer(fp, sec_mask, dit_on) {
+          #ctViolation -> #ditRequired,
+          post_sec -> StepPost(sec: post_sec, dit: dit_on, is_sel: false, is_dit_op: used_dit, is_fp: true),
+        }
+      },
+    }
+  }
+}
+
+/// Checks `#setReg`, `#flags`, and `#ite` steps against the target ISA constant-time whitelist.
+local check_alu_doit(
+  isa: CryptoIsa,
+  step: DoitStep,
+  sec_mask: int,
+  dit_on: bool,
+  s1: bool,
+  s2: bool,
+  fsec: bool,
+) -> StepPost | DoitError {
+  m = step.mop;
+  k = m.kind;
+  t = if k == MOP_KIND[#setReg] {
+    if m.flag == SET_REG_OP[#const] then false else s1 || m.flag != SET_REG_OP[#aluImm] && s2
+  } else if k == MOP_KIND[#flags] { s1 || s2 } else { fsec || s1 || s2 };
+  match isa_opcode_allowed(isa, step.isa_op, t, dit_on) {
+    #nonConstantTimeOpcode -> #nonConstantTimeOpcode,
+    #ditRequired -> #ditRequired,
+    used_dit -> {
+      dst_bit = if k == MOP_KIND[#flags] then CT_SPEC[#flagsBit] else m.dst;
+      StepPost(
+        sec: set_sec(sec_mask, dst_bit, t),
+        dit: dit_on,
+        is_sel: k == MOP_KIND[#ite] && fsec,
+        is_dit_op: used_dit,
+        is_fp: false,
+      )
+    },
+  }
+}
+
+/// Checks `#load`, `#store`, `#branch`, `#guard`, and `#sys` steps for PC/address non-interference.
+local check_mem_ctrl_doit(m: MOp, sec_mask: int, dit_on: bool, s1: bool, s2: bool, fsec: bool) -> StepPost
+  | DoitError {
+  k = m.kind;
+  if k == MOP_KIND[#load] {
+    if s1 { #secretAddress } else {
+      StepPost(
+        sec: set_sec(sec_mask, m.dst, is_sec(sec_mask, CT_SPEC[#memBit])),
+        dit: dit_on,
+        is_sel: false,
+        is_dit_op: false,
+        is_fp: false,
+      )
+    }
+  } else if k == MOP_KIND[#store] {
+    if s1 { #secretAddress } else {
+      StepPost(
+        sec: set_sec(sec_mask, CT_SPEC[#memBit], is_sec(sec_mask, CT_SPEC[#memBit]) || s2),
+        dit: dit_on,
+        is_sel: false,
+        is_dit_op: false,
+        is_fp: false,
+      )
+    }
+  } else if k == MOP_KIND[#branch] {
+    if m.flag != BRANCH_OP[#uncond] && fsec { #secretBranch } else {
+      StepPost(sec: sec_mask, dit: dit_on, is_sel: false, is_dit_op: false, is_fp: false)
+    }
+  } else if k == MOP_KIND[#guard] {
+    if fsec || s1 || s2 { #secretGuard } else {
+      StepPost(sec: sec_mask, dit: dit_on, is_sel: false, is_dit_op: false, is_fp: false)
+    }
+  } else if k == MOP_KIND[#sys] {
+    next_dit = if m.flag == SYS_FLAG[#dit] { m.imm == CT_SPEC[#ditOn] } else if m.flag == SYS_FLAG[#call] {
+      false
+    } else { dit_on };
+    next_sec = if m.flag == SYS_FLAG[#call] {
+      set_sec(sec_mask, m.dst, bitAnd(sec_mask, CT_SPEC[#allTaintMask]) != 0)
+    } else { sec_mask };
+    StepPost(sec: next_sec, dit: next_dit, is_sel: false, is_dit_op: false, is_fp: false)
+  } else { #nonConstantTimeOpcode }
+}
+
+/// Checks one scalar/memory/control/opaque [DoitStep] and returns the updated taint and DIT state.
+local check_doit_step(isa: CryptoIsa, step: DoitStep, sec_mask: int, dit_on: bool) -> StepPost | DoitError {
+  m = step.mop;
+  if !gpr_ok(m.dst) || !gpr_ok(m.src1) || !gpr_ok(m.src2) { #invalidReg } else {
+    s1 = is_sec(sec_mask, m.src1);
+    s2 = is_sec(sec_mask, m.src2);
+    fsec = is_sec(sec_mask, CT_SPEC[#flagsBit]);
+    k = m.kind;
+    if k == MOP_KIND[#setReg] || k == MOP_KIND[#flags] || k == MOP_KIND[#ite] {
+      check_alu_doit(isa, step, sec_mask, dit_on, s1, s2, fsec)
+    } else if k == MOP_KIND[#unmodeled] { check_unmodeled_doit(isa, step, sec_mask, dit_on) } else {
+      check_mem_ctrl_doit(m, sec_mask, dit_on, s1, s2, fsec)
+    }
+  }
+}
+
+/// Verifies a full `@cryptosafe` [DoitStep] trace in $O(n)$ under target [isa] and [entry_secret].
+///
+/// ## Params
+/// - [isa]: Target ISA profile (`#x86Doit`, `#arm64Dit`, or `#riscvZkt`).
+/// - [steps]: Ordered trace of [DoitStep] instructions.
+/// - [entry_secret]: Entry 1-bit `#secret` taint bitmask (`>= 0`).
+///
+/// ## Returns
+/// [DoitTraceReport] on success, or a fail-closed [DoitError].
+verify_doit_trace(isa: CryptoIsa, steps: [DoitStep], entry_secret: int) -> DoitTraceReport | DoitError {
+  if entry_secret < 0 { #invalidFootprint } else {
+    st = loop i {
+      initial .sec = entry_secret;
+      initial .dit = false;
+      initial .ops = 0;
+      initial .sels = 0;
+      initial .dops = 0;
+      initial .fps = 0;
+      initial .err: DoitError | #none = #none;
+      while i < steps.len && err == #none;
+      nr = MOP_WIRE[#noReg];
+      step = steps[i]
+        else #outOfBounds -> mk_doit_step(
+          MOp(kind: MOP_KIND[#guard], dst: nr, src1: nr, src2: nr, imm: 0, flag: 0),
+          0,
+        );
+      match check_doit_step(isa, step, sec, dit) {
+        #nonConstantTimeOpcode -> {
+          err' = #nonConstantTimeOpcode;
+        },
+        #ditRequired -> {
+          err' = #ditRequired;
+        },
+        #secretBranch -> {
+          err' = #secretBranch;
+        },
+        #secretAddress -> {
+          err' = #secretAddress;
+        },
+        #secretGuard -> {
+          err' = #secretGuard;
+        },
+        #invalidReg -> {
+          err' = #invalidReg;
+        },
+        #invalidFootprint -> {
+          err' = #invalidFootprint;
+        },
+        post -> {
+          sec' = post.sec;
+          dit' = post.dit;
+          ops' = ops + (if step.isa_op > 0 then 1 else 0);
+          sels' = sels + (if post.is_sel then 1 else 0);
+          dops' = dops + (if post.is_dit_op then 1 else 0);
+          fps' = fps + (if post.is_fp then 1 else 0);
+        },
+      };
+    };
+    match st.err {
+      #none -> DoitTraceReport(
+        steps: steps.len,
+        isa_ops_checked: st.ops,
+        secret_selects: st.sels,
+        dit_guarded_ops: st.dops,
+        unmodeled_fp_ops: st.fps,
+        final_secret_mask: st.sec,
+      ),
+      #nonConstantTimeOpcode -> #nonConstantTimeOpcode,
+      #ditRequired -> #ditRequired,
+      #secretBranch -> #secretBranch,
+      #secretAddress -> #secretAddress,
+      #secretGuard -> #secretGuard,
+      #invalidReg -> #invalidReg,
+      #invalidFootprint -> #invalidFootprint,
+    }
+  }
+}
+
+/// Checks pairwise integer-array equality for observation traces.
+local trace_eq(xs: [int], ys: [int]) -> bool = xs.len == ys.len
+  && loop i {
+    initial .ok = true;
+    while i < xs.len && ok;
+    a = xs[i] else #outOfBounds -> 0;
+    b = ys[i] else #outOfBounds -> 1;
+    ok' = a == b;
+  }.ok;
+
+/// Dynamic 2-run relational non-interference oracle: runs [prog] twice with identical public registers and
+/// memory but distinct secret register values [sec_a] vs [sec_b], returning `true` iff both runs emit
+/// identical `(pc, address)` observation traces without trapping.
+///
+/// ## Params
+/// - [prog]: Flat `MOp` program.
+/// - [pub_regs]: Initial register file (public values).
+/// - [sec_reg]: Secret register index to vary.
+/// - [sec_a]: First secret value.
+/// - [sec_b]: Second secret value.
+/// - [mem]: Initial memory words.
+/// - [fuel]: Step limit.
+///
+/// ## Returns
+/// `true` iff both runs terminate without trapping and produce identical `(pc, address)` traces.
+check_trace_noninterference(
+  prog: [MOp],
+  pub_regs: [int],
+  sec_reg: int,
+  sec_a: int,
+  sec_b: int,
+  mem: [int],
+  fuel: int,
+) -> bool {
+  regs_a = pub_regs.set(sec_reg, sec_a) else #outOfBounds -> pub_regs;
+  regs_b = pub_regs.set(sec_reg, sec_b) else #outOfBounds -> pub_regs;
+  ra = mop_run(prog, regs_a, mem, fuel);
+  rb = mop_run(prog, regs_b, mem, fuel);
+  !ra.trapped && !rb.trapped && trace_eq(ra.trace, rb.trace)
+}

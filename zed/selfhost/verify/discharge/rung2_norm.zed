@@ -182,8 +182,8 @@ local collect_power_factors(root: ProofExpr, pow_sym: OptSym) -> OptFactors {
   fin = loop {
     initial .st = PfState(stk: [PfFrame(node: root, mult: 1)], facs: [], ok: true);
     while st.ok && st.stk.len > 0;
-    top = st.stk[st.stk.len - 1] else #outOfBounds -> def_f;
-    rest = st.stk.slice(0, st.stk.len - 1);
+    empty_stk: [PfFrame] = [];
+    (rest, top) = st.stk.pop() else #empty -> (empty_stk, def_f);
     st' = match top.node {
       // Products split into both operands at the same multiplicity.
       #binary(b) -> match b.op {
@@ -342,8 +342,8 @@ predict_expansion_work(root: ProofExpr, pow_sym: OptSym) -> int {
   fin = loop {
     initial .st = PwState(stk: [#pwVisit(root)], terms: []);
     while st.stk.len > 0;
-    step: PwStep = st.stk[st.stk.len - 1] else #outOfBounds -> def_s;
-    rest = st.stk.slice(0, st.stk.len - 1);
+    empty_stk: [PwStep] = [];
+    (rest, step) = st.stk.pop() else #empty -> (empty_stk, def_s);
     st' = match step {
       #pwVisit(node) -> step_pw_visit(node, rest, st.terms, pow_sym),
       #pwAdd -> {

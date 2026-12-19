@@ -98,6 +98,10 @@ impl RtHeap {
         }
         let ptr = Self::ptr_of(word)?;
         self.reject_arena_rc_ptr(ptr)?;
+        if (Self::header_flags_raw(ptr) & crate::rc_fast::DEAD_SLAB_FLAG) != 0 {
+            self.unique_poison_trips = self.unique_poison_trips.saturating_add(1);
+            return Err(crate::rc_fast::dead_slab_uaf_err());
+        }
         if self.assert_unique_poison {
             let raw_rc = Self::rc_load_raw(ptr);
             if raw_rc != 1 {

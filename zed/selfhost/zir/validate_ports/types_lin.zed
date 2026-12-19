@@ -18,11 +18,11 @@ import zir.validate_ports.tokens.{
 };
 import zir.validate_ports.types.{
   CallableSummary,
-  MSG_ALIAS_CHILD,
   PolyViolTable,
   PortViolation,
   poly_viol_table_set_if_absent,
   port_err,
+  port_msg,
 };
 import zir.arr.{concat_ints, get_int};
 import zir.ir_ids.{NodeId, RegionId, ValueId};
@@ -249,7 +249,7 @@ lin_ctx_consume_poly_all(
 child_used_owned(c: LinCtx, s: TokenSummary, include_ret: bool, fwd: [ValueId], off: int) -> #ok(TokenSet)
   | #err(ZirError) {
   u1_res = if include_ret {
-    lin_ctx_consume_all(c, s.consumed_outer, s.returned_outer, MSG_ALIAS_CHILD)
+    lin_ctx_consume_all(c, s.consumed_outer, s.returned_outer, port_msg(#aliasChild))
   } else { #ok(s.consumed_outer) };
   match u1_res {
     #err(e) -> #err(e),
@@ -265,7 +265,7 @@ child_used_owned(c: LinCtx, s: TokenSummary, include_ret: bool, fwd: [ValueId], 
         k = pidx - off;
         if k >= 0 && k < fwd.len {
           fv = get_int(fwd, k, -1);
-          match lin_ctx_consume(c, used, #val(canon_val(c.m, fv)), fv, MSG_ALIAS_CHILD) {
+          match lin_ctx_consume(c, used, #val(canon_val(c.m, fv)), fv, port_msg(#aliasChild)) {
             #ok(nxt) -> {
               used' = nxt;
             },
@@ -304,7 +304,7 @@ child_used_poly_owned(
   poly_viols: PolyViolTable,
 ) -> (TokenSet, PolyViolTable) {
   (used0, pv0) = if include_ret {
-    lin_ctx_consume_poly_all(c, s.consumed_outer, s.returned_outer, poly_viols, MSG_ALIAS_CHILD)
+    lin_ctx_consume_poly_all(c, s.consumed_outer, s.returned_outer, poly_viols, port_msg(#aliasChild))
   } else { (s.consumed_outer, poly_viols) };
   pidxs = if include_ret { concat_ints(s.consumed_param_indices, s.returned_param_indices) } else {
     s.consumed_param_indices
@@ -317,7 +317,7 @@ child_used_poly_owned(
     k = pidx - off;
     if k >= 0 && k < fwd.len {
       fv = get_int(fwd, k, -1);
-      (u2, pv2) = lin_ctx_consume_poly(c, used, pv, fv, MSG_ALIAS_CHILD);
+      (u2, pv2) = lin_ctx_consume_poly(c, used, pv, fv, port_msg(#aliasChild));
       used' = u2;
       pv' = pv2;
     };

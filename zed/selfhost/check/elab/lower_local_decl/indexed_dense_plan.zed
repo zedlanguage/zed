@@ -37,11 +37,8 @@ import check.gen.boundary_expr.{extract_const_i64};
 import check.gen.bounds_prop.{infer_2d_family_retention};
 import check.s4_core.typed_unit.{TypedUnit};
 
-/// Maximum safe `i64` bound (`i64::MAX - 4`) leaving headroom for offset/length arithmetic.
-local I64_MAX_SAFE = 9223372036854775803;
-
-/// Maximum number of per-row fixed-column boundary clauses accepted for `FixedRing(2)` (`W6`).
-local MAX_RING2_COL_BOUNDARIES = 16;
+/// Auto-total constant map of local numeric constants.
+local C = { #i64MaxSafe -> 9223372036854775803, #maxRing2ColBoundaries -> 16 };
 
 /// Bounded integer axis specification for dense flat-array or ring-buffer lowering.
 ///
@@ -198,7 +195,7 @@ select_2d_dense_plan(
 dense_2d_total_max(axis0: DenseAxisPlan, axis1: DenseAxisPlan) -> OptDenseMax {
   r = axis0.hi_max - axis0.lo + 1;
   c = axis1.hi_max - axis1.lo + 1;
-  if r <= 0 || c <= 0 || r > I64_MAX_SAFE / c then #noBound else #maxBound(r * c)
+  if r <= 0 || c <= 0 || r > C[#i64MaxSafe] / c then #noBound else #maxBound(r * c)
 }
 
 /// Returns `true` iff every constant boundary index up to [max_const_boundary] is guaranteed `<= [min_hi]`.
@@ -364,7 +361,7 @@ local classify_ring2_boundaries(
     };
   };
   need_cols = axis1.main_lo - axis1.lo;
-  if !st.ok || need_cols < 0 || need_cols > MAX_RING2_COL_BOUNDARIES { #none } else {
+  if !st.ok || need_cols < 0 || need_cols > C[#maxRing2ColBoundaries] { #none } else {
     all_cov = loop {
       initial .cur = axis1.lo;
       initial .good = true;

@@ -401,7 +401,7 @@ uri_to_local_path(uri: Utf8String) -> Utf8String | #none = match str_strip_prefi
       n = bs.len;
       loop {
         initial .i = 0;
-        initial .out = "";
+        initial .out: [Utf8String] = [];
         while i < n;
         b = bs[i] else #outOfBounds -> 0;
         is_pct = b == K[#cfAsciiPct] && i + 2 < n;
@@ -414,9 +414,9 @@ uri_to_local_path(uri: Utf8String) -> Utf8String | #none = match str_strip_prefi
         } else if valid { str_slice_byte(raw, i, i + K[#cfPctSeqLen]) } else {
           str_slice_byte(raw, i, i + 1)
         };
-        out' = out ++ piece;
+        out' = out.push(piece);
         i' = if valid then i + K[#cfPctSeqLen] else i + 1;
-      }.out
+      }.out.concat("")
     }
   },
 };
@@ -428,11 +428,11 @@ path_to_file_uri_encoded(path: Utf8String) -> Utf8String {
   bs = path.bytes();
   n = bs.len;
   loop i {
-    initial .out = "file://";
+    initial .out: [Utf8String] = ["file://"];
     while i < n;
     b = bs[i] else #outOfBounds -> 0;
     piece = if b == K[#cfAsciiPct] { "%25" } else if b == K[#cfAsciiSpace] { "%20" } else if b
       == K[#cfAsciiHash] { "%23" } else { str_slice_byte(path, i, i + 1) };
-    out' = out ++ piece;
-  }.out
+    out' = out.push(piece);
+  }.out.concat("")
 }

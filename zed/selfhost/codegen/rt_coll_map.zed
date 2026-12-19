@@ -347,17 +347,16 @@ zed_jit_pset_binary_owned(heap: RtHeap, at: AtomTable, op: int, a: Word, b: Word
 /// ## Returns
 /// Canonical string representation.
 fmt_interval_set_canonical(ivs: [RtInterval]) -> Utf8String {
-  body = loop i {
-    initial .s = "IntervalSet([";
+  parts = loop i {
+    initial .out: [Utf8String] = [];
     while i < ivs.len;
     iv = ivs[i] else #outOfBounds -> RtInterval(lo: 0, hi: 0);
-    sep = if i > 0 then ", " else "";
     part = if iv.lo == iv.hi { int_dec_str(iv.lo) } else {
       int_dec_str(iv.lo) ++ "..=" ++ int_dec_str(iv.hi)
     };
-    s' = s ++ sep ++ part;
-  }.s;
-  body ++ "])"
+    out' = out.push(part);
+  }.out;
+  "IntervalSet([" ++ parts.concat(", ") ++ "])"
 }
 
 /// Formats a raw byte list (`0..=255`) as `"Bytes(b0, b1, ...)"`.
@@ -368,11 +367,10 @@ fmt_interval_set_canonical(ivs: [RtInterval]) -> Utf8String {
 /// ## Returns
 /// Canonical string representation.
 fmt_byte_list_canonical(bs: [int]) -> Utf8String {
-  body = loop i {
-    initial .s = "Bytes(";
+  parts = loop i {
+    initial .out: [Utf8String] = [];
     while i < bs.len;
-    sep = if i > 0 then ", " else "";
-    s' = s ++ sep ++ int_dec_str(bs[i] else #outOfBounds -> 0);
-  }.s;
-  body ++ ")"
+    out' = out.push(int_dec_str(bs[i] else #outOfBounds -> 0));
+  }.out;
+  "Bytes(" ++ parts.concat(", ") ++ ")"
 }

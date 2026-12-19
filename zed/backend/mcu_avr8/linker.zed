@@ -1,0 +1,437 @@
+//! `zed::backend::mcu_avr8::linker` (`zed/backend/mcu_avr8/linker.zed`, `PortCaps = []`).
+//!
+//! Pure-Zed AVR8 bare-metal linker for `ATmega328P`, `ATmega2560`, and `ATtiny85`:
+//! 1. Target memory maps and interrupt vector table synthesis (`JMP` on ATmega, `RJMP` on ATtiny).
+//! 2. Fail-closed static SRAM, Flash (including `.data` LMA), and zero-heap budget verifier.
+//! 3. Standard IHEX32 (Intel HEX) firmware emitter with Extended Linear Address (`04`) records for `> 64 KiB`
+//!    Flash (`ATmega2560`) and an independent checksum/record verifier (`avr_verify_ihex`).
+
+import encode.{AvrInst, avr_words_to_bytes, encode_avr, encode_avr_program};
+
+/// Architectural constants for AVR8 target profiles and Intel HEX framing.
+local AVR_LINK_K = {
+  #m328_flash -> 32768,
+  #m328_sram -> 2048,
+  #m328_sram_start -> 0x0100,
+  #m328_eeprom -> 1024,
+  #m328_vecs -> 26,
+  #m2560_flash -> 262144,
+  #m2560_sram -> 8192,
+  #m2560_sram_start -> 0x0200,
+  #m2560_eeprom -> 4096,
+  #m2560_vecs -> 57,
+  #t85_flash -> 8192,
+  #t85_sram -> 512,
+  #t85_sram_start -> 0x0060,
+  #t85_eeprom -> 512,
+  #t85_vecs -> 15,
+  #stride_jmp -> 4,
+  #stride_rjmp -> 2,
+  #rjmp_min -> -2048,
+  #rjmp_max -> 2047,
+  #ihex_rec_len -> 16,
+  #rec_data -> 0,
+  #rec_eof -> 1,
+  #rec_ext_lin -> 4,
+  #ch_colon -> 58,
+  #ch_nl -> 10,
+  #ch_cr -> 13,
+  #ch_0 -> 48,
+  #ch_9 -> 57,
+  #ch_A -> 65,
+  #ch_F -> 70,
+  #ch_a -> 97,
+  #ch_f -> 102,
+};
+
+/// Uppercase hexadecimal nibble table (`0..=15` -> `"0".."F"`).
+local HEX_NIB = {
+  0 -> "0",
+  1 -> "1",
+  2 -> "2",
+  3 -> "3",
+  4 -> "4",
+  5 -> "5",
+  6 -> "6",
+  7 -> "7",
+  8 -> "8",
+  9 -> "9",
+  10 -> "A",
+  11 -> "B",
+  12 -> "C",
+  13 -> "D",
+  14 -> "E",
+  15 -> "F",
+};
+
+/// Supported AVR8 microcontroller profiles.
+type AvrMcu = #atmega328p | #atmega2560 | #attiny85;
+
+/// BiMap between [AvrMcu] atoms and compact numeric profile IDs.
+AVR_MCU_ID = { #atmega328p <-> 1, #atmega2560 <-> 2, #attiny85 <-> 3 };
+
+/// Fail-closed AVR8 linker, budget, and Intel HEX error union.
+type AvrLinkErr = #badVectorIndex
+  | #dupVectorIndex
+  | #badVectorTarget
+  | #rjmpOutOfRange
+  | #negativeBudget
+  | #flashOverflow
+  | #sramOverflow
+  | #heapNotAllowed
+  | #badCodeWord
+  | #ihexBadFormat
+  | #ihexBadChecksum
+  | #ihexBadRecordType
+  | #ihexMissingEof;
+
+/// Static Flash, SRAM, EEPROM, and interrupt-vector geometry for an AVR8 MCU.
+struct AvrMcuProfile {
+  mcu: AvrMcu,
+  flash_bytes: int,
+  sram_bytes: int,
+  sram_start: int,
+  eeprom_bytes: int,
+  vector_count: int,
+  vector_stride_bytes: int,
+  has_jmp: bool,
+  has_mul: bool,
+}
+
+/// Interrupt vector assignment mapping `irq_idx` (`0` = RESET) to a Flash word address.
+struct AvrVectorEntry { irq_idx: int, target_word: int }
+
+/// Input section sizes for static Flash/SRAM/zero-heap budget verification.
+struct AvrBudgetSpec {
+  text_bytes: int,
+  rodata_bytes: int,
+  data_bytes: int,
+  bss_bytes: int,
+  stack_bytes: int,
+  heap_bytes: int,
+}
+
+/// Verified Flash/SRAM utilization report and initial stack pointer (`RAMEND`).
+struct AvrBudgetReport {
+  flash_used: int,
+  flash_free: int,
+  sram_used: int,
+  sram_free: int,
+  sp_init: int,
+  vector_bytes: int,
+}
+
+/// Complete linked AVR8 firmware artifact with verified budgets, raw Flash bytes, and IHEX32 image.
+struct AvrFirmwareImage { mcu: AvrMcu, budget: AvrBudgetReport, flash_bytes: Vec(int), ihex: Utf8String }
+
+/// Returns the static hardware geometry for `ATmega328P`, `ATmega2560`, or `ATtiny85`.
+avr_mcu_profile(mcu: AvrMcu) -> AvrMcuProfile = match mcu {
+  #atmega328p -> AvrMcuProfile(
+    mcu:,
+    flash_bytes: AVR_LINK_K[#m328_flash],
+    sram_bytes: AVR_LINK_K[#m328_sram],
+    sram_start: AVR_LINK_K[#m328_sram_start],
+    eeprom_bytes: AVR_LINK_K[#m328_eeprom],
+    vector_count: AVR_LINK_K[#m328_vecs],
+    vector_stride_bytes: AVR_LINK_K[#stride_jmp],
+    has_jmp: true,
+    has_mul: true,
+  ),
+  #atmega2560 -> AvrMcuProfile(
+    mcu:,
+    flash_bytes: AVR_LINK_K[#m2560_flash],
+    sram_bytes: AVR_LINK_K[#m2560_sram],
+    sram_start: AVR_LINK_K[#m2560_sram_start],
+    eeprom_bytes: AVR_LINK_K[#m2560_eeprom],
+    vector_count: AVR_LINK_K[#m2560_vecs],
+    vector_stride_bytes: AVR_LINK_K[#stride_jmp],
+    has_jmp: true,
+    has_mul: true,
+  ),
+  #attiny85 -> AvrMcuProfile(
+    mcu:,
+    flash_bytes: AVR_LINK_K[#t85_flash],
+    sram_bytes: AVR_LINK_K[#t85_sram],
+    sram_start: AVR_LINK_K[#t85_sram_start],
+    eeprom_bytes: AVR_LINK_K[#t85_eeprom],
+    vector_count: AVR_LINK_K[#t85_vecs],
+    vector_stride_bytes: AVR_LINK_K[#stride_rjmp],
+    has_jmp: false,
+    has_mul: false,
+  ),
+};
+
+/// Verifies static Flash (vectors + `.text` + `.rodata` + `.data` LMA), SRAM (`.data` + `.bss` + stack), and
+/// zero-heap bare-metal budgets fail-closed.
+avr_verify_budgets(mcu: AvrMcu, spec: AvrBudgetSpec) -> AvrBudgetReport | AvrLinkErr {
+  prof = avr_mcu_profile(mcu);
+  if spec.heap_bytes != 0 { #heapNotAllowed } else if spec.text_bytes < 0
+    || spec.rodata_bytes < 0
+    || spec.data_bytes < 0
+    || spec.bss_bytes < 0
+    || spec.stack_bytes < 0 { #negativeBudget } else {
+    vec_bytes = prof.vector_count * prof.vector_stride_bytes;
+    flash_used = vec_bytes + spec.text_bytes + spec.rodata_bytes + spec.data_bytes;
+    sram_used = spec.data_bytes + spec.bss_bytes + spec.stack_bytes;
+    if flash_used > prof.flash_bytes { #flashOverflow } else if sram_used > prof.sram_bytes {
+      #sramOverflow
+    } else {
+      AvrBudgetReport(
+        flash_used:,
+        flash_free: prof.flash_bytes - flash_used,
+        sram_used:,
+        sram_free: prof.sram_bytes - sram_used,
+        sp_init: prof.sram_start + prof.sram_bytes - 1,
+        vector_bytes: vec_bytes,
+      )
+    }
+  }
+}
+
+local struct VecTblState { targets: Vec(int), seen: Vec(bool), err: AvrLinkErr | #ok }
+
+local struct VecEmitState { words: Vec(int), err: AvrLinkErr | #ok }
+
+/// Synthesizes the full AVR8 interrupt vector table (`JMP` on ATmega, `RJMP` on ATtiny).
+avr_build_vector_table(mcu: AvrMcu, reset_word: int, default_word: int, handlers: Vec(AvrVectorEntry)) -> Vec(
+  int,
+)
+  | AvrLinkErr {
+  prof = avr_mcu_profile(mcu);
+  max_words = prof.flash_bytes div 2;
+  if reset_word < 0 || reset_word >= max_words || default_word < 0 || default_word >= max_words {
+    #badVectorTarget
+  } else {
+    init_t = loop i {
+      initial .ts: Vec(int) = [];
+      initial .sn: Vec(bool) = [];
+      while i < prof.vector_count;
+      ts' = ts.push(if i == 0 then reset_word else default_word);
+      sn' = sn.push(false);
+    };
+    filled = loop i {
+      initial .st = VecTblState(targets: init_t.ts, seen: init_t.sn, err: #ok);
+      while i < handlers.len;
+      h = handlers[i] else #outOfBounds -> AvrVectorEntry(irq_idx: -1, target_word: -1);
+      st' = match st.err {
+        #ok -> if h.irq_idx < 0 || h.irq_idx >= prof.vector_count {
+          VecTblState(targets: st.targets, seen: st.seen, err: #badVectorIndex)
+        } else if h.target_word < 0 || h.target_word >= max_words {
+          VecTblState(targets: st.targets, seen: st.seen, err: #badVectorTarget)
+        } else if st.seen[h.irq_idx] else #outOfBounds -> false {
+          VecTblState(targets: st.targets, seen: st.seen, err: #dupVectorIndex)
+        } else {
+          empty_i: Vec(int) = [];
+          empty_b: Vec(bool) = [];
+          nt: Vec(int) = st.targets.set(h.irq_idx, h.target_word) else #outOfBounds -> empty_i;
+          ns: Vec(bool) = st.seen.set(h.irq_idx, true) else #outOfBounds -> empty_b;
+          VecTblState(targets: nt, seen: ns, err: #ok)
+        },
+        e -> VecTblState(targets: st.targets, seen: st.seen, err: e),
+      };
+    }.st;
+    match filled.err {
+      #ok -> {
+        emitted = loop i {
+          initial .st: VecEmitState = VecEmitState(words: [], err: #ok);
+          while i < prof.vector_count;
+          tgt = filled.targets[i] else #outOfBounds -> 0;
+          st' = match st.err {
+            #ok -> if prof.has_jmp {
+              match encode_avr(#jump32(#jmp, tgt)) {
+                (ws is Vec(int)) -> VecEmitState(
+                  words: st.words.push(ws[0] else #outOfBounds -> 0).push(ws[1] else #outOfBounds -> 0),
+                  err: #ok,
+                ),
+                _ -> VecEmitState(words: st.words, err: #badVectorTarget),
+              }
+            } else {
+              rel = tgt - (i + 1);
+              if rel < AVR_LINK_K[#rjmp_min] || rel > AVR_LINK_K[#rjmp_max] {
+                VecEmitState(words: st.words, err: #rjmpOutOfRange)
+              } else {
+                match encode_avr(#rel(#rjmp, rel)) {
+                  (ws is Vec(int)) -> VecEmitState(
+                    words: st.words.push(ws[0] else #outOfBounds -> 0),
+                    err: #ok,
+                  ),
+                  _ -> VecEmitState(words: st.words, err: #rjmpOutOfRange),
+                }
+              }
+            },
+            e -> VecEmitState(words: st.words, err: e),
+          };
+        }.st;
+        match emitted.err { #ok -> emitted.words, e -> e }
+      },
+      e -> e,
+    }
+  }
+}
+
+local hex_u8(v: int) -> Utf8String {
+  b = bitAnd(v, 255);
+  HEX_NIB[bitAnd(shr(b, 4), 15)] ++ HEX_NIB[bitAnd(b, 15)]
+}
+
+local hex_u16(v: int) -> Utf8String = hex_u8(shr(v, 8)) ++ hex_u8(v);
+
+local ihex_record(addr16: int, rec_type: int, payload: Vec(int)) -> Utf8String {
+  cnt = payload.len;
+  hi_a = bitAnd(shr(addr16, 8), 255);
+  lo_a = bitAnd(addr16, 255);
+  st = loop i {
+    initial .s: Utf8String = ":" ++ hex_u8(cnt) ++ hex_u16(addr16) ++ hex_u8(rec_type);
+    initial .sum: int = cnt + hi_a + lo_a + rec_type;
+    while i < cnt;
+    b = bitAnd(payload[i] else #outOfBounds -> 0, 255);
+    s' = s ++ hex_u8(b);
+    sum' = sum + b;
+  };
+  chk = bitAnd(0 - st.sum, 255);
+  st.s ++ hex_u8(chk) ++ "\n"
+}
+
+/// Emits standard uppercase IHEX32 (Intel HEX) for [data] starting at byte address [base_byte_addr].
+avr_emit_ihex(base_byte_addr: int, data: Vec(int)) -> Utf8String {
+  rec_max = AVR_LINK_K[#ihex_rec_len];
+  total = data.len;
+  st = loop pos {
+    initial .out: Utf8String = "";
+    initial .cur_hi: int = -1;
+    initial .off: int = 0;
+    while off < total;
+    addr = base_byte_addr + off;
+    hi16 = shr(addr, 16);
+    lo16 = bitAnd(addr, 65535);
+    rem_seg = 65536 - lo16;
+    rem_tot = total - off;
+    chunk_a = if rem_tot < rec_max then rem_tot else rec_max;
+    chunk = if chunk_a < rem_seg then chunk_a else rem_seg;
+    pref = if hi16 != cur_hi && (hi16 != 0 || cur_hi != -1) {
+      ihex_record(0, AVR_LINK_K[#rec_ext_lin], [bitAnd(shr(hi16, 8), 255), bitAnd(hi16, 255)])
+    } else { "" };
+    slice = loop j {
+      initial .bs: Vec(int) = [];
+      while j < chunk;
+      bs' = bs.push(data[off + j] else #outOfBounds -> 0);
+    }.bs;
+    out' = out ++ pref ++ ihex_record(lo16, AVR_LINK_K[#rec_data], slice);
+    cur_hi' = hi16;
+    off' = off + chunk;
+  };
+  st.out ++ ihex_record(0, AVR_LINK_K[#rec_eof], [])
+}
+
+local parse_hex_nib(c: int) -> int = if c >= AVR_LINK_K[#ch_0] && c <= AVR_LINK_K[#ch_9] {
+  c - AVR_LINK_K[#ch_0]
+} else if c >= AVR_LINK_K[#ch_A] && c <= AVR_LINK_K[#ch_F] { c - AVR_LINK_K[#ch_A] + 10 } else if c
+  >= AVR_LINK_K[#ch_a]
+  && c <= AVR_LINK_K[#ch_f] { c - AVR_LINK_K[#ch_a] + 10 } else { -1 };
+
+local parse_hex_u8(bs: Bytes, pos: int) -> int {
+  h = parse_hex_nib(bs[pos] else #outOfBounds -> -1);
+  l = parse_hex_nib(bs[pos + 1] else #outOfBounds -> -1);
+  if h < 0 || l < 0 then -1 else h * 16 + l
+}
+
+local struct IhexVerifyAcc { pos: int, data_bytes: int, saw_eof: bool, err: AvrLinkErr | #ok }
+
+/// Verifies every Intel HEX record checksum, framing, record type, and EOF terminator, returning total
+/// decoded payload byte count on success.
+avr_verify_ihex(hex: Utf8String) -> int | AvrLinkErr {
+  bs = hex.bytes();
+  n = bs.len;
+  res = loop step {
+    initial .acc = IhexVerifyAcc(pos: 0, data_bytes: 0, saw_eof: false, err: #ok);
+    while acc.pos < n && match acc.err { #ok -> !acc.saw_eof, _ -> false };
+    p = acc.pos;
+    c = bs[p] else #outOfBounds -> 0;
+    acc' = if c == AVR_LINK_K[#ch_nl] || c == AVR_LINK_K[#ch_cr] {
+      IhexVerifyAcc(pos: p + 1, data_bytes: acc.data_bytes, saw_eof: acc.saw_eof, err: #ok)
+    } else if c != AVR_LINK_K[#ch_colon] || p + 11 > n {
+      IhexVerifyAcc(pos: n, data_bytes: acc.data_bytes, saw_eof: acc.saw_eof, err: #ihexBadFormat)
+    } else {
+      cnt = parse_hex_u8(bs, p + 1);
+      ah = parse_hex_u8(bs, p + 3);
+      al = parse_hex_u8(bs, p + 5);
+      rt = parse_hex_u8(bs, p + 7);
+      rec_end = p + 11 + cnt * 2;
+      if cnt < 0 || ah < 0 || al < 0 || rt < 0 || rec_end > n {
+        IhexVerifyAcc(pos: n, data_bytes: acc.data_bytes, saw_eof: acc.saw_eof, err: #ihexBadFormat)
+      } else {
+        chk_st = loop j {
+          initial .sum: int = cnt + ah + al + rt;
+          initial .bad: bool = false;
+          while j <= cnt;
+          b = parse_hex_u8(bs, p + 9 + j * 2);
+          sum' = if b < 0 then sum else sum + b;
+          bad' = bad || b < 0;
+        };
+        if chk_st.bad {
+          IhexVerifyAcc(pos: n, data_bytes: acc.data_bytes, saw_eof: acc.saw_eof, err: #ihexBadFormat)
+        } else if bitAnd(chk_st.sum, 255) != 0 {
+          IhexVerifyAcc(pos: n, data_bytes: acc.data_bytes, saw_eof: acc.saw_eof, err: #ihexBadChecksum)
+        } else if rt == AVR_LINK_K[#rec_data] {
+          IhexVerifyAcc(pos: rec_end, data_bytes: acc.data_bytes + cnt, saw_eof: false, err: #ok)
+        } else if rt == AVR_LINK_K[#rec_ext_lin] {
+          if cnt != 2 {
+            IhexVerifyAcc(pos: n, data_bytes: acc.data_bytes, saw_eof: false, err: #ihexBadFormat)
+          } else { IhexVerifyAcc(pos: rec_end, data_bytes: acc.data_bytes, saw_eof: false, err: #ok) }
+        } else if rt == AVR_LINK_K[#rec_eof] {
+          if cnt != 0 {
+            IhexVerifyAcc(pos: n, data_bytes: acc.data_bytes, saw_eof: false, err: #ihexBadFormat)
+          } else { IhexVerifyAcc(pos: rec_end, data_bytes: acc.data_bytes, saw_eof: true, err: #ok) }
+        } else { IhexVerifyAcc(pos: n, data_bytes: acc.data_bytes, saw_eof: false, err: #ihexBadRecordType) }
+      }
+    };
+  }.acc;
+  match res.err { #ok -> if res.saw_eof then res.data_bytes else #ihexMissingEof, e -> e }
+}
+
+local append_bytes(a: Vec(int), b: Vec(int)) -> Vec(int) = loop i {
+  initial .out: Vec(int) = a;
+  while i < b.len;
+  out' = out.push(b[i] else #outOfBounds -> 0);
+}.out;
+
+/// Links vector table, encoded `.text`, `.rodata`, and `.data` LMA, verifies static Flash/SRAM/zero-heap
+/// budgets, and emits the verified IHEX32 firmware image.
+avr_link_firmware(
+  mcu: AvrMcu,
+  handlers: Vec(AvrVectorEntry),
+  code: Vec(AvrInst),
+  rodata: Vec(int),
+  data: Vec(int),
+  bss_bytes: int,
+  stack_bytes: int,
+  heap_bytes: int,
+) -> AvrFirmwareImage | AvrLinkErr {
+  prof = avr_mcu_profile(mcu);
+  reset_word = prof.vector_count * (prof.vector_stride_bytes div 2);
+  match encode_avr_program(code) {
+    (code_ws is Vec(int)) -> {
+      code_bs = avr_words_to_bytes(code_ws);
+      spec = AvrBudgetSpec(
+        text_bytes: code_bs.len,
+        rodata_bytes: rodata.len,
+        data_bytes: data.len,
+        bss_bytes:,
+        stack_bytes:,
+        heap_bytes:,
+      );
+      match avr_verify_budgets(mcu, spec) {
+        (bud is AvrBudgetReport) -> match avr_build_vector_table(mcu, reset_word, reset_word, handlers) {
+          (vec_ws is Vec(int)) -> {
+            flash0 = append_bytes(avr_words_to_bytes(vec_ws), code_bs);
+            flash1 = append_bytes(append_bytes(flash0, rodata), data);
+            AvrFirmwareImage(mcu:, budget: bud, flash_bytes: flash1, ihex: avr_emit_ihex(0, flash1))
+          },
+          e -> e,
+        },
+        e -> e,
+      }
+    },
+    _ -> #badCodeWord,
+  }
+}

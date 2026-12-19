@@ -26,23 +26,24 @@ local type FmtStep = #wordStep(Word) | #textStep(Utf8String);
 /// Formats any runtime `Word` into deterministic canonical string encoding exact identity.
 format_word_canonical_impl(h: SimHeap, word: Word) -> Utf8String {
   empty_w: [FmtStep] = [];
-  loop {
+  parts = loop {
     initial work: [FmtStep] = [#wordStep(word)];
-    initial .out = "";
+    initial .out: [Utf8String] = [];
     while work.len > 0;
     (rest, step) = work.pop() else #empty -> (empty_w, #textStep(""));
     match step {
       #textStep(s) -> {
-        out' = out ++ s;
+        out' = out.push(s);
         work' = rest;
       },
       #wordStep(w) -> {
         (add_s, next_w) = format_one_word(h, w, rest);
-        out' = out ++ add_s;
+        out' = out.push(add_s);
         work' = next_w;
       },
     };
-  }.out
+  }.out;
+  parts.concat("")
 }
 
 /// Formats one `Word` step onto `(text_prefix, updated_worklist)`.
@@ -125,13 +126,12 @@ local format_heap_word(h: SimHeap, w: Word, work: [FmtStep]) -> (Utf8String, [Fm
 
 /// Formats raw byte list canonically as `"bytes:[b0,b1,...]"`.
 local fmt_bytes_canon(bs: [int]) -> Utf8String {
-  body = loop i {
-    initial .s = "bytes:[";
+  parts = loop i {
+    initial .out: [Utf8String] = [];
     while i < bs.len;
-    v = int_str(bs[i] else #outOfBounds -> 0);
-    s' = if i == 0 then s ++ v else s ++ "," ++ v;
-  }.s;
-  body ++ "]"
+    out' = out.push(int_str(bs[i] else #outOfBounds -> 0));
+  }.out;
+  "bytes:[" ++ parts.concat(",") ++ "]"
 }
 
 /// Pushes a sequence of words followed by closing delimiter onto [work].

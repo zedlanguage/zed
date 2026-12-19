@@ -43,7 +43,7 @@ local scan_one_top_decl(
       if sc[0] {
         imp' = true;
       };
-      refs' = refs ++ sc[1];
+      refs' = push_all_ints(refs, sc[1]);
     };
     ([f.name.raw], st.imp, st.refs)
   },
@@ -140,7 +140,7 @@ analyze_unit_purity(
       while j < sc[2].len;
       callee = sc[2][j] else #outOfBounds -> -1;
       prev = cm.get(callee) else #notFound -> [];
-      cm' = cm.set(callee, prev ++ owners);
+      cm' = cm.set(callee, push_all_ints(prev, owners));
     }.cm;
   };
   imp_all = propagate_impure_callers(pass1.work, pass1.impure, pass1.callers_of);
@@ -181,3 +181,10 @@ analyze_unit_purity(
     impure_struct_defaults: imp_defs,
   )
 }
+
+/// Appends all integers in [src] onto [dst] in `O(src.len)` time.
+local push_all_ints(dst: [int], src: [int]) -> [int] = loop i {
+  initial .out = dst;
+  while i < src.len;
+  out' = match src[i] { #outOfBounds -> out, x -> out.push(x) };
+}.out;

@@ -141,11 +141,11 @@ mock_host_new(clock_ns: int, step_ns: int, seed: int) -> MockHostState = MockHos
 
 /// Computes deterministic keypath draw key string `"k0.k1..."`.
 local keypath_key(kp: [int]) -> Utf8String = loop i {
-  initial .acc = "";
+  initial .acc: [Utf8String] = [];
   while i < kp.len;
   p = int_to_str(get_int(kp, i, 0));
-  acc' = if i == 0 then p else acc ++ "." ++ p;
-}.acc;
+  acc' = acc.push(p);
+}.acc.concat(".");
 
 /// Derives [len] deterministic bytes from `(seed, keypath, draw_index)` via framed BLAKE3.
 local draw_deterministic_bytes(seed: int, kp: [int], draw_idx: int, len: int) -> [int] {

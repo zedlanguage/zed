@@ -426,28 +426,40 @@ str_to_ascii_upper(s: Utf8String) -> Utf8String {
 /// Quoted and escaped RFC 8259 JSON string literal.
 json_quote_str(text: Utf8String) -> Utf8String {
   n = text.byte_len;
-  clean = loop i {
-    initial .ok = true;
-    while i < n && ok;
+  first_esc = loop i {
+    initial .found = n;
+    while i < n && found == n;
     b = text.byte_at(i) else #outOfBounds -> 0;
     if b < TU_ASC.space || b == TU_ASC.quote || b == TU_ASC.backslash {
-      ok' = false;
+      found' = i;
     };
-  }.ok;
-  if clean { "\"" ++ text ++ "\"" } else {
-    chunks = loop {
-      initial pos = 0;
-      initial .out: [Utf8String] = [];
+  }.found;
+  if first_esc == n { "\"" ++ text ++ "\"" } else {
+    bs = text.bytes();
+    init_out: [Utf8String] = if first_esc > 0 {
+      [str_from_bytes(bs.slice(0, first_esc)) else #badEncoding -> ""]
+    } else { [] };
+    st = loop {
+      initial pos = first_esc;
+      initial .run_start = first_esc;
+      initial .out = init_out;
       while pos < n;
-      dc = utf8_decode_at(text, pos);
-      piece = if dc.cp == TU_ASC.quote { "\\\"" } else if dc.cp == TU_ASC.backslash { "\\\\" } else if dc.cp
-        == TU_ASC.bs { "\\b" } else if dc.cp == TU_ASC.ff { "\\f" } else if dc.cp == TU_ASC.lf {
-        "\\n"
-      } else if dc.cp == TU_ASC.cr { "\\r" } else if dc.cp == TU_ASC.tab { "\\t" } else if dc.cp
-        < TU_ASC.space { "\\u" ++ int_to_hex_lower_4(dc.cp) } else { scalar_to_str(dc.cp) };
-      out' = out.push(piece);
-      pos' = pos + dc.width;
-    }.out;
-    "\"" ++ join_str_chunks(chunks, "") ++ "\""
+      b = bs.get(pos) else #outOfBounds -> 0;
+      if b < TU_ASC.space || b == TU_ASC.quote || b == TU_ASC.backslash {
+        o1 = if pos > run_start {
+          out.push(str_from_bytes(bs.slice(run_start, pos)) else #badEncoding -> "")
+        } else { out };
+        esc = if b == TU_ASC.quote { "\\\"" } else if b == TU_ASC.backslash { "\\\\" } else if b
+          == TU_ASC.bs { "\\b" } else if b == TU_ASC.ff { "\\f" } else if b == TU_ASC.lf { "\\n" } else if b
+          == TU_ASC.cr { "\\r" } else if b == TU_ASC.tab { "\\t" } else { "\\u" ++ int_to_hex_lower_4(b) };
+        out' = o1.push(esc);
+        run_start' = pos + 1;
+      };
+      pos' = pos + 1;
+    };
+    final_out = if st.run_start < n {
+      st.out.push(str_from_bytes(bs.slice(st.run_start, n)) else #badEncoding -> "")
+    } else { st.out };
+    "\"" ++ join_str_chunks(final_out, "") ++ "\""
   }
 }

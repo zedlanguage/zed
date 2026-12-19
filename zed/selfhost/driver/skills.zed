@@ -166,11 +166,11 @@ local heading_matches(heading: Utf8String, needle_lower: Utf8String) -> bool {
   if needle_lower.byte_len == 0 { true } else {
     lower = str_to_ascii_lower(heading);
     slug = loop i {
-      initial .s = "";
+      initial .s: [Utf8String] = [];
       while i < lower.byte_len;
       b = str_byte(lower, i);
-      s' = s ++ (if is_ascii_alnum(b) then str_slice_bytes(lower, i, i + 1) else "-");
-    }.s;
+      s' = s.push(if is_ascii_alnum(b) then str_slice_bytes(lower, i, i + 1) else "-");
+    }.s.concat("");
     match str_strip_prefix(lower, needle_lower) {
       #none -> match str_strip_prefix(slug, needle_lower) {
         #none -> str_contains_substr(lower, needle_lower),
@@ -193,7 +193,7 @@ extract_matching_sections(markdown: Utf8String, prefix: Utf8String) -> Utf8Strin
   needle = str_to_ascii_lower(str_trim(prefix));
   lines = md_lines(markdown);
   loop i {
-    initial .out = "";
+    initial .out: [Utf8String] = [];
     initial cap_lvl = 0;
     initial in_fence = false;
     while i < lines.len;
@@ -213,9 +213,9 @@ extract_matching_sections(markdown: Utf8String, prefix: Utf8String) -> Utf8Strin
     in_fence' = next_fence;
     cap_lvl' = next_lvl;
     if next_lvl > 0 {
-      out' = out ++ line ++ "\n";
+      out' = out.push(line ++ "\n");
     };
-  }.out
+  }.out.concat("")
 }
 
 /// Retrieves an embedded skill topic, optionally narrowed to [section_prefix] (`get_skill_topic`).
@@ -426,17 +426,17 @@ extract_doc_fences(topic: Utf8String, markdown: Utf8String) -> [DocFence] {
     initial active = false;
     initial start_line = 0;
     initial mode: DocFenceMode = #dfCheck;
-    initial buf = "";
+    initial buf: [Utf8String] = [];
     while i < lines.len;
     line = get_str(lines, i, "");
     trimmed = str_trim(line);
     if active {
       if trimmed == "```" {
-        out' = out.push(DocFence(topic:, index: out.len, line: start_line, mode:, source: buf));
+        out' = out.push(DocFence(topic:, index: out.len, line: start_line, mode:, source: buf.concat("")));
         active' = false;
-        buf' = "";
+        buf' = [];
       } else {
-        buf' = buf ++ line ++ "\n";
+        buf' = buf.push(line ++ "\n");
       };
     } else {
       (na, nsl, nm, nb) = match str_strip_prefix(trimmed, "```zed") {
@@ -448,7 +448,11 @@ extract_doc_fences(topic: Utf8String, markdown: Utf8String) -> [DocFence] {
           } else if tag == ",fail" { #some(#dfExpectFail) } else if tag == ",pseudo" {
             #some(#dfPseudo)
           } else { #none };
-          match parsed_mode { #none -> (active, start_line, mode, buf), #some(m) -> (true, i + 1, m, "") }
+          empty_buf: [Utf8String] = [];
+          match parsed_mode {
+            #none -> (active, start_line, mode, buf),
+            #some(m) -> (true, i + 1, m, empty_buf),
+          }
         },
       };
       active' = na;

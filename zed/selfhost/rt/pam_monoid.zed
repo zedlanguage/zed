@@ -279,22 +279,24 @@ canonical_f64_sum_is_empty(acc: CanonicalF64Sum) -> bool = acc.mask == 0;
 
 /// Pushes the next `f64` [value] into [acc] in canonical order, merging complete power-of-two blocks on
 /// carry.
-canonical_f64_sum_push(acc: CanonicalF64Sum, value: f64) -> CanonicalF64Sum {
-  st = loop {
-    initial .cur = canon_f64(value);
-    initial .m = acc.mask;
-    initial .h: int[0..] = 0;
-    while h < PAM_MONOID_CFG[#canonF64Depth] && bitAnd(shr(m, h), 1) != 0;
-    prev = acc.blocks[h] else #outOfBounds -> 0.0;
-    m' = bitXor(m, shl(1, h));
-    cur' = canon_f64(prev + cur);
-    h' = h + 1;
-  };
-  if st.h < PAM_MONOID_CFG[#canonF64Depth] {
-    next_blocks = acc.blocks.set(st.h, st.cur) else #outOfBounds -> acc.blocks;
-    CanonicalF64Sum(blocks: next_blocks, mask: bitOr(st.m, shl(1, st.h)))
-  } else { CanonicalF64Sum(blocks: acc.blocks, mask: st.m) }
-}
+canonical_f64_sum_push(acc: CanonicalF64Sum, value: f64) -> CanonicalF64Sum = match acc {
+  CanonicalF64Sum(blocks:, mask:) -> {
+    st = loop {
+      initial .cur = canon_f64(value);
+      initial .m = mask;
+      initial .h: int[0..] = 0;
+      while h < PAM_MONOID_CFG[#canonF64Depth] && bitAnd(shr(m, h), 1) != 0;
+      prev = blocks[h] else #outOfBounds -> 0.0;
+      m' = bitXor(m, shl(1, h));
+      cur' = canon_f64(prev + cur);
+      h' = h + 1;
+    };
+    if st.h < PAM_MONOID_CFG[#canonF64Depth] {
+      next_blocks = blocks.set(st.h, st.cur) else #outOfBounds -> [];
+      CanonicalF64Sum(blocks: next_blocks, mask: bitOr(st.m, shl(1, st.h)))
+    } else { CanonicalF64Sum(blocks:, mask: st.m) }
+  },
+};
 
 /// Folds active power-of-two blocks right-to-left, yielding the bit-identical `design/03-03 §3.4` sum (`-0.0`
 /// if empty).

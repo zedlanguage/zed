@@ -95,7 +95,11 @@ local collect_cluster_slots(view: ModuleFuseView, cluster: [int]) -> ClusterSlot
     while ci < cluster.len;
     cl = loop_at(view, get_int(cluster, ci, -1));
     start = acc.init_accs.len;
-    inits = acc.init_accs ++ cl.acc_inits;
+    inits = loop k {
+      initial .xs = acc.init_accs;
+      while k < cl.acc_inits.len;
+      xs' = xs.push(get_int(cl.acc_inits, k, -1));
+    }.xs;
     u_pres = loop_role_preserves_unique_reuse(cl.role);
     is_merger = match cl.role { #roleMerger(_) -> true, _ -> false };
     facts = loop k {
@@ -105,12 +109,18 @@ local collect_cluster_slots(view: ModuleFuseView, cluster: [int]) -> ClusterSlot
       downgrade = k == 0 && !u_pres && !is_merger && f.alias is #unique;
       fs' = fs.push(if downgrade then f with { alias = #shared } else f);
     }.fs;
+    cl_plans = loop_role_fold_plans(cl.role);
+    plans = loop k {
+      initial .ps = acc.fold_plans;
+      while k < cl_plans.len;
+      ps' = match cl_plans[k] { #outOfBounds -> ps, fp -> ps.push(fp) };
+    }.ps;
     acc' = ClusterSlots(
       init_accs: inits,
       acc_facts: facts,
       slot_lo: acc.slot_lo.push(start),
       slot_hi: acc.slot_hi.push(inits.len),
-      fold_plans: acc.fold_plans ++ loop_role_fold_plans(cl.role),
+      fold_plans: plans,
       preserves_unique: acc.preserves_unique && u_pres,
     );
   }.acc

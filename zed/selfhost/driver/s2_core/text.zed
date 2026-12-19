@@ -137,20 +137,20 @@ str_to_ascii_lower(s: Utf8String) -> Utf8String {
   n = s.byte_len;
   loop {
     initial i = 0;
-    initial .out = "";
+    initial .out: [Utf8String] = [];
     while i < n;
     b = str_byte(s, i);
     if b < K[#asciiLimit] {
       c = if is_ascii_upper(b) then b + K[#asciiCaseDelta] else b;
       cp = if c is int[0..=127] then c else 0;
-      out' = out ++ from_codepoint(cp);
+      out' = out.push(from_codepoint(cp));
       i' = i + 1;
     } else {
       w = utf8_width_at(s, i);
-      out' = out ++ str_slice_bytes(s, i, i + w);
+      out' = out.push(str_slice_bytes(s, i, i + w));
       i' = i + w;
     };
-  }.out
+  }.out.concat("")
 }
 
 /// Returns the UTF-8 byte width (`1..=4`) of the scalar starting at byte offset [pos] in [s].
@@ -342,13 +342,13 @@ str_is_blank(s: Utf8String) -> bool = loop i {
 uint_to_hex_padded(v: int, width: int) -> Utf8String {
   w = if width < 1 then 1 else width;
   loop i {
-    initial .out = "";
+    initial .out: [Utf8String] = [];
     while i < w;
     raw_shift = (w - 1 - i) * K[#bitsPerNibble];
     shift = if raw_shift >= 0 then raw_shift else 0;
     nib = bitAnd(shr(v, shift), K[#nibbleMask]);
     cp = if nib is int[0..=9] then K[#asciiZero] + nib else if nib is int[10..=15] then K[#asciiHexLowerBase]
       + nib else K[#asciiZero];
-    out' = out ++ from_codepoint(if cp is int[48..=102] then cp else K[#asciiZero]);
-  }.out
+    out' = out.push(from_codepoint(if cp is int[48..=102] then cp else K[#asciiZero]));
+  }.out.concat("")
 }

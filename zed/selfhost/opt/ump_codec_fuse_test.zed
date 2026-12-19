@@ -1,0 +1,307 @@
+//! Unit tests, fail-closed negative controls, 4-way parity harness, and Core-0 PMU `1x -> 8x` scaling
+//! benchmarks for `zed/selfhost/opt/ump_codec_fuse.zed` (`SyntaxMode::DotAssign`, `PortCaps = []`).
+
+import opt.ump_codec_fuse.{
+  verify_cert_flags,
+  CarrierKind,
+  PipelineStage,
+  StageOp,
+  StageRole,
+  UniquenessCert,
+  cert_unique_linear,
+  run_fused_state_machine,
+  run_unfused_pipeline,
+  ump_deforest_default_config,
+  ump_deforest_disabled_config,
+  ump_fuse_pipeline,
+};
+
+/// Builds a [PipelineStage] with [cert] and totality/early-exit flags.
+local mk_stage(
+  id: int,
+  role: StageRole,
+  carrier: CarrierKind,
+  op: StageOp,
+  slots: int,
+  total: bool,
+  early: bool,
+  cert: UniquenessCert,
+) -> PipelineStage = PipelineStage(
+  stage_id: id,
+  role:,
+  carrier:,
+  op:,
+  state_slots: slots,
+  proved_total: total,
+  has_early_exit: early,
+  cert:,
+);
+
+/// Generates a deterministic non-trivial input vector of length [n].
+local mk_input(n: int) -> [int] = loop i {
+  initial .xs: [int] = [];
+  while i < n;
+  xs' = xs.push((i * 17 + 5) mod 97);
+}.xs;
+
+/// Verifies UMP Laws M1, M2a, M2b, M2c, and M3 on array/list pipelines with bit-exact oracle parity.
+test_ump_m1_m3_array_list_deforestation() -> bool {
+  cfg = ump_deforest_default_config();
+  c = cert_unique_linear();
+  inp = mk_input(32);
+  // Law M1: point/early-exit query over list.
+  p_m1 = [
+    mk_stage(1, #transform1To1, #list, #mapAdd(10), 1, true, false, c),
+    mk_stage(2, #terminalSink, #list, #findFirstGt(60), 1, true, true, c),
+  ];
+  r_m1 = ump_fuse_pipeline(cfg, p_m1);
+  ok_m1 = r_m1.fused
+    && match r_m1.machine.ump_law { #m1PointInversion -> true, _ -> false }
+    && r_m1.allocs_before == 1
+    && r_m1.allocs_after == 0
+    && r_m1.machine.short_circuit_enabled
+    && run_fused_state_machine(r_m1.machine, inp) == run_unfused_pipeline(p_m1, inp);
+  // Law M2a: injective map fold over array.
+  p_m2a = [
+    mk_stage(1, #transform1To1, #array, #mapMul(3), 1, true, false, c),
+    mk_stage(2, #terminalSink, #array, #sumSink, 1, true, false, c),
+  ];
+  r_m2a = ump_fuse_pipeline(cfg, p_m2a);
+  ok_m2a = r_m2a.fused
+    && match r_m2a.machine.ump_law { #m2aInjectiveFold -> true, _ -> false }
+    && run_fused_state_machine(r_m2a.machine, inp) == run_unfused_pipeline(p_m2a, inp);
+  // Law M2b: idempotent xor fold over array.
+  p_m2b = [
+    mk_stage(1, #transform1To1, #array, #whereEven, 1, true, false, c),
+    mk_stage(2, #terminalSink, #array, #xorSink, 1, true, false, c),
+  ];
+  r_m2b = ump_fuse_pipeline(cfg, p_m2b);
+  ok_m2b = r_m2b.fused
+    && match r_m2b.machine.ump_law { #m2bIdempotentFold -> true, _ -> false }
+    && run_fused_state_machine(r_m2b.machine, inp) == run_unfused_pipeline(p_m2b, inp);
+  // Law M2c: multi-stage array-to-array pipeline fusion.
+  p_m2c = [
+    mk_stage(1, #transform1To1, #array, #whereGt(20), 1, true, false, c),
+    mk_stage(2, #transform1To1, #array, #mapAdd(7), 1, true, false, c),
+    mk_stage(3, #transform1To1, #array, #mapMul(2), 1, true, false, c),
+    mk_stage(4, #terminalSink, #array, #sumSink, 1, true, false, c),
+  ];
+  r_m2c = ump_fuse_pipeline(cfg, p_m2c);
+  ok_m2c = r_m2c.fused
+    && match r_m2c.machine.ump_law { #m2cPipelineFuse -> true, _ -> false }
+    && r_m2c.allocs_before == 3
+    && r_m2c.allocs_after == 0
+    && run_fused_state_machine(r_m2c.machine, inp) == run_unfused_pipeline(p_m2c, inp);
+  // Law M3: count/set elision.
+  p_m3 = [
+    mk_stage(1, #transform1To1, #stream, #whereGt(50), 1, true, false, c),
+    mk_stage(2, #terminalSink, #stream, #countSink, 1, true, false, c),
+  ];
+  r_m3 = ump_fuse_pipeline(cfg, p_m3);
+  ok_m3 = r_m3.fused
+    && match r_m3.machine.ump_law { #m3SetElision -> true, _ -> false }
+    && run_fused_state_machine(r_m3.machine, inp) == run_unfused_pipeline(p_m3, inp);
+  ok_m1 && ok_m2a && ok_m2b && ok_m2c && ok_m3
+}
+
+/// Verifies Law M4 state-machine deforestation for strings/ropes, streams, and multi-stage codecs.
+test_ump_m4_string_rope_codec_deforestation() -> bool {
+  cfg = ump_deforest_default_config();
+  c = cert_unique_linear();
+  inp = mk_input(24);
+  // Multi-stage codec: RLE 1-to-N expand |> string/rope UTF-8 byte step |> whereEven |> sumSink.
+  p_codec = [
+    mk_stage(10, #producer1ToN, #codecBytes, #rleExpand, 2, true, false, c),
+    mk_stage(11, #transform1To1, #rope, #utf8ByteStep, 1, true, false, c),
+    mk_stage(12, #transform1To1, #string, #whereEven, 1, true, false, c),
+    mk_stage(13, #terminalSink, #stream, #sumSink, 1, true, false, c),
+  ];
+  r_codec = ump_fuse_pipeline(cfg, p_codec);
+  ok_codec = r_codec.fused
+    && match r_codec.machine.ump_law { #m4StateMachineProduct -> true, _ -> false }
+    && r_codec.machine.carriers_eliminated == 3
+    && r_codec.allocs_after == 0
+    && run_fused_state_machine(r_codec.machine, inp) == run_unfused_pipeline(p_codec, inp);
+  // Multi-stage codec with early-exit consumer (`findFirstGt`) over RLE expansion.
+  p_early = [
+    mk_stage(20, #producer1ToN, #codecBytes, #rleExpand, 2, true, false, c),
+    mk_stage(21, #transform1To1, #stream, #mapAdd(5), 1, true, false, c),
+    mk_stage(22, #terminalSink, #stream, #findFirstGt(85), 1, true, true, c),
+  ];
+  r_early = ump_fuse_pipeline(cfg, p_early);
+  ok_early = r_early.fused
+    && r_early.machine.short_circuit_enabled
+    && r_early.machine.total_state_slots == 5
+    && run_fused_state_machine(r_early.machine, inp) == run_unfused_pipeline(p_early, inp);
+  ok_codec && ok_early
+}
+
+/// Verifies fail-closed negative controls: RC!=1, non-linear, escaping, aliased, cryptosafe, fallible.
+test_ump_fail_closed_negative_controls() -> bool {
+  cfg = ump_deforest_default_config();
+  c = cert_unique_linear();
+  sink = mk_stage(2, #terminalSink, #array, #sumSink, 1, true, false, c);
+  sink_early = mk_stage(2, #terminalSink, #array, #findFirstGt(50), 1, true, true, c);
+  n_rc = match ump_fuse_pipeline(
+    cfg,
+    [mk_stage(1, #transform1To1, #array, #mapAdd(1), 1, true, false, c with { rc_proven_one = false }), sink],
+  ).reject {
+    #rcNotUnique -> true,
+    _ -> false,
+  };
+  n_lin = match ump_fuse_pipeline(
+    cfg,
+    [mk_stage(1, #transform1To1, #array, #mapAdd(1), 1, true, false, c with { linear_use_count = 2 }), sink],
+  ).reject {
+    #nonLinearUse -> true,
+    _ -> false,
+  };
+  n_esc = match ump_fuse_pipeline(
+    cfg,
+    [
+      mk_stage(1, #transform1To1, #rope, #utf8ByteStep, 1, true, false, c with { escapes_region = true }),
+      sink,
+    ],
+  ).reject {
+    #escapingCarrier -> true,
+    _ -> false,
+  };
+  n_alias = match ump_fuse_pipeline(
+    cfg,
+    [
+      mk_stage(
+        1,
+        #producer1ToN,
+        #codecBytes,
+        #rleExpand,
+        2,
+        true,
+        false,
+        c with { aliased_elsewhere = true },
+      ),
+      sink,
+    ],
+  ).reject {
+    #aliasedCarrier -> true,
+    _ -> false,
+  };
+  n_ct = match ump_fuse_pipeline(
+    cfg,
+    [
+      mk_stage(
+        1,
+        #transform1To1,
+        #string,
+        #whereEven,
+        1,
+        true,
+        false,
+        c with { cryptosafe_secret_branch = true },
+      ),
+      sink,
+    ],
+  ).reject {
+    #cryptosafeForbidden -> true,
+    _ -> false,
+  };
+  n_fallible = match ump_fuse_pipeline(
+    cfg,
+    [mk_stage(1, #producer1ToN, #codecBytes, #rleExpand, 2, false, false, c), sink_early],
+  ).reject {
+    #fallibleEarlyExit -> true,
+    _ -> false,
+  };
+  n_slots = match ump_fuse_pipeline(
+    cfg,
+    [mk_stage(1, #producer1ToN, #codecBytes, #rleExpand, 20, true, false, c), sink],
+  ).reject {
+    #stateBudgetExceeded -> true,
+    _ -> false,
+  };
+  n_dis = match ump_fuse_pipeline(
+    ump_deforest_disabled_config(),
+    [mk_stage(1, #transform1To1, #array, #mapAdd(1), 1, true, false, c), sink],
+  ).reject {
+    #disabled -> true,
+    _ -> false,
+  };
+  n_sink = match ump_fuse_pipeline(
+    cfg,
+    [
+      mk_stage(1, #transform1To1, #array, #mapAdd(1), 1, true, false, c),
+      mk_stage(2, #transform1To1, #array, #mapMul(2), 1, true, false, c),
+    ],
+  ).reject {
+    #missingSink -> true,
+    _ -> false,
+  };
+  n_rc && n_lin && n_esc && n_alias && n_ct && n_fallible && n_slots && n_dis && n_sink
+}
+
+/// Verifies deterministic certificate hashing and sensitivity to stage/op mutations.
+test_ump_cert_hash_determinism() -> bool {
+  cfg = ump_deforest_default_config();
+  c = cert_unique_linear();
+  p1 = [
+    mk_stage(1, #producer1ToN, #codecBytes, #rleExpand, 2, true, false, c),
+    mk_stage(2, #terminalSink, #stream, #sumSink, 1, true, false, c),
+  ];
+  p2 = [
+    mk_stage(1, #producer1ToN, #codecBytes, #rleExpand, 2, true, false, c),
+    mk_stage(2, #terminalSink, #stream, #xorSink, 1, true, false, c),
+  ];
+  h1a = ump_fuse_pipeline(cfg, p1).machine.cert_hash;
+  h1b = ump_fuse_pipeline(cfg, p1).machine.cert_hash;
+  h2 = ump_fuse_pipeline(cfg, p2).machine.cert_hash;
+  h1a > 0 && h1a == h1b && h1a != h2
+}
+
+/// Linear `O(n)` zero-alloc fused state-machine execution benchmark (`1x -> 8x` PMU scaling).
+bench_alloc_ump_fused_codec_eval(n: int) -> int {
+  cfg = ump_deforest_default_config();
+  c = cert_unique_linear();
+  p = [
+    mk_stage(10, #producer1ToN, #codecBytes, #rleExpand, 2, true, false, c),
+    mk_stage(11, #transform1To1, #rope, #utf8ByteStep, 1, true, false, c),
+    mk_stage(12, #transform1To1, #string, #whereEven, 1, true, false, c),
+    mk_stage(13, #terminalSink, #stream, #sumSink, 1, true, false, c),
+  ];
+  res = ump_fuse_pipeline(cfg, p);
+  inp = mk_input(n);
+  run_fused_state_machine(res.machine, inp)
+}
+
+/// Linear `O(n)` deforestation pass benchmark certifying & fusing [n] pipelines (`1x -> 8x` PMU).
+bench_alloc_ump_codec_fuse_pass(n: int) -> int {
+  cfg = ump_deforest_default_config();
+  c = cert_unique_linear();
+  p = [
+    mk_stage(10, #producer1ToN, #codecBytes, #rleExpand, 2, true, false, c),
+    mk_stage(11, #transform1To1, #array, #whereGt(15), 1, true, false, c),
+    mk_stage(12, #transform1To1, #string, #mapAdd(3), 1, true, false, c),
+    mk_stage(13, #terminalSink, #stream, #sumSink, 1, true, false, c),
+  ];
+  loop i {
+    initial .acc = 0;
+    while i < n;
+    r = ump_fuse_pipeline(cfg, p);
+    acc' = acc + r.machine.carriers_eliminated + r.machine.total_state_slots;
+  }.acc
+}
+
+/// Zero-allocation `O(1)` benchmark for `RC == 1` uniqueness & linearity certificate verification (`0 B`).
+bench_o1_ump_cert_verify(n: int) -> int = if verify_cert_flags(n mod 2 == 0, 1, false, false, false) {
+  1
+} else { 0 };
+
+/// 4-way parity entrypoint returning a deterministic checksum across all tests (`0` on failure).
+main() -> int {
+  ok = test_ump_m1_m3_array_list_deforestation()
+    && test_ump_m4_string_rope_codec_deforestation()
+    && test_ump_fail_closed_negative_controls()
+    && test_ump_cert_hash_determinism();
+  if ok {
+    checksum = bench_alloc_ump_fused_codec_eval(64) + bench_alloc_ump_codec_fuse_pass(16);
+    if checksum > 0 then 0 else 1
+  } else { 1 }
+}

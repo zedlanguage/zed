@@ -293,11 +293,12 @@ byte_hex(b: int) -> Utf8String {
 
 /// Encodes byte list [bs] as lowercase hexadecimal text.
 bytes_to_hex(bs: [int]) -> Utf8String {
-  loop i {
-    initial .out = "";
+  parts = loop i {
+    initial .out: [Utf8String] = [];
     while i < bs.len;
-    out' = out ++ byte_hex(bs[i] else #outOfBounds -> 0);
-  }.out
+    out' = out.push(byte_hex(bs[i] else #outOfBounds -> 0));
+  }.out;
+  parts.concat("")
 }
 
 /// Parses one ASCII hex digit into `0..=15`, or `#badHex` if invalid.

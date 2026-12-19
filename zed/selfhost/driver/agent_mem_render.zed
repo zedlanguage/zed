@@ -179,7 +179,7 @@ local render_mem_plain(report: MemReport) -> Utf8String {
     rc_ops: rc_op_counts_zero_base(),
   );
   body = loop i {
-    initial .out = hdr;
+    initial .out: [Utf8String] = [hdr];
     while i < report.functions.len;
     f = report.functions[i] else #outOfBounds -> def_f;
     tag = if f.is_entry { "entry" } else if f.is_prelude { "prelude" } else if f.exported { "pub" } else {
@@ -212,8 +212,8 @@ local render_mem_plain(report: MemReport) -> Utf8String {
       ++ ", resdrop="
       ++ dec_str(f.rc_ops.drop_residual)
       ++ ")\n";
-    out' = out ++ row;
-  }.out;
+    out' = out.push(row);
+  }.out.concat("");
   str_trim_end_nl(body)
 }
 

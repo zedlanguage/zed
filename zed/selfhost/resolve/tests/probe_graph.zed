@@ -100,13 +100,12 @@ probe_cycles() -> Utf8String {
   }.g;
   g = add_imp(add_imp(add_imp(add_imp(g0, 0, 1, 10), 1, 2, 11), 2, 0, 12), 3, 3, 13);
   reps = canonical_import_cycles(g, it);
-  loop r {
-    initial .acc = "";
-    while r < reps.len;
+  parts = for r in 0..<reps.len {
     rep = reps[r]
       else #outOfBounds -> ImportCycleReport(cycle: [], paths: [], edge_spans: [], is_self_import: false);
-    acc' = acc ++ render_cycle(rep, it) ++ ";";
-  }.acc
+    render_cycle(rep, it) ++ ";"
+  };
+  parts.concat("")
 }
 
 /// One unit of the grant workspace: `import <names[imp]>.{<names[item]>};` when [imp] is not `-1`, then
@@ -231,11 +230,8 @@ probe_grants(target: [Utf8String], policy: GrantPolicy) -> Utf8String {
   ];
   root = empty with { grants = [GrantEntry(target:, capabilities: [#capNamed("clock")], span: sp0())] };
   vs = check_package_grants(UnitId(raw: 2), root, policy, rw[0], rw[1], inputs, it);
-  loop i {
-    initial .acc = "";
-    while i < vs.len;
-    acc' = acc ++ render_violation(vs[i] else #outOfBounds -> dummy_violation()) ++ ";";
-  }.acc
+  parts = for i in 0..<vs.len { render_violation(vs[i] else #outOfBounds -> dummy_violation()) ++ ";" };
+  parts.concat("")
 }
 
 /// Every probe of this file, joined with `/`.

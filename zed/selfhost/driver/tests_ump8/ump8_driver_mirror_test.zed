@@ -12,7 +12,6 @@ import driver.middle_end.ump8_carrier_codec_pass.{
   stream_bridge_summary_empty,
   ump8_pass_can_run,
 };
-
 import hash.digest.{digest_from_bytes};
 import intern.interner.{StringInterner, interner_intern, interner_new};
 import opt.carrier_fuse_guards.{CarrierFuseResult, carrier_fuse_empty_stats};
@@ -31,7 +30,6 @@ import zir.builder.{
   builder_set_region_results,
   param_spec_typed,
 };
-
 import zir.builder_emit.{builder_emit_const};
 import zir.error.{ZirError};
 import zir.facts.{edge_fact_typed};

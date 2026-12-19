@@ -40,17 +40,15 @@ local QM = {
   #bench_mod -> 1000000007,
 };
 
-local QM_POW2_STEP_F64 = 65536.0;
-
-local QM_POW2_INV_STEP_F64 = 0.0000152587890625;
-
-local QM_FP4_MAX_F64 = 6.0;
-
-local QM_FP8_MAX_F64 = 448.0;
-
-local QM_FP8_MIN_NORM_F64 = 0.015625;
-
-local QM_FP8_SUB_SCALE_F64 = 512.0;
+/// Total f64 constant map for `gpu_full/quant_microscale.zed`.
+local QM_F64 = {
+  #pow2_step -> 65536.0,
+  #pow2_inv_step -> 0.0000152587890625,
+  #fp4_max -> 6.0,
+  #fp8_max -> 448.0,
+  #fp8_min_norm -> 0.015625,
+  #fp8_sub_scale -> 512.0,
+};
 
 /// Packed OCP MX v1.0 32-element microscaled block (`kind: 0=MXFP4, 1=MXFP8`).
 struct QmMxBlock { kind: int[0..=1], e8m0_scale: int[0..=255], packed_bytes: [int] }
@@ -82,8 +80,8 @@ local qm_pow2_f64(exp: int) -> f64 = loop {
   while k != 0;
   dk = if k >= QM[#pow2_step] { -QM[#pow2_step] } else if k <= -QM[#pow2_step] { QM[#pow2_step] } else if k
     > 0 { -1 } else { 1 };
-  fac = if k >= QM[#pow2_step] { QM_POW2_STEP_F64 } else if k <= -QM[#pow2_step] {
-    QM_POW2_INV_STEP_F64
+  fac = if k >= QM[#pow2_step] { QM_F64[#pow2_step] } else if k <= -QM[#pow2_step] {
+    QM_F64[#pow2_inv_step]
   } else if k > 0 { 2.0 } else { 0.5 };
   k' = k + dk;
   v' = v * fac;
@@ -109,11 +107,11 @@ local qm_floor_log2(x: f64) -> int {
       initial m = x;
       initial e = 0;
       while m >= 2.0 || m < 1.0;
-      if m >= QM_POW2_STEP_F64 {
-        m' = m * QM_POW2_INV_STEP_F64;
+      if m >= QM_F64[#pow2_step] {
+        m' = m * QM_F64[#pow2_inv_step];
         e' = e + QM[#pow2_step];
-      } else if m < QM_POW2_INV_STEP_F64 {
-        m' = m * QM_POW2_STEP_F64;
+      } else if m < QM_F64[#pow2_inv_step] {
+        m' = m * QM_F64[#pow2_step];
         e' = e - QM[#pow2_step];
       } else if m >= 2.0 {
         m' = m * 0.5;
@@ -183,13 +181,13 @@ local qm_fp8_e4m3fn_encode(x: f64) -> int {
     neg = x < 0.0;
     sbit = if neg then QM[#fp8_sign_bit] else 0;
     ax = if neg then -x else x;
-    if ax >= QM_FP8_MAX_F64 { sbit + QM[#fp8_max_fin_code] } else if ax < QM_FP8_MIN_NORM_F64 {
-      q = qm_round_ties_even(ax * QM_FP8_SUB_SCALE_F64, QM[#fp8_mant_mod]);
+    if ax >= QM_F64[#fp8_max] { sbit + QM[#fp8_max_fin_code] } else if ax < QM_F64[#fp8_min_norm] {
+      q = qm_round_ties_even(ax * QM_F64[#fp8_sub_scale], QM[#fp8_mant_mod]);
       if q >= QM[#fp8_mant_mod] then sbit + QM[#fp8_mant_mod] else sbit + q
     } else {
       found = loop {
         initial .e = 1;
-        initial .p = QM_FP8_MIN_NORM_F64;
+        initial .p = QM_F64[#fp8_min_norm];
         while e < QM[#fp8_exp_max] && p * 2.0 <= ax;
         e' = e + 1;
         p' = p * 2.0;
@@ -242,7 +240,7 @@ qm_mxfp4_quantize_pack(vals: [f64]) -> QmMxBlock | #invalidBlock {
     if scan[1] { #invalidBlock } else {
       mx = scan[0];
       e0 = if mx == 0.0 then 0 else qm_floor_log2(mx) - QM[#fp4_exp_off];
-      raw_e = if mx > 0.0 && e0 <= QM[#e8m0_max_exp] && mx > QM_FP4_MAX_F64 * qm_pow2_f64(e0) then e0
+      raw_e = if mx > 0.0 && e0 <= QM[#e8m0_max_exp] && mx > QM_F64[#fp4_max] * qm_pow2_f64(e0) then e0
         + 1 else e0;
       if raw_e > QM[#e8m0_max_exp] { #invalidBlock } else {
         ce = if raw_e < QM[#e8m0_min_exp] then QM[#e8m0_min_exp] else raw_e;
@@ -298,7 +296,7 @@ qm_mxfp8_quantize_pack(vals: [f64]) -> QmMxBlock | #invalidBlock {
     if scan[1] { #invalidBlock } else {
       mx = scan[0];
       e0 = if mx == 0.0 then 0 else qm_floor_log2(mx) - QM[#fp8_exp_off];
-      raw_e = if mx > 0.0 && e0 <= QM[#e8m0_max_exp] && mx > QM_FP8_MAX_F64 * qm_pow2_f64(e0) then e0
+      raw_e = if mx > 0.0 && e0 <= QM[#e8m0_max_exp] && mx > QM_F64[#fp8_max] * qm_pow2_f64(e0) then e0
         + 1 else e0;
       if raw_e > QM[#e8m0_max_exp] { #invalidBlock } else {
         ce = if raw_e < QM[#e8m0_min_exp] then QM[#e8m0_min_exp] else raw_e;
@@ -352,16 +350,16 @@ local qm_f64_mag_bits(x: f64) -> int {
       initial .v = ax;
       initial .e = 0;
       while v >= 2.0;
-      big = v >= QM_POW2_STEP_F64;
-      v' = if big then v * QM_POW2_INV_STEP_F64 else v * 0.5;
+      big = v >= QM_F64[#pow2_step];
+      v' = if big then v * QM_F64[#pow2_inv_step] else v * 0.5;
       e' = if big then e + QM[#pow2_step] else e + 1;
     };
     n2 = loop {
       initial .v = n1.v;
       initial .e = n1.e;
       while v < 1.0 && e > QM[#f64_min_exp];
-      tiny = v < QM_POW2_INV_STEP_F64 && e - QM[#pow2_step] >= QM[#f64_min_exp];
-      v' = if tiny then v * QM_POW2_STEP_F64 else v * 2.0;
+      tiny = v < QM_F64[#pow2_inv_step] && e - QM[#pow2_step] >= QM[#f64_min_exp];
+      v' = if tiny then v * QM_F64[#pow2_step] else v * 2.0;
       e' = if tiny then e - QM[#pow2_step] else e - 1;
     };
     is_sub = n2.v < 1.0;

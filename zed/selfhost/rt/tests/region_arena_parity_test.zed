@@ -1,7 +1,7 @@
 //! Pure-Zed parity and soundness test suite for UMP-3B `RegionArena` runtime and tiny-TCB
 //! `verify.memory_plan_arena_check` verifier.
 //!
-//! Mirrors: crates/zed-rt/src/region_arena.rs crates/zed-verify/src/memory_plan_arena_check.rs
+//! Mirrors: crates/zed-rt/src/region_arena.rs Mirrors: crates/zed-verify/src/memory_plan_arena_check.rs
 //!
 //! Exercises nested regions, `O(1)` bulk teardown (`live_bytes == 0`), budget enforcement, `RC_REGION_ARENA`
 //! / `REGION_ARENA_FLAG` poison traps, and `verify_region_arena_placements` valid + forged-escape /

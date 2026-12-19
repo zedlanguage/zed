@@ -74,7 +74,7 @@ render_rule_catalog(json: bool) -> Utf8String {
       typical_safety: #behaviorPreserving,
     );
     body = loop i {
-      initial .out = hdr;
+      initial .out: [Utf8String] = [hdr];
       while i < rules.len;
       r = rules[i] else #outOfBounds -> def_r;
       line = "  "
@@ -86,8 +86,8 @@ render_rule_catalog(json: bool) -> Utf8String {
         ++ ") "
         ++ r.title
         ++ "\n";
-      out' = out ++ line;
-    }.out;
+      out' = out.push(line);
+    }.out.concat("");
     str_trim_end_nl(body)
   }
 }

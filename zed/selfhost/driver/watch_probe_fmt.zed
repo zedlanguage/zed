@@ -39,10 +39,10 @@ local type LvFmtStep = #lvStepVal(LiveVal) | #lvStepText(Utf8String);
 /// ## Returns
 /// Lowercase hexadecimal string.
 local format_hex_bytes(bs: [int]) -> Utf8String = loop i {
-  initial .out = "";
+  initial .out: [Utf8String] = [];
   while i < bs.len;
-  out' = out ++ byte_hex(get_int(bs, i, 0));
-}.out;
+  out' = out.push(byte_hex(get_int(bs, i, 0)));
+}.out.concat("");
 
 /// Pushes delimited [LiveVal] elements onto [stack] in reverse order followed by [close].
 ///

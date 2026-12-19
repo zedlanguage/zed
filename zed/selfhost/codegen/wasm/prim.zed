@@ -218,10 +218,10 @@ local try_lookup_table(zir: ZirModule, st: WasmFuncState, a: [ValueId]) -> #none
               s0 = wf_word(wf_ins(wf_get(st, a1), "call $integer"), vals.len);
               s1 = wf_ins(s0, "i64.lt_u if (result i64)");
               vline = loop i {
-                initial .s = "v128.const i8x16";
+                initial .s: [Utf8String] = ["v128.const i8x16"];
                 while i < WASM_SWIZZLE_LANES;
-                s' = s ++ " " ++ int_dec_str(res.lanes[i] else #outOfBounds -> 0);
-              }.s;
+                s' = s.push(" " ++ int_dec_str(res.lanes[i] else #outOfBounds -> 0));
+              }.s.concat("");
               s2 = wf_get(wf_ins(s1, vline), a1);
               tail = "call $integer i32.wrap_i64 i8x16.splat i8x16.swizzle "
                 ++ "i8x16.extract_lane_s 0 i64.extend_i32_s call $int else global.get $bounds end";

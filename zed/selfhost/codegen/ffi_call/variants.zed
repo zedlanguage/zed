@@ -187,12 +187,12 @@ parse_variants_spec(raw: Utf8String) -> #ok(VariantTable) | #err(FfiCallError) {
 /// Serializes [table] back into canonical `variants = "...;"` manifest syntax.
 format_variants_spec(table: VariantTable) -> Utf8String {
   body = loop i {
-    initial .acc = "";
+    initial .acc: [Utf8String] = [];
     while i < table.entries.len;
     m = table.entries[i] else #outOfBounds -> VariantMapping(target: "", rel_dir: "");
     item = m.target ++ " = " ++ m.rel_dir;
-    acc' = if i == 0 then item else acc ++ ", " ++ item;
-  }.acc;
+    acc' = acc.push(item);
+  }.acc.concat(", ");
   "variants = \"" ++ body ++ ";\";"
 }
 

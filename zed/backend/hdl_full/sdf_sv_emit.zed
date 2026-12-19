@@ -1,0 +1,441 @@
+//! Deterministic SystemVerilog (IEEE 1800-2017) & FIRRTL 1.2.0 emitter, untimed SDF reference oracle,
+//! cycle-accurate Bluespec guarded-rule hardware simulator, and Core-0 Hardware-PMU scaling suite
+//! (`zed/backend/hdl_full/sdf_sv_emit.zed`, `PortCaps = []`, `docs/TODO.md` §10.1).
+
+import sdf_core.{synthesize_sdf_pipeline};
+import sdf_types.{GuardedRule, SdfActor, SdfChannel, SdfGraph, SdfOp, SdfSynthPlan, clamp_shift};
+
+/// Total constant map for formatting, bit masking, and PMU benchmark parameters.
+local EMIT_C = {
+  #dec_base -> 10,
+  #ascii_zero -> 48,
+  #max_bits -> 64,
+  #bench_in_max -> 255,
+  #bench_out_bits -> 16,
+  #bench_cycles_mul -> 4,
+};
+
+/// Fallback actor sentinel for total indexing.
+local d_actor() -> SdfActor = SdfActor(
+  id: 0,
+  op: #constOp,
+  in_a: -1,
+  in_b: -1,
+  param: 0,
+  min_val: 0,
+  max_val: 0,
+  signed: false,
+  fwd_bits: 1,
+  demand_bits: 1,
+  final_bits: 1,
+);
+
+/// Fallback channel sentinel for total indexing.
+local d_ch() -> SdfChannel = SdfChannel(
+  id: 0,
+  src: 0,
+  dst: 0,
+  prod_rate: 1,
+  cons_rate: 1,
+  init_tokens: 0,
+  width_bits: 1,
+  fifo_depth: 1,
+);
+
+/// Fallback rule sentinel for total indexing.
+local d_rule() -> GuardedRule = GuardedRule(
+  rule_id: 0,
+  actor_id: 0,
+  priority: 1,
+  in_ch_a: -1,
+  in_ch_b: -1,
+  out_ch: -1,
+  cons_rate_a: 0,
+  cons_rate_b: 0,
+  prod_rate: 0,
+);
+
+/// Maps a bounded decimal digit `0..=9` to its single ASCII character.
+local DEC_BASE = 10;
+
+local dec_digit(d: int[0..=9]) -> Utf8String = from_codepoint(48 + d);
+
+/// Formats a non-negative integer in canonical base-10 ASCII.
+local fmt_uint(v: int[0..]) -> Utf8String = if v < DEC_BASE { dec_digit(v) } else {
+  fmt_uint(v div DEC_BASE) ++ dec_digit(v mod DEC_BASE)
+};
+
+/// Formats a signed integer in canonical base-10 ASCII.
+local fmt_int(v: int) -> Utf8String = if v < 0 { "-" ++ fmt_uint(abs(v)) } else { fmt_uint(v) };
+
+/// Clamps width [w] to `int[1..=62]` for bit masking.
+local clamp_mask_w(w: int) -> int[0..] = if w <= 1 { 1 } else if w >= 62 { 62 } else { w };
+
+/// Masks an integer to exact unsigned width [w] bits (`1..=62`).
+mask_bits(v: int, w: int) -> int {
+  cw = clamp_mask_w(w);
+  m = shl(1, cw) - 1;
+  bitAnd(v, m)
+}
+
+/// Formats SystemVerilog vector range `[W-1:0]` for width [w].
+local sv_range(w: int) -> Utf8String = if w <= 1 { "" } else { ["[", fmt_int(w - 1), ":0] "].concat("") };
+
+/// Formats FIRRTL type `SInt<W>` or `UInt<W>`.
+local firrtl_type(w: int, signed: bool) -> Utf8String = [
+  if signed { "SInt<" } else { "UInt<" },
+  fmt_int(if w < 1 { 1 } else { w }),
+  ">",
+].concat("");
+
+/// Formats SystemVerilog expression for actor [a].
+local sv_actor_expr(a: SdfActor) -> Utf8String {
+  ia = ["ch_", fmt_int(a.in_a), "_head"].concat("");
+  ib = ["ch_", fmt_int(a.in_b), "_head"].concat("");
+  match a.op {
+    #inPort -> "in_data",
+    #constOp -> fmt_int(a.param),
+    #addOp -> ["(", ia, " + ", ib, ")"].concat(""),
+    #subOp -> ["(", ia, " - ", ib, ")"].concat(""),
+    #mulOp -> ["(", ia, " * ", ib, ")"].concat(""),
+    #shlOp -> ["(", ia, " << ", fmt_int(a.param), ")"].concat(""),
+    #shrOp -> ["(", ia, " >> ", fmt_int(a.param), ")"].concat(""),
+    #regOp -> ia,
+    #outPort -> ia,
+  }
+}
+
+/// Formats FIRRTL expression for actor [a].
+local firrtl_actor_expr(a: SdfActor) -> Utf8String {
+  ia = ["ch_", fmt_int(a.in_a), "_head"].concat("");
+  ib = ["ch_", fmt_int(a.in_b), "_head"].concat("");
+  match a.op {
+    #inPort -> "in_data",
+    #constOp -> ["UInt(", fmt_int(a.param), ")"].concat(""),
+    #addOp -> ["add(", ia, ", ", ib, ")"].concat(""),
+    #subOp -> ["sub(", ia, ", ", ib, ")"].concat(""),
+    #mulOp -> ["mul(", ia, ", ", ib, ")"].concat(""),
+    #shlOp -> ["shl(", ia, ", ", fmt_int(a.param), ")"].concat(""),
+    #shrOp -> ["shr(", ia, ", ", fmt_int(a.param), ")"].concat(""),
+    #regOp -> ia,
+    #outPort -> ia,
+  }
+}
+
+/// Emits SystemVerilog FIFO declarations for all channels in [plan].
+local emit_sv_fifos(plan: SdfSynthPlan) -> [Utf8String] = loop e {
+  initial out: [Utf8String] = [];
+  while e < plan.channels.len;
+  ch = plan.channels[e] else #outOfBounds -> d_ch();
+  id_s = fmt_int(ch.id);
+  l1 = [
+    "  logic ",
+    sv_range(ch.width_bits),
+    "fifo_",
+    id_s,
+    " [0:",
+    fmt_int(max(ch.fifo_depth - 1, 0)),
+    "];",
+  ].concat("");
+  l2 = ["  logic [15:0] fifo_", id_s, "_cnt;"].concat("");
+  l3 = ["  wire ", sv_range(ch.width_bits), "ch_", id_s, "_head = fifo_", id_s, "[0];"].concat("");
+  out' = out.push(l1).push(l2).push(l3);
+  out'
+};
+
+/// Emits SystemVerilog Bluespec guarded atomic rule `CAN_FIRE` and `WILL_FIRE` wires.
+local emit_sv_rules(plan: SdfSynthPlan) -> [Utf8String] = loop i {
+  initial out: [Utf8String] = [];
+  while i < plan.rules.len;
+  r = plan.rules[i] else #outOfBounds -> d_rule();
+  rid = fmt_int(r.rule_id);
+  ga = if r.in_ch_a >= 0 {
+    ["(fifo_", fmt_int(r.in_ch_a), "_cnt >= ", fmt_int(r.cons_rate_a), ")"].concat("")
+  } else { "in_valid" };
+  gb = if r.in_ch_b >= 0 {
+    [" && (fifo_", fmt_int(r.in_ch_b), "_cnt >= ", fmt_int(r.cons_rate_b), ")"].concat("")
+  } else { "" };
+  go = if r.out_ch >= 0 {
+    ch = plan.channels[r.out_ch] else #outOfBounds -> d_ch();
+    [
+      " && (fifo_",
+      fmt_int(r.out_ch),
+      "_cnt + ",
+      fmt_int(r.prod_rate),
+      " <= ",
+      fmt_int(ch.fifo_depth),
+      ")",
+    ].concat("")
+  } else { " && out_ready" };
+  cf = ["  wire CAN_FIRE_r", rid, " = ", ga, gb, go, ";"].concat("");
+  wf = ["  wire WILL_FIRE_r", rid, " = CAN_FIRE_r", rid, ";"].concat("");
+  out' = out.push(cf).push(wf);
+  out'
+};
+
+/// Emits deterministic IEEE 1800-2017 SystemVerilog RTL for verified [plan] under [mod_name].
+emit_systemverilog(mod_name: Utf8String, plan: SdfSynthPlan) -> Utf8String {
+  a0 = plan.actors[0] else #outOfBounds -> d_actor();
+  al = plan.actors[max(plan.actors.len - 1, 0)] else #outOfBounds -> a0;
+  hdr = [
+    "// Generated by ZedPL #hdl SDF synthesis (IEEE 1800-2017 SystemVerilog)",
+    ["module ", mod_name, " ("].concat(""),
+    "  input  logic clk,",
+    "  input  logic rst_n,",
+    "  input  logic in_valid,",
+    ["  input  logic ", sv_range(a0.final_bits), "in_data,"].concat(""),
+    "  input  logic out_ready,",
+    "  output logic out_valid,",
+    ["  output logic ", sv_range(al.final_bits), "out_data"].concat(""),
+    ");",
+  ];
+  fifos = emit_sv_fifos(plan);
+  rules = emit_sv_rules(plan);
+  comb = loop i {
+    initial out: [Utf8String] = [];
+    while i < plan.actors.len;
+    a = plan.actors[i] else #outOfBounds -> d_actor();
+    out' = out.push(
+      ["  wire ", sv_range(a.final_bits), "act_", fmt_int(a.id), " = ", sv_actor_expr(a), ";"].concat(""),
+    );
+    out'
+  };
+  last_id = fmt_int(max(plan.actors.len - 1, 0));
+  footer = [
+    "  always_ff @(posedge clk or negedge rst_n) begin",
+    "    if (!rst_n) begin",
+    "      out_valid <= 1'b0;",
+    "      out_data  <= '0;",
+    "    end else begin",
+    ["      out_valid <= WILL_FIRE_r", last_id, ";"].concat(""),
+    ["      if (WILL_FIRE_r", last_id, ") out_data <= act_", last_id, ";"].concat(""),
+    "    end",
+    "  end",
+    "endmodule",
+  ];
+  [hdr.concat("\n"), fifos.concat("\n"), rules.concat("\n"), comb.concat("\n"), footer.concat("\n")].concat(
+    "\n",
+  )
+}
+
+/// Emits deterministic FIRRTL 1.2.0 circuit IR for verified [plan] under [mod_name].
+emit_firrtl(mod_name: Utf8String, plan: SdfSynthPlan) -> Utf8String {
+  a0 = plan.actors[0] else #outOfBounds -> d_actor();
+  al = plan.actors[max(plan.actors.len - 1, 0)] else #outOfBounds -> a0;
+  hdr = [
+    "circuit " ++ mod_name ++ " :",
+    "  module " ++ mod_name ++ " :",
+    "    input clock : Clock",
+    "    input reset : UInt<1>",
+    "    input in_valid : UInt<1>",
+    "    input in_data : " ++ firrtl_type(a0.final_bits, a0.signed),
+    "    input out_ready : UInt<1>",
+    "    output out_valid : UInt<1>",
+    "    output out_data : " ++ firrtl_type(al.final_bits, al.signed),
+  ];
+  ch_lines = loop e {
+    initial out: [Utf8String] = [];
+    while e < plan.channels.len;
+    ch = plan.channels[e] else #outOfBounds -> d_ch();
+    id_s = fmt_int(ch.id);
+    r1 = ["    reg ch_", id_s, "_head : UInt<", fmt_int(ch.width_bits), ">, clock"].concat("");
+    r2 = ["    reg fifo_", id_s, "_cnt : UInt<16>, clock with : (reset => (reset, UInt(0)))"].concat("");
+    out' = out.push(r1).push(r2);
+    out'
+  };
+  act_lines = loop i {
+    initial out: [Utf8String] = [];
+    while i < plan.actors.len;
+    a = plan.actors[i] else #outOfBounds -> d_actor();
+    id_s = fmt_int(a.id);
+    n1 = ["    node act_", id_s, " = ", firrtl_actor_expr(a)].concat("");
+    n2 = ["    node can_fire_r", id_s, " = in_valid"].concat("");
+    out' = out.push(n1).push(n2);
+    out'
+  };
+  last_id = fmt_int(max(plan.actors.len - 1, 0));
+  ftr = [
+    "    when can_fire_r" ++ last_id ++ " :",
+    "      out_valid <= UInt(1)",
+    "      out_data <= act_" ++ last_id,
+  ];
+  [hdr.concat("\n"), ch_lines.concat("\n"), act_lines.concat("\n"), ftr.concat("\n")].concat("\n")
+}
+
+/// Evaluates one SDF actor [a] on operand values [va], [vb], and external input [in_v].
+local eval_actor_val(a: SdfActor, va: int, vb: int, in_v: int) -> int {
+  raw = match a.op {
+    #inPort -> in_v,
+    #constOp -> a.param,
+    #addOp -> va + vb,
+    #subOp -> va - vb,
+    #mulOp -> va * vb,
+    #shlOp -> shl(va, clamp_shift(a.param)),
+    #shrOp -> shr(va, clamp_shift(a.param)),
+    #regOp -> va,
+    #outPort -> va,
+  };
+  mask_bits(raw, a.final_bits)
+}
+
+/// Untimed SDF token-stream reference oracle evaluating [plan] on linear pipeline inputs [in_tokens].
+sim_sdf_reference(plan: SdfSynthPlan, in_tokens: [int]) -> [int] = loop t {
+  initial out: [int] = [];
+  while t < in_tokens.len;
+  x = in_tokens[t] else #outOfBounds -> 0;
+  vals = loop i {
+    initial acc: [int] = [];
+    while i < plan.actors.len;
+    a = plan.actors[i] else #outOfBounds -> d_actor();
+    va = if a.in_a >= 0 { acc[a.in_a] else #outOfBounds -> 0 } else { 0 };
+    vb = if a.in_b >= 0 { acc[a.in_b] else #outOfBounds -> 0 } else { 0 };
+    acc' = acc.push(eval_actor_val(a, va, vb, x));
+    acc'
+  };
+  y = vals[max(vals.len - 1, 0)] else #outOfBounds -> 0;
+  out' = out.push(y);
+  out'
+};
+
+/// Builds an `n`-element zero-initialized `[int]` vector.
+local zero_vec(n: int) -> [int] = loop i {
+  initial out: [int] = [];
+  while i < n;
+  out' = out.push(0);
+  out'
+};
+
+/// Cycle-accurate Bluespec guarded-rule hardware simulator stepping bounded FIFOs clock-by-clock.
+sim_hdl_cycle_accurate(plan: SdfSynthPlan, in_tokens: [int], max_cycles: int) -> [int] {
+  n_act = plan.actors.len;
+  res = loop cyc {
+    initial .in_pos = 0;
+    initial .stage_v = zero_vec(n_act);
+    initial .stage_d = zero_vec(n_act);
+    initial .outs: [int] = [];
+    while cyc < max_cycles && outs.len < in_tokens.len;
+    last_idx = n_act - 1;
+    out_fired = last_idx >= 0 && (stage_v[last_idx] else #outOfBounds -> 0) == 1;
+    outs_next = if out_fired { outs.push(stage_d[last_idx] else #outOfBounds -> 0) } else { outs };
+    step = loop rev {
+      initial .nv = stage_v;
+      initial .nd = stage_d;
+      initial .np = in_pos;
+      while rev < n_act;
+      idx = n_act - 1 - rev;
+      a = plan.actors[idx] else #outOfBounds -> d_actor();
+      can_in = if a.op == #inPort { np < in_tokens.len } else if a.op == #constOp { true } else {
+        (a.in_a < 0 || (stage_v[a.in_a] else #outOfBounds -> 0) == 1)
+          && (a.in_b < 0 || (stage_v[a.in_b] else #outOfBounds -> 0) == 1)
+      };
+      if can_in {
+        va = if a.in_a >= 0 { stage_d[a.in_a] else #outOfBounds -> 0 } else { 0 };
+        vb = if a.in_b >= 0 { stage_d[a.in_b] else #outOfBounds -> 0 } else { 0 };
+        iv = if a.op == #inPort { in_tokens[np] else #outOfBounds -> 0 } else { 0 };
+        nv1: [int] = nv.set(idx, 1) else #outOfBounds -> [];
+        nd1: [int] = nd.set(idx, eval_actor_val(a, va, vb, iv)) else #outOfBounds -> [];
+        nv' = nv1;
+        nd' = nd1;
+        if a.op == #inPort {
+          np' = np + 1;
+        };
+      } else {
+        nv1: [int] = nv.set(idx, 0) else #outOfBounds -> [];
+        nv' = nv1;
+      };
+    };
+    in_pos' = step.np;
+    stage_v' = step.nv;
+    stage_d' = step.nd;
+    outs' = outs_next;
+  };
+  res.outs
+}
+
+/// Builds a synthetic `n`-stage linear SDF pipeline for Core-0 PMU scaling benchmarks.
+make_chain_sdf_graph(n: int) -> SdfGraph {
+  stages = max(n, 2);
+  actors = loop i {
+    initial out: [SdfActor] = [];
+    while i < stages;
+    op: SdfOp = if i == 0 { #inPort } else if i == stages - 1 { #outPort } else if i mod 2 == 1 {
+      #shlOp
+    } else { #shrOp };
+    out' = out.push(
+      SdfActor(
+        id: i,
+        op:,
+        in_a: if i == 0 { -1 } else { i - 1 },
+        in_b: -1,
+        param: if op == #shlOp || op == #shrOp { 1 } else { 0 },
+        min_val: 0,
+        max_val: if i == 0 { EMIT_C[#bench_in_max] } else { 0 },
+        signed: false,
+        fwd_bits: 1,
+        demand_bits: if i == stages - 1 { EMIT_C[#bench_out_bits] } else { EMIT_C[#max_bits] },
+        final_bits: 1,
+      ),
+    );
+    out'
+  };
+  channels = loop i {
+    initial out: [SdfChannel] = [];
+    while i < stages - 1;
+    out' = out.push(
+      SdfChannel(
+        id: i,
+        src: i,
+        dst: i + 1,
+        prod_rate: 1,
+        cons_rate: 1,
+        init_tokens: 0,
+        width_bits: 1,
+        fifo_depth: 1,
+      ),
+    );
+    out'
+  };
+  SdfGraph(actors:, channels:)
+}
+
+/// Core-0 Hardware-PMU `1x -> 8x` scaling benchmark (`O(n)`) for SDF synthesis + SV/FIRRTL emission.
+bench_hdl_sdf_synth_emit(n: int) -> int {
+  g = make_chain_sdf_graph(n);
+  match synthesize_sdf_pipeline(g) {
+    #emptyGraph -> 0,
+    #zeroRate -> 0,
+    #inconsistentRates -> 0,
+    #deadlock -> 0,
+    plan -> {
+      sv = emit_systemverilog("sdf_pipe", plan);
+      fir = emit_firrtl("sdf_pipe", plan);
+      sv.byte_len + fir.byte_len + plan.total_fifo_bits
+    },
+  }
+}
+
+/// Core-0 Hardware-PMU `1x -> 8x` scaling benchmark (`O(n)`) for cycle-accurate guarded-rule simulation.
+bench_hdl_sdf_cycle_sim(n: int) -> int {
+  g = make_chain_sdf_graph(6);
+  match synthesize_sdf_pipeline(g) {
+    #emptyGraph -> 0,
+    #zeroRate -> 0,
+    #inconsistentRates -> 0,
+    #deadlock -> 0,
+    plan -> {
+      in_toks = loop i {
+        initial out: [int] = [];
+        while i < n;
+        out' = out.push((i * 13 + 7) mod 256);
+        out'
+      };
+      outs = sim_hdl_cycle_accurate(plan, in_toks, n * EMIT_C[#bench_cycles_mul] + 16);
+      loop i {
+        initial acc = 0;
+        while i < outs.len;
+        acc' = acc + (outs[i] else #outOfBounds -> 0);
+        acc'
+      }
+    },
+  }
+}

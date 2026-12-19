@@ -36,23 +36,21 @@ owned_param_mask(rc_plan: ModuleRcPlan, fid: FuncId) -> int {
 /// Formats the C11 parameter list for the internal `<prefix>__impl_<zed_name>` bridge function.
 local format_bridge_params(arena: CTypeArena, manifest: ExportManifest, plan: ExportedFnPlan) -> Utf8String {
   def_p = ExportParam(name: "", c_ty: 0, contract: #byValueScalarOrStruct, has_default: true);
-  st = loop i {
-    initial .out = "";
-    initial .first = true;
+  parts = loop i {
+    initial .out: [Utf8String] = [];
     while i < plan.spec.params.len;
     p = plan.spec.params[i] else #outOfBounds -> def_p;
     if !p.has_default {
-      sep = if first then "" else ", ";
       decl = emit_c_declarator(arena, p.c_ty, p.name, manifest.standard);
-      out' = out ++ sep ++ decl;
-      first' = false;
+      out' = out.push(decl);
     };
-  };
+  }.out;
+  st_out = parts.concat(", ");
   with_opts = match plan.opts_struct_name {
-    #none -> st.out,
+    #none -> st_out,
     #some(opts_name) -> {
-      sep = if st.first then "" else ", ";
-      st.out ++ sep ++ "const struct " ++ opts_name ++ " *opts"
+      sep = if parts.len == 0 then "" else ", ";
+      st_out ++ sep ++ "const struct " ++ opts_name ++ " *opts"
     },
   };
   if with_opts == "" then "void" else with_opts

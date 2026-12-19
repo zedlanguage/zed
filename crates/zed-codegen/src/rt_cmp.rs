@@ -9,55 +9,12 @@ use zed_num::CanonF64;
 use zed_rt::{ObjTag, RANGE_FLAG_INCLUSIVE, RANGE_FLAG_OPEN, RtContext, Word, tag};
 
 use crate::abi_map::{AtomTable, INTERNAL_BYTES_TAG, INTERNAL_MULTI_PAYLOAD_TAG};
-use crate::rt_arith::{word_to_int, word_to_rat};
+use crate::rt_arith::{word_to_i128, word_to_int, word_to_rat};
+use crate::rt_arith_fast::VisitedPairs;
 
 const MODE_VALUE: u8 = 0;
 const MODE_KEY: u8 = 1;
 const MODE_BOTH: u8 = 2;
-
-#[inline]
-fn hash_pair_key(a: Word, b: Word, mode: u8) -> usize {
-    let mut h = a.tag().wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ a.payload_bits();
-    h = h.rotate_left(17).wrapping_mul(0x517c_c1b7_2722_0a95) ^ b.tag();
-    h = h.rotate_left(13).wrapping_mul(0xff51_afd7_ed55_8ccd) ^ b.payload_bits();
-    h ^= u64::from(mode).wrapping_mul(0xc4ce_b9fe_1a85_ec53);
-    (h ^ (h >> 33)).wrapping_mul(0xff51_afd7_ed55_8ccd) as usize
-}
-
-/// Open-addressed set for `O(1)` shared-DAG visited-pair memoization.
-#[derive(Default)]
-struct VisitedPairs {
-    slots: Vec<Option<(Word, Word, u8)>>,
-    len: usize,
-}
-
-impl VisitedPairs {
-    fn insert(&mut self, a: Word, b: Word, mode: u8) -> bool {
-        if self.len.saturating_mul(10) >= self.slots.len().saturating_mul(7) {
-            let cap = (self.slots.len() * 2).max(16);
-            let old = std::mem::replace(&mut self.slots, vec![None; cap]);
-            let mask = cap - 1;
-            for entry in old.into_iter().flatten() {
-                let mut idx = hash_pair_key(entry.0, entry.1, entry.2) & mask;
-                while self.slots[idx].is_some() {
-                    idx = (idx + 1) & mask;
-                }
-                self.slots[idx] = Some(entry);
-            }
-        }
-        let mask = self.slots.len() - 1;
-        let mut idx = hash_pair_key(a, b, mode) & mask;
-        while let Some(k) = self.slots[idx] {
-            if k == (a, b, mode) {
-                return false;
-            }
-            idx = (idx + 1) & mask;
-        }
-        self.slots[idx] = Some((a, b, mode));
-        self.len += 1;
-        true
-    }
-}
 
 #[expect(unsafe_code, reason = "checking heap RC uniqueness on raw Word")]
 #[inline]
@@ -120,6 +77,9 @@ unsafe fn word_compound_eq_step(
 ) -> bool {
     // SAFETY: Caller guarantees `a` and `b` are live words in `ctx.heap`.
     unsafe {
+        if let (Some(x), Some(y)) = (word_to_i128(ctx, a), word_to_i128(ctx, b)) {
+            return x == y;
+        }
         if let (Some(x), Some(y)) = (word_to_int(ctx, a), word_to_int(ctx, b)) {
             return x == y;
         }
@@ -219,9 +179,6 @@ unsafe fn seq_vec_items(ctx: &RtContext, word: Word) -> Option<Vec<Word>> {
 
 #[expect(unsafe_code, reason = "leaf scalar/string/bytes IEEE ordering")]
 unsafe fn order_leaf_pair(ctx: &RtContext, a: Word, b: Word) -> Option<Option<Ordering>> {
-    if let (Some(x), Some(y)) = (a.as_int(), b.as_int()) {
-        return Some(Some(x.cmp(&y)));
-    }
     if let (Some(x), Some(y)) = (a.as_f64(), b.as_f64()) {
         return Some(x.partial_cmp(&y));
     }
@@ -230,6 +187,9 @@ unsafe fn order_leaf_pair(ctx: &RtContext, a: Word, b: Word) -> Option<Option<Or
     }
     // SAFETY: Caller guarantees `a` and `b` live in `ctx.heap`.
     unsafe {
+        if let (Some(x), Some(y)) = (word_to_i128(ctx, a), word_to_i128(ctx, b)) {
+            return Some(Some(x.cmp(&y)));
+        }
         if let (Some(x), Some(y)) = (word_to_int(ctx, a), word_to_int(ctx, b)) {
             return Some(Some(x.cmp(&y)));
         }
@@ -237,8 +197,10 @@ unsafe fn order_leaf_pair(ctx: &RtContext, a: Word, b: Word) -> Option<Option<Or
             return Some(Some(x.cmp(&y)));
         }
         if is_rope(ctx, a) && is_rope(ctx, b) {
-            let sa = ctx.heap.rope_to_string(a).ok()?;
-            let sb = ctx.heap.rope_to_string(b).ok()?;
+            let (sa, sb) = (
+                ctx.heap.rope_to_string(a).ok()?,
+                ctx.heap.rope_to_string(b).ok()?,
+            );
             return Some(Some(sa.cmp(&sb)));
         }
         cmp_bytes_pair(ctx, a, b).map(Some)
@@ -325,8 +287,7 @@ enum FmtStep {
 #[expect(unsafe_code, reason = "raw Word canonical formatter")]
 #[must_use]
 pub unsafe fn format_word_canonical(ctx: &RtContext, word: Word) -> String {
-    let mut out = String::new();
-    let mut work = vec![FmtStep::Word(word)];
+    let (mut out, mut work) = (String::new(), vec![FmtStep::Word(word)]);
     while let Some(step) = work.pop() {
         match step {
             FmtStep::Text(s) => out.push_str(s),
@@ -438,14 +399,14 @@ unsafe fn format_coll_heap_step(
             out.push_str("set:{");
             push_seq_work(&items, "}", work);
         } else if let Ok(body) = ctx.heap.range_body(word) {
+            let sep = if (body.flags & RANGE_FLAG_INCLUSIVE) != 0 {
+                "..="
+            } else {
+                "..<"
+            };
             if (body.flags & RANGE_FLAG_OPEN) != 0 {
                 let _ = write!(out, "range:{}..", body.start);
             } else {
-                let sep = if (body.flags & RANGE_FLAG_INCLUSIVE) != 0 {
-                    "..="
-                } else {
-                    "..<"
-                };
                 let _ = write!(out, "range:{}{sep}{}", body.start, body.end);
             }
             if body.step != 1 {

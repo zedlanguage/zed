@@ -89,8 +89,8 @@ collect_subtree_regions(m: ZirModule, root: RegionId) -> [RegionId] {
       initial .stack: [RegionId] = [root];
       initial .out: [RegionId] = [];
       while stack.len > 0;
-      top = get_int(stack, stack.len - 1, NO_IDX);
-      rest = stack.slice(0, stack.len - 1);
+      empty_regs: [RegionId] = [];
+      (rest, top) = stack.pop() else #empty -> (empty_regs, NO_IDX);
       reg = get_region_at(m, top);
       next_stack = loop i {
         initial .st = rest;

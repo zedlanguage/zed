@@ -149,7 +149,7 @@ format_finding(f: CtorFinding) -> Utf8String {
 /// Joins formatted findings with `"; "`.
 local join_findings(fs: [CtorFinding]) -> Utf8String {
   loop i {
-    initial .acc = "";
+    initial .acc: [Utf8String] = [];
     while i < fs.len;
     f = fs[i]
       else #outOfBounds -> CtorFinding(
@@ -160,8 +160,8 @@ local join_findings(fs: [CtorFinding]) -> Utf8String {
         size_or_value: 0,
       );
     item = format_finding(f);
-    acc' = if i == 0 then item else acc ++ "; " ++ item;
-  }.acc
+    acc' = acc.push(item);
+  }.acc.concat("; ")
 }
 
 /// Trims leading and trailing ASCII spaces from [s].

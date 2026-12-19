@@ -16,16 +16,16 @@ MOP_WIRE = {
 };
 
 /// `MOP_KIND[#setReg]` sub-tags: ALU-imm (`0`), constant (`1`), ALU-reg (`2`), multiply (`3`).
-SET_REG_OP = { #aluImm -> 0, #const -> 1, #aluReg -> 2, #mul -> 3 };
+SET_REG_OP = { #aluImm <-> 0, #const <-> 1, #aluReg <-> 2, #mul <-> 3 };
 
 /// `MOP_KIND[#flags]` sub-tags: compare (`0`) and add-setting-flags (`1`).
-FLAGS_OP = { #cmp -> 0, #add -> 1 };
+FLAGS_OP = { #cmp <-> 0, #add <-> 1 };
 
 /// `MOP_KIND[#branch]` sub-tags: unconditional (`0`) and conditional (`1`).
-BRANCH_OP = { #uncond -> 0, #cond -> 1 };
+BRANCH_OP = { #uncond <-> 0, #cond <-> 1 };
 
 /// `MOP_KIND[#unmodeled]` sub-tags: fixed-latency (`0`) and variable-latency (`1`).
-UNMODELED_OP = { #fixedLat -> 0, #varLat -> 1 };
+UNMODELED_OP = { #fixedLat <-> 0, #varLat <-> 1 };
 
 /// Primitive integer width, sign-bit, and range constants shared by codecs and encoders.
 INT_SPEC = {
@@ -44,7 +44,7 @@ INT_SPEC = {
 };
 
 /// Little-endian 32-bit byte shift amounts (`8`, `16`, `24`).
-LE_SHIFT = { #b1 -> 8, #b2 -> 16, #b3 -> 24 };
+LE_SHIFT = { #b1 <-> 8, #b2 <-> 16, #b3 <-> 24 };
 
 /// Memory-safety checker register and region capacity limits.
 CHECK_LIM = { #maxReg -> 63, #maxRegions -> 62, #regStride -> 64 };
@@ -64,7 +64,7 @@ CT_SPEC = {
 A64_REG = { #x0 -> 0, #lr -> 30, #xzr -> 31, #maxGpr -> 30, #mask -> 0x1F };
 
 /// AArch64 instruction bit-field shifts.
-A64_SHIFT = { #rn -> 5, #imm -> 10, #cond -> 12, #rm -> 16, #hi10 -> 22, #dit -> 8, #top6 -> 26 };
+A64_SHIFT = { #rn <-> 5, #imm <-> 10, #cond <-> 12, #rm <-> 16, #hi10 <-> 22, #dit <-> 8, #top6 <-> 26 };
 
 /// AArch64 operand range limits, bit widths, and field masks.
 A64_LIM = {
@@ -87,39 +87,39 @@ A64_LIM = {
 
 /// AArch64 fixed opcode base words.
 A64_BASE = {
-  #addImm -> 0x91000000,
-  #subImm -> 0xD1000000,
-  #addLsl -> 0x8B000000,
-  #mul -> 0x9B000000,
-  #ldr -> 0xF9400000,
-  #str -> 0xF9000000,
-  #cmp -> 0xEB00001F,
-  #csel -> 0x9A800000,
-  #bcond -> 0x54000000,
-  #b -> 0x14000000,
-  #bl -> 0x94000000,
-  #brk -> 0xD4200000,
-  #movz -> 0xD2800000,
+  #addImm <-> 0x91000000,
+  #subImm <-> 0xD1000000,
+  #addLsl <-> 0x8B000000,
+  #mul <-> 0x9B000000,
+  #ldr <-> 0xF9400000,
+  #str <-> 0xF9000000,
+  #cmp <-> 0xEB00001F,
+  #csel <-> 0x9A800000,
+  #bcond <-> 0x54000000,
+  #b <-> 0x14000000,
+  #bl <-> 0x94000000,
+  #brk <-> 0xD4200000,
+  #movz <-> 0xD2800000,
 };
 
 /// AArch64 decode masks for exact opcode class matching.
 A64_MASK = {
-  #top11 -> 0xFFE00000,
-  #mul -> 0xFFE08000,
-  #cmp -> 0xFFE0FC1F,
-  #csel -> 0xFFE00C00,
-  #bcond -> 0xFF000010,
-  #brk -> 0xFFE0001F,
+  #top11 <-> 0xFFE00000,
+  #mul <-> 0xFFE08000,
+  #cmp <-> 0xFFE0FC1F,
+  #csel <-> 0xFFE00C00,
+  #bcond <-> 0xFF000010,
+  #brk <-> 0xFFE0001F,
 };
 
 /// AArch64 top-10-bit class opcodes (`w >> 22`).
-A64_HI10 = { #addImm -> 0x244, #subImm -> 0x344, #ldr -> 0x3E5, #str -> 0x3E4 };
+A64_HI10 = { #addImm <-> 0x244, #subImm <-> 0x344, #ldr <-> 0x3E5, #str <-> 0x3E4 };
 
 /// AArch64 top-6-bit branch opcodes (`w >> 26`).
-A64_TOP6 = { #b -> 0x05, #bl -> 0x25 };
+A64_TOP6 = { #b <-> 0x05, #bl <-> 0x25 };
 
 /// AArch64 canonical fixed instruction words (`RET`, `MSR DIT, #0`, `MSR DIT, #1`).
-A64_WORD = { #ret -> 0xD65F03C0, #msrDit0 -> 0xD503405F, #msrDit1 -> 0xD503415F };
+A64_WORD = { #ret <-> 0xD65F03C0, #msrDit0 <-> 0xD503405F, #msrDit1 <-> 0xD503415F };
 
 /// x86-64 register indices, split masks/shifts, condition-code max, and SIB scale max.
 X64_REG = {
@@ -150,25 +150,25 @@ X64_MODRM = {
 };
 
 /// x86-64 SIB byte constants (`rsp`/`r12` base, index shift, scale shift).
-X64_SIB = { #rspBase -> 0x24, #idxShift -> 3, #scaleShift -> 6 };
+X64_SIB = { #rspBase <-> 0x24, #idxShift <-> 3, #scaleShift <-> 6 };
 
 /// x86-64 primary and `0F`-escaped opcode bytes.
 X64_OPC = {
-  #addMr -> 0x01,
-  #esc0f -> 0x0F,
-  #cmpMr -> 0x39,
-  #movMr -> 0x89,
-  #movRm -> 0x8B,
-  #lea -> 0x8D,
-  #ret -> 0xC3,
-  #callRel32 -> 0xE8,
-  #jmpRel32 -> 0xE9,
-  #ud2 -> 0x0B,
-  #cmovMin -> 0x40,
-  #cmovMax -> 0x4F,
-  #jccMin -> 0x80,
-  #jccMax -> 0x8F,
-  #imul2 -> 0xAF,
+  #addMr <-> 0x01,
+  #esc0f <-> 0x0F,
+  #cmpMr <-> 0x39,
+  #movMr <-> 0x89,
+  #movRm <-> 0x8B,
+  #lea <-> 0x8D,
+  #ret <-> 0xC3,
+  #callRel32 <-> 0xE8,
+  #jmpRel32 <-> 0xE9,
+  #ud2 <-> 0x0B,
+  #cmovMin <-> 0x40,
+  #cmovMax <-> 0x4F,
+  #jccMin <-> 0x80,
+  #jccMax <-> 0x8F,
+  #imul2 <-> 0xAF,
 };
 
 /// x86-64 canonical instruction lengths in bytes.

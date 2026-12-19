@@ -17,29 +17,17 @@ import zir.builder.{ParamSpec};
 import zir.facts.{edge_fact_typed};
 import zir.ir_ids.{RegionId, ValueId};
 
-/// Index of the carried loop step counter `i`.
-local SLOT_IDX = 0;
-
-/// Index of the carried iteration length `len`.
-local SLOT_LEN = 1;
-
-/// Index of the carried iteration source `src`.
-local SLOT_SRC = 2;
-
-/// Index of the carried accumulator `acc`.
-local SLOT_ACC = 3;
-
-/// Index of the carried `stopped` flag.
-local SLOT_STOPPED = 4;
-
-/// Index of the carried error slot `err`.
-local SLOT_ERR = 5;
-
-/// Number of fixed carried slots before stdio port states.
-local FIXED_CARRIED_COUNT = 6;
-
-/// Loop counter step increment.
-local STEP_ONE = 1;
+/// Auto-total constant map of local numeric constants.
+local C = {
+  #slotIdx -> 0,
+  #slotLen -> 1,
+  #slotSrc -> 2,
+  #slotAcc -> 3,
+  #slotStopped -> 4,
+  #slotErr -> 5,
+  #fixedCarriedCount -> 6,
+  #stepOne -> 1,
+};
 
 /// Opened lazy guard `Gamma` frame inside a `for` loop body.
 struct OpenedForGammaRaw {
@@ -71,12 +59,12 @@ open_for_guard_gamma_impl(
   (c1, skip_br, ps) = zir_create_region(ctx, #gammaBranch, specs);
   int_f = edge_fact_typed(#int);
   bool_f = edge_fact_typed(#bool);
-  p0 = get_int_or(ps, SLOT_IDX, 0);
-  p1 = get_int_or(ps, SLOT_LEN, 0);
-  p2 = get_int_or(ps, SLOT_SRC, 0);
-  p3 = get_int_or(ps, SLOT_ACC, 0);
-  p5 = get_int_or(ps, SLOT_ERR, 0);
-  (c2, one) = zir_emit_const(c1, skip_br, #int(STEP_ONE), int_f, span);
+  p0 = get_int_or(ps, C[#slotIdx], 0);
+  p1 = get_int_or(ps, C[#slotLen], 0);
+  p2 = get_int_or(ps, C[#slotSrc], 0);
+  p3 = get_int_or(ps, C[#slotAcc], 0);
+  p5 = get_int_or(ps, C[#slotErr], 0);
+  (c2, one) = zir_emit_const(c1, skip_br, #int(C[#stepOne]), int_f, span);
   (c3, next_i) = zir_emit_prim(c2, skip_br, #add, [p0, one], int_f, span);
   (c4, cont, stopped) = if continue_on_skip {
     (ca, cv) = zir_emit_prim(c3, skip_br, #lt, [next_i, p1], bool_f, span);
@@ -92,20 +80,20 @@ open_for_guard_gamma_impl(
   sres = loop i {
     initial .acc = sres0;
     while i < port_syms.len;
-    acc' = acc.push(get_int_or(ps, FIXED_CARRIED_COUNT + i, 0));
+    acc' = acc.push(get_int_or(ps, C[#fixedCarriedCount] + i, 0));
   }.acc;
   c5 = zir_set_region_results(c4, skip_br, sres);
   (c6, run_br, pr) = zir_create_region(c5, #gammaBranch, specs);
   (false_br, true_br) = if skip_is_true_branch then (run_br, skip_br) else (skip_br, run_br);
   fwd = collect_region_ports(c6, cur_reg, port_syms, cur_params);
-  c7 = seed_region_ports(c6, run_br, port_syms, pr, FIXED_CARRIED_COUNT) with { cur_region = run_br };
+  c7 = seed_region_ports(c6, run_br, port_syms, pr, C[#fixedCarriedCount]) with { cur_region = run_br };
   run_p6 = [
-    get_int_or(pr, SLOT_IDX, 0),
-    get_int_or(pr, SLOT_LEN, 0),
-    get_int_or(pr, SLOT_SRC, 0),
-    get_int_or(pr, SLOT_ACC, 0),
-    get_int_or(pr, SLOT_STOPPED, 0),
-    get_int_or(pr, SLOT_ERR, 0),
+    get_int_or(pr, C[#slotIdx], 0),
+    get_int_or(pr, C[#slotLen], 0),
+    get_int_or(pr, C[#slotSrc], 0),
+    get_int_or(pr, C[#slotAcc], 0),
+    get_int_or(pr, C[#slotStopped], 0),
+    get_int_or(pr, C[#slotErr], 0),
   ];
   opened = OpenedForGammaRaw(
     parent: cur_reg,

@@ -1,0 +1,112 @@
+//! Range scan, key extraction, and structural invariant verification for `BTree`
+//! (`zed/prelude/containers/btree_scan.zed`, DOCS/TODO §9.2).
+
+import btree.{BTree, btree_max_key, btree_min_key};
+
+local struct BtStack { nds: [int], deps: [int] }
+
+local bt_get(xs: [int], idx: int) -> int = xs[idx] else #outOfBounds -> 0;
+
+local bt_set(xs: [int], idx: int, val: int) -> [int] = xs.set(idx, val) else #outOfBounds -> [];
+
+/// Collects all keys in `[lo, hi]` in ascending order (`O(log n + k)` iterative DFS).
+btree_range_keys(t: BTree, lo: int, hi: int) -> [int] {
+  if t.root < 0 || lo > hi { [] } else {
+    st = loop step {
+      initial .s_nd = [t.root];
+      initial .s_idx = [0];
+      initial .out: [int] = [];
+      while s_nd.len > 0;
+      top = s_nd.len - 1;
+      nd = bt_get(s_nd, top);
+      idx = bt_get(s_idx, top);
+      n = bt_get(t.n_len, nd);
+      if bt_get(t.n_leaf, nd) == 1 {
+        added = loop j {
+          initial .acc = out;
+          while j < n;
+          kj = bt_get(t.keys, nd * 7 + j);
+          acc' = if kj >= lo && kj <= hi then acc.push(kj) else acc;
+        }.acc;
+        s_nd' = s_nd.slice(0, top);
+        s_idx' = s_idx.slice(0, top);
+        out' = added;
+      } else if idx > n {
+        s_nd' = s_nd.slice(0, top);
+        s_idx' = s_idx.slice(0, top);
+      } else {
+        pk = bt_get(t.keys, nd * 7 + idx - 1);
+        out1 = if idx > 0 && pk >= lo && pk <= hi then out.push(pk) else out;
+        vis = (idx == 0 || pk <= hi) && (idx == n || bt_get(t.keys, nd * 7 + idx) >= lo);
+        s_idx1 = bt_set(s_idx, top, idx + 1);
+        if vis {
+          s_nd' = s_nd.push(bt_get(t.children, nd * 8 + idx));
+          s_idx' = s_idx1.push(0);
+          out' = out1;
+        } else {
+          s_idx' = s_idx1;
+          out' = out1;
+        }
+      }
+    };
+    st.out
+  }
+}
+
+/// Returns all keys of [t] in strictly ascending order (`O(n)`).
+btree_to_keys(t: BTree) -> [int] = match btree_min_key(t) {
+  #empty -> [],
+  lo -> match btree_max_key(t) { #empty -> [], hi -> btree_range_keys(t, lo, hi) },
+};
+
+local bt_push_ch(t: BTree, nd: int, n: int, dep: int, base_nd: [int], base_dep: [int]) -> BtStack {
+  st = loop j {
+    initial .pn = base_nd;
+    initial .pd = base_dep;
+    while j <= n;
+    pn' = pn.push(bt_get(t.children, nd * 8 + j));
+    pd' = pd.push(dep + 1);
+  };
+  BtStack(nds: st.pn, deps: st.pd)
+}
+
+/// Verifies B-Tree invariants: sorted keys, exact `len`, node key bounds (`3..=7` non-root), uniform depth.
+btree_check_invariants(t: BTree) -> bool {
+  if t.root < 0 { t.len == 0 } else {
+    st = loop step {
+      initial .s_nd = [t.root];
+      initial .s_dep = [0];
+      initial .leaf_dep = -1;
+      initial .cnt = 0;
+      initial .ok = true;
+      while s_nd.len > 0 && ok;
+      top = s_nd.len - 1;
+      nd = bt_get(s_nd, top);
+      dep = bt_get(s_dep, top);
+      n = bt_get(t.n_len, nd);
+      is_leaf = bt_get(t.n_leaf, nd) == 1;
+      bounds_ok = if nd == t.root then n >= 1 && n <= 7 else n >= 3 && n <= 7;
+      sorted_ok = loop j {
+        initial .s_ok = true;
+        while j + 1 < n && s_ok;
+        s_ok' = bt_get(t.keys, nd * 7 + j) < bt_get(t.keys, nd * 7 + j + 1);
+      }.s_ok;
+      dep_ok = if is_leaf then leaf_dep < 0 || leaf_dep == dep else true;
+      leaf_dep' = if is_leaf && leaf_dep < 0 then dep else leaf_dep;
+      ok' = bounds_ok && sorted_ok && dep_ok;
+      cnt' = cnt + n;
+      bnd = s_nd.slice(0, top);
+      bdp = s_dep.slice(0, top);
+      pushed = if is_leaf then BtStack(nds: bnd, deps: bdp) else bt_push_ch(t, nd, n, dep, bnd, bdp);
+      s_nd' = pushed.nds;
+      s_dep' = pushed.deps;
+    };
+    ks = btree_to_keys(t);
+    strict = loop j {
+      initial .s_ok = ks.len == t.len;
+      while j + 1 < ks.len && s_ok;
+      s_ok' = bt_get(ks, j) < bt_get(ks, j + 1);
+    }.s_ok;
+    st.ok && st.cnt == t.len && strict
+  }
+}

@@ -23,23 +23,15 @@ import check.elab.kernel_bridge_step.{
   kfresh_sym,
 };
 
-/// Lower bound of valid Unicode scalar values (`0`).
-local UNICODE_MIN_SCALAR = 0;
-
-/// Expected single-codepoint length for `char32(str)`.
-local SINGLE_CODEPOINT_LEN = 1;
-
-/// First tuple/array index for single-codepoint extraction.
-local FIRST_CODEPOINT_IDX = 0;
-
-/// Highest scalar value below the UTF-16 surrogate gap (`0xD7FF`).
-local UNICODE_SURROGATE_LO_END = 0xD7FF;
-
-/// Lowest scalar value above the UTF-16 surrogate gap (`0xE000`).
-local UNICODE_SURROGATE_HI_START = 0xE000;
-
-/// Maximum valid Unicode scalar value (`0x10_FFFF`).
-local UNICODE_MAX_SCALAR = 0x10_FFFF;
+/// Auto-total constant map of local numeric constants.
+local C = {
+  #unicodeMinScalar -> 0,
+  #singleCodepointLen -> 1,
+  #firstCodepointIdx -> 0,
+  #unicodeSurrogateLoEnd -> 0xD7FF,
+  #unicodeSurrogateHiStart -> 0xE000,
+  #unicodeMaxScalar -> 0x10_FFFF,
+};
 
 /// Allocates a kernel `#lit(val_int(n))` term.
 local klit_int(ctx: KernelLowerer, n: int, span: Span) -> (KernelLowerer, TermId) {
@@ -111,8 +103,8 @@ emit_kernel_char32(ctx: KernelLowerer, x: TermId, arg_is_str: bool, span: Span) 
     (cc, cv1) = kalloc(cb, #var(cps_sym), span);
     (cd, cv2) = kalloc(cc, #var(cps_sym), span);
     (ce, ln) = kalloc(cd, #prim(#arrayLen, [cv1]), span);
-    (cf, t1) = klit_int(ce, SINGLE_CODEPOINT_LEN, span);
-    (cg, t0) = klit_int(cf, FIRST_CODEPOINT_IDX, span);
+    (cf, t1) = klit_int(ce, C[#singleCodepointLen], span);
+    (cg, t0) = klit_int(cf, C[#firstCodepointIdx], span);
     (ch, cond) = kalloc(cg, #prim(#eq, [ln, t1]), span);
     (ci, ch_t) = kalloc(ch, #prim(#tupleGet, [cv2, t0]), span);
     (cj, br) = kalloc(ci, #ifExpr(cond, ch_t, inv_t), span);
@@ -122,10 +114,10 @@ emit_kernel_char32(ctx: KernelLowerer, x: TermId, arg_is_str: bool, span: Span) 
     (cb, xv3) = kalloc(ca, #var(x_sym), span);
     (cc, xv4) = kalloc(cb, #var(x_sym), span);
     (cd, xv5) = kalloc(cc, #var(x_sym), span);
-    (ce, t_min) = klit_int(cd, UNICODE_MIN_SCALAR, span);
-    (cf, t_lo) = klit_int(ce, UNICODE_SURROGATE_LO_END, span);
-    (cg, t_hi) = klit_int(cf, UNICODE_SURROGATE_HI_START, span);
-    (ch, t_max) = klit_int(cg, UNICODE_MAX_SCALAR, span);
+    (ce, t_min) = klit_int(cd, C[#unicodeMinScalar], span);
+    (cf, t_lo) = klit_int(ce, C[#unicodeSurrogateLoEnd], span);
+    (cg, t_hi) = klit_int(cf, C[#unicodeSurrogateHiStart], span);
+    (ch, t_max) = klit_int(cg, C[#unicodeMaxScalar], span);
     (ci, ge0) = kalloc(ch, #prim(#ge, [xv, t_min]), span);
     (cj, le_lo) = kalloc(ci, #prim(#le, [xv2, t_lo]), span);
     (ck, lo_ok) = kalloc(cj, #prim(#and, [ge0, le_lo]), span);

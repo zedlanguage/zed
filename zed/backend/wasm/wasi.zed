@@ -2,9 +2,62 @@
 //! capability-scoped imports, fail-closed capability & `@cryptosafe` port-isolation matrix, and
 //! V8-instantiable Browser Runtime Shim binary emitter (`alloc`/`free`/`handle`/`eval`).
 
-local wasm_wasi_hex_nib(c: int) -> int = if c >= 48 && c <= 57 { c - 48 } else if c >= 97 && c <= 102 {
-  c - 87
-} else if c >= 65 && c <= 70 { c - 55 } else { 0 };
+/// WASI Preview 2 capability identifiers (`#atom <-> cap_id`) as a bidirectional map.
+WASM_WASI_CAP = {
+  #stdio <-> 0,
+  #fs <-> 1,
+  #clock <-> 2,
+  #random <-> 3,
+  #net <-> 4,
+  #process <-> 5,
+  #fifoMmio <-> 6,
+};
+
+/// WASI Preview 2 capability grant bitmasks (`#atom <-> bitmask`) as a bidirectional map.
+WASM_WASI_MASK = { #stdio <-> 1, #fs <-> 2, #clock <-> 4, #random <-> 8, #net <-> 16, #allGranted <-> 31 };
+
+local WASM_WASI_SEC = {
+  #type <-> 1,
+  #import <-> 2,
+  #function <-> 3,
+  #memory <-> 5,
+  #global <-> 6,
+  #export <-> 7,
+  #code <-> 10,
+};
+
+local WASM_WASI_ENC = {
+  #asciiZero -> 48,
+  #asciiNine -> 57,
+  #asciiUpperA -> 65,
+  #asciiUpperF -> 70,
+  #asciiLowerA -> 97,
+  #asciiLowerF -> 102,
+  #hexUpperOff -> 55,
+  #hexLowerOff -> 87,
+  #hexBase -> 16,
+  #lebMax -> 12,
+  #lebBase -> 128,
+  #lebSign -> 64,
+  #maxPages -> 16,
+  #maxAlloc -> 1048576,
+  #pageMask -> 65535,
+  #liveMagic -> 1514488881,
+  #opEnd -> 11,
+  #opLocalGet -> 32,
+  #opGlobalGet -> 35,
+  #opI32Const -> 65,
+  #opI32LtS -> 72,
+  #valI32 -> 127,
+};
+
+local wasm_wasi_hex_nib(c: int) -> int = if c >= WASM_WASI_ENC[#asciiZero] && c <= WASM_WASI_ENC[#asciiNine] {
+  c - WASM_WASI_ENC[#asciiZero]
+} else if c >= WASM_WASI_ENC[#asciiLowerA] && c <= WASM_WASI_ENC[#asciiLowerF] {
+  c - WASM_WASI_ENC[#hexLowerOff]
+} else if c >= WASM_WASI_ENC[#asciiUpperA] && c <= WASM_WASI_ENC[#asciiUpperF] {
+  c - WASM_WASI_ENC[#hexUpperOff]
+} else { 0 };
 
 local wasm_wasi_hex(s: Utf8String) -> Vec(int) {
   bs = s.bytes();
@@ -12,35 +65,17 @@ local wasm_wasi_hex(s: Utf8String) -> Vec(int) {
   loop i {
     initial .out: Vec(int) = [];
     while i < pairs;
-    hi = wasm_wasi_hex_nib(bs[i * 2] else #outOfBounds -> 48);
-    lo = wasm_wasi_hex_nib(bs[i * 2 + 1] else #outOfBounds -> 48);
-    out' = out.push(hi * 16 + lo);
+    hi = wasm_wasi_hex_nib(bs[i * 2] else #outOfBounds -> WASM_WASI_ENC[#asciiZero]);
+    lo = wasm_wasi_hex_nib(bs[i * 2 + 1] else #outOfBounds -> WASM_WASI_ENC[#asciiZero]);
+    out' = out.push(hi * WASM_WASI_ENC[#hexBase] + lo);
   }.out
 }
 
-WASI_CAP_STDIO() -> int = 0;
+/// WASI monotonic-clock capability bitmask (`4`).
+WASI_MASK_CLOCK() -> int = WASM_WASI_MASK[#clock];
 
-WASI_CAP_FS() -> int = 1;
-
-WASI_CAP_CLOCK() -> int = 2;
-
-WASI_CAP_RANDOM() -> int = 3;
-
-WASI_CAP_NET() -> int = 4;
-
-WASI_CAP_PROCESS() -> int = 5;
-
-WASI_CAP_FIFO_MMIO() -> int = 6;
-
-WASI_MASK_STDIO() -> int = 1;
-
-WASI_MASK_FS() -> int = 2;
-
-WASI_MASK_CLOCK() -> int = 4;
-
-WASI_MASK_RANDOM() -> int = 8;
-
-WASI_MASK_NET() -> int = 16;
+/// WASI random-bytes capability bitmask (`8`).
+WASI_MASK_RANDOM() -> int = WASM_WASI_MASK[#random];
 
 /// Verifies a WASI capability grant against `granted_mask`: rejects `process`/`fifo_pin` with
 /// `#targetBlocker`, any port in `@cryptosafe` with `#cryptosafeViolation`, and ambient caps with
@@ -48,9 +83,9 @@ WASI_MASK_NET() -> int = 16;
 wasm_wasi_check_grant(cap_id: int, granted_mask: int, is_cryptosafe: bool) -> int
   | #targetBlocker
   | #cryptosafeViolation
-  | #permissionDenied = if cap_id == WASI_CAP_PROCESS() || cap_id == WASI_CAP_FIFO_MMIO() {
+  | #permissionDenied = if cap_id == WASM_WASI_CAP[#process] || cap_id == WASM_WASI_CAP[#fifoMmio] {
   #targetBlocker
-} else if cap_id < 0 || cap_id > WASI_CAP_FIFO_MMIO() { #permissionDenied } else if is_cryptosafe {
+} else if cap_id < 0 || cap_id > WASM_WASI_CAP[#fifoMmio] { #permissionDenied } else if is_cryptosafe {
   #cryptosafeViolation
 } else {
   bit = shl(1, cap_id);
@@ -66,15 +101,16 @@ wasm_wasi_browser_export_arity(export_id: int) -> int | #invalidExport = match e
   _ -> #invalidExport,
 };
 
+/// Pushes an unsigned LEB128 encoding of `val` onto `buf`.
 wasm_wasi_push_uleb(buf: Vec(int), val: int) -> Vec(int) {
   w = loop t {
     initial rem = val;
     initial .out = buf;
     initial done = false;
-    while !done && t < 12;
-    b7 = rem mod 128;
-    nxt = rem div 128;
-    b = if nxt == 0 then b7 else b7 + 128;
+    while !done && t < WASM_WASI_ENC[#lebMax];
+    b7 = rem mod WASM_WASI_ENC[#lebBase];
+    nxt = rem div WASM_WASI_ENC[#lebBase];
+    b = if nxt == 0 then b7 else b7 + WASM_WASI_ENC[#lebBase];
     rem' = nxt;
     out' = out.push(b);
     done' = nxt == 0;
@@ -82,17 +118,18 @@ wasm_wasi_push_uleb(buf: Vec(int), val: int) -> Vec(int) {
   w.out
 }
 
+/// Pushes a signed LEB128 encoding of `val` onto `buf`.
 wasm_wasi_push_sleb(buf: Vec(int), val: int) -> Vec(int) {
   w = loop t {
     initial rem = val;
     initial .out = buf;
     initial done = false;
-    while !done && t < 12;
-    b7 = rem mod 128;
-    nxt = rem div 128;
-    s = b7 >= 64;
+    while !done && t < WASM_WASI_ENC[#lebMax];
+    b7 = rem mod WASM_WASI_ENC[#lebBase];
+    nxt = rem div WASM_WASI_ENC[#lebBase];
+    s = b7 >= WASM_WASI_ENC[#lebSign];
     fin = nxt == 0 && !s || nxt == -1 && s;
-    b = if fin then b7 else b7 + 128;
+    b = if fin then b7 else b7 + WASM_WASI_ENC[#lebBase];
     rem' = nxt;
     out' = out.push(b);
     done' = fin;
@@ -100,6 +137,7 @@ wasm_wasi_push_sleb(buf: Vec(int), val: int) -> Vec(int) {
   w.out
 }
 
+/// Appends all bytes from `src` onto `dst` in `O(src.len)` time.
 wasm_wasi_append(dst: Vec(int), src: Vec(int)) -> Vec(int) {
   n = src.len;
   w = loop t {
@@ -111,55 +149,58 @@ wasm_wasi_append(dst: Vec(int), src: Vec(int)) -> Vec(int) {
   w.out
 }
 
+/// Frames a WebAssembly section with `sec_id` and its ULEB128 payload byte length.
 wasm_wasi_section(sec_id: int, payload: Vec(int)) -> Vec(int) = wasm_wasi_append(
   wasm_wasi_push_uleb([sec_id], payload.len),
   payload,
 );
 
+/// Encodes a length-prefixed WebAssembly name vector from `bytes`.
 wasm_wasi_name(bytes: Vec(int)) -> Vec(int) = wasm_wasi_append(wasm_wasi_push_uleb([], bytes.len), bytes);
 
-// ASCII byte vectors for canonical WASI Preview 2 component-interface imports: "wasi:cli/stdout@0.2.0"
+/// ASCII bytes for WASI Preview 2 module `"wasi:cli/stdout@0.2.0"`.
 wasm_wasi_mod_stdout() -> Vec(int) = wasm_wasi_hex("776173693a636c692f7374646f757440302e322e30");
 
-// "get-stdout"
+/// ASCII bytes for WASI Preview 2 function `"get-stdout"`.
 wasm_wasi_fn_get_stdout() -> Vec(int) = [103, 101, 116, 45, 115, 116, 100, 111, 117, 116];
 
-// "wasi:io/streams@0.2.0"
+/// ASCII bytes for WASI Preview 2 module `"wasi:io/streams@0.2.0"`.
 wasm_wasi_mod_streams() -> Vec(int) = wasm_wasi_hex("776173693a696f2f73747265616d7340302e322e30");
 
-// "[method]output-stream.blocking-write-and-flush"
+/// ASCII bytes for WASI Preview 2 method `"[method]output-stream.blocking-write-and-flush"`.
 wasm_wasi_fn_write_flush() -> Vec(int) = wasm_wasi_hex(
   "5b6d6574686f645d6f75747075742d73747265616d2e626c6f636b696e672d7772697465" ++ "2d616e642d666c757368",
 );
 
-// "wasi:filesystem/types@0.2.0"
+/// ASCII bytes for WASI Preview 2 module `"wasi:filesystem/types@0.2.0"`.
 wasm_wasi_mod_fs() -> Vec(int) = wasm_wasi_hex("776173693a66696c6573797374656d2f747970657340302e322e30");
 
-// "[method]descriptor.open-at"
+/// ASCII bytes for WASI Preview 2 method `"[method]descriptor.open-at"`.
 wasm_wasi_fn_open_at() -> Vec(int) = wasm_wasi_hex("5b6d6574686f645d64657363726970746f722e6f70656e2d6174");
 
-// "wasi:clocks/monotonic-clock@0.2.0"
+/// ASCII bytes for WASI Preview 2 module `"wasi:clocks/monotonic-clock@0.2.0"`.
 wasm_wasi_mod_clock() -> Vec(int) = wasm_wasi_hex(
   "776173693a636c6f636b732f6d6f6e6f746f6e69632d636c6f636b40302e322e30",
 );
 
-// "now"
+/// ASCII bytes for WASI Preview 2 function `"now"`.
 wasm_wasi_fn_now() -> Vec(int) = [110, 111, 119];
 
-// "wasi:random/random@0.2.0"
+/// ASCII bytes for WASI Preview 2 module `"wasi:random/random@0.2.0"`.
 wasm_wasi_mod_random() -> Vec(int) = wasm_wasi_hex("776173693a72616e646f6d2f72616e646f6d40302e322e30");
 
-// "get-random-bytes"
+/// ASCII bytes for WASI Preview 2 function `"get-random-bytes"`.
 wasm_wasi_fn_random_bytes() -> Vec(int) = wasm_wasi_hex("6765742d72616e646f6d2d6279746573");
 
-// "wasi:sockets/tcp@0.2.0"
+/// ASCII bytes for WASI Preview 2 module `"wasi:sockets/tcp@0.2.0"`.
 wasm_wasi_mod_net() -> Vec(int) = wasm_wasi_hex("776173693a736f636b6574732f74637040302e322e30");
 
-// "[method]tcp-socket.start-connect"
+/// ASCII bytes for WASI Preview 2 method `"[method]tcp-socket.start-connect"`.
 wasm_wasi_fn_connect() -> Vec(int) = wasm_wasi_hex(
   "5b6d6574686f645d7463702d736f636b65742e73746172742d636f6e6e656374",
 );
 
+/// Encodes one WebAssembly function import entry `(module, name, desc=0, type_idx)`.
 wasm_wasi_import_entry(mod_bytes: Vec(int), fn_bytes: Vec(int), type_idx: int) -> Vec(int) {
   b0 = wasm_wasi_append(wasm_wasi_name(mod_bytes), wasm_wasi_name(fn_bytes));
   wasm_wasi_push_uleb(b0.push(0), type_idx)
@@ -170,19 +211,17 @@ wasm_wasi_import_entry(mod_bytes: Vec(int), fn_bytes: Vec(int), type_idx: int) -
 wasm_wasi_emit_import_module(granted_mask: int, is_cryptosafe: bool) -> Vec(int)
   | #permissionDenied
   | #cryptosafeViolation = if is_cryptosafe { #cryptosafeViolation } else if granted_mask <= 0
-  || granted_mask > 31 { #permissionDenied } else {
-  // WASI 0.2.0 Canonical ABI types: 0:()->i32, 1:(i32x4)->(), 2:()->i64, 3:(i64,i32)->(), 4:(i32x7)->(),
-  // 5:(i32x15)->().
+  || granted_mask > WASM_WASI_MASK[#allGranted] { #permissionDenied } else {
   type_payload = wasm_wasi_hex(
     "066000017f60047f7f7f7f006000017e60027e7f0060077f7f7f7f7f7f7f00600f7f7f7f"
       ++ "7f7f7f7f7f7f7f7f7f7f7f7f00",
   );
-  sec_type = wasm_wasi_section(1, type_payload);
-  has_stdio = bitAnd(granted_mask, WASI_MASK_STDIO()) != 0;
-  has_fs = bitAnd(granted_mask, WASI_MASK_FS()) != 0;
-  has_clock = bitAnd(granted_mask, WASI_MASK_CLOCK()) != 0;
-  has_rand = bitAnd(granted_mask, WASI_MASK_RANDOM()) != 0;
-  has_net = bitAnd(granted_mask, WASI_MASK_NET()) != 0;
+  sec_type = wasm_wasi_section(WASM_WASI_SEC[#type], type_payload);
+  has_stdio = bitAnd(granted_mask, WASM_WASI_MASK[#stdio]) != 0;
+  has_fs = bitAnd(granted_mask, WASM_WASI_MASK[#fs]) != 0;
+  has_clock = bitAnd(granted_mask, WASM_WASI_MASK[#clock]) != 0;
+  has_rand = bitAnd(granted_mask, WASM_WASI_MASK[#random]) != 0;
+  has_net = bitAnd(granted_mask, WASM_WASI_MASK[#net]) != 0;
   i0 = if has_stdio then wasm_wasi_append(
     wasm_wasi_import_entry(wasm_wasi_mod_stdout(), wasm_wasi_fn_get_stdout(), 0),
     wasm_wasi_import_entry(wasm_wasi_mod_streams(), wasm_wasi_fn_write_flush(), 1),
@@ -201,16 +240,18 @@ wasm_wasi_emit_import_module(granted_mask: int, is_cryptosafe: bool) -> Vec(int)
   i3 = if has_net then wasm_wasi_append(i2, e_net) else i2;
   imp_count = if has_net then c2 + 1 else c2;
   imp_pl = wasm_wasi_append(wasm_wasi_push_uleb([], imp_count), i3);
-  sec_imp = if imp_count > 0 then wasm_wasi_section(2, imp_pl) else [];
-
-  // Defined function index = imp_count: export "wasi_probe" () -> i32 returning granted_mask
-  sec_func = wasm_wasi_section(3, [1, 0]);
-  // "wasi_probe" = [119,97,115,105,95,112,114,111,98,101]
+  sec_imp = if imp_count > 0 then wasm_wasi_section(WASM_WASI_SEC[#import], imp_pl) else [];
+  sec_func = wasm_wasi_section(WASM_WASI_SEC[#function], [1, 0]);
   exp_name = wasm_wasi_name([119, 97, 115, 105, 95, 112, 114, 111, 98, 101]);
-  sec_exp = wasm_wasi_section(7, wasm_wasi_push_uleb(wasm_wasi_append([1], exp_name).push(0), imp_count));
-  probe_body = [0, 65, granted_mask, 11];
-  sec_code = wasm_wasi_section(10, wasm_wasi_append(wasm_wasi_push_uleb([1], probe_body.len), probe_body));
-
+  sec_exp = wasm_wasi_section(
+    WASM_WASI_SEC[#export],
+    wasm_wasi_push_uleb(wasm_wasi_append([1], exp_name).push(0), imp_count),
+  );
+  probe_body = [0, WASM_WASI_ENC[#opI32Const], granted_mask, WASM_WASI_ENC[#opEnd]];
+  sec_code = wasm_wasi_section(
+    WASM_WASI_SEC[#code],
+    wasm_wasi_append(wasm_wasi_push_uleb([1], probe_body.len), probe_body),
+  );
   m0 = wasm_wasi_append([0, 97, 115, 109, 1, 0, 0, 0], sec_type);
   m1 = wasm_wasi_append(m0, sec_imp);
   m2 = wasm_wasi_append(m1, sec_func);
@@ -222,16 +263,10 @@ wasm_wasi_emit_import_module(granted_mask: int, is_cryptosafe: bool) -> Vec(int)
 /// `zed_browser_alloc`, `zed_browser_free` (LIVE header `0x5A454431`), `zed_browser_handle_count`, and
 /// `zed_browser_eval(ptr, len) -> i64`.
 wasm_wasi_emit_browser_shim_module() -> Vec(int) {
-  // Types: 0: (i32) -> i32, 1: () -> i32, 2: (i32, i32) -> i64
-  sec_type = wasm_wasi_section(1, wasm_wasi_hex("0360017f017f6000017f60027f7f017e"));
-  // Functions: 0=alloc(ty 0), 1=free(ty 0), 2=handle_count(ty 1), 3=eval(ty 2)
-  sec_func = wasm_wasi_section(3, [4, 0, 0, 1, 2]);
-  // Memory 0: flags=1 (has max), min=1 page, max=16 pages
-  sec_mem = wasm_wasi_section(5, [1, 1, 1, 16]);
-  // Globals: 0=bump_ptr (mut i32=1016; first payload at 1024 after 8B header), 1=live_handles (0)
-  sec_glob = wasm_wasi_section(6, wasm_wasi_hex("027f0141f8070b7f0141000b"));
-  // Export names in ASCII: "memory", "zed_browser_alloc", "zed_browser_free", "zed_browser_handle_count",
-  // "zed_browser_eval"
+  sec_type = wasm_wasi_section(WASM_WASI_SEC[#type], wasm_wasi_hex("0360017f017f6000017f60027f7f017e"));
+  sec_func = wasm_wasi_section(WASM_WASI_SEC[#function], [4, 0, 0, 1, 2]);
+  sec_mem = wasm_wasi_section(WASM_WASI_SEC[#memory], [1, 1, 1, WASM_WASI_ENC[#maxPages]]);
+  sec_glob = wasm_wasi_section(WASM_WASI_SEC[#global], wasm_wasi_hex("027f0141f8070b7f0141000b"));
   e0 = wasm_wasi_append(wasm_wasi_name([109, 101, 109, 111, 114, 121]), [2, 0]);
   e1 = wasm_wasi_append(wasm_wasi_name(wasm_wasi_hex("7a65645f62726f777365725f616c6c6f63")), [0, 0]);
   e2 = wasm_wasi_append(wasm_wasi_name(wasm_wasi_hex("7a65645f62726f777365725f66726565")), [0, 1]);
@@ -244,30 +279,34 @@ wasm_wasi_emit_browser_shim_module() -> Vec(int) {
     wasm_wasi_append(wasm_wasi_append(wasm_wasi_append([5], e0), e1), e2),
     wasm_wasi_append(e3, e4),
   );
-  sec_exp = wasm_wasi_section(7, exp_all);
-
-  // Body 0: alloc(len: i32) -> i32 (returns -1 fail-closed on len < 0, overflow, or OOM; reserves an 8B LIVE
-  // header at ptr-8 stamped with 0x5A454431, advances g0 monotonically). Locals: 1=ptr(i32), 2=end(i32),
-  // 3=cur_bytes(i32)
-  a0 = wasm_wasi_push_sleb([1, 3, 127, 32, 0, 65, 0, 72, 32, 0, 65], 1048576);
+  sec_exp = wasm_wasi_section(WASM_WASI_SEC[#export], exp_all);
+  a_pre = [
+    1,
+    3,
+    WASM_WASI_ENC[#valI32],
+    WASM_WASI_ENC[#opLocalGet],
+    0,
+    WASM_WASI_ENC[#opI32Const],
+    0,
+    WASM_WASI_ENC[#opI32LtS],
+    WASM_WASI_ENC[#opLocalGet],
+    0,
+    WASM_WASI_ENC[#opI32Const],
+  ];
+  a0 = wasm_wasi_push_sleb(a_pre, WASM_WASI_ENC[#maxAlloc]);
   a1 = wasm_wasi_append(a0, wasm_wasi_hex("4a720440417f0f0b230041086a220120006a41076a417871220241"));
-  a2 = wasm_wasi_push_sleb(a1, 1048576);
+  a2 = wasm_wasi_push_sleb(a1, WASM_WASI_ENC[#maxAlloc]);
   a3 = wasm_wasi_append(a2, wasm_wasi_hex("4a0440417f0f0b3f004110742103200220034a0440200220036b41"));
-  a4 = wasm_wasi_push_sleb(a3, 65535);
+  a4 = wasm_wasi_push_sleb(a3, WASM_WASI_ENC[#pageMask]);
   a5 = wasm_wasi_append(a4, wasm_wasi_hex("6a4110764000417f460440417f0f0b0b200141086b41"));
-  a6 = wasm_wasi_push_sleb(a5, 1514488881);
+  a6 = wasm_wasi_push_sleb(a5, WASM_WASI_ENC[#liveMagic]);
   b_alloc = wasm_wasi_append(a6, wasm_wasi_hex("36020020022400230141016a240120010b"));
-  // Body 1: free(ptr: i32) -> i32: validates ptr & LIVE header 0x5A454431, clears it once, decrements g1. g0
-  // never rewinds, preventing UAF overlap while keeping double-free idempotent.
   bf0 = wasm_wasi_push_sleb(
     wasm_wasi_hex("0020004180084e200023004c71200041077145710440200041086b28020041"),
-    1514488881,
+    WASM_WASI_ENC[#liveMagic],
   );
   b_free = wasm_wasi_append(bf0, wasm_wasi_hex("460440200041086b4100360200230141016b24010b0b23010b"));
-  // Body 2: handle_count() -> i32: return g1
-  b_count = [0, 35, 1, 11];
-  // Body 3: eval(ptr: i32, len: i32) -> i64: sum bytes memory[ptr + i] for i in 0..<len locals: 2=i(i32),
-  // 3=acc(i64)
+  b_count = [0, WASM_WASI_ENC[#opGlobalGet], 1, WASM_WASI_ENC[#opEnd]];
   b_eval = wasm_wasi_hex(
     "02017f017e02400340200220014e0d012003200020026a2d0000ad7c2103200241016a21" ++ "020c000b0b20030b",
   );
@@ -275,8 +314,7 @@ wasm_wasi_emit_browser_shim_module() -> Vec(int) {
   c1 = wasm_wasi_append(wasm_wasi_push_uleb(c0, b_free.len), b_free);
   c2 = wasm_wasi_append(wasm_wasi_push_uleb(c1, b_count.len), b_count);
   c3 = wasm_wasi_append(wasm_wasi_push_uleb(c2, b_eval.len), b_eval);
-  sec_code = wasm_wasi_section(10, c3);
-
+  sec_code = wasm_wasi_section(WASM_WASI_SEC[#code], c3);
   m0 = wasm_wasi_append([0, 97, 115, 109, 1, 0, 0, 0], sec_type);
   m1 = wasm_wasi_append(m0, sec_func);
   m2 = wasm_wasi_append(m1, sec_mem);
@@ -285,17 +323,21 @@ wasm_wasi_emit_browser_shim_module() -> Vec(int) {
   wasm_wasi_append(m4, sec_code)
 }
 
+/// Self-check covering WASI capability-scoped imports, browser shim emission, and fail-closed grants.
 wasm_wasi_self_check() -> int {
   imp_mod = wasm_wasi_emit_import_module(13, false) else (#permissionDenied | #cryptosafeViolation) -> [];
   shim_mod = wasm_wasi_emit_browser_shim_module();
   deny_zero = match wasm_wasi_emit_import_module(0, false) { #permissionDenied -> 1, _ -> 0 };
   deny_cs = match wasm_wasi_emit_import_module(1, true) { #cryptosafeViolation -> 1, _ -> 0 };
-  deny_proc = match wasm_wasi_check_grant(WASI_CAP_PROCESS(), 31, false) { #targetBlocker -> 1, _ -> 0 };
-  deny_amb = match wasm_wasi_check_grant(WASI_CAP_CLOCK(), WASI_MASK_STDIO(), false) {
+  deny_proc = match wasm_wasi_check_grant(WASM_WASI_CAP[#process], WASM_WASI_MASK[#allGranted], false) {
+    #targetBlocker -> 1,
+    _ -> 0,
+  };
+  deny_amb = match wasm_wasi_check_grant(WASM_WASI_CAP[#clock], WASM_WASI_MASK[#stdio], false) {
     #permissionDenied -> 1,
     _ -> 0,
   };
-  ok_io = wasm_wasi_check_grant(WASI_CAP_STDIO(), WASI_MASK_STDIO(), false)
+  ok_io = wasm_wasi_check_grant(WASM_WASI_CAP[#stdio], WASM_WASI_MASK[#stdio], false)
     else (#targetBlocker | #cryptosafeViolation | #permissionDenied) -> 99;
   imp_mod.len + shim_mod.len + deny_zero + deny_cs + deny_proc + deny_amb + ok_io
 }

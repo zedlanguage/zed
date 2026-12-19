@@ -1,0 +1,334 @@
+//! AArch64 Runtime Power-of-2 Dynamic Unsigned Remainder Fast Path, Single-Compare Signed Bounds Guard
+//! (`ea <=s len - 8`), Dynamic 1D/2D Counted-Loop Bounds Hoisting, and Native Loop Idioms (§10.5,
+//! `PortCaps = []`).
+
+import consts.{A64_COND, A64_ENC, A64_OP, A64_REG};
+import encode.{mk_inst};
+import encode_ext.{ok_r30};
+import lower_ops.{emit_mov_imm64, emit_w};
+
+/// Architecture and loop-idiom constants for AArch64 fast-rem, bounds, and unroll lowering.
+local A64_FRB_K = {
+  #word_bytes -> 8,
+  #pair_bytes -> 16,
+  #chunk32 -> 32,
+  #unroll2 -> 2,
+  #unroll4 -> 4,
+  #trap_bounds -> 103,
+  #max_uoff_stride -> 4096,
+  #body_add_acc -> 1,
+  #body_xor_acc -> 2,
+  #body_scale_store -> 3,
+};
+
+/// Specification for hoisting a dynamic 1D counted-loop bounds check into the loop preheader.
+struct Arm64LoopBounds1DSpec {
+  r_base: int,
+  r_trip: int,
+  r_len: int,
+  stride: int,
+  elem_width: int,
+  base_nonneg_proven: bool,
+  trip_nonneg_proven: bool,
+}
+
+/// Specification for hoisting a dynamic 2D counted-loop bounds check into the outer loop preheader.
+struct Arm64LoopBounds2DSpec {
+  r_base: int,
+  r_rows: int,
+  r_cols: int,
+  r_len: int,
+  row_stride: int,
+  col_stride: int,
+  elem_width: int,
+  nonneg_proven: bool,
+}
+
+/// Returns `true` iff [r] is a valid non-scratch GPR (excludes `x16`, `x17`, `x18`, `fp`, `lr`, `sp`).
+local ok_gpr(r: int) -> bool = ok_r30(r)
+  && r != A64_REG[#x16]
+  && r != A64_REG[#x17]
+  && r != A64_REG[#x18]
+  && r != A64_REG[#fp]
+  && r != A64_REG[#lr];
+
+/// Emits a branch-predicted power-of-2 fast path for dynamic unsigned remainder:
+/// `(d & (d - 1)) == 0 ? a & (d - 1) : a %u d`, trapping `#101` on `d == 0`.
+///
+/// Fails closed with `#cryptosafeForbidden` when [cryptosafe] is `true`, and `#invalidReg` on
+/// scratch-register collisions.
+arm64_emit_dyn_urem_pow2_guarded(ws: [int], rd: int, ra: int, rb: int, cryptosafe: bool) -> [int]
+  | #cryptosafeForbidden
+  | #invalidReg {
+  if cryptosafe { #cryptosafeForbidden } else if !ok_gpr(rd) || !ok_gpr(ra) || !ok_gpr(rb) {
+    #invalidReg
+  } else {
+    ib = A64_ENC[#insn_bytes];
+    w0 = emit_w(ws, mk_inst(A64_OP[#cbnz], rb, 0, 0, 0, 3 * ib, 0, 0));
+    w1 = emit_w(w0, mk_inst(A64_OP[#movz], A64_REG[#x0], 0, 0, 0, A64_ENC[#trap_div_zero], 0, 0));
+    w2 = emit_w(w1, mk_inst(A64_OP[#brk], 0, 0, 0, 0, A64_ENC[#trap_div_zero], 0, 0));
+    w3 = emit_w(w2, mk_inst(A64_OP[#sub_imm], A64_REG[#x16], rb, 0, 0, 1, 0, 0));
+    w4 = emit_w(w3, mk_inst(A64_OP[#and_reg], A64_REG[#x17], rb, A64_REG[#x16], 0, 0, 0, 0));
+    w5 = emit_w(w4, mk_inst(A64_OP[#cbnz], A64_REG[#x17], 0, 0, 0, 3 * ib, 0, 0));
+    w6 = emit_w(w5, mk_inst(A64_OP[#and_reg], rd, ra, A64_REG[#x16], 0, 0, 0, 0));
+    w7 = emit_w(w6, mk_inst(A64_OP[#b], 0, 0, 0, 0, 4 * ib, 0, 0));
+    w8 = emit_w(w7, mk_inst(A64_OP[#udiv], A64_REG[#x16], ra, rb, 0, 0, 0, 0));
+    w9 = emit_w(w8, mk_inst(A64_OP[#mul], A64_REG[#x16], A64_REG[#x16], rb, A64_REG[#zr], 0, 0, 0));
+    emit_w(w9, mk_inst(A64_OP[#sub_reg], rd, ra, A64_REG[#x16], 0, 0, 0, 0))
+  }
+}
+
+/// Emits a single-compare signed bounds guard `ea <=s len - width` (`ea_nonneg_proven` required).
+arm64_emit_signed_bounds_guard(ws: [int], r_ea: int, r_len: int, width: int, ea_nonneg_proven: bool) -> [int]
+  | #unprovenNonNeg
+  | #invalidWidth
+  | #invalidReg {
+  if !ea_nonneg_proven { #unprovenNonNeg } else if width <= 0 || width > A64_ENC[#imm12_mask] {
+    #invalidWidth
+  } else if !ok_gpr(r_ea) || !ok_gpr(r_len) || r_ea == r_len { #invalidReg } else {
+    ib = A64_ENC[#insn_bytes];
+    w0 = emit_w(ws, mk_inst(A64_OP[#sub_imm], A64_REG[#x16], r_len, 0, 0, width, 0, 0));
+    w1 = emit_w(w0, mk_inst(A64_OP[#cmp_reg], A64_REG[#zr], r_ea, A64_REG[#x16], 0, 0, 0, 0));
+    w2 = emit_w(w1, mk_inst(A64_OP[#b_cond], 0, 0, 0, 0, 3 * ib, A64_COND[#le], 0));
+    w3 = emit_w(w2, mk_inst(A64_OP[#movz], A64_REG[#x0], 0, 0, 0, A64_FRB_K[#trap_bounds], 0, 0));
+    emit_w(w3, mk_inst(A64_OP[#brk], 0, 0, 0, 0, A64_FRB_K[#trap_bounds], 0, 0))
+  }
+}
+
+/// Canonical 8-byte single-compare signed bounds guard `ea <=s len - 8`.
+arm64_emit_signed_bounds_guard_8(ws: [int], r_ea: int, r_len: int, ea_nonneg_proven: bool) -> [int]
+  | #unprovenNonNeg
+  | #invalidReg = match arm64_emit_signed_bounds_guard(
+  ws,
+  r_ea,
+  r_len,
+  A64_FRB_K[#word_bytes],
+  ea_nonneg_proven,
+) {
+  #unprovenNonNeg -> #unprovenNonNeg,
+  #invalidWidth -> #invalidReg,
+  #invalidReg -> #invalidReg,
+  out -> out,
+};
+
+/// Returns `true` iff a 1D counted-loop bounds check can be safely hoisted into the preheader.
+arm64_can_hoist_1d_bounds(spec: Arm64LoopBounds1DSpec) -> bool = spec.base_nonneg_proven
+  && spec.trip_nonneg_proven
+  && spec.stride > 0
+  && spec.stride <= A64_ENC[#imm12_mask]
+  && spec.elem_width > 0
+  && spec.elem_width <= A64_ENC[#imm12_mask]
+  && ok_gpr(spec.r_base)
+  && ok_gpr(spec.r_trip)
+  && ok_gpr(spec.r_len)
+  && spec.r_base != spec.r_trip
+  && spec.r_base != spec.r_len
+  && spec.r_trip != spec.r_len;
+
+/// Hoists a dynamic 1D counted-loop bounds check into the loop preheader: skips when `trip <= 0`, otherwise
+/// checks `base + (trip - 1) * stride <=s len - elem_width`.
+arm64_hoist_1d_bounds_guard(ws: [int], spec: Arm64LoopBounds1DSpec) -> [int] | #notHoistable {
+  if !arm64_can_hoist_1d_bounds(spec) { #notHoistable } else {
+    ib = A64_ENC[#insn_bytes];
+    w0 = emit_w(ws, mk_inst(A64_OP[#cmp_imm], A64_REG[#zr], spec.r_trip, 0, 0, 0, 0, 0));
+    w1 = emit_w(w0, mk_inst(A64_OP[#b_cond], 0, 0, 0, 0, 10 * ib, A64_COND[#le], 0));
+    w2 = emit_w(w1, mk_inst(A64_OP[#sub_imm], A64_REG[#x16], spec.r_trip, 0, 0, 1, 0, 0));
+    w3 = emit_w(w2, mk_inst(A64_OP[#movz], A64_REG[#x17], 0, 0, 0, spec.stride, 0, 0));
+    w4 = emit_w(
+      w3,
+      mk_inst(A64_OP[#madd], A64_REG[#x16], A64_REG[#x16], A64_REG[#x17], spec.r_base, 0, 0, 0),
+    );
+    w5 = emit_w(w4, mk_inst(A64_OP[#sub_imm], A64_REG[#x17], spec.r_len, 0, 0, spec.elem_width, 0, 0));
+    w6 = emit_w(w5, mk_inst(A64_OP[#cmp_reg], A64_REG[#zr], A64_REG[#x16], A64_REG[#x17], 0, 0, 0, 0));
+    w7 = emit_w(w6, mk_inst(A64_OP[#b_cond], 0, 0, 0, 0, 3 * ib, A64_COND[#le], 0));
+    w8 = emit_w(w7, mk_inst(A64_OP[#movz], A64_REG[#x0], 0, 0, 0, A64_FRB_K[#trap_bounds], 0, 0));
+    emit_w(w8, mk_inst(A64_OP[#brk], 0, 0, 0, 0, A64_FRB_K[#trap_bounds], 0, 0))
+  }
+}
+
+/// Returns `true` iff a 2D counted-loop bounds check can be safely hoisted into the outer preheader.
+arm64_can_hoist_2d_bounds(spec: Arm64LoopBounds2DSpec) -> bool = spec.nonneg_proven
+  && spec.row_stride > 0
+  && spec.row_stride <= A64_ENC[#imm12_mask]
+  && spec.col_stride > 0
+  && spec.col_stride <= A64_ENC[#imm12_mask]
+  && spec.elem_width > 0
+  && spec.elem_width <= A64_ENC[#imm12_mask]
+  && ok_gpr(spec.r_base)
+  && ok_gpr(spec.r_rows)
+  && ok_gpr(spec.r_cols)
+  && ok_gpr(spec.r_len)
+  && spec.r_base != spec.r_rows
+  && spec.r_base != spec.r_cols
+  && spec.r_base != spec.r_len
+  && spec.r_rows != spec.r_cols
+  && spec.r_rows != spec.r_len
+  && spec.r_cols != spec.r_len
+  && spec.r_base != A64_REG[#x8]
+  && spec.r_rows != A64_REG[#x8]
+  && spec.r_cols != A64_REG[#x8]
+  && spec.r_len != A64_REG[#x8];
+
+/// Hoists a dynamic 2D counted-loop bounds check into the outer preheader: skips if `rows <= 0 || cols <= 0`,
+/// else checks `base + (rows - 1) * row_stride + (cols - 1) * col_stride <=s len - elem_width`.
+arm64_hoist_2d_bounds_guard(ws: [int], spec: Arm64LoopBounds2DSpec) -> [int] | #notHoistable {
+  if !arm64_can_hoist_2d_bounds(spec) { #notHoistable } else {
+    ib = A64_ENC[#insn_bytes];
+    w0 = emit_w(ws, mk_inst(A64_OP[#cmp_imm], A64_REG[#zr], spec.r_rows, 0, 0, 0, 0, 0));
+    w1 = emit_w(w0, mk_inst(A64_OP[#b_cond], 0, 0, 0, 0, 15 * ib, A64_COND[#le], 0));
+    w2 = emit_w(w1, mk_inst(A64_OP[#cmp_imm], A64_REG[#zr], spec.r_cols, 0, 0, 0, 0, 0));
+    w3 = emit_w(w2, mk_inst(A64_OP[#b_cond], 0, 0, 0, 0, 13 * ib, A64_COND[#le], 0));
+    w4 = emit_w(w3, mk_inst(A64_OP[#sub_imm], A64_REG[#x16], spec.r_rows, 0, 0, 1, 0, 0));
+    w5 = emit_w(w4, mk_inst(A64_OP[#movz], A64_REG[#x17], 0, 0, 0, spec.row_stride, 0, 0));
+    w6 = emit_w(
+      w5,
+      mk_inst(A64_OP[#madd], A64_REG[#x16], A64_REG[#x16], A64_REG[#x17], spec.r_base, 0, 0, 0),
+    );
+    w7 = emit_w(w6, mk_inst(A64_OP[#sub_imm], A64_REG[#x8], spec.r_cols, 0, 0, 1, 0, 0));
+    w8 = emit_w(w7, mk_inst(A64_OP[#movz], A64_REG[#x17], 0, 0, 0, spec.col_stride, 0, 0));
+    w9 = emit_w(
+      w8,
+      mk_inst(A64_OP[#madd], A64_REG[#x16], A64_REG[#x8], A64_REG[#x17], A64_REG[#x16], 0, 0, 0),
+    );
+    w10 = emit_w(w9, mk_inst(A64_OP[#sub_imm], A64_REG[#x17], spec.r_len, 0, 0, spec.elem_width, 0, 0));
+    w11 = emit_w(w10, mk_inst(A64_OP[#cmp_reg], A64_REG[#zr], A64_REG[#x16], A64_REG[#x17], 0, 0, 0, 0));
+    w12 = emit_w(w11, mk_inst(A64_OP[#b_cond], 0, 0, 0, 0, 3 * ib, A64_COND[#le], 0));
+    w13 = emit_w(w12, mk_inst(A64_OP[#movz], A64_REG[#x0], 0, 0, 0, A64_FRB_K[#trap_bounds], 0, 0));
+    emit_w(w13, mk_inst(A64_OP[#brk], 0, 0, 0, 0, A64_FRB_K[#trap_bounds], 0, 0))
+  }
+}
+
+/// Emits a native 2x16B (32-byte) `stp` paired constant-fill loop + 8B scalar tail.
+///
+/// Uses `xzr` directly when [fill_val] is `0`, otherwise materializes [fill_val] in `x16` once.
+arm64_emit_const_fill_idiom(ws: [int], r_dst: int, r_cnt: int, fill_val: int) -> [int] | #invalidReg {
+  if !ok_gpr(r_dst) || !ok_gpr(r_cnt) || r_dst == r_cnt { #invalidReg } else {
+    ib = A64_ENC[#insn_bytes];
+    r_val = if fill_val == 0 then A64_REG[#zr] else A64_REG[#x16];
+    w0 = if fill_val == 0 then ws else emit_mov_imm64(ws, A64_REG[#x16], fill_val);
+    // Main 32B (2x STP) loop: 7 instructions per iteration.
+    w1 = emit_w(w0, mk_inst(A64_OP[#cmp_imm], A64_REG[#zr], r_cnt, 0, 0, A64_FRB_K[#unroll4], 0, 0));
+    w2 = emit_w(w1, mk_inst(A64_OP[#b_cond], 0, 0, 0, 0, 6 * ib, A64_COND[#lt], 0));
+    w3 = emit_w(w2, mk_inst(A64_OP[#stp_off], r_val, r_dst, 0, r_val, 0, 0, 0));
+    w4 = emit_w(w3, mk_inst(A64_OP[#stp_off], r_val, r_dst, 0, r_val, A64_FRB_K[#pair_bytes], 0, 0));
+    w5 = emit_w(w4, mk_inst(A64_OP[#add_imm], r_dst, r_dst, 0, 0, A64_FRB_K[#chunk32], 0, 0));
+    w6 = emit_w(w5, mk_inst(A64_OP[#sub_imm], r_cnt, r_cnt, 0, 0, A64_FRB_K[#unroll4], 0, 0));
+    w7 = emit_w(w6, mk_inst(A64_OP[#b], 0, 0, 0, 0, -6 * ib, 0, 0));
+    // Scalar 8B tail loop: 6 instructions.
+    w8 = emit_w(w7, mk_inst(A64_OP[#cmp_imm], A64_REG[#zr], r_cnt, 0, 0, 0, 0, 0));
+    w9 = emit_w(w8, mk_inst(A64_OP[#b_cond], 0, 0, 0, 0, 5 * ib, A64_COND[#le], 0));
+    w10 = emit_w(w9, mk_inst(A64_OP[#str_uoff], r_val, r_dst, 0, 0, 0, 0, 0));
+    w11 = emit_w(w10, mk_inst(A64_OP[#add_imm], r_dst, r_dst, 0, 0, A64_FRB_K[#word_bytes], 0, 0));
+    w12 = emit_w(w11, mk_inst(A64_OP[#sub_imm], r_cnt, r_cnt, 0, 0, 1, 0, 0));
+    emit_w(w12, mk_inst(A64_OP[#b], 0, 0, 0, 0, -5 * ib, 0, 0))
+  }
+}
+
+/// Emits a 4x-unrolled strided constant-fill loop + scalar tail for positive 8-byte-aligned [stride].
+arm64_emit_strided_fill_4x(ws: [int], r_dst: int, r_cnt: int, stride: int, fill_val: int) -> [int]
+  | #invalidReg
+  | #invalidStride {
+  if !ok_gpr(r_dst) || !ok_gpr(r_cnt) || r_dst == r_cnt { #invalidReg } else if stride <= 0
+    || stride mod A64_FRB_K[#word_bytes] != 0
+    || stride * A64_FRB_K[#unroll4] > A64_ENC[#imm12_mask] { #invalidStride } else {
+    ib = A64_ENC[#insn_bytes];
+    r_val = if fill_val == 0 then A64_REG[#zr] else A64_REG[#x16];
+    w0 = if fill_val == 0 then ws else emit_mov_imm64(ws, A64_REG[#x16], fill_val);
+    w1 = emit_w(w0, mk_inst(A64_OP[#cmp_imm], A64_REG[#zr], r_cnt, 0, 0, A64_FRB_K[#unroll4], 0, 0));
+    w2 = emit_w(w1, mk_inst(A64_OP[#b_cond], 0, 0, 0, 0, 8 * ib, A64_COND[#lt], 0));
+    w3 = emit_w(w2, mk_inst(A64_OP[#str_uoff], r_val, r_dst, 0, 0, 0, 0, 0));
+    w4 = emit_w(w3, mk_inst(A64_OP[#str_uoff], r_val, r_dst, 0, 0, stride, 0, 0));
+    w5 = emit_w(w4, mk_inst(A64_OP[#str_uoff], r_val, r_dst, 0, 0, stride * 2, 0, 0));
+    w6 = emit_w(w5, mk_inst(A64_OP[#str_uoff], r_val, r_dst, 0, 0, stride * 3, 0, 0));
+    w7 = emit_w(w6, mk_inst(A64_OP[#add_imm], r_dst, r_dst, 0, 0, stride * A64_FRB_K[#unroll4], 0, 0));
+    w8 = emit_w(w7, mk_inst(A64_OP[#sub_imm], r_cnt, r_cnt, 0, 0, A64_FRB_K[#unroll4], 0, 0));
+    w9 = emit_w(w8, mk_inst(A64_OP[#b], 0, 0, 0, 0, -8 * ib, 0, 0));
+    w10 = emit_w(w9, mk_inst(A64_OP[#cmp_imm], A64_REG[#zr], r_cnt, 0, 0, 0, 0, 0));
+    w11 = emit_w(w10, mk_inst(A64_OP[#b_cond], 0, 0, 0, 0, 5 * ib, A64_COND[#le], 0));
+    w12 = emit_w(w11, mk_inst(A64_OP[#str_uoff], r_val, r_dst, 0, 0, 0, 0, 0));
+    w13 = emit_w(w12, mk_inst(A64_OP[#add_imm], r_dst, r_dst, 0, 0, stride, 0, 0));
+    w14 = emit_w(w13, mk_inst(A64_OP[#sub_imm], r_cnt, r_cnt, 0, 0, 1, 0, 0));
+    emit_w(w14, mk_inst(A64_OP[#b], 0, 0, 0, 0, -5 * ib, 0, 0))
+  }
+}
+
+/// Emits a 2x16B (32-byte) `ldp`/`stp` block-copy idiom + 8B scalar tail when [disjoint_proven] holds.
+arm64_emit_block_copy_idiom(ws: [int], r_dst: int, r_src: int, r_cnt: int, disjoint_proven: bool) -> [int]
+  | #aliasingRisk
+  | #invalidReg {
+  if !disjoint_proven { #aliasingRisk } else if !ok_gpr(r_dst)
+    || !ok_gpr(r_src)
+    || !ok_gpr(r_cnt)
+    || r_dst == r_src
+    || r_dst == r_cnt
+    || r_src == r_cnt { #invalidReg } else {
+    ib = A64_ENC[#insn_bytes];
+    w0 = emit_w(ws, mk_inst(A64_OP[#cmp_imm], A64_REG[#zr], r_cnt, 0, 0, A64_FRB_K[#unroll4], 0, 0));
+    w1 = emit_w(w0, mk_inst(A64_OP[#b_cond], 0, 0, 0, 0, 9 * ib, A64_COND[#lt], 0));
+    w2 = emit_w(w1, mk_inst(A64_OP[#ldp_off], A64_REG[#x16], r_src, 0, A64_REG[#x17], 0, 0, 0));
+    w3 = emit_w(w2, mk_inst(A64_OP[#stp_off], A64_REG[#x16], r_dst, 0, A64_REG[#x17], 0, 0, 0));
+    w4 = emit_w(
+      w3,
+      mk_inst(A64_OP[#ldp_off], A64_REG[#x16], r_src, 0, A64_REG[#x17], A64_FRB_K[#pair_bytes], 0, 0),
+    );
+    w5 = emit_w(
+      w4,
+      mk_inst(A64_OP[#stp_off], A64_REG[#x16], r_dst, 0, A64_REG[#x17], A64_FRB_K[#pair_bytes], 0, 0),
+    );
+    w6 = emit_w(w5, mk_inst(A64_OP[#add_imm], r_src, r_src, 0, 0, A64_FRB_K[#chunk32], 0, 0));
+    w7 = emit_w(w6, mk_inst(A64_OP[#add_imm], r_dst, r_dst, 0, 0, A64_FRB_K[#chunk32], 0, 0));
+    w8 = emit_w(w7, mk_inst(A64_OP[#sub_imm], r_cnt, r_cnt, 0, 0, A64_FRB_K[#unroll4], 0, 0));
+    w9 = emit_w(w8, mk_inst(A64_OP[#b], 0, 0, 0, 0, -9 * ib, 0, 0));
+    // Scalar 8B tail loop.
+    w10 = emit_w(w9, mk_inst(A64_OP[#cmp_imm], A64_REG[#zr], r_cnt, 0, 0, 0, 0, 0));
+    w11 = emit_w(w10, mk_inst(A64_OP[#b_cond], 0, 0, 0, 0, 7 * ib, A64_COND[#le], 0));
+    w12 = emit_w(w11, mk_inst(A64_OP[#ldr_uoff], A64_REG[#x16], r_src, 0, 0, 0, 0, 0));
+    w13 = emit_w(w12, mk_inst(A64_OP[#str_uoff], A64_REG[#x16], r_dst, 0, 0, 0, 0, 0));
+    w14 = emit_w(w13, mk_inst(A64_OP[#add_imm], r_src, r_src, 0, 0, A64_FRB_K[#word_bytes], 0, 0));
+    w15 = emit_w(w14, mk_inst(A64_OP[#add_imm], r_dst, r_dst, 0, 0, A64_FRB_K[#word_bytes], 0, 0));
+    w16 = emit_w(w15, mk_inst(A64_OP[#sub_imm], r_cnt, r_cnt, 0, 0, 1, 0, 0));
+    emit_w(w16, mk_inst(A64_OP[#b], 0, 0, 0, 0, -7 * ib, 0, 0))
+  }
+}
+
+/// Emits one straight-line body step for 2x unrolling (`body_kind`: `1` add, `2` xor, `3` scale-store).
+local emit_unroll2_step(ws: [int], body_kind: int, r_acc: int, r_ptr: int, off: int) -> [int] {
+  w0 = emit_w(ws, mk_inst(A64_OP[#ldr_uoff], A64_REG[#x16], r_ptr, 0, 0, off, 0, 0));
+  if body_kind == A64_FRB_K[#body_add_acc] {
+    emit_w(w0, mk_inst(A64_OP[#add_reg], r_acc, r_acc, A64_REG[#x16], 0, 0, 0, 0))
+  } else if body_kind == A64_FRB_K[#body_xor_acc] {
+    emit_w(w0, mk_inst(A64_OP[#eor_reg], r_acc, r_acc, A64_REG[#x16], 0, 0, 0, 0))
+  } else {
+    w1 = emit_w(w0, mk_inst(A64_OP[#add_reg], A64_REG[#x16], A64_REG[#x16], r_acc, 0, 0, 0, 0));
+    emit_w(w1, mk_inst(A64_OP[#str_uoff], A64_REG[#x16], r_ptr, 0, 0, off, 0, 0))
+  }
+}
+
+/// Emits a 2x-unrolled straight-line counted loop (`r_acc`, `r_ptr`, `r_cnt`) with 1-item epilogue.
+arm64_emit_unroll2_counted_loop(ws: [int], body_kind: int, r_acc: int, r_ptr: int, r_cnt: int) -> [int]
+  | #unsupportedBody
+  | #invalidReg {
+  if body_kind < A64_FRB_K[#body_add_acc] || body_kind > A64_FRB_K[#body_scale_store] {
+    #unsupportedBody
+  } else if !ok_gpr(r_acc)
+    || !ok_gpr(r_ptr)
+    || !ok_gpr(r_cnt)
+    || r_acc == r_ptr
+    || r_acc == r_cnt
+    || r_ptr == r_cnt { #invalidReg } else {
+    ib = A64_ENC[#insn_bytes];
+    step_insns = if body_kind == A64_FRB_K[#body_scale_store] then 3 else 2;
+    body_words = step_insns * 2 + 3;
+    w0 = emit_w(ws, mk_inst(A64_OP[#cmp_imm], A64_REG[#zr], r_cnt, 0, 0, A64_FRB_K[#unroll2], 0, 0));
+    w1 = emit_w(w0, mk_inst(A64_OP[#b_cond], 0, 0, 0, 0, (body_words + 1) * ib, A64_COND[#lt], 0));
+    w2 = emit_unroll2_step(w1, body_kind, r_acc, r_ptr, 0);
+    w3 = emit_unroll2_step(w2, body_kind, r_acc, r_ptr, A64_FRB_K[#word_bytes]);
+    w4 = emit_w(w3, mk_inst(A64_OP[#add_imm], r_ptr, r_ptr, 0, 0, A64_FRB_K[#pair_bytes], 0, 0));
+    w5 = emit_w(w4, mk_inst(A64_OP[#sub_imm], r_cnt, r_cnt, 0, 0, A64_FRB_K[#unroll2], 0, 0));
+    w6 = emit_w(w5, mk_inst(A64_OP[#b], 0, 0, 0, 0, -(body_words + 1) * ib, 0, 0));
+    // 1-item scalar epilogue.
+    w7 = emit_w(w6, mk_inst(A64_OP[#cmp_imm], A64_REG[#zr], r_cnt, 0, 0, 0, 0, 0));
+    w8 = emit_w(w7, mk_inst(A64_OP[#b_cond], 0, 0, 0, 0, (step_insns + 1) * ib, A64_COND[#le], 0));
+    emit_unroll2_step(w8, body_kind, r_acc, r_ptr, 0)
+  }
+}

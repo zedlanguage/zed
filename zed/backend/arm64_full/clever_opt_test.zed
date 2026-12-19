@@ -1,13 +1,7 @@
 //! Pure-Zed unit tests and negative controls for `zed/backend/arm64_full/` `clever-wasm` upgrades
 //! (`encode_clever.zed`, `clever_opt.zed`, and `clever_opt_ext.zed`, `PortCaps = []`).
 
-import clever_opt.{
-  Arm64IfConvSpec,
-  arm64_arm_is_pure_trap_free,
-  arm64_detect_early_return_prefix,
-  arm64_emit_early_return_prefix,
-  arm64_lower_if_conv,
-};
+import clever_opt.{Arm64IfConvSpec, arm64_arm_is_pure_trap_free, arm64_lower_if_conv};
 import clever_opt_ext.{
   A64_CLEVER_OPT,
   arm64_analyze_store_to_load,
@@ -20,6 +14,7 @@ import clever_opt_ext.{
   arm64_try_lower_bitwise_imm,
 };
 import consts.{A64_COND, A64_OP, A64_REG};
+import shrink_wrap.{arm64_detect_early_return_prefix, arm64_emit_early_return_prefix};
 import decode.{decode_word, roundtrip_ok};
 import encode.{encode_inst, mk_inst};
 import encode_clever.{A64_CLEVER_COND, A64_CLEVER_OP, arm64_decode_bitmask_imm, arm64_encode_bitmask_imm};

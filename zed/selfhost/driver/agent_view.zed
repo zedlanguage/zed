@@ -220,7 +220,7 @@ local render_view_plain(view: ViewOutput) -> Utf8String {
   if view.mode == "outline" {
     def_e = decl_entry_sentinel();
     body = loop i {
-      initial .out = hdr;
+      initial .out: [Utf8String] = [hdr];
       while i < view.decls.len;
       d = view.decls[i] else #outOfBounds -> def_e;
       htag = if view.show_handles then d.short_handle ++ " " else "";
@@ -236,19 +236,19 @@ local render_view_plain(view: ViewOutput) -> Utf8String {
         ++ d.signature
         ++ "\n";
       doc_ln = match d.doc_first_line { #none -> "", doc -> "    /// " ++ doc ++ "\n" };
-      out' = out ++ row ++ doc_ln;
-    }.out;
+      out' = out.push(row ++ doc_ln);
+    }.out.concat("");
     str_trim_end_nl(body)
   } else {
     def_l = ViewLine(line: 0, text: "", handle: #none);
     body = loop i {
-      initial .out = hdr;
+      initial .out: [Utf8String] = [hdr];
       while i < view.lines.len;
       ln = view.lines[i] else #outOfBounds -> def_l;
       lno = str_pad_left(dec_str(ln.line), 4);
       tail = match ln.handle { #none -> "\n", h -> "  // " ++ h ++ "\n" };
-      out' = out ++ lno ++ " | " ++ ln.text ++ tail;
-    }.out;
+      out' = out.push(lno ++ " | " ++ ln.text ++ tail);
+    }.out.concat("");
     str_trim_end_nl(body)
   }
 }

@@ -103,14 +103,13 @@ local ns_text(ns: Namespace) -> Utf8String = match ns {
 ///
 /// ## Returns
 /// The rendered list.
-local sugs_text(it: StringInterner, sugs: [TypoSuggestion]) -> Utf8String = loop i {
-  initial .acc = "[";
-  while i < sugs.len;
-  t = sugs[i] else #outOfBounds -> TypoSuggestion(name: SymId(raw: 0), distance: 0);
-  sep = if i == 0 then "" else ",";
-  acc' = acc ++ sep ++ interner_resolve_or_empty(it, t.name) ++ "/" ++ int_to_str(t.distance);
-}.acc
-  ++ "]";
+local sugs_text(it: StringInterner, sugs: [TypoSuggestion]) -> Utf8String {
+  parts = for i in 0..<sugs.len {
+    t = sugs[i] else #outOfBounds -> TypoSuggestion(name: SymId(raw: 0), distance: 0);
+    interner_resolve_or_empty(it, t.name) ++ "/" ++ int_to_str(t.distance)
+  };
+  "[" ++ parts.concat(",") ++ "]"
+}
 
 /// Renders one resolution error; kinds the fixture does not produce render as `other`.
 ///
@@ -150,12 +149,11 @@ probe_resolve() -> Utf8String {
   fx = resolve_fixture();
   pre = prelude_config_standard(intern_names(resolve_names()));
   errs = resolve_unit(fx[0], fx[1], pre[0], pre[1]).errors;
-  loop i {
-    initial .acc = "";
-    while i < errs.len;
+  parts = for i in 0..<errs.len {
     e = errs[i] else #outOfBounds -> #errInvalidThis(sp0());
-    acc' = acc ++ render_resolve_error(pre[0], e) ++ ";";
-  }.acc
+    render_resolve_error(pre[0], e) ++ ";"
+  };
+  parts.concat("")
 }
 
 /// Checksum of [probe_resolve] for the 4-way run.

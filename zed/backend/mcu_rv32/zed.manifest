@@ -1,0 +1,4 @@
+// Pure-Zed RISC-V Embedded (RV32IMAC/RV32E + Zba/Zbb) MCU backend & static ELF32 linker (`PortCaps = []`).
+
+version = "0.1.0";
+compiler = "0.1.0";

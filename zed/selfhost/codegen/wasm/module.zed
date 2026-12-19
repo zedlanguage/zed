@@ -146,18 +146,18 @@ local emit_memory(data: [int], atoms: AtomTable) -> #ok((Utf8String, int)) | #er
       ++ int_dec_str(start)
       ++ "))\n";
     h1 = loop i {
-      initial .s = h0;
+      initial .s: [Utf8String] = [h0];
       while i < g_specs.len;
       pair = g_specs[i] else #outOfBounds -> ("", 0);
       (sym, id) = pair;
-      s' = s ++ "(global $" ++ sym ++ " i64 (i64.const " ++ int_dec_str(wf_atom_word(id)) ++ "))\n";
-    }.s;
+      s' = s.push("(global $" ++ sym ++ " i64 (i64.const " ++ int_dec_str(wf_atom_word(id)) ++ "))\n");
+    }.s.concat("");
     h2 = if data.len == 0 { h1 } else {
       body = loop i {
-        initial .s = h1 ++ "(data (i32.const 64) \"";
+        initial .s: [Utf8String] = [h1 ++ "(data (i32.const 64) \""];
         while i < data.len;
-        s' = s ++ wat_escape_byte(data[i] else #outOfBounds -> 0);
-      }.s;
+        s' = s.push(wat_escape_byte(data[i] else #outOfBounds -> 0));
+      }.s.concat("");
       body ++ "\")\n"
     };
     #ok((h2, start))
@@ -184,7 +184,7 @@ local emit_main_args(names: StringInterner, host: WasmHost) -> Utf8String {
     ++ int_dec_str(fields.len * 2)
     ++ " i32.const 8 i64.const 9 call $seq local.set $r\n";
   body = loop i {
-    initial .s = head;
+    initial .s: [Utf8String] = [head];
     while i < fields.len;
     fp = fields[i] else #outOfBounds -> ("", 0);
     (nm, sym_raw) = fp;
@@ -197,8 +197,8 @@ local emit_main_args(names: StringInterner, host: WasmHost) -> Utf8String {
       "i32.const 0 i32.const 8 i64.const 13 call $seq"
     } else { "i32.const 0 i32.const 8 i64.const 7 call $seq" };
     l2 = "local.get $r i32.const " ++ int_dec_str(2 * i + 1) ++ " call $slot " ++ val_expr ++ " i64.store\n";
-    s' = s ++ l1 ++ l2;
-  }.s;
+    s' = s.push(l1 ++ l2);
+  }.s.concat("");
   body ++ "local.get $r)\n"
 }
 
@@ -292,7 +292,7 @@ local emit_all_funcs(z: ZirModule, plan: ModuleRcPlan, atoms: AtomTable, kmap: M
   | #err(WasmLowerError) {
   f_init = if kmap.len > 0 then wat_template_simd() else "";
   fres = loop fid {
-    initial .funcs = f_init;
+    initial .funcs: [Utf8String] = [f_init];
     initial .data: [int] = [];
     initial .uses_f32 = false;
     initial .uses_range = false;
@@ -305,7 +305,7 @@ local emit_all_funcs(z: ZirModule, plan: ModuleRcPlan, atoms: AtomTable, kmap: M
         err' = #some(e);
       },
       #ok(ef) -> {
-        funcs' = funcs ++ ef.wat;
+        funcs' = funcs.push(ef.wat);
         data' = ef.data;
         if ef.uses_f32_eq {
           uses_f32' = true;
@@ -318,7 +318,7 @@ local emit_all_funcs(z: ZirModule, plan: ModuleRcPlan, atoms: AtomTable, kmap: M
   };
   match fres.err {
     #some(e) -> #err(e),
-    #none -> #ok((fres.funcs, fres.data, fres.uses_f32, fres.uses_range)),
+    #none -> #ok((fres.funcs.concat(""), fres.data, fres.uses_f32, fres.uses_range)),
   }
 }
 

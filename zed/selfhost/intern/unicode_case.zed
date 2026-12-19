@@ -133,7 +133,7 @@ lowercase_with(runs: [(int, int, int, int)], cp: int) -> int = if cp < K[#utf8_a
 
 /// Decodes [text], drops all `'_'` (`95`), and lowercases every Unicode scalar.
 ///
-/// Matches Rust `text.chars().filter(|&c| c != '_').flat_map(char::to_lowercase)`.
+/// Matches Rust's underscore-stripping lowercase Unicode scalar fold.
 ///
 /// ## Params
 /// - [text]: Input UTF-8 string.

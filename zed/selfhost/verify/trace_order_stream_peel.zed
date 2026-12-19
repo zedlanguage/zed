@@ -136,9 +136,9 @@ local tarjan_pop_scc(
     initial .scc: [int] = [];
     initial done = false;
     while !done && stk.len > 0;
-    top = stk.len - 1;
-    w = get_int(stk, top, 0);
-    stk' = stk.slice(0, top);
+    empty_stk: [int] = [];
+    (stk_rest, w) = stk.pop() else #empty -> (empty_stk, 0);
+    stk' = stk_rest;
     os' = set_int(os, w, 0);
     scc' = scc.push(w);
     if w == root {
@@ -257,9 +257,8 @@ local tarjan_dfs(
     initial .wl = wl0;
     initial .err: TraceCheckRes = #ok;
     while st.frames.len > 0 && match err { #ok -> true, _ -> false };
-    top = st.frames.len - 1;
-    fr = st.frames[top] else #outOfBounds -> def_f;
-    rest_frames = st.frames.slice(0, top);
+    empty_fr: [TarjanFrame] = [];
+    (rest_frames, fr) = st.frames.pop() else #empty -> (empty_fr, def_f);
     u = fr.node;
     ei = fr.edge_idx;
     step = if ei < get_int(csr.offsets, u + 1, 0) {
@@ -344,9 +343,8 @@ check_stream_cycles_delta_positive(plan_index: int, stages: [StreamStage]) -> Tr
     initial .wl: [[int]] = [all_nodes];
     initial .err: TraceCheckRes = #ok;
     while wl.len > 0 && match err { #ok -> true, _ -> false };
-    top = wl.len - 1;
-    nodes: [int] = wl[top] else #outOfBounds -> empty_ns;
-    rest = wl.slice(0, top);
+    empty_wl: [[int]] = [];
+    (rest, nodes) = wl.pop() else #empty -> (empty_wl, empty_ns);
     min_d = loop i {
       initial .md = STREAM_SCOPE_SENTINEL;
       while i < nodes.len;

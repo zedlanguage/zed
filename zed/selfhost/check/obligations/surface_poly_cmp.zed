@@ -209,7 +209,7 @@ local scan_arm_pat(ast: AstArena, root: PatId) -> (bool, bool, bool, bool) {
           };
         },
         #or(xs) -> {
-          stk' = rest ++ xs;
+          stk' = push_all_pats(rest, xs);
         },
         _ -> {
           stk' = rest;
@@ -315,7 +315,7 @@ local type_is_exact_reflexive(ast: AstArena, root: TypeId, it: StringInterner) -
         stk' = rest.push(r.base);
       },
       #tuple(xs) -> {
-        stk' = rest ++ xs;
+        stk' = push_all_types(rest, xs);
       },
       _ -> {
         ok' = false;
@@ -394,10 +394,10 @@ reflexive_safe(ast: AstArena, root: ExprId, params: [Param], it: StringInterner)
           ok' = false;
         },
         #tuple(xs) -> {
-          stk' = rest ++ xs;
+          stk' = push_all_exprs(rest, xs);
         },
         #array(xs) -> {
-          stk' = rest ++ xs;
+          stk' = push_all_exprs(rest, xs);
         },
         #annotated(ae) -> {
           stk' = rest.push(ae.expr);
@@ -421,3 +421,24 @@ reflexive_safe(ast: AstArena, root: ExprId, params: [Param], it: StringInterner)
     };
   }.ok
 }
+
+/// Appends all pattern ids in [src] onto [dst] in `O(src.len)` time.
+local push_all_pats(dst: [PatId], src: [PatId]) -> [PatId] = loop i {
+  initial .out = dst;
+  while i < src.len;
+  out' = match src[i] { #outOfBounds -> out, x -> out.push(x) };
+}.out;
+
+/// Appends all type ids in [src] onto [dst] in `O(src.len)` time.
+local push_all_types(dst: [TypeId], src: [TypeId]) -> [TypeId] = loop i {
+  initial .out = dst;
+  while i < src.len;
+  out' = match src[i] { #outOfBounds -> out, x -> out.push(x) };
+}.out;
+
+/// Appends all expression ids in [src] onto [dst] in `O(src.len)` time.
+local push_all_exprs(dst: [ExprId], src: [ExprId]) -> [ExprId] = loop i {
+  initial .out = dst;
+  while i < src.len;
+  out' = match src[i] { #outOfBounds -> out, x -> out.push(x) };
+}.out;

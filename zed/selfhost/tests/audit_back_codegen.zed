@@ -56,11 +56,8 @@ reg_cg04_rodata_bitset_bounds_and_shift() -> bool {
   m0 = clif_module_new("test_mod");
   f0 = clif_func_new("test_fn", ["i64"], ["i8"]);
   (_, f1, _) = emit_rodata_bitset_raw(m0, f0, "v0", 0, 128, [1, 2, 4, 8]);
-  ir = loop i {
-    initial .acc = "";
-    while i < f1.lines.len;
-    acc' = acc ++ (f1.lines[i] else #outOfBounds -> "") ++ "\n";
-  }.acc;
+  parts = for i in 0..<f1.lines.len { (f1.lines[i] else #outOfBounds -> "") ++ "\n" };
+  ir = parts.concat("");
   has_substr(ir, "icmp ult") && has_substr(ir, "band_imm") && has_substr(ir, "ushr ")
 } test { reg_cg04_rodata_bitset_bounds_and_shift() -> true }
 

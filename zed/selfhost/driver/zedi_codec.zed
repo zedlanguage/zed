@@ -94,11 +94,11 @@ type ZediCodecError = #badMagic
 alpha_normalize_signature(sig: Utf8String) -> Utf8String {
   raw_bs = sig.bytes();
   compact = loop i {
-    initial .acc = "";
+    initial .acc: [Utf8String] = [];
     while i < raw_bs.len;
     b = raw_bs[i] else #outOfBounds -> 0;
-    acc' = if is_ascii_ws(b) { acc } else { acc ++ bytes_slice_str(raw_bs, i, i + 1) };
-  }.acc;
+    acc' = if is_ascii_ws(b) { acc } else { acc.push(bytes_slice_str(raw_bs, i, i + 1)) };
+  }.acc.concat("");
   bs = compact.bytes();
   open = bytes_find_byte_from(bs, W_ASCII[#lp], 0);
   if open < 0 { compact } else {
@@ -107,7 +107,7 @@ alpha_normalize_signature(sig: Utf8String) -> Utf8String {
       body = loop {
         initial .pos = open + 1;
         initial .idx = 0;
-        initial .acc = "";
+        initial .acc: [Utf8String] = [];
         while pos <= close;
         raw_comma = bytes_find_byte_from(bs, W_ASCII[#comma], pos);
         seg_end = if raw_comma >= 0 && raw_comma < close { raw_comma } else { close };
@@ -115,10 +115,10 @@ alpha_normalize_signature(sig: Utf8String) -> Utf8String {
         piece = if colon >= pos && colon < seg_end {
           "$" ++ dec_str(idx) ++ ":" ++ bytes_slice_str(bs, colon + 1, seg_end)
         } else { bytes_slice_str(bs, pos, seg_end) };
-        acc' = acc ++ if idx > 0 { "," } else { "" } ++ piece;
+        acc' = acc.push(if idx > 0 { "," } else { "" } ++ piece);
         idx' = idx + 1;
         pos' = seg_end + 1;
-      }.acc;
+      }.acc.concat("");
       bytes_slice_str(bs, 0, open + 1) ++ body ++ bytes_slice_str(bs, close, bs.len)
     }
   }
@@ -349,18 +349,18 @@ local read_lp_str(buf: [int], pos: int) -> #ok((Utf8String, int)) | ZediCodecErr
     if end > buf.len { #truncated } else {
       tbl = ASCII_PRINTABLE.bytes();
       st = loop i {
-        initial .acc = "";
+        initial .acc: [Utf8String] = [];
         initial .bad = false;
         while i < n && !bad;
         b = get_int(buf, start + i, -1);
         if b >= W_ASCII[#sp] && b <= W_ASCII[#tilde] {
           idx = b - W_ASCII[#sp];
-          acc' = acc ++ bytes_slice_str(tbl, idx, idx + 1);
+          acc' = acc.push(bytes_slice_str(tbl, idx, idx + 1));
         } else {
           bad' = true;
         };
       };
-      if st.bad { #invalidUtf8 } else { #ok((st.acc, end)) }
+      if st.bad { #invalidUtf8 } else { #ok((st.acc.concat(""), end)) }
     }
   },
   err -> err,

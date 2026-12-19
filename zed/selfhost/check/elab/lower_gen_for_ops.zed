@@ -33,17 +33,8 @@ import check.elab.lower_expr_step.{
 };
 import check.s4_core.util.{get_int_or, sym_span_key};
 
-/// Sentinel invalid AST/ZIR handle used for safe out-of-bounds array fallbacks.
-local INVALID_ID = -1;
-
-/// Step increment constant `1` for `for`-comprehension rank advancement.
-local STEP_ONE = 1;
-
-/// Fixed slot index for carried loop index `i` in `for`-comprehension `Theta` parameters.
-local SLOT_IDX = 0;
-
-/// Fixed slot index for carried iterable length `len` in `for`-comprehension `Theta` parameters.
-local SLOT_LEN = 1;
+/// Auto-total constant map of local numeric constants.
+local C = { #invalidId -> -1, #stepOne -> 1, #slotIdx -> 0, #slotLen -> 1 };
 
 /// Source iterable representation classified from the generator `EdgeFact`.
 ///
@@ -164,7 +155,7 @@ decompose_for_body(ast: AstArena, body_expr: ExprId) -> [ForBodyItem] = match ar
     items0 = loop i {
       initial .acc: [ForBodyItem] = [];
       while i < b.stmts.len;
-      sid = b.stmts[i] else #outOfBounds -> INVALID_ID;
+      sid = b.stmts[i] else #outOfBounds -> C[#invalidId];
       item: ForBodyItem = match arena_stmt(ast, sid) {
         #while(c) -> #guard(c),
         #until(c) -> #guard(c),
@@ -241,8 +232,8 @@ extract_for_kv(
   #map -> {
     kf = edge_fact_typed(#array(info.key_fact.ty));
     vf = edge_fact_typed(#array(info.elem_fact.ty));
-    (c1, keys) = zir_emit_prim(ctx, reg, #tupleGet(SLOT_IDX), [src_v], kf, span);
-    (c2, vals) = zir_emit_prim(c1, reg, #tupleGet(SLOT_LEN), [src_v], vf, span);
+    (c1, keys) = zir_emit_prim(ctx, reg, #tupleGet(C[#slotIdx]), [src_v], kf, span);
+    (c2, vals) = zir_emit_prim(c1, reg, #tupleGet(C[#slotLen]), [src_v], vf, span);
     (c3, k) = zir_emit_prim(c2, reg, #arrayGet, [keys, idx_v], info.key_fact, span);
     (c4, v) = zir_emit_prim(c3, reg, #arrayGet, [vals, idx_v], info.elem_fact, span);
     (c4, k, v)
@@ -308,7 +299,7 @@ emit_for_step_lt(ctx: ZirLowerer, reg: RegionId, idx_v: ValueId, len_v: ValueId,
   ValueId,
 ) {
   int_f = for_rank_fact();
-  (c1, one) = zir_emit_const(ctx, reg, #int(STEP_ONE), int_f, span);
+  (c1, one) = zir_emit_const(ctx, reg, #int(C[#stepOne]), int_f, span);
   (c2, next_i) = zir_emit_prim(c1, reg, #add, [idx_v, one], int_f, span);
   (c3, lt) = zir_emit_prim(c2, reg, #lt, [next_i, len_v], edge_fact_typed(#bool), span);
   (c3, next_i, lt)

@@ -5,8 +5,6 @@ import clever_opt.{
   X64IfConvSpec,
   x64_analyze_store_to_load,
   x64_arm_is_pure_trap_free,
-  x64_detect_early_return_prefix,
-  x64_emit_early_return_prefix,
   x64_lower_dyn_urem_pow2_fast,
   x64_lower_if_conv,
   x64_lower_signed_bounds_guard_8,
@@ -15,6 +13,7 @@ import decode.{decode_stream};
 import inst.{CC, OP, REG};
 import ir.{IR, IrFunc, TY};
 import regalloc.{regalloc_fn};
+import shrink_wrap.{x64_detect_early_return_prefix, x64_emit_early_return_prefix};
 import x64_abi_consts.{ABI};
 
 /// Expected counts and return-value constants for clever-opt tests.

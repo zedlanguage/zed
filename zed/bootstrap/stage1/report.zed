@@ -19,10 +19,8 @@ local S1_RPT = {
   #minLibzed -> 14,
   #hexDigestLen -> 64,
   #elfMaxBytes -> 1000000,
+  #i64Max -> 9223372036854775807,
 };
-
-/// Signed 64-bit minimum value (`INT64_MIN`) for overflow-safe decimal formatting.
-local S1_RPT_I64_MIN = -9223372036854775807 - 1;
 
 /// Maps nibble [n] (`0..=15`) to its lowercase hexadecimal digit string.
 local s1_hex_nibble(n: int[0..=15]) -> Utf8String = from_codepoint(
@@ -30,10 +28,24 @@ local s1_hex_nibble(n: int[0..=15]) -> Utf8String = from_codepoint(
 );
 
 /// Formats signed 64-bit integer [n] in decimal, handling `INT64_MIN` without signed negation overflow.
-s1_int_to_dec(n: int) -> Utf8String = if n == 0 then "0" else if n
-  == S1_RPT_I64_MIN then "-9223372036854775808" else if n < 0 then "-" ++ s1_int_to_dec(-n) else if n
-  < S1_RPT[#decBase] then s1_hex_nibble(n mod S1_RPT[#decBase]) else s1_int_to_dec(n div S1_RPT[#decBase])
-  ++ s1_hex_nibble(n mod S1_RPT[#decBase]);
+s1_int_to_dec(n: int) -> Utf8String = if n == 0 { "0" } else if n == -S1_RPT[#i64Max] - 1 {
+  "-9223372036854775808"
+} else {
+  neg = n < 0;
+  ds = loop {
+    initial rem = if neg then -n else n;
+    initial .a: [Utf8String] = [];
+    while rem > 0;
+    a' = a.push(s1_hex_nibble(rem mod 10));
+    rem' = rem div 10;
+  }.a;
+  s = loop j {
+    while j < ds.len;
+    initial .o: [Utf8String] = [];
+    o' = o.push(ds[ds.len - 1 - j] else #outOfBounds -> "");
+  }.o.concat("");
+  if neg then "-" ++ s else s
+};
 
 /// Strict RFC-8259 JSON string escaper over raw [s] (`\"`, `\\`, `\b`, `\f`, `\n`, `\r`, `\t`, `\u00XX`).
 s1_json_escape_bytes(s: Bytes) -> Utf8String = loop i {

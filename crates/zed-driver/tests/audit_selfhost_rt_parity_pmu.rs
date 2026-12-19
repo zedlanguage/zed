@@ -11,8 +11,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use zed_benchkit::{
-    BenchError, BytesExpectation, CountingAllocator, PREFERRED_RATIO, ScalingReport, black_box,
-    check_scaling, check_scaling_allocating, keep,
+    BenchError, BytesExpectation, CountingAllocator, PREFERRED_RATIO, ScalingReport,
+    WorkExpectation, black_box, check_scaling, check_scaling_allocating, check_scaling_fresh, keep,
 };
 use zed_codegen::ffi_call::extract_elf_rpaths;
 use zed_codegen::{COMPILER_SYMBOL_DENYLIST, JitConfig, JitModule, OptLevel, check_standalone_elf};
@@ -170,7 +170,9 @@ fn selfhost_rt_par_fork_4way_lockstep_and_stripped_elf() -> TestRes {
 main() -> int {
   (all_ok, _g1) = eval_par_fork_all([#ok(10), #ok(20), #ok(30)], false);
   sum_ok = match all_ok {
-    #values(vs) -> (vs[0] else #outOfBounds -> 0) + (vs[1] else #outOfBounds -> 0) + (vs[2] else #outOfBounds -> 0),
+    #values(vs) -> (vs[0] else #outOfBounds -> 0)
+      + (vs[1] else #outOfBounds -> 0)
+      + (vs[2] else #outOfBounds -> 0),
     _ -> -1,
   };
   (all_err, g2) = eval_par_fork_all([#ok(1), #err(7), #err(9)], false);
@@ -267,6 +269,39 @@ main() -> int {
 }
 
 #[test]
+fn selfhost_rt_flat_map_4way_parity_and_stripped_elf() -> TestRes {
+    let driver = r#"
+main() -> int {
+  m0 = flat_map_empty();
+  m1 = loop i {
+    initial .t = m0;
+    while i < 16;
+    t' = flat_map_insert(t, word_int(i), word_int(i * 10));
+  }.t;
+  m2 = flat_map_insert(m1, word_int(5), word_int(999));
+  m3 = flat_map_remove(m2, word_int(3));
+  v5 = match flat_map_get(m3, word_int(5)) {
+    (w is Word) -> match word_as_int(w) { (x is int) -> x, #none -> -1 },
+    #none -> -2,
+  };
+  v3 = match flat_map_get(m3, word_int(3)) { #none -> 1, _ -> 0 };
+  v5 + v3 + m3.len
+}
+"#;
+    let combined = load_selfhost_rt_bundle(
+        &[
+            "word_atoms.zed",
+            "word.zed",
+            "word_small.zed",
+            "map_fast.zed",
+        ],
+        driver,
+    )?;
+    // 999 + 1 + 15 = 1015
+    audit_4way_and_stripped_elf("selfhost_rt_flat_map", &combined, "int:1015")
+}
+
+#[test]
 fn pmu_selfhost_rt_par_fork_and_word_small_1x_to_8x_and_negative_controls() -> TestRes {
     let bench_driver = r#"
 bench_par_fork(n: int) -> int {
@@ -310,16 +345,22 @@ main() -> int = bench_par_fork(16);
         },
     )?;
 
-    // 1. MustAllocate 1x -> 8x linear JIT scaling for selfhost ParFork.
-    let rep_alloc = check_scaling_allocating(
-        "selfhost_rt_par_fork_jit_64_to_512",
-        64,
-        512,
-        |n| OwnedWord::int(n as i64),
-        |arg| {
-            let mut ctx = RtContext::new(DEFAULT_STACK_LIMIT);
-            if let Ok(out) = jit.call_by_name_owned(fn_sym, &mut ctx, &[arg]) {
-                let clean = ctx.heap.release(out).is_ok() && ctx.heap.live_objects() == 0;
+    // 1. MustAllocate 1x -> 8x linear JIT scaling with fresh RtContext per sample (zero FlatSlab skew).
+    let rep_alloc = check_scaling_fresh(
+        "selfhost_rt_par_fork_jit_128_to_1024",
+        128,
+        5,
+        |n| {
+            (
+                RtContext::new(DEFAULT_STACK_LIMIT),
+                OwnedWord::int(n as i64),
+            )
+        },
+        |(mut ctx, arg)| {
+            if let Ok(out) = jit.call_by_name_owned(fn_sym, &mut ctx, &[&arg]) {
+                let clean = ctx.heap.release(out).is_ok()
+                    && ctx.heap.live_objects() == 0
+                    && ctx.heap.unique_poison_trips() == 0;
                 assert!(clean);
                 keep(&clean);
             }
@@ -336,7 +377,7 @@ main() -> int = bench_par_fork(16);
     let rep_zero = check_scaling(
         "selfhost_rt_word_small_o1_expect_zero",
         64,
-        512,
+        5,
         |n| n,
         |&n| {
             let mut acc = 0usize;
@@ -351,11 +392,11 @@ main() -> int = bench_par_fork(16);
     )?;
     assert_scaling(&rep_zero, BytesExpectation::ExpectZero, 1.5, 1.5);
 
-    // 3. Fail-closed negative controls: quadratic trap & ExpectZero allocation violation.
+    // 3. Fail-closed negative controls: quadratic, ExpectZero allocation, and sublinear LCG trap.
     let quad = check_scaling(
         "selfhost_rt_neg_quadratic_trap",
         32,
-        256,
+        3,
         |n| n,
         |&n| {
             let mut acc = 0u64;
@@ -375,7 +416,7 @@ main() -> int = bench_par_fork(16);
     let alloc_violation = check_scaling_allocating(
         "selfhost_rt_neg_expect_zero_trap",
         16,
-        128,
+        3,
         |n| n,
         |&n| {
             let v = vec![1u64; n];
@@ -388,6 +429,29 @@ main() -> int = bench_par_fork(16);
             Err(BenchError::UnexpectedAllocation { .. })
         ),
         "ExpectZero negative control must fail closed on allocating closure"
+    );
+
+    let neg_sub = check_scaling(
+        "selfhost_rt_neg_sublinear_lcg_trap",
+        256,
+        3,
+        |n| n,
+        |&n| {
+            let mut s = 1u64;
+            for i in 0..n {
+                s = s
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add((i as u64) | 1);
+            }
+            keep(&s);
+        },
+    )?;
+    assert!(
+        matches!(
+            neg_sub.assert_work(WorkExpectation::Sublinear { max_ratio: 1.5 }),
+            Err(BenchError::SublinearLimitExceeded { .. })
+        ),
+        "sublinear LCG negative control must fail closed with SublinearLimitExceeded (got {neg_sub:?})"
     );
     Ok(())
 }

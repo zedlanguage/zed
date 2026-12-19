@@ -232,19 +232,14 @@ str_eq_ignore_ascii(a: Utf8String, b: Utf8String) -> bool = str_to_lower_ascii_i
 str_split_lines(s: Utf8String) -> [Utf8String] = str_split_lines_impl(s);
 
 /// Joins [parts] with separator [sep] in linear time.
-str_join(parts: [Utf8String], sep: Utf8String) -> Utf8String = loop i {
-  initial .acc = "";
-  while i < parts.len;
-  p = parts[i] else #outOfBounds -> "";
-  acc' = if i == 0 then p else acc ++ sep ++ p;
-}.acc;
+str_join(parts: [Utf8String], sep: Utf8String) -> Utf8String = parts.concat(sep);
 
 /// Repeats [unit_str] [count] times.
 str_repeat(unit_str: Utf8String, count: int) -> Utf8String = loop i {
-  initial .acc = "";
+  initial .acc: [Utf8String] = [];
   while i < count;
-  acc' = acc ++ unit_str;
-}.acc;
+  acc' = acc.push(unit_str);
+}.acc.concat("");
 
 /// Left-pads [s] with spaces to at least [width] bytes.
 str_pad_left(s: Utf8String, width: int) -> Utf8String = if s.byte_len >= width then s else str_repeat(

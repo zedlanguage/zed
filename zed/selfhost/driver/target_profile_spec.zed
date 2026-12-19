@@ -1,0 +1,470 @@
+//! Two-axis `HostSpec x TargetProfile` compiler specialization data model and presets.
+//!
+//! Implements DOCS/TODO §10.0 & `docs/TWO_AXIS_COMPILER_SPECIALIZATION.md`:
+//! - Axis 1 (`HostSpec`): describes the machine running `zedc` (core budget, Perceus RC mode, host SIMD tier,
+//!   numeric policy). Affects performance & footprint ONLY, never emitted bytes.
+//! - Axis 2 (`TargetProfile`): describes which target backends and compiler subsystems are compiled into a
+//!   `zedc` binary (`PROFILE_ALL`, `PROFILE_SELF`, `PROFILE_CPU_ONLY`, `PROFILE_WASM_ONLY`,
+//!   `PROFILE_MCU_CORTEX_M`, `PROFILE_MCU_RV32IM`, `PROFILE_MCU_AVR`).
+
+/// Canonical 7-target release host triple (mirrors `agent_targets_triples.HostTriple`).
+type HostTriple = #x86_64Linux
+  | #aarch64Linux
+  | #x86_64Macos
+  | #aarch64Macos
+  | #x86_64Windows
+  | #aarch64Windows
+  | #wasm32Wasi;
+
+/// All 7 canonical release host triples in deterministic release-table order.
+all_host_triples() -> [HostTriple] = [
+  #x86_64Linux,
+  #aarch64Linux,
+  #x86_64Macos,
+  #aarch64Macos,
+  #x86_64Windows,
+  #aarch64Windows,
+  #wasm32Wasi,
+];
+
+/// Canonical CLI slug for [triple].
+host_triple_as_str(triple: HostTriple) -> Utf8String = match triple {
+  #x86_64Linux -> "x86_64-linux",
+  #aarch64Linux -> "aarch64-linux",
+  #x86_64Macos -> "x86_64-macos",
+  #aarch64Macos -> "aarch64-macos",
+  #x86_64Windows -> "x86_64-windows",
+  #aarch64Windows -> "aarch64-windows",
+  #wasm32Wasi -> "wasm32-wasi",
+};
+
+/// Axis 1: core concurrency budget of the host running `zedc`.
+type HostCoreBudget = #singleCore | #multiCore;
+
+/// Axis 1: Perceus RC synchronization mode selected for the host binary.
+///
+/// On single-core hosts (e.g. `wasm32-wasi`), non-atomic plain integer RC eliminates atomic RMW instructions
+/// completely.
+type HostRcMode = #nonAtomic | #atomic;
+
+/// Axis 1: host SIMD acceleration tier for compiler hot loops (lexing, hashing, bitsets).
+type HostSimdTier = #scalar | #sse42 | #avx2 | #neon | #wasmSimd128;
+
+/// Axis 1: host numeric execution policy for compile-time constant folding.
+type HostNumericPolicy = #hostFp | #softFpDeterministic;
+
+/// Axis 1 (`HostSpec`): machine properties of the host executing `zedc`.
+struct HostSpec { triple: HostTriple, cores: HostCoreBudget, simd: HostSimdTier, numeric: HostNumericPolicy }
+
+/// Returns `true` iff [h] runs on a single-core host (no thread pool, no atomic RC).
+host_is_serial(h: HostSpec) -> bool = h.cores == #singleCore;
+
+/// Returns the Perceus RC synchronization mode for [h].
+host_rc_mode(h: HostSpec) -> HostRcMode = if host_is_serial(h) then #nonAtomic else #atomic;
+
+/// Canonical release triple slug for [h] (e.g. `"x86_64-linux"`, `"wasm32-wasi"`).
+host_spec_slug(h: HostSpec) -> Utf8String = host_triple_as_str(h.triple);
+
+/// Canonical default [HostSpec] for each of the 7 release host triples.
+host_spec_default(triple: HostTriple) -> HostSpec = match triple {
+  #x86_64Linux -> HostSpec(triple:, cores: #multiCore, simd: #avx2, numeric: #hostFp),
+  #aarch64Linux -> HostSpec(triple:, cores: #multiCore, simd: #neon, numeric: #hostFp),
+  #x86_64Macos -> HostSpec(triple:, cores: #multiCore, simd: #sse42, numeric: #hostFp),
+  #aarch64Macos -> HostSpec(triple:, cores: #multiCore, simd: #neon, numeric: #hostFp),
+  #x86_64Windows -> HostSpec(triple:, cores: #multiCore, simd: #avx2, numeric: #hostFp),
+  #aarch64Windows -> HostSpec(triple:, cores: #multiCore, simd: #neon, numeric: #hostFp),
+  #wasm32Wasi -> HostSpec(triple:, cores: #singleCore, simd: #wasmSimd128, numeric: #softFpDeterministic),
+};
+
+/// All 17 logical compilation target backends across CPU, WASM, MCU, GPU, and HDL.
+type CompileTargetKind = #x86_64Linux
+  | #aarch64Linux
+  | #x86_64Macos
+  | #aarch64Macos
+  | #x86_64Windows
+  | #aarch64Windows
+  | #wasm32Wasi
+  | #mcuCortexM0
+  | #mcuCortexM4
+  | #mcuRv32im
+  | #mcuAvr
+  | #gpuSpirv
+  | #gpuWgsl
+  | #gpuPtx
+  | #gpuMetal
+  | #hdlVerilog
+  | #hdlVhdl;
+
+/// Compiler subsystems optionally compiled into a `zedc` binary.
+type CompilerSubsystemKind = #jit | #dwarf | #pgo | #numericEmulation | #ffiHeaders;
+
+/// Static target-enable bitset for a [TargetProfile].
+struct TargetEnableSet {
+  x86_64_linux: bool,
+  aarch64_linux: bool,
+  x86_64_macos: bool,
+  aarch64_macos: bool,
+  x86_64_windows: bool,
+  aarch64_windows: bool,
+  wasm32_wasi: bool,
+  mcu_cortex_m0: bool,
+  mcu_cortex_m4: bool,
+  mcu_rv32im: bool,
+  mcu_avr: bool,
+  gpu_spirv: bool,
+  gpu_wgsl: bool,
+  gpu_ptx: bool,
+  gpu_metal: bool,
+  hdl_verilog: bool,
+  hdl_vhdl: bool,
+}
+
+/// Static subsystem-enable bitset for a [TargetProfile].
+struct CompilerSubsystemMask { jit: bool, dwarf: bool, pgo: bool, numeric_emulation: bool, ffi_headers: bool }
+
+/// Axis 2 (`TargetProfile`): compile-time backend and subsystem inclusion profile.
+struct TargetProfile { profile_id: Utf8String, targets: TargetEnableSet, subsystems: CompilerSubsystemMask }
+
+/// Structured detail payload for fail-closed profile gate errors (exit code 2).
+struct ProfileGateDetail {
+  requested: Utf8String,
+  profile_id: Utf8String,
+  host_slug: Utf8String,
+  enabled_targets: [Utf8String],
+  suggested_profile: Utf8String,
+}
+
+/// Fail-closed error returned when a requested target or subsystem is not compiled in.
+type ProfileGateError = #targetNotCompiledIn(ProfileGateDetail) | #subsystemNotCompiledIn(ProfileGateDetail);
+
+/// Maps a [HostTriple] to its matching [CompileTargetKind].
+release_triple_to_compile_target(triple: HostTriple) -> CompileTargetKind = match triple {
+  #x86_64Linux -> #x86_64Linux,
+  #aarch64Linux -> #aarch64Linux,
+  #x86_64Macos -> #x86_64Macos,
+  #aarch64Macos -> #aarch64Macos,
+  #x86_64Windows -> #x86_64Windows,
+  #aarch64Windows -> #aarch64Windows,
+  #wasm32Wasi -> #wasm32Wasi,
+};
+
+/// Canonical CLI target slug for [target].
+compile_target_slug(target: CompileTargetKind) -> Utf8String = match target {
+  #x86_64Linux -> "x86_64-linux",
+  #aarch64Linux -> "aarch64-linux",
+  #x86_64Macos -> "x86_64-macos",
+  #aarch64Macos -> "aarch64-macos",
+  #x86_64Windows -> "x86_64-windows",
+  #aarch64Windows -> "aarch64-windows",
+  #wasm32Wasi -> "wasm32-wasi",
+  #mcuCortexM0 -> "thumbv6m-none-eabi",
+  #mcuCortexM4 -> "thumbv7em-none-eabihf",
+  #mcuRv32im -> "riscv32im-unknown-none-elf",
+  #mcuAvr -> "avr-unknown-gnu-atmega328",
+  #gpuSpirv -> "spirv-vulkan",
+  #gpuWgsl -> "wgsl-webgpu",
+  #gpuPtx -> "ptx-cuda",
+  #gpuMetal -> "metal-air",
+  #hdlVerilog -> "verilog-2005",
+  #hdlVhdl -> "vhdl-2008",
+};
+
+/// Canonical CLI subsystem slug for [sub].
+compiler_subsystem_slug(sub: CompilerSubsystemKind) -> Utf8String = match sub {
+  #jit -> "jit",
+  #dwarf -> "dwarf",
+  #pgo -> "pgo",
+  #numericEmulation -> "numeric-emulation",
+  #ffiHeaders -> "ffi-headers",
+};
+
+/// Recommends the leanest preset profile that includes [target].
+suggested_profile_for_target(target: CompileTargetKind) -> Utf8String = match target {
+  (#x86_64Linux
+  | #aarch64Linux
+  | #x86_64Macos
+  | #aarch64Macos
+  | #x86_64Windows
+  | #aarch64Windows) -> "cpu-only",
+  #wasm32Wasi -> "wasm-only",
+  (#mcuCortexM0 | #mcuCortexM4) -> "mcu-cortex-m",
+  #mcuRv32im -> "mcu-rv32im",
+  #mcuAvr -> "mcu-avr",
+  (#gpuSpirv | #gpuWgsl | #gpuPtx | #gpuMetal | #hdlVerilog | #hdlVhdl) -> "all",
+};
+
+/// Builds a [TargetEnableSet] with every target set to [enabled].
+local targets_fill(enabled: bool) -> TargetEnableSet = TargetEnableSet(
+  x86_64_linux: enabled,
+  aarch64_linux: enabled,
+  x86_64_macos: enabled,
+  aarch64_macos: enabled,
+  x86_64_windows: enabled,
+  aarch64_windows: enabled,
+  wasm32_wasi: enabled,
+  mcu_cortex_m0: enabled,
+  mcu_cortex_m4: enabled,
+  mcu_rv32im: enabled,
+  mcu_avr: enabled,
+  gpu_spirv: enabled,
+  gpu_wgsl: enabled,
+  gpu_ptx: enabled,
+  gpu_metal: enabled,
+  hdl_verilog: enabled,
+  hdl_vhdl: enabled,
+);
+
+/// Builds a [TargetEnableSet] with a single target enabled.
+local targets_only_one(t: CompileTargetKind) -> TargetEnableSet = TargetEnableSet(
+  x86_64_linux: t == #x86_64Linux,
+  aarch64_linux: t == #aarch64Linux,
+  x86_64_macos: t == #x86_64Macos,
+  aarch64_macos: t == #aarch64Macos,
+  x86_64_windows: t == #x86_64Windows,
+  aarch64_windows: t == #aarch64Windows,
+  wasm32_wasi: t == #wasm32Wasi,
+  mcu_cortex_m0: t == #mcuCortexM0,
+  mcu_cortex_m4: t == #mcuCortexM4,
+  mcu_rv32im: t == #mcuRv32im,
+  mcu_avr: t == #mcuAvr,
+  gpu_spirv: t == #gpuSpirv,
+  gpu_wgsl: t == #gpuWgsl,
+  gpu_ptx: t == #gpuPtx,
+  gpu_metal: t == #gpuMetal,
+  hdl_verilog: t == #hdlVerilog,
+  hdl_vhdl: t == #hdlVhdl,
+);
+
+/// Preset `PROFILE_ALL`: every CPU, WASM, MCU, GPU, and HDL backend and subsystem enabled.
+profile_all() -> TargetProfile = TargetProfile(
+  profile_id: "all",
+  targets: targets_fill(true),
+  subsystems: CompilerSubsystemMask(
+    jit: true,
+    dwarf: true,
+    pgo: true,
+    numeric_emulation: true,
+    ffi_headers: true,
+  ),
+);
+
+/// Preset `PROFILE_SELF`: compiles exclusively for [host]'s own target triple.
+profile_self_for(host: HostSpec) -> TargetProfile {
+  is_native = host.triple != #wasm32Wasi;
+  TargetProfile(
+    profile_id: "self",
+    targets: targets_only_one(release_triple_to_compile_target(host.triple)),
+    subsystems: CompilerSubsystemMask(
+      jit: is_native,
+      dwarf: is_native,
+      pgo: false,
+      numeric_emulation: false,
+      ffi_headers: false,
+    ),
+  )
+}
+
+/// Preset `PROFILE_CPU_ONLY`: all 6 desktop/server CPU targets (Linux/macOS/Windows x64/arm64).
+profile_cpu_only() -> TargetProfile = TargetProfile(
+  profile_id: "cpu-only",
+  targets: TargetEnableSet(
+    x86_64_linux: true,
+    aarch64_linux: true,
+    x86_64_macos: true,
+    aarch64_macos: true,
+    x86_64_windows: true,
+    aarch64_windows: true,
+    wasm32_wasi: false,
+    mcu_cortex_m0: false,
+    mcu_cortex_m4: false,
+    mcu_rv32im: false,
+    mcu_avr: false,
+    gpu_spirv: false,
+    gpu_wgsl: false,
+    gpu_ptx: false,
+    gpu_metal: false,
+    hdl_verilog: false,
+    hdl_vhdl: false,
+  ),
+  subsystems: CompilerSubsystemMask(
+    jit: true,
+    dwarf: true,
+    pgo: true,
+    numeric_emulation: false,
+    ffi_headers: true,
+  ),
+);
+
+/// Preset `PROFILE_WASM_ONLY`: exclusively `wasm32-wasi` target, zero native/MCU/GPU/HDL.
+profile_wasm_only() -> TargetProfile = TargetProfile(
+  profile_id: "wasm-only",
+  targets: targets_only_one(#wasm32Wasi),
+  subsystems: CompilerSubsystemMask(
+    jit: false,
+    dwarf: false,
+    pgo: false,
+    numeric_emulation: false,
+    ffi_headers: false,
+  ),
+);
+
+/// Preset `PROFILE_MCU_CORTEX_M`: ARM Cortex-M0 and Cortex-M4 targets + soft-float emulation.
+profile_mcu_cortex_m() -> TargetProfile = TargetProfile(
+  profile_id: "mcu-cortex-m",
+  targets: TargetEnableSet(
+    x86_64_linux: false,
+    aarch64_linux: false,
+    x86_64_macos: false,
+    aarch64_macos: false,
+    x86_64_windows: false,
+    aarch64_windows: false,
+    wasm32_wasi: false,
+    mcu_cortex_m0: true,
+    mcu_cortex_m4: true,
+    mcu_rv32im: false,
+    mcu_avr: false,
+    gpu_spirv: false,
+    gpu_wgsl: false,
+    gpu_ptx: false,
+    gpu_metal: false,
+    hdl_verilog: false,
+    hdl_vhdl: false,
+  ),
+  subsystems: CompilerSubsystemMask(
+    jit: false,
+    dwarf: false,
+    pgo: false,
+    numeric_emulation: true,
+    ffi_headers: false,
+  ),
+);
+
+/// Preset `PROFILE_MCU_RV32IM`: RISC-V RV32IM bare-metal MCU target + soft-float emulation.
+profile_mcu_rv32im() -> TargetProfile = TargetProfile(
+  profile_id: "mcu-rv32im",
+  targets: targets_only_one(#mcuRv32im),
+  subsystems: CompilerSubsystemMask(
+    jit: false,
+    dwarf: false,
+    pgo: false,
+    numeric_emulation: true,
+    ffi_headers: false,
+  ),
+);
+
+/// Preset `PROFILE_MCU_AVR`: AVR ATmega328 MCU target + soft-float emulation.
+profile_mcu_avr() -> TargetProfile = TargetProfile(
+  profile_id: "mcu-avr",
+  targets: targets_only_one(#mcuAvr),
+  subsystems: CompilerSubsystemMask(
+    jit: false,
+    dwarf: false,
+    pgo: false,
+    numeric_emulation: true,
+    ffi_headers: false,
+  ),
+);
+
+/// Returns `true` iff [profile] has compiled-in support for [target].
+profile_allows_target(profile: TargetProfile, target: CompileTargetKind) -> bool = match target {
+  #x86_64Linux -> profile.targets.x86_64_linux,
+  #aarch64Linux -> profile.targets.aarch64_linux,
+  #x86_64Macos -> profile.targets.x86_64_macos,
+  #aarch64Macos -> profile.targets.aarch64_macos,
+  #x86_64Windows -> profile.targets.x86_64_windows,
+  #aarch64Windows -> profile.targets.aarch64_windows,
+  #wasm32Wasi -> profile.targets.wasm32_wasi,
+  #mcuCortexM0 -> profile.targets.mcu_cortex_m0,
+  #mcuCortexM4 -> profile.targets.mcu_cortex_m4,
+  #mcuRv32im -> profile.targets.mcu_rv32im,
+  #mcuAvr -> profile.targets.mcu_avr,
+  #gpuSpirv -> profile.targets.gpu_spirv,
+  #gpuWgsl -> profile.targets.gpu_wgsl,
+  #gpuPtx -> profile.targets.gpu_ptx,
+  #gpuMetal -> profile.targets.gpu_metal,
+  #hdlVerilog -> profile.targets.hdl_verilog,
+  #hdlVhdl -> profile.targets.hdl_vhdl,
+};
+
+/// Returns `true` iff [profile] has compiled-in support for [sub].
+profile_allows_subsystem(profile: TargetProfile, sub: CompilerSubsystemKind) -> bool = match sub {
+  #jit -> profile.subsystems.jit,
+  #dwarf -> profile.subsystems.dwarf,
+  #pgo -> profile.subsystems.pgo,
+  #numericEmulation -> profile.subsystems.numeric_emulation,
+  #ffiHeaders -> profile.subsystems.ffi_headers,
+};
+
+/// Returns all 17 [CompileTargetKind] values in canonical deterministic order.
+all_compile_targets() -> [CompileTargetKind] = [
+  #x86_64Linux,
+  #aarch64Linux,
+  #x86_64Macos,
+  #aarch64Macos,
+  #x86_64Windows,
+  #aarch64Windows,
+  #wasm32Wasi,
+  #mcuCortexM0,
+  #mcuCortexM4,
+  #mcuRv32im,
+  #mcuAvr,
+  #gpuSpirv,
+  #gpuWgsl,
+  #gpuPtx,
+  #gpuMetal,
+  #hdlVerilog,
+  #hdlVhdl,
+];
+
+/// Returns the ordered list of enabled target slugs in [profile].
+profile_enabled_target_slugs(profile: TargetProfile) -> [Utf8String] {
+  all_t = all_compile_targets();
+  loop i {
+    initial .out: [Utf8String] = [];
+    while i < all_t.len;
+    t = all_t[i] else #outOfBounds -> #x86_64Linux;
+    if profile_allows_target(profile, t) {
+      out' = out.push(compile_target_slug(t));
+    };
+  }.out
+}
+
+/// Lightweight zero-allocation enum identifying the 7 built-in [TargetProfile] presets.
+type TargetProfilePreset = #all | #selfHost | #cpuOnly | #wasmOnly | #mcuCortexM | #mcuRv32im | #mcuAvr;
+
+/// Zero-allocation Axis-1 RC mode query directly from [triple].
+host_rc_mode_for_triple(triple: HostTriple) -> HostRcMode = if triple
+  == #wasm32Wasi then #nonAtomic else #atomic;
+
+/// Zero-allocation `O(1)` target gate check for a built-in [TargetProfilePreset].
+profile_preset_allows_target(
+  preset: TargetProfilePreset,
+  host_triple: HostTriple,
+  target: CompileTargetKind,
+) -> bool = match preset {
+  #all -> true,
+  #selfHost -> target == release_triple_to_compile_target(host_triple),
+  #cpuOnly -> match target {
+    (#x86_64Linux | #aarch64Linux | #x86_64Macos | #aarch64Macos | #x86_64Windows | #aarch64Windows) -> true,
+    _ -> false,
+  },
+  #wasmOnly -> target == #wasm32Wasi,
+  #mcuCortexM -> target == #mcuCortexM0 || target == #mcuCortexM4,
+  #mcuRv32im -> target == #mcuRv32im,
+  #mcuAvr -> target == #mcuAvr,
+};
+
+/// Zero-allocation bitmask encoding of all 17 target backends (`bit i = 1 << i`).
+profile_mask_all() -> int = 131071;
+
+/// Zero-allocation bitmask encoding of `PROFILE_CPU_ONLY` (bits `0..=5`).
+profile_mask_cpu_only() -> int = 63;
+
+/// Zero-allocation bitmask encoding of `PROFILE_WASM_ONLY` (bit `6`).
+profile_mask_wasm_only() -> int = 64;
+
+/// Zero-allocation bitmask encoding of `PROFILE_MCU_CORTEX_M` (bits `7..=8`).
+profile_mask_mcu_cortex_m() -> int = 384;
+
+/// Zero-allocation `O(1)` target bitmask membership test (`(mask / bit) mod 2 == 1`).
+profile_mask_allows(mask: int, bit: int) -> bool = bit > 0 && mask / bit mod 2 == 1;

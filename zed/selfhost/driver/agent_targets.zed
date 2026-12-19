@@ -59,15 +59,15 @@ local replace_underscore_dash(s: Utf8String) -> Utf8String {
   st = loop {
     initial i = 0;
     initial .start = 0;
-    initial .acc = "";
+    initial .acc: [Utf8String] = [];
     while i < bs.len;
     if (bs[i] else #outOfBounds -> 0) == ASCII_UNDERSCORE {
-      acc' = acc ++ bytes_slice_str(bs, start, i) ++ "-";
+      acc' = acc.push(bytes_slice_str(bs, start, i)).push("-");
       start' = i + 1;
     };
     i' = i + 1;
   };
-  st.acc ++ bytes_slice_str(bs, st.start, bs.len)
+  st.acc.push(bytes_slice_str(bs, st.start, bs.len)).concat("")
 }
 
 /// Looks up one of the 7 canonical targets by slug or atom (`cpu`, `#cpu`, `c_library`, `c-library`).
@@ -328,7 +328,7 @@ local render_targets_plain(tc: ToolchainReadiness) -> Utf8String {
   ts = seven_targets();
   def_t = dummy_target_spec();
   body = loop i {
-    initial .out = hdr;
+    initial .out: [Utf8String] = [hdr];
     while i < ts.len;
     t = ts[i] else #outOfBounds -> def_t;
     req = match t.required_mode { #none -> "default", r -> r };
@@ -355,7 +355,7 @@ local render_targets_plain(tc: ToolchainReadiness) -> Utf8String {
       ++ " mmio="
       ++ t.ports.fifo_pin_mmio
       ++ "\n";
-    out' = out ++ line;
-  }.out;
+    out' = out.push(line);
+  }.out.concat("");
   str_trim_end_nl(append_release_targets_plain(body))
 }

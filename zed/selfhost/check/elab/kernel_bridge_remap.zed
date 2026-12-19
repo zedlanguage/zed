@@ -17,20 +17,14 @@ import check.elab.kernel_bridge_step.{KRemapStep, KStep, KernelLowerer, drain_te
 import check.elab.lower_local_decl.order.kernel_order.{raw_karg_sources};
 import check.s4_core.plan_types.{RemapPlan};
 
-/// Sentinel expression ID used on impossible out-of-bounds fallback paths.
-local INVALID_EXPR_ID = -1;
-
-/// Zero index for source operand in drained remap arguments.
-local ARG_SRC_IDX = 0;
-
-/// Index `1` for primary key/predicate/value function operand.
-local ARG_FN1_IDX = 1;
-
-/// Index `2` for optional secondary value-transform function operand.
-local ARG_FN2_IDX = 2;
-
-/// Minimum argument count when a secondary value-transform function is present.
-local REKEY_WITH_VAL_FN_ARGS = 3;
+/// Auto-total constant map of local numeric constants.
+local C = {
+  #invalidExprId -> -1,
+  #argSrcIdx -> 0,
+  #argFn1Idx -> 1,
+  #argFn2Idx -> 2,
+  #rekeyWithValFnArgs -> 3,
+};
 
 /// Schedules kernel lowering for a checked `RemapPlan` operation onto [work], bracketing operands in
 /// `#pushNonTail` / `#popNonTail`.
@@ -50,7 +44,7 @@ enter_kremap_op(
   w1 = loop i {
     initial .w = w0;
     while i < srcs.len;
-    s = srcs[srcs.len - 1 - i] else #outOfBounds -> #expr(INVALID_EXPR_ID);
+    s = srcs[srcs.len - 1 - i] else #outOfBounds -> #expr(C[#invalidExprId]);
     w' = w.push(#evalArg(s));
   }.w;
   (ctx, w1.push(#pushNonTail))
@@ -75,8 +69,8 @@ run_kremap_step(ctx: KernelLowerer, step: KRemapStep, vals: [TermId]) -> (Kernel
       sp,
     ),
     #group(_, _) -> {
-      src_t = args[ARG_SRC_IDX] else #outOfBounds -> TermId(raw: ARG_SRC_IDX);
-      kf_t = args[ARG_FN1_IDX] else #outOfBounds -> TermId(raw: ARG_SRC_IDX);
+      src_t = args[C[#argSrcIdx]] else #outOfBounds -> TermId(raw: C[#argSrcIdx]);
+      kf_t = args[C[#argFn1Idx]] else #outOfBounds -> TermId(raw: C[#argSrcIdx]);
       kalloc(ctx, #prim(#group, [src_t, kf_t]), sp)
     },
     #discard(td, two_arg, is_arr) -> emit_kdiscard(ctx, args, td, two_arg, is_arr, sp),
@@ -101,20 +95,20 @@ local emit_krekey(
   is_array_src: bool,
   span: Span,
 ) -> (KernelLowerer, TermId) {
-  raw_src = args[ARG_SRC_IDX] else #outOfBounds -> TermId(raw: ARG_SRC_IDX);
+  raw_src = args[C[#argSrcIdx]] else #outOfBounds -> TermId(raw: C[#argSrcIdx]);
   (c1, source) = maybe_wrap_array_src(ctx, raw_src, is_array_src, span);
   if value_only {
-    vf_term = args[ARG_FN1_IDX] else #outOfBounds -> TermId(raw: ARG_SRC_IDX);
+    vf_term = args[C[#argFn1Idx]] else #outOfBounds -> TermId(raw: C[#argSrcIdx]);
     emit_krekey_value_only(c1, source, vf_term, val_two_arg, span)
   } else {
     (c2, key_var) = kfresh_sym(c1);
     (c3, val_var) = kfresh_sym(c2);
-    kf_term = args[ARG_FN1_IDX] else #outOfBounds -> TermId(raw: ARG_SRC_IDX);
+    kf_term = args[C[#argFn1Idx]] else #outOfBounds -> TermId(raw: C[#argSrcIdx]);
     (c4, kf_sym) = kfresh_sym(c3);
     (c5, new_key) = make_closure_call(c4, kf_sym, key_var, val_var, key_two_arg, true, span);
     witness = remap_plan_kernel_witness(plan);
-    (c6, new_val, vf_bind) = if args.len >= REKEY_WITH_VAL_FN_ARGS {
-      vf_term = args[ARG_FN2_IDX] else #outOfBounds -> TermId(raw: ARG_SRC_IDX);
+    (c6, new_val, vf_bind) = if args.len >= C[#rekeyWithValFnArgs] {
+      vf_term = args[C[#argFn2Idx]] else #outOfBounds -> TermId(raw: C[#argSrcIdx]);
       (ca, vf_sym) = kfresh_sym(c5);
       (cb, nv) = make_closure_call(ca, vf_sym, key_var, val_var, val_two_arg, false, span);
       (cb, nv, (vf_sym, vf_term))
@@ -197,9 +191,9 @@ local emit_kdiscard(
   is_array_src: bool,
   span: Span,
 ) -> (KernelLowerer, TermId) {
-  raw_src = args[ARG_SRC_IDX] else #outOfBounds -> TermId(raw: ARG_SRC_IDX);
+  raw_src = args[C[#argSrcIdx]] else #outOfBounds -> TermId(raw: C[#argSrcIdx]);
   (c1, source) = maybe_wrap_array_src(ctx, raw_src, is_array_src, span);
-  pred_term = args[ARG_FN1_IDX] else #outOfBounds -> TermId(raw: ARG_SRC_IDX);
+  pred_term = args[C[#argFn1Idx]] else #outOfBounds -> TermId(raw: C[#argSrcIdx]);
   (c2, pred_sym) = kfresh_sym(c1);
   (c3, key_var) = kfresh_sym(c2);
   (c4, val_var) = kfresh_sym(c3);
@@ -229,7 +223,7 @@ local guard_atom_operand(ctx: KernelLowerer, op_sym: SymId, body: TermId, span: 
 
 /// Emits a unary kernel primitive over `args[0]`.
 local emit_kunary(ctx: KernelLowerer, prim: Prim, args: [TermId], span: Span) -> (KernelLowerer, TermId) {
-  input = args[ARG_SRC_IDX] else #outOfBounds -> TermId(raw: ARG_SRC_IDX);
+  input = args[C[#argSrcIdx]] else #outOfBounds -> TermId(raw: C[#argSrcIdx]);
   kalloc(ctx, #prim(prim, [input]), span)
 }
 

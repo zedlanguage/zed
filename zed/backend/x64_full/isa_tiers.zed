@@ -7,6 +7,7 @@
 
 import bytes_util.{EXT_OP};
 import inst.{OP, X64Inst, evex_inst_ll, evex_inst_ok};
+import x64_enc_consts.{EVEX};
 
 /// x86-64 CPUID feature bitmasks (baseline through AVX-512/GFNI/VAES/VPCLMULQDQ).
 FEAT = {
@@ -52,9 +53,6 @@ local PROBE_K = {
   #probe_w_vl -> 32,
   #probe_w_zmm -> 16,
   #probe_w_doit -> 8,
-  #evex_ll_128 -> 0,
-  #evex_ll_256 -> 1,
-  #evex_ll_512 -> 2,
 };
 
 /// Cross-package compatibility exports backed by `FEAT` and `TIER`.
@@ -185,6 +183,15 @@ isa_allows_evex_vl(host_mask: int) -> bool = isa_has_features(
 /// `true` iff `FEAT_SHA` is set.
 isa_has_sha(host_mask: int) -> bool = isa_has_features(host_mask, FEAT[#sha]);
 
+/// Returns `true` iff `SimdSwizzleU8x16` (`pshufb`) is supported (strictly `SSSE3`, not `SSE4.1`).
+///
+/// ## Params
+/// - [host_mask]: Probed host ISA capability bitmask.
+///
+/// ## Returns
+/// `true` iff `FEAT[#ssse3]` is set in [host_mask].
+isa_allows_swizzle_u8x16(host_mask: int) -> bool = isa_has_features(host_mask, FEAT[#ssse3]);
+
 /// Returns the exact required ISA feature bitmask for canonical machine opcode [op].
 ///
 /// ## Params
@@ -263,10 +270,19 @@ isa_o1_tier_doit_probe(n: int) -> int {
 
 // --- 4. Decoupled EVEX Lane Width vs Opmask Predication Gating ---
 
+/// Returns the required ISA capability bitmask for an EVEX encoding with lane width [ll] and predication flag
+/// [masked], decoupling 128/256-bit `AVX512VL` predication from 512-bit ZMM (`TIER_V4_PLUS_MASK`).
+///
+/// ## Params
+/// - [ll]: EVEX vector-length selector (`EVEX[#ll_128]`, `EVEX[#ll_256]`, or `EVEX[#ll_512]`).
+/// - [masked]: `true` when an opmask register (`k1..k7`) is active.
+///
+/// ## Returns
+/// Required capability bitmask, or `-1` for reserved/invalid lane widths.
 isa_evex_req_features(ll: int, masked: bool) -> int {
   vl = bitOr(FEAT[#avx512f], FEAT[#avx512vl]);
-  base = if ll == PROBE_K[#evex_ll_128] || ll == PROBE_K[#evex_ll_256] then vl else if ll
-    == PROBE_K[#evex_ll_512] then TIER_V4_PLUS_MASK else -1;
+  base = if ll == EVEX[#ll_128] || ll == EVEX[#ll_256] then vl else if ll
+    == EVEX[#ll_512] then TIER_V4_PLUS_MASK else -1;
   if masked && base >= 0 then bitOr(base, FEAT[#avx512f]) else base
 }
 

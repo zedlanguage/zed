@@ -1,0 +1,374 @@
+//! Verification suite and linear-scaling benchmark for pure-Zed WAT emission, byte-offset-to-span tracking,
+//! Base64-VLQ codec, and SourceMap v3 generation.
+
+import codegen.wasm_wat_sourcemap.{
+  SourceMapV3,
+  SrcSpan,
+  WatArtifact,
+  WatEmitError,
+  WatEmitter,
+  WatMapping,
+  int_to_dec,
+  json_escape,
+  sourcemap_v3_build,
+  span_at_wasm_offset,
+  span_at_wat_offset,
+  str_join,
+  vlq_decode_one,
+  vlq_decode_segment,
+  vlq_encode_segment,
+  vlq_encode_signed,
+  wat_close_block,
+  wat_emit_else,
+  wat_emit_line,
+  wat_emitter_new,
+  wat_finish,
+  wat_open_block,
+};
+
+local is_unbalanced(r: #ok(WatEmitter) | #err(WatEmitError)) -> bool = match r {
+  #err(#unbalancedBlock(_)) -> true,
+  _ -> false,
+};
+
+local is_unbalanced_art(r: #ok(WatArtifact) | #err(WatEmitError)) -> bool = match r {
+  #err(#unbalancedBlock(_)) -> true,
+  _ -> false,
+};
+
+local is_invalid_vlq_str(r: #ok(Utf8String) | #err(WatEmitError)) -> bool = match r {
+  #err(#invalidVlq(_)) -> true,
+  _ -> false,
+};
+
+local is_invalid_vlq_seg(r: #ok([int]) | #err(WatEmitError)) -> bool = match r {
+  #err(#invalidVlq(_)) -> true,
+  _ -> false,
+};
+
+local is_invalid_map(r: #ok(SourceMapV3) | #err(WatEmitError)) -> bool = match r {
+  #err(#invalidMapping(_)) -> true,
+  _ -> false,
+};
+
+local is_invalid_query(r: #ok(#none | #some(SrcSpan)) | #err(WatEmitError)) -> bool = match r {
+  #err(#invalidQuery(_)) -> true,
+  _ -> false,
+};
+
+local span_eq(a: SrcSpan, b: SrcSpan) -> bool = a.source_idx == b.source_idx
+  && a.line == b.line
+  && a.col == b.col
+  && a.name_idx == b.name_idx;
+
+local build_sample_module() -> #ok(WatArtifact) | #err(WatEmitError) {
+  s0 = SrcSpan(source_idx: 0, line: 1, col: 0, name_idx: 0);
+  s1 = SrcSpan(source_idx: 0, line: 2, col: 4, name_idx: 1);
+  s2 = SrcSpan(source_idx: 0, line: 3, col: 6, name_idx: -1);
+  s3 = SrcSpan(source_idx: 1, line: 7, col: 2, name_idx: 2);
+  e0 = wat_emitter_new();
+  match wat_open_block(e0, #mod, "(module", 8, #none) {
+    #err(e) -> #err(e),
+    #ok(e1) -> match wat_emit_line(e1, "(memory (export \"memory\") 1)", 6, #none) {
+      #err(e) -> #err(e),
+      #ok(e2) -> match wat_open_block(e2, #func, "(func $calc (param $x i32) (result i32)", 4, #some(s0)) {
+        #err(e) -> #err(e),
+        #ok(e3) -> match wat_open_block(e3, #block, "block $done (result i32)", 2, #none) {
+          #err(e) -> #err(e),
+          #ok(e4) -> match wat_emit_line(e4, "local.get $x", 2, #some(s1)) {
+            #err(e) -> #err(e),
+            #ok(e5) -> match wat_open_block(e5, #if, "if (result i32)", 2, #none) {
+              #err(e) -> #err(e),
+              #ok(e6) -> match wat_emit_line(e6, "i32.const 1", 2, #some(s2)) {
+                #err(e) -> #err(e),
+                #ok(e7) -> match wat_emit_else(e7, 1, #none) {
+                  #err(e) -> #err(e),
+                  #ok(e8) -> match wat_emit_line(e8, "i32.const 0", 2, #some(s3)) {
+                    #err(e) -> #err(e),
+                    #ok(e9) -> match wat_close_block(e9, "end", 1) {
+                      #err(e) -> #err(e),
+                      #ok(e10) -> match wat_close_block(e10, "end", 1) {
+                        #err(e) -> #err(e),
+                        #ok(e11) -> match wat_close_block(e11, ")", 1) {
+                          #err(e) -> #err(e),
+                          #ok(e12) -> match wat_close_block(e12, ")", 0) {
+                            #err(e) -> #err(e),
+                            #ok(e13) -> wat_finish(e13),
+                          },
+                        },
+                      },
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+    },
+  }
+}
+
+/// Tests structured WAT emission, canonical 2-space indentation, and offset lookups.
+test_structured_wat_and_offsets() -> bool {
+  match build_sample_module() {
+    #err(_) -> false,
+    #ok(art) -> {
+      expected_wat = str_join(
+        [
+          "(module",
+          "  (memory (export \"memory\") 1)",
+          "  (func $calc (param $x i32) (result i32)",
+          "    block $done (result i32)",
+          "      local.get $x",
+          "      if (result i32)",
+          "        i32.const 1",
+          "      else",
+          "        i32.const 0",
+          "      end",
+          "    end",
+          "  )",
+          ")",
+        ],
+        "\n",
+      )
+        ++ "\n";
+      wat_ok = art.wat == expected_wat && art.line_count == 13 && art.byte_len == expected_wat.byte_len;
+      m1 = art.mappings[1]
+        else #outOfBounds -> WatMapping(
+          gen_line: 0,
+          gen_col: 0,
+          wat_offset: 0,
+          wat_len: 0,
+          wasm_offset: 0,
+          span: SrcSpan(source_idx: 0, line: 0, col: 0, name_idx: -1),
+        );
+      s1 = SrcSpan(source_idx: 0, line: 2, col: 4, name_idx: 1);
+      s3 = SrcSpan(source_idx: 1, line: 7, col: 2, name_idx: 2);
+      hit_start = match span_at_wat_offset(art.mappings, m1.wat_offset) {
+        #ok(#some(sp)) -> span_eq(sp, s1),
+        _ -> false,
+      };
+      hit_end = match span_at_wat_offset(art.mappings, m1.wat_offset + m1.wat_len - 1) {
+        #ok(#some(sp)) -> span_eq(sp, s1),
+        _ -> false,
+      };
+      miss_indent = match span_at_wat_offset(art.mappings, m1.wat_offset - 1) {
+        #ok(#none) -> true,
+        _ -> false,
+      };
+      miss_eof = match span_at_wat_offset(art.mappings, art.byte_len + 10) { #ok(#none) -> true, _ -> false };
+      wasm_hit_1 = match span_at_wasm_offset(art.mappings, 20) {
+        #ok(#some(sp)) -> span_eq(sp, s1),
+        _ -> false,
+      };
+      wasm_hit_3 = match span_at_wasm_offset(art.mappings, 27) {
+        #ok(#some(sp)) -> span_eq(sp, s3),
+        _ -> false,
+      };
+      wasm_before = match span_at_wasm_offset(art.mappings, 5) { #ok(#none) -> true, _ -> false };
+      wat_ok && hit_start && hit_end && miss_indent && miss_eof && wasm_hit_1 && wasm_hit_3 && wasm_before
+    },
+  }
+}
+
+/// Tests canonical Base64-VLQ encodings and full signed 32-bit round-trip decoding.
+test_vlq_roundtrip() -> bool {
+  k0 = match vlq_encode_signed(0) { #ok(s) -> s == "A", _ -> false };
+  k1 = match vlq_encode_signed(1) { #ok(s) -> s == "C", _ -> false };
+  k2 = match vlq_encode_signed(-1) { #ok(s) -> s == "D", _ -> false };
+  k3 = match vlq_encode_signed(15) { #ok(s) -> s == "e", _ -> false };
+  k4 = match vlq_encode_signed(-15) { #ok(s) -> s == "f", _ -> false };
+  k5 = match vlq_encode_signed(16) { #ok(s) -> s == "gB", _ -> false };
+  k6 = match vlq_encode_signed(-16) { #ok(s) -> s == "hB", _ -> false };
+  k7 = match vlq_encode_signed(1234) { #ok(s) -> s == "ktC", _ -> false };
+  vals = [0, 1, -1, 15, -16, 16, 1234, -5678, 1000000, -1000000, 2147483647, -2147483647];
+  rt = match vlq_encode_segment(vals) {
+    #err(_) -> false,
+    #ok(enc) -> match vlq_decode_segment(enc) {
+      #err(_) -> false,
+      #ok(dec) -> dec.len == vals.len
+        && loop i {
+          initial .ok = true;
+          while i < vals.len && ok;
+          ok' = (dec[i] else #outOfBounds -> -99) == (vals[i] else #outOfBounds -> -98);
+        }.ok,
+    },
+  };
+  k0 && k1 && k2 && k3 && k4 && k5 && k6 && k7 && rt
+}
+
+/// Tests SourceMap v3 delta encoding, JSON escaping, and exact segment decode parity.
+test_sourcemap_v3() -> bool {
+  match build_sample_module() {
+    #err(_) -> false,
+    #ok(art) -> {
+      sources = ["src/calc.zed", "src/\"q\"\\b.zed"];
+      names = ["calc", "x", "zero"];
+      match sourcemap_v3_build("out.wat", "/root", sources, names, art.mappings) {
+        #err(_) -> false,
+        #ok(sm) -> {
+          // Mappings at lines 2, 4, 6, 8: L2 col=2, src=0, line=1, col=0, name=0 => [2,0,1,0,0] -> "EACAA" L4
+          // col=6, src=0, line=2, col=4, name=1 => [6,0,1,4,1] -> "MACIC" L6 col=8, src=0, line=3, col=6,
+          // unnamed => [8,0,1,2] -> "QACE" L8 col=8, src=1, line=7, col=2, name=2 => [8,1,4,-4,1] -> "QCIJC"
+          exp_vlq = ";;EACAA;;MACIC;;QACE;;QCIJC";
+          exp_json = "{\"version\":3,\"file\":\"out.wat\",\"sourceRoot\":\"/root\","
+            ++ "\"sources\":[\"src/calc.zed\",\"src/\\\"q\\\"\\\\b.zed\"],"
+            ++ "\"names\":[\"calc\",\"x\",\"zero\"],\"mappings\":\""
+            ++ exp_vlq
+            ++ "\"}";
+          esc_ok = json_escape("a\nb\tc\rd\"\\") == "a\\nb\\tc\\rd\\\"\\\\" && int_to_dec(-42) == "-42";
+          dec0 = match vlq_decode_segment("EACAA") {
+            #ok(v) -> v.len == 5
+              && (v[0] else #outOfBounds -> -1) == 2
+              && (v[2] else #outOfBounds -> -1) == 1,
+            _ -> false,
+          };
+          dec3 = match vlq_decode_segment("QCIJC") {
+            #ok(v) -> v.len == 5
+              && (v[0] else #outOfBounds -> -1) == 8
+              && (v[1] else #outOfBounds -> -1) == 1
+              && (v[2] else #outOfBounds -> -1) == 4
+              && (v[3] else #outOfBounds -> -1) == -4
+              && (v[4] else #outOfBounds -> -1) == 1,
+            _ -> false,
+          };
+          sm.mappings_vlq == exp_vlq && sm.json == exp_json && esc_ok && dec0 && dec3
+        },
+      }
+    },
+  }
+}
+
+/// Tests all fail-closed negative controls: unbalanced blocks, invalid VLQ, bad mappings.
+test_fail_closed_negatives() -> bool {
+  e0 = wat_emitter_new();
+  c_outside = is_unbalanced(wat_emit_line(e0, "nop", 1, #none));
+  c_close0 = is_unbalanced(wat_close_block(e0, ")", 0));
+  c_else0 = is_unbalanced(wat_emit_else(e0, 1, #none));
+  c_func0 = is_unbalanced(wat_open_block(e0, #func, "(func", 1, #none));
+  c_unclosed = match wat_open_block(e0, #mod, "(module", 8, #none) {
+    #ok(e1) -> {
+      nested_mod = is_unbalanced(wat_open_block(e1, #mod, "(module", 8, #none));
+      bad_close = is_unbalanced(wat_close_block(e1, "end", 1));
+      unfin = is_unbalanced_art(wat_finish(e1));
+      ctl_no_fn = is_unbalanced(wat_open_block(e1, #loop, "loop", 1, #none));
+      nested_mod && bad_close && unfin && ctl_no_fn
+    },
+    #err(_) -> false,
+  };
+  c_dup_else = match wat_open_block(e0, #mod, "(module", 8, #none) {
+    #ok(e1) -> match wat_open_block(e1, #func, "(func $f", 2, #none) {
+      #ok(e2) -> match wat_open_block(e2, #if, "if", 1, #none) {
+        #ok(e3) -> match wat_emit_else(e3, 1, #none) {
+          #ok(e4) -> is_unbalanced(wat_emit_else(e4, 1, #none)) && is_unbalanced(wat_close_block(e4, ")", 1)),
+          #err(_) -> false,
+        },
+        #err(_) -> false,
+      },
+      #err(_) -> false,
+    },
+    #err(_) -> false,
+  };
+  v_bad_char = is_invalid_vlq_seg(vlq_decode_segment("A!B"));
+  v_trunc = is_invalid_vlq_seg(vlq_decode_segment("g"));
+  v_ovf = is_invalid_vlq_seg(vlq_decode_segment("ggggggggA"));
+  v_empty = is_invalid_vlq_seg(vlq_decode_segment(""));
+  v_oob = match vlq_decode_one("A", 5) { #err(#invalidVlq(_)) -> true, _ -> false };
+  v_enc_hi = is_invalid_vlq_str(vlq_encode_signed(2147483648));
+  v_enc_lo = is_invalid_vlq_str(vlq_encode_signed(-2147483648));
+  bad_src = WatMapping(
+    gen_line: 0,
+    gen_col: 0,
+    wat_offset: 0,
+    wat_len: 1,
+    wasm_offset: 0,
+    span: SrcSpan(source_idx: 3, line: 0, col: 0, name_idx: -1),
+  );
+  bad_name = WatMapping(
+    gen_line: 0,
+    gen_col: 0,
+    wat_offset: 0,
+    wat_len: 1,
+    wasm_offset: 0,
+    span: SrcSpan(source_idx: 0, line: 0, col: 0, name_idx: 5),
+  );
+  bad_order = [
+    WatMapping(
+      gen_line: 2,
+      gen_col: 0,
+      wat_offset: 10,
+      wat_len: 1,
+      wasm_offset: 2,
+      span: SrcSpan(source_idx: 0, line: 0, col: 0, name_idx: -1),
+    ),
+    WatMapping(
+      gen_line: 1,
+      gen_col: 0,
+      wat_offset: 12,
+      wat_len: 1,
+      wasm_offset: 4,
+      span: SrcSpan(source_idx: 0, line: 1, col: 0, name_idx: -1),
+    ),
+  ];
+  m_bad_src = is_invalid_map(sourcemap_v3_build("a.wat", "", ["a.zed"], [], [bad_src]));
+  m_bad_name = is_invalid_map(sourcemap_v3_build("a.wat", "", ["a.zed"], [], [bad_name]));
+  m_bad_ord = is_invalid_map(sourcemap_v3_build("a.wat", "", ["a.zed"], [], bad_order));
+  q_neg_wat = is_invalid_query(span_at_wat_offset([], -1));
+  q_neg_wasm = is_invalid_query(span_at_wasm_offset([], -5));
+  c_outside
+    && c_close0
+    && c_else0
+    && c_func0
+    && c_unclosed
+    && c_dup_else
+    && v_bad_char
+    && v_trunc
+    && v_ovf
+    && v_empty
+    && v_oob
+    && v_enc_hi
+    && v_enc_lo
+    && m_bad_src
+    && m_bad_name
+    && m_bad_ord
+    && q_neg_wat
+    && q_neg_wasm
+}
+
+/// Linear-scaling benchmark emitting [n] WAT ops, querying spans, and encoding SourceMap v3.
+bench_wat_sourcemap_linear(n: int) -> int {
+  e0 = wat_emitter_new();
+  e1 = match wat_open_block(e0, #mod, "(module", 8, #none) { #ok(x) -> x, #err(_) -> e0 };
+  e2 = match wat_open_block(e1, #func, "(func $bench (result i32)", 4, #none) { #ok(x) -> x, #err(_) -> e1 };
+  e3 = loop i {
+    initial .em = e2;
+    while i < n;
+    sp = SrcSpan(source_idx: 0, line: i, col: i mod 16 * 2, name_idx: i mod 2);
+    em' = match wat_emit_line(em, "i32.const 1", 2, #some(sp)) { #ok(x) -> x, #err(_) -> em };
+  }.em;
+  e4 = match wat_close_block(e3, ")", 1) { #ok(x) -> x, #err(_) -> e3 };
+  e5 = match wat_close_block(e4, ")", 0) { #ok(x) -> x, #err(_) -> e4 };
+  match wat_finish(e5) {
+    #err(_) -> -1,
+    #ok(art) -> {
+      hits = loop i {
+        initial .acc = 0;
+        while i < n;
+        acc' = acc
+          + match span_at_wasm_offset(art.mappings, 12 + i * 2) { #ok(#some(sp)) -> sp.line + 1, _ -> 0 };
+      }.acc;
+      match sourcemap_v3_build("bench.wat", "", ["bench.zed"], ["a", "b"], art.mappings) {
+        #err(_) -> -2,
+        #ok(sm) -> art.byte_len + sm.json.byte_len + hits,
+      }
+    },
+  }
+}
+
+/// Entrypoint running all verification suites and returning `0` on full pass.
+main() -> int = if !test_structured_wat_and_offsets() { 1 } else if !test_vlq_roundtrip() {
+  2
+} else if !test_sourcemap_v3() { 3 } else if !test_fail_closed_negatives() {
+  4
+} else if bench_wat_sourcemap_linear(16) <= 0 { 5 } else { 0 };

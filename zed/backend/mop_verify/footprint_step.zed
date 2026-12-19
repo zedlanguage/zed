@@ -1,0 +1,313 @@
+//! Opaque deterministic FP/SIMD memory & PC footprint abstraction (`unmodeledStep`) for the standalone
+//! pure-Zed `MOp` binary verifier (`docs/TODO.md` §6.2).
+//!
+//! Models register-only and memory-touching FP/SIMD/opaque micro-ops by their exact read/write register
+//! bitmasks, optional aligned memory access addresses, deterministic PC delta, and variable-latency flag.
+//! Enforces strict frame preservation (untouched registers and memory words remain bit-identical),
+//! deterministic output folding, and 1-bit `#secret` taint propagation. Pure module (`PortCaps = []`).
+
+import consts.{CT_SPEC, INT_SPEC, MOP_WIRE, UNMODELED_OP};
+import mop.{MOP_KIND, MOp};
+
+/// Deterministic mixing constants and register-slot bounds for opaque `unmodeledStep` footprints.
+FOOTPRINT_SPEC = {
+  #noAddr -> -1,
+  #maxSlots -> 32,
+  #mixPrime -> 16777619,
+  #mixBias -> 2166136261,
+  #mixMod -> 4294967296,
+};
+
+/// Opaque deterministic FP/SIMD micro-op footprint specification.
+///
+/// ## Fields
+/// - [reads_mask]: Bitmask of register slots read (`bits 0..31`).
+/// - [writes_mask]: Bitmask of register slots overwritten (`bits 0..31`).
+/// - [mem_read_addr]: Byte address read (`-1` if register-only).
+/// - [mem_write_addr]: Byte address written (`-1` if no memory write).
+/// - [pc_delta]: Deterministic PC advance (`>= 1`; `1` for straight-line FP/SIMD ops).
+/// - [var_latency]: `true` iff the opaque instruction has data-dependent latency.
+/// - [opcode_tag]: Deterministic opcode identifier folded into the abstract result.
+struct UnmodeledFootprint {
+  reads_mask: int,
+  writes_mask: int,
+  mem_read_addr: int,
+  mem_write_addr: int,
+  pc_delta: int,
+  var_latency: bool,
+  opcode_tag: int,
+}
+
+/// Abstract machine state stepped by [unmodeled_step].
+///
+/// ## Fields
+/// - [pc]: Current program counter.
+/// - [regs]: Register file (slots `0..regs.len - 1`).
+/// - [mem]: Word-addressed memory (`8`-byte aligned words).
+/// - [trace]: Observation trace (`pc` per step, `-1 - addr` per memory access).
+struct MachineState { pc: int, regs: [int], mem: [int], trace: [int] }
+
+/// Frame-verification certificate emitted by [verify_footprint_frame].
+///
+/// ## Fields
+/// - [reg_only]: `true` iff neither memory read nor memory write occurred.
+/// - [mem_untouched]: `true` iff every memory word outside `mem_write_addr` is unchanged.
+/// - [pc_deterministic]: `true` iff `after.pc == before.pc + fp.pc_delta`.
+/// - [frame_preserved]: `true` iff every register outside `writes_mask` is unchanged.
+struct FootprintCheck { reg_only: bool, mem_untouched: bool, pc_deterministic: bool, frame_preserved: bool }
+
+/// Returns `true` iff bit [idx] is set in non-negative [mask].
+local bit_set(mask: int, idx: int) -> bool = idx >= 0
+  && idx < FOOTPRINT_SPEC[#maxSlots]
+  && bitAnd(shr(mask, idx), 1) == 1;
+
+/// Returns `true` iff [addr] is either unused (`-1`) or an aligned in-bounds 8-byte word address.
+local addr_valid(addr: int, mem_len: int) -> bool {
+  wb = INT_SPEC[#wordBytes];
+  addr == FOOTPRINT_SPEC[#noAddr] || addr >= 0 && addr mod wb == 0 && addr div wb < mem_len
+}
+
+/// Builds a register-only straight-line FP/SIMD [UnmodeledFootprint] (`pc_delta = 1`, zero memory).
+///
+/// ## Params
+/// - [reads_mask]: Bitmask of read register slots.
+/// - [writes_mask]: Bitmask of written register slots.
+/// - [var_latency]: `true` for data-dependent latency ops (e.g., `fdiv`/`fsqrt`).
+/// - [opcode_tag]: Deterministic opcode identifier.
+///
+/// ## Returns
+/// Register-only [UnmodeledFootprint].
+mk_reg_only_footprint(
+  reads_mask: int,
+  writes_mask: int,
+  var_latency: bool,
+  opcode_tag: int,
+) -> UnmodeledFootprint = UnmodeledFootprint(
+  reads_mask:,
+  writes_mask:,
+  mem_read_addr: FOOTPRINT_SPEC[#noAddr],
+  mem_write_addr: FOOTPRINT_SPEC[#noAddr],
+  pc_delta: 1,
+  var_latency:,
+  opcode_tag:,
+);
+
+/// Builds a general [UnmodeledFootprint] with optional aligned memory read/write addresses.
+///
+/// ## Params
+/// - [reads_mask]: Bitmask of read register slots.
+/// - [writes_mask]: Bitmask of written register slots.
+/// - [mem_read_addr]: Byte address read (`-1` for none).
+/// - [mem_write_addr]: Byte address written (`-1` for none).
+/// - [pc_delta]: Deterministic PC increment (`>= 1`).
+/// - [var_latency]: `true` for data-dependent latency ops.
+/// - [opcode_tag]: Deterministic opcode identifier.
+///
+/// ## Returns
+/// Populated [UnmodeledFootprint].
+mk_mem_footprint(
+  reads_mask: int,
+  writes_mask: int,
+  mem_read_addr: int,
+  mem_write_addr: int,
+  pc_delta: int,
+  var_latency: bool,
+  opcode_tag: int,
+) -> UnmodeledFootprint = UnmodeledFootprint(
+  reads_mask:,
+  writes_mask:,
+  mem_read_addr:,
+  mem_write_addr:,
+  pc_delta:,
+  var_latency:,
+  opcode_tag:,
+);
+
+/// Validates [fp] against register-file length [reg_count] and memory word count [mem_len].
+///
+/// ## Params
+/// - [fp]: Candidate footprint.
+/// - [reg_count]: Available register slots.
+/// - [mem_len]: Available 8-byte memory words.
+///
+/// ## Returns
+/// `true` iff masks, PC delta, and optional memory addresses are well-formed.
+footprint_valid(fp: UnmodeledFootprint, reg_count: int, mem_len: int) -> bool {
+  max_slots = max(min(reg_count, FOOTPRINT_SPEC[#maxSlots]), 0);
+  hi_ok = if max_slots >= FOOTPRINT_SPEC[#maxSlots] { true } else {
+    shr(fp.reads_mask, max_slots) == 0 && shr(fp.writes_mask, max_slots) == 0
+  };
+  fp.reads_mask >= 0
+    && fp.writes_mask >= 0
+    && fp.pc_delta >= 1
+    && hi_ok
+    && addr_valid(fp.mem_read_addr, mem_len)
+    && addr_valid(fp.mem_write_addr, mem_len)
+}
+
+/// Deterministically folds all read registers (plus optional memory read word) and [fp.opcode_tag].
+local fold_inputs(st: MachineState, fp: UnmodeledFootprint) -> int {
+  wb = INT_SPEC[#wordBytes];
+  seed = bitXor(FOOTPRINT_SPEC[#mixBias], fp.opcode_tag);
+  prime = FOOTPRINT_SPEC[#mixPrime];
+  modv = FOOTPRINT_SPEC[#mixMod];
+  acc0 = loop i {
+    initial .acc = seed;
+    while i < st.regs.len && i < FOOTPRINT_SPEC[#maxSlots];
+    rv = st.regs[i] else #outOfBounds -> 0;
+    acc' = if bit_set(fp.reads_mask, i) then bitXor(acc, rv + i) * prime mod modv else acc;
+  }.acc;
+  if fp.mem_read_addr >= 0 {
+    mv = st.mem[fp.mem_read_addr div wb] else #outOfBounds -> 0;
+    bitXor(acc0, mv) * prime mod modv
+  } else { acc0 }
+}
+
+/// Executes one deterministic opaque `unmodeledStep` over [st] using [fp], failing closed on invalid
+/// footprints.
+///
+/// ## Params
+/// - [st]: Pre-step [MachineState].
+/// - [fp]: Opaque footprint specification.
+///
+/// ## Returns
+/// Post-step [MachineState], or `#footprintError` if [fp] violates bounds/alignment/PC invariants.
+unmodeled_step(st: MachineState, fp: UnmodeledFootprint) -> MachineState | #footprintError {
+  if !footprint_valid(fp, st.regs.len, st.mem.len) { #footprintError } else {
+    wb = INT_SPEC[#wordBytes];
+    digest = fold_inputs(st, fp);
+    regs1 = loop i {
+      initial .rs = st.regs;
+      while i < rs.len && i < FOOTPRINT_SPEC[#maxSlots];
+      rs' = if bit_set(fp.writes_mask, i) { rs.set(i, bitXor(digest, i + 1)) else #outOfBounds -> rs } else {
+        rs
+      };
+    }.rs;
+    mem1 = if fp.mem_write_addr >= 0 {
+      st.mem.set(fp.mem_write_addr div wb, digest) else #outOfBounds -> st.mem
+    } else { st.mem };
+    t0 = st.trace.push(st.pc);
+    t1 = if fp.mem_read_addr >= 0 then t0.push(-1 - fp.mem_read_addr) else t0;
+    t2 = if fp.mem_write_addr >= 0 then t1.push(-1 - fp.mem_write_addr) else t1;
+    MachineState(pc: st.pc + fp.pc_delta, regs: regs1, mem: mem1, trace: t2)
+  }
+}
+
+/// Lifts a `MOP_KIND[#unmodeled]` micro-op into a register-only [UnmodeledFootprint] and steps [st].
+///
+/// ## Params
+/// - [st]: Pre-step [MachineState].
+/// - [m]: Micro-op (must have `kind == MOP_KIND[#unmodeled]`).
+///
+/// ## Returns
+/// Post-step [MachineState], or `#footprintError` if [m] is not `#unmodeled` or has out-of-range regs.
+unmodeled_step_from_mop(st: MachineState, m: MOp) -> MachineState | #footprintError {
+  nr = MOP_WIRE[#noReg];
+  max_s = FOOTPRINT_SPEC[#maxSlots];
+  if m.kind != MOP_KIND[#unmodeled]
+    || m.dst < nr
+    || m.dst >= max_s
+    || m.src1 < nr
+    || m.src1 >= max_s
+    || m.src2 < nr
+    || m.src2 >= max_s { #footprintError } else {
+    rm1 = if m.src1 >= 0 then shl(1, max(m.src1, 0)) else 0;
+    rm2 = if m.src2 >= 0 then shl(1, max(m.src2, 0)) else 0;
+    wm = if m.dst >= 0 then shl(1, max(m.dst, 0)) else 0;
+    fp = mk_reg_only_footprint(bitOr(rm1, rm2), wm, m.flag == UNMODELED_OP[#varLat], m.imm);
+    unmodeled_step(st, fp)
+  }
+}
+
+/// Checks exact register/memory/PC frame preservation between [before] and [after] under [fp].
+///
+/// ## Params
+/// - [before]: Pre-step [MachineState].
+/// - [after]: Post-step [MachineState].
+/// - [fp]: Expected [UnmodeledFootprint].
+///
+/// ## Returns
+/// [FootprintCheck] summary, or `#footprintViolation` if any untouched register, memory word, or PC drifted.
+verify_footprint_frame(before: MachineState, after: MachineState, fp: UnmodeledFootprint) -> FootprintCheck
+  | #footprintViolation {
+  wb = INT_SPEC[#wordBytes];
+  pc_ok = after.pc == before.pc + fp.pc_delta;
+  regs_ok = before.regs.len == after.regs.len
+    && loop i {
+      initial .ok = true;
+      while i < before.regs.len && ok;
+      a = before.regs[i] else #outOfBounds -> 0;
+      b = after.regs[i] else #outOfBounds -> -1;
+      ok' = bit_set(fp.writes_mask, i) || a == b;
+    }.ok;
+  write_idx = if fp.mem_write_addr >= 0 then fp.mem_write_addr div wb else -1;
+  mem_ok = before.mem.len == after.mem.len
+    && loop i {
+      initial .ok = true;
+      while i < before.mem.len && ok;
+      a = before.mem[i] else #outOfBounds -> 0;
+      b = after.mem[i] else #outOfBounds -> -1;
+      ok' = i == write_idx || a == b;
+    }.ok;
+  if !pc_ok || !regs_ok || !mem_ok { #footprintViolation } else {
+    FootprintCheck(
+      reg_only: fp.mem_read_addr == FOOTPRINT_SPEC[#noAddr] && fp.mem_write_addr == FOOTPRINT_SPEC[#noAddr],
+      mem_untouched: mem_ok,
+      pc_deterministic: pc_ok,
+      frame_preserved: regs_ok,
+    )
+  }
+}
+
+/// Checks pairwise integer-array equality.
+local ints_eq(xs: [int], ys: [int]) -> bool = xs.len == ys.len
+  && loop i {
+    initial .ok = true;
+    while i < xs.len && ok;
+    a = xs[i] else #outOfBounds -> 0;
+    b = ys[i] else #outOfBounds -> 1;
+    ok' = a == b;
+  }.ok;
+
+/// Verifies that running [unmodeled_step] twice on identical state produces bit-identical results.
+///
+/// ## Params
+/// - [st]: Input [MachineState].
+/// - [fp]: Opaque footprint.
+///
+/// ## Returns
+/// `true` iff both runs succeed and agree on `pc`, `regs`, `mem`, and `trace`.
+check_unmodeled_determinism(st: MachineState, fp: UnmodeledFootprint) -> bool {
+  match unmodeled_step(st, fp) {
+    #footprintError -> false,
+    r1 -> match unmodeled_step(st, fp) {
+      #footprintError -> false,
+      r2 -> r1.pc == r2.pc
+        && ints_eq(r1.regs, r2.regs)
+        && ints_eq(r1.mem, r2.mem)
+        && ints_eq(r1.trace, r2.trace),
+    },
+  }
+}
+
+/// Propagates 1-bit `#secret` taint across [fp] under hardware DIT/DOIT mode [dit_on].
+///
+/// ## Params
+/// - [fp]: Opaque FP/SIMD footprint.
+/// - [sec_mask]: Pre-step 1-bit secret taint mask.
+/// - [dit_on]: `true` iff hardware DOIT/DIT mode is active.
+///
+/// ## Returns
+/// Post-step taint mask, or `#ctViolation` if a variable-latency opaque op consumes a `#secret` input without
+/// DIT/DOIT enabled.
+unmodeled_taint_transfer(fp: UnmodeledFootprint, sec_mask: int, dit_on: bool) -> int | #ctViolation {
+  if fp.reads_mask < 0 || fp.writes_mask < 0 || sec_mask < 0 { #ctViolation } else {
+    mem_sec = fp.mem_read_addr >= 0 && bitAnd(shr(sec_mask, CT_SPEC[#memBit]), 1) == 1;
+    in_sec = bitAnd(sec_mask, fp.reads_mask) != 0 || mem_sec;
+    if fp.var_latency && in_sec && !dit_on { #ctViolation } else {
+      cleared = sec_mask - bitAnd(sec_mask, fp.writes_mask);
+      next_regs = if in_sec then bitOr(cleared, fp.writes_mask) else cleared;
+      if fp.mem_write_addr >= 0 && in_sec { bitOr(next_regs, shl(1, CT_SPEC[#memBit])) } else { next_regs }
+    }
+  }
+}

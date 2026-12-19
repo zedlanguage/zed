@@ -15,15 +15,15 @@ import zir.ir_ops.{ElseArm, IdSpan};
 /// Octal-escapes UTF-8 string [s] as a C string literal matching `mlir/runtime.rs::quote`.
 mlir_quote_c_octal(s: Utf8String) -> Utf8String {
   body = loop i {
-    initial .out = "\"";
+    initial .out: [Utf8String] = ["\""];
     while i < s.byte_len;
     b = bitAnd(s.byte_at(i) else #outOfBounds -> 0, 255);
     d2 = b div 64;
     r2 = b mod 64;
     d1 = r2 div 8;
     d0 = r2 mod 8;
-    out' = out ++ "\\" ++ int_str(d2) ++ int_str(d1) ++ int_str(d0);
-  }.out;
+    out' = out.push("\\" ++ int_str(d2) ++ int_str(d1) ++ int_str(d0));
+  }.out.concat("");
   body ++ "\""
 }
 
@@ -151,11 +151,11 @@ mlir_region_owners(z: ZirModule) -> [int] {
 mlir_runtime_host(z: ZirModule, names: StringInterner, debug: bool) -> Utf8String {
   n_syms = interner_len(names);
   s1 = loop id {
-    initial .s = "static const char* atom_name(long long n){switch(n){\n";
+    initial .s: [Utf8String] = ["static const char* atom_name(long long n){switch(n){\n"];
     while id < n_syms;
     nm = interner_resolve(names, sym_id(id)) else #none -> "";
-    s' = s ++ "case " ++ int_str(id) ++ ": return " ++ mlir_quote_c_octal(nm) ++ ";\n";
-  }.s;
+    s' = s.push("case " ++ int_str(id) ++ ": return " ++ mlir_quote_c_octal(nm) ++ ";\n");
+  }.s.concat("");
   s2 = s1 ++ "default:return \"?\";}}\nstatic void origin(int n){\n";
   if !debug { s2 ++ "}\n" } else {
     owners = mlir_region_owners(z);
@@ -166,7 +166,7 @@ mlir_runtime_host(z: ZirModule, names: StringInterner, debug: bool) -> Utf8Strin
       outputs: IdSpan(start: 0, len: 0),
     );
     s3 = loop id {
-      initial .s = s2 ++ "switch(n){\n";
+      initial .s: [Utf8String] = [s2 ++ "switch(n){\n"];
       while id < z.nodes.len;
       nd = z.nodes[id] else #outOfBounds -> def_nd;
       sp = z.node_spans[id] else #outOfBounds -> span_synthetic();
@@ -198,8 +198,10 @@ mlir_runtime_host(z: ZirModule, names: StringInterner, debug: bool) -> Utf8Strin
         ++ ".."
         ++ int_str(sp.end.raw);
       qmsg = mlir_quote_c_octal(msg);
-      s' = s ++ "case " ++ int_str(id) ++ ": fprintf(stderr,\"nan-origin: %s\\n\"," ++ qmsg ++ ");break;\n";
-    }.s;
+      s' = s.push(
+        "case " ++ int_str(id) ++ ": fprintf(stderr,\"nan-origin: %s\\n\"," ++ qmsg ++ ");break;\n",
+      );
+    }.s.concat("");
     s3 ++ "default: fputs(\"nan-origins=0\\n\",stderr);break;}\n}\n"
   }
 }

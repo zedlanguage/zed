@@ -25,22 +25,24 @@ local format_param_sig(arena: CTypeArena, manifest: ExportManifest, plan: Export
   Utf8String,
 ) {
   r = loop i {
-    initial .decls = "";
-    initial .names = "";
+    initial .decls: [Utf8String] = [];
+    initial .names: [Utf8String] = [];
     while i < plan.spec.params.len;
     p = plan.spec.params[i] else #outOfBounds -> export_param_plain("", 0);
     if !p.has_default {
       d = emit_c_declarator(arena, p.c_ty, p.name, manifest.standard);
-      decls' = if decls == "" then d else decls ++ ", " ++ d;
-      names' = if names == "" then p.name else names ++ ", " ++ p.name;
+      decls' = decls.push(d);
+      names' = names.push(p.name);
     };
   };
+  r_decls = r.decls.concat(", ");
+  r_names = r.names.concat(", ");
   d1, n1 = match plan.opts_struct_name {
-    #none -> (r.decls, r.names),
+    #none -> (r_decls, r_names),
     #some(oname) -> {
       oa = "const struct " ++ oname ++ " *opts";
-      ds = if r.decls == "" then oa else r.decls ++ ", " ++ oa;
-      ns = if r.names == "" then "opts" else r.names ++ ", opts";
+      ds = if r_decls == "" then oa else r_decls ++ ", " ++ oa;
+      ns = if r_names == "" then "opts" else r_names ++ ", opts";
       (ds, ns)
     },
   };
@@ -227,10 +229,10 @@ local emit_boundary_step(
   } else { false };
   expr0 = if is_opt then "opts->" ++ step.param_name else step.param_name;
   expr = loop i {
-    initial .acc = expr0;
+    initial .acc: [Utf8String] = [expr0];
     while i < step.field_path.len;
-    acc' = acc ++ "." ++ (step.field_path[i] else #outOfBounds -> "");
-  }.acc;
+    acc' = acc.push("." ++ (step.field_path[i] else #outOfBounds -> ""));
+  }.acc.concat("");
   leaf = resolve_step_leaf_type(arena, plan, step);
   p1 = step.param_index + 1;
   ind = if is_opt then "        " else "    ";
@@ -336,7 +338,7 @@ local emit_single_wrapper(arena: CTypeArena, manifest: ExportManifest, plan: Exp
   } else { "" };
   fenv_rest = if needs_fenv then "    fesetenv(&zed_saved_fenv);\n" else "";
   checks = loop i {
-    initial .acc = "";
+    initial .acc: [Utf8String] = [];
     while i < plan.boundary_checks.len;
     step = plan.boundary_checks[i]
       else #outOfBounds -> BoundaryCheckStep(
@@ -345,8 +347,8 @@ local emit_single_wrapper(arena: CTypeArena, manifest: ExportManifest, plan: Exp
         field_path: [],
         kind: #nonNullIfNonEmpty,
       );
-    acc' = acc ++ emit_boundary_step(arena, pfx, sym, plan, step, needs_fenv);
-  }.acc;
+    acc' = acc.push(emit_boundary_step(arena, pfx, sym, plan, step, needs_fenv));
+  }.acc.concat("");
   "extern struct "
     ++ res_ty
     ++ " "
@@ -411,10 +413,10 @@ emit_c_wrappers(arena: CTypeArena, _cache: LayoutCache, manifest: ExportManifest
     ++ ".h\"\n#include <fenv.h>\n#include <stdlib.h>\n#include <string.h>\n\n"
     ++ emit_c_helper_bodies(manifest);
   body = loop i {
-    initial .acc = hdr;
+    initial .acc: [Utf8String] = [hdr];
     while i < manifest.functions.len;
     fp = manifest.functions[i] else #outOfBounds -> def_fp;
-    acc' = acc ++ emit_single_wrapper(arena, manifest, fp);
-  }.acc;
+    acc' = acc.push(emit_single_wrapper(arena, manifest, fp));
+  }.acc.concat("");
   #ok(body)
 }

@@ -1,0 +1,495 @@
+//! Pure-Zed WebAssembly SIMD128 (`0xFD`-prefixed `v128`) opcode lowering, deterministic LEB128/bytecode
+//! decoder, single-check loop-invariant linear-memory bounds hoisting (`ea + 16 <= mem_len`), and exact
+//! software SIMD128 reference semantics (`PortCaps = []`).
+
+import consts.{WASM_OP, WASM_VAL};
+import leb128.{
+  WASM_MAX_U32,
+  append_bytes,
+  decode_uleb32,
+  get_byte,
+  push_sleb_unchecked,
+  push_uleb_unchecked,
+  set_byte,
+};
+import opcodes_ext.{SIMD_OP};
+import sections.{
+  VAL_I32,
+  emit_code_section,
+  emit_export_section,
+  emit_function_section,
+  emit_memory_section,
+  emit_type_section,
+  encode_code_body,
+  encode_export_entry,
+  encode_func_type,
+  wasm_core_header,
+};
+import simd128.{SIMD_PREFIX, emit_simd_op};
+
+/// Width of a WebAssembly SIMD128 `v128` vector in bytes (`16`).
+SIMD128_LANE_BYTES() -> int = 16;
+
+/// SIMD128 `i8x16.bitmask` sub-opcode (`0x64` = `100`).
+SIMD_I8X16_BITMASK() -> int[0..=255] = 0x64;
+
+/// Core Wasm32 opcodes used by hoisted preheader bounds-check emission.
+local GUARD_OP = { #i32LtU -> 0x49, #i32GtU -> 0x4b, #i32Or -> 0x72, #i32Shl -> 0x74 };
+
+/// Maximum valid log2 alignment for 16-byte `v128` memory operations (`2^4 = 16`).
+local MAX_V128_ALIGN = 4;
+
+/// Maximum loop stride accepted for overflow-free preheader bounds hoisting (`65536`).
+local MAX_HOIST_STRIDE = 65536;
+
+/// Structured SIMD128 instruction lowered by `simd128_lower`.
+type Simd128Inst = #v128Load(int, int)
+  | #v128Store(int, int)
+  | #i8x16Swizzle
+  | #i8x16Bitmask
+  | #i32x4Add
+  | #f64x2Add
+  | #f64x2Mul;
+
+/// Decoded SIMD128 instruction metadata returned by `decode_simd128_inst`.
+struct DecodedSimdInst { op_sub: int, align: int, offset: int, next_pos: int }
+
+/// Hoist eligibility status returned by `plan_simd_bounds_hoist`.
+type HoistStatus = #hoisted
+  | #emptyTrip
+  | #nonInvariant
+  | #badStride
+  | #badOffset
+  | #overflowRisk
+  | #outOfBounds;
+
+/// Loop-invariant linear-memory access descriptor for `ea + 16 <= mem_len` hoisting.
+struct MemLoopSpec {
+  base_local: int,
+  iv_local: int,
+  stride: int,
+  offset: int,
+  trip_count: int,
+  mem_len: int,
+  base_invariant: bool,
+  mem_invariant: bool,
+  has_grow: bool,
+}
+
+/// Bounds-hoisting decision with exact effective-address span and emitted check count.
+struct HoistPlan { hoisted: bool, status: HoistStatus, min_rel_ea: int, max_rel_end: int, check_count: int }
+
+/// Emits `i8x16.bitmask` (`0xFD 0x64`) onto [buf].
+emit_i8x16_bitmask(buf: [int]) -> [int] = emit_simd_op(buf, SIMD_I8X16_BITMASK());
+
+/// Emits `i32x4.add` (`0xFD 0xAE 0x01`) onto [buf].
+emit_i32x4_add(buf: [int]) -> [int] = emit_simd_op(buf, SIMD_OP[#i32x4Add]);
+
+/// Emits `v128.load` (`0xFD 0x00 <align> <offset>`) with fail-closed alignment/offset validation.
+emit_v128_load_checked(buf: [int], align: int, offset: int) -> [int]
+  | #simdBadAlign
+  | #simdBadOffset = if align < 0 || align > MAX_V128_ALIGN { #simdBadAlign } else if offset < 0
+  || offset > WASM_MAX_U32() { #simdBadOffset } else {
+  b0 = emit_simd_op(buf, SIMD_OP[#v128Load]);
+  push_uleb_unchecked(push_uleb_unchecked(b0, align), offset)
+};
+
+/// Emits `v128.store` (`0xFD 0x0B <align> <offset>`) with fail-closed alignment/offset validation.
+emit_v128_store_checked(buf: [int], align: int, offset: int) -> [int]
+  | #simdBadAlign
+  | #simdBadOffset = if align < 0 || align > MAX_V128_ALIGN { #simdBadAlign } else if offset < 0
+  || offset > WASM_MAX_U32() { #simdBadOffset } else {
+  b0 = emit_simd_op(buf, SIMD_OP[#v128Store]);
+  push_uleb_unchecked(push_uleb_unchecked(b0, align), offset)
+};
+
+/// Lowers one `Simd128Inst` onto [buf], enforcing `@cryptosafe` fail-closed rules on secret swizzles.
+emit_simd128_inst(buf: [int], inst: Simd128Inst, is_cryptosafe: bool, secret_index: bool) -> [int]
+  | #simdBadAlign
+  | #simdBadOffset
+  | #cryptosafeViolation = match inst {
+  #v128Load(align, offset) -> emit_v128_load_checked(buf, align, offset),
+  #v128Store(align, offset) -> emit_v128_store_checked(buf, align, offset),
+  #i8x16Swizzle -> if is_cryptosafe && secret_index { #cryptosafeViolation } else {
+    emit_simd_op(buf, SIMD_OP[#i8x16Swizzle])
+  },
+  #i8x16Bitmask -> emit_i8x16_bitmask(buf),
+  #i32x4Add -> emit_i32x4_add(buf),
+  #f64x2Add -> emit_simd_op(buf, SIMD_OP[#f64x2Add]),
+  #f64x2Mul -> emit_simd_op(buf, SIMD_OP[#f64x2Mul]),
+};
+
+/// Returns `true` iff [sub] is one of the 7 supported SIMD128 sub-opcodes.
+local is_supported_simd_sub(sub: int) -> bool = sub == SIMD_OP[#v128Load]
+  || sub == SIMD_OP[#v128Store]
+  || sub == SIMD_OP[#i8x16Swizzle]
+  || sub == SIMD_I8X16_BITMASK()
+  || sub == SIMD_OP[#i32x4Add]
+  || sub == SIMD_OP[#f64x2Add]
+  || sub == SIMD_OP[#f64x2Mul];
+
+/// Decodes one `0xFD`-prefixed SIMD128 instruction from [buf] at [pos] with strict LEB128 validation.
+decode_simd128_inst(buf: [int], pos: int) -> DecodedSimdInst
+  | #simdBadPrefix
+  | #simdBadOpcode
+  | #simdTruncated
+  | #simdBadAlign {
+  if pos < 0 || pos >= buf.len { #simdTruncated } else if get_byte(buf, pos, -1) != SIMD_PREFIX() {
+    #simdBadPrefix
+  } else {
+    match decode_uleb32(buf, pos + 1) {
+      #lebDecodeError -> #simdTruncated,
+      sub_d -> if !is_supported_simd_sub(sub_d.value) { #simdBadOpcode } else if sub_d.value
+        == SIMD_OP[#v128Load]
+        || sub_d.value == SIMD_OP[#v128Store] {
+        match decode_uleb32(buf, sub_d.next_pos) {
+          #lebDecodeError -> #simdTruncated,
+          al_d -> if al_d.value < 0 || al_d.value > MAX_V128_ALIGN { #simdBadAlign } else {
+            match decode_uleb32(buf, al_d.next_pos) {
+              #lebDecodeError -> #simdTruncated,
+              off_d -> DecodedSimdInst(
+                op_sub: sub_d.value,
+                align: al_d.value,
+                offset: off_d.value,
+                next_pos: off_d.next_pos,
+              ),
+            }
+          },
+        }
+      } else { DecodedSimdInst(op_sub: sub_d.value, align: 0, offset: 0, next_pos: sub_d.next_pos) },
+    }
+  }
+}
+
+local mk_plan(hoisted: bool, status: HoistStatus, lo: int, hi: int, checks: int) -> HoistPlan = HoistPlan(
+  hoisted:,
+  status:,
+  min_rel_ea: lo,
+  max_rel_end: hi,
+  check_count: checks,
+);
+
+/// Computes a fail-closed single-check loop-invariant bounds-hoisting plan (`ea + 16 <= mem_len`).
+plan_simd_bounds_hoist(spec: MemLoopSpec) -> HoistPlan {
+  if spec.trip_count <= 0 { mk_plan(false, #emptyTrip, 0, 0, 0) } else if !spec.base_invariant
+    || !spec.mem_invariant
+    || spec.has_grow { mk_plan(false, #nonInvariant, 0, 0, spec.trip_count) } else if spec.stride <= 0
+    || spec.stride > MAX_HOIST_STRIDE {
+    mk_plan(false, #badStride, 0, 0, spec.trip_count)
+  } else if spec.offset < 0 || spec.offset > WASM_MAX_U32() {
+    mk_plan(false, #badOffset, 0, 0, spec.trip_count)
+  } else {
+    max_end = spec.offset + (spec.trip_count - 1) * spec.stride + SIMD128_LANE_BYTES();
+    if spec.mem_len < 0 || max_end > WASM_MAX_U32() {
+      mk_plan(false, #overflowRisk, spec.offset, max_end, spec.trip_count)
+    } else if max_end > spec.mem_len {
+      mk_plan(false, #outOfBounds, spec.offset, max_end, spec.trip_count)
+    } else { mk_plan(true, #hoisted, spec.offset, max_end, 1) }
+  }
+}
+
+/// Evaluates the hoisted single runtime preheader check `base + max_rel_end <= mem_len` without overflow.
+verify_hoisted_runtime_bounds(base: int, spec: MemLoopSpec) -> bool {
+  plan = plan_simd_bounds_hoist(spec);
+  if !plan.hoisted || base < 0 { false } else {
+    end_ea = base + plan.max_rel_end;
+    end_ea >= base && end_ea <= spec.mem_len
+  }
+}
+
+/// Emits a single Wasm32 preheader bounds guard (`base + max_rel_end > mem_len || wrap -> unreachable`).
+emit_hoisted_bounds_guard(buf: [int], spec: MemLoopSpec, mem_len_local: int[0..]) -> [int] | #hoistRejected {
+  plan = plan_simd_bounds_hoist(spec);
+  if !plan.hoisted || spec.base_local < 0 { #hoistRejected } else {
+    b0 = push_uleb_unchecked(buf.push(WASM_OP[#localGet]), spec.base_local);
+    b1 = push_sleb_unchecked(b0.push(WASM_OP[#i32Const]), plan.max_rel_end).push(WASM_OP[#i32Add]);
+    b2 = push_uleb_unchecked(b1.push(WASM_OP[#localGet]), spec.base_local).push(GUARD_OP[#i32LtU]);
+    b3 = push_uleb_unchecked(b2.push(WASM_OP[#localGet]), spec.base_local);
+    b4 = push_sleb_unchecked(b3.push(WASM_OP[#i32Const]), plan.max_rel_end).push(WASM_OP[#i32Add]);
+    b5 = push_uleb_unchecked(b4.push(WASM_OP[#localGet]), mem_len_local).push(GUARD_OP[#i32GtU]);
+    b6 = b5.push(GUARD_OP[#i32Or]).push(WASM_OP[#if]).push(WASM_VAL[#blockVoid]);
+    b6.push(WASM_OP[#unreachable]).push(WASM_OP[#end])
+  }
+}
+
+/// Builds a standard contiguous 16-byte stride invariant `MemLoopSpec`.
+local make_contig_spec(base_local: int, trip_count: int, mem_len: int) -> MemLoopSpec = MemLoopSpec(
+  base_local:,
+  iv_local: 4,
+  stride: 16,
+  offset: 0,
+  trip_count:,
+  mem_len:,
+  base_invariant: true,
+  mem_invariant: true,
+  has_grow: false,
+);
+
+/// Emits an aligned zero-offset `v128.load` (`align = 4, offset = 0`) onto [buf].
+local emit_v128_load_a4(buf: [int]) -> [int] = push_uleb_unchecked(
+  push_uleb_unchecked(emit_simd_op(buf, SIMD_OP[#v128Load]), 4),
+  0,
+);
+
+/// Emits an aligned zero-offset `v128.store` (`align = 4, offset = 0`) onto [buf].
+local emit_v128_store_a4(buf: [int]) -> [int] = push_uleb_unchecked(
+  push_uleb_unchecked(emit_simd_op(buf, SIMD_OP[#v128Store]), 4),
+  0,
+);
+
+/// Emits the SIMD128 `i32x4.add` loop body onto preheader-guarded buffer [buf].
+local emit_v128_add_loop_body(buf: [int], trip_count: int) -> [int] {
+  lim = trip_count * 16;
+  l0 = buf.push(WASM_OP[#loop]).push(WASM_VAL[#blockVoid]);
+  l1 = l0.push(WASM_OP[#localGet]).push(0).push(WASM_OP[#localGet]).push(4).push(WASM_OP[#i32Add]);
+  l2 = l1.push(WASM_OP[#localGet]).push(1).push(WASM_OP[#localGet]).push(4).push(WASM_OP[#i32Add]);
+  l3 = emit_v128_load_a4(l2);
+  l4 = l3.push(WASM_OP[#localGet]).push(2).push(WASM_OP[#localGet]).push(4).push(WASM_OP[#i32Add]);
+  l5 = emit_v128_load_a4(l4);
+  l6 = emit_v128_store_a4(emit_i32x4_add(l5));
+  l7 = push_sleb_unchecked(l6.push(WASM_OP[#localGet]).push(4).push(WASM_OP[#i32Const]), 16)
+    .push(WASM_OP[#i32Add])
+    .push(WASM_OP[#localTee])
+    .push(4);
+  push_sleb_unchecked(l7.push(WASM_OP[#i32Const]), lim)
+    .push(GUARD_OP[#i32LtU])
+    .push(WASM_OP[#brIf])
+    .push(0)
+    .push(WASM_OP[#end])
+    .push(WASM_OP[#end])
+}
+
+/// Emits a complete core Wasm SIMD128 module exporting `v128_add_hoisted(dst, src_a, src_b, mem_len: i32)`.
+emit_hoisted_v128_add_module(trip_count: int, mem_pages: int[1..=16]) -> [int] | #hoistRejected {
+  mem_len = mem_pages * 65536;
+  plan = plan_simd_bounds_hoist(make_contig_spec(0, trip_count, mem_len));
+  if !plan.hoisted { #hoistRejected } else {
+    guards = loop base_local {
+      initial .buf = [1, 1, VAL_I32()];
+      while base_local < 3;
+      buf' = match emit_hoisted_bounds_guard(buf, make_contig_spec(base_local, trip_count, mem_len), 3) {
+        #hoistRejected -> buf,
+        g -> g,
+      };
+    }.buf;
+    body = emit_v128_add_loop_body(guards, trip_count);
+    sec_ty = emit_type_section(1, encode_func_type([VAL_I32(), VAL_I32(), VAL_I32(), VAL_I32()], []));
+    sec_fn = emit_function_section([0]);
+    sec_me = emit_memory_section(mem_pages, mem_pages);
+    exps = append_bytes(encode_export_entry("memory", 2, 0), encode_export_entry("v128_add_hoisted", 0, 0));
+    sec_ex = emit_export_section(2, exps);
+    sec_cd = emit_code_section(1, encode_code_body(body));
+    m0 = append_bytes(append_bytes(wasm_core_header(), sec_ty), sec_fn);
+    append_bytes(append_bytes(append_bytes(m0, sec_me), sec_ex), sec_cd)
+  }
+}
+
+/// Validated Wasm SIMD128 module framing and hoisted-guard audit summary.
+struct SimdModuleStats { section_count: int, simd_op_count: int, preheader_guards: int, in_loop_traps: int }
+
+/// Scans code section bytes [start..end) verifying every `0xFD` SIMD128 op and guard placement.
+local scan_simd_code_body(raw: [int], start: int, end: int) -> SimdModuleStats | #simdModInvalid {
+  res = loop {
+    initial .pos = start;
+    initial .in_loop = false;
+    initial .simd_ops = 0;
+    initial .pre_guards = 0;
+    initial .loop_traps = 0;
+    initial .bad = false;
+    while pos < end && !bad;
+    b = get_byte(raw, pos, -1);
+    if b == SIMD_PREFIX() {
+      match decode_simd128_inst(raw, pos) {
+        (#simdBadPrefix | #simdBadOpcode | #simdTruncated | #simdBadAlign) -> {
+          bad' = true;
+        },
+        d -> {
+          simd_ops' = simd_ops + 1;
+          pos' = d.next_pos;
+        },
+      };
+    } else if b == WASM_OP[#loop] && get_byte(raw, pos + 1, -1) == WASM_VAL[#blockVoid] {
+      in_loop' = true;
+      pos' = pos + 2;
+    } else if b == WASM_OP[#if]
+      && get_byte(raw, pos + 1, -1) == WASM_VAL[#blockVoid]
+      && get_byte(raw, pos + 2, -1) == WASM_OP[#unreachable]
+      && get_byte(raw, pos + 3, -1) == WASM_OP[#end] {
+      if in_loop {
+        loop_traps' = loop_traps + 1;
+      } else {
+        pre_guards' = pre_guards + 1;
+      };
+      pos' = pos + 4;
+    } else {
+      pos' = pos + 1;
+    };
+  };
+  if res.bad { #simdModInvalid } else {
+    SimdModuleStats(
+      section_count: 0,
+      simd_op_count: res.simd_ops,
+      preheader_guards: res.pre_guards,
+      in_loop_traps: res.loop_traps,
+    )
+  }
+}
+
+/// Validates Wasm magic/version header, strictly ordered section framing, and `0xFD` SIMD128 body ops.
+validate_simd128_module(raw: [int]) -> SimdModuleStats | #simdModInvalid {
+  hdr = wasm_core_header();
+  hdr_ok = raw.len >= 8
+    && loop i {
+      initial .ok = true;
+      while i < 8 && ok;
+      ok' = get_byte(raw, i, -1) == get_byte(hdr, i, -2);
+    }.ok;
+  if !hdr_ok { #simdModInvalid } else {
+    walk = loop {
+      initial .pos = 8;
+      initial .prev_id = 0;
+      initial .secs = 0;
+      initial .code_start = 0;
+      initial .code_end = 0;
+      initial .bad = false;
+      while pos < raw.len && !bad;
+      sid = get_byte(raw, pos, -1);
+      if sid <= prev_id || sid > 12 {
+        bad' = true;
+      } else {
+        match decode_uleb32(raw, pos + 1) {
+          #lebDecodeError -> {
+            bad' = true;
+          },
+          len_d -> {
+            sec_end = len_d.next_pos + len_d.value;
+            if sec_end > raw.len {
+              bad' = true;
+            } else {
+              if sid == 10 {
+                code_start' = len_d.next_pos;
+                code_end' = sec_end;
+              };
+              prev_id' = sid;
+              secs' = secs + 1;
+              pos' = sec_end;
+            };
+          },
+        };
+      };
+    };
+    if walk.bad || walk.pos != raw.len || walk.code_end <= walk.code_start { #simdModInvalid } else {
+      match scan_simd_code_body(raw, walk.code_start, walk.code_end) {
+        #simdModInvalid -> #simdModInvalid,
+        st -> SimdModuleStats(
+          section_count: walk.secs,
+          simd_op_count: st.simd_op_count,
+          preheader_guards: st.preheader_guards,
+          in_loop_traps: st.in_loop_traps,
+        ),
+      }
+    }
+  }
+}
+
+// === Exact Software SIMD128 Reference Semantics (Fail-Closed Differential Oracle) ===
+
+/// Loads 16 bytes from linear memory [mem] at [ea], failing closed with `#oobTrap` if out of bounds.
+ref_v128_load(mem: [int], ea: int) -> [int] | #oobTrap = if ea < 0 || ea + 16 > mem.len { #oobTrap } else {
+  loop i {
+    initial .out: [int] = [];
+    while i < 16;
+    out' = out.push(get_byte(mem, ea + i, 0));
+  }.out
+};
+
+/// Stores 16 bytes [vec16] into linear memory [mem] at [ea], failing closed with `#oobTrap` if out of bounds.
+ref_v128_store(mem: [int], ea: int, vec16: [int]) -> [int] | #oobTrap = if vec16.len != 16
+  || ea < 0
+  || ea + 16 > mem.len { #oobTrap } else {
+  loop i {
+    initial .m = mem;
+    while i < 16;
+    m' = set_byte(m, ea + i, get_byte(vec16, i, 0));
+  }.m
+};
+
+/// Software `i8x16.swizzle(tbl, idx)`: lane `i` is `tbl[idx[i]]` if `0 <= idx[i] < 16` else `0`.
+ref_i8x16_swizzle(tbl: [int], idx: [int]) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < 16;
+  k = get_byte(idx, i, 255);
+  v = if k >= 0 && k < 16 { get_byte(tbl, k, 0) } else { 0 };
+  out' = out.push(v);
+}.out;
+
+/// Software `i8x16.bitmask(v)`: 16-bit integer with bit `i` set iff byte `v[i]` has MSB set (`>= 128`).
+ref_i8x16_bitmask(v: [int]) -> int = loop i {
+  initial .mask = 0;
+  initial .bit = 1;
+  while i < 16;
+  b = get_byte(v, i, 0);
+  if b >= 128 {
+    mask' = mask + bit;
+  };
+  bit' = bit * 2;
+}.mask;
+
+/// Reads little-endian unsigned 32-bit lane [lane] (`0..=3`) from 16-byte vector [v].
+local read_u32_lane(v: [int], lane: int) -> int {
+  off = lane * 4;
+  b0 = get_byte(v, off, 0);
+  b1 = get_byte(v, off + 1, 0);
+  b2 = get_byte(v, off + 2, 0);
+  b3 = get_byte(v, off + 3, 0);
+  b0 + b1 * 256 + b2 * 65536 + b3 * 16777216
+}
+
+/// Software `i32x4.add(a, b)`: 4 wrapping 32-bit little-endian lane additions modulo `2^32`.
+ref_i32x4_add(a: [int], b: [int]) -> [int] = loop lane {
+  initial .out: [int] = [];
+  while lane < 4;
+  s = (read_u32_lane(a, lane) + read_u32_lane(b, lane)) mod 4294967296;
+  b0 = s mod 256;
+  q1 = s div 256;
+  b1 = q1 mod 256;
+  q2 = q1 div 256;
+  b2 = q2 mod 256;
+  b3 = q2 div 256 mod 256;
+  out' = out.push(b0).push(b1).push(b2).push(b3);
+}.out;
+
+/// Software `f64x2.add(a, b)` on 2-lane `f64` vectors.
+ref_f64x2_add(a: [f64], b: [f64]) -> [f64] {
+  [
+    (a[0] else #outOfBounds -> 0.0) + (b[0] else #outOfBounds -> 0.0),
+    (a[1] else #outOfBounds -> 0.0) + (b[1] else #outOfBounds -> 0.0),
+  ]
+}
+
+/// Software `f64x2.mul(a, b)` on 2-lane `f64` vectors.
+ref_f64x2_mul(a: [f64], b: [f64]) -> [f64] {
+  [
+    (a[0] else #outOfBounds -> 0.0) * (b[0] else #outOfBounds -> 0.0),
+    (a[1] else #outOfBounds -> 0.0) * (b[1] else #outOfBounds -> 0.0),
+  ]
+}
+
+/// Runs the hoisted single-check `i32x4.add` loop over linear memory [mem], failing closed on OOB.
+run_hoisted_i32x4_add_loop(mem: [int], dst_base: int, src_a: int, src_b: int, trip_count: int) -> [int]
+  | #oobTrap {
+  spec = make_contig_spec(0, trip_count, mem.len);
+  if trip_count == 0 { mem } else if !verify_hoisted_runtime_bounds(dst_base, spec)
+    || !verify_hoisted_runtime_bounds(src_a, spec)
+    || !verify_hoisted_runtime_bounds(src_b, spec) { #oobTrap } else {
+    loop i {
+      initial .cur = mem;
+      while i < trip_count;
+      off = i * 16;
+      va = ref_v128_load(cur, src_a + off) else #oobTrap -> [];
+      vb = ref_v128_load(cur, src_b + off) else #oobTrap -> [];
+      vs = ref_i32x4_add(va, vb);
+      cur' = ref_v128_store(cur, dst_base + off, vs) else #oobTrap -> [];
+    }.cur
+  }
+}

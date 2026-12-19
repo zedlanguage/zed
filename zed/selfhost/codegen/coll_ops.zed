@@ -1,9 +1,21 @@
-//! C-ABI runtime symbol table and SSA dispatch rules for `R3-01` collections, `Bytes`, and `Range`.
+//! C-ABI runtime symbol table, SSA dispatch rules, and `SmallStr`/`SmallBytes` 112-bit inline slice policy
+//! for `R3-01` collections, `Bytes`, and `Range` (`#112` cold-path splitting & register slicing).
 //!
 //! Mirrors: crates/zed-codegen/src/coll_ops.rs
 
 import codegen.s1_core.clif_ir.{ClifSignature, ClifType, clif_sig_sysv};
 import zir.ir_ops.{PrimOp};
+
+/// Consolidated constant table for `SmallStr`/`SmallBytes` 112-bit inline register slicing (`#112`).
+local SMALL_SLICE_CFG = {
+  #smallInlineMaxCap -> 14,
+  #smallTagDataBytes -> 6,
+  #smallPayloadDataBytes -> 8,
+  #smallWordBits -> 112,
+};
+
+/// Maximum inline byte capacity (`14` bytes = `112` bits) for register-only `SmallStr`/`SmallBytes` slicing.
+SMALL_INLINE_SLICE_MAX_CAP = SMALL_SLICE_CFG[#smallInlineMaxCap];
 
 /// Specification of one `R3-01` collection runtime C-ABI shim function.
 struct CollRtDeclSpec { name: Utf8String, sig: ClifSignature }
@@ -91,3 +103,22 @@ coll_prim_target(op: PrimOp) -> CollPrimTarget | #none = match op {
   #rangeSlice -> ct("zed_jit_range_slice_owned", #w3, true),
   _ -> #none,
 };
+
+/// Returns `true` iff a `SmallStr`/`SmallBytes` slice `[start..end_idx]` of length [len] is eligible for
+/// 112-bit register-only inline slicing (fail-closed under `@cryptosafe`, with cold slow-path fallback).
+can_inline_small_slice(
+  is_cryptosafe: bool,
+  is_small_tag: bool,
+  len: int,
+  start: int,
+  end_idx: int,
+) -> bool = !is_cryptosafe
+  && is_small_tag
+  && len >= 0
+  && len <= SMALL_INLINE_SLICE_MAX_CAP
+  && start >= 0
+  && start <= end_idx
+  && end_idx <= len;
+
+/// Returns the resulting inline byte length for a verified `SmallStr`/`SmallBytes` register slice.
+small_slice_out_len(start: int, end_idx: int) -> int = max(end_idx - start, 0);

@@ -1,7 +1,7 @@
 //! Wasm 2.0 SIMD128 (`0xFD`), WasmGC (`0xFB`), Bulk-Memory (`0xFC`), and scalar numeric/conversion
 //! instruction type checkers for `validate_body.zed` (`PortCaps = []`).
 
-import consts.{WASM_FLAGS, WASM_TY_KIND, WASM_VAL};
+import consts.{WASM_FLAGS, WASM_LIMITS, WASM_TY_KIND, WASM_VAL};
 import leb128.{get_byte, set_byte};
 import opcodes_ext.{GC_OP, MISC_OP, SIMD_OP, wasm_is_packed_valtype};
 import validate_mod_types.{
@@ -116,8 +116,8 @@ step_simd_op(bytes: [int], pos: int, end: int, st: BodySt, m: WasmModMeta) -> Bo
       ok_l = p + 16 <= end
         && loop k {
           initial .ok = true;
-          while k < 16 && ok;
-          if get_byte(bytes, p + k, 32) > 31 {
+          while k < WASM_LIMITS[#simdV128Bytes] && ok;
+          if get_byte(bytes, p + k, WASM_LIMITS[#simdShuffleMax] + 1) > WASM_LIMITS[#simdShuffleMax] {
             ok' = false;
           };
         }.ok;

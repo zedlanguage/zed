@@ -26,14 +26,8 @@ import check.elab.lower_gen_for_ops.{
 import check.s4_core.util.{get_int_or};
 import check.s4_core.zir_step_types.{ScopeMark};
 
-/// Fixed slot index for carried loop index `i`.
-local SLOT_IDX = 0;
-
-/// Fixed slot index for iterable length.
-local SLOT_LEN = 1;
-
-/// Fixed slot index for output accumulator.
-local SLOT_ACC = 3;
+/// Auto-total constant map of local numeric constants.
+local C = { #slotIdx -> 0, #slotLen -> 1, #slotAcc -> 3 };
 
 /// Guard-gamma action kind for `open_and_append_for_gamma`.
 type ForGammaKind = #guardStep(ExprId, ValueId) | #breakPred(ValueId, ValueId | #none);
@@ -56,7 +50,7 @@ emit_for_body_push_and_err(
   val_opt: ValueId | #none,
   span: Span,
 ) -> (ZirLowerer, ValueId, ValueId) {
-  acc_in = get_int_or(cur_params, SLOT_ACC, 0);
+  acc_in = get_int_or(cur_params, C[#slotAcc], 0);
   (c1, next_acc) = if is_empty_body { (ctx, acc_in) } else {
     body_v = match saved_body_val { #none -> match val_opt { #none -> acc_in, v -> v }, sv -> sv };
     acc_f = for_acc_fact_of(ctx, body, false);
@@ -75,8 +69,8 @@ emit_for_normal_cont(ctx: ZirLowerer, cur_reg: RegionId, cur_params: [ValueId], 
 ) {
   (c1, stopped) = zir_emit_const(ctx, cur_reg, #bool(false), edge_fact_typed(#bool), span);
   (c2, err_v) = zir_emit_const(c1, cur_reg, #unit, edge_fact_unknown(), span);
-  idx_v = get_int_or(cur_params, SLOT_IDX, 0);
-  len_v = get_int_or(cur_params, SLOT_LEN, 0);
+  idx_v = get_int_or(cur_params, C[#slotIdx], 0);
+  len_v = get_int_or(cur_params, C[#slotLen], 0);
   (c3, _, cont) = emit_for_step_lt(c2, cur_reg, idx_v, len_v, span);
   (c3, stopped, err_v, cont)
 }

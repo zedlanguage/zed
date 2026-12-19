@@ -211,12 +211,12 @@ codec_normalize_input(root: CodecVal, op: int) -> #some(CodecVal) | #none {
 /// ## Returns
 /// Decoded ASCII string.
 local ascii_bytes_to_str(bs: [int]) -> Utf8String = loop i {
-  initial .acc = "";
+  initial .acc: [Utf8String] = [];
   while i < bs.len;
   b = bs[i] else #outOfBounds -> 0;
   ch = if b >= 0 && b <= 127 then from_codepoint(b) else "?";
-  acc' = acc ++ ch;
-}.acc;
+  acc' = acc.push(ch);
+}.acc.concat("");
 
 /// Converts `Utf8String` into raw `[int]` byte values (`0..=255`).
 ///

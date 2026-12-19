@@ -209,10 +209,16 @@ local clone_single_node(
   m3 = m2 with { values = out_st.vals, edge_facts = out_st.efs };
   (m4, out_sp) = append_value_pool(m3, out_st.out_ids);
   new_nd = Node(region: dst_rid, kind: new_kind, inputs: in_sp, outputs: out_sp);
+  empty_rs: [Region] = [];
   dst_r = get_region_at(m4, dst_rid);
-  regs = m4.regions.set(dst_rid, dst_r with { nodes = dst_r.nodes.push(new_nid) })
-    else #outOfBounds -> m4.regions;
-  m5 = m4 with { nodes = m4.nodes.push(new_nd), node_spans = m4.node_spans.push(src_sp), regions = regs };
+  m5 = if dst_rid >= 0 && dst_rid < m4.regions.len {
+    m4 with {
+      nodes = m4.nodes.push(new_nd),
+      node_spans = m4.node_spans.push(src_sp),
+      regions = m4.regions.set(dst_rid, dst_r with { nodes = dst_r.nodes.push(new_nid) })
+        else #outOfBounds -> empty_rs,
+    }
+  } else { m4 with { nodes = m4.nodes.push(new_nd), node_spans = m4.node_spans.push(src_sp) } };
   (m5, new_nid, out_st.vm, jobs1)
 }
 
@@ -241,13 +247,14 @@ clone_region_nodes_into(
       new_nids' = new_nids.push(nnid);
     };
   };
+  empty_jobs: [CloneJob] = [];
+  empty_rs: [Region] = [];
   fin = loop {
     initial .cm = root_st.cm;
     initial .vm = root_st.vm;
     initial .jobs = root_st.jobs;
     while jobs.len > 0;
-    job = jobs[jobs.len - 1] else #outOfBounds -> CloneJob(src_rid: NO_IDX, dst_rid: NO_IDX);
-    rest = jobs.slice(0, jobs.len - 1);
+    (rest, job) = jobs.pop() else #empty -> (empty_jobs, CloneJob(src_rid: NO_IDX, dst_rid: NO_IDX));
     sr = get_region_at(cm, job.src_rid);
     sub = loop i {
       initial .m2 = cm;
@@ -261,9 +268,12 @@ clone_region_nodes_into(
     };
     mapped_res = map_vals(sub.v2, sr.results);
     dr = get_region_at(sub.m2, job.dst_rid);
-    regs = sub.m2.regions.set(job.dst_rid, dr with { results = mapped_res })
-      else #outOfBounds -> sub.m2.regions;
-    cm' = sub.m2 with { regions = regs };
+    cm' = if job.dst_rid >= 0 && job.dst_rid < sub.m2.regions.len {
+      sub.m2 with {
+        regions = sub.m2.regions.set(job.dst_rid, dr with { results = mapped_res })
+          else #outOfBounds -> empty_rs,
+      }
+    } else { sub.m2 };
     vm' = sub.v2;
     jobs' = sub.j2;
   };

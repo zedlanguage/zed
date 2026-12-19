@@ -358,14 +358,7 @@ str_is_ascii_ident(s: Utf8String) -> bool {
 }
 
 /// Joins [parts] with separator [sep] in linear time.
-str_join(parts: [Utf8String], sep: Utf8String) -> Utf8String {
-  loop i {
-    initial .out = "";
-    while i < parts.len;
-    p = parts[i] else #outOfBounds -> "";
-    out' = if i == 0 then p else out ++ sep ++ p;
-  }.out
-}
+str_join(parts: [Utf8String], sep: Utf8String) -> Utf8String = parts.concat(sep);
 
 /// Formats nibble `n` (`0..=15`) as a lowercase hex character.
 hex_nibble(n: int[0..=15]) -> Utf8String = from_codepoint(
@@ -375,13 +368,14 @@ hex_nibble(n: int[0..=15]) -> Utf8String = from_codepoint(
 /// Formats unsigned 64-bit [v] as 16 lowercase hex digits.
 u64_to_hex16(v: int) -> Utf8String {
   u = u64_wrap(v);
-  loop i {
-    initial .out = "";
+  parts = loop i {
+    initial .out: [Utf8String] = [];
     while i < HEX_DIGITS_U64;
     sh = (HEX_MAX_IDX - i) * NIBBLE_BITS;
     nib = bitAnd(shr(u, max(sh, 0)), NIBBLE_MASK);
-    out' = out ++ hex_nibble(nib);
-  }.out
+    out' = out.push(hex_nibble(nib));
+  }.out;
+  parts.concat("")
 }
 
 /// Formats an integer with optional decimal prefix for debug strings.

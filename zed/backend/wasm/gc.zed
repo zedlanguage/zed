@@ -2,93 +2,83 @@
 //! `struct`, `array`, `i31ref`), ZIR `ValRepr` (0..=6) ABI mapping, `0xfb` GC-prefix instruction emitters,
 //! and a V8-validatable WasmGC demo module builder.
 
-WASM_GC_PREFIX() -> int = 251;
+/// WasmGC type-constructor and instruction-prefix tags (`#atom <-> byte`) as a bidirectional map.
+WASM_GC_TAG = {
+  #rec <-> 78,
+  #subFinal <-> 79,
+  #sub <-> 80,
+  #array <-> 94,
+  #struct <-> 95,
+  #func <-> 96,
+  #prefix <-> 251,
+};
 
-WASM_GC_REC() -> int = 78;
+/// WasmGC value, packed storage, and reference type codes (`#atom <-> byte`) as a bidirectional map.
+WASM_GC_TY = {
+  #blockVoid <-> 64,
+  #refNull <-> 99,
+  #ref <-> 100,
+  #arrayref <-> 106,
+  #structref <-> 107,
+  #i31ref <-> 108,
+  #eqref <-> 109,
+  #anyref <-> 110,
+  #externref <-> 111,
+  #funcref <-> 112,
+  #i16Packed <-> 119,
+  #i8Packed <-> 120,
+  #v128 <-> 123,
+  #f64 <-> 124,
+  #f32 <-> 125,
+  #i64 <-> 126,
+  #i32 <-> 127,
+};
 
-WASM_GC_SUB() -> int = 80;
+/// WasmGC `0xfb`-prefixed sub-opcodes (`#atom <-> sub_opcode`) as a bidirectional map.
+WASM_GC_OP = {
+  #structNew <-> 0,
+  #structNewDefault <-> 1,
+  #structGet <-> 2,
+  #structGetS <-> 3,
+  #structGetU <-> 4,
+  #structSet <-> 5,
+  #arrayNew <-> 6,
+  #arrayNewDefault <-> 7,
+  #arrayNewFixed <-> 8,
+  #arrayGet <-> 11,
+  #arrayGetS <-> 12,
+  #arrayGetU <-> 13,
+  #arraySet <-> 14,
+  #arrayLen <-> 15,
+  #refTest <-> 20,
+  #refTestNull <-> 21,
+  #refCast <-> 22,
+  #refCastNull <-> 23,
+  #refI31 <-> 28,
+  #i31GetS <-> 29,
+  #i31GetU <-> 30,
+};
 
-WASM_GC_SUB_FINAL() -> int = 79;
+local WASM_GC_CORE_OP = {
+  #end <-> 11,
+  #localGet <-> 32,
+  #localTee <-> 34,
+  #i32Const <-> 65,
+  #i64Const <-> 66,
+  #i64Add <-> 124,
+  #i64ExtendI32S <-> 172,
+  #i64ExtendI32U <-> 173,
+};
 
-WASM_GC_FUNC() -> int = 96;
-
-WASM_GC_STRUCT() -> int = 95;
-
-WASM_GC_ARRAY() -> int = 94;
-
-WASM_GC_TY_I32() -> int = 127;
-
-WASM_GC_TY_I64() -> int = 126;
-
-WASM_GC_TY_F32() -> int = 125;
-
-WASM_GC_TY_F64() -> int = 124;
-
-WASM_GC_TY_V128() -> int = 123;
-
-WASM_GC_TY_I8_PACKED() -> int = 120;
-
-WASM_GC_TY_I16_PACKED() -> int = 119;
-
-WASM_GC_TY_FUNCREF() -> int = 112;
-
-WASM_GC_TY_EXTERNREF() -> int = 111;
-
-WASM_GC_TY_ANYREF() -> int = 110;
-
-WASM_GC_TY_EQREF() -> int = 109;
-
-WASM_GC_TY_I31REF() -> int = 108;
-
-WASM_GC_TY_STRUCTREF() -> int = 107;
-
-WASM_GC_TY_ARRAYREF() -> int = 106;
-
-WASM_GC_TY_REF_NULL() -> int = 99;
-
-WASM_GC_TY_REF() -> int = 100;
-
-WASM_GC_OP_STRUCT_NEW() -> int = 0;
-
-WASM_GC_OP_STRUCT_NEW_DEFAULT() -> int = 1;
-
-WASM_GC_OP_STRUCT_GET() -> int = 2;
-
-WASM_GC_OP_STRUCT_GET_S() -> int = 3;
-
-WASM_GC_OP_STRUCT_GET_U() -> int = 4;
-
-WASM_GC_OP_STRUCT_SET() -> int = 5;
-
-WASM_GC_OP_ARRAY_NEW() -> int = 6;
-
-WASM_GC_OP_ARRAY_NEW_DEFAULT() -> int = 7;
-
-WASM_GC_OP_ARRAY_NEW_FIXED() -> int = 8;
-
-WASM_GC_OP_ARRAY_GET() -> int = 11;
-
-WASM_GC_OP_ARRAY_GET_S() -> int = 12;
-
-WASM_GC_OP_ARRAY_GET_U() -> int = 13;
-
-WASM_GC_OP_ARRAY_SET() -> int = 14;
-
-WASM_GC_OP_ARRAY_LEN() -> int = 15;
-
-WASM_GC_OP_REF_TEST() -> int = 20;
-
-WASM_GC_OP_REF_TEST_NULL() -> int = 21;
-
-WASM_GC_OP_REF_CAST() -> int = 22;
-
-WASM_GC_OP_REF_CAST_NULL() -> int = 23;
-
-WASM_GC_OP_REF_I31() -> int = 28;
-
-WASM_GC_OP_I31_GET_S() -> int = 29;
-
-WASM_GC_OP_I31_GET_U() -> int = 30;
+local WASM_GC_ENC = {
+  #lebMax -> 12,
+  #lebBase -> 128,
+  #secType -> 1,
+  #secCode -> 10,
+  #bytesWord -> 4,
+  #bytesWide -> 8,
+  #bytesBoxed -> 16,
+};
 
 /// Maps ZIR `ValRepr` (`0=Unit, 1=Bool, 2=I64, 3=F32, 4=F64, 5=Atom, 6=BoxedWord`) to Wasm stack slot count
 /// (`BoxedWord` uses 1 `(ref $ZedWord)` slot in WasmGC mode or 2 `i64` slots in linear).
@@ -102,34 +92,35 @@ wasm_gc_val_repr_stack_slots(repr: int, gc_enabled: bool) -> int | #invalidValRe
 /// Primary Wasm value type code for each ZIR `ValRepr` (`UnboxedAtom` -> `i31ref` `0x6c` in WasmGC mode with
 /// 0 heap alloc or `i64` in linear mode; `BoxedWord` -> `0x64` ref or `(i64, i64)`).
 wasm_gc_val_repr_wasm_type(repr: int, gc_enabled: bool) -> int | #invalidValRepr = match repr {
-  0 -> 64,
-  1 -> WASM_GC_TY_I32(),
-  2 -> WASM_GC_TY_I64(),
-  3 -> WASM_GC_TY_F32(),
-  4 -> WASM_GC_TY_F64(),
-  5 -> if gc_enabled then WASM_GC_TY_I31REF() else WASM_GC_TY_I64(),
-  6 -> if gc_enabled then WASM_GC_TY_REF() else WASM_GC_TY_I64(),
+  0 -> WASM_GC_TY[#blockVoid],
+  1 -> WASM_GC_TY[#i32],
+  2 -> WASM_GC_TY[#i64],
+  3 -> WASM_GC_TY[#f32],
+  4 -> WASM_GC_TY[#f64],
+  5 -> if gc_enabled then WASM_GC_TY[#i31ref] else WASM_GC_TY[#i64],
+  6 -> if gc_enabled then WASM_GC_TY[#ref] else WASM_GC_TY[#i64],
   _ -> #invalidValRepr,
 };
 
 /// Linear memory byte size for each ZIR `ValRepr` carrier on Wasm32 (`0`, `4`, `8`, or `16` bytes).
 wasm_gc_linear_word_bytes(repr: int) -> int | #invalidValRepr = match repr {
   0 -> 0,
-  (1 | 3) -> 4,
-  (2 | 4 | 5) -> 8,
-  6 -> 16,
+  (1 | 3) -> WASM_GC_ENC[#bytesWord],
+  (2 | 4 | 5) -> WASM_GC_ENC[#bytesWide],
+  6 -> WASM_GC_ENC[#bytesBoxed],
   _ -> #invalidValRepr,
 };
 
+/// Pushes an unsigned LEB128 encoding of `val` onto `buf`.
 wasm_gc_push_uleb(buf: Vec(int), val: int) -> Vec(int) {
   w = loop t {
     initial rem = val;
     initial .out = buf;
     initial done = false;
-    while !done && t < 12;
-    b7 = rem mod 128;
-    nxt = rem div 128;
-    b = if nxt == 0 then b7 else b7 + 128;
+    while !done && t < WASM_GC_ENC[#lebMax];
+    b7 = rem mod WASM_GC_ENC[#lebBase];
+    nxt = rem div WASM_GC_ENC[#lebBase];
+    b = if nxt == 0 then b7 else b7 + WASM_GC_ENC[#lebBase];
     rem' = nxt;
     out' = out.push(b);
     done' = nxt == 0;
@@ -137,6 +128,7 @@ wasm_gc_push_uleb(buf: Vec(int), val: int) -> Vec(int) {
   w.out
 }
 
+/// Appends all bytes from `src` onto `dst` in `O(src.len)` time.
 wasm_gc_append(dst: Vec(int), src: Vec(int)) -> Vec(int) {
   n = src.len;
   w = loop t {
@@ -152,11 +144,11 @@ wasm_gc_append(dst: Vec(int), src: Vec(int)) -> Vec(int) {
 wasm_gc_emit_struct_type(field_types: Vec(int), field_muts: Vec(int)) -> Vec(int) | #wasmGcMismatch {
   n = field_types.len;
   if n != field_muts.len { #wasmGcMismatch } else {
-    init_buf = wasm_gc_push_uleb([WASM_GC_STRUCT()], n);
+    init_buf = wasm_gc_push_uleb([WASM_GC_TAG[#struct]], n);
     w = loop t {
       initial .out = init_buf;
       while t < n;
-      ft = field_types[t] else #outOfBounds -> WASM_GC_TY_I64();
+      ft = field_types[t] else #outOfBounds -> WASM_GC_TY[#i64];
       fm = field_muts[t] else #outOfBounds -> 0;
       out' = out.push(ft).push(fm);
     };
@@ -166,7 +158,7 @@ wasm_gc_emit_struct_type(field_types: Vec(int), field_muts: Vec(int)) -> Vec(int
 
 /// Emits a canonical WasmGC `array` type encoding one element storage type and mutability flag.
 wasm_gc_emit_array_type(elem_type: int, is_mut: bool) -> Vec(int) = [
-  WASM_GC_ARRAY(),
+  WASM_GC_TAG[#array],
   elem_type,
   if is_mut then 1 else 0,
 ];
@@ -174,64 +166,72 @@ wasm_gc_emit_array_type(elem_type: int, is_mut: bool) -> Vec(int) = [
 /// Wraps concatenated subtype definitions in a canonical WasmGC `rec` group (`0x4e`).
 wasm_gc_emit_rec_group(member_count: int, members_bytes: Vec(int)) -> Vec(int)
   | #wasmGcMismatch = if member_count <= 0 { #wasmGcMismatch } else {
-  head = wasm_gc_push_uleb([WASM_GC_REC()], member_count);
+  head = wasm_gc_push_uleb([WASM_GC_TAG[#rec]], member_count);
   wasm_gc_append(head, members_bytes)
 };
 
+/// Emits `struct.new <type_idx>`.
 wasm_gc_emit_struct_new(type_idx: int) -> Vec(int) | #wasmGcMismatch = if type_idx
-  < 0 then #wasmGcMismatch else wasm_gc_push_uleb([WASM_GC_PREFIX(), WASM_GC_OP_STRUCT_NEW()], type_idx);
+  < 0 then #wasmGcMismatch else wasm_gc_push_uleb([WASM_GC_TAG[#prefix], WASM_GC_OP[#structNew]], type_idx);
 
+/// Emits `struct.get <type_idx> <field_idx>`.
 wasm_gc_emit_struct_get(type_idx: int, field_idx: int) -> Vec(int) | #wasmGcMismatch = if type_idx < 0
   || field_idx < 0 { #wasmGcMismatch } else {
-  b0 = wasm_gc_push_uleb([WASM_GC_PREFIX(), WASM_GC_OP_STRUCT_GET()], type_idx);
+  b0 = wasm_gc_push_uleb([WASM_GC_TAG[#prefix], WASM_GC_OP[#structGet]], type_idx);
   wasm_gc_push_uleb(b0, field_idx)
 };
 
+/// Emits `struct.set <type_idx> <field_idx>`.
 wasm_gc_emit_struct_set(type_idx: int, field_idx: int) -> Vec(int) | #wasmGcMismatch = if type_idx < 0
   || field_idx < 0 { #wasmGcMismatch } else {
-  b0 = wasm_gc_push_uleb([WASM_GC_PREFIX(), WASM_GC_OP_STRUCT_SET()], type_idx);
+  b0 = wasm_gc_push_uleb([WASM_GC_TAG[#prefix], WASM_GC_OP[#structSet]], type_idx);
   wasm_gc_push_uleb(b0, field_idx)
 };
 
+/// Emits `array.new_default <type_idx>`.
 wasm_gc_emit_array_new_default(type_idx: int) -> Vec(int) | #wasmGcMismatch = if type_idx
   < 0 then #wasmGcMismatch else wasm_gc_push_uleb(
-  [WASM_GC_PREFIX(), WASM_GC_OP_ARRAY_NEW_DEFAULT()],
+  [WASM_GC_TAG[#prefix], WASM_GC_OP[#arrayNewDefault]],
   type_idx,
 );
 
+/// Emits `array.get_u <type_idx>`.
 wasm_gc_emit_array_get_u(type_idx: int) -> Vec(int) | #wasmGcMismatch = if type_idx
-  < 0 then #wasmGcMismatch else wasm_gc_push_uleb([WASM_GC_PREFIX(), WASM_GC_OP_ARRAY_GET_U()], type_idx);
+  < 0 then #wasmGcMismatch else wasm_gc_push_uleb([WASM_GC_TAG[#prefix], WASM_GC_OP[#arrayGetU]], type_idx);
 
+/// Emits `array.set <type_idx>`.
 wasm_gc_emit_array_set(type_idx: int) -> Vec(int) | #wasmGcMismatch = if type_idx
-  < 0 then #wasmGcMismatch else wasm_gc_push_uleb([WASM_GC_PREFIX(), WASM_GC_OP_ARRAY_SET()], type_idx);
+  < 0 then #wasmGcMismatch else wasm_gc_push_uleb([WASM_GC_TAG[#prefix], WASM_GC_OP[#arraySet]], type_idx);
 
-wasm_gc_emit_array_len() -> Vec(int) = [WASM_GC_PREFIX(), WASM_GC_OP_ARRAY_LEN()];
+/// Emits `array.len`.
+wasm_gc_emit_array_len() -> Vec(int) = [WASM_GC_TAG[#prefix], WASM_GC_OP[#arrayLen]];
 
-wasm_gc_emit_ref_i31() -> Vec(int) = [WASM_GC_PREFIX(), WASM_GC_OP_REF_I31()];
+/// Emits `ref.i31`.
+wasm_gc_emit_ref_i31() -> Vec(int) = [WASM_GC_TAG[#prefix], WASM_GC_OP[#refI31]];
 
-wasm_gc_emit_i31_get_s() -> Vec(int) = [WASM_GC_PREFIX(), WASM_GC_OP_I31_GET_S()];
+/// Emits `i31.get_s`.
+wasm_gc_emit_i31_get_s() -> Vec(int) = [WASM_GC_TAG[#prefix], WASM_GC_OP[#i31GetS]];
 
+/// Emits `ref.test <type_idx>`.
 wasm_gc_emit_ref_test(type_idx: int) -> Vec(int) | #wasmGcMismatch = if type_idx
-  < 0 then #wasmGcMismatch else wasm_gc_push_uleb([WASM_GC_PREFIX(), WASM_GC_OP_REF_TEST()], type_idx);
+  < 0 then #wasmGcMismatch else wasm_gc_push_uleb([WASM_GC_TAG[#prefix], WASM_GC_OP[#refTest]], type_idx);
 
+/// Emits `ref.cast <type_idx>`.
 wasm_gc_emit_ref_cast(type_idx: int) -> Vec(int) | #wasmGcMismatch = if type_idx
-  < 0 then #wasmGcMismatch else wasm_gc_push_uleb([WASM_GC_PREFIX(), WASM_GC_OP_REF_CAST()], type_idx);
+  < 0 then #wasmGcMismatch else wasm_gc_push_uleb([WASM_GC_TAG[#prefix], WASM_GC_OP[#refCast]], type_idx);
 
 /// Builds a complete V8-validatable WasmGC module defining `rec { $ZedWord, $ByteArr }` and exporting
 /// `run() -> i64` exercising `struct.new/set/get`, `array.*`, `ref.test/cast`, and `i31` (`42`).
 wasm_gc_emit_demo_module() -> Vec(int) {
-  word_ty = wasm_gc_emit_struct_type([WASM_GC_TY_I64(), WASM_GC_TY_I64()], [0, 1]) else #wasmGcMismatch -> [];
-  arr_ty = wasm_gc_emit_array_type(WASM_GC_TY_I8_PACKED(), true);
+  word_ty = wasm_gc_emit_struct_type([WASM_GC_TY[#i64], WASM_GC_TY[#i64]], [0, 1]) else #wasmGcMismatch -> [];
+  arr_ty = wasm_gc_emit_array_type(WASM_GC_TY[#i8Packed], true);
   rec_grp = wasm_gc_emit_rec_group(2, wasm_gc_append(word_ty, arr_ty)) else #wasmGcMismatch -> [];
-  fn_ty = [WASM_GC_FUNC(), 0, 1, WASM_GC_TY_I64()];
+  fn_ty = [WASM_GC_TAG[#func], 0, 1, WASM_GC_TY[#i64]];
   type_payload = wasm_gc_append(wasm_gc_append([2], rec_grp), fn_ty);
-  sec_type = wasm_gc_append(wasm_gc_push_uleb([1], type_payload.len), type_payload);
+  sec_type = wasm_gc_append(wasm_gc_push_uleb([WASM_GC_ENC[#secType]], type_payload.len), type_payload);
   sec_func = [3, 2, 1, 2];
-  // Export "run" (r=114, u=117, n=110)
   sec_exp = [7, 7, 1, 3, 114, 117, 110, 0, 0];
-
-  // Locals: 3 entries -> (ref null 0), (ref null 1), anyref
-  b0 = [3, 1, WASM_GC_TY_REF_NULL(), 0, 1, WASM_GC_TY_REF_NULL(), 1, 1, WASM_GC_TY_ANYREF()];
+  b0 = [3, 1, WASM_GC_TY[#refNull], 0, 1, WASM_GC_TY[#refNull], 1, 1, WASM_GC_TY[#anyref]];
   i_snew = wasm_gc_emit_struct_new(0) else #wasmGcMismatch -> [];
   i_sset = wasm_gc_emit_struct_set(0, 1) else #wasmGcMismatch -> [];
   i_sget = wasm_gc_emit_struct_get(0, 1) else #wasmGcMismatch -> [];
@@ -240,33 +240,34 @@ wasm_gc_emit_demo_module() -> Vec(int) {
   i_aget = wasm_gc_emit_array_get_u(1) else #wasmGcMismatch -> [];
   i_test = wasm_gc_emit_ref_test(0) else #wasmGcMismatch -> [];
   i_cast = wasm_gc_emit_ref_cast(0) else #wasmGcMismatch -> [];
-
-  // local 0 = struct.new 0 (2, 10); struct.set 0 1 (25)
-  b1 = wasm_gc_append(wasm_gc_append(b0, [66, 2, 66, 10]), i_snew);
-  b2 = wasm_gc_append(wasm_gc_append(b1, [34, 0, 66, 25]), i_sset);
-  // local 1 = array.new_default 1 (4); array.set 1 (2, 7)
-  b3 = wasm_gc_append(wasm_gc_append(b2, [65, 4]), i_anew);
-  b4 = wasm_gc_append(wasm_gc_append(b3, [34, 1, 65, 2, 65, 7]), i_aset);
-  // local 2 = local 0 (upcast to anyref); ref.test 0 -> 1
-  b5 = wasm_gc_append(wasm_gc_append(b4, [32, 0, 34, 2]), i_test).push(173);
-  // + (ref.cast 0 -> struct.get 0 1) -> 25
-  b6 = wasm_gc_append(wasm_gc_append(b5.push(32).push(2), i_cast), i_sget).push(124);
-  // + array.get_u 1 (local 1, 2) -> 7
-  b7 = wasm_gc_append(wasm_gc_append(b6, [32, 1, 65, 2]), i_aget).push(173).push(124);
-  // + array.len (local 1) -> 4
-  b8 = wasm_gc_append(b7.push(32).push(1), wasm_gc_emit_array_len()).push(173).push(124);
-  // + i31.get_s(ref.i31(5)) -> 5; total = 1 + 25 + 7 + 4 + 5 = 42
-  b9 = wasm_gc_append(b8.push(65).push(5), wasm_gc_emit_ref_i31());
-  body = wasm_gc_append(b9, wasm_gc_emit_i31_get_s()).push(172).push(124).push(11);
-
+  op_get = WASM_GC_CORE_OP[#localGet];
+  op_tee = WASM_GC_CORE_OP[#localTee];
+  op_i32 = WASM_GC_CORE_OP[#i32Const];
+  op_i64 = WASM_GC_CORE_OP[#i64Const];
+  op_add = WASM_GC_CORE_OP[#i64Add];
+  op_ext_u = WASM_GC_CORE_OP[#i64ExtendI32U];
+  b1 = wasm_gc_append(wasm_gc_append(b0, [op_i64, 2, op_i64, 10]), i_snew);
+  b2 = wasm_gc_append(wasm_gc_append(b1, [op_tee, 0, op_i64, 25]), i_sset);
+  b3 = wasm_gc_append(wasm_gc_append(b2, [op_i32, 4]), i_anew);
+  b4 = wasm_gc_append(wasm_gc_append(b3, [op_tee, 1, op_i32, 2, op_i32, 7]), i_aset);
+  b5 = wasm_gc_append(wasm_gc_append(b4, [op_get, 0, op_tee, 2]), i_test).push(op_ext_u);
+  b6 = wasm_gc_append(wasm_gc_append(b5.push(op_get).push(2), i_cast), i_sget).push(op_add);
+  b7 = wasm_gc_append(wasm_gc_append(b6, [op_get, 1, op_i32, 2]), i_aget).push(op_ext_u).push(op_add);
+  b8 = wasm_gc_append(b7.push(op_get).push(1), wasm_gc_emit_array_len()).push(op_ext_u).push(op_add);
+  b9 = wasm_gc_append(b8.push(op_i32).push(5), wasm_gc_emit_ref_i31());
+  body = wasm_gc_append(b9, wasm_gc_emit_i31_get_s())
+    .push(WASM_GC_CORE_OP[#i64ExtendI32S])
+    .push(op_add)
+    .push(WASM_GC_CORE_OP[#end]);
   code_payload = wasm_gc_append(wasm_gc_push_uleb([1], body.len), body);
-  sec_code = wasm_gc_append(wasm_gc_push_uleb([10], code_payload.len), code_payload);
+  sec_code = wasm_gc_append(wasm_gc_push_uleb([WASM_GC_ENC[#secCode]], code_payload.len), code_payload);
   m0 = wasm_gc_append([0, 97, 115, 109, 1, 0, 0, 0], sec_type);
   m1 = wasm_gc_append(m0, sec_func);
   m2 = wasm_gc_append(m1, sec_exp);
   wasm_gc_append(m2, sec_code)
 }
 
+/// Self-check covering WasmGC demo module emission, `ValRepr` slot/type mapping, and error paths.
 wasm_gc_self_check() -> int {
   mod_bytes = wasm_gc_emit_demo_module();
   slots_gc = wasm_gc_val_repr_stack_slots(6, true) else #invalidValRepr -> 0;

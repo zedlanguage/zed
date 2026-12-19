@@ -352,6 +352,12 @@ impl RtHeap {
         self.stats.total_reuses = self.stats.total_reuses.saturating_add(1);
     }
 
+    #[cold]
+    fn trip_dead_slab(&mut self) -> RtError {
+        self.unique_poison_trips = self.unique_poison_trips.saturating_add(1);
+        crate::rc_fast::dead_slab_uaf_err()
+    }
+
     #[inline]
     pub(crate) fn inc_rc_inner(&mut self, word: Word) -> Result<(), RtError> {
         if word.is_scalar() {
@@ -361,6 +367,7 @@ impl RtHeap {
         match crate::rc_fast::try_inc_rc_fast(ptr) {
             crate::rc_fast::FastInc::Done => Ok(()),
             crate::rc_fast::FastInc::Arena => self.reject_arena_rc_ptr(ptr),
+            crate::rc_fast::FastInc::DeadSlab => Err(self.trip_dead_slab()),
             crate::rc_fast::FastInc::Slow(raw) => self.inc_rc_slow(ptr, raw),
         }
     }
@@ -385,6 +392,7 @@ impl RtHeap {
                 Ok(())
             }
             crate::rc_fast::FastDec::Arena => self.reject_arena_rc_ptr(ptr),
+            crate::rc_fast::FastDec::DeadSlab => Err(self.trip_dead_slab()),
             crate::rc_fast::FastDec::Slow => {
                 self.iter_drop_word_mut(word, &mut DropTelemetry::default())
             }
@@ -487,7 +495,6 @@ impl Drop for RtHeap {
                 sb.credit(rem);
             }
         }
-        self.flat_slab.drain_dealloc();
-        self.flat_slab.drain_tuple2(&mut self.tuple2_free);
+        self.drain_freelists();
     }
 }

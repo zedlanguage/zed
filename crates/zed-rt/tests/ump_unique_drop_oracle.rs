@@ -162,6 +162,17 @@ fn c_abi_unique_drop_and_poison_oracle_entrypoints_work_and_guard_null() {
         zed_rt_dec_rc(ctx, arr);
         // Now rc == 1 again: unchecked fast-path zed_rt_drop_unique succeeds cleanly!
         zed_rt_drop_unique(ctx, arr);
+        // FlatSlab dead-node UAF guard on zed_rt_drop_unique_checked must fail closed!
+        let f_arr = (*ctx)
+            .heap
+            .alloc_flat_i64(&[1, 2, 3, 4], 4)
+            .expect("alloc flat");
+        zed_rt_dec_rc(ctx, f_arr);
+        assert_eq!(
+            zed_rt_drop_unique_checked(ctx, f_arr),
+            Word::atom(builtin_atom::TYPE_MISMATCH)
+        );
+        assert_eq!(zed_rt_unique_poison_trips(ctx), 3);
 
         let tup_elems = [Word::int(9), Word::int(10)];
         let tup = zed_rt_tuple_new(ctx, tup_elems.as_ptr(), tup_elems.len());

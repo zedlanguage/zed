@@ -259,9 +259,12 @@ flat_map_insert(tbl: FlatMapTable, key: Word, val: Word) -> FlatMapTable {
     }.hit
   };
   if existing >= 0 {
-    n = tbl.len;
-    next = tbl.slots.set(existing, FlatMapSlot(hash: h, key:, val:)) else #outOfBounds -> [];
-    FlatMapTable(slots: next, len: n)
+    match tbl {
+      FlatMapTable(slots:, len:) -> FlatMapTable(
+        slots: slots.set(existing, FlatMapSlot(hash: h, key:, val:)) else #outOfBounds -> [],
+        len:,
+      ),
+    }
   } else {
     t1 = if tbl.slots.len == 0
       || (tbl.len + 1) * MAP_FAST_CFG[#flatMapLoadNum]

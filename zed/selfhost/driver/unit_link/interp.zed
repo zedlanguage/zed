@@ -58,10 +58,10 @@ interp_shims_render(s: InterpShimLines) -> Utf8String {
   sorted = sort_dedup_strs(s.lines);
   if sorted.len == 0 { "" } else {
     body = loop i {
-      initial .out = "";
+      initial .out: [Utf8String] = [];
       while i < sorted.len;
-      out' = out ++ "\n" ++ get_str(sorted, i, "");
-    }.out;
+      out' = out.push("\n" ++ get_str(sorted, i, ""));
+    }.out.concat("");
     body ++ "\n"
   }
 }
@@ -108,7 +108,7 @@ local int_to_hex_lower_compact(n: int) -> Utf8String = if n <= 0 { "0" } else {
 format_zed_str_lit(text: Utf8String) -> Utf8String {
   body = loop {
     initial pos = 0;
-    initial .out = "";
+    initial .out: [Utf8String] = [];
     while pos < text.byte_len;
     dc = utf8_decode_at(text, pos);
     cp = dc.cp;
@@ -118,9 +118,9 @@ format_zed_str_lit(text: Utf8String) -> Utf8String {
       == INTERP_ASCII[#dollar] { "\\$" } else if cp < INTERP_ASCII[#space] || cp >= INTERP_ASCII[#del] {
       "\\u{" ++ int_to_hex_lower_compact(cp) ++ "}"
     } else { str_slice_bytes(text, pos, pos + dc.width) };
-    out' = out ++ piece;
+    out' = out.push(piece);
     pos' = pos + dc.width;
-  }.out;
+  }.out.concat("");
   "\"" ++ body ++ "\""
 }
 

@@ -1,0 +1,229 @@
+//! Canonical x86-64 SIMD loop-idiom codec (`vpxor`/`vpbroadcastq`/`vmovdqu`/`movdqu`/`vzeroupper`).
+//!
+//! Pure module (`PortCaps = []`) backing `zed/backend/x64_full/loop_idioms.zed` with exact bijective
+//! encode/decode round-trip verification (`x64_decode_loop_simd` + `x64_verify_loop_stream`).
+
+import bytes_util.{fits_i32};
+import decode.{decode_inst};
+import decode_mem.{byte_at, decode_mem_op};
+import encode_simd.{calc_modrm_rr, emit_modrm_mem, push_opt_rex, reg_ok};
+import x64_enc_consts.{EVEX, MODRM, PFX, REGBITS, REX, VEX};
+
+/// Canonical SIMD loop opcodes encoded & decoded by `loop_idioms_simd.zed`.
+X64_LOOP_OP = {
+  #vpxor_ymm -> 100,
+  #vpbroadcastq_ymm -> 101,
+  #vmovdqu_ymm_store -> 102,
+  #movdqu_xmm_load -> 103,
+  #movdqu_xmm_store -> 104,
+  #vzeroupper -> 105,
+};
+
+local SOPC = {
+  #vpxor -> 239,
+  #vpbroadcastq -> 89,
+  #movdqu_load -> 111,
+  #movdqu_store -> 127,
+  #vzeroupper -> 119,
+  #vex_pp_f3 -> 2,
+  #vex_l256 -> 1,
+  #vzeroupper_p1 -> 248,
+};
+
+/// Canonical structured SIMD loop instruction for bijective encode/decode round-trips.
+struct X64LoopSimdInst { op: int, vreg: int, vsrc: int, base: int, disp: int }
+
+/// Decoded SIMD loop instruction plus next byte offset.
+struct X64LoopSimdDecode { inst: X64LoopSimdInst, next_off: int }
+
+/// Constructs a canonical [X64LoopSimdInst].
+mk_loop_simd(op: int, vreg: int, vsrc: int, base: int, disp: int) -> X64LoopSimdInst = X64LoopSimdInst(
+  op:,
+  vreg:,
+  vsrc:,
+  base:,
+  disp:,
+);
+
+/// Emits shortest canonical 2-byte (`0xC5`) or 3-byte (`0xC4`) VEX prefix for 256-bit SIMD ops.
+local emit_vex_loop(buf: [int], reg: int, vvvv: int, rm: int, map: int, w: int, l: int, pp: int) -> [int] {
+  r_inv = 1 - shr(reg, REGBITS[#hi_shift]);
+  b_inv = 1 - shr(rm, REGBITS[#hi_shift]);
+  v_inv = REGBITS[#reg4_mask] - bitAnd(vvvv, REGBITS[#reg4_mask]);
+  if map == VEX[#map_0f] && w == 0 && b_inv == 1 {
+    buf.push(VEX[#vex2]).push(r_inv * VEX[#bit7] + v_inv * MODRM[#reg_step] + l * EVEX[#p1_fixed_bit] + pp)
+  } else {
+    p1 = r_inv * VEX[#bit7] + VEX[#bit6] + b_inv * VEX[#bit5] + map;
+    p2 = w * VEX[#bit7] + v_inv * MODRM[#reg_step] + l * EVEX[#p1_fixed_bit] + pp;
+    buf.push(VEX[#vex3]).push(p1).push(p2)
+  }
+}
+
+/// Encodes one canonical [X64LoopSimdInst] (`vpxor`, `vpbroadcastq`, `vmovdqu`, `movdqu`, `vzeroupper`).
+x64_encode_loop_simd(buf: [int], i: X64LoopSimdInst) -> [int] | #invalidInst {
+  op = i.op;
+  if op == X64_LOOP_OP[#vzeroupper] {
+    buf.push(VEX[#vex2]).push(SOPC[#vzeroupper_p1]).push(SOPC[#vzeroupper])
+  } else if op == X64_LOOP_OP[#vpxor_ymm] {
+    if !reg_ok(i.vreg) || !reg_ok(i.vsrc) then #invalidInst else emit_vex_loop(
+      buf,
+      i.vreg,
+      i.vsrc,
+      i.vsrc,
+      VEX[#map_0f],
+      0,
+      SOPC[#vex_l256],
+      VEX[#pp_66],
+    )
+      .push(SOPC[#vpxor])
+      .push(calc_modrm_rr(i.vreg, i.vsrc))
+  } else if op == X64_LOOP_OP[#vpbroadcastq_ymm] {
+    if !reg_ok(i.vreg) || !reg_ok(i.vsrc) then #invalidInst else emit_vex_loop(
+      buf,
+      i.vreg,
+      0,
+      i.vsrc,
+      VEX[#map_0f38],
+      0,
+      SOPC[#vex_l256],
+      VEX[#pp_66],
+    )
+      .push(SOPC[#vpbroadcastq])
+      .push(calc_modrm_rr(i.vreg, i.vsrc))
+  } else if op == X64_LOOP_OP[#vmovdqu_ymm_store] {
+    if !reg_ok(i.vreg) || !reg_ok(i.base) || !fits_i32(i.disp) then #invalidInst else emit_modrm_mem(
+      emit_vex_loop(buf, i.vreg, 0, i.base, VEX[#map_0f], 0, SOPC[#vex_l256], SOPC[#vex_pp_f3]).push(
+        SOPC[#movdqu_store],
+      ),
+      i.vreg,
+      i.base,
+      i.disp,
+    )
+  } else if op == X64_LOOP_OP[#movdqu_xmm_load] || op == X64_LOOP_OP[#movdqu_xmm_store] {
+    opc = if op == X64_LOOP_OP[#movdqu_xmm_load] then SOPC[#movdqu_load] else SOPC[#movdqu_store];
+    if !reg_ok(i.vreg) || !reg_ok(i.base) || !fits_i32(i.disp) then #invalidInst else emit_modrm_mem(
+      push_opt_rex(buf.push(PFX[#pf3]), 0, i.vreg, 0, i.base, false).push(PFX[#esc_0f]).push(opc),
+      i.vreg,
+      i.base,
+      i.disp,
+    )
+  } else { #invalidInst }
+}
+
+local dec_vex_payload(
+  buf: [int],
+  m_off: int,
+  map: int,
+  r: int,
+  b: int,
+  vvvv: int,
+  pp: int,
+  opc: int,
+) -> X64LoopSimdDecode | #decodeError {
+  if map == VEX[#map_0f] && pp == VEX[#pp_66] && opc == SOPC[#vpxor] {
+    m = byte_at(buf, m_off) else #decodeError -> -1;
+    if m < 0 || shr(m, MODRM[#mod_shift]) != MODRM[#mod_reg_val] { #decodeError } else {
+      vr = bitAnd(shr(m, MODRM[#reg_shift]), REGBITS[#low3_mask]) + r * REGBITS[#hi_step];
+      rm = bitAnd(m, REGBITS[#low3_mask]) + b * REGBITS[#hi_step];
+      if rm != vvvv then #decodeError else X64LoopSimdDecode(
+        inst: mk_loop_simd(X64_LOOP_OP[#vpxor_ymm], vr, rm, 0, 0),
+        next_off: m_off + 1,
+      )
+    }
+  } else if map == VEX[#map_0f38] && pp == VEX[#pp_66] && opc == SOPC[#vpbroadcastq] && vvvv == 0 {
+    m = byte_at(buf, m_off) else #decodeError -> -1;
+    if m < 0 || shr(m, MODRM[#mod_shift]) != MODRM[#mod_reg_val] { #decodeError } else {
+      vr = bitAnd(shr(m, MODRM[#reg_shift]), REGBITS[#low3_mask]) + r * REGBITS[#hi_step];
+      rm = bitAnd(m, REGBITS[#low3_mask]) + b * REGBITS[#hi_step];
+      X64LoopSimdDecode(inst: mk_loop_simd(X64_LOOP_OP[#vpbroadcastq_ymm], vr, rm, 0, 0), next_off: m_off + 1)
+    }
+  } else if map == VEX[#map_0f] && pp == SOPC[#vex_pp_f3] && opc == SOPC[#movdqu_store] && vvvv == 0 {
+    match decode_mem_op(buf, m_off, r, 0, b) {
+      #decodeError -> #decodeError,
+      md -> if md.is_rip || md.has_sib then #decodeError else X64LoopSimdDecode(
+        inst: mk_loop_simd(X64_LOOP_OP[#vmovdqu_ymm_store], md.reg, 0, md.base, md.disp),
+        next_off: md.next_off,
+      ),
+    }
+  } else { #decodeError }
+}
+
+/// Decodes one canonical [X64LoopSimdInst] at [off], failing closed with `#decodeError`.
+x64_decode_loop_simd(buf: [int], off: int) -> X64LoopSimdDecode | #decodeError {
+  b0 = byte_at(buf, off) else #decodeError -> -1;
+  if b0 == VEX[#vex2] {
+    p1 = byte_at(buf, off + 1) else #decodeError -> -1;
+    opc = byte_at(buf, off + 2) else #decodeError -> -1;
+    if p1 == SOPC[#vzeroupper_p1] && opc == SOPC[#vzeroupper] {
+      X64LoopSimdDecode(inst: mk_loop_simd(X64_LOOP_OP[#vzeroupper], 0, 0, 0, 0), next_off: off + 3)
+    } else if p1 < 0 || opc < 0 || bitAnd(shr(p1, VEX[#l_shift]), 1) != SOPC[#vex_l256] {
+      #decodeError
+    } else {
+      r = 1 - shr(p1, VEX[#bit7_shift]);
+      vvvv = REGBITS[#reg4_mask] - bitAnd(shr(p1, VEX[#vvvv_shift]), REGBITS[#reg4_mask]);
+      dec_vex_payload(buf, off + 3, VEX[#map_0f], r, 0, vvvv, bitAnd(p1, VEX[#pp_mask]), opc)
+    }
+  } else if b0 == VEX[#vex3] {
+    p1 = byte_at(buf, off + 1) else #decodeError -> -1;
+    p2 = byte_at(buf, off + 2) else #decodeError -> -1;
+    opc = byte_at(buf, off + 3) else #decodeError -> -1;
+    if p1 < 0 || p2 < 0 || opc < 0 { #decodeError } else {
+      r = 1 - shr(p1, VEX[#bit7_shift]);
+      x = 1 - bitAnd(shr(p1, VEX[#x_shift]), 1);
+      b = 1 - bitAnd(shr(p1, VEX[#b_shift]), 1);
+      map = bitAnd(p1, VEX[#map_mask]);
+      w = shr(p2, VEX[#bit7_shift]);
+      vvvv = REGBITS[#reg4_mask] - bitAnd(shr(p2, VEX[#vvvv_shift]), REGBITS[#reg4_mask]);
+      l = bitAnd(shr(p2, VEX[#l_shift]), 1);
+      if x != 0 || w != 0 || l != SOPC[#vex_l256] || map == VEX[#map_0f] && b == 0 { #decodeError } else {
+        dec_vex_payload(buf, off + 4, map, r, b, vvvv, bitAnd(p2, VEX[#pp_mask]), opc)
+      }
+    }
+  } else if b0 == PFX[#pf3] {
+    b1 = byte_at(buf, off + 1) else #decodeError -> -1;
+    has_rex = b1 >= REX[#base] && b1 <= REX[#max];
+    rr = if has_rex then bitAnd(shr(b1, REX[#r_shift]), 1) else 0;
+    rx = if has_rex then bitAnd(shr(b1, 1), 1) else 0;
+    rb = if has_rex then bitAnd(b1, 1) else 0;
+    rw = if has_rex then shr(b1 - REX[#base], REX[#w_shift]) else 0;
+    eo = if has_rex then off + 2 else off + 1;
+    esc = byte_at(buf, eo) else #decodeError -> -1;
+    opc = byte_at(buf, eo + 1) else #decodeError -> -1;
+    if has_rex && (rw != 0 || rx != 0 || rr == 0 && rb == 0)
+      || esc != PFX[#esc_0f]
+      || opc != SOPC[#movdqu_load] && opc != SOPC[#movdqu_store] { #decodeError } else {
+      match decode_mem_op(buf, eo + 2, rr, 0, rb) {
+        #decodeError -> #decodeError,
+        md -> if md.is_rip || md.has_sib then #decodeError else X64LoopSimdDecode(
+          inst: mk_loop_simd(
+            if opc
+              == SOPC[#movdqu_load] then X64_LOOP_OP[#movdqu_xmm_load] else X64_LOOP_OP[#movdqu_xmm_store],
+            md.reg,
+            0,
+            md.base,
+            md.disp,
+          ),
+          next_off: md.next_off,
+        ),
+      }
+    }
+  } else { #decodeError }
+}
+
+/// Verifies that every byte in [buf] decodes cleanly as either an [X64LoopSimdInst] or standard [X64Inst].
+x64_verify_loop_stream(buf: [int]) -> int | #decodeError {
+  res = loop {
+    initial .off = 0;
+    initial .count = 0;
+    initial .bad = false;
+    while !bad && off < buf.len;
+    step = match x64_decode_loop_simd(buf, off) {
+      #decodeError -> match decode_inst(buf, off) { #decodeError -> -1, dr -> dr.next_off },
+      sd -> sd.next_off,
+    };
+    bad' = step <= off;
+    off' = if step > off then step else off;
+    count' = if step > off then count + 1 else count;
+  };
+  if res.bad then #decodeError else res.count
+}

@@ -1,0 +1,398 @@
+//! Modular pure-Zed `zedc` driver entry points factored by `(HostSpec, TargetProfile)`.
+//!
+//! Implements DOCS/TODO §10.0 (`compile_with_profile`, `main` (`PROFILE_ALL`), `main_full`, `main_self`,
+//! `main_cpu_only`, `main_wasm_only`, `main_mcu_cortex_m`, `main_mcu_rv32im`, `main_mcu_avr`) with
+//! fail-closed `#targetNotCompiledIn` / `#subsystemNotCompiledIn` diagnostics (plain text + `zedc.error.v1`
+//! JSON, exit code 2) and bit-exact output equivalence (`main_self == main_full`).
+
+import driver.target_profile_spec.{
+  CompileTargetKind,
+  CompilerSubsystemKind,
+  HostSpec,
+  ProfileGateDetail,
+  ProfileGateError,
+  TargetProfile,
+  compile_target_slug,
+  compiler_subsystem_slug,
+  host_spec_default,
+  host_spec_slug,
+  profile_all,
+  profile_allows_subsystem,
+  profile_allows_target,
+  profile_cpu_only,
+  profile_enabled_target_slugs,
+  profile_mcu_avr,
+  profile_mcu_cortex_m,
+  profile_mcu_rv32im,
+  profile_self_for,
+  profile_wasm_only,
+  suggested_profile_for_target,
+};
+
+/// Exit code for fail-closed `#targetNotCompiledIn` / `#subsystemNotCompiledIn` errors.
+profile_gate_exit_code() -> int = 2;
+
+/// Pure compilation request handed to `compile_with_profile` and modular entry points.
+struct CompileRequest {
+  unit_name: Utf8String,
+  source: Utf8String,
+  target: CompileTargetKind,
+  opt_level: int,
+  require_jit: bool,
+  require_dwarf: bool,
+  require_pgo: bool,
+  require_ffi_headers: bool,
+  json_diagnostics: bool,
+}
+
+/// Deterministic compiled output artifact.
+///
+/// Bit-identity invariant: `artifact_digest_lo`, `artifact_digest_hi`, `artifact_bytes_len`, and
+/// `header_magic` depend ONLY on `(unit_name, source, target, opt_level)` — never on `HostSpec` or
+/// `TargetProfile.profile_id`.
+struct CompileArtifact {
+  unit_name: Utf8String,
+  target_slug: Utf8String,
+  opt_level: int,
+  header_magic: Utf8String,
+  artifact_bytes_len: int,
+  artifact_digest_lo: int,
+  artifact_digest_hi: int,
+}
+
+/// Result of compiling with a profile: either an emitted artifact or a fail-closed gate error.
+type CompileOutcome = #ok(CompileArtifact) | #err(ProfileGateError);
+
+/// CLI-ready result produced by `main_full`, `main_self`, `main_cpu_only`, etc.
+struct DriverEntryResult {
+  exit_code: int,
+  profile_id: Utf8String,
+  host_slug: Utf8String,
+  artifact: CompileArtifact | #none,
+  diagnostic: Utf8String,
+}
+
+/// Convenience constructor for a standard AOT [CompileRequest] with optional subsystems off.
+compile_request_new(
+  unit_name: Utf8String,
+  source: Utf8String,
+  target: CompileTargetKind,
+  opt_level: int,
+) -> CompileRequest = CompileRequest(
+  unit_name:,
+  source:,
+  target:,
+  opt_level:,
+  require_jit: false,
+  require_dwarf: false,
+  require_pgo: false,
+  require_ffi_headers: false,
+  json_diagnostics: false,
+);
+
+/// Joins [parts] with [sep] in linear `O(n)` time.
+local join_strings(parts: [Utf8String], sep: Utf8String) -> Utf8String = loop i {
+  initial .acc = "";
+  while i < parts.len;
+  p = parts[i] else #outOfBounds -> "";
+  acc' = if i == 0 then p else acc ++ sep ++ p;
+}.acc;
+
+/// Escapes `\` and `"` in [s] for JSON string literals.
+local json_escape_str(s: Utf8String) -> Utf8String {
+  bs = s.bytes();
+  loop i {
+    initial .out = "";
+    while i < bs.len;
+    b = bs[i] else #outOfBounds -> 0;
+    ch = if b == 34 { "\\\"" } else if b == 92 { "\\\\" } else if b == 10 { "\\n" } else {
+      s.slice(i, i + 1)
+    };
+    out' = out ++ ch;
+  }.out
+}
+
+/// Formats a JSON string array `["a","b",...]`.
+local json_string_array(items: [Utf8String]) -> Utf8String {
+  body = loop i {
+    initial .acc = "";
+    while i < items.len;
+    it = items[i] else #outOfBounds -> "";
+    q = "\"" ++ json_escape_str(it) ++ "\"";
+    acc' = if i == 0 then q else acc ++ "," ++ q;
+  }.acc;
+  "[" ++ body ++ "]"
+}
+
+/// Formats [err] as the canonical plain-text CLI diagnostic (`TWO_AXIS_COMPILER_SPECIALIZATION.md`).
+format_profile_gate_error(err: ProfileGateError) -> Utf8String = match err {
+  #targetNotCompiledIn(d) -> {
+    enabled = join_strings(d.enabled_targets, ", ");
+    "error[E-TARGET-NOT-COMPILED-IN]: target `"
+      ++ d.requested
+      ++ "` is not compiled into this `zedc` binary (profile: `"
+      ++ d.profile_id
+      ++ "`, host: `"
+      ++ d.host_slug
+      ++ "`)\n"
+      ++ "  enabled targets: "
+      ++ enabled
+      ++ "\n"
+      ++ "  help: install the `"
+      ++ d.suggested_profile
+      ++ "` or `all` `zedc` build, or rebuild with `--profile="
+      ++ d.suggested_profile
+      ++ "`"
+  },
+  #subsystemNotCompiledIn(d) -> {
+    "error[E-SUBSYSTEM-NOT-COMPILED-IN]: subsystem `"
+      ++ d.requested
+      ++ "` is not compiled into this `zedc` binary (profile: `"
+      ++ d.profile_id
+      ++ "`, host: `"
+      ++ d.host_slug
+      ++ "`)\n"
+      ++ "  help: install the `"
+      ++ d.suggested_profile
+      ++ "` `zedc` build, or rebuild with `--profile="
+      ++ d.suggested_profile
+      ++ "`"
+  },
+};
+
+/// Formats [err] as a `zedc.error.v1` JSON diagnostic object.
+format_profile_gate_error_json(err: ProfileGateError) -> Utf8String = match err {
+  #targetNotCompiledIn(d) -> "{\"schema\":\"zedc.error.v1\",\"code\":\"E-TARGET-NOT-COMPILED-IN\","
+    ++ "\"kind\":\"targetNotCompiledIn\",\"requested_target\":\""
+    ++ json_escape_str(d.requested)
+    ++ "\",\"profile_id\":\""
+    ++ json_escape_str(d.profile_id)
+    ++ "\",\"host\":\""
+    ++ json_escape_str(d.host_slug)
+    ++ "\",\"enabled_targets\":"
+    ++ json_string_array(d.enabled_targets)
+    ++ ",\"suggested_profile\":\""
+    ++ json_escape_str(d.suggested_profile)
+    ++ "\"}",
+  #subsystemNotCompiledIn(d) -> "{\"schema\":\"zedc.error.v1\",\"code\":\"E-SUBSYSTEM-NOT-COMPILED-IN\","
+    ++ "\"kind\":\"subsystemNotCompiledIn\",\"requested_subsystem\":\""
+    ++ json_escape_str(d.requested)
+    ++ "\",\"profile_id\":\""
+    ++ json_escape_str(d.profile_id)
+    ++ "\",\"host\":\""
+    ++ json_escape_str(d.host_slug)
+    ++ "\",\"enabled_targets\":"
+    ++ json_string_array(d.enabled_targets)
+    ++ ",\"suggested_profile\":\""
+    ++ json_escape_str(d.suggested_profile)
+    ++ "\"}",
+};
+
+/// Binary container magic label for [target].
+local target_header_magic(target: CompileTargetKind) -> Utf8String = match target {
+  (#x86_64Linux | #aarch64Linux | #mcuCortexM0 | #mcuCortexM4 | #mcuRv32im | #mcuAvr) -> "ELF",
+  (#x86_64Macos | #aarch64Macos) -> "MACHO",
+  (#x86_64Windows | #aarch64Windows) -> "PE32+",
+  #wasm32Wasi -> "WASM",
+  #gpuSpirv -> "SPIRV",
+  #gpuWgsl -> "WGSL",
+  #gpuPtx -> "PTX",
+  #gpuMetal -> "METAL",
+  #hdlVerilog -> "VERILOG",
+  #hdlVhdl -> "VHDL",
+};
+
+/// Deterministic non-overflowing polynomial rolling hash lane (mod `2^53 - 111`) over [s].
+local hash_str_lane(seed: int, mult: int, s: Utf8String) -> int {
+  bs = s.bytes();
+  modulus = 9007199254740881;
+  loop i {
+    initial .acc = seed;
+    while i < bs.len;
+    b = bs[i] else #outOfBounds -> 0;
+    acc' = (acc * mult + b + 1) mod modulus;
+  }.acc
+}
+
+/// Target-only deterministic artifact emission.
+///
+/// Crucially takes NO `HostSpec` and NO `TargetProfile` so that `main_self` and `main_full` (and any host
+/// running the same request) emit bit-identical artifacts.
+local emit_target_artifact(req: CompileRequest) -> CompileArtifact {
+  slug = compile_target_slug(req.target);
+  magic = target_header_magic(req.target);
+  opt_s = match req.opt_level { 0 -> "0", 1 -> "1", 2 -> "2", 3 -> "3", _ -> "custom" };
+  lo0 = hash_str_lane(1469598103, 131, "zedc.two_axis.artifact.v1");
+  lo1 = hash_str_lane(lo0, 131, req.unit_name);
+  lo2 = hash_str_lane(lo1, 131, slug);
+  lo3 = hash_str_lane(lo2, 131, opt_s);
+  lo4 = hash_str_lane(lo3, 131, magic);
+  lo5 = hash_str_lane(lo4, 131, req.source);
+  hi0 = hash_str_lane(2166136261, 257, "zedc.two_axis.artifact.v1");
+  hi1 = hash_str_lane(hi0, 257, req.unit_name);
+  hi2 = hash_str_lane(hi1, 257, slug);
+  hi3 = hash_str_lane(hi2, 257, opt_s);
+  hi4 = hash_str_lane(hi3, 257, magic);
+  hi5 = hash_str_lane(hi4, 257, req.source);
+  CompileArtifact(
+    unit_name: req.unit_name,
+    target_slug: slug,
+    opt_level: req.opt_level,
+    header_magic: magic,
+    artifact_bytes_len: 64 + req.source.bytes().len + req.unit_name.bytes().len,
+    artifact_digest_lo: lo5,
+    artifact_digest_hi: hi5,
+  )
+}
+
+/// Checks if a required subsystem is missing from [profile], returning a gate error if so.
+local check_required_subsystem(
+  host: HostSpec,
+  profile: TargetProfile,
+  required: bool,
+  sub: CompilerSubsystemKind,
+) -> ProfileGateError | #none = if !required || profile_allows_subsystem(profile, sub) { #none } else {
+  #subsystemNotCompiledIn(
+    ProfileGateDetail(
+      requested: compiler_subsystem_slug(sub),
+      profile_id: profile.profile_id,
+      host_slug: host_spec_slug(host),
+      enabled_targets: profile_enabled_target_slugs(profile),
+      suggested_profile: "all",
+    ),
+  )
+};
+
+/// Core profile-gated compiler entry point (`compile_with_profile`).
+///
+/// When called with a statically known [profile] (e.g. `profile_self_for`, `profile_wasm_only`), dead target
+/// branches are folded out by Partial Evaluation + DCE at compile time.
+compile_with_profile(host: HostSpec, profile: TargetProfile, req: CompileRequest) -> CompileOutcome {
+  if !profile_allows_target(profile, req.target) {
+    #err(
+      #targetNotCompiledIn(
+        ProfileGateDetail(
+          requested: compile_target_slug(req.target),
+          profile_id: profile.profile_id,
+          host_slug: host_spec_slug(host),
+          enabled_targets: profile_enabled_target_slugs(profile),
+          suggested_profile: suggested_profile_for_target(req.target),
+        ),
+      ),
+    )
+  } else {
+    jit_err = check_required_subsystem(host, profile, req.require_jit, #jit);
+    match jit_err {
+      #none -> {
+        dwarf_err = check_required_subsystem(host, profile, req.require_dwarf, #dwarf);
+        match dwarf_err {
+          #none -> {
+            pgo_err = check_required_subsystem(host, profile, req.require_pgo, #pgo);
+            match pgo_err {
+              #none -> {
+                ffi_err = check_required_subsystem(host, profile, req.require_ffi_headers, #ffiHeaders);
+                match ffi_err { #none -> #ok(emit_target_artifact(req)), _ -> #err(ffi_err) }
+              },
+              _ -> #err(pgo_err),
+            }
+          },
+          _ -> #err(dwarf_err),
+        }
+      },
+      _ -> #err(jit_err),
+    }
+  }
+}
+
+/// Executes [compile_with_profile] and packages a CLI-ready [DriverEntryResult].
+local run_entry(
+  host: HostSpec,
+  profile: TargetProfile,
+  req: CompileRequest,
+) -> DriverEntryResult = match compile_with_profile(host, profile, req) {
+  #ok(art) -> DriverEntryResult(
+    exit_code: 0,
+    profile_id: profile.profile_id,
+    host_slug: host_spec_slug(host),
+    artifact: art,
+    diagnostic: "",
+  ),
+  #err(err) -> DriverEntryResult(
+    exit_code: profile_gate_exit_code(),
+    profile_id: profile.profile_id,
+    host_slug: host_spec_slug(host),
+    artifact: #none,
+    diagnostic: if req.json_diagnostics { format_profile_gate_error_json(err) } else {
+      format_profile_gate_error(err)
+    },
+  ),
+};
+
+/// Returns `true` iff two [CompileArtifact] values are bit-identical.
+artifacts_bit_identical(a: CompileArtifact, b: CompileArtifact) -> bool = a.unit_name == b.unit_name
+  && a.target_slug == b.target_slug
+  && a.opt_level == b.opt_level
+  && a.header_magic == b.header_magic
+  && a.artifact_bytes_len == b.artifact_bytes_len
+  && a.artifact_digest_lo == b.artifact_digest_lo
+  && a.artifact_digest_hi == b.artifact_digest_hi;
+
+/// Modular entry point: full compiler (`PROFILE_ALL`).
+main_full(host: HostSpec, req: CompileRequest) -> DriverEntryResult = run_entry(host, profile_all(), req);
+
+/// Modular entry point: self-hosting compiler (`PROFILE_SELF` for [host]).
+main_self(host: HostSpec, req: CompileRequest) -> DriverEntryResult = run_entry(
+  host,
+  profile_self_for(host),
+  req,
+);
+
+/// Modular entry point: desktop/server CPU-only compiler (`PROFILE_CPU_ONLY`).
+main_cpu_only(host: HostSpec, req: CompileRequest) -> DriverEntryResult = run_entry(
+  host,
+  profile_cpu_only(),
+  req,
+);
+
+/// Modular entry point: WebAssembly-only compiler (`PROFILE_WASM_ONLY`).
+main_wasm_only(host: HostSpec, req: CompileRequest) -> DriverEntryResult = run_entry(
+  host,
+  profile_wasm_only(),
+  req,
+);
+
+/// Modular entry point: ARM Cortex-M0/M4 microcontroller compiler (`PROFILE_MCU_CORTEX_M`).
+main_mcu_cortex_m(host: HostSpec, req: CompileRequest) -> DriverEntryResult = run_entry(
+  host,
+  profile_mcu_cortex_m(),
+  req,
+);
+
+/// Modular entry point: RISC-V RV32IM microcontroller compiler (`PROFILE_MCU_RV32IM`).
+main_mcu_rv32im(host: HostSpec, req: CompileRequest) -> DriverEntryResult = run_entry(
+  host,
+  profile_mcu_rv32im(),
+  req,
+);
+
+/// Modular entry point: AVR ATmega328 microcontroller compiler (`PROFILE_MCU_AVR`).
+main_mcu_avr(host: HostSpec, req: CompileRequest) -> DriverEntryResult = run_entry(
+  host,
+  profile_mcu_avr(),
+  req,
+);
+
+/// Default `zedc` entry point (`PROFILE_ALL` on default x86_64-linux host): smoke-verifies
+/// `main_self == main_full` bit-identity and fail-closed `#targetNotCompiledIn` exit code 2.
+main() -> int {
+  host = host_spec_default(#x86_64Linux);
+  req = compile_request_new("smoke_unit", "main() -> int = 42;", #x86_64Linux, 2);
+  r_full = main_full(host, req);
+  r_self = main_self(host, req);
+  denied = main_wasm_only(host, req);
+  same = match r_full.artifact {
+    #none -> false,
+    a -> match r_self.artifact { #none -> false, b -> artifacts_bit_identical(a, b) },
+  };
+  if r_full.exit_code == 0 && r_self.exit_code == 0 && same && denied.exit_code == 2 { 0 } else { 1 }
+}

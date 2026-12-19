@@ -1,0 +1,411 @@
+//! Pure-Zed bare-metal ARM Cortex-M interrupt vector table builder & static Flash/SRAM/Stack linker
+//! (`PortCaps = []`). Supports RP2040, STM32F401, nRF52840, Teensy 4.0 (i.MX RT1062), and SAMD21 with
+//! fail-closed Flash/SRAM budget checks, AAPCS 8-byte stack alignment, and ARMv7-M VTOR alignment.
+
+import encode.{CM_BITS, CmInst, emit_cm_bytes, encode_cm_inst, invalid_cm_inst};
+
+/// Bijective map (`BiMap`) of supported ARM Cortex-M microcontroller target IDs (`0..=4`).
+CM_MCU = { #rp2040 <-> 0, #stm32f401 <-> 1, #nrf52840 <-> 2, #teensy40 <-> 3, #samd21 <-> 4 };
+
+/// Bijective map (`BiMap`) of fail-closed bare-metal linker error codes (`0..=9`).
+LINK_ERR = {
+  #ok <-> 0,
+  #unknown_target <-> 1,
+  #flash_overflow <-> 2,
+  #sram_overflow <-> 3,
+  #stack_unaligned <-> 4,
+  #bad_thumb_entry <-> 5,
+  #bad_vtor_align <-> 6,
+  #empty_code <-> 7,
+  #invalid_inst <-> 8,
+  #bad_irq_index <-> 9,
+};
+
+/// Architectural Cortex-M vector-table indices, alignment rules, and byte-packing shifts.
+VTOR_CFG = {
+  #sys_exc_count -> 16,
+  #word_bytes -> 4,
+  #stack_align -> 8,
+  #thumb_bit -> 1,
+  #min_vtor_align -> 128,
+  #idx_estack -> 0,
+  #idx_reset -> 1,
+  #idx_res_lo -> 7,
+  #idx_res_hi -> 10,
+  #idx_res_13 -> 13,
+  #shift_b1 -> 8,
+  #shift_b2 -> 16,
+  #shift_b3 -> 24,
+  #byte_mask -> 255,
+  #pad_byte -> 0,
+};
+
+/// Hardware Flash origin addresses for each supported Cortex-M MCU profile.
+MCU_FLASH_ORG = {
+  #rp2040 -> 268435456,
+  #stm32f401 -> 134217728,
+  #nrf52840 -> 0,
+  #teensy40 -> 1610612736,
+  #samd21 -> 0,
+};
+
+/// Hardware Flash sizes in bytes for each supported Cortex-M MCU profile.
+MCU_FLASH_LEN = {
+  #rp2040 -> 2097152,
+  #stm32f401 -> 524288,
+  #nrf52840 -> 1048576,
+  #teensy40 -> 2097152,
+  #samd21 -> 262144,
+};
+
+/// Hardware SRAM origin addresses and sizes in bytes for each supported Cortex-M MCU profile.
+MCU_SRAM = {
+  #origin_common -> 536870912,
+  #rp2040_len -> 270336,
+  #stm32f401_len -> 98304,
+  #nrf52840_len -> 262144,
+  #teensy40_len -> 524288,
+  #samd21_len -> 32768,
+};
+
+/// External NVIC IRQ counts, VTOR alignments, and Microsoft UF2 family IDs per Cortex-M profile.
+MCU_META = {
+  #rp2040_irqs -> 32,
+  #stm32f401_irqs -> 85,
+  #nrf52840_irqs -> 48,
+  #teensy40_irqs -> 160,
+  #samd21_irqs -> 28,
+  #vtor_256 -> 256,
+  #vtor_512 -> 512,
+  #vtor_1024 -> 1024,
+  #uf2_rp2040 -> 3834380118,
+  #uf2_stm32f4 -> 1467308631,
+  #uf2_nrf52840 -> 2913282112,
+  #uf2_teensy40 -> 1337120189,
+  #uf2_samd21 -> 1760373640,
+};
+
+/// Target hardware memory map and vector-table specification for a Cortex-M MCU.
+struct McuProfile {
+  valid: bool,
+  target_id: int,
+  flash_origin: int,
+  flash_size: int,
+  sram_origin: int,
+  sram_size: int,
+  irq_count: int,
+  vtor_align: int,
+  uf2_family_id: int,
+}
+
+/// Optional user-defined external IRQ vector override (`irq_num in 0..irq_count`, byte offset in `.text`).
+struct IrqOverride { irq_num: int, text_offset: int }
+
+/// Complete output of the bare-metal Cortex-M static linker including budget report and ROM image.
+struct LinkedImage {
+  ok: bool,
+  err: int,
+  target_id: int,
+  flash_origin: int,
+  sram_origin: int,
+  estack: int,
+  reset_addr: int,
+  vector_bytes: int,
+  text_bytes: int,
+  rodata_bytes: int,
+  data_bytes: int,
+  bss_bytes: int,
+  stack_bytes: int,
+  flash_used: int,
+  sram_used: int,
+  flash_free: int,
+  sram_free: int,
+  uf2_family_id: int,
+  rom_bytes: [int],
+}
+
+/// Looks up the hardware [McuProfile] for [target_id] (`CM_MCU` value), returning `valid: false` if unknown.
+mcu_profile(target_id: int) -> McuProfile = if target_id == CM_MCU[#rp2040] {
+  McuProfile(
+    valid: true,
+    target_id:,
+    flash_origin: MCU_FLASH_ORG[#rp2040],
+    flash_size: MCU_FLASH_LEN[#rp2040],
+    sram_origin: MCU_SRAM[#origin_common],
+    sram_size: MCU_SRAM[#rp2040_len],
+    irq_count: MCU_META[#rp2040_irqs],
+    vtor_align: MCU_META[#vtor_256],
+    uf2_family_id: MCU_META[#uf2_rp2040],
+  )
+} else if target_id == CM_MCU[#stm32f401] {
+  McuProfile(
+    valid: true,
+    target_id:,
+    flash_origin: MCU_FLASH_ORG[#stm32f401],
+    flash_size: MCU_FLASH_LEN[#stm32f401],
+    sram_origin: MCU_SRAM[#origin_common],
+    sram_size: MCU_SRAM[#stm32f401_len],
+    irq_count: MCU_META[#stm32f401_irqs],
+    vtor_align: MCU_META[#vtor_512],
+    uf2_family_id: MCU_META[#uf2_stm32f4],
+  )
+} else if target_id == CM_MCU[#nrf52840] {
+  McuProfile(
+    valid: true,
+    target_id:,
+    flash_origin: MCU_FLASH_ORG[#nrf52840],
+    flash_size: MCU_FLASH_LEN[#nrf52840],
+    sram_origin: MCU_SRAM[#origin_common],
+    sram_size: MCU_SRAM[#nrf52840_len],
+    irq_count: MCU_META[#nrf52840_irqs],
+    vtor_align: MCU_META[#vtor_256],
+    uf2_family_id: MCU_META[#uf2_nrf52840],
+  )
+} else if target_id == CM_MCU[#teensy40] {
+  McuProfile(
+    valid: true,
+    target_id:,
+    flash_origin: MCU_FLASH_ORG[#teensy40],
+    flash_size: MCU_FLASH_LEN[#teensy40],
+    sram_origin: MCU_SRAM[#origin_common],
+    sram_size: MCU_SRAM[#teensy40_len],
+    irq_count: MCU_META[#teensy40_irqs],
+    vtor_align: MCU_META[#vtor_1024],
+    uf2_family_id: MCU_META[#uf2_teensy40],
+  )
+} else if target_id == CM_MCU[#samd21] {
+  McuProfile(
+    valid: true,
+    target_id:,
+    flash_origin: MCU_FLASH_ORG[#samd21],
+    flash_size: MCU_FLASH_LEN[#samd21],
+    sram_origin: MCU_SRAM[#origin_common],
+    sram_size: MCU_SRAM[#samd21_len],
+    irq_count: MCU_META[#samd21_irqs],
+    vtor_align: MCU_META[#vtor_256],
+    uf2_family_id: MCU_META[#uf2_samd21],
+  )
+} else {
+  McuProfile(
+    valid: false,
+    target_id:,
+    flash_origin: 0,
+    flash_size: 0,
+    sram_origin: 0,
+    sram_size: 0,
+    irq_count: 0,
+    vtor_align: 0,
+    uf2_family_id: 0,
+  )
+};
+
+/// Appends a 32-bit unsigned integer [w] in little-endian byte order onto [buf].
+push_u32_le(buf: [int], w: int) -> [int] = buf
+  .push(bitAnd(w, VTOR_CFG[#byte_mask]))
+  .push(bitAnd(shr(w, VTOR_CFG[#shift_b1]), VTOR_CFG[#byte_mask]))
+  .push(bitAnd(shr(w, VTOR_CFG[#shift_b2]), VTOR_CFG[#byte_mask]))
+  .push(bitAnd(shr(w, VTOR_CFG[#shift_b3]), VTOR_CFG[#byte_mask]));
+
+/// Reads a 32-bit unsigned little-endian word from [buf] at byte offset [off].
+read_u32_le(buf: [int], off: int) -> int {
+  b0 = buf[off] else #outOfBounds -> 0;
+  b1 = buf[off + CM_BITS[#s1]] else #outOfBounds -> 0;
+  b2 = buf[off + CM_BITS[#width_t16]] else #outOfBounds -> 0;
+  b3 = buf[off + CM_BITS[#s3]] else #outOfBounds -> 0;
+  bitOr(
+    b0,
+    bitOr(shl(b1, VTOR_CFG[#shift_b1]), bitOr(shl(b2, VTOR_CFG[#shift_b2]), shl(b3, VTOR_CFG[#shift_b3]))),
+  )
+}
+
+/// Aligns [n] upward to the next multiple of positive power-of-two [align].
+align_up(n: int, align: int) -> int = if align <= CM_BITS[#s1] { n } else {
+  rem = n mod align else #divByZero -> 0;
+  if rem == 0 { n } else { n + (align - rem) }
+};
+
+/// Returns `true` when [align] is a power of two at least `128` bytes (ARMv7-M `VTOR.TBLOFF` rule).
+is_valid_vtor_align(align: int) -> bool = align >= VTOR_CFG[#min_vtor_align]
+  && bitAnd(align, align - CM_BITS[#s1]) == 0;
+
+/// Returns `true` when system exception index [idx] is an architectural reserved slot (`7..=10` or `13`).
+local is_reserved_exc(idx: int) -> bool = idx >= VTOR_CFG[#idx_res_lo] && idx <= VTOR_CFG[#idx_res_hi]
+  || idx == VTOR_CFG[#idx_res_13];
+
+/// Looks up an optional [IrqOverride] handler byte offset for external IRQ number [irq_num] (`-1` if none).
+local lookup_irq_override(overrides: [IrqOverride], irq_num: int) -> int = loop i {
+  initial .found = CM_BITS[#invalid_op];
+  while i < overrides.len;
+  ov = overrides[i] else #outOfBounds -> IrqOverride(irq_num: CM_BITS[#invalid_op], text_offset: 0);
+  found' = if ov.irq_num == irq_num { ov.text_offset } else { found };
+}.found;
+
+/// Appends [count] zero padding bytes onto [buf].
+local push_zero_pad(buf: [int], count: int) -> [int] = loop i {
+  initial .out = buf;
+  while i < count;
+  out' = out.push(VTOR_CFG[#pad_byte]);
+}.out;
+
+/// Appends all bytes of [src] onto [dst].
+local append_bytes(dst: [int], src: [int]) -> [int] = loop i {
+  initial .out = dst;
+  while i < src.len;
+  b = src[i] else #outOfBounds -> 0;
+  out' = out.push(bitAnd(b, VTOR_CFG[#byte_mask]));
+}.out;
+
+/// Constructs a fail-closed error [LinkedImage] with all numeric metadata preserved.
+local link_err(err: int, target_id: int) -> LinkedImage = LinkedImage(
+  ok: false,
+  err:,
+  target_id:,
+  flash_origin: 0,
+  sram_origin: 0,
+  estack: 0,
+  reset_addr: 0,
+  vector_bytes: 0,
+  text_bytes: 0,
+  rodata_bytes: 0,
+  data_bytes: 0,
+  bss_bytes: 0,
+  stack_bytes: 0,
+  flash_used: 0,
+  sram_used: 0,
+  flash_free: 0,
+  sram_free: 0,
+  uf2_family_id: 0,
+  rom_bytes: [],
+);
+
+/// Builds the ARM Cortex-M interrupt vector table padded to [prof.vtor_align] bytes.
+build_vector_table(
+  prof: McuProfile,
+  estack: int,
+  text_vma: int,
+  reset_offset: int,
+  default_offset: int,
+  overrides: [IrqOverride],
+) -> [int] {
+  total_slots = VTOR_CFG[#sys_exc_count] + prof.irq_count;
+  reset_vec = bitOr(text_vma + reset_offset, VTOR_CFG[#thumb_bit]);
+  default_vec = bitOr(text_vma + default_offset, VTOR_CFG[#thumb_bit]);
+  raw = loop idx {
+    initial .out: [int] = [];
+    while idx < total_slots;
+    word = if idx == VTOR_CFG[#idx_estack] { estack } else if idx == VTOR_CFG[#idx_reset] {
+      reset_vec
+    } else if idx < VTOR_CFG[#sys_exc_count] { if is_reserved_exc(idx) { 0 } else { default_vec } } else {
+      ov_off = lookup_irq_override(overrides, idx - VTOR_CFG[#sys_exc_count]);
+      if ov_off >= 0 { bitOr(text_vma + ov_off, VTOR_CFG[#thumb_bit]) } else { default_vec }
+    };
+    out' = push_u32_le(out, word);
+  }.out;
+  aligned_len = align_up(raw.len, prof.vtor_align);
+  push_zero_pad(raw, aligned_len - raw.len)
+}
+
+/// Result of validating and encoding a sequence of [CmInst] instructions.
+local struct EncodedText { ok: bool, bytes: [int] }
+
+/// Validates and encodes all instructions in [code], returning an [EncodedText].
+local encode_checked_text(code: [CmInst]) -> EncodedText {
+  res = loop i {
+    initial .ok = true;
+    initial .out: [int] = [];
+    while i < code.len;
+    ins = code[i] else #outOfBounds -> invalid_cm_inst();
+    enc = encode_cm_inst(ins);
+    ok' = ok && enc.ok;
+    out' = if enc.ok { emit_cm_bytes(out, enc) } else { out };
+  };
+  EncodedText(ok: res.ok, bytes: res.out)
+}
+
+/// Validates all [IrqOverride] entries against [prof.irq_count] and [text_len] (even halfword offsets).
+local check_irq_overrides(overrides: [IrqOverride], irq_count: int, text_len: int) -> bool = loop i {
+  initial .ok = true;
+  while i < overrides.len;
+  ov = overrides[i] else #outOfBounds -> IrqOverride(irq_num: CM_BITS[#invalid_op], text_offset: 0);
+  valid_slot = ov.irq_num >= 0 && ov.irq_num < irq_count;
+  valid_off = ov.text_offset >= 0 && ov.text_offset < text_len && ov.text_offset mod CM_BITS[#width_t16] == 0;
+  ok' = ok && valid_slot && valid_off;
+}.ok;
+
+/// Links Cortex-M instructions, `.rodata`, `.data`, `.bss`, and `.stack` into a bare-metal ROM image.
+link_cortex_m_image(
+  target_id: int,
+  code: [CmInst],
+  rodata: [int],
+  data_init: [int],
+  bss_bytes: int,
+  stack_bytes: int,
+  overrides: [IrqOverride],
+) -> LinkedImage {
+  prof = mcu_profile(target_id);
+  if !prof.valid { link_err(LINK_ERR[#unknown_target], target_id) } else if !is_valid_vtor_align(
+    prof.vtor_align,
+  ) { link_err(LINK_ERR[#bad_vtor_align], target_id) } else if code.len == 0 {
+    link_err(LINK_ERR[#empty_code], target_id)
+  } else if stack_bytes <= 0 || stack_bytes mod VTOR_CFG[#stack_align] != 0 || bss_bytes < 0 {
+    link_err(LINK_ERR[#stack_unaligned], target_id)
+  } else {
+    enc_res = encode_checked_text(code);
+    if !enc_res.ok { link_err(LINK_ERR[#invalid_inst], target_id) } else {
+      text_raw = enc_res.bytes;
+      if !check_irq_overrides(overrides, prof.irq_count, text_raw.len) {
+        link_err(LINK_ERR[#bad_irq_index], target_id)
+      } else {
+        estack = prof.sram_origin + prof.sram_size;
+        if estack mod VTOR_CFG[#stack_align] != 0 { link_err(LINK_ERR[#stack_unaligned], target_id) } else {
+          raw_vec_len = (VTOR_CFG[#sys_exc_count] + prof.irq_count) * VTOR_CFG[#word_bytes];
+          vec_bytes = align_up(raw_vec_len, prof.vtor_align);
+          text_vma = prof.flash_origin + vec_bytes;
+          reset_addr = bitOr(text_vma, VTOR_CFG[#thumb_bit]);
+          if bitAnd(reset_addr, VTOR_CFG[#thumb_bit]) != VTOR_CFG[#thumb_bit] {
+            link_err(LINK_ERR[#bad_thumb_entry], target_id)
+          } else {
+            text_aligned = align_up(text_raw.len, VTOR_CFG[#word_bytes]);
+            ro_aligned = align_up(rodata.len, VTOR_CFG[#word_bytes]);
+            data_aligned = align_up(data_init.len, VTOR_CFG[#word_bytes]);
+            bss_aligned = align_up(bss_bytes, VTOR_CFG[#word_bytes]);
+            flash_used = vec_bytes + text_aligned + ro_aligned + data_aligned;
+            sram_used = data_aligned + bss_aligned + stack_bytes;
+            if flash_used > prof.flash_size {
+              link_err(LINK_ERR[#flash_overflow], target_id)
+            } else if sram_used > prof.sram_size { link_err(LINK_ERR[#sram_overflow], target_id) } else {
+              vt = build_vector_table(prof, estack, text_vma, 0, 0, overrides);
+              r1 = append_bytes(vt, text_raw);
+              r2 = push_zero_pad(r1, text_aligned - text_raw.len);
+              r3 = append_bytes(r2, rodata);
+              r4 = push_zero_pad(r3, ro_aligned - rodata.len);
+              r5 = append_bytes(r4, data_init);
+              rom = push_zero_pad(r5, data_aligned - data_init.len);
+              LinkedImage(
+                ok: true,
+                err: LINK_ERR[#ok],
+                target_id:,
+                flash_origin: prof.flash_origin,
+                sram_origin: prof.sram_origin,
+                estack:,
+                reset_addr:,
+                vector_bytes: vec_bytes,
+                text_bytes: text_aligned,
+                rodata_bytes: ro_aligned,
+                data_bytes: data_aligned,
+                bss_bytes: bss_aligned,
+                stack_bytes:,
+                flash_used:,
+                sram_used:,
+                flash_free: prof.flash_size - flash_used,
+                sram_free: prof.sram_size - sram_used,
+                uf2_family_id: prof.uf2_family_id,
+                rom_bytes: rom,
+              )
+            }
+          }
+        }
+      }
+    }
+  }
+}

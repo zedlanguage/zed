@@ -228,7 +228,7 @@ local render_size_plain(report: SizeReport) -> Utf8String {
     ++ ")\n";
   def_it = SizeItem(symbol: "", display_name: "", category: "", bytes: 0, retention_reason: "");
   s1 = loop i {
-    initial .out = hdr;
+    initial .out: [Utf8String] = [hdr];
     while i < report.items.len;
     it = report.items[i] else #outOfBounds -> def_it;
     row = "  "
@@ -240,12 +240,12 @@ local render_size_plain(report: SizeReport) -> Utf8String {
       ++ " <- "
       ++ it.retention_reason
       ++ "\n";
-    out' = out ++ row;
-  }.out;
+    out' = out.push(row);
+  }.out.concat("");
   s2 = loop i {
-    initial .out = s1;
+    initial .out: [Utf8String] = [s1];
     while i < report.hints.len;
-    out' = out ++ "  hint: " ++ (report.hints[i] else #outOfBounds -> "") ++ "\n";
-  }.out;
+    out' = out.push("  hint: " ++ (report.hints[i] else #outOfBounds -> "") ++ "\n");
+  }.out.concat("");
   str_trim_end_nl(s2)
 }

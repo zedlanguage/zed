@@ -165,17 +165,17 @@ local match_linker_prefix_at(text: Utf8String, pos: int) -> int {
 demangle_linker_text(text: Utf8String) -> Utf8String = if !str_contains_substr(text, "__zed_") { text } else {
   loop {
     initial i = 0;
-    initial .out = "";
+    initial .out: [Utf8String] = [];
     while i < text.byte_len;
     skip = match_linker_prefix_at(text, i);
     if skip > 0 {
       i' = i + skip;
     } else {
       w = utf8_width_at(text, i);
-      out' = out ++ str_slice_bytes(text, i, i + w);
+      out' = out.push(str_slice_bytes(text, i, i + w));
       i' = i + w;
     };
-  }.out
+  }.out.concat("")
 };
 
 /// Remaps every span and demangles all prose in [doc] (`LinkedSpanMap::remap_diag`).

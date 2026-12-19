@@ -1,0 +1,227 @@
+//! Pure-Zed unit tests and negative controls for `zed/backend/x64_full/fast_rem_bounds.zed`
+//! (`PortCaps = []`).
+
+import decode.{decode_stream};
+import fast_rem_bounds.{
+  X64LoopBounds1DSpec,
+  X64LoopBounds2DSpec,
+  x64_can_hoist_1d_bounds,
+  x64_can_hoist_2d_bounds,
+  x64_emit_block_copy_idiom,
+  x64_emit_const_fill_idiom,
+  x64_emit_dyn_urem_pow2_guarded,
+  x64_emit_signed_bounds_guard,
+  x64_emit_signed_bounds_guard_8,
+  x64_emit_strided_fill_4x,
+  x64_emit_unroll2_counted_loop,
+  x64_hoist_1d_bounds_guard,
+  x64_hoist_2d_bounds_guard,
+};
+import inst.{OP, REG};
+
+/// Counts occurrences of [want_op] in a decoded x86-64 instruction stream, returning `-1` on decode error.
+local count_op(code: [int], want_op: int) -> int = match decode_stream(code) {
+  #decodeError -> -1,
+  insns -> loop i {
+    initial .cnt = 0;
+    while i < insns.len;
+    if insns[i].op == want_op {
+      cnt' = cnt + 1;
+    };
+  }.cnt,
+};
+
+/// Returns `true` iff [code] decodes cleanly with zero decode errors and at least [min_insns].
+local decodes_ok(code: [int], min_insns: int) -> bool = match decode_stream(code) {
+  #decodeError -> false,
+  insns -> insns.len >= min_insns,
+};
+
+/// Verifies `(d & (d - 1)) == 0 ? a & (d - 1) : a %u d` emission, `@cryptosafe` fail-closed, and math oracle.
+test_x64_dyn_urem_pow2_and_oracle() -> bool {
+  ok_emit = match x64_emit_dyn_urem_pow2_guarded([], REG[#rdi], REG[#rsi], false) {
+    #cryptosafeForbidden -> false,
+    #invalidReg -> false,
+    c -> decodes_ok(c, 15)
+      && count_op(c, OP[#test_rr]) == 1
+      && count_op(c, OP[#and_rr]) == 2
+      && count_op(c, OP[#idiv_r]) == 1
+      && count_op(c, OP[#ud2]) == 1,
+  };
+  neg_ct = match x64_emit_dyn_urem_pow2_guarded([], REG[#rdi], REG[#rsi], true) {
+    #cryptosafeForbidden -> true,
+    _ -> false,
+  };
+  neg_alias = match x64_emit_dyn_urem_pow2_guarded([], REG[#rdi], REG[#rdi], false) {
+    #invalidReg -> true,
+    _ -> false,
+  };
+  neg_rax = match x64_emit_dyn_urem_pow2_guarded([], REG[#rax], REG[#rsi], false) {
+    #invalidReg -> true,
+    _ -> false,
+  };
+  neg_scr = match x64_emit_dyn_urem_pow2_guarded([], REG[#r10], REG[#rsi], false) {
+    #invalidReg -> true,
+    _ -> false,
+  };
+  divs = [1, 2, 3, 4, 5, 7, 8, 13, 16, 64, 100, 997, 4096];
+  vals = [0, 1, 7, 63, 64, 65, 1023, 4095, 4096, 1234567];
+  oracle = loop di {
+    initial .ok = true;
+    while di < divs.len && ok;
+    d = divs[di];
+    is_pow2 = bitAnd(d, d - 1) == 0;
+    inner = loop vi {
+      initial .vok = true;
+      while vi < vals.len && vok;
+      a = vals[vi];
+      fast = if is_pow2 then bitAnd(a, d - 1) else a mod d;
+      if fast != a mod d {
+        vok' = false;
+      };
+    }.vok;
+    if !inner {
+      ok' = false;
+    };
+  }.ok;
+  ok_emit && neg_ct && neg_alias && neg_rax && neg_scr && oracle
+}
+
+/// Verifies single-compare signed bounds guard (`ea <=s len - 8` & general width) + negative controls.
+test_x64_signed_bounds_guard() -> bool {
+  ok8 = match x64_emit_signed_bounds_guard_8([], REG[#rdi], REG[#rsi], true) {
+    #unprovenNonNeg -> false,
+    #invalidReg -> false,
+    c -> decodes_ok(c, 6)
+      && count_op(c, OP[#sub_ri]) == 1
+      && count_op(c, OP[#cmp_rr]) == 1
+      && count_op(c, OP[#jcc_rel32]) == 1
+      && count_op(c, OP[#jmp_rel32]) == 0
+      && count_op(c, OP[#ud2]) == 1,
+  };
+  ok16 = match x64_emit_signed_bounds_guard([], REG[#rcx], REG[#rdx], 16, true) {
+    #unprovenNonNeg -> false,
+    #invalidWidth -> false,
+    #invalidReg -> false,
+    c -> decodes_ok(c, 6) && count_op(c, OP[#ud2]) == 1,
+  };
+  neg_unproven = match x64_emit_signed_bounds_guard_8([], REG[#rdi], REG[#rsi], false) {
+    #unprovenNonNeg -> true,
+    _ -> false,
+  };
+  neg_width = match x64_emit_signed_bounds_guard([], REG[#rdi], REG[#rsi], 0, true) {
+    #invalidWidth -> true,
+    _ -> false,
+  };
+  neg_alias = match x64_emit_signed_bounds_guard_8([], REG[#rdi], REG[#rdi], true) {
+    #invalidReg -> true,
+    _ -> false,
+  };
+  // Boundary oracle: ea >= 0 => (ea <= len - 8) <==> (ea + 8 <= len), including len < 8.
+  b_ok = 0 <= 8 - 8 && !(1 <= 8 - 8) && !(0 <= 7 - 8) && !(0 <= 0 - 8) && 92 <= 100 - 8;
+  ok8 && ok16 && neg_unproven && neg_width && neg_alias && b_ok
+}
+
+/// Verifies dynamic 1D and 2D counted-loop bounds check hoisting and fail-closed controls.
+test_x64_hoist_1d_2d_bounds() -> bool {
+  s1 = X64LoopBounds1DSpec(
+    r_base: REG[#rdi],
+    r_trip: REG[#rsi],
+    r_len: REG[#rdx],
+    stride: 8,
+    elem_width: 8,
+    base_nonneg_proven: true,
+    trip_nonneg_proven: true,
+  );
+  ok1 = x64_can_hoist_1d_bounds(s1)
+    && match x64_hoist_1d_bounds_guard([], s1) {
+      #notHoistable -> false,
+      c -> decodes_ok(c, 12)
+        && count_op(c, OP[#imul_rr]) == 1
+        && count_op(c, OP[#jcc_rel32]) == 2
+        && count_op(c, OP[#ud2]) == 1,
+    };
+  neg1_stride = match x64_hoist_1d_bounds_guard([], s1 with { stride = 0 }) {
+    #notHoistable -> true,
+    _ -> false,
+  };
+  neg1_prov = match x64_hoist_1d_bounds_guard([], s1 with { base_nonneg_proven = false }) {
+    #notHoistable -> true,
+    _ -> false,
+  };
+  s2 = X64LoopBounds2DSpec(
+    r_base: REG[#rdi],
+    r_rows: REG[#rsi],
+    r_cols: REG[#rdx],
+    r_len: REG[#rcx],
+    row_stride: 64,
+    col_stride: 8,
+    elem_width: 8,
+    nonneg_proven: true,
+  );
+  ok2 = x64_can_hoist_2d_bounds(s2)
+    && match x64_hoist_2d_bounds_guard([], s2) {
+      #notHoistable -> false,
+      c -> decodes_ok(c, 18)
+        && count_op(c, OP[#imul_rr]) == 2
+        && count_op(c, OP[#jcc_rel32]) == 3
+        && count_op(c, OP[#ud2]) == 1,
+    };
+  neg2_rax = match x64_hoist_2d_bounds_guard([], s2 with { r_len = REG[#rax] }) {
+    #notHoistable -> true,
+    _ -> false,
+  };
+  neg2_prov = match x64_hoist_2d_bounds_guard([], s2 with { nonneg_proven = false }) {
+    #notHoistable -> true,
+    _ -> false,
+  };
+  ok1 && neg1_stride && neg1_prov && ok2 && neg2_rax && neg2_prov
+}
+
+/// Verifies constant-fill, 4x-unrolled strided fill, block copy, and 2x loop unrolling idioms.
+test_x64_native_loop_idioms() -> bool {
+  ok_zero = match x64_emit_const_fill_idiom([], REG[#rdi], REG[#rsi], 0) {
+    #invalidReg -> false,
+    #invalidImm -> false,
+    c -> decodes_ok(c, 15) && count_op(c, OP[#store_zero_mem]) == 5 && count_op(c, OP[#mov_ri32]) == 0,
+  };
+  ok_const = match x64_emit_const_fill_idiom([], REG[#rdi], REG[#rsi], 42) {
+    #invalidReg -> false,
+    #invalidImm -> false,
+    c -> decodes_ok(c, 16) && count_op(c, OP[#store_mem]) == 5 && count_op(c, OP[#mov_ri32]) == 1,
+  };
+  ok_strided = match x64_emit_strided_fill_4x([], REG[#rdi], REG[#rsi], 16, 7) {
+    #invalidReg -> false,
+    #invalidStride -> false,
+    #invalidImm -> false,
+    c -> decodes_ok(c, 16) && count_op(c, OP[#store_mem]) == 5,
+  };
+  neg_stride = match x64_emit_strided_fill_4x([], REG[#rdi], REG[#rsi], -8, 0) {
+    #invalidStride -> true,
+    _ -> false,
+  };
+  ok_copy = match x64_emit_block_copy_idiom([], REG[#rdi], REG[#rsi], REG[#rdx], true) {
+    #aliasingRisk -> false,
+    #invalidReg -> false,
+    c -> decodes_ok(c, 22) && count_op(c, OP[#load_mem]) == 5 && count_op(c, OP[#store_mem]) == 5,
+  };
+  neg_copy = match x64_emit_block_copy_idiom([], REG[#rdi], REG[#rsi], REG[#rdx], false) {
+    #aliasingRisk -> true,
+    _ -> false,
+  };
+  ok_u2_add = match x64_emit_unroll2_counted_loop([], 1, REG[#rax], REG[#rdi], REG[#rsi]) {
+    #unsupportedBody -> false,
+    #invalidReg -> false,
+    c -> decodes_ok(c, 13) && count_op(c, OP[#load_mem]) == 3 && count_op(c, OP[#add_rr]) == 3,
+  };
+  ok_u2_scale = match x64_emit_unroll2_counted_loop([], 3, REG[#rax], REG[#rdi], REG[#rsi]) {
+    #unsupportedBody -> false,
+    #invalidReg -> false,
+    c -> decodes_ok(c, 16) && count_op(c, OP[#store_mem]) == 3,
+  };
+  neg_u2 = match x64_emit_unroll2_counted_loop([], 9, REG[#rax], REG[#rdi], REG[#rsi]) {
+    #unsupportedBody -> true,
+    _ -> false,
+  };
+  ok_zero && ok_const && ok_strided && neg_stride && ok_copy && neg_copy && ok_u2_add && ok_u2_scale && neg_u2
+}

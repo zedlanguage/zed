@@ -1,0 +1,5 @@
+// Pure-Zed Hardware Synthesis (`#hdl`) static-shape SDF pipeline synthesis & SystemVerilog/FIRRTL
+// emitter package (`zed/backend/hdl_full/`, `PortCaps = []`).
+
+version = "0.1.0";
+compiler = "0.1.0";

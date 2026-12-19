@@ -1,7 +1,7 @@
 //! Single-pass `$O(N)` WebAssembly 2.0 + SIMD128 + WasmGC + Bulk-Memory + Tail-Call function-body stack &
 //! type-polymorphism verifier (`PortCaps = []`).
 
-import consts.{WASM_FRAME, WASM_OP, WASM_TY_KIND, WASM_VAL};
+import consts.{WASM_FRAME, WASM_LIMITS, WASM_OP, WASM_TY_KIND, WASM_VAL};
 import opcodes_ext.{wasm_is_block_valtype};
 import leb128.{decode_sleb32, decode_sleb64, get_byte, set_byte};
 import validate_body_ext.{
@@ -262,7 +262,7 @@ local step_var_mem_const(
     pk = mem_op_pack(op);
     ma = bitAnd(pk, 7);
     vt = bitAnd(shr(pk, 3), 255);
-    is_st = pk >= 2048;
+    is_st = pk >= WASM_LIMITS[#gcStructPackBase];
     np = check_memarg(bytes, p, end, ma, m);
     if np < 0 { fail_body(st) } else if is_st {
       pop_ty(pop_ty(set_pos(st, np), vt, m)[0], WASM_VAL[#i32], m)[0]
@@ -311,7 +311,7 @@ local build_func_locals(bytes: [int], pos: int, end: int, fn_ty_idx: int, m: Was
         lc = pk_val(lpk);
         (lt, np) = decode_valtype_at(bytes, pk_pos(lpk), end, false);
         gc_ok = valtype_in_bounds(lt, ty_count(m)) && !ref_is_nonnull(lt);
-        if np < 0 || !gc_ok || locs.len + lc > 65536 {
+        if np < 0 || !gc_ok || locs.len + lc > WASM_LIMITS[#maxLocals] {
           ok' = false;
         } else {
           locs' = loop r {

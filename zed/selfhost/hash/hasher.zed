@@ -34,6 +34,7 @@ local K = {
   #h_u32_bytes -> 4,
   #h_u64_bytes -> 8,
   #h_u128_bytes -> 16,
+  #h_inline_cap -> 55,
 };
 
 /// Unsigned 128-bit bitmask.
@@ -69,16 +70,38 @@ local tagged_le_bytes(kind: int, val: int, mask: int, count: int) -> [int] {
 /// - [len]: Byte or element count.
 ///
 /// ## Returns
-/// Eight little-endian bytes representing `clamp(len, 0, u64::MAX)`.
-local len_le_bytes(len: int) -> [int] {
+/// Eight little-endian bytes representing `clamp(len, 0, u64::MAX)`. Encodes `[kind, le64(clamped_len)]` into
+/// a single 9-byte header array (mirrors `write_kind_u64`).
+local kind_len_bytes(kind: int, len: int) -> [int] {
   clamped = if len < 0 then 0 else if len > K[#h_u64_mask] then K[#h_u64_mask] else len;
-  loop i {
-    initial cur = clamped;
-    initial .out: [int] = [];
-    while i < K[#h_u64_bytes];
-    out' = out.push(bitAnd(cur, K[#h_byte_mask]));
-    cur' = shr(cur, K[#h_bits_per_byte]);
-  }.out
+  tagged_le_bytes(kind, clamped, K[#h_u64_mask], K[#h_u64_bytes])
+}
+
+/// Coalesces `[kind, le64(bytes.len), bytes]` into one BLAKE3 `update` when `bytes.len <= 55` (single 64-byte
+/// block), or two updates (`header` + `bytes`) otherwise (mirrors `write_framed_bytes`).
+local update_framed_bytes(inner: Blake3Hasher, kind: int, bytes: [int]) -> Blake3Hasher {
+  hdr = kind_len_bytes(kind, bytes.len);
+  if bytes.len <= K[#h_inline_cap] {
+    buf = loop i {
+      initial .out = hdr;
+      while i < bytes.len;
+      out' = out.push(bytes[i] else #outOfBounds -> 0);
+    }.out;
+    inner.update(buf)
+  } else { inner.update(hdr).update(bytes) }
+}
+
+/// Coalesces `[kind, le64(bs.len), bs]` into one BLAKE3 `update` when `bs.len <= 55`.
+local update_framed_raw_bytes(inner: Blake3Hasher, kind: int, bs: Bytes) -> Blake3Hasher {
+  hdr = kind_len_bytes(kind, bs.len);
+  if bs.len <= K[#h_inline_cap] {
+    buf = loop i {
+      initial .out = hdr;
+      while i < bs.len;
+      out' = out.push(bs.get(i) else #outOfBounds -> 0);
+    }.out;
+    inner.update(buf)
+  } else { inner.update(hdr).update_bytes(bs) }
 }
 
 /// Domain-separated, length-framed BLAKE3-256 structured hasher.
@@ -116,12 +139,9 @@ hasher_new(domain: Domain) -> Hasher = Hasher(inner: blake3_new_derive_key(domai
 ///
 /// ## Returns
 /// Custom-domain [Hasher].
-hasher_with_domain(domain: Utf8String) -> Hasher {
-  // Frame custom domain string as `[KIND_CUSTOM_DOMAIN, le64(len), utf8_bytes]` on unkeyed BLAKE3.
-  h0 = blake3_new().update([K[#kind_custom_domain]]);
-  h1 = h0.update(len_le_bytes(domain.byte_len));
-  Hasher(inner: h1.update_str(domain))
-}
+hasher_with_domain(domain: Utf8String) -> Hasher = Hasher(
+  inner: update_framed_raw_bytes(blake3_new(), K[#kind_custom_domain], domain.bytes()),
+);
 
 /// One-shot helper hashing a single byte slice under [domain].
 ///
@@ -260,13 +280,9 @@ Hasher.write_i128(value: int) -> Hasher = Hasher(
 ///
 /// ## Returns
 /// Updated [Hasher].
-Hasher.write_bytes(bytes: [int]) -> Hasher {
-  // Length-prefix bytes under `KIND_BYTES` so adjacent writes never collide (`["ab","c"] != ["a","bc"]`).
-  h = this;
-  h1 = h.inner.update([K[#kind_bytes]]);
-  h2 = h1.update(len_le_bytes(bytes.len));
-  Hasher(inner: h2.update(bytes))
-}
+Hasher.write_bytes(bytes: [int]) -> Hasher = Hasher(
+  inner: update_framed_bytes(this.inner, K[#kind_bytes], bytes),
+);
 
 /// Writes a length-framed Zed `Bytes` buffer (`KIND_BYTES = 0x09`).
 ///
@@ -275,12 +291,9 @@ Hasher.write_bytes(bytes: [int]) -> Hasher {
 ///
 /// ## Returns
 /// Updated [Hasher].
-Hasher.write_raw_bytes(bs: Bytes) -> Hasher {
-  h = this;
-  h1 = h.inner.update([K[#kind_bytes]]);
-  h2 = h1.update(len_le_bytes(bs.len));
-  Hasher(inner: h2.update_bytes(bs))
-}
+Hasher.write_raw_bytes(bs: Bytes) -> Hasher = Hasher(
+  inner: update_framed_raw_bytes(this.inner, K[#kind_bytes], bs),
+);
 
 /// Writes a length-framed UTF-8 string (`KIND_STR = 0x0a` + 8-byte LE byte length + UTF-8).
 ///
@@ -291,16 +304,13 @@ Hasher.write_raw_bytes(bs: Bytes) -> Hasher {
 ///
 /// ## Returns
 /// Updated [Hasher].
-Hasher.write_str(text: Utf8String) -> Hasher {
-  h = this;
-  h1 = h.inner.update([K[#kind_str]]);
-  h2 = h1.update(len_le_bytes(text.byte_len));
-  Hasher(inner: h2.update_str(text))
-}
+Hasher.write_str(text: Utf8String) -> Hasher = Hasher(
+  inner: update_framed_raw_bytes(this.inner, K[#kind_str], text.bytes()),
+);
 
 /// Writes a nested 256-bit [hash.digest.Digest] (`KIND_DIGEST = 0x0b` + 32 digest bytes).
 ///
-/// Mirrors `Hasher::write_digest`.
+/// Mirrors `Hasher::write_digest` with a single coalesced 33-byte update.
 ///
 /// ## Params
 /// - [digest]: Nested [hash.digest.Digest].
@@ -308,9 +318,13 @@ Hasher.write_str(text: Utf8String) -> Hasher {
 /// ## Returns
 /// Updated [Hasher].
 Hasher.write_digest(digest: Digest) -> Hasher {
-  h = this;
-  h1 = h.inner.update([K[#kind_digest]]);
-  Hasher(inner: h1.update(digest.as_bytes))
+  raw = digest.as_bytes;
+  buf = loop i {
+    initial .out: [int] = [K[#kind_digest]];
+    while i < raw.len;
+    out' = out.push(raw[i] else #outOfBounds -> 0);
+  }.out;
+  Hasher(inner: this.inner.update(buf))
 }
 
 /// Writes a nested [hash.digest.ContentAddress] (backwards-compatible helper).
@@ -338,7 +352,7 @@ Hasher.write_address(addr: ContentAddress) -> Hasher = this.write_digest(addr);
 Hasher.write_slice(count: int, encode: (Hasher, int) -> Hasher) -> Hasher {
   h = this;
   n = if count < 0 then 0 else count;
-  h0 = Hasher(inner: h.inner.update([K[#kind_slice]]).update(len_le_bytes(n)));
+  h0 = Hasher(inner: h.inner.update(kind_len_bytes(K[#kind_slice], n)));
   // Frame every item's callback output with an explicit closing `KIND_END` marker.
   loop i {
     initial .cur = h0;

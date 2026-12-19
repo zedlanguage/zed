@@ -19,6 +19,7 @@ local ABI_CFG = {
   #a64PlatformReg -> 18,
   #win64VecCalleeSaved -> 10,
   #win64EffectiveArgGprs -> 3,
+  #targetCount -> 7,
 };
 
 /// Apple Silicon / macOS 16 KiB segment page size.
@@ -382,7 +383,7 @@ abi_self_check() -> int {
   r = loop i {
     initial .acc = 0;
     initial .ok = 0;
-    while i < 7;
+    while i < ABI_CFG[#targetCount];
     s = abi_spec_for(target_from_index(if i is int[0..=6] then i else 0));
     win64_ok = s.profile != #win64
       || s.shadow_space_bytes == ABI_CFG[#win64ShadowBytes]

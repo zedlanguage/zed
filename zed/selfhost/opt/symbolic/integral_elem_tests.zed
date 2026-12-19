@@ -24,20 +24,8 @@ import opt.symbolic.integral_elem_eval.{const_i64, depends_on_var, eval_f64, is_
 import opt.symbolic.integral_elem_rules.{elem_int_is_ok};
 import opt.symbolic.types.{carrier_f64, carrier_int, work_budget_default};
 
-/// Probe point for numerical antiderivative verification (`1.5`).
-local PROBE_X = 1.5;
-
-/// Finite-difference step size (`1e-6`).
-local FD_STEP = 0.000001;
-
-/// Finite-difference tolerance (`1e-4`).
-local FD_TOL = 0.0001;
-
-/// Helper factor `2.0` for central difference `2 * h`.
-local TWO_F = 2.0;
-
-/// Helper constant `3.0` for test expressions.
-local THREE_F = 3.0;
+/// File-local `f64` test probe constants.
+local KF = { #probeX -> 1.5, #fdStep -> 0.000001, #fdTol -> 0.0001, #two -> 2.0, #three -> 3.0 };
 
 /// Sample integer constant `5` for `const_i64` verification.
 local SAMPLE_INT = 5;
@@ -46,14 +34,14 @@ local SAMPLE_INT = 5;
 local approx_deriv_matches(arena: SymArena, expr: int, anti: int, var_idx: int, x: f64) -> bool {
   match eval_f64(arena, expr, var_idx, x) {
     #none -> false,
-    fx -> match eval_f64(arena, anti, var_idx, x + FD_STEP) {
+    fx -> match eval_f64(arena, anti, var_idx, x + KF[#fdStep]) {
       #none -> false,
-      fp -> match eval_f64(arena, anti, var_idx, x - FD_STEP) {
+      fp -> match eval_f64(arena, anti, var_idx, x - KF[#fdStep]) {
         #none -> false,
         fm -> {
-          fd = (fp - fm) / (TWO_F * FD_STEP);
+          fd = (fp - fm) / (KF[#two] * KF[#fdStep]);
           diff = fd - fx;
-          (if diff < 0.0 then -diff else diff) < FD_TOL
+          (if diff < 0.0 then -diff else diff) < KF[#fdTol]
         },
       },
     },
@@ -65,9 +53,9 @@ local approx_deriv_matches(arena: SymArena, expr: int, anti: int, var_idx: int, 
 local elementary_rules_test() -> bool {
   a0 = sym_arena_new();
   (a1, x) = sym_var(a0, 0, carrier_f64());
-  (a2, c2) = sym_f64(a1, canon_f64_new(TWO_F));
+  (a2, c2) = sym_f64(a1, canon_f64_new(KF[#two]));
   (a3, c1) = sym_f64(a2, canon_f64_new(1.0));
-  (a4, c3) = sym_f64(a3, canon_f64_new(THREE_F));
+  (a4, c3) = sym_f64(a3, canon_f64_new(KF[#three]));
   (a5, two_x) = sym_mul(a4, c2, x);
   (a6, lin) = sym_add(a5, two_x, c1);
   (a7, e_lin) = sym_exp(a6, lin);
@@ -87,19 +75,19 @@ local elementary_rules_test() -> bool {
   o_pow = integrate_sum_terms(o_inv.arena, pow_lin, 0, carrier_f64(), b);
   o_sum = integrate_sum_terms(o_pow.arena, sum_expr, 0, carrier_f64(), b);
   elem_int_is_ok(o_exp)
-    && approx_deriv_matches(o_exp.arena, e_lin, o_exp.expr, 0, PROBE_X)
+    && approx_deriv_matches(o_exp.arena, e_lin, o_exp.expr, 0, KF[#probeX])
     && elem_int_is_ok(o_sin)
-    && approx_deriv_matches(o_sin.arena, s_lin, o_sin.expr, 0, PROBE_X)
+    && approx_deriv_matches(o_sin.arena, s_lin, o_sin.expr, 0, KF[#probeX])
     && elem_int_is_ok(o_cos)
-    && approx_deriv_matches(o_cos.arena, co_lin, o_cos.expr, 0, PROBE_X)
+    && approx_deriv_matches(o_cos.arena, co_lin, o_cos.expr, 0, KF[#probeX])
     && elem_int_is_ok(o_log)
-    && approx_deriv_matches(o_log.arena, l_lin, o_log.expr, 0, PROBE_X)
+    && approx_deriv_matches(o_log.arena, l_lin, o_log.expr, 0, KF[#probeX])
     && elem_int_is_ok(o_inv)
-    && approx_deriv_matches(o_inv.arena, inv_lin, o_inv.expr, 0, PROBE_X)
+    && approx_deriv_matches(o_inv.arena, inv_lin, o_inv.expr, 0, KF[#probeX])
     && elem_int_is_ok(o_pow)
-    && approx_deriv_matches(o_pow.arena, pow_lin, o_pow.expr, 0, PROBE_X)
+    && approx_deriv_matches(o_pow.arena, pow_lin, o_pow.expr, 0, KF[#probeX])
     && elem_int_is_ok(o_sum)
-    && approx_deriv_matches(o_sum.arena, sum_expr, o_sum.expr, 0, PROBE_X)
+    && approx_deriv_matches(o_sum.arena, sum_expr, o_sum.expr, 0, KF[#probeX])
 } test { elementary_rules_test() -> true }
 
 /// Verifies Liouville `#notElementary` witnesses, `#notInCarrier` refusals, and node predicate helpers.

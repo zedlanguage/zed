@@ -29,11 +29,8 @@ import check.elab.lower_local_decl.mutual_kernel.{
 import check.s4_core.ast_walk.{resolved_decl_def};
 import check.s4_core.util.{sym_span_key};
 
-/// High tag bit identifying synthetic `DefId` kernel symbols (`0x8000_0000`).
-local DEF_SYM_TAG_BIT = 0x8000_0000;
-
-/// Mask extracting the raw `DefId` index from a tagged synthetic kernel symbol (`0x7FFF_FFFF`).
-local DEF_SYM_RAW_MASK = 0x7FFF_FFFF;
+/// Auto-total constant map of local numeric constants.
+local C = { #defSymTagBit -> 0x8000_0000, #defSymRawMask -> 0x7FFF_FFFF };
 
 /// Wraps [body] in `Term::Let(sym, val_term, body)`, substituting pre-lowered local `IndexedDef` terms and
 /// expanding mutual local-function SCC packs in `KernelLowerer`.
@@ -43,8 +40,8 @@ wrap_kdef_let_ctx(ctx: KernelLowerer, sym: SymId, val_term: TermId, body: TermId
   KernelLowerer,
   TermId,
 ) {
-  if bitAnd(sym.raw, DEF_SYM_TAG_BIT) != 0 {
-    def_id = DefId(raw: bitAnd(sym.raw, DEF_SYM_RAW_MASK));
+  if bitAnd(sym.raw, C[#defSymTagBit]) != 0 {
+    def_id = DefId(raw: bitAnd(sym.raw, C[#defSymRawMask]));
     has_fi = match ctx.func_infos.get(def_id.raw) { #notFound -> false, _ -> true };
     mutual_res: (KernelLowerer, TermId) | #none = if has_fi {
       try_wrap_kmutual_scc_let(ctx, sym, val_term, body, span)

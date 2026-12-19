@@ -1,0 +1,316 @@
+//! FPU-less microcontroller `#mcu` target profiles and deterministic `Fixed(m, n)` arithmetic core
+//! (`Wrapping`, `Saturating`, `Checked`, IEEE-754 ties-to-even rounding, 20-bit split-limb multiply).
+//!
+//! Pure module (`PortCaps = []`). All scalar integer kernels are statically verified under `@noalloc` and
+//! `@stack(bytes: ...)` with zero heap allocation and zero FPU instructions.
+
+/// FPU-less MCU target IDs.
+MCU_CORTEX_M0 = 1;
+
+MCU_CORTEX_M4_NOFPU = 2;
+
+MCU_RV32IMAC = 3;
+
+/// Fixed-point overflow semantics.
+OVF_WRAP = 0;
+
+OVF_SAT = 1;
+
+OVF_CHECKED = 2;
+
+/// Internal 20-bit split-limb constants for overflow-free `i64` fixed-point multiplication.
+local LIMB_BITS = 20;
+
+local LIMB_MOD = 1048576;
+
+/// Static target profile for an FPU-less 32-bit microcontroller.
+struct McuTarget {
+  target_id: int,
+  word_bits: int,
+  has_fpu: bool,
+  has_heap: bool,
+  has_hw_mul32: bool,
+  has_hw_div32: bool,
+  max_ram_bytes: int,
+  max_flash_bytes: int,
+  max_stack_bytes: int,
+}
+
+/// Compile-time `Fixed(m, n)` format descriptor (`m` integer bits, `n` fractional bits).
+struct FixedSpec { signed: bool, int_bits: int, frac_bits: int, overflow_mode: int }
+
+// --- 1. Statically Checked `@noalloc @stack` Scalar Kernels ---
+
+/// Validates `#mcu` static stack, heap, and FPU budget for [target_id] (`@noalloc`, `@stack`).
+@noalloc
+@stack(bytes: 64)
+mcu_validate_budget(target_id: int, stack_bytes: int, heap_bytes: int, uses_fpu: bool) -> bool
+  | #unknownTarget
+  | #fpuForbidden
+  | #heapForbidden
+  | #stackExceeded {
+  max_stack = if target_id == MCU_CORTEX_M0 { 2048 } else if target_id == MCU_CORTEX_M4_NOFPU
+    || target_id == MCU_RV32IMAC { 4096 } else { -1 };
+  if max_stack < 0 { #unknownTarget } else if uses_fpu { #fpuForbidden } else if heap_bytes != 0 {
+    #heapForbidden
+  } else if stack_bytes < 0 || stack_bytes > max_stack { #stackExceeded } else { true }
+}
+
+/// Unbiased IEEE-754 ties-to-even arithmetic right shift by [shift] bits (`@noalloc`, `@stack`).
+@noalloc
+@stack(bytes: 64)
+fixed_round_shift(val: int, shift: int) -> int = if shift <= 0 { val } else {
+  neg = val < 0;
+  mag = if neg then -val else val;
+  q = shr(mag, shift);
+  half = shl(1, shift - 1);
+  rem = mag - shl(q, shift);
+  up = rem > half || rem == half && q mod 2 == 1;
+  rq = if up then q + 1 else q;
+  if neg then -rq else rq
+};
+
+/// Overflow-safe 20-bit split-limb multiply `round_even((a * b) / 2^shift)` (`@noalloc`, `@stack`).
+@noalloc
+@stack(bytes: 256)
+fixed_mul_wide(a: int, b: int, shift: int) -> int {
+  neg = a < 0 && b > 0 || a > 0 && b < 0;
+  ua = if a < 0 then -a else a;
+  ub = if b < 0 then -b else b;
+  a_lo = ua mod LIMB_MOD;
+  a_hi = shr(ua, LIMB_BITS);
+  b_lo = ub mod LIMB_MOD;
+  b_hi = shr(ub, LIMB_BITS);
+  p0 = a_lo * b_lo;
+  p1 = a_lo * b_hi + a_hi * b_lo;
+  p2 = a_hi * b_hi;
+  lo20 = p0 mod LIMB_MOD;
+  mid_sum = shr(p0, LIMB_BITS) + p1;
+  mid20 = mid_sum mod LIMB_MOD;
+  hi_sum = shr(mid_sum, LIMB_BITS) + p2;
+  mag = if shift == 40 {
+    half = shl(1, 19);
+    up = mid20 > half || mid20 == half && (lo20 > 0 || hi_sum mod 2 == 1);
+    if up then hi_sum + 1 else hi_sum
+  } else if shift <= 20 {
+    full = shl(hi_sum, 40) + shl(mid20, 20) + lo20;
+    fixed_round_shift(full, shift)
+  } else {
+    rem_sh = shift - 20;
+    if rem_sh >= 1 {
+      top = shl(hi_sum, 20) + mid20;
+      q = shr(top, rem_sh);
+      half = shl(1, rem_sh - 1);
+      rem_top = top - shl(q, rem_sh);
+      up = rem_top > half || rem_top == half && (lo20 > 0 || q mod 2 == 1);
+      if up then q + 1 else q
+    } else { 0 }
+  };
+  if neg then -mag else mag
+}
+
+/// Applies `Fixed(m, n)` overflow policy (`OVF_WRAP`, `OVF_SAT`, `OVF_CHECKED`) (`@noalloc`, `@stack`).
+@noalloc
+@stack(bytes: 128)
+fixed_apply_overflow_raw(val: int, signed: bool, total_bits: int, overflow_mode: int) -> int
+  | #fixedOverflow {
+  bits = if total_bits < 1 then 1 else if total_bits > 32 then 32 else total_bits;
+  lo = if signed then -shl(1, bits - 1) else 0;
+  hi = if signed then shl(1, bits - 1) - 1 else shl(1, bits) - 1;
+  if val >= lo && val <= hi { val } else if overflow_mode == OVF_SAT {
+    if val < lo then lo else hi
+  } else if overflow_mode == OVF_CHECKED { #fixedOverflow } else {
+    span = shl(1, bits);
+    raw_mod = val mod span;
+    low = if raw_mod < 0 then raw_mod + span else raw_mod;
+    if signed && low >= shl(1, bits - 1) then low - span else low
+  }
+}
+
+/// Deterministic scalar `Fixed(m, n)` division with ties-to-even rounding (`@noalloc`, `@stack`).
+@noalloc
+@stack(bytes: 192)
+fixed_div_raw(a: int, b: int, signed: bool, total_bits: int, frac_bits: int, overflow_mode: int) -> int
+  | #divByZero
+  | #fixedOverflow = if b == 0 { #divByZero } else {
+  neg = a < 0 && b > 0 || a > 0 && b < 0;
+  ua = if a < 0 then -a else a;
+  ub = if b < 0 then -b else b;
+  fb = if frac_bits < 0 then 0 else frac_bits;
+  num = shl(ua, fb);
+  q = num div ub;
+  r = num mod ub;
+  twice_r = shl(r, 1);
+  up = twice_r > ub || twice_r == ub && q mod 2 == 1;
+  rq = if up then q + 1 else q;
+  signed_q = if neg then -rq else rq;
+  fixed_apply_overflow_raw(signed_q, signed, total_bits, overflow_mode)
+};
+
+// --- 2. MCU Target Profiles & `FixedSpec` Descriptors ---
+
+/// Returns the static FPU-less MCU target profile for [target_id], or `#unknownTarget`.
+mcu_target_profile(target_id: int) -> McuTarget | #unknownTarget = if target_id == MCU_CORTEX_M0 {
+  McuTarget(
+    target_id: MCU_CORTEX_M0,
+    word_bits: 32,
+    has_fpu: false,
+    has_heap: false,
+    has_hw_mul32: true,
+    has_hw_div32: false,
+    max_ram_bytes: 32768,
+    max_flash_bytes: 262144,
+    max_stack_bytes: 2048,
+  )
+} else if target_id == MCU_CORTEX_M4_NOFPU {
+  McuTarget(
+    target_id: MCU_CORTEX_M4_NOFPU,
+    word_bits: 32,
+    has_fpu: false,
+    has_heap: false,
+    has_hw_mul32: true,
+    has_hw_div32: true,
+    max_ram_bytes: 131072,
+    max_flash_bytes: 524288,
+    max_stack_bytes: 4096,
+  )
+} else if target_id == MCU_RV32IMAC {
+  McuTarget(
+    target_id: MCU_RV32IMAC,
+    word_bits: 32,
+    has_fpu: false,
+    has_heap: false,
+    has_hw_mul32: true,
+    has_hw_div32: true,
+    max_ram_bytes: 65536,
+    max_flash_bytes: 524288,
+    max_stack_bytes: 4096,
+  )
+} else { #unknownTarget };
+
+/// Standard Q1.30 signed fixed-point spec (32-bit, range `[-2, 2 - 2^-30]`).
+spec_q1_30(overflow_mode: int) -> FixedSpec = FixedSpec(
+  signed: true,
+  int_bits: 1,
+  frac_bits: 30,
+  overflow_mode:,
+);
+
+/// Standard Q16.16 signed fixed-point spec (32-bit, range `[-32768, 32768 - 2^-16]`).
+spec_q16_16(overflow_mode: int) -> FixedSpec = FixedSpec(
+  signed: true,
+  int_bits: 15,
+  frac_bits: 16,
+  overflow_mode:,
+);
+
+/// Standard Q1.15 signed fixed-point spec (16-bit DSP format).
+spec_q1_15(overflow_mode: int) -> FixedSpec = FixedSpec(
+  signed: true,
+  int_bits: 0,
+  frac_bits: 15,
+  overflow_mode:,
+);
+
+/// Standard Q8.8 signed fixed-point spec (16-bit sensor format).
+spec_q8_8(overflow_mode: int) -> FixedSpec = FixedSpec(
+  signed: true,
+  int_bits: 7,
+  frac_bits: 8,
+  overflow_mode:,
+);
+
+/// Standard UQ16.16 unsigned fixed-point spec (32-bit unsigned).
+spec_uq16_16(overflow_mode: int) -> FixedSpec = FixedSpec(
+  signed: false,
+  int_bits: 16,
+  frac_bits: 16,
+  overflow_mode:,
+);
+
+/// Total bit width of [spec] (including sign bit when `signed == true`).
+@noalloc
+@stack(bytes: 64)
+fixed_total_bits(spec: FixedSpec) -> int = spec.int_bits + spec.frac_bits + (if spec.signed then 1 else 0);
+
+/// Validates [spec] for 32-bit FPU-less MCU targets (`1 <= total_bits <= 32`).
+@noalloc
+@stack(bytes: 64)
+fixed_validate_spec(spec: FixedSpec) -> bool | #invalidFixedSpec {
+  tot = fixed_total_bits(spec);
+  valid_ovf = spec.overflow_mode == OVF_WRAP
+    || spec.overflow_mode == OVF_SAT
+    || spec.overflow_mode == OVF_CHECKED;
+  if spec.int_bits < 0 || spec.frac_bits < 0 || tot <= 0 || tot > 32 || !valid_ovf {
+    #invalidFixedSpec
+  } else { true }
+}
+
+/// Minimum representable raw integer for [spec].
+@noalloc
+@stack(bytes: 64)
+fixed_min_raw(spec: FixedSpec) -> int {
+  tot = fixed_total_bits(spec);
+  bits = if tot < 1 then 1 else if tot > 32 then 32 else tot;
+  if spec.signed then -shl(1, bits - 1) else 0
+}
+
+/// Maximum representable raw integer for [spec].
+@noalloc
+@stack(bytes: 64)
+fixed_max_raw(spec: FixedSpec) -> int {
+  tot = fixed_total_bits(spec);
+  bits = if tot < 1 then 1 else if tot > 32 then 32 else tot;
+  if spec.signed then shl(1, bits - 1) - 1 else shl(1, bits) - 1
+}
+
+/// Deterministic `Fixed(m, n)` addition under [spec].
+@noalloc
+@stack(bytes: 192)
+fixed_add(a: int, b: int, spec: FixedSpec) -> int | #fixedOverflow = fixed_apply_overflow_raw(
+  a + b,
+  spec.signed,
+  fixed_total_bits(spec),
+  spec.overflow_mode,
+);
+
+/// Deterministic `Fixed(m, n)` subtraction under [spec].
+@noalloc
+@stack(bytes: 192)
+fixed_sub(a: int, b: int, spec: FixedSpec) -> int | #fixedOverflow = fixed_apply_overflow_raw(
+  a - b,
+  spec.signed,
+  fixed_total_bits(spec),
+  spec.overflow_mode,
+);
+
+/// Deterministic `Fixed(m, n)` multiplication with ties-to-even rounding under [spec].
+@noalloc
+@stack(bytes: 320)
+fixed_mul(a: int, b: int, spec: FixedSpec) -> int | #fixedOverflow = fixed_apply_overflow_raw(
+  fixed_mul_wide(a, b, spec.frac_bits),
+  spec.signed,
+  fixed_total_bits(spec),
+  spec.overflow_mode,
+);
+
+/// Deterministic `Fixed(m, n)` division with ties-to-even rounding and fail-closed `#divByZero`.
+@noalloc
+@stack(bytes: 320)
+fixed_div(a: int, b: int, spec: FixedSpec) -> int | #divByZero | #fixedOverflow = fixed_div_raw(
+  a,
+  b,
+  spec.signed,
+  fixed_total_bits(spec),
+  spec.frac_bits,
+  spec.overflow_mode,
+);
+
+/// Rescales raw fixed-point value [raw] from [from_spec] to [to_spec] with ties-to-even rounding.
+@noalloc
+@stack(bytes: 320)
+fixed_rescale(raw: int, from_spec: FixedSpec, to_spec: FixedSpec) -> int | #fixedOverflow {
+  diff = to_spec.frac_bits - from_spec.frac_bits;
+  scaled = if diff >= 0 then shl(raw, diff) else fixed_round_shift(raw, -diff);
+  fixed_apply_overflow_raw(scaled, to_spec.signed, fixed_total_bits(to_spec), to_spec.overflow_mode)
+}

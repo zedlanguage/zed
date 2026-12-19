@@ -12,11 +12,8 @@ import check.elab.kernel_bridge_flow.gen_loop.{KActiveLoop, KGenState, kint, kle
 import check.elab.kernel_bridge_step.{KernelLowerer, kalloc, kfresh_sym};
 import check.s4_core.check_types.{AtomBubblePolicy};
 
-/// Zero integer constant for negative-index and fallback checks.
-local ZERO_INT = 0;
-
-/// One integer constant for reverse-index stepping.
-local ONE_INT = 1;
+/// Auto-total constant map of local numeric constants.
+local C = { #zeroInt -> 0, #oneInt -> 1 };
 
 /// Descriptor for an inlineable local helper call inside a named kernel generation loop.
 struct KInlineLoopCall { callee_def: DefId, loop_name: SymId }
@@ -50,13 +47,13 @@ wrap_inlined_param_lets(
   span: Span,
 ) -> (KernelLowerer, TermId) {
   (c1, empty_map) = kprim(ctx, #mapMake, [], span);
-  (c2, zero_t) = kint(c1, ZERO_INT, span);
+  (c2, zero_t) = kint(c1, C[#zeroInt], span);
   pair_len = if param_syms.len < arg_terms.len then param_syms.len else arg_terms.len;
   res = loop k {
     initial .c = c2;
     initial .cur = body;
     while k < pair_len;
-    idx = pair_len - ONE_INT - k;
+    idx = pair_len - C[#oneInt] - k;
     psym = param_syms[idx] else #outOfBounds -> SymId(raw: 0);
     aterm = arg_terms[idx] else #outOfBounds -> TermId(raw: 0);
     should_guard = match bubbles {
@@ -83,7 +80,7 @@ wrap_inlined_param_lets(
 local find_active_loop(gs: KGenState, loop_name: SymId) -> KActiveLoop | #none = loop i {
   initial .found: KActiveLoop | #none = #none;
   while i < gs.active_loops.len;
-  idx = gs.active_loops.len - ONE_INT - i;
+  idx = gs.active_loops.len - C[#oneInt] - i;
   found' = match found {
     #none -> match gs.active_loops[idx] {
       #outOfBounds -> #none,
@@ -106,13 +103,13 @@ emit_kself_lookback_field(
   span: Span,
 ) -> (KernelLowerer, TermId) {
   match find_active_loop(gs, loop_name) {
-    #none -> kint(ctx, ZERO_INT, span),
+    #none -> kint(ctx, C[#zeroInt], span),
     act -> {
       (c1, i_s) = kfresh_sym(ctx);
       (va1, oob_v) = val_atom(c1.va, act.oob_atom);
       (c2, oob) = kalloc(c1 with { va = va1 }, #lit(oob_v), span);
       (c3, iv0) = kvar(c2, i_s, span);
-      (c4, z0) = kint(c3, ZERO_INT, span);
+      (c4, z0) = kint(c3, C[#zeroInt], span);
       (c5, lt_zero) = kprim(c4, #lt, [iv0, z0], span);
       neg_opt = act.neg_map_syms[gv_idx] else #outOfBounds -> #none;
       (c6, neg_br) = emit_kneg_lookback_branch(c5, neg_opt, i_s, oob, span);
@@ -164,13 +161,13 @@ emit_kself_lookback_frame(ctx: KernelLowerer, gs: KGenState, loop_name: SymId, i
   TermId,
 ) {
   match find_active_loop(gs, loop_name) {
-    #none -> kint(ctx, ZERO_INT, span),
+    #none -> kint(ctx, C[#zeroInt], span),
     act -> {
       (c1, i_s) = kfresh_sym(ctx);
       (va1, oob_v) = val_atom(c1.va, act.oob_atom);
       (c2, oob) = kalloc(c1 with { va = va1 }, #lit(oob_v), span);
       (c3, iv0) = kvar(c2, i_s, span);
-      (c4, z0) = kint(c3, ZERO_INT, span);
+      (c4, z0) = kint(c3, C[#zeroInt], span);
       (c5, lt_zero) = kprim(c4, #lt, [iv0, z0], span);
       (c6, neg_br) = emit_kneg_frame_record(c5, act, i_s, oob, span);
       (c7, iv1) = kvar(c6, i_s, span);
@@ -203,9 +200,9 @@ local emit_kneg_frame_record(ctx: KernelLowerer, act: KActiveLoop, i_s: SymId, o
     initial .fields: [{ name: SymId, term: TermId }] = [];
     initial .cond_opt: TermId | #none = #none;
     while i < ks.len;
-    gv_raw = ks[i] else #outOfBounds -> ZERO_INT;
+    gv_raw = ks[i] else #outOfBounds -> C[#zeroInt];
     gv_idx = act.gen_var_idx.get(gv_raw) else #notFound -> -1;
-    nm_opt = if gv_idx >= ZERO_INT { act.neg_map_syms[gv_idx] else #outOfBounds -> #none } else { #none };
+    nm_opt = if gv_idx >= C[#zeroInt] { act.neg_map_syms[gv_idx] else #outOfBounds -> #none } else { #none };
     (c_n, f_n, co_n) = match nm_opt {
       #none -> (c, fields, cond_opt),
       nm -> {

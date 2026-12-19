@@ -14,7 +14,7 @@ SELECT_MAX_ARM_ALU_OPS = 3;
 SELECT_MAX_ARM_NODES = 6;
 
 /// Maximum nesting depth for recursive branchless nested-`Gamma` select lowering.
-MAX_SELECT_GAMMA_DEPTH = 2;
+MAX_SELECT_GAMMA_DEPTH = 3;
 
 /// Number of arms in a binary boolean `#gamma` node.
 local BINARY_GAMMA_ARMS = 2;

@@ -1,0 +1,444 @@
+//! `zed::lib::cluster::naiad_ship` (`zed/lib/cluster/naiad_ship.zed`, `PortCaps = []`). Distributed
+//! `#cluster` Naiad/DBSP partitioned worker execution, CALM barrier placement, 2-phase content-addressed
+//! `MissingHashes` verified ZIR shipping (`MissingHashes -> zed-verify -> local UnitImage`), deterministic
+//! watermark epochs, and explicit `#lost` fault handling.
+
+import cluster.zir_verify.{
+  ShipError,
+  UnitImage,
+  ZirChunk,
+  build_hash_set,
+  empty_chunk,
+  hash_set_contains,
+  zed_verify_zir_chunk,
+};
+
+/// Total constant map for cluster partitioning limits and hashing constants.
+local CLUSTER_CFG = {
+  #minWorkers -> 1,
+  #maxWorkers -> 64,
+  #hashMul -> 2654435761,
+  #hashMask31 -> 2147483647,
+};
+
+/// CALM monotonicity classification for dataflow operators.
+type Monotonicity = #monotone | #nonMonotone;
+
+/// Explicit cluster worker liveness state.
+type WorkerStatus = #alive | #lost;
+
+/// Dataflow operator node in a distributed Naiad/DBSP pipeline.
+struct OperatorNode { op_id: int, kind: Monotonicity, partition_key: int }
+
+/// Explicit CALM synchronization barrier placed before a `#nonMonotone` operator.
+struct CalmBarrier { before_op_id: int, epoch: int, stage: int }
+
+/// Compiled CALM barrier placement plan over a dataflow pipeline.
+struct CalmPlan {
+  ordered_ops: [int],
+  barriers: [CalmBarrier],
+  monotone_count: int,
+  barrier_count: int,
+  final_stage: int,
+}
+
+/// Partitioned Naiad/DBSP cluster worker state with local `UnitImage` cache and Z-set delta store.
+struct WorkerNode {
+  worker_id: int,
+  status: WorkerStatus,
+  epoch: int,
+  watermark: int,
+  cache_hashes: [int],
+  cache_images: [UnitImage],
+  zset_count: int,
+  zset_weight_sum: int,
+}
+
+/// Distributed cluster state across `num_workers` partitioned Naiad/DBSP workers.
+struct ClusterState {
+  num_workers: int,
+  global_epoch: int,
+  global_watermark: int,
+  workers: [WorkerNode],
+  allowed_grant_mask: int,
+}
+
+/// Deterministic DBSP Z-set delta batch tagged with a Naiad watermark epoch.
+struct EpochBatch { epoch: int, keys: [int], weights: [int] }
+
+/// Summary of a 2-phase content-addressed `MissingHashes` shipping round.
+struct ShipResult { cluster: ClusterState, missing_count: int, installed_count: int, cache_hits: int }
+
+/// Phase-1 content-addressed diff response from a target worker.
+type MissingHashesReply = #allCached | #missingHashes([int]);
+
+/// Cold fallback sentinel `WorkerNode` (called only inside `#outOfBounds` branches).
+local empty_worker() -> WorkerNode {
+  eh: [int] = [];
+  ei: [UnitImage] = [];
+  WorkerNode(
+    worker_id: -1,
+    status: #lost,
+    epoch: 0,
+    watermark: 0,
+    cache_hashes: eh,
+    cache_images: ei,
+    zset_count: 0,
+    zset_weight_sum: 0,
+  )
+}
+
+/// Deterministic `O(1)` zero-allocation partition assignment for `key` across `num_workers`.
+partition_for_key(key: int, num_workers: int) -> int | #invalidWorkerCount = if num_workers
+  < CLUSTER_CFG[#minWorkers]
+  || num_workers > CLUSTER_CFG[#maxWorkers] { #invalidWorkerCount } else {
+  k = if key < 0 { bitXor(key, -1) } else { key };
+  bitAnd(bitXor(k * CLUSTER_CFG[#hashMul], shr(k, 16)), CLUSTER_CFG[#hashMask31]) mod num_workers
+    else #divByZero -> 0
+};
+
+/// Place CALM synchronization barriers before every `#nonMonotone` operator in `O(ops.len)`.
+calm_plan_barriers(ops: [OperatorNode], epoch: int) -> CalmPlan {
+  n = ops.len;
+  res = loop {
+    initial i = 0;
+    initial .ordered: [int] = [];
+    initial .bars: [CalmBarrier] = [];
+    initial .mono = 0;
+    initial .stage = 0;
+    while i < n;
+    op = ops[i] else #outOfBounds -> OperatorNode(op_id: -1, kind: #monotone, partition_key: 0);
+    ordered' = ordered.push(op.op_id);
+    if op.kind == #nonMonotone {
+      next_stage = stage + 1;
+      bars' = bars.push(CalmBarrier(before_op_id: op.op_id, epoch:, stage: next_stage));
+      stage' = next_stage;
+    } else {
+      mono' = mono + 1;
+    };
+    i' = i + 1;
+  };
+  CalmPlan(
+    ordered_ops: res.ordered,
+    barriers: res.bars,
+    monotone_count: res.mono,
+    barrier_count: res.bars.len,
+    final_stage: res.stage,
+  )
+}
+
+/// Create an empty healthy cluster with `num_workers` partitioned Naiad/DBSP workers.
+cluster_new(num_workers: int, allowed_grant_mask: int) -> ClusterState | #invalidWorkerCount = if num_workers
+  < CLUSTER_CFG[#minWorkers]
+  || num_workers > CLUSTER_CFG[#maxWorkers] { #invalidWorkerCount } else {
+  ws = loop {
+    initial i = 0;
+    initial .out: [WorkerNode] = [];
+    while i < num_workers;
+    eh: [int] = [];
+    ei: [UnitImage] = [];
+    out' = out.push(
+      WorkerNode(
+        worker_id: i,
+        status: #alive,
+        epoch: 0,
+        watermark: 0,
+        cache_hashes: eh,
+        cache_images: ei,
+        zset_count: 0,
+        zset_weight_sum: 0,
+      ),
+    );
+    i' = i + 1;
+  }.out;
+  ClusterState(num_workers:, global_epoch: 0, global_watermark: 0, workers: ws, allowed_grant_mask:)
+};
+
+/// Phase 1 (`MissingHashes`): return hashes absent from `worker`'s local `UnitImage` cache in `O(W + C)`.
+ship_phase1_missing_hashes(worker: WorkerNode, want_hashes: [int]) -> MissingHashesReply | #lost {
+  if worker.status == #lost { #lost } else {
+    (ks, us, mask) = build_hash_set(worker.cache_hashes);
+    n = want_hashes.len;
+    missing = loop {
+      initial i = 0;
+      initial .out: [int] = [];
+      while i < n;
+      h = want_hashes[i] else #outOfBounds -> 0;
+      if !hash_set_contains(ks, us, mask, h) {
+        out' = out.push(h);
+      };
+      i' = i + 1;
+    }.out;
+    if missing.len == 0 { #allCached } else { #missingHashes(missing) }
+  }
+}
+
+/// Phase 2 (`zed-verify -> local UnitImage`): verify and install shipped chunks on `worker`.
+ship_phase2_install_verified(worker: WorkerNode, chunks: [ZirChunk], allowed_grant_mask: int) -> (
+  WorkerNode,
+  int,
+)
+  | ShipError {
+  if worker.status == #lost { #lost } else {
+    (ks, us, mask) = build_hash_set(worker.cache_hashes);
+    n = chunks.len;
+    res = loop {
+      initial i = 0;
+      initial .ch = worker.cache_hashes;
+      initial .ci = worker.cache_images;
+      initial .installed = 0;
+      initial .err: #ok | ShipError = #ok;
+      while i < n && err == #ok;
+      ck = chunks[i] else #outOfBounds -> empty_chunk();
+      if !hash_set_contains(ks, us, mask, ck.hash) {
+        match zed_verify_zir_chunk(ck, allowed_grant_mask) {
+          #hashMismatch -> {
+            err' = #hashMismatch;
+          },
+          #corruptZir -> {
+            err' = #corruptZir;
+          },
+          #invalidRcBalance -> {
+            err' = #invalidRcBalance;
+          },
+          #grantEscalationDenied -> {
+            err' = #grantEscalationDenied;
+          },
+          #secretExportDenied -> {
+            err' = #secretExportDenied;
+          },
+          #frontierRegression -> {
+            err' = #frontierRegression;
+          },
+          #lost -> {
+            err' = #lost;
+          },
+          #invalidPartition -> {
+            err' = #invalidPartition;
+          },
+          #invalidWorkerCount -> {
+            err' = #invalidWorkerCount;
+          },
+          img -> {
+            ch' = ch.push(img.hash);
+            ci' = ci.push(img);
+            installed' = installed + 1;
+          },
+        };
+      };
+      i' = i + 1;
+    };
+    match res.err {
+      #ok -> (
+        WorkerNode(
+          worker_id: worker.worker_id,
+          status: worker.status,
+          epoch: worker.epoch,
+          watermark: worker.watermark,
+          cache_hashes: res.ch,
+          cache_images: res.ci,
+          zset_count: worker.zset_count,
+          zset_weight_sum: worker.zset_weight_sum,
+        ),
+        res.installed,
+      ),
+      e -> e,
+    }
+  }
+}
+
+/// Select only chunks whose content hash appears in `missing_hashes` in `O(M + C)`.
+local select_missing_chunks(chunks: [ZirChunk], missing_hashes: [int]) -> [ZirChunk] {
+  (ks, us, mask) = build_hash_set(missing_hashes);
+  n = chunks.len;
+  loop {
+    initial i = 0;
+    initial .out: [ZirChunk] = [];
+    while i < n;
+    ck = chunks[i] else #outOfBounds -> empty_chunk();
+    if hash_set_contains(ks, us, mask, ck.hash) {
+      out' = out.push(ck);
+    };
+    i' = i + 1;
+  }.out
+}
+
+/// End-to-end 2-phase content-addressed ZIR shipping (`MissingHashes -> zed-verify -> local UnitImage`).
+ship_zir_two_phase(
+  cluster: ClusterState,
+  worker_id: int,
+  want_hashes: [int],
+  repo_chunks: [ZirChunk],
+) -> ShipResult | ShipError {
+  if worker_id < 0 || worker_id >= cluster.num_workers { #invalidPartition } else {
+    ws = cluster.workers;
+    w = ws[worker_id] else #outOfBounds -> empty_worker();
+    match ship_phase1_missing_hashes(w, want_hashes) {
+      #lost -> #lost,
+      #allCached -> ShipResult(cluster:, missing_count: 0, installed_count: 0, cache_hits: want_hashes.len),
+      #missingHashes(missing) -> {
+        to_ship = select_missing_chunks(repo_chunks, missing);
+        match ship_phase2_install_verified(w, to_ship, cluster.allowed_grant_mask) {
+          (w2, installed) -> {
+            ws2: [WorkerNode] = ws.set(worker_id, w2) else #outOfBounds -> [];
+            c2 = ClusterState(
+              num_workers: cluster.num_workers,
+              global_epoch: cluster.global_epoch,
+              global_watermark: cluster.global_watermark,
+              workers: ws2,
+              allowed_grant_mask: cluster.allowed_grant_mask,
+            );
+            ShipResult(
+              cluster: c2,
+              missing_count: missing.len,
+              installed_count: installed,
+              cache_hits: want_hashes.len - missing.len,
+            )
+          },
+          e -> e,
+        }
+      },
+    }
+  }
+}
+
+/// Mark worker `worker_id` as explicitly `#lost`, dropping its volatile partition state.
+cluster_mark_worker_lost(cluster: ClusterState, worker_id: int) -> ClusterState | #invalidPartition {
+  if worker_id < 0 || worker_id >= cluster.num_workers { #invalidPartition } else {
+    ws = cluster.workers;
+    w = ws[worker_id] else #outOfBounds -> empty_worker();
+    eh: [int] = [];
+    ei: [UnitImage] = [];
+    lost_w = WorkerNode(
+      worker_id: w.worker_id,
+      status: #lost,
+      epoch: w.epoch,
+      watermark: w.watermark,
+      cache_hashes: eh,
+      cache_images: ei,
+      zset_count: 0,
+      zset_weight_sum: 0,
+    );
+    ws2: [WorkerNode] = ws.set(worker_id, lost_w) else #outOfBounds -> [];
+    ClusterState(
+      num_workers: cluster.num_workers,
+      global_epoch: cluster.global_epoch,
+      global_watermark: cluster.global_watermark,
+      workers: ws2,
+      allowed_grant_mask: cluster.allowed_grant_mask,
+    )
+  }
+}
+
+/// Recover a `#lost` worker back to `#alive` at `cluster.global_watermark` with an empty `UnitImage` cache.
+cluster_recover_worker(cluster: ClusterState, worker_id: int) -> ClusterState | #invalidPartition {
+  if worker_id < 0 || worker_id >= cluster.num_workers { #invalidPartition } else {
+    ws = cluster.workers;
+    eh: [int] = [];
+    ei: [UnitImage] = [];
+    rec_w = WorkerNode(
+      worker_id:,
+      status: #alive,
+      epoch: cluster.global_watermark,
+      watermark: cluster.global_watermark,
+      cache_hashes: eh,
+      cache_images: ei,
+      zset_count: 0,
+      zset_weight_sum: 0,
+    );
+    ws2: [WorkerNode] = ws.set(worker_id, rec_w) else #outOfBounds -> [];
+    ClusterState(
+      num_workers: cluster.num_workers,
+      global_epoch: cluster.global_epoch,
+      global_watermark: cluster.global_watermark,
+      workers: ws2,
+      allowed_grant_mask: cluster.allowed_grant_mask,
+    )
+  }
+}
+
+/// Allocate an integer array of length `n` filled with `0`.
+local zero_ints(n: int) -> [int] = loop {
+  initial i = 0;
+  initial .out: [int] = [];
+  while i < n;
+  out' = out.push(0);
+  i' = i + 1;
+}.out;
+
+/// Apply one deterministic DBSP Z-set `EpochBatch` across partitioned workers and advance watermarks.
+cluster_step_epoch(cluster: ClusterState, batch: EpochBatch) -> ClusterState | ShipError {
+  if batch.epoch < cluster.global_watermark { #frontierRegression } else if batch.keys.len
+    != batch.weights.len { #corruptZir } else {
+    n = batch.keys.len;
+    nw = cluster.num_workers;
+    ws = cluster.workers;
+    agg = loop {
+      initial i = 0;
+      initial .sums = zero_ints(nw);
+      initial .cnts = zero_ints(nw);
+      initial .lost_hit = false;
+      while i < n && !lost_hit;
+      k = batch.keys[i] else #outOfBounds -> 0;
+      wt = batch.weights[i] else #outOfBounds -> 0;
+      p = partition_for_key(k, nw) else #invalidWorkerCount -> 0;
+      w = ws[p] else #outOfBounds -> empty_worker();
+      if w.status == #lost {
+        lost_hit' = true;
+      } else {
+        sums' = sums.set(p, (sums[p] else #outOfBounds -> 0) + wt) else #outOfBounds -> [];
+        cnts' = cnts.set(p, (cnts[p] else #outOfBounds -> 0) + 1) else #outOfBounds -> [];
+      };
+      i' = i + 1;
+    };
+    if agg.lost_hit { #lost } else {
+      ws_next = loop {
+        initial wi = 0;
+        initial .out: [WorkerNode] = [];
+        while wi < nw;
+        w = ws[wi] else #outOfBounds -> empty_worker();
+        add_c = agg.cnts[wi] else #outOfBounds -> 0;
+        add_s = agg.sums[wi] else #outOfBounds -> 0;
+        out' = out.push(
+          WorkerNode(
+            worker_id: w.worker_id,
+            status: w.status,
+            epoch: if w.status == #alive { batch.epoch } else { w.epoch },
+            watermark: if w.status == #alive { batch.epoch } else { w.watermark },
+            cache_hashes: w.cache_hashes,
+            cache_images: w.cache_images,
+            zset_count: w.zset_count + add_c,
+            zset_weight_sum: w.zset_weight_sum + add_s,
+          ),
+        );
+        wi' = wi + 1;
+      }.out;
+      ClusterState(
+        num_workers: nw,
+        global_epoch: batch.epoch,
+        global_watermark: batch.epoch,
+        workers: ws_next,
+        allowed_grant_mask: cluster.allowed_grant_mask,
+      )
+    }
+  }
+}
+
+/// Compute deterministic partition-order-independent global DBSP Z-set weighted sum (`1 == 2 == 4 == 8`).
+cluster_reduce_zset_sum(cluster: ClusterState) -> int | #lost {
+  nw = cluster.num_workers;
+  res = loop {
+    initial wi = 0;
+    initial .tot = 0;
+    initial .lost_hit = false;
+    while wi < nw && !lost_hit;
+    w = cluster.workers[wi] else #outOfBounds -> empty_worker();
+    if w.status == #lost {
+      lost_hit' = true;
+    } else {
+      tot' = tot + w.zset_weight_sum;
+    };
+    wi' = wi + 1;
+  };
+  if res.lost_hit { #lost } else { res.tot }
+}

@@ -220,3 +220,100 @@ fn heap_edge_reuse_budget_and_refcount_guards() {
     }
     assert_eq!(heap.live_objects(), 0);
 }
+
+#[test]
+#[expect(
+    unsafe_code,
+    reason = "unit test exercising raw-Word record allocation, lookup, and C-ABI cleanup"
+)]
+fn wave3_record_inline_and_heap_canonicalize_cov() {
+    let mut ctx = crate::RtContext::new(256);
+    // SAFETY: All record inputs are scalar Words and all allocated records belong to `ctx.heap`.
+    unsafe {
+        let small_unsorted = [
+            (5u32, Word::int(50)),
+            (1, Word::int(10)),
+            (5, Word::int(55)),
+            (3, Word::int(30)),
+        ];
+        let r_small = ctx
+            .heap
+            .alloc_record(&small_unsorted)
+            .expect("small unsorted");
+        assert_eq!(
+            ctx.heap.record_get(r_small, 5).expect("get 5"),
+            Word::int(55)
+        );
+        assert_eq!(
+            ctx.heap.record_get(r_small, 1).expect("get 1"),
+            Word::int(10)
+        );
+
+        let large_sorted: Vec<(u32, Word)> =
+            (0..20u32).map(|k| (k, Word::int(i64::from(k)))).collect();
+        let r_ls = ctx.heap.alloc_record(&large_sorted).expect("large sorted");
+        assert_eq!(
+            ctx.heap.record_get(r_ls, 19).expect("get 19"),
+            Word::int(19)
+        );
+
+        let mut large_unsorted: Vec<(u32, Word)> = (0..20u32)
+            .rev()
+            .map(|k| (k, Word::int(i64::from(k))))
+            .collect();
+        large_unsorted.push((7, Word::int(777)));
+        let r_lu = ctx
+            .heap
+            .alloc_record(&large_unsorted)
+            .expect("large unsorted");
+        assert_eq!(ctx.heap.record_get(r_lu, 7).expect("get 7"), Word::int(777));
+
+        let owned_u = [Word::atom(3), Word::int(30), Word::atom(1), Word::int(10)];
+        let r_ou = ctx
+            .heap
+            .alloc_record_sorted_owned(&owned_u)
+            .expect("owned ok")
+            .expect("owned unique");
+        assert_eq!(ctx.heap.record_get(r_ou, 1).expect("get 1"), Word::int(10));
+        let owned_dup = [Word::atom(2), Word::int(20), Word::atom(2), Word::int(22)];
+        assert_eq!(
+            ctx.heap
+                .alloc_record_sorted_owned(&owned_dup)
+                .expect("dup ok"),
+            None
+        );
+        let owned_big: Vec<Word> = (0..18u32)
+            .rev()
+            .flat_map(|k| [Word::atom(k), Word::int(i64::from(k))])
+            .collect();
+        assert_eq!(
+            ctx.heap
+                .alloc_record_sorted_owned(&owned_big)
+                .expect("big ok"),
+            None
+        );
+
+        let small_fields = [
+            crate::RecordField::new(2, Word::int(20)),
+            crate::RecordField::new(0, Word::int(10)),
+        ];
+        let r_abi_s = crate::abi_objects::zed_rt_record_new(
+            &mut ctx,
+            small_fields.as_ptr(),
+            small_fields.len(),
+        );
+        let large_fields: Vec<crate::RecordField> = (0..18u32)
+            .rev()
+            .map(|k| crate::RecordField::new(k, Word::int(i64::from(k))))
+            .collect();
+        let r_abi_l = crate::abi_objects::zed_rt_record_new(
+            &mut ctx,
+            large_fields.as_ptr(),
+            large_fields.len(),
+        );
+        for w in [r_small, r_ls, r_lu, r_ou, r_abi_s, r_abi_l] {
+            ctx.heap.dec_rc(w).expect("dec");
+        }
+    }
+    assert_eq!(ctx.heap.live_objects(), 0);
+}

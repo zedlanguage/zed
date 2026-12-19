@@ -1,0 +1,313 @@
+//! Unit, wired BEFORE/AFTER differential, negative-control, and `O(N)` scaling tests for
+//! `zed/backend/arm64_full/shrink_wrap.zed` (`PortCaps = []`, DOCS/TODO §10.5).
+
+import consts.{A64_COND, A64_OP, A64_REG};
+import decode.{decode_word};
+import ir.{IrFunc};
+import ir_consts.{IR_OP, VTY};
+import isa_tiers.{append_i, fill_i, gi};
+import lower.{arm64_compile_cfg_fn, arm64_compile_cfg_fn_unopt};
+import mop_verify.{verify_meets_with_relocs};
+import shrink_wrap.{arm64_detect_early_return_prefix, arm64_emit_early_return_prefix};
+
+/// Test constants for ARM64 shrink-wrap verification and `O(N)` scaling.
+local SW_A64_T = { #ret_const -> 42, #min_scale_n -> 4 };
+
+/// Concatenates three `[int]` arrays via `append_i`.
+local cat3_a64(a: [int], b: [int], c: [int]) -> [int] = append_i(append_i(a, b), c);
+
+/// Selects `(b1, b2)` ordered by [false_base] and appends after [b0].
+local join_a64(b0: [int], base: [int], slow: [int], false_base: bool) -> [int] = if false_base then cat3_a64(
+  b0,
+  slow,
+  base,
+) else cat3_a64(b0, base, slow);
+
+/// Builds a configurable 3-block AArch64 `IrFunc` for shrink-wrap positive & negative tests.
+local mk_a64_sw_fn(
+  cryptosafe: bool,
+  backedge0: bool,
+  swap_cmp: bool,
+  false_base: bool,
+  ret_mode: int,
+  p0_idx: int,
+  c_val: int,
+  cmp_op: int,
+  impure_entry: bool,
+  multi_pred_base: bool,
+) -> IrFunc {
+  cmp_idx = if impure_entry then 4 else 3;
+  b0_ops: [int] = if impure_entry then [
+    IR_OP[#param],
+    IR_OP[#param],
+    IR_OP[#const_i64],
+    IR_OP[#store_off],
+    cmp_op,
+    IR_OP[#br_if],
+  ] else [IR_OP[#param], IR_OP[#param], IR_OP[#const_i64], cmp_op, IR_OP[#br_if]];
+  base_ops: [int] = if ret_mode == 0 then [IR_OP[#const_i64], IR_OP[#ret]] else [IR_OP[#ret]];
+  slow_ops: [int] = if backedge0 || multi_pred_base then [IR_OP[#add], IR_OP[#jmp]] else [
+    IR_OP[#add],
+    IR_OP[#ret],
+  ];
+  all_ops = join_a64(b0_ops, base_ops, slow_ops, false_base);
+  b1_len = if false_base then slow_ops.len else base_ops.len;
+  b2_len = if false_base then base_ops.len else slow_ops.len;
+  b1_st = b0_ops.len;
+  b2_st = b1_st + b1_len;
+  blk = cat3_a64(fill_i(b0_ops.len, 0), fill_i(b1_len, 1), fill_i(b2_len, 2));
+  c_a0 = if swap_cmp then 2 else 0;
+  c_a1 = if swap_cmp then 0 else 2;
+  b0_a0: [int] = if impure_entry then [0, 0, 0, 0, c_a0, cmp_idx] else [0, 0, 0, c_a0, cmp_idx];
+  b0_a1: [int] = if impure_entry then [0, 0, 0, 1, c_a1, 1] else [0, 0, 0, c_a1, 1];
+  b0_a2: [int] = if impure_entry then [0, 0, 0, 0, 0, 2] else [0, 0, 0, 0, 2];
+  b0_im: [int] = if impure_entry then [p0_idx, 1, c_val, 0, 0, -1] else [p0_idx, 1, c_val, 0, -1];
+  b0_vty: [int] = if impure_entry then [
+    VTY[#i64],
+    VTY[#i64],
+    VTY[#i64],
+    VTY[#void],
+    VTY[#i64],
+    VTY[#void],
+  ] else [VTY[#i64], VTY[#i64], VTY[#i64], VTY[#i64], VTY[#void]];
+  base_st = if false_base then b2_st else b1_st;
+  slow_st = if false_base then b1_st else b2_st;
+  base_a0: [int] = if ret_mode == 0 then [0, base_st] else if ret_mode == 1 then [0] else [1];
+  base_a1: [int] = if ret_mode == 0 then [0, -1] else [-1];
+  base_z: [int] = if ret_mode == 0 then [0, 0] else [0];
+  base_im: [int] = if ret_mode == 0 then [SW_A64_T[#ret_const], 0] else [0];
+  base_vty: [int] = if ret_mode == 0 then [VTY[#i64], VTY[#void]] else [VTY[#void]];
+  slow_tgt = if backedge0 then 0 else if false_base then 2 else 1;
+  is_slow_jmp = backedge0 || multi_pred_base;
+  slow_a0: [int] = if is_slow_jmp then [0, slow_tgt] else [0, slow_st];
+  slow_a1: [int] = if is_slow_jmp then [1, 0] else [1, -1];
+  slow_im: [int] = if is_slow_jmp then [0, -1] else [0, 0];
+  slow_vty: [int] = [VTY[#i64], VTY[#void]];
+  e: [int] = [];
+  IrFunc(
+    num_blocks: 3,
+    cryptosafe:,
+    host_feats: 0,
+    max_gpr: 6,
+    max_fp: 4,
+    blk:,
+    ops: all_ops,
+    vty: join_a64(b0_vty, base_vty, slow_vty, false_base),
+    a0: join_a64(b0_a0, base_a0, slow_a0, false_base),
+    a1: join_a64(b0_a1, base_a1, slow_a1, false_base),
+    a2: join_a64(b0_a2, base_z, [0, 0], false_base),
+    imm: join_a64(b0_im, base_im, slow_im, false_base),
+    aux: fill_i(all_ops.len, -1),
+    edge_start: e,
+    edge_len: e,
+    is_secret: fill_i(all_ops.len, 0),
+    call_args: e,
+    edge_dsts: e,
+    edge_srcs: e,
+    switch_targets: e,
+    rodata_words: e,
+  )
+}
+
+/// Finds the first word index of decoded opcode [want_op] in [words], or `-1`.
+local find_a64_op_idx(words: [int], want_op: int) -> int = loop k {
+  initial .idx = -1;
+  while k < words.len && idx < 0;
+  if decode_word(gi(words, k, -1)).op == want_op {
+    idx' = k;
+  };
+}.idx;
+
+/// Tests positive detection & emission: const return, `cbnz`/`cbz` for `C == 0`, other-param (`x1`),
+/// false-arm early return, and swapped `C cmp arg`.
+test_arm64_shrink_wrap_positive_variants() -> bool {
+  ok1 = match arm64_detect_early_return_prefix(
+    mk_a64_sw_fn(false, false, false, false, 0, 0, 1, IR_OP[#cmp_le], false, false),
+  ) {
+    #noShrinkWrap -> false,
+    p -> {
+      ws = arm64_emit_early_return_prefix(p);
+      p.arg_reg == A64_REG[#x0]
+        && p.cmp_imm == 1
+        && p.cond == A64_COND[#le]
+        && p.ret_is_const
+        && p.ret_val == SW_A64_T[#ret_const]
+        && decode_word(gi(ws, 0, -1)).op == A64_OP[#cmp_imm]
+        && find_a64_op_idx(ws, A64_OP[#ret]) == ws.len - 1
+        && find_a64_op_idx(ws, A64_OP[#stp_pre]) < 0
+    },
+  };
+  ok2 = match arm64_detect_early_return_prefix(
+    mk_a64_sw_fn(false, false, false, false, 2, 0, 0, IR_OP[#cmp_eq], false, false),
+  ) {
+    #noShrinkWrap -> false,
+    p -> {
+      ws = arm64_emit_early_return_prefix(p);
+      !p.ret_is_const
+        && p.ret_reg == A64_REG[#x1]
+        && decode_word(gi(ws, 0, -1)).op == A64_OP[#cbnz]
+        && ws.len == 3
+    },
+  };
+  ok3 = match arm64_detect_early_return_prefix(
+    mk_a64_sw_fn(false, false, false, true, 0, 0, 0, IR_OP[#cmp_eq], false, false),
+  ) {
+    #noShrinkWrap -> false,
+    p -> {
+      ws = arm64_emit_early_return_prefix(p);
+      p.base_blk == 2
+        && p.slow_blk == 1
+        && p.cond == A64_COND[#ne]
+        && decode_word(gi(ws, 0, -1)).op == A64_OP[#cbz]
+        && ws.len == 3
+    },
+  };
+  ok4 = match arm64_detect_early_return_prefix(
+    mk_a64_sw_fn(false, false, true, false, 1, 0, 1, IR_OP[#cmp_gt], false, false),
+  ) {
+    #noShrinkWrap -> false,
+    p -> p.arg_reg == A64_REG[#x0] && p.cond == A64_COND[#lt] && !p.ret_is_const && p.ret_reg == A64_REG[#x0],
+  };
+  ok1 && ok2 && ok3 && ok4
+}
+
+/// Tests fail-closed negative controls: `@cryptosafe`, backedge to 0, multi-pred base, impure entry, stack
+/// param, bad imm.
+test_arm64_shrink_wrap_negative_controls() -> bool {
+  n_ct = match arm64_detect_early_return_prefix(
+    mk_a64_sw_fn(true, false, false, false, 0, 0, 1, IR_OP[#cmp_le], false, false),
+  ) {
+    #noShrinkWrap -> true,
+    _ -> false,
+  };
+  n_be = match arm64_detect_early_return_prefix(
+    mk_a64_sw_fn(false, true, false, false, 0, 0, 1, IR_OP[#cmp_le], false, false),
+  ) {
+    #noShrinkWrap -> true,
+    _ -> false,
+  };
+  n_mp = match arm64_detect_early_return_prefix(
+    mk_a64_sw_fn(false, false, false, false, 0, 0, 1, IR_OP[#cmp_le], false, true),
+  ) {
+    #noShrinkWrap -> true,
+    _ -> false,
+  };
+  n_imp = match arm64_detect_early_return_prefix(
+    mk_a64_sw_fn(false, false, false, false, 0, 0, 1, IR_OP[#cmp_le], true, false),
+  ) {
+    #noShrinkWrap -> true,
+    _ -> false,
+  };
+  n_stk = match arm64_detect_early_return_prefix(
+    mk_a64_sw_fn(false, false, false, false, 0, 8, 1, IR_OP[#cmp_le], false, false),
+  ) {
+    #noShrinkWrap -> true,
+    _ -> false,
+  };
+  n_imm = match arm64_detect_early_return_prefix(
+    mk_a64_sw_fn(false, false, false, false, 0, 0, 4096, IR_OP[#cmp_le], false, false),
+  ) {
+    #noShrinkWrap -> true,
+    _ -> false,
+  };
+  n_ct && n_be && n_mp && n_imp && n_stk && n_imm
+}
+
+/// Tests wired BEFORE (`arm64_compile_cfg_fn_unopt`) vs AFTER (`arm64_compile_cfg_fn`) +
+/// `verify_meets_with_relocs`.
+test_arm64_shrink_wrap_wired_before_after() -> bool {
+  fn = mk_a64_sw_fn(false, false, false, false, 0, 0, 0, IR_OP[#cmp_eq], false, false);
+  bef = arm64_compile_cfg_fn_unopt(fn);
+  aft = arm64_compile_cfg_fn(fn);
+  bef_stp = find_a64_op_idx(bef.words, A64_OP[#stp_pre]);
+  aft_stp = find_a64_op_idx(aft.words, A64_OP[#stp_pre]);
+  aft_ret = find_a64_op_idx(aft.words, A64_OP[#ret]);
+  m_bef = verify_meets_with_relocs(bef.words, bef.reloc_offs);
+  m_aft = verify_meets_with_relocs(aft.words, aft.reloc_offs);
+  bef.status == 0
+    && aft.status == 0
+    && bef_stp == 0
+    && decode_word(gi(aft.words, 0, -1)).op == A64_OP[#cbnz]
+    && aft_ret > 0
+    && aft_stp > aft_ret
+    && m_bef.ok
+    && m_aft.ok
+}
+
+/// Builds a scalable `n`-block AArch64 CFG with an early-return prefix + linear slow-path chain for `O(N)`
+/// PMU.
+local build_a64_sw_scaling_cfg(n: int) -> IrFunc {
+  nb = if n < SW_A64_T[#min_scale_n] then SW_A64_T[#min_scale_n] else n;
+  res = loop b {
+    initial .ops = [
+      IR_OP[#param],
+      IR_OP[#const_i64],
+      IR_OP[#cmp_eq],
+      IR_OP[#br_if],
+      IR_OP[#const_i64],
+      IR_OP[#ret],
+    ];
+    initial .blk = [0, 0, 0, 0, 1, 1];
+    initial .vty = [VTY[#i64], VTY[#i64], VTY[#i64], VTY[#void], VTY[#i64], VTY[#void]];
+    initial .a0 = [0, 0, 0, 2, 0, 4];
+    initial .a1 = [0, 0, 1, 1, 0, -1];
+    initial .a2 = [0, 0, 0, 2, 0, 0];
+    initial .imm = [0, 0, 0, -1, SW_A64_T[#ret_const], 0];
+    initial cur_v = 0;
+    initial bi = 2;
+    while bi < nb;
+    st = ops.len;
+    is_last = bi == nb - 1;
+    ops' = ops.push(IR_OP[#add]).push(if is_last then IR_OP[#ret] else IR_OP[#jmp]);
+    blk' = blk.push(bi).push(bi);
+    vty' = vty.push(VTY[#i64]).push(VTY[#void]);
+    a0' = a0.push(cur_v).push(if is_last then st else bi + 1);
+    a1' = a1.push(1).push(if is_last then -1 else 0);
+    a2' = a2.push(0).push(0);
+    imm' = imm.push(0).push(if is_last then 0 else -1);
+    cur_v' = st;
+    bi' = bi + 1;
+  };
+  e: [int] = [];
+  IrFunc(
+    num_blocks: nb,
+    cryptosafe: false,
+    host_feats: 0,
+    max_gpr: 6,
+    max_fp: 4,
+    blk: res.blk,
+    ops: res.ops,
+    vty: res.vty,
+    a0: res.a0,
+    a1: res.a1,
+    a2: res.a2,
+    imm: res.imm,
+    aux: fill_i(res.ops.len, -1),
+    edge_start: e,
+    edge_len: e,
+    is_secret: fill_i(res.ops.len, 0),
+    call_args: e,
+    edge_dsts: e,
+    edge_srcs: e,
+    switch_targets: e,
+    rodata_words: e,
+  )
+}
+
+/// Core-0 PMU `O(N)` scaling workload for ARM64 shrink-wrap detection + full lowering + `Meets`.
+bench_alloc_arm64_shrink_wrap_scaling(n: int) -> int {
+  img = arm64_compile_cfg_fn(build_a64_sw_scaling_cfg(n));
+  if img.status != 0 then 0 else if verify_meets_with_relocs(
+    img.words,
+    img.reloc_offs,
+  ).ok then img.words.len else 0
+}
+
+/// Self-check entrypoint for 4-way differential parity (`--interp == --opt off == --opt release == AOT ELF`).
+main() -> int {
+  t1 = if test_arm64_shrink_wrap_positive_variants() then 1 else 0;
+  t2 = if test_arm64_shrink_wrap_negative_controls() then 1 else 0;
+  t3 = if test_arm64_shrink_wrap_wired_before_after() then 1 else 0;
+  s4 = bench_alloc_arm64_shrink_wrap_scaling(8);
+  t1 * 100000 + t2 * 10000 + t3 * 1000 + s4
+}

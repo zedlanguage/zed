@@ -47,7 +47,7 @@ uf_find(parent: [int], x: int) -> ([int], int) {
     while (p[cur] else #outOfBounds -> cur) != cur;
     p1 = p[cur] else #outOfBounds -> cur;
     p2 = p[p1] else #outOfBounds -> p1;
-    p' = p.set(cur, p2) else #outOfBounds -> p;
+    p' = p.set(cur, p2) else #outOfBounds -> [];
     cur' = p2;
   };
   (res.p, res.cur)
@@ -57,7 +57,7 @@ uf_find(parent: [int], x: int) -> ([int], int) {
 uf_union(parent: [int], a: int, b: int) -> [int] {
   (p1, ra) = uf_find(parent, a);
   (p2, rb) = uf_find(p1, b);
-  if ra != rb then (p2.set(rb, ra) else #outOfBounds -> p2) else p2
+  if ra != rb && rb >= 0 && rb < p2.len then (p2.set(rb, ra) else #outOfBounds -> []) else p2
 }
 
 /// Returns `true` iff SSA value [vid] is defined by a `NodeKind::Const` node in [m].
@@ -231,7 +231,9 @@ emit_profitable_trees(
       extract: cur.extract + c.extract_cost,
     );
     p' = p1;
-    sums' = sums.set(root, next_s) else #outOfBounds -> sums;
+    if root >= 0 && root < sums.len {
+      sums' = sums.set(root, next_s) else #outOfBounds -> [];
+    };
   };
   emitted = loop pi {
     initial .p = agg.p;

@@ -7,14 +7,19 @@ import wasm_link_consts.{LINK_BITS};
 
 /// FIPS 180-4 message-padding delimiter byte (`0x80`).
 local SHA_CFG = {
-  #padByte -> 0x80,
-  #blockBytes -> 64,
-  #abcByte0 -> 186,
-  #abcByte1 -> 120,
-  #abcByte31 -> 173,
-  #twoByte0 -> 36,
-  #twoByte1 -> 141,
-  #twoByte31 -> 193,
+  #padByte <-> 0x80,
+  #blockBytes <-> 64,
+  #msgWords <-> 16,
+  #expandRounds <-> 48,
+  #stateWords <-> 8,
+  #padLimit <-> 56,
+  #lenTailMax <-> 7,
+  #abcByte0 <-> 186,
+  #abcByte1 <-> 120,
+  #abcByte31 <-> 173,
+  #twoByte0 <-> 36,
+  #twoByte1 <-> 141,
+  #twoByte31 <-> 193,
 };
 
 /// SHA-256 message block size in bytes.
@@ -31,25 +36,73 @@ local SHA256_IV = [
   0x5BE0CD19,
 ];
 
-/// Round constants `K[0..<64]` (fractional cube roots of the first 64 primes), flattened from 8 rows.
-local sha_k() -> [int] {
-  rows: [[int]] = [
-    [1116352408, 1899447441, 3049323471, 3921009573, 961987163, 1508970993, 2453635748, 2870763221],
-    [3624381080, 310598401, 607225278, 1426881987, 1925078388, 2162078206, 2614888103, 3248222580],
-    [3835390401, 4022224774, 264347078, 604807628, 770255983, 1249150122, 1555081692, 1996064986],
-    [2554220882, 2821834349, 2952996808, 3210313671, 3336571891, 3584528711, 113926993, 338241895],
-    [666307205, 773529912, 1294757372, 1396182291, 1695183700, 1986661051, 2177026350, 2456956037],
-    [2730485921, 2820302411, 3259730800, 3345764771, 3516065817, 3600352804, 4094571909, 275423344],
-    [430227734, 506948616, 659060556, 883997877, 958139571, 1322822218, 1537002063, 1747873779],
-    [1955562222, 2024104815, 2227730452, 2361852424, 2428436474, 2756734187, 3204031479, 3329325298],
-  ];
-  loop i {
-    initial .out: [int] = [];
-    while i < 64;
-    row: [int] = rows[i div 8] else #outOfBounds -> [];
-    out' = out.push(row[i mod 8] else #outOfBounds -> 0);
-  }.out
-}
+/// Round constants `K[0..<64]` (fractional cube roots of the first 64 primes).
+local SHA256_K = [
+  1116352408,
+  1899447441,
+  3049323471,
+  3921009573,
+  961987163,
+  1508970993,
+  2453635748,
+  2870763221,
+  3624381080,
+  310598401,
+  607225278,
+  1426881987,
+  1925078388,
+  2162078206,
+  2614888103,
+  3248222580,
+  3835390401,
+  4022224774,
+  264347078,
+  604807628,
+  770255983,
+  1249150122,
+  1555081692,
+  1996064986,
+  2554220882,
+  2821834349,
+  2952996808,
+  3210313671,
+  3336571891,
+  3584528711,
+  113926993,
+  338241895,
+  666307205,
+  773529912,
+  1294757372,
+  1396182291,
+  1695183700,
+  1986661051,
+  2177026350,
+  2456956037,
+  2730485921,
+  2820302411,
+  3259730800,
+  3345764771,
+  3516065817,
+  3600352804,
+  4094571909,
+  275423344,
+  430227734,
+  506948616,
+  659060556,
+  883997877,
+  958139571,
+  1322822218,
+  1537002063,
+  1747873779,
+  1955562222,
+  2024104815,
+  2227730452,
+  2361852424,
+  2428436474,
+  2756734187,
+  3204031479,
+  3329325298,
+];
 
 /// Safe indexed read with zero fallback on `#outOfBounds`.
 local sg(xs: [int], i: int) -> int = xs[i] else #outOfBounds -> 0;
@@ -67,9 +120,8 @@ local rotr32(x: int, n: int[1..=31]) -> int = shr(x, n) + shl(bitAnd(x, shl(1, n
 /// - [i]: Virtual message byte index.
 local padded_byte(buf: [int], start: int, len: int, total: int, i: int) -> int {
   k = total - 1 - i;
-  if i < len { sg(buf, start + i) } else if i == len { SHA_CFG[#padByte] } else if k >= 0 && k <= 7 {
-    bitAnd(shr(len * 8, k * 8), LINK_BITS[#maskU8])
-  } else { 0 }
+  if i < len { sg(buf, start + i) } else if i == len { SHA_CFG[#padByte] } else if k >= 0
+    && k <= SHA_CFG[#lenTailMax] { bitAnd(shr(len * 8, k * 8), LINK_BITS[#maskU8]) } else { 0 }
 }
 
 /// Reads one big-endian 32-bit word at virtual message offset `off`.
@@ -86,7 +138,7 @@ local schedule(buf: [int], start: int, len: int, total: int, blk: int) -> [int] 
   fast = blk + SHA_CFG[#blockBytes] <= len;
   w0 = loop i {
     initial .w: [int] = [];
-    while i < 16;
+    while i < SHA_CFG[#msgWords];
     off = blk + i * 4;
     v = if fast {
       p = start + off;
@@ -96,7 +148,7 @@ local schedule(buf: [int], start: int, len: int, total: int, blk: int) -> [int] 
   }.w;
   loop i {
     initial .cur = w0;
-    while i < 48;
+    while i < SHA_CFG[#expandRounds];
     ix = i + 16;
     a15 = sg(cur, ix - 15);
     a2 = sg(cur, ix - 2);
@@ -111,7 +163,7 @@ local compress(st: [int], w: [int], ks: [int]) -> [int] {
   r = loop i {
     initial .a, .b, .c, .d = (sg(st, 0), sg(st, 1), sg(st, 2), sg(st, 3));
     initial .e, .f, .g, .h = (sg(st, 4), sg(st, 5), sg(st, 6), sg(st, 7));
-    while i < 64;
+    while i < SHA_CFG[#blockBytes];
     s1 = bitXor(bitXor(rotr32(e, 6), rotr32(e, 11)), rotr32(e, 25));
     ch = bitXor(bitAnd(e, f), bitAnd(bitXor(e, LINK_BITS[#maskU32]), g));
     t1 = bitAnd(h + s1 + ch + sg(ks, i) + sg(w, i), LINK_BITS[#maskU32]);
@@ -148,16 +200,15 @@ local compress(st: [int], w: [int], ks: [int]) -> [int] {
 /// ## Returns
 /// Big-endian 32-byte digest.
 sha256_range(buf: [int], start: int, len: int) -> [int] {
-  ks = sha_k();
   total = (len + 9 + SHA_CFG[#blockBytes] - 1) div SHA_CFG[#blockBytes] * SHA_CFG[#blockBytes];
   stf = loop b {
     initial .s = SHA256_IV;
     while b * SHA_CFG[#blockBytes] < total;
-    s' = compress(s, schedule(buf, start, len, total, b * SHA_CFG[#blockBytes]), ks);
+    s' = compress(s, schedule(buf, start, len, total, b * SHA_CFG[#blockBytes]), SHA256_K);
   }.s;
   loop i {
     initial .o: [int] = [];
-    while i < 8;
+    while i < SHA_CFG[#stateWords];
     w = sg(stf, i);
     o' = o
       .push(shr(w, 24))
@@ -185,7 +236,7 @@ sha256_self_check() -> int {
   // FIPS 180-4 vector `"abcdbcdecdefdefg...nopq"`: 14 overlapping 4-byte windows `a+k .. a+k+3`.
   two_msg = loop i {
     initial .m: [int] = [];
-    while i < 56;
+    while i < SHA_CFG[#padLimit];
     m' = m.push(97 + i div 4 + i mod 4);
   }.m;
   two = sha256_bytes(two_msg);

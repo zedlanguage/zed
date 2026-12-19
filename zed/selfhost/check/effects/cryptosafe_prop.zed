@@ -326,7 +326,7 @@ collect_pat_secret_binds(
       },
       #atom(pa) -> {
         (sk1, sc1) = collect_pat_field_binds(ctx, pa.fields, source_expr, srest, sc);
-        stack' = sk1 ++ pa.ordered;
+        stack' = push_all_pats(sk1, pa.ordered);
         sc' = sc1;
       },
       #record(fs) -> {
@@ -348,13 +348,13 @@ collect_pat_secret_binds(
             push_binder_rhs(ctx, sym, rest_sp, source_expr, sc)
           },
         };
-        stack' = srest ++ pl.items;
+        stack' = push_all_pats(srest, pl.items);
       },
       #tuple(items) -> {
-        stack' = srest ++ items;
+        stack' = push_all_pats(srest, items);
       },
       #or(items) -> {
-        stack' = srest ++ items;
+        stack' = push_all_pats(srest, items);
       },
       _ -> {
         stack' = srest;
@@ -362,3 +362,10 @@ collect_pat_secret_binds(
     };
   }.sc
 }
+
+/// Appends all pattern ids in [src] onto [dst] in `O(src.len)` time.
+local push_all_pats(dst: [PatId], src: [PatId]) -> [PatId] = loop i {
+  initial .out = dst;
+  while i < src.len;
+  out' = match src[i] { #outOfBounds -> out, x -> out.push(x) };
+}.out;

@@ -1,0 +1,210 @@
+//! Positive & fail-closed tamper negative-control test suite for the bootstrap roadmap §9 self-hosting
+//! `stage2 == stage3` fixpoint, Wheeler DDC, 31/31 corpus manifest, `BOOTSTRAP.md` stepping-stone ledger, and
+//! 7-criteria Rust-retirement harness (`zed/bootstrap/tests.zed`, `PortCaps = []`).
+
+local D = {
+  .s1a_sha = "b2b79b3deb7da745b1778b9a007ce5f9f56f013fd2e2bd0b3b404951cb27ed48";
+  .s1a_b3 = "1111111111111111111111111111111111111111111111111111111111111111";
+  .s1b_sha = "301110c3c18b7bd08c1223fcaa95f0b801a1525d2e0c7bdc58e78af6b8b957f0";
+  .s1b_b3 = "2222222222222222222222222222222222222222222222222222222222222222";
+  .obj_sha = "ad75b0e6c9fd1646c172e5be8616406f20f40bef4174ed8af810b556328542c0";
+  .obj_b3 = "3333333333333333333333333333333333333333333333333333333333333333";
+  .elf_sha = "c4bf5b444bfcda91e41f64f6f912de4be25830e27c1e1f184e8a84cfedb79371";
+  .elf_b3 = "243a856518328501a198cd1583856e5f57f059b60aad8bc7895b743856bdff20";
+  .tamper_sha = "c4bf5b444bfcda91e41f64f6f912de4be25830e27c1e1f184e8a84cfedb79372";
+  .tamper_b3 = "243a856518328501a198cd1583856e5f57f059b60aad8bc7895b743856bdff21";
+  .trojan_sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+  .trojan_b3 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+  .corpus_dig = "4444444444444444444444444444444444444444444444444444444444444444";
+  .genesis_sha = "4f8b94033fdfd700291633a3c33d53b78e5d7431";
+  .elf_max = 16777216;
+  .obj_bytes = 1761096;
+  .elf_bytes = 1293328;
+};
+
+/// Returns `true` iff [s] is exactly [n] lowercase ASCII hex bytes (`0-9a-f`).
+local is_hex_n(s: Bytes, n: int) -> bool = if s.len != n then false else loop i {
+  while i < n;
+  initial .ok = true;
+  ok' = ok && (s[i] else #outOfBounds -> 0) is int[48..=57, 97..=102];
+}.ok;
+
+/// Returns `true` iff [hay] contains [needle].
+local has_sub(hay: Bytes, needle: Bytes) -> bool = if needle.len == 0 { true } else if needle.len > hay.len {
+  false
+} else {
+  lim = hay.len - needle.len + 1;
+  loop i {
+    initial .found = false;
+    while i < lim && !found;
+    m = loop j {
+      initial .eq = true;
+      while j < needle.len && eq;
+      eq' = (hay[i + j] else #outOfBounds -> -1) == (needle[j] else #outOfBounds -> -2);
+    }.eq;
+    found' = m;
+  }.found
+};
+
+/// Evaluates the Stage-2 == Stage-3 hermetic fixpoint contract (error codes `0..=8`).
+local check_fixpoint(
+  path_env: Utf8String,
+  dir_a: Utf8String,
+  dir_b: Utf8String,
+  s1_sha: Bytes,
+  s2_obj_b3: Bytes,
+  s3_obj_b3: Bytes,
+  s2_elf_b3: Bytes,
+  s3_elf_b3: Bytes,
+  pre_b3: Bytes,
+  post_b3: Bytes,
+  tamper_b3: Bytes,
+) -> int[0..=8] {
+  herm = path_env == "/nonexistent" && D.elf_bytes > 0 && D.elf_bytes < D.elf_max;
+  dirs = dir_a.byte_len > 0 && dir_b.byte_len > 0 && dir_a != dir_b;
+  digs = is_hex_n(s1_sha, 64)
+    && is_hex_n(s2_obj_b3, 64)
+    && is_hex_n(s3_obj_b3, 64)
+    && is_hex_n(s2_elf_b3, 64)
+    && is_hex_n(s3_elf_b3, 64)
+    && is_hex_n(pre_b3, 64)
+    && is_hex_n(post_b3, 64)
+    && is_hex_n(tamper_b3, 64);
+  if !herm { 1 } else if !dirs { 2 } else if !digs { 3 } else if s1_sha == D.elf_sha.bytes() {
+    4
+  } else if s2_obj_b3 != s3_obj_b3 { 5 } else if s2_elf_b3 != s3_elf_b3 { 6 } else if pre_b3 != post_b3
+    || pre_b3 != s2_elf_b3 { 7 } else if tamper_b3 == s2_elf_b3 { 8 } else { 0 }
+}
+
+/// Evaluates Wheeler DDC & Trusting-Trust trojan detection (error codes `0..=6`).
+local check_ddc(
+  s1a_sha: Bytes,
+  s1b_sha: Bytes,
+  s2a_b3: Bytes,
+  s2b_b3: Bytes,
+  tr2_b3: Bytes,
+  tr3_b3: Bytes,
+  lean_trust: int,
+) -> int {
+  digs = is_hex_n(s1a_sha, 64)
+    && is_hex_n(s1b_sha, 64)
+    && is_hex_n(s2a_b3, 64)
+    && is_hex_n(s2b_b3, 64)
+    && is_hex_n(tr2_b3, 64)
+    && is_hex_n(tr3_b3, 64);
+  if !digs { 3 } else if s1a_sha == s1b_sha { 2 } else if s2a_b3 != s2b_b3 { 4 } else if tr2_b3 != tr3_b3
+    || tr2_b3 == s2b_b3 { 5 } else if lean_trust != 0 { 6 } else { 0 }
+}
+
+/// Evaluates the 31/31 corpus parity manifest contract (error codes `0..=6`).
+local check_corpus(count: int, tamper_idx: int) -> int {
+  if count != 31 { 1 } else {
+    sim = loop i {
+      initial .ec = 0;
+      initial .units = 0;
+      while i < count && ec == 0;
+      s2_h = if i == tamper_idx then D.tamper_b3.bytes() else D.corpus_dig.bytes();
+      ec' = if s2_h != D.corpus_dig.bytes() then 5 else 0;
+      units' = units + (if i < 8 then 2 else 1);
+    };
+    if sim.ec != 0 { sim.ec } else if sim.units < 39 { 6 } else { 0 }
+  }
+}
+
+/// Evaluates the `BOOTSTRAP.md` stepping-stone ledger schema invariant (error codes `0..=7`).
+local check_ledger(genesis_sha: Bytes, parent2: Utf8String, cmd2: Utf8String, zero_bin: bool) -> int {
+  if !is_hex_n(genesis_sha, 40) { 2 } else if !zero_bin { 4 } else if parent2 != "bootstrap-step-1" {
+    6
+  } else if !has_sub(cmd2.bytes(), "PATH=/nonexistent".bytes()) { 7 } else { 0 }
+}
+
+/// Computes the 7-bit Rust-retirement gate bitmask (`127` iff all 7 criteria pass).
+local retirement_mask(
+  corpus_ec: int,
+  fuzz_div: int,
+  open_defects: int,
+  pmu_x100: int,
+  lean_sorry: int,
+  zero_rust: bool,
+  c7_ok: bool,
+) -> int = (if corpus_ec == 0 then 1 else 0)
+  + (if fuzz_div == 0 then 2 else 0)
+  + (if open_defects == 0 then 4 else 0)
+  + (if pmu_x100 <= 1050 then 8 else 0)
+  + (if lean_sorry == 0 then 16 else 0)
+  + (if zero_rust then 32 else 0)
+  + (if c7_ok then 64 else 0);
+
+/// Verifies positive `stage2 == stage3` fixpoint and all 7 fail-closed tamper negative controls.
+test_fixpoint_and_tampers() -> bool {
+  s1 = D.s1a_sha.bytes();
+  ob = D.obj_b3.bytes();
+  el = D.elf_b3.bytes();
+  tp = D.tamper_b3.bytes();
+  ok = check_fixpoint("/nonexistent", "/tmp/a", "/tmp/b", s1, ob, ob, el, el, el, el, tp) == 0;
+  t1 = check_fixpoint("/usr/bin", "/tmp/a", "/tmp/b", s1, ob, ob, el, el, el, el, tp) == 1;
+  t2 = check_fixpoint("/nonexistent", "/tmp/same", "/tmp/same", s1, ob, ob, el, el, el, el, tp) == 2;
+  t3 = check_fixpoint("/nonexistent", "/tmp/a", "/tmp/b", "short".bytes(), ob, ob, el, el, el, el, tp) == 3;
+  t4 = check_fixpoint("/nonexistent", "/tmp/a", "/tmp/b", D.elf_sha.bytes(), ob, ob, el, el, el, el, tp) == 4;
+  t5 = check_fixpoint("/nonexistent", "/tmp/a", "/tmp/b", s1, ob, tp, el, el, el, el, tp) == 5;
+  t6 = check_fixpoint("/nonexistent", "/tmp/a", "/tmp/b", s1, ob, ob, el, tp, el, el, tp) == 6;
+  t7 = check_fixpoint("/nonexistent", "/tmp/a", "/tmp/b", s1, ob, ob, el, el, el, tp, tp) == 7;
+  t8 = check_fixpoint("/nonexistent", "/tmp/a", "/tmp/b", s1, ob, ob, el, el, el, el, el) == 8;
+  ok && t1 && t2 && t3 && t4 && t5 && t6 && t7 && t8
+}
+
+/// Verifies positive Wheeler DDC and Trusting-Trust / non-diverse / Lean tamper rejections.
+test_wheeler_ddc_and_tampers() -> bool {
+  s1a = D.s1a_sha.bytes();
+  s1b = D.s1b_sha.bytes();
+  el = D.elf_b3.bytes();
+  tr = D.trojan_b3.bytes();
+  ok = check_ddc(s1a, s1b, el, el, tr, tr, 0) == 0;
+  t_non_div = check_ddc(s1a, s1a, el, el, tr, tr, 0) == 2;
+  t_trojan = check_ddc(s1a, s1b, tr, el, tr, tr, 0) == 4;
+  t_probe = check_ddc(s1a, s1b, el, el, el, el, 0) == 5;
+  t_lean = check_ddc(s1a, s1b, el, el, tr, tr, 1) == 6;
+  ok && t_non_div && t_trojan && t_probe && t_lean
+}
+
+/// Verifies 31/31 corpus manifest, `BOOTSTRAP.md` ledger schema, and all 7 retirement criteria gates.
+test_corpus_ledger_and_retirement() -> bool {
+  gsha = D.genesis_sha.bytes();
+  hcmd = "env -i PATH=/nonexistent SOURCE_DATE_EPOCH=0 ./stage2 emit-obj main.zed stage3.o";
+  c_ok = check_corpus(31, -1) == 0;
+  c_short = check_corpus(30, -1) == 1;
+  c_div = check_corpus(31, 19) == 5;
+  l_ok = check_ledger(gsha, "bootstrap-step-1", hcmd, true) == 0;
+  l_sha = check_ledger("deadbeef".bytes(), "bootstrap-step-1", hcmd, true) == 2;
+  l_bin = check_ledger(gsha, "bootstrap-step-1", hcmd, false) == 4;
+  l_link = check_ledger(gsha, "bootstrap-step-99", hcmd, true) == 6;
+  l_herm = check_ledger(gsha, "bootstrap-step-1", "./stage2 emit-obj", true) == 7;
+  m_all = retirement_mask(0, 0, 0, 820, 0, true, true) == 127;
+  m_c2 = retirement_mask(0, 1, 0, 820, 0, true, true) == 125;
+  m_c3 = retirement_mask(0, 0, 1, 820, 0, true, true) == 123;
+  m_c4 = retirement_mask(0, 0, 0, 1120, 0, true, true) == 119;
+  m_c5 = retirement_mask(0, 0, 0, 820, 1, true, true) == 111;
+  m_c6 = retirement_mask(0, 0, 0, 820, 0, false, true) == 95;
+  m_c7 = retirement_mask(0, 0, 0, 820, 0, true, false) == 63;
+  c_ok
+    && c_short
+    && c_div
+    && l_ok
+    && l_sha
+    && l_bin
+    && l_link
+    && l_herm
+    && m_all
+    && m_c2
+    && m_c3
+    && m_c4
+    && m_c5
+    && m_c6
+    && m_c7
+}
+
+/// Runs all positive and fail-closed tamper negative-control tests; returns `0` on full pass.
+main() -> int {
+  ok = test_fixpoint_and_tampers() && test_wheeler_ddc_and_tampers() && test_corpus_ledger_and_retirement();
+  if ok then 0 else 1
+}

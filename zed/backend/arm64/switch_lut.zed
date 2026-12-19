@@ -3,6 +3,9 @@
 //! iterative O(log K) bsearch, and `@cryptosafe` `MSR DIT` + branchless `CSEL`
 //! + `EOR` scrub. All emitters optionally guard boxed `Unknown` scrutinees via `expected_tag >= 0`.
 
+/// AArch64 branch condition codes (`#atom <-> cond`) as a bidirectional map.
+local A64S_COND = { #eq <-> 0, #ne <-> 1, #hs <-> 2, #lt <-> 11 };
+
 /// Total constant map for `arm64/switch_lut.zed`.
 local A64S = {
   #byte_radix -> 256,
@@ -72,8 +75,6 @@ local a64s_patch_u32(buf: [int], off: int, w: int) -> [int] {
   a64s_si(c2, off + 3, b3)
 }
 
-// --- Canonical 32-Bit AArch64 Instruction Word Encoders ---
-
 local a64s_nop() -> int = A64S[#nop_word];
 
 local a64s_ret() -> int = A64S[#ret_word];
@@ -128,27 +129,18 @@ local a64s_movk(xd: int, imm16: int, hw: int) -> int = A64S[#movk_base]
   + imm16 mod A64S[#rm_mul] * A64S[#rn_mul]
   + xd;
 
-// `B.cond #imm19` (`cond`: 0=EQ, 1=NE, 2=HS/unsigned>=, 11=LT/signed<).
 local a64s_b_cond(word_delta: int, cond: int) -> int = A64S[#b_cond_base]
   + word_delta mod A64S[#imm19_mod] * A64S[#rn_mul]
   + cond;
 
-// `B #imm26` (unconditional PC-relative branch).
 local a64s_b_uncond(word_delta: int) -> int = A64S[#b_uncond_base] + word_delta mod A64S[#imm26_mod];
 
-// `ADR xd, #byte_delta` (signed 21-bit PC-relative byte offset).
 local a64s_adr(xd: int, byte_delta: int) -> int {
   u21 = byte_delta mod A64S[#hw_mul];
   immlo = u21 mod 4;
   immhi = u21 div 4;
   A64S[#adr_base] + immlo * A64S[#adr_lo_mul] + immhi * A64S[#rn_mul] + xd
 }
-
-local a64s_ldr_x0_x10_x9_lsl3() -> int = A64S[#ldr_x0_x10_x9_lsl3];
-
-local a64s_ldrsw_x11_x10_x9_lsl2() -> int = A64S[#ldrsw_x11_x10_x9_lsl2];
-
-local a64s_br_x10() -> int = A64S[#br_x10_word];
 
 local a64s_emit_imm64(buf: [int], xd: int, imm: int) -> [int] {
   c0 = imm mod A64S[#rm_mul];
@@ -162,8 +154,6 @@ local a64s_emit_imm64(buf: [int], xd: int, imm: int) -> [int] {
   b2 = if c2 != 0 then a64s_push_u32(b1, a64s_movk(xd, c2, 2)) else b1;
   if c3 != 0 then a64s_push_u32(b2, a64s_movk(xd, c3, 3)) else b2
 }
-
-// --- 1. Zero-Relocation PC-Relative `.rodata` LUT Emitter ---
 
 /// Emits `int64_t fn(int64_t key)` (or `fn(tag, key)` when `expected_tag >= 0`) via an 8-byte-aligned
 /// PC-relative `.rodata` LUT (`ADR x10, #tbl; LDR x0, [x10, x9, LSL #3]; RET`).
@@ -180,14 +170,12 @@ arm64_emit_rodata_lut_fn(
     b2 = a64s_push_u32(a64s_push_u32(b, a64s_nop()), a64s_mov_rr(0, 1));
     (b2, bne_off)
   } else { ([], -1) };
-  // `x9 = x0 - lo; cmp x9, span; b.hs .default`.
   b1 = a64s_push_u32(a64s_emit_imm64(p0[0], 10, lo), a64s_sub_rr(9, 0, 10));
   b2 = a64s_push_u32(a64s_emit_imm64(b1, 11, span), a64s_cmp_rr(9, 11));
   bhs_off = b2.len;
   b3 = a64s_push_u32(b2, a64s_nop());
-  // `ADR x10, #tbl_off; LDR x0, [x10, x9, LSL #3]; RET`.
   adr_off = b3.len;
-  b4 = a64s_push_u32(a64s_push_u32(a64s_push_u32(b3, a64s_nop()), a64s_ldr_x0_x10_x9_lsl3()), a64s_ret());
+  b4 = a64s_push_u32(a64s_push_u32(a64s_push_u32(b3, a64s_nop()), A64S[#ldr_x0_x10_x9_lsl3]), a64s_ret());
   def_off = b4.len;
   b5 = a64s_push_u32(a64s_emit_imm64(b4, 0, default_val), a64s_ret());
   b6 = if b5.len mod 8 != 0 then a64s_push_u32(b5, a64s_nop()) else b5;
@@ -197,12 +185,10 @@ arm64_emit_rodata_lut_fn(
     initial .out = b6;
     out' = a64s_push_u64(out, a64s_gi(lut_vals, i, default_val));
   }.out;
-  r1 = a64s_patch_u32(b7, bhs_off, a64s_b_cond((def_off - bhs_off) div 4, 2));
+  r1 = a64s_patch_u32(b7, bhs_off, a64s_b_cond((def_off - bhs_off) div 4, A64S_COND[#hs]));
   r2 = a64s_patch_u32(r1, adr_off, a64s_adr(10, tbl_off - adr_off));
-  if p0[1] >= 0 then a64s_patch_u32(r2, p0[1], a64s_b_cond((def_off - p0[1]) div 4, 1)) else r2
+  if p0[1] >= 0 then a64s_patch_u32(r2, p0[1], a64s_b_cond((def_off - p0[1]) div 4, A64S_COND[#ne])) else r2
 };
-
-// --- 2. AArch64 Indirect Jump-Table Emitter (`ADR`/`LDRSW`/`ADD`/`BR`) ---
 
 /// Emits `int64_t fn(int64_t key, int64_t y)` (or `fn(tag, key, y)` when `expected_tag >= 0`) where arm `a`
 /// computes `y + arm_addends[a]` via `ADR + LDRSW + ADD + BR`.
@@ -226,7 +212,6 @@ arm64_emit_jump_table_fn(
   }.ok;
   if !valid { [] } else {
     p0 = if expected_tag >= 0 {
-      // Save `key` (`x1`) into `x12`, move `y` (`x2`) into `x1` so `.default` sees `y` in `x1`.
       b = a64s_push_u32(a64s_push_u32([], a64s_mov_rr(12, 1)), a64s_mov_rr(1, 2));
       b_c = a64s_push_u32(a64s_emit_imm64(b, 10, expected_tag), a64s_cmp_rr(0, 10));
       bne_off = b_c.len;
@@ -237,14 +222,13 @@ arm64_emit_jump_table_fn(
     b2 = a64s_push_u32(a64s_emit_imm64(b1, 11, span), a64s_cmp_rr(9, 11));
     bhs_off = b2.len;
     b3 = a64s_push_u32(b2, a64s_nop());
-    // `ADR x10, #tbl; LDRSW x11, [x10, x9, LSL #2]; ADD x10, x10, x11; BR x10`.
     adr_off = b3.len;
     b4 = a64s_push_u32(
       a64s_push_u32(
-        a64s_push_u32(a64s_push_u32(b3, a64s_nop()), a64s_ldrsw_x11_x10_x9_lsl2()),
+        a64s_push_u32(a64s_push_u32(b3, a64s_nop()), A64S[#ldrsw_x11_x10_x9_lsl2]),
         a64s_add_rr(10, 10, 11),
       ),
-      a64s_br_x10(),
+      A64S[#br_x10_word],
     );
     tbl_off = b4.len;
     b5 = loop i {
@@ -252,7 +236,6 @@ arm64_emit_jump_table_fn(
       initial .out = b4;
       out' = a64s_push_u32(out, 0);
     }.out;
-    // Default arm: `x12 = default_addend; add x0, x1, x12; ret`.
     def_off = b5.len;
     b6 = a64s_push_u32(
       a64s_push_u32(a64s_emit_imm64(b5, 12, default_addend), a64s_add_rr(0, 1, 12)),
@@ -273,13 +256,11 @@ arm64_emit_jump_table_fn(
       tgt = if a < 0 then def_off else a64s_gi(arms_em.offs, a, def_off);
       out' = a64s_patch_u32(out, tbl_off + i * 4, tgt - tbl_off);
     }.out;
-    r1 = a64s_patch_u32(p_tbl, bhs_off, a64s_b_cond((def_off - bhs_off) div 4, 2));
+    r1 = a64s_patch_u32(p_tbl, bhs_off, a64s_b_cond((def_off - bhs_off) div 4, A64S_COND[#hs]));
     r2 = a64s_patch_u32(r1, adr_off, a64s_adr(10, tbl_off - adr_off));
-    if p0[1] >= 0 then a64s_patch_u32(r2, p0[1], a64s_b_cond((def_off - p0[1]) div 4, 1)) else r2
+    if p0[1] >= 0 then a64s_patch_u32(r2, p0[1], a64s_b_cond((def_off - p0[1]) div 4, A64S_COND[#ne])) else r2
   }
 };
-
-// --- 3. Strictly Iterative Balanced `O(log K)` Binary-Search Emitter ---
 
 local a64s_keys_strict_asc(keys: [int]) -> bool = loop i {
   initial .ok = true;
@@ -310,12 +291,12 @@ local a64s_patch_bsearch_jumps(
     while i < def_pos.len;
     initial .out = b1;
     pos = a64s_gi(def_pos, i, 0);
-    out' = a64s_patch_u32(out, pos, a64s_b_cond((def_off - pos) div 4, 1));
+    out' = a64s_patch_u32(out, pos, a64s_b_cond((def_off - pos) div 4, A64S_COND[#ne]));
   }.out;
   if tag_bne_off >= 0 then a64s_patch_u32(
     b2,
     tag_bne_off,
-    a64s_b_cond((def_off - tag_bne_off) div 4, 1),
+    a64s_b_cond((def_off - tag_bne_off) div 4, A64S_COND[#ne]),
   ) else b2
 }
 
@@ -369,7 +350,7 @@ arm64_emit_bsearch_fn(keys: [int], vals: [int], default_val: int, expected_tag: 
         s_hi.push(mid).push(hi),
         p_pos.push(blt_off).push(br_off),
         p_tgt.push(l_id).push(r_id),
-        p_kind.push(11).push(-1),
+        p_kind.push(A64S_COND[#lt]).push(-1),
         def_pos,
       )
     };
@@ -388,8 +369,6 @@ arm64_emit_bsearch_fn(keys: [int], vals: [int], default_val: int, expected_tag: 
   a64s_patch_bsearch_jumps(b_def, em.node_off, em.p_pos, em.p_tgt, em.p_kind, em.def_pos, def_off, p0[1])
 };
 
-// --- 4. `@cryptosafe` `MSR DIT` + Branchless `CSEL` + Scratch Scrub (Zero Branches!) ---
-
 /// Emits `@cryptosafe` FEAT_DIT (`MSR DIT, #1`..`#0`) zero-branch `CSEL` selection with `EOR` scrub of
 /// `x9..x14`. Iterates keys in reverse (`n - 1 - i`) so earlier duplicate arms win.
 arm64_emit_cryptosafe_ct_fn(
@@ -400,7 +379,6 @@ arm64_emit_cryptosafe_ct_fn(
 ) -> [int] = if keys.len == 0 || keys.len > A64S[#max_lut_span] || keys.len != vals.len || expected_tag < -1 {
   []
 } else {
-  // Enter FEAT_DIT (`MSR DIT, #1`), preserve `key` in `x13` and `tag_ok` in `x14`.
   b0 = a64s_push_u32([], a64s_msr_dit(1));
   b1 = if expected_tag >= 0 {
     s0 = a64s_push_u32(a64s_emit_imm64(b0, 10, expected_tag), a64s_cmp_rr(0, 10));
@@ -423,7 +401,6 @@ arm64_emit_cryptosafe_ct_fn(
       a64s_push_u32(a64s_push_u32(m2, a64s_cmp_zero(9)), a64s_csel_ne(0, 11, 0))
     } else { a64s_push_u32(s2, a64s_csel_eq(0, 11, 0)) };
   }.out;
-  // Scrub `x9..x14`, exit FEAT_DIT (`MSR DIT, #0`), `RET`.
   s_wipe = a64s_push_u32(
     a64s_push_u32(
       a64s_push_u32(
@@ -440,6 +417,7 @@ arm64_emit_cryptosafe_ct_fn(
   a64s_push_u32(s_wipe, a64s_ret())
 };
 
+/// Self-check verifying AArch64 `.rodata` LUT, jump table, bsearch, and `@cryptosafe` `CSEL` switch emitters.
 arm64_switch_self_check() -> int {
   c_lut = arm64_emit_rodata_lut_fn(0, [10, 20, 30, 40], -1, -1);
   c_jt = arm64_emit_jump_table_fn(0, [1, 2, 3], [0, 1, -1, 2], -5, -1);

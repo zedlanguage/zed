@@ -27,17 +27,14 @@ import zir.ir_ids.{FuncId, RegionId, ValueId};
 import zir.ir_ops.{ConstVal, ElseArm, IdSpan, OptRegionId, PrimOp};
 import check.elab.{ElabError};
 
-/// High tag bit for synthetic ZIR function symbols (`0x8000_0000`).
-local FUNC_SYM_TAG_BIT = 0x8000_0000;
-
-/// High tag prefix for synthetic ZIR SSA value symbols (`0xA000_0000`).
-local VAL_SYM_TAG_BITS = 0xA000_0000;
+/// Auto-total constant map of local numeric constants.
+local C = { #funcSymTagBit -> 0x8000_0000, #valSymTagBits -> 0xA000_0000 };
 
 /// Deterministic synthetic kernel symbol for top-level ZIR function [fid] (`0x8000_0000 | fid`).
-func_sym(fid: FuncId) -> SymId = SymId(raw: bitOr(FUNC_SYM_TAG_BIT, fid));
+func_sym(fid: FuncId) -> SymId = SymId(raw: bitOr(C[#funcSymTagBit], fid));
 
 /// Deterministic synthetic kernel symbol for ZIR SSA value [vid] (`0xA000_0000 | vid`).
-val_sym(vid: ValueId) -> SymId = SymId(raw: bitOr(VAL_SYM_TAG_BITS, vid));
+val_sym(vid: ValueId) -> SymId = SymId(raw: bitOr(C[#valSymTagBits], vid));
 
 /// Translation context translating a validated `ZirModule` into `zed-kernel` terms.
 struct ZirKernelCtx { module: ZirModule, arena: TermArena, vals: ValArena, next_fresh: int }

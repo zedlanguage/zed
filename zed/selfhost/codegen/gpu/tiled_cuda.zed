@@ -209,11 +209,11 @@ emit_cuda_warp_reduce(spec: TiledKernelSpec) -> Utf8String {
 
 /// Joins an `[int]` table with `", "` separators.
 local join_ints_csv(xs: [int]) -> Utf8String = loop i {
-  initial .out = "";
+  initial .out: [Utf8String] = [];
   while i < xs.len;
   sep = if i == 0 then "" else ", ";
-  out' = out ++ sep ++ fmt_int(xs[i] else #outOfBounds -> 0);
-}.out;
+  out' = out.push(sep ++ fmt_int(xs[i] else #outOfBounds -> 0));
+}.out.concat("");
 
 /// Emits cert-gated Ozaki II INT8 CRT `fp64` matmul kernel (`zed_ozaki2_crt_gemm_f64`).
 emit_cuda_ozaki2_crt_gemm(spec: TiledKernelSpec, cert: VerifiedOzakiCert) -> Utf8String {

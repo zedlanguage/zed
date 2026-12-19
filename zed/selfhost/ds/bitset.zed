@@ -5,7 +5,7 @@
 //! `$O(n / 60)$` bulk union, intersection, difference, subset, disjoint, and range-overlap checks.
 
 import ds.bit_ops.{bs_word_ctz, bs_word_mask, bs_word_not, bs_word_popcount};
-import ds.id.{set_int, u32_max};
+import ds.id.{u32_max};
 
 local K = { #bs_word_width -> 60, #bs_word_last_bit -> 59 };
 
@@ -53,10 +53,12 @@ bitset_with_capacity(bits: int) -> BitSet {
 /// ## Returns
 /// Word array with length `>= need_words`.
 local bs_grow_words(words: [int], need_words: int) -> [int] = if words.len >= need_words { words } else {
-  // Append zero words one by one in amortized O(1) per push.
+  // Geometric 2x growth guarantees O(W) amortized allocation even across shared word boundaries.
+  doubled = words.len * 2;
+  target = if doubled > need_words then doubled else need_words;
   loop {
     initial .ws = words;
-    while ws.len < need_words;
+    while ws.len < target;
     ws' = ws.push(0);
   }.ws
 };
@@ -94,7 +96,7 @@ bitset_insert(bs: BitSet, bit: int) -> (BitSet, bool) = if bit < 0 || bit >= u32
   ws = bs_grow_words(bs.words, word_idx + 1);
   old_w = ws[word_idx] else #outOfBounds -> 0;
   fresh = bitAnd(old_w, mask) == 0;
-  next_ws = set_int(ws, word_idx, bitOr(old_w, mask));
+  next_ws = ws.set(word_idx, bitOr(old_w, mask)) else #outOfBounds -> [];
   (BitSet(words: next_ws), fresh)
 };
 
@@ -114,7 +116,7 @@ bitset_remove(bs: BitSet, bit: int) -> (BitSet, bool) = if bit < 0 { (bs, false)
     mask = shl(1, bit mod K[#bs_word_width]);
     old_w = bs.words[word_idx] else #outOfBounds -> 0;
     existed = bitAnd(old_w, mask) != 0;
-    next_ws = set_int(bs.words, word_idx, bitAnd(old_w, bs_word_not(mask)));
+    next_ws = bs.words.set(word_idx, bitAnd(old_w, bs_word_not(mask))) else #outOfBounds -> [];
     (BitSet(words: next_ws), existed)
   }
 };
@@ -190,26 +192,25 @@ bitset_is_empty(bs: BitSet) -> bool = bitset_trimmed_len(bs) == 0;
 /// Pair `(merged, changed)` where `changed` is `true` iff any bit transitioned `0 -> 1`.
 bitset_union_with(a: BitSet, b: BitSet) -> (BitSet, bool) {
   rhs_len = bitset_trimmed_len(b);
-  ws0 = bs_grow_words(a.words, rhs_len);
-  // Bitwise-OR each active word from b into a in place.
+  out_len = if a.words.len > rhs_len then a.words.len else rhs_len;
+  // Build merged words in one RC=1 linear pass, accumulating changed bits via XOR diff.
   st = loop i {
-    initial .ws = ws0;
-    initial .changed = false;
-    while i < rhs_len;
-    dst = ws[i] else #outOfBounds -> 0;
-    src = b.words[i] else #outOfBounds -> 0;
+    initial .ws: [int] = [];
+    initial .diff = 0;
+    while i < out_len;
+    dst = if i < a.words.len then (a.words[i] else #outOfBounds -> 0) else 0;
+    src = if i < rhs_len then (b.words[i] else #outOfBounds -> 0) else 0;
     nxt = bitOr(dst, src);
-    if nxt != dst {
-      ws' = set_int(ws, i, nxt);
-      changed' = true;
-    };
+    diff' = bitOr(diff, bitXor(dst, nxt));
+    ws' = ws.push(nxt);
   };
-  (BitSet(words: st.ws), st.changed)
+  (BitSet(words: st.ws), st.diff != 0)
 }
 
 /// Computes `a &= b` word-by-word, returning `(inter, changed)` in `$O(\text{words})$`.
 ///
-/// Mirrors `BitSet::intersect_with`.
+/// Mirrors `BitSet::intersect_with`, truncating trailing words beyond `b.words.len` after folding any cleared
+/// tail bits into `changed`.
 ///
 /// ## Params
 /// - [a]: Owned left-hand bit set.
@@ -218,21 +219,27 @@ bitset_union_with(a: BitSet, b: BitSet) -> (BitSet, bool) {
 /// ## Returns
 /// Pair `(inter, changed)` where `changed` is `true` iff any bit transitioned `1 -> 0`.
 bitset_intersect_with(a: BitSet, b: BitSet) -> (BitSet, bool) {
-  n = a.words.len;
-  // Mask every word in a against b's word (or 0 beyond b.words.len).
+  common = if a.words.len < b.words.len then a.words.len else b.words.len;
+  // Build masked overlapping words in one RC=1 pass (inherently truncated to `common`).
   st = loop i {
-    initial .ws = a.words;
-    initial .changed = false;
-    while i < n;
-    dst = ws[i] else #outOfBounds -> 0;
-    src = if i < b.words.len then (b.words[i] else #outOfBounds -> 0) else 0;
+    initial .ws: [int] = [];
+    initial .diff = 0;
+    while i < common;
+    dst = a.words[i] else #outOfBounds -> 0;
+    src = b.words[i] else #outOfBounds -> 0;
     nxt = bitAnd(dst, src);
-    if nxt != dst {
-      ws' = set_int(ws, i, nxt);
-      changed' = true;
-    };
+    diff' = bitOr(diff, bitXor(dst, nxt));
+    ws' = ws.push(nxt);
   };
-  (BitSet(words: st.ws), st.changed)
+  // Fold any non-zero tail words beyond `b.words.len` into `diff`.
+  tail_diff = loop {
+    initial j = common;
+    initial .d = st.diff;
+    while j < a.words.len;
+    d' = bitOr(d, a.words[j] else #outOfBounds -> 0);
+    j' = j + 1;
+  }.d;
+  (BitSet(words: st.ws), tail_diff != 0)
 }
 
 /// Computes `a &= !b` word-by-word, returning `(diff, changed)` in `$O(\text{words})$`.
@@ -246,21 +253,18 @@ bitset_intersect_with(a: BitSet, b: BitSet) -> (BitSet, bool) {
 /// ## Returns
 /// Pair `(diff, changed)` where `changed` is `true` iff any bit was cleared.
 bitset_difference_with(a: BitSet, b: BitSet) -> (BitSet, bool) {
-  common = if a.words.len < b.words.len then a.words.len else b.words.len;
-  // Clear overlapping bits word-by-word without touching words beyond b.
+  // Clear overlapping bits in one RC=1 linear pass, tracking cleared bits via XOR diff.
   st = loop i {
-    initial .ws = a.words;
-    initial .changed = false;
-    while i < common;
-    dst = ws[i] else #outOfBounds -> 0;
-    src = b.words[i] else #outOfBounds -> 0;
+    initial .ws: [int] = [];
+    initial .diff = 0;
+    while i < a.words.len;
+    dst = a.words[i] else #outOfBounds -> 0;
+    src = if i < b.words.len then (b.words[i] else #outOfBounds -> 0) else 0;
     nxt = bitAnd(dst, bs_word_not(src));
-    if nxt != dst {
-      ws' = set_int(ws, i, nxt);
-      changed' = true;
-    };
+    diff' = bitOr(diff, bitXor(dst, nxt));
+    ws' = ws.push(nxt);
   };
-  (BitSet(words: st.ws), st.changed)
+  (BitSet(words: st.ws), st.diff != 0)
 }
 
 /// Returns `true` when every set bit in [a] is also set in [b] (`$a \subseteq b$`).
@@ -275,16 +279,18 @@ bitset_difference_with(a: BitSet, b: BitSet) -> (BitSet, bool) {
 /// `true` iff `(a & !b) == 0` across all active words of [a].
 bitset_is_subset(a: BitSet, b: BitSet) -> bool {
   lhs_len = bitset_trimmed_len(a);
-  // Check that no active word of a contains bits absent from b.
-  loop i {
-    initial .ok = true;
-    while i < lhs_len && ok;
-    wa = a.words[i] else #outOfBounds -> 0;
-    wb = if i < b.words.len then (b.words[i] else #outOfBounds -> 0) else 0;
-    if bitAnd(wa, bs_word_not(wb)) != 0 {
-      ok' = false;
-    };
-  }.ok
+  if lhs_len > b.words.len { false } else {
+    // Active words of `a` fit within `b.words`, so compare overlapping words directly.
+    loop i {
+      initial .ok = true;
+      while i < lhs_len && ok;
+      wa = a.words[i] else #outOfBounds -> 0;
+      wb = b.words[i] else #outOfBounds -> 0;
+      if bitAnd(wa, bs_word_not(wb)) != 0 {
+        ok' = false;
+      };
+    }.ok
+  }
 }
 
 /// Returns `true` when [a] and [b] share no set bits (`$a \cap b = \emptyset$`).

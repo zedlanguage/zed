@@ -1,0 +1,329 @@
+//! Pure-Zed unit & negative-control tests for `zed/backend/x64_full/loop_idioms.zed` (`PortCaps = []`).
+
+import bytes_util.{gi};
+import inst.{REG};
+import ir.{IR, IrFunc, TY};
+import isa_tiers.{FEAT};
+import loop_idioms.{
+  x64_detect_block_copy,
+  x64_detect_const_fill,
+  x64_detect_strided_fill,
+  x64_detect_unroll_2x,
+  x64_emit_block_copy_xmm,
+  x64_emit_const_fill_vmovdqu,
+  x64_emit_strided_fill_4x,
+  x64_emit_unroll_2x,
+};
+import loop_idioms_simd.{
+  X64_LOOP_OP,
+  X64LoopSimdInst,
+  mk_loop_simd,
+  x64_decode_loop_simd,
+  x64_encode_loop_simd,
+  x64_verify_loop_stream,
+};
+
+local fill_i(n: int, v: int) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < n;
+  out' = out.push(v);
+}.out;
+
+local mk_loop_fn(
+  cryptosafe: bool,
+  feats: int,
+  body_ops: [int],
+  body_a0: [int],
+  body_a1: [int],
+  body_imm: [int],
+  pre_val: int,
+  pre_op: int,
+) -> IrFunc {
+  // Block 0 (entry, 3 ops): param0 (dst), param1 (src/cnt), pre_op (const/param val), jmp 1 -> 4 ops Block 1
+  // (header, 2 ops): cmp, br_if(t=2, f=3) Block 2 (body): body_ops + jmp 1 Block 3 (exit, 1 op): ret
+  b2_len = body_ops.len + 1;
+  ops0 = [IR[#param], IR[#param], pre_op, IR[#jmp], IR[#cmp], IR[#br_if]];
+  a00 = [0, 0, 0, 1, 1, 4];
+  a10 = [0, 0, 0, 0, 0, 2];
+  a20 = [0, 0, 0, 0, 0, 3];
+  imm0 = [0, 1, pre_val, 0, 0, 0];
+  ops = loop i {
+    initial .o = ops0;
+    while i < body_ops.len;
+    o' = o.push(gi(body_ops, i, 0));
+  }.o
+    .push(IR[#jmp])
+    .push(IR[#ret]);
+  a0 = loop i {
+    initial .o = a00;
+    while i < body_a0.len;
+    o' = o.push(gi(body_a0, i, 0));
+  }.o
+    .push(1)
+    .push(0);
+  a1 = loop i {
+    initial .o = a10;
+    while i < body_a1.len;
+    o' = o.push(gi(body_a1, i, 0));
+  }.o
+    .push(0)
+    .push(0);
+  a2 = loop i {
+    initial .o = a20;
+    while i < body_ops.len;
+    o' = o.push(0);
+  }.o
+    .push(0)
+    .push(0);
+  imm = loop i {
+    initial .o = imm0;
+    while i < body_imm.len;
+    o' = o.push(gi(body_imm, i, 0));
+  }.o
+    .push(0)
+    .push(0);
+  n = ops.len;
+  IrFunc(
+    cryptosafe:,
+    host_features: feats,
+    num_blocks: 4,
+    block_start: [0, 4, 6, 6 + b2_len],
+    block_len: [4, 2, b2_len, 1],
+    ops:,
+    types: fill_i(n, TY[#i64]),
+    a0:,
+    a1:,
+    a2:,
+    imm:,
+    secret: fill_i(n, 0),
+    call_args: [],
+    phi_dsts: [],
+    phi_srcs: [],
+  )
+}
+
+local simd_rt_ok(i: X64LoopSimdInst) -> bool = match x64_encode_loop_simd([], i) {
+  #invalidInst -> false,
+  bs -> match x64_decode_loop_simd(bs, 0) {
+    #decodeError -> false,
+    dr -> dr.next_off == bs.len
+      && dr.inst.op == i.op
+      && dr.inst.vreg == i.vreg
+      && dr.inst.vsrc == i.vsrc
+      && dr.inst.base == i.base
+      && dr.inst.disp == i.disp,
+  },
+};
+
+/// Verifies canonical SIMD loop-idiom encode/decode round-trips and malformed-byte rejections.
+test_x64_loop_simd_codec_roundtrip_and_neg() -> bool {
+  ok_rt = simd_rt_ok(mk_loop_simd(X64_LOOP_OP[#vpxor_ymm], 0, 0, 0, 0))
+    && simd_rt_ok(mk_loop_simd(X64_LOOP_OP[#vpxor_ymm], 9, 9, 0, 0))
+    && simd_rt_ok(mk_loop_simd(X64_LOOP_OP[#vpbroadcastq_ymm], 2, 2, 0, 0))
+    && simd_rt_ok(mk_loop_simd(X64_LOOP_OP[#vpbroadcastq_ymm], 11, 3, 0, 0))
+    && simd_rt_ok(mk_loop_simd(X64_LOOP_OP[#vmovdqu_ymm_store], 0, 0, REG[#rdi], 0))
+    && simd_rt_ok(mk_loop_simd(X64_LOOP_OP[#vmovdqu_ymm_store], 12, 0, REG[#r12], 32))
+    && simd_rt_ok(mk_loop_simd(X64_LOOP_OP[#vmovdqu_ymm_store], 4, 0, REG[#rsi], 256))
+    && simd_rt_ok(mk_loop_simd(X64_LOOP_OP[#movdqu_xmm_load], 0, 0, REG[#rsi], 0))
+    && simd_rt_ok(mk_loop_simd(X64_LOOP_OP[#movdqu_xmm_store], 10, 0, REG[#r13], 16))
+    && simd_rt_ok(mk_loop_simd(X64_LOOP_OP[#vzeroupper], 0, 0, 0, 0));
+  neg_reg = match x64_encode_loop_simd([], mk_loop_simd(X64_LOOP_OP[#vpxor_ymm], 16, 0, 0, 0)) {
+    #invalidInst -> true,
+    _ -> false,
+  };
+  // Non-canonical 3-byte VEX for low-reg vpxor (should use 2-byte C5) and redundant REX 0x40 on movdqu.
+  neg_vex3 = match x64_decode_loop_simd([196, 225, 125, 239, 192], 0) { #decodeError -> true, _ -> false };
+  neg_rex = match x64_decode_loop_simd([243, 64, 15, 111, 6], 0) { #decodeError -> true, _ -> false };
+  neg_trunc = match x64_decode_loop_simd([197, 254], 0) { #decodeError -> true, _ -> false };
+  ok_rt && neg_reg && neg_vex3 && neg_rex && neg_trunc
+}
+
+/// Verifies AVX2 32-byte `vmovdqu` constant-fill recognition, lowering, round-trip, and negative controls.
+test_x64_const_fill_vmovdqu_and_neg() -> bool {
+  fn_zero = mk_loop_fn(
+    false,
+    FEAT[#avx2],
+    [IR[#store_i64], IR[#add]],
+    [0, 0],
+    [2, 0],
+    [0, 8],
+    0,
+    IR[#const_i64],
+  );
+  ok_zero = match x64_detect_const_fill(fn_zero, REG[#rdi], REG[#rcx], 0, REG[#rax]) {
+    #noConstFill -> false,
+    p -> p.is_zero
+      && match x64_emit_const_fill_vmovdqu(p) {
+        #invalidInst -> false,
+        bs -> match x64_verify_loop_stream(bs) {
+          #decodeError -> false,
+          cnt -> cnt == 15 && gi(bs, bs.len - 1, -1) == 119,
+        },
+      },
+  };
+  neg_ct = match x64_detect_const_fill(
+    fn_zero with { cryptosafe = true },
+    REG[#rdi],
+    REG[#rcx],
+    0,
+    REG[#rax],
+  ) {
+    #noConstFill -> true,
+    _ -> false,
+  };
+  neg_avx = match x64_detect_const_fill(
+    fn_zero with { host_features = FEAT[#sse2] },
+    REG[#rdi],
+    REG[#rcx],
+    0,
+    REG[#rax],
+  ) {
+    #noConstFill -> true,
+    _ -> false,
+  };
+  neg_alias = match x64_detect_const_fill(fn_zero, REG[#rdi], REG[#rdi], 0, REG[#rax]) {
+    #noConstFill -> true,
+    _ -> false,
+  };
+  fn_call = mk_loop_fn(
+    false,
+    FEAT[#avx2],
+    [IR[#store_i64], IR[#call], IR[#add]],
+    [0, 0, 0],
+    [2, 0, 0],
+    [0, 0, 8],
+    0,
+    IR[#const_i64],
+  );
+  neg_call = match x64_detect_const_fill(fn_call, REG[#rdi], REG[#rcx], 0, REG[#rax]) {
+    #noConstFill -> true,
+    _ -> false,
+  };
+  ok_zero && neg_ct && neg_avx && neg_alias && neg_call
+}
+
+test_x64_const_fill_imm42() -> bool {
+  fn_c42 = mk_loop_fn(
+    false,
+    FEAT[#avx2],
+    [IR[#store_i64], IR[#add]],
+    [0, 0],
+    [2, 0],
+    [0, 8],
+    42,
+    IR[#const_i64],
+  );
+  match x64_detect_const_fill(fn_c42, REG[#rdi], REG[#rcx], 1, REG[#rax]) {
+    #noConstFill -> false,
+    p -> !p.is_zero
+      && p.val_imm == 42
+      && match x64_emit_const_fill_vmovdqu(p) {
+        #invalidInst -> false,
+        bs -> match x64_verify_loop_stream(bs) { #decodeError -> false, cnt -> cnt == 16 },
+      },
+  }
+}
+
+/// Verifies 4x-unrolled strided fill recognition, lowering, round-trip, and negative controls.
+test_x64_strided_fill_4x_and_neg() -> bool {
+  fn_s24 = mk_loop_fn(false, 0, [IR[#store_i64], IR[#add]], [0, 0], [2, 0], [0, 24], 0, IR[#param]);
+  ok_s24 = match x64_detect_strided_fill(fn_s24, REG[#rdi], REG[#rcx], REG[#rdx]) {
+    #noStridedFill -> false,
+    p -> p.stride_bytes == 24
+      && p.unroll_factor == 4
+      && match x64_emit_strided_fill_4x(p) {
+        #invalidInst -> false,
+        bs -> match x64_verify_loop_stream(bs) { #decodeError -> false, cnt -> cnt == 15 },
+      },
+  };
+  fn_bad_s = mk_loop_fn(false, 0, [IR[#store_i64], IR[#add]], [0, 0], [2, 0], [0, 12], 0, IR[#param]);
+  neg_unaligned = match x64_detect_strided_fill(fn_bad_s, REG[#rdi], REG[#rcx], REG[#rdx]) {
+    #noStridedFill -> true,
+    _ -> false,
+  };
+  fn_big_s = mk_loop_fn(false, 0, [IR[#store_i64], IR[#add]], [0, 0], [2, 0], [0, 2048], 0, IR[#param]);
+  neg_big = match x64_detect_strided_fill(fn_big_s, REG[#rdi], REG[#rcx], REG[#rdx]) {
+    #noStridedFill -> true,
+    _ -> false,
+  };
+  neg_ct = match x64_detect_strided_fill(fn_s24 with { cryptosafe = true }, REG[#rdi], REG[#rcx], REG[#rdx]) {
+    #noStridedFill -> true,
+    _ -> false,
+  };
+  neg_alias = match x64_detect_strided_fill(fn_s24, REG[#rdi], REG[#rcx], REG[#rdi]) {
+    #noStridedFill -> true,
+    _ -> false,
+  };
+  ok_s24 && neg_unaligned && neg_big && neg_ct && neg_alias
+}
+
+/// Verifies SSE2 16-byte `xmm` block copy and 2x straight-line unrolling + negative controls.
+test_x64_block_copy_xmm_and_unroll_2x() -> bool {
+  // Body idx 6 = load_i64(a0=1), idx 7 = store_i64(a0=0, a1=6), idx 8 = add(imm=8).
+  fn_cp = mk_loop_fn(
+    false,
+    FEAT[#sse2],
+    [IR[#load_i64], IR[#store_i64], IR[#add]],
+    [1, 0, 0],
+    [0, 6, 0],
+    [0, 0, 8],
+    0,
+    IR[#param],
+  );
+  ok_cp = match x64_detect_block_copy(fn_cp, REG[#rdi], REG[#rsi], REG[#rcx], 0, REG[#rax]) {
+    #noBlockCopy -> false,
+    p -> match x64_emit_block_copy_xmm(p) {
+      #invalidInst -> false,
+      bs -> match x64_verify_loop_stream(bs) { #decodeError -> false, cnt -> cnt == 16 },
+    },
+  };
+  neg_cp_alias = match x64_detect_block_copy(fn_cp, REG[#rdi], REG[#rdi], REG[#rcx], 0, REG[#rax]) {
+    #noBlockCopy -> true,
+    _ -> false,
+  };
+  fn_cp_same_ptr = mk_loop_fn(
+    false,
+    FEAT[#sse2],
+    [IR[#load_i64], IR[#store_i64], IR[#add]],
+    [0, 0, 0],
+    [0, 6, 0],
+    [0, 0, 8],
+    0,
+    IR[#param],
+  );
+  neg_cp_ptr = match x64_detect_block_copy(fn_cp_same_ptr, REG[#rdi], REG[#rsi], REG[#rcx], 0, REG[#rax]) {
+    #noBlockCopy -> true,
+    _ -> false,
+  };
+  neg_cp_sse = match x64_detect_block_copy(
+    fn_cp with { host_features = 0 },
+    REG[#rdi],
+    REG[#rsi],
+    REG[#rcx],
+    0,
+    REG[#rax],
+  ) {
+    #noBlockCopy -> true,
+    _ -> false,
+  };
+  // 2x straight-line counted-loop unrolling: 2 pure ALU ops in body.
+  fn_u2 = mk_loop_fn(false, 0, [IR[#add], IR[#xor]], [0, 0], [0, 0], [3, 7], 0, IR[#const_i64]);
+  ok_u2 = match x64_detect_unroll_2x(fn_u2, REG[#rcx], REG[#rax]) {
+    #noUnroll2x -> false,
+    p -> p.body_ops.len == 2
+      && match x64_emit_unroll_2x(p) {
+        #invalidInst -> false,
+        bs -> match x64_verify_loop_stream(bs) { #decodeError -> false, cnt -> cnt == 14 },
+      },
+  };
+  fn_u2_impure = mk_loop_fn(false, 0, [IR[#add], IR[#div]], [0, 0], [0, 0], [3, 2], 0, IR[#const_i64]);
+  neg_u2_impure = match x64_detect_unroll_2x(fn_u2_impure, REG[#rcx], REG[#rax]) {
+    #noUnroll2x -> true,
+    _ -> false,
+  };
+  neg_u2_ct = match x64_detect_unroll_2x(fn_u2 with { cryptosafe = true }, REG[#rcx], REG[#rax]) {
+    #noUnroll2x -> true,
+    _ -> false,
+  };
+  ok_cp && neg_cp_alias && neg_cp_ptr && neg_cp_sse && ok_u2 && neg_u2_impure && neg_u2_ct
+}

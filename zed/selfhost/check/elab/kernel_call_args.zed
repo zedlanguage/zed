@@ -28,11 +28,8 @@ import check.elab.kernel_bridge_step.{
 import check.elab.lower_call_args.{collect_default_dep_slots, plan_two_phase_call_args};
 import check.s4_core.check_types.{AtomBubblePolicy, atom_bubble_is_none};
 
-/// Sentinel expression ID used on impossible out-of-bounds fallback paths.
-local INVALID_EXPR_ID = -1;
-
-/// Zero index constant for receiver slot lookups.
-local RECV_SLOT_IDX = 0;
+/// Auto-total constant map of local numeric constants.
+local C = { #invalidExprId -> -1, #recvSlotIdx -> 0 };
 
 /// Iterative `zed-kernel` state for Option 2 two-phase call-argument lowering.
 ///
@@ -70,7 +67,7 @@ enter_kernel_two_phase_call(
   w1 = loop i {
     initial .w = w0;
     while i < sources.len;
-    src = sources[sources.len - 1 - i] else #outOfBounds -> #expr(INVALID_EXPR_ID);
+    src = sources[sources.len - 1 - i] else #outOfBounds -> #expr(C[#invalidExprId]);
     w' = w.push(#evalArg(src));
   }.w;
   (ctx, w1.push(#pushNonTail))
@@ -211,7 +208,7 @@ finish_kernel_two_phase_term(ctx: KernelLowerer, st: KCallArgsState, vals: [Term
   (v2, body0) = pop_term(v1);
   (c2, body1) = wrap_let_pairs_rev(c1, st.phase2_lets, body0, st.span);
   (c3, body2) = if has_defaults && st.is_method {
-    match st.slots[RECV_SLOT_IDX] {
+    match st.slots[C[#recvSlotIdx]] {
       #outOfBounds -> (c2, body1),
       #none -> (c2, body1),
       recv_t -> kalloc(c2, #letBind(kernel_this_sym(), recv_t, body1), st.span),
@@ -315,7 +312,7 @@ emit_reordered_kindirect_call(
     initial .lets: [(SymId, TermId)] = [];
     initial .wvars: [TermId] = [];
     while i < args.len;
-    t = args[i] else #outOfBounds -> TermId(raw: RECV_SLOT_IDX);
+    t = args[i] else #outOfBounds -> TermId(raw: C[#recvSlotIdx]);
     (c1, fresh) = kfresh_sym(c);
     (c2, vt) = kalloc(c1, #var(fresh), span);
     c' = c2;

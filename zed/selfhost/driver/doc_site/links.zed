@@ -426,25 +426,25 @@ safe_path_segment(s: Utf8String) -> Utf8String {
   bs = s.bytes();
   raw = loop {
     initial i = 0;
-    initial .out = "";
+    initial .out: [Utf8String] = [];
     initial prev_dot = false;
     while i < bs.len;
     (cp, clen) = utf8_char_at(bs, i);
     step = if clen > 0 then clen else 1;
     if cp == 46 {
-      if out.byte_len > 0 && !prev_dot {
-        out' = out ++ ".";
+      if out.len > 0 && !prev_dot {
+        out' = out.push(".");
         prev_dot' = true;
       };
     } else {
       mapped = if is_ascii_alnum(cp)
         || cp == SLUG_BYTE[#underscore]
         || cp == SLUG_BYTE[#hyphen] then bytes_slice_str(bs, i, i + step) else "-";
-      out' = out ++ mapped;
+      out' = out.push(mapped);
       prev_dot' = false;
     };
     i' = i + step;
-  }.out;
+  }.out.concat("");
   rbs = raw.bytes();
   end = loop {
     initial .j = rbs.len;

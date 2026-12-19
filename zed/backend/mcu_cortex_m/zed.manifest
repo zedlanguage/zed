@@ -1,0 +1,4 @@
+// Pure-Zed ARM Cortex-M (Thumb-1 / Thumb-2 / Armv7E-M) MCU backend & static ELF32 vector-table linker (`PortCaps = []`).
+
+version = "0.1.0";
+compiler = "0.1.0";

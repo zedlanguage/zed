@@ -23,11 +23,8 @@ import check.elab.lower_gen.rec_zir_work.{emit_general_shape_driver_call_with_ar
 import check.s4_core.plan_types.{RecShapeGraph};
 import check.s4_core.util.{get_int_or};
 
-/// Zero count constant (`0`).
-local ZERO_COUNT = 0;
-
-/// Single step offset for reverse iteration (`1`).
-local STEP_ONE = 1;
+/// Auto-total constant map of local numeric constants.
+local C = { #zeroCount -> 0, #stepOne -> 1 };
 
 /// Open short-circuit guard wrapping a recursive tour when the receiver or a callable may carry a loose
 /// failure atom.
@@ -47,7 +44,7 @@ emit_recv_loose_atom_pred(
 ) -> (ZirLowerer, ValueId) {
   bool_f = edge_fact_typed(#bool);
   (c1, is_any) = zir_emit_prim(ctx, reg, #isAnyAtom, [recv_val], bool_f, span);
-  if valid_tags.len == ZERO_COUNT { (c1, is_any) } else {
+  if valid_tags.len == C[#zeroCount] { (c1, is_any) } else {
     (c2, br_non_atom, _) = zir_create_region(c1, #gammaBranch, []);
     (c3, f_val) = zir_emit_const(c2, br_non_atom, #bool(false), bool_f, span);
     c4 = zir_set_region_results(c3, br_non_atom, [f_val]);
@@ -93,7 +90,7 @@ open_rec_tour_bubble_guards(
     initial .c = c0;
     initial .guards: [BubbleGuard] = g0;
     while i < callables.len;
-    cb_val = get_int_or(callables, i, ZERO_COUNT);
+    cb_val = get_int_or(callables, i, C[#zeroCount]);
     (ca, is_bad) = zir_emit_prim(c, c.cur_region, #isAnyAtom, [cb_val], bool_f, span);
     (cb, ok_br, _) = zir_create_region(ca, #gammaBranch, []);
     g = BubbleGuard(outer_reg: cb.cur_region, is_bad:, bad_val: cb_val, ok_br:);
@@ -157,7 +154,7 @@ emit_guarded_rec_tour(
     initial .c = c2;
     initial .out = cur_out0;
     while i < guards.len;
-    idx = guards.len - STEP_ONE - i;
+    idx = guards.len - C[#stepOne] - i;
     (c', out') = match guards[idx] {
       #outOfBounds -> (c, out),
       g -> {

@@ -12,7 +12,7 @@ import opt.interproc_sroa.analyze_cands.{
   node_outs,
 };
 import zir.facts.{EdgeFact, edge_fact_typed};
-import zir.ir.{ValueDef, ValueOrigin, ZirModule};
+import zir.ir.{Node, Region, ValueDef, ValueOrigin, ZirModule};
 import zir.ir_ids.{ConstId, NodeId, RegionId, ValueId};
 import zir.ir_ops.{IdSpan, id_span_checked_range, id_span_empty, id_span_new};
 
@@ -64,12 +64,16 @@ alloc_value(m: ZirModule, region: RegionId, origin: ValueOrigin, fact: EdgeFact)
 /// Updates the `ValueOrigin` of [vid] in [m].
 set_origin(m: ZirModule, vid: ValueId, origin: ValueOrigin) -> ZirModule = match m.values[vid] {
   #outOfBounds -> m,
-  vd -> m with { values = m.values.set(vid, vd with { origin = origin }) else #outOfBounds -> m.values },
+  vd -> {
+    empty_vs: [ValueDef] = [];
+    m with { values = m.values.set(vid, vd with { origin = origin }) else #outOfBounds -> empty_vs }
+  },
 };
 
 /// Updates the `EdgeFact` of [vid] in [m].
 set_fact(m: ZirModule, vid: ValueId, fact: EdgeFact) -> ZirModule = if vid >= 0 && vid < m.edge_facts.len {
-  m with { edge_facts = m.edge_facts.set(vid, fact) else #outOfBounds -> m.edge_facts }
+  empty_ef: [EdgeFact] = [];
+  m with { edge_facts = m.edge_facts.set(vid, fact) else #outOfBounds -> empty_ef }
 } else { m };
 
 /// Appends projection remaps for one [ProjSite] slice onto `(rm, dp, pf)`.
@@ -87,8 +91,11 @@ local record_proj_sites(
     while pi < projs.len;
     ps = projs[pi]
       else #outOfBounds -> ProjSite(proj_nid: K[#invalidIdx], out_vid: K[#invalidIdx], field_idx: 0);
+    empty_v: [ValueId] = [];
     sv = scalars[ps.field_idx] else #outOfBounds -> K[#invalidIdx];
-    rr' = rr.set(ps.out_vid, sv) else #outOfBounds -> rr;
+    rr' = if ps.out_vid >= 0 && ps.out_vid < rr.len {
+      rr.set(ps.out_vid, sv) else #outOfBounds -> empty_v
+    } else { rr };
     dd' = dd.push(ps.proj_nid);
     cc' = cc + 1;
   };
@@ -216,9 +223,12 @@ local neutralize_node(m: ZirModule, nid: NodeId, unit_cid: ConstId) -> ZirModule
   outs = node_outs(m, nid);
   m1 = match m.nodes[nid] {
     #outOfBounds -> m,
-    nd -> m with {
-      nodes = m.nodes.set(nid, nd with { kind = #constVal(unit_cid), inputs = id_span_empty() })
-        else #outOfBounds -> m.nodes,
+    nd -> {
+      empty_ns: [Node] = [];
+      m with {
+        nodes = m.nodes.set(nid, nd with { kind = #constVal(unit_cid), inputs = id_span_empty() })
+          else #outOfBounds -> empty_ns,
+      }
     },
   };
   loop i {
@@ -246,8 +256,9 @@ local compute_use_counts(m: ZirModule) -> [int] {
           initial .acc = cnt;
           while ri < reg.results.len;
           rv = reg.results[ri] else #outOfBounds -> K[#invalidIdx];
+          empty_i: [int] = [];
           cur = acc[rv] else #outOfBounds -> K[#invalidIdx];
-          acc' = if cur >= 0 { acc.set(rv, cur + 1) else #outOfBounds -> acc } else { acc };
+          acc' = if cur >= 0 { acc.set(rv, cur + 1) else #outOfBounds -> empty_i } else { acc };
         }.acc;
         loop ni {
           initial .acc = c1;
@@ -258,8 +269,9 @@ local compute_use_counts(m: ZirModule) -> [int] {
             initial .a = acc;
             while ii < ins.len;
             iv = ins[ii] else #outOfBounds -> K[#invalidIdx];
+            empty_i: [int] = [];
             cur = a[iv] else #outOfBounds -> K[#invalidIdx];
-            a' = if cur >= 0 { a.set(iv, cur + 1) else #outOfBounds -> a } else { a };
+            a' = if cur >= 0 { a.set(iv, cur + 1) else #outOfBounds -> empty_i } else { a };
           }.a;
         }.acc
       },
@@ -295,7 +307,8 @@ apply_remaps_and_neutralize(
           rv = reg.results[ri] else #outOfBounds -> K[#invalidIdx];
           out' = out.push(resolve_remap(val_remap, rv));
         }.out;
-        acc.set(rid, reg with { results = res2 }) else #outOfBounds -> acc
+        empty_rs: [Region] = [];
+        acc.set(rid, reg with { results = res2 }) else #outOfBounds -> empty_rs
       },
     };
   }.acc;
@@ -312,7 +325,8 @@ apply_remaps_and_neutralize(
           pos = r_start + idx;
           ov = p[pos] else #outOfBounds -> K[#invalidIdx];
           nv = resolve_remap(val_remap, ov);
-          p' = if nv != ov { p.set(pos, nv) else #outOfBounds -> p } else { p };
+          empty_v: [ValueId] = [];
+          p' = if nv != ov { p.set(pos, nv) else #outOfBounds -> empty_v } else { p };
         }.p,
       },
     };
@@ -332,7 +346,8 @@ apply_remaps_and_neutralize(
     mnid = maybe_dead_makes[i] else #outOfBounds -> K[#invalidIdx];
     already = seen[mnid] else #outOfBounds -> true;
     if !already {
-      seen' = seen.set(mnid, true) else #outOfBounds -> seen;
+      empty_b: [bool] = [];
+      seen' = seen.set(mnid, true) else #outOfBounds -> empty_b;
       outs = node_outs(cur, mnid);
       if outs.len == 1 {
         ov = outs[0] else #outOfBounds -> K[#invalidIdx];

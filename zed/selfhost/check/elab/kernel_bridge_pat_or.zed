@@ -15,11 +15,8 @@ import check.elab.kernel_bridge_pat_cond.{WrapFrame};
 import check.elab.kernel_bridge_step.{KernelLowerer, def_sym, kalloc, kfresh_sym};
 import check.s4_core.util.{sym_span_key};
 
-/// Tuple index `0` for the match-succeeded boolean flag in `(ok, payload)`.
-local PACK_OK_IDX = 0;
-
-/// Tuple index `1` for the bound-values payload in `(ok, payload)`.
-local PACK_VAL_IDX = 1;
+/// Auto-total constant map of local numeric constants.
+local C = { #packOkIdx -> 0, #packValIdx -> 1 };
 
 /// Flattens nested `#or(alts)` patterns iteratively into a deterministic left-to-right list of leaf
 /// alternatives.
@@ -167,11 +164,11 @@ unpack_nested_or_binders(
   (c1, res_sym) = kfresh_sym(ctx);
   w1 = wraps.push(#letBind(res_sym, decision));
   (c2, res_var) = kalloc(c1, #var(res_sym), span);
-  (va1, v0) = val_int(c2.va, int_from_zed(PACK_OK_IDX));
+  (va1, v0) = val_int(c2.va, int_from_zed(C[#packOkIdx]));
   (c3, idx0) = kalloc(c2 with { va = va1 }, #lit(v0), span);
   (c4, ok_flag) = kalloc(c3, #prim(#tupleGet, [res_var, idx0]), span);
   w2 = w1.push(#guardIf(ok_flag));
-  (va2, v1) = val_int(c4.va, int_from_zed(PACK_VAL_IDX));
+  (va2, v1) = val_int(c4.va, int_from_zed(C[#packValIdx]));
   (c5, idx1) = kalloc(c4 with { va = va2 }, #lit(v1), span);
   (c6, packed) = kalloc(c5, #prim(#tupleGet, [res_var, idx1]), span);
   _ = fail_call;

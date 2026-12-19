@@ -6,7 +6,7 @@
 
 import bytes_util.{fits_i8, gi, read_i32_le, sign_extend_8};
 import inst.{OP, X64Inst, inst_rr, inst_zero, mk_inst};
-import x64_enc_consts.{MODRM, OPC_0F, REGBITS, SIB, WIDTH};
+import x64_enc_consts.{DEC_LEN, MODRM, OPC_0F, REGBITS, SIB, WIDTH};
 
 /// Result of decoding one canonical x86-64 instruction at byte offset `off`.
 ///
@@ -192,7 +192,7 @@ dec_two_byte_0f(buf: [int], off: int, has_rex: bool, rw: int, rr: int, rx: int, 
       dst = bitAnd(m, REGBITS[#low3_mask]) + rb * REGBITS[#hi_step];
       if has_rex != dst >= REGBITS[#spl_first] then #decodeError else DecodeResult(
         inst: mk_inst(OP[#setcc], dst, 0, 0, 0, b1 - OPC_0F[#setcc_base], 0, 0),
-        next_off: off + 3,
+        next_off: off + DEC_LEN[#opc_0f_rr],
       )
     }
   } else if b1 >= OPC_0F[#cmovcc_base] && b1 <= OPC_0F[#cmovcc_max] {
@@ -211,7 +211,7 @@ dec_two_byte_0f(buf: [int], off: int, has_rex: bool, rw: int, rr: int, rx: int, 
           0,
           0,
         ),
-        next_off: off + 3,
+        next_off: off + DEC_LEN[#opc_0f_rr],
       )
     }
   } else if b1 == OPC_0F[#imul_rr] || b1 == OPC_0F[#movzx_r8] {
@@ -225,7 +225,7 @@ dec_two_byte_0f(buf: [int], off: int, has_rex: bool, rw: int, rr: int, rx: int, 
           bitAnd(shr(m, MODRM[#reg_shift]), REGBITS[#low3_mask]) + rr * REGBITS[#hi_step],
           bitAnd(m, REGBITS[#low3_mask]) + rb * REGBITS[#hi_step],
         ),
-        next_off: off + 3,
+        next_off: off + DEC_LEN[#opc_0f_rr],
       )
     }
   } else { #decodeError }

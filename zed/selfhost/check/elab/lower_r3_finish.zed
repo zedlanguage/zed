@@ -37,11 +37,8 @@ import check.s4_core.typed_unit.{typed_indirect_call_arg_order};
 import check.s4_core.util.{get_int_or};
 import check.s4_core.zir_step_types.{R3Step};
 
-/// Maximum signed 64-bit integer sentinel used as open upper bound for `#drop` in `#seqSlice`.
-local I64_MAX_SENTINEL = 9223372036854775807;
-
-/// Minimum argument count for a 3-region binary join carrying 3 explicit Venn handler closures.
-local JOIN3_HANDLER_ARG_COUNT = 5;
+/// Auto-total constant map of local numeric constants.
+local C = { #i64MaxSentinel -> 9223372036854775807, #join3HandlerArgCount -> 5 };
 
 /// Fine-grained R3 completion frame mirroring every variant of Rust `lower_r3_ops::R3Step`.
 type DetailedR3Step = #seqSort(int, bool, EdgeFact, Span)
@@ -260,11 +257,11 @@ local emit_det_join3(
   span: Span,
   vals: [ValueId],
 ) -> (ZirLowerer, [ValueId], ValueId) {
-  cnt = if has_handlers then JOIN3_HANDLER_ARG_COUNT else 2;
+  cnt = if has_handlers then C[#join3HandlerArgCount] else 2;
   (vr, raw) = drain_vals(vals, cnt);
   (c0, fv) = emit_i64_const(ctx, flags, span);
   base = [get_int_or(raw, 0, 0), get_int_or(raw, 1, 0), fv];
-  op_args = if has_handlers then base ++ raw.slice(2, JOIN3_HANDLER_ARG_COUNT) else base;
+  op_args = if has_handlers then base ++ raw.slice(2, C[#join3HandlerArgCount]) else base;
   (c1, v) = zir_emit_prim(c0, c0.cur_region, #join3, op_args, fact, span);
   (c1, vr, v)
 }
@@ -332,7 +329,7 @@ local emit_seq_slice_prim(
       (cz, [a0, zv, a1])
     },
     #drop -> {
-      (cm, mv) = emit_i64_const(ctx, I64_MAX_SENTINEL, span);
+      (cm, mv) = emit_i64_const(ctx, C[#i64MaxSentinel], span);
       (cm, [a0, a1, mv])
     },
     #rangeArg -> {
@@ -388,12 +385,12 @@ local emit_zir_join_op(
     span,
   )
 } else {
-  has_h = args.len >= JOIN3_HANDLER_ARG_COUNT;
+  has_h = args.len >= C[#join3HandlerArgCount];
   f0 = encode_join_policy_flags(plan);
   flags = if has_h then bitOr(f0, JOIN3_FLAG_HAS_HANDLERS) else f0;
   (c0, fv) = emit_i64_const(ctx, flags, span);
   base = [get_int_or(args, 0, 0), get_int_or(args, 1, 0), fv];
-  op_args = if has_h then base ++ args.slice(2, JOIN3_HANDLER_ARG_COUNT) else base;
+  op_args = if has_h then base ++ args.slice(2, C[#join3HandlerArgCount]) else base;
   zir_emit_prim(c0, c0.cur_region, #join3, op_args, fact, span)
 };
 

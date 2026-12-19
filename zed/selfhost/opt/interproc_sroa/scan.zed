@@ -60,18 +60,20 @@ local fill_empty_nodes(n: int) -> [[NodeId]] = loop i {
 local push_use_bucket(buckets: [[ValUse]], idx: int, u: ValUse) -> [[ValUse]] = if idx >= 0
   && idx < buckets.len {
   empty_u: [ValUse] = [];
+  empty_b: [[ValUse]] = [];
   cur = buckets[idx] else #outOfBounds -> empty_u;
-  detached = buckets.set(idx, empty_u) else #outOfBounds -> buckets;
-  detached.set(idx, cur.push(u)) else #outOfBounds -> detached
+  detached = buckets.set(idx, empty_u) else #outOfBounds -> empty_b;
+  detached.set(idx, cur.push(u)) else #outOfBounds -> empty_b
 } else { buckets };
 
 /// Appends [nid] to `buckets[idx]` in amortized `O(1)` by detaching the bucket before pushing.
 local push_node_bucket(buckets: [[NodeId]], idx: int, nid: NodeId) -> [[NodeId]] = if idx >= 0
   && idx < buckets.len {
   empty_n: [NodeId] = [];
+  empty_b: [[NodeId]] = [];
   cur = buckets[idx] else #outOfBounds -> empty_n;
-  detached = buckets.set(idx, empty_n) else #outOfBounds -> buckets;
-  detached.set(idx, cur.push(nid)) else #outOfBounds -> detached
+  detached = buckets.set(idx, empty_n) else #outOfBounds -> empty_b;
+  detached.set(idx, cur.push(nid)) else #outOfBounds -> empty_b
 } else { buckets };
 
 /// Appends every region in `m.region_pool[span]` onto [stack].
@@ -137,9 +139,10 @@ local compute_in_crypto(m: ZirModule) -> [bool] {
     initial .stk = seed;
     while stk.len > 0 && step <= nr * K[#regionStepMult] + 1;
     (rest, top) = stk.pop() else #empty -> (empty_stk, RegionCryptoItem(rid: K[#invalidIdx], crypto: false));
-    in_c' = if top.rid >= 0 && top.rid < nr { in_c.set(top.rid, top.crypto) else #outOfBounds -> in_c } else {
-      in_c
-    };
+    empty_b: [bool] = [];
+    in_c' = if top.rid >= 0 && top.rid < in_c.len {
+      in_c.set(top.rid, top.crypto) else #outOfBounds -> empty_b
+    } else { in_c };
     stk' = match m.regions[top.rid] {
       #outOfBounds -> rest,
       reg -> loop ni {
@@ -157,7 +160,8 @@ local compute_in_crypto(m: ZirModule) -> [bool] {
 
 /// Marks [fid] as `true` in [mask] when in bounds.
 local mark_one(mask: [bool], fid: FuncId) -> [bool] = if fid >= 0 && fid < mask.len {
-  mask.set(fid, true) else #outOfBounds -> mask
+  empty_b: [bool] = [];
+  mask.set(fid, true) else #outOfBounds -> empty_b
 } else { mask };
 
 /// Marks every [FuncId] in [fids] as `true` in [mask].

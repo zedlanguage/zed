@@ -18,14 +18,8 @@ import zir.ir.{
 };
 import zir.ir_ops.{id_span_empty};
 
-/// Lower bound of synthetic AD symbol raw IDs (`0x7000_0000`).
-local AD_SYNTH_SYM_LO = 1879048192;
-
-/// Upper bound of synthetic AD symbol raw IDs (`0x7FFF_FFFF`).
-local AD_SYNTH_SYM_HI = 2147483647;
-
-/// Maximum node count for an AD callee eligible for inlining (`128`).
-local MAX_INLINE_AD_NODES = 128;
+/// Grouped constants for synthetic AD symbol range and bounded callee node budget.
+local ELIG_K = { #synthSymLo -> 1879048192, #synthSymHi -> 2147483647, #maxNodes -> 128 };
 
 /// Returns a default empty `FuncDef` sentinel.
 inline_empty_func() -> FuncDef = FuncDef(name: sym_id(0), body: 0, exported: false, span: span_synthetic());
@@ -47,7 +41,7 @@ local is_ad_candidate(src: ZirModule, fid: int) -> bool {
   }.hit;
   if in_sites { true } else {
     fd = src.funcs[fid] else #outOfBounds -> inline_empty_func();
-    fd.name.raw >= AD_SYNTH_SYM_LO && fd.name.raw <= AD_SYNTH_SYM_HI
+    fd.name.raw >= ELIG_K[#synthSymLo] && fd.name.raw <= ELIG_K[#synthSymHi]
   }
 }
 
@@ -62,7 +56,7 @@ local is_pure_bounded_callee(src: ZirModule, root: int, crypto_set: Map(int, boo
     (rest, rid) = stack.pop() else #empty -> (empty_i, -1);
     reg = src.regions[rid] else #outOfBounds -> empty_zir_region();
     n_tot = total_nodes + reg.nodes.len;
-    if n_tot > MAX_INLINE_AD_NODES {
+    if n_tot > ELIG_K[#maxNodes] {
       ok' = false;
       stack' = rest;
     } else {

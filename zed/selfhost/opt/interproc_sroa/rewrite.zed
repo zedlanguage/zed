@@ -17,7 +17,7 @@ import opt.interproc_sroa.rewrite_ops.{
 };
 import opt.interproc_sroa.shape.{extract_canonical_field_vals};
 import zir.facts.{edge_fact_unknown};
-import zir.ir.{ZirModule};
+import zir.ir.{Node, Region, ZirModule};
 import zir.ir_ids.{FuncId, NodeId, ValueId};
 
 /// Sentinel invalid index.
@@ -75,8 +75,10 @@ local rewrite_region_params_and_loads(
 ) -> ZirModule = match m.regions[body_rid] {
   #outOfBounds -> m,
   reg -> {
+    empty_rs: [Region] = [];
+    empty_ns: [Node] = [];
     m_r = m with {
-      regions = m.regions.set(body_rid, reg with { params = new_p }) else #outOfBounds -> m.regions,
+      regions = m.regions.set(body_rid, reg with { params = new_p }) else #outOfBounds -> empty_rs,
     };
     loop ni {
       initial .mm = m_r;
@@ -88,7 +90,7 @@ local rewrite_region_params_and_loads(
           #loadParam(idx) -> {
             noff = offs[idx] else #outOfBounds -> idx;
             mm with {
-              nodes = mm.nodes.set(nid, nd with { kind = #loadParam(noff) }) else #outOfBounds -> mm.nodes,
+              nodes = mm.nodes.set(nid, nd with { kind = #loadParam(noff) }) else #outOfBounds -> empty_ns,
             }
           },
           _ -> mm,
@@ -211,9 +213,10 @@ local expand_func_returns(m: ZirModule, plan: InterprocSroaPlan, stats: Interpro
               #outOfBounds -> mm,
               nd -> match nd.kind {
                 #returnNode -> {
+                  empty_ns: [Node] = [];
                   (mm1, sp) = push_value_pool(mm, er.new_r);
                   mm1 with {
-                    nodes = mm1.nodes.set(nid, nd with { inputs = sp }) else #outOfBounds -> mm1.nodes,
+                    nodes = mm1.nodes.set(nid, nd with { inputs = sp }) else #outOfBounds -> empty_ns,
                   }
                 },
                 _ -> mm,
@@ -286,13 +289,17 @@ local expand_return_call_outputs(m: ZirModule, plan: InterprocSroaPlan) -> (ZirM
           srow' = srow.push(sv1);
         };
         (cm1, out_sp) = push_value_pool(co.om, co.new_o);
+        empty_ns: [Node] = [];
+        empty_exp: [[[ValueId]]] = [];
         cm' = match cm1.nodes[call_nid] {
           #outOfBounds -> cm1,
           nd -> cm1 with {
-            nodes = cm1.nodes.set(call_nid, nd with { outputs = out_sp }) else #outOfBounds -> cm1.nodes,
+            nodes = cm1.nodes.set(call_nid, nd with { outputs = out_sp }) else #outOfBounds -> empty_ns,
           },
         };
-        ce' = ce.set(call_nid, co.srow) else #outOfBounds -> ce;
+        ce' = if call_nid >= 0 && call_nid < ce.len {
+          ce.set(call_nid, co.srow) else #outOfBounds -> empty_exp
+        } else { ce };
       };
       cur' = cs.cm;
       exp' = cs.ce;
@@ -345,8 +352,9 @@ local rewrite_single_call_inputs(
   (m1, in_sp) = push_value_pool(m, ci_st.new_i);
   m2 = match m1.nodes[call_nid] {
     #outOfBounds -> m1,
-    nd -> m1 with {
-      nodes = m1.nodes.set(call_nid, nd with { inputs = in_sp }) else #outOfBounds -> m1.nodes,
+    nd -> {
+      empty_ns: [Node] = [];
+      m1 with { nodes = m1.nodes.set(call_nid, nd with { inputs = in_sp }) else #outOfBounds -> empty_ns }
     },
   };
   (m2, ci_st.mk)
@@ -374,8 +382,9 @@ local rewrite_param_call_inputs(
       loop ci {
         initial .a = tc;
         while ci < calls.len;
+        empty_b: [bool] = [];
         cn = calls[ci] else #outOfBounds -> INVALID_IDX;
-        a' = a.set(cn, true) else #outOfBounds -> a;
+        a' = if cn >= 0 && cn < a.len { a.set(cn, true) else #outOfBounds -> empty_b } else { a };
       }.a
     } else { tc };
   }.tc;
@@ -391,8 +400,11 @@ local rewrite_param_call_inputs(
         initial .ctc = tc;
         initial .cmk = makes;
         while ci < calls.len;
+        empty_b: [bool] = [];
         call_nid = calls[ci] else #outOfBounds -> INVALID_IDX;
-        ctc1 = ctc.set(call_nid, true) else #outOfBounds -> ctc;
+        ctc1 = if call_nid >= 0 && call_nid < ctc.len {
+          ctc.set(call_nid, true) else #outOfBounds -> empty_b
+        } else { ctc };
         (cm2, cmk2) = rewrite_single_call_inputs(cm, plan, fid, call_nid, expanded_call_res, cmk);
         cm' = cm2;
         ctc' = ctc1;

@@ -6,6 +6,45 @@
 //! 4. Pure `O(1)` zero-allocation 256-bit SoA seal index & slot verifier ([bm_o1_verify_seal_slot])
 //! 5. Strict RFC-8259 `zed.bootstrap.zed0.v1` JSON manifest serializer ([bm_render_zed0_manifest_json])
 
+/// Auto-total map of Zed0 release-chain sizes, counts, bitmasks, tag lengths, and formatting constants.
+local BM_C = {
+  #elfMax -> 16777216,
+  #compilerUnits -> 25,
+  #libzedCore -> 14,
+  #corpusTotal -> 31,
+  #limbBytes -> 8,
+  #byteBits -> 8,
+  #u8Mask -> 255,
+  #i31Mask -> 2147483647,
+  #u32Mask -> 4294967295,
+  #knuthMult -> 2654435761,
+  #rustPrefixLen -> 16,
+  #zed0PrefixLen -> 6,
+  #maxVerTail -> 15,
+  #maxVerDigits -> 5,
+  #asciiDot -> 46,
+  #decBase -> 10,
+  #asciiZero -> 48,
+  #asciiHexOff -> 87,
+  #nibShift -> 4,
+  #nibMask -> 15,
+  #i64Max -> 9223372036854775807,
+};
+
+/// Auto-total map of Zed0 release-chain seal error codes (`0..=9`).
+local BM_ERR = {
+  #ok -> 0,
+  #badTags -> 1,
+  #brokenChain -> 2,
+  #hygiene -> 3,
+  #fixpoint -> 4,
+  #ddc -> 5,
+  #tcb -> 6,
+  #coverage -> 7,
+  #scaling -> 8,
+  #notRetired -> 9,
+};
+
 /// Safe integer array lookup returning `0` on `#outOfBounds`.
 local bm_g(a: [int], i: int) -> int = a[i] else #outOfBounds -> 0;
 
@@ -27,15 +66,19 @@ bm_dig_eq(a: BmDigest256, b: BmDigest256) -> bool = a.d0 == b.d0
 bm_dig_nonzero(d: BmDigest256) -> bool = d.d0 != 0 || d.d1 != 0 || d.d2 != 0 || d.d3 != 0;
 
 /// Maps nibble [n] (`0..=15`) to its lowercase hexadecimal digit string.
-local bm_hex_nib(n: int[0..=15]) -> Utf8String = from_codepoint(if n < 10 then 48 + n else 87 + n);
+local bm_hex_nib(n: int[0..=15]) -> Utf8String = from_codepoint(
+  if n < BM_C[#decBase] then BM_C[#asciiZero] + n else BM_C[#asciiHexOff] + n,
+);
 
-/// Encodes one 64-bit limb [v] as 16 lowercase little-endian hex characters.
+/// Encodes one 64-bit limb [v] as 16 lowercase little-endian hex characters without loop `++`.
 local bm_limb_to_hex16(v: int) -> Utf8String = loop i {
-  while i < 8;
-  initial .out = "";
-  byte_v = bitAnd(shr(v, i * 8), 255);
-  out' = out ++ bm_hex_nib(bitAnd(shr(byte_v, 4), 15)) ++ bm_hex_nib(bitAnd(byte_v, 15));
-}.out;
+  while i < BM_C[#limbBytes];
+  initial .parts: [Utf8String] = [];
+  byte_v = bitAnd(shr(v, i * BM_C[#byteBits]), BM_C[#u8Mask]);
+  hi = bm_hex_nib(bitAnd(shr(byte_v, BM_C[#nibShift]), BM_C[#nibMask]));
+  lo = bm_hex_nib(bitAnd(byte_v, BM_C[#nibMask]));
+  parts' = parts.push(hi).push(lo);
+}.parts.concat("");
 
 /// Encodes all four 64-bit limbs of [d] as 64 lowercase little-endian hex characters.
 bm_dig_to_hex(d: BmDigest256) -> Utf8String = bm_limb_to_hex16(d.d0)
@@ -45,11 +88,12 @@ bm_dig_to_hex(d: BmDigest256) -> Utf8String = bm_limb_to_hex16(d.d0)
 
 /// Overflow-free 31-bit deterministic mixer combining [a] and [b] for 256-bit seal composition.
 local bm_mix(a: int, b: int) -> int {
-  xa = bitAnd(a, 2147483647);
-  xb = bitAnd(b, 2147483647);
+  m31 = BM_C[#i31Mask];
+  xa = bitAnd(a, m31);
+  xb = bitAnd(b, m31);
   m0 = bitXor(xa * 131 + xb, shr(xa, 7));
   m1 = bitXor(m0, shr(xb, 11));
-  bitAnd(m1, 2147483647) + shl(bitAnd(bitXor(shr(a, 31), shr(b, 17)), 2147483647), 31)
+  bitAnd(m1, m31) + shl(bitAnd(bitXor(shr(a, 31), shr(b, 17)), m31), 31)
 }
 
 /// Combines 256-bit digests [a] and [b] with rotated limb mixing for append-only chain sealing.
@@ -72,9 +116,8 @@ local bm_prefix_eq(s: Bytes, pat: [int]) -> bool = if s.len < pat.len then false
 /// Parses `<major>.<minor>` decimal version tail (`1..5` digits each) starting at [start] in [s].
 ///
 /// Returns `(ok, major, minor)`.
-local bm_parse_ver_tail(s: Bytes, start: int) -> (bool, int, int) = if start >= s.len || s.len - start > 15 {
-  (false, 0, 0)
-} else {
+local bm_parse_ver_tail(s: Bytes, start: int) -> (bool, int, int) = if start >= s.len
+  || s.len - start > BM_C[#maxVerTail] { (false, 0, 0) } else {
   sim = loop {
     initial i = start;
     initial .phase = 0;
@@ -86,12 +129,13 @@ local bm_parse_ver_tail(s: Bytes, start: int) -> (bool, int, int) = if start >= 
     while i < s.len && ok;
     b = bm_gb(s, i);
     is_dig = b is int[48..=57];
-    is_dot = b == 46;
-    ok' = if phase == 0 then is_dig && maj_d < 5 || is_dot && maj_d > 0 else is_dig && min_d < 5;
+    is_dot = b == BM_C[#asciiDot];
+    ok' = if phase == 0 then is_dig && maj_d < BM_C[#maxVerDigits] || is_dot && maj_d > 0 else is_dig
+      && min_d < BM_C[#maxVerDigits];
     phase' = if phase == 0 && is_dot then 1 else phase;
-    maj' = if phase == 0 && is_dig then maj * 10 + (b - 48) else maj;
+    maj' = if phase == 0 && is_dig then maj * BM_C[#decBase] + (b - BM_C[#asciiZero]) else maj;
     maj_d' = if phase == 0 && is_dig then maj_d + 1 else maj_d;
-    minv' = if phase == 1 && is_dig then minv * 10 + (b - 48) else minv;
+    minv' = if phase == 1 && is_dig then minv * BM_C[#decBase] + (b - BM_C[#asciiZero]) else minv;
     min_d' = if phase == 1 && is_dig then min_d + 1 else min_d;
     i' = i + 1;
   };
@@ -103,8 +147,8 @@ bm_valid_chain_tags(rust_tag: Bytes, zed0_tag: Bytes) -> bool {
   rust_pat = [114, 117, 115, 116, 45, 98, 111, 111, 116, 115, 116, 114, 97, 112, 45, 118];
   zed0_pat = [122, 101, 100, 48, 45, 118];
   if !bm_prefix_eq(rust_tag, rust_pat) || !bm_prefix_eq(zed0_tag, zed0_pat) { false } else {
-    rv = bm_parse_ver_tail(rust_tag, 16);
-    zv = bm_parse_ver_tail(zed0_tag, 6);
+    rv = bm_parse_ver_tail(rust_tag, BM_C[#rustPrefixLen]);
+    zv = bm_parse_ver_tail(zed0_tag, BM_C[#zed0PrefixLen]);
     rv[0] && zv[0] && (zv[1] > rv[1] || zv[1] == rv[1] && zv[2] >= rv[2])
   }
 }
@@ -177,7 +221,7 @@ struct Zed0SealVerdict {
 
 /// Verifies ELF size `< 16 MiB`, zero symbol/rpath/debug leaks, and hermetic execution for [l].
 local bm_link_hygiene_ok(l: Zed0ChainLink) -> bool = l.elf_bytes > 0
-  && l.elf_bytes < 16777216
+  && l.elf_bytes < BM_C[#elfMax]
   && l.compiler_syms == 0
   && l.host_rpaths == 0
   && l.debug_bytes == 0
@@ -218,21 +262,23 @@ bm_verify_zed0_seal(b: Zed0ReleaseBundle) -> Zed0SealVerdict {
     && bm_dig_eq(b.ddc_stage2_a, b.stage2.elf_digest)
     && !b.trojan_detected;
   tcb_ok = b.trace_order_proved && b.postlink_tcb_routines > 0;
-  cov_ok = b.compiler_units == 25
-    && b.libzed_core_count == 14
-    && b.corpus_passed == 31
+  cov_ok = b.compiler_units == BM_C[#compilerUnits]
+    && b.libzed_core_count == BM_C[#libzedCore]
+    && b.corpus_passed == BM_C[#corpusTotal]
     && b.equiv_divergences == 0;
   scale_ok = b.scale_1c_us > 0 && b.scale_16c_us > 0 && b.scale_digest_invariant;
-  ec = if !tags_ok { 1 } else if !linked { 2 } else if !hyg { 3 } else if !fp_eq { 4 } else if !ddc_eq {
-    5
-  } else if !tcb_ok { 6 } else if !cov_ok { 7 } else if !scale_ok { 8 } else if !b.rust_retired { 9 } else {
-    0
-  };
+  ec = if !tags_ok { BM_ERR[#badTags] } else if !linked { BM_ERR[#brokenChain] } else if !hyg {
+    BM_ERR[#hygiene]
+  } else if !fp_eq { BM_ERR[#fixpoint] } else if !ddc_eq { BM_ERR[#ddc] } else if !tcb_ok {
+    BM_ERR[#tcb]
+  } else if !cov_ok { BM_ERR[#coverage] } else if !scale_ok { BM_ERR[#scaling] } else if !b.rust_retired {
+    BM_ERR[#notRetired]
+  } else { BM_ERR[#ok] };
   s01 = bm_seal_combine(b.stage0_digest, b.stage1.elf_digest);
   s23 = bm_seal_combine(b.stage2.elf_digest, b.stage3.elf_digest);
   seal = bm_seal_combine(bm_seal_combine(s01, s23), b.ddc_stage2_b);
   Zed0SealVerdict(
-    ok: ec == 0,
+    ok: ec == BM_ERR[#ok],
     error_code: ec,
     fixpoint_equal: fp_eq,
     ddc_equal: ddc_eq,
@@ -259,7 +305,7 @@ bm_verify_zed0_seal(b: Zed0ReleaseBundle) -> Zed0SealVerdict {
 /// Strictly linear `O(n)` append-only release-chain verifier over [links] anchored to [anchor].
 bm_verify_chain_batch(links: [Zed0ChainLink], anchor: BmDigest256) -> (bool, int, BmDigest256) = if links.len
   <= 0
-  || !bm_dig_nonzero(anchor) { (false, 1, anchor) } else {
+  || !bm_dig_nonzero(anchor) { (false, BM_ERR[#badTags], anchor) } else {
   zero = BmDigest256(d0: 0, d1: 0, d2: 0, d3: 0);
   dflt = Zed0ChainLink(
     stage_id: 0,
@@ -305,7 +351,7 @@ bm_build_seal_index(n: int) -> BmSealIndex {
     initial .a2: [int] = [];
     initial .a3: [int] = [];
     initial .eb: [int] = [];
-    x = bitAnd((i + 1) * 2654435761, 4294967295);
+    x = bitAnd((i + 1) * BM_C[#knuthMult], BM_C[#u32Mask]);
     a0' = a0.push(bitXor(x, 1779033703));
     a1' = a1.push(bitXor(x * 3, 3144134277));
     a2' = a2.push(bitXor(x * 5, 1013904242));
@@ -329,18 +375,23 @@ bm_o1_verify_seal_slot(tbl: BmSealIndex, idx: int, exp: BmDigest256, exp_bytes: 
 // --- 5. Strict RFC-8259 `zed.bootstrap.zed0.v1` JSON Manifest Serializer ---
 
 /// Formats signed 64-bit integer [n] in decimal, handling `INT64_MIN` without signed negation overflow.
-bm_int_to_dec(n: int) -> Utf8String = if n == 0 { "0" } else if n == -9223372036854775807 - 1 {
+bm_int_to_dec(n: int) -> Utf8String = if n == 0 { "0" } else if n == -BM_C[#i64Max] - 1 {
   "-9223372036854775808"
 } else {
   neg = n < 0;
-  sim = loop {
+  ds = loop {
     initial rem = if neg then -n else n;
-    initial .out = "";
+    initial .a: [Utf8String] = [];
     while rem > 0;
-    out' = bm_hex_nib(rem mod 10) ++ out;
+    a' = a.push(bm_hex_nib(rem mod 10));
     rem' = rem div 10;
-  };
-  if neg then "-" ++ sim.out else sim.out
+  }.a;
+  s = loop j {
+    while j < ds.len;
+    initial .o: [Utf8String] = [];
+    o' = o.push(ds[ds.len - 1 - j] else #outOfBounds -> "");
+  }.o.concat("");
+  if neg then "-" ++ s else s
 };
 
 /// Renders boolean [v] as a JSON literal string (`"true"` or `"false"`).
@@ -349,7 +400,9 @@ local bm_bool_str(v: bool) -> Utf8String = if v then "true" else "false";
 /// Formats lowercase ASCII and safe tag punctuation byte [b], falling back to `\u00XX` escape.
 local bm_safe_ascii(b: int[0..=255]) -> Utf8String = if b is int[45..=58, 95, 97..=122] then from_codepoint(
   b,
-) else "\\u00" ++ bm_hex_nib(bitAnd(shr(b, 4), 15)) ++ bm_hex_nib(bitAnd(b, 15));
+) else "\\u00"
+  ++ bm_hex_nib(bitAnd(shr(b, BM_C[#nibShift]), BM_C[#nibMask]))
+  ++ bm_hex_nib(bitAnd(b, BM_C[#nibMask]));
 
 /// Strict RFC-8259 JSON string escaper over raw [s].
 bm_json_escape_bytes(s: Bytes) -> Utf8String = loop i {

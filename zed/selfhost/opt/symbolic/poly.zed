@@ -360,9 +360,7 @@ poly_to_sym_expr(p: Poly, arena: SymArena) -> (SymArena, int, SymRefusal) {
 /// Canonical string (e.g. `"0"`, `"v0^2 + 2*v0*v1 + v1^2"`).
 poly_format_canonical(p: Poly) -> Utf8String {
   if p.terms.len == 0 { "0" } else {
-    loop idx {
-      initial .out = "";
-      while idx < p.terms.len;
+    term_parts = for idx in 0..<p.terms.len {
       t = p.terms[idx] else #outOfBounds -> poly_term_empty();
       neg = rat_is_negative(t.coeff);
       sign_s = if idx == 0 { if neg then "-" else "" } else if neg { " - " } else { " + " };
@@ -373,17 +371,14 @@ poly_format_canonical(p: Poly) -> Utf8String {
         };
         if mono_is_one(t.mono) then c_txt else c_txt ++ "*"
       } else { "" };
-      mono_s = loop fi {
-        initial .ms = "";
-        while fi < t.mono.factors.len;
+      mono_parts = for fi in 0..<t.mono.factors.len {
         f = t.mono.factors[fi] else #outOfBounds -> mono_factor_empty();
-        sep = if fi > 0 then "*" else "";
-        part = if f.exp == 1 { "v" ++ int_to_str(f.var_idx) } else {
+        if f.exp == 1 { "v" ++ int_to_str(f.var_idx) } else {
           "v" ++ int_to_str(f.var_idx) ++ "^" ++ int_to_str(f.exp)
-        };
-        ms' = ms ++ sep ++ part;
-      }.ms;
-      out' = out ++ sign_s ++ coeff_s ++ mono_s;
-    }.out
+        }
+      };
+      sign_s ++ coeff_s ++ mono_parts.concat("*")
+    };
+    term_parts.concat("")
   }
 }

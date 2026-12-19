@@ -18,7 +18,7 @@ use zed_rt::map_fast::{
     FLAT_MAP_HDR_LEN_OFF, FLAT_MAP_MIX1, FLAT_MAP_MIX2, FLAT_MAP_SLOT_HASH_OFF,
     FLAT_MAP_SLOT_KEY_OFF, FLAT_MAP_SLOT_SIZE, FLAT_MAP_SLOT_VAL_OFF, FLAT_MAP_SLOTS_OFF,
 };
-use zed_rt::{ObjTag, RC_COUNT_MASK, SMALL_INLINE_CAP, tag};
+use zed_rt::{ObjTag, SMALL_INLINE_CAP, tag};
 use zed_zir::{ValueId, ZirType};
 
 use crate::abi_map::{SsaVal, ValRepr, box_to_word, unbox_from_word};
@@ -264,10 +264,10 @@ fn emit_retain_val_and_jump<M: Module>(
     fl.builder.seal_block(inc_blk);
     let rc = fl.builder.ins().load(types::I64, mf, vp, FLAT_RC_OFF);
     let shifted = fl.builder.ins().iadd_imm_s(rc, -1);
-    let can_fast =
-        fl.builder
-            .ins()
-            .icmp_imm_u(IntCC::UnsignedLessThan, shifted, (RC_COUNT_MASK - 1) as i64);
+    let can_fast = fl
+        .builder
+        .ins()
+        .icmp_imm_u(IntCC::UnsignedLessThan, shifted, (1i64 << 62) - 2);
     let do_inc = fl.builder.create_block();
     fl.builder.ins().brif(can_fast, do_inc, &[], slow_inc, &[]);
 

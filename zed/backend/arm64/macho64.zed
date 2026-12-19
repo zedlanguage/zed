@@ -6,6 +6,7 @@
 local MO = {
   #byte_radix -> 256,
   #chk_disp -> 8,
+  #chk_scale -> 10000,
   #mag0_le -> 207,
   #mag1_le -> 250,
   #max_byte -> 255,
@@ -43,7 +44,7 @@ local mo_set(v: Vec(int), idx: int, val: int) -> Vec(int) = if idx >= 0 && idx <
 
 local mo_push_u16(buf: Vec(int), v: int) -> Vec(int) = buf
   .push(v mod MO[#byte_radix])
-  .push(v div MO[#byte_radix] mod 256);
+  .push(v div MO[#byte_radix] mod MO[#byte_radix]);
 
 local mo_push_u32(buf: Vec(int), v: int) -> Vec(int) {
   b0 = v mod MO[#byte_radix];
@@ -143,14 +144,10 @@ arm64_emit_macho64(code: Vec(int), fn_offs: Vec(int), reloc_offs: Vec(int), has_
     fn_cnt = fn_offs.len;
     ext_sym_idx = fn_cnt;
     sym_cnt = fn_cnt + (if has_ext then 1 else 0);
-
-    // Layout: mach_header_64 (32) + LC_SEGMENT_64 (72+80=152) + LC_SYMTAB (24) = 208 bytes
     text_off = MO[#text_off];
     rel_off = text_off + code.len;
     sym_off = rel_off + reloc_offs.len * MO[#reloc_size];
     str_off = sym_off + sym_cnt * MO[#nlist64_size];
-
-    // 1. `mach_header_64` (32 B): magic=0xFEEDFACF, ARM64, MH_OBJECT=1, ncmds=2, sizeofcmds=176
     h0 = mo_push_u32(
       mo_push_u32(mo_push_u32(mo_push_u32([], MO[#mh_magic_64]), MO[#cpu_type_arm64]), 0),
       MO[#mh_object],
@@ -159,8 +156,6 @@ arm64_emit_macho64(code: Vec(int), fn_offs: Vec(int), reloc_offs: Vec(int), has_
       mo_push_u32(mo_push_u32(mo_push_u32(h0, 2), MO[#hdr_cmds_size]), MO[#mh_subsections_via_symbols]),
       0,
     );
-
-    // 2. `LC_SEGMENT_64` (cmd=0x19=25, cmdsize=152) + `section_64` (`__TEXT,__text`, align=2^2)
     seg0 = mo_push_zeros(mo_push_u32(mo_push_u32(h1, MO[#lc_segment_64]), MO[#lc_segment_64_size]), 16);
     seg1 = mo_push_u64(mo_push_u64(mo_push_u64(mo_push_u64(seg0, 0), code.len), text_off), code.len);
     seg2 = mo_push_u32(mo_push_u32(mo_push_u32(mo_push_u32(seg1, MO[#vm_prot_rwx]), MO[#vm_prot_rwx]), 1), 0);
@@ -172,8 +167,6 @@ arm64_emit_macho64(code: Vec(int), fn_offs: Vec(int), reloc_offs: Vec(int), has_
       MO[#s_attr_pure_insns],
     );
     sec4 = mo_push_u32(mo_push_u32(mo_push_u32(sec3, 0), 0), 0);
-
-    // 3. `LC_SYMTAB` (cmd=2, cmdsize=24)
     sym_cmd = mo_push_u32(
       mo_push_u32(
         mo_push_u32(
@@ -184,8 +177,6 @@ arm64_emit_macho64(code: Vec(int), fn_offs: Vec(int), reloc_offs: Vec(int), has_
       ),
       strtab.len,
     );
-
-    // 4. `__text` code bytes + `relocation_info` (`ARM64_RELOC_BRANCH26`: 0x2D000000 flags)
     b_text = loop i {
       while i < code.len;
       initial .out = sym_cmd;
@@ -199,8 +190,6 @@ arm64_emit_macho64(code: Vec(int), fn_offs: Vec(int), reloc_offs: Vec(int), has_
         ext_sym_idx + MO[#arm64_reloc_branch26_flags],
       );
     }.out;
-
-    // 5. `nlist_64` symbols (`0x0F`=N_SECT|N_EXT; `0x01`=N_UNDF|N_EXT) + string table
     b_sym = loop i {
       while i < fn_cnt;
       initial .out = b_rel;
@@ -215,15 +204,16 @@ arm64_emit_macho64(code: Vec(int), fn_offs: Vec(int), reloc_offs: Vec(int), has_
   }
 }
 
+/// Self-check verifying `arm64_patch_bl26` and `arm64_emit_macho64` on a minimal `BL #0; RET` stub.
 macho64_self_check() -> int {
-  // Minimal `BL #0; RET` (`0x94000000`, `0xD65F03C0`) stub, hot-patched & emitted as Mach-O 64-bit `.o`
   stub: Vec(int) = [0, 0, 0, 148, 192, 3, 95, 214];
   patched = arm64_patch_bl26(stub, 0, 32);
   macho = arm64_emit_macho64(stub, [0], [0], true);
   ok = if mo_get(patched, 0, 0) == MO[#chk_disp]
     && mo_get(macho, 0, 0) == MO[#mag0_le]
     && mo_get(macho, 1, 0) == MO[#mag1_le] then 1 else 0;
-  ok * 10000 + macho.len
+  ok * MO[#chk_scale] + macho.len
 }
 
+/// Entrypoint running `macho64_self_check`.
 main() -> int = macho64_self_check();

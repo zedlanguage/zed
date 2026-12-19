@@ -1,0 +1,393 @@
+//! 4-tier push-pull preimage execution runtime (`zed/lib/preimage/invert_tiers.zed`, `PortCaps = []`,
+//! `docs/TODO.md §13.2`).
+//!
+//! Wires runtime point-pull queries onto Zed's 4-tier `EdgeInvertibility` lattice
+//! (`#bijective > #injective > #finitelyInvertible > #backlinked`):
+//! - Tier 1 (`#bijective`): `O(1)` closed-form inverse, `0 B` extra storage.
+//! - Tier 2 (`#injective`): analytic partial inverse or monotone `O(log n)` bisection, `0 B` extra storage.
+//! - Tier 3 (`#finitelyInvertible`): bounded finite fiber enumeration (`card(preimage) <= max_fiber`), `0 B`.
+//! - Tier 4 (`#backlinked`): demand-driven secondary [BacklinkIndex] (`0 B` when no reverse consumer).
+
+import preimage.backlink_index.{BacklinkError, BacklinkIndex, backlink_allocated_bytes, backlink_preimage};
+
+/// Closed union of fail-closed preimage pull errors across Tiers 1–4.
+///
+/// ## Variants
+/// - [#notInImage]: Target key has no preimage in the edge's domain (Tier 2 miss).
+/// - [#invalidSpec]: Invalid edge parameters (e.g. non-unit bijective slope, `lo > hi`, `tile <= 0`).
+/// - [#boundExceeded]: Candidate fiber window exceeds declared Tier 3 `max_fiber` bound.
+/// - [#nonMonotone]: Runtime monotonicity check detected an ordering violation during Tier 2 bisection.
+/// - [#noReverseConsumer]: Tier 4 pull requested on an index with no reachable reverse consumer.
+/// - [#indexPolicyDenied]: Tier 4 materialization/pull blocked by `#noHiddenAlloc` policy.
+type PullError = #notInImage
+  | #invalidSpec
+  | #boundExceeded
+  | #nonMonotone
+  | #noReverseConsumer
+  | #indexPolicyDenied;
+
+/// Closed-form Tier 1 (`#bijective`) transformation family.
+///
+/// ## Variants
+/// - [#affine]: `f(x) = a * x + b` with `a in {-1, 1}`.
+/// - [#xorMask]: `f(x) = bitXor(x, b)` (self-inverse involution).
+/// - [#negateShift]: `f(x) = b - x` (self-inverse involution).
+type BijectiveKind = #affine | #xorMask | #negateShift;
+
+/// Descriptor for a Tier 1 closed-form `#bijective` edge (`O(1)` pull, `0 B` extra storage).
+///
+/// ## Fields
+/// - [kind]: Transformation family.
+/// - [a]: Slope (`1` or `-1` for `#affine`; unused otherwise).
+/// - [b]: Offset, XOR mask, or reflection shift.
+struct BijectiveEdge { kind: BijectiveKind, a: int, b: int }
+
+/// Descriptor for a Tier 2 analytic partial-inverse `#injective` edge (`f(x) = stride * x + offset`).
+///
+/// ## Fields
+/// - [stride]: Non-zero integer stride.
+/// - [offset]: Additive offset.
+/// - [lo]: Inclusive domain lower bound.
+/// - [hi]: Inclusive domain upper bound.
+struct InjectiveAffine { stride: int, offset: int, lo: int, hi: int }
+
+/// Descriptor for a Tier 2 monotone `O(log n)` bisection `#injective` edge over `[lo, hi]`.
+///
+/// ## Fields
+/// - [lo]: Inclusive domain lower bound.
+/// - [hi]: Inclusive domain upper bound.
+/// - [dir]: Monotonicity direction (`1` strictly increasing, `-1` strictly decreasing).
+struct MonotoneDomain { lo: int, hi: int, dir: int }
+
+/// Descriptor for a Tier 3 `#finitelyInvertible` tile/stencil window (`f(x) = floor((x - offset) / tile)`).
+///
+/// ## Fields
+/// - [offset]: Domain origin offset.
+/// - [tile_size]: Positive tile/window width (`<= max_fiber`).
+/// - [lo]: Inclusive domain lower bound.
+/// - [hi]: Inclusive domain upper bound.
+/// - [max_fiber]: Declared upper bound on preimage cardinality.
+struct StencilEdge { offset: int, tile_size: int, lo: int, hi: int, max_fiber: int }
+
+/// Result of an executed point-pull preimage query at any tier.
+///
+/// ## Fields
+/// - [tier]: Effective [InvertibilityTier] used to answer the pull.
+/// - [preimage]: Upstream source keys `x` satisfying `f(x) == y`.
+/// - [steps]: Number of forward/inverse evaluation steps performed (`1` for Tier 1, `<= log2(n)+1` for Tier
+///   2).
+/// - [alloc_bytes]: Secondary index bytes allocated (`0` for Tiers 1–3 and unmaterialized Tier 4).
+/// - [exact]: `true` when the returned preimage is exact for the declared domain.
+struct PullResult { tier: InvertibilityTier, preimage: [int], steps: int, alloc_bytes: int, exact: bool }
+
+/// Returns `true` iff [tier] requires a secondary Tier 4 backlink index (`#backlinked`).
+///
+/// ## Params
+/// - [tier]: Edge invertibility tier.
+///
+/// ## Returns
+/// `true` for `#backlinked`, `false` for Tiers 1–3.
+tier_requires_index(tier: InvertibilityTier) -> bool = match tier { #backlinked -> true, _ -> false };
+
+/// Returns `true` iff [tier] answers point pulls with `0 B` extra index storage (Tiers 1–3).
+///
+/// ## Params
+/// - [tier]: Edge invertibility tier.
+///
+/// ## Returns
+/// `true` for `#bijective`, `#injective`, and `#finitelyInvertible`.
+tier_zero_extra_storage(tier: InvertibilityTier) -> bool = !tier_requires_index(tier);
+
+/// Composes two invertibility tiers via the monotone lattice meet (`Bijective > Injective > ...`).
+///
+/// ## Params
+/// - [a]: First edge tier.
+/// - [b]: Second edge tier.
+///
+/// ## Returns
+/// Weakest (meet) [InvertibilityTier] of the composed pipeline.
+compose_tier(a: InvertibilityTier, b: InvertibilityTier) -> InvertibilityTier = invertibility_meet(a, b);
+
+/// Evaluates a Tier 1 [BijectiveEdge] forward at [x].
+///
+/// Fails closed with `#invalidSpec` if `#affine` has `a != 1 && a != -1`.
+///
+/// ## Params
+/// - [edge]: Bijective edge specification.
+/// - [x]: Input key.
+///
+/// ## Returns
+/// Output key `f(x)` or `#invalidSpec`.
+bijective_eval(edge: BijectiveEdge, x: int) -> int | PullError = match edge.kind {
+  #affine -> if edge.a != 1 && edge.a != -1 then #invalidSpec else edge.a * x + edge.b,
+  #xorMask -> bitXor(x, edge.b),
+  #negateShift -> edge.b - x,
+};
+
+/// Executes a Tier 1 closed-form `#bijective` point pull for [y] in `O(1)` time with `0 B` storage.
+///
+/// Fails closed with `#invalidSpec` if `#affine` has a non-unit slope (`a != 1 && a != -1`).
+///
+/// ## Params
+/// - [edge]: Bijective edge specification.
+/// - [y]: Target key to invert.
+///
+/// ## Returns
+/// [PullResult] with singleton `[x]` (`steps = 1`, `alloc_bytes = 0`), or [PullError].
+bijective_pull(edge: BijectiveEdge, y: int) -> PullResult | PullError {
+  inv = match edge.kind {
+    #affine -> if edge.a != 1 && edge.a != -1 then #invalidSpec else edge.a * (y - edge.b),
+    #xorMask -> bitXor(y, edge.b),
+    #negateShift -> edge.b - y,
+  };
+  match inv {
+    #invalidSpec -> #invalidSpec,
+    x -> PullResult(tier: #bijective, preimage: [x], steps: 1, alloc_bytes: 0, exact: true),
+  }
+}
+
+/// Evaluates a Tier 2 [InjectiveAffine] edge forward at [x], checking domain bounds `[lo, hi]`.
+///
+/// ## Params
+/// - [edge]: Analytic injective edge specification.
+/// - [x]: Input key.
+///
+/// ## Returns
+/// `stride * x + offset`, or `#invalidSpec` / `#notInImage` when out of domain.
+injective_affine_eval(edge: InjectiveAffine, x: int) -> int | PullError = if edge.stride == 0
+  || edge.lo > edge.hi { #invalidSpec } else if x < edge.lo || x > edge.hi { #notInImage } else {
+  edge.stride * x + edge.offset
+};
+
+/// Executes a Tier 2 analytic partial-inverse `#injective` pull for [y] (`O(1)`, `0 B` storage).
+///
+/// Fails closed with `#notInImage` when `(y - offset)` is not divisible by `stride` or the inverted key lies
+/// outside `[lo, hi]`.
+///
+/// ## Params
+/// - [edge]: Analytic injective edge specification.
+/// - [y]: Target key to invert.
+///
+/// ## Returns
+/// [PullResult] with singleton `[x]` or [PullError].
+injective_affine_pull(edge: InjectiveAffine, y: int) -> PullResult | PullError {
+  if edge.stride == 0 || edge.lo > edge.hi { #invalidSpec } else {
+    diff = y - edge.offset;
+    rem = diff mod edge.stride else #divByZero -> 1;
+    if rem != 0 { #notInImage } else {
+      x = diff / edge.stride else #divByZero -> 0;
+      if x < edge.lo || x > edge.hi { #notInImage } else {
+        PullResult(tier: #injective, preimage: [x], steps: 1, alloc_bytes: 0, exact: true)
+      }
+    }
+  }
+}
+
+/// Executes a Tier 2 monotone `O(log n)` bisection `#injective` pull for [y] over [dom] (`0 B` storage).
+///
+/// Verifies endpoint monotonicity fail-closed (`#nonMonotone`) and bisects `[dom.lo, dom.hi]` in at most
+/// `ceil(log2(hi - lo + 1)) + 1` evaluations of [f].
+///
+/// ## Params
+/// - [dom]: Monotone domain `[lo, hi]` and direction (`1` increasing, `-1` decreasing).
+/// - [f]: Strictly monotone forward mapping `int -> int`.
+/// - [y]: Target key to invert.
+///
+/// ## Returns
+/// [PullResult] with singleton `[x]` and exact bisection `steps`, or [PullError].
+injective_bisect_pull(dom: MonotoneDomain, f: int -> int, y: int) -> PullResult | PullError {
+  if dom.lo > dom.hi || dom.dir != 1 && dom.dir != -1 { #invalidSpec } else {
+    v_lo = f(dom.lo);
+    v_hi = f(dom.hi);
+    mono_ok = if dom.lo == dom.hi { true } else if dom.dir == 1 { v_lo < v_hi } else { v_lo > v_hi };
+    if !mono_ok { #nonMonotone } else {
+      lp = loop iter {
+        initial .l = dom.lo;
+        initial .r = dom.hi;
+        initial .found = false;
+        initial .ans = dom.lo;
+        initial .steps = 0;
+        initial .bad = false;
+        while l <= r && !found && !bad && iter < 66;
+        mid = l + (r - l) / 2;
+        vm = f(mid);
+        steps' = steps + 1;
+        // Local monotonicity guard against endpoints of the current bracket.
+        vl = f(l);
+        vr = f(r);
+        bracket_bad = if l < mid && (if dom.dir == 1 then vl >= vm else vl <= vm) { true } else if mid < r
+          && (if dom.dir == 1 then vm >= vr else vm <= vr) { true } else { false };
+        bad' = bracket_bad;
+        found' = !bracket_bad && vm == y;
+        ans' = if vm == y then mid else ans;
+        go_right = if dom.dir == 1 then vm < y else vm > y;
+        l' = if vm == y || bracket_bad then l else if go_right then mid + 1 else l;
+        r' = if vm == y || bracket_bad then r else if go_right then r else mid - 1;
+      };
+      if lp.bad { #nonMonotone } else if !lp.found { #notInImage } else {
+        PullResult(tier: #injective, preimage: [lp.ans], steps: lp.steps, alloc_bytes: 0, exact: true)
+      }
+    }
+  }
+}
+
+/// Floor division `floor(a / b)` for positive divisor `b > 0`.
+local floor_div_pos(a: int, b: int) -> int {
+  q = a / b else #divByZero -> 0;
+  r = a mod b else #divByZero -> 0;
+  if r < 0 then q - 1 else q
+}
+
+/// Evaluates a Tier 3 [StencilEdge] forward (`floor((x - offset) / tile_size)`).
+///
+/// ## Params
+/// - [edge]: Stencil/tile edge specification.
+/// - [x]: Input key.
+///
+/// ## Returns
+/// Tile key `y` or `#invalidSpec` / `#notInImage`.
+stencil_eval(edge: StencilEdge, x: int) -> int | PullError = if edge.tile_size <= 0
+  || edge.max_fiber <= 0
+  || edge.lo > edge.hi { #invalidSpec } else if edge.tile_size > edge.max_fiber { #boundExceeded } else if x
+  < edge.lo
+  || x > edge.hi { #notInImage } else { floor_div_pos(x - edge.offset, edge.tile_size) };
+
+/// Executes a Tier 3 bounded `#finitelyInvertible` stencil/tile pull for [y] (`0 B` extra storage).
+///
+/// Enumerates `[y * tile_size + offset, (y + 1) * tile_size + offset - 1] ∩ [lo, hi]` with
+/// `card(preimage) <= tile_size <= max_fiber`. Fails closed with `#boundExceeded` if `tile_size > max_fiber`.
+///
+/// ## Params
+/// - [edge]: Stencil/tile edge specification.
+/// - [y]: Tile key to invert.
+///
+/// ## Returns
+/// [PullResult] with all upstream keys in the bounded tile fiber, or [PullError].
+stencil_pull(edge: StencilEdge, y: int) -> PullResult | PullError {
+  if edge.tile_size <= 0 || edge.max_fiber <= 0 || edge.lo > edge.hi { #invalidSpec } else if edge.tile_size
+    > edge.max_fiber { #boundExceeded } else {
+    raw_lo = y * edge.tile_size + edge.offset;
+    raw_hi = raw_lo + edge.tile_size - 1;
+    eff_lo = if raw_lo > edge.lo then raw_lo else edge.lo;
+    eff_hi = if raw_hi < edge.hi then raw_hi else edge.hi;
+    if eff_lo > eff_hi {
+      PullResult(tier: #finitelyInvertible, preimage: [], steps: 1, alloc_bytes: 0, exact: true)
+    } else {
+      span = eff_hi - eff_lo + 1;
+      lp = loop i {
+        initial .out: [int] = [];
+        while i < span;
+        out' = out.push(eff_lo + i);
+      };
+      PullResult(tier: #finitelyInvertible, preimage: lp.out, steps: span, alloc_bytes: 0, exact: true)
+    }
+  }
+}
+
+/// Executes a general Tier 3 bounded `#finitelyInvertible` fiber scan over `[cand_lo, cand_hi]`.
+///
+/// Fails closed with `#boundExceeded` whenever `cand_hi - cand_lo + 1 > max_fiber`.
+///
+/// ## Params
+/// - [cand_lo]: Inclusive candidate domain lower bound.
+/// - [cand_hi]: Inclusive candidate domain upper bound.
+/// - [max_fiber]: Maximum permitted candidate window size.
+/// - [f]: Forward edge mapping `int -> int`.
+/// - [y]: Target key to match.
+///
+/// ## Returns
+/// [PullResult] containing every `x in [cand_lo, cand_hi]` with `f(x) == y`, or [PullError].
+finite_fiber_pull(cand_lo: int, cand_hi: int, max_fiber: int, f: int -> int, y: int) -> PullResult
+  | PullError {
+  if cand_lo > cand_hi || max_fiber <= 0 { #invalidSpec } else {
+    span = cand_hi - cand_lo + 1;
+    if span > max_fiber { #boundExceeded } else {
+      lp = loop i {
+        initial .out: [int] = [];
+        while i < span;
+        x = cand_lo + i;
+        out' = if f(x) == y then out.push(x) else out;
+      };
+      PullResult(tier: #finitelyInvertible, preimage: lp.out, steps: span, alloc_bytes: 0, exact: true)
+    }
+  }
+}
+
+/// Executes a Tier 4 demand-driven `#backlinked` point pull for [target_key] against [idx].
+///
+/// Propagates `#noReverseConsumer` and `#indexPolicyDenied` fail-closed.
+///
+/// ## Params
+/// - [idx]: Tier 4 [BacklinkIndex].
+/// - [target_key]: Downstream target key to invert.
+///
+/// ## Returns
+/// [PullResult] carrying the live fiber and index byte footprint, or [PullError].
+backlinked_pull(idx: BacklinkIndex, target_key: int) -> PullResult | PullError = match backlink_preimage(
+  idx,
+  target_key,
+) {
+  #noReverseConsumer -> #noReverseConsumer,
+  #indexPolicyDenied -> #indexPolicyDenied,
+  #keyNotFound -> #notInImage,
+  #corruptSlot -> #invalidSpec,
+  fiber -> PullResult(
+    tier: #backlinked,
+    preimage: fiber,
+    steps: fiber.len(),
+    alloc_bytes: backlink_allocated_bytes(idx),
+    exact: true,
+  ),
+};
+
+/// Composes a Tier 1 [BijectiveEdge] (`first`) followed by a Tier 3 [StencilEdge] (`second`).
+///
+/// Computes `pull(second . first, z) = union_{y in pull(second, z)} pull(first, y)` with composed tier
+/// `compose_tier(#bijective, #finitelyInvertible) == #finitelyInvertible` and `0 B` storage.
+///
+/// ## Params
+/// - [first]: Upstream Tier 1 bijective edge.
+/// - [second]: Downstream Tier 3 stencil edge.
+/// - [z]: Final target key to invert.
+///
+/// ## Returns
+/// Composed [PullResult] or [PullError].
+compose_pull_bijective_then_stencil(first: BijectiveEdge, second: StencilEdge, z: int) -> PullResult
+  | PullError = match stencil_pull(second, z) {
+  #notInImage -> #notInImage,
+  #invalidSpec -> #invalidSpec,
+  #boundExceeded -> #boundExceeded,
+  #nonMonotone -> #nonMonotone,
+  #noReverseConsumer -> #noReverseConsumer,
+  #indexPolicyDenied -> #indexPolicyDenied,
+  r2 -> {
+    lp = loop i {
+      initial .out: [int] = [];
+      initial .steps = r2.steps;
+      initial .bad = false;
+      while i < r2.preimage.len() && !bad;
+      y = r2.preimage[i] else #outOfBounds -> 0;
+      r1 = bijective_pull(first, y);
+      bad' = match r1 { #invalidSpec -> true, _ -> false };
+      out' = match r1 {
+        #notInImage -> out,
+        #invalidSpec -> out,
+        #boundExceeded -> out,
+        #nonMonotone -> out,
+        #noReverseConsumer -> out,
+        #indexPolicyDenied -> out,
+        ok1 -> out.concat(ok1.preimage),
+      };
+      steps' = steps + 1;
+    };
+    if lp.bad { #invalidSpec } else {
+      PullResult(
+        tier: compose_tier(#bijective, r2.tier),
+        preimage: lp.out,
+        steps: lp.steps,
+        alloc_bytes: 0,
+        exact: true,
+      )
+    }
+  },
+};

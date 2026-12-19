@@ -27,14 +27,8 @@ import check.elab.kernel_bridge_rec.{wrap_z_combinator};
 import check.elab.kernel_bridge_step.{KernelLowerer, kalloc, kfresh_sym};
 import check.elab.lower_gen_break.{unwrap_tail_loop_expr};
 
-/// Integer zero constant for trim loop start and bound threshold.
-local ZERO_INT = 0;
-
-/// Integer one constant for trim loop increment.
-local ONE_INT = 1;
-
-/// Arity of the Z-combinator `with bound(k)` trim function `(i, cur_map)`.
-local TRIM_ARITY = 2;
+/// Auto-total constant map of local numeric constants.
+local C = { #zeroInt -> 0, #oneInt -> 1, #trimArity -> 2 };
 
 /// Classification of a generation-loop facet read (`loop::len`, `loop::frames`).
 type LoopFacetKind = #lenFacet | #framesFacet | #otherFacet;
@@ -99,11 +93,11 @@ unwrap_fn_body_loop(ctx: KernelLowerer, body: ExprId) -> ExprId | #none = match 
         #name(tname) -> loop i {
           initial .found: ExprId | #none = #none;
           while i < eb.stmts.len;
-          sid = eb.stmts[eb.stmts.len - ONE_INT - i] else #outOfBounds -> -1;
+          sid = eb.stmts[eb.stmts.len - C[#oneInt] - i] else #outOfBounds -> -1;
           found' = match found {
             #none -> match arena_stmt(ctx.ast, sid) {
-              #bind(sb) -> if sb.targets.len == ONE_INT {
-                match sb.targets[ZERO_INT] {
+              #bind(sb) -> if sb.targets.len == C[#oneInt] {
+                match sb.targets[C[#zeroInt]] {
                   #name(bname) -> if bname.raw == tname.raw {
                     unwrap_tail_loop_expr(ctx.ast, sb.value)
                   } else { #none },
@@ -127,7 +121,7 @@ unwrap_fn_body_loop(ctx: KernelLowerer, body: ExprId) -> ExprId | #none = match 
 ///
 /// Mirrors `order_gen_callees_first` in `gen_loop_facets.rs`.
 order_gen_callees_first(ctx: KernelLowerer) -> KernelLowerer {
-  if ctx.func_order.len <= ONE_INT {
+  if ctx.func_order.len <= C[#oneInt] {
     return ctx;
   };
   known = loop i {
@@ -160,9 +154,9 @@ local collect_direct_callees(ctx: KernelLowerer, fdef: DefId, body: ExprId, know
     initial .seen_e: Set(ExprId) = Set();
     initial .seen_d: Set(int) = Set();
     initial .out: [DefId] = [];
-    while stack.len > ZERO_INT;
+    while stack.len > C[#zeroInt];
     (st1, eid) = match stack.pop() { #empty -> (stack, -1), (rest, top) -> (rest, top) };
-    if eid < ZERO_INT || seen_e.contains(eid) {
+    if eid < C[#zeroInt] || seen_e.contains(eid) {
       stack' = st1;
     } else {
       seen_e' = seen_e.insert(eid);
@@ -251,7 +245,7 @@ local dfs_order_all_funcs(roots: [DefId], deps: Map(int, [DefId])) -> [DefId] {
         initial .st: [(DefId, bool)] = [(root, false)];
         initial .vis = visited;
         initial .acc = out;
-        while st.len > ZERO_INT;
+        while st.len > C[#zeroInt];
         (st1, item) = match st.pop() { #empty -> (st, (DefId(raw: 0), true)), (rest, top) -> (rest, top) };
         (cur, post) = item;
         if post {
@@ -266,7 +260,7 @@ local dfs_order_all_funcs(roots: [DefId], deps: Map(int, [DefId])) -> [DefId] {
           st' = loop ci {
             initial .s = st2;
             while ci < cs.len;
-            c = cs[cs.len - ONE_INT - ci] else #outOfBounds -> DefId(raw: 0);
+            c = cs[cs.len - C[#oneInt] - ci] else #outOfBounds -> DefId(raw: 0);
             s' = if vis'.contains(c.raw) then s else s.push((c, false));
           }.s;
         };
@@ -315,7 +309,7 @@ type_has_atom(arena: TypeArena, ty: TypeId, target: SymId) -> bool {
   loop {
     initial .stack: [TypeId] = [ty];
     initial .found = false;
-    while !found && stack.len > ZERO_INT;
+    while !found && stack.len > C[#zeroInt];
     (st1, cur) = match stack.pop() { #empty -> (stack, TypeId(raw: 0)), (rest, top) -> (rest, top) };
     (f1, st2) = match arena_get(arena, cur) {
       #atom(s) -> (s == target.raw, st1),
@@ -373,7 +367,7 @@ emit_kbound_frames_map(ctx: KernelLowerer, base_map: TermId, k_val: TermId, span
   (c5, drop_s) = kfresh_sym(c4);
   (c6, fixed_trim) = build_kbound_trim_fn(c5, trim_s, ks_s, drop_s, span);
   (c7, trim_c) = kvar(c6, trim_s, span);
-  (c8, z0) = kint(c7, ZERO_INT, span);
+  (c8, z0) = kint(c7, C[#zeroInt], span);
   (c9, m_v) = kvar(c8, m_s, span);
   (c10, start_trim) = kalloc(c9, #app(trim_c, [z0, m_v]), span);
   (c11, with_trim) = klet(c10, trim_s, fixed_trim, start_trim, span);
@@ -383,7 +377,7 @@ emit_kbound_frames_map(ctx: KernelLowerer, base_map: TermId, k_val: TermId, span
   (c15, drop_cnt) = kprim(c14, #sub, [klen, kv1], span);
   (c16, with_drop) = klet(c15, drop_s, drop_cnt, with_trim, span);
   (c17, kv2) = kvar(c16, k_s, span);
-  (c18, z1) = kint(c17, ZERO_INT, span);
+  (c18, z1) = kint(c17, C[#zeroInt], span);
   (c19, le_zero) = kprim(c18, #le, [kv2, z1], span);
   (c20, empty_m) = kprim(c19, #mapMake, [], span);
   (c21, check_pos) = kalloc(c20, #ifExpr(le_zero, empty_m, with_drop), span);
@@ -412,14 +406,14 @@ local build_kbound_trim_fn(ctx: KernelLowerer, trim_s: SymId, ks_s: SymId, drop_
   (c9, curv0) = kvar(c8, cur_s, span);
   (c10, m_rem) = kprim(c9, #mapRemove, [curv0, key_i], span);
   (c11, iv2) = kvar(c10, i_s, span);
-  (c12, one_t) = kint(c11, ONE_INT, span);
+  (c12, one_t) = kint(c11, C[#oneInt], span);
   (c13, i_next) = kprim(c12, #add, [iv2, one_t], span);
   (c14, trim_v) = kvar(c13, trim_s, span);
   (c15, rec_call) = kalloc(c14, #app(trim_v, [i_next, m_rem]), span);
   (c16, curv1) = kvar(c15, cur_s, span);
   (c17, trim_body) = kalloc(c16, #ifExpr(done_cond, curv1, rec_call), span);
   (c18, trim_lam) = kalloc(c17, #lambda([i_s, cur_s], trim_body), span);
-  wrap_z_combinator(c18, trim_s, TRIM_ARITY, trim_lam, span)
+  wrap_z_combinator(c18, trim_s, C[#trimArity], trim_lam, span)
 }
 
 /// Emits a contiguous-interval `#outOfBounds` guarded `MapGet` over [map_v] at [idx_v].

@@ -1,0 +1,381 @@
+//! x86-64 Runtime Power-of-2 Dynamic Unsigned Remainder Fast Path, Single-Compare Signed Bounds Guard
+//! (`ea <=s len - 8`), Dynamic 1D/2D Counted-Loop Bounds Hoisting, and Native Loop Idioms (§10.5,
+//! `PortCaps = []`).
+
+import bytes_util.{fits_i32, patch_i32};
+import inst.{CC, OP, REG, inst_ri, inst_rr, inst_zero, mk_inst};
+import par_copy.{emit1};
+import x64_abi_consts.{ABI};
+import x64_enc_consts.{WIDTH};
+
+/// Architecture and loop-idiom constants for x86-64 fast-rem, bounds, and unroll lowering.
+local FRB_K = {
+  #word_bytes -> 8,
+  #unroll2 -> 2,
+  #unroll4 -> 4,
+  #chunk32 -> 32,
+  #trap_bounds -> 103,
+  #max_stride_disp -> 16384,
+  #body_add_acc -> 1,
+  #body_xor_acc -> 2,
+  #body_scale_store -> 3,
+};
+
+/// Specification for hoisting a dynamic 1D counted-loop bounds check into the loop preheader.
+struct X64LoopBounds1DSpec {
+  r_base: int,
+  r_trip: int,
+  r_len: int,
+  stride: int,
+  elem_width: int,
+  base_nonneg_proven: bool,
+  trip_nonneg_proven: bool,
+}
+
+/// Specification for hoisting a dynamic 2D counted-loop bounds check into the outer loop preheader.
+struct X64LoopBounds2DSpec {
+  r_base: int,
+  r_rows: int,
+  r_cols: int,
+  r_len: int,
+  row_stride: int,
+  col_stride: int,
+  elem_width: int,
+  nonneg_proven: bool,
+}
+
+/// Returns `true` iff [r] is a valid non-scratch GPR (excludes `rsp`, `r10`, `r11`).
+local ok_gpr(r: int) -> bool = r >= REG[#rax]
+  && r <= REG[#r15]
+  && r != REG[#rsp]
+  && r != REG[#r10]
+  && r != REG[#r11];
+
+/// Patches a `jcc_rel32` or `jmp_rel32` emitted at byte offset [end_pos] to jump to [target].
+local patch_rel32(buf: [int], end_pos: int, target: int) -> [int] = patch_i32(
+  buf,
+  end_pos - WIDTH[#imm32_bytes],
+  target - end_pos,
+);
+
+/// Emits a branch-predicted power-of-2 fast path for dynamic unsigned remainder:
+/// `(d & (d - 1)) == 0 ? a & (d - 1) : a %u d`, with `d == 0` trapping (`ABI[#trap_div_zero]`).
+///
+/// Fails closed with `#cryptosafeForbidden` when [cryptosafe] is `true`, and `#invalidReg` when registers
+/// alias or collide with `rax`/`rdx`/`rsp`/`r10`/`r11`.
+x64_emit_dyn_urem_pow2_guarded(buf: [int], r_a: int, r_d: int, cryptosafe: bool) -> [int]
+  | #cryptosafeForbidden
+  | #invalidReg {
+  if cryptosafe { #cryptosafeForbidden } else if !ok_gpr(r_a)
+    || !ok_gpr(r_d)
+    || r_a == r_d
+    || r_a == REG[#rax]
+    || r_a == REG[#rdx]
+    || r_d == REG[#rax]
+    || r_d == REG[#rdx] { #invalidReg } else {
+    b0 = emit1(buf, inst_rr(OP[#test_rr], r_d, r_d));
+    b1 = emit1(b0, mk_inst(OP[#jcc_rel32], 0, 0, 0, 0, CC[#ne], 0, 0));
+    nz_end = b1.len;
+    b2 = emit1(b1, inst_ri(OP[#mov_eax_imm32], REG[#rax], ABI[#trap_div_zero]));
+    b3 = emit1(b2, inst_zero(OP[#ud2]));
+    nz_tgt = b3.len;
+    b4 = emit1(b3, mk_inst(OP[#lea_mem], REG[#r11], r_d, 0, 0, 0, -1, 0));
+    b5 = emit1(b4, inst_rr(OP[#mov_rr], REG[#r10], r_d));
+    b6 = emit1(b5, inst_rr(OP[#and_rr], REG[#r10], REG[#r11]));
+    b7 = emit1(b6, mk_inst(OP[#jcc_rel32], 0, 0, 0, 0, CC[#ne], 0, 0));
+    slow_end = b7.len;
+    b8 = emit1(b7, inst_rr(OP[#mov_rr], REG[#rax], r_a));
+    b9 = emit1(b8, inst_rr(OP[#and_rr], REG[#rax], REG[#r11]));
+    b10 = emit1(b9, mk_inst(OP[#jmp_rel32], 0, 0, 0, 0, 0, 0, 0));
+    done_end = b10.len;
+    slow_tgt = b10.len;
+    b11 = emit1(b10, inst_rr(OP[#mov_rr], REG[#rax], r_a));
+    b12 = emit1(b11, inst_rr(OP[#xor_rr], REG[#rdx], REG[#rdx]));
+    b13 = emit1(b12, mk_inst(OP[#idiv_r], 0, r_d, 0, 0, 0, 0, 0));
+    b14 = emit1(b13, inst_rr(OP[#mov_rr], REG[#rax], REG[#rdx]));
+    done_tgt = b14.len;
+    patch_rel32(patch_rel32(patch_rel32(b14, nz_end, nz_tgt), slow_end, slow_tgt), done_end, done_tgt)
+  }
+}
+
+/// Emits a single-compare signed bounds guard `ea <=s len - width` (`ea_nonneg_proven` required).
+///
+/// Covers `ea >= 0 && ea + width <= len` in one signed compare+branch (handles `len < width` via signed
+/// subtraction). Traps with `#103` on out-of-bounds.
+x64_emit_signed_bounds_guard(buf: [int], r_ea: int, r_len: int, width: int, ea_nonneg_proven: bool) -> [int]
+  | #unprovenNonNeg
+  | #invalidWidth
+  | #invalidReg {
+  if !ea_nonneg_proven { #unprovenNonNeg } else if width <= 0 || !fits_i32(width) {
+    #invalidWidth
+  } else if !ok_gpr(r_ea) || !ok_gpr(r_len) || r_ea == r_len { #invalidReg } else {
+    b0 = emit1(buf, inst_rr(OP[#mov_rr], REG[#r10], r_len));
+    b1 = emit1(b0, inst_ri(OP[#sub_ri], REG[#r10], width));
+    b2 = emit1(b1, inst_rr(OP[#cmp_rr], r_ea, REG[#r10]));
+    b3 = emit1(b2, mk_inst(OP[#jcc_rel32], 0, 0, 0, 0, CC[#le], 0, 0));
+    ok_end = b3.len;
+    b4 = emit1(b3, inst_ri(OP[#mov_eax_imm32], REG[#rax], FRB_K[#trap_bounds]));
+    b5 = emit1(b4, inst_zero(OP[#ud2]));
+    patch_rel32(b5, ok_end, b5.len)
+  }
+}
+
+/// Canonical 8-byte single-compare signed bounds guard `ea <=s len - 8`.
+x64_emit_signed_bounds_guard_8(buf: [int], r_ea: int, r_len: int, ea_nonneg_proven: bool) -> [int]
+  | #unprovenNonNeg
+  | #invalidReg = match x64_emit_signed_bounds_guard(buf, r_ea, r_len, FRB_K[#word_bytes], ea_nonneg_proven) {
+  #unprovenNonNeg -> #unprovenNonNeg,
+  #invalidWidth -> #invalidReg,
+  #invalidReg -> #invalidReg,
+  out -> out,
+};
+
+/// Returns `true` iff a 1D counted-loop bounds check can be safely hoisted into the preheader.
+x64_can_hoist_1d_bounds(spec: X64LoopBounds1DSpec) -> bool = spec.base_nonneg_proven
+  && spec.trip_nonneg_proven
+  && spec.stride > 0
+  && spec.stride <= FRB_K[#max_stride_disp]
+  && spec.elem_width > 0
+  && fits_i32(spec.elem_width)
+  && ok_gpr(spec.r_base)
+  && ok_gpr(spec.r_trip)
+  && ok_gpr(spec.r_len)
+  && spec.r_base != spec.r_trip
+  && spec.r_base != spec.r_len
+  && spec.r_trip != spec.r_len;
+
+/// Hoists a dynamic 1D counted-loop bounds check into the loop preheader: skips when `trip <= 0`, otherwise
+/// checks `base + (trip - 1) * stride <=s len - elem_width`.
+x64_hoist_1d_bounds_guard(buf: [int], spec: X64LoopBounds1DSpec) -> [int] | #notHoistable {
+  if !x64_can_hoist_1d_bounds(spec) { #notHoistable } else {
+    b0 = emit1(buf, inst_ri(OP[#cmp_ri], spec.r_trip, 0));
+    b1 = emit1(b0, mk_inst(OP[#jcc_rel32], 0, 0, 0, 0, CC[#le], 0, 0));
+    skip_end = b1.len;
+    b2 = emit1(b1, mk_inst(OP[#lea_mem], REG[#r11], spec.r_trip, 0, 0, 0, -1, 0));
+    b3 = emit1(b2, inst_ri(OP[#mov_ri32], REG[#r10], spec.stride));
+    b4 = emit1(b3, inst_rr(OP[#imul_rr], REG[#r11], REG[#r10]));
+    b5 = emit1(b4, inst_rr(OP[#add_rr], REG[#r11], spec.r_base));
+    b6 = emit1(b5, inst_rr(OP[#mov_rr], REG[#r10], spec.r_len));
+    b7 = emit1(b6, inst_ri(OP[#sub_ri], REG[#r10], spec.elem_width));
+    b8 = emit1(b7, inst_rr(OP[#cmp_rr], REG[#r11], REG[#r10]));
+    b9 = emit1(b8, mk_inst(OP[#jcc_rel32], 0, 0, 0, 0, CC[#le], 0, 0));
+    ok_end = b9.len;
+    b10 = emit1(b9, inst_ri(OP[#mov_eax_imm32], REG[#rax], FRB_K[#trap_bounds]));
+    b11 = emit1(b10, inst_zero(OP[#ud2]));
+    done_tgt = b11.len;
+    patch_rel32(patch_rel32(b11, skip_end, done_tgt), ok_end, done_tgt)
+  }
+}
+
+/// Returns `true` iff a 2D counted-loop bounds check can be safely hoisted into the outer preheader.
+x64_can_hoist_2d_bounds(spec: X64LoopBounds2DSpec) -> bool = spec.nonneg_proven
+  && spec.row_stride > 0
+  && spec.row_stride <= FRB_K[#max_stride_disp]
+  && spec.col_stride > 0
+  && spec.col_stride <= FRB_K[#max_stride_disp]
+  && spec.elem_width > 0
+  && fits_i32(spec.elem_width)
+  && ok_gpr(spec.r_base)
+  && ok_gpr(spec.r_rows)
+  && ok_gpr(spec.r_cols)
+  && ok_gpr(spec.r_len)
+  && spec.r_base != spec.r_rows
+  && spec.r_base != spec.r_cols
+  && spec.r_base != spec.r_len
+  && spec.r_rows != spec.r_cols
+  && spec.r_rows != spec.r_len
+  && spec.r_cols != spec.r_len
+  && spec.r_base != REG[#rax]
+  && spec.r_rows != REG[#rax]
+  && spec.r_cols != REG[#rax]
+  && spec.r_len != REG[#rax];
+
+/// Hoists a dynamic 2D counted-loop bounds check into the outer preheader: skips if `rows <= 0 || cols <= 0`,
+/// else checks `base + (rows - 1) * row_stride + (cols - 1) * col_stride <=s len - elem_width`.
+x64_hoist_2d_bounds_guard(buf: [int], spec: X64LoopBounds2DSpec) -> [int] | #notHoistable {
+  if !x64_can_hoist_2d_bounds(spec) { #notHoistable } else {
+    b0 = emit1(buf, inst_ri(OP[#cmp_ri], spec.r_rows, 0));
+    b1 = emit1(b0, mk_inst(OP[#jcc_rel32], 0, 0, 0, 0, CC[#le], 0, 0));
+    skip_r_end = b1.len;
+    b2 = emit1(b1, inst_ri(OP[#cmp_ri], spec.r_cols, 0));
+    b3 = emit1(b2, mk_inst(OP[#jcc_rel32], 0, 0, 0, 0, CC[#le], 0, 0));
+    skip_c_end = b3.len;
+    b4 = emit1(b3, mk_inst(OP[#lea_mem], REG[#r11], spec.r_rows, 0, 0, 0, -1, 0));
+    b5 = emit1(b4, inst_ri(OP[#mov_ri32], REG[#r10], spec.row_stride));
+    b6 = emit1(b5, inst_rr(OP[#imul_rr], REG[#r11], REG[#r10]));
+    b7 = emit1(b6, mk_inst(OP[#lea_mem], REG[#rax], spec.r_cols, 0, 0, 0, -1, 0));
+    b8 = emit1(b7, inst_ri(OP[#mov_ri32], REG[#r10], spec.col_stride));
+    b9 = emit1(b8, inst_rr(OP[#imul_rr], REG[#rax], REG[#r10]));
+    b10 = emit1(b9, inst_rr(OP[#add_rr], REG[#r11], REG[#rax]));
+    b11 = emit1(b10, inst_rr(OP[#add_rr], REG[#r11], spec.r_base));
+    b12 = emit1(b11, inst_rr(OP[#mov_rr], REG[#r10], spec.r_len));
+    b13 = emit1(b12, inst_ri(OP[#sub_ri], REG[#r10], spec.elem_width));
+    b14 = emit1(b13, inst_rr(OP[#cmp_rr], REG[#r11], REG[#r10]));
+    b15 = emit1(b14, mk_inst(OP[#jcc_rel32], 0, 0, 0, 0, CC[#le], 0, 0));
+    ok_end = b15.len;
+    b16 = emit1(b15, inst_ri(OP[#mov_eax_imm32], REG[#rax], FRB_K[#trap_bounds]));
+    b17 = emit1(b16, inst_zero(OP[#ud2]));
+    done_tgt = b17.len;
+    p1 = patch_rel32(patch_rel32(b17, skip_r_end, done_tgt), skip_c_end, done_tgt);
+    patch_rel32(p1, ok_end, done_tgt)
+  }
+}
+
+/// Emits one 64-bit store of zero or `r11` at `[r_dst + disp]`.
+local emit_fill_store(buf: [int], r_dst: int, disp: int, is_zero: bool) -> [int] = if is_zero {
+  emit1(buf, mk_inst(OP[#store_zero_mem], r_dst, 0, 0, 0, 0, disp, 0))
+} else { emit1(buf, mk_inst(OP[#store_mem], r_dst, REG[#r11], 0, 0, 0, disp, 0)) };
+
+/// Emits a native 4x8B (32-byte) unrolled constant-fill loop + 8B scalar tail.
+///
+/// Uses `store_zero_mem` when [fill_val] is `0`, otherwise hoists [fill_val] into `r11` once.
+x64_emit_const_fill_idiom(buf: [int], r_dst: int, r_cnt: int, fill_val: int) -> [int]
+  | #invalidReg
+  | #invalidImm {
+  if !ok_gpr(r_dst) || !ok_gpr(r_cnt) || r_dst == r_cnt { #invalidReg } else if !fits_i32(fill_val) {
+    #invalidImm
+  } else {
+    is_zero = fill_val == 0;
+    b0 = if is_zero then buf else emit1(buf, inst_ri(OP[#mov_ri32], REG[#r11], fill_val));
+    loop4_hdr = b0.len;
+    b1 = emit1(b0, inst_ri(OP[#cmp_ri], r_cnt, FRB_K[#unroll4]));
+    b2 = emit1(b1, mk_inst(OP[#jcc_rel32], 0, 0, 0, 0, CC[#l], 0, 0));
+    tail_end = b2.len;
+    b3 = emit_fill_store(b2, r_dst, 0, is_zero);
+    b4 = emit_fill_store(b3, r_dst, 8, is_zero);
+    b5 = emit_fill_store(b4, r_dst, 16, is_zero);
+    b6 = emit_fill_store(b5, r_dst, 24, is_zero);
+    b7 = emit1(b6, inst_ri(OP[#add_ri], r_dst, FRB_K[#chunk32]));
+    b8 = emit1(b7, inst_ri(OP[#sub_ri], r_cnt, FRB_K[#unroll4]));
+    b9 = emit1(b8, mk_inst(OP[#jmp_rel32], 0, 0, 0, 0, 0, 0, 0));
+    b10 = patch_rel32(b9, b9.len, loop4_hdr);
+    tail_hdr = b10.len;
+    b11 = emit1(b10, inst_ri(OP[#cmp_ri], r_cnt, 0));
+    b12 = emit1(b11, mk_inst(OP[#jcc_rel32], 0, 0, 0, 0, CC[#le], 0, 0));
+    done_end = b12.len;
+    b13 = emit_fill_store(b12, r_dst, 0, is_zero);
+    b14 = emit1(b13, inst_ri(OP[#add_ri], r_dst, FRB_K[#word_bytes]));
+    b15 = emit1(b14, inst_ri(OP[#sub_ri], r_cnt, 1));
+    b16 = emit1(b15, mk_inst(OP[#jmp_rel32], 0, 0, 0, 0, 0, 0, 0));
+    b17 = patch_rel32(b16, b16.len, tail_hdr);
+    patch_rel32(patch_rel32(b17, tail_end, tail_hdr), done_end, b17.len)
+  }
+}
+
+/// Emits a 4x-unrolled strided constant-fill loop + scalar tail for positive byte [stride].
+x64_emit_strided_fill_4x(buf: [int], r_dst: int, r_cnt: int, stride: int, fill_val: int) -> [int]
+  | #invalidReg
+  | #invalidStride
+  | #invalidImm {
+  if !ok_gpr(r_dst) || !ok_gpr(r_cnt) || r_dst == r_cnt { #invalidReg } else if stride <= 0
+    || stride > FRB_K[#max_stride_disp] { #invalidStride } else if !fits_i32(fill_val) { #invalidImm } else {
+    is_zero = fill_val == 0;
+    b0 = if is_zero then buf else emit1(buf, inst_ri(OP[#mov_ri32], REG[#r11], fill_val));
+    hdr4 = b0.len;
+    b1 = emit1(b0, inst_ri(OP[#cmp_ri], r_cnt, FRB_K[#unroll4]));
+    b2 = emit1(b1, mk_inst(OP[#jcc_rel32], 0, 0, 0, 0, CC[#l], 0, 0));
+    tail_end = b2.len;
+    b3 = emit_fill_store(b2, r_dst, 0, is_zero);
+    b4 = emit_fill_store(b3, r_dst, stride, is_zero);
+    b5 = emit_fill_store(b4, r_dst, stride * 2, is_zero);
+    b6 = emit_fill_store(b5, r_dst, stride * 3, is_zero);
+    b7 = emit1(b6, inst_ri(OP[#add_ri], r_dst, stride * FRB_K[#unroll4]));
+    b8 = emit1(b7, inst_ri(OP[#sub_ri], r_cnt, FRB_K[#unroll4]));
+    b9 = emit1(b8, mk_inst(OP[#jmp_rel32], 0, 0, 0, 0, 0, 0, 0));
+    b10 = patch_rel32(b9, b9.len, hdr4);
+    tail_hdr = b10.len;
+    b11 = emit1(b10, inst_ri(OP[#cmp_ri], r_cnt, 0));
+    b12 = emit1(b11, mk_inst(OP[#jcc_rel32], 0, 0, 0, 0, CC[#le], 0, 0));
+    done_end = b12.len;
+    b13 = emit_fill_store(b12, r_dst, 0, is_zero);
+    b14 = emit1(b13, inst_ri(OP[#add_ri], r_dst, stride));
+    b15 = emit1(b14, inst_ri(OP[#sub_ri], r_cnt, 1));
+    b16 = emit1(b15, mk_inst(OP[#jmp_rel32], 0, 0, 0, 0, 0, 0, 0));
+    b17 = patch_rel32(b16, b16.len, tail_hdr);
+    patch_rel32(patch_rel32(b17, tail_end, tail_hdr), done_end, b17.len)
+  }
+}
+
+/// Emits one 8-byte copy `[r_dst + disp] = [r_src + disp]` via scratch `r10`.
+local emit_copy_word(buf: [int], r_dst: int, r_src: int, disp: int) -> [int] {
+  b0 = emit1(buf, mk_inst(OP[#load_mem], REG[#r10], r_src, 0, 0, 0, disp, 0));
+  emit1(b0, mk_inst(OP[#store_mem], r_dst, REG[#r10], 0, 0, 0, disp, 0))
+}
+
+/// Emits a 4x8B (32-byte) unrolled block-copy idiom + 8B scalar tail when [disjoint_proven] is `true`.
+x64_emit_block_copy_idiom(buf: [int], r_dst: int, r_src: int, r_cnt: int, disjoint_proven: bool) -> [int]
+  | #aliasingRisk
+  | #invalidReg {
+  if !disjoint_proven { #aliasingRisk } else if !ok_gpr(r_dst)
+    || !ok_gpr(r_src)
+    || !ok_gpr(r_cnt)
+    || r_dst == r_src
+    || r_dst == r_cnt
+    || r_src == r_cnt { #invalidReg } else {
+    hdr4 = buf.len;
+    b0 = emit1(buf, inst_ri(OP[#cmp_ri], r_cnt, FRB_K[#unroll4]));
+    b1 = emit1(b0, mk_inst(OP[#jcc_rel32], 0, 0, 0, 0, CC[#l], 0, 0));
+    tail_end = b1.len;
+    b2 = emit_copy_word(b1, r_dst, r_src, 0);
+    b3 = emit_copy_word(b2, r_dst, r_src, 8);
+    b4 = emit_copy_word(b3, r_dst, r_src, 16);
+    b5 = emit_copy_word(b4, r_dst, r_src, 24);
+    b6 = emit1(b5, inst_ri(OP[#add_ri], r_src, FRB_K[#chunk32]));
+    b7 = emit1(b6, inst_ri(OP[#add_ri], r_dst, FRB_K[#chunk32]));
+    b8 = emit1(b7, inst_ri(OP[#sub_ri], r_cnt, FRB_K[#unroll4]));
+    b9 = emit1(b8, mk_inst(OP[#jmp_rel32], 0, 0, 0, 0, 0, 0, 0));
+    b10 = patch_rel32(b9, b9.len, hdr4);
+    tail_hdr = b10.len;
+    b11 = emit1(b10, inst_ri(OP[#cmp_ri], r_cnt, 0));
+    b12 = emit1(b11, mk_inst(OP[#jcc_rel32], 0, 0, 0, 0, CC[#le], 0, 0));
+    done_end = b12.len;
+    b13 = emit_copy_word(b12, r_dst, r_src, 0);
+    b14 = emit1(b13, inst_ri(OP[#add_ri], r_src, FRB_K[#word_bytes]));
+    b15 = emit1(b14, inst_ri(OP[#add_ri], r_dst, FRB_K[#word_bytes]));
+    b16 = emit1(b15, inst_ri(OP[#sub_ri], r_cnt, 1));
+    b17 = emit1(b16, mk_inst(OP[#jmp_rel32], 0, 0, 0, 0, 0, 0, 0));
+    b18 = patch_rel32(b17, b17.len, tail_hdr);
+    patch_rel32(patch_rel32(b18, tail_end, tail_hdr), done_end, b18.len)
+  }
+}
+
+/// Emits one straight-line body step for 2x unrolling (`body_kind`: `1` add, `2` xor, `3` scale-store).
+local emit_unroll2_step(buf: [int], body_kind: int, r_acc: int, r_ptr: int, disp: int) -> [int] {
+  b0 = emit1(buf, mk_inst(OP[#load_mem], REG[#r10], r_ptr, 0, 0, 0, disp, 0));
+  if body_kind == FRB_K[#body_add_acc] { emit1(b0, inst_rr(OP[#add_rr], r_acc, REG[#r10])) } else if body_kind
+    == FRB_K[#body_xor_acc] { emit1(b0, inst_rr(OP[#xor_rr], r_acc, REG[#r10])) } else {
+    b1 = emit1(b0, inst_rr(OP[#add_rr], REG[#r10], r_acc));
+    emit1(b1, mk_inst(OP[#store_mem], r_ptr, REG[#r10], 0, 0, 0, disp, 0))
+  }
+}
+
+/// Emits a 2x-unrolled straight-line counted loop (`r_acc`, `r_ptr`, `r_cnt`) with 1-item epilogue.
+x64_emit_unroll2_counted_loop(buf: [int], body_kind: int, r_acc: int, r_ptr: int, r_cnt: int) -> [int]
+  | #unsupportedBody
+  | #invalidReg {
+  if body_kind < FRB_K[#body_add_acc] || body_kind > FRB_K[#body_scale_store] {
+    #unsupportedBody
+  } else if !ok_gpr(r_acc)
+    || !ok_gpr(r_ptr)
+    || !ok_gpr(r_cnt)
+    || r_acc == r_ptr
+    || r_acc == r_cnt
+    || r_ptr == r_cnt { #invalidReg } else {
+    hdr2 = buf.len;
+    b0 = emit1(buf, inst_ri(OP[#cmp_ri], r_cnt, FRB_K[#unroll2]));
+    b1 = emit1(b0, mk_inst(OP[#jcc_rel32], 0, 0, 0, 0, CC[#l], 0, 0));
+    epi_end = b1.len;
+    b2 = emit_unroll2_step(b1, body_kind, r_acc, r_ptr, 0);
+    b3 = emit_unroll2_step(b2, body_kind, r_acc, r_ptr, FRB_K[#word_bytes]);
+    b4 = emit1(b3, inst_ri(OP[#add_ri], r_ptr, FRB_K[#word_bytes] * FRB_K[#unroll2]));
+    b5 = emit1(b4, inst_ri(OP[#sub_ri], r_cnt, FRB_K[#unroll2]));
+    b6 = emit1(b5, mk_inst(OP[#jmp_rel32], 0, 0, 0, 0, 0, 0, 0));
+    b7 = patch_rel32(b6, b6.len, hdr2);
+    epi_hdr = b7.len;
+    b8 = emit1(b7, inst_ri(OP[#cmp_ri], r_cnt, 0));
+    b9 = emit1(b8, mk_inst(OP[#jcc_rel32], 0, 0, 0, 0, CC[#le], 0, 0));
+    done_end = b9.len;
+    b10 = emit_unroll2_step(b9, body_kind, r_acc, r_ptr, 0);
+    patch_rel32(patch_rel32(b10, epi_end, epi_hdr), done_end, b10.len)
+  }
+}

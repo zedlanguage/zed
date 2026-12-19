@@ -56,27 +56,27 @@ read_raw_group(toks: [LatexTok], pos0: int) -> (int, Utf8String) {
       st = loop {
         initial .p = pos0 + 1;
         initial nest = 1;
-        initial .text = "";
+        initial .text: [Utf8String] = [];
         while p < toks.len && nest > 0;
         t = toks[p] else #outOfBounds -> #rBrace;
         p' = p + 1;
         match t {
           #lBrace -> {
             nest' = nest + 1;
-            text' = text ++ "{";
+            text' = text.push("{");
           },
           #rBrace -> {
             nest' = nest - 1;
             if nest - 1 > 0 {
-              text' = text ++ "}";
+              text' = text.push("}");
             };
           },
           other -> {
-            text' = text ++ tok_plain_text(other);
+            text' = text.push(tok_plain_text(other));
           },
         };
       };
-      (st.p, st.text)
+      (st.p, st.text.concat(""))
     }
   }
 }
@@ -107,15 +107,15 @@ map_blackboard(raw: Utf8String) -> Utf8String {
   bs = raw.bytes();
   loop {
     initial i = 0;
-    initial .acc = "";
+    initial .acc: [Utf8String] = [];
     while i < bs.len;
     (_, clen) = utf8_char_at(bs, i);
     step = if clen > 0 then clen else 1;
     ch = bytes_slice_str(bs, i, i + step);
     mapped = match blackboard_char(ch) { #none -> ch, bb -> bb };
-    acc' = acc ++ xml_escape(mapped);
+    acc' = acc.push(xml_escape(mapped));
     i' = i + step;
-  }.acc
+  }.acc.concat("")
 }
 
 /// Finishes a `\left ... \right` stretchy delimiter pair.
@@ -139,19 +139,19 @@ render_mtable(open: Utf8String, close: Utf8String, rows: [[Utf8String]]) -> Utf8
   c_tag = if close.byte_len > 0 then "<mo stretchy=\"true\">" ++ xml_escape(close) ++ "</mo>" else "";
   empty_row: [Utf8String] = [];
   body = loop ri {
-    initial .acc = "";
+    initial .acc: [Utf8String] = [];
     while ri < rows.len;
     row = rows[ri] else #outOfBounds -> empty_row;
     skip = row.len == 1 && (row[0] else #outOfBounds -> "").byte_len == 0;
     if !skip {
       cells = loop ci {
-        initial .cs = "";
+        initial .cs: [Utf8String] = [];
         while ci < row.len;
         cell = row[ci] else #outOfBounds -> "";
-        cs' = cs ++ "<mtd><mrow>" ++ cell ++ "</mrow></mtd>";
-      }.cs;
-      acc' = acc ++ "<mtr>" ++ cells ++ "</mtr>";
+        cs' = cs.push("<mtd><mrow>" ++ cell ++ "</mrow></mtd>");
+      }.cs.concat("");
+      acc' = acc.push("<mtr>" ++ cells ++ "</mtr>");
     };
-  }.acc;
+  }.acc.concat("");
   "<mrow>" ++ o_tag ++ "<mtable>" ++ body ++ "</mtable>" ++ c_tag ++ "</mrow>"
 }

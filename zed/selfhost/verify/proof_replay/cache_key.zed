@@ -33,36 +33,86 @@ strictly_ascending_digests(digests: [Digest]) -> bool = loop i {
   ok'
 };
 
-/// Sorts and deduplicates [digests] into canonical strictly ascending order.
+/// Merges two sorted `Digest` slices in ascending byte order.
+local merge_digests(left: [Digest], right: [Digest]) -> [Digest] {
+  z = digest_zero();
+  loop {
+    initial i = 0;
+    initial j = 0;
+    initial .out: [Digest] = [];
+    while i < left.len || j < right.len;
+    if i >= left.len {
+      out' = out.push(right[j] else #outOfBounds -> z);
+      j' = j + 1;
+    } else if j >= right.len {
+      out' = out.push(left[i] else #outOfBounds -> z);
+      i' = i + 1;
+    } else {
+      a = left[i] else #outOfBounds -> z;
+      b = right[j] else #outOfBounds -> z;
+      if digest_cmp(a, b) <= 0 {
+        out' = out.push(a);
+        i' = i + 1;
+      } else {
+        out' = out.push(b);
+        j' = j + 1;
+      };
+    };
+  }.out
+}
+
+/// Sorts [xs] in ascending `Digest` byte order in $O(n \log n)$ via bottom-up merge sort.
+local sort_digests(xs: [Digest]) -> [Digest] {
+  n = xs.len;
+  if n <= 1 { xs } else {
+    z = digest_zero();
+    loop {
+      initial width = 1;
+      initial .cur = xs;
+      while width < n;
+      next_cur = loop {
+        initial pos = 0;
+        initial .out: [Digest] = [];
+        while pos < n;
+        mid = if pos + width < n then pos + width else n;
+        end = if pos + width * 2 < n then pos + width * 2 else n;
+        merged = merge_digests(cur.slice(pos, mid), cur.slice(mid, end));
+        out' = loop k {
+          initial .acc = out;
+          while k < merged.len;
+          acc' = acc.push(merged[k] else #outOfBounds -> z);
+        }.acc;
+        pos' = end;
+      }.out;
+      cur' = next_cur;
+      width' = width * 2;
+    }.cur
+  }
+}
+
+/// Sorts and deduplicates [digests] into canonical strictly ascending order in $O(n \log n)$.
 ///
 /// ## Params
 /// - [digests]: Arbitrary digest array.
 ///
 /// ## Returns
 /// Strictly ascending duplicate-free digest array.
-sort_dedup_digests(digests: [Digest]) -> [Digest] = loop i {
-  initial sorted: [Digest] = [];
-  while i < digests.len;
-  d = digests[i] else #outOfBounds -> digest_zero();
-  ins = loop j {
-    initial .acc: [Digest] = [];
-    initial .done = false;
-    while j < sorted.len;
-    cur = sorted[j] else #outOfBounds -> digest_zero();
-    cmp = digest_cmp(d, cur);
-    if !done && cmp == 0 {
-      acc' = acc.push(cur);
-      done' = true;
-    } else if !done && cmp < 0 {
-      acc' = acc.push(d).push(cur);
-      done' = true;
-    } else {
-      acc' = acc.push(cur);
+sort_dedup_digests(digests: [Digest]) -> [Digest] {
+  sorted = sort_digests(digests);
+  z = digest_zero();
+  loop i {
+    initial .out: [Digest] = [];
+    initial .prev = z;
+    initial .has_prev = false;
+    while i < sorted.len;
+    d = sorted[i] else #outOfBounds -> z;
+    if !has_prev || digest_cmp(prev, d) != 0 {
+      out' = out.push(d);
+      prev' = d;
+      has_prev' = true;
     };
-  };
-  sorted' = if ins.done then ins.acc else ins.acc.push(d);
-  sorted'
-};
+  }.out
+}
 
 /// Constructs a canonical [ProofCacheKey] with sorted, deduplicated digest lists.
 ///
@@ -170,68 +220,121 @@ empty_witness_block() -> WitnessBlock = WitnessBlock(
   payload: [],
 );
 
-/// Inserts [item] into ascending [subjects], rejecting duplicate `subject_digest`.
-///
-/// ## Params
-/// - [subjects]: Currently sorted subject bindings.
-/// - [item]: New binding to insert.
-///
-/// ## Returns
-/// `#ok([ProofSubjectBinding])` or `#err(#duplicateSubject(item.subject_digest))`.
-local insert_subject_sorted(subjects: [ProofSubjectBinding], item: ProofSubjectBinding) -> #ok(
-  [ProofSubjectBinding],
-)
-  | #err(ReplayError) {
-  res = loop i {
+/// Merges two sorted [ProofSubjectBinding] slices by ascending `subject_digest`.
+local merge_subjects(left: [ProofSubjectBinding], right: [ProofSubjectBinding]) -> [ProofSubjectBinding] {
+  def_s = empty_subject_binding();
+  loop {
+    initial i = 0;
+    initial j = 0;
     initial .out: [ProofSubjectBinding] = [];
-    initial .inserted = false;
-    initial .dup = false;
-    while i < subjects.len && !dup;
-    cur = subjects[i] else #outOfBounds -> empty_subject_binding();
-    cmp = digest_cmp(item.subject_digest, cur.subject_digest);
-    if cmp == 0 {
-      dup' = true;
-    } else if !inserted && cmp < 0 {
-      out' = out.push(item).push(cur);
-      inserted' = true;
+    while i < left.len || j < right.len;
+    if i >= left.len {
+      out' = out.push(right[j] else #outOfBounds -> def_s);
+      j' = j + 1;
+    } else if j >= right.len {
+      out' = out.push(left[i] else #outOfBounds -> def_s);
+      i' = i + 1;
     } else {
-      out' = out.push(cur);
+      a = left[i] else #outOfBounds -> def_s;
+      b = right[j] else #outOfBounds -> def_s;
+      if digest_cmp(a.subject_digest, b.subject_digest) <= 0 {
+        out' = out.push(a);
+        i' = i + 1;
+      } else {
+        out' = out.push(b);
+        j' = j + 1;
+      };
     };
-  };
-  if res.dup { #err(#duplicateSubject(item.subject_digest)) } else if res.inserted { #ok(res.out) } else {
-    #ok(res.out.push(item))
+  }.out
+}
+
+/// Sorts [xs] by ascending `subject_digest` in $O(n \log n)$ via bottom-up merge sort.
+local sort_subjects(xs: [ProofSubjectBinding]) -> [ProofSubjectBinding] {
+  n = xs.len;
+  if n <= 1 { xs } else {
+    def_s = empty_subject_binding();
+    loop {
+      initial width = 1;
+      initial .cur = xs;
+      while width < n;
+      next_cur = loop {
+        initial pos = 0;
+        initial .out: [ProofSubjectBinding] = [];
+        while pos < n;
+        mid = if pos + width < n then pos + width else n;
+        end = if pos + width * 2 < n then pos + width * 2 else n;
+        merged = merge_subjects(cur.slice(pos, mid), cur.slice(mid, end));
+        out' = loop k {
+          initial .acc = out;
+          while k < merged.len;
+          acc' = acc.push(merged[k] else #outOfBounds -> def_s);
+        }.acc;
+        pos' = end;
+      }.out;
+      cur' = next_cur;
+      width' = width * 2;
+    }.cur
   }
 }
 
-/// Inserts [blk] into ascending [witnesses], deduplicating identical `witness_digest`.
-///
-/// ## Params
-/// - [witnesses]: Currently sorted deduplicated witness blocks.
-/// - [blk]: Candidate witness block.
-///
-/// ## Returns
-/// Updated sorted deduplicated witness array.
-local insert_witness_dedup(witnesses: [WitnessBlock], blk: WitnessBlock) -> [WitnessBlock] {
-  res = loop i {
+/// Merges two sorted [WitnessBlock] slices by ascending `witness_digest`.
+local merge_witnesses(left: [WitnessBlock], right: [WitnessBlock]) -> [WitnessBlock] {
+  def_w = empty_witness_block();
+  loop {
+    initial i = 0;
+    initial j = 0;
     initial .out: [WitnessBlock] = [];
-    initial .done = false;
-    while i < witnesses.len;
-    cur = witnesses[i] else #outOfBounds -> empty_witness_block();
-    cmp = digest_cmp(blk.witness_digest, cur.witness_digest);
-    if !done && cmp == 0 {
-      out' = out.push(cur);
-      done' = true;
-    } else if !done && cmp < 0 {
-      out' = out.push(blk).push(cur);
-      done' = true;
+    while i < left.len || j < right.len;
+    if i >= left.len {
+      out' = out.push(right[j] else #outOfBounds -> def_w);
+      j' = j + 1;
+    } else if j >= right.len {
+      out' = out.push(left[i] else #outOfBounds -> def_w);
+      i' = i + 1;
     } else {
-      out' = out.push(cur);
+      a = left[i] else #outOfBounds -> def_w;
+      b = right[j] else #outOfBounds -> def_w;
+      if digest_cmp(a.witness_digest, b.witness_digest) <= 0 {
+        out' = out.push(a);
+        i' = i + 1;
+      } else {
+        out' = out.push(b);
+        j' = j + 1;
+      };
     };
-  };
-  if res.done then res.out else res.out.push(blk)
+  }.out
 }
 
-/// Builds a canonically sorted and witness-deduplicated [ZedProofArtifact].
+/// Sorts [xs] by ascending `witness_digest` in $O(n \log n)$ via bottom-up merge sort.
+local sort_witnesses(xs: [WitnessBlock]) -> [WitnessBlock] {
+  n = xs.len;
+  if n <= 1 { xs } else {
+    def_w = empty_witness_block();
+    loop {
+      initial width = 1;
+      initial .cur = xs;
+      while width < n;
+      next_cur = loop {
+        initial pos = 0;
+        initial .out: [WitnessBlock] = [];
+        while pos < n;
+        mid = if pos + width < n then pos + width else n;
+        end = if pos + width * 2 < n then pos + width * 2 else n;
+        merged = merge_witnesses(cur.slice(pos, mid), cur.slice(mid, end));
+        out' = loop k {
+          initial .acc = out;
+          while k < merged.len;
+          acc' = acc.push(merged[k] else #outOfBounds -> def_w);
+        }.acc;
+        pos' = end;
+      }.out;
+      cur' = next_cur;
+      width' = width * 2;
+    }.cur
+  }
+}
+
+/// Builds a canonically sorted and witness-deduplicated [ZedProofArtifact] in $O(n \log n)$.
 ///
 /// Mirrors `ZedProofArtifact::build`: rejects non-canonical cache keys or
 /// `obligation_hash != subject_digest`, sorts subjects by `subject_digest` while rejecting duplicates, and
@@ -250,30 +353,39 @@ proof_artifact_build(kernel_version: int, entries: [(Digest, ProofCacheKey, Witn
   st = loop i {
     initial .subjects: [ProofSubjectBinding] = [];
     initial .witnesses: [WitnessBlock] = [];
+    initial .seen_subj: Map(Utf8String, bool) = Map();
+    initial .seen_wit: Map(Utf8String, bool) = Map();
     initial .ok = true;
     initial .err: ReplayError = #unsortedSubjects(0);
     while i < entries.len && ok;
     triple = entries[i]
       else #outOfBounds -> (digest_zero(), empty_subject_binding().cache_key, empty_witness_block());
     (sdig, key, blk) = triple;
+    shex = sdig.to_hex;
     if !proof_cache_key_is_canonical(key) || !digest_eq(key.obligation_hash, sdig) {
       ok' = false;
       err' = #nonCanonicalCacheKey(sdig);
+    } else if seen_subj.contains(shex) {
+      ok' = false;
+      err' = #duplicateSubject(sdig);
     } else {
       binding = ProofSubjectBinding(subject_digest: sdig, cache_key: key, witness_digest: blk.witness_digest);
-      match insert_subject_sorted(subjects, binding) {
-        #err(e) -> {
-          ok' = false;
-          err' = e;
-        },
-        #ok(next_s) -> {
-          subjects' = next_s;
-          witnesses' = insert_witness_dedup(witnesses, blk);
-        },
+      seen_subj' = seen_subj.set(shex, true);
+      subjects' = subjects.push(binding);
+      whex = blk.witness_digest.to_hex;
+      if !seen_wit.contains(whex) {
+        seen_wit' = seen_wit.set(whex, true);
+        witnesses' = witnesses.push(blk);
       };
     };
   };
-  if st.ok { #ok(ZedProofArtifact(kernel_version:, subjects: st.subjects, witnesses: st.witnesses)) } else {
-    #err(st.err)
-  }
+  if st.ok {
+    #ok(
+      ZedProofArtifact(
+        kernel_version:,
+        subjects: sort_subjects(st.subjects),
+        witnesses: sort_witnesses(st.witnesses),
+      ),
+    )
+  } else { #err(st.err) }
 }

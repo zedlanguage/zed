@@ -2,9 +2,82 @@
 //! Fixed-Width SIMD128 `i8x16.swizzle` LUT emitters for BitNet `#t1_58` (`{-1, 0, +1}`) ternary kernels:
 //! T-MAC split-i16 2-bit-pair matvec and Base-3 (5 trits/byte, `0..243`) dot.
 
-local ws_t158_hex_nib(c: int) -> int = if c >= 48 && c <= 57 { c - 48 } else if c >= 97 && c <= 102 {
-  c - 87
-} else if c >= 65 && c <= 70 { c - 55 } else { 0 };
+/// Target profile IDs (`#atom <-> target_id`) for Wasm SIMD128 vs scalar ternary admission.
+WS_T158_TARGET = { #simd128 <-> 5, #scalar <-> 6 };
+
+/// WebAssembly Fixed-Width SIMD128 `0xfd`-prefixed sub-opcodes as a bidirectional map.
+WS_T158_SIMD_OP = {
+  #v128Load <-> 0,
+  #v128Store <-> 11,
+  #v128Const <-> 12,
+  #i8x16Shuffle <-> 13,
+  #i8x16Swizzle <-> 14,
+  #i8x16Splat <-> 15,
+  #i8x16Replace <-> 23,
+  #i32x4Extract <-> 27,
+  #v128And <-> 78,
+  #i8x16ShrU <-> 109,
+  #i16x8ExtLoI8S <-> 135,
+  #i16x8ExtHiI8S <-> 136,
+  #i32x4ExtLoI16S <-> 167,
+  #i32x4ExtHiI16S <-> 168,
+  #i32x4Add <-> 174,
+  #i32x4DotI16S <-> 186,
+};
+
+local WS_T158_CORE_OP = {
+  #end <-> 11,
+  #br <-> 12,
+  #localGet <-> 32,
+  #localSet <-> 33,
+  #globalGet <-> 35,
+  #i32Load <-> 40,
+  #i32Load8U <-> 45,
+  #i32Store <-> 54,
+  #i32Const <-> 65,
+  #i32Add <-> 106,
+  #i32Or <-> 114,
+  #i32Shl <-> 116,
+  #i32ShrS <-> 117,
+  #i64Add <-> 124,
+  #i64ExtendI32S <-> 172,
+};
+
+local WS_T158_ENC = {
+  #simdPrefix -> 253,
+  #asciiZero -> 48,
+  #asciiNine -> 57,
+  #asciiUpperA -> 65,
+  #asciiUpperF -> 70,
+  #asciiLowerA -> 97,
+  #asciiLowerF -> 102,
+  #hexUpperOff -> 55,
+  #hexLowerOff -> 87,
+  #hexBase -> 16,
+  #lebMax -> 12,
+  #lebBase -> 128,
+  #secType -> 1,
+  #secFunc -> 3,
+  #secMem -> 5,
+  #secGlob -> 6,
+  #secExp -> 7,
+  #secCode -> 10,
+  #funcTy -> 96,
+  #valV128 -> 123,
+  #valI64 -> 126,
+  #valI32 -> 127,
+  #off16 -> 16,
+  #off32 -> 32,
+  #off48 -> 48,
+};
+
+local ws_t158_hex_nib(c: int) -> int = if c >= WS_T158_ENC[#asciiZero] && c <= WS_T158_ENC[#asciiNine] {
+  c - WS_T158_ENC[#asciiZero]
+} else if c >= WS_T158_ENC[#asciiLowerA] && c <= WS_T158_ENC[#asciiLowerF] {
+  c - WS_T158_ENC[#hexLowerOff]
+} else if c >= WS_T158_ENC[#asciiUpperA] && c <= WS_T158_ENC[#asciiUpperF] {
+  c - WS_T158_ENC[#hexUpperOff]
+} else { 0 };
 
 local ws_t158_hex(s: Utf8String) -> Vec(int) {
   bs = s.bytes();
@@ -12,17 +85,11 @@ local ws_t158_hex(s: Utf8String) -> Vec(int) {
   loop i {
     initial .out: Vec(int) = [];
     while i < pairs;
-    hi = ws_t158_hex_nib(bs[i * 2] else #outOfBounds -> 48);
-    lo = ws_t158_hex_nib(bs[i * 2 + 1] else #outOfBounds -> 48);
-    out' = out.push(hi * 16 + lo);
+    hi = ws_t158_hex_nib(bs[i * 2] else #outOfBounds -> WS_T158_ENC[#asciiZero]);
+    lo = ws_t158_hex_nib(bs[i * 2 + 1] else #outOfBounds -> WS_T158_ENC[#asciiZero]);
+    out' = out.push(hi * WS_T158_ENC[#hexBase] + lo);
   }.out
 }
-
-WS_T158_TARGET_SIMD128() -> int = 5;
-
-WS_T158_TARGET_SCALAR() -> int = 6;
-
-WS_T158_SIMD() -> int = 253;
 
 /// Decode one 2-bit ternary code (`0=>0, 1=>+1, 2=>-1, 3=>0`), failing closed on out-of-range input.
 ws_t158_decode_two_bit(code: int) -> int | #invalidTrit = if code == 0 || code == 3 then 0 else if code
@@ -32,15 +99,16 @@ ws_t158_decode_two_bit(code: int) -> int | #invalidTrit = if code == 0 || code =
 /// `3 -> 0`.
 ws_t158_base3_lut_bytes() -> Vec(int) = ws_t158_hex("ff000100000000000000000000000000");
 
+/// Pushes an unsigned LEB128 encoding of `val` (clamped at 0) onto `buf`.
 ws_t158_push_uleb(buf: Vec(int), val: int) -> Vec(int) {
   w = loop t {
     initial rem = if val < 0 then 0 else val;
     initial .out = buf;
     initial done = false;
-    while !done && t < 12;
-    b7 = rem mod 128;
-    nxt = rem div 128;
-    b = if nxt == 0 then b7 else b7 + 128;
+    while !done && t < WS_T158_ENC[#lebMax];
+    b7 = rem mod WS_T158_ENC[#lebBase];
+    nxt = rem div WS_T158_ENC[#lebBase];
+    b = if nxt == 0 then b7 else b7 + WS_T158_ENC[#lebBase];
     rem' = nxt;
     out' = out.push(b);
     done' = nxt == 0;
@@ -48,6 +116,7 @@ ws_t158_push_uleb(buf: Vec(int), val: int) -> Vec(int) {
   w.out
 }
 
+/// Appends all bytes from `src` onto `dst` in `O(src.len)` time.
 ws_t158_append(dst: Vec(int), src: Vec(int)) -> Vec(int) {
   n = src.len;
   w = loop t {
@@ -59,12 +128,17 @@ ws_t158_append(dst: Vec(int), src: Vec(int)) -> Vec(int) {
   w.out
 }
 
+/// Frames a WebAssembly section with `sec_id` and its ULEB128 payload byte length.
 ws_t158_section(sec_id: int, payload: Vec(int)) -> Vec(int) = ws_t158_append(
   ws_t158_push_uleb([sec_id], payload.len),
   payload,
 );
 
-ws_t158_simd_op(buf: Vec(int), sub_op: int) -> Vec(int) = ws_t158_push_uleb(buf.push(WS_T158_SIMD()), sub_op);
+/// Emits a `0xfd`-prefixed WebAssembly SIMD128 instruction with ULEB128 `sub_op`.
+ws_t158_simd_op(buf: Vec(int), sub_op: int) -> Vec(int) = ws_t158_push_uleb(
+  buf.push(WS_T158_ENC[#simdPrefix]),
+  sub_op,
+);
 
 /// Emit one T-MAC split-i16 swizzle + widen + accumulate over 16 rows into `out_ptr + r * 4`: reconstructs 16
 /// `i16` values from split lo/hi LUTs via `i8x16.shuffle` and accumulates 4 `i32x4`.
@@ -79,86 +153,119 @@ ws_t158_emit_tmac16_step(
   s0_loc: int,
   s1_loc: int,
 ) -> Vec(int) {
+  op_get = WS_T158_CORE_OP[#localGet];
+  op_set = WS_T158_CORE_OP[#localSet];
+  op_ld = WS_T158_SIMD_OP[#v128Load];
+  op_st = WS_T158_SIMD_OP[#v128Store];
+  op_sw = WS_T158_SIMD_OP[#i8x16Swizzle];
+  op_sh = WS_T158_SIMD_OP[#i8x16Shuffle];
+  op_add = WS_T158_SIMD_OP[#i32x4Add];
   shuf_lo = ws_t158_hex("00100111021203130414051506160717");
   shuf_hi = ws_t158_hex("081809190a1a0b1b0c1c0d1d0e1e0f1f");
-  // tmp_lo = swizzle(lut_lo, nib); tmp_hi = swizzle(lut_hi, nib)
-  b0 = ws_t158_simd_op(ws_t158_append(buf, [32, lut_lo_loc, 32, nib_loc]), 14).push(33).push(tmp_lo_loc);
-  b1 = ws_t158_simd_op(ws_t158_append(b0, [32, lut_hi_loc, 32, nib_loc]), 14).push(33).push(tmp_hi_loc);
-  // s0 = i16x8[0..7], s1 = i16x8[8..15]
-  b2 = ws_t158_append(ws_t158_simd_op(ws_t158_append(b1, [32, tmp_lo_loc, 32, tmp_hi_loc]), 13), shuf_lo)
-    .push(33)
+  b0 = ws_t158_simd_op(ws_t158_append(buf, [op_get, lut_lo_loc, op_get, nib_loc]), op_sw)
+    .push(op_set)
+    .push(tmp_lo_loc);
+  b1 = ws_t158_simd_op(ws_t158_append(b0, [op_get, lut_hi_loc, op_get, nib_loc]), op_sw)
+    .push(op_set)
+    .push(tmp_hi_loc);
+  b2 = ws_t158_append(
+    ws_t158_simd_op(ws_t158_append(b1, [op_get, tmp_lo_loc, op_get, tmp_hi_loc]), op_sh),
+    shuf_lo,
+  )
+    .push(op_set)
     .push(s0_loc);
-  b3 = ws_t158_append(ws_t158_simd_op(ws_t158_append(b2, [32, tmp_lo_loc, 32, tmp_hi_loc]), 13), shuf_hi)
-    .push(33)
+  b3 = ws_t158_append(
+    ws_t158_simd_op(ws_t158_append(b2, [op_get, tmp_lo_loc, op_get, tmp_hi_loc]), op_sh),
+    shuf_hi,
+  )
+    .push(op_set)
     .push(s1_loc);
-  // out[0..3] += extend_low(s0)
-  b4 = ws_t158_simd_op(ws_t158_append(b3, [32, out_byte_loc, 32, out_byte_loc]), 0).push(0).push(0);
-  b5 = ws_t158_simd_op(ws_t158_simd_op(b4.push(32).push(s0_loc), 167), 174);
-  b6 = ws_t158_simd_op(b5, 11).push(0).push(0);
-  // out[4..7] += extend_high(s0)
-  b7 = ws_t158_simd_op(ws_t158_append(b6, [32, out_byte_loc, 32, out_byte_loc]), 0).push(0).push(16);
-  b8 = ws_t158_simd_op(ws_t158_simd_op(b7.push(32).push(s0_loc), 168), 174);
-  b9 = ws_t158_simd_op(b8, 11).push(0).push(16);
-  // out[8..11] += extend_low(s1)
-  b10 = ws_t158_simd_op(ws_t158_append(b9, [32, out_byte_loc, 32, out_byte_loc]), 0).push(0).push(32);
-  b11 = ws_t158_simd_op(ws_t158_simd_op(b10.push(32).push(s1_loc), 167), 174);
-  b12 = ws_t158_simd_op(b11, 11).push(0).push(32);
-  // out[12..15] += extend_high(s1)
-  b13 = ws_t158_simd_op(ws_t158_append(b12, [32, out_byte_loc, 32, out_byte_loc]), 0).push(0).push(48);
-  b14 = ws_t158_simd_op(ws_t158_simd_op(b13.push(32).push(s1_loc), 168), 174);
-  ws_t158_simd_op(b14, 11).push(0).push(48)
+  b4 = ws_t158_simd_op(ws_t158_append(b3, [op_get, out_byte_loc, op_get, out_byte_loc]), op_ld)
+    .push(0)
+    .push(0);
+  op_elo = WS_T158_SIMD_OP[#i32x4ExtLoI16S];
+  op_ehi = WS_T158_SIMD_OP[#i32x4ExtHiI16S];
+  b5 = ws_t158_simd_op(ws_t158_simd_op(b4.push(op_get).push(s0_loc), op_elo), op_add);
+  b6 = ws_t158_simd_op(b5, op_st).push(0).push(0);
+  b7 = ws_t158_simd_op(ws_t158_append(b6, [op_get, out_byte_loc, op_get, out_byte_loc]), op_ld)
+    .push(0)
+    .push(WS_T158_ENC[#off16]);
+  b8 = ws_t158_simd_op(ws_t158_simd_op(b7.push(op_get).push(s0_loc), op_ehi), op_add);
+  b9 = ws_t158_simd_op(b8, op_st).push(0).push(WS_T158_ENC[#off16]);
+  b10 = ws_t158_simd_op(ws_t158_append(b9, [op_get, out_byte_loc, op_get, out_byte_loc]), op_ld)
+    .push(0)
+    .push(WS_T158_ENC[#off32]);
+  b11 = ws_t158_simd_op(ws_t158_simd_op(b10.push(op_get).push(s1_loc), op_elo), op_add);
+  b12 = ws_t158_simd_op(b11, op_st).push(0).push(WS_T158_ENC[#off32]);
+  b13 = ws_t158_simd_op(ws_t158_append(b12, [op_get, out_byte_loc, op_get, out_byte_loc]), op_ld)
+    .push(0)
+    .push(WS_T158_ENC[#off48]);
+  b14 = ws_t158_simd_op(ws_t158_simd_op(b13.push(op_get).push(s1_loc), op_ehi), op_add);
+  ws_t158_simd_op(b14, op_st).push(0).push(WS_T158_ENC[#off48])
 }
 
 /// Emit scalar tail lookup for group `g` (`lut_base = luts_ptr + g * 32`) and nibble `nib_i32`:
 /// `out[r] += sign_extend_i16(luts[base + nib] | (luts[base + 16 + nib] << 8))`.
 ws_t158_emit_scalar_lut_add(buf: Vec(int), out_addr_loc: int, lut_base_loc: int, nib_i32_loc: int) -> Vec(
   int,
-) = ws_t158_append(
-  buf,
-  [
-    32,
-    out_addr_loc,
-    32,
-    out_addr_loc,
-    40,
-    2,
-    0,
-    32,
-    lut_base_loc,
-    32,
-    nib_i32_loc,
-    106,
-    45,
-    0,
-    0,
-    32,
-    lut_base_loc,
-    32,
-    nib_i32_loc,
-    106,
-    45,
-    0,
-    16,
-    65,
-    8,
-    116,
-    114,
-    65,
-    16,
-    116,
-    65,
-    16,
-    117,
-    106,
-    54,
-    2,
-    0,
-  ],
-);
+) {
+  op_get = WS_T158_CORE_OP[#localGet];
+  op_i32 = WS_T158_CORE_OP[#i32Const];
+  op_add = WS_T158_CORE_OP[#i32Add];
+  op_ld8 = WS_T158_CORE_OP[#i32Load8U];
+  op_shl = WS_T158_CORE_OP[#i32Shl];
+  ws_t158_append(
+    buf,
+    [
+      op_get,
+      out_addr_loc,
+      op_get,
+      out_addr_loc,
+      WS_T158_CORE_OP[#i32Load],
+      2,
+      0,
+      op_get,
+      lut_base_loc,
+      op_get,
+      nib_i32_loc,
+      op_add,
+      op_ld8,
+      0,
+      0,
+      op_get,
+      lut_base_loc,
+      op_get,
+      nib_i32_loc,
+      op_add,
+      op_ld8,
+      0,
+      WS_T158_ENC[#off16],
+      op_i32,
+      8,
+      op_shl,
+      WS_T158_CORE_OP[#i32Or],
+      op_i32,
+      WS_T158_ENC[#off16],
+      op_shl,
+      op_i32,
+      WS_T158_ENC[#off16],
+      WS_T158_CORE_OP[#i32ShrS],
+      op_add,
+      WS_T158_CORE_OP[#i32Store],
+      2,
+      0,
+    ],
+  )
+}
 
-/// Emit a complete V8-executable Wasm SIMD128 T-MAC split-i16 ternary LUT matvec module exporting `memory`
 local ws_t158_matvec_body() -> Vec(int) {
-  b0 = [2, 10, 127, 11, 123];
+  op_get = WS_T158_CORE_OP[#localGet];
+  op_set = WS_T158_CORE_OP[#localSet];
+  op_i32 = WS_T158_CORE_OP[#i32Const];
+  op_add = WS_T158_CORE_OP[#i32Add];
+  op_end = WS_T158_CORE_OP[#end];
+  op_ld = WS_T158_SIMD_OP[#v128Load];
+  b0 = [2, 10, WS_T158_ENC[#valI32], 11, WS_T158_ENC[#valV128]];
   b1 = ws_t158_append(
     b0,
     ws_t158_hex(
@@ -173,24 +280,44 @@ local ws_t158_matvec_body() -> Vec(int) {
     ws_t158_hex("02400340200520034e0d01200220054102746a4100360200200541016a21050c000b0b"),
   );
   b3 = ws_t158_append(b2, ws_t158_hex("200441016a410176220641016a4101762107"));
-  b4 = ws_t158_simd_op(b3.push(65).push(15), 15).push(33).push(15);
+  b4 = ws_t158_simd_op(b3.push(op_i32).push(15), WS_T158_SIMD_OP[#i8x16Splat]).push(op_set).push(15);
   b5 = ws_t158_append(
     b4,
     ws_t158_hex("02400340200820074e0d012000200820036c6a2109200120084106746a220b41206a210c"),
   );
-  b6 = ws_t158_simd_op(b5.push(32).push(11), 0).push(0).push(0).push(33).push(16);
-  b7 = ws_t158_simd_op(b6.push(32).push(11), 0).push(0).push(16).push(33).push(17);
+  b6 = ws_t158_simd_op(b5.push(op_get).push(11), op_ld).push(0).push(0).push(op_set).push(16);
+  b7 = ws_t158_simd_op(b6.push(op_get).push(11), op_ld)
+    .push(0)
+    .push(WS_T158_ENC[#off16])
+    .push(op_set)
+    .push(17);
   b8 = ws_t158_append(b7, ws_t158_hex("200841017441016a2006480440"));
-  b9 = ws_t158_simd_op(b8.push(32).push(12), 0).push(0).push(0).push(33).push(18);
-  b10 = ws_t158_simd_op(b9.push(32).push(12), 0).push(0).push(16).push(33).push(19).push(11);
+  b9 = ws_t158_simd_op(b8.push(op_get).push(12), op_ld).push(0).push(0).push(op_set).push(18);
+  b10 = ws_t158_simd_op(b9.push(op_get).push(12), op_ld)
+    .push(0)
+    .push(WS_T158_ENC[#off16])
+    .push(op_set)
+    .push(19)
+    .push(op_end);
   b11 = ws_t158_append(b10, ws_t158_hex("4100210502400340200541106a20034a0d01200220054102746a210a"));
-  b12 = ws_t158_simd_op(ws_t158_append(b11, [32, 9, 32, 5, 106]), 0).push(0).push(0).push(33).push(20);
-  b13 = ws_t158_simd_op(ws_t158_append(b12, [32, 20, 32, 15]), 78).push(33).push(21);
+  b12 = ws_t158_simd_op(ws_t158_append(b11, [op_get, 9, op_get, 5, op_add]), op_ld)
+    .push(0)
+    .push(0)
+    .push(op_set)
+    .push(20);
+  b13 = ws_t158_simd_op(ws_t158_append(b12, [op_get, 20, op_get, 15]), WS_T158_SIMD_OP[#v128And])
+    .push(op_set)
+    .push(21);
   b14 = ws_t158_emit_tmac16_step(b13, 16, 17, 21, 10, 22, 23, 24, 25);
   b15 = ws_t158_append(b14, ws_t158_hex("200841017441016a2006480440"));
-  b16 = ws_t158_simd_op(ws_t158_append(b15, [32, 20, 65, 4]), 109).push(33).push(21);
-  b17 = ws_t158_emit_tmac16_step(b16, 18, 19, 21, 10, 22, 23, 24, 25).push(11);
-  b18 = ws_t158_append(b17, [32, 5, 65, 16, 106, 33, 5, 12, 0, 11, 11]);
+  b16 = ws_t158_simd_op(ws_t158_append(b15, [op_get, 20, op_i32, 4]), WS_T158_SIMD_OP[#i8x16ShrU])
+    .push(op_set)
+    .push(21);
+  b17 = ws_t158_emit_tmac16_step(b16, 18, 19, 21, 10, 22, 23, 24, 25).push(op_end);
+  b18 = ws_t158_append(
+    b17,
+    [op_get, 5, op_i32, WS_T158_ENC[#off16], op_add, op_set, 5, WS_T158_CORE_OP[#br], 0, op_end, op_end],
+  );
   b19 = ws_t158_append(
     b18,
     ws_t158_hex("02400340200520034e0d01200220054102746a210a200920056a2d0000220d410f71210e"),
@@ -201,21 +328,29 @@ local ws_t158_matvec_body() -> Vec(int) {
   ws_t158_append(b22, ws_t158_hex("0b200541016a21050c000b0b200841016a21080c000b0b20030b"))
 }
 
+/// Emit a complete V8-executable Wasm SIMD128 T-MAC split-i16 ternary LUT matvec module exporting `memory`
 /// (4..16 pages) and `t158_matvec(w_ptr, luts_ptr, out_ptr, rows, cols) -> i32`.
 ws_emit_t158_matvec_module(target_id: int, is_cryptosafe: bool, secret_index: bool) -> Vec(int)
   | #targetBlocker
   | #invalidTarget
-  | #cryptosafeViolation = if target_id == WS_T158_TARGET_SCALAR() { #targetBlocker } else if target_id
-  != WS_T158_TARGET_SIMD128() { #invalidTarget } else if is_cryptosafe && secret_index {
+  | #cryptosafeViolation = if target_id == WS_T158_TARGET[#scalar] { #targetBlocker } else if target_id
+  != WS_T158_TARGET[#simd128] { #invalidTarget } else if is_cryptosafe && secret_index {
   #cryptosafeViolation
 } else {
-  sec_type = ws_t158_section(1, [1, 96, 5, 127, 127, 127, 127, 127, 1, 127]);
-  sec_func = ws_t158_section(3, [1, 0]);
-  sec_mem = ws_t158_section(5, [1, 1, 4, 16]);
-  sec_exp = ws_t158_section(7, ws_t158_hex("02066d656d6f727902000b743135385f6d61747665630000"));
+  vi32 = WS_T158_ENC[#valI32];
+  sec_type = ws_t158_section(
+    WS_T158_ENC[#secType],
+    [1, WS_T158_ENC[#funcTy], 5, vi32, vi32, vi32, vi32, vi32, 1, vi32],
+  );
+  sec_func = ws_t158_section(WS_T158_ENC[#secFunc], [1, 0]);
+  sec_mem = ws_t158_section(WS_T158_ENC[#secMem], [1, 1, 4, 16]);
+  sec_exp = ws_t158_section(
+    WS_T158_ENC[#secExp],
+    ws_t158_hex("02066d656d6f727902000b743135385f6d61747665630000"),
+  );
   body = ws_t158_matvec_body();
   code_payload = ws_t158_append(ws_t158_push_uleb([1], body.len), body);
-  sec_code = ws_t158_section(10, code_payload);
+  sec_code = ws_t158_section(WS_T158_ENC[#secCode], code_payload);
   m0 = ws_t158_append([0, 97, 115, 109, 1, 0, 0, 0], sec_type);
   m1 = ws_t158_append(m0, sec_func);
   m2 = ws_t158_append(m1, sec_mem);
@@ -224,38 +359,64 @@ ws_emit_t158_matvec_module(target_id: int, is_cryptosafe: bool, secret_index: bo
 };
 
 local ws_t158_base3_simd_loop(b4: Vec(int)) -> Vec(int) {
-  b5 = ws_t158_simd_op(b4.push(65).push(3), 15).push(33).push(12);
+  op_get = WS_T158_CORE_OP[#localGet];
+  op_set = WS_T158_CORE_OP[#localSet];
+  op_ext = WS_T158_CORE_OP[#i64ExtendI32S];
+  op_add64 = WS_T158_CORE_OP[#i64Add];
+  op_ex4 = WS_T158_SIMD_OP[#i32x4Extract];
+  b5 = ws_t158_simd_op(b4.push(WS_T158_CORE_OP[#i32Const]).push(3), WS_T158_SIMD_OP[#i8x16Splat])
+    .push(op_set)
+    .push(12);
   unrolled = loop k {
     initial .out = b5;
     while k < 3;
-    s0 = ws_t158_append(out, [32, 0, 32, 5, 106, 45, 0, k, 33, 6]);
+    s0 = ws_t158_append(
+      out,
+      [op_get, 0, op_get, 5, WS_T158_CORE_OP[#i32Add], WS_T158_CORE_OP[#i32Load8U], 0, k, op_set, 6],
+    );
     inner = loop d {
       initial .o2 = s0;
       while d < 5;
       p0 = ws_t158_append(o2, ws_t158_hex("200641ab016c410976220741036c2109200c200620096b"));
-      p1 = ws_t158_simd_op(p0, 23).push(k * 5 + d).push(33).push(12);
-      o2' = ws_t158_append(p1, [32, 7, 33, 6]);
+      p1 = ws_t158_simd_op(p0, WS_T158_SIMD_OP[#i8x16Replace]).push(k * 5 + d).push(op_set).push(12);
+      o2' = ws_t158_append(p1, [op_get, 7, op_set, 6]);
     };
     out' = inner.o2;
   };
-  b6 = ws_t158_simd_op(ws_t158_append(unrolled.out, [32, 11, 32, 12]), 14).push(33).push(13);
-  b7 = ws_t158_simd_op(ws_t158_append(b6, [32, 1, 32, 3, 106]), 0).push(0).push(0).push(33).push(14);
-  b8 = ws_t158_simd_op(b7.push(32).push(13), 135);
-  b9 = ws_t158_simd_op(b8.push(32).push(14), 135);
-  b10 = ws_t158_simd_op(b9, 186);
-  b11 = ws_t158_simd_op(b10.push(32).push(13), 136);
-  b12 = ws_t158_simd_op(b11.push(32).push(14), 136);
-  b13 = ws_t158_simd_op(ws_t158_simd_op(b12, 186), 174).push(33).push(13);
-  b14 = ws_t158_append(b13, [32, 10]);
-  b15 = ws_t158_simd_op(b14.push(32).push(13), 27).push(0).push(172).push(124);
-  b16 = ws_t158_simd_op(b15.push(32).push(13), 27).push(1).push(172).push(124);
-  b17 = ws_t158_simd_op(b16.push(32).push(13), 27).push(2).push(172).push(124);
-  b18 = ws_t158_simd_op(b17.push(32).push(13), 27).push(3).push(172).push(124).push(33).push(10);
+  b6 = ws_t158_simd_op(ws_t158_append(unrolled.out, [op_get, 11, op_get, 12]), WS_T158_SIMD_OP[#i8x16Swizzle])
+    .push(op_set)
+    .push(13);
+  b7 = ws_t158_simd_op(
+    ws_t158_append(b6, [op_get, 1, op_get, 3, WS_T158_CORE_OP[#i32Add]]),
+    WS_T158_SIMD_OP[#v128Load],
+  )
+    .push(0)
+    .push(0)
+    .push(op_set)
+    .push(14);
+  b8 = ws_t158_simd_op(b7.push(op_get).push(13), WS_T158_SIMD_OP[#i16x8ExtLoI8S]);
+  b9 = ws_t158_simd_op(b8.push(op_get).push(14), WS_T158_SIMD_OP[#i16x8ExtLoI8S]);
+  b10 = ws_t158_simd_op(b9, WS_T158_SIMD_OP[#i32x4DotI16S]);
+  b11 = ws_t158_simd_op(b10.push(op_get).push(13), WS_T158_SIMD_OP[#i16x8ExtHiI8S]);
+  b12 = ws_t158_simd_op(b11.push(op_get).push(14), WS_T158_SIMD_OP[#i16x8ExtHiI8S]);
+  b13 = ws_t158_simd_op(ws_t158_simd_op(b12, WS_T158_SIMD_OP[#i32x4DotI16S]), WS_T158_SIMD_OP[#i32x4Add])
+    .push(op_set)
+    .push(13);
+  b14 = ws_t158_append(b13, [op_get, 10]);
+  b15 = ws_t158_simd_op(b14.push(op_get).push(13), op_ex4).push(0).push(op_ext).push(op_add64);
+  b16 = ws_t158_simd_op(b15.push(op_get).push(13), op_ex4).push(1).push(op_ext).push(op_add64);
+  b17 = ws_t158_simd_op(b16.push(op_get).push(13), op_ex4).push(2).push(op_ext).push(op_add64);
+  b18 = ws_t158_simd_op(b17.push(op_get).push(13), op_ex4)
+    .push(3)
+    .push(op_ext)
+    .push(op_add64)
+    .push(op_set)
+    .push(10);
   ws_t158_append(b18, ws_t158_hex("2003410f6a2103200541036a21050c000b0b"))
 }
 
 local ws_t158_base3_body() -> Vec(int) {
-  b0 = [3, 7, 127, 1, 126, 4, 123];
+  b0 = [3, 7, WS_T158_ENC[#valI32], 1, WS_T158_ENC[#valI64], 4, WS_T158_ENC[#valV128]];
   b1 = ws_t158_append(
     b0,
     ws_t158_hex(
@@ -270,7 +431,9 @@ local ws_t158_base3_body() -> Vec(int) {
       "02400340200520044e0d01200020056a2d000041f3014e04404101240042000f0b200541" ++ "016a21050c000b0b",
     ),
   );
-  b3 = ws_t158_append(ws_t158_simd_op(b2, 12), ws_t158_base3_lut_bytes()).push(33).push(11);
+  b3 = ws_t158_append(ws_t158_simd_op(b2, WS_T158_SIMD_OP[#v128Const]), ws_t158_base3_lut_bytes())
+    .push(WS_T158_CORE_OP[#localSet])
+    .push(11);
   b4 = ws_t158_append(b3, ws_t158_hex("4100210502400340200341106a20024a0d01"));
   b19 = ws_t158_base3_simd_loop(b4);
   ws_t158_append(
@@ -290,23 +453,26 @@ local ws_t158_base3_body() -> Vec(int) {
 ws_emit_t158_base3_dot_module(target_id: int, is_cryptosafe: bool, secret_index: bool) -> Vec(int)
   | #targetBlocker
   | #invalidTarget
-  | #cryptosafeViolation = if target_id == WS_T158_TARGET_SCALAR() { #targetBlocker } else if target_id
-  != WS_T158_TARGET_SIMD128() { #invalidTarget } else if is_cryptosafe && secret_index {
+  | #cryptosafeViolation = if target_id == WS_T158_TARGET[#scalar] { #targetBlocker } else if target_id
+  != WS_T158_TARGET[#simd128] { #invalidTarget } else if is_cryptosafe && secret_index {
   #cryptosafeViolation
 } else {
-  sec_type = ws_t158_section(1, ws_t158_hex("0260037f7f7f017e6000017f"));
-  sec_func = ws_t158_section(3, [2, 0, 1]);
-  sec_mem = ws_t158_section(5, [1, 1, 2, 16]);
-  sec_glob = ws_t158_section(6, [1, 127, 1, 65, 0, 11]);
+  sec_type = ws_t158_section(WS_T158_ENC[#secType], ws_t158_hex("0260037f7f7f017e6000017f"));
+  sec_func = ws_t158_section(WS_T158_ENC[#secFunc], [2, 0, 1]);
+  sec_mem = ws_t158_section(WS_T158_ENC[#secMem], [1, 1, 2, 16]);
+  sec_glob = ws_t158_section(
+    WS_T158_ENC[#secGlob],
+    [1, WS_T158_ENC[#valI32], 1, WS_T158_CORE_OP[#i32Const], 0, WS_T158_CORE_OP[#end]],
+  );
   sec_exp = ws_t158_section(
-    7,
+    WS_T158_ENC[#secExp],
     ws_t158_hex("03066d656d6f727902000e743135385f62617365335f646f740000086c6173745f6572720001"),
   );
   body = ws_t158_base3_body();
-  b_err = [0, 35, 0, 11];
+  b_err = [0, WS_T158_CORE_OP[#globalGet], 0, WS_T158_CORE_OP[#end]];
   c0 = ws_t158_append(ws_t158_push_uleb([2], body.len), body);
   c1 = ws_t158_append(ws_t158_push_uleb(c0, b_err.len), b_err);
-  sec_code = ws_t158_section(10, c1);
+  sec_code = ws_t158_section(WS_T158_ENC[#secCode], c1);
   m0 = ws_t158_append([0, 97, 115, 109, 1, 0, 0, 0], sec_type);
   m1 = ws_t158_append(m0, sec_func);
   m2 = ws_t158_append(m1, sec_mem);
@@ -317,15 +483,15 @@ ws_emit_t158_base3_dot_module(target_id: int, is_cryptosafe: bool, secret_index:
 
 /// Self-check covering T-MAC matvec, Base-3 dot emission, policy blockers, and trit decode.
 ws_t158_self_check() -> int {
-  mv = ws_emit_t158_matvec_module(WS_T158_TARGET_SIMD128(), false, false)
+  mv = ws_emit_t158_matvec_module(WS_T158_TARGET[#simd128], false, false)
     else (#targetBlocker | #invalidTarget | #cryptosafeViolation) -> [];
-  b3 = ws_emit_t158_base3_dot_module(WS_T158_TARGET_SIMD128(), false, false)
+  b3 = ws_emit_t158_base3_dot_module(WS_T158_TARGET[#simd128], false, false)
     else (#targetBlocker | #invalidTarget | #cryptosafeViolation) -> [];
-  blk = match ws_emit_t158_matvec_module(WS_T158_TARGET_SCALAR(), false, false) {
+  blk = match ws_emit_t158_matvec_module(WS_T158_TARGET[#scalar], false, false) {
     #targetBlocker -> 1,
     _ -> 0,
   };
-  cs = match ws_emit_t158_base3_dot_module(WS_T158_TARGET_SIMD128(), true, true) {
+  cs = match ws_emit_t158_base3_dot_module(WS_T158_TARGET[#simd128], true, true) {
     #cryptosafeViolation -> 1,
     _ -> 0,
   };

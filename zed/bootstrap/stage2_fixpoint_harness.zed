@@ -1,0 +1,200 @@
+//! Deterministic pure-Zed Stage-2 == Stage-3 hermetic fixpoint verification harness
+//! (`zed/bootstrap/stage2_fixpoint_harness.zed`, `PortCaps = []`):
+//! 1. Dual 256-bit digest (SHA-256 + BLAKE3-256) validator & equality helpers ([DualDigest256])
+//! 2. Hermetic `PATH=/nonexistent` & stripped-ELF hygiene gate ([s2_verify_snapshot_hygiene])
+//! 3. Fail-closed `stage1 -> stage2 == stage3` fixpoint & 1-byte tamper probe verifier
+//!    ([s2_verify_fixpoint_harness])
+//! 4. Deterministic RFC-8259 `zed.bootstrap.stage2_fixpoint.v1` JSON attestation serializer
+//!    ([s2_render_fixpoint_attestation_json])
+
+local K = {
+  .elf_max_bytes = 16777216;
+  .stage2_id = 2;
+  .stage3_id = 3;
+};
+
+/// Returns `true` iff [s] is exactly 64 lowercase ASCII hex bytes (`0-9a-f`).
+s2_is_hex64(s: Bytes) -> bool = if s.len != 64 then false else loop i {
+  while i < 64;
+  initial .ok = true;
+  ok' = ok && (s[i] else #outOfBounds -> 0) is int[48..=57, 97..=102];
+}.ok;
+
+/// Dual 256-bit cryptographic digest pair (lowercase 64-hex SHA-256 and BLAKE3-256).
+struct DualDigest256 { sha256_hex: Bytes, blake3_hex: Bytes }
+
+/// Returns `true` iff both SHA-256 and BLAKE3-256 hex digests in [d] are valid 64-byte lowercase hex.
+dd_valid(d: DualDigest256) -> bool = s2_is_hex64(d.sha256_hex) && s2_is_hex64(d.blake3_hex);
+
+/// Returns `true` iff [a] and [b] have bit-for-bit identical SHA-256 and BLAKE3-256 hex digests.
+dd_eq(a: DualDigest256, b: DualDigest256) -> bool = a.sha256_hex == b.sha256_hex
+  && a.blake3_hex == b.blake3_hex;
+
+/// Hermetic build snapshot for one self-hosted compilation stage (`stage2` or `stage3`).
+struct Stage23BuildSnapshot {
+  stage_id: int,
+  path_env: Utf8String,
+  env_cleared: bool,
+  source_date_epoch: int,
+  work_dir: Utf8String,
+  obj_bytes: int,
+  obj_digest: DualDigest256,
+  elf_bytes: int,
+  elf_digest: DualDigest256,
+  pre_exec_blake3: Bytes,
+  post_exec_blake3: Bytes,
+  compiler_sym_leaks: int,
+  host_rpath_count: int,
+  debug_bytes: int,
+  rwx_segments: int,
+  rust_symbols_linked: int,
+}
+
+/// Complete input bundle for the Stage-2 == Stage-3 hermetic fixpoint harness.
+struct FixpointHarnessInput {
+  stage1_digest: DualDigest256,
+  stage2_dir_a: Stage23BuildSnapshot,
+  stage3_dir_b: Stage23BuildSnapshot,
+  tamper_probe_digest: DualDigest256,
+}
+
+/// Consolidated fail-closed verdict returned by [s2_verify_fixpoint_harness].
+struct FixpointHarnessVerdict {
+  ok: bool,
+  error_code: int,
+  hermetic_ok: bool,
+  dirs_distinct: bool,
+  stage1_distinct: bool,
+  obj_fixpoint_equal: bool,
+  elf_fixpoint_equal: bool,
+  pre_post_invariant: bool,
+  tamper_probe_caught: bool,
+  stage2_obj_bytes: int,
+  stage2_elf_bytes: int,
+  stage2_sha256_hex: Bytes,
+  stage2_blake3_hex: Bytes,
+}
+
+/// Verifies hermetic subprocess environment (`PATH=/nonexistent`, cleared env, `SOURCE_DATE_EPOCH=0`) and
+/// stripped-ELF hygiene (zero compiler symbols, host rpaths, debug bytes, RWX segments, Rust symbols) on [s].
+s2_verify_snapshot_hygiene(s: Stage23BuildSnapshot) -> bool = s.path_env == "/nonexistent"
+  && s.env_cleared
+  && s.source_date_epoch == 0
+  && s.obj_bytes > 0
+  && s.obj_bytes < K.elf_max_bytes
+  && s.elf_bytes > 0
+  && s.elf_bytes < K.elf_max_bytes
+  && s.compiler_sym_leaks == 0
+  && s.host_rpath_count == 0
+  && s.debug_bytes == 0
+  && s.rwx_segments == 0
+  && s.rust_symbols_linked == 0;
+
+/// Verifies pre-execution and post-execution BLAKE3 binary identity invariance for [s].
+local s2_pre_post_ok(s: Stage23BuildSnapshot) -> bool = s2_is_hex64(s.pre_exec_blake3)
+  && s2_is_hex64(s.post_exec_blake3)
+  && s.pre_exec_blake3 == s.post_exec_blake3
+  && s.pre_exec_blake3 == s.elf_digest.blake3_hex;
+
+/// Fail-closed `stage1 -> stage2 == stage3` hermetic fixpoint verifier for [inp].
+///
+/// Error codes:
+/// - `0`: all fixpoint, hermeticity, cross-directory, pre/post invariance, and tamper-probe checks passed
+/// - `1`: hermetic environment (`PATH=/nonexistent`) or stripped-ELF hygiene failed
+/// - `2`: invalid stage IDs (`2`/`3`) or non-distinct build directories (`dir_a == dir_b`)
+/// - `3`: invalid 64-hex SHA-256 or BLAKE3-256 digest
+/// - `4`: genesis `stage1` digest not distinct from self-compiled `stage2`
+/// - `5`: `stage2.o != stage3.o` (object file size, SHA-256, or BLAKE3 mismatch)
+/// - `6`: `stage2 != stage3` (stripped ELF size, SHA-256, or BLAKE3 mismatch)
+/// - `7`: pre-execution vs post-execution BLAKE3 binary drift
+/// - `8`: 1-byte source tamper negative control failed to diverge from `stage2`
+s2_verify_fixpoint_harness(inp: FixpointHarnessInput) -> FixpointHarnessVerdict {
+  s2 = inp.stage2_dir_a;
+  s3 = inp.stage3_dir_b;
+  herm_ok = s2_verify_snapshot_hygiene(s2) && s2_verify_snapshot_hygiene(s3);
+  dirs_ok = s2.stage_id == K.stage2_id
+    && s3.stage_id == K.stage3_id
+    && s2.work_dir.byte_len > 0
+    && s3.work_dir.byte_len > 0
+    && s2.work_dir != s3.work_dir;
+  digs_ok = dd_valid(inp.stage1_digest)
+    && dd_valid(s2.obj_digest)
+    && dd_valid(s3.obj_digest)
+    && dd_valid(s2.elf_digest)
+    && dd_valid(s3.elf_digest)
+    && dd_valid(inp.tamper_probe_digest);
+  s1_diff = digs_ok && !dd_eq(inp.stage1_digest, s2.elf_digest);
+  obj_eq = digs_ok && s2.obj_bytes == s3.obj_bytes && dd_eq(s2.obj_digest, s3.obj_digest);
+  elf_eq = digs_ok && s2.elf_bytes == s3.elf_bytes && dd_eq(s2.elf_digest, s3.elf_digest);
+  pre_post = s2_pre_post_ok(s2) && s2_pre_post_ok(s3);
+  tamper_ok = digs_ok && !dd_eq(inp.tamper_probe_digest, s2.elf_digest);
+  ec = if !herm_ok { 1 } else if !dirs_ok { 2 } else if !digs_ok { 3 } else if !s1_diff {
+    4
+  } else if !obj_eq { 5 } else if !elf_eq { 6 } else if !pre_post { 7 } else if !tamper_ok { 8 } else { 0 };
+  FixpointHarnessVerdict(
+    ok: ec == 0,
+    error_code: ec,
+    hermetic_ok: herm_ok,
+    dirs_distinct: dirs_ok,
+    stage1_distinct: s1_diff,
+    obj_fixpoint_equal: obj_eq,
+    elf_fixpoint_equal: elf_eq,
+    pre_post_invariant: pre_post,
+    tamper_probe_caught: tamper_ok,
+    stage2_obj_bytes: s2.obj_bytes,
+    stage2_elf_bytes: s2.elf_bytes,
+    stage2_sha256_hex: s2.elf_digest.sha256_hex,
+    stage2_blake3_hex: s2.elf_digest.blake3_hex,
+  )
+}
+
+/// Converts a boolean [b] to JSON literal `"true"` or `"false"`.
+local s2_bstr(b: bool) -> Utf8String = if b then "true" else "false";
+
+/// Converts a signed integer [n] to decimal ASCII text.
+local s2_istr(n: int) -> Utf8String = if n == 0 { "0" } else {
+  neg = n < 0;
+  mag = if neg then -n else n;
+  ds = loop {
+    initial cur = mag;
+    initial .out = "";
+    while cur > 0;
+    out' = from_codepoint(48 + cur mod 10) ++ out;
+    cur' = cur / 10;
+  }.out;
+  if neg then "-" ++ ds else ds
+};
+
+/// Decodes ASCII hex [bs] into a `Utf8String` (empty string on invalid encoding).
+local s2_hex_str(bs: Bytes) -> Utf8String = str_from_bytes(bs) else #badEncoding -> "";
+
+/// Renders [v] as a deterministic RFC-8259 JSON attestation (`zed.bootstrap.stage2_fixpoint.v1`).
+s2_render_fixpoint_attestation_json(v: FixpointHarnessVerdict) -> Utf8String = "{"
+  ++ "\"schema\":\"zed.bootstrap.stage2_fixpoint.v1\","
+  ++ "\"ok\":"
+  ++ s2_bstr(v.ok)
+  ++ ",\"error_code\":"
+  ++ s2_istr(v.error_code)
+  ++ ",\"hermetic_ok\":"
+  ++ s2_bstr(v.hermetic_ok)
+  ++ ",\"dirs_distinct\":"
+  ++ s2_bstr(v.dirs_distinct)
+  ++ ",\"stage1_distinct\":"
+  ++ s2_bstr(v.stage1_distinct)
+  ++ ",\"obj_fixpoint_equal\":"
+  ++ s2_bstr(v.obj_fixpoint_equal)
+  ++ ",\"elf_fixpoint_equal\":"
+  ++ s2_bstr(v.elf_fixpoint_equal)
+  ++ ",\"pre_post_invariant\":"
+  ++ s2_bstr(v.pre_post_invariant)
+  ++ ",\"tamper_probe_caught\":"
+  ++ s2_bstr(v.tamper_probe_caught)
+  ++ ",\"stage2_obj_bytes\":"
+  ++ s2_istr(v.stage2_obj_bytes)
+  ++ ",\"stage2_elf_bytes\":"
+  ++ s2_istr(v.stage2_elf_bytes)
+  ++ ",\"stage2_sha256\":\""
+  ++ s2_hex_str(v.stage2_sha256_hex)
+  ++ "\",\"stage2_blake3\":\""
+  ++ s2_hex_str(v.stage2_blake3_hex)
+  ++ "\"}";

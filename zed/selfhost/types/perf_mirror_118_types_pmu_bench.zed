@@ -1,0 +1,53 @@
+//! Core-0 hardware-PMU `1x -> 8x` scaling benchmarks for `#118` pure-Zed selfhost mirrors (`types`).
+import types.dnf.scalar_float.{FloatSet, float_set_union};
+import types.dnf_scalar.{IntSet, int_set_union};
+import types.float_domain.{KeyRange};
+import types.int_set.{IntSpan};
+
+K = {
+  .default_n = 16;
+  .float_base = 1000;
+  .span_half = 2;
+  .span_step = 4;
+};
+
+/// Linear `O(n + m)` benchmark: `int_set_union` merging two sorted disjoint `IntSet`s of size [n].
+bench_alloc_types_int_set_union_118(n: int) -> int {
+  lhs = loop i {
+    initial .xs: [IntSpan] = [];
+    while i < n;
+    lo = i * K.span_step;
+    xs' = xs.push(IntSpan(lo: #finite(lo), hi: #finite(lo)));
+  }.xs;
+  rhs = loop i {
+    initial .xs: [IntSpan] = [];
+    while i < n;
+    lo = i * K.span_step + K.span_half;
+    xs' = xs.push(IntSpan(lo: #finite(lo), hi: #finite(lo)));
+  }.xs;
+  a: IntSet = #pure(lhs);
+  b: IntSet = #pure(rhs);
+  match int_set_union(a, b) { #pure(sp) -> sp.len, #general(cl) -> cl.len }
+}
+
+/// Linear `O(n + m)` benchmark: `float_set_union` merging two sorted `FloatSet`s of size [n].
+bench_alloc_types_float_set_union_118(n: int) -> int {
+  lhs = loop i {
+    initial .xs: [KeyRange] = [];
+    while i < n;
+    k = K.float_base + i * K.span_step;
+    xs' = xs.push(KeyRange(lo: k, hi: k));
+  }.xs;
+  rhs = loop i {
+    initial .xs: [KeyRange] = [];
+    while i < n;
+    k = K.float_base + i * K.span_step + K.span_half;
+    xs' = xs.push(KeyRange(lo: k, hi: k));
+  }.xs;
+  a = FloatSet(ranges: lhs, may_nan: false);
+  b = FloatSet(ranges: rhs, may_nan: true);
+  float_set_union(a, b).ranges.len
+}
+
+/// Entry point required by workspace loader.
+main() -> int = bench_alloc_types_int_set_union_118(K.default_n);

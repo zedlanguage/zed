@@ -1,0 +1,5 @@
+// Package manifest for the FPU-less MCU Fixed(m, n) auto-integerization and shift-add CORDIC
+// transcendental module (`zed/backend/mcu_full/`). Zero ambient host capabilities (`PortCaps = []`).
+
+version = "0.1.0";
+compiler = "0.1.0";

@@ -144,15 +144,20 @@ find_key_index(entries: [ConstMapEntry], key: ConstKey) -> int {
 dedup_const_map_entries(raw: [ConstMapEntry]) -> [ConstMapEntry] {
   n = raw.len;
   empty: [ConstMapEntry] = [];
+  seen0: Map(ConstKey, int) = Map();
   loop {
     initial i = 0;
     initial .acc = empty;
+    initial .seen = seen0;
     if i >= n {
       break;
     };
     e = raw[i] else #outOfBounds -> ConstMapEntry(key: #int(0), val_cid: 0);
-    idx = find_key_index(acc, e.key);
-    acc' = if idx >= 0 && idx < acc.len { acc.set(idx, e) else #outOfBounds -> [] } else { acc.push(e) };
+    k = e.key;
+    idx = seen[k] else #notFound -> -1;
+    cur_len = acc.len;
+    acc' = if idx >= 0 && idx < cur_len { acc.set(idx, e) else #outOfBounds -> [] } else { acc.push(e) };
+    seen' = if idx >= 0 && idx < cur_len { seen } else { seen.set(k, cur_len) };
     i' = i + 1;
   }.acc
 }

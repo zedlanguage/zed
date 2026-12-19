@@ -24,6 +24,7 @@ WIDTH = {
   #shift_mask_64 -> 63,
   #imm32_bytes -> 4,
   #imm64_bytes -> 8,
+  #byte3_off -> 3,
 };
 
 /// Register bitfield masks, high-bit shifts, and condition-code bounds.
@@ -189,3 +190,6 @@ OPC_EVEX = { #vgf2p8affineqb -> 206, #vpermb -> 141, #vpdpbusd -> 80 };
 
 /// BMI1 and BMI2 VEX-encoded hardware opcodes.
 OPC_BMI = { #andn -> 242, #grp -> 243, #bzhi -> 245, #rorx -> 240 };
+
+/// Canonical decoded instruction lengths (bytes) for 1-byte and `0F` forms.
+DEC_LEN = { #opc_modrm -> 2, #opc_modrm_imm8 -> 3, #opc_0f_rr -> 3 };

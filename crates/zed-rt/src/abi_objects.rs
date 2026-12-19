@@ -405,6 +405,16 @@ pub unsafe extern "C" fn zed_rt_record_new(
     if let Err(ref err) = c.heap.check_budget(tmp_bytes) {
         return error_atom(err);
     }
+    if fields.len() <= 16 {
+        let mut buf = [(0u32, Word::unit()); 16];
+        for (dst, f) in buf.iter_mut().zip(fields.iter()) {
+            *dst = (f.key, f.value);
+        }
+        return match c.heap.alloc_record_inner(&buf[..fields.len()]) {
+            Ok(w) => w,
+            Err(ref err) => error_atom(err),
+        };
+    }
     let pairs: Vec<(u32, Word)> = fields.iter().map(|f| (f.key, f.value)).collect();
     match c.heap.alloc_record_inner(&pairs) {
         Ok(w) => w,

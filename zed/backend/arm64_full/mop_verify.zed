@@ -22,7 +22,7 @@ import consts.{
 };
 import decode.{decode_word};
 import encode.{ArmInst};
-import encode_clever.{A64_CLEVER_OP, a64_op_is_ccmp, a64_op_is_ccmp_reg};
+import encode_clever.{A64_CLEVER_COND, A64_CLEVER_OP, a64_op_is_ccmp, a64_op_is_ccmp_reg};
 import isa_tiers.{fill_i, gi, set_i};
 import mop_rules.{step_meets_frame};
 
@@ -175,6 +175,7 @@ local no_ext_target_in(ext_tgt: [int], lo: int, hi: int) -> bool = loop {
 /// Division-guard sequence window and skip-offset constants (`SDIV`/`UDIV`).
 local DIV_GUARD = {
   #min_pc -> 10,
+  #ccmp_min_pc -> 8,
   #cbnz_skip -> 3,
   #bne1_skip -> 6,
   #bne2_skip -> 3,
@@ -183,9 +184,36 @@ local DIV_GUARD = {
   #udiv_lookback -> 3,
 };
 
+local has_ccmp_sdiv_guard_at(words: [int], ext_tgt: [int], pc: int, div_reg: int) -> bool = if pc
+  < DIV_GUARD[#ccmp_min_pc]
+  || !no_ext_target_in(ext_tgt, pc - 7, pc) { false } else {
+  w_cbnz = decode_word(gi(words, pc - 8, -1));
+  w_brk1 = decode_word(gi(words, pc - 6, -1));
+  w_cmn = decode_word(gi(words, pc - 5, -1));
+  w_ccmp = decode_word(gi(words, pc - 4, -1));
+  w_bvc = decode_word(gi(words, pc - 3, -1));
+  w_brk2 = decode_word(gi(words, pc - 1, -1));
+  w_cbnz.op == A64_OP[#cbnz]
+    && w_cbnz.rd == div_reg
+    && w_cbnz.imm == DIV_GUARD[#cbnz_skip] * A64_ENC[#insn_bytes]
+    && w_brk1.op == A64_OP[#brk]
+    && w_cmn.op == A64_OP[#adds_imm]
+    && w_cmn.rn == div_reg
+    && w_cmn.imm == 1
+    && w_ccmp.op == A64_CLEVER_OP[#ccmp_imm]
+    && w_ccmp.imm == 1
+    && w_ccmp.ra == 0
+    && w_ccmp.cond == A64_COND[#eq]
+    && w_bvc.op == A64_OP[#b_cond]
+    && w_bvc.cond == A64_CLEVER_COND[#vc]
+    && w_bvc.imm == DIV_GUARD[#bne2_skip] * A64_ENC[#insn_bytes]
+    && (w_brk2.op == A64_OP[#brk] || w_brk2.op == A64_OP[#b])
+};
+
 local has_div_guard_at(words: [int], ext_tgt: [int], pc: int, op: int, div_reg: int) -> bool = if op
   == A64_OP[#sdiv] {
-  if pc < DIV_GUARD[#min_pc] || !no_ext_target_in(ext_tgt, pc - 9, pc) { false } else {
+  if has_ccmp_sdiv_guard_at(words, ext_tgt, pc, div_reg) { true } else if pc < DIV_GUARD[#min_pc]
+    || !no_ext_target_in(ext_tgt, pc - 9, pc) { false } else {
     w_cbnz = decode_word(gi(words, pc - 10, -1));
     w_brk1 = decode_word(gi(words, pc - 8, -1));
     w_bne1 = decode_word(gi(words, pc - 6, -1));

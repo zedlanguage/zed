@@ -195,7 +195,7 @@ local lower_checked_cmp(o: BiEmitOut, ra: RegAllocPlan, i: int, u0: int, u1: int
   );
   j_done = b2.len - WIDTH[#imm32_bytes];
   b3 = patch_i32(b2, j_bi, b2.len - (j_bi + WIDTH[#imm32_bytes]));
-  o2 = emit_slow_call(o1 with { buf = b3 }, ra, u0, u1, 3, cc, BI_RELOC[#sym_cmp]);
+  o2 = emit_slow_call(o1 with { buf = b3 }, ra, u0, u1, BI_RELOC[#arity_ternary], cc, BI_RELOC[#sym_cmp]);
   b4 = patch_i32(o2.buf, j_done, o2.buf.len - (j_done + WIDTH[#imm32_bytes]));
   o2 with { buf = store_gpr(b4, ra, i, REG[#rax]) }
 }

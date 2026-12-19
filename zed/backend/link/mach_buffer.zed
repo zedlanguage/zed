@@ -1,0 +1,422 @@
+//! `MachBuffer`-Style Iterative Short-Branch Relaxation (`rel8`/`rel32`) for `zed/backend/link/`.
+//!
+//! Pure module (`PortCaps = []`). Relaxes x86-64 unconditional `JMP` (`2 B` `EB rel8` vs `5 B` `E9 rel32`)
+//! and conditional `Jcc` (`2 B` `70+cc rel8` vs `6 B` `0F 80+cc rel32`) via monotone optimistic fixed-point
+//! iteration in `O(N)` per pass (`RC=1` in-place label-offset updates), lowering finalized machine bytes
+//! directly into a relocatable `UnitImage` `SEC_TEXT` atom.
+
+import link_bytes.{append, append_range, fill, gb, push_u32, read_u32, sb};
+import unit_image.{UI_SEC, UnitImage, ui_add_atom};
+
+/// `MachBuffer` item kind tags (`#bytes`, `#nops`, `#label`, `#jmp`, `#jcc`).
+MACH_BR_KIND = { #bytes <-> 0, #nops <-> 1, #label <-> 2, #jmp <-> 3, #jcc <-> 4 };
+
+/// x86-64 short/long branch opcodes and `NOP` fill byte.
+X64_BR_OPC = {
+  #jmpRel8 <-> 0xEB,
+  #jmpRel32 <-> 0xE9,
+  #jccRel8Base <-> 0x70,
+  #jccRel32Esc <-> 0x0F,
+  #jccRel32Base <-> 0x80,
+  #nop <-> 0x90,
+};
+
+/// Branch encoding lengths, displacement bounds, condition-code range, and sentinel values.
+MACH_BR_GEOM = {
+  #shortLen <-> 2,
+  #jmpLongLen <-> 5,
+  #jccLongLen <-> 6,
+  #jmpShortSaved <-> 3,
+  #jccShortSaved <-> 4,
+  #i8Min <-> -128,
+  #i8Max <-> 127,
+  #i8Mod <-> 256,
+  #i8SignBit <-> 128,
+  #i32Min <-> -2147483648,
+  #i32Max <-> 2147483647,
+  #u32Mod <-> 4294967296,
+  #i32SignBit <-> 2147483648,
+  #byteMask <-> 0xFF,
+  #ccMax <-> 15,
+  #undefLabel <-> -1,
+};
+
+/// Flat-arena `MachBuffer` holding fixed byte spans, zero-storage `NOP` spans, labels, and relaxable
+/// `JMP`/`Jcc` branches.
+struct MachBuffer { kinds: [int], arg0: [int], arg1: [int], raw_bytes: [int], num_labels: int }
+
+/// Finalized machine bytes and relaxation metrics emitted by [mach_buf_relax].
+struct MachRelaxResult {
+  bytes: [int],
+  label_offs: [int],
+  branch_is_long: [int],
+  passes: int,
+  short_count: int,
+  long_count: int,
+  bytes_saved: int,
+}
+
+/// Constructs an empty [MachBuffer] with [num_labels] label slots.
+mach_buf_new(num_labels: int) -> MachBuffer = MachBuffer(
+  kinds: [],
+  arg0: [],
+  arg1: [],
+  raw_bytes: [],
+  num_labels:,
+);
+
+/// Appends fixed machine bytes [bs] to [buf].
+mach_buf_bytes(buf: MachBuffer, bs: [int]) -> MachBuffer {
+  st = buf.raw_bytes.len;
+  buf with {
+    kinds = buf.kinds.push(MACH_BR_KIND[#bytes]),
+    arg0 = buf.arg0.push(bs.len),
+    arg1 = buf.arg1.push(st),
+    raw_bytes = append(buf.raw_bytes, bs),
+  }
+}
+
+/// Appends [n] single-byte x86-64 `NOP` (`0x90`) bytes to [buf] without growing `raw_bytes`.
+mach_buf_nops(buf: MachBuffer, n: int) -> MachBuffer = buf with {
+  kinds = buf.kinds.push(MACH_BR_KIND[#nops]),
+  arg0 = buf.arg0.push(n),
+  arg1 = buf.arg1.push(0),
+};
+
+/// Binds label [lbl] at the current cursor of [buf].
+mach_buf_label(buf: MachBuffer, lbl: int) -> MachBuffer = buf with {
+  kinds = buf.kinds.push(MACH_BR_KIND[#label]),
+  arg0 = buf.arg0.push(lbl),
+  arg1 = buf.arg1.push(0),
+};
+
+/// Appends a relaxable unconditional jump (`EB rel8` / `E9 rel32`) to [target_lbl].
+mach_buf_jmp(buf: MachBuffer, target_lbl: int) -> MachBuffer = buf with {
+  kinds = buf.kinds.push(MACH_BR_KIND[#jmp]),
+  arg0 = buf.arg0.push(target_lbl),
+  arg1 = buf.arg1.push(0),
+};
+
+/// Appends a relaxable conditional jump (`70+cc rel8` / `0F 80+cc rel32`) with condition [cc] (`0..=15`).
+mach_buf_jcc(buf: MachBuffer, cc: int, target_lbl: int) -> MachBuffer = buf with {
+  kinds = buf.kinds.push(MACH_BR_KIND[#jcc]),
+  arg0 = buf.arg0.push(target_lbl),
+  arg1 = buf.arg1.push(cc),
+};
+
+local fits_rel8(d: int) -> bool = d >= MACH_BR_GEOM[#i8Min] && d <= MACH_BR_GEOM[#i8Max];
+
+local fits_rel32(d: int) -> bool = d >= MACH_BR_GEOM[#i32Min] && d <= MACH_BR_GEOM[#i32Max];
+
+local sign_ext8(b: int) -> int {
+  m = bitAnd(b, MACH_BR_GEOM[#byteMask]);
+  if m >= MACH_BR_GEOM[#i8SignBit] then m - MACH_BR_GEOM[#i8Mod] else m
+}
+
+local read_i32_le(bs: [int], pos: int) -> int {
+  u = read_u32(bs, pos);
+  if u >= MACH_BR_GEOM[#i32SignBit] then u - MACH_BR_GEOM[#u32Mod] else u
+}
+
+local item_len(k: int, a0: int, is_long: int) -> int = if k == MACH_BR_KIND[#bytes]
+  || k == MACH_BR_KIND[#nops] { a0 } else if k == MACH_BR_KIND[#label] { 0 } else if k == MACH_BR_KIND[#jmp] {
+  if is_long != 0 then MACH_BR_GEOM[#jmpLongLen] else MACH_BR_GEOM[#shortLen]
+} else if is_long != 0 { MACH_BR_GEOM[#jccLongLen] } else { MACH_BR_GEOM[#shortLen] };
+
+local validate_and_init_labels(buf: MachBuffer) -> ([int], bool) {
+  n = buf.kinds.len;
+  if buf.num_labels < 0 || buf.arg0.len != n || buf.arg1.len != n { ([], false) } else {
+    st = loop i {
+      initial .loffs = fill(buf.num_labels, MACH_BR_GEOM[#undefLabel]);
+      initial off = 0;
+      initial .ok = true;
+      while i < n && ok;
+      k = gb(buf.kinds, i);
+      a0 = gb(buf.arg0, i);
+      a1 = gb(buf.arg1, i);
+      if k == MACH_BR_KIND[#bytes] {
+        if a0 < 0 || a1 < 0 || a1 + a0 > buf.raw_bytes.len {
+          ok' = false;
+        } else {
+          off' = off + a0;
+        };
+      } else if k == MACH_BR_KIND[#nops] {
+        if a0 < 0 {
+          ok' = false;
+        } else {
+          off' = off + a0;
+        };
+      } else if k == MACH_BR_KIND[#label] {
+        if a0 < 0 || a0 >= buf.num_labels || gb(loffs, a0) != MACH_BR_GEOM[#undefLabel] {
+          ok' = false;
+        } else {
+          loffs' = sb(loffs, a0, off);
+        };
+      } else if k == MACH_BR_KIND[#jmp] {
+        if a0 < 0 || a0 >= buf.num_labels {
+          ok' = false;
+        } else {
+          off' = off + MACH_BR_GEOM[#shortLen];
+        };
+      } else if k == MACH_BR_KIND[#jcc] {
+        if a0 < 0 || a0 >= buf.num_labels || a1 < 0 || a1 > MACH_BR_GEOM[#ccMax] {
+          ok' = false;
+        } else {
+          off' = off + MACH_BR_GEOM[#shortLen];
+        };
+      } else {
+        ok' = false;
+      };
+    };
+    if !st.ok { ([], false) } else {
+      all_bound = loop i {
+        initial .ok = true;
+        while i < n && ok;
+        k = gb(buf.kinds, i);
+        if k == MACH_BR_KIND[#jmp] || k == MACH_BR_KIND[#jcc] {
+          tgt = gb(buf.arg0, i);
+          if gb(st.loffs, tgt) == MACH_BR_GEOM[#undefLabel] {
+            ok' = false;
+          };
+        };
+      }.ok;
+      (st.loffs, all_bound)
+    }
+  }
+}
+
+local relayout_labels(buf: MachBuffer, is_long: [int], loffs_in: [int]) -> [int] = loop i {
+  initial .loffs = loffs_in;
+  initial off = 0;
+  while i < buf.kinds.len;
+  k = gb(buf.kinds, i);
+  a0 = gb(buf.arg0, i);
+  if k == MACH_BR_KIND[#label] {
+    loffs' = sb(loffs, a0, off);
+  } else {
+    off' = off + item_len(k, a0, gb(is_long, i));
+  };
+}.loffs;
+
+local emit_relaxed(buf: MachBuffer, loffs: [int], is_long: [int], passes: int) -> MachRelaxResult {
+  n = buf.kinds.len;
+  st = loop i {
+    initial .out: [int] = [];
+    initial .sc = 0;
+    initial .lc = 0;
+    initial .saved = 0;
+    while i < n;
+    k = gb(buf.kinds, i);
+    a0 = gb(buf.arg0, i);
+    a1 = gb(buf.arg1, i);
+    if k == MACH_BR_KIND[#bytes] {
+      out' = append_range(out, buf.raw_bytes, a1, a0);
+    } else if k == MACH_BR_KIND[#nops] {
+      out' = loop j {
+        initial .o = out;
+        while j < a0;
+        o' = o.push(X64_BR_OPC[#nop]);
+      }.o;
+    } else if k == MACH_BR_KIND[#jmp] {
+      lng = gb(is_long, i) != 0;
+      sz = if lng then MACH_BR_GEOM[#jmpLongLen] else MACH_BR_GEOM[#shortLen];
+      disp = gb(loffs, a0) - (out.len + sz);
+      if lng {
+        out' = push_u32(out.push(X64_BR_OPC[#jmpRel32]), disp);
+        lc' = lc + 1;
+      } else {
+        out' = out.push(X64_BR_OPC[#jmpRel8]).push(bitAnd(disp, MACH_BR_GEOM[#byteMask]));
+        sc' = sc + 1;
+        saved' = saved + MACH_BR_GEOM[#jmpShortSaved];
+      };
+    } else if k == MACH_BR_KIND[#jcc] {
+      lng = gb(is_long, i) != 0;
+      sz = if lng then MACH_BR_GEOM[#jccLongLen] else MACH_BR_GEOM[#shortLen];
+      disp = gb(loffs, a0) - (out.len + sz);
+      if lng {
+        out' = push_u32(out.push(X64_BR_OPC[#jccRel32Esc]).push(X64_BR_OPC[#jccRel32Base] + a1), disp);
+        lc' = lc + 1;
+      } else {
+        out' = out.push(X64_BR_OPC[#jccRel8Base] + a1).push(bitAnd(disp, MACH_BR_GEOM[#byteMask]));
+        sc' = sc + 1;
+        saved' = saved + MACH_BR_GEOM[#jccShortSaved];
+      };
+    };
+  };
+  MachRelaxResult(
+    bytes: st.out,
+    label_offs: loffs,
+    branch_is_long: is_long,
+    passes:,
+    short_count: st.sc,
+    long_count: st.lc,
+    bytes_saved: st.saved,
+  )
+}
+
+/// Runs monotone iterative `rel8`/`rel32` short-branch relaxation on [buf] and emits exact x86-64 bytes.
+/// Fails closed with `#invalidBranch` if any label is unbound/duplicated, any `cc` is outside `0..=15`, or
+/// any branch displacement exceeds `rel32`.
+mach_buf_relax(buf: MachBuffer) -> MachRelaxResult | #invalidBranch {
+  (loffs0, valid) = validate_and_init_labels(buf);
+  if !valid { #invalidBranch } else {
+    n = buf.kinds.len;
+    fix = loop {
+      initial .il = fill(n, 0);
+      initial .loffs = loffs0;
+      initial .ps = 0;
+      initial .ok = true;
+      initial done = false;
+      while !done && ok;
+      step = loop i {
+        initial .il2 = il;
+        initial off = 0;
+        initial .changed = false;
+        initial .step_ok = true;
+        while i < n && step_ok;
+        k = gb(buf.kinds, i);
+        a0 = gb(buf.arg0, i);
+        cur_long = gb(il2, i);
+        sz = item_len(k, a0, cur_long);
+        if k == MACH_BR_KIND[#jmp] || k == MACH_BR_KIND[#jcc] {
+          disp = gb(loffs, a0) - (off + sz);
+          if cur_long == 0 && !fits_rel8(disp) {
+            il2' = sb(il2, i, 1);
+            changed' = true;
+          } else if cur_long != 0 && !fits_rel32(disp) {
+            step_ok' = false;
+          };
+        };
+        off' = off + sz;
+      };
+      il' = step.il2;
+      ps' = ps + 1;
+      if !step.step_ok {
+        ok' = false;
+      } else if step.changed {
+        loffs' = relayout_labels(buf, step.il2, loffs);
+      } else {
+        done' = true;
+      };
+    };
+    if !fix.ok { #invalidBranch } else { emit_relaxed(buf, fix.loffs, fix.il, fix.ps) }
+  }
+}
+
+/// Independent `O(N)` decoder/verifier proving every emitted `JMP`/`Jcc` byte sequence in [res] resolves to
+/// the exact target label offset in [buf].
+mach_buf_verify(buf: MachBuffer, res: MachRelaxResult) -> bool {
+  n = buf.kinds.len;
+  st = loop i {
+    initial .pos = 0;
+    initial .ok = res.branch_is_long.len == n && res.label_offs.len == buf.num_labels;
+    while i < n && ok;
+    k = gb(buf.kinds, i);
+    a0 = gb(buf.arg0, i);
+    a1 = gb(buf.arg1, i);
+    if k == MACH_BR_KIND[#bytes] || k == MACH_BR_KIND[#nops] {
+      pos' = pos + a0;
+    } else if k == MACH_BR_KIND[#label] {
+      if gb(res.label_offs, a0) != pos {
+        ok' = false;
+      };
+    } else if k == MACH_BR_KIND[#jmp] {
+      lng = gb(res.branch_is_long, i) != 0;
+      tgt = gb(res.label_offs, a0);
+      if lng {
+        disp = read_i32_le(res.bytes, pos + 1);
+        ok' = gb(res.bytes, pos) == X64_BR_OPC[#jmpRel32] && pos + MACH_BR_GEOM[#jmpLongLen] + disp == tgt;
+        pos' = pos + MACH_BR_GEOM[#jmpLongLen];
+      } else {
+        disp = sign_ext8(gb(res.bytes, pos + 1));
+        ok' = gb(res.bytes, pos) == X64_BR_OPC[#jmpRel8] && pos + MACH_BR_GEOM[#shortLen] + disp == tgt;
+        pos' = pos + MACH_BR_GEOM[#shortLen];
+      };
+    } else if k == MACH_BR_KIND[#jcc] {
+      lng = gb(res.branch_is_long, i) != 0;
+      tgt = gb(res.label_offs, a0);
+      if lng {
+        disp = read_i32_le(res.bytes, pos + 2);
+        ok' = gb(res.bytes, pos) == X64_BR_OPC[#jccRel32Esc]
+          && gb(res.bytes, pos + 1) == X64_BR_OPC[#jccRel32Base] + a1
+          && pos + MACH_BR_GEOM[#jccLongLen] + disp == tgt;
+        pos' = pos + MACH_BR_GEOM[#jccLongLen];
+      } else {
+        disp = sign_ext8(gb(res.bytes, pos + 1));
+        ok' = gb(res.bytes, pos) == X64_BR_OPC[#jccRel8Base] + a1
+          && pos + MACH_BR_GEOM[#shortLen] + disp == tgt;
+        pos' = pos + MACH_BR_GEOM[#shortLen];
+      };
+    };
+  };
+  st.ok && st.pos == res.bytes.len
+}
+
+/// Relaxes [buf] and lowers the finalized machine bytes directly into a `SEC_TEXT` atom of [img], returning
+/// `(updated_img, atom_id, relax_result)`.
+mach_buf_to_text_atom(img: UnitImage, name: Utf8String, buf: MachBuffer, align: int) -> (
+  UnitImage,
+  int,
+  MachRelaxResult,
+)
+  | #invalidBranch = match mach_buf_relax(buf) {
+  #invalidBranch -> #invalidBranch,
+  res -> {
+    aid = img.atom_name.len;
+    (ui_add_atom(img, name, UI_SEC[#text], res.bytes, align, 0), aid, res)
+  },
+};
+
+/// Verifies exact `rel8` vs `rel32` forward (`+127`/`+128`) and backward (`-128`/`-129`) boundaries.
+test_mach_buf_exact_boundaries() -> bool {
+  check_fwd = (nops: int, expect_long: bool) -> {
+    b = mach_buf_label(mach_buf_nops(mach_buf_jmp(mach_buf_new(1), 0), nops), 0);
+    match mach_buf_relax(b) {
+      #invalidBranch -> false,
+      r -> mach_buf_verify(b, r) && (r.long_count == 1) == expect_long,
+    }
+  };
+  check_bwd = (nops: int, expect_long: bool) -> {
+    b = mach_buf_jmp(mach_buf_nops(mach_buf_label(mach_buf_new(1), 0), nops), 0);
+    match mach_buf_relax(b) {
+      #invalidBranch -> false,
+      r -> mach_buf_verify(b, r) && (r.long_count == 1) == expect_long,
+    }
+  };
+  check_fwd(127, false) && check_fwd(128, true) && check_bwd(126, false) && check_bwd(127, true)
+}
+
+/// Verifies cascading pass-2 relaxation when an inner `Jcc` promotion pushes an outer `JMP` past `+127`.
+test_mach_buf_cascading_chain() -> bool {
+  b0 = mach_buf_new(2);
+  b1 = mach_buf_jmp(b0, 0);
+  b2 = mach_buf_jcc(b1, 4, 1);
+  b3 = mach_buf_nops(b2, 124);
+  b4 = mach_buf_label(b3, 0);
+  b5 = mach_buf_nops(b4, 4);
+  b6 = mach_buf_label(b5, 1);
+  match mach_buf_relax(b6) {
+    #invalidBranch -> false,
+    r -> mach_buf_verify(b6, r) && r.passes >= 2 && r.long_count == 2 && r.short_count == 0,
+  }
+}
+
+/// Verifies hot-loop short-branch byte savings and fail-closed `#invalidBranch` negative controls.
+test_mach_buf_savings_and_neg_controls() -> bool {
+  b0 = mach_buf_new(2);
+  b1 = mach_buf_label(b0, 0);
+  b2 = mach_buf_jcc(b1, 5, 1);
+  b3 = mach_buf_nops(b2, 16);
+  b4 = mach_buf_jmp(b3, 0);
+  b5 = mach_buf_label(b4, 1);
+  ok_hot = match mach_buf_relax(b5) {
+    #invalidBranch -> false,
+    r -> mach_buf_verify(b5, r) && r.short_count == 2 && r.long_count == 0 && r.bytes_saved == 7,
+  };
+  bad_unbound = match mach_buf_relax(mach_buf_jmp(mach_buf_new(1), 0)) { #invalidBranch -> true, _ -> false };
+  bad_cc = match mach_buf_relax(mach_buf_label(mach_buf_jcc(mach_buf_new(1), 16, 0), 0)) {
+    #invalidBranch -> true,
+    _ -> false,
+  };
+  ok_hot && bad_unbound && bad_cc
+}

@@ -89,30 +89,43 @@ local compute_pinned(img: UnitImage, addr_taken: [int]) -> [int] {
   }.p
 }
 
+local reloc_idx(ord: [int], i: int) -> int = if ord.len == 0 then i else gb(ord, i);
+
 local build_reloc_csr(img: UnitImage) -> ([int], [int]) {
   na = img.atom_sect.len;
   nr = img.rel_atom.len;
-  keys = loop r {
-    initial .ks: [int] = [];
-    while r < nr;
-    a = gb(img.rel_atom, r);
-    off = gb(img.rel_off, r);
-    k = gb(img.rel_kind, r);
-    ks' = ks.push(a * ICF_CFG[#csrAtomStride] + off * ICF_CFG[#csrOffStride] + k);
-  }.ks;
-  ord = argsort(keys);
-  st = loop i {
-    initial .starts = fill(na + 1, 0);
-    while i < nr;
-    a = gb(img.rel_atom, gb(ord, i));
-    starts' = if a >= 0 && a < na then sb(starts, a + 1, gb(starts, a + 1) + 1) else starts;
-  };
-  pref = loop a {
-    initial .ps = st.starts;
-    while a < na;
-    ps' = sb(ps, a + 1, gb(ps, a + 1) + gb(ps, a));
-  }.ps;
-  (ord, pref)
+  if nr == 0 { ([], fill(na + 1, 0)) } else {
+    scan = loop r {
+      initial .starts = fill(na + 1, 0);
+      initial .sorted = true;
+      initial prev = -1;
+      while r < nr;
+      a = gb(img.rel_atom, r);
+      key = a * ICF_CFG[#csrAtomStride] + gb(img.rel_off, r) * ICF_CFG[#csrOffStride] + gb(img.rel_kind, r);
+      starts' = if a >= 0 && a < na then sb(starts, a + 1, gb(starts, a + 1) + 1) else starts;
+      sorted' = sorted && (r == 0 || prev <= key);
+      prev' = key;
+    };
+    pref = loop a {
+      initial .ps = scan.starts;
+      while a < na;
+      ps' = sb(ps, a + 1, gb(ps, a + 1) + gb(ps, a));
+    }.ps;
+    ord = if scan.sorted { [] } else {
+      keys = loop r {
+        initial .ks = fill(nr, 0);
+        while r < nr;
+        a = gb(img.rel_atom, r);
+        ks' = sb(
+          ks,
+          r,
+          a * ICF_CFG[#csrAtomStride] + gb(img.rel_off, r) * ICF_CFG[#csrOffStride] + gb(img.rel_kind, r),
+        );
+      }.ks;
+      argsort(keys)
+    };
+    (ord, pref)
+  }
 }
 
 local fnv_mix(h: int, v: int) -> int {
@@ -163,7 +176,7 @@ local atom_content_hash(
   loop i {
     initial .h = h2;
     while i < r1 - r0;
-    r = gb(ord, r0 + i);
+    r = reloc_idx(ord, r0 + i);
     h' = fnv_mix(
       fnv_mix(
         fnv_mix(fnv_mix(h, gb(img.rel_off, r)), gb(img.rel_kind, r)),
@@ -214,8 +227,8 @@ local atoms_identical(
         loop i {
           initial .ok = true;
           while i < ra1 - ra0 && ok;
-          ra = gb(ord, ra0 + i);
-          rb = gb(ord, rb0 + i);
+          ra = reloc_idx(ord, ra0 + i);
+          rb = reloc_idx(ord, rb0 + i);
           ok' = gb(img.rel_off, ra) == gb(img.rel_off, rb)
             && gb(img.rel_kind, ra) == gb(img.rel_kind, rb)
             && gb(img.rel_ext, ra) == gb(img.rel_ext, rb)
@@ -235,44 +248,65 @@ local icf_one_pass(img: UnitImage, pinned: [int], ord: [int], pref: [int], unw_m
   cands = loop a {
     initial .ids: [int] = [];
     initial .hs: [int] = [];
+    initial .sorted = true;
+    initial prev = -1;
     while a < na;
-    ok = gb(img.atom_sect, a) == UI_SEC[#text] && gb(img.atom_size, a) > 0 && gb(pinned, a) == 0;
-    ids' = if ok then ids.push(a) else ids;
-    hs' = if ok then hs.push(atom_content_hash(img, ord, pref, unw_map, canon, a)) else hs;
+    ok = gb(canon, a) == a
+      && gb(img.atom_sect, a) == UI_SEC[#text]
+      && gb(img.atom_size, a) > 0
+      && gb(pinned, a) == 0;
+    if ok {
+      h = atom_content_hash(img, ord, pref, unw_map, canon, a);
+      ids' = ids.push(a);
+      hs' = hs.push(h);
+      sorted' = sorted && (ids.len == 0 || prev <= h);
+      prev' = h;
+    };
   };
   nc = cands.ids.len;
-  hord = argsort(cands.hs);
-  st = loop idx {
-    initial .ncan = canon;
-    initial .changed = false;
-    initial reps = fill(nc, 0);
-    initial rlen = 0;
-    initial prev_h = -1;
-    while idx < nc;
-    pos = gb(hord, idx);
-    a = gb(cands.ids, pos);
-    ha = gb(cands.hs, pos);
-    // Stable `argsort` preserves ascending atom ids within each hash bucket; first match is minimal.
-    if idx > 0 && ha == prev_h {
-      hit = loop j {
-        initial .found = -1;
-        while j < rlen && found < 0;
-        b = gb(reps, j);
-        found' = if atoms_identical(img, ord, pref, unw_map, canon, b, a) then b else found;
-      }.found;
-      rep = if hit >= 0 then hit else a;
-      cur = gb(ncan, a);
-      ncan' = if rep < cur then sb(ncan, a, rep) else ncan;
-      changed' = changed || rep < cur;
-      reps' = if hit >= 0 then reps else sb(reps, rlen, a);
-      rlen' = if hit >= 0 then rlen else rlen + 1;
-    } else {
-      reps' = sb(reps, 0, a);
-      rlen' = 1;
+  if nc <= 1 { (canon, false) } else {
+    hord = if cands.sorted then [] else argsort(cands.hs);
+    st = loop idx {
+      initial .ncan = canon;
+      initial .changed = false;
+      initial reps: [int] = [];
+      initial rlen = 0;
+      initial prev_h = -1;
+      while idx < nc;
+      pos = if hord.len == 0 then idx else gb(hord, idx);
+      a = gb(cands.ids, pos);
+      ha = gb(cands.hs, pos);
+      // Stable `argsort` preserves ascending atom ids within each hash bucket; first match is minimal.
+      if idx > 0 && ha == prev_h {
+        hit = loop j {
+          initial .found = -1;
+          while j < rlen && found < 0;
+          b = gb(reps, j);
+          found' = if atoms_identical(img, ord, pref, unw_map, canon, b, a) then b else found;
+        }.found;
+        rep = if hit >= 0 then hit else a;
+        cur = gb(ncan, a);
+        ncan' = if rep < cur then sb(ncan, a, rep) else ncan;
+        changed' = changed || rep < cur;
+        reps' = if hit >= 0 then reps else if rlen < reps.len then sb(reps, rlen, a) else reps.push(a);
+        rlen' = if hit >= 0 then rlen else rlen + 1;
+      } else {
+        reps' = if reps.len > 0 then sb(reps, 0, a) else [a];
+        rlen' = 1;
+      };
+      prev_h' = ha;
     };
-    prev_h' = ha;
-  };
-  (st.ncan, st.changed)
+    if !st.changed { (st.ncan, false) } else {
+      flat = loop i {
+        initial .c = st.ncan;
+        while i < na;
+        r = gb(c, i);
+        rr = gb(c, r);
+        c' = if rr != r then sb(c, i, rr) else c;
+      }.c;
+      (flat, true)
+    }
+  }
 }
 
 local rewrite_image(img: UnitImage, canon: [int]) -> UnitImage {
@@ -285,15 +319,17 @@ local rewrite_image(img: UnitImage, canon: [int]) -> UnitImage {
       if gb(img.rel_ext, r) == UI_TGT[#atom] && t >= 0 && t < canon.len then gb(canon, t) else t,
     );
   }.out;
-  n_roots = loop i {
-    initial .out: [int] = [];
-    initial .seen = fill(img.atom_sect.len, 0);
-    while i < img.roots.len;
-    c = gb(canon, gb(img.roots, i));
-    add = c >= 0 && c < img.atom_sect.len && gb(seen, c) == 0;
-    out' = if add then out.push(c) else out;
-    seen' = if add then sb(seen, c, 1) else seen;
-  }.out;
+  n_roots = if img.roots.len == 0 { [] } else {
+    loop i {
+      initial .out: [int] = [];
+      initial .seen = fill(img.atom_sect.len, 0);
+      while i < img.roots.len;
+      c = gb(canon, gb(img.roots, i));
+      add = c >= 0 && c < img.atom_sect.len && gb(seen, c) == 0;
+      out' = if add then out.push(c) else out;
+      seen' = if add then sb(seen, c, 1) else seen;
+    }.out
+  };
   unw = loop i {
     initial .ua: [int] = [];
     initial .up: [int] = [];
@@ -365,10 +401,13 @@ ui_safe_icf(img: UnitImage, addr_taken: [int]) -> IcfResult {
     bs' = bs + (if folded then gb(img.atom_size, a) else 0);
   };
   IcfResult(
-    image: rewrite_image(img, fix.c),
+    image: if stats.fc == 0 then img else rewrite_image(img, fix.c),
     canon_map: fix.c,
     folded_count: stats.fc,
     bytes_saved: stats.bs,
     passes: fix.ps,
   )
 }
+
+/// Alias for [ui_safe_icf] matching `MergeFunctions` identical-code-folding terminology (§6.1).
+ui_merge_functions(img: UnitImage, addr_taken: [int]) -> IcfResult = ui_safe_icf(img, addr_taken);

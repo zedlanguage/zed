@@ -34,7 +34,7 @@ import opt.cross_fn_fuse_ir.types.{
 import span.types.{span_synthetic};
 import zir.arr.{get_int};
 import zir.facts.{edge_fact_unknown};
-import zir.ir.{Node, ValueDef, ZirModule, zir_const_val, zir_edge_fact, zir_node_span};
+import zir.ir.{Node, Region, ValueDef, ZirModule, zir_const_val, zir_edge_fact, zir_node_span};
 import zir.ir_ids.{NodeId, RegionId, ValueId};
 import zir.ir_ops.{ConstVal, NodeKind, PrimOp, id_span_empty, id_span_new};
 
@@ -93,9 +93,14 @@ emit_const_in_region(m: ZirModule, rid: RegionId, cv: ConstVal) -> (ZirModule, V
     ),
     node_spans = m.node_spans.push(span_synthetic()),
   };
+  empty_rs: [Region] = [];
   r = get_region_at(m1, rid);
-  regs = m1.regions.set(rid, r with { nodes = r.nodes.push(nid) }) else #outOfBounds -> m1.regions;
-  (m1 with { regions = regs }, vid)
+  m2 = if rid >= 0 && rid < m1.regions.len {
+    m1 with {
+      regions = m1.regions.set(rid, r with { nodes = r.nodes.push(nid) }) else #outOfBounds -> empty_rs,
+    }
+  } else { m1 };
+  (m2, vid)
 }
 
 /// Attempts to constant-fold a primitive node [nid] in [m].

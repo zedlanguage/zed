@@ -5,8 +5,7 @@
 
 import intern.interner.{sym_id};
 import resolve.lookup.{ResolvedUnit};
-import resolve.model.{Resolution};
-import resolve.model.{DefId};
+import resolve.model.{DefId, Resolution};
 import span.types.{Span, span_synthetic};
 import syntax.ast.{AstArena, arena_expr};
 import syntax.ast.expr_ops.{CallArg, Param};

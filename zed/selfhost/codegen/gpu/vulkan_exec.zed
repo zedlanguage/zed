@@ -68,12 +68,12 @@ local fmt_u32_hex(w: int) -> Utf8String {
 render_embedded_spv_words(spv_bytes: [int]) -> Utf8String {
   nwords = spv_bytes.len div SPIRV_WORD_BYTES;
   body = loop i {
-    initial .out = "static const uint32_t ZED_SPV_WORDS[] = {\n";
+    initial .out: [Utf8String] = ["static const uint32_t ZED_SPV_WORDS[] = {\n"];
     while i < nwords;
     w = le_bytes_to_uint(spv_bytes, i * SPIRV_WORD_BYTES, SPIRV_WORD_BYTES);
     nl = if (i + 1) mod WORDS_PER_LINE == 0 then "\n" else "";
-    out' = out ++ fmt_u32_hex(w) ++ "," ++ nl;
-  }.out;
+    out' = out.push(fmt_u32_hex(w) ++ "," ++ nl);
+  }.out.concat("");
   body ++ "\n};\n"
 }
 

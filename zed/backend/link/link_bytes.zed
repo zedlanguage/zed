@@ -180,7 +180,7 @@ push_uleb(buf: [int], v: int) -> [int] = loop i {
   initial .out = buf;
   initial rest = v;
   initial done = false;
-  while !done && i < 10;
+  while !done && i < LINK_BITS[#lebMaxBytes];
   low = bitAnd(rest, LINK_BITS[#lebLow7Mask]);
   nxt = shr(rest, 7);
   fin = nxt == 0;
@@ -198,7 +198,7 @@ push_sleb(buf: [int], v: int) -> [int] = loop i {
   initial .out = buf;
   initial rest = v;
   initial done = false;
-  while !done && i < 10;
+  while !done && i < LINK_BITS[#lebMaxBytes];
   low = bitAnd(rest, LINK_BITS[#lebLow7Mask]);
   nxt = shr(rest, 7);
   fin = nxt == 0 && bitAnd(low, LINK_BITS[#lebSignBit]) == 0
@@ -303,7 +303,7 @@ contains(xs: [int], v: int) -> bool = loop i {
 /// - [from]: First retained index.
 drop_first(xs: [int], from: int) -> [int] = append_range([], xs, from, xs.len - from);
 
-/// Stable `O(n log n)` bottom-up merge argsort of [keys].
+/// Stable adaptive `O(n log n)` bottom-up merge argsort of [keys] (`O(n)` on already-sorted inputs).
 ///
 /// ## Params
 /// - [keys]: Sort keys.
@@ -314,31 +314,35 @@ argsort(keys: [int]) -> [int] {
   n = keys.len;
   init = loop i {
     initial .p: [int] = [];
+    initial .sorted = true;
     while i < n;
     p' = p.push(i);
-  }.p;
-  loop pass {
-    initial .perm = init;
-    initial width = 1;
-    while width < n && pass < 64;
-    merged = loop blk {
-      initial .out: [int] = [];
-      while blk * 2 * width < n;
-      lo = blk * 2 * width;
-      mid = if lo + width < n then lo + width else n;
-      hi = if lo + 2 * width < n then lo + 2 * width else n;
-      out' = loop k {
-        initial .o = out;
-        initial a = lo;
-        initial b = mid;
-        while (a < mid || b < hi) && k < hi - lo;
-        take_a = a < mid && (b >= hi || gb(keys, gb(perm, a)) <= gb(keys, gb(perm, b)));
-        o' = o.push(if take_a then gb(perm, a) else gb(perm, b));
-        a' = if take_a then a + 1 else a;
-        b' = if take_a then b else b + 1;
-      }.o;
-    }.out;
-    perm' = merged;
-    width' = width * 2;
-  }.perm
+    sorted' = sorted && (i == 0 || gb(keys, i - 1) <= gb(keys, i));
+  };
+  if init.sorted { init.p } else {
+    loop pass {
+      initial .perm = init.p;
+      initial width = 1;
+      while width < n && pass < LINK_BITS[#u64Bits];
+      merged = loop blk {
+        initial .out: [int] = [];
+        while blk * 2 * width < n;
+        lo = blk * 2 * width;
+        mid = if lo + width < n then lo + width else n;
+        hi = if lo + 2 * width < n then lo + 2 * width else n;
+        out' = loop k {
+          initial .o = out;
+          initial a = lo;
+          initial b = mid;
+          while k < hi - lo;
+          take_a = a < mid && (b >= hi || gb(keys, gb(perm, a)) <= gb(keys, gb(perm, b)));
+          o' = o.push(if take_a then gb(perm, a) else gb(perm, b));
+          a' = if take_a then a + 1 else a;
+          b' = if take_a then b else b + 1;
+        }.o;
+      }.out;
+      perm' = merged;
+      width' = width * 2;
+    }.perm
+  }
 }

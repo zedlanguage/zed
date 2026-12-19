@@ -1,0 +1,156 @@
+//! Pure-Zed structured JSON depth-cap diagnostic analyzer (`zed/tooling/lint/json_depth.zed`,
+//! `PortCaps = []`, `docs/TODO.md` §10.2).
+//!
+//! Scans JSON text in a single `O(n)` pass, properly skipping string literals and `\` escapes, and fails
+//! closed with `E_JSON_DEPTH_EXCEEDED` at the exact offending opening delimiter (`{` or `[`) the instant
+//! nesting exceeds `max_depth`.
+
+/// Permanent diagnostic code emitted when JSON nesting exceeds the cap.
+json_depth_err_code() -> Utf8String = "E_JSON_DEPTH_EXCEEDED";
+
+/// Default normative maximum JSON nesting depth for workspace tooling.
+json_depth_default_max() -> int = 64;
+
+/// Structured error diagnostic emitted when JSON nesting exceeds [max_depth].
+struct JsonDepthDiag {
+  code: Utf8String,
+  severity: Utf8String,
+  max_depth: int,
+  observed_depth: int,
+  span_start: int,
+  span_end: int,
+  line: int,
+  col: int,
+  message: Utf8String,
+}
+
+/// Complete report returned by [lint_json_depth].
+struct JsonDepthReport {
+  ok: bool,
+  max_depth_seen: int,
+  max_depth_limit: int,
+  truncated: bool,
+  diags: [JsonDepthDiag],
+}
+
+local jd_byte(src: Utf8String, i: int) -> int[-1..=255] = if i < 0 || i >= src.byte_len { -1 } else {
+  src.byte_at(i) else #outOfBounds -> -1
+};
+
+local jd_int_str(n: int) -> Utf8String = if n == 0 { "0" } else if n == -9223372036854775807 - 1 {
+  "-9223372036854775808"
+} else {
+  neg = n < 0;
+  s = loop {
+    initial x = if neg then 0 - n else n;
+    initial .out = "";
+    while x > 0;
+    out' = from_codepoint(48 + x mod 10) ++ out;
+    x' = x div 10;
+  }.out;
+  if neg then "-" ++ s else s
+};
+
+/// Validates JSON nesting depth in [src] against the fail-closed limit [max_depth].
+///
+/// Rejects `max_depth < 1` immediately with `E_JSON_DEPTH_EXCEEDED`, ignores `{`, `}`, `[`, `]` inside quoted
+/// JSON strings (honoring `\` escapes), and halts immediately upon the first delimiter exceeding [max_depth].
+lint_json_depth(src: Utf8String, max_depth: int) -> JsonDepthReport {
+  if max_depth < 1 {
+    d = JsonDepthDiag(
+      code: json_depth_err_code(),
+      severity: "error",
+      max_depth:,
+      observed_depth: 0,
+      span_start: 0,
+      span_end: 0,
+      line: 1,
+      col: 1,
+      message: "invalid JSON depth cap (" ++ jd_int_str(max_depth) ++ "): must be >= 1",
+    );
+    JsonDepthReport(ok: false, max_depth_seen: 0, max_depth_limit: max_depth, truncated: true, diags: [d])
+  } else {
+    lp = loop {
+      initial .p = 0;
+      initial .ln = 1;
+      initial .cl = 1;
+      initial .in_str = false;
+      initial .esc = false;
+      initial .depth = 0;
+      initial .peak = 0;
+      initial .exceeded = false;
+      initial .diags: [JsonDepthDiag] = [];
+      while p < src.byte_len && !exceeded;
+      b = jd_byte(src, p);
+      if in_str {
+        if esc {
+          esc' = false;
+        } else if b == 92 {
+          esc' = true;
+        } else if b == 34 {
+          in_str' = false;
+        };
+      } else if b == 34 {
+        in_str' = true;
+      } else if b == 123 || b == 91 {
+        nd = depth + 1;
+        depth' = nd;
+        if nd > peak {
+          peak' = nd;
+        };
+        if nd > max_depth {
+          d = JsonDepthDiag(
+            code: json_depth_err_code(),
+            severity: "error",
+            max_depth:,
+            observed_depth: nd,
+            span_start: p,
+            span_end: p + 1,
+            line: ln,
+            col: cl,
+            message: "JSON nesting depth " ++ jd_int_str(nd) ++ " exceeds cap " ++ jd_int_str(max_depth),
+          );
+          diags' = diags.push(d);
+          exceeded' = true;
+        };
+      } else if b == 125 || b == 93 {
+        depth' = if depth > 0 then depth - 1 else 0;
+      };
+      p' = p + 1;
+      if b == 10 {
+        ln' = ln + 1;
+        cl' = 1;
+      } else {
+        cl' = cl + 1;
+      };
+    };
+    JsonDepthReport(
+      ok: !lp.exceeded,
+      max_depth_seen: lp.peak,
+      max_depth_limit: max_depth,
+      truncated: lp.exceeded,
+      diags: lp.diags,
+    )
+  }
+}
+
+/// Formats one [JsonDepthDiag] as a canonical RFC-8259 JSON diagnostic object.
+json_depth_format_diag(d: JsonDepthDiag) -> Utf8String = "{\"code\":\""
+  ++ d.code
+  ++ "\",\"severity\":\""
+  ++ d.severity
+  ++ "\",\"max_depth\":"
+  ++ jd_int_str(d.max_depth)
+  ++ ",\"observed_depth\":"
+  ++ jd_int_str(d.observed_depth)
+  ++ ",\"span_start\":"
+  ++ jd_int_str(d.span_start)
+  ++ ",\"span_end\":"
+  ++ jd_int_str(d.span_end)
+  ++ ",\"line\":"
+  ++ jd_int_str(d.line)
+  ++ ",\"col\":"
+  ++ jd_int_str(d.col)
+  ++ ",\"message\":\""
+  ++ d.message
+  ++ "\"}";

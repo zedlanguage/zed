@@ -7,9 +7,9 @@ import kernel.term.{TermArena, term_arena_new};
 import kernel.value_types.{TermId};
 import span.types.{Span};
 import zir.builder.{
-  builder_attach_keypath,
   ModuleBuilder,
   ParamSpec,
+  builder_attach_keypath,
   builder_begin_function,
   builder_create_region,
   builder_finish,

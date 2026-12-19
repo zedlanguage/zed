@@ -67,14 +67,15 @@ struct DwarfSectionsBundle {
 /// Strips NUL bytes from [s], returning [fallback] when empty.
 sanitize_dwarf_str(s: Utf8String, fallback: Utf8String) -> Utf8String {
   n = s.byte_len;
-  cleaned = loop i {
-    initial .out = "";
+  parts = loop i {
+    initial .out: [Utf8String] = [];
     while i < n;
     b = s.byte_at(i) else #outOfBounds -> 0;
     if b != 0 && b <= 127 {
-      out' = out ++ from_codepoint(b);
+      out' = out.push(from_codepoint(b));
     };
   }.out;
+  cleaned = parts.concat("");
   if cleaned == "" then fallback else cleaned
 }
 

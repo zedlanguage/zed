@@ -111,6 +111,8 @@ LINK_BITS = {
   #asciiMask -> 0x7F,
   #asciiLf -> 10,
   #page4kMask -> 0xFFF,
+  #lebMaxBytes -> 10,
+  #u64Bits -> 64,
 };
 
 /// Unsigned 16-bit mask (`0xFFFF`).

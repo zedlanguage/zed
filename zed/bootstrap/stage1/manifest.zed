@@ -6,31 +6,39 @@
 //!    ([s1_audit_runtime_symbols])
 //! 5. Pure `O(1)` zero-allocation [Stage1DigestTable] slot lookup ([s1_o1_lookup_unit_digest])
 
-/// Auto-total map of BLAKE3-256 bitmasks, shifts, block/chunk sizes, domain flags, and manifest limits.
-local B3_C = {
-  #u32Mask -> 4294967295,
-  #u8Mask -> 255,
-  #i32Max -> 2147483647,
-  #nibbleMask -> 15,
-  #blockLen -> 64,
-  #chunkLen -> 1024,
-  #rounds -> 7,
-  #lastPermRound -> 6,
-  #qrounds -> 8,
-  #halfQrounds -> 4,
-  #wordsPerBlock -> 16,
-  #cvWords -> 8,
-  #digestBytes -> 32,
-  #hexLen -> 64,
-  #decBase -> 10,
-  #depEdgeCount -> 46,
-  #flagStart -> 1,
-  #flagEnd -> 2,
-  #flagParent -> 4,
-  #flagRoot -> 8,
-  #flagParentRoot -> 12,
-  #knuthMult -> 2654435761,
+/// Auto-total maps of BLAKE3-256 bitmasks, block/chunk sizes, domain flags, and manifest limits.
+local B3_C1 = {
+  #u32 -> 4294967295,
+  #u8 -> 255,
+  #asc -> 128,
+  #z0 -> 48,
+  #hex -> 87,
+  #i31 -> 2147483647,
+  #nib -> 15,
 };
+
+local B3_C2 = {
+  #blk -> 64,
+  #chk -> 1024,
+  #rnd -> 7,
+  #lastR -> 6,
+  #qr -> 8,
+  #hqr -> 4,
+  #wpb -> 16,
+  #cvw -> 8,
+};
+
+local B3_C3 = {
+  #digB -> 32,
+  #hexL -> 64,
+  #dec -> 10,
+  #edges -> 46,
+  #units -> 25,
+  #lib -> 14,
+  #knuth -> 2654435761,
+};
+
+local B3_FL = { #st -> 1, #end -> 2, #par -> 4, #root -> 8, #pRoot -> 12 };
 
 /// Framed `zed_hash::Hasher::with_domain("s1")` header prefix bytes.
 local B3_S1_DOMAIN_HDR = [0, 2, 0, 0, 0, 0, 0, 0, 0, 115, 49, 9];
@@ -49,16 +57,8 @@ local ms(a: [int], i: int, v: int) -> [int] = if i >= 0 && i < a.len {
 /// Safe byte lookup returning `0` on `#outOfBounds`.
 local mb(s: Bytes, i: int) -> int[0..=255] = s[i] else #outOfBounds -> 0;
 
-local s1_b3_iv() -> [int] = [
-  1779033703,
-  3144134277,
-  1013904242,
-  2773480762,
-  1359893119,
-  2600822924,
-  528734635,
-  1541459225,
-];
+local s1_b3_iv() -> [int] = [1779033703, 3144134277, 1013904242, 2773480762]
+  ++ [1359893119, 2600822924, 528734635, 1541459225];
 
 /// Executes one BLAKE3 quarter-round `G` mixing indices [a], [b], [c], [d] with message words [mx], [my].
 local s1_b3_g(
@@ -70,7 +70,7 @@ local s1_b3_g(
   mx: int,
   my: int,
 ) -> [int] {
-  m = B3_C[#u32Mask];
+  m = B3_C1[#u32];
   va1 = bitAnd(mg(st, a) + mg(st, b) + mx, m);
   xd1 = bitAnd(bitXor(mg(st, d), va1), m);
   vd1 = bitAnd(bitOr(shr(xd1, 16), shl(xd1, 16)), m);
@@ -88,45 +88,45 @@ local s1_b3_g(
 
 /// 7-round BLAKE3 compression (`pw` packs the 16-nibble message-word permutation table).
 local s1_b3_compress(cv: [int], bw: [int], params: [int]) -> [int] {
-  m32 = B3_C[#u32Mask];
+  m32 = B3_C1[#u32];
   counter = params[0] else #outOfBounds -> 0;
-  blen = params[1] else #outOfBounds -> B3_C[#blockLen];
+  blen = params[1] else #outOfBounds -> B3_C2[#blk];
   flags = params[2] else #outOfBounds -> 0;
   st0 = cv
-    ++ s1_b3_iv().slice(0, B3_C[#halfQrounds])
+    ++ s1_b3_iv().slice(0, B3_C2[#hqr])
     ++ [bitAnd(counter, m32), bitAnd(shr(counter, 32), m32), bitAnd(blen, m32), bitAnd(flags, m32)];
   rounds = loop r {
-    while r < B3_C[#rounds];
+    while r < B3_C2[#rnd];
     initial .st = st0;
     initial m = bw;
     rd = loop k {
-      while k < B3_C[#qrounds];
+      while k < B3_C2[#qr];
       initial .s = st;
       ga = k mod 4;
-      gb = 4 + (if k < B3_C[#halfQrounds] then ga else (k + 1) mod 4);
-      gc = 8 + (if k < B3_C[#halfQrounds] then ga else (k + 2) mod 4);
-      gd = 12 + (if k < B3_C[#halfQrounds] then ga else (k + 3) mod 4);
+      gb = 4 + (if k < B3_C2[#hqr] then ga else (k + 1) mod 4);
+      gc = 8 + (if k < B3_C2[#hqr] then ga else (k + 2) mod 4);
+      gd = 12 + (if k < B3_C2[#hqr] then ga else (k + 3) mod 4);
       s' = s1_b3_g(s, ga, gb, gc, gd, mg(m, k * 2), mg(m, k * 2 + 1));
     };
-    pm = if r < B3_C[#lastPermRound] then loop i {
-      while i < B3_C[#wordsPerBlock];
+    pm = if r < B3_C2[#lastR] then loop i {
+      while i < B3_C2[#wpb];
       initial .out: [int] = [];
-      pw = if i < B3_C[#cvWords] then 3557270370 else 2414435505;
-      out' = out.push(mg(m, bitAnd(shr(pw, i mod 8 * 4), B3_C[#nibbleMask])));
+      pw = if i < B3_C2[#cvw] then 3557270370 else 2414435505;
+      out' = out.push(mg(m, bitAnd(shr(pw, i mod 8 * 4), B3_C1[#nib])));
     }.out else m;
     st' = rd.s;
     m' = pm;
   };
   loop i {
-    while i < B3_C[#cvWords];
+    while i < B3_C2[#cvw];
     initial .acc: [int] = [];
-    acc' = acc.push(bitAnd(bitXor(mg(rounds.st, i), mg(rounds.st, i + B3_C[#cvWords])), m32));
+    acc' = acc.push(bitAnd(bitXor(mg(rounds.st, i), mg(rounds.st, i + B3_C2[#cvw])), m32));
   }.acc
 }
 
 /// Computes the 8-word chaining value for one `<= 1024`-byte BLAKE3 chunk at [offset] in [data].
 local s1_b3_chunk_cv(data: [int], offset: int, chunk_len: int, counter: int, is_root: bool) -> [int] {
-  blk = B3_C[#blockLen];
+  blk = B3_C2[#blk];
   nblocks = if chunk_len == 0 then 1 else (chunk_len + blk - 1) div blk;
   loop bi {
     while bi < nblocks;
@@ -135,25 +135,25 @@ local s1_b3_chunk_cv(data: [int], offset: int, chunk_len: int, counter: int, is_
     blen = if rem > blk then blk else if rem < 0 then 0 else rem;
     base = offset + bi * blk;
     pk = loop w {
-      while w < B3_C[#wordsPerBlock];
+      while w < B3_C2[#wpb];
       initial .out: [int] = [];
       off = w * 4;
-      b0 = if off < blen then bitAnd(mg(data, base + off), B3_C[#u8Mask]) else 0;
-      b1 = if off + 1 < blen then bitAnd(mg(data, base + off + 1), B3_C[#u8Mask]) else 0;
-      b2 = if off + 2 < blen then bitAnd(mg(data, base + off + 2), B3_C[#u8Mask]) else 0;
-      b3 = if off + 3 < blen then bitAnd(mg(data, base + off + 3), B3_C[#u8Mask]) else 0;
+      b0 = if off < blen then bitAnd(mg(data, base + off), B3_C1[#u8]) else 0;
+      b1 = if off + 1 < blen then bitAnd(mg(data, base + off + 1), B3_C1[#u8]) else 0;
+      b2 = if off + 2 < blen then bitAnd(mg(data, base + off + 2), B3_C1[#u8]) else 0;
+      b3 = if off + 3 < blen then bitAnd(mg(data, base + off + 3), B3_C1[#u8]) else 0;
       out' = out.push(bitOr(bitOr(b0, shl(b1, 8)), bitOr(shl(b2, 16), shl(b3, 24))));
     };
-    f0 = if bi == 0 then B3_C[#flagStart] else 0;
-    f1 = if bi == nblocks - 1 then bitOr(f0, B3_C[#flagEnd]) else f0;
-    flags = if is_root && bi == nblocks - 1 then bitOr(f1, B3_C[#flagRoot]) else f1;
+    f0 = if bi == 0 then B3_FL[#st] else 0;
+    f1 = if bi == nblocks - 1 then bitOr(f0, B3_FL[#end]) else f0;
+    flags = if is_root && bi == nblocks - 1 then bitOr(f1, B3_FL[#root]) else f1;
     cv' = s1_b3_compress(cv, pk.out, [counter, blen, flags]);
   }.cv
 }
 
 /// Computes single-chunk or Merkle-tree BLAKE3-256 over [data], returning 8 little-endian `u32` words.
 s1_b3_hash_bytes(data: [int]) -> [int] {
-  chk = B3_C[#chunkLen];
+  chk = B3_C2[#chk];
   nchunks = if data.len == 0 then 1 else (data.len + chk - 1) div chk;
   chunks = loop ci {
     while ci < nchunks;
@@ -169,7 +169,7 @@ s1_b3_hash_bytes(data: [int]) -> [int] {
       initial .stk = stack;
       while !is_last && bitAnd(tc, 1) == 0 && stk.len > 0;
       popped = stk.pop() else #empty -> (stk, cur);
-      cur' = s1_b3_compress(s1_b3_iv(), popped[1] ++ cur, [0, B3_C[#blockLen], B3_C[#flagParent]]);
+      cur' = s1_b3_compress(s1_b3_iv(), popped[1] ++ cur, [0, B3_C2[#blk], B3_FL[#par]]);
       stk' = popped[0];
       tc' = shr(tc, 1);
     };
@@ -185,34 +185,57 @@ s1_b3_hash_bytes(data: [int]) -> [int] {
     cur' = s1_b3_compress(
       s1_b3_iv(),
       popped[1] ++ cur,
-      [0, B3_C[#blockLen], if rem_stk.len == 0 then B3_C[#flagParentRoot] else B3_C[#flagParent]],
+      [0, B3_C2[#blk], if rem_stk.len == 0 then B3_FL[#pRoot] else B3_FL[#par]],
     );
     stk' = rem_stk;
   }.cur
 }
 
-/// Encodes eight 32-bit BLAKE3 digest [words] as 64 lowercase ASCII hex bytes.
+/// Encodes eight 32-bit BLAKE3 digest [words] as 64 lowercase ASCII hex bytes in `O(1)` passes.
 s1_b3_words_to_hex_bytes(words: [int]) -> Bytes = loop idx {
-  while idx < B3_C[#digestBytes];
-  initial .out = Bytes();
-  by = shr(mg(words, idx div 4), idx mod 4 * 8) mod 256;
-  hi = by div 16;
-  lo = by mod 16;
-  out' = out
-    ++ Bytes(
-      if hi < B3_C[#decBase] then 48 + hi else 87 + hi,
-      if lo < B3_C[#decBase] then 48 + lo else 87 + lo,
-    );
-}.out;
+  while idx < B3_C3[#digB];
+  initial .parts: [Utf8String] = [];
+  by = bitAnd(shr(mg(words, idx div 4), idx mod 4 * 8), B3_C1[#u8]);
+  hi = shr(by, 4);
+  lo = bitAnd(by, B3_C1[#nib]);
+  hc = from_codepoint(if hi < B3_C3[#dec] then B3_C1[#z0] + hi else B3_C1[#hex] + hi);
+  lc = from_codepoint(if lo < B3_C3[#dec] then B3_C1[#z0] + lo else B3_C1[#hex] + lo);
+  parts' = parts.push(hc).push(lc);
+}.parts
+  .concat("")
+  .bytes();
 
 /// Decodes 7-bytes-per-word packed byte arrays [ws] (`ws[0]` = byte length, `ws[1..]` = 56-bit chunks).
 s1_unpack_bytes7(ws: [int]) -> Bytes {
   nbytes = ws[0] else #outOfBounds -> 0;
-  loop i {
+  sc = loop i {
     while i < nbytes;
-    initial .out = Bytes();
-    out' = out ++ Bytes(shr(mg(ws, 1 + i div 7), i mod 7 * 8) mod 256);
-  }.out
+    initial .ascii = true;
+    initial .ps: [Utf8String] = [];
+    b = bitAnd(shr(mg(ws, 1 + i div B3_C2[#rnd]), i mod B3_C2[#rnd] * 8), B3_C1[#u8]);
+    ok = ascii && b < B3_C1[#asc];
+    ascii' = ok;
+    ps' = if ok then ps.push(from_codepoint(b)) else [];
+  };
+  if sc.ascii { sc.ps.concat("").bytes() } else {
+    leaves = loop i {
+      while i < nbytes;
+      initial .bs: [Bytes] = [];
+      bs' = bs.push(Bytes(bitAnd(shr(mg(ws, 1 + i div B3_C2[#rnd]), i mod B3_C2[#rnd] * 8), B3_C1[#u8])));
+    }.bs;
+    loop {
+      initial .cur = leaves;
+      while cur.len > 1;
+      cur' = loop k {
+        while k * 2 < cur.len;
+        initial .nxt: [Bytes] = [];
+        l = cur[k * 2] else #outOfBounds -> Bytes();
+        r = cur[k * 2 + 1] else #outOfBounds -> Bytes();
+        nxt' = nxt.push(l ++ r);
+      }.nxt;
+    }.cur[0]
+      else #outOfBounds -> Bytes()
+  }
 }
 
 /// Hashes raw [bs] with BLAKE3-256 and returns 64 lowercase ASCII hex bytes.
@@ -221,21 +244,21 @@ s1_b3_raw_bytes_to_hex(bs: Bytes) -> Bytes = s1_b3_words_to_hex_bytes(
 );
 
 /// Returns `true` iff [s] is 64 lowercase ASCII hex bytes (`0-9a-f`).
-s1_is_valid_hex64(s: Bytes) -> bool = if s.len != B3_C[#hexLen] then false else loop i {
-  while i < B3_C[#hexLen];
+s1_is_valid_hex64(s: Bytes) -> bool = if s.len != B3_C3[#hexL] then false else loop i {
+  while i < B3_C3[#hexL];
   initial .ok = true;
   ok' = ok && mb(s, i) is int[48..=57, 97..=102];
 }.ok;
 
 /// Returns the sealed compiler unit count (`25`) in the Stage-1 bootstrap DAG.
-s1_compiler_unit_count() -> int = 25;
+s1_compiler_unit_count() -> int = B3_C3[#units];
 
 /// Returns the core `libzed` module count (`14`) required by Stage-1 bootstrap.
-s1_libzed_core_count() -> int = 14;
+s1_libzed_core_count() -> int = B3_C3[#lib];
 
 /// Returns the canonical layer assignment (`0..=6`) for all 25 Stage-1 compiler units.
 s1_compiler_unit_layers() -> [int] = loop l {
-  while l < B3_C[#rounds];
+  while l < B3_C2[#rnd];
   initial .out: [int] = [];
   cnt = [4, 5, 4, 3, 2, 5, 2][l] else #outOfBounds -> 0;
   out' = loop j {
@@ -247,18 +270,10 @@ s1_compiler_unit_layers() -> [int] = loop l {
 
 /// Returns the 46 acyclic `(importer, dependency)` edges across the 6-layer compiler DAG.
 s1_compiler_dep_edges() -> [(int, int)] {
-  ws = [
-    220887664235252865,
-    332461807208990917,
-    406844975786300740,
-    482355107274827114,
-    578130339746493900,
-    690813862009156099,
-    814820254936598123,
-    850158917333,
-  ];
+  ws = [220887664235252865, 332461807208990917, 406844975786300740, 482355107274827114]
+    ++ [578130339746493900, 690813862009156099, 814820254936598123, 850158917333];
   loop i {
-    while i < B3_C[#depEdgeCount];
+    while i < B3_C3[#edges];
     initial .out: [(int, int)] = [];
     pk = bitAnd(shr(mg(ws, i div 6), i mod 6 * 10), 1023);
     out' = out.push((pk div 32, pk mod 32));
@@ -293,9 +308,7 @@ local s1_build_unit_adj(num_units: int, layers: [int], edges: [(int, int)]) -> (
       dep = ed[1];
       in_rng = imp >= 0 && imp < num_units && dep >= 0 && dep < num_units && imp != dep;
       key = imp * num_units + dep;
-      dup = in_rng && key in seen;
-      l_ok = in_rng && mg(layers, dep) <= mg(layers, imp);
-      valid = in_rng && !dup && l_ok;
+      valid = in_rng && !(key in seen) && mg(layers, dep) <= mg(layers, imp);
       rev_adj' = if valid {
         cur_r = rev_adj[dep] else #outOfBounds -> empty_l;
         ra0: [[int]] = rev_adj.set(dep, empty_l) else #outOfBounds -> [];
@@ -354,10 +367,10 @@ type S1ManifestHashRes = #s1ManifestOk(Bytes) | #s1ManifestTampered(int);
 
 /// Appends [v] as 4 little-endian bytes onto [acc].
 local s1_push_le4(acc: [int], v: int) -> [int] = acc
-  .push(bitAnd(v, B3_C[#u8Mask]))
-  .push(bitAnd(shr(v, 8), B3_C[#u8Mask]))
-  .push(bitAnd(shr(v, 16), B3_C[#u8Mask]))
-  .push(bitAnd(shr(v, 24), B3_C[#u8Mask]));
+  .push(bitAnd(v, B3_C1[#u8]))
+  .push(bitAnd(shr(v, 8), B3_C1[#u8]))
+  .push(bitAnd(shr(v, 16), B3_C1[#u8]))
+  .push(bitAnd(shr(v, 24), B3_C1[#u8]));
 
 /// Appends all bytes of [bs] onto integer byte buffer [acc0].
 local s1_push_bytes(acc0: [int], bs: Bytes) -> [int] = loop i {
@@ -369,23 +382,15 @@ local s1_push_bytes(acc0: [int], bs: Bytes) -> [int] = loop i {
 /// Verifies every unit pin digest in [units] and computes framed BLAKE3-256 over the full manifest.
 s1_compute_source_manifest(units: [S1UnitDigest], libzed_hex: Bytes) -> S1ManifestHashRes = if units.len == 0
   || !s1_is_valid_hex64(libzed_hex) { #s1ManifestTampered(-1) } else {
-  // Exact `zed_hash::Hasher::with_domain("s1") + write_bytes(body)` framing: body = "S1MA" ||
-  // unit_count_le4 || libzed_hex(64) || units*(12 + 64).
   blen = 72 + units.len * 76;
   dom = s1_push_le4(B3_S1_DOMAIN_HDR, blen) ++ [0, 0, 0, 0];
   hdr = s1_push_bytes(s1_push_le4(dom ++ B3_S1MA_MAGIC, units.len), libzed_hex);
+  dflt = S1UnitDigest(unit_id: -1, layer: -1, loc: 0, expected_hex: Bytes(), actual_hex: Bytes());
   scan = loop i {
     while i < units.len;
     initial .buf = hdr;
     initial .bad = -1;
-    u = units[i]
-      else #outOfBounds -> S1UnitDigest(
-        unit_id: -1,
-        layer: -1,
-        loc: 0,
-        expected_hex: Bytes(),
-        actual_hex: Bytes(),
-      );
+    u = units[i] else #outOfBounds -> dflt;
     u_ok = u.unit_id == i
       && u.layer is int[0..=6]
       && u.loc > 0
@@ -424,36 +429,12 @@ local s1_contains_ci_span(hay: Bytes, blob: Bytes, n_lo: int, n_len: int) -> boo
 
 /// Counts compiler-symbol leaks across runtime archive symbol table [syms] (`0` = clean).
 s1_audit_runtime_symbols(syms: [Bytes]) -> int {
-  blob = s1_unpack_bytes7(
-    [
-      173,
-      29674055453995619,
-      26850509788836966,
-      119182900487531,
-      28543748659242362,
-      26850509788834659,
-      28259072338979194,
-      33884149902832479,
-      34186425237076480,
-      28259072339043696,
-      111494691058527,
-      32774720942531962,
-      28559124726118912,
-      28563115103119730,
-      29661995202797412,
-      26850509788836718,
-      28559180746155378,
-      27426627749509632,
-      28563114985616242,
-      29103404641116004,
-      30519596951826021,
-      28556968888579433,
-      16441463062226688,
-      111550659721018,
-      33605883366305125,
-      895906401,
-    ],
-  );
+  d0 = [173, 29674055453995619, 26850509788836966, 119182900487531, 28543748659242362, 26850509788834659];
+  d1 = [28259072338979194, 33884149902832479, 34186425237076480, 28259072339043696, 111494691058527];
+  d2 = [32774720942531962, 28559124726118912, 28563115103119730, 29661995202797412, 26850509788836718];
+  d3 = [28559180746155378, 27426627749509632, 28563114985616242, 29103404641116004, 30519596951826021];
+  d4 = [28556968888579433, 16441463062226688, 111550659721018, 33605883366305125, 895906401];
+  blob = s1_unpack_bytes7(d0 ++ d1 ++ d2 ++ d3 ++ d4);
   loop i {
     while i < syms.len;
     initial .leaks = 0;
@@ -483,8 +464,8 @@ s1_build_digest_table(n: int) -> Stage1DigestTable {
     while i < n;
     initial .mt: [int] = [];
     initial .dg: [int] = [];
-    mt' = mt.push(i mod B3_C[#rounds] * 1000 + 120 + i mod 350);
-    dg' = dg.push(bitAnd((i + 1) * B3_C[#knuthMult], B3_C[#u32Mask]));
+    mt' = mt.push(i mod B3_C2[#rnd] * 1000 + 120 + i mod 350);
+    dg' = dg.push(bitAnd((i + 1) * B3_C3[#knuth], B3_C1[#u32]));
   };
   Stage1DigestTable(unit_count: n, meta: sim.mt, digest: sim.dg)
 }
@@ -495,5 +476,5 @@ s1_o1_lookup_unit_digest(tbl: Stage1DigestTable, uid: int) -> int = if uid < 0 |
 } else {
   mt = mg(tbl.meta, uid);
   dg = mg(tbl.digest, uid);
-  bitAnd(bitXor(dg + mt mod 1000 * 17, mt div 1000 * 31), B3_C[#i32Max]) + 1
+  bitAnd(bitXor(dg + mt mod 1000 * 17, mt div 1000 * 31), B3_C1[#i31]) + 1
 };

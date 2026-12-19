@@ -25,26 +25,16 @@ import check.elab.kernel_bridge_step.{
 };
 import check.elab.lower_gen_break.{unwrap_tail_loop_expr};
 
-/// Bitmask prefix tagging synthetic `::len` facet scope keys.
-local FACET_LEN_KEY_PREFIX = 2684354560;
-
-/// Bitmask prefix tagging synthetic `::frames` facet scope keys.
-local FACET_FRAMES_KEY_PREFIX = 2952790016;
-
-/// Mask retaining the lower 29 bits of a surface symbol raw ID.
-local FACET_SYM_MOD = 536870912;
-
-/// Tuple slot index for the loop result record in a faceted loop 3-tuple.
-local FACET_SLOT_REC = 0;
-
-/// Tuple slot index for `::len` in a faceted loop 3-tuple.
-local FACET_SLOT_LEN = 1;
-
-/// Tuple slot index for `::frames` in a faceted loop 3-tuple.
-local FACET_SLOT_FRAMES = 2;
-
-/// Zero integer constant used for empty loop fallback counts.
-local ZERO_INT = 0;
+/// Auto-total constant map of local numeric constants.
+local C = {
+  #facetLenKeyPrefix -> 2684354560,
+  #facetFramesKeyPrefix -> 2952790016,
+  #facetSymMod -> 536870912,
+  #facetSlotRec -> 0,
+  #facetSlotLen -> 1,
+  #facetSlotFrames -> 2,
+  #zeroInt -> 0,
+};
 
 /// Active named kernel generation loop context (`walk = loop t { ... }`).
 ///
@@ -118,7 +108,7 @@ kgen_rollback_rebinds(gs: KGenState, mark: int) -> KGenState {
     while u.len > mark;
     (u1, entry) = match u.pop() { #empty -> (u, (-1, #none)), (rest, item) -> (rest, item) };
     (did, prev) = entry;
-    m' = if did < ZERO_INT then m else match prev { #none -> m.remove(did), old -> m.set(did, old) };
+    m' = if did < C[#zeroInt] then m else match prev { #none -> m.remove(did), old -> m.set(did, old) };
     u' = u1;
   };
   gs with { def_rebinds = st.m, rebind_undo = st.u }
@@ -127,12 +117,12 @@ kgen_rollback_rebinds(gs: KGenState, mark: int) -> KGenState {
 /// Synthesizes the scope key for a loop binding's `::len` facet.
 ///
 /// Mirrors `facet_len_key` in `gen_loop.rs`.
-facet_len_key(sym: SymId) -> SymId = SymId(raw: FACET_LEN_KEY_PREFIX + sym.raw mod FACET_SYM_MOD);
+facet_len_key(sym: SymId) -> SymId = SymId(raw: C[#facetLenKeyPrefix] + sym.raw mod C[#facetSymMod]);
 
 /// Synthesizes the scope key for a loop binding's `::frames` facet.
 ///
 /// Mirrors `facet_frames_key` in `gen_loop.rs`.
-facet_frames_key(sym: SymId) -> SymId = SymId(raw: FACET_FRAMES_KEY_PREFIX + sym.raw mod FACET_SYM_MOD);
+facet_frames_key(sym: SymId) -> SymId = SymId(raw: C[#facetFramesKeyPrefix] + sym.raw mod C[#facetSymMod]);
 
 /// Binds synthetic `::len` and `::frames` facet symbols for loop binding [sym] in [ctx].
 ///
@@ -169,11 +159,11 @@ emit_top_faceted_bind_tuple(ctx: KernelLowerer, b: KTopBind, tup_t: TermId) -> (
         (c2, ls) = kfresh_sym(c1);
         (c3, fs) = kfresh_sym(c2);
         (c4, tv0) = kvar(c3, tup_s, b.span);
-        (c5, rec_t) = ktuple_get(c4, tv0, FACET_SLOT_REC, b.span);
+        (c5, rec_t) = ktuple_get(c4, tv0, C[#facetSlotRec], b.span);
         (c6, tv1) = kvar(c5, tup_s, b.span);
-        (c7, len_t) = ktuple_get(c6, tv1, FACET_SLOT_LEN, b.span);
+        (c7, len_t) = ktuple_get(c6, tv1, C[#facetSlotLen], b.span);
         (c8, tv2) = kvar(c7, tup_s, b.span);
-        (c9, fr_t) = ktuple_get(c8, tv2, FACET_SLOT_FRAMES, b.span);
+        (c9, fr_t) = ktuple_get(c8, tv2, C[#facetSlotFrames], b.span);
         pre1 = c9.preamble
           .push(KernelPreambleEntry(sym: tup_s, value: tup_t))
           .push(KernelPreambleEntry(sym: s, value: rec_t))
@@ -226,11 +216,11 @@ push_local_faceted_bind(
   c6 = bind_kfacet_scope(c5, sym, ls, fs);
   gs1 = gs with { faceted_rhs = gs.faceted_rhs.set(value, tup_sym) };
   (c7, tv0) = kvar(c6, tup_sym, sspan);
-  (c8, g0) = ktuple_get(c7, tv0, FACET_SLOT_REC, sspan);
+  (c8, g0) = ktuple_get(c7, tv0, C[#facetSlotRec], sspan);
   (c9, tv1) = kvar(c8, tup_sym, sspan);
-  (c10, g1) = ktuple_get(c9, tv1, FACET_SLOT_LEN, sspan);
+  (c10, g1) = ktuple_get(c9, tv1, C[#facetSlotLen], sspan);
   (c11, tv2) = kvar(c10, tup_sym, sspan);
-  (c12, g2) = ktuple_get(c11, tv2, FACET_SLOT_FRAMES, sspan);
+  (c12, g2) = ktuple_get(c11, tv2, C[#facetSlotFrames], sspan);
   items1 = items
     .push(#bind([#name(tup_sym)], tv0, sspan))
     .push(#bind([#name(synth)], g0, sspan))
@@ -249,11 +239,11 @@ lower_kread_facet(ctx: KernelLowerer, receiver: ExprId, facet: SymId, span: Span
     #name(sym) -> {
       key = if is_len then facet_len_key(sym) else facet_frames_key(sym);
       match ctx.scope_syms.get(key.raw) {
-        #notFound -> if is_len { kint(ctx, ZERO_INT, span) } else { kprim(ctx, #mapMake, [], span) },
+        #notFound -> if is_len { kint(ctx, C[#zeroInt], span) } else { kprim(ctx, #mapMake, [], span) },
         fsym -> kvar(ctx, fsym, span),
       }
     },
-    _ -> if is_len { kint(ctx, ZERO_INT, span) } else { kprim(ctx, #mapMake, [], span) },
+    _ -> if is_len { kint(ctx, C[#zeroInt], span) } else { kprim(ctx, #mapMake, [], span) },
   }
 }
 

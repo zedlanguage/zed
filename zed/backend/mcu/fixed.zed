@@ -21,53 +21,71 @@ local FIX = {
 
 local FIX_VALID_WIDTHS = IntervalSet([8, 16, 32]);
 
+/// Bijective overflow mode codes (`#wrapping <-> 1`, `#saturating <-> 2`, `#checked <-> 3`).
+local FIX_MODE = { #wrapping <-> 1, #saturating <-> 2, #checked <-> 3 };
+
+/// Bijective IR auto-integerization operation codes (`1..=8`).
+local FIX_IR = {
+  #add <-> 1,
+  #sub <-> 2,
+  #mul <-> 3,
+  #div <-> 4,
+  #fadd <-> 5,
+  #fsub <-> 6,
+  #fmul <-> 7,
+  #fdiv <-> 8,
+};
+
+/// Bijective fixed-point error codes (aligned with `targets.zed`).
+local FIX_ERR = { #ok <-> 0, #fpu_rejected <-> 2, #invalid_fmt <-> 12, #overflow <-> 13 };
+
 // --- Overflow Mode Identifiers ---
 /// Overflow mode `1`: two's-complement wrapping.
-fixed_mode_wrapping() -> int = 1;
+fixed_mode_wrapping() -> int = FIX_MODE[#wrapping];
 
 /// Overflow mode `2`: clamping saturation.
-fixed_mode_saturating() -> int = 2;
+fixed_mode_saturating() -> int = FIX_MODE[#saturating];
 
 /// Overflow mode `3`: fail-closed checked overflow.
-fixed_mode_checked() -> int = 3;
+fixed_mode_checked() -> int = FIX_MODE[#checked];
 
 // --- IR Auto-Integerization Operation Codes ---
 /// IR op `1`: fixed add.
-fixed_ir_add() -> int = 1;
+fixed_ir_add() -> int = FIX_IR[#add];
 
 /// IR op `2`: fixed sub.
-fixed_ir_sub() -> int = 2;
+fixed_ir_sub() -> int = FIX_IR[#sub];
 
 /// IR op `3`: fixed mul.
-fixed_ir_mul() -> int = 3;
+fixed_ir_mul() -> int = FIX_IR[#mul];
 
 /// IR op `4`: fixed div.
-fixed_ir_div() -> int = 4;
+fixed_ir_div() -> int = FIX_IR[#div];
 
 /// IR op `5`: float add (requires `@fixed` annotation).
-fixed_ir_fadd() -> int = 5;
+fixed_ir_fadd() -> int = FIX_IR[#fadd];
 
 /// IR op `6`: float sub (requires `@fixed` annotation).
-fixed_ir_fsub() -> int = 6;
+fixed_ir_fsub() -> int = FIX_IR[#fsub];
 
 /// IR op `7`: float mul (requires `@fixed` annotation).
-fixed_ir_fmul() -> int = 7;
+fixed_ir_fmul() -> int = FIX_IR[#fmul];
 
 /// IR op `8`: float div (requires `@fixed` annotation).
-fixed_ir_fdiv() -> int = 8;
+fixed_ir_fdiv() -> int = FIX_IR[#fdiv];
 
 // --- Error Codes (aligned with `targets.zed`) ---
 /// Returns `0` (`ok`).
-fixed_err_ok() -> int = 0;
+fixed_err_ok() -> int = FIX_ERR[#ok];
 
 /// Returns `2` (un-annotated FPU op rejected).
-fixed_err_fpu_rejected() -> int = 2;
+fixed_err_fpu_rejected() -> int = FIX_ERR[#fpu_rejected];
 
 /// Returns `12` (invalid fixed-point format).
-fixed_err_invalid_fmt() -> int = 12;
+fixed_err_invalid_fmt() -> int = FIX_ERR[#invalid_fmt];
 
 /// Returns `13` (checked overflow).
-fixed_err_overflow() -> int = 13;
+fixed_err_overflow() -> int = FIX_ERR[#overflow];
 
 /// Returns `14` (division by zero).
 fixed_err_div_by_zero() -> int = 14;

@@ -280,11 +280,13 @@ fn alloc_stack_scratch<M: Module>(fl: &mut FuncLowerCtx<'_, '_, M>, want_tag: Ob
     let scratch_ptr = fl.builder.ins().stack_addr(types::I64, ss, 0);
     let mf = MachMemFlags::trusted();
     let one64 = fl.builder.ins().iconst(types::I64, 1);
-    let tag8 = fl.builder.ins().iconst(types::I8, want_tag as i64);
-    let cap32 = fl.builder.ins().iconst(types::I32, MAX_STACK_SCRATCH_ELEMS);
+    let tag_zero_len64 = fl.builder.ins().iconst(types::I64, want_tag as i64);
+    let cap64 = fl.builder.ins().iconst(types::I64, MAX_STACK_SCRATCH_ELEMS);
     fl.builder.ins().store(mf, one64, scratch_ptr, FLAT_RC_OFF);
-    fl.builder.ins().store(mf, tag8, scratch_ptr, FLAT_TAG_OFF);
-    fl.builder.ins().store(mf, cap32, scratch_ptr, FLAT_CAP_OFF);
+    fl.builder
+        .ins()
+        .store(mf, tag_zero_len64, scratch_ptr, FLAT_TAG_OFF);
+    fl.builder.ins().store(mf, cap64, scratch_ptr, FLAT_CAP_OFF);
     scratch_ptr
 }
 

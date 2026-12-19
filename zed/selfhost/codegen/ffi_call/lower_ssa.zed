@@ -156,13 +156,13 @@ sanitize_logical_lib_name(raw: Utf8String) -> Utf8String {
   }.pos;
   start = last_sep + 1;
   out = loop i {
-    initial .acc = "";
+    initial .acc: [Utf8String] = [];
     while start + i < n;
     b = raw.byte_at(start + i) else #outOfBounds -> 0;
     ok = b is int[45..=46, 48..=57, 65..=90, 95, 97..=122];
     ch = if ok then from_codepoint(b) else "_";
-    acc' = acc ++ ch;
-  }.acc;
+    acc' = acc.push(ch);
+  }.acc.concat("");
   if out.byte_len == 0 { "lib_" } else {
     b0 = out.byte_at(0) else #outOfBounds -> 0;
     is_alpha = b0 is int[65..=90, 95, 97..=122];

@@ -61,18 +61,18 @@ str_to_lower_ascii_impl(s: Utf8String) -> Utf8String {
   st = loop {
     initial i = 0;
     initial .start = 0;
-    initial .acc = "";
+    initial .acc: [Utf8String] = [];
     while i < bs.len;
     b = bs[i] else #outOfBounds -> 0;
     if b is int[65..=90] {
       low = b + K[#asciiCaseDelta];
       ch = if low is int[97..=122] then from_codepoint(low) else "";
-      acc' = acc ++ bytes_slice_str_impl(bs, start, i) ++ ch;
+      acc' = acc.push(bytes_slice_str_impl(bs, start, i)).push(ch);
       start' = i + 1;
     };
     i' = i + 1;
   };
-  st.acc ++ bytes_slice_str_impl(bs, st.start, bs.len)
+  st.acc.push(bytes_slice_str_impl(bs, st.start, bs.len)).concat("")
 }
 
 /// Splits [s] into lines stripping trailing `\n` and `\r\n`, matching Rust `str::lines`.
@@ -154,7 +154,7 @@ xml_escape_impl(s: Utf8String) -> Utf8String {
   st = loop {
     initial i = 0;
     initial .start = 0;
-    initial .acc = "";
+    initial .acc: [Utf8String] = [];
     while i < bs.len;
     b = bs[i] else #outOfBounds -> 0;
     rep = if b == HTML_BYTE[#amp] { "&amp;" } else if b == HTML_BYTE[#lt] { "&lt;" } else if b
@@ -162,12 +162,12 @@ xml_escape_impl(s: Utf8String) -> Utf8String {
       "&#39;"
     } else { "" };
     if rep.byte_len > 0 {
-      acc' = acc ++ bytes_slice_str_impl(bs, start, i) ++ rep;
+      acc' = acc.push(bytes_slice_str_impl(bs, start, i)).push(rep);
       start' = i + 1;
     };
     i' = i + 1;
   };
-  st.acc ++ bytes_slice_str_impl(bs, st.start, bs.len)
+  st.acc.push(bytes_slice_str_impl(bs, st.start, bs.len)).concat("")
 }
 
 /// Formats integer [n] as a canonical decimal string.

@@ -23,11 +23,8 @@ import check.elab.kernel_bridge_flow.gen_loop.{
 import check.elab.kernel_bridge_step.{KernelLowerer, kalloc, kbind_scope, kfresh_sym};
 import check.s4_core.plan_types.{GenLoopPlan};
 
-/// Zero integer constant.
-local ZERO_INT = 0;
-
-/// One integer constant for step increments and slot offsets.
-local ONE_INT = 1;
+/// Auto-total constant map of local numeric constants.
+local C = { #zeroInt -> 0, #oneInt -> 1 };
 
 /// Ordered synthetic symbols and resolved `DefId` metadata for one kernel `Term::Gen` step.
 ///
@@ -67,9 +64,9 @@ bind_kloop_gen_vars(
     initial .c = st.c;
     initial .cur = body_term;
     while k < st.pairs.len;
-    idx = st.pairs.len - ONE_INT - k;
+    idx = st.pairs.len - C[#oneInt] - k;
     (_, synth) = st.pairs[idx] else #outOfBounds -> (SymId(raw: 0), SymId(raw: 0));
-    (c1, it) = kint(c, idx + ONE_INT, span);
+    (c1, it) = kint(c, idx + C[#oneInt], span);
     (c2, sv) = kvar(c1, state_sym, span);
     (c3, proj) = kprim(c2, #tupleGet, [sv, it], span);
     (c4, nxt) = klet(c3, synth, proj, cur, span);
@@ -135,8 +132,8 @@ collect_loop_defs(
     out' = out.push(#none);
   }.out;
   LoopDefs(
-    state_sym: SymId(raw: ZERO_INT),
-    step_sym: SymId(raw: ZERO_INT),
+    state_sym: SymId(raw: C[#zeroInt]),
+    step_sym: SymId(raw: C[#zeroInt]),
     var_syms: [],
     step_var_def:,
     gen_var_defs:,
@@ -165,7 +162,7 @@ local collect_init_gv_defs(
       #names(ns) -> loop j {
         initial .g = gvs;
         while j < ns.len;
-        nm = ns[j] else #outOfBounds -> SymId(raw: ZERO_INT);
+        nm = ns[j] else #outOfBounds -> SymId(raw: C[#zeroInt]);
         g' = push_gv_def(ctx, nm, sspan, gen_var_idx, g);
       }.g,
     },
@@ -200,16 +197,16 @@ local push_gv_def(
 ///
 /// Mirrors the disjunction tail of `eval_klevel_breaks` in `gen_loop_step_ops.rs`.
 or_kbreak_terms(ctx: KernelLowerer, terms: [TermId], span: Span) -> (KernelLowerer, TermId) {
-  if terms.len == ZERO_INT {
+  if terms.len == C[#zeroInt] {
     (va1, fv) = val_bool(ctx.va, false);
     kalloc(ctx with { va = va1 }, #lit(fv), span)
   } else {
-    first = terms[ZERO_INT] else #outOfBounds -> TermId(raw: ZERO_INT);
+    first = terms[C[#zeroInt]] else #outOfBounds -> TermId(raw: C[#zeroInt]);
     res = loop i {
       initial .c = ctx;
       initial .acc = first;
-      while i + ONE_INT < terms.len;
-      t = terms[i + ONE_INT] else #outOfBounds -> TermId(raw: ZERO_INT);
+      while i + C[#oneInt] < terms.len;
+      t = terms[i + C[#oneInt]] else #outOfBounds -> TermId(raw: C[#zeroInt]);
       (va1, tv) = val_bool(c.va, true);
       (c1, t_lit) = kalloc(c with { va = va1 }, #lit(tv), span);
       (c2, nxt) = kalloc(c1, #ifExpr(acc, t_lit, t), span);
@@ -237,8 +234,8 @@ emit_klazy_guards_from_terms(
     initial .c = ctx;
     initial .cur = cont_term;
     while k < cond_terms.len;
-    idx = cond_terms.len - ONE_INT - k;
-    gterm = cond_terms[idx] else #outOfBounds -> TermId(raw: ZERO_INT);
+    idx = cond_terms.len - C[#oneInt] - k;
+    gterm = cond_terms[idx] else #outOfBounds -> TermId(raw: C[#zeroInt]);
     (c1, gs) = kfresh_sym(c);
     (c2, gv_err) = kvar(c1, gs, span);
     (c3, err_tup) = kalloc(c2, #tuple([gv_err, steps_term, frames_term]), span);
@@ -275,7 +272,7 @@ build_kbroken_exit_tuple(
   span: Span,
 ) -> (KernelLowerer, TermId) {
   (c1, tv0) = kvar(ctx, t_sym, span);
-  (c2, one_t) = kint(c1, ONE_INT, span);
+  (c2, one_t) = kint(c1, C[#oneInt], span);
   (c3, steps) = kprim(c2, #add, [tv0, one_t], span);
   src = #partial(sl_syms, computed);
   (c4, brk_bare_sym, brk_bare_val) = match kmode.exit_bare_fn {
@@ -350,7 +347,7 @@ bind_kloop_vars(
     initial .c = c0;
     initial .g = g0;
     while i < plan.gen_vars.len;
-    gv_sym = gv_syms[i] else #outOfBounds -> SymId(raw: ZERO_INT);
+    gv_sym = gv_syms[i] else #outOfBounds -> SymId(raw: C[#zeroInt]);
     c1 = match plan.gen_vars[i] { #outOfBounds -> c, gv -> kbind_scope(c, gv.name, gv_sym) };
     ds: [DefId] = loop_defs.gen_var_defs[i] else #outOfBounds -> [];
     g1 = loop j {
@@ -402,8 +399,8 @@ wrap_klets(ctx: KernelLowerer, binds: [(SymId, TermId)], body: TermId, span: Spa
     initial .c = ctx;
     initial .cur = body;
     while k < binds.len;
-    idx = binds.len - ONE_INT - k;
-    (s, vt) = binds[idx] else #outOfBounds -> (SymId(raw: ZERO_INT), TermId(raw: ZERO_INT));
+    idx = binds.len - C[#oneInt] - k;
+    (s, vt) = binds[idx] else #outOfBounds -> (SymId(raw: C[#zeroInt]), TermId(raw: C[#zeroInt]));
     (c1, nxt) = klet(c, s, vt, cur, span);
     c' = c1;
     cur' = nxt;

@@ -84,9 +84,9 @@ render_reactive_explain_table(output: ReactivePassOutput) -> Utf8String {
     resources_allocated: 0,
   );
   loop i {
-    initial .buf = base;
+    initial .buf: [Utf8String] = [base];
     while i < output.port_plan.remarks.len;
     r = output.port_plan.remarks[i] else #outOfBounds -> def_r;
-    buf' = buf ++ "  " ++ render_port_retention_remark(r) ++ "\n";
-  }.buf
+    buf' = buf.push("  " ++ render_port_retention_remark(r) ++ "\n");
+  }.buf.concat("")
 }

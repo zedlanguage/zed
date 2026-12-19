@@ -60,7 +60,13 @@ struct HorizState {
 /// - [cluster]: Cluster loops.
 ///
 /// ## Returns
-/// [HorizSlots].
+/// [HorizSlots]. Appends every element of [src] onto [dst] in $O(|\text{src}|)$ in-place.
+local append_ints(dst: [int], src: [int]) -> [int] = loop i {
+  initial .acc = dst;
+  while i < src.len;
+  acc' = acc.push(get_int(src, i, 0));
+}.acc;
+
 local collect_horizontal_slots(cluster: [CountedLoop]) -> HorizSlots = loop i {
   initial hs: HorizSlots = HorizSlots(
     init_accs: [],
@@ -91,7 +97,7 @@ local collect_horizontal_slots(cluster: [CountedLoop]) -> HorizSlots = loop i {
       };
       (fs, us) = facts;
       hs with {
-        init_accs = hs.init_accs ++ cl.acc_inits,
+        init_accs = append_ints(hs.init_accs, cl.acc_inits),
         acc_facts = fs,
         slot_lo = hs.slot_lo.push(hs.init_accs.len),
         slot_hi = hs.slot_hi.push(hs.init_accs.len + cl.acc_inits.len),
@@ -230,7 +236,7 @@ local inline_cluster_bodies(
         cl.skip_nodes,
         cl.acc_nexts,
       );
-      ValsOut(module: r.module, batch: r.batch, vals: out.vals ++ r.values)
+      ValsOut(module: r.module, batch: r.batch, vals: append_ints(out.vals, r.values))
     },
   };
   out'

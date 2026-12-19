@@ -22,6 +22,7 @@ import sections.{
 
 /// R8 invalid-module probe case IDs (`0..=10`).
 local R8_BAD = {
+  #invalidProbeCount -> 12,
   #globalInitTy -> 0,
   #globalInitMut -> 1,
   #refFuncOob -> 2,
@@ -34,9 +35,6 @@ local R8_BAD = {
   #gcSelectRef -> 9,
   #gcNullableRet -> 10,
 };
-
-/// Total number of Round-8 invalid-Wasm rejection probes (`0..=11`).
-local R8_INVALID_PROBE_COUNT = 12;
 
 local mk_sec(sid: int[0..=12], pl: [int]) -> [int] = frame_section(sid, pl) else #wasmSectionBounds -> [];
 
@@ -182,7 +180,7 @@ emit_r8_invalid_wasm(id: int) -> [int] {
 verify_wasm_r8_sweep() -> int {
   inv_m = loop k {
     initial .m = 0;
-    while k < R8_INVALID_PROBE_COUNT;
+    while k < R8_BAD[#invalidProbeCount];
     if mod_rej(emit_r8_invalid_wasm(k)) {
       m' = m + shl(1, k);
     };

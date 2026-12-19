@@ -1,7 +1,4 @@
-//! Explicit recursion depth guard and per-execution runtime context.
-//!
-//! Native Zed code passes an explicit `*mut RtContext` to runtime entrypoints
-//! rather than touching hidden global or thread-local mutable state.
+//! Explicit recursion depth guard and per-execution `*mut RtContext` (no global state).
 
 use std::fmt;
 use std::sync::atomic::AtomicBool;
@@ -208,17 +205,19 @@ impl RtContext {
             main_limits = main_limits.with_heap_bytes(bytes);
         }
         let mut ctx = Self::with_main_limits(main_limits);
+        let poison = ctx.heap.assert_unique_poison();
         ctx.heap = RtHeap::with_memory_limit(max_live_bytes);
+        ctx.heap.set_assert_unique_poison(poison);
         ctx
     }
 
     /// Creates a fresh runtime context configured from [`MainLimits`].
     #[must_use]
     pub fn with_main_limits(main_limits: MainLimits) -> Self {
-        let heap = match main_limits.max_heap_bytes {
-            Some(bytes) => RtHeap::with_memory_limit(bytes as u64),
-            None => RtHeap::new(),
-        };
+        let mut heap = main_limits
+            .max_heap_bytes
+            .map_or_else(RtHeap::new, |b| RtHeap::with_memory_limit(b as u64));
+        heap.set_assert_unique_poison(crate::heap::heap_unique_drop::env_assert_unique_enabled());
         let stack_limit = main_limits.max_stack_depth.unwrap_or(DEFAULT_STACK_LIMIT);
         let mut limits = LimitTracker::new(main_limits);
         limits.set_start_ns(0);

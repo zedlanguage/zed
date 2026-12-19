@@ -1,0 +1,164 @@
+//! Exhaustive round-trip tests and fail-closed negative controls for `zed/backend/arm64_full/bitmask_imm.zed`
+//! (`PortCaps = []`).
+
+import bitmask_imm.{
+  BM,
+  BitmaskImm,
+  decode_bitmask_imm32,
+  decode_bitmask_imm32_packed,
+  decode_bitmask_imm64,
+  decode_bitmask_imm64_packed,
+  encode_bitmask_imm32,
+  encode_bitmask_imm32_packed,
+  encode_bitmask_imm64,
+  encode_bitmask_imm64_packed,
+  encode_bitmask_imm64_signed,
+  encode_logical_imm_word,
+  pack_bitmask_imm,
+  unpack_bitmask_imm,
+  verify_exhaustive_bitmask32,
+  verify_exhaustive_bitmask64,
+};
+import consts.{A64_REG};
+import decode.{decode_word};
+import encode.{encode_inst, mk_inst};
+import encode_clever.{A64_CLEVER_OP, arm64_encode_bitmask_imm};
+
+/// Exhaustive 64-bit (`5,334/8,192`) and 32-bit (`1,302/4,096`) round-trip verification.
+test_exhaustive_bitmask_roundtrips() -> bool {
+  (v64, f64) = verify_exhaustive_bitmask64();
+  (v32, f32) = verify_exhaustive_bitmask32();
+  v64 == BM[#valid64] && f64 == 0 && v32 == BM[#valid32] && f32 == 0
+}
+
+/// Verifies repeating-element patterns across all widths (`2, 4, 8, 16, 32, 64`), wrapping runs, and signed
+/// two's-complement 64-bit inputs.
+test_repeating_elements_and_wrapping() -> bool {
+  u64_all = shl(1, 64) - 1;
+  cases = [
+    1,
+    shl(1, 63),
+    bitOr(shl(1, 63), 1),
+    0x5555_5555_5555_5555,
+    0xAAAA_AAAA_AAAA_AAAA,
+    0x3333_3333_3333_3333,
+    0x0F0F_0F0F_0F0F_0F0F,
+    0x00FF_00FF_00FF_00FF,
+    0x0000_FFFF_0000_FFFF,
+    0xFFFF_FFFF_0000_0000,
+    bitXor(u64_all, 255),
+    bitXor(u64_all, 1),
+  ];
+  ok_cases = loop i {
+    initial .ok = true;
+    while i < cases.len && ok;
+    v = cases[i] else #outOfBounds -> 0;
+    rt = match encode_bitmask_imm64(v) {
+      #invalidMask -> false,
+      b -> match decode_bitmask_imm64(b) {
+        #invalidMask -> false,
+        v2 -> v2 == v && pack_bitmask_imm(b) == arm64_encode_bitmask_imm(v),
+      },
+    };
+    if !rt {
+      ok' = false;
+    };
+  }.ok;
+  // Signed negative two's-complement i64 masks: -2 == 0xFFFF_FFFF_FFFF_FFFE, -256 == ~0xFF.
+  ok_neg2 = match encode_bitmask_imm64_signed(-2) {
+    #invalidMask -> false,
+    b -> match decode_bitmask_imm64(b) { #invalidMask -> false, v -> v == bitXor(u64_all, 1) },
+  };
+  ok_neg256 = match encode_bitmask_imm64_signed(-256) {
+    #invalidMask -> false,
+    b -> match decode_bitmask_imm64(b) { #invalidMask -> false, v -> v == bitXor(u64_all, 255) },
+  };
+  ok_32 = match encode_bitmask_imm32(0x5555_5555) {
+    #invalidMask -> false,
+    b -> b.n == 0
+      && b.esize == 2
+      && match decode_bitmask_imm32(b) { #invalidMask -> false, v -> v == 0x5555_5555 },
+  };
+  ok_cases && ok_neg2 && ok_neg256 && ok_32
+}
+
+/// Verifies single-instruction `AND`/`ORR`/`EOR`/`ANDS` word encoding matches `encode_inst` & `decode_word`.
+test_logical_imm_instruction_parity() -> bool {
+  mask = 0x0F0F_0F0F_0F0F_0F0F;
+  enc13 = encode_bitmask_imm64_packed(mask);
+  w_and = encode_logical_imm_word(1, 0, A64_REG[#x0], A64_REG[#x1], mask);
+  w_orr = encode_logical_imm_word(1, 1, A64_REG[#x2], A64_REG[#x3], mask);
+  w_eor = encode_logical_imm_word(1, 2, A64_REG[#x4], A64_REG[#x5], mask);
+  w_ands = encode_logical_imm_word(1, 3, A64_REG[#zr], A64_REG[#x1], mask);
+  w_and32 = encode_logical_imm_word(0, 0, A64_REG[#x0], A64_REG[#x1], 0x00FF_00FF);
+  ref_and = encode_inst(mk_inst(A64_CLEVER_OP[#and_imm], A64_REG[#x0], A64_REG[#x1], 0, 0, enc13, 0, 0));
+  ref_orr = encode_inst(mk_inst(A64_CLEVER_OP[#orr_imm], A64_REG[#x2], A64_REG[#x3], 0, 0, enc13, 0, 0));
+  ref_eor = encode_inst(mk_inst(A64_CLEVER_OP[#eor_imm], A64_REG[#x4], A64_REG[#x5], 0, 0, enc13, 0, 0));
+  dec_and = decode_word(w_and);
+  w_and == ref_and
+    && w_orr == ref_orr
+    && w_eor == ref_eor
+    && w_ands >= 0
+    && w_and32 >= 0
+    && dec_and.op == A64_CLEVER_OP[#and_imm]
+    && dec_and.imm == enc13
+}
+
+/// Fail-closed negative controls for unencodable masks, reserved encodings, and out-of-range operands.
+test_bitmask_fail_closed_negatives() -> bool {
+  u64_all = shl(1, 64) - 1;
+  u32_all = shl(1, 32) - 1;
+  bad64 = [0, -1, u64_all, u64_all + 1, 5, 0x10101, 41, 0x1234_5678_9ABC_DEF0];
+  ok_bad64 = loop i {
+    initial .ok = true;
+    while i < bad64.len && ok;
+    v = bad64[i] else #outOfBounds -> 0;
+    if encode_bitmask_imm64_packed(v) != -1 {
+      ok' = false;
+    };
+  }.ok;
+  ok_bad32 = encode_bitmask_imm32_packed(0) == -1
+    && encode_bitmask_imm32_packed(u32_all) == -1
+    && encode_bitmask_imm32_packed(5) == -1
+    && encode_bitmask_imm32_packed(shl(1, 32)) == -1;
+  ok_bad_signed = match encode_bitmask_imm64_signed(0) { #invalidMask -> true, _ -> false }
+    && match encode_bitmask_imm64_signed(-1) { #invalidMask -> true, _ -> false };
+  // Reserved encodings: out-of-range, all-ones imms=63, immr>=esize, N=1 in 32-bit mode.
+  ok_res = match unpack_bitmask_imm(-1, true) { #invalidMask -> true, _ -> false }
+    && match unpack_bitmask_imm(8192, true) { #invalidMask -> true, _ -> false }
+    && match decode_bitmask_imm64_packed(63) { #invalidMask -> true, _ -> false }
+    && match decode_bitmask_imm32_packed(shl(1, 12)) { #invalidMask -> true, _ -> false }
+    && match decode_bitmask_imm32(BitmaskImm(n: 1, immr: 0, imms: 0, esize: 64, ones: 1)) {
+      #invalidMask -> true,
+      _ -> false,
+    };
+  ok_bad_word = encode_logical_imm_word(2, 0, 0, 0, 255) == -1
+    && encode_logical_imm_word(1, 4, 0, 0, 255) == -1
+    && encode_logical_imm_word(1, 0, 32, 0, 255) == -1
+    && encode_logical_imm_word(1, 0, 0, 0, 5) == -1;
+  ok_bad64 && ok_bad32 && ok_bad_signed && ok_res && ok_bad_word
+}
+
+/// Linear `O(n)` scaling kernel over [n] uniform bitmask encode+decode round-trips (`0 B` heap).
+bench_bitmask_roundtrip_linear(n: int) -> int = loop i {
+  initial .acc = 0;
+  while i < n;
+  // Uniform stride over `N=1` (`esize=64`) encodings (`immr = 0..63`, `imms = 0..62` valid).
+  immr = i * 17 mod 64;
+  imms = i * 13 mod 63;
+  enc = 4096 + immr * 64 + imms;
+  hit = match decode_bitmask_imm64_packed(enc) {
+    #invalidMask -> 0,
+    v -> if encode_bitmask_imm64_packed(v) == enc then 1 else 0,
+  };
+  acc' = acc + hit;
+}.acc;
+
+main() -> int {
+  t0 = if test_exhaustive_bitmask_roundtrips() then 0 else 1;
+  t1 = if test_repeating_elements_and_wrapping() then 0 else 2;
+  t2 = if test_logical_imm_instruction_parity() then 0 else 4;
+  t3 = if test_bitmask_fail_closed_negatives() then 0 else 8;
+  t4 = if bench_bitmask_roundtrip_linear(64) == 64 then 0 else 16;
+  t0 + t1 + t2 + t3 + t4
+}

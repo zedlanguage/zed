@@ -51,7 +51,7 @@ local CODEGEN_ASCII = { #quote -> 34, #dollar -> 36, #backslash -> 92 };
 sanitize_ident(raw: Utf8String) -> Utf8String {
   s = loop {
     initial i = 0;
-    initial .out = "";
+    initial .out: [Utf8String] = [];
     while i < raw.byte_len;
     b = str_byte(raw, i);
     if b < K[#asciiLim] {
@@ -59,32 +59,32 @@ sanitize_ident(raw: Utf8String) -> Utf8String {
         c = if is_ascii_upper(b) then b + K[#asciiCaseDelta] else b;
         from_codepoint(if c >= 0 && c <= K[#asciiMax] && c <= 127 then c else 95)
       } else { "_" };
-      out' = out ++ piece;
+      out' = out.push(piece);
       i' = i + 1;
     } else {
       w = utf8_width_at(raw, i);
-      out' = out ++ "_";
+      out' = out.push("_");
       i' = i + w;
     };
-  }.out;
+  }.out.concat("");
   if s.byte_len == 0 || is_ascii_digit(str_byte(s, 0)) then "r" ++ s else s
 }
 
 /// Replaces `\r` and `\n` with spaces for single-line generated comments.
 local sanitize_comment_line(raw: Utf8String) -> Utf8String = loop {
   initial i = 0;
-  initial .out = "";
+  initial .out: [Utf8String] = [];
   while i < raw.byte_len;
   b = str_byte(raw, i);
   if b == K[#byteCr] || b == K[#byteLf] {
-    out' = out ++ " ";
+    out' = out.push(" ");
     i' = i + 1;
   } else {
     w = utf8_width_at(raw, i);
-    out' = out ++ str_slice_bytes(raw, i, i + w);
+    out' = out.push(str_slice_bytes(raw, i, i + w));
     i' = i + w;
   };
-}.out;
+}.out.concat("");
 
 /// Escapes every character that could break out of or interpolate inside a generated double-quoted string
 /// (`\`, `"`, `$`, `\r`, `\n`), matching Rust `escape_zed_string_lit` byte-for-byte.
@@ -96,27 +96,27 @@ local sanitize_comment_line(raw: Utf8String) -> Utf8String = loop {
 /// Escaped Zed double-quoted string body.
 escape_zed_string_lit(raw: Utf8String) -> Utf8String = loop {
   initial i = 0;
-  initial .out = "";
+  initial .out: [Utf8String] = [];
   while i < raw.byte_len;
   b = str_byte(raw, i);
   if b == CODEGEN_ASCII[#backslash] {
-    out' = out ++ "\\\\";
+    out' = out.push("\\\\");
     i' = i + 1;
   } else if b == CODEGEN_ASCII[#quote] {
-    out' = out ++ "\\\"";
+    out' = out.push("\\\"");
     i' = i + 1;
   } else if b == CODEGEN_ASCII[#dollar] {
-    out' = out ++ "\\$";
+    out' = out.push("\\$");
     i' = i + 1;
   } else if b == K[#byteCr] || b == K[#byteLf] {
-    out' = out ++ " ";
+    out' = out.push(" ");
     i' = i + 1;
   } else {
     w = utf8_width_at(raw, i);
-    out' = out ++ str_slice_bytes(raw, i, i + w);
+    out' = out.push(str_slice_bytes(raw, i, i + w));
     i' = i + w;
   };
-}.out;
+}.out.concat("");
 
 /// Computes the canonical BLAKE3 artifact digest (`dom_rpc_artifact`) matching Rust `hash_artifact`.
 local hash_artifact(
@@ -266,10 +266,10 @@ local render_server_dispatch_zed(
     ++ shex
     ++ "\" { payload } else { \"#rpcSchemaMismatch\" };\n";
   p3 = loop i {
-    initial .out = p2;
+    initial .out: [Utf8String] = [p2];
     while i < routes.len;
-    out' = match routes[i] { #outOfBounds -> out, r -> out ++ render_one_server_route(r) };
-  }.out;
+    out' = match routes[i] { #outOfBounds -> out, r -> out.push(render_one_server_route(r)) };
+  }.out.concat("");
   disp_head = p3
     ++ "server_dispatch_route(route_id: Utf8String, peer: Utf8String, cap: Utf8String, "
     ++ "nonce: int, last_nonce: int, payload: Utf8String) -> Utf8String = ";

@@ -14,62 +14,40 @@ import check.elab.kernel_bridge_step.{KR3Step, KStep, KernelLowerer, drain_terms
 import check.elab.lower_local_decl.order.kernel_order.{raw_karg_sources};
 import check.s4_core.plan_types.{CheckedJoinPlan, CheckedOrderPlan, CheckedScanPlan};
 
-/// Sentinel expression ID used on impossible out-of-bounds fallback paths.
-local INVALID_EXPR_ID = -1;
-
-/// Minimum argument count for a two-argument `.scan(init, step)` call.
-local SCAN_TWO_ARG_LEN = 2;
-
-/// Minimum argument count for a 3-region join carrying all 3 custom region handlers.
-local JOIN3_FULL_HANDLER_ARGS = 8;
-
-/// Argument index for the left-only handler in an 8-arg `join3` call.
-local JOIN3_LEFT_HANDLER_IDX = 5;
-
-/// Argument index for the both-regions handler in an 8-arg `join3` call.
-local JOIN3_BOTH_HANDLER_IDX = 6;
-
-/// Argument index for the right-only handler in an 8-arg `join3` call.
-local JOIN3_RIGHT_HANDLER_IDX = 7;
-
-/// Bit flag for descending sort direction.
-local SORT_FLAG_DESC = 1;
-
-/// Bit flag indicating a key-projection function is present on `.sort`.
-local SORT_FLAG_HAS_KEY_FN = 2;
-
-/// Bit flag indicating reverse-only pruning on an already-sorted input.
-local SORT_FLAG_REVERSE_ONLY = 4;
-
-/// Bit flag for descending key order on `.sliceByKey`.
-local SLICE_KEY_FLAG_DESC = 1;
-
-/// Bit flag indicating an inclusive upper bound on `.sliceByKey`.
-local SLICE_KEY_FLAG_INCLUSIVE_HI = 2;
-
-/// Bit flag indicating a range argument on `.sliceByKey`.
-local SLICE_KEY_FLAG_RANGE_ARG = 4;
-
-/// Bit flag indicating a key-projection function on `.sliceByKey`.
-local SLICE_KEY_FLAG_HAS_KEY_FN = 8;
+/// Auto-total constant map of local numeric constants.
+local C = {
+  #invalidExprId -> -1,
+  #scanTwoArgLen -> 2,
+  #join3FullHandlerArgs -> 8,
+  #join3LeftHandlerIdx -> 5,
+  #join3BothHandlerIdx -> 6,
+  #join3RightHandlerIdx -> 7,
+  #sortFlagDesc -> 1,
+  #sortFlagHasKeyFn -> 2,
+  #sortFlagReverseOnly -> 4,
+  #sliceKeyFlagDesc -> 1,
+  #sliceKeyFlagInclusiveHi -> 2,
+  #sliceKeyFlagRangeArg -> 4,
+  #sliceKeyFlagHasKeyFn -> 8,
+};
 
 /// Encodes `.sort` execution flags (`desc | has_key_fn | reverse_only`).
 ///
 /// Mirrors `SORT_FLAG_*` bitmask encoding in `kernel_bridge_r3.rs`.
 encode_ksort_flags(is_desc: bool, has_key_fn: bool, reverse_only: bool) -> int {
-  f0 = if is_desc then SORT_FLAG_DESC else 0;
-  f1 = if has_key_fn then bitOr(f0, SORT_FLAG_HAS_KEY_FN) else f0;
-  if reverse_only then bitOr(f1, SORT_FLAG_REVERSE_ONLY) else f1
+  f0 = if is_desc then C[#sortFlagDesc] else 0;
+  f1 = if has_key_fn then bitOr(f0, C[#sortFlagHasKeyFn]) else f0;
+  if reverse_only then bitOr(f1, C[#sortFlagReverseOnly]) else f1
 }
 
 /// Encodes `.sliceByKey` execution flags.
 ///
 /// Mirrors `SLICE_KEY_FLAG_*` bitmask encoding in `kernel_bridge_r3.rs`.
 encode_kslice_key_flags(is_desc: bool, inclusive_hi: bool, is_range_arg: bool, has_key_fn: bool) -> int {
-  f0 = if is_desc then SLICE_KEY_FLAG_DESC else 0;
-  f1 = if inclusive_hi then bitOr(f0, SLICE_KEY_FLAG_INCLUSIVE_HI) else f0;
-  f2 = if is_range_arg then bitOr(f1, SLICE_KEY_FLAG_RANGE_ARG) else f1;
-  if has_key_fn then bitOr(f2, SLICE_KEY_FLAG_HAS_KEY_FN) else f2
+  f0 = if is_desc then C[#sliceKeyFlagDesc] else 0;
+  f1 = if inclusive_hi then bitOr(f0, C[#sliceKeyFlagInclusiveHi]) else f0;
+  f2 = if is_range_arg then bitOr(f1, C[#sliceKeyFlagRangeArg]) else f1;
+  if has_key_fn then bitOr(f2, C[#sliceKeyFlagHasKeyFn]) else f2
 }
 
 /// Schedules kernel lowering for a checked `CheckedOrderPlan` call onto [work], bracketing operand evaluation
@@ -158,15 +136,15 @@ local reorder_scan_sources(
   perm: [int] | #none,
 ) -> [ArgSource] = match perm {
   #none -> raw,
-  p -> if arg_len != SCAN_TWO_ARG_LEN { raw } else {
+  p -> if arg_len != C[#scanTwoArgLen] { raw } else {
     has_recv = match receiver { #none -> false, _ -> true };
     off = if has_recv then 1 else 0;
     init_idx = off + written_index_for_slot(p, 0);
     step_idx = off + written_index_for_slot(p, 1);
-    init_s = raw[init_idx] else #outOfBounds -> #expr(INVALID_EXPR_ID);
-    step_s = raw[step_idx] else #outOfBounds -> #expr(INVALID_EXPR_ID);
+    init_s = raw[init_idx] else #outOfBounds -> #expr(C[#invalidExprId]);
+    step_s = raw[step_idx] else #outOfBounds -> #expr(C[#invalidExprId]);
     if has_recv {
-      r0 = raw[0] else #outOfBounds -> #expr(INVALID_EXPR_ID);
+      r0 = raw[0] else #outOfBounds -> #expr(C[#invalidExprId]);
       [r0, init_s, step_s]
     } else { [init_s, step_s] }
   },
@@ -174,12 +152,12 @@ local reorder_scan_sources(
 
 /// Selects the evaluated operand sources for a 3-region or N-way join call.
 local select_join_sources(plan: CheckedJoinPlan, all: [ArgSource]) -> [ArgSource] {
-  if plan.is_nway { all } else if all.len >= JOIN3_FULL_HANDLER_ARGS {
-    a0 = all[0] else #outOfBounds -> #expr(INVALID_EXPR_ID);
-    a1 = all[1] else #outOfBounds -> #expr(INVALID_EXPR_ID);
-    h0 = all[JOIN3_LEFT_HANDLER_IDX] else #outOfBounds -> #expr(INVALID_EXPR_ID);
-    h1 = all[JOIN3_BOTH_HANDLER_IDX] else #outOfBounds -> #expr(INVALID_EXPR_ID);
-    h2 = all[JOIN3_RIGHT_HANDLER_IDX] else #outOfBounds -> #expr(INVALID_EXPR_ID);
+  if plan.is_nway { all } else if all.len >= C[#join3FullHandlerArgs] {
+    a0 = all[0] else #outOfBounds -> #expr(C[#invalidExprId]);
+    a1 = all[1] else #outOfBounds -> #expr(C[#invalidExprId]);
+    h0 = all[C[#join3LeftHandlerIdx]] else #outOfBounds -> #expr(C[#invalidExprId]);
+    h1 = all[C[#join3BothHandlerIdx]] else #outOfBounds -> #expr(C[#invalidExprId]);
+    h2 = all[C[#join3RightHandlerIdx]] else #outOfBounds -> #expr(C[#invalidExprId]);
     [a0, a1, h0, h1, h2]
   } else { all }
 }
@@ -190,7 +168,7 @@ local push_keval_args(work: [KStep], finish: KStep, srcs: [ArgSource]) -> [KStep
   w1 = loop i {
     initial .w = w0;
     while i < srcs.len;
-    s = srcs[srcs.len - 1 - i] else #outOfBounds -> #expr(INVALID_EXPR_ID);
+    s = srcs[srcs.len - 1 - i] else #outOfBounds -> #expr(C[#invalidExprId]);
     w' = w.push(#evalArg(s));
   }.w;
   w1.push(#pushNonTail)

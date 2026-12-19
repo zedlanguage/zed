@@ -1,0 +1,485 @@
+//! Self-contained pure-Zed bare-metal static SRAM/Flash ELF32 + raw BIN linker for RISC-V Embedded MCUs
+//! (`EM_RISCV = 243`, zero external GCC/LLVM toolchain, `PortCaps = []`).
+//!
+//! Emits a RISC-V `mtvec` vectored `JAL` trampoline table, patches static RISC-V relocations (`R_RISCV_32`,
+//! `R_RISCV_BRANCH`, `R_RISCV_JAL`, `R_RISCV_HI20`, `R_RISCV_LO12_I`), enforces compile-time Flash/SRAM/stack
+//! budgets fail-closed, and produces both a valid `ELFCLASS32` executable (`PT_LOAD` Flash RX + SRAM RW with
+//! Flash LMA) and a byte-exact contiguous raw BIN.
+
+import encode.{encode_rv32};
+import isa.{RV_FMT, in_s, mk_rv, ub};
+
+/// Supported RISC-V embedded MCU board memory-map presets.
+type McuBoard = #esp32c3 | #rp2350Hazard3 | #ch32v003 | #gd32v;
+
+/// Static RISC-V relocation kinds supported by the bare-metal linker.
+type RvRelocKind = #rRiscv32 | #rRiscvBranch | #rRiscvJal | #rRiscvHi20 | #rRiscvLo12I;
+
+/// Fail-closed bare-metal linker error atoms.
+type McuLinkErr = #emptyText
+  | #invalidSize
+  | #misalignedSection
+  | #flashOverflow
+  | #sramOverflow
+  | #badVector
+  | #relocOutOfRange;
+
+/// Static Flash/SRAM memory map and ELF `e_flags` for a bare-metal RISC-V MCU.
+struct McuMemMap {
+  flash_base: int,
+  flash_size: int,
+  sram_base: int,
+  sram_size: int,
+  stack_reserve: int,
+  e_flags: int,
+}
+
+/// Static relocation entry targeting a byte offset in `.text`.
+struct RvReloc { offset: int, kind: RvRelocKind, target_va: int, addend: int }
+
+/// Bare-metal link input sections and relocations.
+struct McuRv32Image {
+  mem: McuMemMap,
+  vector_offsets: [int],
+  text: [int],
+  rodata: [int],
+  data: [int],
+  bss_size: int,
+  relocs: [RvReloc],
+}
+
+/// Linked bare-metal firmware outputs (`ELF32` + raw Flash `BIN`) and resolved addresses.
+struct McuLinkOutput {
+  elf32: [int],
+  raw_bin: [int],
+  entry_va: int,
+  text_va: int,
+  rodata_va: int,
+  data_lma: int,
+  data_va: int,
+  bss_va: int,
+  flash_used: int,
+  sram_used: int,
+  stack_top: int,
+}
+
+/// ELF32 format constants (`ELFCLASS32`, `ELFDATA2LSB`, `ET_EXEC`, `EM_RISCV = 243`).
+ELF32 = {
+  #mag0 -> 0x7F,
+  #mag1 -> 0x45,
+  #mag2 -> 0x4C,
+  #mag3 -> 0x46,
+  #class32 -> 1,
+  #dataLsb -> 1,
+  #evCurrent -> 1,
+  #etExec -> 2,
+  #emRiscv -> 243,
+  #ehdrSize -> 52,
+  #phdrSize -> 32,
+  #shdrSize -> 40,
+  #phnum -> 2,
+  #shnum -> 6,
+  #ptLoad -> 1,
+  #pfRx -> 5,
+  #pfRw -> 6,
+  #shtNull -> 0,
+  #shtProgbits -> 1,
+  #shtStrtab -> 3,
+  #shtNobits -> 8,
+  #shfAllocExec -> 6,
+  #shfAlloc -> 2,
+  #shfWriteAlloc -> 3,
+  #efRvc -> 1,
+  #efRve -> 8,
+  #efRvcRve -> 9,
+};
+
+/// Bijective ELF RISC-V relocation type IDs (`BiMap`).
+RV_RELOC_ID = {
+  #rRiscv32 <-> 1,
+  #rRiscvBranch <-> 16,
+  #rRiscvJal <-> 17,
+  #rRiscvHi20 <-> 26,
+  #rRiscvLo12I <-> 27,
+};
+
+/// Returns the canonical Flash/SRAM [McuMemMap] preset for [board].
+mcu_mem_map(board: McuBoard) -> McuMemMap = match board {
+  #esp32c3 -> McuMemMap(
+    flash_base: 0x42000000,
+    flash_size: 4194304,
+    sram_base: 0x3FC80000,
+    sram_size: 393216,
+    stack_reserve: 8192,
+    e_flags: ELF32[#efRvc],
+  ),
+  #rp2350Hazard3 -> McuMemMap(
+    flash_base: 0x10000000,
+    flash_size: 4194304,
+    sram_base: 0x20000000,
+    sram_size: 532480,
+    stack_reserve: 16384,
+    e_flags: ELF32[#efRvc],
+  ),
+  #ch32v003 -> McuMemMap(
+    flash_base: 0x08000000,
+    flash_size: 16384,
+    sram_base: 0x20000000,
+    sram_size: 2048,
+    stack_reserve: 512,
+    e_flags: ELF32[#efRvcRve],
+  ),
+  #gd32v -> McuMemMap(
+    flash_base: 0x08000000,
+    flash_size: 131072,
+    sram_base: 0x20000000,
+    sram_size: 32768,
+    stack_reserve: 4096,
+    e_flags: ELF32[#efRvc],
+  ),
+};
+
+local gb(xs: [int], i: int) -> int = xs[i] else #outOfBounds -> 0;
+
+local sb(xs: [int], i: int, v: int) -> [int] = if i >= 0 && i < xs.len {
+  xs.set(i, bitAnd(v, 255)) else #outOfBounds -> []
+} else { xs };
+
+local align4(x: int) -> int = (x + 3) div 4 * 4;
+
+local rd_u16(xs: [int], off: int) -> int = bitOr(gb(xs, off), shl(gb(xs, off + 1), 8));
+
+local rd_u32(xs: [int], off: int) -> int = bitOr(
+  bitOr(gb(xs, off), shl(gb(xs, off + 1), 8)),
+  bitOr(shl(gb(xs, off + 2), 16), shl(gb(xs, off + 3), 24)),
+);
+
+local push_u16(xs: [int], v: int) -> [int] = xs.push(bitAnd(v, 255)).push(ub(v, 8, 255));
+
+local push_u32(xs: [int], v: int) -> [int] = xs
+  .push(bitAnd(v, 255))
+  .push(ub(v, 8, 255))
+  .push(ub(v, 16, 255))
+  .push(ub(v, 24, 255));
+
+local patch_u32(xs: [int], off: int, v: int) -> [int] = sb(
+  sb(sb(sb(xs, off, v), off + 1, ub(v, 8, 255)), off + 2, ub(v, 16, 255)),
+  off + 3,
+  ub(v, 24, 255),
+);
+
+local append(dst: [int], src: [int]) -> [int] = loop i {
+  while i < src.len;
+  initial .out = dst;
+  out' = out.push(gb(src, i));
+}.out;
+
+local push_zeros(dst: [int], n: int) -> [int] = loop i {
+  while i < n;
+  initial .out = dst;
+  out' = out.push(0);
+}.out;
+
+/// Emits 4-byte `JAL x0, disp` trampolines for each interrupt vector offset relative to `.text`.
+local build_vectors(offs: [int], text_rel: int) -> [int] | #linkErr(McuLinkErr) {
+  res = loop i {
+    while i < offs.len;
+    initial .out: [int] = [];
+    initial .err: McuLinkErr | #ok = #ok;
+    (out', err') = if err != #ok { (out, err) } else {
+      disp = text_rel + gb(offs, i) - i * 4;
+      match encode_rv32(mk_rv(#jal, 0, 0, 0, disp), #rv32imac) {
+        #enc32(w) -> (push_u32(out, w), #ok),
+        _ -> (out, #badVector),
+      }
+    };
+  };
+  match res.err { #ok -> res.out, e -> #linkErr(e) }
+}
+
+/// Applies static RISC-V relocations in-place to `.text`.
+local apply_relocs(text: [int], text_va: int, relocs: [RvReloc]) -> [int] | #linkErr(McuLinkErr) {
+  res = loop i {
+    while i < relocs.len;
+    initial .bs = text;
+    initial .err: McuLinkErr | #ok = #ok;
+    r = relocs[i] else #outOfBounds -> RvReloc(offset: -1, kind: #rRiscv32, target_va: 0, addend: 0);
+    (bs', err') = if err != #ok { (bs, err) } else if r.offset < 0
+      || r.offset + 4 > bs.len
+      || bitAnd(r.offset, 1) != 0 { (bs, #relocOutOfRange) } else {
+      sym = r.target_va + r.addend;
+      pc = text_va + r.offset;
+      w = rd_u32(bs, r.offset);
+      match r.kind {
+        #rRiscv32 -> (patch_u32(bs, r.offset, sym), #ok),
+        #rRiscvJal -> {
+          delta = sym - pc;
+          if bitAnd(delta, 1) != 0 || !in_s(delta, 21) { (bs, #relocOutOfRange) } else {
+            rd = ub(w, 7, 31);
+            match encode_rv32(mk_rv(#jal, rd, 0, 0, delta), #rv32imac) {
+              #enc32(nw) -> (patch_u32(bs, r.offset, nw), #ok),
+              _ -> (bs, #relocOutOfRange),
+            }
+          }
+        },
+        #rRiscvBranch -> {
+          delta = sym - pc;
+          if bitAnd(delta, 1) != 0 || !in_s(delta, 13) { (bs, #relocOutOfRange) } else {
+            u = bitAnd(delta, 8191);
+            lo5 = bitOr(shl(ub(u, 1, 15), 1), ub(u, 11, 1));
+            hi7 = bitOr(shl(ub(u, 12, 1), 6), ub(u, 5, 63));
+            keep = bitAnd(w, 0x01FFF07F);
+            nw = bitOr(keep, bitOr(shl(lo5, 7), shl(hi7, 25)));
+            (patch_u32(bs, r.offset, nw), #ok)
+          }
+        },
+        #rRiscvHi20 -> {
+          hi20 = bitAnd(shr(sym + 0x800, 12), RV_FMT[#m20]);
+          nw = bitOr(bitAnd(w, 0xFFF), shl(hi20, 12));
+          (patch_u32(bs, r.offset, nw), #ok)
+        },
+        #rRiscvLo12I -> {
+          lo12 = bitAnd(sym, RV_FMT[#m12]);
+          nw = bitOr(bitAnd(w, 0xFFFFF), shl(lo12, 20));
+          (patch_u32(bs, r.offset, nw), #ok)
+        },
+      }
+    };
+  };
+  match res.err { #ok -> res.bs, e -> #linkErr(e) }
+}
+
+local emit_ehdr(entry: int, shoff: int, e_flags: int) -> [int] {
+  b0 = [
+    ELF32[#mag0],
+    ELF32[#mag1],
+    ELF32[#mag2],
+    ELF32[#mag3],
+    ELF32[#class32],
+    ELF32[#dataLsb],
+    ELF32[#evCurrent],
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+  ];
+  b1 = push_u32(push_u16(push_u16(b0, ELF32[#etExec]), ELF32[#emRiscv]), ELF32[#evCurrent]);
+  b2 = push_u32(push_u32(push_u32(push_u32(b1, entry), ELF32[#ehdrSize]), shoff), e_flags);
+  b3 = push_u16(push_u16(push_u16(b2, ELF32[#ehdrSize]), ELF32[#phdrSize]), ELF32[#phnum]);
+  push_u16(push_u16(push_u16(b3, ELF32[#shdrSize]), ELF32[#shnum]), 5)
+}
+
+local emit_phdr(off: int, vaddr: int, paddr: int, filesz: int, memsz: int, flags: int) -> [int] = push_u32(
+  push_u32(
+    push_u32(
+      push_u32(push_u32(push_u32(push_u32(push_u32([], ELF32[#ptLoad]), off), vaddr), paddr), filesz),
+      memsz,
+    ),
+    flags,
+  ),
+  4,
+);
+
+local emit_shdr(
+  name: int,
+  typ: int,
+  flags: int,
+  addr: int,
+  off: int,
+  sz: int,
+  align: int,
+) -> [int] = push_u32(
+  push_u32(
+    push_u32(
+      push_u32(
+        push_u32(push_u32(push_u32(push_u32(push_u32(push_u32([], name), typ), flags), addr), off), sz),
+        0,
+      ),
+      0,
+    ),
+    align,
+  ),
+  0,
+);
+
+/// Fixed `.shstrtab` bytes: `"\0.text\0.rodata\0.data\0.bss\0.shstrtab\0"` (36 bytes).
+local shstrtab_bytes() -> [int] {
+  ws = [
+    0x65742e00,
+    0x2e007478,
+    0x61646f72,
+    0x2e006174,
+    0x61746164,
+    0x73622e00,
+    0x732e0073,
+    0x72747368,
+    0x626174,
+  ];
+  loop i {
+    while i < ws.len;
+    initial .out: [int] = [];
+    out' = push_u32(out, gb(ws, i));
+  }.out
+}
+
+/// Links [img] into a bare-metal RISC-V `ELF32` executable and contiguous raw Flash `BIN`.
+link_mcu_rv32(img: McuRv32Image) -> McuLinkOutput | #linkErr(McuLinkErr) {
+  m = img.mem;
+  if img.text.len == 0 { #linkErr(#emptyText) } else if m.flash_size <= 0
+    || m.sram_size <= 0
+    || m.stack_reserve < 0
+    || img.bss_size < 0 { #linkErr(#invalidSize) } else if bitAnd(m.flash_base, 3) != 0
+    || bitAnd(m.sram_base, 3) != 0
+    || bitAnd(m.stack_reserve, 15) != 0 { #linkErr(#misalignedSection) } else {
+    vec_sz = img.vector_offsets.len * 4;
+    text_va = m.flash_base + vec_sz;
+    text_pad = align4(img.text.len) - img.text.len;
+    rodata_va = text_va + align4(img.text.len);
+    ro_pad = align4(img.rodata.len) - img.rodata.len;
+    rx_sz = vec_sz + align4(img.text.len) + align4(img.rodata.len);
+    data_lma = m.flash_base + rx_sz;
+    flash_used = rx_sz + img.data.len;
+    data_va = m.sram_base;
+    bss_va = data_va + align4(img.data.len);
+    sram_used = align4(img.data.len) + align4(img.bss_size) + m.stack_reserve;
+    if flash_used > m.flash_size { #linkErr(#flashOverflow) } else if sram_used > m.sram_size {
+      #linkErr(#sramOverflow)
+    } else {
+      match build_vectors(img.vector_offsets, vec_sz) {
+        #linkErr(e) -> #linkErr(e),
+        vecs -> match apply_relocs(img.text, text_va, img.relocs) {
+          #linkErr(e) -> #linkErr(e),
+          patched_text -> {
+            rx_bytes = push_zeros(
+              append(push_zeros(append(vecs, patched_text), text_pad), img.rodata),
+              ro_pad,
+            );
+            raw_bin = append(rx_bytes, img.data);
+            hdr_end = ELF32[#ehdrSize] + ELF32[#phnum] * ELF32[#phdrSize];
+            rx_off = align4(hdr_end);
+            data_off = rx_off + rx_sz;
+            shstr = shstrtab_bytes();
+            shstr_off = data_off + img.data.len;
+            shoff = align4(shstr_off + shstr.len);
+            sh_pad = shoff - (shstr_off + shstr.len);
+            e0 = append(
+              emit_ehdr(m.flash_base, shoff, m.e_flags),
+              emit_phdr(rx_off, m.flash_base, m.flash_base, rx_sz, rx_sz, ELF32[#pfRx]),
+            );
+            e1 = append(
+              e0,
+              emit_phdr(
+                data_off,
+                data_va,
+                data_lma,
+                img.data.len,
+                align4(img.data.len) + img.bss_size,
+                ELF32[#pfRw],
+              ),
+            );
+            e2 = push_zeros(append(append(e1, raw_bin), shstr), sh_pad);
+            s0 = emit_shdr(0, ELF32[#shtNull], 0, 0, 0, 0, 0);
+            s1 = emit_shdr(
+              1,
+              ELF32[#shtProgbits],
+              ELF32[#shfAllocExec],
+              m.flash_base,
+              rx_off,
+              vec_sz + img.text.len,
+              4,
+            );
+            s2 = emit_shdr(
+              7,
+              ELF32[#shtProgbits],
+              ELF32[#shfAlloc],
+              rodata_va,
+              rx_off + vec_sz + align4(img.text.len),
+              img.rodata.len,
+              4,
+            );
+            s3 = emit_shdr(
+              15,
+              ELF32[#shtProgbits],
+              ELF32[#shfWriteAlloc],
+              data_va,
+              data_off,
+              img.data.len,
+              4,
+            );
+            s4 = emit_shdr(
+              21,
+              ELF32[#shtNobits],
+              ELF32[#shfWriteAlloc],
+              bss_va,
+              data_off + img.data.len,
+              img.bss_size,
+              4,
+            );
+            s5 = emit_shdr(26, ELF32[#shtStrtab], 0, 0, shstr_off, shstr.len, 1);
+            elf32 = append(append(append(append(append(append(e2, s0), s1), s2), s3), s4), s5);
+            McuLinkOutput(
+              elf32:,
+              raw_bin:,
+              entry_va: m.flash_base,
+              text_va:,
+              rodata_va:,
+              data_lma:,
+              data_va:,
+              bss_va:,
+              flash_used:,
+              sram_used:,
+              stack_top: m.sram_base + m.sram_size,
+            )
+          },
+        },
+      }
+    }
+  }
+}
+
+/// Structurally verifies an emitted bare-metal RISC-V `ELF32` and its byte parity with `raw_bin`.
+verify_elf32_rv32(out: McuLinkOutput) -> bool {
+  e = out.elf32;
+  if e.len < ELF32[#ehdrSize] + ELF32[#phnum] * ELF32[#phdrSize] { false } else {
+    hdr_ok = gb(e, 0) == ELF32[#mag0]
+      && gb(e, 1) == ELF32[#mag1]
+      && gb(e, 2) == ELF32[#mag2]
+      && gb(e, 3) == ELF32[#mag3]
+      && gb(e, 4) == ELF32[#class32]
+      && gb(e, 5) == ELF32[#dataLsb]
+      && rd_u16(e, 16) == ELF32[#etExec]
+      && rd_u16(e, 18) == ELF32[#emRiscv]
+      && rd_u32(e, 24) == out.entry_va
+      && rd_u16(e, 40) == ELF32[#ehdrSize]
+      && rd_u16(e, 42) == ELF32[#phdrSize]
+      && rd_u16(e, 44) == ELF32[#phnum]
+      && rd_u16(e, 46) == ELF32[#shdrSize]
+      && rd_u16(e, 48) == ELF32[#shnum];
+    p0_off = rd_u32(e, 56);
+    p0_va = rd_u32(e, 60);
+    p0_fsz = rd_u32(e, 68);
+    p1_va = rd_u32(e, 92);
+    p1_pa = rd_u32(e, 96);
+    p1_fsz = rd_u32(e, 100);
+    ph_ok = rd_u32(e, 52) == ELF32[#ptLoad]
+      && rd_u32(e, 84) == ELF32[#ptLoad]
+      && p0_va == out.entry_va
+      && p1_va == out.data_va
+      && p1_pa == out.data_lma
+      && p0_fsz + p1_fsz == out.raw_bin.len
+      && p0_off + out.raw_bin.len <= e.len;
+    bin_ok = if !ph_ok { false } else {
+      loop i {
+        while i < out.raw_bin.len;
+        initial .eq = true;
+        eq' = eq && gb(e, p0_off + i) == gb(out.raw_bin, i);
+      }.eq
+    };
+    hdr_ok && ph_ok && bin_ok
+  }
+}

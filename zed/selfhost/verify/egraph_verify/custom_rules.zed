@@ -129,6 +129,7 @@ local collect_pat_vars_and_wipes(pat: CertPat) -> PatVarsWipes {
   st = loop {
     initial stack = [pat.root];
     initial .vars: [int] = [];
+    initial .seen: Map(int, bool) = Map();
     initial .wipes = 0;
     while stack.len > 0;
     empty_s: [int] = [];
@@ -137,7 +138,8 @@ local collect_pat_vars_and_wipes(pat: CertPat) -> PatVarsWipes {
     match pn {
       #cpVar(v) -> {
         stack' = s0;
-        if !contains_int(vars, v) {
+        if !seen.contains(v) {
+          seen' = seen.set(v, true);
           vars' = vars.push(v);
         };
       },

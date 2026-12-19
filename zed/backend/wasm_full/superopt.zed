@@ -5,7 +5,7 @@
 //! (`div_s`/`rem_s`/`f64`), so it lowers cleanly through `lower_zir_module` with `is_cryptosafe: true` and is
 //! formally proved UNSAT in Z3 across all `2^64` inputs. Pure module (`PortCaps = []`).
 
-import consts.{WASM_HDR, WASM_VAL};
+import consts.{WASM_HDR, WASM_LIMITS, WASM_VAL};
 import lower.{lower_zir_module};
 import lower_ir.{ZIR_OP, ZirBuilder, ZirModule, zb_finish, zb_new, zb_op, zb_op1};
 
@@ -156,7 +156,7 @@ wasm_emit_is_pow2(b: ZirBuilder, local_x: int) -> ZirBuilder {
 /// ## Returns
 /// Extended [ZirBuilder], or `#noMatch` when `k` is outside `1..=63`.
 wasm_emit_ct_rotl_i64(b: ZirBuilder, local_x: int, k: int) -> #noMatch | ZirBuilder {
-  if k < 1 || k > 63 { #noMatch } else {
+  if k < 1 || k > WASM_LIMITS[#i64ShiftMax] { #noMatch } else {
     zb_op(zb_op1(zb_op1(b, ZIR_OP[#localGet], local_x), ZIR_OP[#i64Const], k), ZIR_OP[#i64Rotl])
   }
 }

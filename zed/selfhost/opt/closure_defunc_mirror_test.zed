@@ -1,0 +1,309 @@
+//! Unit tests and fail-closed negative controls for `zed/selfhost/opt/closure_defunc_mirror.zed`.
+//!
+//! Constructs real `ZirModule` graphs using `zed/selfhost/zir/builder.zed` and `builder_emit.zed`, covering:
+//! 1. Non-escaping closure defunctionalization + tiny-TCB certificate verification.
+//! 2. Fail-closed rejection of escaping closures (returned or passed as non-callee arg).
+//! 3. Fail-closed rejection of indirect arity mismatch and capture budget overflow.
+//! 4. Mutual tail-recursive SCC contification + fail-closed rejection of non-tail SCC calls.
+//! 5. Static union-tag SROA + fail-closed rejection of dynamic `#gamma` tag joins & escaping unions.
+//! 6. Fail-closed rejection of tampered certificate digests and corrupted invariants.
+
+import intern.interner.{sym_id};
+import opt.closure_defunc_mirror.{
+  MirrorOptCert,
+  MirrorOptConfig,
+  MirrorOptError,
+  mirror_opt_config_release,
+  run_closure_defunc_mirror,
+  verify_mirror_opt_cert,
+};
+import span.types.{span_synthetic};
+import zir.builder.{
+  ModuleBuilder,
+  builder_begin_function,
+  builder_create_region,
+  builder_finish,
+  builder_new,
+  builder_set_region_results,
+  param_spec_new,
+};
+import zir.builder_emit.{builder_emit_apply, builder_emit_gamma, builder_emit_lambda, builder_emit_prim};
+import zir.facts.{edge_fact_unknown};
+import zir.ir.{ZirModule, zir_module_new};
+import zir.ir_ids.{RegionId, ValueId};
+
+/// Test symbol IDs and total expected passing test count.
+local TEST_SYMS = { #fnA -> 1, #fnB -> 2, #tagOk -> 10, #tagErr -> 11, #totalTests -> 10 };
+
+/// Sets region results on [b], falling back to [b] on builder error.
+local set_res(
+  b: ModuleBuilder,
+  rid: RegionId,
+  rs: [ValueId],
+) -> ModuleBuilder = match builder_set_region_results(b, rid, rs) { #err(_) -> b, b1 -> b1 };
+
+/// Finalizes a [ModuleBuilder] into a [ZirModule].
+local finish_mod(b: ModuleBuilder) -> ZirModule = builder_finish(b);
+
+/// Helper checking whether [res] succeeded with a [MirrorOptCert] matching expected entry counts.
+local cert_matches(
+  m: ZirModule,
+  cfg: MirrorOptConfig,
+  res: #ok(MirrorOptCert) | #err(MirrorOptError),
+  d_cnt: int,
+  c_cnt: int,
+  s_cnt: int,
+) -> bool = match res {
+  #err(_) -> false,
+  #ok(cert) -> cert.defunc_entries.len == d_cnt
+    && cert.contify_entries.len == c_cnt
+    && cert.sroa_entries.len == s_cnt
+    && match verify_mirror_opt_cert(m, cert, cfg) { #ok(ok) -> ok, #err(_) -> false },
+};
+
+/// Builds a `ZirModule` with one `#lambda` capturing 2 values and either called directly or escaped.
+local build_closure_module(escape_ret: bool, escape_arg: bool, bad_arity: bool) -> ZirModule {
+  sp = span_synthetic();
+  uf = edge_fact_unknown();
+  b0 = builder_new();
+  match builder_begin_function(
+    b0,
+    sym_id(TEST_SYMS[#fnA]),
+    [param_spec_new(uf), param_spec_new(uf)],
+    false,
+    sp,
+  ) {
+    #err(_) -> zir_module_new(),
+    (b1, _, fn_r, fn_ps) -> {
+      p0 = fn_ps[0] else #outOfBounds -> 0;
+      p1 = fn_ps[1] else #outOfBounds -> 0;
+      match builder_create_region(b1, #lambda, [param_spec_new(uf)]) {
+        #err(_) -> zir_module_new(),
+        (b2, lam_r, lam_ps) -> {
+          b3 = set_res(b2, lam_r, lam_ps);
+          match builder_emit_lambda(b3, fn_r, lam_r, 1, 1, [p0, p1], uf, sp) {
+            #err(_) -> zir_module_new(),
+            (b4, _, lam_v) -> if escape_ret { finish_mod(set_res(b4, fn_r, [lam_v])) } else {
+              ins = if escape_arg { [p0, lam_v] } else if bad_arity { [lam_v, p0, p1] } else { [lam_v, p0] };
+              match builder_emit_apply(b4, fn_r, #indirect, ins, [uf], sp) {
+                #err(_) -> zir_module_new(),
+                (b5, _, outs) -> finish_mod(set_res(b5, fn_r, outs)),
+              }
+            },
+          }
+        },
+      }
+    },
+  }
+}
+
+/// Builds a 2-function mutual recursion module (strictly tail-recursive if `tail_only == true`).
+local build_scc_module(tail_only: bool) -> ZirModule {
+  sp = span_synthetic();
+  uf = edge_fact_unknown();
+  b0 = builder_new();
+  match builder_begin_function(b0, sym_id(TEST_SYMS[#fnA]), [param_spec_new(uf)], false, sp) {
+    #err(_) -> zir_module_new(),
+    (b1, fid0, r0, ps0) -> match builder_begin_function(
+      b1,
+      sym_id(TEST_SYMS[#fnB]),
+      [param_spec_new(uf)],
+      false,
+      sp,
+    ) {
+      #err(_) -> zir_module_new(),
+      (b2, fid1, r1, ps1) -> match builder_emit_apply(b2, r0, #direct(fid1), ps0, [uf], sp) {
+        #err(_) -> zir_module_new(),
+        (b3, _, o0) -> match builder_emit_apply(b3, r1, #direct(fid0), ps1, [uf], sp) {
+          #err(_) -> zir_module_new(),
+          (b4, _, o1) -> if tail_only {
+            b5 = set_res(b4, r0, o0);
+            finish_mod(set_res(b5, r1, o1))
+          } else {
+            v0 = o0[0] else #outOfBounds -> 0;
+            a0 = ps0[0] else #outOfBounds -> 0;
+            match builder_emit_prim(b4, r0, #add, [v0, a0], uf, sp) {
+              #err(_) -> zir_module_new(),
+              (b5, _, sum_v) -> {
+                b6 = set_res(b5, r0, [sum_v]);
+                finish_mod(set_res(b6, r1, o1))
+              },
+            }
+          },
+        },
+      },
+    },
+  }
+}
+
+/// Builds a module with a static `#atomWrap` consumed by `#atomIs` + `#atomPayload` (or escaping).
+local build_union_sroa_module(escape_union: bool) -> ZirModule {
+  sp = span_synthetic();
+  uf = edge_fact_unknown();
+  b0 = builder_new();
+  ok_sym = sym_id(TEST_SYMS[#tagOk]);
+  match builder_begin_function(b0, sym_id(TEST_SYMS[#fnA]), [param_spec_new(uf)], false, sp) {
+    #err(_) -> zir_module_new(),
+    (b1, _, r0, ps0) -> match builder_emit_prim(b1, r0, #atomWrap(ok_sym), ps0, uf, sp) {
+      #err(_) -> zir_module_new(),
+      (b2, _, uv) -> if escape_union { finish_mod(set_res(b2, r0, [uv])) } else {
+        match builder_emit_prim(b2, r0, #atomIs(ok_sym), [uv], uf, sp) {
+          #err(_) -> zir_module_new(),
+          (b3, _, _) -> match builder_emit_prim(b3, r0, #atomPayload, [uv], uf, sp) {
+            #err(_) -> zir_module_new(),
+            (b4, _, pv) -> finish_mod(set_res(b4, r0, [pv])),
+          },
+        }
+      },
+    },
+  }
+}
+
+/// Builds a module with a `#gamma` joining `#atomWrap(#tagOk)` and `#atomWrap(#tagErr)`.
+local build_dynamic_tag_join_module() -> ZirModule {
+  sp = span_synthetic();
+  uf = edge_fact_unknown();
+  b0 = builder_new();
+  ok_sym = sym_id(TEST_SYMS[#tagOk]);
+  err_sym = sym_id(TEST_SYMS[#tagErr]);
+  match builder_begin_function(
+    b0,
+    sym_id(TEST_SYMS[#fnA]),
+    [param_spec_new(uf), param_spec_new(uf)],
+    false,
+    sp,
+  ) {
+    #err(_) -> zir_module_new(),
+    (b1, _, r0, ps0) -> {
+      pred = ps0[0] else #outOfBounds -> 0;
+      arg = ps0[1] else #outOfBounds -> 0;
+      match builder_create_region(b1, #gammaBranch, [param_spec_new(uf)]) {
+        #err(_) -> zir_module_new(),
+        (b2, br0, bp0) -> match builder_emit_prim(b2, br0, #atomWrap(ok_sym), bp0, uf, sp) {
+          #err(_) -> zir_module_new(),
+          (b3, _, w0) -> {
+            b4 = set_res(b3, br0, [w0]);
+            match builder_create_region(b4, #gammaBranch, [param_spec_new(uf)]) {
+              #err(_) -> zir_module_new(),
+              (b5, br1, bp1) -> match builder_emit_prim(b5, br1, #atomWrap(err_sym), bp1, uf, sp) {
+                #err(_) -> zir_module_new(),
+                (b6, _, w1) -> {
+                  b7 = set_res(b6, br1, [w1]);
+                  match builder_emit_gamma(b7, r0, pred, [arg], [br0, br1], [uf], sp) {
+                    #err(_) -> zir_module_new(),
+                    (b8, _, gouts) -> finish_mod(set_res(b8, r0, gouts)),
+                  }
+                },
+              },
+            }
+          },
+        },
+      }
+    },
+  }
+}
+
+/// Test 1: Non-escaping closure defunctionalization emits verified certificate with `spec_arity == 3`.
+test_defunc_non_escaping() -> bool {
+  cfg = mirror_opt_config_release();
+  m = build_closure_module(false, false, false);
+  cert_matches(m, cfg, run_closure_defunc_mirror(m, cfg), 1, 0, 0)
+}
+
+/// Test 2 (Negative): Closure escaping via region return fails closed with `#escapingClosure`.
+test_neg_escaping_closure_ret() -> bool {
+  cfg = mirror_opt_config_release();
+  m = build_closure_module(true, false, false);
+  match run_closure_defunc_mirror(m, cfg) { #err(#escapingClosure(_)) -> true, _ -> false }
+}
+
+/// Test 3 (Negative): Closure passed as non-callee argument fails closed with `#escapingClosure`.
+test_neg_escaping_closure_arg() -> bool {
+  cfg = mirror_opt_config_release();
+  m = build_closure_module(false, true, false);
+  match run_closure_defunc_mirror(m, cfg) { #err(#escapingClosure(_)) -> true, _ -> false }
+}
+
+/// Test 4 (Negative): Arity mismatch and capture budget overflow fail closed.
+test_neg_arity_and_capture_budget() -> bool {
+  cfg = mirror_opt_config_release();
+  m_bad_arity = build_closure_module(false, false, true);
+  r1 = match run_closure_defunc_mirror(m_bad_arity, cfg) { #err(#arityMismatch(_)) -> true, _ -> false };
+  tight = MirrorOptConfig(max_captures: 1, max_scc_funcs: 16, max_sroa_sites: 64, strict_fail_closed: true);
+  m_ok = build_closure_module(false, false, false);
+  r2 = match run_closure_defunc_mirror(m_ok, tight) { #err(#captureBudgetExceeded(_)) -> true, _ -> false };
+  r1 && r2
+}
+
+/// Test 5: Mutual tail-recursive 2-function SCC contification emits verified `ContifyCertEntry`.
+test_contify_mutual_tail_scc() -> bool {
+  cfg = mirror_opt_config_release();
+  m = build_scc_module(true);
+  cert_matches(m, cfg, run_closure_defunc_mirror(m, cfg), 0, 1, 0)
+}
+
+/// Test 6 (Negative): Non-tail call inside mutual recursion SCC fails closed with `#nonTailSccCall`.
+test_neg_contify_non_tail_scc() -> bool {
+  cfg = mirror_opt_config_release();
+  m = build_scc_module(false);
+  match run_closure_defunc_mirror(m, cfg) { #err(#nonTailSccCall(_)) -> true, _ -> false }
+}
+
+/// Test 7: Non-escaping statically-tagged `#atomWrap` qualifies for Union-Tag SROA.
+test_union_tag_sroa_static() -> bool {
+  cfg = mirror_opt_config_release();
+  m = build_union_sroa_module(false);
+  cert_matches(m, cfg, run_closure_defunc_mirror(m, cfg), 0, 0, 1)
+}
+
+/// Test 8 (Negative): Dynamic `#gamma` merge of distinct `#atomWrap` tags fails closed.
+test_neg_dynamic_tag_join() -> bool {
+  cfg = mirror_opt_config_release();
+  m = build_dynamic_tag_join_module();
+  match run_closure_defunc_mirror(m, cfg) { #err(#dynamicTagJoin(_)) -> true, _ -> false }
+}
+
+/// Test 9 (Negative): Escaping `#atomWrap` union allocation fails closed with `#escapingUnion`.
+test_neg_escaping_union() -> bool {
+  cfg = mirror_opt_config_release();
+  m = build_union_sroa_module(true);
+  match run_closure_defunc_mirror(m, cfg) { #err(#escapingUnion(_)) -> true, _ -> false }
+}
+
+/// Test 10 (Negative): Tampering with certificate digest fails closed with `#certDigestMismatch`.
+test_neg_tampered_cert() -> bool {
+  cfg = mirror_opt_config_release();
+  m = build_closure_module(false, false, false);
+  match run_closure_defunc_mirror(m, cfg) {
+    #err(_) -> false,
+    #ok(cert) -> {
+      bad = cert with { digest = cert.digest + 1 };
+      match verify_mirror_opt_cert(m, bad, cfg) { #err(#certDigestMismatch) -> true, _ -> false }
+    },
+  }
+}
+
+/// Runs all 10 unit and fail-closed negative-control tests; returns `10` on full pass or `-1`.
+run_all_closure_defunc_mirror_tests() -> int {
+  results = [
+    test_defunc_non_escaping(),
+    test_neg_escaping_closure_ret(),
+    test_neg_escaping_closure_arg(),
+    test_neg_arity_and_capture_budget(),
+    test_contify_mutual_tail_scc(),
+    test_neg_contify_non_tail_scc(),
+    test_union_tag_sroa_static(),
+    test_neg_dynamic_tag_join(),
+    test_neg_escaping_union(),
+    test_neg_tampered_cert(),
+  ];
+  passed = loop i {
+    initial .cnt = 0;
+    while i < results.len;
+    cnt' = cnt + (if results[i] else #outOfBounds -> false then 1 else 0);
+  }.cnt;
+  if passed == TEST_SYMS[#totalTests] then passed else -1
+}
+
+/// CLI entrypoint returning `0` when all 10 tests pass and `1` otherwise.
+main() -> int = if run_all_closure_defunc_mirror_tests() == TEST_SYMS[#totalTests] then 0 else 1;

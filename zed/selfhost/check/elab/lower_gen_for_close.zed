@@ -41,35 +41,19 @@ import check.elab.lower_gen_for_ops.{
 import check.s4_core.util.{get_int_or};
 import check.s4_core.zir_step_types.{ScopeMark};
 
-/// Sentinel invalid region or handle id.
-local INVALID_ID = -1;
-
-/// Fixed slot index for carried loop index `i`.
-local SLOT_IDX = 0;
-
-/// Fixed slot index for iterable length.
-local SLOT_LEN = 1;
-
-/// Fixed slot index for iterable source.
-local SLOT_SRC = 2;
-
-/// Fixed slot index for output accumulator.
-local SLOT_ACC = 3;
-
-/// Fixed slot index for stop flag.
-local SLOT_STOPPED = 4;
-
-/// Fixed slot index for atom error channel.
-local SLOT_ERR = 5;
-
-/// Fixed count of carried slots before capability ports.
-local FIXED_CARRIED = 6;
-
-/// Step increment constant `1`.
-local STEP_ONE = 1;
-
-/// Number of outer `Gamma` outputs before capability ports (`[acc, stopped, err]`).
-local OUTER_FIXED_OUTS = 3;
+/// Auto-total constant map of local numeric constants.
+local C = {
+  #invalidId -> -1,
+  #slotIdx -> 0,
+  #slotLen -> 1,
+  #slotSrc -> 2,
+  #slotAcc -> 3,
+  #slotStopped -> 4,
+  #slotErr -> 5,
+  #fixedCarried -> 6,
+  #stepOne -> 1,
+  #outerFixedOuts -> 3,
+};
 
 /// Guard `Gamma` frame opened around a `where`/`while`/`until`/`break` clause in a `for` loop.
 ///
@@ -137,8 +121,8 @@ unpack_nested_gen_triple(
   (c2, stopped) = zir_emit_prim(c1, cur_reg, #tupleGet(1), [triple], bool_f, span);
   (c3, err_v) = zir_emit_prim(c2, cur_reg, #tupleGet(2), [triple], edge_fact_unknown(), span);
   (c4, not_s) = zir_emit_prim(c3, cur_reg, #not, [stopped], bool_f, span);
-  idx_v = get_int_or(cur_params, SLOT_IDX, 0);
-  len_v = get_int_or(cur_params, SLOT_LEN, 0);
+  idx_v = get_int_or(cur_params, C[#slotIdx], 0);
+  len_v = get_int_or(cur_params, C[#slotLen], 0);
   (c5, _, in_len) = emit_for_step_lt(c4, cur_reg, idx_v, len_v, span);
   (c6, cont) = zir_emit_prim(c5, cur_reg, #and, [not_s, in_len], bool_f, span);
   (c6, next_acc, stopped, err_v, cont)
@@ -156,7 +140,7 @@ finish_for_theta_push_impl(ctx: ZirLowerer, init: ForThetaInit, elem_out: ValueI
     init.out_fact,
     init.span,
   );
-  (c2, one_v) = zir_emit_const(c1, init.body_rid, #int(STEP_ONE), int_f, init.span);
+  (c2, one_v) = zir_emit_const(c1, init.body_rid, #int(C[#stepOne]), int_f, init.span);
   (c3, next_i) = zir_emit_prim(c2, init.body_rid, #add, [init.rank_param, one_v], int_f, init.span);
   (c4, cond_v) = zir_emit_prim(c3, init.body_rid, #lt, [next_i, init.len_val], bool_f, init.span);
   c5 = zir_set_region_results(c4, init.body_rid, [cond_v, next_i, pushed]);
@@ -233,27 +217,27 @@ local create_for_entry_regions(
 ) -> (ZirLowerer, ForEntryRegions) {
   specs = for_carried_param_specs(info.iter_src_fact, acc_fact, ports);
   (c1, br_zero, pz) = zir_create_region(ctx, #gammaBranch, specs);
-  z0 = [get_int_or(pz, SLOT_ACC, 0), get_int_or(pz, SLOT_STOPPED, 0), get_int_or(pz, SLOT_ERR, 0)];
+  z0 = [get_int_or(pz, C[#slotAcc], 0), get_int_or(pz, C[#slotStopped], 0), get_int_or(pz, C[#slotErr], 0)];
   zres = loop i {
     initial .acc = z0;
     while i < ports.len;
-    acc' = acc.push(get_int_or(pz, FIXED_CARRIED + i, 0));
+    acc' = acc.push(get_int_or(pz, C[#fixedCarried] + i, 0));
   }.acc;
   c2 = zir_set_region_results(c1, br_zero, zres);
   (c3, br_run, _) = zir_create_region(c2, #gammaBranch, specs);
   (c4, theta_body, tp) = zir_create_region(c3, #thetaBody, specs);
-  c5 = seed_region_ports(c4, theta_body, ports, tp, FIXED_CARRIED) with { cur_region = theta_body };
+  c5 = seed_region_ports(c4, theta_body, ports, tp, C[#fixedCarried]) with { cur_region = theta_body };
   mark = zir_scope_mark(c5);
   p6 = [
-    get_int_or(tp, SLOT_IDX, 0),
-    get_int_or(tp, SLOT_LEN, 0),
-    get_int_or(tp, SLOT_SRC, 0),
-    get_int_or(tp, SLOT_ACC, 0),
-    get_int_or(tp, SLOT_STOPPED, 0),
-    get_int_or(tp, SLOT_ERR, 0),
+    get_int_or(tp, C[#slotIdx], 0),
+    get_int_or(tp, C[#slotLen], 0),
+    get_int_or(tp, C[#slotSrc], 0),
+    get_int_or(tp, C[#slotAcc], 0),
+    get_int_or(tp, C[#slotStopped], 0),
+    get_int_or(tp, C[#slotErr], 0),
   ];
-  idx_p = get_int_or(p6, SLOT_IDX, 0);
-  src_p = get_int_or(p6, SLOT_SRC, 0);
+  idx_p = get_int_or(p6, C[#slotIdx], 0);
+  src_p = get_int_or(p6, C[#slotSrc], 0);
   c6 = bind_for_elem_clause(c5, clause, info, theta_body, idx_p, src_p, span);
   entry = ForEntryRegions(
     parent:,
@@ -286,14 +270,14 @@ unwind_for_guard_gammas(
 ) -> ZirLowerer {
   int_f = for_rank_fact();
   bool_f = edge_fact_typed(#bool);
-  p0 = get_int_or(cur_params, SLOT_IDX, 0);
-  (c1, one) = zir_emit_const(ctx, cur_reg, #int(STEP_ONE), int_f, span);
+  p0 = get_int_or(cur_params, C[#slotIdx], 0);
+  (c1, one) = zir_emit_const(ctx, cur_reg, #int(C[#stepOne]), int_f, span);
   (c2, next_i) = zir_emit_prim(c1, cur_reg, #add, [p0, one], int_f, span);
   leaf0 = [
     cont_val,
     next_i,
-    get_int_or(cur_params, SLOT_LEN, 0),
-    get_int_or(cur_params, SLOT_SRC, 0),
+    get_int_or(cur_params, C[#slotLen], 0),
+    get_int_or(cur_params, C[#slotSrc], 0),
     next_acc,
     next_stopped,
     next_err,
@@ -305,12 +289,12 @@ unwind_for_guard_gammas(
   );
   empty_gs: [ForGuardGamma] = [];
   dflt_g = ForGuardGamma(
-    owner: INVALID_ID,
+    owner: C[#invalidId],
     guard_val: 0,
-    pass_rid: INVALID_ID,
+    pass_rid: C[#invalidId],
     fwd: [],
-    false_br: INVALID_ID,
-    true_br: INVALID_ID,
+    false_br: C[#invalidId],
+    true_br: C[#invalidId],
   );
   loop {
     initial .c = c3;
@@ -355,14 +339,14 @@ emit_for_outer_theta_and_guard(
   );
   (c1, t_outs) = zir_emit_theta(ctx, br_run, theta_body, outer_fwd, carried_facts, span);
   r0 = [
-    get_int_or(t_outs, SLOT_ACC, 0),
-    get_int_or(t_outs, SLOT_STOPPED, 0),
-    get_int_or(t_outs, SLOT_ERR, 0),
+    get_int_or(t_outs, C[#slotAcc], 0),
+    get_int_or(t_outs, C[#slotStopped], 0),
+    get_int_or(t_outs, C[#slotErr], 0),
   ];
   rres = loop i {
     initial .acc = r0;
     while i < port_syms.len;
-    acc' = acc.push(get_int_or(t_outs, FIXED_CARRIED + i, 0));
+    acc' = acc.push(get_int_or(t_outs, C[#fixedCarried] + i, 0));
   }.acc;
   c2 = zir_set_region_results(c1, br_run, rres);
   outer_facts = with_port_facts([acc_fact, bool_f, edge_fact_unknown()], port_syms);
@@ -383,7 +367,7 @@ emit_for_outer_theta_and_guard(
     parent,
     port_syms,
     g_outs,
-    OUTER_FIXED_OUTS,
+    C[#outerFixedOuts],
   ) with {
     cur_region = parent,
   };

@@ -5,13 +5,9 @@
 //! Pure module (`PortCaps = []`). Every heap swap binds child/parent scalars before calling `si` on the
 //! uniquely owned heap buffer (`RC=1`), guaranteeing zero copy-on-write cloning during sift-up/sift-down.
 
-import consts.{ABI_GEOM, NO_REG, RA_PACK};
+import consts.{ABI_GEOM, NO_REG, PAR_COPY_SENTINEL, RA_PACK};
 import reg_model.{ArchRegModel};
-import util.{align_up, fill_i, gi, si};
-
-local PAR_COPY_MISSING_VAL = -999999;
-
-local PAR_COPY_OOB_SENTINEL = -2;
+import util.{align_up, fill_i, gi, mask_has, si};
 
 // --- 1. `O(log N)` Single-Array `RC=1` Binary Min-Heap ---
 
@@ -102,8 +98,9 @@ range_hits_sorted(positions: [int], start_p: int, end_p: int) -> bool {
   }
 }
 
-/// Returns the earliest sorted position strictly inside `(start_p, end_p)`, or [NO_REG] (`O(log C)`).
-first_call_in_range(positions: [int], start_p: int, end_p: int) -> int {
+/// Returns the index of the earliest sorted position strictly inside `(start_p, end_p)`, or [NO_REG]
+/// (`O(log C)`).
+first_call_idx_in_range(positions: [int], start_p: int, end_p: int) -> int {
   if positions.len == 0 || end_p <= start_p + 1 { NO_REG } else {
     lo = loop {
       initial .l = 0;
@@ -118,9 +115,15 @@ first_call_in_range(positions: [int], start_p: int, end_p: int) -> int {
     }.l;
     if lo < positions.len {
       p = gi(positions, lo, end_p);
-      if p > start_p && p < end_p then p else NO_REG
+      if p > start_p && p < end_p then lo else NO_REG
     } else { NO_REG }
   }
+}
+
+/// Returns the earliest sorted position strictly inside `(start_p, end_p)`, or [NO_REG] (`O(log C)`).
+first_call_in_range(positions: [int], start_p: int, end_p: int) -> int {
+  idx = first_call_idx_in_range(positions, start_p, end_p);
+  if idx >= 0 then gi(positions, idx, NO_REG) else NO_REG
 }
 
 /// Collects bitwise OR of all fixed-clobber masks strictly inside `(start_p, end_p]` (`O(log M)`).
@@ -379,7 +382,7 @@ verify_par_copy_semantics(dsts: [int], srcs: [int], plan: ParCopyPlan, init_vals
     while i < plan.moves_dst.len;
     d = gi(plan.moves_dst, i, NO_REG);
     s = gi(plan.moves_src, i, NO_REG);
-    v = gi(st, s, PAR_COPY_MISSING_VAL);
+    v = gi(st, s, PAR_COPY_SENTINEL[#missingVal]);
     st' = si(st, d, v);
   }.st;
   is_dst = loop i {
@@ -392,7 +395,7 @@ verify_par_copy_semantics(dsts: [int], srcs: [int], plan: ParCopyPlan, init_vals
     while i < dsts.len && ok;
     d = gi(dsts, i, NO_REG);
     s = gi(srcs, i, NO_REG);
-    if gi(after, d, NO_REG) != gi(init_vals, s, PAR_COPY_OOB_SENTINEL) {
+    if gi(after, d, NO_REG) != gi(init_vals, s, PAR_COPY_SENTINEL[#oob]) {
       ok' = false;
     };
   }.ok;
@@ -402,8 +405,58 @@ verify_par_copy_semantics(dsts: [int], srcs: [int], plan: ParCopyPlan, init_vals
     if gi(is_dst, loc, 0) == 0
       && loc != plan.scratch_reg
       && loc != plan.scratch_mem_reg
-      && gi(after, loc, NO_REG) != gi(init_vals, loc, PAR_COPY_OOB_SENTINEL) {
+      && gi(after, loc, NO_REG) != gi(init_vals, loc, PAR_COPY_SENTINEL[#oob]) {
       ok' = false;
     };
   }.ok
 }
+
+// --- 4. Shared Active-Set Expiration, Free-Slot Search & Callee Collection ---
+
+/// Expires active intervals ending strictly before [cur_start] in `O(log K)` per expired interval.
+ra_expire_active(hd: [int], hlen: int, av: [int], ae: [int], ac: int, cur_start: int) -> (
+  [int],
+  int,
+  [int],
+  [int],
+  int,
+) {
+  res = loop {
+    initial .d = hd;
+    initial .hl = hlen;
+    initial .v = av;
+    initial .e = ae;
+    initial .c = ac;
+    while hl > 0 && shr(gi(d, 0, 0), RA_PACK[#endShift]) < cur_start;
+    top = gi(d, 0, 0);
+    vid = bitAnd(shr(top, RA_PACK[#slotShift]), RA_PACK[#vidMask]);
+    sl = bitAnd(top, RA_PACK[#slotMask]);
+    if gi(v, sl, NO_REG) == vid {
+      v' = si(v, sl, NO_REG);
+      e' = si(e, sl, NO_REG);
+      c' = c - 1;
+    };
+    (nd, nhl) = iheap_pop(d, hl);
+    d' = nd;
+    hl' = nhl;
+  };
+  (res.d, res.hl, res.v, res.e, res.c)
+}
+
+/// Finds the first free pool slot in `[lo..hi)` not excluded by [avoid].
+ra_find_free_slot(av: [int], pool_regs: [int], lo: int, hi: int, avoid: int) -> int = loop s {
+  initial .found = NO_REG;
+  while s < hi && found < 0;
+  if s >= lo && gi(av, s, NO_REG) < 0 && !mask_has(avoid, gi(pool_regs, s, NO_REG)) {
+    found' = s;
+  };
+}.found;
+
+/// Collects physical callee-saved registers that were used in [used].
+ra_collect_used_callee(pool_regs: [int], is_callee: [int], used: [int]) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < pool_regs.len;
+  if gi(is_callee, i, 0) != 0 && gi(used, i, 0) != 0 {
+    out' = out.push(gi(pool_regs, i, 0));
+  };
+}.out;

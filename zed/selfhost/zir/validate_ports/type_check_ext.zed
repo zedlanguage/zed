@@ -23,15 +23,13 @@ import zir.validate_ports.type_check.{
 };
 import zir.validate_ports.types.{
   CallableSummary,
-  MSG_BAD_IN,
-  MSG_ESC_LAM_SIG,
-  MSG_STATE_ORIGIN,
   OptZirType,
   ParametricSolver,
   PolySlotAssign,
   PortViolation,
   SlotPair,
   port_err,
+  port_msg,
   solver_find,
 };
 import ds.id.{set_bool};
@@ -71,7 +69,7 @@ solver_merge_state_ty(
           get_int(reg.nodes, 0, 0)
         },
       };
-      viol = PortViolation(region: vdef.region, node: nid, value: blame, reason: MSG_BAD_IN);
+      viol = PortViolation(region: vdef.region, node: nid, value: blame, reason: port_msg(#badIn));
       s with { cls_violation = s.cls_violation.set(root, viol) }
     },
   },
@@ -142,7 +140,7 @@ solver_check_non_token_origins(s: ParametricSolver) -> #ok | #err(ZirError) {
       ov = get_int(outs, slot, -1);
       if get_bool(s.state, ov, false) && is_non_token_output(s.m, nid, slot) {
         vdef = s.m.values[ov] else #outOfBounds -> default_value_def();
-        e' = #some(port_err(vdef.region, nid, ov, MSG_STATE_ORIGIN));
+        e' = #some(port_err(vdef.region, nid, ov, port_msg(#stateOrigin)));
       };
       e'
     };
@@ -163,7 +161,7 @@ solver_check_non_token_origins(s: ParametricSolver) -> #ok | #err(ZirError) {
             || match zir_edge_fact(s.m, p0) { #some(f) -> type_has_state(f.ty), #none -> false };
           if has_st {
             nid = get_int(reg.nodes, 0, 0);
-            err' = #some(port_err(rid, nid, p0, MSG_STATE_ORIGIN));
+            err' = #some(port_err(rid, nid, p0, port_msg(#stateOrigin)));
           };
         };
         err'
@@ -316,15 +314,15 @@ solver_check_escaping_lambda_state(s: ParametricSolver, cid: int) -> #ok | #err(
               && (fn_sig_has_unknown(ft_params, ft_results)
                 || ft_params.len != info.call_param_count
                 || ft_results.len != info.result_count);
-            if bad then #err(port_err(lnd.region, lam_nid, lam_val, MSG_ESC_LAM_SIG)) else #ok
+            if bad then #err(port_err(lnd.region, lam_nid, lam_val, port_msg(#escLamSig))) else #ok
           },
           _ -> if body_has_state || fn_type_has_state(f.ty) {
-            #err(port_err(lnd.region, lam_nid, lam_val, MSG_ESC_LAM_SIG))
+            #err(port_err(lnd.region, lam_nid, lam_val, port_msg(#escLamSig)))
           } else { #ok },
         },
-        #none -> if body_has_state { #err(port_err(lnd.region, lam_nid, lam_val, MSG_ESC_LAM_SIG)) } else {
-          #ok
-        },
+        #none -> if body_has_state {
+          #err(port_err(lnd.region, lam_nid, lam_val, port_msg(#escLamSig)))
+        } else { #ok },
       }
     }
   }
@@ -375,7 +373,7 @@ solver_check_fn_state_transfer(
       #some(ta) -> match sb { #some(tb) -> fn_state_types_compatible(ta, tb), #none -> false },
       #none -> false,
     };
-    if compat then #ok else #err(port_err(rid, nid, src, MSG_ESC_LAM_SIG))
+    if compat then #ok else #err(port_err(rid, nid, src, port_msg(#escLamSig)))
   }
 }
 

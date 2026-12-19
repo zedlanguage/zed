@@ -167,12 +167,12 @@ local emit_exported_types(arena: CTypeArena, cache: LayoutCache, manifest: Expor
   | #err(FfiExportError) {
   def_te = TypeNameEntry(tid: 0, canonical_name: "", abi_digest: digest_zero(), size: 0, align: 1);
   opqs = loop i {
-    initial .acc = "";
+    initial .acc: [Utf8String] = [];
     while i < manifest.type_plan.opaque_names.len;
-    acc' = acc ++ "struct " ++ (manifest.type_plan.opaque_names[i] else #outOfBounds -> "") ++ ";\n";
-  }.acc;
+    acc' = acc.push("struct " ++ (manifest.type_plan.opaque_names[i] else #outOfBounds -> "") ++ ";\n");
+  }.acc.concat("");
   fwds = loop i {
-    initial .acc = opqs;
+    initial .acc: [Utf8String] = [opqs];
     while i < manifest.type_plan.ordered_types.len;
     ent = manifest.type_plan.ordered_types[i] else #outOfBounds -> def_te;
     nm = ent.canonical_name;
@@ -182,12 +182,12 @@ local emit_exported_types(arena: CTypeArena, cache: LayoutCache, manifest: Expor
       #cUnion(_) -> "typedef union " ++ nm ++ " " ++ nm ++ ";\n",
       _ -> "",
     };
-    acc' = acc ++ ln;
-  }.acc;
+    acc' = acc.push(ln);
+  }.acc.concat("");
   fwd_block = if fwds != "" then fwds ++ "\n" else "";
   str_tag = manifest.prefix ++ "_str";
   r = loop i {
-    initial .acc = fwd_block;
+    initial .acc: [Utf8String] = [fwd_block];
     initial .err: #none | #some(FfiExportError) = #none;
     while i < manifest.type_plan.ordered_types.len && match err { #none -> true, #some(_) -> false };
     ent = manifest.type_plan.ordered_types[i] else #outOfBounds -> def_te;
@@ -201,12 +201,12 @@ local emit_exported_types(arena: CTypeArena, cache: LayoutCache, manifest: Expor
           err' = #some(#cLayout(ce2));
         },
         #ok(asserts) -> {
-          acc' = acc ++ decl ++ asserts ++ "\n";
+          acc' = acc.push(decl ++ asserts ++ "\n");
         },
       },
     };
   };
-  match r.err { #some(e) -> #err(e), #none -> #ok(r.acc) }
+  match r.err { #some(e) -> #err(e), #none -> #ok(r.acc.concat("")) }
 }
 
 /// Emits `<fn>_opts`, `<fn>_result_tag`, `<fn>_result`, assertions, and C prototype for [plan].
@@ -222,29 +222,31 @@ local emit_exported_fn(
     #none -> "",
     #some(oname) -> {
       fs = loop i {
-        initial .acc = "struct " ++ oname ++ " {\n";
+        initial .acc: [Utf8String] = ["struct " ++ oname ++ " {\n"];
         while i < f.params.len;
         p = f.params[i] else #outOfBounds -> export_param_plain("", 0);
         if p.has_default {
           d = emit_c_declarator(arena, p.c_ty, p.name, manifest.standard);
-          acc' = acc ++ "    bool has_" ++ p.name ++ ";\n    " ++ d ++ ";\n";
+          acc' = acc.push("    bool has_" ++ p.name ++ ";\n    " ++ d ++ ";\n");
         };
-      }.acc;
+      }.acc.concat("");
       fs ++ "};\n"
     },
   };
   tag_enum = loop i {
-    initial .acc = "enum "
-      ++ sym
-      ++ "_result_tag {\n    "
-      ++ sym
-      ++ "_result_ok = 0,\n    "
-      ++ sym
-      ++ "_result_invalidArgument = 1,\n";
+    initial .acc: [Utf8String] = [
+      "enum "
+        ++ sym
+        ++ "_result_tag {\n    "
+        ++ sym
+        ++ "_result_ok = 0,\n    "
+        ++ sym
+        ++ "_result_invalidArgument = 1,\n",
+    ];
     while i < f.failure_atoms.len;
     atom = f.failure_atoms[i] else #outOfBounds -> "";
-    acc' = acc ++ "    " ++ sym ++ "_result_" ++ atom ++ " = " ++ fmt_int(i + 2) ++ ",\n";
-  }.acc
+    acc' = acc.push("    " ++ sym ++ "_result_" ++ atom ++ " = " ++ fmt_int(i + 2) ++ ",\n");
+  }.acc.concat("")
     ++ "};\n";
   res_extra = match f.ret_mode {
     #directValue -> if match c_type_arena_get(arena, f.ret_c_ty) { #prim(#void) -> true, _ -> false } {
@@ -262,14 +264,14 @@ local emit_exported_fn(
     #err(e) -> #err(e),
     #ok(w_asserts) -> {
       plist0 = loop i {
-        initial .acc = "";
+        initial .acc: [Utf8String] = [];
         while i < f.params.len;
         p = f.params[i] else #outOfBounds -> export_param_plain("", 0);
         if !p.has_default {
           d = emit_c_declarator(arena, p.c_ty, p.name, manifest.standard);
-          acc' = if acc == "" then d else acc ++ ", " ++ d;
+          acc' = acc.push(d);
         };
-      }.acc;
+      }.acc.concat(", ");
       plist1 = match plan.opts_struct_name {
         #none -> plist0,
         #some(oname) -> {
@@ -331,7 +333,7 @@ emit_c_header(arena: CTypeArena, cache: LayoutCache, manifest: ExportManifest) -
       #err(e2) -> #err(e2),
       #ok(ty_txt) -> {
         fr = loop i {
-          initial .acc = pro ++ dl_txt ++ ty_txt;
+          initial .acc: [Utf8String] = [pro ++ dl_txt ++ ty_txt];
           initial .err: #none | #some(FfiExportError) = #none;
           while i < manifest.functions.len && match err { #none -> true, #some(_) -> false };
           fp = manifest.functions[i] else #outOfBounds -> empty_fn_plan(manifest);
@@ -340,13 +342,15 @@ emit_c_header(arena: CTypeArena, cache: LayoutCache, manifest: ExportManifest) -
               err' = #some(e3);
             },
             #ok(ftxt) -> {
-              acc' = acc ++ ftxt;
+              acc' = acc.push(ftxt);
             },
           };
         };
         match fr.err {
           #some(e) -> #err(e),
-          #none -> #ok(fr.acc ++ "#ifdef __cplusplus\n}\n#endif\n#endif /* " ++ upper ++ "_H */\n"),
+          #none -> #ok(
+            fr.acc.concat("") ++ "#ifdef __cplusplus\n}\n#endif\n#endif /* " ++ upper ++ "_H */\n",
+          ),
         }
       },
     },
@@ -363,7 +367,7 @@ local HEX_NIBBLE_MASK = 15;
 escape_json(s: Utf8String) -> Utf8String {
   n = s.byte_len;
   st = loop i {
-    initial .out = "";
+    initial .out: [Utf8String] = [];
     initial .run_start = 0;
     while i < n;
     b = s.byte_at(i) else #outOfBounds -> 0;
@@ -379,11 +383,12 @@ escape_json(s: Utf8String) -> Utf8String {
       } else { "" },
     };
     if esc != "" {
-      out' = out ++ s.slice(run_start, i) ++ esc;
+      out' = out.push(s.slice(run_start, i)).push(esc);
       run_start' = i + 1;
     };
   };
-  if st.run_start < n then st.out ++ s.slice(st.run_start, n) else st.out
+  fin = if st.run_start < n then st.out.push(s.slice(st.run_start, n)) else st.out;
+  fin.concat("")
 }
 
 /// Formats Rust `Debug` name for [CAbiTarget] matching `emit_abi_dump_json`.
@@ -404,7 +409,7 @@ local standard_debug_name(s: AbiStandard) -> Utf8String = match s { #c11 -> "C11
 /// Emits the `"functions": [...]` JSON array body for [manifest].
 local emit_abi_dump_json_funcs(arena: CTypeArena, manifest: ExportManifest) -> Utf8String {
   loop fi {
-    initial .acc = "  ],\n  \"functions\": [\n";
+    initial .acc: [Utf8String] = ["  ],\n  \"functions\": [\n"];
     while fi < manifest.functions.len;
     f = manifest.functions[fi] else #outOfBounds -> empty_fn_plan(manifest);
     comma = if fi + 1 == manifest.functions.len then "" else ",";
@@ -428,8 +433,8 @@ local emit_abi_dump_json_funcs(arena: CTypeArena, manifest: ExportManifest) -> U
       ++ "\"}"
       ++ comma
       ++ "\n";
-    acc' = acc ++ row;
-  }.acc
+    acc' = acc.push(row);
+  }.acc.concat("")
 }
 
 /// Emits a deterministic canonical JSON ABI schema matching `zedc abi dump --json`.
@@ -452,7 +457,7 @@ emit_abi_dump_json(arena: CTypeArena, cache: LayoutCache, manifest: ExportManife
     ++ (if manifest.uses_dlpack then "true" else "false")
     ++ ",\n  \"types\": [\n";
   tr = loop ti {
-    initial .acc = hdr;
+    initial .acc: [Utf8String] = [hdr];
     initial .err: #none | #some(FfiExportError) = #none;
     while ti < manifest.type_plan.ordered_types.len && match err { #none -> true, #some(_) -> false };
     t = manifest.type_plan.ordered_types[ti] else #outOfBounds -> def_te;
@@ -478,12 +483,12 @@ emit_abi_dump_json(arena: CTypeArena, cache: LayoutCache, manifest: ExportManife
           ++ "\"}"
           ++ comma
           ++ "\n";
-        acc' = acc ++ row;
+        acc' = acc.push(row);
       },
     };
   };
   match tr.err {
     #some(e) -> #err(e),
-    #none -> #ok(tr.acc ++ emit_abi_dump_json_funcs(arena, manifest) ++ "  ]\n}\n"),
+    #none -> #ok(tr.acc.concat("") ++ emit_abi_dump_json_funcs(arena, manifest) ++ "  ]\n}\n"),
   }
 }

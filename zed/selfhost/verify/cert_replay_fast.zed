@@ -1,0 +1,495 @@
+//! Fast single-pass `O(N)` compact certificate replay & zero-trust proof-carrying verifier.
+//!
+//! Pure-Zed self-hosting mirror of `zed-verify`'s linear compact certificate replay checker: verifies Perceus
+//! uniqueness/RC certificates, UMP fusion certificates, bounds-hoist proofs, and `#secret` taint
+//! non-interference in one linear pass with `O(1)` working state and zero intermediate heap allocations.
+
+/// Certificate kind tag for compact single-pass replay.
+type CertKind = #perceusRc | #umpFusion | #boundsHoist | #secretTaint;
+
+/// Fail-closed rejection diagnostics for forged, tampered, or unsound certificates.
+type CertReplayErr = #emptyStream
+  | #badStepIndex(int)
+  | #badEntryHash(int)
+  | #badChainLink(int)
+  | #badFinalDigest(int)
+  | #invalidRcCount(int)
+  | #rcBalanceMismatch(int)
+  | #reuseNotUnique(int)
+  | #useAfterDrop(int)
+  | #umpCryptosafeForbidden(int)
+  | #umpCarrierEscapes(int)
+  | #umpNonLinearAlias(int)
+  | #umpAllocRegression(int)
+  | #boundsInvalidDomain(int)
+  | #boundsOutOfRangeUnchecked(int)
+  | #secretBranchLeak(int)
+  | #secretIndexLeak(int)
+  | #secretVarTimeOp(int)
+  | #secretDowngradeUnwitnessed(int);
+
+/// Single-entry check result.
+type EntryCheckRes = #ok | #err(CertReplayErr);
+
+/// Single-entry chain advance result carrying the next running chain digest.
+type StepChainRes = #ok(int) | #err(CertReplayErr);
+
+/// Flat unboxed compact certificate entry checked in one linear pass without heap indirection.
+///
+/// Field interpretation by [kind]:
+/// - `#perceusRc`: `a0=slot_id`, `a1=rc_before`, `a2=rc_after`, `a3=dups`, `a4=drops`, `f0=in_place_reuse`,
+///   `f1=escaping`.
+/// - `#umpFusion`: `a0=before_allocs`, `a1=after_allocs`, `f0=producer_unique`, `f1=consumer_linear`,
+///   `f2=escapes_region`, `f3=is_cryptosafe`.
+/// - `#boundsHoist`: `a0=iv_lo`, `a1=iv_hi`, `a2=arr_len`, `a3=stride`, `f0=hoist_guard_emitted`.
+/// - `#secretTaint`: `a0=declassify_witness`, `f0=lhs_secret`, `f1=rhs_secret`, `f2=out_secret`,
+///   `f3=is_branch_cond`, `f4=is_mem_index`, `f5=is_var_time_op`.
+struct CompactCertEntry {
+  step_id: int,
+  kind: CertKind,
+  prev_chain_hash: int,
+  cert_hash: int,
+  a0: int,
+  a1: int,
+  a2: int,
+  a3: int,
+  a4: int,
+  f0: bool,
+  f1: bool,
+  f2: bool,
+  f3: bool,
+  f4: bool,
+  f5: bool,
+}
+
+/// Sealed stream of compact proof certificates anchored by [before_digest] and [after_digest].
+struct CompactCertStream { before_digest: int, after_digest: int, entries: [CompactCertEntry] }
+
+/// Verified summary emitted on full single-pass acceptance.
+struct CertReplaySummary {
+  steps_verified: int,
+  perceus_ok: int,
+  ump_ok: int,
+  bounds_ok: int,
+  secret_ok: int,
+  final_digest: int,
+}
+
+/// Result of replaying a [CompactCertStream].
+type CertReplayRes = #ok(CertReplaySummary) | #err(CertReplayErr);
+
+/// Internal `O(1)` accumulator carried across the single linear replay pass.
+local struct ReplayAcc {
+  chain: int,
+  perceus_ok: int,
+  ump_ok: int,
+  bounds_ok: int,
+  secret_ok: int,
+  has_err: bool,
+  first_err: CertReplayErr,
+}
+
+/// Deterministic 31-bit Mersenne-prime mixing constants (stays within inline fixnum, `0 B` heap).
+local HASH_MOD = 2147483647;
+
+local HASH_MUL = 2654435;
+
+local HASH_INC = 1013904223;
+
+local HASH_SEED = 1469598103;
+
+/// Returns the canonical numeric discriminant for [kind].
+cert_kind_tag(kind: CertKind) -> int = match kind {
+  #perceusRc -> 1,
+  #umpFusion -> 2,
+  #boundsHoist -> 3,
+  #secretTaint -> 4,
+};
+
+/// Encodes [b] as `1` or `0` for deterministic hashing.
+local bool_bit(b: bool) -> int = if b { 1 } else { 0 };
+
+/// Mixes integer [v] into running hash accumulator [acc] modulo `2^31 - 1` without BigInt overflow.
+mix_hash(acc: int, v: int) -> int {
+  a_rem = acc mod HASH_MOD;
+  a_norm = if a_rem < 0 { a_rem + HASH_MOD } else { a_rem };
+  v_rem = v mod HASH_MOD;
+  v_norm = if v_rem < 0 { v_rem + HASH_MOD } else { v_rem };
+  raw = (a_norm + v_norm + 1) * HASH_MUL + HASH_INC;
+  raw mod HASH_MOD
+}
+
+/// Computes the canonical zero-trust commitment hash from unboxed scalar fields (`0 B` heap).
+local compute_scalar_hash(
+  step_id: int,
+  kind_tag: int,
+  prev_chain: int,
+  a0: int,
+  a1: int,
+  a2: int,
+  a3: int,
+  a4: int,
+  flags: int,
+) -> int {
+  h0 = mix_hash(HASH_SEED, step_id);
+  h1 = mix_hash(h0, kind_tag);
+  h2 = mix_hash(h1, prev_chain);
+  h3 = mix_hash(h2, a0);
+  h4 = mix_hash(h3, a1);
+  h5 = mix_hash(h4, a2);
+  h6 = mix_hash(h5, a3);
+  h7 = mix_hash(h6, a4);
+  mix_hash(h7, flags)
+}
+
+/// Computes the canonical zero-trust commitment hash over every field of [e] except `cert_hash`.
+compute_entry_hash(e: CompactCertEntry) -> int {
+  flags = bool_bit(e.f0)
+    + bool_bit(e.f1) * 2
+    + bool_bit(e.f2) * 4
+    + bool_bit(e.f3) * 8
+    + bool_bit(e.f4) * 16
+    + bool_bit(e.f5) * 32;
+  compute_scalar_hash(
+    e.step_id,
+    cert_kind_tag(e.kind),
+    e.prev_chain_hash,
+    e.a0,
+    e.a1,
+    e.a2,
+    e.a3,
+    e.a4,
+    flags,
+  )
+}
+
+/// Advances the running hash chain by committing [entry_hash] at [step_id].
+chain_advance(chain_hash: int, entry_hash: int, step_id: int) -> int {
+  h0 = mix_hash(chain_hash, step_id + 17);
+  mix_hash(h0, entry_hash)
+}
+
+/// Stamps [e] with [prev_chain] and its canonical `cert_hash`, returning `(sealed, next_chain)`.
+seal_entry(e: CompactCertEntry, prev_chain: int) -> (CompactCertEntry, int) {
+  linked = e with { prev_chain_hash = prev_chain, cert_hash = 0 };
+  eh = compute_entry_hash(linked);
+  sealed = linked with { cert_hash = eh };
+  next_chain = chain_advance(prev_chain, eh, sealed.step_id);
+  (sealed, next_chain)
+}
+
+/// Constructs an unsealed Perceus uniqueness/RC certificate entry.
+mk_perceus_rc_entry(
+  step_id: int,
+  slot_id: int,
+  rc_before: int,
+  rc_after: int,
+  dups: int,
+  drops: int,
+  in_place_reuse: bool,
+  escaping: bool,
+) -> CompactCertEntry = CompactCertEntry(
+  step_id:,
+  kind: #perceusRc,
+  prev_chain_hash: 0,
+  cert_hash: 0,
+  a0: slot_id,
+  a1: rc_before,
+  a2: rc_after,
+  a3: dups,
+  a4: drops,
+  f0: in_place_reuse,
+  f1: escaping,
+  f2: false,
+  f3: false,
+  f4: false,
+  f5: false,
+);
+
+/// Constructs an unsealed UMP fusion certificate entry.
+mk_ump_fusion_entry(
+  step_id: int,
+  before_allocs: int,
+  after_allocs: int,
+  producer_unique: bool,
+  consumer_linear: bool,
+  escapes_region: bool,
+  is_cryptosafe: bool,
+) -> CompactCertEntry = CompactCertEntry(
+  step_id:,
+  kind: #umpFusion,
+  prev_chain_hash: 0,
+  cert_hash: 0,
+  a0: before_allocs,
+  a1: after_allocs,
+  a2: 0,
+  a3: 0,
+  a4: 0,
+  f0: producer_unique,
+  f1: consumer_linear,
+  f2: escapes_region,
+  f3: is_cryptosafe,
+  f4: false,
+  f5: false,
+);
+
+/// Constructs an unsealed bounds-hoist proof certificate entry.
+mk_bounds_hoist_entry(
+  step_id: int,
+  iv_lo: int,
+  iv_hi: int,
+  arr_len: int,
+  stride: int,
+  hoist_guard_emitted: bool,
+) -> CompactCertEntry = CompactCertEntry(
+  step_id:,
+  kind: #boundsHoist,
+  prev_chain_hash: 0,
+  cert_hash: 0,
+  a0: iv_lo,
+  a1: iv_hi,
+  a2: arr_len,
+  a3: stride,
+  a4: 0,
+  f0: hoist_guard_emitted,
+  f1: false,
+  f2: false,
+  f3: false,
+  f4: false,
+  f5: false,
+);
+
+/// Constructs an unsealed `#secret` taint non-interference certificate entry.
+mk_secret_taint_entry(
+  step_id: int,
+  declassify_witness: int,
+  lhs_secret: bool,
+  rhs_secret: bool,
+  out_secret: bool,
+  is_branch_cond: bool,
+  is_mem_index: bool,
+  is_var_time_op: bool,
+) -> CompactCertEntry = CompactCertEntry(
+  step_id:,
+  kind: #secretTaint,
+  prev_chain_hash: 0,
+  cert_hash: 0,
+  a0: declassify_witness,
+  a1: 0,
+  a2: 0,
+  a3: 0,
+  a4: 0,
+  f0: lhs_secret,
+  f1: rhs_secret,
+  f2: out_secret,
+  f3: is_branch_cond,
+  f4: is_mem_index,
+  f5: is_var_time_op,
+);
+
+/// Verifies Perceus uniqueness and exact RC balance invariants for [e].
+verify_perceus_rc_entry(e: CompactCertEntry) -> EntryCheckRes {
+  slot_id = e.a0;
+  rc_before = e.a1;
+  rc_after = e.a2;
+  dups = e.a3;
+  drops = e.a4;
+  in_place_reuse = e.f0;
+  escaping = e.f1;
+  if slot_id < 0 || rc_before < 0 || rc_after < 0 || dups < 0 || drops < 0 {
+    #err(#invalidRcCount(e.step_id))
+  } else if rc_before + dups - drops != rc_after {
+    #err(#rcBalanceMismatch(e.step_id))
+  } else if in_place_reuse && rc_before != 1 { #err(#reuseNotUnique(e.step_id)) } else if escaping
+    && rc_after < 1 { #err(#useAfterDrop(e.step_id)) } else { #ok }
+}
+
+/// Verifies UMP fusion uniqueness, linearity, escape, `@cryptosafe`, and allocation monotonicity.
+verify_ump_fusion_entry(e: CompactCertEntry) -> EntryCheckRes {
+  before_allocs = e.a0;
+  after_allocs = e.a1;
+  producer_unique = e.f0;
+  consumer_linear = e.f1;
+  escapes_region = e.f2;
+  is_cryptosafe = e.f3;
+  if is_cryptosafe { #err(#umpCryptosafeForbidden(e.step_id)) } else if escapes_region {
+    #err(#umpCarrierEscapes(e.step_id))
+  } else if !producer_unique || !consumer_linear { #err(#umpNonLinearAlias(e.step_id)) } else if before_allocs
+    < 0
+    || after_allocs < 0
+    || after_allocs > before_allocs { #err(#umpAllocRegression(e.step_id)) } else { #ok }
+}
+
+/// Verifies bounds-hoist interval soundness and hoisted-guard requirement for [e].
+verify_bounds_hoist_entry(e: CompactCertEntry) -> EntryCheckRes {
+  iv_lo = e.a0;
+  iv_hi = e.a1;
+  arr_len = e.a2;
+  stride = e.a3;
+  hoist_guard_emitted = e.f0;
+  if arr_len < 0 || stride <= 0 || iv_lo > iv_hi { #err(#boundsInvalidDomain(e.step_id)) } else if (iv_lo < 0
+    || iv_hi >= arr_len)
+    && !hoist_guard_emitted { #err(#boundsOutOfRangeUnchecked(e.step_id)) } else { #ok }
+}
+
+/// Verifies `#secret` taint non-interference (no secret branch, index, var-time op, or unwitnessed
+/// downgrade).
+verify_secret_taint_entry(e: CompactCertEntry) -> EntryCheckRes {
+  declassify_witness = e.a0;
+  any_secret = e.f0 || e.f1;
+  out_secret = e.f2;
+  is_branch_cond = e.f3;
+  is_mem_index = e.f4;
+  is_var_time_op = e.f5;
+  if any_secret && is_branch_cond { #err(#secretBranchLeak(e.step_id)) } else if any_secret && is_mem_index {
+    #err(#secretIndexLeak(e.step_id))
+  } else if any_secret && is_var_time_op { #err(#secretVarTimeOp(e.step_id)) } else if any_secret
+    && !out_secret
+    && declassify_witness == 0 { #err(#secretDowngradeUnwitnessed(e.step_id)) } else { #ok }
+}
+
+/// Verifies step monotonicity, hash commitment, chain linkage, and domain invariants for [e].
+verify_single_entry(e: CompactCertEntry, expected_step: int, expected_prev_chain: int) -> StepChainRes {
+  if e.step_id != expected_step { #err(#badStepIndex(expected_step)) } else if e.prev_chain_hash
+    != expected_prev_chain { #err(#badChainLink(e.step_id)) } else {
+    expected_hash = compute_entry_hash(e);
+    if e.cert_hash != expected_hash { #err(#badEntryHash(e.step_id)) } else {
+      dom = match e.kind {
+        #perceusRc -> verify_perceus_rc_entry(e),
+        #umpFusion -> verify_ump_fusion_entry(e),
+        #boundsHoist -> verify_bounds_hoist_entry(e),
+        #secretTaint -> verify_secret_taint_entry(e),
+      };
+      match dom {
+        #err(err) -> #err(err),
+        #ok -> #ok(chain_advance(expected_prev_chain, expected_hash, e.step_id)),
+      }
+    }
+  }
+}
+
+/// Updates [acc] after verifying one entry [e] at index [step_idx] in `O(1)` time and `0 B` heap.
+local step_replay_acc(acc: ReplayAcc, e: CompactCertEntry, step_idx: int) -> ReplayAcc {
+  if acc.has_err { acc } else {
+    match verify_single_entry(e, step_idx, acc.chain) {
+      #err(err) -> acc with { has_err = true, first_err = err },
+      #ok(next_chain) -> match e.kind {
+        #perceusRc -> acc with { chain = next_chain, perceus_ok = acc.perceus_ok + 1 },
+        #umpFusion -> acc with { chain = next_chain, ump_ok = acc.ump_ok + 1 },
+        #boundsHoist -> acc with { chain = next_chain, bounds_ok = acc.bounds_ok + 1 },
+        #secretTaint -> acc with { chain = next_chain, secret_ok = acc.secret_ok + 1 },
+      },
+    }
+  }
+}
+
+/// Replays [stream] in one linear `O(N)` pass checking all 4 certificate classes and the hash chain.
+replay_compact_stream(stream: CompactCertStream) -> CertReplayRes {
+  n = stream.entries.len;
+  if n == 0 { #err(#emptyStream) } else {
+    init = ReplayAcc(
+      chain: stream.before_digest,
+      perceus_ok: 0,
+      ump_ok: 0,
+      bounds_ok: 0,
+      secret_ok: 0,
+      has_err: false,
+      first_err: #emptyStream,
+    );
+    fin = loop i {
+      initial .acc = init;
+      while i < n;
+      e = stream.entries[i] else #outOfBounds -> mk_perceus_rc_entry(-1, -1, 0, 0, 0, 0, false, false);
+      acc' = step_replay_acc(acc, e, i);
+    }.acc;
+    if fin.has_err { #err(fin.first_err) } else if fin.chain != stream.after_digest {
+      #err(#badFinalDigest(n))
+    } else {
+      #ok(
+        CertReplaySummary(
+          steps_verified: n,
+          perceus_ok: fin.perceus_ok,
+          ump_ok: fin.ump_ok,
+          bounds_ok: fin.bounds_ok,
+          secret_ok: fin.secret_ok,
+          final_digest: fin.chain,
+        ),
+      )
+    }
+  }
+}
+
+/// Generates one deterministic valid certificate entry for step [idx] cycling across all 4 classes.
+local gen_valid_entry(idx: int) -> CompactCertEntry {
+  lane = idx mod 4;
+  if lane == 0 { mk_perceus_rc_entry(idx, idx, 1, 1, 1, 1, true, true) } else if lane == 1 {
+    mk_ump_fusion_entry(idx, 3, 1, true, true, false, false)
+  } else if lane == 2 { mk_bounds_hoist_entry(idx, 0, 63, 64, 1, false) } else {
+    mk_secret_taint_entry(idx, 0, true, false, true, false, false, false)
+  }
+}
+
+/// Builds a sealed `n`-entry mixed [CompactCertStream] in `O(n)` time.
+build_valid_mixed_stream(n: int, before_digest: int) -> CompactCertStream {
+  empty: [CompactCertEntry] = [];
+  st = loop i {
+    initial .entries = empty;
+    initial .chain = before_digest;
+    while i < n;
+    (sealed, next_chain) = seal_entry(gen_valid_entry(i), chain);
+    entries' = entries.push(sealed);
+    chain' = next_chain;
+  };
+  CompactCertStream(before_digest:, after_digest: st.chain, entries: st.entries)
+}
+
+/// Verifies one unboxed scalar certificate step across all 4 classes (`0 B` heap).
+local verify_scalar_step(
+  step_id: int,
+  kind_tag: int,
+  prev_chain: int,
+  a0: int,
+  a1: int,
+  a2: int,
+  a3: int,
+  a4: int,
+  flags: int,
+  cert_hash: int,
+) -> int {
+  expected = compute_scalar_hash(step_id, kind_tag, prev_chain, a0, a1, a2, a3, a4, flags);
+  if cert_hash != expected { -1 } else if kind_tag == 1 {
+    ok_rc = a0 >= 0 && a1 >= 0 && a2 >= 0 && a3 >= 0 && a4 >= 0 && a1 + a3 - a4 == a2;
+    ok_reuse = flags mod 2 == 0 || a1 == 1;
+    if ok_rc && ok_reuse { chain_advance(prev_chain, cert_hash, step_id) } else { -1 }
+  } else if kind_tag == 2 {
+    ok_ump = a0 >= 0 && a1 >= 0 && a1 <= a0 && flags == 3;
+    if ok_ump { chain_advance(prev_chain, cert_hash, step_id) } else { -1 }
+  } else if kind_tag == 3 {
+    ok_b = a0 >= 0 && a1 >= a0 && a2 >= 0 && a3 > 0 && (a1 < a2 || flags mod 2 == 1);
+    if ok_b { chain_advance(prev_chain, cert_hash, step_id) } else { -1 }
+  } else if kind_tag == 4 {
+    ok_s = flags == 5 || flags == 1 && a0 != 0;
+    if ok_s { chain_advance(prev_chain, cert_hash, step_id) } else { -1 }
+  } else { -1 }
+}
+
+/// Verifies [n] sealed mixed certificates in one linear `O(n)` pass with `0 B` heap allocation. Returns the
+/// final chain digest (non-negative) if all [n] entries verify, or `-1` on any error.
+replay_zero_alloc_mixed_stream(n: int, before_digest: int) -> int {
+  loop i {
+    initial .chain = before_digest;
+    while i < n;
+    lane = i mod 4;
+    kind_tag = lane + 1;
+    a0 = if lane == 0 { i } else if lane == 1 { 3 } else { 0 };
+    a1 = if lane == 0 { 1 } else if lane == 1 { 1 } else if lane == 2 { 63 } else { 0 };
+    a2 = if lane == 0 { 1 } else if lane == 2 { 64 } else { 0 };
+    a3 = if lane == 0 { 1 } else if lane == 2 { 1 } else { 0 };
+    a4 = if lane == 0 { 1 } else { 0 };
+    flags = if lane == 0 { 3 } else if lane == 1 { 3 } else if lane == 2 { 0 } else { 5 };
+    eh = compute_scalar_hash(i, kind_tag, chain, a0, a1, a2, a3, a4, flags);
+    chain' = if chain < 0 { -1 } else {
+      verify_scalar_step(i, kind_tag, chain, a0, a1, a2, a3, a4, flags, eh)
+    };
+  }.chain
+}

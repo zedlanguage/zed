@@ -25,11 +25,8 @@ import check.elab.kernel_bridge_coll.patch.{
 };
 import check.elab.kernel_bridge_step.{KernelLowerer, kalloc, kfresh_sym};
 
-/// Zero bound constant for OOB and non-empty edit checks.
-local ZERO_INT = 0;
-
-/// Step offset `1` for ranked function-patch lazy tail iteration.
-local ONE_INT = 1;
+/// Auto-total constant map of local numeric constants.
+local C = { #zeroInt -> 0, #oneInt -> 1 };
 
 /// Dispatches one array edit atom (`#set`, `#update`) onto array accumulator [acc].
 local emit_karray_edit(
@@ -147,7 +144,7 @@ emit_karray_patch_full(
         (cb, ksv) = kpatch_var(ca, ks_s, span);
         (cc, k_t) = kpatch_prim(cb, #tupleGet, [ksv, idx], span);
         (cd, kv0) = kpatch_var(cc, k_s, span);
-        (ce, z) = kpatch_lit_int(cd, ZERO_INT, span);
+        (ce, z) = kpatch_lit_int(cd, C[#zeroInt], span);
         (cf, ge0) = kpatch_prim(ce, #ge, [kv0, z], span);
         (cg, ltn) = kpatch_prim2_vars(cf, #lt, k_s, len_s, span);
         (ch, in_b) = kpatch_prim(cg, #and, [ge0, ltn], span);
@@ -248,15 +245,15 @@ local emit_kranked_fn_hit(
   (c3, v_s) = kfresh_sym(c2);
   (c4, edits_t) = kpatch_prim(c3, #mapValues, [raw_e], span);
   (c5, n_ed) = kpatch_prim1(c4, #arrayLen, es_s, span);
-  (c6, z0) = kpatch_lit_int(c5, ZERO_INT, span);
+  (c6, z0) = kpatch_lit_int(c5, C[#zeroInt], span);
   (c7, nv) = kpatch_var(c6, n_s, span);
   (c8, has_ed) = kpatch_prim(c7, #lt, [z0, nv], span);
   (c9, empty_br) = kpatch_app1(c8, f_s, x_s, span);
   (c10, esv0) = kpatch_var(c9, es_s, span);
-  (c11, idx0) = kpatch_lit_int(c10, ZERO_INT, span);
+  (c11, idx0) = kpatch_lit_int(c10, C[#zeroInt], span);
   (c12, first) = kpatch_prim(c11, #tupleGet, [esv0, idx0], span);
   (c13, nv1) = kpatch_var(c12, n_s, span);
-  (c14, one1) = kpatch_lit_int(c13, ONE_INT, span);
+  (c14, one1) = kpatch_lit_int(c13, C[#oneInt], span);
   (c15, rem) = kpatch_prim(c14, #sub, [nv1, one1], span);
   (c16, init_set) = kpatch_var(c15, v_s, span);
   (c17, lazy_br) = emit_kcounted_gen(
@@ -265,7 +262,7 @@ local emit_kranked_fn_hit(
     init_set,
     span,
     (c, k, cur) -> {
-      (q1, one_t) = kpatch_lit_int(c, ONE_INT, span);
+      (q1, one_t) = kpatch_lit_int(c, C[#oneInt], span);
       (q2, eidx) = kpatch_prim(q1, #add, [k, one_t], span);
       (q3, esv) = kpatch_var(q2, es_s, span);
       (q4, ed) = kpatch_prim(q3, #tupleGet, [esv, eidx], span);

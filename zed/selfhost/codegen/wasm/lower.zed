@@ -292,15 +292,15 @@ wasm_emit_func(
   );
   reg = s3_region_at(zir, root);
   h1 = loop i {
-    initial .s = "(func $zir" ++ int_dec_str(id);
+    initial .s: [Utf8String] = ["(func $zir" ++ int_dec_str(id)];
     while i < reg.params.len;
-    s' = s ++ " (param $" ++ value_id_show(reg.params[i] else #outOfBounds -> 0) ++ " i64)";
-  }.s;
+    s' = s.push(" (param $" ++ value_id_show(reg.params[i] else #outOfBounds -> 0) ++ " i64)");
+  }.s.concat("");
   head = loop i {
-    initial .s = h1;
+    initial .s: [Utf8String] = [h1];
     while i < reg.results.len;
-    s' = s ++ " (result i64)";
-  }.s;
+    s' = s.push(" (result i64)");
+  }.s.concat("");
   pre = match simd_kernel { #some(k) -> wasm_simd_dispatch(init0, k, zir, reg), #none -> #ok(init0) };
   match pre {
     #err(e) -> #err(e),

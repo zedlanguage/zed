@@ -160,10 +160,10 @@ local step_canon_val(va: ValArena, vid: ValId, rest: [FmtStep], out: Utf8String)
 
 /// Formats raw unsigned bytes as lowercase hex pairs.
 local format_hex_bytes(bs: [int]) -> Utf8String = loop i {
-  initial .out = "";
+  initial .out: [Utf8String] = [];
   while i < bs.len;
-  out' = out ++ byte_hex(get_int(bs, i, 0));
-}.out;
+  out' = out.push(byte_hex(get_int(bs, i, 0)));
+}.out.concat("");
 
 /// Formats canonical `IntRange` payload.
 local format_int_range_canon(r: IntRange) -> Utf8String = match r.end {
@@ -173,12 +173,12 @@ local format_int_range_canon(r: IntRange) -> Utf8String = match r.end {
 
 /// Formats canonical `IntervalSet` elements.
 local format_ivs_canon(ivs: [ClosedI64]) -> Utf8String = loop i {
-  initial .out = "";
+  initial .out: [Utf8String] = [];
   while i < ivs.len;
   iv = ivs[i] else #outOfBounds -> ClosedI64(lo: 0, hi: 0);
   piece = int_to_str(iv.lo) ++ "..=" ++ int_to_str(iv.hi);
-  out' = if i == 0 then piece else out ++ "," ++ piece;
-}.out;
+  out' = out.push(piece);
+}.out.concat(",");
 
 /// Pushes canonical atom prefix and optional parenthesized payload steps onto [stack].
 local push_canon_atom(stack: [FmtStep], out: Utf8String, id: int, payload: [ValId]) -> (

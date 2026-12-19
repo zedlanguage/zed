@@ -1,0 +1,260 @@
+//! Core SDF dataflow types, exact interval forward/backward bit-width inference, and arithmetic helpers for
+//! `#hdl` synthesis (`zed/backend/hdl_full/sdf_types.zed`, `PortCaps = []`, `docs/TODO.md` §10.1).
+
+/// Total constant map for bit-width bounds and interval arithmetic.
+local WIDTH_C = { #min_bits -> 1, #max_bits -> 64, #one -> 1, #two -> 2 };
+
+/// Operator tag for an SDF pipeline actor.
+type SdfOp = #inPort | #constOp | #addOp | #subOp | #mulOp | #shlOp | #shrOp | #regOp | #outPort;
+
+/// Pairwise Bluespec guarded atomic rule conflict classification.
+type RuleConflict = #conflictFree | #seqComposable | #conflict;
+
+/// Fail-closed SDF synthesis diagnostic atom.
+type SdfError = #zeroRate | #inconsistentRates | #deadlock | #emptyGraph;
+
+/// Static-shape SDF actor node with forward interval and inferred/demanded bit-widths.
+struct SdfActor {
+  id: int,
+  op: SdfOp,
+  in_a: int,
+  in_b: int,
+  param: int,
+  min_val: int,
+  max_val: int,
+  signed: bool,
+  fwd_bits: int,
+  demand_bits: int,
+  final_bits: int,
+}
+
+/// Directed bounded-queue SDF FIFO channel connecting two actors.
+struct SdfChannel {
+  id: int,
+  src: int,
+  dst: int,
+  prod_rate: int,
+  cons_rate: int,
+  init_tokens: int,
+  width_bits: int,
+  fifo_depth: int,
+}
+
+/// Input SDF dataflow graph for static-shape hardware synthesis.
+struct SdfGraph { actors: [SdfActor], channels: [SdfChannel] }
+
+/// Bluespec-style guarded atomic rule synthesized for a single SDF actor.
+struct GuardedRule {
+  rule_id: int,
+  actor_id: int,
+  priority: int,
+  in_ch_a: int,
+  in_ch_b: int,
+  out_ch: int,
+  cons_rate_a: int,
+  cons_rate_b: int,
+  prod_rate: int,
+}
+
+/// Verified SDF synthesis plan containing repetition vector, sized FIFOs, inferred widths, and rules.
+struct SdfSynthPlan {
+  actors: [SdfActor],
+  channels: [SdfChannel],
+  rep_vec: [int],
+  rules: [GuardedRule],
+  total_fifo_bits: int,
+}
+
+/// Fallback actor sentinel for total indexing.
+dummy_actor() -> SdfActor = SdfActor(
+  id: 0,
+  op: #constOp,
+  in_a: -1,
+  in_b: -1,
+  param: 0,
+  min_val: 0,
+  max_val: 0,
+  signed: false,
+  fwd_bits: 1,
+  demand_bits: 1,
+  final_bits: 1,
+);
+
+/// Fallback channel sentinel for total indexing.
+dummy_ch() -> SdfChannel = SdfChannel(
+  id: 0,
+  src: -1,
+  dst: -1,
+  prod_rate: 1,
+  cons_rate: 1,
+  init_tokens: 0,
+  width_bits: 1,
+  fifo_depth: 1,
+);
+
+/// Returns the non-negative greatest common divisor of [a] and [b].
+sdf_gcd(a: int, b: int) -> int = loop _step {
+  initial .x = abs(a);
+  initial .y = abs(b);
+  while y != 0;
+  x' = y;
+  y' = x mod y else #divByZero -> 0;
+}.x;
+
+/// Returns the least common multiple of positive integers [a] and [b].
+sdf_lcm(a: int, b: int) -> int {
+  g = sdf_gcd(a, b);
+  if g <= 0 { 0 } else { abs(a) div g * abs(b) }
+}
+
+/// Clamps [v] into `int[0..]` (capped at `63`) for total shift operations.
+clamp_shift(v: int) -> int[0..] = if v <= 0 { 0 } else if v >= 63 { 63 } else { v };
+
+/// Clamps [v] to `[lo, hi]`.
+local clamp_int(v: int, lo: int, hi: int) -> int = if v < lo { lo } else if v > hi { hi } else { v };
+
+/// Reads an `[int]` element with fallback [fb].
+get_i(xs: [int], idx: int, fb: int) -> int = xs[idx] else #outOfBounds -> fb;
+
+/// Sets an `[int]` element without `RC=2` fallback aliasing.
+set_i(xs: [int], idx: int, val: int) -> [int] = xs.set(idx, val) else #outOfBounds -> [];
+
+/// Constructs an `n`-element `[int]` filled with [init_val].
+make_i_vec(n: int, init_val: int) -> [int] = loop i {
+  initial out: [int] = [];
+  while i < n;
+  out' = out.push(init_val);
+  out'
+};
+
+/// Computes minimal exact bit-width required to represent signed or unsigned interval `[lo, hi]`.
+interval_bit_width(lo: int, hi: int, signed: bool) -> int {
+  lo_v = if lo <= hi { lo } else { hi };
+  hi_v = if lo <= hi { hi } else { lo };
+  if signed || lo_v < 0 {
+    mag_hi = if hi_v >= 0 { hi_v + 1 } else { 1 };
+    mag_lo = if lo_v < 0 { abs(lo_v) } else { 1 };
+    mag = if mag_hi >= mag_lo { mag_hi } else { mag_lo };
+    bits = loop _s {
+      initial .w = 0;
+      initial .cap = WIDTH_C[#one];
+      while cap < mag && w < WIDTH_C[#max_bits] - 1;
+      w' = w + 1;
+      cap' = cap * WIDTH_C[#two];
+    }.w;
+    if bits + 1 > WIDTH_C[#max_bits] { WIDTH_C[#max_bits] } else { bits + 1 }
+  } else {
+    mag = if hi_v > 0 { hi_v } else { 0 };
+    loop _s {
+      initial .w = WIDTH_C[#min_bits];
+      initial .cap = WIDTH_C[#two];
+      while cap <= mag && w < WIDTH_C[#max_bits];
+      w' = w + 1;
+      cap' = cap * WIDTH_C[#two];
+    }.w
+  }
+}
+
+/// Evaluates forward interval `(lo, hi)` for actor [a] given operand intervals.
+local eval_forward_interval(a: SdfActor, lo_a: int, hi_a: int, lo_b: int, hi_b: int) -> (
+  int,
+  int,
+) = match a.op {
+  #inPort -> (a.min_val, a.max_val),
+  #constOp -> (a.param, a.param),
+  #addOp -> (lo_a + lo_b, hi_a + hi_b),
+  #subOp -> (lo_a - hi_b, hi_a - lo_b),
+  #mulOp -> {
+    p0 = lo_a * lo_b;
+    p1 = lo_a * hi_b;
+    p2 = hi_a * lo_b;
+    p3 = hi_a * hi_b;
+    (min(min(p0, p1), min(p2, p3)), max(max(p0, p1), max(p2, p3)))
+  },
+  #shlOp -> {
+    factor = shl(1, clamp_shift(a.param));
+    (lo_a * factor, hi_a * factor)
+  },
+  #shrOp -> {
+    sh = clamp_shift(a.param);
+    (shr(lo_a, sh), shr(hi_a, sh))
+  },
+  #regOp -> (lo_a, hi_a),
+  #outPort -> (lo_a, hi_a),
+};
+
+/// Forward interval bit-width pass over topologically ordered [actors].
+local forward_infer_widths(actors: [SdfActor]) -> [SdfActor] = loop i {
+  initial out: [SdfActor] = [];
+  while i < actors.len;
+  a = actors[i] else #outOfBounds -> dummy_actor();
+  src_a = if a.in_a >= 0 && a.in_a < out.len { out[a.in_a] else #outOfBounds -> a } else { a };
+  src_b = if a.in_b >= 0 && a.in_b < out.len { out[a.in_b] else #outOfBounds -> a } else { a };
+  (lo, hi) = eval_forward_interval(a, src_a.min_val, src_a.max_val, src_b.min_val, src_b.max_val);
+  sgn = a.signed || lo < 0;
+  fb = interval_bit_width(lo, hi, sgn);
+  out' = out.push(
+    SdfActor(
+      id: a.id,
+      op: a.op,
+      in_a: a.in_a,
+      in_b: a.in_b,
+      param: a.param,
+      min_val: lo,
+      max_val: hi,
+      signed: sgn,
+      fwd_bits: fb,
+      demand_bits: a.demand_bits,
+      final_bits: fb,
+    ),
+  );
+  out'
+};
+
+/// Backward demand narrowing pass propagating consumer bit demands from outputs to inputs.
+local backward_narrow_widths(actors: [SdfActor]) -> [SdfActor] {
+  n = actors.len;
+  demands = loop step {
+    initial .dem = make_i_vec(n, 0);
+    while step < n;
+    idx = n - 1 - step;
+    a = actors[idx] else #outOfBounds -> dummy_actor();
+    cur_d = get_i(dem, idx, 0);
+    eff_d = if a.op == #outPort {
+      clamp_int(a.demand_bits, WIDTH_C[#min_bits], WIDTH_C[#max_bits])
+    } else if cur_d > 0 { cur_d } else { a.fwd_bits };
+    d1 = set_i(dem, idx, eff_d);
+    op_d = match a.op {
+      #shrOp -> clamp_int(eff_d + clamp_shift(a.param), WIDTH_C[#min_bits], WIDTH_C[#max_bits]),
+      _ -> eff_d,
+    };
+    d2 = if a.in_a >= 0 && a.in_a < n { set_i(d1, a.in_a, max(get_i(d1, a.in_a, 0), op_d)) } else { d1 };
+    dem' = if a.in_b >= 0 && a.in_b < n { set_i(d2, a.in_b, max(get_i(d2, a.in_b, 0), op_d)) } else { d2 };
+  }.dem;
+  loop i {
+    initial out: [SdfActor] = [];
+    while i < n;
+    a = actors[i] else #outOfBounds -> dummy_actor();
+    db = clamp_int(get_i(demands, i, a.fwd_bits), WIDTH_C[#min_bits], WIDTH_C[#max_bits]);
+    fb = clamp_int(min(a.fwd_bits, db), WIDTH_C[#min_bits], WIDTH_C[#max_bits]);
+    out' = out.push(
+      SdfActor(
+        id: a.id,
+        op: a.op,
+        in_a: a.in_a,
+        in_b: a.in_b,
+        param: a.param,
+        min_val: a.min_val,
+        max_val: a.max_val,
+        signed: a.signed,
+        fwd_bits: a.fwd_bits,
+        demand_bits: db,
+        final_bits: fb,
+      ),
+    );
+    out'
+  }
+}
+
+/// Runs forward interval inference followed by backward demand narrowing on [actors].
+infer_bit_widths(actors: [SdfActor]) -> [SdfActor] = backward_narrow_widths(forward_infer_widths(actors));

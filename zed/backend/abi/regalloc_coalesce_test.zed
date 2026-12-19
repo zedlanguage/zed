@@ -4,7 +4,7 @@
 
 import consts.{A64_GPR, NO_REG, X64_ARCH, X64_GPR};
 import reg_model.{ArchRegModel, OP_CLASS, arch_reg_model_from_abi};
-import regalloc.{RaProgram, verify_ra_result, wimmer_franz_alloc};
+import regalloc.{RaProgram, verify_ra_result, wimmer_franz_alloc, wimmer_franz_alloc_weighted};
 import regalloc_coalesce.{
   RaMoveHints,
   count_emitted_moves,
@@ -12,7 +12,7 @@ import regalloc_coalesce.{
   wimmer_franz_alloc_coalesced,
 };
 import regalloc_opt.{verify_ra_opt_result, wimmer_franz_alloc_opt};
-import regalloc_split.{RaSpillPolicy, spill_weight_for_depth};
+import regalloc_split.{RaSpillPolicy, ra_spill_policy_auto, spill_weight_for_depth};
 import spec.{TARGET_ID, abi_spec_for_target};
 import util.{fill_i, gi};
 
@@ -354,3 +354,108 @@ test_regalloc_coalescing_negative_controls() -> bool {
   };
   x18_ok && clob_ok
 }
+
+/// Verifies `regalloc.zed` native loop-depth weighting (`wimmer_franz_alloc_weighted`), `OP_CLASS[#const]`
+/// auto-rematerialization (`ra_spill_policy_auto`), and per-call-site saturation splitting.
+test_regalloc_weighted_auto_remat_and_per_call_split() -> bool = match abi_spec_for_target(
+  TARGET_ID[#x86_64Linux],
+) {
+  #invalidTarget -> false,
+  sp -> {
+    m = arch_reg_model_from_abi(sp);
+    k = m.pool_gpr_regs.len;
+    n = k + COALESCE_TEST[#pressureExtra];
+    starts = loop i {
+      initial .o: [int] = [];
+      while i < n;
+      o' = o.push(i);
+    }.o;
+    ends = loop i {
+      initial .o: [int] = [];
+      while i < n;
+      o' = o.push(if i < COALESCE_TEST[#pressureExtra] then n + 8 else n + 32 + i);
+    }.o;
+    depths = loop i {
+      initial .o: [int] = [];
+      while i < n;
+      o' = o.push(if i < COALESCE_TEST[#pressureExtra] then 0 else COALESCE_TEST[#hotLoopDepth]);
+    }.o;
+    opcs = loop i {
+      initial .o: [int] = [];
+      while i < n;
+      o' = o.push(if i < COALESCE_TEST[#pressureExtra] then OP_CLASS[#const] else OP_CLASS[#alu]);
+    }.o;
+    prog = RaProgram(
+      num_vregs: n,
+      start_pos: starts,
+      end_pos: ends,
+      is_vec: fill_i(n, 0),
+      fixed_reg: fill_i(n, NO_REG),
+      op_class: opcs,
+      src0_vreg: fill_i(n, NO_REG),
+      src1_vreg: fill_i(n, NO_REG),
+      call_positions: [],
+      clobber_pos: [],
+      clobber_mask: [],
+      out_arg_bytes: 0,
+    );
+    ok_w = match wimmer_franz_alloc_weighted(m, prog, depths) {
+      #reservedRegViolation -> false,
+      r -> {
+        hot_ok = loop i {
+          initial .ok = true;
+          while i < n && ok;
+          if i >= COALESCE_TEST[#pressureExtra] && gi(r.vreg_phys, i, NO_REG) < 0 {
+            ok' = false;
+          };
+        }.ok;
+        verify_ra_result(m, prog, r) && hot_ok
+      },
+    };
+    auto_pol = ra_spill_policy_auto(prog, depths, false);
+    ok_auto = match wimmer_franz_alloc_opt(m, prog, ra_move_hints_empty(n), auto_pol) {
+      #reservedRegViolation -> false,
+      opt -> verify_ra_opt_result(m, auto_pol, opt)
+        && opt.remat_count == COALESCE_TEST[#pressureExtra]
+        && opt.res.spill_layout.gpr_spill_count == 0
+        && opt.weighted_spill_cost == 0,
+    };
+    // Two sequential non-overlapping call-crossing waves across 2 distinct calls must not split.
+    cal_cnt = m.pool_gpr_regs.len - m.pool_gpr_caller_count;
+    seq_n = cal_cnt * 2;
+    c0 = 10;
+    c1 = 40;
+    seq_s = loop i {
+      initial .o: [int] = [];
+      while i < seq_n;
+      o' = o.push(if i < cal_cnt then i else 30 + (i - cal_cnt));
+    }.o;
+    seq_e = loop i {
+      initial .o: [int] = [];
+      while i < seq_n;
+      o' = o.push(if i < cal_cnt then 20 + i else 50 + (i - cal_cnt));
+    }.o;
+    seq_prog = RaProgram(
+      num_vregs: seq_n,
+      start_pos: seq_s,
+      end_pos: seq_e,
+      is_vec: fill_i(seq_n, 0),
+      fixed_reg: fill_i(seq_n, NO_REG),
+      op_class: fill_i(seq_n, OP_CLASS[#alu]),
+      src0_vreg: fill_i(seq_n, NO_REG),
+      src1_vreg: fill_i(seq_n, NO_REG),
+      call_positions: [c0, c1],
+      clobber_pos: [],
+      clobber_mask: [],
+      out_arg_bytes: 0,
+    );
+    seq_pol = ra_spill_policy_auto(seq_prog, fill_i(seq_n, 0), true);
+    ok_seq = match wimmer_franz_alloc_opt(m, seq_prog, ra_move_hints_empty(seq_n), seq_pol) {
+      #reservedRegViolation -> false,
+      opt -> verify_ra_opt_result(m, seq_pol, opt)
+        && opt.split_count == 0
+        && opt.res.spill_layout.gpr_spill_count == 0,
+    };
+    ok_w && ok_auto && ok_seq
+  },
+};

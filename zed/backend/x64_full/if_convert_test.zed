@@ -1,0 +1,464 @@
+//! Comprehensive unit, integration, DOIT, negative-control, and scaling tests for
+//! `zed/backend/x64_full/if_convert.zed` (DOCS/TODO §10.5, `PortCaps = []`).
+
+import bytes_util.{fill_ints, gi};
+import decode.{decode_stream};
+import if_convert.{x64_if_arm_is_pure_trap_free};
+import inst.{CC, OP, X64Inst};
+import ir.{IR, IrFunc, TY};
+import lower.{lower_plan, lower_plan_unopt};
+import lower_clever.{x64_analyze_clever_plan};
+import regalloc.{regalloc_fn};
+
+/// Test scoring weights and register allocator budgets.
+local TK = {
+  #max_callee -> 5,
+  #max_caller -> 4,
+  #max_xmm -> 8,
+  #w1 -> 1,
+  #w2 -> 10,
+  #w3 -> 100,
+  #w4 -> 1000,
+  #w5 -> 10000,
+  #w6 -> 100000,
+};
+
+/// Decoded instruction stream metrics for verifying branchless `CMOV` emission and flag liveness.
+struct StreamMetrics {
+  ok: bool,
+  cmovs: int,
+  jccs: int,
+  setccs: int,
+  first_cmp: int,
+  last_add: int,
+  first_cmov: int,
+  last_cmov: int,
+}
+
+/// Scans decoded x86-64 machine code for `cmovcc`, `jcc`, `setcc`, `cmp`, and `add` positions.
+local scan_x64_code(code: [int]) -> StreamMetrics = match decode_stream(code) {
+  #decodeError -> StreamMetrics(
+    ok: false,
+    cmovs: 0,
+    jccs: 0,
+    setccs: 0,
+    first_cmp: -1,
+    last_add: -1,
+    first_cmov: -1,
+    last_cmov: -1,
+  ),
+  insns -> {
+    res = loop k {
+      initial .cmovs = 0;
+      initial .jccs = 0;
+      initial .setccs = 0;
+      initial .fcmp = -1;
+      initial .ladd = -1;
+      initial .fcmov = -1;
+      initial .lcmov = -1;
+      while k < insns.len;
+      ins = insns[k]
+        else #outOfBounds -> X64Inst(op: -1, dst: 0, src: 0, src2: 0, disp: 0, imm: 0, scale: 0, cc: 0);
+      if ins.op == OP[#cmovcc] {
+        cmovs' = cmovs + 1;
+        if fcmov < 0 {
+          fcmov' = k;
+        };
+        lcmov' = k;
+      } else if ins.op == OP[#jcc_rel32] {
+        jccs' = jccs + 1;
+      } else if ins.op == OP[#setcc] {
+        setccs' = setccs + 1;
+      } else if ins.op == OP[#cmp_rr] && fcmp < 0 {
+        fcmp' = k;
+      } else if ins.op == OP[#add_rr] {
+        ladd' = k;
+      };
+    };
+    StreamMetrics(
+      ok: true,
+      cmovs: res.cmovs,
+      jccs: res.jccs,
+      setccs: res.setccs,
+      first_cmp: res.fcmp,
+      last_add: res.ladd,
+      first_cmov: res.fcmov,
+      last_cmov: res.lcmov,
+    )
+  },
+};
+
+/// Compiles [fn] with optimization enabled (`opt == true`) or disabled and returns decoded metrics.
+local compile_and_scan(fn: IrFunc, vblk: [int], opt: bool) -> StreamMetrics {
+  ra = regalloc_fn(fn, vblk, TK[#max_callee], TK[#max_caller], TK[#max_xmm]);
+  res = if opt then lower_plan(fn, vblk, ra) else lower_plan_unopt(fn, vblk, ra);
+  match res {
+    #invalidIr -> StreamMetrics(
+      ok: false,
+      cmovs: 0,
+      jccs: 0,
+      setccs: 0,
+      first_cmp: -1,
+      last_add: -1,
+      first_cmov: -1,
+      last_cmov: -1,
+    ),
+    img -> scan_x64_code(img.code),
+  }
+}
+
+/// 1-target diamond (`x == y`): `if a < b { x = a + 10 } else { x = b + 20 }`. Verifies pure arms run before
+/// `cmp`, zero `jcc`, zero `setcc`, and `cmovcc == 1`.
+test_x64_1target_diamond() -> bool {
+  // b0(0..4): param a(0), param b(1), cmp(2: a<b), br_if(3: 2, b1, b2) b1(4..7): const 10(4), add(5: a+10),
+  // jmp(6: b3, phi 0..1 -> dst 10 <- 5) b2(7..10): const 20(7), add(8: b+20), jmp(9: b3, phi 1..2 -> dst 10
+  // <- 8) b3(10..12): phi(10), ret(11: 10)
+  fn = IrFunc(
+    cryptosafe: false,
+    host_features: 0,
+    num_blocks: 4,
+    block_start: [0, 4, 7, 10],
+    block_len: [4, 3, 3, 2],
+    ops: [
+      IR[#param],
+      IR[#param],
+      IR[#cmp],
+      IR[#br_if],
+      IR[#const_i64],
+      IR[#add],
+      IR[#jmp],
+      IR[#const_i64],
+      IR[#add],
+      IR[#jmp],
+      IR[#block_param],
+      IR[#ret],
+    ],
+    types: fill_ints(12, TY[#i64]),
+    a0: [0, 0, 0, 2, 0, 0, 3, 0, 1, 3, 0, 10],
+    a1: [0, 0, 1, 1, 0, 4, 0, 0, 7, 1, 0, 0],
+    a2: [0, 0, CC[#l], 2, 0, 0, 1, 0, 0, 1, 0, 0],
+    imm: [0, 1, 0, 0, 10, 0, 0, 20, 0, 0, 0, 0],
+    secret: fill_ints(12, 0),
+    call_args: [],
+    phi_dsts: [10, 10],
+    phi_srcs: [5, 8],
+  );
+  vblk = [0, 0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3];
+  opt_m = compile_and_scan(fn, vblk, true);
+  un_m = compile_and_scan(fn, vblk, false);
+  opt_m.ok
+    && un_m.ok
+    && opt_m.cmovs == 1
+    && opt_m.jccs == 0
+    && opt_m.setccs == 0
+    && opt_m.last_add >= 0
+    && opt_m.first_cmp > opt_m.last_add
+    && opt_m.first_cmov > opt_m.first_cmp
+    && un_m.jccs >= 1
+    && un_m.cmovs == 0
+}
+
+/// Builds a 2-target diamond (`x != y`) with same (`swap == false`) or swapped (`swap == true`) else phis.
+local make_2target_diamond(swap: bool) -> (IrFunc, [int]) {
+  // b0(0..4): param a(0), param b(1), cmp(2: a<b), br_if(3: 2, b1, b2) b1(4..9): c1(4), add(5: a+1), c2(6),
+  // add(7: b+2), jmp(8: b3, phi 0..2) b2(9..14): c3(9), add(10: a+3), c4(11), add(12: b+4), jmp(13: b3, phi
+  // 2..4) b3(14..18): phi x(14), phi y(15), add(16: x+y), ret(17: 16)
+  edsts = if swap then [14, 15, 15, 14] else [14, 15, 14, 15];
+  esrcs = if swap then [5, 7, 12, 10] else [5, 7, 10, 12];
+  fn = IrFunc(
+    cryptosafe: false,
+    host_features: 0,
+    num_blocks: 4,
+    block_start: [0, 4, 9, 14],
+    block_len: [4, 5, 5, 4],
+    ops: [
+      IR[#param],
+      IR[#param],
+      IR[#cmp],
+      IR[#br_if],
+      IR[#const_i64],
+      IR[#add],
+      IR[#const_i64],
+      IR[#add],
+      IR[#jmp],
+      IR[#const_i64],
+      IR[#add],
+      IR[#const_i64],
+      IR[#add],
+      IR[#jmp],
+      IR[#block_param],
+      IR[#block_param],
+      IR[#add],
+      IR[#ret],
+    ],
+    types: fill_ints(18, TY[#i64]),
+    a0: [0, 0, 0, 2, 0, 0, 0, 1, 3, 0, 0, 0, 1, 3, 0, 0, 14, 16],
+    a1: [0, 0, 1, 1, 0, 4, 0, 6, 0, 0, 9, 0, 11, 2, 0, 0, 15, 0],
+    a2: [0, 0, CC[#l], 2, 0, 0, 0, 0, 2, 0, 0, 0, 0, 2, 0, 0, 0, 0],
+    imm: [0, 1, 0, 0, 1, 0, 2, 0, 0, 3, 0, 4, 0, 0, 0, 0, 0, 0],
+    secret: fill_ints(18, 0),
+    call_args: [],
+    phi_dsts: edsts,
+    phi_srcs: esrcs,
+  );
+  vblk = [0, 0, 0, 0, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 3, 3, 3, 3];
+  (fn, vblk)
+}
+
+/// 2-target diamond (`x != y`): verifies both same-order and swapped-order else phis produce 2 `cmovcc`,
+/// exact `(else_x == 10, else_y == 12)` bindings, zero `jcc`, zero `setcc`, and arms before `cmp`.
+test_x64_2target_diamond() -> bool {
+  (f_same, vb) = make_2target_diamond(false);
+  (f_swap, _) = make_2target_diamond(true);
+  p_same = x64_analyze_clever_plan(f_same, vb, true);
+  p_swap = x64_analyze_clever_plan(f_swap, vb, true);
+  ok_plan = p_same.if_sites.len == 1
+    && p_swap.if_sites.len == 1
+    && match p_swap.if_sites[0] {
+      #outOfBounds -> false,
+      s -> s.num_targets == 2
+        && s.dst_x == 14
+        && s.then_x == 5
+        && s.else_x == 10
+        && s.dst_y == 15
+        && s.then_y == 7
+        && s.else_y == 12
+        && s.elide_cmp,
+    };
+  m_same = compile_and_scan(f_same, vb, true);
+  m_swap = compile_and_scan(f_swap, vb, true);
+  ok_plan
+    && m_same.ok
+    && m_swap.ok
+    && m_same.cmovs == 2
+    && m_same.jccs == 0
+    && m_same.setccs == 0
+    && m_swap.cmovs == 2
+    && m_swap.jccs == 0
+    && m_swap.setccs == 0
+    && m_same.first_cmp > 0
+    && m_same.first_cmov > m_same.first_cmp
+}
+
+/// 1-arm `if-then` (both normal `tb -> eb` and inverted `eb -> tb` with `cc ^ 1`).
+test_x64_1arm_normal_and_inverted() -> bool {
+  // Normal: b0(0..4) br_if(2, b1, b2); b1(4..7) c7, add(a+7), jmp(b2, dst 0 <- 5); b2(7..8) ret(0)
+  f_norm = IrFunc(
+    cryptosafe: false,
+    host_features: 0,
+    num_blocks: 3,
+    block_start: [0, 4, 7],
+    block_len: [4, 3, 1],
+    ops: [IR[#param], IR[#param], IR[#cmp], IR[#br_if], IR[#const_i64], IR[#add], IR[#jmp], IR[#ret]],
+    types: fill_ints(8, TY[#i64]),
+    a0: [0, 0, 0, 2, 0, 0, 2, 0],
+    a1: [0, 0, 1, 1, 0, 4, 0, 0],
+    a2: [0, 0, CC[#l], 2, 0, 0, 1, 0],
+    imm: [0, 1, 0, 0, 7, 0, 0, 0],
+    secret: fill_ints(8, 0),
+    call_args: [],
+    phi_dsts: [0],
+    phi_srcs: [5],
+  );
+  // Inverted: b0(0..4) br_if(2, b2, b1); b1(4..7) c9, add(b+9), jmp(b2, dst 0 <- 5); b2(7..8) ret(0)
+  f_inv = f_norm with { a1 = [0, 0, 1, 2, 0, 4, 0, 0], a2 = [0, 0, CC[#l], 1, 0, 0, 1, 0] };
+  vb = [0, 0, 0, 0, 1, 1, 1, 2];
+  p_inv = x64_analyze_clever_plan(f_inv, vb, true);
+  ok_inv_cc = p_inv.if_sites.len == 1
+    && match p_inv.if_sites[0] {
+      #outOfBounds -> false,
+      s -> !s.has_else && s.cc == bitXor(CC[#l], 1) && s.else_x == s.dst_x,
+    };
+  m_norm = compile_and_scan(f_norm, vb, true);
+  m_inv = compile_and_scan(f_inv, vb, true);
+  ok_inv_cc
+    && m_norm.ok
+    && m_inv.ok
+    && m_norm.cmovs == 1
+    && m_norm.jccs == 0
+    && m_norm.setccs == 0
+    && m_inv.cmovs == 1
+    && m_inv.jccs == 0
+    && m_inv.setccs == 0
+}
+
+/// Multi-use `cmp_v`: when `cmp_v` is also consumed in the join block (`x + cmp_v`), `setcc` MUST be
+/// preserved (`elide_cmp == false`) while the branch still folds to `cmovcc == 1` and `jcc == 0`.
+test_x64_multi_use_cmp_preserves_bool() -> bool {
+  fn = IrFunc(
+    cryptosafe: false,
+    host_features: 0,
+    num_blocks: 4,
+    block_start: [0, 4, 7, 10],
+    block_len: [4, 3, 3, 3],
+    ops: [
+      IR[#param],
+      IR[#param],
+      IR[#cmp],
+      IR[#br_if],
+      IR[#const_i64],
+      IR[#add],
+      IR[#jmp],
+      IR[#const_i64],
+      IR[#add],
+      IR[#jmp],
+      IR[#block_param],
+      IR[#add],
+      IR[#ret],
+    ],
+    types: fill_ints(13, TY[#i64]),
+    a0: [0, 0, 0, 2, 0, 0, 3, 0, 1, 3, 0, 10, 11],
+    a1: [0, 0, 1, 1, 0, 4, 0, 0, 7, 1, 0, 2, 0],
+    a2: [0, 0, CC[#l], 2, 0, 0, 1, 0, 0, 1, 0, 0, 0],
+    imm: [0, 1, 0, 0, 10, 0, 0, 20, 0, 0, 0, 0, 0],
+    secret: fill_ints(13, 0),
+    call_args: [],
+    phi_dsts: [10, 10],
+    phi_srcs: [5, 8],
+  );
+  vb = [0, 0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3];
+  plan = x64_analyze_clever_plan(fn, vb, true);
+  not_elided = plan.if_sites.len == 1
+    && gi(plan.skip_inst, 2, -1) == 0
+    && match plan.if_sites[0] { #outOfBounds -> false, s -> !s.elide_cmp };
+  m = compile_and_scan(fn, vb, true);
+  not_elided && m.ok && m.cmovs == 1 && m.jccs == 0 && m.setccs == 1
+}
+
+/// `@cryptosafe` DOIT positive (public shift + ALU allowed) and negative (`#secret` shift rejected).
+test_x64_cryptosafe_doit() -> bool {
+  // b0(0..4): param a(0), param sh(1), cmp(2), br_if(3, b1, b2) b1(4..6): shl(4: a << sh), jmp(5: b3)
+  // b2(6..8): add(6: a + sh), jmp(7: b3) b3(8..10): phi(8), ret(9: 8)
+  f_pub = IrFunc(
+    cryptosafe: true,
+    host_features: 0,
+    num_blocks: 4,
+    block_start: [0, 4, 6, 8],
+    block_len: [4, 2, 2, 2],
+    ops: [
+      IR[#param],
+      IR[#param],
+      IR[#cmp],
+      IR[#br_if],
+      IR[#shl],
+      IR[#jmp],
+      IR[#add],
+      IR[#jmp],
+      IR[#block_param],
+      IR[#ret],
+    ],
+    types: fill_ints(10, TY[#i64]),
+    a0: [0, 0, 0, 2, 0, 3, 0, 3, 0, 8],
+    a1: [0, 0, 1, 1, 1, 0, 1, 1, 0, 0],
+    a2: [0, 0, CC[#l], 2, 0, 1, 0, 1, 0, 0],
+    imm: [0, 1, 0, 0, 0, 0, 0, 0, 0, 0],
+    secret: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    call_args: [],
+    phi_dsts: [8, 8],
+    phi_srcs: [4, 6],
+  );
+  f_sec = f_pub with { secret = [0, 1, 0, 0, 1, 0, 0, 0, 0, 0] };
+  vb = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3];
+  p_pub = x64_analyze_clever_plan(f_pub, vb, true);
+  p_sec = x64_analyze_clever_plan(f_sec, vb, true);
+  m_pub = compile_and_scan(f_pub, vb, true);
+  p_pub.if_sites.len == 1
+    && m_pub.ok
+    && m_pub.cmovs == 1
+    && m_pub.jccs == 0
+    && !x64_if_arm_is_pure_trap_free(f_sec, 4, 1)
+    && p_sec.if_sites.len == 0
+}
+
+/// Fail-closed negative controls: trapping `div`, over-budget arm (`len == 5`), and non-`i64` arm (`f64`).
+test_x64_negative_controls() -> bool {
+  f_div = IrFunc(
+    cryptosafe: false,
+    host_features: 0,
+    num_blocks: 4,
+    block_start: [0, 4, 6, 8],
+    block_len: [4, 2, 2, 2],
+    ops: [
+      IR[#param],
+      IR[#param],
+      IR[#cmp],
+      IR[#br_if],
+      IR[#div],
+      IR[#jmp],
+      IR[#add],
+      IR[#jmp],
+      IR[#block_param],
+      IR[#ret],
+    ],
+    types: fill_ints(10, TY[#i64]),
+    a0: [0, 0, 0, 2, 0, 3, 0, 3, 0, 8],
+    a1: [0, 0, 1, 1, 1, 0, 1, 1, 0, 0],
+    a2: [0, 0, CC[#l], 2, 0, 1, 0, 1, 0, 0],
+    imm: [0, 1, 0, 0, 0, 0, 0, 0, 0, 0],
+    secret: fill_ints(10, 0),
+    call_args: [],
+    phi_dsts: [8, 8],
+    phi_srcs: [4, 6],
+  );
+  vb = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3];
+  p_div = x64_analyze_clever_plan(f_div, vb, true);
+  m_div = compile_and_scan(f_div, vb, true);
+  f_fp = f_div with {
+    ops = [
+      IR[#param],
+      IR[#param],
+      IR[#cmp],
+      IR[#br_if],
+      IR[#add],
+      IR[#jmp],
+      IR[#add],
+      IR[#jmp],
+      IR[#block_param],
+      IR[#ret],
+    ],
+    types = [
+      TY[#i64],
+      TY[#i64],
+      TY[#i64],
+      TY[#i64],
+      TY[#f64],
+      TY[#i64],
+      TY[#i64],
+      TY[#i64],
+      TY[#i64],
+      TY[#i64],
+    ],
+  };
+  p_fp = x64_analyze_clever_plan(f_fp, vb, true);
+  ok_len5 = !x64_if_arm_is_pure_trap_free(f_div, 0, 5);
+  p_div.if_sites.len == 0
+    && m_div.ok
+    && m_div.cmovs == 0
+    && m_div.jccs >= 1
+    && p_fp.if_sites.len == 0
+    && ok_len5
+}
+
+/// Linear `O(n)` scaling workload for Core-0 PMU verification (`n` chained 2-target diamonds).
+bench_x64_if_convert_scaling(n: int) -> int {
+  (f2, vb) = make_2target_diamond(true);
+  ra = regalloc_fn(f2, vb, TK[#max_callee], TK[#max_caller], TK[#max_xmm]);
+  loop k {
+    initial .acc = 0;
+    while k < n;
+    p = x64_analyze_clever_plan(f2, vb, true);
+    sz = match lower_plan(f2, vb, ra) { #invalidIr -> 0, img -> img.code.len };
+    acc' = acc + sz + p.if_sites.len;
+  }.acc
+}
+
+/// Entrypoint returning `111111` when all 6 x86-64 CFG if-conversion test suites pass.
+main() -> int {
+  s1 = if test_x64_1target_diamond() then TK[#w1] else 0;
+  s2 = if test_x64_2target_diamond() then TK[#w2] else 0;
+  s3 = if test_x64_1arm_normal_and_inverted() then TK[#w3] else 0;
+  s4 = if test_x64_multi_use_cmp_preserves_bool() then TK[#w4] else 0;
+  s5 = if test_x64_cryptosafe_doit() then TK[#w5] else 0;
+  s6 = if test_x64_negative_controls() then TK[#w6] else 0;
+  s1 + s2 + s3 + s4 + s5 + s6
+}

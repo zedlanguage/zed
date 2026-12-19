@@ -27,9 +27,9 @@ import check.elab.block_elab.kfor_wrap.{
   capture_kfor_bind,
   capture_kfor_decl_items,
   finalize_kfor_outer,
-  wrap_kfor_fam,
   kfor_prim,
   kfor_var,
+  wrap_kfor_fam,
   wrap_kfor_guard,
 };
 import check.elab.kernel_bridge_step.{KBlockItem, KernelLowerer, kalloc, kfresh_sym, krollback_scope};

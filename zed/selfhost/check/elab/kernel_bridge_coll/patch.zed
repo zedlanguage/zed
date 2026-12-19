@@ -11,17 +11,8 @@ import num.int.{int_from_zed};
 import span.types.{Span};
 import check.elab.kernel_bridge_step.{KernelLowerer, kalloc, kfresh_sym};
 
-/// Sentinel raw `SymId` when an edit atom is not yet interned.
-local UNINTERNED_SYM_RAW = 0x7FFF_FFFE;
-
-/// Tuple index `0` for the loop counter in a counted `Term::Gen` state `(idx, acc)`.
-local GEN_IDX_SLOT = 0;
-
-/// Tuple index `1` for the accumulator in a counted `Term::Gen` state `(idx, acc)`.
-local GEN_ACC_SLOT = 1;
-
-/// Loop increment constant `1`.
-local GEN_STEP_ONE = 1;
+/// Auto-total constant map of local numeric constants.
+local C = { #uninternedSymRaw -> 0x7FFF_FFFE, #genIdxSlot -> 0, #genAccSlot -> 1, #genStepOne -> 1 };
 
 /// Pre-interned edit and failure atom symbols for kernel `.patch` / `.splice` lowering.
 ///
@@ -41,7 +32,7 @@ local lookup_atom_sym(ctx: KernelLowerer, name: Utf8String) -> SymId = match int
   ctx.interner,
   name,
 ) {
-  #none -> SymId(raw: UNINTERNED_SYM_RAW),
+  #none -> SymId(raw: C[#uninternedSymRaw]),
   s -> s,
 };
 
@@ -170,25 +161,25 @@ emit_kcounted_gen(
 ) -> (KernelLowerer, TermId) {
   (c1, lim_s) = kfresh_sym(ctx);
   (c2, st_s) = kfresh_sym(c1);
-  (c3, z) = kpatch_lit_int(c2, GEN_IDX_SLOT, span);
+  (c3, z) = kpatch_lit_int(c2, C[#genIdxSlot], span);
   (c4, init) = kpatch_tuple2(c3, z, init_acc, span);
   (c5, st_g) = kpatch_var(c4, st_s, span);
-  (c6, i0_g) = kpatch_lit_int(c5, GEN_IDX_SLOT, span);
+  (c6, i0_g) = kpatch_lit_int(c5, C[#genIdxSlot], span);
   (c7, idx_g) = kpatch_prim(c6, #tupleGet, [st_g, i0_g], span);
   (c8, lim_g) = kpatch_var(c7, lim_s, span);
   (c9, guard) = kpatch_prim(c8, #lt, [idx_g, lim_g], span);
   (c10, st_b) = kpatch_var(c9, st_s, span);
-  (c11, i0_b) = kpatch_lit_int(c10, GEN_IDX_SLOT, span);
+  (c11, i0_b) = kpatch_lit_int(c10, C[#genIdxSlot], span);
   (c12, idx_b) = kpatch_prim(c11, #tupleGet, [st_b, i0_b], span);
   (c13, st_b2) = kpatch_var(c12, st_s, span);
-  (c14, i1_b) = kpatch_lit_int(c13, GEN_ACC_SLOT, span);
+  (c14, i1_b) = kpatch_lit_int(c13, C[#genAccSlot], span);
   (c15, acc_b) = kpatch_prim(c14, #tupleGet, [st_b2, i1_b], span);
   (c16, idx_s) = kfresh_sym(c15);
   (c17, acc_s) = kfresh_sym(c16);
   (c18, iv) = kpatch_var(c17, idx_s, span);
   (c19, av) = kpatch_var(c18, acc_s, span);
   (c20, next_acc) = step_fn(c19, iv, av);
-  (c21, one) = kpatch_lit_int(c20, GEN_STEP_ONE, span);
+  (c21, one) = kpatch_lit_int(c20, C[#genStepOne], span);
   (c22, iv2) = kpatch_var(c21, idx_s, span);
   (c23, next_idx) = kpatch_prim(c22, #add, [iv2, one], span);
   (c24, next_tup) = kpatch_tuple2(c23, next_idx, next_acc, span);
@@ -196,10 +187,10 @@ emit_kcounted_gen(
   (c26, step) = kpatch_let(c25, idx_s, idx_b, step_inner, span);
   (c27, gen_t) = kalloc(c26, #gen(st_s, #none, init, step, guard, #before), span);
   (c28, lim_out) = kpatch_var(c27, lim_s, span);
-  (c29, one_out) = kpatch_lit_int(c28, GEN_STEP_ONE, span);
+  (c29, one_out) = kpatch_lit_int(c28, C[#genStepOne], span);
   (c30, last_key) = kpatch_prim(c29, #sub, [lim_out, one_out], span);
   (c31, final_frame) = kpatch_prim(c30, #at, [gen_t, last_key], span);
-  (c32, i1_out) = kpatch_lit_int(c31, GEN_ACC_SLOT, span);
+  (c32, i1_out) = kpatch_lit_int(c31, C[#genAccSlot], span);
   (c33, final_acc) = kpatch_prim(c32, #tupleGet, [final_frame, i1_out], span);
   kpatch_let(c33, lim_s, limit, final_acc, span)
 }

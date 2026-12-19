@@ -189,23 +189,23 @@ closure_table_collect(zir: ZirModule) -> #ok(ClosureTable) | #err(WasmLowerError
 /// Concatenated WAT `(type ...)` lines.
 closure_table_emit_types(tbl: ClosureTable) -> Utf8String {
   res = loop i {
-    initial .out: Utf8String = "";
+    initial .out: [Utf8String] = [];
     while i < tbl.sigs.len;
     sig = tbl.sigs[i] else #outOfBounds -> ClosureSig(arity: 0, nres: 0);
     hdr = "(type $sig_" ++ int_dec_str(sig.arity) ++ "_" ++ int_dec_str(sig.nres) ++ " (func (param i64)";
     params = loop j {
-      initial .s: Utf8String = hdr;
+      initial .ps: [Utf8String] = [hdr];
       while j < sig.arity;
-      s' = s ++ " (param i64)";
+      ps' = ps.push(" (param i64)");
     };
     rets = loop k {
-      initial .s: Utf8String = params.s;
+      initial .ps: [Utf8String] = params.ps;
       while k < sig.nres;
-      s' = s ++ " (result i64)";
+      ps' = ps.push(" (result i64)");
     };
-    out' = out ++ rets.s ++ "))\n";
+    out' = out.push(rets.ps.push("))\n").concat(""));
   };
-  res.out
+  res.out.concat("")
 }
 
 /// Emits `(table ... funcref)` and active `(elem ...)` WAT declarations when closures or indirect calls exist
@@ -221,13 +221,13 @@ closure_table_emit_table(tbl: ClosureTable) -> Utf8String {
     hdr = "(table " ++ int_dec_str(tbl.lambdas.len) ++ " funcref)\n";
     if tbl.lambdas.len == 0 { hdr } else {
       elems = loop i {
-        initial .s: Utf8String = hdr ++ "(elem (i32.const 0)";
+        initial .ps: [Utf8String] = [hdr ++ "(elem (i32.const 0)"];
         while i < tbl.lambdas.len;
         entry = tbl.lambdas[i]
           else #outOfBounds -> LambdaEntry(table_idx: 0, body: 0, param_count: 0, result_count: 0);
-        s' = s ++ " $lam" ++ int_dec_str(entry.table_idx);
+        ps' = ps.push(" $lam" ++ int_dec_str(entry.table_idx));
       };
-      elems.s ++ ")\n"
+      elems.ps.push(")\n").concat("")
     }
   }
 }
@@ -269,31 +269,32 @@ emit_lambda_header_wat(zir: ZirModule, entry: LambdaEntry) -> #ok((Utf8String, U
         ++ int_dec_str(entry.result_count)
         ++ ") (param $env i64)";
       p_res = loop i {
-        initial .s: Utf8String = base;
+        initial .ps: [Utf8String] = [base];
         while i < pc;
         pid = reg.params[i] else #outOfBounds -> 0;
-        s' = s ++ " (param $v" ++ int_dec_str(pid) ++ " i64)";
+        ps' = ps.push(" (param $v" ++ int_dec_str(pid) ++ " i64)");
       };
       r_res = loop i {
-        initial .s: Utf8String = p_res.s;
+        initial .ps: [Utf8String] = p_res.ps;
         while i < reg.results.len;
-        s' = s ++ " (result i64)";
+        ps' = ps.push(" (result i64)");
       };
       cap_res = loop i {
-        initial .hdr: Utf8String = r_res.s;
-        initial .code: Utf8String = "";
+        initial .hdr: [Utf8String] = r_res.ps;
+        initial .code: [Utf8String] = [];
         while i < reg.params.len - pc;
         cid = reg.params[pc + i] else #outOfBounds -> 0;
         slot_idx = WASM_CLOSURE_META_SLOTS + i;
-        hdr' = hdr ++ " (local $v" ++ int_dec_str(cid) ++ " i64)";
-        code' = code
-          ++ "local.get $env i32.const "
-          ++ int_dec_str(slot_idx)
-          ++ " call $slot i64.load local.set $v"
-          ++ int_dec_str(cid)
-          ++ "\n";
+        hdr' = hdr.push(" (local $v" ++ int_dec_str(cid) ++ " i64)");
+        code' = code.push(
+          "local.get $env i32.const "
+            ++ int_dec_str(slot_idx)
+            ++ " call $slot i64.load local.set $v"
+            ++ int_dec_str(cid)
+            ++ "\n",
+        );
       };
-      #ok((cap_res.hdr, cap_res.code))
+      #ok((cap_res.hdr.concat(""), cap_res.code.concat("")))
     }
   }
 }
@@ -335,20 +336,21 @@ emit_lambda_alloc_wat(tbl: ClosureTable, node_id: int, cap_ids: [int], out_ids: 
         ++ int_dec_str(param_count)
         ++ " i64.store\n";
       caps = loop i {
-        initial .code: Utf8String = hdr;
+        initial .code: [Utf8String] = [hdr];
         while i < cap_ids.len;
         cap = cap_ids[i] else #outOfBounds -> 0;
         slot_idx = WASM_CLOSURE_META_SLOTS + i;
-        code' = code
-          ++ "local.get $v"
-          ++ int_dec_str(out0)
-          ++ " i32.const "
-          ++ int_dec_str(slot_idx)
-          ++ " call $slot local.get $v"
-          ++ int_dec_str(cap)
-          ++ " i64.store\n";
+        code' = code.push(
+          "local.get $v"
+            ++ int_dec_str(out0)
+            ++ " i32.const "
+            ++ int_dec_str(slot_idx)
+            ++ " call $slot local.get $v"
+            ++ int_dec_str(cap)
+            ++ " i64.store\n",
+        );
       };
-      #ok(caps.code)
+      #ok(caps.code.concat(""))
     },
   }
 }
@@ -379,12 +381,12 @@ emit_indirect_apply_wat(arg_ids: [int], out_ids: [int]) -> #ok(Utf8String) | #er
       ++ int_dec_str(callee)
       ++ "\n";
     pushed = loop i {
-      initial .code: Utf8String = checks;
+      initial .code: [Utf8String] = [checks];
       while i < arity;
       arg = arg_ids[i + 1] else #outOfBounds -> 0;
-      code' = code ++ "local.get $v" ++ int_dec_str(arg) ++ "\n";
+      code' = code.push("local.get $v" ++ int_dec_str(arg) ++ "\n");
     };
-    call_wat = pushed.code
+    call_wat = pushed.code.concat("")
       ++ "local.get $v"
       ++ int_dec_str(callee)
       ++ "\ni32.const 0 call $slot i64.load i32.wrap_i64\ncall_indirect (type $sig_"

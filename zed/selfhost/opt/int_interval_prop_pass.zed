@@ -15,6 +15,7 @@ import opt.int_interval_prop.{
   zir_int_closed_i128,
 };
 import span.types.{span_synthetic};
+import zir.facts.{EdgeFact};
 import zir.ir.{
   FuncDef,
   Node,
@@ -164,9 +165,14 @@ local propagate_region_nodes(m: ZirModule, rid: RegionId) -> (ZirModule, int) {
                 #none -> (cur_m, cnt),
                 #some(iv) -> {
                   (nf, changed) = intersect_into_fact(cf, iv.lo, iv.hi);
-                  if changed {
-                    efs = cur_m.edge_facts.set(out_v, nf) else #outOfBounds -> cur_m.edge_facts;
-                    (cur_m with { edge_facts = efs }, cnt + PASS_K[#one])
+                  if changed && out_v >= PASS_K[#zero] && out_v < cur_m.edge_facts.len {
+                    empty_ef: [EdgeFact] = [];
+                    (
+                      cur_m with {
+                        edge_facts = cur_m.edge_facts.set(out_v, nf) else #outOfBounds -> empty_ef,
+                      },
+                      cnt + PASS_K[#one],
+                    )
                   } else { (cur_m, cnt) }
                 },
               }
@@ -268,9 +274,12 @@ local propagate_region_joins(m: ZirModule, rid: RegionId) -> (ZirModule, int) {
                   #none -> (im, ic),
                   #some(iv) -> {
                     (nf, changed) = intersect_into_fact(cf, iv.lo, iv.hi);
-                    if changed {
-                      efs = im.edge_facts.set(out_v, nf) else #outOfBounds -> im.edge_facts;
-                      (im with { edge_facts = efs }, ic + PASS_K[#one])
+                    if changed && out_v >= PASS_K[#zero] && out_v < im.edge_facts.len {
+                      empty_ef: [EdgeFact] = [];
+                      (
+                        im with { edge_facts = im.edge_facts.set(out_v, nf) else #outOfBounds -> empty_ef },
+                        ic + PASS_K[#one],
+                      )
                     } else { (im, ic) }
                   },
                 }

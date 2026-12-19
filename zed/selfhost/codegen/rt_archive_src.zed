@@ -68,11 +68,11 @@ render_pure_zed_rt_manifest(ws_root: Utf8String) -> Utf8String {
     ++ link_dir
     ++ "\"\n\n";
   loop i {
-    initial .out = hdr;
+    initial .out: [Utf8String] = [hdr];
     while i < mods.len;
     name = mods[i] else #outOfBounds -> "";
-    out' = out ++ "module = \"" ++ name ++ "\"\n";
-  }.out
+    out' = out.push("module = \"" ++ name ++ "\"\n");
+  }.out.concat("")
 }
 
 /// Legacy opt-in: renders the stage0 Rust `zed-aot-rt` `Cargo.toml` pointing to [ws_root].
@@ -95,10 +95,10 @@ render_archive_lib_rs(ws_root: Utf8String) -> Utf8String {
   mods = archive_rt_modules();
   prefix = archive_abi_prefix() ++ "\n";
   decls = loop i {
-    initial .out = prefix;
+    initial .out: [Utf8String] = [prefix];
     while i < mods.len;
     name = mods[i] else #outOfBounds -> "";
-    out' = out ++ "#[path = \"" ++ cg_src ++ name ++ ".rs\"]\nmod " ++ name ++ ";\n";
-  }.out;
+    out' = out.push("#[path = \"" ++ cg_src ++ name ++ ".rs\"]\nmod " ++ name ++ ";\n");
+  }.out.concat("");
   decls ++ "\n// Exports zed_jit_* shims, zed_aot_run, zed_aot_run_scalar (no retention anchor).\n"
 }

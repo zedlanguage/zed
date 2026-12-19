@@ -149,8 +149,8 @@ clif_function_display(f: ClifFunction) -> Utf8String {
   ret_part = if r_strs.len == 0 then "" else " -> " ++ str_join(r_strs, ", ");
   cc_str = clif_call_conv_name(f.sig.call_conv);
   hdr = "function %" ++ f.name ++ "(" ++ str_join(p_strs, ", ") ++ ")" ++ ret_part ++ " " ++ cc_str ++ " {\n";
-  body = loop bi {
-    initial .acc = "";
+  body_parts = loop bi {
+    initial .acc: [Utf8String] = [];
     while bi < f.blocks.len;
     blk = f.blocks[bi] else #outOfBounds -> empty_clif_block();
     bp = loop pi {
@@ -162,7 +162,7 @@ clif_function_display(f: ClifFunction) -> Utf8String {
     b_tag = "block" ++ fmt_int(blk.id);
     b_hdr = if bp.len == 0 then b_tag ++ ":\n" else b_tag ++ "(" ++ str_join(bp, ", ") ++ "):\n";
     b_insts = loop ii {
-      initial .inst_txt = "";
+      initial .inst_parts: [Utf8String] = [b_hdr];
       while ii < blk.insts.len;
       inst = blk.insts[ii] else #outOfBounds -> empty_clif_inst();
       lhs = if inst.results.len == 0 { "" } else {
@@ -174,10 +174,11 @@ clif_function_display(f: ClifFunction) -> Utf8String {
         str_join(rs, ", ") ++ " = "
       };
       ops = if inst.operands.len == 0 then "" else " " ++ str_join(inst.operands, ", ");
-      inst_txt' = inst_txt ++ "    " ++ lhs ++ inst.opcode ++ ops ++ "\n";
-    }.inst_txt;
-    acc' = acc ++ b_hdr ++ b_insts;
+      inst_parts' = inst_parts.push("    " ++ lhs ++ inst.opcode ++ ops ++ "\n");
+    }.inst_parts;
+    acc' = acc.push(b_insts.concat(""));
   }.acc;
+  body = body_parts.concat("");
   hdr ++ body ++ "}\n"
 }
 

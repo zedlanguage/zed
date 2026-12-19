@@ -39,14 +39,8 @@ import check.elab.lower_local_decl.indexed_sched.{AxisBound};
 import check.elab.lower_local_decl.mutual_kernel.{bind_prior_kblock_items};
 import check.s4_core.plan_types.{SignedAxisStep};
 
-/// High tag bit identifying synthetic `DefId` kernel symbols (`0x8000_0000`).
-local DEF_SYM_TAG_BIT = 0x8000_0000;
-
-/// Mask extracting the raw `DefId` index from a tagged synthetic kernel symbol (`0x7FFF_FFFF`).
-local DEF_SYM_RAW_MASK = 0x7FFF_FFFF;
-
-/// Sentinel invalid index/handle used for out-of-bounds guards.
-local INVALID_ID = -1;
+/// Auto-total constant map of local numeric constants.
+local C = { #defSymTagBit -> 0x8000_0000, #defSymRawMask -> 0x7FFF_FFFF, #invalidId -> -1 };
 
 /// Shared family metadata threaded while lowering one indexed definition in `KernelLowerer`.
 local struct KIndexedFam { fn_sym: SymId, prior_root: SymId | #none, name: SymId }
@@ -168,8 +162,8 @@ local existing_kernel_family_map(ctx: KernelLowerer, def_id: DefId, name: SymId,
     #none -> #none,
     sc -> match ctx.scope_syms.get(name.raw) {
       #notFound -> #none,
-      prior_sym -> if bitAnd(prior_sym.raw, DEF_SYM_TAG_BIT) != 0 {
-        prior_def = DefId(raw: bitAnd(prior_sym.raw, DEF_SYM_RAW_MASK));
+      prior_sym -> if bitAnd(prior_sym.raw, C[#defSymTagBit]) != 0 {
+        prior_def = DefId(raw: bitAnd(prior_sym.raw, C[#defSymRawMask]));
         same_scope = match resolved_unit_def(ctx.resolved, prior_def) {
           #none -> false,
           info -> info.scope.raw == sc.raw,
@@ -274,7 +268,7 @@ local lower_kernel_axis(
   }
 } else {
   step = schedule[step_idx] else #outOfBounds -> SignedAxisStep(axis: 0, ascending: true);
-  def_k: IndexKey = #expr(IndexKeyExpr(expr: INVALID_ID, span:));
+  def_k: IndexKey = #expr(IndexKeyExpr(expr: C[#invalidId], span:));
   match keys[step.axis] else #outOfBounds -> def_k {
     #expr(ek) -> {
       (c1, kt) = lower_kexpr_iter(ctx, ek.expr);

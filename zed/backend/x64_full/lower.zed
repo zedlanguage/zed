@@ -11,7 +11,7 @@ import isa_tiers.{FEAT, isa_has_features};
 import inst.{CC, OP, REG, inst_mem, inst_ri, inst_rr, inst_zero, mk_inst};
 import ir.{IR, IrFunc, RegAllocPlan, TY, ra_sysv_gpr_arg};
 import lower_bigint.{BI_RELOC, BiEmitOut, is_checked_int_op, lower_checked_int_op};
-import clever_opt.{x64_emit_early_return_prefix};
+import shrink_wrap.{x64_emit_early_return_prefix};
 import lower_clever.{
   X64CleverPlan,
   x64_analyze_clever_plan,
@@ -20,14 +20,8 @@ import lower_clever.{
   x64_lower_load_i64,
   x64_next_emitted_blk,
 };
-import lower_ops.{
-  emit_const_f64,
-  emit_const_gpr,
-  emit_epilogue_teardown,
-  emit_phi_edge,
-  lower_f64_op,
-  patch_branch_fixups,
-};
+import mach_relax.{finalize_branch_fixups};
+import lower_ops.{emit_const_f64, emit_const_gpr, emit_epilogue_teardown, emit_phi_edge, lower_f64_op};
 import par_copy.{
   emit1,
   emit_par_copy_pair,
@@ -199,6 +193,29 @@ local marshal_call_args(
 // --- 3. Memory, `.rodata`, Call, Wipe, & Terminator Lowering ---
 
 /// Lowers memory, `.rodata`, symbol-address, call, word-hi, and wipe non-terminator instructions.
+local emit_rodata_op(buf: [int], st: LowerSt, ra: RegAllocPlan, i: int, is_f64: bool, im: int) -> (
+  [int],
+  LowerSt,
+) {
+  b1 = emit1(
+    buf,
+    if is_f64 then inst_mem(OP[#movsd_rip], ABI[#xmm_scratch0], 0, 0) else inst_mem(
+      OP[#lea_rip],
+      REG[#rax],
+      0,
+      0,
+    ),
+  );
+  st1 = add_reloc(
+    st,
+    b1.len - WIDTH[#imm32_bytes],
+    RELOC[#pc32],
+    RELOC[#sym_rodata],
+    im + ABI[#reloc_pc32_addend],
+  );
+  (if is_f64 then store_xmm(b1, ra, i, ABI[#xmm_scratch0]) else store_gpr(b1, ra, i, REG[#rax]), st1)
+}
+
 local lower_mem_call_op(
   buf: [int],
   st: LowerSt,
@@ -216,26 +233,8 @@ local lower_mem_call_op(
     == IR[#store_i64] {
     b1 = load_gpr(load_gpr(buf, ra, u0, REG[#r10]), ra, u1, REG[#r11]);
     (emit1(b1, inst_mem(OP[#store_mem], REG[#r10], REG[#r11], im)), st)
-  } else if op == IR[#rodata_addr] {
-    b1 = emit1(buf, inst_mem(OP[#lea_rip], REG[#rax], 0, 0));
-    st1 = add_reloc(
-      st,
-      b1.len - WIDTH[#imm32_bytes],
-      RELOC[#pc32],
-      RELOC[#sym_rodata],
-      im + ABI[#reloc_pc32_addend],
-    );
-    (store_gpr(b1, ra, i, REG[#rax]), st1)
-  } else if op == IR[#rodata_f64] {
-    b1 = emit1(buf, inst_mem(OP[#movsd_rip], ABI[#xmm_scratch0], 0, 0));
-    st1 = add_reloc(
-      st,
-      b1.len - WIDTH[#imm32_bytes],
-      RELOC[#pc32],
-      RELOC[#sym_rodata],
-      im + ABI[#reloc_pc32_addend],
-    );
-    (store_xmm(b1, ra, i, ABI[#xmm_scratch0]), st1)
+  } else if op == IR[#rodata_addr] || op == IR[#rodata_f64] {
+    emit_rodata_op(buf, st, ra, i, op == IR[#rodata_f64], im)
   } else if op == IR[#rodata_lut_load] {
     b1 = emit1(buf, inst_mem(OP[#lea_rip], REG[#r10], 0, 0));
     st1 = add_reloc(
@@ -453,11 +452,18 @@ local lower_plan_mode(fn: IrFunc, vblk: [int], ra: RegAllocPlan, enable_opt: boo
         };
       };
     };
-    match patch_branch_fixups(pass1.buf, pass1.boffs, pass1.st.fix_offs, pass1.st.fix_blks) {
+    match finalize_branch_fixups(
+      enable_opt,
+      pass1.buf,
+      pass1.boffs,
+      pass1.st.fix_offs,
+      pass1.st.fix_blks,
+      pass1.st.rel_offs,
+    ) {
       #invalidIr -> #invalidIr,
-      code -> UnitImage(
+      (code, reloc_offs) -> UnitImage(
         code:,
-        reloc_offs: pass1.st.rel_offs,
+        reloc_offs:,
         reloc_kinds: pass1.st.rel_kinds,
         reloc_syms: pass1.st.rel_syms,
         reloc_addends: pass1.st.rel_adds,

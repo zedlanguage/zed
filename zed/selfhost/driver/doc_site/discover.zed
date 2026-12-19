@@ -134,16 +134,16 @@ sanitize_segment(raw: Utf8String) -> Utf8String {
   bs = raw.bytes();
   out = loop {
     initial i = 0;
-    initial .acc = "";
+    initial .acc: [Utf8String] = [];
     while i < bs.len;
     (cp, clen) = utf8_char_at(bs, i);
     step = if clen > 0 then clen else 1;
     ch = if is_ascii_alnum(cp)
       || cp == SLUG_BYTE[#underscore]
       || cp == SLUG_BYTE[#hyphen] then bytes_slice_str(bs, i, i + step) else "_";
-    acc' = acc ++ ch;
+    acc' = acc.push(ch);
     i' = i + step;
-  }.acc;
+  }.acc.concat("");
   if out.byte_len == 0 then "mod" else out
 }
 

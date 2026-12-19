@@ -240,16 +240,15 @@ local map_lookup(pairs: [(int, int)], key: int) -> #none | #some(int) = loop i {
 
 /// Returns `true` iff [pairs] contains no duplicate keys.
 local map_keys_unique(pairs: [(int, int)]) -> bool = loop i {
+  initial .seen: Map(int, bool) = Map();
   initial .ok = true;
   while i < pairs.len && ok;
   (pk, _pv) = pairs[i] else #outOfBounds -> (CONSTS[#invalidId], CONSTS[#invalidId]);
-  dup = loop j {
-    initial .found = false;
-    while j < i && !found;
-    (qk, _qv) = pairs[j] else #outOfBounds -> (CONSTS[#invalidId], CONSTS[#invalidId]);
-    found' = qk == pk;
-  }.found;
-  ok' = !dup;
+  if seen.contains(pk) {
+    ok' = false;
+  } else {
+    seen' = seen.set(pk, true);
+  };
 }.ok;
 
 /// Verifies growth cap bounds for [cert].
@@ -272,8 +271,8 @@ local is_recursive_func(before: ZirModule, callee: FuncId) -> bool {
     initial .visited = fill_bools(n, false);
     initial .found = false;
     while work.len > 0 && !found;
-    cur = get_int(work, work.len - 1, CONSTS[#invalidId]);
-    rest = work.slice(0, work.len - 1);
+    empty_w: [int] = [];
+    (rest, cur) = work.pop() else #empty -> (empty_w, CONSTS[#invalidId]);
     if cur < 0 || cur >= n {
       work' = rest;
     } else {

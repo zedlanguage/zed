@@ -31,14 +31,8 @@ import check.s4_core.plan_types.{GenLoopPlan};
 import check.s4_core.util.{get_int_or, set_int_at};
 import check.s4_core.zir_step_types.{ScopeMark};
 
-/// Maximum safe `i64` step bound (`i64::MAX - 2`) leaving `+1` headroom for `next_t`.
-local MAX_SAFE_STEP_BOUND = 9223372036854775805;
-
-/// Unpacked carried-slot offset before `fail_atom` (`[t, gv_0..gv_{G-1}, locals, fail]`).
-local UNPACKED_FAIL_BASE = 2;
-
-/// Unpacked carried-slot offset before threaded stdio ports (`[t, gv_0..gv_{G-1}, locals, fail, ports...]`).
-local UNPACKED_PORT_BASE = 3;
+/// Auto-total constant map of local numeric constants.
+local C = { #maxSafeStepBound -> 9223372036854775805, #unpackedFailBase -> 2, #unpackedPortBase -> 3 };
 
 /// Loop-exit generation-variable values returned from `Theta` / outer `Gamma`.
 ///
@@ -117,7 +111,7 @@ int_const_fact(v: int) -> EdgeFact = edge_fact_with_domain(
 /// Builds the `EdgeFact` for carried loop step index `t` / `next_t` (`W3`).
 build_loop_step_t_fact(max_steps: int | #none) -> EdgeFact = match max_steps {
   #none -> edge_fact_typed(#int),
-  ms -> if ms >= 0 && ms <= MAX_SAFE_STEP_BOUND {
+  ms -> if ms >= 0 && ms <= C[#maxSafeStepBound] {
     hi = if ms < 1 then 1 else ms;
     edge_fact_with_domain(edge_fact_typed(#int), domain_summary_from_interval(int_interval_closed(0, hi)))
   } else { edge_fact_typed(#int) },
@@ -255,7 +249,7 @@ open_unpacked_outer_gamma(
   span: Span,
 ) -> (ZirLowerer, UnpackedOuterGamma) {
   g_len = init_gen_vals.len;
-  fail_idx = UNPACKED_FAIL_BASE + g_len;
+  fail_idx = C[#unpackedFailBase] + g_len;
   fail_f = carried_facts[fail_idx] else #outOfBounds -> edge_fact_unknown();
   (c1, t0) = zir_emit_const(ctx, parent, #int(0), step_t_fact, span);
   (c2, unit_atom) = zir_emit_const(c1, parent, #unit, fail_f, span);
@@ -290,10 +284,10 @@ init_unpacked_theta_body(
   (c1, theta_body, p) = zir_create_region(ctx, #thetaBody, specs);
   cur_t = get_int_or(p, 0, 0);
   cur_gen_vals = p.slice(1, 1 + g_len);
-  c2 = seed_region_ports(c1, theta_body, port_syms, p, UNPACKED_PORT_BASE + g_len);
+  c2 = seed_region_ports(c1, theta_body, port_syms, p, C[#unpackedPortBase] + g_len);
   c3 = c2 with { cur_region = theta_body };
   scope_mark = zir_scope_mark(c3);
-  fail_f = carried_facts[UNPACKED_FAIL_BASE + g_len] else #outOfBounds -> edge_fact_unknown();
+  fail_f = carried_facts[C[#unpackedFailBase] + g_len] else #outOfBounds -> edge_fact_unknown();
   (c4, step_fail_atom) = zir_emit_const(c3, theta_body, #unit, fail_f, span);
   (c4, UnpackedThetaBody(theta_body:, cur_t:, cur_gen_vals:, step_fail_atom:, scope_mark:))
 }
@@ -315,7 +309,7 @@ set_unpacked_theta_results(
   span: Span,
 ) -> ZirLowerer {
   g_len = next_gen_vals.len;
-  fail_f = carried_facts[UNPACKED_FAIL_BASE + g_len] else #outOfBounds -> edge_fact_unknown();
+  fail_f = carried_facts[C[#unpackedFailBase] + g_len] else #outOfBounds -> edge_fact_unknown();
   (c1, fail_v) = if any_guard_fallible { (ctx, step_fail_atom) } else {
     zir_emit_const(ctx, cur_reg, #unit, fail_f, span)
   };
@@ -371,7 +365,7 @@ emit_unpacked_theta_and_gamma(
       )
     },
   };
-  c2 = store_region_ports_unpacked(c1, parent, port_syms, outs, UNPACKED_PORT_BASE + g_len);
+  c2 = store_region_ports_unpacked(c1, parent, port_syms, outs, C[#unpackedPortBase] + g_len);
   (c3, broke_false) = zir_emit_const(c2, parent, #bool(false), edge_fact_typed(#bool), span);
   (c4, frames_unit) = zir_emit_const(c3, parent, #unit, edge_fact_typed(#unit), span);
   out = LoopThetaOutputs(
@@ -380,7 +374,7 @@ emit_unpacked_theta_and_gamma(
     locals_buf: get_int_or(outs, 1 + g_len, 0),
     frames_map: frames_unit,
     broke: broke_false,
-    fail_atom: get_int_or(outs, UNPACKED_FAIL_BASE + g_len, 0),
+    fail_atom: get_int_or(outs, C[#unpackedFailBase] + g_len, 0),
   );
   (c4, out)
 }
@@ -398,7 +392,7 @@ local emit_direct_unpacked_theta(
   span: Span,
 ) -> (ZirLowerer, [ValueId]) {
   g_len = init_gen_vals.len;
-  fail_f = carried_facts[UNPACKED_FAIL_BASE + g_len] else #outOfBounds -> edge_fact_unknown();
+  fail_f = carried_facts[C[#unpackedFailBase] + g_len] else #outOfBounds -> edge_fact_unknown();
   (c1, t0) = zir_emit_const(ctx, parent, #int(0), step_t_fact, span);
   (c2, u0) = zir_emit_const(c1, parent, #unit, fail_f, span);
   in0 = loop i {

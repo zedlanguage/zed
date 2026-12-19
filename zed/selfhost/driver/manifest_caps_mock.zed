@@ -79,18 +79,18 @@ local unescape_nl(s: Utf8String) -> Utf8String {
   n = s.byte_len;
   loop {
     initial i = 0;
-    initial .out = "";
+    initial .out: [Utf8String] = [];
     while i < n;
     b0 = str_byte(s, i);
     if b0 == MOCK_ASCII[#bslash] && i + 1 < n && str_byte(s, i + 1) == MOCK_ASCII[#lower_n] {
-      out' = out ++ "\n";
+      out' = out.push("\n");
       i' = i + 2;
     } else {
       w = utf8_width_at(s, i);
-      out' = out ++ str_slice_bytes(s, i, i + w);
+      out' = out.push(str_slice_bytes(s, i, i + w));
       i' = i + w;
     };
-  }.out
+  }.out.concat("")
 }
 
 /// Parses a `clock=wall,mono,step` mock fixture value.

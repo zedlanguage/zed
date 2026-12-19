@@ -2,10 +2,10 @@
 //! `CS_MAGIC_CODEDIRECTORY` (`version = 0x20400`, `CS_ADHOC | CS_LINKER_SIGNED`, `CS_HASHTYPE_SHA256`, 4 KiB
 //! pages, `CS_EXECSEG_MAIN_BINARY`) hashing every page from file offset `0` to the signature offset.
 //!
-//! Pure module (`PortCaps = []`). All blob fields are big-endian; all-zero padding pages reuse one cached
-//! digest so 16 KiB-aligned images sign in `O(file bytes)`.
+//! Pure module (`PortCaps = []`). All blob fields are big-endian; all-zero padding pages reuse a precomputed
+//! FIPS 180-4 digest so 16 KiB-aligned images sign in `O(file bytes)` without hashing zero pages.
 
-import link_bytes.{fill, gb, pad_to, push_str, push_u32_be, push_u64_be};
+import link_bytes.{gb, pad_to, push_str, push_u32_be, push_u64_be};
 import macho_consts.{MACHO_CS};
 import sha256.{sha256_range};
 
@@ -18,16 +18,44 @@ CS_CFG = {
   #page -> 4096,
 };
 
-/// `CS_MAGIC_CODEDIRECTORY` (`0xFADE0C02`).
-
-/// `CS_ADHOC | CS_LINKER_SIGNED` (`0x00020002`).
-
-/// Code-directory version with execute-segment fields (`0x00020400`).
-
-/// Code page size (`2^12 = 4096` bytes).
-
 /// Fixed `CodeDirectory` header length for version `0x20400`.
 local CS_LOCAL = { #cdHeader -> 88 };
+
+/// Precomputed FIPS 180-4 SHA-256 digest of 4096 zero bytes (`0x00 * 4096`).
+local ZERO_PAGE_SHA256 = [
+  173,
+  127,
+  172,
+  178,
+  88,
+  111,
+  198,
+  233,
+  102,
+  192,
+  4,
+  215,
+  209,
+  209,
+  107,
+  2,
+  79,
+  88,
+  5,
+  255,
+  124,
+  180,
+  124,
+  122,
+  133,
+  218,
+  189,
+  139,
+  72,
+  137,
+  44,
+  167,
+];
 
 /// Number of 4 KiB code slots covering `[0, code_limit)`.
 ///
@@ -61,26 +89,35 @@ local page_is_zero(file: [int], off: int, len: int) -> bool = loop i {
   z' = gb(file, off + i) == 0;
 }.z;
 
-/// Computes the SHA-256 page-hash table, reusing one cached digest for full all-zero pages.
+/// Appends the SHA-256 page-hash table directly onto [buf], reusing `ZERO_PAGE_SHA256` for full zero pages.
+///
+/// ## Params
+/// - [buf]: Destination buffer.
+/// - [file]: Image bytes (at least [code_limit] long).
+/// - [code_limit]: Signature file offset.
+local push_page_hashes(buf: [int], file: [int], code_limit: int) -> [int] = loop p {
+  initial .out = buf;
+  while p < codesign_slots(code_limit);
+  off = p * CS_CFG[#page];
+  len = if code_limit - off < CS_CFG[#page] then code_limit - off else CS_CFG[#page];
+  h = if len == CS_CFG[#page] && page_is_zero(file, off, len) then ZERO_PAGE_SHA256 else sha256_range(
+    file,
+    off,
+    len,
+  );
+  out' = loop k {
+    initial .o = out;
+    while k < MACHO_CS[#sha256Len];
+    o' = o.push(gb(h, k));
+  }.o;
+}.out;
+
+/// Computes the SHA-256 page-hash table, reusing the precomputed digest for full all-zero pages.
 ///
 /// ## Params
 /// - [file]: Image bytes (at least [code_limit] long).
 /// - [code_limit]: Signature file offset.
-codesign_page_hashes(file: [int], code_limit: int) -> [int] {
-  zero = sha256_range(fill(CS_CFG[#page], 0), 0, CS_CFG[#page]);
-  loop p {
-    initial .out: [int] = [];
-    while p < codesign_slots(code_limit);
-    off = p * CS_CFG[#page];
-    len = if code_limit - off < CS_CFG[#page] then code_limit - off else CS_CFG[#page];
-    h = if len == CS_CFG[#page] && page_is_zero(file, off, len) then zero else sha256_range(file, off, len);
-    out' = loop k {
-      initial .o = out;
-      while k < MACHO_CS[#sha256Len];
-      o' = o.push(gb(h, k));
-    }.o;
-  }.out
-}
+codesign_page_hashes(file: [int], code_limit: int) -> [int] = push_page_hashes([], file, code_limit);
 
 /// Builds the embedded ad-hoc signature for `file[0..<code_limit]`.
 ///
@@ -117,11 +154,5 @@ codesign_blob(file: [int], code_limit: int, ident: Utf8String, exec_base: int, e
   cd3 = push_u64_be(push_u32_be(push_u32_be(push_u32_be(cd2, 0), 0), 0), 0);
   cd4 = push_u64_be(push_u64_be(push_u64_be(cd3, exec_base), exec_limit), MACHO_CS[#execsegMainBinary]);
   body = push_str(cd4, ident).push(0);
-  hashes = codesign_page_hashes(file, code_limit);
-  out = loop i {
-    initial .o = body;
-    while i < hashes.len;
-    o' = o.push(gb(hashes, i));
-  }.o;
-  pad_to(out, MACHO_CS[#align])
+  pad_to(push_page_hashes(body, file, code_limit), MACHO_CS[#align])
 }

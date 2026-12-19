@@ -270,31 +270,62 @@ local build_source_window_slice(slice: Utf8String, ws: int, we: int, raw_len: in
   };
   elide_left = bounds.ws > 0;
   elide_right = bounds.we < raw_len;
-  init_chunks: [Utf8String] = if elide_left then [ELISION_MARKER] else [];
   init_col = if elide_left then ELISION_MARKER.byte_len else 0;
-  // Walk each scalar in the bounded window, recording display column for every byte of the scalar.
-  st = loop {
-    initial pos = 0;
-    initial .chunks = init_chunks;
-    initial .col = init_col;
-    initial .b2c: [int] = [];
-    while pos < slice.byte_len;
-    dc = utf8_decode_at(slice, pos);
-    ec = escape_char(dc.cp);
-    next_b2c = loop k {
-      initial .arr = b2c;
-      while k < dc.width;
-      arr' = arr.push(col);
+  // Printable-ASCII fast path (0x20..=0x7E): skip per-scalar UTF-8 decode and chunk array (#123).
+  sl_len = slice.byte_len;
+  all_ascii_print = loop i {
+    initial .ok = true;
+    while i < sl_len && ok;
+    b = slice.byte_at(i) else #outOfBounds -> 0;
+    if b < K[#san_ascii_space] || b > K[#san_ascii_tilde] {
+      ok' = false;
+    };
+  }.ok;
+  if all_ascii_print {
+    prefix = if elide_left then ELISION_MARKER else "";
+    suffix = if elide_right then ELISION_MARKER else "";
+    fast_b2c = loop i {
+      initial .arr: [int] = [];
+      while i <= sl_len;
+      arr' = arr.push(init_col + i);
     }.arr;
-    b2c' = next_b2c;
-    chunks' = chunks.push(ec.text);
-    col' = col + ec.width;
-    pos' = pos + dc.width;
-  };
-  final_b2c = st.b2c.push(st.col);
-  all_chunks = if elide_right then st.chunks.push(ELISION_MARKER) else st.chunks;
-  final_rendered = join_str_chunks(all_chunks, "");
-  SanitizedWindow(rendered: final_rendered, win_start: bounds.ws, win_end: bounds.we, byte_to_col: final_b2c)
+    SanitizedWindow(
+      rendered: prefix ++ slice ++ suffix,
+      win_start: bounds.ws,
+      win_end: bounds.we,
+      byte_to_col: fast_b2c,
+    )
+  } else {
+    init_chunks: [Utf8String] = if elide_left then [ELISION_MARKER] else [];
+    // Walk each scalar in the bounded window, recording display column for every byte of the scalar.
+    st = loop {
+      initial pos = 0;
+      initial .chunks = init_chunks;
+      initial .col = init_col;
+      initial .b2c: [int] = [];
+      while pos < slice.byte_len;
+      dc = utf8_decode_at(slice, pos);
+      ec = escape_char(dc.cp);
+      next_b2c = loop k {
+        initial .arr = b2c;
+        while k < dc.width;
+        arr' = arr.push(col);
+      }.arr;
+      b2c' = next_b2c;
+      chunks' = chunks.push(ec.text);
+      col' = col + ec.width;
+      pos' = pos + dc.width;
+    };
+    final_b2c = st.b2c.push(st.col);
+    all_chunks = if elide_right then st.chunks.push(ELISION_MARKER) else st.chunks;
+    final_rendered = join_str_chunks(all_chunks, "");
+    SanitizedWindow(
+      rendered: final_rendered,
+      win_start: bounds.ws,
+      win_end: bounds.we,
+      byte_to_col: final_b2c,
+    )
+  }
 }
 
 /// Returns the base-10 digit count of non-negative integer [n] (`>= 1`).

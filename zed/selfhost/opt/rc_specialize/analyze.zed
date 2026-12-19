@@ -138,12 +138,8 @@ local call_site_live_sig(
 
 /// Encodes `(callee, sig_tags)` into a deterministic lookup key string.
 local group_key_str(callee: FuncId, tags: [int]) -> Utf8String {
-  base = int_dec_str(callee) ++ ":";
-  loop i {
-    initial .s = base;
-    while i < tags.len;
-    s' = s ++ int_dec_str(get_int(tags, i, 0)) ++ ",";
-  }.s
+  parts = for i in 0..<tags.len { int_dec_str(get_int(tags, i, 0)) ++ "," };
+  int_dec_str(callee) ++ ":" ++ parts.concat("")
 }
 
 /// Records direct call site [nid] into `ctx.groups` keyed by `(callee, sig)`.

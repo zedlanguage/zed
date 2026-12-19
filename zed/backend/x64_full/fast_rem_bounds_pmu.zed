@@ -1,0 +1,64 @@
+//! Core-0 Hardware-PMU `1x -> 8x` scaling benchmarks for `zed/backend/x64_full/fast_rem_bounds.zed`
+//! (`PortCaps = []`).
+
+import fast_rem_bounds.{
+  X64LoopBounds1DSpec,
+  X64LoopBounds2DSpec,
+  x64_emit_block_copy_idiom,
+  x64_emit_const_fill_idiom,
+  x64_emit_dyn_urem_pow2_guarded,
+  x64_emit_signed_bounds_guard_8,
+  x64_hoist_1d_bounds_guard,
+  x64_hoist_2d_bounds_guard,
+};
+import inst.{REG};
+
+/// Linear `O(n)` emission benchmark covering fast-rem, bounds guards, 1D/2D hoisting, and loop idioms.
+bench_alloc_x64_fast_rem_bounds_emit(n: int) -> int {
+  s1 = X64LoopBounds1DSpec(
+    r_base: REG[#rdi],
+    r_trip: REG[#rsi],
+    r_len: REG[#rdx],
+    stride: 8,
+    elem_width: 8,
+    base_nonneg_proven: true,
+    trip_nonneg_proven: true,
+  );
+  s2 = X64LoopBounds2DSpec(
+    r_base: REG[#rdi],
+    r_rows: REG[#rsi],
+    r_cols: REG[#rdx],
+    r_len: REG[#rcx],
+    row_stride: 64,
+    col_stride: 8,
+    elem_width: 8,
+    nonneg_proven: true,
+  );
+  loop i {
+    initial .acc = 0;
+    while i < n;
+    c0 = match x64_emit_dyn_urem_pow2_guarded([], REG[#rdi], REG[#rsi], false) {
+      #cryptosafeForbidden -> 0,
+      #invalidReg -> 0,
+      b -> b.len,
+    };
+    c1 = match x64_emit_signed_bounds_guard_8([], REG[#rdi], REG[#rsi], true) {
+      #unprovenNonNeg -> 0,
+      #invalidReg -> 0,
+      b -> b.len,
+    };
+    c2 = match x64_hoist_1d_bounds_guard([], s1) { #notHoistable -> 0, b -> b.len };
+    c3 = match x64_hoist_2d_bounds_guard([], s2) { #notHoistable -> 0, b -> b.len };
+    c4 = match x64_emit_const_fill_idiom([], REG[#rdi], REG[#rsi], 0) {
+      #invalidReg -> 0,
+      #invalidImm -> 0,
+      b -> b.len,
+    };
+    c5 = match x64_emit_block_copy_idiom([], REG[#rdi], REG[#rsi], REG[#rdx], true) {
+      #aliasingRisk -> 0,
+      #invalidReg -> 0,
+      b -> b.len,
+    };
+    acc' = acc + c0 + c1 + c2 + c3 + c4 + c5;
+  }.acc
+}

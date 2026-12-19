@@ -409,8 +409,9 @@ local compute_load_param_mask(m: ZirModule, body_nodes: [NodeId], n_params: int)
     mask' = match m.nodes[nid] {
       #outOfBounds -> mask,
       nd -> match nd.kind {
-        #loadParam(idx) -> if idx >= 0 && idx < n_params {
-          mask.set(idx, true) else #outOfBounds -> mask
+        #loadParam(idx) -> if idx >= 0 && idx < mask.len {
+          empty_b: [bool] = [];
+          mask.set(idx, true) else #outOfBounds -> empty_b
         } else { mask },
         _ -> mask,
       },

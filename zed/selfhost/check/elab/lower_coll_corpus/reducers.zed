@@ -6,7 +6,15 @@ import span.types.{Span};
 import zir.builder.{param_spec_new};
 import zir.facts.{EdgeFact, edge_fact_unknown};
 import zir.ir_ids.{ValueId};
-import check.elab.lower_coll_corpus.{bool_f, emit_atom, emit_counted_theta, emit_int, guard_non_atom, int_f};
+import check.elab.lower_coll_corpus.{
+  bool_f,
+  emit_atom,
+  emit_counted_theta,
+  emit_int,
+  guard_non_atom,
+  int_f,
+  maybe_seq_ordered_values,
+};
 import check.elab.lower_expr_step.{
   ZirLowerer,
   zir_create_region,
@@ -40,7 +48,7 @@ emit_zir_foldr(
       fact,
       span,
       (c1, br) -> {
-        (c2, vals) = zir_emit_prim(c1, br, #seqOrderedValues, [coll], edge_fact_unknown(), span);
+        (c2, vals) = maybe_seq_ordered_values(c1, br, coll, edge_fact_unknown(), span);
         (c3, len) = zir_emit_prim(c2, br, #arrayLen, [vals], int_f(), span);
         (c4, zero) = emit_int(c3, br, 0, span);
         (c5, has_any) = zir_emit_prim(c4, br, #lt, [zero, len], bool_f(), span);
@@ -90,7 +98,7 @@ emit_zir_reduce2(
       fact,
       span,
       (c1, br) -> {
-        (c2, vals) = zir_emit_prim(c1, br, #seqOrderedValues, [coll], edge_fact_unknown(), span);
+        (c2, vals) = maybe_seq_ordered_values(c1, br, coll, edge_fact_unknown(), span);
         (c3, len) = zir_emit_prim(c2, br, #arrayLen, [vals], int_f(), span);
         emit_counted_theta(
           c3,
@@ -128,7 +136,7 @@ emit_zir_reduce1(ctx: ZirLowerer, coll: ValueId, op_fn: ValueId, fact: EdgeFact,
       fact,
       span,
       (c1, br) -> {
-        (c2, vals) = zir_emit_prim(c1, br, #seqOrderedValues, [coll], edge_fact_unknown(), span);
+        (c2, vals) = maybe_seq_ordered_values(c1, br, coll, edge_fact_unknown(), span);
         (c3, len) = zir_emit_prim(c2, br, #arrayLen, [vals], int_f(), span);
         (c4, zero) = emit_int(c3, br, 0, span);
         (c5, has_any) = zir_emit_prim(c4, br, #lt, [zero, len], bool_f(), span);

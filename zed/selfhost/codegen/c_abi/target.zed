@@ -11,50 +11,38 @@ local BITS_PER_BYTE = 8;
 /// Maximum signed 64-bit integer (`2^63 - 1`), used as a fast pre-check before `u64_max()`.
 local I64_MAX_VAL = 9223372036854775807;
 
-/// Stable BLAKE3 digest discriminants (`1..=8`) for supported [CAbiTarget] variants (zero-alloc scalars).
-local TAG_SYSV_AMD64 = 1;
+/// Stable BLAKE3 digest discriminants (`1..=8`) for supported [CAbiTarget] variants.
+local TARGET_TAG = {
+  #sysVAmd64 -> 1,
+  #aarch64Aapcs64 -> 2,
+  #win64 -> 3,
+  #wasm32 -> 4,
+  #rv32Im -> 5,
+  #cortexM -> 6,
+  #aarch64Apple -> 7,
+  #aarch64Windows -> 8,
+};
 
-/// Constant `TAG_AARCH64_AAPCS64` (`2`).
-local TAG_AARCH64_AAPCS64 = 2;
-
-/// Constant `TAG_WIN64` (`3`).
-local TAG_WIN64 = 3;
-
-/// Constant `TAG_WASM32` (`4`).
-local TAG_WASM32 = 4;
-
-/// Constant `TAG_RV32IM` (`5`).
-local TAG_RV32IM = 5;
-
-/// Constant `TAG_CORTEX_M` (`6`).
-local TAG_CORTEX_M = 6;
-
-/// Constant `TAG_AARCH64_APPLE` (`7`).
-local TAG_AARCH64_APPLE = 7;
-
-/// Constant `TAG_AARCH64_WINDOWS` (`8`).
-local TAG_AARCH64_WINDOWS = 8;
+/// Canonical stable identifier strings for supported [CAbiTarget] variants.
+local TARGET_NAME = {
+  #sysVAmd64 -> "sysv-amd64",
+  #aarch64Aapcs64 -> "aarch64-aapcs64",
+  #win64 -> "win64",
+  #wasm32 -> "wasm32",
+  #rv32Im -> "rv32im",
+  #cortexM -> "cortex-m",
+  #aarch64Apple -> "aarch64-apple",
+  #aarch64Windows -> "aarch64-windows",
+};
 
 /// Stable discriminant tags for [AbiStandard] (`1` C11, `2` C++11).
-local ABI_STD_C11 = 1;
-
-/// Constant `ABI_STD_CPP11` (`2`).
-local ABI_STD_CPP11 = 2;
+local ABI_STD_TAG = { #c11 -> 1, #cpp11 -> 2 };
 
 /// Stable discriminant tags for [Endianness] (`1` little, `2` big).
-local ENDIAN_LITTLE = 1;
-
-/// Constant `ENDIAN_BIG` (`2`).
-local ENDIAN_BIG = 2;
+local ENDIAN_TAG = { #little -> 1, #big -> 2 };
 
 /// Stable discriminant tags for [FieldEndian] (`0` native, `1` little, `2` big).
-local FIELD_ENDIAN_NATIVE = 0;
-
-/// Constant `FIELD_ENDIAN_LITTLE` (`1`).
-local FIELD_ENDIAN_LITTLE = 1;
-
-/// Constant `FIELD_ENDIAN_BIG` (`2`).
-local FIELD_ENDIAN_BIG = 2;
+local FIELD_ENDIAN_TAG = { #native -> 0, #little -> 1, #big -> 2 };
 
 /// Standard ABI byte widths and shadow-space sizes.
 local ABI_BYTES = { #b1 -> 1, #b2 -> 2, #b4 -> 4, #b8 -> 8, #b16 -> 16, #win64Shadow -> 32 };
@@ -85,34 +73,16 @@ all_c_abi_targets() -> [CAbiTarget] = [
 ];
 
 /// Stable integer discriminant (`1..=8`) for canonical BLAKE3 digests.
-c_abi_target_tag(t: CAbiTarget) -> int = match t {
-  #sysVAmd64 -> TAG_SYSV_AMD64,
-  #aarch64Aapcs64 -> TAG_AARCH64_AAPCS64,
-  #win64 -> TAG_WIN64,
-  #wasm32 -> TAG_WASM32,
-  #rv32Im -> TAG_RV32IM,
-  #cortexM -> TAG_CORTEX_M,
-  #aarch64Apple -> TAG_AARCH64_APPLE,
-  #aarch64Windows -> TAG_AARCH64_WINDOWS,
-};
+c_abi_target_tag(t: CAbiTarget) -> int = TARGET_TAG[t];
 
 /// Canonical stable target identifier string for [t].
-c_abi_target_name(t: CAbiTarget) -> Utf8String = match t {
-  #sysVAmd64 -> "sysv-amd64",
-  #aarch64Aapcs64 -> "aarch64-aapcs64",
-  #win64 -> "win64",
-  #wasm32 -> "wasm32",
-  #rv32Im -> "rv32im",
-  #cortexM -> "cortex-m",
-  #aarch64Apple -> "aarch64-apple",
-  #aarch64Windows -> "aarch64-windows",
-};
+c_abi_target_name(t: CAbiTarget) -> Utf8String = TARGET_NAME[t];
 
 /// C vs C++ ABI standard governing empty-struct sizing and assertion syntax.
 type AbiStandard = #c11 | #cpp11;
 
 /// Stable discriminant tag for [std] (`1` for C11, `2` for C++11).
-abi_standard_tag(std: AbiStandard) -> int = match std { #c11 -> ABI_STD_C11, #cpp11 -> ABI_STD_CPP11 };
+abi_standard_tag(std: AbiStandard) -> int = ABI_STD_TAG[std];
 
 /// Canonical display identifier for [std].
 abi_standard_name(std: AbiStandard) -> Utf8String = match std { #c11 -> "c11", #cpp11 -> "c++11" };
@@ -121,7 +91,7 @@ abi_standard_name(std: AbiStandard) -> Utf8String = match std { #c11 -> "c11", #
 type Endianness = #little | #big;
 
 /// Stable discriminant tag for [e] (`1` little, `2` big).
-endianness_tag(e: Endianness) -> int = match e { #little -> ENDIAN_LITTLE, #big -> ENDIAN_BIG };
+endianness_tag(e: Endianness) -> int = ENDIAN_TAG[e];
 
 /// Explicit per-field byte-order annotation (`with endian(#big|#little)`).
 type FieldEndian = #native | #little | #big;
@@ -136,11 +106,7 @@ field_endian_needs_byte_swap(fe: FieldEndian, host: Endianness) -> bool = match 
 };
 
 /// Stable discriminant tag for [fe] (`0` native, `1` little, `2` big).
-field_endian_tag(fe: FieldEndian) -> int = match fe {
-  #native -> FIELD_ENDIAN_NATIVE,
-  #little -> FIELD_ENDIAN_LITTLE,
-  #big -> FIELD_ENDIAN_BIG,
-};
+field_endian_tag(fe: FieldEndian) -> int = FIELD_ENDIAN_TAG[fe];
 
 /// Complete target psABI metric table for a [CAbiTarget].
 struct TargetAbiSpec {

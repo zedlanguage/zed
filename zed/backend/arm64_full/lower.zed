@@ -1,17 +1,26 @@
 //! Complete 2-pass linear Low-ZIR-to-AArch64 instruction selector and Patchable `UnitImage` compiler
 //! (`PortCaps = []`).
 //!
-//! Orchestrates validation, Wimmer–Franz register allocation, `RC=1` Pass-1 lowering, Pass-2 linear
-//! branch/rodata/jump-table patching, and multi-function `UnitImage` packing.
+//! Orchestrates validation, Wimmer–Franz register allocation, `O(B + N)` CFG if-conversion to branchless
+//! `CSEL`, `RC=1` Pass-1 lowering, Pass-2 linear branch/rodata/jump-table patching, and multi-function
+//! `UnitImage` packing.
 
-import consts.{A64_REG, A64_ENC};
-import encode.{words_to_bytes};
+import consts.{A64_ENC, A64_OP, A64_REG};
+import encode.{mk_inst, words_to_bytes};
+import if_convert.{
+  A64_IF_CONV_K,
+  Arm64IfConvPlan,
+  arm64_analyze_if_convert,
+  arm64_empty_if_conv_site,
+  arm64_lower_if_conv_site,
+  arm64_next_emitted_blk,
+};
 import ir.{IrFunc, validate_ir_func};
-import ir_consts.{IR_OP, ir_op_is_checked_int, ir_op_is_val_inst};
+import ir_consts.{FX_KIND, IR_OP, ir_op_is_checked_int, ir_op_is_val_inst};
 import isa_tiers.{append_i, fill_i, gi, set_i};
-import lower_ctrl.{apply_fixups, build_rodata, emit_simple_op};
 import lower_bigint.{lower_checked_int_op};
-import lower_ops.{emit_fp_op, emit_int_alu, emit_intrin_op, emit_prologue};
+import lower_ctrl.{apply_fixups, build_rodata, emit_simple_op};
+import lower_ops.{emit_fp_op, emit_int_alu, emit_intrin_op, emit_prologue, emit_w};
 import lower_step.{
   EmitStats,
   FixupBuf,
@@ -22,6 +31,12 @@ import lower_step.{
   step_rodata_or_call,
 };
 import regalloc.{RegAllocResult, arm64_regalloc_cfg};
+import shrink_wrap.{
+  Arm64EarlyReturnPlan,
+  arm64_detect_early_return_prefix,
+  arm64_emit_early_return_prefix,
+  arm64_empty_early_return_plan,
+};
 import superopt_peephole.{analyze_arm64_superopt, try_lower_arm64_superopt};
 
 /// Relocatable, hot-patchable AArch64 compiled image (`code`, `words`, `.rodata`, relocs, stats).
@@ -115,6 +130,50 @@ local lower_val_inst(
   emit_fp_op(ws, ra, i, op, u0, u1, u2)
 } else { emit_intrin_op(ws, ra, i, im, u0, u1) };
 
+/// Lowers a folded CFG `IR_OP[#br_if]` via branchless `CSEL` (falling through when `join_blk` is next), or
+/// falls back to `step_ctrl`.
+local step_ctrl_with_if_conv(
+  ws: [int],
+  rb: RelocBuf,
+  fb: FixupBuf,
+  es: EmitStats,
+  fn: IrFunc,
+  ra: RegAllocResult,
+  ifp: Arm64IfConvPlan,
+  b: int,
+  i: int,
+) -> ([int], RelocBuf, FixupBuf, EmitStats) {
+  sidx = if gi(fn.ops, i, -1) == IR_OP[#br_if] then gi(
+    ifp.site_idx,
+    b,
+    A64_IF_CONV_K[#none],
+  ) else A64_IF_CONV_K[#none];
+  if sidx < 0 || sidx >= ifp.sites.len { step_ctrl(ws, rb, fb, es, fn, ra, i) } else {
+    site = ifp.sites[sidx] else #outOfBounds -> arm64_empty_if_conv_site();
+    match arm64_lower_if_conv_site(ws, fn, ra, site) {
+      #notConvertible -> step_ctrl(ws, rb, fb, es, fn, ra, i),
+      w1 -> {
+        es2 = es with { csels = es.csels + site.num_targets };
+        if site.join_blk == arm64_next_emitted_blk(ifp.skip_blk, b) { (w1, rb, fb, es2) } else {
+          site_w = w1.len;
+          { w, k, t, a, jt_s, jt_l, jt_a, jt_bytes } = fb;
+          fb2 = FixupBuf(
+            w: w.push(site_w),
+            k: k.push(FX_KIND[#b]),
+            t: t.push(site.join_blk),
+            a: a.push(0),
+            jt_s:,
+            jt_l:,
+            jt_a:,
+            jt_bytes:,
+          );
+          (emit_w(w1, mk_inst(A64_OP[#b], 0, 0, 0, 0, 0, 0, 0)), rb, fb2, es2)
+        }
+      },
+    }
+  }
+}
+
 /// Applies Pass-2 fixups, builds `.rodata`, and packages the final [Arm64UnitImage].
 local finalize_unit_image(
   fn: IrFunc,
@@ -172,13 +231,43 @@ local finalize_unit_image(
 /// - [fn]: Candidate CFG Low-ZIR function.
 ///
 /// ## Returns
-/// Finalized, patchable [Arm64UnitImage].
-arm64_compile_cfg_fn(fn: IrFunc) -> Arm64UnitImage = if validate_ir_func(fn) < 0 { err_image() } else {
+/// Finalized, patchable [Arm64UnitImage]. Emits an unconditional `B target_blk` fixup when block 0's slow
+/// continuation is not fallthrough.
+local emit_early_slow_jmp(ws: [int], fb: FixupBuf, target_blk: int) -> ([int], FixupBuf) {
+  site = ws.len;
+  ws1 = emit_w(ws, mk_inst(A64_OP[#b], 0, 0, 0, 0, 0, 0, 0));
+  fb1 = fb with {
+    w = fb.w.push(site),
+    k = fb.k.push(FX_KIND[#b]),
+    t = fb.t.push(target_blk),
+    a = fb.a.push(0),
+  };
+  (ws1, fb1)
+}
+
+/// Resolves the pre-prologue early-return shrink-wrap plan when [enable_opt] is `true`.
+local resolve_early_plan(fn: IrFunc, enable_opt: bool) -> (bool, Arm64EarlyReturnPlan) = if !enable_opt {
+  (false, arm64_empty_early_return_plan())
+} else {
+  match arm64_detect_early_return_prefix(fn) {
+    #noShrinkWrap -> (false, arm64_empty_early_return_plan()),
+    p -> (true, p),
+  }
+};
+
+/// Internal lowering driver supporting optimized (`enable_opt = true`) and unoptimized baseline modes.
+local arm64_compile_cfg_fn_mode(fn: IrFunc, enable_opt: bool) -> Arm64UnitImage = if validate_ir_func(fn)
+  < 0 { err_image() } else {
   ra = arm64_regalloc_cfg(fn);
   so = analyze_arm64_superopt(fn);
+  (early_has, early_plan) = resolve_early_plan(fn, enable_opt);
+  ifp = arm64_analyze_if_convert(fn);
   e: [int] = [];
+  pro = emit_prologue(e, ra, fn.cryptosafe);
+  init_ws = if early_has then append_i(arm64_emit_early_return_prefix(early_plan), pro) else pro;
+  next_after_0 = if early_has && early_plan.base_blk == 1 then 2 else 1;
   body = loop i {
-    initial .ws = emit_prologue(e, ra, fn.cryptosafe);
+    initial .ws = init_ws;
     initial .blk_off = fill_i(fn.num_blocks, -1);
     initial .rb = RelocBuf(off: e, knd: e, sym: e, add: e, poff: e, pbl: e);
     initial .fb = FixupBuf(
@@ -191,44 +280,70 @@ arm64_compile_cfg_fn(fn: IrFunc) -> Arm64UnitImage = if validate_ir_func(fn) < 0
       jt_a: e,
       jt_bytes: fn.rodata_words.len * A64_ENC[#word_bytes],
     );
-    initial .es = EmitStats(csels: 0, dits: if fn.cryptosafe then 1 else 0, wipes: 0, brs: 0, tails: 0);
+    initial .es = EmitStats(
+      csels: 0,
+      dits: if fn.cryptosafe then 1 else 0,
+      wipes: 0,
+      brs: if early_has then 1 else 0,
+      tails: 0,
+    );
     initial param_stk = 0;
     while i < fn.ops.len;
     b = gi(fn.blk, i, 0);
-    if gi(blk_off, b, -1) < 0 {
+    skip_b = early_has && b == early_plan.base_blk || enable_opt && gi(ifp.skip_blk, b, 0) != 0;
+    if !skip_b && gi(blk_off, b, -1) < 0 {
       blk_off' = set_i(blk_off, b, ws.len);
     };
+    skip_i = early_has && i == early_plan.cmp_vreg || enable_opt && gi(ifp.skip_inst, i, 0) != 0;
     op = gi(fn.ops, i, 0);
-    if ir_op_is_val_inst(op) {
-      im_i = gi(fn.imm, i, 0);
-      if !fn.cryptosafe && ir_op_is_checked_int(op, im_i) {
-        (nw_bi, nr_bi) = lower_checked_int_op(ws, rb, ra, i, op, gi(fn.a0, i, 0), gi(fn.a1, i, 0), im_i);
-        ws' = nw_bi;
-        rb' = nr_bi;
-      } else {
-        (ws_so, matched_so) = try_lower_arm64_superopt(ws, fn, ra, so, i);
-        ws' = if matched_so { ws_so } else {
-          lower_val_inst(ws, ra, i, op, gi(fn.a0, i, 0), gi(fn.a1, i, 0), gi(fn.a2, i, 0), im_i, param_stk)
+    if !skip_b && !skip_i {
+      if early_has && b == 0 && op == IR_OP[#br_if] {
+        if early_plan.slow_blk != next_after_0 {
+          (ws_j, fb_j) = emit_early_slow_jmp(ws, fb, early_plan.slow_blk);
+          ws' = ws_j;
+          fb' = fb_j;
         };
+      } else if ir_op_is_val_inst(op) {
+        im_i = gi(fn.imm, i, 0);
+        if !fn.cryptosafe && ir_op_is_checked_int(op, im_i) {
+          (nw_bi, nr_bi) = lower_checked_int_op(ws, rb, ra, i, op, gi(fn.a0, i, 0), gi(fn.a1, i, 0), im_i);
+          ws' = nw_bi;
+          rb' = nr_bi;
+        } else {
+          (ws_so, matched_so) = if enable_opt then try_lower_arm64_superopt(ws, fn, ra, so, i) else (
+            ws,
+            false,
+          );
+          ws' = if matched_so { ws_so } else {
+            lower_val_inst(ws, ra, i, op, gi(fn.a0, i, 0), gi(fn.a1, i, 0), gi(fn.a2, i, 0), im_i, param_stk)
+          };
+        };
+        if (op == IR_OP[#param] || op == IR_OP[#fparam]) && im_i >= A64_REG[#arg_count] {
+          param_stk' = param_stk + 1;
+        };
+        if op == IR_OP[#select] {
+          es' = es with { csels = es.csels + 1 };
+        };
+      } else {
+        (nw, nr, nf, ne) = if op <= IR_OP[#rc_op] {
+          step_rodata_or_call(ws, rb, fb, es, fn, ra, i)
+        } else if enable_opt { step_ctrl_with_if_conv(ws, rb, fb, es, fn, ra, ifp, b, i) } else {
+          step_ctrl(ws, rb, fb, es, fn, ra, i)
+        };
+        ws' = nw;
+        rb' = nr;
+        fb' = nf;
+        es' = ne;
       };
-      if (op == IR_OP[#param] || op == IR_OP[#fparam]) && im_i >= A64_REG[#arg_count] {
-        param_stk' = param_stk + 1;
-      };
-      if op == IR_OP[#select] {
-        es' = es with { csels = es.csels + 1 };
-      };
-    } else {
-      (nw, nr, nf, ne) = if op <= IR_OP[#rc_op] { step_rodata_or_call(ws, rb, fb, es, fn, ra, i) } else {
-        step_ctrl(ws, rb, fb, es, fn, ra, i)
-      };
-      ws' = nw;
-      rb' = nr;
-      fb' = nf;
-      es' = ne;
     };
   };
   finalize_unit_image(fn, ra, body.ws, body.blk_off, body.rb, body.fb, body.es)
 };
+
+arm64_compile_cfg_fn(fn: IrFunc) -> Arm64UnitImage = arm64_compile_cfg_fn_mode(fn, true);
+
+/// Validates, allocates registers, and lowers [fn] without §10.5 shrink-wrapping or superopt passes.
+arm64_compile_cfg_fn_unopt(fn: IrFunc) -> Arm64UnitImage = arm64_compile_cfg_fn_mode(fn, false);
 
 /// Packs two compiled [Arm64UnitImage]s sequentially into one combined multi-function image.
 ///

@@ -174,7 +174,6 @@ fn jump_gamma_short_circuit<M: Module>(
     atom_id: Value,
     retain_per_out: bool,
 ) {
-    drop_gamma_aborted_inputs(fl, g.nid, g.fwd_vals);
     if retain_per_out {
         for &repr in g.out_reprs {
             if matches!(repr, ValRepr::BoxedWord) {
@@ -182,6 +181,7 @@ fn jump_gamma_short_circuit<M: Module>(
             }
         }
     }
+    drop_gamma_aborted_inputs(fl, g.nid, g.fwd_vals);
     let res: Vec<SsaVal> = g
         .out_reprs
         .iter()

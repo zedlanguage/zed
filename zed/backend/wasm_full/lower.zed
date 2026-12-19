@@ -5,12 +5,10 @@
 //! and `return_call` (`0x12`) tail calls, dual Linear-Memory/WasmGC structs & arrays, dense `br_table`
 //! (`0x0E`) switches, and `@cryptosafe` branchless `select`.
 
-import consts.{WASM_EXT, WASM_OP, WASM_TY, ZED_STD_GC_TYPE_COUNT};
+import consts.{WASM_EXT, WASM_LIMITS, WASM_OP, WASM_TY};
 import leb128.{append_bytes, get_byte, push_uleb_unchecked, set_byte};
 import lower_bigint.{
-  WASM_BI_EXTRA_TYPE_COUNT,
-  WASM_BI_IMPORT_FN_COUNT,
-  WASM_BI_SCRATCH_LOCALS,
+  WASM_BI_CFG,
   emit_bigint_import_section,
   emit_bigint_type_entries,
   func_has_checked_int,
@@ -41,9 +39,6 @@ import wasmgc.{GC_REF_NULL, emit_zed_std_gc_rec_group};
 
 /// Structured lowering control-flow frame tag: `block` or `loop`.
 local LOWER_FRAME = { #block -> 1, #if -> 2, #ifElse -> 3 };
-
-/// Default maximum linear-memory pages when the module needs memory.
-local DEFAULT_MAX_MEM_PAGES = 16;
 
 /// Appends one encoded Wasm value type (handling negative WasmGC `(ref null $t)` codes) to [buf].
 local push_valtype(buf: [int], ty_code: int) -> [int] = if ty_code < 0 {
@@ -95,7 +90,9 @@ local lower_zir_func(
       while i < f.local_types.len;
       out' = push_valtype(out.push(1), get_byte(f.local_types, i, VAL_I64()));
     }.out;
-    loc_hdr = if has_bi_fn then push_valtype(loc_base.push(WASM_BI_SCRATCH_LOCALS), VAL_I64()) else loc_base;
+    loc_hdr = if has_bi_fn { push_valtype(loc_base.push(WASM_BI_CFG[#scratchLocals]), VAL_I64()) } else {
+      loc_base
+    };
     st = loop i {
       initial .out = loc_hdr;
       initial frames: [int] = [];
@@ -192,7 +189,7 @@ local emit_zir_type_sec(funcs: [ZirFunc], use_gc: bool, has_bi: bool) -> [int] {
     out' = append_bytes(out, encode_zir_func_type(f));
   }.out;
   ty_entries = if has_bi then append_bytes(ty_user, emit_bigint_type_entries()) else ty_user;
-  ty_cnt = (if use_gc then 1 else 0) + funcs.len + (if has_bi then WASM_BI_EXTRA_TYPE_COUNT else 0);
+  ty_cnt = (if use_gc then 1 else 0) + funcs.len + (if has_bi then WASM_BI_CFG[#extraTypeCount] else 0);
   emit_type_section(ty_cnt, ty_entries)
 }
 
@@ -207,8 +204,8 @@ lower_zir_module(m: ZirModule) -> [int] | LowerErr {
   nf = m.funcs.len;
   if nf == 0 { #wasmInvalidZirOp } else {
     has_bi = !m.is_cryptosafe && module_has_checked_int(m.funcs);
-    fn_offset: int[0..] = if has_bi then WASM_BI_IMPORT_FN_COUNT else 0;
-    ty_offset = if m.use_gc then ZED_STD_GC_TYPE_COUNT else 0;
+    fn_offset: int[0..] = if has_bi then WASM_BI_CFG[#importFnCount] else 0;
+    ty_offset = if m.use_gc then WASM_LIMITS[#stdGcTypes] else 0;
     sec_ty = emit_zir_type_sec(m.funcs, m.use_gc, has_bi);
     sec_imp = if has_bi then emit_bigint_import_section(ty_offset + nf) else [];
     fn_idxs = loop i {
@@ -228,7 +225,7 @@ lower_zir_module(m: ZirModule) -> [int] | LowerErr {
     mp = m.mem_pages;
     need_mem = mp > 0 || m.data_bytes.len > 0;
     min_pg = if mp > 0 then mp else 1;
-    max_pg = if min_pg > DEFAULT_MAX_MEM_PAGES then min_pg else DEFAULT_MAX_MEM_PAGES;
+    max_pg = if min_pg > WASM_LIMITS[#defaultMaxMemPages] then min_pg else WASM_LIMITS[#defaultMaxMemPages];
     sec_me = if need_mem then emit_memory_section(min_pg, max_pg) else [];
     sec_ex = emit_zir_exports(m.funcs, need_mem, fn_offset);
     cd_st = loop i {

@@ -20,7 +20,6 @@ import zir.validate_ports.type_check_ext.{
   solver_store_scc_summaries,
 };
 import zir.validate_ports.types.{
-  MSG_LAM_OUTER,
   ParametricSolver,
   PolySlotAssign,
   PolyViolTable,
@@ -28,6 +27,7 @@ import zir.validate_ports.types.{
   poly_viol_table_empty,
   poly_viol_table_set_if_absent,
   port_err,
+  port_msg,
 };
 import intern.interner.{SymId, sym_id};
 import ds.id.{NodeId, node_id};
@@ -144,9 +144,9 @@ local check_outer_lam_refs(s: ParametricSolver, comp: [int], tbl: PolyViolTable)
       while ri < refs.len && match e2 { #none -> true, #some(_) -> false };
       r = refs[ri] else #outOfBounds -> OuterLamRef(lam_reg: -1, lam_nid: -1, value: -1);
       if get_bool(s.state, r.value, false) {
-        e2' = #some(port_err(r.lam_reg, r.lam_nid, r.value, MSG_LAM_OUTER));
+        e2' = #some(port_err(r.lam_reg, r.lam_nid, r.value, port_msg(#lamOuter)));
       } else {
-        viol = PortViolation(region: r.lam_reg, node: r.lam_nid, value: r.value, reason: MSG_LAM_OUTER);
+        viol = PortViolation(region: r.lam_reg, node: r.lam_nid, value: r.value, reason: port_msg(#lamOuter));
         v2' = poly_viol_table_set_if_absent(v2, get_int(s.val_poly_slot, r.value, -1), viol);
       };
       (v2', e2')

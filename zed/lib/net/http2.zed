@@ -5,37 +5,46 @@ import net.http2_helpers.{h2_push_u32be, h2_strip_pad_prio, h2_u32be, h2_validat
 import net.http_types.{ByteSpan, HttpHeader, http_append_bytes, http_append_uint};
 import net.http_types.{http_span_eq_str, http_str_bytes};
 
-local H2F = { #da -> 0, #hd -> 1, #pr -> 2, #rs -> 3, #st -> 4 };
+local H2_FT = {
+  #da <-> 0,
+  #hd <-> 1,
+  #pr <-> 2,
+  #rs <-> 3,
+  #st <-> 4,
+  #pp <-> 5,
+  #pg <-> 6,
+  #ga <-> 7,
+  #wu <-> 8,
+  #ct <-> 9,
+};
 
-local H2G = { #pp -> 5, #pg -> 6, #ga -> 7, #wu -> 8, #ct -> 9 };
+local H2S = { #id <-> 0, #op <-> 3, #hl <-> 4, #hr <-> 5, #cl <-> 6 };
 
-local H2S = { #id -> 0, #op -> 3, #hl -> 4, #hr -> 5, #cl -> 6 };
-
-local H2P = { #ht -> 1, #ep -> 2, #iw -> 4, #mf -> 5, #str -> 6 };
+local H2P = { #ht <-> 1, #ep <-> 2, #iw <-> 4, #mf <-> 5, #str <-> 6 };
 
 local H2W = { #h -> 9, #pf -> 24, #hp -> 4096, #w -> 65535, #pg -> 8, #b -> 255, #s2 -> 16, #s1 -> 8 };
 
 local H2M = { #m31 -> 2147483647, #b31 -> 2147483648, #minF -> 16384, #maxF -> 16777215, #maxH -> 128 };
 
-H2_DATA = H2F[#da];
+H2_DATA = H2_FT[#da];
 
-H2_HEADERS = H2F[#hd];
+H2_HEADERS = H2_FT[#hd];
 
-H2_PRIORITY = H2F[#pr];
+H2_PRIORITY = H2_FT[#pr];
 
-H2_RST_STREAM = H2F[#rs];
+H2_RST_STREAM = H2_FT[#rs];
 
-H2_SETTINGS = H2F[#st];
+H2_SETTINGS = H2_FT[#st];
 
-H2_PUSH_PROMISE = H2G[#pp];
+H2_PUSH_PROMISE = H2_FT[#pp];
 
-H2_PING = H2G[#pg];
+H2_PING = H2_FT[#pg];
 
-H2_GOAWAY = H2G[#ga];
+H2_GOAWAY = H2_FT[#ga];
 
-H2_WINDOW_UPDATE = H2G[#wu];
+H2_WINDOW_UPDATE = H2_FT[#wu];
 
-H2_CONTINUATION = H2G[#ct];
+H2_CONTINUATION = H2_FT[#ct];
 
 local H2FL = { #es -> 1, #ack -> 1, #eh -> 4, #pad -> 8, #pri -> 32 };
 
@@ -92,9 +101,8 @@ struct H2StepOut { conn: H2Conn, replies: [H2Frame] = [], ready_stream_id: int =
 /// Result of encoding an HTTP/2 response: updated [conn] and serialized wire [wire] bytes.
 struct H2RespFramesOut { conn: H2Conn, wire: [int] = [], unsent_body: [int] = [] }
 
-local h2_ft_atom(ft: int) -> #da | #hd | #pr | #rs | #st | #pp | #pg | #ga | #wu | #ct | #unk = if ft < 5 {
-  match ft { 0 -> #da, 1 -> #hd, 2 -> #pr, 3 -> #rs, 4 -> #st, _ -> #unk }
-} else { match ft { 5 -> #pp, 6 -> #pg, 7 -> #ga, 8 -> #wu, 9 -> #ct, _ -> #unk } };
+local h2_ft_atom(ft: int) -> #da | #hd | #pr | #rs | #st | #pp | #pg | #ga | #wu | #ct | #unk = H2_FT.inv[ft]
+  else #outOfBounds -> #unk;
 
 local h2_as(d: [int], ft: int, fl: int, sid: int, s: [int], st: int, n: int) -> [int] {
   ho = d.len;
@@ -120,7 +128,7 @@ local h2_wchunks(d: [int], sid: int, s: [int], hdr: bool, es: bool, m0: int, av:
     while if hdr then first || pos < s.len else pos < s.len && win > 0;
     take = if hdr then min(s.len - pos, mfs) else min(min(s.len - pos, mfs), win);
     last = pos + take >= s.len;
-    ft = if !hdr then H2F[#da] else if first then H2F[#hd] else H2G[#ct];
+    ft = if !hdr then H2_FT[#da] else if first then H2_FT[#hd] else H2_FT[#ct];
     fl = if hdr then (if first && es then H2_FLAG_END_STREAM else 0)
       + (if last then H2_FLAG_END_HEADERS else 0) else if last && es then H2_FLAG_END_STREAM else 0;
     out' = h2_as(out, ft, fl, sid, s, pos, take);
@@ -176,10 +184,10 @@ h2_decode_frame(b: [int], o: int, mfs: int) -> H2DecodeOut
 }
 
 h2_settings_frame(pairs: [(int, int)], ack: bool) -> H2Frame = if ack {
-  H2Frame(frame_type: H2F[#st], flags: H2_FLAG_ACK)
+  H2Frame(frame_type: H2_FT[#st], flags: H2_FLAG_ACK)
 } else {
   H2Frame(
-    frame_type: H2F[#st],
+    frame_type: H2_FT[#st],
     payload: loop i {
       initial .o: [int] = [];
       while i < pairs.len;
@@ -190,37 +198,37 @@ h2_settings_frame(pairs: [(int, int)], ack: bool) -> H2Frame = if ack {
 };
 
 h2_ping_frame(op: [int], ack: bool) -> H2Frame = H2Frame(
-  frame_type: H2G[#pg],
+  frame_type: H2_FT[#pg],
   flags: if ack then H2_FLAG_ACK else 0,
   payload: for i in 0..<H2W[#pg] { bitAnd(op[i] else #outOfBounds -> 0, H2W[#b]) },
 );
 
 h2_window_update_frame(stream_id: int, inc: int) -> H2Frame = H2Frame(
-  frame_type: H2G[#wu],
+  frame_type: H2_FT[#wu],
   stream_id:,
   payload: h2_push_u32be([], bitAnd(inc, H2M[#m31])),
 );
 
 h2_rst_stream_frame(stream_id: int, code: int) -> H2Frame = H2Frame(
-  frame_type: H2F[#rs],
+  frame_type: H2_FT[#rs],
   stream_id:,
   payload: h2_push_u32be([], code),
 );
 
 h2_goaway_frame(last_id: int, code: int, dbg: [int]) -> H2Frame = H2Frame(
-  frame_type: H2G[#ga],
+  frame_type: H2_FT[#ga],
   payload: http_append_bytes(h2_push_u32be(h2_push_u32be([], bitAnd(last_id, H2M[#m31])), code), dbg),
 );
 
 h2_priority_frame(stream_id: int, dep: int, excl: bool, weight: int) -> H2Frame {
   w = bitOr(if excl then H2M[#b31] else 0, bitAnd(dep, H2M[#m31]));
-  H2Frame(frame_type: H2F[#pr], stream_id:, payload: h2_push_u32be([], w).push(bitAnd(weight - 1, H2W[#b])))
+  H2Frame(frame_type: H2_FT[#pr], stream_id:, payload: h2_push_u32be([], w).push(bitAnd(weight - 1, H2W[#b])))
 }
 
 h2_push_promise_frame(stream_id: int, pid: int, hb: [int], eh: bool) -> H2Frame {
   fl = if eh then H2_FLAG_END_HEADERS else 0;
   pl = http_append_bytes(h2_push_u32be([], bitAnd(pid, H2M[#m31])), hb);
-  H2Frame(frame_type: H2G[#pp], flags: fl, stream_id:, payload: pl)
+  H2Frame(frame_type: H2_FT[#pp], flags: fl, stream_id:, payload: pl)
 }
 
 local h2_cmp(c: H2Conn) -> H2Conn = if c.streams.len <= c.max_concurrent_streams * 2 { c } else {
@@ -407,7 +415,7 @@ h2_conn_step(conn: H2Conn, f: H2Frame) -> H2StepOut
   | #h2FlowControlError
   | #h2StreamClosed
   | #h2CompressionError {
-  if conn.expect_cont_stream != 0 && (f.frame_type != H2G[#ct] || f.stream_id != conn.expect_cont_stream) {
+  if conn.expect_cont_stream != 0 && (f.frame_type != H2_FT[#ct] || f.stream_id != conn.expect_cont_stream) {
     #h2ProtocolError
   } else {
     match h2_ft_atom(f.frame_type) {

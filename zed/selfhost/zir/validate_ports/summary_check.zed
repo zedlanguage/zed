@@ -17,15 +17,7 @@ import zir.validate_ports.summary_check_child.{
 import zir.validate_ports.summary_check_apply.{solver_check_apply_state_types, solver_check_fn_sig_slot};
 import zir.validate_ports.type_check.{fn_type_has_state};
 import zir.validate_ports.type_check_ext.{solver_check_fn_state_transfer};
-import zir.validate_ports.types.{
-  MSG_BAD_IN,
-  MSG_BAD_OUT,
-  MSG_ESC_LAM_SIG,
-  ParametricSolver,
-  port_err,
-  port_violation_into_err,
-  solver_find,
-};
+import zir.validate_ports.types.{ParametricSolver, port_err, port_msg, port_violation_into_err, solver_find};
 import ds.id.{set_bool};
 import zir.arr.{concat_ints, get_bool, get_int};
 import zir.ir_ids.{NodeId, RegionId, ValueId};
@@ -206,7 +198,7 @@ local check_lambda_sig_types(s: ParametricSolver, cid: int) -> #ok | #err(ZirErr
           while i < vals.len && match err { #none -> true, #some(_) -> false };
           v = get_int(vals, i, -1);
           ty = tys[i] else #outOfBounds -> #unknown;
-          msg = if i < n_p then MSG_BAD_IN else MSG_BAD_OUT;
+          msg = if i < n_p then port_msg(#badIn) else port_msg(#badOut);
           err' = match solver_check_fn_sig_slot(s, lam_reg, lam_nid, v, #some(ty), false, msg) {
             #err(e) -> #some(e),
             #ok -> if get_bool(s.state, v, false) && !is_state_value_ty(ty) {
@@ -285,9 +277,9 @@ local check_node_state_types(
       breg = s.m.regions[body] else #outOfBounds -> default_region();
       cond = get_int(breg.results, 0, -1);
       // The loop condition is a boolean and can never carry a state token.
-      if cond >= 0 && get_bool(s.state, cond, false) { #err(port_err(rid, nid, cond, MSG_BAD_OUT)) } else {
-        check_child_state_types(s, rid, nid, body, ins, outs, 0, 1, true)
-      }
+      if cond >= 0 && get_bool(s.state, cond, false) {
+        #err(port_err(rid, nid, cond, port_msg(#badOut)))
+      } else { check_child_state_types(s, rid, nid, body, ins, outs, 0, 1, true) }
     },
     #elseHandle(body, arm_span, default_arm) -> {
       arms: [ElseArm] = match zir_else_arms(s.m, arm_span) { #some(a) -> a, #none -> [] };
@@ -388,5 +380,5 @@ local check_no_fn_state(s: ParametricSolver, rid: RegionId, nid: NodeId, vals: [
     hit' = match zir_edge_fact(s.m, v) { #some(f) -> if fn_type_has_state(f.ty) then v else -1, #none -> -1 };
     hit'
   };
-  if bad >= 0 { #err(port_err(rid, nid, bad, MSG_ESC_LAM_SIG)) } else { #ok }
+  if bad >= 0 { #err(port_err(rid, nid, bad, port_msg(#escLamSig))) } else { #ok }
 }

@@ -25,15 +25,15 @@ local SGF_UPPER_A_MINUS_1 = 64;
 /// Converts ASCII uppercase bytes in [s] to lowercase.
 local ascii_to_lower(s: Utf8String) -> Utf8String {
   n = s.byte_len;
-  loop i {
-    initial .out = "";
-    while i < n;
-    b = str_byte(s, i);
-    ch = if b >= SGF_UPPER_A && b <= SGF_UPPER_Z {
-      str_slice_bytes("abcdefghijklmnopqrstuvwxyz", b - SGF_UPPER_A, b - SGF_UPPER_A_MINUS_1)
-    } else { str_slice_bytes(s, i, i + 1) };
-    out' = out ++ ch;
-  }.out
+  bs = s.bytes();
+  lowers = "abcdefghijklmnopqrstuvwxyz".bytes();
+  parts = for i in 0..<n {
+    b = bs[i] else #outOfBounds -> 0;
+    if b >= SGF_UPPER_A && b <= SGF_UPPER_Z {
+      str_from_bytes(lowers.slice(b - SGF_UPPER_A, b - SGF_UPPER_A_MINUS_1)) else #badEncoding -> ""
+    } else { str_from_bytes(bs.slice(i, i + 1)) else #badEncoding -> "" }
+  };
+  parts.concat("")
 }
 
 /// Returns `true` iff [s] starts with [prefix].
@@ -51,10 +51,19 @@ local str_contains_sub(haystack: Utf8String, needle: Utf8String) -> bool {
   if nn > hn {
     return false;
   };
+  hb = haystack.bytes();
+  nb = needle.bytes();
+  first = nb[0] else #outOfBounds -> -1;
   loop i {
     initial .hit = false;
     while i + nn <= hn && !hit;
-    hit' = str_slice_bytes(haystack, i, i + nn) == needle;
+    if (hb[i] else #outOfBounds -> -2) == first {
+      hit' = loop j {
+        initial .eq = true;
+        while j < nn && eq;
+        eq' = (hb[i + j] else #outOfBounds -> -2) == (nb[j] else #outOfBounds -> -1);
+      }.eq;
+    };
   }.hit
 }
 

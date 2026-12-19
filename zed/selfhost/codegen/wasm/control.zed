@@ -89,10 +89,10 @@ local plan_switch(id: NodeId, arms: [RegionId], sel: ValueId, args: [ValueId], o
       .push(#emitGet(sel))
       .push(#emitIns("call $selector i32.wrap_i64 end"));
     br_line = loop i {
-      initial .s = "br_table ";
+      initial .s: [Utf8String] = ["br_table "];
       while i <= last;
-      s' = s ++ int_dec_str(i) ++ " ";
-    }.s
+      s' = s.push(int_dec_str(i) ++ " ");
+    }.s.concat("")
       ++ int_dec_str(last)
       ++ " ;; "
       ++ node_id_show(id);

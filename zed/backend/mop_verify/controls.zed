@@ -310,7 +310,9 @@ local ct_code(xs: [A64Inst], tamper: bool) -> CtCtrlOutcome = match cert_lower_a
   prog -> {
     sec_mask = ORACLE[#secretReg1];
     h = ct_infer_hints(prog, sec_mask);
-    sec = if tamper { h.sec_in.set(4, sec_mask) else #outOfBounds -> h.sec_in } else { h.sec_in };
+    sec = if tamper && h.sec_in.len > 4 { h.sec_in.set(4, sec_mask) else #outOfBounds -> [] } else {
+      h.sec_in
+    };
     match ct_check(prog, CtHints(sec_in: sec, dit_in: h.dit_in), sec_mask) {
       #ctViolation -> #ctViolation,
       #hintMismatch -> #hintMismatch,
@@ -327,7 +329,7 @@ local trace_of(xs: [A64Inst], secret: int) -> [int] = match cert_lower_a64(enc_a
   prog -> {
     empty: [int] = [];
     regs = fill(ORACLE[#a64Regs], 0).set(1, secret) else #outOfBounds -> empty;
-    regs2 = regs.set(5, ORACLE[#pubVal]) else #outOfBounds -> regs;
+    regs2 = regs.set(5, ORACLE[#pubVal]) else #outOfBounds -> empty;
     mop_run(prog, regs2, fill(ORACLE[#memWords], 0), ORACLE[#fuel]).trace
   },
 };

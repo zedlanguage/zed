@@ -15,11 +15,8 @@ import check.elab.kernel_bridge_flow.gen_loop.{klet, ktuple_get, kvar};
 import check.elab.kernel_bridge_pat.{build_guarded_kmatch};
 import check.elab.kernel_bridge_step.{KernelLowerer, kalloc, kbind_scope, kfresh_sym};
 
-/// Zero integer constant for loop start indices.
-local ZERO_INT = 0;
-
-/// One integer constant for reverse-order indexing.
-local ONE_INT = 1;
+/// Auto-total constant map of local numeric constants.
+local C = { #zeroInt -> 0, #oneInt -> 1 };
 
 /// Deferred block-statement lowering operation accumulated while walking a conditional tree block.
 ///
@@ -100,11 +97,11 @@ wrap_ktree_bound_targets(
   body: TermId,
   span: Span,
 ) -> (KernelLowerer, TermId) {
-  if bound.len == ZERO_INT {
+  if bound.len == C[#zeroInt] {
     return (ctx, body);
   };
-  if bound.len == ONE_INT {
-    match bound[ZERO_INT] {
+  if bound.len == C[#oneInt] {
+    match bound[C[#zeroInt]] {
       #outOfBounds -> (ctx, body),
       #none -> (ctx, body),
       sym -> klet(ctx, sym, vt, body, span),
@@ -115,7 +112,7 @@ wrap_ktree_bound_targets(
       initial .c = c1;
       initial .cur = body;
       while k < bound.len;
-      idx = bound.len - ONE_INT - k;
+      idx = bound.len - C[#oneInt] - k;
       (c_next, nxt) = match bound[idx] {
         #outOfBounds -> (c, cur),
         #none -> (c, cur),
@@ -144,7 +141,7 @@ fold_ktree_block_ops(ctx: KernelLowerer, cur_sym: SymId, ops: [KTreeBlockOp], bo
     initial .c = ctx;
     initial .cur = body;
     while k < ops.len;
-    idx = ops.len - ONE_INT - k;
+    idx = ops.len - C[#oneInt] - k;
     (c_n, b_n) = match ops[idx] {
       #outOfBounds -> (c, cur),
       #updateCur(vt, ospan) -> klet(c, cur_sym, vt, cur, ospan),

@@ -1,0 +1,492 @@
+//! AArch64 `CCMP`/`CCMN` (32-bit & 64-bit, imm & reg) codec, multi-constant `&&`/`||` predicate-chain fusion,
+//! exact `NZCV` flag-machine evaluator, and 4-instruction `div_s` overflow guard (`PortCaps = []`).
+//!
+//! Implements DOCS/TODO §10.5 for `zed/backend/arm64_full/`:
+//! - Exact `decode_ccmp_inst(encode_ccmp_inst(i)) == i` round-trips for 32-bit (`w`) and 64-bit (`x`)
+//!   `CCMP`/`CCMN` (immediate and register), with bit-exact parity against `encode_clever.zed` for `sf == 1`.
+//! - Branchless `cmp; ccmp; ccmp` fusion for `(x == c0) || (x == c1) || ...` (with optional bitmask and
+//!   automatic `> 31` constant hoisting into `CMP`'s 12-bit slot), `(x != c0) && (x != c1) && ...`,
+//!   multi-register `(r0 == c0) && (r1 == c1) && ...`, register-operand chains, and SSA `IrFunc` chains.
+//! - 4-instruction signed division overflow guard: `cbz wb, trap0; cmn wb, #1; ccmp wa, #1, #0, eq; b.vs`.
+
+import consts.{A64_OP, A64_REG};
+import encode.{ArmInst, encode_inst, mk_inst};
+import encode_clever.{A64_CLEVER_COND, A64_CLEVER_OP, arm64_encode_bitmask_imm};
+import encode_ext.{in_signed, in_unsigned, ok_r30};
+import ir.{IrFunc};
+import ir_consts.{IR_OP};
+import isa_tiers.{gi};
+
+/// Architectural bitfield, NZCV flag, and condition-code constants for `CCMP`/`CCMN` fusion.
+CCMP_CFG = {
+  #fixed_28_21 -> 210,
+  #imm_sel -> 2,
+  #cbz_fixed_30_24 -> 52,
+  #cmn_fixed_30_23 -> 98,
+  #cmp_fixed_30_23 -> 226,
+  #cmp_reg_30_21 -> 856,
+  #bcond_fixed_31_24 -> 84,
+  #max_cond -> 14,
+  #max_u5 -> 31,
+  #max_u12 -> 4095,
+  #insn_bytes -> 4,
+  #br19_bits -> 19,
+  #nzcv_n -> 8,
+  #nzcv_z -> 4,
+  #nzcv_c -> 2,
+  #nzcv_v -> 1,
+  #nzcv_clear -> 0,
+  #cond_eq -> 0,
+  #cond_ne -> 1,
+  #cond_vs -> 6,
+  #i32_bits -> 32,
+  #i32_mask -> 4294967295,
+  #i32_sign -> 2147483648,
+};
+
+/// Canonical 32-bit (`sf=0`) or 64-bit (`sf=1`) AArch64 `CCMP`/`CCMN` (immediate or register) instruction.
+struct CcmpInst { sf: int, is_ccmn: int, is_imm: int, rn: int, op2: int, cond: int, nzcv: int }
+
+local ub(w: int, shift: int[0..=31], width: int[1..=31]) -> int = bitAnd(shr(w, shift), shl(1, width) - 1);
+
+local bf(v: int, shift: int[0..=31], width: int[1..=31]) -> int = shl(bitAnd(v, shl(1, width) - 1), shift);
+
+local or4(a: int, b: int, c: int, d: int) -> int = bitOr(bitOr(a, b), bitOr(c, d));
+
+local mk(sf: int, mn: int, im: int, rn: int, op2: int, nzcv: int, cond: int) -> CcmpInst = CcmpInst(
+  sf:,
+  is_ccmn: mn,
+  is_imm: im,
+  rn:,
+  op2:,
+  cond:,
+  nzcv:,
+);
+
+/// Constructs `CCMP rn, #imm5, #nzcv, cond` (`sf = 0` for `w`, `sf = 1` for `x`).
+mk_ccmp_imm(sf: int, rn: int, imm5: int, nzcv: int, cond: int) -> CcmpInst = mk(
+  sf,
+  0,
+  1,
+  rn,
+  imm5,
+  nzcv,
+  cond,
+);
+
+/// Constructs `CCMP rn, rm, #nzcv, cond` (`sf = 0` for `w`, `sf = 1` for `x`).
+mk_ccmp_reg(sf: int, rn: int, rm: int, nzcv: int, cond: int) -> CcmpInst = mk(sf, 0, 0, rn, rm, nzcv, cond);
+
+/// Constructs `CCMN rn, #imm5, #nzcv, cond` (`sf = 0` for `w`, `sf = 1` for `x`).
+mk_ccmn_imm(sf: int, rn: int, imm5: int, nzcv: int, cond: int) -> CcmpInst = mk(
+  sf,
+  1,
+  1,
+  rn,
+  imm5,
+  nzcv,
+  cond,
+);
+
+/// Constructs `CCMN rn, rm, #nzcv, cond` (`sf = 0` for `w`, `sf = 1` for `x`).
+mk_ccmn_reg(sf: int, rn: int, rm: int, nzcv: int, cond: int) -> CcmpInst = mk(sf, 1, 0, rn, rm, nzcv, cond);
+
+// --- 1. 32-Bit & 64-Bit `CCMP`/`CCMN` Instruction Codec ---
+
+/// Encodes [inst] into its exact 32-bit ARMv8-A machine word, or `-1` on any invalid operand.
+encode_ccmp_inst(inst: CcmpInst) -> int {
+  sf_ok = inst.sf == 0 || inst.sf == 1;
+  mn_ok = inst.is_ccmn == 0 || inst.is_ccmn == 1;
+  im_ok = inst.is_imm == 0 || inst.is_imm == 1;
+  op2_ok = if inst.is_imm == 1 then in_unsigned(inst.op2, 5) else ok_r30(inst.op2);
+  if !sf_ok
+    || !mn_ok
+    || !im_ok
+    || !ok_r30(inst.rn)
+    || !op2_ok
+    || !in_unsigned(inst.nzcv, 4)
+    || inst.cond < 0
+    || inst.cond > CCMP_CFG[#max_cond] { -1 } else {
+    hi = or4(
+      bf(inst.sf, 31, 1),
+      bf(1 - inst.is_ccmn, 30, 1),
+      bf(1, 29, 1),
+      bf(CCMP_CFG[#fixed_28_21], 21, 8),
+    );
+    sel = if inst.is_imm == 1 then CCMP_CFG[#imm_sel] else 0;
+    lo = or4(
+      bf(inst.op2, 16, 5),
+      bf(inst.cond, 12, 4),
+      bf(sel, 10, 2),
+      bitOr(bf(inst.rn, 5, 5), bf(inst.nzcv, 0, 4)),
+    );
+    bitOr(hi, lo)
+  }
+}
+
+/// Decodes a 32-bit ARMv8-A `CCMP`/`CCMN` (imm or reg, 32-bit or 64-bit) word back into a [CcmpInst].
+decode_ccmp_inst(word: int) -> CcmpInst | #invalidWord {
+  if word < 0 || ub(word, 29, 1) != 1 || ub(word, 21, 8) != CCMP_CFG[#fixed_28_21] || ub(word, 4, 1) != 0 {
+    #invalidWord
+  } else {
+    sf = ub(word, 31, 1);
+    is_sub = ub(word, 30, 1);
+    op2 = ub(word, 16, 5);
+    cond = ub(word, 12, 4);
+    sel = ub(word, 10, 2);
+    rn = ub(word, 5, 5);
+    nzcv = ub(word, 0, 4);
+    if !ok_r30(rn) || cond > CCMP_CFG[#max_cond] || sel != 0 && sel != CCMP_CFG[#imm_sel] {
+      #invalidWord
+    } else if sel == 0 && !ok_r30(op2) { #invalidWord } else {
+      mk(sf, 1 - is_sub, if sel == CCMP_CFG[#imm_sel] then 1 else 0, rn, op2, nzcv, cond)
+    }
+  }
+}
+
+/// Bridges a 64-bit (`sf == 1`) [CcmpInst] to an [ArmInst] for parity against `encode.encode_inst`.
+ccmp_to_arm_inst(inst: CcmpInst) -> ArmInst | #notArm64 = if inst.sf != 1 { #notArm64 } else if inst.is_ccmn
+  == 0
+  && inst.is_imm == 1 {
+  mk_inst(A64_CLEVER_OP[#ccmp_imm], 0, inst.rn, 0, inst.nzcv, inst.op2, inst.cond, 0)
+} else if inst.is_ccmn == 0 {
+  mk_inst(A64_CLEVER_OP[#ccmp_reg], 0, inst.rn, inst.op2, inst.nzcv, 0, inst.cond, 0)
+} else if inst.is_imm == 1 {
+  mk_inst(A64_CLEVER_OP[#ccmn_imm], 0, inst.rn, 0, inst.nzcv, inst.op2, inst.cond, 0)
+} else { mk_inst(A64_CLEVER_OP[#ccmn_reg], 0, inst.rn, inst.op2, inst.nzcv, 0, inst.cond, 0) };
+
+local encode_cmp_imm_sf(sf: int, rn: int, imm12: int) -> int = if sf == 1 {
+  encode_inst(mk_inst(A64_OP[#cmp_imm], A64_REG[#zr], rn, 0, 0, imm12, 0, 0))
+} else {
+  or4(bf(CCMP_CFG[#cmp_fixed_30_23], 23, 8), bf(imm12, 10, 12), bf(rn, 5, 5), bf(A64_REG[#zr], 0, 5))
+};
+
+local encode_cmn_imm_sf(sf: int, rn: int, imm12: int) -> int = if sf == 1 {
+  encode_inst(mk_inst(A64_OP[#adds_imm], A64_REG[#zr], rn, 0, 0, imm12, 0, 0))
+} else {
+  or4(bf(CCMP_CFG[#cmn_fixed_30_23], 23, 8), bf(imm12, 10, 12), bf(rn, 5, 5), bf(A64_REG[#zr], 0, 5))
+};
+
+local encode_cbz_sf(sf: int, rn: int, off_bytes: int) -> int = if sf == 1 {
+  encode_inst(mk_inst(A64_OP[#cbz], rn, 0, 0, 0, off_bytes, 0, 0))
+} else {
+  imm19 = off_bytes div CCMP_CFG[#insn_bytes];
+  or4(bf(CCMP_CFG[#cbz_fixed_30_24], 24, 7), bf(imm19, 5, 19), bf(rn, 0, 5), 0)
+};
+
+local encode_cmp_reg_sf(sf: int, rn: int, rm: int) -> int = if sf == 1 {
+  encode_inst(mk_inst(A64_OP[#cmp_reg], A64_REG[#zr], rn, rm, 0, 0, 0, 0))
+} else { or4(bf(CCMP_CFG[#cmp_reg_30_21], 21, 10), bf(rm, 16, 5), bf(rn, 5, 5), bf(A64_REG[#zr], 0, 5)) };
+
+// --- 2. Exact 32-Bit & 64-Bit ARMv8-A `NZCV` Flag-Machine Evaluator ---
+
+/// Evaluates ARMv8-A 4-bit condition code [cond] (`0..=14`) against 4-bit [nzcv] (`N=8, Z=4, C=2, V=1`).
+eval_cond_nzcv(cond: int, nzcv: int) -> bool {
+  n = bitAnd(nzcv, CCMP_CFG[#nzcv_n]) != 0;
+  z = bitAnd(nzcv, CCMP_CFG[#nzcv_z]) != 0;
+  c = bitAnd(nzcv, CCMP_CFG[#nzcv_c]) != 0;
+  v = bitAnd(nzcv, CCMP_CFG[#nzcv_v]) != 0;
+  base = cond div 2;
+  raw = if base == 0 then z else if base == 1 then c else if base == 2 then n else if base
+    == 3 then v else if base == 4 then c && !z else if base == 5 then n == v else if base == 6 then !z
+    && n == v else true;
+  if cond == CCMP_CFG[#max_cond] then true else if bitAnd(cond, 1) == 1 then !raw else raw
+}
+
+local trunc_s32(v: int) -> int {
+  u = bitAnd(v, CCMP_CFG[#i32_mask]);
+  if u >= CCMP_CFG[#i32_sign] then u - shl(1, CCMP_CFG[#i32_bits]) else u
+}
+
+/// Computes exact 4-bit `NZCV` flags for 32-bit (`sf=0`) or 64-bit (`sf=1`) `a - b` (`is_sub`) or `a + b`.
+eval_add_sub_flags(sf: int, a: int, b: int, is_sub: bool) -> int {
+  if sf == 0 {
+    sa = trunc_s32(a);
+    sb = trunc_s32(b);
+    ua = bitAnd(a, CCMP_CFG[#i32_mask]);
+    ub_v = bitAnd(b, CCMP_CFG[#i32_mask]);
+    sum = if is_sub then sa - sb else sa + sb;
+    res = trunc_s32(sum);
+    n = if res < 0 then CCMP_CFG[#nzcv_n] else 0;
+    z = if res == 0 then CCMP_CFG[#nzcv_z] else 0;
+    c = if is_sub then if ua >= ub_v then CCMP_CFG[#nzcv_c] else 0 else if ua + ub_v
+      > CCMP_CFG[#i32_mask] then CCMP_CFG[#nzcv_c] else 0;
+    v = if sum < -CCMP_CFG[#i32_sign] || sum >= CCMP_CFG[#i32_sign] then CCMP_CFG[#nzcv_v] else 0;
+    or4(n, z, c, v)
+  } else {
+    min64 = -4611686018427387904 * 2;
+    max64 = 4611686018427387903 * 2 + 1;
+    ovf = if is_sub then b > 0 && a < min64 + b || b < 0 && a > max64 + b else b > 0 && a > max64 - b
+      || b < 0 && a < min64 - b;
+    res = if is_sub {
+      if !ovf { a - b } else if b > 0 { a - min64 + (max64 - (b - 1)) } else { min64 + (a - (max64 + b) - 1) }
+    } else if !ovf { a + b } else if b > 0 { min64 + (a - (max64 - b) - 1) } else {
+      a - min64 + (max64 + b + 1)
+    };
+    n = if res < 0 then CCMP_CFG[#nzcv_n] else 0;
+    z = if res == 0 then CCMP_CFG[#nzcv_z] else 0;
+    c = if is_sub {
+      ge = if a < 0 == b < 0 then a >= b else a < 0;
+      if ge then CCMP_CFG[#nzcv_c] else 0
+    } else { if a < 0 && b < 0 || (a < 0 || b < 0) && res >= 0 then CCMP_CFG[#nzcv_c] else 0 };
+    v = if ovf then CCMP_CFG[#nzcv_v] else 0;
+    or4(n, z, c, v)
+  }
+}
+
+/// Executes one [CcmpInst] step against current [flags] and operand values [rn_val], [rm_val].
+eval_ccmp_step(flags: int, inst: CcmpInst, rn_val: int, rm_val: int) -> int = if eval_cond_nzcv(
+  inst.cond,
+  flags,
+) {
+  rhs = if inst.is_imm == 1 then inst.op2 else rm_val;
+  eval_add_sub_flags(inst.sf, rn_val, rhs, inst.is_ccmn == 0)
+} else { inst.nzcv };
+
+/// Executes an emitted `[AND_IMM?, CMP_IMM, CCMP_IMM*]` chain word sequence on [x_val].
+eval_ccmp_chain_words(words: [int], sf: int, x_val: int, mask_val: int) -> int | #invalidWord {
+  has_mask = mask_val != -1;
+  start = if has_mask then 1 else 0;
+  if words.len <= start { #invalidWord } else {
+    xv = if has_mask then bitAnd(x_val, mask_val) else x_val;
+    init_f = eval_add_sub_flags(sf, xv, ub(gi(words, start, -1), 10, 12), true);
+    res = loop k {
+      initial .fl = init_f;
+      initial .ok = true;
+      while start + 1 + k < words.len && ok;
+      match decode_ccmp_inst(gi(words, start + 1 + k, -1)) {
+        #invalidWord -> {
+          ok' = false;
+        },
+        ci -> {
+          fl' = eval_ccmp_step(fl, ci, xv, 0);
+        },
+      };
+    };
+    if res.ok then res.fl else #invalidWord
+  }
+}
+
+/// Decodes and executes a 4-instruction `div_s` guard (`cbz; cmn; ccmp; b.vs`) on `(a_val, b_val)`. Returns
+/// `0` (safe), `1` (div-by-zero trap taken), or `2` (signed overflow trap taken).
+eval_div_s_guard_4insn(words: [int], sf: int, a_val: int, b_val: int) -> int | #invalidGuard {
+  if words.len != 4 { #invalidGuard } else {
+    w0 = gi(words, 0, -1);
+    w1 = gi(words, 1, -1);
+    w2 = gi(words, 2, -1);
+    w3 = gi(words, 3, -1);
+    cbz_ok = ub(w0, 31, 1) == sf && ub(w0, 24, 7) == CCMP_CFG[#cbz_fixed_30_24];
+    cmn_ok = ub(w1, 31, 1) == sf && ub(w1, 23, 8) == CCMP_CFG[#cmn_fixed_30_23] && ub(w1, 10, 12) == 1;
+    bvs_ok = ub(w3, 24, 8) == CCMP_CFG[#bcond_fixed_31_24] && ub(w3, 0, 4) == CCMP_CFG[#cond_vs];
+    if !cbz_ok || !cmn_ok || !bvs_ok { #invalidGuard } else {
+      match decode_ccmp_inst(w2) {
+        #invalidWord -> #invalidGuard,
+        ci -> if ci.sf != sf
+          || ci.is_ccmn != 0
+          || ci.is_imm != 1
+          || ci.op2 != 1
+          || ci.nzcv != 0
+          || ci.cond != CCMP_CFG[#cond_eq] { #invalidGuard } else {
+          bv = if sf == 0 then trunc_s32(b_val) else b_val;
+          if bv == 0 { 1 } else {
+            f1 = eval_add_sub_flags(sf, b_val, 1, false);
+            f2 = eval_ccmp_step(f1, ci, a_val, 0);
+            if eval_cond_nzcv(CCMP_CFG[#cond_vs], f2) then 2 else 0
+          }
+        },
+      }
+    }
+  }
+}
+
+// --- 3. Multi-Constant `&&`/`||` Predicate-Chain Fusion ---
+
+/// Reorders [consts] so at most one constant in `32..=4095` occupies index `0` (`CMP` imm12), while all
+/// remaining constants fit in `0..=31` (`CCMP` imm5). Fails closed returning `#invalidChain` otherwise.
+reorder_u12_first(consts: [int]) -> [int] | #invalidChain {
+  if consts.len == 0 { #invalidChain } else {
+    scan = loop i {
+      initial .big_idx = -1;
+      initial .ok = true;
+      while i < consts.len && ok;
+      c = gi(consts, i, -1);
+      if c < 0 || c > CCMP_CFG[#max_u12] {
+        ok' = false;
+      } else if c > CCMP_CFG[#max_u5] {
+        if big_idx >= 0 {
+          ok' = false;
+        } else {
+          big_idx' = i;
+        };
+      };
+    };
+    if !scan.ok { #invalidChain } else if scan.big_idx <= 0 { consts } else {
+      bi = scan.big_idx;
+      loop i {
+        initial .out: [int] = [gi(consts, bi, 0)];
+        while i < consts.len;
+        if i != bi {
+          out' = out.push(gi(consts, i, 0));
+        };
+      }.out
+    }
+  }
+}
+
+/// Fuses `(x == c0) || (x == c1) || ...` (optionally masked when `sf == 1 && mask != -1`) into a branchless
+/// `cmp; ccmp; ccmp` chain leaving `Z == 1` (`EQ`) iff any constant matched.
+fuse_ccmp_or_eq_consts(ws: [int], sf: int, rn: int, consts: [int], mask: int) -> [int] | #invalidChain {
+  if sf != 0 && sf != 1 || !ok_r30(rn) { #invalidChain } else {
+    match reorder_u12_first(consts) {
+      #invalidChain -> #invalidChain,
+      ord -> {
+        (w_pre, reg, ok_m) = if mask != -1 {
+          enc13 = if sf == 1 then arm64_encode_bitmask_imm(mask) else -1;
+          if enc13 < 0 { (ws, rn, false) } else {
+            w_and = ws.push(
+              encode_inst(mk_inst(A64_CLEVER_OP[#and_imm], A64_REG[#x16], rn, 0, 0, enc13, 0, 0)),
+            );
+            (w_and, A64_REG[#x16], true)
+          }
+        } else { (ws, rn, true) };
+        if !ok_m { #invalidChain } else {
+          w0 = w_pre.push(encode_cmp_imm_sf(sf, reg, gi(ord, 0, 0)));
+          loop k {
+            initial .out = w0;
+            while k + 1 < ord.len;
+            ci = mk_ccmp_imm(sf, reg, gi(ord, k + 1, 0), CCMP_CFG[#nzcv_z], CCMP_CFG[#cond_ne]);
+            out' = out.push(encode_ccmp_inst(ci));
+          }.out
+        }
+      },
+    }
+  }
+}
+
+/// Fuses `(x != c0) && (x != c1) && ...` into branchless `cmp; ccmp; ccmp` leaving `Z == 0` (`NE`).
+fuse_ccmp_and_ne_consts(ws: [int], sf: int, rn: int, consts: [int]) -> [int]
+  | #invalidChain = fuse_ccmp_or_eq_consts(ws, sf, rn, consts, -1);
+
+/// Fuses multi-register `(r0 == c0) && (r1 == c1) && ...` into `cmp r0, #c0; ccmp r1, #c1, #0, eq; ...`.
+fuse_ccmp_and_eq_regs(ws: [int], sf: int, regs: [int], consts: [int]) -> [int] | #invalidChain {
+  if sf != 0 && sf != 1 || regs.len == 0 || regs.len != consts.len { #invalidChain } else {
+    ok = loop i {
+      initial .good = true;
+      while i < regs.len && good;
+      lim = if i == 0 then CCMP_CFG[#max_u12] else CCMP_CFG[#max_u5];
+      c = gi(consts, i, -1);
+      if !ok_r30(gi(regs, i, -1)) || c < 0 || c > lim {
+        good' = false;
+      };
+    }.good;
+    if !ok { #invalidChain } else {
+      w0 = ws.push(encode_cmp_imm_sf(sf, gi(regs, 0, 0), gi(consts, 0, 0)));
+      loop k {
+        initial .out = w0;
+        while k + 1 < regs.len;
+        ci = mk_ccmp_imm(
+          sf,
+          gi(regs, k + 1, 0),
+          gi(consts, k + 1, 0),
+          CCMP_CFG[#nzcv_clear],
+          CCMP_CFG[#cond_eq],
+        );
+        out' = out.push(encode_ccmp_inst(ci));
+      }.out
+    }
+  }
+}
+
+/// Fuses register-operand `(x == r0) || (x == r1) || ...` into `cmp rn, r0; ccmp rn, r1, #4, ne; ...`.
+fuse_ccmp_or_eq_regs(ws: [int], sf: int, rn: int, cmp_regs: [int]) -> [int] | #invalidChain {
+  if sf != 0 && sf != 1 || !ok_r30(rn) || cmp_regs.len == 0 { #invalidChain } else {
+    ok = loop i {
+      initial .good = true;
+      while i < cmp_regs.len && good;
+      if !ok_r30(gi(cmp_regs, i, -1)) {
+        good' = false;
+      };
+    }.good;
+    if !ok { #invalidChain } else {
+      w0 = ws.push(encode_cmp_reg_sf(sf, rn, gi(cmp_regs, 0, 0)));
+      loop k {
+        initial .out = w0;
+        while k + 1 < cmp_regs.len;
+        ci = mk_ccmp_reg(sf, rn, gi(cmp_regs, k + 1, 0), CCMP_CFG[#nzcv_z], CCMP_CFG[#cond_ne]);
+        out' = out.push(encode_ccmp_inst(ci));
+      }.out
+    }
+  }
+}
+
+local extract_ir_cmp_const(fn: IrFunc, vid: int, want_cmp: int) -> (int, int) {
+  if vid < 0 || vid >= fn.ops.len || gi(fn.ops, vid, -1) != want_cmp { (-1, -1) } else {
+    a = gi(fn.a0, vid, -1);
+    b = gi(fn.a1, vid, -1);
+    if b >= 0 && b < fn.ops.len && gi(fn.ops, b, -1) == IR_OP[#const_i64] { (a, gi(fn.imm, b, -1)) } else if a
+      >= 0
+      && a < fn.ops.len
+      && gi(fn.ops, a, -1) == IR_OP[#const_i64] { (b, gi(fn.imm, a, -1)) } else { (-1, -1) }
+  }
+}
+
+/// Pattern-matches a left-nested SSA chain of `(x == c0) || ... || (x == ck)` (or `!=` with `&&`) rooted at
+/// [root_vid] in [fn] and lowers it into a branchless `cmp; ccmp; ccmp` word sequence in `O(k)` time.
+fuse_ir_cmp_chain(fn: IrFunc, root_vid: int, sf: int, rn: int) -> [int] | #notFusable {
+  rop = if root_vid >= 0 && root_vid < fn.ops.len then gi(fn.ops, root_vid, -1) else -1;
+  if rop != IR_OP[#or] && rop != IR_OP[#and] { #notFusable } else {
+    want_cmp = if rop == IR_OP[#or] then IR_OP[#cmp_eq] else IR_OP[#cmp_ne];
+    walk = loop {
+      initial cur = root_vid;
+      initial .base_v = -1;
+      initial .rev_c: [int] = [];
+      initial .ok = true;
+      initial .done = false;
+      while !done && ok;
+      if gi(fn.ops, cur, -1) == rop {
+        (vr, cv) = extract_ir_cmp_const(fn, gi(fn.a1, cur, -1), want_cmp);
+        if vr < 0 || base_v >= 0 && vr != base_v {
+          ok' = false;
+        } else {
+          base_v' = vr;
+          rev_c' = rev_c.push(cv);
+          cur' = gi(fn.a0, cur, -1);
+        };
+      } else {
+        (vl, cv) = extract_ir_cmp_const(fn, cur, want_cmp);
+        if vl < 0 || base_v >= 0 && vl != base_v {
+          ok' = false;
+        } else {
+          rev_c' = rev_c.push(cv);
+          done' = true;
+        };
+      };
+    };
+    if !walk.ok || walk.rev_c.len < 2 { #notFusable } else {
+      consts = loop i {
+        initial .out: [int] = [];
+        while i < walk.rev_c.len;
+        out' = out.push(gi(walk.rev_c, walk.rev_c.len - 1 - i, 0));
+      }.out;
+      match fuse_ccmp_or_eq_consts([], sf, rn, consts, -1) { #invalidChain -> #notFusable, ws -> ws }
+    }
+  }
+}
+
+// --- 4. 4-Instruction Signed Division Overflow Guard (`cbz; cmn; ccmp; b.vs`) ---
+
+/// Emits the 4-instruction AArch64 `div_s` overflow guard for 32-bit (`sf=0`) or 64-bit (`sf=1`) operands:
+/// `cbz wb, trap_zero_off; cmn wb, #1; ccmp wa, #1, #0, eq; b.vs trap_ovf_off`.
+lower_div_s_guard_4insn(ws: [int], sf: int, ra: int, rb: int, trap_zero_off: int, trap_ovf_off: int) -> [int]
+  | #invalidGuard {
+  bad_disp = trap_zero_off mod CCMP_CFG[#insn_bytes] != 0
+    || trap_ovf_off mod CCMP_CFG[#insn_bytes] != 0
+    || !in_signed(trap_zero_off div CCMP_CFG[#insn_bytes], CCMP_CFG[#br19_bits])
+    || !in_signed(trap_ovf_off div CCMP_CFG[#insn_bytes], CCMP_CFG[#br19_bits]);
+  if sf != 0 && sf != 1 || !ok_r30(ra) || !ok_r30(rb) || bad_disp { #invalidGuard } else {
+    w0 = ws.push(encode_cbz_sf(sf, rb, trap_zero_off));
+    w1 = w0.push(encode_cmn_imm_sf(sf, rb, 1));
+    w2 = w1.push(encode_ccmp_inst(mk_ccmp_imm(sf, ra, 1, CCMP_CFG[#nzcv_clear], CCMP_CFG[#cond_eq])));
+    w2.push(encode_inst(mk_inst(A64_OP[#b_cond], 0, 0, 0, 0, trap_ovf_off, A64_CLEVER_COND[#vs], 0)))
+  }
+}

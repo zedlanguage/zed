@@ -1,5 +1,5 @@
 //! General-purpose SIMD (`I8X16`, 16 B/iter) and SWAR (`I64`, 8 B/iter) byte-scan and vector-copy lowering
-//! policy for contiguous `Utf8String` and `Bytes` views.
+//! policy for contiguous `Utf8String` and `Bytes` views (`Wave P4B` 8-byte SWAR / 16-byte SIMD UTF-8 ASCII).
 //!
 //! Mirrors: crates/zed-codegen/src/ssa_str_scan.rs
 
@@ -7,6 +7,7 @@
 local STR_SCAN_CFG = {
   #simdByteScanLanes -> 16,
   #swarByteScanLanes -> 8,
+  #asciiHighBitMask -> 128,
   #asciiPrintableMin -> 32,
   #asciiPrintableMax -> 126,
   #jsonQuoteByte -> 34,
@@ -14,10 +15,11 @@ local STR_SCAN_CFG = {
 };
 
 /// Byte-class predicate for general-purpose SIMD/SWAR forward byte scanning.
-type ByteScanPred = #jsonPlain | #asciiPrintable | #notByte(int) | #notAny3(int, int, int);
+type ByteScanPred = #asciiOnly | #jsonPlain | #asciiPrintable | #notByte(int) | #notAny3(int, int, int);
 
 /// Returns `true` when [b] terminates a plain-byte run under [pred].
 is_special_byte(pred: ByteScanPred, b: int) -> bool = match pred {
+  #asciiOnly -> b >= STR_SCAN_CFG[#asciiHighBitMask],
   #jsonPlain -> b < STR_SCAN_CFG[#asciiPrintableMin]
     || b == STR_SCAN_CFG[#jsonQuoteByte]
     || b == STR_SCAN_CFG[#jsonBackslashByte],
@@ -50,3 +52,6 @@ select_scan_stride(rem_bytes: int, simd_enabled: bool) -> int {
     STR_SCAN_CFG[#simdByteScanLanes]
   } else if rem_bytes >= STR_SCAN_CFG[#swarByteScanLanes] { STR_SCAN_CFG[#swarByteScanLanes] } else { 1 }
 }
+
+/// Returns the single-byte ASCII high-bit mask (`0x80` = `128`) used by SWAR/SIMD `#asciiOnly` scanning.
+ascii_high_bit_mask() -> int = STR_SCAN_CFG[#asciiHighBitMask];

@@ -1,32 +1,32 @@
 //! Bounded DER reader for the X.509 fields used by the TLS certificate profile.
 import crypto.{valid_octets};
 
-/// Auto-total map of ASN.1 DER universal and X.509 context-specific tag octets.
+/// Total bijective map (`K <-> V`) of ASN.1 DER universal and X.509 context-specific tag octets.
 local DER_TAG = {
-  #bool -> 1,
-  #int -> 2,
-  #bits -> 3,
-  #oct -> 4,
-  #null -> 5,
-  #oid -> 6,
-  #enum -> 10,
-  #utf8 -> 12,
-  #primSeq -> 16,
-  #primSet -> 17,
-  #print -> 19,
-  #utc -> 23,
-  #gen -> 24,
-  #seq -> 48,
-  #set -> 49,
-  #gnRfc822 -> 129,
-  #dns -> 130,
-  #gnUri -> 134,
-  #ip -> 135,
-  #gnRegId -> 136,
-  #ver -> 160,
-  #ext -> 163,
-  #gnDir -> 164,
-  #gnEdi -> 165,
+  #bool <-> 1,
+  #int <-> 2,
+  #bits <-> 3,
+  #oct <-> 4,
+  #null <-> 5,
+  #oid <-> 6,
+  #enum <-> 10,
+  #utf8 <-> 12,
+  #primSeq <-> 16,
+  #primSet <-> 17,
+  #print <-> 19,
+  #utc <-> 23,
+  #gen <-> 24,
+  #seq <-> 48,
+  #set <-> 49,
+  #gnRfc822 <-> 129,
+  #dns <-> 130,
+  #gnUri <-> 134,
+  #ip <-> 135,
+  #gnRegId <-> 136,
+  #ver <-> 160,
+  #ext <-> 163,
+  #gnDir <-> 164,
+  #gnEdi <-> 165,
 };
 
 /// Auto-total map of ASN.1 DER bitmasks, length prefixes, calendar bounds, and X.509 limits.
@@ -97,12 +97,15 @@ struct TlsCertificate {
 local der_at(b: [int], p: int) -> int = b[p] else #outOfBounds -> -1;
 
 /// Classifies a DER primitive tag octet into a [DerPrimKind] atom.
-local der_prim_kind(tag: int) -> DerPrimKind = if tag == DER_TAG[#bool] { #bool } else if tag == DER_TAG[#int]
-  || tag == DER_TAG[#enum] { #int } else if tag == DER_TAG[#bits] { #bits } else if tag == DER_TAG[#null] {
-  #null
-} else if tag == DER_TAG[#oid] { #oid } else if tag == DER_TAG[#primSeq] || tag == DER_TAG[#primSet] {
-  #forbid
-} else { #other };
+local der_prim_kind(tag: int) -> DerPrimKind = match DER_TAG.inv[tag] else #notFound -> #other {
+  #bool -> #bool,
+  (#int | #enum) -> #int,
+  #bits -> #bits,
+  #null -> #null,
+  #oid -> #oid,
+  (#primSeq | #primSet) -> #forbid,
+  _ -> #other,
+};
 
 /// Reads one of the three possible definite lengths in a certificate of at most 16384 bytes.
 local der_read(b: [int], p: int, limit: int) -> DerItem {
@@ -456,5 +459,24 @@ local der_certificate_body(b: [int]) -> TlsCertificate | #tlsBadCertificate {
         public_key: b.slice(key.start + 1, key.end),
       ),
     }
+  }
+}
+
+/// Reads one definite-length ASN.1 DER TLV cursor directly from `1 B/byte` [buf] at [p] within [limit].
+tls_der_read_bytes(buf: Bytes, p: int, limit: int) -> DerItem {
+  if p < 0 || p + 2 > limit || limit > buf.len { DerItem(tag: -1, start: limit, end: limit) } else {
+    tag = buf[p] else #outOfBounds -> -1;
+    lead = buf[p + 1] else #outOfBounds -> -1;
+    count = if lead < DER_C[#highBit] then 0 else lead - DER_C[#highBit];
+    hi = buf[p + 2] else #outOfBounds -> -1;
+    lo = buf[p + 3] else #outOfBounds -> -1;
+    n = if count == 0 then lead else if count == 1 then hi else hi * DER_C[#u8Mul] + lo;
+    start = p + 2 + count;
+    length_ok = lead >= 0 && lead <= DER_C[#lenShortMax]
+      || lead == DER_C[#len1] && n >= DER_C[#highBit]
+      || lead == DER_C[#len2] && n >= DER_C[#u8Mul];
+    if tag > 0 && bitAnd(tag, DER_C[#tagLow]) != DER_C[#tagLow] && length_ok && start + n <= limit {
+      DerItem(tag:, start:, end: start + n)
+    } else { DerItem(tag: -1, start: limit, end: limit) }
   }
 }

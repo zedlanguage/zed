@@ -147,7 +147,11 @@ local exec_local_decl(
     while !done;
     match arena_decl(rc.ast, did) {
       #annotated(an) -> {
-        annots' = annots ++ an.annots;
+        annots' = loop k {
+          initial .acc = annots;
+          while k < an.annots.len;
+          acc' = match an.annots[k] { #outOfBounds -> acc, x -> acc.push(x) };
+        }.acc;
         did' = an.decl;
       },
       _ -> {

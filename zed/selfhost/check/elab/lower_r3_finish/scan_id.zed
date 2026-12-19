@@ -13,11 +13,8 @@ import zir.ir_ops.{ConstVal};
 import zir.scan_plan.{ScanIdentity};
 import check.elab.lower_expr_step.{ZirLowerer, zir_emit_const, zir_emit_prim};
 
-/// IEEE-754 `f64` bit pattern for `1.0` (`0x3ff0_0000_0000_0000`).
-local F64_ONE_BITS = 4607182418800017408;
-
-/// IEEE-754 `f32` bit pattern for `1.0` (`0x3f80_0000`).
-local F32_ONE_BITS = 1065353216;
+/// Auto-total constant map of local numeric constants.
+local C = { #f64OneBits -> 4607182418800017408, #f32OneBits -> 1065353216 };
 
 /// Special IEEE-754 identity value selector.
 local type FloatIdentityVal = #negZero | #one | #posInf | #negInf;
@@ -53,7 +50,7 @@ scan_identity_const_typed(id: ScanIdentity, is_f32: bool) -> (ConstVal, ZirType)
 local float_identity_const(val: FloatIdentityVal, is_f32: bool) -> (ConstVal, ZirType) = if is_f32 {
   bits = match val {
     #negZero -> F32_SIGN_MASK,
-    #one -> F32_ONE_BITS,
+    #one -> C[#f32OneBits],
     #posInf -> F32_POS_INF_BITS,
     #negInf -> bitOr(F32_SIGN_MASK, F32_POS_INF_BITS),
   };
@@ -61,7 +58,7 @@ local float_identity_const(val: FloatIdentityVal, is_f32: bool) -> (ConstVal, Zi
 } else {
   bits = match val {
     #negZero -> F64_SIGN_MASK,
-    #one -> F64_ONE_BITS,
+    #one -> C[#f64OneBits],
     #posInf -> F64_POS_INF_BITS,
     #negInf -> bitOr(F64_SIGN_MASK, F64_POS_INF_BITS),
   };

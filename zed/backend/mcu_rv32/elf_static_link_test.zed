@@ -1,0 +1,326 @@
+//! `zed::backend::mcu_rv32::elf_static_link_test` (`zed/backend/mcu_rv32/elf_static_link_test.zed`,
+//! `PortCaps = []`).
+//!
+//! Comprehensive unit and fail-closed negative-control test suite for the pure-Zed RV32IMAC static ELF32
+//! linker, `_start` startup stub, static Flash/SRAM budget verifier, and RISC-V relocation patcher
+//! (`R_RISCV_JAL`, `R_RISCV_HI20`, `R_RISCV_LO12_I`).
+
+import elf_static_link.{
+  RV32_MCU_ID,
+  RV32_RELOC_TYPE,
+  Rv32BudgetSpec,
+  Rv32ElfImage,
+  Rv32ElfInfo,
+  Rv32Reloc,
+  rv32_apply_reloc,
+  rv32_emit_start_stub,
+  rv32_enc_addi,
+  rv32_enc_jal,
+  rv32_enc_lui,
+  rv32_link_static_elf,
+  rv32_mcu_profile,
+  rv32_verify_budgets,
+  rv32_verify_elf32,
+};
+
+local rd_u32(bs: Vec(int), off: int) -> int {
+  b0 = bitAnd(bs[off] else #outOfBounds -> 0, 255);
+  b1 = bitAnd(bs[off + 1] else #outOfBounds -> 0, 255);
+  b2 = bitAnd(bs[off + 2] else #outOfBounds -> 0, 255);
+  b3 = bitAnd(bs[off + 3] else #outOfBounds -> 0, 255);
+  bitOr(bitOr(b0, shl(b1, 8)), bitOr(shl(b2, 16), shl(b3, 24)))
+}
+
+local u32_bytes(w: int) -> Vec(int) = [
+  bitAnd(w, 255),
+  bitAnd(shr(w, 8), 255),
+  bitAnd(shr(w, 16), 255),
+  bitAnd(shr(w, 24), 255),
+];
+
+local cat_words(ws: Vec(int)) -> Vec(int) = loop i {
+  initial .out: Vec(int) = [];
+  while i < ws.len;
+  w = ws[i] else #outOfBounds -> 0;
+  out' = out
+    .push(bitAnd(w, 255))
+    .push(bitAnd(shr(w, 8), 255))
+    .push(bitAnd(shr(w, 16), 255))
+    .push(bitAnd(shr(w, 24), 255));
+}.out;
+
+/// Verifies ELF32 (`EM_RISCV = 243`, `EF_RISCV_RVC = 1`) linking across ESP32-C3, RP2350, and CH32V003.
+rv32_elf32_header_and_mcu_profiles() -> bool {
+  ids_ok = RV32_MCU_ID[#esp32c3] == 1
+    && RV32_MCU_ID[#rp2350Hazard3] == 2
+    && RV32_MCU_ID[#ch32v003] == 3
+    && RV32_RELOC_TYPE[#rRiscvJal] == 17
+    && RV32_RELOC_TYPE[#rRiscvHi20] == 26
+    && RV32_RELOC_TYPE[#rRiscvLo12I] == 27;
+  // Tiny `.text`: LUI a0, 0; ADDI a0, a0, 0; JAL ra, 0; RET (JALR x0, 0(ra) = 0x00008067).
+  text = cat_words([rv32_enc_lui(10, 0), rv32_enc_addi(10, 10, 0), rv32_enc_jal(1, 0), 0x00008067]);
+  ro: Vec(int) = [0x52, 0x56, 0x33, 0x32];
+  da: Vec(int) = [1, 2, 3, 4];
+  p_esp = rv32_mcu_profile(#esp32c3);
+  rel_esp: Vec(Rv32Reloc) = [
+    Rv32Reloc(site_offset: 0, reloc_type: 26, target_addr: p_esp.sram_base + 0x804, addend: 0),
+    Rv32Reloc(site_offset: 4, reloc_type: 27, target_addr: p_esp.sram_base + 0x804, addend: 0),
+    Rv32Reloc(site_offset: 8, reloc_type: 17, target_addr: p_esp.flash_base + 128 + 60 + 12, addend: 0),
+  ];
+  ok_esp = match rv32_link_static_elf(#esp32c3, text, ro, da, rel_esp, 64, 1024, 0) {
+    (img is Rv32ElfImage) -> img.budget.flash_used == 128 + 60 + 16 + 4 + 4
+      && img.budget.sram_used == 4 + 64 + 1024
+      && img.elf_bytes.len == img.budget.flash_used
+      && match rv32_verify_elf32(img.elf_bytes) {
+        (info is Rv32ElfInfo) -> info.machine == 243
+          && info.flags == 1
+          && info.phnum == 2
+          && info.entry_vaddr == p_esp.flash_base + 128
+          && info.total_bytes == img.elf_bytes.len,
+        _ -> false,
+      },
+    _ -> false,
+  };
+  ok_rp = match rv32_link_static_elf(#rp2350Hazard3, text, ro, da, [], 128, 2048, 0) {
+    (img is Rv32ElfImage) -> match rv32_verify_elf32(img.elf_bytes) {
+      (info is Rv32ElfInfo) -> info.machine == 243 && info.entry_vaddr == 0x10000080,
+      _ -> false,
+    },
+    _ -> false,
+  };
+  ok_ch = match rv32_link_static_elf(#ch32v003, text, ro, da, [], 32, 256, 0) {
+    (img is Rv32ElfImage) -> match rv32_verify_elf32(img.elf_bytes) {
+      (info is Rv32ElfInfo) -> info.machine == 243 && info.entry_vaddr == 0x00000080,
+      _ -> false,
+    },
+    _ -> false,
+  };
+  ids_ok && ok_esp && ok_rp && ok_ch
+} test { rv32_elf32_header_and_mcu_profiles() -> true }
+
+/// Verifies `_start` startup stub emits exact `gp`, `sp`, `.bss`-zeroing loop, `JAL ra, main`, and `EBREAK`.
+rv32_start_stub_gp_sp_bss_and_call_main() -> bool {
+  match rv32_emit_start_stub(0x20000800, 0x20000800, 0x20000010, 0x20000050, 0x10000080, 0x100000BC) {
+    (stub is Vec(int)) -> {
+      w_gp_hi = rd_u32(stub, 0);
+      w_gp_lo = rd_u32(stub, 4);
+      w_sp_hi = rd_u32(stub, 8);
+      w_bge = rd_u32(stub, 32);
+      w_sw = rd_u32(stub, 36);
+      w_call = rd_u32(stub, 48);
+      w_ebrk = rd_u32(stub, 52);
+      w_halt = rd_u32(stub, 56);
+      stub.len == 60
+        && w_gp_hi == rv32_enc_lui(3, 0x20001)
+        && w_gp_lo == rv32_enc_addi(3, 3, -2048)
+        && w_sp_hi == rv32_enc_lui(2, 0x20001)
+        && bitAnd(w_bge, 0x7F) == 0x63
+        && bitAnd(w_sw, 0x7F) == 0x23
+        && w_call == rv32_enc_jal(1, 12)
+        && w_ebrk == 0x00100073
+        && w_halt == 0x0000006F
+    },
+    _ -> false,
+  }
+} test { rv32_start_stub_gp_sp_bss_and_call_main() -> true }
+
+/// Verifies `R_RISCV_JAL`, `R_RISCV_HI20`, and `R_RISCV_LO12_I` patching including sign-bit carry.
+rv32_relocations_jal_hi20_lo12_i() -> bool {
+  // Sign-extension carry case: 0x3FC80804 => hi20 = 0x3FC81, lo12 = -2044 (0x804).
+  hi_in = u32_bytes(rv32_enc_lui(10, 0));
+  lo_in = u32_bytes(rv32_enc_addi(10, 10, 0));
+  jal_in = u32_bytes(rv32_enc_jal(1, 0));
+  ok_hi = match rv32_apply_reloc(
+    hi_in,
+    0x42000000,
+    Rv32Reloc(site_offset: 0, reloc_type: 26, target_addr: 0x3FC80804, addend: 0),
+  ) {
+    (out is Vec(int)) -> rd_u32(out, 0) == rv32_enc_lui(10, 0x3FC81),
+    _ -> false,
+  };
+  ok_lo = match rv32_apply_reloc(
+    lo_in,
+    0x42000000,
+    Rv32Reloc(site_offset: 0, reloc_type: 27, target_addr: 0x3FC80804, addend: 0),
+  ) {
+    (out is Vec(int)) -> rd_u32(out, 0) == rv32_enc_addi(10, 10, -2044),
+    _ -> false,
+  };
+  // Halfword-aligned RV32C JAL target (+6 bytes forward) and backward (-16 bytes).
+  ok_jal_fwd = match rv32_apply_reloc(
+    jal_in,
+    0x42000100,
+    Rv32Reloc(site_offset: 0, reloc_type: 17, target_addr: 0x42000106, addend: 0),
+  ) {
+    (out is Vec(int)) -> rd_u32(out, 0) == rv32_enc_jal(1, 6),
+    _ -> false,
+  };
+  ok_jal_bwd = match rv32_apply_reloc(
+    jal_in,
+    0x42000100,
+    Rv32Reloc(site_offset: 0, reloc_type: 17, target_addr: 0x420000F0, addend: 0),
+  ) {
+    (out is Vec(int)) -> rd_u32(out, 0) == rv32_enc_jal(1, -16),
+    _ -> false,
+  };
+  ok_hi && ok_lo && ok_jal_fwd && ok_jal_bwd
+} test { rv32_relocations_jal_hi20_lo12_i() -> true }
+
+/// Negative controls: Flash/SRAM/heap/negative budget overflows and misaligned PC/SP/BSS.
+rv32_negative_controls_budgets_and_alignment() -> bool {
+  e_flash = match rv32_verify_budgets(
+    #ch32v003,
+    Rv32BudgetSpec(
+      text_bytes: 16384,
+      rodata_bytes: 0,
+      data_bytes: 0,
+      bss_bytes: 0,
+      stack_bytes: 256,
+      heap_bytes: 0,
+    ),
+  ) {
+    #flashOverflow -> true,
+    _ -> false,
+  };
+  e_sram = match rv32_verify_budgets(
+    #ch32v003,
+    Rv32BudgetSpec(
+      text_bytes: 64,
+      rodata_bytes: 0,
+      data_bytes: 512,
+      bss_bytes: 1024,
+      stack_bytes: 1024,
+      heap_bytes: 0,
+    ),
+  ) {
+    #sramOverflow -> true,
+    _ -> false,
+  };
+  e_heap = match rv32_verify_budgets(
+    #esp32c3,
+    Rv32BudgetSpec(
+      text_bytes: 64,
+      rodata_bytes: 0,
+      data_bytes: 0,
+      bss_bytes: 0,
+      stack_bytes: 256,
+      heap_bytes: 16,
+    ),
+  ) {
+    #heapNotAllowed -> true,
+    _ -> false,
+  };
+  e_neg = match rv32_verify_budgets(
+    #esp32c3,
+    Rv32BudgetSpec(
+      text_bytes: -4,
+      rodata_bytes: 0,
+      data_bytes: 0,
+      bss_bytes: 0,
+      stack_bytes: 256,
+      heap_bytes: 0,
+    ),
+  ) {
+    #negativeBudget -> true,
+    _ -> false,
+  };
+  e_pc_odd = match rv32_emit_start_stub(
+    0x20000800,
+    0x20000800,
+    0x20000000,
+    0x20000010,
+    0x10000082,
+    0x100000C0,
+  ) {
+    #misalignedPc -> true,
+    _ -> false,
+  };
+  e_main_odd = match rv32_emit_start_stub(
+    0x20000800,
+    0x20000800,
+    0x20000000,
+    0x20000010,
+    0x10000080,
+    0x100000C1,
+  ) {
+    #misalignedPc -> true,
+    _ -> false,
+  };
+  e_sp = match rv32_emit_start_stub(0x20000800, 0x20000804, 0x20000000, 0x20000010, 0x10000080, 0x100000C0) {
+    #misalignedSp -> true,
+    _ -> false,
+  };
+  e_bss = match rv32_emit_start_stub(0x20000800, 0x20000800, 0x20000002, 0x20000010, 0x10000080, 0x100000C0) {
+    #misalignedBss -> true,
+    _ -> false,
+  };
+  e_flash && e_sram && e_heap && e_neg && e_pc_odd && e_main_odd && e_sp && e_bss
+} test { rv32_negative_controls_budgets_and_alignment() -> true }
+
+/// Negative controls: relocation overflows, misaligned PC/site, unknown reloc, and corrupt ELF32.
+rv32_negative_controls_relocs_and_elf() -> bool {
+  jal_in = u32_bytes(rv32_enc_jal(1, 0));
+  r_ovf_hi = match rv32_apply_reloc(
+    jal_in,
+    0x10000000,
+    Rv32Reloc(site_offset: 0, reloc_type: 17, target_addr: 0x10100000, addend: 0),
+  ) {
+    #relocOverflow -> true,
+    _ -> false,
+  };
+  r_ovf_lo = match rv32_apply_reloc(
+    jal_in,
+    0x10200000,
+    Rv32Reloc(site_offset: 0, reloc_type: 17, target_addr: 0x100FFFFE, addend: 0),
+  ) {
+    #relocOverflow -> true,
+    _ -> false,
+  };
+  r_odd_pc = match rv32_apply_reloc(
+    jal_in,
+    0x10000000,
+    Rv32Reloc(site_offset: 0, reloc_type: 17, target_addr: 0x10000005, addend: 0),
+  ) {
+    #misalignedPc -> true,
+    _ -> false,
+  };
+  r_odd_site = match rv32_apply_reloc(
+    cat_words([0, 0]),
+    0x10000000,
+    Rv32Reloc(site_offset: 1, reloc_type: 17, target_addr: 0x10000004, addend: 0),
+  ) {
+    #misalignedReloc -> true,
+    _ -> false,
+  };
+  r_oob = match rv32_apply_reloc(
+    jal_in,
+    0x10000000,
+    Rv32Reloc(site_offset: 2, reloc_type: 17, target_addr: 0x10000004, addend: 0),
+  ) {
+    #relocOutOfBounds -> true,
+    _ -> false,
+  };
+  r_bad_ty = match rv32_apply_reloc(
+    jal_in,
+    0x10000000,
+    Rv32Reloc(site_offset: 0, reloc_type: 99, target_addr: 0x10000004, addend: 0),
+  ) {
+    #badRelocType -> true,
+    _ -> false,
+  };
+  e_trunc = match rv32_verify_elf32([0x7F, 0x45, 0x4C, 0x46]) { #elfTruncated -> true, _ -> false };
+  bad_mag = loop i {
+    initial .b: Vec(int) = [];
+    while i < 128;
+    b' = b.push(0);
+  }.b;
+  e_mag = match rv32_verify_elf32(bad_mag) { #elfBadMagic -> true, _ -> false };
+  r_ovf_hi && r_ovf_lo && r_odd_pc && r_odd_site && r_oob && r_bad_ty && e_trunc && e_mag
+} test { rv32_negative_controls_relocs_and_elf() -> true }
+
+/// Deterministic 4-way parity entrypoint returning `1` iff all RV32IMAC linker checks pass.
+main() -> int = if rv32_elf32_header_and_mcu_profiles()
+  && rv32_start_stub_gp_sp_bss_and_call_main()
+  && rv32_relocations_jal_hi20_lo12_i()
+  && rv32_negative_controls_budgets_and_alignment()
+  && rv32_negative_controls_relocs_and_elf() then 1 else 0;

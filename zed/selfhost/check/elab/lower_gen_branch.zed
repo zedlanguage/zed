@@ -23,8 +23,6 @@ import check.elab.lower_expr_step.{
 import check.elab.lower_gen_branch.deps.{TreeDepCache, tree_dep_block_plan, tree_dep_cache_new};
 import check.elab.lower_gen_branch.deps_active.{DepQuery, matches_break_level};
 import check.elab.lower_gen_branch.helpers.{
-  emit_gen_branch_merge_gamma_impl,
-  emit_gen_break_merge_impl,
   BlockFrame,
   GenIfFrame,
   GenNodeFrame,
@@ -34,6 +32,8 @@ import check.elab.lower_gen_branch.helpers.{
   build_dep_query,
   classify_if_fast_query,
   emit_gamma_for_if,
+  emit_gen_branch_merge_gamma_impl,
+  emit_gen_break_merge_impl,
   empty_block_frame,
   find_primed_bind_hits,
   finish_block_frame,
@@ -42,11 +42,8 @@ import check.elab.lower_gen_branch.helpers.{
 };
 import check.s4_core.util.{get_int_or};
 
-/// Sentinel invalid AST/ZIR handle used for safe out-of-bounds array fallbacks.
-local INVALID_ID = -1;
-
-/// Default sentinel value handle before a branch value is produced.
-local ZERO_VAL = 0;
+/// Auto-total constant map of local numeric constants.
+local C = { #invalidId -> -1, #zeroVal -> 0 };
 
 /// Traversal mode for a nested conditional/match tree inside a generation loop step. Mirrors
 /// `crates/zed-check/src/elab/lower_gen_branch.rs::TreeMode`.
@@ -83,7 +80,7 @@ gen_tree_state_new(mode: TreeMode, root_expr: ExprId) -> GenTreeState = GenTreeS
   span: span_synthetic(),
   target_level: #none,
   primed_targets: [],
-  cur_vals: [ZERO_VAL],
+  cur_vals: [C[#zeroVal]],
   batch_upd_idxs: [],
   node_frames: [],
 );
@@ -257,9 +254,9 @@ enter_tree_node(ctx: ZirLowerer, st: GenTreeState, eid: ExprId, break_levels: Ma
         entry_vals: st.cur_vals,
         then_branch: ie.then_branch,
         else_branch: ie.else_branch,
-        cond_val: ZERO_VAL,
-        br_false: INVALID_ID,
-        br_true: INVALID_ID,
+        cond_val: C[#zeroVal],
+        br_false: C[#invalidId],
+        br_true: C[#invalidId],
         branch_mark: zir_scope_mark(ctx),
         fast:,
         phase: #cond,
@@ -292,7 +289,7 @@ local step_block_frame(ctx: ZirLowerer, st: GenTreeState, bf: BlockFrame, break_
         (c1, vals1) = finish_block_frame(ctx, bf1, st.cur_vals, st.span);
         (c1, st with { cur_vals = vals1 }, #none)
       } else {
-        (c1, bf2) = open_block_short_circuit(ctx, bf1, get_int_or(st.cur_vals, 0, ZERO_VAL), st.span);
+        (c1, bf2) = open_block_short_circuit(ctx, bf1, get_int_or(st.cur_vals, 0, C[#zeroVal]), st.span);
         step_block_stmts(c1, st, bf2, break_levels)
       }
     } else { step_block_stmts(ctx, st, bf1, break_levels) }
@@ -308,7 +305,7 @@ local step_block_stmts(ctx: ZirLowerer, st: GenTreeState, bf: BlockFrame, break_
 ) {
   scan = loop {
     initial .i = bf.idx;
-    initial .found = INVALID_ID;
+    initial .found = C[#invalidId];
     while i < bf.stmts.len && found < 0;
     needed = bf.plan.needed_stmt[i] else #outOfBounds -> false;
     if needed {
@@ -319,7 +316,7 @@ local step_block_stmts(ctx: ZirLowerer, st: GenTreeState, bf: BlockFrame, break_
   };
   if scan.found >= 0 {
     cur_idx = scan.found;
-    sid = get_int_or(bf.stmts, cur_idx, INVALID_ID);
+    sid = get_int_or(bf.stmts, cur_idx, C[#invalidId]);
     bf1 = bf with { idx = cur_idx + 1 };
     q = gen_tree_dep_query(st);
     if arena_stmt(ctx.ast, sid) is #break && matches_break_level(q, break_levels, sid) {

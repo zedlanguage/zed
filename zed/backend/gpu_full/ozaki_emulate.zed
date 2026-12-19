@@ -19,9 +19,8 @@ local OZE = {
   #cert_unscale_exp -> -40,
 };
 
-local OZE_POW2_STEP_F64 = 65536.0;
-
-local OZE_POW2_INV_STEP_F64 = 0.0000152587890625;
+/// Total f64 constant map for `gpu_full/ozaki_emulate.zed`.
+local OZE_F64 = { #pow2_step -> 65536.0, #pow2_inv_step -> 0.0000152587890625 };
 
 /// Safe integer array lookup with explicit `#outOfBounds` default.
 local oze_get_i(xs: [int], idx: int, def: int) -> int = xs[idx] else #outOfBounds -> def;
@@ -37,8 +36,8 @@ local oze_pow2_f64(exp: int) -> f64 = loop {
   dk = if k >= OZE[#pow2_step] { -OZE[#pow2_step] } else if k <= -OZE[#pow2_step] {
     OZE[#pow2_step]
   } else if k > 0 { -1 } else { 1 };
-  fac = if k >= OZE[#pow2_step] { OZE_POW2_STEP_F64 } else if k <= -OZE[#pow2_step] {
-    OZE_POW2_INV_STEP_F64
+  fac = if k >= OZE[#pow2_step] { OZE_F64[#pow2_step] } else if k <= -OZE[#pow2_step] {
+    OZE_F64[#pow2_inv_step]
   } else if k > 0 { 2.0 } else { 0.5 };
   k' = k + dk;
   v' = v * fac;

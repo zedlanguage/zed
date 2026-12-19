@@ -48,15 +48,6 @@ import opt.symbolic.arena_node.{
 };
 import opt.symbolic.types.{carrier_bool, carrier_f32, carrier_f64, carrier_int, carrier_rat};
 
-/// Probe value substituted for free variables other than the integration variable in [eval_f64].
-local OTHER_VAR_PROBE_VAL = 1.23;
-
-/// Upper magnitude bound for exact integer extraction from `f64` constants (`1e9`).
-local F64_INT_LIMIT = 1000000000.0;
-
-/// Upper magnitude bound for exact integer extraction from `f32` constants (`1e6`).
-local F32_INT_LIMIT = 1000000.0;
-
 /// File-local numeric constants.
 local K = {
   #i64MinVal -> -9223372036854775808,
@@ -77,44 +68,25 @@ local K = {
   #subnormalShift -> 54,
 };
 
-/// Upper overflow threshold for `exp(x)` in IEEE `f64`.
-local EXP_OVERFLOW_X = 709.782712893384;
-
-/// Lower underflow threshold for `exp(x)` in IEEE `f64`.
-local EXP_UNDERFLOW_X = -745.1332191019412;
-
-/// Reciprocal of `ln(2)` (`log2(e)`).
-local INV_LN2 = 1.4426950408889634;
-
-/// High part of `ln(2)` for Cody-Waite range reduction.
-local LN2_HI = 0.6931471803691238;
-
-/// Low part of `ln(2)` for Cody-Waite range reduction.
-local LN2_LO = 1.9082149292705877e-10;
-
-/// Full `ln(2)` constant for logarithm reconstruction.
-local LN2_FULL = 0.6931471805599453;
-
-/// Reciprocal of `pi / 2` (`2 / pi`).
-local TWO_OVER_PI = 0.6366197723675814;
-
-/// High part of `pi / 2` for quadrant range reduction.
-local HALF_PI_HI = 1.5707963267341256;
-
-/// Low part of `pi / 2` for quadrant range reduction.
-local HALF_PI_LO = 6.077100506506192e-11;
-
-/// Coarse step block size (`1024.0`) for float-to-int rounding.
-local QUAD_BLOCK = 1024.0;
-
-/// Square root of 2 used to center `ln` mantissa around `1.0`.
-local SQRT2_VAL = 1.4142135623730951;
-
-/// Float constant `0.5` for rounding.
-local HALF_F64 = 0.5;
-
-/// Float constant `2.0` for `atanh` scaling and subnormal normalization.
-local TWO_F64 = 2.0;
+/// File-local `f64` numerical constants.
+local KF = {
+  #otherVarProbeVal -> 1.23,
+  #f64IntLimit -> 1000000000.0,
+  #f32IntLimit -> 1000000.0,
+  #expOverflowX -> 709.782712893384,
+  #expUnderflowX -> -745.1332191019412,
+  #invLn2 -> 1.4426950408889634,
+  #ln2Hi -> 0.6931471803691238,
+  #ln2Lo -> 1.9082149292705877e-10,
+  #ln2Full -> 0.6931471805599453,
+  #twoOverPi -> 0.6366197723675814,
+  #halfPiHi -> 1.5707963267341256,
+  #halfPiLo -> 6.077100506506192e-11,
+  #quadBlock -> 1024.0,
+  #sqrt2Val -> 1.4142135623730951,
+  #halfF64 -> 0.5,
+  #twoF64 -> 2.0,
+};
 
 /// Postorder stack frame for iterative [eval_f64] traversal.
 struct EvalFrame { id: int, ready: bool }
@@ -123,11 +95,11 @@ struct EvalFrame { id: int, ready: bool }
 local f64_round_to_int(x: f64) -> int {
   if x >= 0.0 {
     loop {
-      initial cur = x + HALF_F64;
+      initial cur = x + KF[#halfF64];
       initial .acc = 0;
       while cur >= 1.0;
-      if cur >= QUAD_BLOCK {
-        cur' = cur - QUAD_BLOCK;
+      if cur >= KF[#quadBlock] {
+        cur' = cur - KF[#quadBlock];
         acc' = acc + K[#quadBlockInt];
       } else {
         cur' = cur - 1.0;
@@ -139,10 +111,10 @@ local f64_round_to_int(x: f64) -> int {
 
 /// Computes `exp(x)` in IEEE `f64` via Cody-Waite range reduction and Taylor series.
 f64_exp(x: f64) -> f64 {
-  if x != x { x } else if x > EXP_OVERFLOW_X { 1.0 / 0.0 } else if x < EXP_UNDERFLOW_X { 0.0 } else {
-    k = f64_round_to_int(x * INV_LN2);
+  if x != x { x } else if x > KF[#expOverflowX] { 1.0 / 0.0 } else if x < KF[#expUnderflowX] { 0.0 } else {
+    k = f64_round_to_int(x * KF[#invLn2]);
     kf = int_to_f64_exact(k);
-    r = x - kf * LN2_HI - kf * LN2_LO;
+    r = x - kf * KF[#ln2Hi] - kf * KF[#ln2Lo];
     s = loop n {
       initial term = 1.0;
       initial .acc = 1.0;
@@ -169,7 +141,7 @@ f64_ln(x: f64) -> f64 {
     } else {
       (exp0 - K[#f64ExpBias], f64_from_bits(bitOr(bitAnd(bits0, K[#f64MantMask]), K[#f64OneExpBits])))
     };
-    (e, m) = if nm > SQRT2_VAL then (ne + 1, nm / TWO_F64) else (ne, nm);
+    (e, m) = if nm > KF[#sqrt2Val] then (ne + 1, nm / KF[#twoF64]) else (ne, nm);
     t = (m - 1.0) / (m + 1.0);
     t2 = t * t;
     sum = loop n {
@@ -179,7 +151,7 @@ f64_ln(x: f64) -> f64 {
       acc' = acc + p / int_to_f64_exact(K[#twoInt] * n + 1);
       p' = p * t2;
     }.acc;
-    int_to_f64_exact(e) * LN2_FULL + TWO_F64 * sum
+    int_to_f64_exact(e) * KF[#ln2Full] + KF[#twoF64] * sum
   }
 }
 
@@ -189,9 +161,9 @@ f64_sincos(x: f64) -> (f64, f64) {
     nan = 0.0 / 0.0;
     (nan, nan)
   } else {
-    q = f64_round_to_int(x * TWO_OVER_PI);
+    q = f64_round_to_int(x * KF[#twoOverPi]);
     qf = int_to_f64_exact(q);
-    r = x - qf * HALF_PI_HI - qf * HALF_PI_LO;
+    r = x - qf * KF[#halfPiHi] - qf * KF[#halfPiLo];
     r2 = r * r;
     sv = loop n {
       initial term = r;
@@ -287,7 +259,7 @@ eval_f64(arena: SymArena, root: int, var_idx: int, x: f64) -> f64 | #none {
 /// Evaluates a single postorder-ready [SymNode] using the operand value stack [vals].
 local eval_ready_node(nd: SymNode, var_idx: int, x: f64, vals: [f64]) -> [f64] | #none {
   t = nd.tag;
-  if t == sn_var() { vals.push(if nd.var_idx == var_idx then x else OTHER_VAR_PROBE_VAL) } else if t
+  if t == sn_var() { vals.push(if nd.var_idx == var_idx then x else KF[#otherVarProbeVal]) } else if t
     == sn_const_int() { vals.push(rat_to_f64_rne(rat_from_int(int_from_zed(nd.int_val)))) } else if t
     == sn_const_rat() { vals.push(rat_to_f64_rne(nd.rat_val)) } else if t == sn_const_f64() {
     vals.push(f64_from_bits(nd.int_val))
@@ -391,14 +363,14 @@ const_i64(arena: SymArena, id: int) -> int | #none {
     } else if nd.tag == sn_const_f64() {
       fv = f64_from_bits(nd.int_val);
       afv = if fv < 0.0 then -fv else fv;
-      if fv == fv && afv < F64_INT_LIMIT {
+      if fv == fv && afv < KF[#f64IntLimit] {
         ri = f64_round_to_int(fv);
         if int_to_f64_exact(ri) == fv then ri else #none
       } else { #none }
     } else if nd.tag == sn_const_f32() {
       fv = f32_bits_to_f64(nd.int_val);
       afv = if fv < 0.0 then -fv else fv;
-      if fv == fv && afv < F32_INT_LIMIT {
+      if fv == fv && afv < KF[#f32IntLimit] {
         ri = f64_round_to_int(fv);
         if int_to_f64_exact(ri) == fv then ri else #none
       } else { #none }

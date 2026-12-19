@@ -8,10 +8,12 @@ import intern.interner.{SymId, interner_get};
 import num.float.{CanonF64};
 import span.types.{Span};
 import zir.builder.{param_spec_new};
-import zir.facts.{EdgeFact, edge_fact_typed, edge_fact_unknown};
+import zir.facts.{EdgeFact, ZirType, edge_fact_typed, edge_fact_unknown};
+import zir.ir.{zir_edge_fact};
 import zir.ir_ids.{RegionId, ValueId};
 import zir.ir_ops.{PrimOp};
 import check.coll_search.{CollKeyKind};
+import check.elab.lower_coll_corpus.plan.{CollPrimPlan, plan_coll_prim_impl};
 import check.elab.lower_expr_step.{
   ZirLowerer,
   zir_create_region,
@@ -36,89 +38,10 @@ type CorpusCollOp = #collSum(bool)
   | #collDomain(bool, bool)
   | #strSliceRange;
 
-/// Exhaustive ZIR lowering plan for every `CollectionOp` variant.
-///
-/// Mirrors `crates/zed-check/src/elab/lower_coll_corpus.rs::CollPrimPlan`.
-type CollPrimPlan = #simple(PrimOp, bool)
-  | #seqRangeSummary
-  | #mapPatch(bool)
-  | #arrayPatch(bool, bool)
-  | #arraySplice(bool, bool, bool)
-  | #fnPatch(bool)
-  | #intervalSet
-  | #corpus;
-
 /// Maps every `CollectionOp` exhaustively to its [CollPrimPlan].
 ///
 /// Mirrors `crates/zed-check/src/elab/lower_coll_corpus.rs::plan_coll_prim`.
-plan_coll_prim(op: CollectionOp) -> CollPrimPlan = match op {
-  #arrayGet -> #simple(#arrayGet, false),
-  #arrayLen -> #simple(#arrayLen, false),
-  #arrayPush -> #simple(#arrayPush, false),
-  #arrayPop -> #simple(#arrayPop, false),
-  #arraySet -> #simple(#arraySet, false),
-  #arraySlice -> #simple(#arraySlice, false),
-  #arrayConcat -> #simple(#arrayConcat, false),
-  #mapMake -> #simple(#mapMake, false),
-  #mapGet -> #simple(#mapGet, false),
-  #setGet -> #simple(#mapGet, false),
-  #mapSet -> #simple(#mapSet, false),
-  #mapRemove -> #simple(#mapRemove, false),
-  #mapLen -> #simple(#mapLen, false),
-  #mapContains -> #simple(#mapContains, false),
-  #mapNotContains -> #simple(#mapContains, true),
-  #mapKeys -> #simple(#mapKeys, false),
-  #mapValues -> #simple(#mapValues, false),
-  #setMake -> #simple(#setMake, false),
-  #setInsert -> #simple(#setInsert, false),
-  #setRemove -> #simple(#setRemove, false),
-  #setLen -> #simple(#setLen, false),
-  #setContains -> #simple(#setContains, false),
-  #setNotContains -> #simple(#setContains, true),
-  #setUnion -> #simple(#setUnion, false),
-  #setInter -> #simple(#setInter, false),
-  #setDiff -> #simple(#setDiff, false),
-  #bytesMake -> #simple(#bytesMake, false),
-  #bytesGet -> #simple(#bytesGet, false),
-  #bytesLen -> #simple(#bytesLen, false),
-  #bytesSlice -> #simple(#bytesSlice, false),
-  #bytesConcat -> #simple(#bytesConcat, false),
-  #strLen -> #simple(#strLen, false),
-  #strByteLen -> #simple(#strByteLen, false),
-  #strCharAt -> #simple(#strCharAt, false),
-  #strSlice -> #simple(#strSlice, false),
-  #strByteAt -> #simple(#strByteAt, false),
-  #strBytes -> #simple(#strBytes, false),
-  #strCodepoints -> #simple(#strCodepoints, false),
-  #strSplit -> #simple(#strSplit, false),
-  #strLower -> #simple(#strLower, false),
-  #strUpper -> #simple(#strUpper, false),
-  #strTrim -> #simple(#strTrim, false),
-  #strNfc -> #simple(#strNfc, false),
-  #strNfd -> #simple(#strNfd, false),
-  #strNfkc -> #simple(#strNfkc, false),
-  #strNfkd -> #simple(#strNfkd, false),
-  #rangeGet -> #simple(#rangeGet, false),
-  #rangeLen -> #simple(#rangeLen, false),
-  #rangeContains -> #simple(#rangeContains, false),
-  #rangeNotContains -> #simple(#rangeContains, true),
-  #rangeSlice -> #simple(#rangeSlice, false),
-  #seqMake -> #simple(#seqMake, false),
-  #seqConcat -> #simple(#seqConcat, false),
-  #seqRangeSummary -> #seqRangeSummary,
-  #mapPatch(r) -> #mapPatch(r),
-  #arrayPatch(r, c) -> #arrayPatch(r, c),
-  #arraySplice(r, a, c) -> #arraySplice(r, a, c),
-  #fnPatch(r) -> #fnPatch(r),
-  #intervalSetEmpty -> #intervalSet,
-  #intervalSetMake -> #intervalSet,
-  #intervalSetFromRange -> #intervalSet,
-  #intervalSetContains -> #intervalSet,
-  #intervalSetNotContains -> #intervalSet,
-  #intervalSetUnion -> #intervalSet,
-  #intervalSetIntersect -> #intervalSet,
-  #intervalSetDiff -> #intervalSet,
-};
+plan_coll_prim(op: CollectionOp) -> CollPrimPlan = plan_coll_prim_impl(op);
 
 /// Returns the typed `int` edge fact.
 int_f() -> EdgeFact = edge_fact_typed(#int);
@@ -192,6 +115,58 @@ emit_counted_theta(
   zir_emit_gamma(c13, reg, has_any, [], [br_skip, br_run], acc_fact, span)
 }
 
+/// Returns `true` when [ty] is a direct `#array` or a union of `#array` and atom variants.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_coll_corpus/reducers.rs::is_direct_array_ty`.
+is_direct_array_ty(ty: ZirType) -> bool = match ty {
+  #array(_) -> true,
+  #union(members) -> {
+    lp = loop i {
+      initial .has_arr = false;
+      initial .all_ok = true;
+      while i < members.len && all_ok;
+      m = members[i] else #outOfBounds -> #unknown;
+      has_arr' = has_arr || match m { #array(_) -> true, _ -> false };
+      all_ok' = match m { #array(_) -> true, #atomAny -> true, #atomSym(_) -> true, _ -> false };
+    };
+    lp.has_arr && lp.all_ok
+  },
+  _ -> false,
+};
+
+/// Returns `true` when [ty] is a function returning a single direct array (or array + atoms union).
+///
+/// Mirrors `crates/zed-check/src/elab/lower_coll_corpus/reducers.rs::fn_returns_direct_array`.
+fn_returns_direct_array(ty: ZirType) -> bool = match ty {
+  #func(_, results) -> results.len == 1 && is_direct_array_ty(results[0] else #outOfBounds -> #unknown),
+  _ -> false,
+};
+
+/// Returns `true` when [ty] is a function returning a pure non-atom `#array` result.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_coll_corpus/reducers.rs::fn_returns_non_atom_array`.
+fn_returns_non_atom_array(ty: ZirType) -> bool = match ty {
+  #func(_, results) -> results.len == 1
+    && match results[0] else #outOfBounds -> #unknown { #array(_) -> true, _ -> false },
+  _ -> false,
+};
+
+/// Elides `#seqOrderedValues` when [coll] is already a direct array (or array-plus-atoms union).
+///
+/// Mirrors `crates/zed-check/src/elab/lower_coll_corpus/reducers.rs::maybe_seq_ordered_values`.
+maybe_seq_ordered_values(
+  ctx: ZirLowerer,
+  reg: RegionId,
+  coll: ValueId,
+  fallback_fact: EdgeFact,
+  span: Span,
+) -> (ZirLowerer, ValueId) = match zir_edge_fact(ctx.builder.module, coll) {
+  #some(f) -> if is_direct_array_ty(f.ty) { (ctx, coll) } else {
+    zir_emit_prim(ctx, reg, #seqOrderedValues, [coll], fallback_fact, span)
+  },
+  #none -> zir_emit_prim(ctx, reg, #seqOrderedValues, [coll], fallback_fact, span),
+};
+
 /// Extracts `(keys_opt, vals, len)` for collection value [coll] under [key_kind].
 extract_kv(ctx: ZirLowerer, reg: RegionId, coll: ValueId, key_kind: CollKeyKind, span: Span) -> (
   ZirLowerer,
@@ -199,7 +174,7 @@ extract_kv(ctx: ZirLowerer, reg: RegionId, coll: ValueId, key_kind: CollKeyKind,
   ValueId,
   ValueId,
 ) {
-  (c1, vals) = zir_emit_prim(ctx, reg, #seqOrderedValues, [coll], edge_fact_unknown(), span);
+  (c1, vals) = maybe_seq_ordered_values(ctx, reg, coll, edge_fact_unknown(), span);
   (c2, keys): (ZirLowerer, ValueId | #none) = match key_kind {
     #mapKeys -> {
       (ca, ks) = zir_emit_prim(c1, reg, #mapKeys, [coll], edge_fact_unknown(), span);
@@ -246,100 +221,202 @@ call_cb(
   zir_emit_apply(c1, reg, #indirect, [cb, k, elem], out_fact, span)
 } else { zir_emit_apply(ctx, reg, #indirect, [cb, elem], out_fact, span) };
 
-/// Emits a `Theta` sum loop over array [arr] (zero identity `0` or `0.0`).
-local emit_zir_sum(ctx: ZirLowerer, arr: ValueId, is_float: bool, fact: EdgeFact, span: Span) -> (
+/// Emits a `Theta` sum loop over [coll] (eliding `#seqOrderedValues` on direct arrays).
+local emit_zir_sum(ctx: ZirLowerer, coll: ValueId, is_float: bool, fact: EdgeFact, span: Span) -> (
   ZirLowerer,
   ValueId,
 ) {
-  r = ctx.cur_region;
-  (c1, len_v) = zir_emit_prim(ctx, r, #arrayLen, [arr], int_f(), span);
-  (c2, z_idx) = emit_int(c1, r, 0, span);
-  (c3, z_acc) = if is_float {
-    zir_emit_const(c2, r, #f64(CanonF64(bits: 0)), edge_fact_typed(#f64), span)
-  } else { emit_int(c2, r, 0, span) };
-  acc_f = if is_float then edge_fact_typed(#f64) else int_f();
-  (c4, body, ps) = zir_create_region(c3, #thetaBody, [param_spec_new(int_f()), param_spec_new(acc_f)]);
-  i_v = ps[0] else #outOfBounds -> 0;
-  a_v = ps[1] else #outOfBounds -> 0;
-  (c5, cond) = zir_emit_prim(c4, body, #lt, [i_v, len_v], bool_f(), span);
-  (c6, el) = zir_emit_prim(c5, body, #arrayGet, [arr, i_v], acc_f, span);
-  (c7, a_n) = zir_emit_prim(c6, body, #add, [a_v, el], acc_f, span);
-  (c8, one) = emit_int(c7, body, 1, span);
-  (c9, i_n) = zir_emit_prim(c8, body, #add, [i_v, one], int_f(), span);
-  c10 = zir_set_region_results(c9, body, [cond, i_n, a_n]);
-  (c11, outs) = zir_emit_theta(c10, r, body, [z_idx, z_acc], [int_f(), fact], span);
-  (c11, outs[1] else #outOfBounds -> 0)
+  sum_f = if is_float then edge_fact_typed(#f64) else int_f();
+  arr_f = edge_fact_typed(#array(sum_f.ty));
+  guard_non_atom(
+    ctx,
+    ctx.cur_region,
+    coll,
+    fact,
+    span,
+    (c, br) -> {
+      (c1, arr) = maybe_seq_ordered_values(c, br, coll, arr_f, span);
+      (c2, len_v) = zir_emit_prim(c1, br, #arrayLen, [arr], int_f(), span);
+      (c3, z_acc) = if is_float { zir_emit_const(c2, br, #f64(CanonF64(bits: 0)), sum_f, span) } else {
+        emit_int(c2, br, 0, span)
+      };
+      emit_counted_theta(
+        c3,
+        br,
+        len_v,
+        z_acc,
+        sum_f,
+        span,
+        (ca, th, idx, acc) -> {
+          (ca1, el) = zir_emit_prim(ca, th, #arrayGet, [arr, idx], sum_f, span);
+          zir_emit_prim(ca1, th, #add, [acc, el], sum_f, span)
+        },
+      )
+    },
+  )
 }
 
-/// Emits `.first` (`is_first == true`) or `.last`, returning `#none` when empty.
-local emit_zir_first_or_last(ctx: ZirLowerer, arr: ValueId, is_first: bool, fact: EdgeFact, span: Span) -> (
+/// Emits `.first` (`is_first == true`) or `.last`, eliding `#seqOrderedValues` on direct arrays.
+local emit_zir_first_or_last(ctx: ZirLowerer, coll: ValueId, is_first: bool, fact: EdgeFact, span: Span) -> (
   ZirLowerer,
   ValueId,
-) {
-  r = ctx.cur_region;
-  (c1, len_v) = zir_emit_prim(ctx, r, #arrayLen, [arr], int_f(), span);
-  (c2, z0) = emit_int(c1, r, 0, span);
-  (c3, is_empty) = zir_emit_prim(c2, r, #eq, [len_v, z0], bool_f(), span);
-  (c4, br_ok, _) = zir_create_region(c3, #gammaBranch, []);
-  (c5, idx_v) = if is_first { emit_int(c4, br_ok, 0, span) } else {
-    (ca, one) = emit_int(c4, br_ok, 1, span);
-    zir_emit_prim(ca, br_ok, #sub, [len_v, one], int_f(), span)
-  };
-  (c6, el) = zir_emit_prim(c5, br_ok, #arrayGet, [arr, idx_v], fact, span);
-  c7 = zir_set_region_results(c6, br_ok, [el]);
-  (c8, br_em, _) = zir_create_region(c7, #gammaBranch, []);
-  (c9, none_v) = emit_atom(c8, br_em, "none", span);
-  c10 = zir_set_region_results(c9, br_em, [none_v]);
-  zir_emit_gamma(c10, r, is_empty, [], [br_ok, br_em], fact, span)
-}
+) = guard_non_atom(
+  ctx,
+  ctx.cur_region,
+  coll,
+  fact,
+  span,
+  (c, br) -> {
+    (c1, arr) = maybe_seq_ordered_values(c, br, coll, edge_fact_unknown(), span);
+    (c2, z0) = emit_int(c1, br, 0, span);
+    (c3, len_v) = zir_emit_prim(c2, br, #arrayLen, [arr], int_f(), span);
+    (c4, has_any) = zir_emit_prim(c3, br, #lt, [z0, len_v], bool_f(), span);
+    (c5, br_em, _) = zir_create_region(c4, #gammaBranch, []);
+    (c6, none_v) = emit_atom(c5, br_em, "none", span);
+    c7 = zir_set_region_results(c6, br_em, [none_v]);
+    (c8, br_ok, _) = zir_create_region(c7, #gammaBranch, []);
+    (c9, idx_v) = if is_first { (c8, z0) } else {
+      (ca, one) = emit_int(c8, br_ok, 1, span);
+      zir_emit_prim(ca, br_ok, #sub, [len_v, one], int_f(), span)
+    };
+    (c10, el) = zir_emit_prim(c9, br_ok, #arrayGet, [arr, idx_v], fact, span);
+    c11 = zir_set_region_results(c10, br_ok, [el]);
+    zir_emit_gamma(c11, br, has_any, [], [br_em, br_ok], fact, span)
+  },
+);
 
-/// Emits `.foldl(init, f)` as a structured ZIR `Theta` loop over array [arr].
+/// Emits `.concat(sep)` via `PrimOp::StrJoin`, eliding `#seqOrderedValues` on direct arrays.
+local emit_zir_str_join(ctx: ZirLowerer, coll: ValueId, sep: ValueId, fact: EdgeFact, span: Span) -> (
+  ZirLowerer,
+  ValueId,
+) = guard_non_atom(
+  ctx,
+  ctx.cur_region,
+  coll,
+  fact,
+  span,
+  (c, br0) -> guard_non_atom(
+    c,
+    br0,
+    sep,
+    fact,
+    span,
+    (c1, br) -> {
+      (c2, seq) = maybe_seq_ordered_values(c1, br, coll, edge_fact_typed(#array(#str)), span);
+      zir_emit_prim(c2, br, #strJoin, [seq, sep], fact, span)
+    },
+  ),
+);
+
+/// Emits `.foldl(init, f)` as a counted `Theta` loop, eliding `#seqOrderedValues` on direct arrays.
 local emit_zir_foldl(
   ctx: ZirLowerer,
-  arr: ValueId,
+  coll: ValueId,
   init_v: ValueId,
   fn_v: ValueId,
   fact: EdgeFact,
   span: Span,
-) -> (ZirLowerer, ValueId) {
-  r = ctx.cur_region;
-  (c1, len_v) = zir_emit_prim(ctx, r, #arrayLen, [arr], int_f(), span);
-  (c2, z0) = emit_int(c1, r, 0, span);
-  (c3, body, ps) = zir_create_region(c2, #thetaBody, [param_spec_new(int_f()), param_spec_new(fact)]);
-  i_v = ps[0] else #outOfBounds -> 0;
-  a_v = ps[1] else #outOfBounds -> 0;
-  (c4, cond) = zir_emit_prim(c3, body, #lt, [i_v, len_v], bool_f(), span);
-  (c5, el) = zir_emit_prim(c4, body, #arrayGet, [arr, i_v], edge_fact_unknown(), span);
-  (c6, a_n) = zir_emit_apply(c5, body, #indirect, [fn_v, a_v, el], fact, span);
-  (c7, one) = emit_int(c6, body, 1, span);
-  (c8, i_n) = zir_emit_prim(c7, body, #add, [i_v, one], int_f(), span);
-  c9 = zir_set_region_results(c8, body, [cond, i_n, a_n]);
-  (c10, outs) = zir_emit_theta(c9, r, body, [z0, init_v], [int_f(), fact], span);
-  (c10, outs[1] else #outOfBounds -> 0)
-}
+) -> (ZirLowerer, ValueId) = guard_non_atom(
+  ctx,
+  ctx.cur_region,
+  coll,
+  fact,
+  span,
+  (c, br0) -> guard_non_atom(
+    c,
+    br0,
+    fn_v,
+    fact,
+    span,
+    (c1, br) -> {
+      (c2, arr) = maybe_seq_ordered_values(c1, br, coll, edge_fact_unknown(), span);
+      (c3, len_v) = zir_emit_prim(c2, br, #arrayLen, [arr], int_f(), span);
+      emit_counted_theta(
+        c3,
+        br,
+        len_v,
+        init_v,
+        fact,
+        span,
+        (ca, th, idx, acc) -> {
+          (ca1, el) = zir_emit_prim(ca, th, #arrayGet, [arr, idx], edge_fact_unknown(), span);
+          zir_emit_apply(ca1, th, #indirect, [fn_v, acc, el], fact, span)
+        },
+      )
+    },
+  ),
+);
 
-/// Emits `.flatMap(f)` as a structured ZIR `Theta` loop concatenating mapped chunks.
-local emit_zir_flat_map(ctx: ZirLowerer, arr: ValueId, fn_v: ValueId, fact: EdgeFact, span: Span) -> (
+/// Emits `.flatMap(f)`: `O(N)` nested `#arrayPush` for pure array-returning callbacks, else `#seqConcat`.
+local emit_zir_flat_map(ctx: ZirLowerer, coll: ValueId, fn_v: ValueId, fact: EdgeFact, span: Span) -> (
   ZirLowerer,
   ValueId,
-) {
-  r = ctx.cur_region;
-  (c1, len_v) = zir_emit_prim(ctx, r, #arrayLen, [arr], int_f(), span);
-  (c2, z0) = emit_int(c1, r, 0, span);
-  (c3, emp) = zir_emit_prim(c2, r, #arrayMake, [], fact, span);
-  (c4, body, ps) = zir_create_region(c3, #thetaBody, [param_spec_new(int_f()), param_spec_new(fact)]);
-  i_v = ps[0] else #outOfBounds -> 0;
-  a_v = ps[1] else #outOfBounds -> 0;
-  (c5, cond) = zir_emit_prim(c4, body, #lt, [i_v, len_v], bool_f(), span);
-  (c6, el) = zir_emit_prim(c5, body, #arrayGet, [arr, i_v], edge_fact_unknown(), span);
-  (c7, chunk) = zir_emit_apply(c6, body, #indirect, [fn_v, el], fact, span);
-  (c8, a_n) = zir_emit_prim(c7, body, #arrayConcat, [a_v, chunk], fact, span);
-  (c9, one) = emit_int(c8, body, 1, span);
-  (c10, i_n) = zir_emit_prim(c9, body, #add, [i_v, one], int_f(), span);
-  c11 = zir_set_region_results(c10, body, [cond, i_n, a_n]);
-  (c12, outs) = zir_emit_theta(c11, r, body, [z0, emp], [int_f(), fact], span);
-  (c12, outs[1] else #outOfBounds -> 0)
-}
+) = guard_non_atom(
+  ctx,
+  ctx.cur_region,
+  coll,
+  fact,
+  span,
+  (c, br0) -> guard_non_atom(
+    c,
+    br0,
+    fn_v,
+    fact,
+    span,
+    (c1, br) -> {
+      (c2, arr) = maybe_seq_ordered_values(c1, br, coll, edge_fact_unknown(), span);
+      (c3, len_v) = zir_emit_prim(c2, br, #arrayLen, [arr], int_f(), span);
+      fn_ty = match zir_edge_fact(c3.builder.module, fn_v) { #some(ef) -> ef.ty, #none -> #unknown };
+      if fn_returns_non_atom_array(fn_ty) {
+        (c4, init_arr) = zir_emit_prim(c3, br, #arrayMake, [], fact, span);
+        emit_counted_theta(
+          c4,
+          br,
+          len_v,
+          init_arr,
+          fact,
+          span,
+          (ca, th, idx, acc) -> {
+            (ca1, el) = zir_emit_prim(ca, th, #arrayGet, [arr, idx], edge_fact_unknown(), span);
+            (ca2, sub) = zir_emit_apply(ca1, th, #indirect, [fn_v, el], edge_fact_unknown(), span);
+            (ca3, sub_len) = zir_emit_prim(ca2, th, #arrayLen, [sub], int_f(), span);
+            emit_counted_theta(
+              ca3,
+              th,
+              sub_len,
+              acc,
+              fact,
+              span,
+              (cb, th2, j, acc2) -> {
+                (cb1, item) = zir_emit_prim(cb, th2, #arrayGet, [sub, j], edge_fact_unknown(), span);
+                zir_emit_prim(cb1, th2, #arrayPush, [acc2, item], fact, span)
+              },
+            )
+          },
+        )
+      } else {
+        (c4, init_seq) = zir_emit_prim(c3, br, #seqMake, [], fact, span);
+        sub_direct = fn_returns_direct_array(fn_ty);
+        emit_counted_theta(
+          c4,
+          br,
+          len_v,
+          init_seq,
+          fact,
+          span,
+          (ca, th, idx, acc) -> {
+            (ca1, el) = zir_emit_prim(ca, th, #arrayGet, [arr, idx], edge_fact_unknown(), span);
+            (ca2, sub_raw) = zir_emit_apply(ca1, th, #indirect, [fn_v, el], edge_fact_unknown(), span);
+            (ca3, sub) = if sub_direct { (ca2, sub_raw) } else {
+              zir_emit_prim(ca2, th, #seqOrderedValues, [sub_raw], edge_fact_unknown(), span)
+            };
+            zir_emit_prim(ca3, th, #seqConcat, [acc, sub], fact, span)
+          },
+        )
+      }
+    },
+  ),
+);
 
 /// Emits `::domain` for arrays, maps, or sets.
 local emit_zir_domain(
@@ -372,7 +449,7 @@ emit_corpus_coll_prim(ctx: ZirLowerer, op: CorpusCollOp, args: [ValueId], fact: 
     #collSum(is_f) -> emit_zir_sum(ctx, a0, is_f, fact, span),
     #collFirst -> emit_zir_first_or_last(ctx, a0, true, fact, span),
     #collLast -> emit_zir_first_or_last(ctx, a0, false, fact, span),
-    #strJoin -> zir_emit_prim(ctx, ctx.cur_region, #strJoin, [a0, a1], fact, span),
+    #strJoin -> emit_zir_str_join(ctx, a0, a1, fact, span),
     #collFoldl -> emit_zir_foldl(ctx, a0, a1, a2, fact, span),
     #collFlatMap -> emit_zir_flat_map(ctx, a0, a1, fact, span),
     #collDomain(is_m, is_s) -> emit_zir_domain(ctx, a0, is_m, is_s, fact, span),

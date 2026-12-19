@@ -1,0 +1,69 @@
+//! Parity & edge-case tests for `#118` pure-Zed selfhost mirrors (`domains`, `int_set`, `float_set`).
+import domains.congruence.{
+  cong_add,
+  cong_contains,
+  cong_eq,
+  cong_is_subset_of,
+  cong_join,
+  cong_meet,
+  cong_new,
+  cong_top,
+};
+import domains.finite_set.{fs_from_sorted_unique, fs_from_vec};
+import domains.interval.{iv_closed};
+import domains.product.{IntDomain, idom_is_subset_of, idom_neg, idom_reduce};
+import types.dnf.scalar_float.{FloatSet, float_set_union};
+import types.dnf_scalar.{IntSet, int_set_union};
+import types.float_domain.{KeyRange};
+import types.int_set.{IntSpan};
+
+local K = {
+  .mod_2 = 2;
+  .mod_4 = 4;
+  .mod_6 = 6;
+};
+
+/// Verifies `#118` `Congruence`, `FiniteSet`, and `IntDomain` fast paths and reduction parity.
+test_domains_118() -> bool {
+  t = cong_top();
+  c4 = cong_new(K.mod_4, 0);
+  c2 = cong_new(K.mod_2, 0);
+  cong_ok = cong_contains(t, 999)
+    && cong_is_subset_of(c4, c4)
+    && cong_eq(cong_join(t, c4), t)
+    && cong_eq(cong_join(c4, c4), c4)
+    && match cong_meet(t, c4, 64) { #some(m) -> cong_eq(m, c4), _ -> false }
+    && match cong_meet(c4, c4, 64) { #some(m) -> cong_eq(m, c4), _ -> false }
+    && cong_eq(cong_add(t, c4), t);
+  fs = fs_from_sorted_unique([0, 4, 8]);
+  d_sub = IntDomain(interval: iv_closed(#finite(0), #finite(8)), congruence: c4, finite: #some(set: fs));
+  d_sup = IntDomain(interval: iv_closed(#finite(0), #finite(20)), congruence: c2, finite: #none);
+  d_bad = IntDomain(interval: iv_closed(#finite(2), #finite(10)), congruence: c2, finite: #none);
+  sub_ok = idom_is_subset_of(d_sub, d_sup) && !idom_is_subset_of(d_sub, d_bad);
+  neg_d = idom_neg(d_sub);
+  neg_ok = match neg_d.finite { #some(set: ns) -> ns.elems == [-8, -4, 0], #none -> false };
+  red_d = idom_reduce(
+    iv_closed(#finite(0), #finite(10)),
+    cong_new(K.mod_6, 0),
+    #some(set: fs_from_vec([-6, 0, 6, 12])),
+  );
+  red_ok = match red_d.finite { #some(set: rs) -> rs.elems == [0, 6], #none -> false };
+  cong_ok && sub_ok && neg_ok && red_ok
+}
+
+/// Verifies `#118` `O(n + m)` `int_set_union` and `float_set_union` sorted merges.
+test_types_union_118() -> bool {
+  a: IntSet = #pure([IntSpan(lo: #finite(0), hi: #finite(2)), IntSpan(lo: #finite(10), hi: #finite(12))]);
+  b: IntSet = #pure([IntSpan(lo: #finite(3), hi: #finite(5)), IntSpan(lo: #finite(11), hi: #finite(15))]);
+  int_ok = match int_set_union(a, b) { #pure(sp) -> sp.len == 2, #general(_) -> false };
+  fa = FloatSet(ranges: [KeyRange(lo: 100, hi: 105), KeyRange(lo: 200, hi: 205)], may_nan: false);
+  fb = FloatSet(ranges: [KeyRange(lo: 106, hi: 110), KeyRange(lo: 300, hi: 305)], may_nan: true);
+  fu = float_set_union(fa, fb);
+  flt_ok = fu.may_nan && fu.ranges.len == 3;
+  int_ok && flt_ok
+}
+
+/// Runs all `#118` domain & set union parity checks and returns `0` on full pass.
+main() -> int {
+  if test_domains_118() && test_types_union_118() then 0 else 1
+}

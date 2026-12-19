@@ -2,118 +2,100 @@
 //! codec: exact unsigned/signed LEB128, section framing (IDs 0..=12), direct RVSDG Gamma/Theta structured
 //! lowering, canonical quiet-NaN normalization, and `@cryptosafe` select.
 
-WASM_SEC_CUSTOM() -> int = 0;
+/// WebAssembly 2.0 binary section IDs (`0..=12`) as a bidirectional map (`#atom <-> id`).
+WASM_BIN_SEC = {
+  #custom <-> 0,
+  #type <-> 1,
+  #import <-> 2,
+  #function <-> 3,
+  #table <-> 4,
+  #memory <-> 5,
+  #global <-> 6,
+  #export <-> 7,
+  #start <-> 8,
+  #element <-> 9,
+  #code <-> 10,
+  #data <-> 11,
+  #datacount <-> 12,
+};
 
-WASM_SEC_TYPE() -> int = 1;
+/// Core WebAssembly 2.0 instruction opcodes as a bidirectional map (`#atom <-> opcode`).
+WASM_BIN_OP = {
+  #unreachable <-> 0,
+  #nop <-> 1,
+  #block <-> 2,
+  #loop <-> 3,
+  #ifOp <-> 4,
+  #elseOp <-> 5,
+  #end <-> 11,
+  #br <-> 12,
+  #brIf <-> 13,
+  #ret <-> 15,
+  #call <-> 16,
+  #drop <-> 26,
+  #select <-> 27,
+  #localGet <-> 32,
+  #localSet <-> 33,
+  #localTee <-> 34,
+  #globalGet <-> 35,
+  #globalSet <-> 36,
+  #i32Const <-> 65,
+  #i64Const <-> 66,
+  #f64Const <-> 68,
+  #i64Eqz <-> 80,
+  #i64LeS <-> 87,
+  #f64Ne <-> 98,
+  #i64Add <-> 124,
+  #i64Sub <-> 125,
+  #i64Mul <-> 126,
+  #i64And <-> 131,
+  #i64Or <-> 132,
+  #i64Xor <-> 133,
+  #i32WrapI64 <-> 167,
+  #i64ExtendI32S <-> 172,
+  #i64ExtendI32U <-> 173,
+};
 
-WASM_SEC_IMPORT() -> int = 2;
+/// Core WebAssembly 2.0 block, function, and value type encodings as a bidirectional map.
+WASM_BIN_VAL = { #blockVoid <-> 64, #funcTy <-> 96, #f64 <-> 124, #f32 <-> 125, #i64 <-> 126, #i32 <-> 127 };
 
-WASM_SEC_FUNCTION() -> int = 3;
+local WASM_BIN_LIM = {
+  #maxU32 -> 4294967295,
+  #minI32 -> -2147483648,
+  #maxI32 -> 2147483647,
+  #minI64 -> -9223372036854775807 - 1,
+  #maxI64 -> 9223372036854775807,
+  #lebMaxBytes -> 12,
+  #lebBase -> 128,
+  #lebSignBit -> 64,
+  #byteMax -> 255,
+  #secMax -> 12,
+  #nanHi7 -> 248,
+  #nanHi8 -> 127,
+};
 
-WASM_SEC_TABLE() -> int = 4;
+/// Empty block type byte (`0x40 = 64`).
+WASM_BLOCK_VOID() -> int = WASM_BIN_VAL[#blockVoid];
 
-WASM_SEC_MEMORY() -> int = 5;
+/// Maximum unsigned 32-bit WebAssembly integer (`2^32 - 1`).
+WASM_MAX_U32() -> int = WASM_BIN_LIM[#maxU32];
 
-WASM_SEC_GLOBAL() -> int = 6;
+/// Minimum signed 32-bit WebAssembly integer (`-2^31`).
+WASM_MIN_I32() -> int = WASM_BIN_LIM[#minI32];
 
-WASM_SEC_EXPORT() -> int = 7;
+/// Maximum signed 32-bit WebAssembly integer (`2^31 - 1`).
+WASM_MAX_I32() -> int = WASM_BIN_LIM[#maxI32];
 
-WASM_SEC_START() -> int = 8;
+/// Minimum signed 64-bit WebAssembly integer (`-2^63`).
+WASM_MIN_I64() -> int = WASM_BIN_LIM[#minI64];
 
-WASM_SEC_ELEMENT() -> int = 9;
+/// Maximum signed 64-bit WebAssembly integer (`2^63 - 1`).
+WASM_MAX_I64() -> int = WASM_BIN_LIM[#maxI64];
 
-WASM_SEC_CODE() -> int = 10;
-
-WASM_SEC_DATA() -> int = 11;
-
-WASM_SEC_DATACOUNT() -> int = 12;
-
-WASM_OP_UNREACHABLE() -> int = 0;
-
-WASM_OP_NOP() -> int = 1;
-
-WASM_OP_BLOCK() -> int = 2;
-
-WASM_OP_LOOP() -> int = 3;
-
-WASM_OP_IF() -> int = 4;
-
-WASM_OP_ELSE() -> int = 5;
-
-WASM_OP_END() -> int = 11;
-
-WASM_OP_BR() -> int = 12;
-
-WASM_OP_BR_IF() -> int = 13;
-
-WASM_OP_RETURN() -> int = 15;
-
-WASM_OP_CALL() -> int = 16;
-
-WASM_OP_DROP() -> int = 26;
-
-WASM_OP_SELECT() -> int = 27;
-
-WASM_OP_LOCAL_GET() -> int = 32;
-
-WASM_OP_LOCAL_SET() -> int = 33;
-
-WASM_OP_LOCAL_TEE() -> int = 34;
-
-WASM_OP_GLOBAL_GET() -> int = 35;
-
-WASM_OP_GLOBAL_SET() -> int = 36;
-
-WASM_OP_I32_CONST() -> int = 65;
-
-WASM_OP_I64_CONST() -> int = 66;
-
-WASM_OP_I64_EQZ() -> int = 80;
-
-WASM_OP_I64_ADD() -> int = 124;
-
-WASM_OP_I64_SUB() -> int = 125;
-
-WASM_OP_I64_MUL() -> int = 126;
-
-WASM_OP_I64_AND() -> int = 131;
-
-WASM_OP_I64_OR() -> int = 132;
-
-WASM_OP_I64_XOR() -> int = 133;
-
-WASM_OP_I32_WRAP_I64() -> int = 167;
-
-WASM_OP_I64_EXTEND_I32_S() -> int = 172;
-
-WASM_OP_I64_EXTEND_I32_U() -> int = 173;
-
-WASM_OP_F64_NE() -> int = 98;
-
-WASM_OP_F64_CONST() -> int = 68;
-
-WASM_BLOCK_VOID() -> int = 64;
-
-WASM_VAL_I32() -> int = 127;
-
-WASM_VAL_I64() -> int = 126;
-
-WASM_VAL_F32() -> int = 125;
-
-WASM_VAL_F64() -> int = 124;
-
-WASM_MAX_U32() -> int = 4294967295;
-
-WASM_MIN_I32() -> int = -2147483648;
-
-WASM_MAX_I32() -> int = 2147483647;
-
-WASM_MIN_I64() -> int = -9223372036854775807 - 1;
-
-WASM_MAX_I64() -> int = 9223372036854775807;
-
+/// Canonical 8-byte WebAssembly binary magic header (`\0asm`, version `1`).
 wasm_bin_header() -> Vec(int) = [0, 97, 115, 109, 1, 0, 0, 0];
 
+/// Appends all bytes from `src` onto `dst` in `O(src.len)` time.
 wasm_bin_append_vec(dst: Vec(int), src: Vec(int)) -> Vec(int) {
   n = src.len;
   w = loop t {
@@ -125,15 +107,16 @@ wasm_bin_append_vec(dst: Vec(int), src: Vec(int)) -> Vec(int) {
   w.out
 }
 
+/// Pushes an unsigned LEB128 encoding of non-negative `val` onto `buf`.
 wasm_bin_push_uleb_unchecked(buf: Vec(int), val: int) -> Vec(int) {
   w = loop t {
     initial rem = val;
     initial .out = buf;
     initial done = false;
-    while !done && t < 12;
-    byte7 = rem mod 128;
-    next_rem = rem div 128;
-    emit_b = if next_rem == 0 then byte7 else byte7 + 128;
+    while !done && t < WASM_BIN_LIM[#lebMaxBytes];
+    byte7 = rem mod WASM_BIN_LIM[#lebBase];
+    next_rem = rem div WASM_BIN_LIM[#lebBase];
+    emit_b = if next_rem == 0 then byte7 else byte7 + WASM_BIN_LIM[#lebBase];
     rem' = next_rem;
     out' = out.push(emit_b);
     done' = next_rem == 0;
@@ -141,17 +124,18 @@ wasm_bin_push_uleb_unchecked(buf: Vec(int), val: int) -> Vec(int) {
   w.out
 }
 
+/// Pushes a signed LEB128 encoding of `val` onto `buf`.
 wasm_bin_push_sleb_unchecked(buf: Vec(int), val: int) -> Vec(int) {
   w = loop t {
     initial rem = val;
     initial .out = buf;
     initial done = false;
-    while !done && t < 12;
-    byte7 = rem mod 128;
-    next_rem = rem div 128;
-    sign_set = byte7 >= 64;
+    while !done && t < WASM_BIN_LIM[#lebMaxBytes];
+    byte7 = rem mod WASM_BIN_LIM[#lebBase];
+    next_rem = rem div WASM_BIN_LIM[#lebBase];
+    sign_set = byte7 >= WASM_BIN_LIM[#lebSignBit];
     finished = next_rem == 0 && !sign_set || next_rem == -1 && sign_set;
-    emit_b = if finished then byte7 else byte7 + 128;
+    emit_b = if finished then byte7 else byte7 + WASM_BIN_LIM[#lebBase];
     rem' = next_rem;
     out' = out.push(emit_b);
     done' = finished;
@@ -159,26 +143,31 @@ wasm_bin_push_sleb_unchecked(buf: Vec(int), val: int) -> Vec(int) {
   w.out
 }
 
+/// Encodes a checked WebAssembly `u32` via unsigned LEB128.
 wasm_bin_encode_u32(val: int) -> Vec(int) | #wasmBoundsError = if val < 0
-  || val > WASM_MAX_U32() then #wasmBoundsError else wasm_bin_push_uleb_unchecked([], val);
+  || val > WASM_BIN_LIM[#maxU32] then #wasmBoundsError else wasm_bin_push_uleb_unchecked([], val);
 
+/// Encodes a checked non-negative WebAssembly `u64` via unsigned LEB128.
 wasm_bin_encode_u64(val: int) -> Vec(int) | #wasmBoundsError = if val
   < 0 then #wasmBoundsError else wasm_bin_push_uleb_unchecked([], val);
 
-wasm_bin_encode_i32(val: int) -> Vec(int) | #wasmBoundsError = if val < WASM_MIN_I32()
-  || val > WASM_MAX_I32() then #wasmBoundsError else wasm_bin_push_sleb_unchecked([], val);
+/// Encodes a checked WebAssembly `i32` via signed LEB128.
+wasm_bin_encode_i32(val: int) -> Vec(int) | #wasmBoundsError = if val < WASM_BIN_LIM[#minI32]
+  || val > WASM_BIN_LIM[#maxI32] then #wasmBoundsError else wasm_bin_push_sleb_unchecked([], val);
 
-wasm_bin_encode_i64(val: int) -> Vec(int) | #wasmBoundsError = if val < WASM_MIN_I64()
-  || val > WASM_MAX_I64() then #wasmBoundsError else wasm_bin_push_sleb_unchecked([], val);
+/// Encodes a checked WebAssembly `i64` via signed LEB128.
+wasm_bin_encode_i64(val: int) -> Vec(int) | #wasmBoundsError = if val < WASM_BIN_LIM[#minI64]
+  || val > WASM_BIN_LIM[#maxI64] then #wasmBoundsError else wasm_bin_push_sleb_unchecked([], val);
 
+/// Encodes a length-prefixed WebAssembly name vector, checking each byte is in `0..=255`.
 wasm_bin_encode_name_bytes(name_bytes: Vec(int)) -> Vec(int) | #wasmBoundsError {
   n = name_bytes.len;
-  if n > WASM_MAX_U32() { #wasmBoundsError } else {
+  if n > WASM_BIN_LIM[#maxU32] { #wasmBoundsError } else {
     valid = loop t {
       initial .ok = true;
       while t < n && ok;
       b = name_bytes[t] else #outOfBounds -> -1;
-      ok' = b >= 0 && b <= 255;
+      ok' = b >= 0 && b <= WASM_BIN_LIM[#byteMax];
     };
     if !valid.ok { #wasmBoundsError } else {
       pre = wasm_bin_push_uleb_unchecked([], n);
@@ -190,8 +179,9 @@ wasm_bin_encode_name_bytes(name_bytes: Vec(int)) -> Vec(int) | #wasmBoundsError 
 /// Frames a WebAssembly binary section (`sec_id` in `0..=12`) with its ULEB128 payload byte length.
 wasm_bin_emit_section(sec_id: int, payload: Vec(int)) -> Vec(int)
   | #wasmInvalidSection
-  | #wasmBoundsError = if sec_id < 0 || sec_id > 12 { #wasmInvalidSection } else if payload.len
-  > WASM_MAX_U32() { #wasmBoundsError } else {
+  | #wasmBoundsError = if sec_id < 0 || sec_id > WASM_BIN_LIM[#secMax] {
+  #wasmInvalidSection
+} else if payload.len > WASM_BIN_LIM[#maxU32] { #wasmBoundsError } else {
   head = wasm_bin_push_uleb_unchecked([sec_id], payload.len);
   wasm_bin_append_vec(head, payload)
 };
@@ -205,98 +195,101 @@ wasm_bin_emit_gamma_if(
   cond_is_secret: bool,
   is_cryptosafe: bool,
 ) -> Vec(int) | #cryptosafeViolation = if is_cryptosafe && cond_is_secret { #cryptosafeViolation } else {
-  b0 = [WASM_OP_IF(), result_type];
+  b0 = [WASM_BIN_OP[#ifOp], result_type];
   b1 = wasm_bin_append_vec(b0, then_ops);
-  b2 = b1.push(WASM_OP_ELSE());
+  b2 = b1.push(WASM_BIN_OP[#elseOp]);
   b3 = wasm_bin_append_vec(b2, else_ops);
-  b3.push(WASM_OP_END())
+  b3.push(WASM_BIN_OP[#end])
 };
 
 /// Lowers a structured RVSDG Theta loop directly to Wasm `block loop <body> br_if 0 end end`; fails closed
 /// with `#cryptosafeViolation` when `is_cryptosafe && cond_is_secret`.
 wasm_bin_emit_theta_loop(body_ops: Vec(int), cond_is_secret: bool, is_cryptosafe: bool) -> Vec(int)
   | #cryptosafeViolation = if is_cryptosafe && cond_is_secret { #cryptosafeViolation } else {
-  b0 = [WASM_OP_BLOCK(), WASM_BLOCK_VOID(), WASM_OP_LOOP(), WASM_BLOCK_VOID()];
+  b0 = [WASM_BIN_OP[#block], WASM_BIN_VAL[#blockVoid], WASM_BIN_OP[#loop], WASM_BIN_VAL[#blockVoid]];
   b1 = wasm_bin_append_vec(b0, body_ops);
-  b2 = b1.push(WASM_OP_BR_IF()).push(0);
-  b2.push(WASM_OP_END()).push(WASM_OP_END())
+  b2 = b1.push(WASM_BIN_OP[#brIf]).push(0);
+  b2.push(WASM_BIN_OP[#end]).push(WASM_BIN_OP[#end])
 };
 
 /// Emits branchless `@cryptosafe` 64-bit select `(a & mask) | (b & ~mask)` over locals where `mask_local`
 /// holds `0` or `-1`; returns `#wasmBoundsError` on invalid local indices.
 wasm_bin_emit_ct_select_i64(a_local: int, b_local: int, mask_local: int) -> Vec(int)
   | #wasmBoundsError = if a_local < 0
-  || a_local > WASM_MAX_U32()
+  || a_local > WASM_BIN_LIM[#maxU32]
   || b_local < 0
-  || b_local > WASM_MAX_U32()
+  || b_local > WASM_BIN_LIM[#maxU32]
   || mask_local < 0
-  || mask_local > WASM_MAX_U32() { #wasmBoundsError } else {
-  b0 = wasm_bin_push_uleb_unchecked([WASM_OP_LOCAL_GET()], a_local);
-  b1 = wasm_bin_push_uleb_unchecked(b0.push(WASM_OP_LOCAL_GET()), mask_local);
-  b2 = b1.push(WASM_OP_I64_AND());
-  b3 = wasm_bin_push_uleb_unchecked(b2.push(WASM_OP_LOCAL_GET()), b_local);
-  b4 = wasm_bin_push_uleb_unchecked(b3.push(WASM_OP_LOCAL_GET()), mask_local);
-  b5 = wasm_bin_push_sleb_unchecked(b4.push(WASM_OP_I64_CONST()), -1);
-  b6 = b5.push(WASM_OP_I64_XOR()).push(WASM_OP_I64_AND());
-  b6.push(WASM_OP_I64_OR())
+  || mask_local > WASM_BIN_LIM[#maxU32] { #wasmBoundsError } else {
+  b0 = wasm_bin_push_uleb_unchecked([WASM_BIN_OP[#localGet]], a_local);
+  b1 = wasm_bin_push_uleb_unchecked(b0.push(WASM_BIN_OP[#localGet]), mask_local);
+  b2 = b1.push(WASM_BIN_OP[#i64And]);
+  b3 = wasm_bin_push_uleb_unchecked(b2.push(WASM_BIN_OP[#localGet]), b_local);
+  b4 = wasm_bin_push_uleb_unchecked(b3.push(WASM_BIN_OP[#localGet]), mask_local);
+  b5 = wasm_bin_push_sleb_unchecked(b4.push(WASM_BIN_OP[#i64Const]), -1);
+  b6 = b5.push(WASM_BIN_OP[#i64Xor]).push(WASM_BIN_OP[#i64And]);
+  b6.push(WASM_BIN_OP[#i64Or])
 };
 
 /// Emits deterministic canonical quiet-NaN normalization (`0x7ff8000000000000`) for IEEE `f64`:
 /// `select(canon_nan, x, x != x)` returns `canon_nan` iff `x` is NaN, else `x`.
 wasm_bin_emit_canon_nan_f64(val_local: int) -> Vec(int) | #wasmBoundsError = if val_local < 0
-  || val_local > WASM_MAX_U32() { #wasmBoundsError } else {
-  b0 = [WASM_OP_F64_CONST(), 0, 0, 0, 0, 0, 0, 248, 127];
-  b1 = wasm_bin_push_uleb_unchecked(b0.push(WASM_OP_LOCAL_GET()), val_local);
-  b2 = wasm_bin_push_uleb_unchecked(b1.push(WASM_OP_LOCAL_GET()), val_local);
-  b3 = wasm_bin_push_uleb_unchecked(b2.push(WASM_OP_LOCAL_GET()), val_local);
-  b4 = b3.push(WASM_OP_F64_NE());
-  b4.push(WASM_OP_SELECT())
+  || val_local > WASM_BIN_LIM[#maxU32] { #wasmBoundsError } else {
+  b0 = [WASM_BIN_OP[#f64Const], 0, 0, 0, 0, 0, 0, WASM_BIN_LIM[#nanHi7], WASM_BIN_LIM[#nanHi8]];
+  b1 = wasm_bin_push_uleb_unchecked(b0.push(WASM_BIN_OP[#localGet]), val_local);
+  b2 = wasm_bin_push_uleb_unchecked(b1.push(WASM_BIN_OP[#localGet]), val_local);
+  b3 = wasm_bin_push_uleb_unchecked(b2.push(WASM_BIN_OP[#localGet]), val_local);
+  b4 = b3.push(WASM_BIN_OP[#f64Ne]);
+  b4.push(WASM_BIN_OP[#select])
 };
 
 /// Emits a complete core WebAssembly module exporting `sum_to(n: i64) -> i64` built with structured Theta
 /// (`block`/`loop`/`br_if`) and Gamma (`if`/`else`/`end`).
 wasm_bin_emit_structured_sum_module() -> Vec(int) {
-  // Type section (1): 1 func type (i64) -> i64
-  type_payload = [1, 96, 1, WASM_VAL_I64(), 1, WASM_VAL_I64()];
-  sec_type = wasm_bin_emit_section(WASM_SEC_TYPE(), type_payload)
+  type_payload = [1, WASM_BIN_VAL[#funcTy], 1, WASM_BIN_VAL[#i64], 1, WASM_BIN_VAL[#i64]];
+  sec_type = wasm_bin_emit_section(WASM_BIN_SEC[#type], type_payload)
     else (#wasmInvalidSection | #wasmBoundsError) -> [];
-  // Function section (3): 1 func using type 0
-  sec_func = wasm_bin_emit_section(WASM_SEC_FUNCTION(), [1, 0])
+  sec_func = wasm_bin_emit_section(WASM_BIN_SEC[#function], [1, 0])
     else (#wasmInvalidSection | #wasmBoundsError) -> [];
-  // Export section (7): 1 export "sum_to" (s=115,u=117,m=109,_=95,t=116,o=111) kind=0 idx=0
   exp_payload = [1, 6, 115, 117, 109, 95, 116, 111, 0, 0];
-  sec_exp = wasm_bin_emit_section(WASM_SEC_EXPORT(), exp_payload)
+  sec_exp = wasm_bin_emit_section(WASM_BIN_SEC[#export], exp_payload)
     else (#wasmInvalidSection | #wasmBoundsError) -> [];
-  // Body: param 0 = n, local 1 = acc (i64), local 2 = i (i64) if (n <= 0) { 0 } else { loop while i <= n {
-  // acc += i; i += 1 }; acc }
   loop_body = [
-    WASM_OP_LOCAL_GET(),
+    WASM_BIN_OP[#localGet],
     1,
-    WASM_OP_LOCAL_GET(),
+    WASM_BIN_OP[#localGet],
     2,
-    WASM_OP_I64_ADD(),
-    WASM_OP_LOCAL_SET(),
+    WASM_BIN_OP[#i64Add],
+    WASM_BIN_OP[#localSet],
     1,
-    WASM_OP_LOCAL_GET(),
+    WASM_BIN_OP[#localGet],
     2,
-    WASM_OP_I64_CONST(),
+    WASM_BIN_OP[#i64Const],
     1,
-    WASM_OP_I64_ADD(),
-    WASM_OP_LOCAL_TEE(),
+    WASM_BIN_OP[#i64Add],
+    WASM_BIN_OP[#localTee],
     2,
-    WASM_OP_LOCAL_GET(),
+    WASM_BIN_OP[#localGet],
     0,
-    87,
+    WASM_BIN_OP[#i64LeS],
   ];
   theta = wasm_bin_emit_theta_loop(loop_body, false, false) else #cryptosafeViolation -> [];
-  else_body = wasm_bin_append_vec(theta, [WASM_OP_LOCAL_GET(), 1]);
-  gamma = wasm_bin_emit_gamma_if(WASM_VAL_I64(), [WASM_OP_I64_CONST(), 0], else_body, false, false)
+  else_body = wasm_bin_append_vec(theta, [WASM_BIN_OP[#localGet], 1]);
+  gamma = wasm_bin_emit_gamma_if(WASM_BIN_VAL[#i64], [WASM_BIN_OP[#i64Const], 0], else_body, false, false)
     else #cryptosafeViolation -> [];
-  // Prefix locals: 1 decl of 2 x i64; check n <= 0 (i64.le_s = 0x57 = 87)
-  fn_pre = [1, 2, WASM_VAL_I64(), WASM_OP_LOCAL_GET(), 0, WASM_OP_I64_CONST(), 0, 87];
-  fn_body = wasm_bin_append_vec(fn_pre, gamma).push(WASM_OP_END());
+  fn_pre = [
+    1,
+    2,
+    WASM_BIN_VAL[#i64],
+    WASM_BIN_OP[#localGet],
+    0,
+    WASM_BIN_OP[#i64Const],
+    0,
+    WASM_BIN_OP[#i64LeS],
+  ];
+  fn_body = wasm_bin_append_vec(fn_pre, gamma).push(WASM_BIN_OP[#end]);
   body_framed = wasm_bin_append_vec(wasm_bin_push_uleb_unchecked([1], fn_body.len), fn_body);
-  sec_code = wasm_bin_emit_section(WASM_SEC_CODE(), body_framed)
+  sec_code = wasm_bin_emit_section(WASM_BIN_SEC[#code], body_framed)
     else (#wasmInvalidSection | #wasmBoundsError) -> [];
   m0 = wasm_bin_append_vec(wasm_bin_header(), sec_type);
   m1 = wasm_bin_append_vec(m0, sec_func);
@@ -307,20 +300,21 @@ wasm_bin_emit_structured_sum_module() -> Vec(int) {
 /// O(N) linear benchmark encoding `n` `i64.const` + `i64.add` instructions with SLEB128 payloads.
 wasm_bin_bench_encode_stream(n: int) -> Vec(int) {
   w = loop t {
-    initial .out = [WASM_OP_I64_CONST(), 0];
+    initial .out = [WASM_BIN_OP[#i64Const], 0];
     while t < n;
-    b1 = wasm_bin_push_sleb_unchecked(out.push(WASM_OP_I64_CONST()), t * 3 + 7);
-    out' = b1.push(WASM_OP_I64_ADD());
+    b1 = wasm_bin_push_sleb_unchecked(out.push(WASM_BIN_OP[#i64Const]), t * 3 + 7);
+    out' = b1.push(WASM_BIN_OP[#i64Add]);
   };
-  w.out.push(WASM_OP_END())
+  w.out.push(WASM_BIN_OP[#end])
 }
 
+/// Self-check covering LEB128 bounds, section framing, `@cryptosafe` select, and structured sum emission.
 wasm_bin_self_check() -> int {
   u_ok: Vec(int) = wasm_bin_encode_u32(624485) else #wasmBoundsError -> [];
   s_ok: Vec(int) = wasm_bin_encode_i32(-123456) else #wasmBoundsError -> [];
   bad_sec = match wasm_bin_emit_section(13, []) { #wasmInvalidSection -> 1, _ -> 0 };
   bad_u32 = match wasm_bin_encode_u32(-1) { #wasmBoundsError -> 1, _ -> 0 };
-  bad_ct = match wasm_bin_emit_gamma_if(WASM_VAL_I64(), [], [], true, true) {
+  bad_ct = match wasm_bin_emit_gamma_if(WASM_BIN_VAL[#i64], [], [], true, true) {
     #cryptosafeViolation -> 1,
     _ -> 0,
   };

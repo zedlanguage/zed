@@ -33,11 +33,8 @@ local QF = {
   #byte_mask -> 255,
 };
 
-local QF_POW2_STEP_F64 = 65536.0;
-
-local QF_POW2_INV_STEP_F64 = 0.0000152587890625;
-
-local QF_I8_MAX_F64 = 127.0;
+/// Total f64 constant map for `gpu_full/quant_formats.zed`.
+local QF_F64 = { #pow2_step -> 65536.0, #pow2_inv_step -> 0.0000152587890625, #i8_max -> 127.0 };
 
 /// Bounded carrier discriminant `0..=15` covering integer, fixed-point, minifloat, and scale types.
 type QfCarrierId = int[0..=15];
@@ -157,8 +154,8 @@ local qf_pow2_f64(exp: int) -> f64 = loop {
   while k != 0;
   dk = if k >= QF[#pow2_step] { -QF[#pow2_step] } else if k <= -QF[#pow2_step] { QF[#pow2_step] } else if k
     > 0 { -1 } else { 1 };
-  fac = if k >= QF[#pow2_step] { QF_POW2_STEP_F64 } else if k <= -QF[#pow2_step] {
-    QF_POW2_INV_STEP_F64
+  fac = if k >= QF[#pow2_step] { QF_F64[#pow2_step] } else if k <= -QF[#pow2_step] {
+    QF_F64[#pow2_inv_step]
   } else if k > 0 { 2.0 } else { 0.5 };
   k' = k + dk;
   v' = v * fac;
@@ -281,7 +278,7 @@ qf_quant_i8(x: f64, scale: f64) -> int | QfError {
   } else {
     neg = x < 0.0;
     ax = (if neg then -x else x) / scale;
-    q = if ax >= QF_I8_MAX_F64 then QF[#i8_max] else qf_round_ties_even(ax, QF[#i8_max]);
+    q = if ax >= QF_F64[#i8_max] then QF[#i8_max] else qf_round_ties_even(ax, QF[#i8_max]);
     if neg then -q else q
   }
 }
@@ -399,9 +396,9 @@ local qf_float_encode_pos(
         initial .e = 1;
         initial .p = min_norm;
         while e < max_e && p * 2.0 <= ax;
-        big = e + QF[#pow2_step] <= max_e && p * QF_POW2_STEP_F64 <= ax;
+        big = e + QF[#pow2_step] <= max_e && p * QF_F64[#pow2_step] <= ax;
         e' = if big then e + QF[#pow2_step] else e + 1;
-        p' = if big then p * QF_POW2_STEP_F64 else p * 2.0;
+        p' = if big then p * QF_F64[#pow2_step] else p * 2.0;
       };
       qm = qf_round_ties_even((ax / found.p - 1.0) * qf_int_to_f64(mant_mod), mant_mod);
       fe = if qm >= mant_mod then found.e + 1 else found.e;

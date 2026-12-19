@@ -69,6 +69,13 @@ local push_wasm_sec(buf: [int], sec_id: int, payload: [int]) -> [int] = append(
   payload,
 );
 
+/// Appends [n] copies of byte [v] directly onto [buf] without an intermediate array.
+local push_repeat(buf: [int], n: int, v: int) -> [int] = loop i {
+  initial .o = buf;
+  while i < n;
+  o' = o.push(v);
+}.o;
+
 /// Finds the index of [key] in [keys], or `-1` if absent.
 local find_key(keys: [int], key: int) -> int = loop i {
   initial .idx = -1;
@@ -185,52 +192,61 @@ local patch_all_bodies(img: UnitImage, fn_ids: [int], fn_fmap: [int], imp_fmap: 
   | #linkError {
   na = img.atom_sect.len;
   nr = img.rel_atom.len;
-  cnt = loop r {
-    initial .c = fill(na + 1, 0);
-    while r < nr;
-    a = gb(img.rel_atom, r);
-    c' = if a >= 0 && a < na then sb(c, a + 1, gb(c, a + 1) + 1) else c;
-  }.c;
-  starts = loop i {
-    initial .s = cnt;
-    while i < na;
-    s' = sb(s, i + 1, gb(s, i + 1) + gb(s, i));
-  }.s;
-  csr = loop r {
-    initial .edges = fill(nr, 0);
-    initial .cur = starts;
-    while r < nr;
-    a = gb(img.rel_atom, r);
-    if a >= 0 && a < na {
-      edges' = sb(edges, gb(cur, a), r);
-      cur' = sb(cur, a, gb(cur, a) + 1);
+  if nr == 0 {
+    loop k {
+      initial .out: [[int]] = [];
+      while k < fn_ids.len;
+      aid = gb(fn_ids, k);
+      out' = out.push(append_range([], img.bytes, gb(img.atom_start, aid), gb(img.atom_size, aid)));
+    }.out
+  } else {
+    cnt = loop r {
+      initial .c = fill(na + 1, 0);
+      while r < nr;
+      a = gb(img.rel_atom, r);
+      c' = if a >= 0 && a < na then sb(c, a + 1, gb(c, a + 1) + 1) else c;
+    }.c;
+    starts = loop i {
+      initial .s = cnt;
+      while i < na;
+      s' = sb(s, i + 1, gb(s, i + 1) + gb(s, i));
+    }.s;
+    csr = loop r {
+      initial .edges = fill(nr, 0);
+      initial .cur = starts;
+      while r < nr;
+      a = gb(img.rel_atom, r);
+      if a >= 0 && a < na {
+        edges' = sb(edges, gb(cur, a), r);
+        cur' = sb(cur, a, gb(cur, a) + 1);
+      };
     };
-  };
-  r = loop k {
-    initial .out: [[int]] = [];
-    initial .ok = true;
-    while k < fn_ids.len && ok;
-    aid = gb(fn_ids, k);
-    raw = append_range([], img.bytes, gb(img.atom_start, aid), gb(img.atom_size, aid));
-    match patch_code_relocs(
-      img,
-      csr.edges,
-      gb(starts, aid),
-      gb(starts, aid + 1),
-      raw,
-      fn_fmap,
-      imp_fmap,
-      addr,
-    ) {
-      #linkError -> {
-        ok' = false;
-      },
-      patched -> {
-        out' = out.push(patched);
-      },
+    r = loop k {
+      initial .out: [[int]] = [];
+      initial .ok = true;
+      while k < fn_ids.len && ok;
+      aid = gb(fn_ids, k);
+      raw = append_range([], img.bytes, gb(img.atom_start, aid), gb(img.atom_size, aid));
+      match patch_code_relocs(
+        img,
+        csr.edges,
+        gb(starts, aid),
+        gb(starts, aid + 1),
+        raw,
+        fn_fmap,
+        imp_fmap,
+        addr,
+      ) {
+        #linkError -> {
+          ok' = false;
+        },
+        patched -> {
+          out' = out.push(patched);
+        },
+      };
     };
-  };
-  if r.ok then r.out else #linkError
+    if r.ok then r.out else #linkError
+  }
 }
 
 /// Plans Wasm32 WASI indices, linear memory layout, deduplicated types, and patched code/data bytes.
@@ -338,8 +354,8 @@ local wasm_emit(img: UnitImage, p: WasmPlan) -> [int] {
     } else {
       np = k div 4;
       nr = k mod 4;
-      b1 = append(push_uleb(b.push(WASM_BIN[#typeFunc]), np), fill(np, WASM_BIN[#valI32]));
-      b' = append(push_uleb(b1, nr), fill(nr, WASM_BIN[#valI32]));
+      b1 = push_repeat(push_uleb(b.push(WASM_BIN[#typeFunc]), np), np, WASM_BIN[#valI32]);
+      b' = push_repeat(push_uleb(b1, nr), nr, WASM_BIN[#valI32]);
     };
   }.b;
   h1 = push_wasm_sec(h0, WASM_BIN[#secType], tsec);

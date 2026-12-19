@@ -41,13 +41,10 @@ local bool_str(v: bool) -> Utf8String = if v then "true" else "false";
 /// Empty string when `m.remaps` is empty, otherwise the canonical `(remaps ...)\n` section.
 write_remaps_section(m: ZirModule, interner: StringInterner) -> Utf8String {
   if m.remaps.len == 0 { "" } else {
-    body = loop i {
-      initial out = "  (remaps";
-      while i < m.remaps.len;
-      out' = match m.remaps[i] { #outOfBounds -> out, info -> out ++ write_remap_text(info, interner) };
-      out'
+    parts = for i in 0..<m.remaps.len {
+      match m.remaps[i] { #outOfBounds -> "", info -> write_remap_text(info, interner) }
     };
-    body ++ ")\n"
+    "  (remaps" ++ parts.concat("") ++ ")\n"
   }
 }
 
@@ -124,12 +121,13 @@ local type CertWriteStep = #open(ZirInjectivityCert) | #close;
 /// Canonical `(cert ... (subs ...))` S-expression string.
 write_cert_text_iter(root: ZirInjectivityCert, interner: StringInterner) -> Utf8String {
   empty_stk: [CertWriteStep] = [];
-  loop {
+  empty_parts: [Utf8String] = [];
+  parts = loop {
     initial stk: [CertWriteStep] = [#open(root)];
-    initial out = "";
+    initial ps = empty_parts;
     while stk.len > 0;
     (rest, step) = stk.pop() else #empty -> (empty_stk, #close);
-    (o1, s1) = match step {
+    (p1, s1) = match step {
       #open(cert) -> {
         hdr = "(cert "
           ++ int_dec_str(cert.catalog_version)
@@ -152,19 +150,20 @@ write_cert_text_iter(root: ZirInjectivityCert, interner: StringInterner) -> Utf8
           st' = match cert.sub_witnesses[idx] { #outOfBounds -> st, c -> st.push(#open(c)) };
           st'
         };
-        (out ++ hdr, pushed)
+        (ps.push(hdr), pushed)
       },
-      #close -> (out ++ "))", rest),
+      #close -> (ps.push("))"), rest),
     };
     // Emit separating space whenever another sibling `#open` immediately follows on stack.
     sep = if s1.len > 0 {
       nxt = s1[s1.len - 1] else #outOfBounds -> #close;
       match nxt { #open(_) -> " ", #close -> "" }
     } else { "" };
-    out' = o1 ++ sep;
+    ps' = if sep == "" { p1 } else { p1.push(sep) };
     stk' = s1;
-    out'
-  }
+    ps'
+  };
+  parts.concat("")
 }
 
 /// Formats one [ZirWitnessDetail](remap.zed) inside `(detail ...)`.
@@ -179,12 +178,8 @@ local write_detail_text(detail: ZirWitnessDetail, interner: StringInterner) -> U
   body = match detail {
     #identity -> "identity",
     #tagged(s) -> "tagged " ++ format_escaped_str(interner_resolve_or_empty(interner, s)),
-    #permutation(order) -> loop i {
-      initial acc = "perm";
-      while i < order.len;
-      acc' = acc ++ " " ++ int_dec_str(get_int(order, i, 0));
-      acc'
-    },
+    #permutation(order) -> "perm"
+      ++ for i in 0..<order.len { " " ++ int_dec_str(get_int(order, i, 0)) }.concat(""),
     #componentProduct(g) -> "product " ++ int_dec_str(g),
     #residue(a) -> "residue " ++ int_dec_str(a),
     #monotoneIntAffine(sl, off) -> "int-affine " ++ int_dec_str(sl) ++ " " ++ int_dec_str(off),

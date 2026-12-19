@@ -121,14 +121,14 @@ read_cstr_range(bytes: [int], off: int, limit: int) -> Utf8String {
   end = if limit < bytes.len then limit else bytes.len;
   if off < 0 || off >= end { "" } else {
     loop i {
-      initial .acc = "";
+      initial .acc: [Utf8String] = [];
       initial .done = false;
       while !done && off + i < end;
       b = byte_u8(bytes, off + i);
       done' = b == 0;
       ch = if b >= 32 && b <= 126 then ASCII_PRINT.slice(b - 32, b - 31) else "";
-      acc' = if b == 0 then acc else acc ++ ch;
-    }.acc
+      acc' = if b == 0 then acc else acc.push(ch);
+    }.acc.concat("")
   }
 }
 

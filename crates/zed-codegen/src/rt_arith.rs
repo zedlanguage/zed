@@ -6,6 +6,11 @@ use zed_num::{CanonF32, CanonF64, DEFAULT_POW_MAX_BITS, Int, NumError, Rat, floa
 use zed_rt::{RtContext, Word, builtin_atom};
 
 use crate::abi_map::{AtomTable, F32_OP_FLAG, INTERNAL_RAT_TAG};
+pub use crate::rt_arith_fast::encode_rat_blob;
+use crate::rt_arith_fast::{
+    FastI128Res, bigint_parts_to_i128, decode_rat_blob, le_u64_limbs, limbs_u64_to_u32,
+    try_eval_i128_binary, try_eval_i128_unary,
+};
 use crate::rt_cmp::{eval_order_binary, is_rope, word_surface_eq};
 use crate::rt_shims::{atoms_ref, ctx_mut, or_atom, slice_from_raw, user_atom_id_of};
 
@@ -47,13 +52,39 @@ pub unsafe fn word_to_int(ctx: &RtContext, word: Word) -> Option<Int> {
     )))
 }
 
-fn limbs_u64_to_u32(limbs: &[u64]) -> Vec<u32> {
-    let mut out = Vec::with_capacity(limbs.len() * 2);
-    for &limb in limbs {
-        out.push(limb as u32);
-        out.push((limb >> 32) as u32);
+/// Decodes an inline `Int` or 1–2-limb `ObjTag::BigInt` [`Word`] into an exact `i128`
+/// without heap allocation.
+///
+/// # Safety
+/// If `word.is_heap_ptr()`, `word` must point to a live object owned by `ctx.heap`.
+#[expect(unsafe_code, reason = "zero-alloc raw Word i128 decoding")]
+#[inline]
+pub(crate) unsafe fn word_to_i128(ctx: &RtContext, word: Word) -> Option<i128> {
+    if let Some(n) = word.as_int() {
+        return Some(i128::from(n));
     }
-    out
+    // SAFETY: Caller guarantees `word` is a live heap word in `ctx.heap`.
+    let (sign, limbs) = unsafe { ctx.heap.bigint_parts(word) }.ok()?;
+    bigint_parts_to_i128(sign, limbs)
+}
+
+/// Encodes an exact `i128` into an inline `Word::int` or a recycled `ObjTag::BigInt`
+/// without temporary `Vec`/`BigInt` heap allocations.
+#[inline]
+pub(crate) fn i128_to_word_with_atom(ctx: &mut RtContext, value: i128, alloc_failed: u32) -> Word {
+    if let Ok(small) = i64::try_from(value) {
+        return Word::int(small);
+    }
+    let sign_i8: i8 = if value < 0 { -1 } else { 1 };
+    let mag = value.unsigned_abs();
+    let lo = mag as u64;
+    let hi = (mag >> 64) as u64;
+    let res = if hi == 0 {
+        ctx.heap.alloc_bigint(sign_i8, &[lo])
+    } else {
+        ctx.heap.alloc_bigint(sign_i8, &[lo, hi])
+    };
+    or_atom(res, alloc_failed)
 }
 
 /// Converts a [`zed_num::Rat`] into an RC runtime [`Word`].
@@ -113,35 +144,6 @@ pub unsafe fn word_to_rat(ctx: &RtContext, word: Word) -> Option<Rat> {
     }
 }
 
-/// Encodes a [`Rat`] into a compact binary blob `[sign_n: u8, n_limbs: u32, d_limbs: u32, ...]`.
-#[must_use]
-pub fn encode_rat_blob(r: &Rat) -> Vec<u8> {
-    let (sn, dn) = r.num().to_bigint().to_u64_digits();
-    let (_, dd) = r.den().to_bigint().to_u64_digits();
-    let sign_byte: u8 = match sn {
-        Sign::Minus => 2,
-        Sign::Plus => 1,
-        Sign::NoSign => 0,
-    };
-    let mut out = Vec::with_capacity(9 + (dn.len() + dd.len()) * 8);
-    out.push(sign_byte);
-    out.extend_from_slice(&(dn.len() as u32).to_le_bytes());
-    out.extend_from_slice(&(dd.len() as u32).to_le_bytes());
-    for limb in dn.into_iter().chain(dd) {
-        out.extend_from_slice(&limb.to_le_bytes());
-    }
-    out
-}
-
-fn le_u64_limbs(raw: &[u8]) -> Vec<u64> {
-    raw.as_chunks::<8>()
-        .0
-        .iter()
-        .copied()
-        .map(u64::from_le_bytes)
-        .collect()
-}
-
 /// Materializes a `BigInt` constant from `(sign, limbs_ptr, byte_len)`.
 #[expect(unsafe_code, reason = "C-ABI JIT shim for BigInt constant allocation")]
 pub(crate) unsafe extern "C" fn zed_jit_const_bigint(
@@ -159,6 +161,18 @@ pub(crate) unsafe extern "C" fn zed_jit_const_bigint(
         };
         if !raw.len().is_multiple_of(8) {
             return Word::atom(at.type_mismatch);
+        }
+        const INLINE_LIMBS: usize = 8;
+        let chunks = raw.as_chunks::<8>().0;
+        if chunks.len() <= INLINE_LIMBS {
+            let mut limbs = [0u64; INLINE_LIMBS];
+            for (dst, &ch) in limbs.iter_mut().zip(chunks.iter()) {
+                *dst = u64::from_le_bytes(ch);
+            }
+            return or_atom(
+                c.heap.alloc_bigint(sign, &limbs[..chunks.len()]),
+                at.alloc_failed,
+            );
         }
         or_atom(
             c.heap.alloc_bigint(sign, &le_u64_limbs(raw)),
@@ -186,31 +200,6 @@ pub(crate) unsafe extern "C" fn zed_jit_const_rat(
             |r| rat_to_word_with_atom(c, &r, at.alloc_failed),
         )
     }
-}
-
-fn decode_rat_blob(raw: &[u8]) -> Option<Rat> {
-    if raw.len() < 9 {
-        return None;
-    }
-    let sign = match raw[0] {
-        1 => Sign::Plus,
-        2 => Sign::Minus,
-        _ => Sign::NoSign,
-    };
-    let n_len = u32::from_le_bytes([raw[1], raw[2], raw[3], raw[4]]) as usize;
-    let d_len = u32::from_le_bytes([raw[5], raw[6], raw[7], raw[8]]) as usize;
-    let body = &raw[9..];
-    let expected = n_len.checked_add(d_len)?.checked_mul(8)?;
-    if body.len() != expected {
-        return None;
-    }
-    let limbs = le_u64_limbs(body);
-    let num = Int::from_bigint(BigInt::from_slice(sign, &limbs_u64_to_u32(&limbs[..n_len])));
-    let den = Int::from_bigint(BigInt::from_slice(
-        Sign::Plus,
-        &limbs_u64_to_u32(&limbs[n_len..]),
-    ));
-    Rat::new(num, den).ok()
 }
 
 /// Fast-path Euclidean integer division for proved non-zero, non-overflowing `i64` operands.
@@ -246,7 +235,13 @@ pub(crate) unsafe extern "C" fn zed_jit_prim_unary(
             return a;
         }
         let is_f32 = (op & F32_OP_FLAG) != 0;
-        match op & !F32_OP_FLAG {
+        let base_op = op & !F32_OP_FLAG;
+        if let Some(x) = word_to_i128(c, a)
+            && let Some(v) = try_eval_i128_unary(base_op, x)
+        {
+            return i128_to_word_with_atom(c, v, at.alloc_failed);
+        }
+        match base_op {
             6 => eval_unary_num(c, at, a, is_f32, false),
             7 => eval_unary_num(c, at, a, is_f32, true),
             17 => a
@@ -339,6 +334,14 @@ pub(crate) unsafe extern "C" fn zed_jit_prim_binary(
             let winner = if a_atom { a } else { b };
             let _ = c.heap.inc_rc(winner);
             return winner;
+        }
+        if let (Some(x), Some(y)) = (word_to_i128(c, a), word_to_i128(c, b))
+            && let Some(res) = try_eval_i128_binary(base_op, at, x, y)
+        {
+            return match res {
+                FastI128Res::Word(w) => w,
+                FastI128Res::Int(v) => i128_to_word_with_atom(c, v, at.alloc_failed),
+            };
         }
         match base_op {
             1..=5 | 8 => eval_arith_binary(c, base_op, at, a, b, is_f32),

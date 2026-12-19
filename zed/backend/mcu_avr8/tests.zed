@@ -1,0 +1,331 @@
+//! `zed::backend::mcu_avr8::tests` (`zed/backend/mcu_avr8/tests.zed`, `PortCaps = []`).
+//!
+//! Comprehensive pure-Zed unit and negative-control test suite for the AVR8 MCU backend:
+//! 1. Exhaustive `decode_avr(encode_avr(i), 0) == i` round-trip verification across all 11 AVR8 16-bit and
+//!    32-bit instruction formats (50 opcodes) plus known-answer bit encodings.
+//! 2. Multi-instruction stream encoding/decoding and little-endian byte serialization.
+//! 3. `ATmega328P`, `ATmega2560` (>64 KiB Extended Linear Address IHEX32), and `ATtiny85` (`RJMP`) interrupt
+//!    vector tables, static Flash/SRAM/zero-heap budget verification, and IHEX32 checksums.
+//! 4. Fail-closed negative controls for out-of-range operands, truncated 32-bit words, unknown opcodes,
+//!    Flash/SRAM/heap/vector overflows, and corrupted Intel HEX checksums/framing.
+
+import encode.{
+  AvrDecoded,
+  AvrInst,
+  avr_inst_eq,
+  avr_words_to_bytes,
+  decode_avr,
+  encode_avr,
+  encode_avr_program,
+};
+import linker.{
+  AVR_MCU_ID,
+  AvrBudgetReport,
+  AvrBudgetSpec,
+  AvrFirmwareImage,
+  AvrVectorEntry,
+  avr_build_vector_table,
+  avr_emit_ihex,
+  avr_link_firmware,
+  avr_mcu_profile,
+  avr_verify_budgets,
+  avr_verify_ihex,
+};
+
+local roundtrip_one(ins: AvrInst, expect_words: int) -> bool = match encode_avr(ins) {
+  (ws is Vec(int)) -> ws.len == expect_words
+    && match decode_avr(ws, 0) {
+      (dec is AvrDecoded) -> dec.words_consumed == expect_words && avr_inst_eq(dec.inst, ins),
+      _ -> false,
+    },
+  _ -> false,
+};
+
+local encode_word0(ins: AvrInst) -> int = match encode_avr(ins) {
+  (ws is Vec(int)) -> ws[0] else #outOfBounds -> -1,
+  _ -> -1,
+};
+
+/// Verifies `decode(encode(i)) == i` across all 12 zero-operand and 12 two-register opcodes.
+avr8_roundtrip_zero_and_rr() -> bool {
+  z_ok = roundtrip_one(#zero(#nop), 1)
+    && roundtrip_one(#zero(#ret), 1)
+    && roundtrip_one(#zero(#reti), 1)
+    && roundtrip_one(#zero(#sleep), 1)
+    && roundtrip_one(#zero(#wdr), 1)
+    && roundtrip_one(#zero(#icall), 1)
+    && roundtrip_one(#zero(#ijmp), 1)
+    && roundtrip_one(#zero(#lpm), 1)
+    && roundtrip_one(#zero(#sec), 1)
+    && roundtrip_one(#zero(#clc), 1)
+    && roundtrip_one(#zero(#sei), 1)
+    && roundtrip_one(#zero(#cli), 1);
+  rr_ok = roundtrip_one(#rr(#cpc, 0, 31), 1)
+    && roundtrip_one(#rr(#sbc, 15, 16), 1)
+    && roundtrip_one(#rr(#add, 1, 2), 1)
+    && roundtrip_one(#rr(#cpse, 31, 0), 1)
+    && roundtrip_one(#rr(#cp, 16, 15), 1)
+    && roundtrip_one(#rr(#sub, 7, 24), 1)
+    && roundtrip_one(#rr(#adc, 3, 19), 1)
+    && roundtrip_one(#rr(#and, 12, 28), 1)
+    && roundtrip_one(#rr(#eor, 18, 18), 1)
+    && roundtrip_one(#rr(#or, 25, 4), 1)
+    && roundtrip_one(#rr(#mov, 0, 1), 1)
+    && roundtrip_one(#rr(#mul, 16, 20), 1);
+  kat_ok = encode_word0(#zero(#nop)) == 0x0000
+    && encode_word0(#zero(#ret)) == 0x9508
+    && encode_word0(#rr(#add, 1, 2)) == 0x0C12;
+  z_ok && rr_ok && kat_ok
+} test { avr8_roundtrip_zero_and_rr() -> true }
+
+/// Verifies `decode(encode(i)) == i` across immediate, unary, stack, I/O, and I/O-bit formats.
+avr8_roundtrip_imm_unary_stack_io() -> bool {
+  imm_ok = roundtrip_one(#imm(#cpi, 16, 0), 1)
+    && roundtrip_one(#imm(#sbci, 17, 1), 1)
+    && roundtrip_one(#imm(#subi, 20, 0x5A), 1)
+    && roundtrip_one(#imm(#ori, 24, 0x81), 1)
+    && roundtrip_one(#imm(#andi, 30, 0x0F), 1)
+    && roundtrip_one(#imm(#ldi, 16, 0xFF), 1)
+    && roundtrip_one(#imm(#ldi, 31, 0xA5), 1)
+    && encode_word0(#imm(#ldi, 16, 0xFF)) == 0xEF0F;
+  u_ok = roundtrip_one(#unary(#com, 0), 1)
+    && roundtrip_one(#unary(#neg, 1), 1)
+    && roundtrip_one(#unary(#swap, 15), 1)
+    && roundtrip_one(#unary(#inc, 16), 1)
+    && roundtrip_one(#unary(#asr, 20), 1)
+    && roundtrip_one(#unary(#lsr, 24), 1)
+    && roundtrip_one(#unary(#ror, 30), 1)
+    && roundtrip_one(#unary(#dec, 31), 1);
+  st_ok = roundtrip_one(#stack(#push, 0), 1)
+    && roundtrip_one(#stack(#push, 31), 1)
+    && roundtrip_one(#stack(#pop, 16), 1);
+  io_ok = roundtrip_one(#io(#inPort, 0, 0), 1)
+    && roundtrip_one(#io(#inPort, 16, 0x3F), 1)
+    && roundtrip_one(#io(#outPort, 31, 0x3D), 1)
+    && roundtrip_one(#ioBit(#cbi, 0, 0), 1)
+    && roundtrip_one(#ioBit(#sbic, 5, 3), 1)
+    && roundtrip_one(#ioBit(#sbi, 31, 7), 1)
+    && roundtrip_one(#ioBit(#sbis, 11, 2), 1);
+  imm_ok && u_ok && st_ok && io_ok
+} test { avr8_roundtrip_imm_unary_stack_io() -> true }
+
+/// Verifies `decode(encode(i)) == i` across relative jumps, conditional branches, and 32-bit ops.
+avr8_roundtrip_branches_and_32bit() -> bool {
+  rel_ok = roundtrip_one(#rel(#rjmp, -2048), 1)
+    && roundtrip_one(#rel(#rjmp, -1), 1)
+    && roundtrip_one(#rel(#rjmp, 0), 1)
+    && roundtrip_one(#rel(#rcall, 2047), 1);
+  br_ok = roundtrip_one(#branch(#brcs, -64), 1)
+    && roundtrip_one(#branch(#breq, 0), 1)
+    && roundtrip_one(#branch(#brmi, -1), 1)
+    && roundtrip_one(#branch(#brlt, 17), 1)
+    && roundtrip_one(#branch(#brcc, 63), 1)
+    && roundtrip_one(#branch(#brne, -12), 1)
+    && roundtrip_one(#branch(#brpl, 5), 1)
+    && roundtrip_one(#branch(#brge, 31), 1)
+    && encode_word0(#branch(#breq, 0)) == 0xF001
+    && encode_word0(#branch(#brne, 0)) == 0xF401;
+  w32_ok = roundtrip_one(#jump32(#jmp, 0), 2)
+    && roundtrip_one(#jump32(#jmp, 0x1ABCD), 2)
+    && roundtrip_one(#jump32(#call, 0x3FFFFF), 2)
+    && roundtrip_one(#mem32(#lds, 0, 0x0060), 2)
+    && roundtrip_one(#mem32(#sts, 31, 0x21FF), 2);
+  rel_ok && br_ok && w32_ok
+} test { avr8_roundtrip_branches_and_32bit() -> true }
+
+/// Verifies mixed 16/32-bit program stream encoding, sequential decoding, and byte conversion.
+avr8_program_stream_roundtrip() -> bool {
+  prog: Vec(AvrInst) = [
+    #imm(#ldi, 16, 0xFF),
+    #io(#outPort, 16, 0x04),
+    #mem32(#sts, 16, 0x0100),
+    #jump32(#call, 0x12345),
+    #branch(#brne, -4),
+    #zero(#reti),
+  ];
+  match encode_avr_program(prog) {
+    (ws is Vec(int)) -> {
+      bs = avr_words_to_bytes(ws);
+      d0 = decode_avr(ws, 0);
+      d2 = decode_avr(ws, 2);
+      d4 = decode_avr(ws, 4);
+      d7 = decode_avr(ws, 7);
+      ws.len == 8
+        && bs.len == 16
+        && (bs[0] else #outOfBounds -> -1) == 0x0F
+        && (bs[1] else #outOfBounds -> -1) == 0xEF
+        && match d0 {
+          (x is AvrDecoded) -> x.words_consumed == 1
+            && avr_inst_eq(x.inst, prog[0] else #outOfBounds -> #zero(#nop)),
+          _ -> false,
+        }
+        && match d2 {
+          (x is AvrDecoded) -> x.words_consumed == 2
+            && avr_inst_eq(x.inst, prog[2] else #outOfBounds -> #zero(#nop)),
+          _ -> false,
+        }
+        && match d4 {
+          (x is AvrDecoded) -> x.words_consumed == 2
+            && avr_inst_eq(x.inst, prog[3] else #outOfBounds -> #zero(#nop)),
+          _ -> false,
+        }
+        && match d7 {
+          (x is AvrDecoded) -> x.words_consumed == 1
+            && avr_inst_eq(x.inst, prog[5] else #outOfBounds -> #zero(#nop)),
+          _ -> false,
+        }
+    },
+    _ -> false,
+  }
+} test { avr8_program_stream_roundtrip() -> true }
+
+/// Verifies `ATmega328P`, `ATmega2560` (IHEX32 >64 KiB), and `ATtiny85` vector tables, budgets, and
+/// end-to-end Intel HEX linking + checksum verification.
+avr8_linker_profiles_vectors_and_ihex() -> bool {
+  p328 = avr_mcu_profile(#atmega328p);
+  p2560 = avr_mcu_profile(#atmega2560);
+  pt85 = avr_mcu_profile(#attiny85);
+  id_ok = AVR_MCU_ID[#atmega328p] == 1
+    && AVR_MCU_ID[#atmega2560] == 2
+    && AVR_MCU_ID[#attiny85] == 3
+    && p328.flash_bytes == 32768
+    && p2560.flash_bytes == 262144
+    && pt85.flash_bytes == 8192
+    && !pt85.has_jmp;
+  code: Vec(AvrInst) = [#imm(#ldi, 16, 0x20), #io(#outPort, 16, 0x04), #ioBit(#sbi, 5, 5), #rel(#rjmp, -1)];
+  h328: Vec(AvrVectorEntry) = [AvrVectorEntry(irq_idx: 16, target_word: 54)];
+  ro: Vec(int) = [0x41, 0x56, 0x52, 0x38];
+  da: Vec(int) = [0x01, 0x02];
+  ok328 = match avr_link_firmware(#atmega328p, h328, code, ro, da, 64, 256, 0) {
+    (img is AvrFirmwareImage) -> img.budget.vector_bytes == 104
+      && img.budget.flash_used == 118
+      && img.budget.sram_used == 322
+      && img.budget.sp_init == 0x08FF
+      && img.flash_bytes.len == 118
+      && match avr_verify_ihex(img.ihex) { (n is int) -> n == 118, _ -> false },
+    _ -> false,
+  };
+  ht85: Vec(AvrVectorEntry) = [AvrVectorEntry(irq_idx: 4, target_word: 17)];
+  ok85 = match avr_link_firmware(#attiny85, ht85, code, ro, da, 32, 128, 0) {
+    (img is AvrFirmwareImage) -> img.budget.vector_bytes == 30
+      && img.budget.flash_used == 44
+      && img.budget.sram_used == 162
+      && img.budget.sp_init == 0x025F
+      && match avr_verify_ihex(img.ihex) { (n is int) -> n == 44, _ -> false },
+    _ -> false,
+  };
+  // High-flash (> 64 KiB) IHEX32 emission for ATmega2560: crosses 0x10000 boundary.
+  hi_hex = avr_emit_ihex(0x0FFFC, [0xDE, 0xAD, 0xBE, 0xEF, 0xCA, 0xFE, 0xBA, 0xBE]);
+  ok2560_hi = match avr_verify_ihex(hi_hex) { (n is int) -> n == 8, _ -> false };
+  id_ok && ok328 && ok85 && ok2560_hi
+} test { avr8_linker_profiles_vectors_and_ihex() -> true }
+
+/// Negative controls: encoder rejects invalid registers/immediates/displacements, decoder rejects truncated
+/// 32-bit streams and unknown opcodes.
+avr8_negative_controls_encode_decode() -> bool {
+  e1 = match encode_avr(#rr(#add, 32, 0)) { #badReg -> true, _ -> false };
+  e2 = match encode_avr(#imm(#ldi, 15, 0)) { #badUpperReg -> true, _ -> false };
+  e3 = match encode_avr(#imm(#ldi, 16, 256)) { #badImm8 -> true, _ -> false };
+  e4 = match encode_avr(#io(#inPort, 0, 64)) { #badIoPort -> true, _ -> false };
+  e5 = match encode_avr(#ioBit(#sbi, 32, 0)) { #badIoPort -> true, _ -> false };
+  e6 = match encode_avr(#ioBit(#sbi, 0, 8)) { #badIoBit -> true, _ -> false };
+  e7 = match encode_avr(#rel(#rjmp, 2048)) { #badRel12 -> true, _ -> false };
+  e8 = match encode_avr(#branch(#breq, -65)) { #badRel7 -> true, _ -> false };
+  e9 = match encode_avr(#jump32(#jmp, 4194304)) { #badAddr22 -> true, _ -> false };
+  e10 = match encode_avr(#mem32(#lds, 0, 65536)) { #badAddr16 -> true, _ -> false };
+  d1 = match decode_avr([0x940C], 0) { #truncated32 -> true, _ -> false };
+  d2 = match decode_avr([0x9000], 0) { #truncated32 -> true, _ -> false };
+  d3 = match decode_avr([0xFFFF], 0) { #unknownOpcode -> true, _ -> false };
+  d4 = match decode_avr([0x0001], 0) { #unknownOpcode -> true, _ -> false };
+  d5 = match decode_avr([], 0) { #outOfBounds -> true, _ -> false };
+  e1 && e2 && e3 && e4 && e5 && e6 && e7 && e8 && e9 && e10 && d1 && d2 && d3 && d4 && d5
+} test { avr8_negative_controls_encode_decode() -> true }
+
+/// Negative controls: linker rejects Flash/SRAM/heap/negative budget violations, bad/duplicate vectors,
+/// ATtiny RJMP range overflow, and corrupted Intel HEX records.
+avr8_negative_controls_linker_and_ihex() -> bool {
+  b_flash = match avr_verify_budgets(
+    #attiny85,
+    AvrBudgetSpec(
+      text_bytes: 8200,
+      rodata_bytes: 0,
+      data_bytes: 0,
+      bss_bytes: 0,
+      stack_bytes: 64,
+      heap_bytes: 0,
+    ),
+  ) {
+    #flashOverflow -> true,
+    _ -> false,
+  };
+  b_sram = match avr_verify_budgets(
+    #attiny85,
+    AvrBudgetSpec(
+      text_bytes: 64,
+      rodata_bytes: 0,
+      data_bytes: 128,
+      bss_bytes: 256,
+      stack_bytes: 200,
+      heap_bytes: 0,
+    ),
+  ) {
+    #sramOverflow -> true,
+    _ -> false,
+  };
+  b_heap = match avr_verify_budgets(
+    #atmega328p,
+    AvrBudgetSpec(
+      text_bytes: 64,
+      rodata_bytes: 0,
+      data_bytes: 0,
+      bss_bytes: 0,
+      stack_bytes: 64,
+      heap_bytes: 1,
+    ),
+  ) {
+    #heapNotAllowed -> true,
+    _ -> false,
+  };
+  b_neg = match avr_verify_budgets(
+    #atmega328p,
+    AvrBudgetSpec(
+      text_bytes: -1,
+      rodata_bytes: 0,
+      data_bytes: 0,
+      bss_bytes: 0,
+      stack_bytes: 64,
+      heap_bytes: 0,
+    ),
+  ) {
+    #negativeBudget -> true,
+    _ -> false,
+  };
+  v_idx = match avr_build_vector_table(#atmega328p, 52, 52, [AvrVectorEntry(irq_idx: 26, target_word: 60)]) {
+    #badVectorIndex -> true,
+    _ -> false,
+  };
+  v_dup = match avr_build_vector_table(
+    #atmega328p,
+    52,
+    52,
+    [AvrVectorEntry(irq_idx: 2, target_word: 60), AvrVectorEntry(irq_idx: 2, target_word: 64)],
+  ) {
+    #dupVectorIndex -> true,
+    _ -> false,
+  };
+  v_tgt = match avr_build_vector_table(#atmega328p, 20000, 52, []) { #badVectorTarget -> true, _ -> false };
+  v_rjmp = match avr_build_vector_table(#attiny85, 3000, 15, []) { #rjmpOutOfRange -> true, _ -> false };
+  h_chk = match avr_verify_ihex(":020000000F00F0\n:00000001FF\n") { #ihexBadChecksum -> true, _ -> false };
+  h_eof = match avr_verify_ihex(":020000000FEF00\n") { #ihexMissingEof -> true, _ -> false };
+  h_fmt = match avr_verify_ihex("BADHEX\n") { #ihexBadFormat -> true, _ -> false };
+  b_flash && b_sram && b_heap && b_neg && v_idx && v_dup && v_tgt && v_rjmp && h_chk && h_eof && h_fmt
+} test { avr8_negative_controls_linker_and_ihex() -> true }
+
+/// Deterministic parity entrypoint returning `1` iff all AVR8 unit and negative-control tests pass.
+main() -> int = if avr8_roundtrip_zero_and_rr()
+  && avr8_roundtrip_imm_unary_stack_io()
+  && avr8_roundtrip_branches_and_32bit()
+  && avr8_program_stream_roundtrip()
+  && avr8_linker_profiles_vectors_and_ihex()
+  && avr8_negative_controls_encode_decode()
+  && avr8_negative_controls_linker_and_ihex() then 1 else 0;

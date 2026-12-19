@@ -109,8 +109,8 @@ local collect_param_aliases(m: ZirModule, regs: [RegionId], param_v: ValueId) ->
     initial .wl: [ValueId] = [param_v];
     initial .seen: [ValueId] = [param_v];
     while wl.len > 0;
-    cur = get_int(wl, wl.len - 1, NO_IDX);
-    rest = wl.slice(0, wl.len - 1);
+    empty_vals: [ValueId] = [];
+    (rest, cur) = wl.pop() else #empty -> (empty_vals, NO_IDX);
     step = loop i {
       initial .w2 = rest;
       initial .s2 = seen;
@@ -162,7 +162,10 @@ local collect_param_aliases(m: ZirModule, regs: [RegionId], param_v: ValueId) ->
               };
             }
           },
-          _ -> ({ w4: w3, s4: s3 }),
+          _ -> {
+            .w4 = w3;
+            .s4 = s3;
+          },
         };
         w3' = sub.w4;
         s3' = sub.s4;

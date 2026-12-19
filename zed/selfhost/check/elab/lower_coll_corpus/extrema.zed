@@ -18,6 +18,7 @@ import check.elab.lower_coll_corpus.{
   guard_non_atom,
   int_f,
   key_at,
+  maybe_seq_ordered_values,
 };
 import check.elab.lower_expr_step.{
   ZirLowerer,
@@ -72,7 +73,7 @@ emit_zir_minmax_elem(ctx: ZirLowerer, is_min: bool, coll: ValueId, fact: EdgeFac
     fact,
     span,
     (c, br) -> {
-      (c1, vals) = zir_emit_prim(c, br, #seqOrderedValues, [coll], edge_fact_unknown(), span);
+      (c1, vals) = maybe_seq_ordered_values(c, br, coll, edge_fact_unknown(), span);
       (c2, len) = zir_emit_prim(c1, br, #arrayLen, [vals], int_f(), span);
       (c3, zero) = emit_int(c2, br, 0, span);
       (c4, has_any) = zir_emit_prim(c3, br, #lt, [zero, len], bool_f(), span);
@@ -149,7 +150,7 @@ emit_zir_min_max_pair(ctx: ZirLowerer, coll: ValueId, fact: EdgeFact, span: Span
     fact,
     span,
     (c, br) -> {
-      (c1, vals) = zir_emit_prim(c, br, #seqOrderedValues, [coll], unk, span);
+      (c1, vals) = maybe_seq_ordered_values(c, br, coll, unk, span);
       (c2, len) = zir_emit_prim(c1, br, #arrayLen, [vals], int_f(), span);
       (c3, zero) = emit_int(c2, br, 0, span);
       (c4, has_any) = zir_emit_prim(c3, br, #lt, [zero, len], bool_f(), span);

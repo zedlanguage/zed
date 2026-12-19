@@ -1,0 +1,400 @@
+//! Demand-driven Tier 4 (`#backlinked`) secondary preimage index (`zed/lib/preimage/backlink_index.zed`,
+//! `PortCaps = []`, `docs/TODO.md §13.2`).
+//!
+//! Allocates `0 B` when no reverse consumer is reachable, enforces `@indexed` / `#noHiddenAlloc` fail-closed
+//! policy, and maintains `O(1)` insert/update/delete deltas via an intrusive dense-slot doubly-linked bucket
+//! pool with free-list reuse.
+
+/// Secondary index materialization policy for Tier 4 (`#backlinked`) edges.
+///
+/// ## Variants
+/// - [#demandDriven]: Materialize only when a reverse consumer is reachable; emit a cost remark.
+/// - [#indexed]: Explicit `@indexed` opt-in policy authorizing secondary index allocation.
+/// - [#noHiddenAlloc]: Strict zero-hidden-`O(n)`-allocation policy; fails closed on materialization.
+type IndexPolicy = #demandDriven | #indexed | #noHiddenAlloc;
+
+/// Closed union of fail-closed Tier 4 backlink index error atoms.
+///
+/// ## Variants
+/// - [#noReverseConsumer]: Pull requested on an unmaterialized index with no reverse consumer.
+/// - [#indexPolicyDenied]: Materialization blocked by `#noHiddenAlloc` policy.
+/// - [#keyNotFound]: Delete requested for a source key absent from the index.
+/// - [#corruptSlot]: Internal slot invariant violation detected.
+type BacklinkError = #noReverseConsumer | #indexPolicyDenied | #keyNotFound | #corruptSlot;
+
+/// Estimated byte-cost constants per index slot and bucket entry for `--remarks` reporting.
+local BL_COST = { #bytesPerSlot -> 32, #bytesPerBucket -> 24, #sentinel -> -1 };
+
+/// Diagnostic `--remarks` memory-cost report for a Tier 4 [BacklinkIndex].
+///
+/// ## Fields
+/// - [materialized]: `true` iff secondary index storage has been populated.
+/// - [policy]: Active [IndexPolicy] governing materialization.
+/// - [entry_count]: Number of live `(src_key -> target_key)` mappings indexed.
+/// - [bucket_count]: Number of non-empty reverse buckets.
+/// - [approx_bytes]: Estimated allocated bytes (`0` when unmaterialized).
+/// - [note]: Human-readable `--remarks` summary.
+struct BacklinkRemark {
+  materialized: bool,
+  policy: IndexPolicy,
+  entry_count: int,
+  bucket_count: int,
+  approx_bytes: int,
+  note: Utf8String,
+}
+
+/// Pure, value-scoped Tier 4 secondary backlink index (`target_key -> [src_key]`).
+///
+/// ## Fields
+/// - [has_reverse_consumer]: `true` iff a pull query, dirty-cone consumer, or `.preimage` is reachable.
+/// - [policy]: Materialization [IndexPolicy].
+/// - [materialized]: `true` once at least one slot has been allocated.
+/// - [live_count]: Count of active indexed source keys.
+/// - [bucket_count]: Count of non-empty target buckets.
+/// - [slot_src]: Dense pool of source keys (`-1` when slot is free).
+/// - [slot_target]: Dense pool of target keys for each slot.
+/// - [slot_prev]: Intrusive previous slot index within target bucket (`-1` at head).
+/// - [slot_next]: Intrusive next slot index within target bucket (`-1` at tail).
+/// - [bucket_head]: Map from `target_key` to head slot index.
+/// - [bucket_len]: Map from `target_key` to live fiber cardinality.
+/// - [src_slot]: Map from `src_key` to its unique dense pool slot.
+/// - [free_slots]: LIFO stack of recycled slot indices for `O(1)` reuse.
+struct BacklinkIndex {
+  has_reverse_consumer: bool,
+  policy: IndexPolicy,
+  materialized: bool,
+  live_count: int,
+  bucket_count: int,
+  slot_src: [int],
+  slot_target: [int],
+  slot_prev: [int],
+  slot_next: [int],
+  bucket_head: Map(int, int),
+  bucket_len: Map(int, int),
+  src_slot: Map(int, int),
+  free_slots: [int],
+}
+
+/// Safe array lookup returning [fallback] on `#outOfBounds`.
+local bl_get(xs: [int], i: int, fallback: int) -> int = xs[i] else #outOfBounds -> fallback;
+
+/// Safe array element replacement returning [xs] unchanged on `#outOfBounds`.
+local bl_set(xs: [int], i: int, v: int) -> [int] = xs.set(i, v) else #outOfBounds -> xs;
+
+/// Creates an empty [BacklinkIndex] with `0 B` allocated.
+///
+/// ## Params
+/// - [has_reverse_consumer]: `true` when a reverse pull or invalidation consumer is reachable.
+/// - [policy]: Materialization [IndexPolicy].
+///
+/// ## Returns
+/// An empty [BacklinkIndex] allocating `0 B`.
+backlink_new(has_reverse_consumer: bool, policy: IndexPolicy) -> BacklinkIndex = BacklinkIndex(
+  has_reverse_consumer:,
+  policy:,
+  materialized: false,
+  live_count: 0,
+  bucket_count: 0,
+  slot_src: [],
+  slot_target: [],
+  slot_prev: [],
+  slot_next: [],
+  bucket_head: Map(),
+  bucket_len: Map(),
+  src_slot: Map(),
+  free_slots: [],
+);
+
+/// Returns estimated allocated bytes for [idx] (`0` when no reverse consumer materialized it).
+///
+/// ## Params
+/// - [idx]: Backlink index to inspect.
+///
+/// ## Returns
+/// `0` when unmaterialized; otherwise estimated slot + bucket byte footprint.
+backlink_allocated_bytes(idx: BacklinkIndex) -> int = if !idx.materialized { 0 } else {
+  idx.slot_src.len() * BL_COST[#bytesPerSlot] + idx.bucket_count * BL_COST[#bytesPerBucket]
+};
+
+/// Returns `O(1)` cardinality of the reverse fiber for [target_key] in [idx].
+///
+/// ## Params
+/// - [idx]: Backlink index.
+/// - [target_key]: Target key whose preimage size is queried.
+///
+/// ## Returns
+/// Number of live source keys currently mapped to [target_key].
+backlink_bucket_size(idx: BacklinkIndex, target_key: int) -> int = idx.bucket_len.get(target_key)
+  else #notFound -> 0;
+
+/// Emits a `--remarks` memory-cost report for [idx].
+///
+/// ## Params
+/// - [idx]: Backlink index to audit.
+///
+/// ## Returns
+/// [BacklinkRemark] summarizing materialization status, policy, and byte footprint.
+backlink_remark(idx: BacklinkIndex) -> BacklinkRemark {
+  bytes = backlink_allocated_bytes(idx);
+  note = if !idx.has_reverse_consumer { "0 B allocated (no reachable reverse consumer)" } else if idx.policy
+    == #noHiddenAlloc { "0 B allocated (blocked by #noHiddenAlloc policy)" } else if !idx.materialized {
+    "0 B allocated (lazy Tier 4 index awaiting first delta)"
+  } else { "Tier 4 backlink index materialized with O(1) delta maintenance" };
+  BacklinkRemark(
+    materialized: idx.materialized,
+    policy: idx.policy,
+    entry_count: idx.live_count,
+    bucket_count: idx.bucket_count,
+    approx_bytes: bytes,
+    note:,
+  )
+}
+
+/// Checks whether [idx] is permitted to materialize or answer reverse queries.
+///
+/// ## Params
+/// - [idx]: Backlink index.
+///
+/// ## Returns
+/// `true` if reverse access is allowed, else `#noReverseConsumer` or `#indexPolicyDenied`.
+backlink_can_materialize(idx: BacklinkIndex) -> bool | BacklinkError = if !idx.has_reverse_consumer {
+  #noReverseConsumer
+} else if idx.policy == #noHiddenAlloc { #indexPolicyDenied } else { true };
+
+/// Links already-allocated slot [slot] with [src_key] into [target_key]'s bucket in `O(1)`.
+local bl_link_slot(
+  idx: BacklinkIndex,
+  slot: int,
+  src_key: int,
+  target_key: int,
+  ssrc: [int],
+  stgt: [int],
+  sprev: [int],
+  snext: [int],
+  free_s: [int],
+) -> BacklinkIndex {
+  nil = BL_COST[#sentinel];
+  old_head = idx.bucket_head.get(target_key) else #notFound -> nil;
+  old_len = idx.bucket_len.get(target_key) else #notFound -> 0;
+  sprev1 = bl_set(sprev, slot, nil);
+  snext1 = bl_set(snext, slot, old_head);
+  sprev2 = if old_head != nil then bl_set(sprev1, old_head, slot) else sprev1;
+  bhead1 = idx.bucket_head.set(target_key, slot);
+  blen1 = idx.bucket_len.set(target_key, old_len + 1);
+  bcount1 = if old_len == 0 then idx.bucket_count + 1 else idx.bucket_count;
+  BacklinkIndex(
+    has_reverse_consumer: idx.has_reverse_consumer,
+    policy: idx.policy,
+    materialized: true,
+    live_count: idx.live_count + 1,
+    bucket_count: bcount1,
+    slot_src: ssrc,
+    slot_target: stgt,
+    slot_prev: sprev2,
+    slot_next: snext1,
+    bucket_head: bhead1,
+    bucket_len: blen1,
+    src_slot: idx.src_slot.set(src_key, slot),
+    free_slots: free_s,
+  )
+}
+
+/// Inserts a new `(src_key -> target_key)` mapping into [idx] in `O(1)` time.
+///
+/// Allocates `0 B` and returns [idx] unchanged when `!idx.has_reverse_consumer`. Fails closed with
+/// `#indexPolicyDenied` when `idx.policy == #noHiddenAlloc`. If [src_key] is already present, updates its
+/// target bucket in `O(1)`.
+///
+/// ## Params
+/// - [idx]: Current backlink index.
+/// - [src_key]: Upstream source key.
+/// - [target_key]: Downstream projected target key.
+///
+/// ## Returns
+/// Updated [BacklinkIndex] or [BacklinkError].
+backlink_insert(idx: BacklinkIndex, src_key: int, target_key: int) -> BacklinkIndex | BacklinkError {
+  if !idx.has_reverse_consumer { idx } else if idx.policy == #noHiddenAlloc { #indexPolicyDenied } else {
+    nil = BL_COST[#sentinel];
+    existing = idx.src_slot.get(src_key) else #notFound -> nil;
+    if existing != nil { backlink_update(idx, src_key, target_key) } else {
+      match idx.free_slots.pop() {
+        #empty -> {
+          slot = idx.slot_src.len();
+          bl_link_slot(
+            idx,
+            slot,
+            src_key,
+            target_key,
+            idx.slot_src.push(src_key),
+            idx.slot_target.push(target_key),
+            idx.slot_prev.push(nil),
+            idx.slot_next.push(nil),
+            idx.free_slots,
+          )
+        },
+        popped -> {
+          free_rest = popped[0];
+          slot = popped[1];
+          bl_link_slot(
+            idx,
+            slot,
+            src_key,
+            target_key,
+            bl_set(idx.slot_src, slot, src_key),
+            bl_set(idx.slot_target, slot, target_key),
+            idx.slot_prev,
+            idx.slot_next,
+            free_rest,
+          )
+        },
+      }
+    }
+  }
+}
+
+/// Removes [src_key] from [idx] in `O(1)` time, recycling its dense slot onto `free_slots`.
+///
+/// Returns [idx] unchanged (`0 B` allocated) when `!idx.has_reverse_consumer`. Fails closed with
+/// `#keyNotFound` if [src_key] is absent on an active index.
+///
+/// ## Params
+/// - [idx]: Current backlink index.
+/// - [src_key]: Upstream source key to unlink.
+///
+/// ## Returns
+/// Updated [BacklinkIndex] or [BacklinkError].
+backlink_delete(idx: BacklinkIndex, src_key: int) -> BacklinkIndex | BacklinkError {
+  if !idx.has_reverse_consumer { idx } else if idx.policy == #noHiddenAlloc { #indexPolicyDenied } else {
+    nil = BL_COST[#sentinel];
+    slot = idx.src_slot.get(src_key) else #notFound -> nil;
+    if slot < 0 || slot >= idx.slot_src.len() { #keyNotFound } else {
+      tgt = bl_get(idx.slot_target, slot, 0);
+      prev_s = bl_get(idx.slot_prev, slot, nil);
+      next_s = bl_get(idx.slot_next, slot, nil);
+      snext1 = if prev_s != nil then bl_set(idx.slot_next, prev_s, next_s) else idx.slot_next;
+      sprev1 = if next_s != nil then bl_set(idx.slot_prev, next_s, prev_s) else idx.slot_prev;
+      old_len = idx.bucket_len.get(tgt) else #notFound -> 0;
+      new_len = if old_len > 0 then old_len - 1 else 0;
+      bhead1 = if prev_s == nil {
+        if next_s == nil then idx.bucket_head.remove(tgt) else idx.bucket_head.set(tgt, next_s)
+      } else { idx.bucket_head };
+      blen1 = if new_len == 0 then idx.bucket_len.remove(tgt) else idx.bucket_len.set(tgt, new_len);
+      bcount1 = if old_len > 0 && new_len == 0 then idx.bucket_count - 1 else idx.bucket_count;
+      BacklinkIndex(
+        has_reverse_consumer: idx.has_reverse_consumer,
+        policy: idx.policy,
+        materialized: idx.materialized,
+        live_count: idx.live_count - 1,
+        bucket_count: bcount1,
+        slot_src: bl_set(idx.slot_src, slot, nil),
+        slot_target: idx.slot_target,
+        slot_prev: bl_set(sprev1, slot, nil),
+        slot_next: bl_set(snext1, slot, nil),
+        bucket_head: bhead1,
+        bucket_len: blen1,
+        src_slot: idx.src_slot.remove(src_key),
+        free_slots: idx.free_slots.push(slot),
+      )
+    }
+  }
+}
+
+/// Updates [src_key]'s projected target to [new_target] in `O(1)` time.
+///
+/// Inserts [src_key] if absent, short-circuits in `O(1)` if target is unchanged, and allocates `0 B` when
+/// `!idx.has_reverse_consumer`.
+///
+/// ## Params
+/// - [idx]: Current backlink index.
+/// - [src_key]: Upstream source key.
+/// - [new_target]: New downstream target key.
+///
+/// ## Returns
+/// Updated [BacklinkIndex] or [BacklinkError].
+backlink_update(idx: BacklinkIndex, src_key: int, new_target: int) -> BacklinkIndex | BacklinkError {
+  if !idx.has_reverse_consumer { idx } else if idx.policy == #noHiddenAlloc { #indexPolicyDenied } else {
+    nil = BL_COST[#sentinel];
+    slot = idx.src_slot.get(src_key) else #notFound -> nil;
+    if slot == nil { backlink_insert(idx, src_key, new_target) } else if bl_get(idx.slot_target, slot, 0)
+      == new_target { idx } else {
+      match backlink_delete(idx, src_key) {
+        #noReverseConsumer -> #noReverseConsumer,
+        #indexPolicyDenied -> #indexPolicyDenied,
+        #keyNotFound -> #keyNotFound,
+        #corruptSlot -> #corruptSlot,
+        deleted -> backlink_insert(deleted, src_key, new_target),
+      }
+    }
+  }
+}
+
+/// Answers a Tier 4 point-pull preimage query for [target_key] in `O(|fiber|)` time.
+///
+/// Fails closed with `#noReverseConsumer` or `#indexPolicyDenied` if reverse materialization is disabled or
+/// denied by policy.
+///
+/// ## Params
+/// - [idx]: Materialized backlink index.
+/// - [target_key]: Downstream target key to invert.
+///
+/// ## Returns
+/// Array of live upstream source keys mapping to [target_key], or [BacklinkError].
+backlink_preimage(idx: BacklinkIndex, target_key: int) -> [int] | BacklinkError {
+  if !idx.has_reverse_consumer { #noReverseConsumer } else if idx.policy == #noHiddenAlloc {
+    #indexPolicyDenied
+  } else {
+    nil = BL_COST[#sentinel];
+    head = idx.bucket_head.get(target_key) else #notFound -> nil;
+    if head == nil { [] } else {
+      cap = idx.live_count + 1;
+      lp = loop step {
+        initial .cur = head;
+        initial .out: [int] = [];
+        while cur != nil && step < cap;
+        s = bl_get(idx.slot_src, cur, nil);
+        out' = if s != nil then out.push(s) else out;
+        cur' = bl_get(idx.slot_next, cur, nil);
+      };
+      lp.out
+    }
+  }
+}
+
+/// Audits the Option-A structural invariant across all allocated slots of [idx].
+///
+/// Verifies that live slot count matches `live_count`, free slots match `slot_src.len() - live_count`, every
+/// live slot's `src_slot` points back to itself, and `bucket_head` links are consistent.
+///
+/// ## Params
+/// - [idx]: Backlink index to audit.
+///
+/// ## Returns
+/// `true` iff every structural invariant holds.
+backlink_check_invariant(idx: BacklinkIndex) -> bool {
+  nil = BL_COST[#sentinel];
+  n = idx.slot_src.len();
+  if !idx.has_reverse_consumer {
+    !idx.materialized && idx.live_count == 0 && n == 0 && idx.bucket_count == 0
+  } else {
+    lp = loop i {
+      initial .ok = true;
+      initial .live = 0;
+      while i < n && ok;
+      src = bl_get(idx.slot_src, i, nil);
+      is_live = src != nil;
+      mapped = if is_live then (idx.src_slot.get(src) else #notFound -> nil) else nil;
+      prev_s = bl_get(idx.slot_prev, i, nil);
+      next_s = bl_get(idx.slot_next, i, nil);
+      tgt = bl_get(idx.slot_target, i, 0);
+      head_ok = if is_live && prev_s == nil { (idx.bucket_head.get(tgt) else #notFound -> nil) == i } else {
+        true
+      };
+      link_ok = if is_live && next_s != nil {
+        bl_get(idx.slot_prev, next_s, nil) == i && bl_get(idx.slot_target, next_s, -1) == tgt
+      } else { true };
+      ok' = if is_live then mapped == i && head_ok && link_ok else true;
+      live' = if is_live then live + 1 else live;
+    };
+    lp.ok && lp.live == idx.live_count && lp.live + idx.free_slots.len() == n
+  }
+}

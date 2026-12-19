@@ -1,0 +1,109 @@
+//! First-class bijective (`K <-> V` with `.inv`) opcode and ModRM-extension constant maps for
+//! `zed/backend/x64_full/`.
+//!
+//! Pure module (`PortCaps = []`). Single-source-of-truth total BiMaps shared by `encode.zed`, `decode.zed`,
+//! `encode_simd.zed`, and `decode_simd.zed`: encoders index `MAP[op]` and decoders index `MAP.inv[byte]`,
+//! guaranteeing static duplicate-key/value rejection and exact `O(1)` involution (`m.inv.inv == m`).
+
+import bytes_util.{EXT_OP};
+import inst.{OP};
+import x64_enc_consts.{EVEX, MODRM, OPC, OPC_0F, OPC_SSE};
+
+/// Bijective map: GPR register-register ALU opcodes (`OP`) <-> 1-byte x86-64 hardware opcodes.
+GPR_RR_OPC = { 0 <-> 1, 1 <-> 41, 3 <-> 33, 4 <-> 9, 5 <-> 49, 6 <-> 57, 7 <-> 133 };
+
+/// Bijective map: GPR register-immediate ALU opcodes (`OP`) <-> ModRM `/r` extension digits.
+GPR_RI_EXT = { 9 <-> 0, 10 <-> 5, 11 <-> 7, 12 <-> 4, 13 <-> 6 };
+
+/// Bijective map: variable-count (`CL`) shift opcodes (`OP`) <-> ModRM `/r` extension digits.
+SHIFT_CL_EXT = { 17 <-> 4, 18 <-> 7, 19 <-> 5 };
+
+/// Bijective map: immediate-count shift opcodes (`OP`) <-> ModRM `/r` extension digits.
+SHIFT_RI_EXT = { 20 <-> 4, 21 <-> 7, 22 <-> 5 };
+
+/// Bijective map: `F2 0F` scalar `f64` ALU opcodes (`OP`) <-> second opcode byte (`OPC_SSE`).
+SSE_F2_OPC = { 37 <-> 88, 38 <-> 92, 39 <-> 89, 40 <-> 94, 41 <-> 81 };
+
+/// Bijective map: `F3 0F` bit-manipulation opcodes (`OP`) <-> second opcode byte (`OPC_0F`).
+F3_BIT_OPC = { 52 <-> 184, 53 <-> 189, 54 <-> 188 };
+
+/// Bijective map: VEX3 BMI1 group (`0xF3`) opcodes (`EXT_OP`) <-> ModRM `/r` extension digits.
+BMI_GRP_EXT = { 72 <-> 3, 73 <-> 1, 74 <-> 2 };
+
+/// Bijective map: EVEX `LL` lane-width atoms <-> 2-bit wire selector (`0..=2`).
+EVEX_LL = { #ll_128 <-> 0, #ll_256 <-> 1, #ll_512 <-> 2 };
+
+/// Exhaustively verifies BiMap `.inv` / `.inv.inv` involution and exact agreement with `OP`, `EXT_OP`, `OPC`,
+/// `OPC_0F`, `OPC_SSE`, `MODRM`, and `EVEX` across all 8 bijective tables.
+///
+/// ## Returns
+/// `true` iff every forward, `.inv`, and `.inv.inv` lookup matches its canonical symbolic constant.
+x64_op_bimap_self_check() -> bool {
+  ok_rr = GPR_RR_OPC[OP[#add_rr]] == OPC[#add_rr]
+    && GPR_RR_OPC.inv[OPC[#add_rr]] == OP[#add_rr]
+    && GPR_RR_OPC[OP[#sub_rr]] == OPC[#sub_rr]
+    && GPR_RR_OPC.inv[OPC[#sub_rr]] == OP[#sub_rr]
+    && GPR_RR_OPC[OP[#and_rr]] == OPC[#and_rr]
+    && GPR_RR_OPC.inv[OPC[#and_rr]] == OP[#and_rr]
+    && GPR_RR_OPC[OP[#or_rr]] == OPC[#or_rr]
+    && GPR_RR_OPC.inv[OPC[#or_rr]] == OP[#or_rr]
+    && GPR_RR_OPC[OP[#xor_rr]] == OPC[#xor_rr]
+    && GPR_RR_OPC.inv[OPC[#xor_rr]] == OP[#xor_rr]
+    && GPR_RR_OPC[OP[#cmp_rr]] == OPC[#cmp_rr]
+    && GPR_RR_OPC.inv[OPC[#cmp_rr]] == OP[#cmp_rr]
+    && GPR_RR_OPC[OP[#test_rr]] == OPC[#test_rr]
+    && GPR_RR_OPC.inv[OPC[#test_rr]] == OP[#test_rr]
+    && GPR_RR_OPC.inv.inv[OP[#xor_rr]] == OPC[#xor_rr];
+  ok_ri = GPR_RI_EXT[OP[#add_ri]] == MODRM[#ext_add]
+    && GPR_RI_EXT.inv[MODRM[#ext_add]] == OP[#add_ri]
+    && GPR_RI_EXT[OP[#sub_ri]] == MODRM[#ext_sub_shr]
+    && GPR_RI_EXT.inv[MODRM[#ext_sub_shr]] == OP[#sub_ri]
+    && GPR_RI_EXT[OP[#cmp_ri]] == MODRM[#ext_cmp_sar]
+    && GPR_RI_EXT.inv[MODRM[#ext_cmp_sar]] == OP[#cmp_ri]
+    && GPR_RI_EXT[OP[#and_ri]] == MODRM[#ext_and_shl]
+    && GPR_RI_EXT.inv[MODRM[#ext_and_shl]] == OP[#and_ri]
+    && GPR_RI_EXT[OP[#xor_ri]] == MODRM[#ext_xor]
+    && GPR_RI_EXT.inv[MODRM[#ext_xor]] == OP[#xor_ri];
+  ok_sh = SHIFT_CL_EXT[OP[#shl_cl]] == MODRM[#ext_and_shl]
+    && SHIFT_CL_EXT.inv[MODRM[#ext_and_shl]] == OP[#shl_cl]
+    && SHIFT_CL_EXT[OP[#sar_cl]] == MODRM[#ext_cmp_sar]
+    && SHIFT_CL_EXT.inv[MODRM[#ext_cmp_sar]] == OP[#sar_cl]
+    && SHIFT_CL_EXT[OP[#shr_cl]] == MODRM[#ext_sub_shr]
+    && SHIFT_CL_EXT.inv[MODRM[#ext_sub_shr]] == OP[#shr_cl]
+    && SHIFT_RI_EXT[OP[#shl_ri]] == MODRM[#ext_and_shl]
+    && SHIFT_RI_EXT.inv[MODRM[#ext_and_shl]] == OP[#shl_ri]
+    && SHIFT_RI_EXT[OP[#sar_ri]] == MODRM[#ext_cmp_sar]
+    && SHIFT_RI_EXT.inv[MODRM[#ext_cmp_sar]] == OP[#sar_ri]
+    && SHIFT_RI_EXT[OP[#shr_ri]] == MODRM[#ext_sub_shr]
+    && SHIFT_RI_EXT.inv[MODRM[#ext_sub_shr]] == OP[#shr_ri];
+  ok_simd = SSE_F2_OPC[OP[#addsd]] == OPC_SSE[#addsd]
+    && SSE_F2_OPC.inv[OPC_SSE[#addsd]] == OP[#addsd]
+    && SSE_F2_OPC[OP[#subsd]] == OPC_SSE[#subsd]
+    && SSE_F2_OPC.inv[OPC_SSE[#subsd]] == OP[#subsd]
+    && SSE_F2_OPC[OP[#mulsd]] == OPC_SSE[#mulsd]
+    && SSE_F2_OPC.inv[OPC_SSE[#mulsd]] == OP[#mulsd]
+    && SSE_F2_OPC[OP[#divsd]] == OPC_SSE[#divsd]
+    && SSE_F2_OPC.inv[OPC_SSE[#divsd]] == OP[#divsd]
+    && SSE_F2_OPC[OP[#sqrtsd]] == OPC_SSE[#sqrtsd]
+    && SSE_F2_OPC.inv[OPC_SSE[#sqrtsd]] == OP[#sqrtsd]
+    && F3_BIT_OPC[OP[#popcnt]] == OPC_0F[#popcnt]
+    && F3_BIT_OPC.inv[OPC_0F[#popcnt]] == OP[#popcnt]
+    && F3_BIT_OPC[OP[#lzcnt]] == OPC_0F[#lzcnt]
+    && F3_BIT_OPC.inv[OPC_0F[#lzcnt]] == OP[#lzcnt]
+    && F3_BIT_OPC[OP[#tzcnt]] == OPC_0F[#tzcnt]
+    && F3_BIT_OPC.inv[OPC_0F[#tzcnt]] == OP[#tzcnt]
+    && BMI_GRP_EXT[EXT_OP[#bmi_blsi]] == MODRM[#ext_neg]
+    && BMI_GRP_EXT.inv[MODRM[#ext_neg]] == EXT_OP[#bmi_blsi]
+    && BMI_GRP_EXT[EXT_OP[#bmi_blsr]] == MODRM[#ext_blsr]
+    && BMI_GRP_EXT.inv[MODRM[#ext_blsr]] == EXT_OP[#bmi_blsr]
+    && BMI_GRP_EXT[EXT_OP[#bmi_blsmsk]] == MODRM[#ext_call]
+    && BMI_GRP_EXT.inv[MODRM[#ext_call]] == EXT_OP[#bmi_blsmsk];
+  ok_ll = EVEX_LL[#ll_128] == EVEX[#ll_128]
+    && EVEX_LL[#ll_256] == EVEX[#ll_256]
+    && EVEX_LL[#ll_512] == EVEX[#ll_512]
+    && EVEX_LL.inv[0] == #ll_128
+    && EVEX_LL.inv[1] == #ll_256
+    && EVEX_LL.inv[2] == #ll_512
+    && EVEX_LL.inv.inv[#ll_256] == EVEX[#ll_256];
+  ok_rr && ok_ri && ok_sh && ok_simd && ok_ll
+}

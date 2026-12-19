@@ -2,9 +2,76 @@
 //! Fixed-Width SIMD128 (`0xfd` prefix) i4 packed-nibble `i8x16.swizzle` LUT dot-product kernel emitter with
 //! fail-closed `@cryptosafe` & `WasmScalar` checks.
 
-local ws_i4_hex_nib(c: int) -> int = if c >= 48 && c <= 57 { c - 48 } else if c >= 97 && c <= 102 {
-  c - 87
-} else if c >= 65 && c <= 70 { c - 55 } else { 0 };
+/// Target profile IDs (`#atom <-> target_id`) for Wasm SIMD128 vs scalar admission.
+WS_I4_TARGET = { #simd128 <-> 5, #scalar <-> 6 };
+
+/// WebAssembly Fixed-Width SIMD128 `0xfd`-prefixed sub-opcodes as a bidirectional map.
+WS_I4_SIMD_OP = {
+  #v128Load <-> 0,
+  #v128Store <-> 11,
+  #v128Const <-> 12,
+  #i8x16Shuffle <-> 13,
+  #i8x16Swizzle <-> 14,
+  #i8x16Splat <-> 15,
+  #i8x16ExtractS <-> 21,
+  #i8x16Replace <-> 23,
+  #i32x4Extract <-> 27,
+  #v128And <-> 78,
+  #i8x16ShrU <-> 109,
+  #i16x8ExtLoI8S <-> 135,
+  #i16x8ExtHiI8S <-> 136,
+  #i32x4ExtLoI16S <-> 167,
+  #i32x4ExtHiI16S <-> 168,
+  #i32x4Add <-> 174,
+  #i32x4DotI16S <-> 186,
+};
+
+local WS_I4_CORE_OP = {
+  #end <-> 11,
+  #br <-> 12,
+  #localGet <-> 32,
+  #localSet <-> 33,
+  #i32Const <-> 65,
+  #i32Add <-> 106,
+  #i32ShrU <-> 118,
+  #i64Add <-> 124,
+  #i64ExtendI32S <-> 172,
+};
+
+local WS_I4_ENC = {
+  #simdPrefix -> 253,
+  #asciiZero -> 48,
+  #asciiNine -> 57,
+  #asciiUpperA -> 65,
+  #asciiUpperF -> 70,
+  #asciiLowerA -> 97,
+  #asciiLowerF -> 102,
+  #hexUpperOff -> 55,
+  #hexLowerOff -> 87,
+  #hexBase -> 16,
+  #lebMax -> 12,
+  #lebBase -> 128,
+  #nibMax -> 15,
+  #nibSign -> 8,
+  #nibSpan -> 16,
+  #secType -> 1,
+  #secFunc -> 3,
+  #secMem -> 5,
+  #secExp -> 7,
+  #secCode -> 10,
+  #funcTy -> 96,
+  #valV128 -> 123,
+  #valI64 -> 126,
+  #valI32 -> 127,
+};
+
+local ws_i4_hex_nib(c: int) -> int = if c >= WS_I4_ENC[#asciiZero] && c <= WS_I4_ENC[#asciiNine] {
+  c - WS_I4_ENC[#asciiZero]
+} else if c >= WS_I4_ENC[#asciiLowerA] && c <= WS_I4_ENC[#asciiLowerF] {
+  c - WS_I4_ENC[#hexLowerOff]
+} else if c >= WS_I4_ENC[#asciiUpperA] && c <= WS_I4_ENC[#asciiUpperF] { c - WS_I4_ENC[#hexUpperOff] } else {
+  0
+};
 
 local ws_i4_hex(s: Utf8String) -> Vec(int) {
   bs = s.bytes();
@@ -12,51 +79,11 @@ local ws_i4_hex(s: Utf8String) -> Vec(int) {
   loop i {
     initial .out: Vec(int) = [];
     while i < pairs;
-    hi = ws_i4_hex_nib(bs[i * 2] else #outOfBounds -> 48);
-    lo = ws_i4_hex_nib(bs[i * 2 + 1] else #outOfBounds -> 48);
-    out' = out.push(hi * 16 + lo);
+    hi = ws_i4_hex_nib(bs[i * 2] else #outOfBounds -> WS_I4_ENC[#asciiZero]);
+    lo = ws_i4_hex_nib(bs[i * 2 + 1] else #outOfBounds -> WS_I4_ENC[#asciiZero]);
+    out' = out.push(hi * WS_I4_ENC[#hexBase] + lo);
   }.out
 }
-
-WS_TARGET_SIMD128() -> int = 5;
-
-WS_TARGET_SCALAR() -> int = 6;
-
-WS_SIMD_PREFIX() -> int = 253;
-
-WS_SIMD_V128_LOAD() -> int = 0;
-
-WS_SIMD_V128_STORE() -> int = 11;
-
-WS_SIMD_V128_CONST() -> int = 12;
-
-WS_SIMD_I8X16_SHUFFLE() -> int = 13;
-
-WS_SIMD_I8X16_SWIZZLE() -> int = 14;
-
-WS_SIMD_I8X16_SPLAT() -> int = 15;
-
-WS_SIMD_I8X16_EXTRACT_S() -> int = 21;
-
-WS_SIMD_I8X16_REPLACE() -> int = 23;
-
-WS_SIMD_I32X4_EXTRACT() -> int = 27;
-
-WS_SIMD_V128_AND() -> int = 78;
-
-WS_SIMD_I8X16_SHR_U() -> int = 109;
-
-WS_SIMD_I16X8_EXT_LO_I8_S() -> int = 135;
-
-WS_SIMD_I16X8_EXT_HI_I8_S() -> int = 136;
-
-WS_SIMD_I32X4_EXT_LO_I16_S() -> int = 167;
-
-WS_SIMD_I32X4_EXT_HI_I16_S() -> int = 168;
-
-WS_SIMD_I32X4_ADD() -> int = 174;
-
-WS_SIMD_I32X4_DOT_I16_S() -> int = 186;
 
 /// Fail-closed SIMD128 LUT admission policy:
 /// - `WasmScalar (6)` -> `#targetBlocker` (no SIMD128 hardware extension)
@@ -65,26 +92,28 @@ WS_SIMD_I32X4_DOT_I16_S() -> int = 186;
 ws_check_simd_lut_policy(target_id: int, is_cryptosafe: bool, secret_index: bool) -> int
   | #targetBlocker
   | #invalidTarget
-  | #cryptosafeViolation = if target_id == WS_TARGET_SCALAR() then #targetBlocker else if target_id
-  != WS_TARGET_SIMD128() then #invalidTarget else if is_cryptosafe
+  | #cryptosafeViolation = if target_id == WS_I4_TARGET[#scalar] then #targetBlocker else if target_id
+  != WS_I4_TARGET[#simd128] then #invalidTarget else if is_cryptosafe
   && secret_index then #cryptosafeViolation else target_id;
 
 /// Canonical 4-bit signed two's-complement nibble decoder: `0..=7 -> 0..=7`, `8..=15 -> -8..=-1`.
-ws_i4_decode_nibble(nib: int) -> int | #invalidNibble = if nib < 0 || nib > 15 then #invalidNibble else if nib
-  >= 8 then nib - 16 else nib;
+ws_i4_decode_nibble(nib: int) -> int | #invalidNibble = if nib < 0
+  || nib > WS_I4_ENC[#nibMax] then #invalidNibble else if nib >= WS_I4_ENC[#nibSign] then nib
+  - WS_I4_ENC[#nibSpan] else nib;
 
 /// Canonical 16-byte `i8x16.swizzle` LUT table for signed i4 weights `[-8..=7]` as `u8` bytes.
 ws_i4_swizzle_lut_bytes() -> Vec(int) = ws_i4_hex("0001020304050607f8f9fafbfcfdfeff");
 
+/// Pushes an unsigned LEB128 encoding of `val` (clamped at 0) onto `buf`.
 ws_i4_push_uleb(buf: Vec(int), val: int) -> Vec(int) {
   w = loop t {
     initial rem = if val < 0 then 0 else val;
     initial .out = buf;
     initial done = false;
-    while !done && t < 12;
-    b7 = rem mod 128;
-    nxt = rem div 128;
-    b = if nxt == 0 then b7 else b7 + 128;
+    while !done && t < WS_I4_ENC[#lebMax];
+    b7 = rem mod WS_I4_ENC[#lebBase];
+    nxt = rem div WS_I4_ENC[#lebBase];
+    b = if nxt == 0 then b7 else b7 + WS_I4_ENC[#lebBase];
     rem' = nxt;
     out' = out.push(b);
     done' = nxt == 0;
@@ -92,6 +121,7 @@ ws_i4_push_uleb(buf: Vec(int), val: int) -> Vec(int) {
   w.out
 }
 
+/// Appends all bytes from `src` onto `dst` in `O(src.len)` time.
 ws_i4_append(dst: Vec(int), src: Vec(int)) -> Vec(int) {
   n = src.len;
   w = loop t {
@@ -103,40 +133,50 @@ ws_i4_append(dst: Vec(int), src: Vec(int)) -> Vec(int) {
   w.out
 }
 
+/// Frames a WebAssembly section with `sec_id` and its ULEB128 payload byte length.
 ws_i4_section(sec_id: int, payload: Vec(int)) -> Vec(int) = ws_i4_append(
   ws_i4_push_uleb([sec_id], payload.len),
   payload,
 );
 
+/// Emits a `0xfd`-prefixed WebAssembly SIMD128 instruction with ULEB128 `sub_op`.
 ws_i4_emit_simd_op(buf: Vec(int), sub_op: int) -> Vec(int) = ws_i4_push_uleb(
-  buf.push(WS_SIMD_PREFIX()),
+  buf.push(WS_I4_ENC[#simdPrefix]),
   sub_op,
 );
 
 /// Emit one widening `i8x16 x i8x16 -> i32x4` partial dot product added into top-of-stack `v128`: expects
 /// `w_local` and `a_local` as `v128` locals; emits both low-8 and high-8 halves.
 ws_i4_emit_dot16_accum(buf: Vec(int), w_local: int, a_local: int) -> Vec(int) {
-  b0 = ws_i4_emit_simd_op(buf.push(32).push(w_local), WS_SIMD_I16X8_EXT_LO_I8_S());
-  b1 = ws_i4_emit_simd_op(b0.push(32).push(a_local), WS_SIMD_I16X8_EXT_LO_I8_S());
-  b2 = ws_i4_emit_simd_op(ws_i4_emit_simd_op(b1, WS_SIMD_I32X4_DOT_I16_S()), WS_SIMD_I32X4_ADD());
-  b3 = ws_i4_emit_simd_op(b2.push(32).push(w_local), WS_SIMD_I16X8_EXT_HI_I8_S());
-  b4 = ws_i4_emit_simd_op(b3.push(32).push(a_local), WS_SIMD_I16X8_EXT_HI_I8_S());
-  ws_i4_emit_simd_op(ws_i4_emit_simd_op(b4, WS_SIMD_I32X4_DOT_I16_S()), WS_SIMD_I32X4_ADD())
+  op_get = WS_I4_CORE_OP[#localGet];
+  b0 = ws_i4_emit_simd_op(buf.push(op_get).push(w_local), WS_I4_SIMD_OP[#i16x8ExtLoI8S]);
+  b1 = ws_i4_emit_simd_op(b0.push(op_get).push(a_local), WS_I4_SIMD_OP[#i16x8ExtLoI8S]);
+  b2 = ws_i4_emit_simd_op(ws_i4_emit_simd_op(b1, WS_I4_SIMD_OP[#i32x4DotI16S]), WS_I4_SIMD_OP[#i32x4Add]);
+  b3 = ws_i4_emit_simd_op(b2.push(op_get).push(w_local), WS_I4_SIMD_OP[#i16x8ExtHiI8S]);
+  b4 = ws_i4_emit_simd_op(b3.push(op_get).push(a_local), WS_I4_SIMD_OP[#i16x8ExtHiI8S]);
+  ws_i4_emit_simd_op(ws_i4_emit_simd_op(b4, WS_I4_SIMD_OP[#i32x4DotI16S]), WS_I4_SIMD_OP[#i32x4Add])
 }
 
 /// Emit horizontal sum of 4 `i32` lanes of `v_local` sign-extended and added into `acc_local` (`i64`).
 ws_i4_emit_horiz_v4_to_i64(buf: Vec(int), v_local: int, acc_local: int) -> Vec(int) {
-  b0 = buf.push(32).push(acc_local);
-  b1 = ws_i4_emit_simd_op(b0.push(32).push(v_local), WS_SIMD_I32X4_EXTRACT()).push(0).push(172).push(124);
-  b2 = ws_i4_emit_simd_op(b1.push(32).push(v_local), WS_SIMD_I32X4_EXTRACT()).push(1).push(172).push(124);
-  b3 = ws_i4_emit_simd_op(b2.push(32).push(v_local), WS_SIMD_I32X4_EXTRACT()).push(2).push(172).push(124);
-  b4 = ws_i4_emit_simd_op(b3.push(32).push(v_local), WS_SIMD_I32X4_EXTRACT()).push(3).push(172).push(124);
-  b4.push(33).push(acc_local)
+  op_get = WS_I4_CORE_OP[#localGet];
+  op_ext = WS_I4_CORE_OP[#i64ExtendI32S];
+  op_add = WS_I4_CORE_OP[#i64Add];
+  op_ex4 = WS_I4_SIMD_OP[#i32x4Extract];
+  b0 = buf.push(op_get).push(acc_local);
+  b1 = ws_i4_emit_simd_op(b0.push(op_get).push(v_local), op_ex4).push(0).push(op_ext).push(op_add);
+  b2 = ws_i4_emit_simd_op(b1.push(op_get).push(v_local), op_ex4).push(1).push(op_ext).push(op_add);
+  b3 = ws_i4_emit_simd_op(b2.push(op_get).push(v_local), op_ex4).push(2).push(op_ext).push(op_add);
+  b4 = ws_i4_emit_simd_op(b3.push(op_get).push(v_local), op_ex4).push(3).push(op_ext).push(op_add);
+  b4.push(WS_I4_CORE_OP[#localSet]).push(acc_local)
 }
 
 local ws_i4_dot_body() -> Vec(int) {
-  b0 = [4, 1, 127, 1, 126, 10, 123, 1, 127];
-  // if (n_elems <= 0 || w_ptr < 0 || a_ptr < 0) return 0; fail closed on u64 linear-memory OOB.
+  op_get = WS_I4_CORE_OP[#localGet];
+  op_set = WS_I4_CORE_OP[#localSet];
+  op_i32 = WS_I4_CORE_OP[#i32Const];
+  op_add = WS_I4_CORE_OP[#i32Add];
+  b0 = [4, 1, WS_I4_ENC[#valI32], 1, WS_I4_ENC[#valI64], 10, WS_I4_ENC[#valV128], 1, WS_I4_ENC[#valI32]];
   b1 = ws_i4_append(
     b0,
     ws_i4_hex(
@@ -144,43 +184,70 @@ local ws_i4_dot_body() -> Vec(int) {
         ++ "3f00ad421086562001ad2002ad7c3f00ad4210865672044042000f0b",
     ),
   );
-  // local 5 = I4_LUT; local 6 = i8x16.splat(15); main SIMD128 loop while i + 32 <= n_elems
-  b2 = ws_i4_append(ws_i4_emit_simd_op(b1, WS_SIMD_V128_CONST()), ws_i4_swizzle_lut_bytes()).push(33).push(5);
-  b3 = ws_i4_emit_simd_op(b2.push(65).push(15), WS_SIMD_I8X16_SPLAT()).push(33).push(6);
+  b2 = ws_i4_append(ws_i4_emit_simd_op(b1, WS_I4_SIMD_OP[#v128Const]), ws_i4_swizzle_lut_bytes())
+    .push(op_set)
+    .push(5);
+  b3 = ws_i4_emit_simd_op(b2.push(op_i32).push(WS_I4_ENC[#nibMax]), WS_I4_SIMD_OP[#i8x16Splat])
+    .push(op_set)
+    .push(6);
   b4 = ws_i4_append(b3, ws_i4_hex("02400340200341206a20024a0d01"));
-  b5 = ws_i4_emit_simd_op(ws_i4_append(b4, [32, 0, 32, 3, 65, 1, 118, 106]), WS_SIMD_V128_LOAD())
+  b5 = ws_i4_emit_simd_op(
+    ws_i4_append(b4, [op_get, 0, op_get, 3, op_i32, 1, WS_I4_CORE_OP[#i32ShrU], op_add]),
+    WS_I4_SIMD_OP[#v128Load],
+  )
     .push(0)
     .push(0)
-    .push(33)
+    .push(op_set)
     .push(7);
-  b6 = ws_i4_emit_simd_op(ws_i4_append(b5, [32, 5, 32, 7, 32, 6]), WS_SIMD_V128_AND());
-  b7 = ws_i4_emit_simd_op(b6, WS_SIMD_I8X16_SWIZZLE()).push(33).push(8);
-  b8 = ws_i4_emit_simd_op(ws_i4_append(b7, [32, 5, 32, 7, 65, 4]), WS_SIMD_I8X16_SHR_U());
-  b9 = ws_i4_emit_simd_op(b8, WS_SIMD_I8X16_SWIZZLE()).push(33).push(9);
+  b6 = ws_i4_emit_simd_op(ws_i4_append(b5, [op_get, 5, op_get, 7, op_get, 6]), WS_I4_SIMD_OP[#v128And]);
+  b7 = ws_i4_emit_simd_op(b6, WS_I4_SIMD_OP[#i8x16Swizzle]).push(op_set).push(8);
+  b8 = ws_i4_emit_simd_op(ws_i4_append(b7, [op_get, 5, op_get, 7, op_i32, 4]), WS_I4_SIMD_OP[#i8x16ShrU]);
+  b9 = ws_i4_emit_simd_op(b8, WS_I4_SIMD_OP[#i8x16Swizzle]).push(op_set).push(9);
   shuf_lo = ws_i4_hex("00100111021203130414051506160717");
   shuf_hi = ws_i4_hex("081809190a1a0b1b0c1c0d1d0e1e0f1f");
-  b10 = ws_i4_append(ws_i4_emit_simd_op(ws_i4_append(b9, [32, 8, 32, 9]), WS_SIMD_I8X16_SHUFFLE()), shuf_lo)
-    .push(33)
+  b10 = ws_i4_append(
+    ws_i4_emit_simd_op(ws_i4_append(b9, [op_get, 8, op_get, 9]), WS_I4_SIMD_OP[#i8x16Shuffle]),
+    shuf_lo,
+  )
+    .push(op_set)
     .push(10);
-  b11 = ws_i4_append(ws_i4_emit_simd_op(ws_i4_append(b10, [32, 8, 32, 9]), WS_SIMD_I8X16_SHUFFLE()), shuf_hi)
-    .push(33)
+  b11 = ws_i4_append(
+    ws_i4_emit_simd_op(ws_i4_append(b10, [op_get, 8, op_get, 9]), WS_I4_SIMD_OP[#i8x16Shuffle]),
+    shuf_hi,
+  )
+    .push(op_set)
     .push(11);
-  b12 = ws_i4_emit_simd_op(ws_i4_append(b11, [32, 1, 32, 3, 106]), WS_SIMD_V128_LOAD())
+  b12 = ws_i4_emit_simd_op(ws_i4_append(b11, [op_get, 1, op_get, 3, op_add]), WS_I4_SIMD_OP[#v128Load])
     .push(0)
     .push(0)
-    .push(33)
+    .push(op_set)
     .push(12);
-  b13 = ws_i4_emit_simd_op(ws_i4_append(b12, [32, 1, 32, 3, 106]), WS_SIMD_V128_LOAD())
+  b13 = ws_i4_emit_simd_op(ws_i4_append(b12, [op_get, 1, op_get, 3, op_add]), WS_I4_SIMD_OP[#v128Load])
     .push(0)
     .push(16)
-    .push(33)
+    .push(op_set)
     .push(13);
   z16 = ws_i4_hex("00000000000000000000000000000000");
-  b14 = ws_i4_append(ws_i4_emit_simd_op(b13, WS_SIMD_V128_CONST()), z16);
+  b14 = ws_i4_append(ws_i4_emit_simd_op(b13, WS_I4_SIMD_OP[#v128Const]), z16);
   b15 = ws_i4_emit_dot16_accum(b14, 10, 12);
-  b16 = ws_i4_emit_dot16_accum(b15, 11, 13).push(33).push(14);
+  b16 = ws_i4_emit_dot16_accum(b15, 11, 13).push(op_set).push(14);
   b17 = ws_i4_emit_horiz_v4_to_i64(b16, 14, 4);
-  b18 = ws_i4_append(b17, [32, 3, 65, 32, 106, 33, 3, 12, 0, 11, 11]);
+  b18 = ws_i4_append(
+    b17,
+    [
+      op_get,
+      3,
+      op_i32,
+      32,
+      op_add,
+      op_set,
+      3,
+      WS_I4_CORE_OP[#br],
+      0,
+      WS_I4_CORE_OP[#end],
+      WS_I4_CORE_OP[#end],
+    ],
+  );
   ws_i4_append(
     b18,
     ws_i4_hex(
@@ -196,17 +263,21 @@ local ws_i4_dot_body() -> Vec(int) {
 ws_emit_i4_dot_module(target_id: int, is_cryptosafe: bool, secret_index: bool) -> Vec(int)
   | #targetBlocker
   | #invalidTarget
-  | #cryptosafeViolation = if target_id == WS_TARGET_SCALAR() { #targetBlocker } else if target_id
-  != WS_TARGET_SIMD128() { #invalidTarget } else if is_cryptosafe && secret_index {
+  | #cryptosafeViolation = if target_id == WS_I4_TARGET[#scalar] { #targetBlocker } else if target_id
+  != WS_I4_TARGET[#simd128] { #invalidTarget } else if is_cryptosafe && secret_index {
   #cryptosafeViolation
 } else {
-  sec_type = ws_i4_section(1, [1, 96, 3, 127, 127, 127, 1, 126]);
-  sec_func = ws_i4_section(3, [1, 0]);
-  sec_mem = ws_i4_section(5, [1, 1, 2, 16]);
-  sec_exp = ws_i4_section(7, ws_i4_hex("02066d656d6f727902000669345f646f740000"));
+  vi32 = WS_I4_ENC[#valI32];
+  sec_type = ws_i4_section(
+    WS_I4_ENC[#secType],
+    [1, WS_I4_ENC[#funcTy], 3, vi32, vi32, vi32, 1, WS_I4_ENC[#valI64]],
+  );
+  sec_func = ws_i4_section(WS_I4_ENC[#secFunc], [1, 0]);
+  sec_mem = ws_i4_section(WS_I4_ENC[#secMem], [1, 1, 2, 16]);
+  sec_exp = ws_i4_section(WS_I4_ENC[#secExp], ws_i4_hex("02066d656d6f727902000669345f646f740000"));
   body = ws_i4_dot_body();
   code_payload = ws_i4_append(ws_i4_push_uleb([1], body.len), body);
-  sec_code = ws_i4_section(10, code_payload);
+  sec_code = ws_i4_section(WS_I4_ENC[#secCode], code_payload);
   m0 = ws_i4_append([0, 97, 115, 109, 1, 0, 0, 0], sec_type);
   m1 = ws_i4_append(m0, sec_func);
   m2 = ws_i4_append(m1, sec_mem);
@@ -217,20 +288,20 @@ ws_emit_i4_dot_module(target_id: int, is_cryptosafe: bool, secret_index: bool) -
 /// Linear O(N) benchmark emitting `n` SIMD128 `i8x16.swizzle` + `i32x4.add` instruction groups.
 ws_i4_bench_emit_ops(n: int) -> Vec(int) {
   w = loop t {
-    initial .out = ws_i4_append(ws_i4_emit_simd_op([], WS_SIMD_V128_CONST()), ws_i4_swizzle_lut_bytes());
+    initial .out = ws_i4_append(ws_i4_emit_simd_op([], WS_I4_SIMD_OP[#v128Const]), ws_i4_swizzle_lut_bytes());
     while t < n;
-    b0 = ws_i4_emit_simd_op(out, WS_SIMD_I8X16_SWIZZLE());
-    out' = ws_i4_emit_simd_op(b0, WS_SIMD_I32X4_ADD());
+    b0 = ws_i4_emit_simd_op(out, WS_I4_SIMD_OP[#i8x16Swizzle]);
+    out' = ws_i4_emit_simd_op(b0, WS_I4_SIMD_OP[#i32x4Add]);
   };
-  w.out.push(11)
+  w.out.push(WS_I4_CORE_OP[#end])
 }
 
 /// Self-check covering `i4_dot` emission, fail-closed blockers, and signed nibble decode.
 ws_i4_self_check() -> int {
-  mod_b = ws_emit_i4_dot_module(WS_TARGET_SIMD128(), false, false)
+  mod_b = ws_emit_i4_dot_module(WS_I4_TARGET[#simd128], false, false)
     else (#targetBlocker | #invalidTarget | #cryptosafeViolation) -> [];
-  blk = match ws_emit_i4_dot_module(WS_TARGET_SCALAR(), false, false) { #targetBlocker -> 1, _ -> 0 };
-  cs = match ws_emit_i4_dot_module(WS_TARGET_SIMD128(), true, true) { #cryptosafeViolation -> 1, _ -> 0 };
+  blk = match ws_emit_i4_dot_module(WS_I4_TARGET[#scalar], false, false) { #targetBlocker -> 1, _ -> 0 };
+  cs = match ws_emit_i4_dot_module(WS_I4_TARGET[#simd128], true, true) { #cryptosafeViolation -> 1, _ -> 0 };
   inv = match ws_emit_i4_dot_module(99, false, false) { #invalidTarget -> 1, _ -> 0 };
   d_neg = ws_i4_decode_nibble(8) else #invalidNibble -> 0;
   d_pos = ws_i4_decode_nibble(7) else #invalidNibble -> 0;

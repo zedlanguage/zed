@@ -8,6 +8,7 @@ import bytes_util.{EXT_OP, fits_i32, fits_i8, fits_u32, push_u32, push_u64};
 import encode_simd.{calc_modrm_rr, emit_modrm_mem, enc_bmi_ext, enc_simd_ext, enc_sse2, push_opt_rex, reg_ok};
 import inst.{OP, REG, X64Inst};
 import x64_enc_consts.{MODRM, OPC, OPC_0F, PFX, REGBITS, REX, SIB, WIDTH};
+import x64_op_bimap.{GPR_RI_EXT, GPR_RR_OPC, SHIFT_CL_EXT, SHIFT_RI_EXT};
 
 local emit_modrm_sib(buf: [int], reg: int, base: int, index: int, scale: int, disp: int) -> [int] {
   reg3 = bitAnd(reg, REGBITS[#low3_mask]);
@@ -31,20 +32,14 @@ local enc_gpr_rr(buf: [int], i: X64Inst) -> [int] | #invalidInst {
       .push(OPC_0F[#imul_rr])
       .push(calc_modrm_rr(i.dst, i.src))
   } else {
-    opc = if i.op == OP[#add_rr] then OPC[#add_rr] else if i.op == OP[#sub_rr] then OPC[#sub_rr] else if i.op
-      == OP[#and_rr] then OPC[#and_rr] else if i.op == OP[#or_rr] then OPC[#or_rr] else if i.op
-      == OP[#xor_rr] then OPC[#xor_rr] else if i.op == OP[#cmp_rr] then OPC[#cmp_rr] else if i.op
-      == OP[#test_rr] then OPC[#test_rr] else OPC[#mov_mr];
+    opc = GPR_RR_OPC[i.op] else #notFound -> OPC[#mov_mr];
     push_opt_rex(buf, 1, i.src, 0, i.dst, true).push(opc).push(calc_modrm_rr(i.src, i.dst))
   }
 }
 
 local enc_gpr_ri(buf: [int], i: X64Inst) -> [int] | #invalidInst {
   if !reg_ok(i.dst) || !fits_i32(i.imm) { #invalidInst } else {
-    ext = if i.op == OP[#add_ri] then MODRM[#ext_add] else if i.op
-      == OP[#sub_ri] then MODRM[#ext_sub_shr] else if i.op
-      == OP[#cmp_ri] then MODRM[#ext_cmp_sar] else if i.op
-      == OP[#and_ri] then MODRM[#ext_and_shl] else MODRM[#ext_xor];
+    ext = GPR_RI_EXT[i.op] else #outOfBounds -> MODRM[#ext_xor];
     b0 = push_opt_rex(buf, 1, 0, 0, i.dst, true);
     if fits_i8(i.imm) {
       b0.push(OPC[#alu_ri8]).push(calc_modrm_rr(ext, i.dst)).push(bitAnd(i.imm, WIDTH[#byte_mask]))
@@ -63,14 +58,12 @@ local enc_gpr_unary_shift(buf: [int], i: X64Inst) -> [int] | #invalidInst {
       .push(OPC[#grp3])
       .push(calc_modrm_rr(MODRM[#ext_cmp_sar], i.src))
   } else if op >= OP[#shl_cl] && op <= OP[#shr_cl] {
-    ext = if op == OP[#shl_cl] then MODRM[#ext_and_shl] else if op
-      == OP[#sar_cl] then MODRM[#ext_cmp_sar] else MODRM[#ext_sub_shr];
+    ext = SHIFT_CL_EXT[op] else #outOfBounds -> MODRM[#ext_sub_shr];
     if !reg_ok(i.dst) then #invalidInst else push_opt_rex(buf, 1, 0, 0, i.dst, true)
       .push(OPC[#shift_cl])
       .push(calc_modrm_rr(ext, i.dst))
   } else if op >= OP[#shl_ri] && op <= OP[#shr_ri] {
-    ext = if op == OP[#shl_ri] then MODRM[#ext_and_shl] else if op
-      == OP[#sar_ri] then MODRM[#ext_cmp_sar] else MODRM[#ext_sub_shr];
+    ext = SHIFT_RI_EXT[op] else #outOfBounds -> MODRM[#ext_sub_shr];
     if !reg_ok(i.dst) || i.imm < 0 || i.imm > WIDTH[#shift_mask_64] then #invalidInst else push_opt_rex(
       buf,
       1,

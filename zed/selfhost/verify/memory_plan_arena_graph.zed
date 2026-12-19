@@ -70,8 +70,8 @@ local push_nested_int(tbl: [[int]], idx: int, val: int) -> [[int]] = if idx < 0 
 } else {
   empty_row: [int] = [];
   row = tbl[idx] else #outOfBounds -> empty_row;
-  tbl1 = tbl.set(idx, empty_row) else #outOfBounds -> tbl;
-  tbl1.set(idx, row.push(val)) else #outOfBounds -> tbl1
+  tbl1: [[int]] = tbl.set(idx, empty_row) else #outOfBounds -> [];
+  tbl1.set(idx, row.push(val)) else #outOfBounds -> []
 };
 
 /// Adds an undirected edge `(a, b)` to [adj] when `a != b`.
@@ -113,7 +113,7 @@ local mark_ins_escaped(ins: [ValueId], is_rc: [bool], he: [bool]) -> [bool] = lo
   initial .out = he;
   while i < ins.len;
   iv = ins[i] else #outOfBounds -> -1;
-  out' = if is_rc_val(is_rc, iv) then (out.set(iv, true) else #outOfBounds -> out) else out;
+  out' = if is_rc_val(is_rc, iv) then (out.set(iv, true) else #outOfBounds -> []) else out;
 }.out;
 
 /// Marks non-fresh escaping value origins and `@cryptosafe`/`Par*` definitions in [hard_escape].
@@ -134,7 +134,7 @@ local mark_non_fresh_origins(
         || ri >= ridx.in_crypto.len
         || (ridx.in_crypto[ri] else #outOfBounds -> true)
         || (ridx.in_par[ri] else #outOfBounds -> true);
-      if blocked { he.set(vi, true) else #outOfBounds -> he } else if !is_arena_fresh_alloc(module, vi) {
+      if blocked { he.set(vi, true) else #outOfBounds -> [] } else if !is_arena_fresh_alloc(module, vi) {
         esc = match vd.origin {
           #regionParam(reg_id, _) -> if reg_id < 0 || reg_id >= module.regions.len { true } else {
             (module.regions[reg_id] else #outOfBounds -> arena_def_region()).kind == #function
@@ -152,7 +152,7 @@ local mark_non_fresh_origins(
             }
           },
         };
-        if esc then (he.set(vi, true) else #outOfBounds -> he) else he
+        if esc then (he.set(vi, true) else #outOfBounds -> []) else he
       } else { he }
     };
   }.he
@@ -325,7 +325,7 @@ verify_flow_graph_build(
       rv = reg.results[rvi] else #outOfBounds -> -1;
       rv_rc = is_rc_val(is_rc, rv);
       rr' = if rv_rc then push_nested_int(rr, rv, rid) else rr;
-      h1' = if rv_rc && reg.kind == #function then (h1.set(rv, true) else #outOfBounds -> h1) else h1;
+      h1' = if rv_rc && reg.kind == #function then (h1.set(rv, true) else #outOfBounds -> []) else h1;
     };
     n_pass = loop ni {
       initial .a1 = adj;
@@ -344,7 +344,7 @@ verify_flow_graph_build(
           iv = ins[ii] else #outOfBounds -> -1;
           iv_rc = is_rc_val(is_rc, iv);
           u1' = if iv_rc then push_nested_int(u1, iv, rid) else u1;
-          hu' = if iv_rc && blocked then (hu.set(iv, true) else #outOfBounds -> hu) else hu;
+          hu' = if iv_rc && blocked then (hu.set(iv, true) else #outOfBounds -> []) else hu;
         };
         (a_kind, h_kind) = add_node_adj(module, nd.kind, ins, outs, is_rc, a1, u_pass.hu);
         a1' = add_try_reuse_edges(module, rc_plan, nid, is_rc, a_kind);

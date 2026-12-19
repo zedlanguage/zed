@@ -11,7 +11,7 @@ import zir.validate_ports.par_fork.{check_guard_poly_viol};
 import zir.validate_ports.lin_state.{LinState, lin_fold_fixed, lin_fold_poly, lin_take_sum};
 import zir.validate_ports.state_graph_ext.{canon_val, region_get};
 import zir.validate_ports.tokens.{TokenSet, TokenSummary, token_set_empty};
-import zir.validate_ports.types.{MSG_ALIAS_CHILD, MSG_FORK, MSG_RET_USED, PolyViolTable};
+import zir.validate_ports.types.{PolyViolTable, port_msg};
 import zir.validate_ports.types_lin.{
   LinCtx,
   lin_ctx_consume,
@@ -130,7 +130,7 @@ local absorb_dag_chunks(c: LinCtx, st: LinState, plan: DagSchedulePlan, outer: [
       #err(e) -> {
         err' = #some(e);
       },
-      #ok((used_f, inter_f2)) -> match lin_fold_fixed(c, cur1, used_f, MSG_FORK) {
+      #ok((used_f, inter_f2)) -> match lin_fold_fixed(c, cur1, used_f, port_msg(#fork)) {
         #err(e) -> {
           err' = #some(e);
         },
@@ -144,7 +144,7 @@ local absorb_dag_chunks(c: LinCtx, st: LinState, plan: DagSchedulePlan, outer: [
             inter_poly,
             cur2.pv,
           );
-          cur' = lin_fold_poly(c, cur2 with { pv = pv2 }, used_p, MSG_FORK);
+          cur' = lin_fold_poly(c, cur2 with { pv = pv2 }, used_p, port_msg(#fork));
           inter_fixed' = inter_f2;
           inter_poly' = inter_p2;
         },
@@ -187,7 +187,7 @@ local check_dag_output_sources(
     (chunk, ridx) = (src.chunk_idx, src.result_idx);
     v = dag_chunk_result_val(c.m, plan, chunk, ridx);
     if v >= 0 && get_bool(c.state, v, false) {
-      match lin_ctx_consume(c, inter_fixed, #val(canon_val(c.m, v)), v, MSG_RET_USED) {
+      match lin_ctx_consume(c, inter_fixed, #val(canon_val(c.m, v)), v, port_msg(#retUsed)) {
         #err(e) -> {
           err' = #some(e);
         },
@@ -196,7 +196,7 @@ local check_dag_output_sources(
         },
       };
     } else if v >= 0 && get_int(c.val_poly, v, -1) >= 0 {
-      (nxt, pv2) = lin_ctx_consume_poly(c, inter_poly, pv, v, MSG_RET_USED);
+      (nxt, pv2) = lin_ctx_consume_poly(c, inter_poly, pv, v, port_msg(#retUsed));
       inter_poly' = nxt;
       pv' = pv2;
     };
@@ -233,7 +233,7 @@ local collect_dag_chunk_fixed(
   c,
   sub.consumed_outer,
   sub.returned_outer,
-  MSG_ALIAS_CHILD,
+  port_msg(#aliasChild),
 ) {
   #err(e) -> #err(e),
   #ok(used0) -> {
@@ -252,7 +252,7 @@ local collect_dag_chunk_fixed(
         #outerInput(slot) -> {
           fv = get_int(outer, slot, -1);
           if fv >= 0 {
-            match lin_ctx_consume(c, used, #val(canon_val(c.m, fv)), fv, MSG_ALIAS_CHILD) {
+            match lin_ctx_consume(c, used, #val(canon_val(c.m, fv)), fv, port_msg(#aliasChild)) {
               #err(e) -> {
                 err' = #some(e);
               },
@@ -265,7 +265,7 @@ local collect_dag_chunk_fixed(
         #chunkOutput(chunk, result_idx) -> {
           pv = dag_chunk_result_val(c.m, plan, chunk, result_idx);
           if pv >= 0 {
-            match lin_ctx_consume(c, inter, #val(canon_val(c.m, pv)), pv, MSG_FORK) {
+            match lin_ctx_consume(c, inter, #val(canon_val(c.m, pv)), pv, port_msg(#fork)) {
               #err(e) -> {
                 err' = #some(e);
               },
@@ -305,7 +305,13 @@ local collect_dag_chunk_poly(
   inter0: TokenSet,
   pv0: PolyViolTable,
 ) -> (TokenSet, TokenSet, PolyViolTable) {
-  (used0, pv1) = lin_ctx_consume_poly_all(c, sub.consumed_outer, sub.returned_outer, pv0, MSG_ALIAS_CHILD);
+  (used0, pv1) = lin_ctx_consume_poly_all(
+    c,
+    sub.consumed_outer,
+    sub.returned_outer,
+    pv0,
+    port_msg(#aliasChild),
+  );
   pidxs = concat_ints(sub.consumed_param_indices, sub.returned_param_indices);
   loop i {
     initial used = used0;
@@ -321,7 +327,7 @@ local collect_dag_chunk_poly(
       #outerInput(slot) -> {
         fv = get_int(outer, slot, -1);
         if fv >= 0 {
-          (u2, pv2) = lin_ctx_consume_poly(c, used, pv, fv, MSG_ALIAS_CHILD);
+          (u2, pv2) = lin_ctx_consume_poly(c, used, pv, fv, port_msg(#aliasChild));
           used' = u2;
           pv' = pv2;
         };
@@ -329,7 +335,7 @@ local collect_dag_chunk_poly(
       #chunkOutput(chunk, result_idx) -> {
         rv = dag_chunk_result_val(c.m, plan, chunk, result_idx);
         if rv >= 0 {
-          (i2, pv2) = lin_ctx_consume_poly(c, inter, pv, rv, MSG_FORK);
+          (i2, pv2) = lin_ctx_consume_poly(c, inter, pv, rv, port_msg(#fork));
           inter' = i2;
           pv' = pv2;
         };

@@ -153,7 +153,11 @@ local collect_unit_fns(ast: AstArena, top_decls: [DeclId], it: StringInterner, r
       while !done;
       match arena_decl(ast, cur) {
         #annotated(a) -> {
-          anns' = anns ++ a.annots;
+          anns' = loop k {
+            initial .acc = anns;
+            while k < a.annots.len;
+            acc' = match a.annots[k] { #outOfBounds -> acc, x -> acc.push(x) };
+          }.acc;
           cur' = a.decl;
         },
         _ -> {

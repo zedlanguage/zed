@@ -7,6 +7,7 @@ import bytes_util.{EXT_OP};
 import decode_mem.{DecodeResult, byte_at, decode_mem_op};
 import inst.{OP, evex_pred_ok, evex_pred_pack, inst_mem, inst_rr, mk_inst};
 import x64_enc_consts.{EVEX, MODRM, OPC_0F, OPC_BMI, OPC_EVEX, OPC_SSE, PFX, REGBITS, VEX, WIDTH};
+import x64_op_bimap.{BMI_GRP_EXT, F3_BIT_OPC, SSE_F2_OPC};
 
 /// Fixed encoded byte lengths for VEX, EVEX, and SSE SIMD forms.
 local SIMD_LEN = {
@@ -96,8 +97,7 @@ dec_vex3(buf: [int], off: int) -> DecodeResult | #decodeError {
         && r == 0
         && reg_f >= MODRM[#ext_blsr]
         && reg_f <= MODRM[#ext_neg] {
-        bop = if reg_f == MODRM[#ext_neg] then EXT_OP[#bmi_blsi] else if reg_f
-          == MODRM[#ext_blsr] then EXT_OP[#bmi_blsr] else EXT_OP[#bmi_blsmsk];
+        bop = BMI_GRP_EXT.inv[reg_f] else #outOfBounds -> EXT_OP[#bmi_blsmsk];
         DecodeResult(inst: inst_rr(bop, vvvv, rm_reg), next_off: off + SIMD_LEN[#vex3])
       } else if pp == VEX[#pp_none] && map == VEX[#map_0f38] && w == 1 && opc == OPC_BMI[#bzhi] {
         DecodeResult(
@@ -234,9 +234,7 @@ dec_sse_f2(buf: [int], off: int, has_rex: bool, rw: int, rr: int, rx: int, rb: i
           next_off: off + SIMD_LEN[#sse_0f_rr],
         )
       } else if rw != 0 || has_rex && rr == 0 && rb == 0 { #decodeError } else {
-        op = if b1 == OPC_SSE[#addsd] then OP[#addsd] else if b1 == OPC_SSE[#subsd] then OP[#subsd] else if b1
-          == OPC_SSE[#mulsd] then OP[#mulsd] else if b1 == OPC_SSE[#divsd] then OP[#divsd] else if b1
-          == OPC_SSE[#sqrtsd] then OP[#sqrtsd] else -1;
+        op = SSE_F2_OPC.inv[b1] else #notFound -> -1;
         if op < 0 then #decodeError else DecodeResult(
           inst: inst_rr(op, dst, src),
           next_off: off + SIMD_LEN[#sse_0f_rr],
@@ -354,8 +352,7 @@ dec_f3_bitmanip(buf: [int], off: int, has_rex: bool, rw: int, rr: int, rx: int, 
     || rw != 1
     || rx != 0
     || shr(m, MODRM[#mod_shift]) != MODRM[#mod_reg_val] { #decodeError } else {
-    op = if b1 == OPC_0F[#popcnt] then OP[#popcnt] else if b1 == OPC_0F[#lzcnt] then OP[#lzcnt] else if b1
-      == OPC_0F[#tzcnt] then OP[#tzcnt] else -1;
+    op = F3_BIT_OPC.inv[b1] else #notFound -> -1;
     if op < 0 then #decodeError else DecodeResult(
       inst: inst_rr(
         op,

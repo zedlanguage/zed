@@ -354,9 +354,14 @@ rewrite_producer_with_consumers(
       while i < next_accs.len;
       a' = a.push(get_int(next_accs, i, NO_IDX));
     }.a;
-    regs_pb = m3.regions.set(prod.prod_body, pb with { params = pb_params2, results = pb_res2 })
-      else #outOfBounds -> m3.regions;
-    m4 = reindex_region_params(m3 with { regions = regs_pb }, prod.prod_body);
+    empty_rs: [Region] = [];
+    m3b = if prod.prod_body >= 0 && prod.prod_body < m3.regions.len {
+      m3 with {
+        regions = m3.regions.set(prod.prod_body, pb with { params = pb_params2, results = pb_res2 })
+          else #outOfBounds -> empty_rs,
+      }
+    } else { m3 };
+    m4 = reindex_region_params(m3b, prod.prod_body);
     m5 = set_node_io(m4, prod.prod_theta, new_t_ins, new_t_outs);
     m6 = topo_reorder_region(m5, prod.prod_body);
     // 4. If producer has an outer guard #gamma, update br_zero/br_run results and gamma outputs.

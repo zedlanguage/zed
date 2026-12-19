@@ -1,0 +1,497 @@
+//! Pure-Zed algorithmic ARM Cortex-M (`Thumb-1` / `Thumb-2` / `Armv7E-M`) instruction encoder & decoder
+//! (`PortCaps = []`). Every 16-bit Thumb-1 and 32-bit Thumb-2 instruction is assembled and decoded directly
+//! from architectural bitfields and grouped `BiMap`s with `decode(encode(i)) == i`.
+
+/// Bijective map (`BiMap`) of canonical Cortex-M Thumb-1/Thumb-2 opcodes (`0..=31`).
+CM_OP = {
+  #mov_imm <-> 0,
+  #cmp_imm <-> 1,
+  #add_imm3 <-> 2,
+  #sub_imm3 <-> 3,
+  #add_reg <-> 4,
+  #sub_reg <-> 5,
+  #lsl_imm <-> 6,
+  #lsr_imm <-> 7,
+  #asr_imm <-> 8,
+  #and_reg <-> 9,
+  #eor_reg <-> 10,
+  #orr_reg <-> 11,
+  #mul_reg <-> 12,
+  #mov_hi <-> 13,
+  #ldr_imm <-> 14,
+  #str_imm <-> 15,
+  #push <-> 16,
+  #pop <-> 17,
+  #bx <-> 18,
+  #b_cond <-> 19,
+  #b_uncond <-> 20,
+  #nop <-> 21,
+  #wfi <-> 22,
+  #bkpt <-> 23,
+  #movw <-> 24,
+  #movt <-> 25,
+  #bl <-> 26,
+  #sdiv <-> 27,
+  #udiv <-> 28,
+  #mla <-> 29,
+  #vadd_f32 <-> 30,
+  #vmul_f32 <-> 31,
+};
+
+/// Bijective map (`BiMap`) of ARM Cortex-M general-purpose registers (`r0..=r15`).
+CM_REG = {
+  #r0 <-> 0,
+  #r1 <-> 1,
+  #r2 <-> 2,
+  #r3 <-> 3,
+  #r4 <-> 4,
+  #r5 <-> 5,
+  #r6 <-> 6,
+  #r7 <-> 7,
+  #r8 <-> 8,
+  #r9 <-> 9,
+  #r10 <-> 10,
+  #r11 <-> 11,
+  #r12 <-> 12,
+  #sp <-> 13,
+  #lr <-> 14,
+  #pc <-> 15,
+};
+
+/// Bijective map (`BiMap`) of ARM branch condition codes (`0..=13`, excluding `AL`/`NV`).
+CM_COND = {
+  #eq <-> 0,
+  #ne <-> 1,
+  #cs <-> 2,
+  #cc <-> 3,
+  #mi <-> 4,
+  #pl <-> 5,
+  #vs <-> 6,
+  #vc <-> 7,
+  #hi <-> 8,
+  #ls <-> 9,
+  #ge <-> 10,
+  #lt <-> 11,
+  #gt <-> 12,
+  #le <-> 13,
+};
+
+/// Bijective map (`BiMap`) from Thumb-1 shift opcode ID (`6..=8`) to architectural top-5 base pattern.
+local T16_SHIFT_PAT = { 6 <-> 0, 7 <-> 2048, 8 <-> 4096 };
+
+/// Bijective map (`BiMap`) from Thumb-1 3-operand ALU opcode ID (`2..=5`) to top-7 base pattern.
+local T16_ALU3_PAT = { 4 <-> 6144, 5 <-> 6656, 2 <-> 7168, 3 <-> 7680 };
+
+/// Bijective map (`BiMap`) from Thumb-1 2-operand data-processing opcode ID (`9..=12`) to top-10 pattern.
+local T16_DP_PAT = { 9 <-> 16384, 10 <-> 16448, 11 <-> 17152, 12 <-> 17216 };
+
+/// Architectural bitfield masks, shifts, and operand limits for Thumb-1/Thumb-2 encoding.
+CM_BITS = {
+  #invalid_op -> -1,
+  #width_t16 -> 2,
+  #width_t32 -> 4,
+  #m3 -> 7,
+  #m4 -> 15,
+  #m5 -> 31,
+  #m8 -> 255,
+  #m9 -> 511,
+  #m10 -> 1023,
+  #m11 -> 2047,
+  #m16 -> 65535,
+  #s1 -> 1,
+  #s2 -> 2,
+  #s3 -> 3,
+  #s5 -> 5,
+  #s6 -> 6,
+  #s7 -> 7,
+  #s8 -> 8,
+  #s10 -> 10,
+  #s11 -> 11,
+  #s12 -> 12,
+  #s13 -> 13,
+  #s21 -> 21,
+  #s22 -> 22,
+  #s23 -> 23,
+  #s24 -> 24,
+  #cond_max -> 13,
+  #ldr_off_max -> 124,
+  #bcond_min -> -256,
+  #bcond_max -> 254,
+  #buncond_min -> -2048,
+  #buncond_max -> 2046,
+  #bl_min -> -16777216,
+  #bl_max -> 16777214,
+  #t32_prefix_min -> 29,
+  #bcond_sign -> 128,
+  #buncond_sign -> 1024,
+  #bl_sign -> 8388608,
+};
+
+/// Architectural opcode base patterns and decode masks for Thumb-1 control and Thumb-2 halfwords.
+CM_PAT = {
+  #t16_mov_imm -> 8192,
+  #t16_cmp_imm -> 10240,
+  #t16_mov_hi -> 17920,
+  #t16_bx -> 18176,
+  #t16_str_imm -> 24576,
+  #t16_ldr_imm -> 26624,
+  #t16_push -> 46080,
+  #t16_pop -> 48128,
+  #t16_bkpt -> 48640,
+  #t16_nop -> 48896,
+  #t16_wfi -> 48944,
+  #t16_b_cond -> 53248,
+  #t16_b_uncond -> 57344,
+  #m_top4 -> 61440,
+  #m_top5 -> 63488,
+  #m_top7 -> 65024,
+  #m_top8 -> 65280,
+  #m_top10 -> 65472,
+  #m_bx -> 65415,
+  #t32_movw -> 62016,
+  #t32_movt -> 62144,
+  #m_t32_mov -> 64496,
+  #t32_bl1 -> 61440,
+  #t32_bl2 -> 53248,
+  #t32_sdiv -> 64400,
+  #t32_udiv -> 64432,
+  #t32_div2 -> 61680,
+  #t32_mla1 -> 64256,
+  #m_t32_mla1 -> 65520,
+  #m_t32_mla2 -> 240,
+  #t32_vadd -> 60976,
+  #t32_vmul -> 60960,
+  #m_t32_vfp1 -> 65456,
+  #t32_vfp2 -> 2560,
+  #m_t32_vfp2 -> 3920,
+};
+
+/// Canonical structured representation of a single ARM Cortex-M Thumb-1 or Thumb-2 instruction.
+struct CmInst { op: int, rd: int, rn: int, rm: int, ra: int, imm: int, cond: int }
+
+/// Encoded result of a Cortex-M instruction (`width` is `2` for Thumb-1 or `4` for Thumb-2).
+struct EncodedInst { ok: bool, width: int, hw1: int, hw2: int }
+
+/// Constructs a canonical [CmInst] with all architectural operand slots explicitly populated.
+mk_cm_inst(op: int, rd: int, rn: int, rm: int, ra: int, imm: int, cond: int) -> CmInst {
+  CmInst(op:, rd:, rn:, rm:, ra:, imm:, cond:)
+}
+
+/// Returns a fail-closed invalid [CmInst] sentinel (`op == -1`).
+invalid_cm_inst() -> CmInst = mk_cm_inst(CM_BITS[#invalid_op], 0, 0, 0, 0, 0, 0);
+
+local bad_enc() -> EncodedInst = EncodedInst(ok: false, width: 0, hw1: 0, hw2: 0);
+
+local ok_t16(hw1: int) -> EncodedInst {
+  EncodedInst(ok: true, width: CM_BITS[#width_t16], hw1: bitAnd(hw1, CM_BITS[#m16]), hw2: 0)
+}
+
+local ok_t32(hw1: int, hw2: int) -> EncodedInst {
+  h1 = bitAnd(hw1, CM_BITS[#m16]);
+  h2 = bitAnd(hw2, CM_BITS[#m16]);
+  EncodedInst(ok: true, width: CM_BITS[#width_t32], hw1: h1, hw2: h2)
+}
+
+local bf(w: int, sh: int[0..], m: int) -> int = bitAnd(shr(w, sh), m);
+
+local or3(a: int, b: int, c: int) -> int = bitOr(a, bitOr(b, c));
+
+local or4(a: int, b: int, c: int, d: int) -> int = bitOr(bitOr(a, b), bitOr(c, d));
+
+local in_rng(v: int, lo: int, hi: int) -> bool = v >= lo && v <= hi;
+
+local ok_lo(r: int) -> bool = in_rng(r, 0, CM_BITS[#m3]);
+
+local ok_hi(r: int) -> bool = in_rng(r, 0, CM_BITS[#m4]);
+
+local ok_t32_reg(r: int) -> bool = in_rng(r, 0, CM_REG[#r12]) || r == CM_REG[#lr];
+
+local even(v: int) -> bool = v mod CM_BITS[#width_t16] == 0;
+
+/// Returns `true` when [hw1] starts a 32-bit Thumb-2 instruction (`bits[15:11] in 29..=31`).
+is_thumb2_prefix(hw1: int) -> bool = bf(hw1, CM_BITS[#s11], CM_BITS[#m5]) >= CM_BITS[#t32_prefix_min];
+
+/// Encodes 16-bit Thumb-1 ALU, shift, load/store, stack, branch, and system instructions.
+local encode_t16(i: CmInst) -> EncodedInst {
+  op = i.op;
+  if op == CM_OP[#mov_imm] || op == CM_OP[#cmp_imm] {
+    reg = if op == CM_OP[#mov_imm] { i.rd } else { i.rn };
+    b = if op == CM_OP[#mov_imm] { CM_PAT[#t16_mov_imm] } else { CM_PAT[#t16_cmp_imm] };
+    if ok_lo(reg) && in_rng(i.imm, 0, CM_BITS[#m8]) { ok_t16(or3(b, shl(reg, CM_BITS[#s8]), i.imm)) } else {
+      bad_enc()
+    }
+  } else if in_rng(op, CM_OP[#add_imm3], CM_OP[#sub_reg]) {
+    b = T16_ALU3_PAT[op] else #outOfBounds -> 0;
+    f6 = if op <= CM_OP[#sub_imm3] { i.imm } else { i.rm };
+    if ok_lo(i.rd) && ok_lo(i.rn) && ok_lo(f6) {
+      ok_t16(or4(b, shl(f6, CM_BITS[#s6]), shl(i.rn, CM_BITS[#s3]), i.rd))
+    } else { bad_enc() }
+  } else if in_rng(op, CM_OP[#lsl_imm], CM_OP[#asr_imm]) {
+    b = T16_SHIFT_PAT[op] else #outOfBounds -> 0;
+    if ok_lo(i.rd) && ok_lo(i.rm) && in_rng(i.imm, CM_BITS[#s1], CM_BITS[#m5]) {
+      ok_t16(or4(b, shl(i.imm, CM_BITS[#s6]), shl(i.rm, CM_BITS[#s3]), i.rd))
+    } else { bad_enc() }
+  } else if in_rng(op, CM_OP[#and_reg], CM_OP[#mul_reg]) {
+    b = T16_DP_PAT[op] else #outOfBounds -> 0;
+    if ok_lo(i.rd) && ok_lo(i.rm) { ok_t16(or3(b, shl(i.rm, CM_BITS[#s3]), i.rd)) } else { bad_enc() }
+  } else if op == CM_OP[#mov_hi] {
+    if ok_hi(i.rd) && ok_hi(i.rm) {
+      d = shl(shr(i.rd, CM_BITS[#s3]), CM_BITS[#s7]);
+      ok_t16(or4(CM_PAT[#t16_mov_hi], d, shl(i.rm, CM_BITS[#s3]), bitAnd(i.rd, CM_BITS[#m3])))
+    } else { bad_enc() }
+  } else if op == CM_OP[#ldr_imm] || op == CM_OP[#str_imm] {
+    b = if op == CM_OP[#ldr_imm] { CM_PAT[#t16_ldr_imm] } else { CM_PAT[#t16_str_imm] };
+    if ok_lo(i.rd)
+      && ok_lo(i.rn)
+      && in_rng(i.imm, 0, CM_BITS[#ldr_off_max])
+      && i.imm mod CM_BITS[#width_t32] == 0 {
+      ok_t16(or4(b, shl(shr(i.imm, CM_BITS[#s2]), CM_BITS[#s6]), shl(i.rn, CM_BITS[#s3]), i.rd))
+    } else { bad_enc() }
+  } else if op == CM_OP[#push] || op == CM_OP[#pop] {
+    b = if op == CM_OP[#push] { CM_PAT[#t16_push] } else { CM_PAT[#t16_pop] };
+    if in_rng(i.imm, CM_BITS[#s1], CM_BITS[#m9]) { ok_t16(bitOr(b, i.imm)) } else { bad_enc() }
+  } else if op == CM_OP[#bx] {
+    if ok_hi(i.rm) { ok_t16(bitOr(CM_PAT[#t16_bx], shl(i.rm, CM_BITS[#s3]))) } else { bad_enc() }
+  } else if op == CM_OP[#b_cond] {
+    if in_rng(i.cond, 0, CM_BITS[#cond_max])
+      && in_rng(i.imm, CM_BITS[#bcond_min], CM_BITS[#bcond_max])
+      && even(i.imm) {
+      ok_t16(or3(CM_PAT[#t16_b_cond], shl(i.cond, CM_BITS[#s8]), bf(i.imm, CM_BITS[#s1], CM_BITS[#m8])))
+    } else { bad_enc() }
+  } else if op == CM_OP[#b_uncond] {
+    if in_rng(i.imm, CM_BITS[#buncond_min], CM_BITS[#buncond_max]) && even(i.imm) {
+      ok_t16(bitOr(CM_PAT[#t16_b_uncond], bf(i.imm, CM_BITS[#s1], CM_BITS[#m11])))
+    } else { bad_enc() }
+  } else if op == CM_OP[#nop] { ok_t16(CM_PAT[#t16_nop]) } else if op == CM_OP[#wfi] {
+    ok_t16(CM_PAT[#t16_wfi])
+  } else if op == CM_OP[#bkpt] {
+    if in_rng(i.imm, 0, CM_BITS[#m8]) { ok_t16(bitOr(CM_PAT[#t16_bkpt], i.imm)) } else { bad_enc() }
+  } else { bad_enc() }
+}
+
+/// Encodes 32-bit Thumb-2 (`Armv7E-M` + FPU) instructions into `(hw1, hw2)`.
+local encode_t32(i: CmInst) -> EncodedInst {
+  op = i.op;
+  if op == CM_OP[#movw] || op == CM_OP[#movt] {
+    if ok_t32_reg(i.rd) && in_rng(i.imm, 0, CM_BITS[#m16]) {
+      b = if op == CM_OP[#movw] { CM_PAT[#t32_movw] } else { CM_PAT[#t32_movt] };
+      h1 = or3(
+        b,
+        shl(bf(i.imm, CM_BITS[#s11], CM_BITS[#s1]), CM_BITS[#s10]),
+        bf(i.imm, CM_BITS[#s12], CM_BITS[#m4]),
+      );
+      h2 = or3(
+        shl(bf(i.imm, CM_BITS[#s8], CM_BITS[#m3]), CM_BITS[#s12]),
+        shl(i.rd, CM_BITS[#s8]),
+        bitAnd(i.imm, CM_BITS[#m8]),
+      );
+      ok_t32(h1, h2)
+    } else { bad_enc() }
+  } else if op == CM_OP[#bl] {
+    if in_rng(i.imm, CM_BITS[#bl_min], CM_BITS[#bl_max]) && even(i.imm) {
+      s = bf(i.imm, CM_BITS[#s24], CM_BITS[#s1]);
+      j1 = bitXor(CM_BITS[#s1], bitXor(bf(i.imm, CM_BITS[#s23], CM_BITS[#s1]), s));
+      j2 = bitXor(CM_BITS[#s1], bitXor(bf(i.imm, CM_BITS[#s22], CM_BITS[#s1]), s));
+      h1 = or3(CM_PAT[#t32_bl1], shl(s, CM_BITS[#s10]), bf(i.imm, CM_BITS[#s12], CM_BITS[#m10]));
+      h2 = or4(
+        CM_PAT[#t32_bl2],
+        shl(j1, CM_BITS[#s13]),
+        shl(j2, CM_BITS[#s11]),
+        bf(i.imm, CM_BITS[#s1], CM_BITS[#m11]),
+      );
+      ok_t32(h1, h2)
+    } else { bad_enc() }
+  } else if op == CM_OP[#sdiv] || op == CM_OP[#udiv] {
+    if ok_t32_reg(i.rd) && ok_t32_reg(i.rn) && ok_t32_reg(i.rm) {
+      b = if op == CM_OP[#sdiv] { CM_PAT[#t32_sdiv] } else { CM_PAT[#t32_udiv] };
+      ok_t32(bitOr(b, i.rn), or3(CM_PAT[#t32_div2], shl(i.rd, CM_BITS[#s8]), i.rm))
+    } else { bad_enc() }
+  } else if op == CM_OP[#mla] {
+    if ok_t32_reg(i.rd) && ok_t32_reg(i.rn) && ok_t32_reg(i.rm) && ok_t32_reg(i.ra) {
+      ok_t32(bitOr(CM_PAT[#t32_mla1], i.rn), or3(shl(i.ra, CM_BITS[#s12]), shl(i.rd, CM_BITS[#s8]), i.rm))
+    } else { bad_enc() }
+  } else if op == CM_OP[#vadd_f32] || op == CM_OP[#vmul_f32] {
+    if in_rng(i.rd, 0, CM_BITS[#m5]) && in_rng(i.rn, 0, CM_BITS[#m5]) && in_rng(i.rm, 0, CM_BITS[#m5]) {
+      b = if op == CM_OP[#vadd_f32] { CM_PAT[#t32_vadd] } else { CM_PAT[#t32_vmul] };
+      h1 = or3(b, shl(bitAnd(i.rd, CM_BITS[#s1]), CM_BITS[#s6]), shr(i.rn, CM_BITS[#s1]));
+      nm = bitOr(
+        shl(bitAnd(i.rn, CM_BITS[#s1]), CM_BITS[#s7]),
+        shl(bitAnd(i.rm, CM_BITS[#s1]), CM_BITS[#s5]),
+      );
+      h2 = or4(CM_PAT[#t32_vfp2], shl(shr(i.rd, CM_BITS[#s1]), CM_BITS[#s12]), nm, shr(i.rm, CM_BITS[#s1]));
+      ok_t32(h1, h2)
+    } else { bad_enc() }
+  } else { bad_enc() }
+}
+
+/// Encodes any canonical Thumb-1 or Thumb-2 [CmInst] into its exact machine halfword(s).
+encode_cm_inst(i: CmInst) -> EncodedInst = if in_rng(i.op, CM_OP[#mov_imm], CM_OP[#bkpt]) {
+  encode_t16(i)
+} else if in_rng(i.op, CM_OP[#movw], CM_OP[#vmul_f32]) { encode_t32(i) } else { bad_enc() };
+
+/// Decodes a 16-bit Thumb-1 halfword into its canonical [CmInst] using inverse `BiMap` lookups.
+local decode_t16(hw: int) -> CmInst {
+  w = bitAnd(hw, CM_BITS[#m16]);
+  r0 = bitAnd(w, CM_BITS[#m3]);
+  r3 = bf(w, CM_BITS[#s3], CM_BITS[#m3]);
+  r6 = bf(w, CM_BITS[#s6], CM_BITS[#m3]);
+  r8 = bf(w, CM_BITS[#s8], CM_BITS[#m3]);
+  imm5 = bf(w, CM_BITS[#s6], CM_BITS[#m5]);
+  imm8 = bitAnd(w, CM_BITS[#m8]);
+  t5 = bitAnd(w, CM_PAT[#m_top5]);
+  alu3 = T16_ALU3_PAT.inv[bitAnd(w, CM_PAT[#m_top7])] else #notFound -> CM_BITS[#invalid_op];
+  sh_op = T16_SHIFT_PAT.inv[t5] else #notFound -> CM_BITS[#invalid_op];
+  dp_op = T16_DP_PAT.inv[bitAnd(w, CM_PAT[#m_top10])] else #notFound -> CM_BITS[#invalid_op];
+  if w == CM_PAT[#t16_nop] { mk_cm_inst(CM_OP[#nop], 0, 0, 0, 0, 0, 0) } else if w == CM_PAT[#t16_wfi] {
+    mk_cm_inst(CM_OP[#wfi], 0, 0, 0, 0, 0, 0)
+  } else if bitAnd(w, CM_PAT[#m_top8]) == CM_PAT[#t16_bkpt] {
+    mk_cm_inst(CM_OP[#bkpt], 0, 0, 0, 0, imm8, 0)
+  } else if t5 == CM_PAT[#t16_mov_imm] { mk_cm_inst(CM_OP[#mov_imm], r8, 0, 0, 0, imm8, 0) } else if t5
+    == CM_PAT[#t16_cmp_imm] { mk_cm_inst(CM_OP[#cmp_imm], 0, r8, 0, 0, imm8, 0) } else if alu3 >= 0 {
+    if alu3 <= CM_OP[#sub_imm3] { mk_cm_inst(alu3, r0, r3, 0, 0, r6, 0) } else {
+      mk_cm_inst(alu3, r0, r3, r6, 0, 0, 0)
+    }
+  } else if sh_op >= 0 && imm5 >= CM_BITS[#s1] { mk_cm_inst(sh_op, r0, 0, r3, 0, imm5, 0) } else if dp_op
+    >= 0 { mk_cm_inst(dp_op, r0, 0, r3, 0, 0, 0) } else if bitAnd(w, CM_PAT[#m_top8]) == CM_PAT[#t16_mov_hi] {
+    rd = bitOr(shl(bf(w, CM_BITS[#s7], CM_BITS[#s1]), CM_BITS[#s3]), r0);
+    mk_cm_inst(CM_OP[#mov_hi], rd, 0, bf(w, CM_BITS[#s3], CM_BITS[#m4]), 0, 0, 0)
+  } else if bitAnd(w, CM_PAT[#m_bx]) == CM_PAT[#t16_bx] {
+    mk_cm_inst(CM_OP[#bx], 0, 0, bf(w, CM_BITS[#s3], CM_BITS[#m4]), 0, 0, 0)
+  } else if t5 == CM_PAT[#t16_ldr_imm] || t5 == CM_PAT[#t16_str_imm] {
+    op = if t5 == CM_PAT[#t16_ldr_imm] { CM_OP[#ldr_imm] } else { CM_OP[#str_imm] };
+    mk_cm_inst(op, r0, r3, 0, 0, shl(imm5, CM_BITS[#s2]), 0)
+  } else if bitAnd(w, CM_PAT[#m_top7]) == CM_PAT[#t16_push]
+    || bitAnd(w, CM_PAT[#m_top7]) == CM_PAT[#t16_pop] {
+    op = if bitAnd(w, CM_PAT[#m_top7]) == CM_PAT[#t16_push] { CM_OP[#push] } else { CM_OP[#pop] };
+    m9 = bitAnd(w, CM_BITS[#m9]);
+    if m9 >= CM_BITS[#s1] { mk_cm_inst(op, 0, 0, 0, 0, m9, 0) } else { invalid_cm_inst() }
+  } else if bitAnd(w, CM_PAT[#m_top4]) == CM_PAT[#t16_b_cond] {
+    c = bf(w, CM_BITS[#s8], CM_BITS[#m4]);
+    if c <= CM_BITS[#cond_max] {
+      s8 = if imm8 >= CM_BITS[#bcond_sign] { imm8 - CM_BITS[#bcond_sign] * CM_BITS[#width_t16] } else {
+        imm8
+      };
+      mk_cm_inst(CM_OP[#b_cond], 0, 0, 0, 0, s8 * CM_BITS[#width_t16], c)
+    } else { invalid_cm_inst() }
+  } else if t5 == CM_PAT[#t16_b_uncond] {
+    u11 = bitAnd(w, CM_BITS[#m11]);
+    s11 = if u11 >= CM_BITS[#buncond_sign] { u11 - CM_BITS[#buncond_sign] * CM_BITS[#width_t16] } else {
+      u11
+    };
+    mk_cm_inst(CM_OP[#b_uncond], 0, 0, 0, 0, s11 * CM_BITS[#width_t16], 0)
+  } else { invalid_cm_inst() }
+}
+
+/// Decodes a 32-bit Thumb-2 halfword pair `(hw1, hw2)` into its canonical [CmInst].
+local decode_t32(hw1_raw: int, hw2_raw: int) -> CmInst {
+  h1 = bitAnd(hw1_raw, CM_BITS[#m16]);
+  h2 = bitAnd(hw2_raw, CM_BITS[#m16]);
+  rd = bf(h2, CM_BITS[#s8], CM_BITS[#m4]);
+  rn = bitAnd(h1, CM_BITS[#m4]);
+  rm = bitAnd(h2, CM_BITS[#m4]);
+  mm = bitAnd(h1, CM_PAT[#m_t32_mov]);
+  mla_m = bitAnd(h1, CM_PAT[#m_t32_mla1]);
+  vfp_m = bitAnd(h1, CM_PAT[#m_t32_vfp1]);
+  if mm == CM_PAT[#t32_movw] || mm == CM_PAT[#t32_movt] {
+    op = if mm == CM_PAT[#t32_movw] { CM_OP[#movw] } else { CM_OP[#movt] };
+    hi = bitOr(shl(rn, CM_BITS[#s12]), shl(bf(h1, CM_BITS[#s10], CM_BITS[#s1]), CM_BITS[#s11]));
+    imm16 = or3(hi, shl(bf(h2, CM_BITS[#s12], CM_BITS[#m3]), CM_BITS[#s8]), bitAnd(h2, CM_BITS[#m8]));
+    if ok_t32_reg(rd) { mk_cm_inst(op, rd, 0, 0, 0, imm16, 0) } else { invalid_cm_inst() }
+  } else if bitAnd(h1, CM_PAT[#m_top5]) == CM_PAT[#t32_bl1]
+    && bitAnd(h2, CM_PAT[#t32_bl2]) == CM_PAT[#t32_bl2] {
+    s = bf(h1, CM_BITS[#s10], CM_BITS[#s1]);
+    i1 = bitXor(CM_BITS[#s1], bitXor(bf(h2, CM_BITS[#s13], CM_BITS[#s1]), s));
+    i2 = bitXor(CM_BITS[#s1], bitXor(bf(h2, CM_BITS[#s11], CM_BITS[#s1]), s));
+    hi = bitOr(shl(i1, CM_BITS[#s22]), shl(i2, CM_BITS[#s21]));
+    u24 = or3(hi, shl(bitAnd(h1, CM_BITS[#m10]), CM_BITS[#s11]), bitAnd(h2, CM_BITS[#m11]));
+    s24 = if s == CM_BITS[#s1] { u24 - CM_BITS[#bl_sign] } else { u24 };
+    mk_cm_inst(CM_OP[#bl], 0, 0, 0, 0, s24 * CM_BITS[#width_t16], 0)
+  } else if (mla_m == CM_PAT[#t32_sdiv] || mla_m == CM_PAT[#t32_udiv])
+    && bitAnd(h2, CM_PAT[#t32_div2]) == CM_PAT[#t32_div2] {
+    op = if mla_m == CM_PAT[#t32_sdiv] { CM_OP[#sdiv] } else { CM_OP[#udiv] };
+    if ok_t32_reg(rd) && ok_t32_reg(rn) && ok_t32_reg(rm) { mk_cm_inst(op, rd, rn, rm, 0, 0, 0) } else {
+      invalid_cm_inst()
+    }
+  } else if mla_m == CM_PAT[#t32_mla1] && bitAnd(h2, CM_PAT[#m_t32_mla2]) == 0 {
+    ra = bf(h2, CM_BITS[#s12], CM_BITS[#m4]);
+    if ok_t32_reg(rd) && ok_t32_reg(rn) && ok_t32_reg(rm) && ok_t32_reg(ra) {
+      mk_cm_inst(CM_OP[#mla], rd, rn, rm, ra, 0, 0)
+    } else { invalid_cm_inst() }
+  } else if (vfp_m == CM_PAT[#t32_vadd] || vfp_m == CM_PAT[#t32_vmul])
+    && bitAnd(h2, CM_PAT[#m_t32_vfp2]) == CM_PAT[#t32_vfp2] {
+    op = if vfp_m == CM_PAT[#t32_vadd] { CM_OP[#vadd_f32] } else { CM_OP[#vmul_f32] };
+    sd = bitOr(shl(bf(h2, CM_BITS[#s12], CM_BITS[#m4]), CM_BITS[#s1]), bf(h1, CM_BITS[#s6], CM_BITS[#s1]));
+    sn = bitOr(shl(rn, CM_BITS[#s1]), bf(h2, CM_BITS[#s7], CM_BITS[#s1]));
+    sm = bitOr(shl(rm, CM_BITS[#s1]), bf(h2, CM_BITS[#s5], CM_BITS[#s1]));
+    mk_cm_inst(op, sd, sn, sm, 0, 0, 0)
+  } else { invalid_cm_inst() }
+}
+
+/// Decodes a Thumb-1 (`is_wide == false`) or Thumb-2 (`is_wide == true`) instruction.
+decode_cm_inst(hw1: int, hw2: int, is_wide: bool) -> CmInst = if is_wide { decode_t32(hw1, hw2) } else {
+  decode_t16(hw1)
+};
+
+/// Returns `true` when two [CmInst] values are structurally identical.
+cm_inst_eq(a: CmInst, b: CmInst) -> bool {
+  a.op == b.op
+    && a.rd == b.rd
+    && a.rn == b.rn
+    && a.rm == b.rm
+    && a.ra == b.ra
+    && a.imm == b.imm
+    && a.cond == b.cond
+}
+
+/// Verifies `decode(encode(i)) == i` round-trip integrity for a single [CmInst].
+roundtrip_cm_ok(i: CmInst) -> bool {
+  enc = encode_cm_inst(i);
+  if !enc.ok { false } else {
+    wide = enc.width == CM_BITS[#width_t32];
+    if wide != is_thumb2_prefix(enc.hw1) { false } else {
+      cm_inst_eq(decode_cm_inst(enc.hw1, enc.hw2, wide), i)
+    }
+  }
+}
+
+/// Appends little-endian halfword(s) of [enc] onto byte buffer [buf].
+emit_cm_bytes(buf: [int], enc: EncodedInst) -> [int] = if !enc.ok { buf } else {
+  b1 = buf.push(bitAnd(enc.hw1, CM_BITS[#m8])).push(bf(enc.hw1, CM_BITS[#s8], CM_BITS[#m8]));
+  if enc.width == CM_BITS[#width_t32] {
+    b1.push(bitAnd(enc.hw2, CM_BITS[#m8])).push(bf(enc.hw2, CM_BITS[#s8], CM_BITS[#m8]))
+  } else { b1 }
+};
+
+/// Encodes a full sequence of [CmInst] into little-endian Thumb-1/Thumb-2 machine bytes.
+encode_cm_stream(insts: [CmInst]) -> [int] = loop idx {
+  initial .out: [int] = [];
+  while idx < insts.len;
+  ins = insts[idx] else #outOfBounds -> invalid_cm_inst();
+  out' = emit_cm_bytes(out, encode_cm_inst(ins));
+}.out;
+
+/// Decodes a little-endian Thumb-1/Thumb-2 machine byte stream back into `[CmInst]`.
+decode_cm_stream(bytes: [int]) -> [CmInst] = loop {
+  initial pos = 0;
+  initial .out: [CmInst] = [];
+  while pos + CM_BITS[#width_t16] <= bytes.len;
+  hw1 = bitOr(
+    bytes[pos] else #outOfBounds -> 0,
+    shl(bytes[pos + CM_BITS[#s1]] else #outOfBounds -> 0, CM_BITS[#s8]),
+  );
+  wide = is_thumb2_prefix(hw1);
+  if wide && pos + CM_BITS[#width_t32] <= bytes.len {
+    hw2 = bitOr(
+      bytes[pos + CM_BITS[#width_t16]] else #outOfBounds -> 0,
+      shl(bytes[pos + CM_BITS[#s3]] else #outOfBounds -> 0, CM_BITS[#s8]),
+    );
+    out' = out.push(decode_t32(hw1, hw2));
+    pos' = pos + CM_BITS[#width_t32];
+  } else if wide {
+    out' = out.push(invalid_cm_inst());
+    pos' = bytes.len;
+  } else {
+    out' = out.push(decode_t16(hw1));
+    pos' = pos + CM_BITS[#width_t16];
+  };
+}.out;

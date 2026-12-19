@@ -3,7 +3,52 @@
 //! `ADR+LDRB` `.rodata` bitset, dense-prefix hybrid, iterative O(log K) bsearch, and `@cryptosafe`
 //! `MSR DIT` + zero-branch/zero-`.rodata`/zero-shift CT with `EOR` scratch wipe.
 
-local a64i_max() -> int = 9223372036854775807;
+/// AArch64 condition codes (`#atom <-> cond`) as a bidirectional map.
+local A64I_COND = { #eq <-> 0, #ne <-> 1, #hs <-> 2, #lt <-> 11, #gt <-> 12, #le <-> 13 };
+
+/// Canonical AArch64 32-bit instruction word bases (`#atom <-> base_word`) as a bidirectional map.
+local A64I_OP = {
+  #adr <-> 0x1000_0000,
+  #b <-> 0x1400_0000,
+  #ldrbReg <-> 0x3860_6800,
+  #bCond <-> 0x5400_0000,
+  #andRr <-> 0x8A00_0000,
+  #cselNe <-> 0x9A80_1000,
+  #csetEq <-> 0x9A9F_17E0,
+  #csetLs <-> 0x9A9F_87E0,
+  #lsrv <-> 0x9AC0_2400,
+  #orrRr <-> 0xAA00_0000,
+  #movRr <-> 0xAA00_03E0,
+  #eorRr <-> 0xCA00_0000,
+  #subRr <-> 0xCB00_0000,
+  #movz <-> 0xD280_0000,
+  #lsrImm3 <-> 0xD343_FC00,
+  #msrDit0 <-> 0xD503_405F,
+  #msrDit1 <-> 0xD503_415F,
+  #ret <-> 0xD65F_03C0,
+  #cmpRr <-> 0xEB00_001F,
+  #movk <-> 0xF280_0000,
+};
+
+local A64I_K = {
+  #i64Max -> 9223372036854775807,
+  #u32Mask -> 4294967295,
+  #u32Span -> 4294967296,
+  #u16Mask -> 65535,
+  #imm19Mask -> 524287,
+  #imm26Mask -> 67108863,
+  #byteMask -> 255,
+  #maxIvs -> 8192,
+  #maxSpan -> 4096,
+  #bitmaskWidth -> 64,
+  #sh5 -> 5,
+  #sh8 -> 8,
+  #sh16 -> 16,
+  #sh21 -> 21,
+  #sh24 -> 24,
+  #sh29 -> 29,
+  #sh32 -> 32,
+};
 
 local a64i_gi(v: [int], i: int, d: int) -> int = v[i] else #outOfBounds -> d;
 
@@ -12,31 +57,35 @@ local a64i_si(v: [int], i: int, val: int) -> [int] = if i >= 0 && i < v.len {
 } else { v };
 
 local a64i_push_u32(buf: [int], w: int) -> [int] = buf
-  .push(bitAnd(w, 255))
-  .push(bitAnd(shr(w, 8), 255))
-  .push(bitAnd(shr(w, 16), 255))
-  .push(bitAnd(shr(w, 24), 255));
+  .push(bitAnd(w, A64I_K[#byteMask]))
+  .push(bitAnd(shr(w, A64I_K[#sh8]), A64I_K[#byteMask]))
+  .push(bitAnd(shr(w, A64I_K[#sh16]), A64I_K[#byteMask]))
+  .push(bitAnd(shr(w, A64I_K[#sh24]), A64I_K[#byteMask]));
 
 local a64i_patch_u32(buf: [int], off: int, w: int) -> [int] {
-  c0 = a64i_si(buf, off, bitAnd(w, 255));
-  c1 = a64i_si(c0, off + 1, bitAnd(shr(w, 8), 255));
-  c2 = a64i_si(c1, off + 2, bitAnd(shr(w, 16), 255));
-  a64i_si(c2, off + 3, bitAnd(shr(w, 24), 255))
+  m = A64I_K[#byteMask];
+  c0 = a64i_si(buf, off, bitAnd(w, m));
+  c1 = a64i_si(c0, off + 1, bitAnd(shr(w, A64I_K[#sh8]), m));
+  c2 = a64i_si(c1, off + 2, bitAnd(shr(w, A64I_K[#sh16]), m));
+  a64i_si(c2, off + 3, bitAnd(shr(w, A64I_K[#sh24]), m))
 }
 
 local a64i_u64_diff(lo: int, hi: int) -> (int, int) {
-  ll = bitAnd(lo, 4294967295);
-  lh = bitAnd(shr(lo, 32), 4294967295);
-  hl = bitAnd(hi, 4294967295);
-  hh = bitAnd(shr(hi, 32), 4294967295);
+  m = A64I_K[#u32Mask];
+  ll = bitAnd(lo, m);
+  lh = bitAnd(shr(lo, A64I_K[#sh32]), m);
+  hl = bitAnd(hi, m);
+  hh = bitAnd(shr(hi, A64I_K[#sh32]), m);
   dl = hl - ll;
   br = if dl < 0 then 1 else 0;
-  wl = if dl < 0 then dl + 4294967296 else dl;
-  wh = bitAnd(hh - lh - br, 4294967295);
+  wl = if dl < 0 then dl + A64I_K[#u32Span] else dl;
+  wh = bitAnd(hh - lh - br, m);
   (wl, wh)
 }
 
-local a64i_valid_ivs(ivs: [int]) -> bool = if bitAnd(ivs.len, 1) != 0 || ivs.len > 8192 { false } else {
+local a64i_valid_ivs(ivs: [int]) -> bool = if bitAnd(ivs.len, 1) != 0 || ivs.len > A64I_K[#maxIvs] {
+  false
+} else {
   k = ivs.len div 2;
   loop i {
     while i < k;
@@ -44,87 +93,101 @@ local a64i_valid_ivs(ivs: [int]) -> bool = if bitAnd(ivs.len, 1) != 0 || ivs.len
     initial prev_hi = 0;
     lo = a64i_gi(ivs, i * 2, 0);
     hi = a64i_gi(ivs, i * 2 + 1, -1);
-    sep = i == 0 || prev_hi != a64i_max() && prev_hi + 1 < lo;
+    sep = i == 0 || prev_hi != A64I_K[#i64Max] && prev_hi + 1 < lo;
     ok' = ok && lo <= hi && sep;
     prev_hi' = hi;
   }.ok
 };
 
 local a64i_valid_bytes(bytes: [int], span: int) -> bool = if span <= 0
-  || span > 4096
+  || span > A64I_K[#maxSpan]
   || bytes.len < (span + 7) div 8 then false else loop i {
   while i < bytes.len;
   initial .ok = true;
   b = a64i_gi(bytes, i, -1);
-  ok' = ok && b >= 0 && b <= 255;
+  ok' = ok && b >= 0 && b <= A64I_K[#byteMask];
 }.ok;
 
-// --- Exact 32-Bit AArch64 Instruction Word Encoders ---
-
-local a64i_movz(rd: int, imm16: int, hw: int) -> int = 3531603968
-  + shl(hw, 21)
-  + shl(bitAnd(imm16, 65535), 5)
+local a64i_movz(rd: int, imm16: int, hw: int) -> int = A64I_OP[#movz]
+  + shl(hw, A64I_K[#sh21])
+  + shl(bitAnd(imm16, A64I_K[#u16Mask]), A64I_K[#sh5])
   + rd;
 
-local a64i_movk(rd: int, imm16: int, hw: int) -> int = 4068474880
-  + shl(hw, 21)
-  + shl(bitAnd(imm16, 65535), 5)
+local a64i_movk(rd: int, imm16: int, hw: int) -> int = A64I_OP[#movk]
+  + shl(hw, A64I_K[#sh21])
+  + shl(bitAnd(imm16, A64I_K[#u16Mask]), A64I_K[#sh5])
   + rd;
 
 local a64i_mov_imm64_pair(buf: [int], rd: int, lo32: int, hi32: int) -> [int] {
-  b0 = a64i_push_u32(buf, a64i_movz(rd, bitAnd(lo32, 65535), 0));
-  b1 = a64i_push_u32(b0, a64i_movk(rd, bitAnd(shr(lo32, 16), 65535), 1));
-  b2 = a64i_push_u32(b1, a64i_movk(rd, bitAnd(hi32, 65535), 2));
-  a64i_push_u32(b2, a64i_movk(rd, bitAnd(shr(hi32, 16), 65535), 3))
+  m16 = A64I_K[#u16Mask];
+  b0 = a64i_push_u32(buf, a64i_movz(rd, bitAnd(lo32, m16), 0));
+  b1 = a64i_push_u32(b0, a64i_movk(rd, bitAnd(shr(lo32, A64I_K[#sh16]), m16), 1));
+  b2 = a64i_push_u32(b1, a64i_movk(rd, bitAnd(hi32, m16), 2));
+  a64i_push_u32(b2, a64i_movk(rd, bitAnd(shr(hi32, A64I_K[#sh16]), m16), 3))
 }
 
 local a64i_mov_imm64(buf: [int], rd: int, v: int) -> [int] = a64i_mov_imm64_pair(
   buf,
   rd,
-  bitAnd(v, 4294967295),
-  bitAnd(shr(v, 32), 4294967295),
+  bitAnd(v, A64I_K[#u32Mask]),
+  bitAnd(shr(v, A64I_K[#sh32]), A64I_K[#u32Mask]),
 );
 
-local a64i_mov_reg(rd: int, rm: int) -> int = 2852127712 + shl(rm, 16) + rd;
+local a64i_mov_reg(rd: int, rm: int) -> int = A64I_OP[#movRr] + shl(rm, A64I_K[#sh16]) + rd;
 
-local a64i_sub(rd: int, rn: int, rm: int) -> int = 3405774848 + shl(rm, 16) + shl(rn, 5) + rd;
-
-local a64i_orr(rd: int, rn: int, rm: int) -> int = 2852126720 + shl(rm, 16) + shl(rn, 5) + rd;
-
-local a64i_and(rd: int, rn: int, rm: int) -> int = 2315255808 + shl(rm, 16) + shl(rn, 5) + rd;
-
-local a64i_eor(rd: int, rn: int, rm: int) -> int = 3388997632 + shl(rm, 16) + shl(rn, 5) + rd;
-
-local a64i_lsrv(rd: int, rn: int, rm: int) -> int = 2596283392 + shl(rm, 16) + shl(rn, 5) + rd;
-
-local a64i_lsr_imm3(rd: int, rn: int) -> int = 3544448000 + shl(rn, 5) + rd;
-
-local a64i_cmp(rn: int, rm: int) -> int = 3942645791 + shl(rm, 16) + shl(rn, 5);
-
-local a64i_cset_eq(rd: int) -> int = 2594117600 + rd;
-
-local a64i_cset_ls(rd: int) -> int = 2594146272 + rd;
-
-local a64i_csel_ne(rd: int, rn: int, rm: int) -> int = 2592083968 + shl(rm, 16) + shl(rn, 5) + rd;
-
-local a64i_ldrb_reg(rt: int, rn: int, rm: int) -> int = 945842176 + shl(rm, 16) + shl(rn, 5) + rt;
-
-local a64i_ret() -> int = 3596551104;
-
-local a64i_msr_dit_1() -> int = 3573760351;
-
-local a64i_msr_dit_0() -> int = 3573760095;
-
-local a64i_adr(rd: int, delta: int) -> int = 268435456
-  + shl(bitAnd(delta, 3), 29)
-  + shl(bitAnd(shr(delta, 2), 524287), 5)
+local a64i_sub(rd: int, rn: int, rm: int) -> int = A64I_OP[#subRr]
+  + shl(rm, A64I_K[#sh16])
+  + shl(rn, A64I_K[#sh5])
   + rd;
 
-local a64i_b_cond(cond: int, delta_bytes: int) -> int = 1409286144
-  + shl(bitAnd(shr(delta_bytes, 2), 524287), 5)
+local a64i_orr(rd: int, rn: int, rm: int) -> int = A64I_OP[#orrRr]
+  + shl(rm, A64I_K[#sh16])
+  + shl(rn, A64I_K[#sh5])
+  + rd;
+
+local a64i_and(rd: int, rn: int, rm: int) -> int = A64I_OP[#andRr]
+  + shl(rm, A64I_K[#sh16])
+  + shl(rn, A64I_K[#sh5])
+  + rd;
+
+local a64i_eor(rd: int, rn: int, rm: int) -> int = A64I_OP[#eorRr]
+  + shl(rm, A64I_K[#sh16])
+  + shl(rn, A64I_K[#sh5])
+  + rd;
+
+local a64i_lsrv(rd: int, rn: int, rm: int) -> int = A64I_OP[#lsrv]
+  + shl(rm, A64I_K[#sh16])
+  + shl(rn, A64I_K[#sh5])
+  + rd;
+
+local a64i_lsr_imm3(rd: int, rn: int) -> int = A64I_OP[#lsrImm3] + shl(rn, A64I_K[#sh5]) + rd;
+
+local a64i_cmp(rn: int, rm: int) -> int = A64I_OP[#cmpRr] + shl(rm, A64I_K[#sh16]) + shl(rn, A64I_K[#sh5]);
+
+local a64i_cset_eq(rd: int) -> int = A64I_OP[#csetEq] + rd;
+
+local a64i_cset_ls(rd: int) -> int = A64I_OP[#csetLs] + rd;
+
+local a64i_csel_ne(rd: int, rn: int, rm: int) -> int = A64I_OP[#cselNe]
+  + shl(rm, A64I_K[#sh16])
+  + shl(rn, A64I_K[#sh5])
+  + rd;
+
+local a64i_ldrb_reg(rt: int, rn: int, rm: int) -> int = A64I_OP[#ldrbReg]
+  + shl(rm, A64I_K[#sh16])
+  + shl(rn, A64I_K[#sh5])
+  + rt;
+
+local a64i_adr(rd: int, delta: int) -> int = A64I_OP[#adr]
+  + shl(bitAnd(delta, 3), A64I_K[#sh29])
+  + shl(bitAnd(shr(delta, 2), A64I_K[#imm19Mask]), A64I_K[#sh5])
+  + rd;
+
+local a64i_b_cond(cond: int, delta_bytes: int) -> int = A64I_OP[#bCond]
+  + shl(bitAnd(shr(delta_bytes, 2), A64I_K[#imm19Mask]), A64I_K[#sh5])
   + cond;
 
-local a64i_b(delta_bytes: int) -> int = 335544320 + bitAnd(shr(delta_bytes, 2), 67108863);
+local a64i_b(delta_bytes: int) -> int = A64I_OP[#b] + bitAnd(shr(delta_bytes, 2), A64I_K[#imm26Mask]);
 
 local a64i_pad4(buf: [int]) -> [int] {
   rem = bitAnd(buf.len, 3);
@@ -138,19 +201,16 @@ local a64i_pad4(buf: [int]) -> [int] {
 
 local a64i_epilogue(buf: [int], negated: bool) -> [int] = if negated then a64i_push_u32(
   a64i_push_u32(a64i_push_u32(buf, a64i_movz(14, 1, 0)), a64i_eor(0, 0, 14)),
-  a64i_ret(),
-) else a64i_push_u32(buf, a64i_ret());
+  A64I_OP[#ret],
+) else a64i_push_u32(buf, A64I_OP[#ret]);
 
-// Optional non-CT boxed tag guard (`x0 = tag, x1 = x` -> moves `x1` into `x0`).
 local a64i_tag_guard(expected_tag: int) -> ([int], int) = if expected_tag >= 0 {
   b0 = a64i_push_u32(a64i_mov_imm64([], 9, expected_tag), a64i_cmp(0, 9));
   bne_off = b0.len;
-  b1 = a64i_push_u32(a64i_push_u32(b0, a64i_b_cond(1, 0)), a64i_mov_reg(0, 1));
+  b1 = a64i_push_u32(a64i_push_u32(b0, a64i_b_cond(A64I_COND[#ne], 0)), a64i_mov_reg(0, 1));
   (b1, bne_off)
 } else { ([], -1) };
 
-// Branchless linear unsigned-sub body storing hit (`0`/`1`) into `x9` (ZERO branches, ZERO shifts!).
-// Preserves `x0` (scrutinee) across all intervals.
 local a64i_emit_linear_to_x9(buf: [int], ivs: [int]) -> [int] {
   k = ivs.len div 2;
   b0 = a64i_push_u32(buf, a64i_movz(9, 0, 0));
@@ -171,8 +231,6 @@ local a64i_emit_linear_to_x9(buf: [int], ivs: [int]) -> [int] {
   }.cur
 }
 
-// --- 1. Single-Word 64-Bit Bitmask Emitter ---
-
 /// Emits an AArch64 64-bit bitmask check over `[base, base + 63]` (`SUB/CMP/B.HS/LSRV/AND`); returns `[]`
 /// fail-closed on out-of-range mask halves or `expected_tag < -1`.
 arm64_emit_is_bitmask64_fn(
@@ -183,24 +241,22 @@ arm64_emit_is_bitmask64_fn(
   expected_tag: int,
 ) -> [int] = if expected_tag < -1
   || mask_lo < 0
-  || mask_lo > 4294967295
+  || mask_lo > A64I_K[#u32Mask]
   || mask_hi < 0
-  || mask_hi > 4294967295 { [] } else {
+  || mask_hi > A64I_K[#u32Mask] { [] } else {
   tg = a64i_tag_guard(expected_tag);
   b1 = a64i_push_u32(a64i_mov_imm64(tg[0], 10, base), a64i_sub(9, 0, 10));
-  b2 = a64i_push_u32(a64i_push_u32(b1, a64i_movz(10, 64, 0)), a64i_cmp(9, 10));
+  b2 = a64i_push_u32(a64i_push_u32(b1, a64i_movz(10, A64I_K[#bitmaskWidth], 0)), a64i_cmp(9, 10));
   bhs_off = b2.len;
-  b3 = a64i_push_u32(b2, a64i_b_cond(2, 0));
+  b3 = a64i_push_u32(b2, a64i_b_cond(A64I_COND[#hs], 0));
   b4 = a64i_mov_imm64_pair(b3, 10, mask_lo, mask_hi);
   b5 = a64i_push_u32(a64i_push_u32(b4, a64i_lsrv(0, 10, 9)), a64i_movz(11, 1, 0));
   b6 = a64i_epilogue(a64i_push_u32(b5, a64i_and(0, 0, 11)), negated);
   miss_lbl = b6.len;
-  b7 = a64i_patch_u32(b6, bhs_off, a64i_b_cond(2, miss_lbl - bhs_off));
-  b8 = if tg[1] >= 0 then a64i_patch_u32(b7, tg[1], a64i_b_cond(1, miss_lbl - tg[1])) else b7;
-  a64i_push_u32(a64i_push_u32(b8, a64i_movz(0, if negated then 1 else 0, 0)), a64i_ret())
+  b7 = a64i_patch_u32(b6, bhs_off, a64i_b_cond(A64I_COND[#hs], miss_lbl - bhs_off));
+  b8 = if tg[1] >= 0 then a64i_patch_u32(b7, tg[1], a64i_b_cond(A64I_COND[#ne], miss_lbl - tg[1])) else b7;
+  a64i_push_u32(a64i_push_u32(b8, a64i_movz(0, if negated then 1 else 0, 0)), A64I_OP[#ret])
 };
-
-// --- 2. Branchless Linear Unsigned-Subtraction Emitter (`K <= 4`) ---
 
 /// Emits branchless AArch64 linear unsigned-subtraction checks (`SUB/CMP/CSET LS/ORR`) over sorted disjoint
 /// `ivs`; returns `[]` fail-closed on malformed intervals or `expected_tag < -1`.
@@ -210,12 +266,10 @@ arm64_emit_is_linear_fn(ivs: [int], negated: bool, expected_tag: int) -> [int] =
   b1 = a64i_epilogue(a64i_push_u32(a64i_emit_linear_to_x9(tg[0], ivs), a64i_mov_reg(0, 9)), negated);
   if tg[1] >= 0 {
     miss_lbl = b1.len;
-    b2 = a64i_patch_u32(b1, tg[1], a64i_b_cond(1, miss_lbl - tg[1]));
-    a64i_push_u32(a64i_push_u32(b2, a64i_movz(0, if negated then 1 else 0, 0)), a64i_ret())
+    b2 = a64i_patch_u32(b1, tg[1], a64i_b_cond(A64I_COND[#ne], miss_lbl - tg[1]));
+    a64i_push_u32(a64i_push_u32(b2, a64i_movz(0, if negated then 1 else 0, 0)), A64I_OP[#ret])
   } else { b1 }
 };
-
-// --- 3. PC-Relative `.rodata` Compact Bitset Emitter (`ADR + LDRB`) ---
 
 local a64i_emit_rodata_bitset_core(
   buf: [int],
@@ -228,22 +282,21 @@ local a64i_emit_rodata_bitset_core(
   b1 = a64i_push_u32(a64i_mov_imm64(buf, 10, base), a64i_sub(9, 0, 10));
   b2 = a64i_push_u32(a64i_push_u32(b1, a64i_movz(10, span, 0)), a64i_cmp(9, 10));
   bhs_off = b2.len;
-  b3 = a64i_push_u32(b2, a64i_b_cond(2, 0));
+  b3 = a64i_push_u32(b2, a64i_b_cond(A64I_COND[#hs], 0));
   adr_off = b3.len;
   b4 = a64i_push_u32(b3, a64i_adr(10, 0));
-  // `LSR x11, x9, #3; LDRB w12, [x10, x11]; AND x13, x9, #7; LSR x12, x12, x13; AND x0, x12, #1`
   b5 = a64i_push_u32(a64i_push_u32(b4, a64i_lsr_imm3(11, 9)), a64i_ldrb_reg(12, 10, 11));
   b6 = a64i_push_u32(a64i_push_u32(b5, a64i_movz(13, 7, 0)), a64i_and(13, 9, 13));
   b7 = a64i_push_u32(a64i_push_u32(b6, a64i_lsrv(12, 12, 13)), a64i_movz(14, 1, 0));
   b8 = a64i_epilogue(a64i_push_u32(b7, a64i_and(0, 12, 14)), negated);
   miss_lbl = b8.len;
-  b9 = a64i_patch_u32(b8, bhs_off, a64i_b_cond(2, miss_lbl - bhs_off));
+  b9 = a64i_patch_u32(b8, bhs_off, a64i_b_cond(A64I_COND[#hs], miss_lbl - bhs_off));
   b10 = if extra_miss_off >= 0 then a64i_patch_u32(
     b9,
     extra_miss_off,
-    a64i_b_cond(1, miss_lbl - extra_miss_off),
+    a64i_b_cond(A64I_COND[#ne], miss_lbl - extra_miss_off),
   ) else b9;
-  b11 = a64i_push_u32(a64i_push_u32(b10, a64i_movz(0, if negated then 1 else 0, 0)), a64i_ret());
+  b11 = a64i_push_u32(a64i_push_u32(b10, a64i_movz(0, if negated then 1 else 0, 0)), A64I_OP[#ret]);
   ro_lbl = b11.len;
   b12 = a64i_patch_u32(b11, adr_off, a64i_adr(10, ro_lbl - adr_off));
   b13 = loop i {
@@ -267,8 +320,6 @@ arm64_emit_is_rodata_bitset_fn(
   a64i_emit_rodata_bitset_core(tg[0], base, span, bytes, negated, tg[1])
 };
 
-// --- 4. Dense-Prefix `.rodata` Bitset + Sparse-Tail Hybrid (`text_escape_needed`) ---
-
 /// Emits a dense-prefix `.rodata` bitset (`x <= split_hi`) with branchless linear fallback on `tail_ivs`
 /// (`x > split_hi`); returns `[]` fail-closed on malformed prefix or tail inputs.
 arm64_emit_is_dense_prefix_hybrid_fn(
@@ -285,14 +336,12 @@ arm64_emit_is_dense_prefix_hybrid_fn(
   tg = a64i_tag_guard(expected_tag);
   b1 = a64i_push_u32(a64i_mov_imm64(tg[0], 10, split_hi), a64i_cmp(0, 10));
   bgt_off = b1.len;
-  b2 = a64i_push_u32(b1, a64i_b_cond(12, 0));
+  b2 = a64i_push_u32(b1, a64i_b_cond(A64I_COND[#gt], 0));
   b3 = a64i_emit_rodata_bitset_core(b2, p_base, p_span, p_bytes, negated, tg[1]);
   tail_lbl = b3.len;
-  b4 = a64i_patch_u32(b3, bgt_off, a64i_b_cond(12, tail_lbl - bgt_off));
+  b4 = a64i_patch_u32(b3, bgt_off, a64i_b_cond(A64I_COND[#gt], tail_lbl - bgt_off));
   a64i_epilogue(a64i_push_u32(a64i_emit_linear_to_x9(b4, tail_ivs), a64i_mov_reg(0, 9)), negated)
 };
-
-// --- 5. Strictly Iterative Balanced `O(log K)` Binary-Search Emitter ---
 
 local a64i_pop(xs: [int], d: int) -> ([int], int) {
   emp: [int] = [];
@@ -325,16 +374,16 @@ arm64_emit_is_bsearch_fn(ivs: [int], negated: bool, expected_tag: int) -> [int] 
     patch = p2[1];
     pk = p3[1];
     b0 = if patch >= 0 {
-      w = if pk == 1 then a64i_b_cond(11, buf.len - patch) else a64i_b(buf.len - patch);
+      w = if pk == 1 then a64i_b_cond(A64I_COND[#lt], buf.len - patch) else a64i_b(buf.len - patch);
       a64i_patch_u32(buf, patch, w)
     } else { buf };
     mid = lo + (hi - lo) div 2;
     b1 = a64i_push_u32(a64i_mov_imm64(b0, 10, a64i_gi(ivs, mid * 2, 0)), a64i_cmp(0, 10));
     blt_off = b1.len;
-    b2 = a64i_push_u32(b1, a64i_b_cond(11, 0));
+    b2 = a64i_push_u32(b1, a64i_b_cond(A64I_COND[#lt], 0));
     b3 = a64i_push_u32(a64i_mov_imm64(b2, 10, a64i_gi(ivs, mid * 2 + 1, 0)), a64i_cmp(0, 10));
     ble_off = b3.len;
-    b4 = a64i_push_u32(b3, a64i_b_cond(13, 0));
+    b4 = a64i_push_u32(b3, a64i_b_cond(A64I_COND[#le], 0));
     jmp_off = b4.len;
     b5 = a64i_push_u32(b4, a64i_b(0));
     has_l = lo < mid;
@@ -359,30 +408,32 @@ arm64_emit_is_bsearch_fn(ivs: [int], negated: bool, expected_tag: int) -> [int] 
     while i < st.hit_ps.len;
     initial .cur = st.buf;
     off = a64i_gi(st.hit_ps, i, 0);
-    cur' = a64i_patch_u32(cur, off, a64i_b_cond(13, hit_lbl - off));
+    cur' = a64i_patch_u32(cur, off, a64i_b_cond(A64I_COND[#le], hit_lbl - off));
   }.cur;
-  b_hc = a64i_push_u32(a64i_push_u32(b_hit, a64i_movz(0, if negated then 0 else 1, 0)), a64i_ret());
+  b_hc = a64i_push_u32(a64i_push_u32(b_hit, a64i_movz(0, if negated then 0 else 1, 0)), A64I_OP[#ret]);
   miss_lbl = b_hc.len;
   b_m1 = loop i {
     while i < st.miss_ps.len;
     initial .cur = b_hc;
     off = a64i_gi(st.miss_ps, i, 0);
-    w = if a64i_gi(st.miss_ks, i, 0) == 1 then a64i_b_cond(11, miss_lbl - off) else a64i_b(miss_lbl - off);
+    w = if a64i_gi(st.miss_ks, i, 0) == 1 then a64i_b_cond(A64I_COND[#lt], miss_lbl - off) else a64i_b(
+      miss_lbl - off,
+    );
     cur' = a64i_patch_u32(cur, off, w);
   }.cur;
-  b_m2 = if tg[1] >= 0 then a64i_patch_u32(b_m1, tg[1], a64i_b_cond(1, miss_lbl - tg[1])) else b_m1;
-  a64i_push_u32(a64i_push_u32(b_m2, a64i_movz(0, if negated then 1 else 0, 0)), a64i_ret())
+  b_m2 = if tg[1] >= 0 then a64i_patch_u32(
+    b_m1,
+    tg[1],
+    a64i_b_cond(A64I_COND[#ne], miss_lbl - tg[1]),
+  ) else b_m1;
+  a64i_push_u32(a64i_push_u32(b_m2, a64i_movz(0, if negated then 1 else 0, 0)), A64I_OP[#ret])
 };
-
-// --- 6. `@cryptosafe` `MSR DIT` + Zero-Branch, Zero-`.rodata`, Zero-Shift CT Emitter ---
 
 /// Emits a `@cryptosafe` AArch64 check bracketed by `MSR DIT, #1`..`#0` with zero branches, zero `.rodata`
 /// loads, zero secret-dependent shifts, `CSEL` output select, and `EOR` wipe of `x9..x15`.
 arm64_emit_is_cryptosafe_fn(ivs: [int], negated: bool, expected_tag: int) -> [int] = if expected_tag < -1
   || !a64i_valid_ivs(ivs) { [] } else {
-  // `MSR DIT, #1`
-  b0 = a64i_push_u32([], a64i_msr_dit_1());
-  // Optional branchless tag check: `x13 = (x0 == expected_tag) ? 1 : 0; x0 = x1`
+  b0 = a64i_push_u32([], A64I_OP[#msrDit1]);
   b1 = if expected_tag >= 0 {
     c1 = a64i_push_u32(a64i_mov_imm64(b0, 10, expected_tag), a64i_cmp(0, 10));
     a64i_push_u32(a64i_push_u32(c1, a64i_cset_eq(13)), a64i_mov_reg(0, 1))
@@ -395,7 +446,6 @@ arm64_emit_is_cryptosafe_fn(ivs: [int], negated: bool, expected_tag: int) -> [in
     a64i_movz(15, if negated then 1 else 0, 0),
   );
   b6 = a64i_push_u32(b5, a64i_csel_ne(0, 14, 15));
-  // Wipe scratch `x9..x15` via `EOR` + `MSR DIT, #0` + `RET`.
   b7 = a64i_push_u32(
     a64i_push_u32(a64i_push_u32(b6, a64i_eor(9, 9, 9)), a64i_eor(10, 10, 10)),
     a64i_eor(11, 11, 11),
@@ -404,9 +454,10 @@ arm64_emit_is_cryptosafe_fn(ivs: [int], negated: bool, expected_tag: int) -> [in
     a64i_push_u32(a64i_push_u32(b7, a64i_eor(12, 12, 12)), a64i_eor(13, 13, 13)),
     a64i_eor(14, 14, 14),
   );
-  a64i_push_u32(a64i_push_u32(a64i_push_u32(b8, a64i_eor(15, 15, 15)), a64i_msr_dit_0()), a64i_ret())
+  a64i_push_u32(a64i_push_u32(a64i_push_u32(b8, a64i_eor(15, 15, 15)), A64I_OP[#msrDit0]), A64I_OP[#ret])
 };
 
+/// Self-check verifying all 6 AArch64 interval-set emitters and fail-closed invalid interval rejection.
 arm64_interval_set_self_check() -> int {
   f0 = arm64_emit_is_bitmask64_fn(0, 15, 1, false, -1);
   f1 = arm64_emit_is_linear_fn([0, 10, 1000, 1010], false, 2);

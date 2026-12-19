@@ -1,0 +1,291 @@
+//! Exact-width straight-line store-to-load forwarding (STLF) for `zed/backend/x64_full/`.
+//!
+//! Pure module (`PortCaps = []`). Tracks a bounded 16-slot active-store window per straight-line basic block
+//! (`O(N)` total time), forwarding loads only on exact `(base, offset, width)` matches across widths
+//! `{1, 2, 4, 8}` bytes while fail-closing on width mismatches, partial byte-range overlaps, conservative
+//! may-alias stores, calls, fences/barriers, `@cryptosafe` wipes, and block boundaries.
+
+import bytes_util.{fill_ints, gi, si};
+import ir.{IR, IrFunc};
+
+/// Operation tags for straight-line multi-width STLF analysis streams.
+STLF_OP = {
+  #nop -> 0,
+  #store -> 1,
+  #load -> 2,
+  #call -> 3,
+  #barrier -> 4,
+  #wipe -> 5,
+  #block_end -> 6,
+  #unknown_store -> 7,
+};
+
+/// Structural constants for the bounded `O(1)`-per-op STLF tracker.
+STLF_K = {
+  #no_fwd -> -1,
+  #max_slots -> 16,
+  #invalid_base -> -1,
+  #alias_unknown -> 0,
+  #w1 -> 1,
+  #w2 -> 2,
+  #w4 -> 4,
+  #w8 -> 8,
+};
+
+/// Flat SoA straight-line memory-operation stream for multi-width STLF analysis.
+struct StlfStream {
+  ops: [int],
+  bases: [int],
+  offsets: [int],
+  widths: [int],
+  vals: [int],
+  aliases: [int],
+  blocks: [int],
+}
+
+/// Bounded active-store window within a single straight-line basic block (`<= 16` live slots).
+struct StlfTable {
+  len: int,
+  next_evict: int,
+  blk: int,
+  bases: [int],
+  offsets: [int],
+  widths: [int],
+  vals: [int],
+  aliases: [int],
+}
+
+/// Returns `true` iff [width] is a supported exact scalar load/store width (`1`, `2`, `4`, or `8`).
+is_valid_stlf_width(width: int) -> bool = width == STLF_K[#w1]
+  || width == STLF_K[#w2]
+  || width == STLF_K[#w4]
+  || width == STLF_K[#w8];
+
+/// Returns `true` iff `[off_a, off_a + w_a)` and `[off_b, off_b + w_b)` overlap by >= 1 byte.
+byte_ranges_overlap(off_a: int, w_a: int, off_b: int, w_b: int) -> bool {
+  if w_a <= 0 || w_b <= 0 { true } else { off_a < off_b + w_b && off_b < off_a + w_a }
+}
+
+/// Conservative alias predicate between two base registers with optional positive alias classes.
+///
+/// Two distinct bases are proven disjoint only when both carry strictly positive distinct alias class IDs
+/// (`alias_a > 0 && alias_b > 0 && alias_a != alias_b`); otherwise returns `true`.
+bases_may_alias(base_a: int, alias_a: int, base_b: int, alias_b: int) -> bool {
+  if base_a < 0 || base_b < 0 { true } else if base_a == base_b { true } else if alias_a > 0
+    && alias_b > 0
+    && alias_a != alias_b { false } else { true }
+}
+
+/// Returns `true` iff a store `(st_base, st_off, st_w, st_alias)` invalidates a tracked entry.
+///
+/// On identical base registers, disjoint byte ranges do not conflict while any byte overlap (including
+/// partial-width overlaps) invalidates the prior entry. On distinct bases, any may-alias pair invalidates
+/// conservatively.
+store_conflicts_entry(
+  st_base: int,
+  st_off: int,
+  st_w: int,
+  st_alias: int,
+  e_base: int,
+  e_off: int,
+  e_w: int,
+  e_alias: int,
+) -> bool {
+  if st_base < 0 || e_base < 0 || !is_valid_stlf_width(st_w) || !is_valid_stlf_width(e_w) {
+    true
+  } else if st_base == e_base { byte_ranges_overlap(st_off, st_w, e_off, e_w) } else {
+    bases_may_alias(st_base, st_alias, e_base, e_alias)
+  }
+}
+
+/// Constructs an empty bounded STLF table anchored to basic block [blk].
+stlf_empty_table(blk: int) -> StlfTable {
+  cap = STLF_K[#max_slots];
+  {
+    .len = 0;
+    .next_evict = 0;
+    .blk = blk;
+    .bases = fill_ints(cap, STLF_K[#invalid_base]);
+    .offsets = fill_ints(cap, 0);
+    .widths = fill_ints(cap, 0);
+    .vals = fill_ints(cap, STLF_K[#no_fwd]);
+    .aliases = fill_ints(cap, STLF_K[#alias_unknown]);
+  }
+}
+
+/// Compacts [tbl] by dropping every tracked store invalidated by `(st_base, st_off, st_w, st_alias)`.
+local stlf_prune_conflicts(tbl: StlfTable, st_base: int, st_off: int, st_w: int, st_alias: int) -> StlfTable {
+  cap = STLF_K[#max_slots];
+  kept = loop k {
+    initial .out_len = 0;
+    initial .nb = fill_ints(cap, STLF_K[#invalid_base]);
+    initial .no = fill_ints(cap, 0);
+    initial .nw = fill_ints(cap, 0);
+    initial .nv = fill_ints(cap, STLF_K[#no_fwd]);
+    initial .na = fill_ints(cap, STLF_K[#alias_unknown]);
+    while k < tbl.len;
+    eb = gi(tbl.bases, k, STLF_K[#invalid_base]);
+    eo = gi(tbl.offsets, k, 0);
+    ew = gi(tbl.widths, k, 0);
+    ev = gi(tbl.vals, k, STLF_K[#no_fwd]);
+    ea = gi(tbl.aliases, k, STLF_K[#alias_unknown]);
+    if !store_conflicts_entry(st_base, st_off, st_w, st_alias, eb, eo, ew, ea) {
+      nb' = si(nb, out_len, eb);
+      no' = si(no, out_len, eo);
+      nw' = si(nw, out_len, ew);
+      nv' = si(nv, out_len, ev);
+      na' = si(na, out_len, ea);
+      out_len' = out_len + 1;
+    };
+  };
+  next_ev = if kept.out_len < cap { 0 } else { tbl.next_evict mod cap };
+  {
+    .len = kept.out_len;
+    .next_evict = next_ev;
+    .blk = tbl.blk;
+    .bases = kept.nb;
+    .offsets = kept.no;
+    .widths = kept.nw;
+    .vals = kept.nv;
+    .aliases = kept.na;
+  }
+}
+
+/// Records a store into [tbl], pruning conflicting entries first and fail-closing on invalid inputs.
+stlf_record_store(tbl: StlfTable, base: int, offset: int, width: int, val: int, alias: int) -> StlfTable {
+  if base < 0 || !is_valid_stlf_width(width) || val < 0 { stlf_empty_table(tbl.blk) } else {
+    pruned = stlf_prune_conflicts(tbl, base, offset, width, alias);
+    cap = STLF_K[#max_slots];
+    slot = if pruned.len < cap { pruned.len } else { pruned.next_evict mod cap };
+    new_len = if pruned.len < cap { pruned.len + 1 } else { cap };
+    new_evict = if pruned.len < cap { pruned.next_evict } else { (slot + 1) mod cap };
+    out: StlfTable = {
+      .len = new_len;
+      .next_evict = new_evict;
+      .blk = pruned.blk;
+      .bases = si(pruned.bases, slot, base);
+      .offsets = si(pruned.offsets, slot, offset);
+      .widths = si(pruned.widths, slot, width);
+      .vals = si(pruned.vals, slot, val);
+      .aliases = si(pruned.aliases, slot, alias);
+    };
+    out
+  }
+}
+
+/// Looks up an exact `(base, offset, width)` forwarding candidate in [tbl], else `#no_fwd` (`-1`).
+stlf_lookup_load(tbl: StlfTable, base: int, offset: int, width: int) -> int {
+  if base < 0 || !is_valid_stlf_width(width) { STLF_K[#no_fwd] } else {
+    loop k {
+      initial .found = STLF_K[#no_fwd];
+      while k < tbl.len && found == STLF_K[#no_fwd];
+      if gi(tbl.bases, k, STLF_K[#invalid_base]) == base
+        && gi(tbl.offsets, k, 0) == offset
+        && gi(tbl.widths, k, 0) == width {
+        found' = gi(tbl.vals, k, STLF_K[#no_fwd]);
+      };
+    }.found
+  }
+}
+
+/// Returns `true` iff [op] is a memory hazard or straight-line boundary that clears active stores.
+local is_stream_barrier(op: int) -> bool = op == STLF_OP[#call]
+  || op == STLF_OP[#barrier]
+  || op == STLF_OP[#wipe]
+  || op == STLF_OP[#block_end]
+  || op == STLF_OP[#unknown_store];
+
+/// Runs exact-width straight-line store-to-load forwarding over [stream] in `O(N)` time.
+///
+/// Returns an array `fwd` of length `stream.ops.len` where `fwd[i]` is the forwarded stored value ID for load
+/// `i`, or `-1` (`STLF_K[#no_fwd]`) when load `i` cannot be safely forwarded.
+x64_stlf_analyze_stream(stream: StlfStream) -> [int] {
+  n = stream.ops.len;
+  loop i {
+    initial .fwd = fill_ints(n, STLF_K[#no_fwd]);
+    initial .tbl = stlf_empty_table(-1);
+    while i < n;
+    blk = gi(stream.blocks, i, 0);
+    cur_tbl = if blk != tbl.blk { stlf_empty_table(blk) } else { tbl };
+    op = gi(stream.ops, i, STLF_OP[#nop]);
+    if op == STLF_OP[#store] {
+      base = gi(stream.bases, i, STLF_K[#invalid_base]);
+      off = gi(stream.offsets, i, 0);
+      w = gi(stream.widths, i, 0);
+      val = gi(stream.vals, i, STLF_K[#no_fwd]);
+      al = gi(stream.aliases, i, STLF_K[#alias_unknown]);
+      tbl' = stlf_record_store(cur_tbl, base, off, w, val, al);
+    } else if op == STLF_OP[#load] {
+      base = gi(stream.bases, i, STLF_K[#invalid_base]);
+      off = gi(stream.offsets, i, 0);
+      w = gi(stream.widths, i, 0);
+      cand = stlf_lookup_load(cur_tbl, base, off, w);
+      fwd' = if cand != STLF_K[#no_fwd] { si(fwd, i, cand) } else { fwd };
+      tbl' = cur_tbl;
+    } else if is_stream_barrier(op) {
+      tbl' = stlf_empty_table(blk);
+    } else {
+      tbl' = cur_tbl;
+    };
+  }.fwd
+}
+
+/// Counts how many loads in [fwd] received a valid forwarded value (`!= -1`).
+x64_stlf_count_forwarded(fwd: [int]) -> int = loop i {
+  initial .cnt = 0;
+  while i < fwd.len;
+  if gi(fwd, i, STLF_K[#no_fwd]) != STLF_K[#no_fwd] {
+    cnt' = cnt + 1;
+  };
+}.cnt;
+
+/// Returns `true` iff `x64_full` IR opcode [op] may clobber memory or terminate a basic block.
+local is_ir_stlf_barrier(op: int) -> bool = op == IR[#call]
+  || op == IR[#call_indirect]
+  || op == IR[#call_word]
+  || op == IR[#tail_call]
+  || op == IR[#tail_call_indirect]
+  || op == IR[#wipe]
+  || op == IR[#jmp]
+  || op == IR[#br_if]
+  || op == IR[#ret]
+  || op == IR[#ret_word];
+
+/// Runs exact-width 8-byte straight-line STLF directly over an `x64_full` [IrFunc] with optional
+/// per-instruction alias classes [aliases] (`0` = unknown/may-alias).
+x64_stlf_analyze_ir_aliased(fn: IrFunc, vblk: [int], aliases: [int]) -> [int] {
+  n = fn.ops.len;
+  loop i {
+    initial .fwd = fill_ints(n, STLF_K[#no_fwd]);
+    initial .tbl = stlf_empty_table(-1);
+    while i < n;
+    blk = gi(vblk, i, 0);
+    cur_tbl = if blk != tbl.blk { stlf_empty_table(blk) } else { tbl };
+    op = gi(fn.ops, i, -1);
+    if op == IR[#store_i64] {
+      base = gi(fn.a0, i, STLF_K[#invalid_base]);
+      val = gi(fn.a1, i, STLF_K[#no_fwd]);
+      off = gi(fn.imm, i, 0);
+      al = gi(aliases, i, STLF_K[#alias_unknown]);
+      tbl' = stlf_record_store(cur_tbl, base, off, STLF_K[#w8], val, al);
+    } else if op == IR[#load_i64] {
+      base = gi(fn.a0, i, STLF_K[#invalid_base]);
+      off = gi(fn.imm, i, 0);
+      cand = stlf_lookup_load(cur_tbl, base, off, STLF_K[#w8]);
+      fwd' = if cand != STLF_K[#no_fwd] { si(fwd, i, cand) } else { fwd };
+      tbl' = cur_tbl;
+    } else if is_ir_stlf_barrier(op) {
+      tbl' = stlf_empty_table(blk);
+    } else {
+      tbl' = cur_tbl;
+    };
+  }.fwd
+}
+
+/// Runs exact-width 8-byte straight-line STLF over an `x64_full` [IrFunc] with conservative unknown aliasing
+/// across distinct base registers (`aliases = 0`).
+x64_stlf_analyze_ir(fn: IrFunc, vblk: [int]) -> [int] = x64_stlf_analyze_ir_aliased(
+  fn,
+  vblk,
+  fill_ints(fn.ops.len, STLF_K[#alias_unknown]),
+);

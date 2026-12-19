@@ -4,10 +4,9 @@
 //! Mirrors: crates/zed-check/src/elab/lower_as_into_kernel.rs
 
 import intern.interner.{StringInterner, SymId, interner_intern};
-import kernel.value_types.{ValId};
+import kernel.value_types.{TermId, ValId};
 import kernel.term.{FoldOp, ReindexWitness, TermArena, term_alloc_spanned};
 import kernel.term_prim.{Prim};
-import kernel.value_types.{TermId};
 import span.types.{Span};
 import check.s4_core.plan_types.{CheckedAsInto};
 

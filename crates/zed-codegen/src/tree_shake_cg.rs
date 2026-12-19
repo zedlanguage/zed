@@ -116,14 +116,15 @@ pub(crate) fn compute_func_stack_guards_and_leaves(
     let (mut cg, mut unk) = (vec![Vec::new(); n], vec![false; n]);
     for (fid, fdef) in z.funcs.iter_enumerated() {
         let fi = fid.index();
-        if !reg_calls.is_none_or(|m| m.get(fdef.body.index()).copied().unwrap_or(true)) {
-            continue;
-        }
         if rest.contains(&fid) {
             unk[fi] = true;
             continue;
         }
-        let tp = crate::tail_call::analyze_func_tail_calls_unopt(z, rc, tb, fid, fdef.body);
+        if !reg_calls.is_none_or(|m| m.get(fdef.body.index()).copied().unwrap_or(true)) {
+            continue;
+        }
+        let _ = tb;
+        let tp = crate::tail_call::analyze_func_self_tail_calls_unopt(z, rc, fid, fdef.body);
         walk_non_tail_applies(z, None, fdef.body, &tp, |_, d| {
             match d {
                 Some(c) if c.index() < n => cg[fi].push(c.index()),

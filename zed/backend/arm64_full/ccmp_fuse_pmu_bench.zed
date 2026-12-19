@@ -1,0 +1,69 @@
+//! Core-0 hardware-PMU `1x -> 8x` scaling benchmarks for `zed/backend/arm64_full/ccmp_fuse.zed`.
+//!
+//! Run with:
+//! `ZED_RT_ASSERT_UNIQUE=1 ZED_BENCH_REQUIRE_PMU=1 taskset -c 0 zedc bench --require-pmu --dot-assign`
+
+import ccmp_fuse.{
+  CCMP_CFG,
+  decode_ccmp_inst,
+  encode_ccmp_inst,
+  eval_ccmp_chain_words,
+  eval_cond_nzcv,
+  eval_div_s_guard_4insn,
+  fuse_ccmp_or_eq_consts,
+  lower_div_s_guard_4insn,
+  mk_ccmn_reg,
+  mk_ccmp_imm,
+};
+
+/// Zero-allocation `O(n)` `CCMP`/`CCMN` encode + decode round-trip scaling benchmark (32/64-bit, imm/reg).
+bench_ccmp_codec_roundtrip_zero_alloc(n: int) -> int {
+  loop i {
+    initial .acc = 0;
+    while i < n;
+    sf = i mod 2;
+    cond = i mod 15;
+    nzcv = i mod 16;
+    inst = if i div 2 mod 2 == 0 then mk_ccmp_imm(sf, i mod 31, i mod 32, nzcv, cond) else mk_ccmn_reg(
+      sf,
+      i mod 31,
+      (i * 3 + 1) mod 31,
+      nzcv,
+      cond,
+    );
+    w = encode_ccmp_inst(inst);
+    ok = match decode_ccmp_inst(w) { #invalidWord -> 0, d -> d.op2 + d.nzcv };
+    acc' = acc + ok;
+  }.acc
+}
+
+/// Linear `O(n)` multi-constant `||` predicate-chain fusion + `NZCV` evaluation benchmark.
+bench_ccmp_or_chain_fuse_linear(n: int) -> int {
+  loop i {
+    initial .acc = 0;
+    while i < n;
+    sf = i mod 2;
+    ws = match fuse_ccmp_or_eq_consts([], sf, 0, [9, 10, 13, 32], -1) { #invalidChain -> [], xs -> xs };
+    hit = match eval_ccmp_chain_words(ws, sf, i mod 40, -1) {
+      #invalidWord -> 0,
+      fl -> if eval_cond_nzcv(CCMP_CFG[#cond_eq], fl) then 1 else 0,
+    };
+    acc' = acc + ws.len + hit;
+  }.acc
+}
+
+/// Linear `O(n)` 4-instruction `div_s` overflow guard emission + execution benchmark (32/64-bit).
+bench_div_s_guard_4insn_linear(n: int) -> int {
+  min32 = -2147483648;
+  min64 = -4611686018427387904 * 2;
+  loop i {
+    initial .acc = 0;
+    while i < n;
+    sf = i mod 2;
+    ws = match lower_div_s_guard_4insn([], sf, 0, 1, 16, 20) { #invalidGuard -> [], xs -> xs };
+    a = if i mod 4 == 0 then if sf == 0 then min32 else min64 else i;
+    b = if i mod 4 == 0 then -1 else if i mod 4 == 1 then 0 else 3;
+    r = match eval_div_s_guard_4insn(ws, sf, a, b) { #invalidGuard -> 0, k -> k };
+    acc' = acc + r;
+  }.acc
+}

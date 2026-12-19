@@ -4,11 +4,7 @@
 //! Enforces `@cryptosafe` constant-time rules by failing closed (`#cryptosafeViolation`) whenever a
 //! secret-indexed SIMD LUT swizzle is requested inside a `@cryptosafe` context.
 
-import consts.{WASM_OP};
-
-/// Byte width of a WebAssembly SIMD128 `v128` vector (`16`).
-local SIMD_V128_BYTES = 16;
-
+import consts.{WASM_LIMITS, WASM_OP};
 import opcodes_ext.{SIMD_OP};
 import leb128.{append_bytes, decode_hex_bytes, push_f64_bits_le, push_uleb_unchecked};
 import sections.{
@@ -108,7 +104,8 @@ local all_in_range(xs: [int], lo: int, hi: int) -> bool = loop i {
 }.ok;
 
 /// Appends `v128.const` with 16 immediate bytes [bytes16] (`0..=255`) onto [buf], or `#simdBadImm`.
-emit_v128_const(buf: [int], bytes16: [int]) -> [int] | #simdBadImm = if bytes16.len != SIMD_V128_BYTES
+emit_v128_const(buf: [int], bytes16: [int]) -> [int] | #simdBadImm = if bytes16.len
+  != WASM_LIMITS[#simdV128Bytes]
   || !all_in_range(bytes16, 0, 255) { #simdBadImm } else {
   append_bytes(emit_simd_op(buf, SIMD_V128_CONST()), bytes16)
 };
@@ -129,7 +126,8 @@ emit_v128_store(buf: [int], align: int[0..=4], offset: int[0..]) -> [int] = push
 emit_i8x16_swizzle(buf: [int]) -> [int] = emit_simd_op(buf, SIMD_I8X16_SWIZZLE());
 
 /// Appends `i8x16.shuffle` with 16 lane indices [lanes16] (`0..=31`) onto [buf], or `#simdBadImm`.
-emit_i8x16_shuffle(buf: [int], lanes16: [int]) -> [int] | #simdBadImm = if lanes16.len != SIMD_V128_BYTES
+emit_i8x16_shuffle(buf: [int], lanes16: [int]) -> [int] | #simdBadImm = if lanes16.len
+  != WASM_LIMITS[#simdV128Bytes]
   || !all_in_range(lanes16, 0, 31) { #simdBadImm } else {
   append_bytes(emit_simd_op(buf, SIMD_I8X16_SHUFFLE()), lanes16)
 };

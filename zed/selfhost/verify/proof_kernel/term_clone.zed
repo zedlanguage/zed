@@ -197,6 +197,31 @@ local pop_term_pair(out: [ProofTerm]) -> ([ProofTerm], ProofTerm) = match out.po
   (rest, top) -> (rest, top),
 };
 
+/// Pops up to [count] terms from [out] in $O(\text{count})$ preserving left-to-right order.
+local pop_n_terms(out: [ProofTerm], count: int) -> ([ProofTerm], [ProofTerm]) {
+  def_t: ProofTerm = #assume(AssumeTerm(why: ""));
+  popped = loop i {
+    initial .stk = out;
+    initial .rev: [ProofTerm] = [];
+    while i < count && stk.len > 0;
+    match stk.pop() {
+      #empty -> {
+        break;
+      },
+      (rest, t) -> {
+        stk' = rest;
+        rev' = rev.push(t);
+      },
+    };
+  };
+  ordered = loop i {
+    initial .acc: [ProofTerm] = [];
+    while i < popped.rev.len;
+    acc' = acc.push(popped.rev[popped.rev.len - 1 - i] else #outOfBounds -> def_t);
+  }.acc;
+  (popped.stk, ordered)
+}
+
 /// Strictly iterative deep clone of [term] mirroring `Clone for ProofTerm`.
 ///
 /// ## Params
@@ -224,14 +249,12 @@ term_clone(term: ProofTerm) -> ProofTerm {
           },
         },
         #buildChain(bc) -> {
-          start = max(0, out.len - bc.step_count);
-          steps = out.slice(start, out.len);
+          (base, steps) = pop_n_terms(out, bc.step_count);
           tasks' = rest;
-          out' = out.slice(0, start).push(#chain(ChainTerm(kind: bc.kind, claims: bc.claims, steps:)));
+          out' = base.push(#chain(ChainTerm(kind: bc.kind, claims: bc.claims, steps:)));
         },
         #buildCases(bc) -> {
-          start = max(0, out.len - bc.vals.len);
-          proofs = out.slice(start, out.len);
+          (base, proofs) = pop_n_terms(out, bc.vals.len);
           arms = loop i {
             initial acc: [CaseArm] = [];
             while i < bc.vals.len && i < proofs.len;
@@ -241,7 +264,7 @@ term_clone(term: ProofTerm) -> ProofTerm {
             acc'
           };
           tasks' = rest;
-          out' = out.slice(0, start).push(#cases(CasesTerm(on: bc.on, domain: bc.domain, arms:)));
+          out' = base.push(#cases(CasesTerm(on: bc.on, domain: bc.domain, arms:)));
         },
         #buildInduction(on) -> {
           (o1, step) = pop_term_pair(out);

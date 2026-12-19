@@ -1,0 +1,257 @@
+//! Differential cycle-accurate simulation, backward/forward bit-width narrowing, guarded atomic rule
+//! conflict, deterministic SystemVerilog/FIRRTL emission, and fail-closed negative-control tests for
+//! `zed/backend/hdl_full/sdf_sv_emit.zed` (`PortCaps = []`, `docs/TODO.md` §10.1).
+
+import sdf_core.{classify_rule_pair, solve_sdf_repetition_vector, synthesize_sdf_pipeline};
+import sdf_types.{GuardedRule, SdfActor, SdfChannel, SdfGraph, SdfOp, infer_bit_widths, interval_bit_width};
+import sdf_sv_emit.{
+  emit_firrtl,
+  emit_systemverilog,
+  make_chain_sdf_graph,
+  sim_hdl_cycle_accurate,
+  sim_sdf_reference,
+};
+
+/// Returns `true` when [haystack] contains [needle] as a contiguous byte substring.
+local str_contains(haystack: Utf8String, needle: Utf8String) -> bool {
+  hlen = haystack.byte_len;
+  nlen = needle.byte_len;
+  if nlen == 0 { true } else if nlen > hlen { false } else {
+    loop i {
+      initial .found = false;
+      while i + nlen <= hlen && !found;
+      matched = loop j {
+        initial .ok = true;
+        while j < nlen && ok;
+        hb = haystack.byte_at(i + j) else #outOfBounds -> -1;
+        nb = needle.byte_at(j) else #outOfBounds -> -2;
+        if hb != nb {
+          ok' = false;
+        };
+      }.ok;
+      if matched {
+        found' = true;
+      };
+    }.found
+  }
+}
+
+/// Returns `true` iff two `[int]` arrays have identical length and elements.
+local vec_eq(a: [int], b: [int]) -> bool = if a.len != b.len { false } else {
+  loop i {
+    initial .ok = true;
+    while i < a.len && ok;
+    if (a[i] else #outOfBounds -> -1) != (b[i] else #outOfBounds -> -2) {
+      ok' = false;
+    };
+  }.ok
+};
+
+/// Helper constructing an `SdfActor` with default un-inferred width fields.
+local mk_actor(
+  id: int,
+  op: SdfOp,
+  in_a: int,
+  in_b: int,
+  param: int,
+  min_val: int,
+  max_val: int,
+  demand_bits: int,
+) -> SdfActor = SdfActor(
+  id:,
+  op:,
+  in_a:,
+  in_b:,
+  param:,
+  min_val:,
+  max_val:,
+  signed: min_val < 0,
+  fwd_bits: 1,
+  demand_bits:,
+  final_bits: 1,
+);
+
+/// Helper constructing an `SdfChannel` with default width/depth fields.
+local mk_ch(
+  id: int,
+  src: int,
+  dst: int,
+  prod_rate: int,
+  cons_rate: int,
+  init_tokens: int,
+) -> SdfChannel = SdfChannel(
+  id:,
+  src:,
+  dst:,
+  prod_rate:,
+  cons_rate:,
+  init_tokens:,
+  width_bits: 1,
+  fifo_depth: 1,
+);
+
+/// Fallback dummy rule for total indexing in tests.
+local dummy_rule() -> GuardedRule = GuardedRule(
+  rule_id: -1,
+  actor_id: -1,
+  priority: 0,
+  in_ch_a: -1,
+  in_ch_b: -1,
+  out_ch: -1,
+  cons_rate_a: 0,
+  cons_rate_b: 0,
+  prod_rate: 0,
+);
+
+/// Tests multi-rate SDF balance solver (`1:2` then `2:1` -> normalized repetition vector `[1, 2, 1]`).
+test_sdf_multirate_balance_and_fifo_sizing() -> bool {
+  g = SdfGraph(
+    actors: [
+      mk_actor(0, #inPort, -1, -1, 0, 0, 255, 64),
+      mk_actor(1, #shlOp, 0, -1, 1, 0, 0, 64),
+      mk_actor(2, #outPort, 1, -1, 0, 0, 0, 16),
+    ],
+    channels: [mk_ch(0, 0, 1, 2, 1, 0), mk_ch(1, 1, 2, 1, 2, 0)],
+  );
+  match synthesize_sdf_pipeline(g) {
+    #emptyGraph -> false,
+    #zeroRate -> false,
+    #inconsistentRates -> false,
+    #deadlock -> false,
+    plan -> {
+      q_ok = vec_eq(plan.rep_vec, [1, 2, 1]);
+      c0 = plan.channels[0] else #outOfBounds -> mk_ch(0, 0, 0, 0, 0, 0);
+      c1 = plan.channels[1] else #outOfBounds -> mk_ch(0, 0, 0, 0, 0, 0);
+      q_ok && c0.fifo_depth == 2 && c1.fifo_depth == 2 && plan.total_fifo_bits > 0
+    },
+  }
+}
+
+/// Tests forward interval inference and backward consumer demand bit-width narrowing.
+test_forward_and_backward_bitwidth_narrowing() -> bool {
+  actors = [
+    mk_actor(0, #inPort, -1, -1, 0, 0, 1023, 64),
+    mk_actor(1, #shlOp, 0, -1, 4, 0, 0, 64),
+    mk_actor(2, #outPort, 1, -1, 0, 0, 0, 8),
+  ];
+  inferred = infer_bit_widths(actors);
+  a0 = inferred[0] else #outOfBounds -> mk_actor(0, #constOp, -1, -1, 0, 0, 0, 1);
+  a1 = inferred[1] else #outOfBounds -> mk_actor(0, #constOp, -1, -1, 0, 0, 0, 1);
+  a2 = inferred[2] else #outOfBounds -> mk_actor(0, #constOp, -1, -1, 0, 0, 0, 1);
+  a0.fwd_bits == 10
+    && a1.fwd_bits == 14
+    && a1.demand_bits == 8
+    && a1.final_bits == 8
+    && a2.final_bits == 8
+    && interval_bit_width(-8, 7, true) == 4
+}
+
+/// Tests Bluespec guarded atomic rule conflict classification (`#seqComposable` and `#conflictFree`).
+test_guarded_atomic_rule_conflicts() -> bool {
+  g = make_chain_sdf_graph(4);
+  match synthesize_sdf_pipeline(g) {
+    #emptyGraph -> false,
+    #zeroRate -> false,
+    #inconsistentRates -> false,
+    #deadlock -> false,
+    plan -> {
+      r0 = plan.rules[0] else #outOfBounds -> dummy_rule();
+      r1 = plan.rules[1] else #outOfBounds -> dummy_rule();
+      r2 = plan.rules[2] else #outOfBounds -> dummy_rule();
+      r3 = plan.rules[3] else #outOfBounds -> dummy_rule();
+      classify_rule_pair(r0, r1) == #seqComposable
+        && classify_rule_pair(r0, r2) == #conflictFree
+        && classify_rule_pair(r0, r3) == #conflictFree
+        && classify_rule_pair(r1, r1) == #conflict
+    },
+  }
+}
+
+/// Differential test verifying cycle-accurate guarded-rule hardware simulation matches untimed SDF reference
+/// oracle bit-for-bit across 32 input tokens on a 5-stage arithmetic pipeline.
+test_differential_cycle_accurate_sim_matches_sdf_oracle() -> bool {
+  g = SdfGraph(
+    actors: [
+      mk_actor(0, #inPort, -1, -1, 0, 0, 255, 64),
+      mk_actor(1, #shlOp, 0, -1, 2, 0, 0, 64),
+      mk_actor(2, #regOp, 1, -1, 0, 0, 0, 64),
+      mk_actor(3, #shrOp, 2, -1, 1, 0, 0, 64),
+      mk_actor(4, #outPort, 3, -1, 0, 0, 0, 12),
+    ],
+    channels: [
+      mk_ch(0, 0, 1, 1, 1, 0),
+      mk_ch(1, 1, 2, 1, 1, 0),
+      mk_ch(2, 2, 3, 1, 1, 0),
+      mk_ch(3, 3, 4, 1, 1, 0),
+    ],
+  );
+  match synthesize_sdf_pipeline(g) {
+    #emptyGraph -> false,
+    #zeroRate -> false,
+    #inconsistentRates -> false,
+    #deadlock -> false,
+    plan -> {
+      toks = loop i {
+        initial out: [int] = [];
+        while i < 32;
+        out' = out.push((i * 19 + 5) mod 256);
+        out'
+      };
+      ref_out = sim_sdf_reference(plan, toks);
+      hw_out = sim_hdl_cycle_accurate(plan, toks, 128);
+      ref_out.len == 32 && vec_eq(ref_out, hw_out)
+    },
+  }
+}
+
+/// Tests deterministic SystemVerilog and FIRRTL emission reproducibility and required constructs.
+test_deterministic_sv_and_firrtl_emission() -> bool {
+  g = make_chain_sdf_graph(4);
+  match synthesize_sdf_pipeline(g) {
+    #emptyGraph -> false,
+    #zeroRate -> false,
+    #inconsistentRates -> false,
+    #deadlock -> false,
+    plan -> {
+      sv1 = emit_systemverilog("mac_pipe", plan);
+      sv2 = emit_systemverilog("mac_pipe", plan);
+      fir1 = emit_firrtl("mac_pipe", plan);
+      fir2 = emit_firrtl("mac_pipe", plan);
+      sv_ok = sv1 == sv2
+        && str_contains(sv1, "module mac_pipe")
+        && str_contains(sv1, "CAN_FIRE_r0")
+        && str_contains(sv1, "WILL_FIRE_r3")
+        && str_contains(sv1, "always_ff @(posedge clk")
+        && str_contains(sv1, "endmodule");
+      fir_ok = fir1 == fir2
+        && str_contains(fir1, "circuit mac_pipe :")
+        && str_contains(fir1, "UInt<")
+        && str_contains(fir1, "when can_fire_r3 :");
+      sv_ok && fir_ok
+    },
+  }
+}
+
+/// Fail-closed negative controls: inconsistent SDF rates, zero rate, and cyclic 0-token deadlock.
+test_fail_closed_sdf_negative_controls() -> bool {
+  bad_zero = SdfGraph(
+    actors: [mk_actor(0, #inPort, -1, -1, 0, 0, 15, 8), mk_actor(1, #outPort, 0, -1, 0, 0, 0, 8)],
+    channels: [mk_ch(0, 0, 1, 0, 1, 0)],
+  );
+  bad_inconsistent = SdfGraph(
+    actors: [
+      mk_actor(0, #inPort, -1, -1, 0, 0, 15, 8),
+      mk_actor(1, #regOp, 0, -1, 0, 0, 0, 8),
+      mk_actor(2, #outPort, 1, -1, 0, 0, 0, 8),
+    ],
+    channels: [mk_ch(0, 0, 1, 2, 1, 0), mk_ch(1, 1, 2, 1, 1, 0), mk_ch(2, 0, 2, 1, 1, 0)],
+  );
+  bad_deadlock = SdfGraph(
+    actors: [mk_actor(0, #regOp, 1, -1, 0, 0, 15, 8), mk_actor(1, #regOp, 0, -1, 0, 0, 15, 8)],
+    channels: [mk_ch(0, 0, 1, 1, 1, 0), mk_ch(1, 1, 0, 1, 1, 0)],
+  );
+  r_zero = solve_sdf_repetition_vector(bad_zero) == #zeroRate;
+  r_inc = solve_sdf_repetition_vector(bad_inconsistent) == #inconsistentRates;
+  r_dead = match synthesize_sdf_pipeline(bad_deadlock) { #deadlock -> true, _ -> false };
+  r_zero && r_inc && r_dead
+}

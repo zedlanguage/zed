@@ -1,0 +1,219 @@
+//! Lockstep parity, 4-way differential, and Core-0 PMU benchmark probe for Layer-0 pure-Zed foundation
+//! modules (`num.rat` + `num.rat.fast`, `hash.hasher` + `hash.digest`, `ds.bitset`, `intern.interner`).
+
+import ds.bitset.{
+  bitset_count_ones,
+  bitset_difference_with,
+  bitset_insert,
+  bitset_intersect_with,
+  bitset_is_subset,
+  bitset_new,
+  bitset_ones_collect,
+  bitset_union_with,
+};
+import ds.id.{int_to_str};
+import hash.hasher.{hasher_new, hasher_with_domain};
+import intern.interner.{
+  interner_byte_len,
+  interner_intern,
+  interner_len,
+  interner_new,
+  interner_resolve_or_empty,
+  interner_try_intern,
+};
+import num.error.{ord_to_int};
+import num.int.{int_from_zed};
+import num.rat.{rat_add, rat_cmp, rat_div, rat_mul, rat_new, rat_sub, rat_to_string, rat_zero};
+
+/// Exercises `rat_new`, `rat_add`, `rat_sub`, `rat_mul`, `rat_div`, and `rat_cmp` on small integers (hitting
+/// `num.rat.fast`) and returns a canonical `add|sub|mul|div|cmp` fingerprint string.
+probe_rat_ops(an: int, ad: int, bn: int, bd: int) -> Utf8String {
+  a = match rat_new(int_from_zed(an), int_from_zed(ad)) {
+    #divByZero -> rat_zero(),
+    #nonPositiveModulus -> rat_zero(),
+    #negativeExponent -> rat_zero(),
+    #negativeRoot -> rat_zero(),
+    #nonPositiveDegree -> rat_zero(),
+    #exponentOverflow(_) -> rat_zero(),
+    #modulusOverflow(_) -> rat_zero(),
+    #invalidFloat -> rat_zero(),
+    r -> r,
+  };
+  b = match rat_new(int_from_zed(bn), int_from_zed(bd)) {
+    #divByZero -> rat_zero(),
+    #nonPositiveModulus -> rat_zero(),
+    #negativeExponent -> rat_zero(),
+    #negativeRoot -> rat_zero(),
+    #nonPositiveDegree -> rat_zero(),
+    #exponentOverflow(_) -> rat_zero(),
+    #modulusOverflow(_) -> rat_zero(),
+    #invalidFloat -> rat_zero(),
+    r -> r,
+  };
+  s_add = rat_to_string(rat_add(a, b));
+  s_sub = rat_to_string(rat_sub(a, b));
+  s_mul = rat_to_string(rat_mul(a, b));
+  s_div = match rat_div(a, b) {
+    #divByZero -> "div0",
+    #nonPositiveModulus -> "err",
+    #negativeExponent -> "err",
+    #negativeRoot -> "err",
+    #nonPositiveDegree -> "err",
+    #exponentOverflow(_) -> "err",
+    #modulusOverflow(_) -> "err",
+    #invalidFloat -> "err",
+    r -> rat_to_string(r),
+  };
+  s_cmp = int_to_str(ord_to_int(rat_cmp(a, b)));
+  [s_add, s_sub, s_mul, s_div, s_cmp].concat("|")
+}
+
+/// Exercises coalesced BLAKE3 structured framing (`with_domain`, `write_tag`, `write_u64`, `write_str`,
+/// `write_bytes`, `write_slice`, `write_digest`) and `O(n)` `to_hex` / `to_short_hex`.
+probe_hash_structured(domain_str: Utf8String, tag: int, u64_val: int, text: Utf8String) -> Utf8String {
+  nested = hasher_new(#source).write_str(text).write_u64(u64_val).finish;
+  h0 = hasher_with_domain(domain_str)
+    .write_tag(tag)
+    .write_u64(u64_val)
+    .write_str(text)
+    .write_bytes([1, 2, 3, 250, 255])
+    .write_digest(nested)
+    .write_slice(3, (h, i) -> h.write_u64(i * 17 + 1));
+  d = h0.finish;
+  d.to_hex ++ ":" ++ d.to_short_hex
+}
+
+/// Exercises zipped `BitSet` operations (`union_with`, `intersect_with` with tail truncation,
+/// `difference_with`, `is_subset`, `ones_collect`) and returns a deterministic summary string.
+probe_bitset_ops(n: int) -> Utf8String {
+  a0 = loop i {
+    initial .bs = bitset_new();
+    while i < n;
+    (nxt, _) = bitset_insert(bs, i * 3);
+    bs' = nxt;
+  }.bs;
+  b0 = loop i {
+    initial .bs = bitset_new();
+    while i < n div 2;
+    (nxt, _) = bitset_insert(bs, i * 6);
+    bs' = nxt;
+  }.bs;
+  (u, u_chg) = bitset_union_with(a0, b0);
+  (inter, i_chg) = bitset_intersect_with(u, b0);
+  (diff, d_chg) = bitset_difference_with(a0, b0);
+  sub_ok = bitset_is_subset(inter, a0) && !bitset_is_subset(a0, inter);
+  ones = bitset_ones_collect(inter);
+  sum_ones = loop i {
+    initial .acc = 0;
+    while i < ones.len;
+    acc' = acc + (ones[i] else #outOfBounds -> 0);
+  }.acc;
+  diff_len = bitset_ones_collect(diff).len;
+  [
+    int_to_str(ones.len),
+    int_to_str(sum_ones),
+    int_to_str(diff_len),
+    if u_chg then "1" else "0",
+    if i_chg then "1" else "0",
+    if d_chg then "1" else "0",
+    if sub_ok then "1" else "0",
+  ].concat("|")
+}
+
+/// Exercises `StringInterner` deduplication, resolution, and byte-length tracking.
+probe_interner_ops(n: int) -> Utf8String {
+  st = loop i {
+    initial .it = interner_new();
+    initial .id_sum = 0;
+    while i < n;
+    key = "sym_" ++ int_to_str(i mod 13);
+    (it1, s1) = interner_intern(it, key);
+    (it2, s2) = match interner_try_intern(it1, key) {
+      #symbolTableFull -> (it1, s1),
+      #arenaOverflow(_, _) -> (it1, s1),
+      pair -> pair,
+    };
+    resolved = interner_resolve_or_empty(it2, s2);
+    it' = it2;
+    id_sum' = id_sum + s1.raw + s2.raw + resolved.byte_len;
+  };
+  [int_to_str(interner_len(st.it)), int_to_str(interner_byte_len(st.it)), int_to_str(st.id_sum)].concat("|")
+}
+
+/// Linear `$O(n)$` benchmark for `Rat` small-integer fast path (`rat_new`, `rat_add`, `rat_sub`, `rat_mul`,
+/// `rat_div`).
+bench_rat_fast_linear(n: int) -> int = loop i {
+  initial .acc = 0;
+  while i < n;
+  a = match rat_new(int_from_zed(i * 3 + 5), int_from_zed(i mod 17 + 2)) {
+    #divByZero -> rat_zero(),
+    #nonPositiveModulus -> rat_zero(),
+    #negativeExponent -> rat_zero(),
+    #negativeRoot -> rat_zero(),
+    #nonPositiveDegree -> rat_zero(),
+    #exponentOverflow(_) -> rat_zero(),
+    #modulusOverflow(_) -> rat_zero(),
+    #invalidFloat -> rat_zero(),
+    r -> r,
+  };
+  b = match rat_new(int_from_zed(i * 2 + 1), int_from_zed(i mod 11 + 3)) {
+    #divByZero -> rat_zero(),
+    #nonPositiveModulus -> rat_zero(),
+    #negativeExponent -> rat_zero(),
+    #negativeRoot -> rat_zero(),
+    #nonPositiveDegree -> rat_zero(),
+    #exponentOverflow(_) -> rat_zero(),
+    #modulusOverflow(_) -> rat_zero(),
+    #invalidFloat -> rat_zero(),
+    r -> r,
+  };
+  s = rat_add(a, b);
+  d = rat_sub(s, b);
+  p = rat_mul(d, b);
+  acc' = acc + ord_to_int(rat_cmp(p, a));
+}.acc;
+
+/// Linear `$O(n)$` benchmark for zipped `BitSet` bulk operations.
+bench_bitset_zipped_linear(n: int) -> int {
+  a0 = loop i {
+    initial .bs = bitset_new();
+    while i < n;
+    (nxt, _) = bitset_insert(bs, i * 2);
+    bs' = nxt;
+  }.bs;
+  b0 = loop i {
+    initial .bs = bitset_new();
+    while i < n;
+    (nxt, _) = bitset_insert(bs, i * 2 + 1);
+    bs' = nxt;
+  }.bs;
+  (u, _) = bitset_union_with(a0, b0);
+  (inter, _) = bitset_intersect_with(u, a0);
+  (diff, _) = bitset_difference_with(inter, b0);
+  bitset_count_ones(diff)
+}
+
+/// Linear `$O(n)$` benchmark for coalesced BLAKE3 `Hasher` + `StringInterner`.
+bench_hash_intern_linear(n: int) -> int {
+  st = loop i {
+    initial .h = hasher_with_domain("zed.l0.pmu");
+    initial .it = interner_new();
+    while i < n;
+    key = "k_" ++ int_to_str(i);
+    (it1, sym) = interner_intern(it, key);
+    h1 = h.write_u64(sym.raw).write_str(key);
+    it' = it1;
+    h' = h1;
+  };
+  d = st.h.finish;
+  first = d.as_bytes[0] else #outOfBounds -> 0;
+  interner_len(st.it) + first
+}
+
+/// Entrypoint for 4-way differential parity (`zed-kernel` == Pre-PE JIT == Post-PE JIT == AOT ELF).
+main() -> int {
+  r = bench_rat_fast_linear(16);
+  b = bench_bitset_zipped_linear(32);
+  hi = bench_hash_intern_linear(16);
+  if r != 0 && b == 32 && hi >= 16 { 1 } else { 0 }
+}

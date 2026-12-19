@@ -234,7 +234,10 @@ local insert_nodes_before(m: ZirModule, rid: RegionId, anchor: NodeId, new_nodes
       xs' = xs.push(nid);
     };
   }.xs;
-  m with { regions = m.regions.set(rid, reg with { nodes = next_nodes }) else #outOfBounds -> m.regions }
+  empty_rs: [Region] = [];
+  if rid >= 0 && rid < m.regions.len {
+    m with { regions = m.regions.set(rid, reg with { nodes = next_nodes }) else #outOfBounds -> empty_rs }
+  } else { m }
 }
 
 /// Emits bounds-checked `if 0 <= idx && idx < len { elem(idx) } else { fallback }` replacing one
@@ -258,10 +261,13 @@ local emit_checked_elem_read(
   empty_skip: [NodeId] = [];
   (m6, fb_vm, fb_ns) = clone_region_nodes_into(m5, fallback_reg, br_f, empty_vm, empty_skip);
   fb_res = rewrite_val_list(get_region_at(m6, fallback_reg).results, fb_vm);
-  m7 = m6 with {
-    regions = m6.regions.set(br_f, get_region_at(m6, br_f) with { nodes = fb_ns, results = fb_res })
-      else #outOfBounds -> m6.regions,
-  };
+  empty_rs: [Region] = [];
+  m7 = if br_f >= 0 && br_f < m6.regions.len {
+    m6 with {
+      regions = m6.regions.set(br_f, get_region_at(m6, br_f) with { nodes = fb_ns, results = fb_res })
+        else #outOfBounds -> empty_rs,
+    }
+  } else { m6 };
   (m8, br_t) = alloc_branch_region(m7, [], []);
   breg_nodes = get_region_at(m8, ip.prod.prod_body).nodes;
   skip_body = loop i {
@@ -278,10 +284,12 @@ local emit_checked_elem_read(
     skip_body,
   );
   mapped_elem = elem_vm.get(ip.elem_val) else #notFound -> ip.elem_val;
-  m10 = m9 with {
-    regions = m9.regions.set(br_t, get_region_at(m9, br_t) with { nodes = t_ns, results = [mapped_elem] })
-      else #outOfBounds -> m9.regions,
-  };
+  m10 = if br_t >= 0 && br_t < m9.regions.len {
+    m9 with {
+      regions = m9.regions.set(br_t, get_region_at(m9, br_t) with { nodes = t_ns, results = [mapped_elem] })
+        else #outOfBounds -> empty_rs,
+    }
+  } else { m9 };
   fact = if out_fact.ty is #unknown then ip.elem_fact else out_fact;
   (m11, g_n, g_outs) = emit_gamma_2way(m10, rid, inb_v, br_f, br_t, [fact]);
   (insert_nodes_before(m11, rid, else_nid, [z_n, ge_n, lt_n, inb_n, g_n]), get_int(g_outs, 0, NO_IDX))

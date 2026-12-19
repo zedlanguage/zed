@@ -23,29 +23,17 @@ import check.s4_core.plan_types.{GenLoopPlan};
 import check.s4_core.util.{get_int_or, set_int_at};
 import check.s4_core.zir_step_types.{ScopeMark};
 
-/// Packed carried-state `steps` slot index (`[t, steps, gen, locals, frames, hist, broke, fail, ports...]`).
-local PACKED_STEPS_SLOT = 1;
-
-/// Packed `gen_state` slot index.
-local PACKED_GEN_SLOT = 2;
-
-/// Packed `locals_buf` slot index.
-local PACKED_LOCALS_SLOT = 3;
-
-/// Packed `frames_map` slot index.
-local PACKED_FRAMES_SLOT = 4;
-
-/// Packed `hist_state` slot index.
-local PACKED_HIST_SLOT = 5;
-
-/// Packed `broke` flag slot index.
-local PACKED_BROKE_SLOT = 6;
-
-/// Packed `fail_atom` slot index.
-local PACKED_FAIL_SLOT = 7;
-
-/// Packed first threaded stdio-port slot index.
-local PACKED_PORT_OFFSET = 8;
+/// Auto-total constant map of local numeric constants.
+local C = {
+  #packedStepsSlot -> 1,
+  #packedGenSlot -> 2,
+  #packedLocalsSlot -> 3,
+  #packedFramesSlot -> 4,
+  #packedHistSlot -> 5,
+  #packedBrokeSlot -> 6,
+  #packedFailSlot -> 7,
+  #packedPortOffset -> 8,
+};
 
 /// Open outer pre-`while` `Gamma` branch pair (`br_zero` / `br_run`) for packed or unpacked loops.
 ///
@@ -89,7 +77,7 @@ open_packed_outer_gamma(
   pre_fail_atom: ValueId,
   span: Span,
 ) -> (ZirLowerer, CheckpointGammaOpen) {
-  fail_f = carried_facts[PACKED_FAIL_SLOT] else #outOfBounds -> edge_fact_unknown();
+  fail_f = carried_facts[C[#packedFailSlot]] else #outOfBounds -> edge_fact_unknown();
   (c1, t0) = zir_emit_const(ctx, parent, #int(0), step_t_fact, span);
   (c2, steps0) = zir_emit_const(c1, parent, #int(0), step_t_fact, span);
   (c3, broke0) = zir_emit_const(c2, parent, #bool(false), edge_fact_typed(#bool), span);
@@ -100,17 +88,17 @@ open_packed_outer_gamma(
   specs = facts_to_specs_pack(carried_facts);
   (c6, br_zero, pz) = zir_create_region(c5, #gammaBranch, specs);
   zres0 = [
-    get_int_or(pz, PACKED_STEPS_SLOT, 0),
-    get_int_or(pz, PACKED_GEN_SLOT, 0),
-    get_int_or(pz, PACKED_LOCALS_SLOT, 0),
-    get_int_or(pz, PACKED_FRAMES_SLOT, 0),
-    get_int_or(pz, PACKED_BROKE_SLOT, 0),
-    get_int_or(pz, PACKED_FAIL_SLOT, 0),
+    get_int_or(pz, C[#packedStepsSlot], 0),
+    get_int_or(pz, C[#packedGenSlot], 0),
+    get_int_or(pz, C[#packedLocalsSlot], 0),
+    get_int_or(pz, C[#packedFramesSlot], 0),
+    get_int_or(pz, C[#packedBrokeSlot], 0),
+    get_int_or(pz, C[#packedFailSlot], 0),
   ];
-  zres = append_slice_from_pack(zres0, pz, PACKED_PORT_OFFSET);
+  zres = append_slice_from_pack(zres0, pz, C[#packedPortOffset]);
   c7 = zir_set_region_results(c6, br_zero, zres);
   (c8, br_run, pr0) = zir_create_region(c7, #gammaBranch, specs);
-  pr = set_int_at(pr0, PACKED_FAIL_SLOT, unit_atom);
+  pr = set_int_at(pr0, C[#packedFailSlot], unit_atom);
   outer = CheckpointGammaOpen(parent:, pred: enter_pred, fwd:, br_zero:, br_run:, run_params: pr);
   (c8 with { cur_region = br_run }, outer)
 }
@@ -134,7 +122,7 @@ init_packed_theta_body(
 ) -> (ZirLowerer, PackedThetaBody) {
   specs = facts_to_specs_pack(carried_facts);
   (c1, theta_body, p) = zir_create_region(ctx, #thetaBody, specs);
-  c2 = seed_region_ports(c1, theta_body, port_syms, p, PACKED_PORT_OFFSET);
+  c2 = seed_region_ports(c1, theta_body, port_syms, p, C[#packedPortOffset]);
   c3 = c2 with { cur_region = theta_body };
   scope_mark = zir_scope_mark(c3);
   (c4, cur_locals_buf) = emit_filled_locals_buf(
@@ -150,14 +138,14 @@ init_packed_theta_body(
     skipped_atom,
     span,
   );
-  fail_f = carried_facts[PACKED_FAIL_SLOT] else #outOfBounds -> edge_fact_unknown();
+  fail_f = carried_facts[C[#packedFailSlot]] else #outOfBounds -> edge_fact_unknown();
   (c5, step_fail_atom) = zir_emit_const(c4, theta_body, #unit, fail_f, span);
   body = PackedThetaBody(
     theta_body:,
     cur_t: get_int_or(p, 0, 0),
-    cur_gen_state: get_int_or(p, PACKED_GEN_SLOT, 0),
-    cur_frames_map: get_int_or(p, PACKED_FRAMES_SLOT, 0),
-    cur_hist_state: get_int_or(p, PACKED_HIST_SLOT, 0),
+    cur_gen_state: get_int_or(p, C[#packedGenSlot], 0),
+    cur_frames_map: get_int_or(p, C[#packedFramesSlot], 0),
+    cur_hist_state: get_int_or(p, C[#packedHistSlot], 0),
     cur_locals_buf:,
     step_fail_atom:,
     scope_mark:,

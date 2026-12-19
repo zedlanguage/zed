@@ -1,7 +1,7 @@
 //! Post-emit 1-bit `#secret` constant-time WebAssembly bytecode verifier with frame-merge taint join and
 //! inter-function global/linear-memory fixed-point convergence (`PortCaps = []`).
 
-import consts.{WASM_FRAME, WASM_OP, WASM_VAL};
+import consts.{WASM_FRAME, WASM_LIMITS, WASM_OP, WASM_VAL};
 import opcodes_ext.{wasm_op_is_num, wasm_op_is_var_mem};
 import leb128.{decode_uleb32, get_byte, set_byte};
 import validate_body.{verify_all_code_bodies};
@@ -211,8 +211,10 @@ local verify_one_body_ct(
     loc0 = loop k {
       initial .out: [int] = [];
       while k < tot_loc;
-      sec = if k < pl
-        && (secret_param_mask < 0 || k < 63 && bitAnd(shr(secret_param_mask, k), 1) != 0) then 1 else 0;
+      is_sec = k < pl
+        && (secret_param_mask < 0
+          || k < WASM_LIMITS[#i64ShiftMax] && bitAnd(shr(secret_param_mask, k), 1) != 0);
+      sec = if is_sec then 1 else 0;
       out' = out.push(sec);
     }.out;
     st0 = CtBodySt(

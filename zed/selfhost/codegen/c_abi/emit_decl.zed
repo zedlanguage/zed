@@ -43,11 +43,11 @@ local emit_c_enum_decl(std: AbiStandard, def: CEnumDef) -> Utf8String {
   repr = if def.repr == #bool && std == #cpp11 then "bool" else c_prim_name(def.repr);
   if std == #cpp11 {
     body = loop i {
-      initial .acc = "enum " ++ def.name ++ " : " ++ repr ++ " {\n";
+      initial .acc: [Utf8String] = ["enum " ++ def.name ++ " : " ++ repr ++ " {\n"];
       while i < def.variants.len;
       v = def.variants[i] else #outOfBounds -> CEnumVariant(name: "", value: 0);
-      acc' = acc ++ "    " ++ v.name ++ " = " ++ format_c_enum_lit(v.value) ++ ",\n";
-    }.acc;
+      acc' = acc.push("    " ++ v.name ++ " = " ++ format_c_enum_lit(v.value) ++ ",\n");
+    }.acc.concat("");
     body ++ "};\n"
   } else {
     hdr = "typedef " ++ repr ++ " " ++ def.name ++ ";\n";
@@ -62,19 +62,21 @@ local emit_c_enum_decl(std: AbiStandard, def: CEnumDef) -> Utf8String {
       }.ok;
       if all_i32 {
         body = loop i {
-          initial .acc = hdr ++ "enum {\n";
+          initial .acc: [Utf8String] = [hdr ++ "enum {\n"];
           while i < def.variants.len;
           v = def.variants[i] else #outOfBounds -> CEnumVariant(name: "", value: 0);
-          acc' = acc ++ "    " ++ v.name ++ " = " ++ fmt_int(v.value) ++ ",\n";
-        }.acc;
+          acc' = acc.push("    " ++ v.name ++ " = " ++ fmt_int(v.value) ++ ",\n");
+        }.acc.concat("");
         body ++ "};\n"
       } else {
         loop i {
-          initial .acc = hdr;
+          initial .acc: [Utf8String] = [hdr];
           while i < def.variants.len;
           v = def.variants[i] else #outOfBounds -> CEnumVariant(name: "", value: 0);
-          acc' = acc ++ "#define " ++ v.name ++ " ((" ++ repr ++ ")" ++ format_c_enum_lit(v.value) ++ ")\n";
-        }.acc
+          acc' = acc.push(
+            "#define " ++ v.name ++ " ((" ++ repr ++ ")" ++ format_c_enum_lit(v.value) ++ ")\n",
+          );
+        }.acc.concat("")
       }
     }
   }
@@ -114,7 +116,7 @@ local drain_padding_gaps(
   indent: Utf8String,
 ) -> (Utf8String, int, int, #none | #some(int)) {
   r = loop {
-    initial .gout = out0;
+    initial .gout: [Utf8String] = [out0];
     initial .pi = pad_idx0;
     initial .gc = gap_cur0;
     initial .gp = pend0;
@@ -129,7 +131,7 @@ local drain_padding_gaps(
           #none -> (indent ++ pad_s, #none),
         }
       } else { (indent ++ pad_s, gp) };
-      gout' = gout ++ line;
+      gout' = gout.push(line);
       pi' = pi + 1;
       gc' = gc + 1;
       gp' = np;
@@ -137,7 +139,7 @@ local drain_padding_gaps(
       cont' = false;
     };
   };
-  (r.gout, r.pi, r.gc, r.gp)
+  (r.gout.concat(""), r.pi, r.gc, r.gp)
 }
 
 /// Emits struct fields interspersed with explicit `uint8_t _padN[k]` padding arrays.
@@ -273,7 +275,7 @@ local emit_c_union_decl(
   } else { "union " ++ def.name ++ " {\n" };
   c11_min = if std == #c11 then eff_min else #none;
   body = loop i {
-    initial .acc = "";
+    initial .acc: [Utf8String] = [];
     initial pend = c11_min;
     while i < layout.fields.len && i < def.fields.len;
     f = layout.fields[i] else #outOfBounds -> empty_fl();
@@ -290,9 +292,9 @@ local emit_c_union_decl(
       #some(a) -> "    " ++ akw ++ "(" ++ fmt_int(a) ++ ") " ++ decl ++ ";\n",
       #none -> "    " ++ decl ++ ";\n",
     };
-    acc' = acc ++ line;
+    acc' = acc.push(line);
     pend' = np;
-  }.acc;
+  }.acc.concat("");
   p_open ++ hdr ++ body ++ "};\n" ++ p_close
 }
 
@@ -322,11 +324,11 @@ local emit_c_tagged_decl(
     #none -> "    " ++ c_prim_name(def.tag_repr) ++ " tag;\n",
   };
   gaps_txt = loop i {
-    initial .acc = "";
+    initial .acc: [Utf8String] = [];
     while i < layout.padding_gaps.len;
     g = layout.padding_gaps[i] else #outOfBounds -> PaddingGap(offset: 0, size: 0);
-    acc' = acc ++ "    uint8_t _pad" ++ fmt_int(i) ++ "[" ++ fmt_int(g.size) ++ "];\n";
-  }.acc;
+    acc' = acc.push("    uint8_t _pad" ++ fmt_int(i) ++ "[" ++ fmt_int(g.size) ++ "];\n");
+  }.acc.concat("");
   pay_txt = match layout.payload_offset {
     #none -> "",
     #some(_) -> {

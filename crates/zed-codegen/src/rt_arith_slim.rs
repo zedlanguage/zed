@@ -9,7 +9,8 @@ use zed_num::{CanonF32, Int};
 use zed_rt::{RtContext, Word, builtin_atom};
 
 use crate::abi_map::{AtomTable, F32_OP_FLAG};
-use crate::rt_arith::{int_to_word_with_atom, word_to_int};
+use crate::rt_arith::{i128_to_word_with_atom, int_to_word_with_atom, word_to_i128, word_to_int};
+use crate::rt_arith_fast::{FastI128Res, try_eval_i128_binary};
 use crate::rt_cmp::{eval_order_binary, is_rope, word_surface_eq};
 use crate::rt_shims::{atoms_ref, ctx_mut, or_atom, user_atom_id_of};
 
@@ -87,10 +88,16 @@ pub(crate) unsafe extern "C" fn zed_jit_prim_int_addsub(
         if let Some(fail) = propagate_failure_pair(c, at, a, b) {
             return fail;
         }
+        let base_op = op & !F32_OP_FLAG;
+        if let (Some(x), Some(y)) = (word_to_i128(c, a), word_to_i128(c, b))
+            && let Some(FastI128Res::Int(v)) = try_eval_i128_binary(base_op, at, x, y)
+        {
+            return i128_to_word_with_atom(c, v, at.alloc_failed);
+        }
         let (Some(x), Some(y)) = (word_to_int(c, a), word_to_int(c, b)) else {
             return Word::atom(at.type_mismatch);
         };
-        let out: Int = match op & !F32_OP_FLAG {
+        let out: Int = match base_op {
             1 => x.add(&y),
             2 => x.sub(&y),
             _ => return Word::atom(at.type_mismatch),
@@ -120,6 +127,11 @@ pub(crate) unsafe extern "C" fn zed_jit_prim_int_mul(
         };
         if let Some(fail) = propagate_failure_pair(c, at, a, b) {
             return fail;
+        }
+        if let (Some(x), Some(y)) = (word_to_i128(c, a), word_to_i128(c, b))
+            && let Some(prod) = x.checked_mul(y)
+        {
+            return i128_to_word_with_atom(c, prod, at.alloc_failed);
         }
         let (Some(x), Some(y)) = (word_to_int(c, a), word_to_int(c, b)) else {
             return Word::atom(at.type_mismatch);
@@ -151,10 +163,19 @@ pub(crate) unsafe extern "C" fn zed_jit_prim_int_divmod(
         if let Some(fail) = propagate_failure_pair(c, at, a, b) {
             return fail;
         }
+        let base_op = op & !F32_OP_FLAG;
+        if let (Some(x), Some(y)) = (word_to_i128(c, a), word_to_i128(c, b))
+            && let Some(res) = try_eval_i128_binary(base_op, at, x, y)
+        {
+            return match res {
+                FastI128Res::Word(w) => w,
+                FastI128Res::Int(v) => i128_to_word_with_atom(c, v, at.alloc_failed),
+            };
+        }
         let (Some(x), Some(y)) = (word_to_int(c, a), word_to_int(c, b)) else {
             return Word::atom(at.type_mismatch);
         };
-        let res = match op & !F32_OP_FLAG {
+        let res = match base_op {
             4 => x.div_euclid(&y),
             5 => x.rem_positive(&y),
             _ => return Word::atom(at.type_mismatch),
@@ -298,11 +319,23 @@ pub(crate) unsafe extern "C" fn zed_jit_prim_int_ord(
         if let Some(fail) = propagate_failure_pair(c, at, a, b) {
             return fail;
         }
+        let base_op = op & !F32_OP_FLAG;
+        if let (Some(x), Some(y)) = (word_to_i128(c, a), word_to_i128(c, b)) {
+            let ord = x.cmp(&y);
+            let hit = match base_op {
+                11 => ord.is_lt(),
+                12 => ord.is_le(),
+                13 => ord.is_gt(),
+                14 => ord.is_ge(),
+                _ => return Word::atom(at.type_mismatch),
+            };
+            return Word::bool(hit);
+        }
         let (Some(x), Some(y)) = (word_to_int(c, a), word_to_int(c, b)) else {
             return Word::atom(at.type_mismatch);
         };
         let ord = x.cmp(&y);
-        let hit = match op & !F32_OP_FLAG {
+        let hit = match base_op {
             11 => ord.is_lt(),
             12 => ord.is_le(),
             13 => ord.is_gt(),

@@ -26,11 +26,8 @@ import check.elab.lower_local_decl.order.def_refs.{visit_expr_def_refs};
 import check.s4_core.ast_walk.{resolved_decl_def};
 import check.s4_core.util.{sym_span_key};
 
-/// High tag bit identifying synthetic `DefId` kernel symbols (`0x8000_0000`).
-local DEF_SYM_TAG_BIT = 0x8000_0000;
-
-/// Mask extracting the raw `DefId` index from a tagged synthetic kernel symbol (`0x7FFF_FFFF`).
-local DEF_SYM_RAW_MASK = 0x7FFF_FFFF;
+/// Auto-total constant map of local numeric constants.
+local C = { #defSymTagBit -> 0x8000_0000, #defSymRawMask -> 0x7FFF_FFFF };
 
 /// Block-local function declaration metadata queued for kernel lowering.
 ///
@@ -79,8 +76,8 @@ bind_prior_kblock_items(ctx: KernelLowerer, items: [KBlockItem]) -> KernelLowere
 
 /// Re-binds a tagged synthetic `def_sym` (`0x8000_0000 | def_id`) to its surface name in `ctx.scope_syms`.
 bind_prior_def_sym(ctx: KernelLowerer, sym: SymId) -> KernelLowerer {
-  if bitAnd(sym.raw, DEF_SYM_TAG_BIT) == 0 { ctx } else {
-    raw_d = bitAnd(sym.raw, DEF_SYM_RAW_MASK);
+  if bitAnd(sym.raw, C[#defSymTagBit]) == 0 { ctx } else {
+    raw_d = bitAnd(sym.raw, C[#defSymRawMask]);
     if raw_d >= 0 && raw_d < ctx.resolved.defs.len {
       match ctx.resolved.defs[raw_d] { #outOfBounds -> ctx, info -> kbind_scope(ctx, info.name, sym) }
     } else { ctx }

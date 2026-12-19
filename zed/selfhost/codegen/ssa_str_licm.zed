@@ -1,5 +1,5 @@
-//! Loop-invariant `Utf8String` and `Bytes` byte-view hoisting (`LICM`) and zero-allocation stack-slot
-//! `RopeConcat` SIMD flattening policy.
+//! Loop-invariant `Utf8String` and `Bytes` byte-view hoisting (`LICM`), zero-allocation stack-slot
+//! `RopeConcat` SIMD flattening, hoisted length reads, and `@cryptosafe` fail-closed gating.
 //!
 //! Mirrors: crates/zed-codegen/src/ssa_str_licm.rs
 //!
@@ -13,6 +13,7 @@ local STR_LICM_CFG = {
   #ropeTotalBytesOff -> 64,
   #objTagRopeLeaf -> 2,
   #objTagRopeConcat -> 3,
+  #objTagBytesBuf -> 14,
   #objTagBytesSlice -> 15,
   #ropeCopySimdBytes -> 16,
 };
@@ -32,11 +33,14 @@ ROPE_TOTAL_BYTES_OFF = STR_LICM_CFG[#ropeTotalBytesOff];
 /// Heap `ObjTag` discriminants for inline string and bytes view fast paths.
 OBJ_TAG_ROPE_LEAF = STR_LICM_CFG[#objTagRopeLeaf];
 
+/// Heap `ObjTag` discriminant for `BytesBuf` (`14`).
+OBJ_TAG_BYTES_BUF = STR_LICM_CFG[#objTagBytesBuf];
+
 /// Eligibility descriptor for hoisting a loop-invariant `Utf8String` or `Bytes` byte view.
 ///
 /// ## Fields
 /// - [is_loop_invariant]: `true` when the value is defined outside the `Theta` body.
-/// - [uses_byte_indexing]: `true` when the loop inspects `StrByteAt`, `StrByteLen`, or `BytesGet`.
+/// - [uses_byte_indexing]: `true` when the loop uses `StrByteAt`, `StrByteLen`, `BytesGet`, or `BytesLen`.
 /// - [hoisted_count]: Number of byte views already hoisted in this loop.
 struct StrLicmCandidate { is_loop_invariant: bool, uses_byte_indexing: bool, hoisted_count: int }
 
@@ -45,6 +49,10 @@ struct StrLicmCandidate { is_loop_invariant: bool, uses_byte_indexing: bool, hoi
 can_hoist_str_byte_view(c: StrLicmCandidate) -> bool = c.is_loop_invariant
   && c.uses_byte_indexing
   && c.hoisted_count < MAX_HOISTED_STR_VIEWS;
+
+/// Returns `true` when [c] can hoist `(ptr, byte_len)` while failing closed under `@cryptosafe`.
+can_hoist_str_byte_view_safe(c: StrLicmCandidate, is_cryptosafe: bool) -> bool = !is_cryptosafe
+  && can_hoist_str_byte_view(c);
 
 /// Returns `true` when a `RopeConcat` of [total_bytes] and DFS [stack_depth] fits in the zero-allocation
 /// preheader stack buffer.
@@ -60,4 +68,11 @@ supports_inline_str_byte_len(obj_tag: int) -> bool = obj_tag == OBJ_TAG_ROPE_LEA
 /// Returns `true` when heap object tag [obj_tag] supports preheader `(data_ptr, byte_len)` view hoisting.
 supports_hoisted_byte_view(obj_tag: int) -> bool = obj_tag == OBJ_TAG_ROPE_LEAF
   || obj_tag == STR_LICM_CFG[#objTagRopeConcat]
+  || obj_tag == OBJ_TAG_BYTES_BUF
   || obj_tag == STR_LICM_CFG[#objTagBytesSlice];
+
+/// Returns `true` when primitive op name [op_name] triggers loop-invariant string/bytes view hoisting.
+is_hoistable_view_prim(op_name: Utf8String) -> bool = op_name == "StrByteAt"
+  || op_name == "StrByteLen"
+  || op_name == "BytesGet"
+  || op_name == "BytesLen";

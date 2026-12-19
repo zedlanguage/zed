@@ -10,6 +10,9 @@ import inst.{OP, REG, inst_rr, mk_inst, x64_inst_eq};
 import ir.{IrFunc, RegAllocPlan};
 import superopt_peephole_core.{X64SuperoptAna, analyze_x64_superopt_core, try_lower_x64_superopt_core};
 
+/// Sample operand constants for `x64_superopt_roundtrip_check`.
+local SAMPLE_K = { #scale_4 -> 2, #disp16 -> 16, #ror13 -> 13 };
+
 /// Single-pass `O(N)` constant-propagation and liveness summary for x64 superopt matching.
 analyze_x64_superopt(fn: IrFunc, vblk: [int]) -> X64SuperoptAna = analyze_x64_superopt_core(fn, vblk);
 
@@ -29,13 +32,13 @@ try_lower_x64_superopt(
 /// Verifies `decode(encode(inst)) == inst` across all 7 superopt opcodes (`70..=76`), returning `7` on pass.
 x64_superopt_roundtrip_check() -> int {
   samples = [
-    mk_inst(EXT_OP[#lea_sib], REG[#rax], REG[#r10], REG[#r11], 2, 0, 16, 0),
+    mk_inst(EXT_OP[#lea_sib], REG[#rax], REG[#r10], REG[#r11], SAMPLE_K[#scale_4], 0, SAMPLE_K[#disp16], 0),
     mk_inst(EXT_OP[#bmi_andn], REG[#rax], REG[#r10], REG[#r11], 0, 0, 0, 0),
     inst_rr(EXT_OP[#bmi_blsi], REG[#rax], REG[#r10]),
     inst_rr(EXT_OP[#bmi_blsr], REG[#rax], REG[#r10]),
     inst_rr(EXT_OP[#bmi_blsmsk], REG[#rax], REG[#r10]),
     mk_inst(EXT_OP[#bmi_bzhi], REG[#rax], REG[#r10], REG[#r11], 0, 0, 0, 0),
-    mk_inst(EXT_OP[#bmi_rorx], REG[#rax], REG[#r10], 0, 0, 0, 0, 13),
+    mk_inst(EXT_OP[#bmi_rorx], REG[#rax], REG[#r10], 0, 0, 0, 0, SAMPLE_K[#ror13]),
   ];
   loop k {
     initial .ok = 0;

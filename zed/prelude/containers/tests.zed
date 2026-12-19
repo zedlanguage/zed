@@ -1,0 +1,413 @@
+//! Comprehensive unit, property, Perceus CoW, and negative-control tests for the pure-Zed prelude containers
+//! (`zed/prelude/containers/{interval_set,btree,deque,bimap_dyn}.zed`).
+
+import bimap_dyn.{
+  BiMap,
+  bimap_check_bijection,
+  bimap_contains_key,
+  bimap_contains_val,
+  bimap_empty,
+  bimap_get,
+  bimap_get_inv,
+  bimap_insert_strict,
+  bimap_invert,
+  bimap_is_empty,
+  bimap_len,
+  bimap_remove_key,
+  bimap_remove_val,
+  bimap_upsert,
+};
+import btree.{
+  BTree,
+  btree_contains,
+  btree_delete,
+  btree_empty,
+  btree_get,
+  btree_insert,
+  btree_is_empty,
+  btree_len,
+  btree_max_key,
+  btree_min_key,
+};
+import btree_scan.{btree_check_invariants, btree_range_keys, btree_to_keys};
+import deque.{
+  Deque,
+  deque_cap,
+  deque_check_invariants,
+  deque_empty,
+  deque_from_array,
+  deque_get,
+  deque_is_empty,
+  deque_len,
+  deque_peek_back,
+  deque_peek_front,
+  deque_pop_back,
+  deque_pop_front,
+  deque_push_back,
+  deque_push_front,
+  deque_rotate_left,
+  deque_rotate_right,
+  deque_set,
+  deque_to_array,
+  deque_with_cap,
+};
+import interval_set.{
+  IntIntervalSet,
+  iset_cardinality,
+  iset_contains,
+  iset_diff,
+  iset_empty,
+  iset_eq,
+  iset_from_pairs,
+  iset_from_range,
+  iset_insert,
+  iset_intersect,
+  iset_is_canonical,
+  iset_is_disjoint,
+  iset_is_empty,
+  iset_is_subset,
+  iset_len,
+  iset_max,
+  iset_min,
+  iset_singleton,
+  iset_sweep_overlaps,
+  iset_sym_diff,
+  iset_union,
+};
+
+local arr_eq(a: [int], b: [int]) -> bool {
+  if a.len != b.len { false } else {
+    loop i {
+      initial .ok = true;
+      while i < a.len && ok;
+      ok' = (a[i] else #outOfBounds -> -999999) == (b[i] else #outOfBounds -> -888888);
+    }.ok
+  }
+}
+
+/// Unit + algebraic property tests for `IntIntervalSet` (coalescing, sweep algebra, De Morgan).
+test_interval_set_unit_and_algebra() -> bool {
+  e = iset_empty();
+  s1 = iset_singleton(5);
+  r1 = match iset_from_range(10, 20) { #invalidRange -> e, s -> s };
+  // Unsorted overlapping + adjacent + invalid (lo > hi) pairs -> canonical O(n log n) build.
+  a = iset_from_pairs([20, 1, 10, 5, 3, 15, 50], [25, 3, 12, 4, 6, 19, 55]);
+  // Expected canonical intervals: [1, 6], [10, 12], [15, 25], [50, 55] -> len 4, card 26.
+  b = iset_from_pairs([4, 18, 60], [11, 52, 65]);
+  u = iset_union(a, b);
+  inter = iset_intersect(a, b);
+  d_ab = iset_diff(a, b);
+  d_ba = iset_diff(b, a);
+  sd = iset_sym_diff(a, b);
+  // Boolean algebra properties:
+  // 1) Commutativity & associativity of union / intersect.
+  comm_ok = iset_eq(u, iset_union(b, a)) && iset_eq(inter, iset_intersect(b, a));
+  // 2) Inclusion-exclusion: |A U B| == |A| + |B| - |A ∩ B|.
+  ie_ok = iset_cardinality(u) == iset_cardinality(a) + iset_cardinality(b) - iset_cardinality(inter);
+  // 3) Partition identity: (A \ B) U (A ∩ B) == A and disjointness.
+  part_ok = iset_eq(iset_union(d_ab, inter), a)
+    && iset_is_disjoint(d_ab, inter)
+    && iset_eq(iset_union(d_ab, d_ba), sd)
+    && iset_is_disjoint(sd, inter);
+  // 4) Subset & containment & sweep overlap count.
+  sub_ok = iset_is_subset(inter, a)
+    && iset_is_subset(inter, b)
+    && iset_is_subset(a, u)
+    && iset_is_subset(b, u)
+    && !iset_is_subset(a, b);
+  mem_ok = iset_contains(a, 1)
+    && iset_contains(a, 6)
+    && !iset_contains(a, 7)
+    && iset_contains(a, 19)
+    && iset_contains(a, 25)
+    && !iset_contains(a, 26)
+    && iset_contains(a, 50)
+    && iset_contains(a, 55)
+    && !iset_contains(a, 56);
+  ext_ok = match iset_min(a) { #empty -> false, x -> x == 1 }
+    && match iset_max(a) { #empty -> false, x -> x == 55 }
+    && iset_len(a) == 4
+    && iset_cardinality(a) == 26
+    && iset_sweep_overlaps(a, b) == 4
+    && iset_is_canonical(a)
+    && iset_is_canonical(b)
+    && iset_is_canonical(u)
+    && iset_is_canonical(inter)
+    && iset_is_canonical(d_ab)
+    && iset_is_canonical(sd);
+  ins_ok = iset_eq(iset_insert(s1, 6, 8), iset_from_pairs([5], [8])) && iset_len(r1) == 1 && iset_is_empty(e);
+  comm_ok && ie_ok && part_ok && sub_ok && mem_ok && ext_ok && ins_ok
+}
+
+/// Fail-closed negative controls for `IntIntervalSet`.
+test_interval_set_negative_controls() -> bool {
+  e = iset_empty();
+  bad_range = match iset_from_range(10, 5) { #invalidRange -> true, _ -> false };
+  empty_min = match iset_min(e) { #empty -> true, _ -> false };
+  empty_max = match iset_max(e) { #empty -> true, _ -> false };
+  // Corrupted non-canonical structs MUST be rejected by `iset_is_canonical`.
+  corrupt_gap = IntIntervalSet(los: [1, 5], his: [4, 8]);
+  corrupt_order = IntIntervalSet(los: [10, 2], his: [12, 5]);
+  corrupt_inv = IntIntervalSet(los: [9], his: [3]);
+  corrupt_len = IntIntervalSet(los: [1, 5], his: [2]);
+  neg_canon = !iset_is_canonical(corrupt_gap)
+    && !iset_is_canonical(corrupt_order)
+    && !iset_is_canonical(corrupt_inv)
+    && !iset_is_canonical(corrupt_len);
+  // Invalid insert is a clean no-op.
+  s = iset_singleton(7);
+  noop_ok = iset_eq(iset_insert(s, 9, 3), s);
+  bad_range && empty_min && empty_max && neg_canon && noop_ok
+}
+
+/// Unit + property + wrap-around + Perceus CoW isolation tests for `Deque`.
+test_deque_unit_wrap_and_cow() -> bool {
+  d0 = deque_empty();
+  // Push 40 items alternating front & back to force multiple 2x resizes and wrap-around.
+  d1 = loop i {
+    initial .cur = d0;
+    while i < 40;
+    cur' = if i mod 2 == 0 then deque_push_back(cur, i) else deque_push_front(cur, -i);
+  }.cur;
+  inv1 = deque_check_invariants(d1) && deque_len(d1) == 40 && deque_cap(d1) == 64;
+  // Snapshot CoW isolation: mutating d1 via deque_set MUST NOT alter snapshot snap.
+  snap = d1;
+  d_mut = match deque_set(d1, 0, 9999) { #outOfBounds -> d1, x -> x };
+  cow_ok = match deque_get(d_mut, 0) { #outOfBounds -> false, x -> x == 9999 }
+    && match deque_get(snap, 0) { #outOfBounds -> false, x -> x == -39 };
+  // Rotation round-trip: rotate_left(k) followed by rotate_right(k) is identity.
+  arr_orig = deque_to_array(snap);
+  rot_rt = deque_rotate_right(deque_rotate_left(snap, 13), 13);
+  rot_ok = arr_eq(deque_to_array(rot_rt), arr_orig) && deque_check_invariants(rot_rt);
+  // From-array round-trip.
+  from_ok = arr_eq(deque_to_array(deque_from_array([10, 20, 30, 40, 50])), [10, 20, 30, 40, 50]);
+  // Pop 36 items to trigger quarter-load shrinking while verifying LIFO/FIFO ordering.
+  dr = loop i {
+    initial .cur = snap;
+    initial .ok = true;
+    while i < 36 && ok;
+    if i mod 2 == 0 {
+      p_f = deque_peek_front(cur);
+      r = deque_pop_front(cur);
+      match r {
+        #empty -> {
+          ok' = false;
+        },
+        pop -> {
+          ok' = match p_f { #empty -> false, v -> v == pop.val } && deque_check_invariants(pop.deque);
+          cur' = pop.deque;
+        },
+      }
+    } else {
+      p_b = deque_peek_back(cur);
+      r = deque_pop_back(cur);
+      match r {
+        #empty -> {
+          ok' = false;
+        },
+        pop -> {
+          ok' = match p_b { #empty -> false, v -> v == pop.val } && deque_check_invariants(pop.deque);
+          cur' = pop.deque;
+        },
+      }
+    }
+  };
+  shrink_ok = dr.ok
+    && deque_len(dr.cur) == 4
+    && deque_cap(dr.cur) <= 16
+    && deque_cap(deque_with_cap(17)) == 32;
+  inv1 && cow_ok && rot_ok && from_ok && shrink_ok
+}
+
+/// Fail-closed negative controls for `Deque`.
+test_deque_negative_controls() -> bool {
+  e = deque_empty();
+  e_empty = deque_is_empty(e)
+    && match deque_peek_front(e) { #empty -> true, _ -> false }
+    && match deque_peek_back(e) { #empty -> true, _ -> false }
+    && match deque_pop_front(e) { #empty -> true, _ -> false }
+    && match deque_pop_back(e) { #empty -> true, _ -> false };
+  d = deque_from_array([1, 2, 3]);
+  oob_ok = match deque_get(d, -1) { #outOfBounds -> true, _ -> false }
+    && match deque_get(d, 3) { #outOfBounds -> true, _ -> false }
+    && match deque_set(d, -1, 9) { #outOfBounds -> true, _ -> false }
+    && match deque_set(d, 3, 9) { #outOfBounds -> true, _ -> false };
+  // Corrupted non-pow2 deque MUST fail `deque_check_invariants`.
+  bad_dq = Deque(cap: 6, head: 0, len: 0, buf: [0, 0, 0, 0, 0, 0]);
+  e_empty && oob_ok && !deque_check_invariants(bad_dq)
+}
+
+/// Unit + property + rehash + involution tests for co-indexed dynamic `BiMap`.
+test_bimap_dyn_unit_rehash_and_involution() -> bool {
+  // Insert 96 pairs (forcing multiple 2x rehashes: 8 -> 16 -> 32 -> 64 -> 128 -> 256).
+  m1 = loop i {
+    initial .cur = bimap_empty();
+    initial .ok = true;
+    while i < 96 && ok;
+    k = i * 7 - 200;
+    v = i * 13 + 50;
+    match bimap_insert_strict(cur, k, v) {
+      #duplicateKey -> {
+        ok' = false;
+      },
+      #duplicateVal -> {
+        ok' = false;
+      },
+      next -> {
+        cur' = next;
+      },
+    }
+  };
+  ins_ok = m1.ok && bimap_len(m1.cur) == 96 && bimap_check_bijection(m1.cur);
+  // Forward & inverse lookup parity + O(1) involution law: invert(invert(m)) == m.
+  inv_m = bimap_invert(m1.cur);
+  inv2 = bimap_invert(inv_m);
+  look_ok = loop i {
+    initial .ok = true;
+    while i < 96 && ok;
+    k = i * 7 - 200;
+    v = i * 13 + 50;
+    f_ok = match bimap_get(m1.cur, k) { #notFound -> false, x -> x == v };
+    r_ok = match bimap_get_inv(m1.cur, v) { #notFound -> false, x -> x == k };
+    i_ok = match bimap_get(inv_m, v) { #notFound -> false, x -> x == k };
+    i2_ok = match bimap_get(inv2, k) { #notFound -> false, x -> x == v };
+    ok' = f_ok && r_ok && i_ok && i2_ok;
+  }.ok;
+  // Remove half by key/val, then re-upsert conflicting keys/vals to test tombstones & eviction.
+  m2 = loop i {
+    initial .cur = m1.cur;
+    while i < 48;
+    cur' = if i mod 2 == 0 { bimap_remove_key(cur, i * 7 - 200) } else { bimap_remove_val(cur, i * 13 + 50) };
+  }.cur;
+  rem_ok = bimap_len(m2) == 48
+    && bimap_check_bijection(m2)
+    && !bimap_contains_key(m2, -200)
+    && !bimap_contains_val(m2, 50);
+  // Upsert colliding with existing key (48*7-200=136 -> 674) and existing val (49*13+50=687 <- 143):
+  m3 = bimap_upsert(m2, 136, 687);
+  ups_ok = bimap_check_bijection(m3)
+    && bimap_len(m3) == 47
+    && match bimap_get(m3, 136) { #notFound -> false, x -> x == 687 }
+    && match bimap_get_inv(m3, 687) { #notFound -> false, x -> x == 136 }
+    && !bimap_contains_val(m3, 674)
+    && !bimap_contains_key(m3, 143);
+  ins_ok && look_ok && rem_ok && ups_ok
+}
+
+/// Fail-closed negative controls for co-indexed dynamic `BiMap`.
+test_bimap_dyn_negative_controls() -> bool {
+  e = bimap_empty();
+  m1 = bimap_upsert(bimap_upsert(e, 1, 100), 2, 200);
+  dup_k = match bimap_insert_strict(m1, 1, 999) { #duplicateKey -> true, _ -> false };
+  dup_v = match bimap_insert_strict(m1, 999, 200) { #duplicateVal -> true, _ -> false };
+  idemp = match bimap_insert_strict(m1, 1, 100) {
+    #duplicateKey -> false,
+    #duplicateVal -> false,
+    m -> bimap_len(m) == 2 && bimap_check_bijection(m),
+  };
+  miss_ok = bimap_is_empty(e)
+    && match bimap_get(m1, 42) { #notFound -> true, _ -> false }
+    && match bimap_get_inv(m1, 42) { #notFound -> true, _ -> false };
+  // Corrupted asymmetric fwd/inv MUST be rejected by `bimap_check_bijection`.
+  bad = BiMap(
+    len: 1,
+    f_used: 1,
+    i_used: 0,
+    cap: 8,
+    f_state: [1, 0, 0, 0, 0, 0, 0, 0],
+    f_keys: [1, 0, 0, 0, 0, 0, 0, 0],
+    f_vals: [9, 0, 0, 0, 0, 0, 0, 0],
+    i_state: [0, 0, 0, 0, 0, 0, 0, 0],
+    i_keys: [0, 0, 0, 0, 0, 0, 0, 0],
+    i_vals: [0, 0, 0, 0, 0, 0, 0, 0],
+  );
+  dup_k && dup_v && idemp && miss_ok && !bimap_check_bijection(bad)
+}
+
+/// Unit + property + split/borrow/merge stress tests for flat-arena order-4 `BTree`.
+test_btree_insert_range_delete_and_invariants() -> bool {
+  // Insert 120 pseudo-shuffled keys (forcing 3+ tree levels and many node splits).
+  t1 = loop i {
+    initial .cur = btree_empty();
+    while i < 120;
+    k = (i * 37 + 11) mod 120;
+    cur' = btree_insert(cur, k, k * 10 + 3);
+  }.cur;
+  inv1 = btree_len(t1) == 120
+    && btree_check_invariants(t1)
+    && match btree_min_key(t1) { #empty -> false, x -> x == 0 }
+    && match btree_max_key(t1) { #empty -> false, x -> x == 119 };
+  // Update existing keys in place without changing len.
+  t2 = btree_insert(btree_insert(t1, 0, -1), 119, -2);
+  upd_ok = btree_len(t2) == 120
+    && btree_check_invariants(t2)
+    && match btree_get(t2, 0) { #notFound -> false, x -> x == -1 }
+    && match btree_get(t2, 119) { #notFound -> false, x -> x == -2 }
+    && match btree_get(t2, 55) { #notFound -> false, x -> x == 553 };
+  // Range query `[20, 29]` must return exact ascending `[20..=29]`.
+  rng = btree_range_keys(t2, 20, 29);
+  rng_ok = arr_eq(rng, [20, 21, 22, 23, 24, 25, 26, 27, 28, 29]);
+  // Delete 90 keys in a different order (forcing internal predecessor/successor swaps, borrows, and merges).
+  t3 = loop i {
+    initial .cur = t2;
+    initial .ok = true;
+    while i < 90 && ok;
+    k = (i * 53 + 7) mod 120;
+    nxt = btree_delete(cur, k);
+    ok' = !btree_contains(nxt, k) && btree_check_invariants(nxt);
+    cur' = nxt;
+  };
+  del_ok = t3.ok && btree_len(t3.cur) == 30 && btree_to_keys(t3.cur).len == 30;
+  // Delete remaining 30 keys down to empty root (`-1`).
+  rem_ks = btree_to_keys(t3.cur);
+  t4 = loop i {
+    initial .cur = t3.cur;
+    while i < rem_ks.len;
+    cur' = btree_delete(cur, rem_ks[i] else #outOfBounds -> -1);
+  }.cur;
+  drain_ok = btree_is_empty(t4) && btree_check_invariants(t4);
+  inv1 && upd_ok && rng_ok && del_ok && drain_ok
+}
+
+/// Fail-closed negative controls for `BTree`.
+test_btree_negative_controls() -> bool {
+  e = btree_empty();
+  empty_ok = btree_is_empty(e)
+    && match btree_get(e, 1) { #notFound -> true, _ -> false }
+    && match btree_min_key(e) { #empty -> true, _ -> false }
+    && match btree_max_key(e) { #empty -> true, _ -> false }
+    && btree_range_keys(e, 0, 10).len == 0
+    && btree_len(btree_delete(e, 99)) == 0;
+  t = btree_insert(btree_insert(e, 5, 50), 10, 100);
+  miss_ok = match btree_get(t, 7) { #notFound -> true, _ -> false }
+    && btree_range_keys(t, 10, 5).len == 0
+    && btree_len(btree_delete(t, 7)) == 2;
+  // Corrupted unsorted leaf MUST be rejected by `btree_check_invariants`.
+  bad = BTree(
+    root: 0,
+    len: 2,
+    node_count: 1,
+    n_len: [2],
+    n_leaf: [1],
+    keys: [10, 5, 0, 0, 0, 0, 0],
+    vals: [1, 2, 0, 0, 0, 0, 0],
+    children: [-1, -1, -1, -1, -1, -1, -1, -1],
+  );
+  empty_ok && miss_ok && !btree_check_invariants(bad)
+}
+
+/// Deterministic self-check entry returning `9200` iff all 8 prelude container suites pass.
+containers_self_check() -> int {
+  ok = test_interval_set_unit_and_algebra()
+    && test_interval_set_negative_controls()
+    && test_deque_unit_wrap_and_cow()
+    && test_deque_negative_controls()
+    && test_bimap_dyn_unit_rehash_and_involution()
+    && test_bimap_dyn_negative_controls()
+    && test_btree_insert_range_delete_and_invariants()
+    && test_btree_negative_controls();
+  if ok then 9200 else -1
+}
+
+/// Standalone entry point for multi-tier differential parity (`--interp == --opt off == --opt release`).
+main() -> int = containers_self_check();

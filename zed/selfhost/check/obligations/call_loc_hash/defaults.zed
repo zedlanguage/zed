@@ -62,7 +62,11 @@ peel_annots(ast: AstArena, decl_id: DeclId) -> ([Annot], DeclId) {
     while !done;
     match arena_decl(ast, cur) {
       #annotated(a) -> {
-        annots' = annots ++ a.annots;
+        annots' = loop k {
+          initial .acc = annots;
+          while k < a.annots.len;
+          acc' = match a.annots[k] { #outOfBounds -> acc, x -> acc.push(x) };
+        }.acc;
         cur' = a.decl;
       },
       _ -> {
@@ -222,10 +226,10 @@ expr_is_tainted(ast: AstArena, root: ExprId, it: StringInterner, tainted: Map(in
         stk' = rest.push(ae.expr);
       },
       #tuple(es) -> {
-        stk' = rest ++ es;
+        stk' = push_all_exprs(rest, es);
       },
       #array(es) -> {
-        stk' = rest ++ es;
+        stk' = push_all_exprs(rest, es);
       },
       #record(fs) -> {
         st = loop i {
@@ -415,3 +419,10 @@ default_index_top_fn_has_impure_param(idx: DefaultIndex, sym: SymId) -> bool {
     }.f,
   }
 }
+
+/// Appends all expression ids in [src] onto [dst] in `O(src.len)` time.
+local push_all_exprs(dst: [ExprId], src: [ExprId]) -> [ExprId] = loop i {
+  initial .out = dst;
+  while i < src.len;
+  out' = match src[i] { #outOfBounds -> out, x -> out.push(x) };
+}.out;

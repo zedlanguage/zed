@@ -70,7 +70,7 @@ encode_segment_chains(fx: ChainedFixups, content: [int], seg_va: int) -> [int] =
   ) else out;
 }.out;
 
-/// Builds one `dyld_chained_starts_in_segment` record (unpadded).
+/// Builds one `dyld_chained_starts_in_segment` record (unpadded) in a single pass.
 ///
 /// ## Params
 /// - [fx]: Address-sorted fixups.
@@ -83,8 +83,8 @@ local starts_in_segment(fx: ChainedFixups, seg_va: int, seg_size: int) -> [int] 
     MACHO_DYLD[#ptr64Offset],
   );
   h2 = push_u16(push_u32(push_u64(hdr, seg_va - MACHO_LAYOUT[#base]), 0), pages);
-  starts = loop p {
-    initial .ps: [int] = [];
+  loop p {
+    initial .out = h2;
     initial cur = 0;
     while p < pages;
     // The first fixup at or beyond page `p` decides that page's start offset (`O(pages + fixups)` cursor).
@@ -95,16 +95,10 @@ local starts_in_segment(fx: ChainedFixups, seg_va: int, seg_size: int) -> [int] 
       idx' = idx + 1;
     }.idx;
     a = gb(fx.addr, k);
-    ps' = ps.push(
-      if k < fx.addr.len && a >= lo && a < lo + MACHO_LAYOUT[#page] then a
-        - lo else MACHO_DYLD[#ptrStartNone],
-    );
+    st = if k < fx.addr.len && a >= lo && a < lo + MACHO_LAYOUT[#page] then a
+      - lo else MACHO_DYLD[#ptrStartNone];
+    out' = push_u16(out, st);
     cur' = k;
-  }.ps;
-  loop i {
-    initial .out = h2;
-    while i < starts.len;
-    out' = push_u16(out, gb(starts, i));
   }.out
 }
 

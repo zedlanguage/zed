@@ -55,7 +55,8 @@ propagate_transitive_erased(tbl: UnitStructTypeTable, own_erased: Map(int, Map(i
             k = bks[j] else #outOfBounds -> -1;
             m' = m.set(k, true);
           }.m;
-          imps = tbl.struct_imports.get(b) else #notFound -> [];
+          empty_imps: [int] = [];
+          imps = tbl.struct_imports.get(b) else #notFound -> empty_imps;
           stk' = loop k {
             initial .s = rest;
             while k < imps.len;

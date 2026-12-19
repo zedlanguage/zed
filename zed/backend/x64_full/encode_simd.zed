@@ -8,6 +8,7 @@ import bytes_util.{EXT_OP, fits_i32, fits_i8, push_u32};
 import inst.{OP, X64Inst, evex_inst_ll, evex_inst_ok};
 import x64_abi_consts.{ABI};
 import x64_enc_consts.{EVEX, MODRM, OPC_0F, OPC_BMI, OPC_EVEX, OPC_SSE, PFX, REGBITS, REX, SIB, VEX, WIDTH};
+import x64_op_bimap.{BMI_GRP_EXT, F3_BIT_OPC, SSE_F2_OPC};
 
 /// Returns `true` iff [r] is a valid x86-64 register index in `0..=15`.
 ///
@@ -145,8 +146,7 @@ local emit_evex(
 enc_sse2(buf: [int], i: X64Inst) -> [int] | #invalidInst {
   op = i.op;
   if !reg_ok(i.dst) || !reg_ok(i.src) { #invalidInst } else if op >= OP[#addsd] && op <= OP[#sqrtsd] {
-    opc = if op == OP[#addsd] then OPC_SSE[#addsd] else if op == OP[#subsd] then OPC_SSE[#subsd] else if op
-      == OP[#mulsd] then OPC_SSE[#mulsd] else if op == OP[#divsd] then OPC_SSE[#divsd] else OPC_SSE[#sqrtsd];
+    opc = SSE_F2_OPC[op] else #outOfBounds -> OPC_SSE[#sqrtsd];
     push_opt_rex(buf.push(PFX[#pf2]), 0, i.dst, 0, i.src, false)
       .push(PFX[#esc_0f])
       .push(opc)
@@ -218,8 +218,7 @@ enc_sse2(buf: [int], i: X64Inst) -> [int] | #invalidInst {
 enc_simd_ext(buf: [int], i: X64Inst) -> [int] | #invalidInst {
   op = i.op;
   if !reg_ok(i.dst) || !reg_ok(i.src) { #invalidInst } else if op >= OP[#popcnt] && op <= OP[#tzcnt] {
-    opc = if op == OP[#popcnt] then OPC_0F[#popcnt] else if op
-      == OP[#lzcnt] then OPC_0F[#lzcnt] else OPC_0F[#tzcnt];
+    opc = F3_BIT_OPC[op] else #outOfBounds -> OPC_0F[#tzcnt];
     push_opt_rex(buf.push(PFX[#pf3]), 1, i.dst, 0, i.src, true)
       .push(PFX[#esc_0f])
       .push(opc)
@@ -302,8 +301,7 @@ enc_bmi_ext(buf: [int], i: X64Inst) -> [int] | #invalidInst {
       .push(OPC_BMI[#andn])
       .push(calc_modrm_rr(i.dst, i.src2))
   } else if op == EXT_OP[#bmi_blsi] || op == EXT_OP[#bmi_blsr] || op == EXT_OP[#bmi_blsmsk] {
-    ext = if op == EXT_OP[#bmi_blsi] then MODRM[#ext_neg] else if op
-      == EXT_OP[#bmi_blsr] then MODRM[#ext_blsr] else MODRM[#ext_call];
+    ext = BMI_GRP_EXT[op] else #outOfBounds -> MODRM[#ext_call];
     emit_vex(buf, 0, i.dst, i.src, VEX[#map_0f38], 1, 0, VEX[#pp_none])
       .push(OPC_BMI[#grp])
       .push(calc_modrm_rr(ext, i.src))

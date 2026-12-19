@@ -57,17 +57,8 @@ import check.elab.kernel_bridge_step.{
 import check.elab.lower_ty.{lower_type_to_edge_fact};
 import check.s4_core.typed_unit.{typed_expr_type};
 
-/// Number of parameters on the Z-combinator step lambda `(i, acc)`.
-local KFOR_STEP_ARITY = 2;
-
-/// Tuple index for the accumulator slot in a `for`-step result triple `(acc, stopped, err)`.
-local TRIPLE_ACC_IDX = 0;
-
-/// Tuple index for the propagated error slot in a `for`-step result triple `(acc, stopped, err)`.
-local TRIPLE_ERR_IDX = 2;
-
-/// Initial zero loop index for starting a `for` Z-combinator step function.
-local ZERO_INDEX = 0;
+/// Auto-total constant map of local numeric constants.
+local C = { #kforStepArity -> 2, #tripleAccIdx -> 0, #tripleErrIdx -> 2, #zeroIndex -> 0 };
 
 /// One lowered statement item inside a [KForSegment].
 ///
@@ -426,9 +417,9 @@ local unwrap_kfor_top_result(ctx: KernelLowerer, call_t: TermId, span: Span) -> 
   (c1, res_sym) = kfresh_sym(ctx);
   (c2, err_sym) = kfresh_sym(c1);
   (c3, r0) = kfor_var(c2, res_sym, span);
-  (c4, acc_v) = kfor_tuple_get(c3, r0, TRIPLE_ACC_IDX, span);
+  (c4, acc_v) = kfor_tuple_get(c3, r0, C[#tripleAccIdx], span);
   (c5, r2) = kfor_var(c4, res_sym, span);
-  (c6, err_v) = kfor_tuple_get(c5, r2, TRIPLE_ERR_IDX, span);
+  (c6, err_v) = kfor_tuple_get(c5, r2, C[#tripleErrIdx], span);
   (c7, scrut) = kfor_var(c6, err_sym, span);
   (c8, err_ret) = kfor_var(c7, err_sym, span);
   (c9, pick) = emit_any_atom_match(c8, scrut, err_ret, acc_v, span);
@@ -461,7 +452,7 @@ finalize_kfor_outer(
   (c7, iter_body) = wrap_kfor_lets(c6, elem_lets, body_term, span);
   (c8, step_body) = kalloc(c7, #ifExpr(in_bounds, iter_body, done_tup), span);
   (c9, step_lam) = kalloc(c8, #lambda([i_sym, acc_sym], step_body), span);
-  (c10, step_rec) = wrap_z_combinator(c9, step_sym, KFOR_STEP_ARITY, step_lam, span);
+  (c10, step_rec) = wrap_z_combinator(c9, step_sym, C[#kforStepArity], step_lam, span);
   all_iter_lets = iter_lets.push((step_sym, step_rec));
   (c11, init_acc) = match inherited_acc {
     #none -> if is_empty_body {
@@ -471,7 +462,7 @@ finalize_kfor_outer(
     sym -> kfor_var(c10, sym, span),
   };
   (c12, callee) = kfor_var(c11, step_sym, span);
-  (c13, z0) = kfor_int(c12, ZERO_INDEX, span);
+  (c13, z0) = kfor_int(c12, C[#zeroIndex], span);
   (c14, start_call) = kalloc(c13, #app(callee, [z0, init_acc]), span);
   (c15, out) = if inherited_acc is not #none { (c14, start_call) } else {
     unwrap_kfor_top_result(c14, start_call, span)

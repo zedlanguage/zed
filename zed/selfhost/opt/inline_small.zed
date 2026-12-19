@@ -131,9 +131,7 @@ local can_reach(funcs: [InlineFuncSummary], start: int, target: int) -> bool {
     initial .vis: [bool] = init_vis;
     initial .found: bool = false;
     while !found && stack.len > 0;
-    top_idx = stack.len - 1;
-    cur = stack[top_idx] else #outOfBounds -> -1;
-    rest = stack.slice(0, top_idx);
+    (rest, cur) = stack.pop() else #empty -> ([], -1);
     if cur < 0 || cur >= n {
       stack' = rest;
       found' = false;

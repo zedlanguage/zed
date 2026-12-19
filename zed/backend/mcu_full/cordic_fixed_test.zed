@@ -1,0 +1,343 @@
+//! Verification suite for `zed/backend/mcu_full/` (`fixed_core.zed` and `cordic_fixed.zed`): FPU-less MCU
+//! target profiles, `Fixed(m, n)` deterministic arithmetic & auto-integerization, shift-add CORDIC
+//! `sin`/`cos`/`atan2`/`sqrt` `<= 1 ULP` vs IEEE-754 `f64`, and fail-closed controls.
+
+import cordic_fixed.{
+  OP_ADD,
+  OP_ATAN2,
+  OP_COS,
+  OP_DIV,
+  OP_MUL,
+  OP_SIN,
+  OP_SQRT,
+  OP_SUB,
+  cordic_atan2_q30,
+  cordic_cert_for_op,
+  cordic_cos_q30,
+  cordic_fixed_batch_checksum,
+  cordic_sin_q30,
+  cordic_sincos_q16,
+  cordic_sincos_q30,
+  cordic_sqrt_q16,
+  cordic_sqrt_q30,
+  fixed_auto_lower_op,
+};
+import fixed_core.{
+  FixedSpec,
+  MCU_CORTEX_M0,
+  MCU_CORTEX_M4_NOFPU,
+  MCU_RV32IMAC,
+  OVF_CHECKED,
+  OVF_SAT,
+  OVF_WRAP,
+  fixed_add,
+  fixed_div,
+  fixed_max_raw,
+  fixed_min_raw,
+  fixed_mul,
+  fixed_mul_wide,
+  fixed_rescale,
+  fixed_round_shift,
+  fixed_sub,
+  fixed_validate_spec,
+  mcu_target_profile,
+  mcu_validate_budget,
+  spec_q1_15,
+  spec_q1_30,
+  spec_q8_8,
+  spec_q16_16,
+  spec_uq16_16,
+};
+
+local Q30_SCALE = 1073741824.0;
+
+local Q16_SCALE = 65536.0;
+
+local PI_Q30 = 3373259426;
+
+local HALF_PI_Q30 = 1686629713;
+
+local Q30_ONE = 1073741824;
+
+local Q16_ONE = 65536;
+
+local QUARTER_PI_F64 = 0.7853981633974483;
+
+/// Rounds finite IEEE-754 `f64` [x] (`|x| < 2^52`) to nearest integer for `<= 1 ULP` oracle checks.
+local f64_round_to_int(x: f64) -> int {
+  neg = x < 0.0;
+  mag = (if neg then 0.0 - x else x) + 0.5;
+  top = loop step {
+    initial .p = 1.0;
+    initial .k = 0;
+    initial .b = 1;
+    while step < 52 && p * 2.0 <= mag;
+    p' = p * 2.0;
+    k' = k + 1;
+    b' = b * 2;
+  };
+  res = loop step {
+    initial rem = mag;
+    initial p = top.p;
+    initial .acc = 0;
+    initial bit = top.b;
+    while step <= top.k;
+    take = rem >= p;
+    rem' = if take then rem - p else rem;
+    acc' = if take then acc + bit else acc;
+    p' = p * 0.5;
+    bit' = bit div 2;
+  }.acc;
+  if neg then -res else res
+}
+
+/// Converts IEEE-754 `f64` value [v] to nearest Q1.30 integer for `<= 1 ULP` reference oracle.
+local f64_to_q30(v: f64) -> int = f64_round_to_int(v * Q30_SCALE);
+
+/// Converts IEEE-754 `f64` value [v] to nearest Q16.16 integer for `<= 1 ULP` reference oracle.
+local f64_to_q16(v: f64) -> int = f64_round_to_int(v * Q16_SCALE);
+
+/// Verifies FPU-less Cortex-M0, Cortex-M4-no-FPU, and RV32IMAC target profiles and budget gates.
+test_mcu_targets_and_budget() -> bool {
+  m0_ok = match mcu_target_profile(MCU_CORTEX_M0) {
+    #unknownTarget -> false,
+    p -> !p.has_fpu && !p.has_heap && p.word_bits == 32 && p.max_stack_bytes == 2048 && !p.has_hw_div32,
+  };
+  m4_ok = match mcu_target_profile(MCU_CORTEX_M4_NOFPU) {
+    #unknownTarget -> false,
+    p -> !p.has_fpu && !p.has_heap && p.max_ram_bytes == 131072 && p.max_stack_bytes == 4096,
+  };
+  rv_ok = match mcu_target_profile(MCU_RV32IMAC) {
+    #unknownTarget -> false,
+    p -> !p.has_fpu && !p.has_heap && p.has_hw_mul32 && p.has_hw_div32 && p.max_stack_bytes == 4096,
+  };
+  unk_rej = match mcu_target_profile(99) { #unknownTarget -> true, _ -> false };
+  b_ok = match mcu_validate_budget(MCU_CORTEX_M0, 512, 0, false) { true -> true, _ -> false };
+  b_fpu = match mcu_validate_budget(MCU_CORTEX_M4_NOFPU, 256, 0, true) { #fpuForbidden -> true, _ -> false };
+  b_heap = match mcu_validate_budget(MCU_RV32IMAC, 256, 16, false) { #heapForbidden -> true, _ -> false };
+  b_stk = match mcu_validate_budget(MCU_CORTEX_M0, 4096, 0, false) { #stackExceeded -> true, _ -> false };
+  b_neg = match mcu_validate_budget(MCU_CORTEX_M0, -1, 0, false) { #stackExceeded -> true, _ -> false };
+  b_unk = match mcu_validate_budget(0, 64, 0, false) { #unknownTarget -> true, _ -> false };
+  m0_ok && m4_ok && rv_ok && unk_rej && b_ok && b_fpu && b_heap && b_stk && b_neg && b_unk
+}
+
+/// Verifies `Fixed(m, n)` spec validation, ties-to-even rounding, and `WRAP`/`SAT`/`CHECKED` modes.
+test_fixed_specs_rounding_and_overflow() -> bool {
+  q8 = spec_q8_8(OVF_SAT);
+  q8_wrap = spec_q8_8(OVF_WRAP);
+  q8_chk = spec_q8_8(OVF_CHECKED);
+  q15 = spec_q1_15(OVF_SAT);
+  uq16 = spec_uq16_16(OVF_SAT);
+  bad_wide = FixedSpec(signed: true, int_bits: 16, frac_bits: 16, overflow_mode: OVF_SAT);
+  bad_ovf = FixedSpec(signed: true, int_bits: 7, frac_bits: 8, overflow_mode: 99);
+  spec_ok = match fixed_validate_spec(q8) { true -> true, _ -> false }
+    && match fixed_validate_spec(q15) { true -> true, _ -> false }
+    && match fixed_validate_spec(uq16) { true -> true, _ -> false }
+    && match fixed_validate_spec(bad_wide) { #invalidFixedSpec -> true, _ -> false }
+    && match fixed_validate_spec(bad_ovf) { #invalidFixedSpec -> true, _ -> false };
+  tie_ok = fixed_round_shift(1, 1) == 0
+    && fixed_round_shift(3, 1) == 2
+    && fixed_round_shift(5, 1) == 2
+    && fixed_round_shift(-1, 1) == 0
+    && fixed_round_shift(-3, 1) == -2
+    && fixed_round_shift(-5, 1) == -2;
+  max8 = fixed_max_raw(q8);
+  min8 = fixed_min_raw(q8);
+  sat_ok = (fixed_add(max8, 10, q8) else #fixedOverflow -> -1) == max8
+    && (fixed_sub(min8, 10, q8) else #fixedOverflow -> -1) == min8;
+  wrap_ok = (fixed_add(max8, 1, q8_wrap) else #fixedOverflow -> 0) == min8;
+  chk_ok = match fixed_add(max8, 1, q8_chk) { #fixedOverflow -> true, _ -> false };
+  uq_ok = fixed_min_raw(uq16) == 0
+    && fixed_max_raw(uq16) == 4294967295
+    && (fixed_sub(10, 20, uq16) else #fixedOverflow -> -1) == 0;
+  spec_ok && tie_ok && sat_ok && wrap_ok && chk_ok && uq_ok
+}
+
+/// Verifies `Fixed(m, n)` multiply, divide, split-limb wide multiply, `#divByZero`, and rescaling.
+test_fixed_mul_div_and_rescale() -> bool {
+  q16 = spec_q16_16(OVF_CHECKED);
+  q8 = spec_q8_8(OVF_SAT);
+  q30 = spec_q1_30(OVF_SAT);
+  a = 3 * Q16_ONE + 32768;
+  b = -2 * Q16_ONE;
+  prod = fixed_mul(a, b, q16) else #fixedOverflow -> 0;
+  quot = fixed_div(7 * Q16_ONE, 2 * Q16_ONE, q16) else (#divByZero | #fixedOverflow) -> 0;
+  div0_rej = match fixed_div(Q16_ONE, 0, q16) { #divByZero -> true, _ -> false };
+  wide_ok = fixed_mul_wide(Q30_ONE, Q30_ONE, 30) == Q30_ONE
+    && fixed_mul_wide(-Q30_ONE, Q30_ONE div 2, 30) == -(Q30_ONE div 2);
+  up = fixed_rescale(256 + 128, q8, q16) else #fixedOverflow -> 0;
+  down = fixed_rescale(up, q16, q8) else #fixedOverflow -> 0;
+  to30 = fixed_rescale(Q16_ONE div 2, q16, q30) else #fixedOverflow -> 0;
+  prod == -7 * Q16_ONE
+    && quot == 3 * Q16_ONE + 32768
+    && div0_rej
+    && wide_ok
+    && up == Q16_ONE + 32768
+    && down == 384
+    && to30 == Q30_ONE div 2
+}
+
+/// Verifies shift-add CORDIC `sin`/`cos` `<= 1 ULP` vs IEEE-754 `f64` across 4 quadrants & multi-turn.
+test_cordic_sincos_1ulp() -> bool {
+  sweep_ok = loop i {
+    initial .ok = true;
+    while i < 64 && ok;
+    ang_q30 = (i - 32) * 419430400;
+    ang_f = f64(ang_q30) / Q30_SCALE;
+    sc = cordic_sincos_q30(ang_q30);
+    ref_s = f64_to_q30(sin(ang_f));
+    ref_c = f64_to_q30(cos(ang_f));
+    err_s = abs(sc.sin_val - ref_s);
+    err_c = abs(sc.cos_val - ref_c);
+    pyth = fixed_mul_wide(sc.sin_val, sc.sin_val, 30) + fixed_mul_wide(sc.cos_val, sc.cos_val, 30);
+    sym_ok = cordic_sin_q30(-ang_q30) == -sc.sin_val && cordic_cos_q30(-ang_q30) == sc.cos_val;
+    if err_s > 1 || err_c > 1 || abs(pyth - Q30_ONE) > 2 || !sym_ok {
+      ok' = false;
+    };
+  }.ok;
+  q16_ok = loop j {
+    initial .ok = true;
+    while j < 16 && ok;
+    a16 = (j - 8) * 51472;
+    af = f64(a16) / Q16_SCALE;
+    sc16 = cordic_sincos_q16(a16);
+    if abs(sc16.sin_val - f64_to_q16(sin(af))) > 1 || abs(sc16.cos_val - f64_to_q16(cos(af))) > 1 {
+      ok' = false;
+    };
+  }.ok;
+  sweep_ok && q16_ok
+}
+
+/// Verifies shift-add CORDIC `atan2` `<= 1 ULP` vs IEEE-754 `f64` across all quadrants, axes, and scales.
+test_cordic_atan2_1ulp() -> bool {
+  axes_ok = cordic_atan2_q30(0, 0) == 0
+    && cordic_atan2_q30(0, Q30_ONE) == 0
+    && abs(cordic_atan2_q30(0, -Q30_ONE) - PI_Q30) <= 1
+    && abs(cordic_atan2_q30(Q30_ONE, 0) - HALF_PI_Q30) <= 1
+    && abs(cordic_atan2_q30(-Q30_ONE, 0) + HALF_PI_Q30) <= 1;
+  scale_ok = abs(cordic_atan2_q30(1, 1) - HALF_PI_Q30 div 2) <= 1
+    && abs(cordic_atan2_q30(1000000000, 1000000000) - HALF_PI_Q30 div 2) <= 1;
+  quad_ok = loop i {
+    initial .ok = true;
+    while i < 36 && ok;
+    ang = (i - 18) * 180000000;
+    ang_f = f64(ang) / Q30_SCALE;
+    y_ref = f64_to_q30(sin(ang_f));
+    x_ref = f64_to_q30(cos(ang_f));
+    got = cordic_atan2_q30(y_ref, x_ref);
+    if abs(got - ang) > 1 {
+      ok' = false;
+    };
+  }.ok;
+  axes_ok && scale_ok && quad_ok
+}
+
+/// Verifies hyperbolic CORDIC `sqrt` `<= 1 ULP` vs IEEE-754 `f64` and fail-closed `#domainError`.
+test_cordic_sqrt_1ulp() -> bool {
+  neg_rej = match cordic_sqrt_q30(-1) { #domainError -> true, _ -> false }
+    && match cordic_sqrt_q30(-Q30_ONE) { #domainError -> true, _ -> false }
+    && match cordic_sqrt_q16(-1) { #domainError -> true, _ -> false };
+  zero_ok = (cordic_sqrt_q30(0) else #domainError -> -1) == 0
+    && (cordic_sqrt_q16(0) else #domainError -> -1) == 0;
+  q30_sweep = loop i {
+    initial .ok = true;
+    while i < 40 && ok;
+    x = if i < 10 then shl(1, i * 2 + 12) else (i - 8) * 134217728;
+    got = cordic_sqrt_q30(x) else #domainError -> -1;
+    ref = f64_to_q30(sqrt(f64(x) / Q30_SCALE));
+    if abs(got - ref) > 1 {
+      ok' = false;
+    };
+  }.ok;
+  q16_sweep = loop j {
+    initial .ok = true;
+    while j < 20 && ok;
+    x16 = (j + 1) * 196608;
+    got16 = cordic_sqrt_q16(x16) else #domainError -> -1;
+    ref16 = f64_to_q16(sqrt(f64(x16) / Q16_SCALE));
+    if abs(got16 - ref16) > 1 {
+      ok' = false;
+    };
+  }.ok;
+  neg_rej && zero_ok && q30_sweep && q16_sweep
+}
+
+/// Verifies `fixed_auto_lower_op` raw-float rejection, CORDIC lowering, certificates, and batch kernel.
+test_auto_integerization_and_certs() -> bool {
+  q16 = spec_q16_16(OVF_SAT);
+  raw_rej = match fixed_auto_lower_op(OP_ADD, Q16_ONE, Q16_ONE, q16, true) {
+    #rawFloatForbidden -> true,
+    _ -> false,
+  };
+  add_ok = match fixed_auto_lower_op(OP_ADD, Q16_ONE, 2 * Q16_ONE, q16, false) {
+    (#rawFloatForbidden | #invalidFixedSpec | #divByZero | #fixedOverflow | #domainError) -> false,
+    ir -> !ir.uses_fpu && ir.heap_bytes == 0 && ir.result == 3 * Q16_ONE,
+  };
+  sub_ok = match fixed_auto_lower_op(OP_SUB, 5 * Q16_ONE, 2 * Q16_ONE, q16, false) {
+    (#rawFloatForbidden | #invalidFixedSpec | #divByZero | #fixedOverflow | #domainError) -> false,
+    ir -> ir.result == 3 * Q16_ONE && !ir.uses_fpu,
+  };
+  mul_ok = match fixed_auto_lower_op(OP_MUL, 2 * Q16_ONE, 3 * Q16_ONE, q16, false) {
+    (#rawFloatForbidden | #invalidFixedSpec | #divByZero | #fixedOverflow | #domainError) -> false,
+    ir -> ir.result == 6 * Q16_ONE && ir.heap_bytes == 0,
+  };
+  div_ok = match fixed_auto_lower_op(OP_DIV, 7 * Q16_ONE, 2 * Q16_ONE, q16, false) {
+    (#rawFloatForbidden | #invalidFixedSpec | #divByZero | #fixedOverflow | #domainError) -> false,
+    ir -> ir.result == 3 * Q16_ONE + 32768,
+  };
+  sin_ok = match fixed_auto_lower_op(OP_SIN, Q16_ONE, 0, q16, false) {
+    (#rawFloatForbidden | #invalidFixedSpec | #divByZero | #fixedOverflow | #domainError) -> false,
+    ir -> !ir.uses_fpu && ir.heap_bytes == 0 && abs(ir.result - f64_to_q16(sin(1.0))) <= 1,
+  };
+  cos_ok = match fixed_auto_lower_op(OP_COS, Q16_ONE, 0, q16, false) {
+    (#rawFloatForbidden | #invalidFixedSpec | #divByZero | #fixedOverflow | #domainError) -> false,
+    ir -> !ir.uses_fpu && abs(ir.result - f64_to_q16(cos(1.0))) <= 1,
+  };
+  at_ok = match fixed_auto_lower_op(OP_ATAN2, Q16_ONE, Q16_ONE, q16, false) {
+    (#rawFloatForbidden | #invalidFixedSpec | #divByZero | #fixedOverflow | #domainError) -> false,
+    ir -> !ir.uses_fpu && abs(ir.result - f64_to_q16(QUARTER_PI_F64)) <= 1,
+  };
+  sq_ok = match fixed_auto_lower_op(OP_SQRT, Q16_ONE, 0, q16, false) {
+    (#rawFloatForbidden | #invalidFixedSpec | #divByZero | #fixedOverflow | #domainError) -> false,
+    ir -> !ir.uses_fpu && ir.result == Q16_ONE,
+  };
+  sq_neg = match fixed_auto_lower_op(OP_SQRT, -Q16_ONE, 0, q16, false) { #domainError -> true, _ -> false };
+  cert_ok = match cordic_cert_for_op(OP_SIN, 30) {
+    #invalidFixedSpec -> false,
+    c -> c.max_ulp == 1 && c.guard_bits == 10 && c.heap_bytes == 0 && c.fpu_ops == 0,
+  };
+  cert_bad = match cordic_cert_for_op(OP_ADD, 30) { #invalidFixedSpec -> true, _ -> false };
+  ck1 = cordic_fixed_batch_checksum(16);
+  ck2 = cordic_fixed_batch_checksum(16);
+  raw_rej
+    && add_ok
+    && sub_ok
+    && mul_ok
+    && div_ok
+    && sin_ok
+    && cos_ok
+    && at_ok
+    && sq_ok
+    && sq_neg
+    && cert_ok
+    && cert_bad
+    && ck1 == ck2
+    && ck1 > 0
+} test {
+  test_mcu_targets_and_budget() -> true,
+  test_fixed_specs_rounding_and_overflow() -> true,
+  test_fixed_mul_div_and_rescale() -> true,
+  test_cordic_sincos_1ulp() -> true,
+  test_cordic_atan2_1ulp() -> true,
+  test_cordic_sqrt_1ulp() -> true,
+  test_auto_integerization_and_certs() -> true,
+}
+
+/// Runnable entrypoint for differential parity (`zedc run` == `zedc test` == stripped AOT ELF).
+main() -> int = if test_mcu_targets_and_budget()
+  && test_fixed_specs_rounding_and_overflow()
+  && test_fixed_mul_div_and_rescale()
+  && test_cordic_sincos_1ulp()
+  && test_cordic_atan2_1ulp()
+  && test_cordic_sqrt_1ulp()
+  && test_auto_integerization_and_certs() { 0 } else { 1 };

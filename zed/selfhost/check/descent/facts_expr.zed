@@ -443,13 +443,20 @@ local plan_non_alloc_expr(ast: AstArena, it: StringInterner, expr: Expr) -> Expr
     cs = loop i {
       initial .acc: [ExprId] = [];
       while i < an.annots.len;
-      acc' = match an.annots[i] { #outOfBounds -> acc, a -> acc ++ collect_arg_exprs(a.args) };
+      acc' = match an.annots[i] { #outOfBounds -> acc, a -> push_all_exprs(acc, collect_arg_exprs(a.args)) };
     }.acc;
     expr_plan_basic(false, cs.push(an.expr))
   },
   #remap(r) -> expr_plan_basic(false, remap_child_exprs(r)),
   _ -> expr_plan_basic(false, []),
 };
+
+/// Appends all expression ids in [src] onto [dst] in `O(src.len)` time.
+local push_all_exprs(dst: [ExprId], src: [ExprId]) -> [ExprId] = loop i {
+  initial .out = dst;
+  while i < src.len;
+  out' = match src[i] { #outOfBounds -> out, x -> out.push(x) };
+}.out;
 
 /// Constructs a standard non-lambda [ExprTraversePlan].
 local expr_plan_basic(has_heap_alloc: bool, children: [ExprId]) -> ExprTraversePlan = ExprTraversePlan(

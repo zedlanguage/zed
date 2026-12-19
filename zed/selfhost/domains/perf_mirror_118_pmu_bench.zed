@@ -1,0 +1,71 @@
+//! Core-0 hardware-PMU `1x -> 8x` scaling benchmarks for `#118` pure-Zed selfhost mirrors (`domains`).
+import domains.congruence.{cong_add, cong_contains, cong_is_subset_of, cong_join, cong_new, cong_top};
+import domains.finite_set.{fs_from_vec};
+import domains.interval.{iv_closed};
+import domains.product.{IntDomain, idom_is_subset_of};
+
+K = {
+  .cong_mod = 4;
+  .cong_res = 0;
+  .default_n = 16;
+  .finite_hi_pad = 10;
+  .finite_stride = 4;
+  .mod_small = 7;
+};
+
+/// Linear `O(n)` benchmark (BEFORE: `O(n^2)`!): `idom_is_subset_of` on `(Some(finite), None)` across [n]
+/// queries against a size-[n] finite set.
+bench_alloc_domains_idom_subset_118(n: int) -> int {
+  elems = loop i {
+    initial .xs: [int] = [];
+    while i < n;
+    xs' = xs.push(i * K.finite_stride);
+  }.xs;
+  fs = fs_from_vec(elems);
+  hi = max(n * K.finite_stride + K.finite_hi_pad, K.finite_hi_pad);
+  a = IntDomain(
+    interval: iv_closed(#finite(0), #finite(hi)),
+    congruence: cong_new(K.cong_mod, K.cong_res),
+    finite: #some(set: fs),
+  );
+  b = IntDomain(
+    interval: iv_closed(#finite(0), #finite(hi)),
+    congruence: cong_new(K.cong_mod, K.cong_res),
+    finite: #none,
+  );
+  loop i {
+    initial .hits = 0;
+    while i < n;
+    hits' = hits + (if idom_is_subset_of(a, b) then 1 else 0);
+  }.hits
+}
+
+/// Linear `O(n)` sweep of `O(1)` congruence fast-path probes (`top`/`eq` short-circuits, constant heap).
+bench_alloc_domains_cong_fast_118(n: int) -> int {
+  t = cong_top();
+  c = cong_new(K.cong_mod, K.cong_res);
+  loop i {
+    initial .acc = 0;
+    while i < n;
+    b1 = if cong_contains(t, i) then 1 else 0;
+    b2 = if cong_is_subset_of(c, c) then 1 else 0;
+    j = cong_join(t, c);
+    s = cong_add(t, c);
+    acc' = acc + b1 + b2 + j.modulus + s.modulus;
+  }.acc
+}
+
+/// Fail-closed negative control (`O(n^2)`): intentionally scales `~64x` from `n` to `8*n`.
+bench_neg_quadratic(n: int) -> int = loop i {
+  initial .acc = 0;
+  while i < n;
+  inner = loop j {
+    initial .s = 0;
+    while j < n;
+    s' = s + (i + j) mod K.mod_small;
+  }.s;
+  acc' = acc + inner;
+}.acc;
+
+/// Entry point required by workspace loader.
+main() -> int = bench_alloc_domains_cong_fast_118(K.default_n);

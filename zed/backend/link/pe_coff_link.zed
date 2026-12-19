@@ -24,6 +24,7 @@ import pe_coff_tables.{
   pe_base_relocs,
   pe_checksum,
   pe_dos_header,
+  pe_import_entry_count,
   pe_import_tables,
   pe_imports_ok,
   pe_pdata,
@@ -143,7 +144,7 @@ local pe_addrs(img: UnitImage, gc: GcResult) -> PeAddrs {
     PE_LAYOUT[#sectAlign] + vsize(thunks_off + io.order.len * thunk_sz),
     PE_LAYOUT[#sectAlign],
   );
-  iat_size = 8 * pe_import_tables(img, io, 0, 0).entries;
+  iat_size = 8 * pe_import_entry_count(img, io);
   ro_in = align_up(iat_size, 16);
   ro = ui_layout_section(img, gc, UI_SEC[#rodata], PE_LAYOUT[#base] + rdata_rva + ro_in, tl.addr);
   xdata_in = align_up(ro_in + ro.size, 4);
@@ -188,40 +189,31 @@ local pe_addrs(img: UnitImage, gc: GcResult) -> PeAddrs {
 /// Resolves import thunk / IAT slot addresses.
 local pe_syms(img: UnitImage, a: PeAddrs) -> LinkSyms {
   thunk_sz = if img.isa == #aarch64 then PE_DIR[#thunkSizeA64] else PE_DIR[#thunkSizeX64];
+  th_base = PE_LAYOUT[#base] + PE_LAYOUT[#sectAlign] + gb(a.offs, PE_IDX[#offThunks]);
+  rd_base = PE_LAYOUT[#base] + gb(a.offs, PE_IDX[#offRdataRva]);
   calls = loop i {
     initial .call: [int] = [];
     initial .slot: [int] = [];
     while i < img.imp_lib.len;
     rk = gb(a.io.rank, i);
-    call' = call.push(
-      PE_LAYOUT[#base] + PE_LAYOUT[#sectAlign] + gb(a.offs, PE_IDX[#offThunks]) + thunk_sz * rk,
-    );
-    slot' = slot.push(PE_LAYOUT[#base] + gb(a.offs, PE_IDX[#offRdataRva]) + 8 * gb(a.it.slot_index, rk));
+    call' = call.push(th_base + thunk_sz * rk);
+    slot' = slot.push(rd_base + 8 * gb(a.it.slot_index, rk));
   };
-  LinkSyms(
-    atom_addr: a.addr,
-    atom_got: a.local_got,
-    imp_call: calls.call,
-    imp_slot: calls.slot,
-    veneer: fill(img.rel_kind.len, 0),
-  )
+  LinkSyms(atom_addr: a.addr, atom_got: a.local_got, imp_call: calls.call, imp_slot: calls.slot, veneer: [])
 }
 
 /// IAT thunks (`.text` tail), local GOT contents, and base-relocation RVAs.
 local pe_aux(img: UnitImage, gc: GcResult, a: PeAddrs) {
   a64 = img.isa == #aarch64;
   thunk_sz = if a64 then PE_DIR[#thunkSizeA64] else PE_DIR[#thunkSizeX64];
+  th_base = PE_LAYOUT[#base] + PE_LAYOUT[#sectAlign] + gb(a.offs, PE_IDX[#offThunks]);
+  rd_base = PE_LAYOUT[#base] + gb(a.offs, PE_IDX[#offRdataRva]);
   got_base = PE_LAYOUT[#base] + gb(a.offs, PE_IDX[#offDataRva]) + gb(a.offs, PE_IDX[#offGotIn]);
   tr = loop k {
     initial .out: [int] = [];
     initial .ok = true;
     while k < a.io.order.len && ok;
-    at = PE_LAYOUT[#base] + PE_LAYOUT[#sectAlign] + gb(a.offs, PE_IDX[#offThunks]) + thunk_sz * k;
-    match import_stub(
-      a64,
-      at,
-      PE_LAYOUT[#base] + gb(a.offs, PE_IDX[#offRdataRva]) + 8 * gb(a.it.slot_index, k),
-    ) {
+    match import_stub(a64, th_base + thunk_sz * k, rd_base + 8 * gb(a.it.slot_index, k)) {
       #relocOverflow -> {
         ok' = false;
       },
@@ -230,14 +222,6 @@ local pe_aux(img: UnitImage, gc: GcResult, a: PeAddrs) {
       },
     };
   };
-  .thunks = tr.out;
-  .thunks_ok = tr.ok;
-  .got = loop i {
-    initial .g = fill(8 * a.got_count, 0);
-    while i < a.local_got.len;
-    slot = gb(a.local_got, i);
-    g' = if slot != 0 then patch_u64(g, slot - got_base, gb(a.addr, i)) else g;
-  }.g;
   abs_rvas = loop r {
     initial .out: [int] = [];
     while r < img.rel_kind.len;
@@ -245,13 +229,18 @@ local pe_aux(img: UnitImage, gc: GcResult, a: PeAddrs) {
     hit = gb(gc.atom_live, at) == 1 && is_abs64(gb(img.rel_kind, r));
     out' = if hit then out.push(gb(a.addr, at) + gb(img.rel_off, r) - PE_LAYOUT[#base]) else out;
   }.out;
-  .reloc = pe_base_relocs(
-    loop i {
-      initial .out = abs_rvas;
-      while i < a.local_got.len;
-      out' = if gb(a.local_got, i) != 0 then out.push(gb(a.local_got, i) - PE_LAYOUT[#base]) else out;
-    }.out,
-  );
+  lg = loop i {
+    initial .g = fill(8 * a.got_count, 0);
+    initial .rvas = abs_rvas;
+    while a.got_count > 0 && i < a.local_got.len;
+    slot = gb(a.local_got, i);
+    g' = if slot != 0 then patch_u64(g, slot - got_base, gb(a.addr, i)) else g;
+    rvas' = if slot != 0 then rvas.push(slot - PE_LAYOUT[#base]) else rvas;
+  };
+  .thunks = tr.out;
+  .thunks_ok = tr.ok;
+  .got = lg.g;
+  .reloc = pe_base_relocs(lg.rvas);
 }
 
 /// Plans the image and patches every relocation into `.text`, `.rdata` constants, and `.data`.
@@ -291,14 +280,13 @@ local pe_plan(img: UnitImage, gc: GcResult) -> PeLayout | #linkError {
         ) {
           #relocOverflow -> #linkError,
           data -> {
-            rd1 = append(
-              pad_len(append(pad_len(a.it.iat, gb(o, PE_IDX[#offRoIn])), rodata), gb(o, PE_IDX[#offXdataIn])),
-              a.uw.xdata,
-            );
-            rd2 = append(
-              append(append(pad_len(rd1, gb(o, PE_IDX[#offIdtIn])), a.it.idt), a.it.ilt),
-              a.it.names,
-            );
+            parts = [rodata, a.uw.xdata, a.it.idt, a.it.ilt, a.it.names];
+            pads = [gb(o, PE_IDX[#offRoIn]), gb(o, PE_IDX[#offXdataIn]), gb(o, PE_IDX[#offIdtIn]), 0, 0];
+            rd2 = loop i {
+              initial .b = a.it.iat;
+              while i < 5;
+              b' = append(pad_len(b, gb(pads, i)), parts[i] else #outOfBounds -> []);
+            }.b;
             PeLayout(
               a64: img.isa == #aarch64,
               entry_rva: gb(a.addr, img.entry) - PE_LAYOUT[#base],

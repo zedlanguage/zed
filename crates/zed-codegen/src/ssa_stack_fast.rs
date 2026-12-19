@@ -12,7 +12,7 @@ use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{Block, BlockArg, InstBuilder, MachMemFlags, Value, types};
 use cranelift_frontend::FunctionBuilder;
 use cranelift_module::Module;
-use zed_rt::{RC_COUNT_MASK, tag};
+use zed_rt::tag;
 
 use crate::ssa_flat_vec::FLAT_RC_OFF;
 
@@ -121,7 +121,7 @@ pub(crate) fn emit_tuple_elem_inc_rc<M: Module>(
     let can_fast_inc =
         fl.builder
             .ins()
-            .icmp_imm_u(IntCC::UnsignedLessThan, shifted, (RC_COUNT_MASK - 1) as i64);
+            .icmp_imm_u(IntCC::UnsignedLessThan, shifted, (1i64 << 62) - 2);
     let do_inc = fl.builder.create_block();
     fl.builder
         .ins()

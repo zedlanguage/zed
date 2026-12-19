@@ -184,12 +184,12 @@ resolve_unit_file(root: Utf8String, segs: [Utf8String]) -> Utf8String {
   clean_root = if root == "/" { "/" } else { match str_strip_suffix(root, "/") { #none -> root, r -> r } };
   if segs.len == 0 { clean_root } else {
     rel = loop i {
-      initial .acc = "";
+      initial .acc: [Utf8String] = [];
       while i < segs.len;
       s = get_str(segs, i, "");
       part = if i + 1 == segs.len then s ++ ".zed" else s;
-      acc' = if i == 0 then part else acc ++ "/" ++ part;
-    }.acc;
+      acc' = acc.push(part);
+    }.acc.concat("/");
     if clean_root == "/" then "/" ++ rel else if clean_root.byte_len == 0 then rel else clean_root
       ++ "/"
       ++ rel

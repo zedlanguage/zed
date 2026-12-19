@@ -1,0 +1,5 @@
+// Pure-Zed prelude containers package manifest (`PortCaps = []`, DOCS/TODO §9.2).
+// All modules under `zed/prelude/containers/` are strictly pure with zero ambient port grants.
+
+version = "0.1.0";
+compiler = "0.1.0";

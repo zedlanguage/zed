@@ -146,11 +146,11 @@ compute_archive_key_from_inputs(
 archive_output_path(cache_root: Utf8String, cache_key: Utf8String) -> Utf8String {
   klen = if cache_key.byte_len < 16 then cache_key.byte_len else 16;
   prefix = loop i {
-    initial .s = "";
+    initial .s: [Utf8String] = [];
     while i < klen;
     b = bitAnd(cache_key.byte_at(i) else #outOfBounds -> 48, 127);
-    s' = s ++ from_codepoint(b);
-  }.s;
+    s' = s.push(from_codepoint(b));
+  }.s.concat("");
   cache_root ++ "/zed-aot-rt-" ++ prefix ++ "/libzed_aot_rt.a"
 }
 

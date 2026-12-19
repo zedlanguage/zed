@@ -11,10 +11,99 @@ use crate::heap_raw::{HEADER_SIZE, object_layout};
 use crate::pair_slab::TUPLE2_SLAB_FLAG;
 use crate::{ObjTag, RtError, Word};
 
+/// Flag bit stored in [`RcHeader::flags`] while a dead node sits inside [`FlatSlab`].
+pub(crate) const DEAD_SLAB_FLAG: u16 = 0x2000;
+
+#[cfg(target_pointer_width = "64")]
+const DEAD_SLAB_LINK_BIT: usize = 1usize << 62;
+#[cfg(target_pointer_width = "64")]
+const DEAD_SLAB_NONE_RAW: usize = (1usize << 62) | 4;
+
+/// Marks `ptr` as dead-in-`FlatSlab` and links `prev_head` into offset 0 with bit 62 set
+/// on 64-bit targets so even inline Cranelift `emit_inline_rc_step` (`rc - 2 < 1<<62`)
+/// immediately falls through to the slow path and trips [`DEAD_SLAB_FLAG`] on any UAF/double-free.
+#[inline(always)]
+pub(crate) fn slab_push_dead(
+    head: &mut Option<NonNull<RcHeader>>,
+    len: &mut usize,
+    ptr: NonNull<RcHeader>,
+) {
+    #[expect(
+        unsafe_code,
+        reason = "marking dead RcHeader with DEAD_SLAB_FLAG and tagged intrusive next pointer"
+    )]
+    // SAFETY: Caller holds exclusive `&mut RtHeap` and `ptr` just transitioned to `rc == 0`.
+    unsafe {
+        (*ptr.as_ptr()).flags |= DEAD_SLAB_FLAG;
+        #[cfg(target_pointer_width = "64")]
+        {
+            let encoded = match *head {
+                Some(p) => p.map_addr(|a| {
+                    std::num::NonZeroUsize::new(a.get() | DEAD_SLAB_LINK_BIT).unwrap_or(a)
+                }),
+                None => NonNull::without_provenance(std::num::NonZeroUsize::new_unchecked(
+                    DEAD_SLAB_NONE_RAW,
+                )),
+            };
+            ptr.as_ptr().cast::<NonNull<RcHeader>>().write(encoded);
+        }
+        #[cfg(not(target_pointer_width = "64"))]
+        {
+            ptr.as_ptr()
+                .cast::<Option<NonNull<RcHeader>>>()
+                .write(*head);
+        }
+    }
+    *head = Some(ptr);
+    *len += 1;
+}
+
+/// Unlinks and returns the head dead node from a `FlatSlab` bucket, restoring the untagged `next`.
+#[inline(always)]
+pub(crate) fn slab_pop_dead(
+    head: &mut Option<NonNull<RcHeader>>,
+    len: &mut usize,
+) -> Option<NonNull<RcHeader>> {
+    let ptr = (*head)?;
+    #[expect(
+        unsafe_code,
+        reason = "unlinking tagged intrusive next pointer from dead FlatSlab RcHeader"
+    )]
+    // SAFETY: `ptr` was linked by `slab_push_dead` and has exclusive `&mut RtHeap` ownership.
+    let next = unsafe {
+        #[cfg(target_pointer_width = "64")]
+        {
+            let raw = ptr.as_ptr().cast::<NonNull<RcHeader>>().read();
+            let addr = raw.addr().get();
+            if addr == DEAD_SLAB_NONE_RAW {
+                None
+            } else {
+                let unmasked = addr & !DEAD_SLAB_LINK_BIT;
+                std::num::NonZeroUsize::new(unmasked).map(|nz| raw.with_addr(nz))
+            }
+        }
+        #[cfg(not(target_pointer_width = "64"))]
+        {
+            ptr.as_ptr().cast::<Option<NonNull<RcHeader>>>().read()
+        }
+    };
+    *head = next;
+    *len -= 1;
+    Some(ptr)
+}
+
+#[cold]
+pub(crate) const fn dead_slab_uaf_err() -> RtError {
+    RtError::RefCount {
+        reason: "double free detected (FlatSlab dead node)",
+    }
+}
+
 /// Outcome of [`try_inc_rc_fast`].
 pub(crate) enum FastInc {
     Done,
     Arena,
+    DeadSlab,
     Slow(u64),
 }
 
@@ -24,6 +113,7 @@ pub(crate) enum FastDec {
     FreedLeaf(u64),
     RecycleTuple2,
     Arena,
+    DeadSlab,
     Slow,
 }
 
@@ -46,9 +136,13 @@ pub(crate) fn try_inc_rc_fast(ptr: NonNull<RcHeader>) -> FastInc {
         let hdr = ptr.as_ref();
         let raw = hdr.refcount.load(Ordering::Relaxed);
         const FAST_RC_CEIL: u64 = 1u64 << 62;
-        if (hdr.flags & REGION_ARENA_FLAG) == 0 && raw.wrapping_sub(1) < FAST_RC_CEIL - 1 {
+        const SPECIAL_FLAGS: u16 = REGION_ARENA_FLAG | DEAD_SLAB_FLAG;
+        if (hdr.flags & SPECIAL_FLAGS) == 0 && raw.wrapping_sub(1) < FAST_RC_CEIL - 1 {
             hdr.refcount.store(raw + 1, Ordering::Relaxed);
             return FastInc::Done;
+        }
+        if (hdr.flags & DEAD_SLAB_FLAG) != 0 {
+            return FastInc::DeadSlab;
         }
         if (hdr.flags & REGION_ARENA_FLAG) != 0 || raw == RC_REGION_ARENA {
             return FastInc::Arena;
@@ -86,9 +180,13 @@ pub(crate) fn try_dec_rc_fast(flat_slab: &mut FlatSlab, ptr: NonNull<RcHeader>) 
         let raw = hdr.refcount.load(Ordering::Relaxed);
         let flags = hdr.flags;
         const FAST_RC_CEIL: u64 = 1u64 << 62;
-        if (flags & REGION_ARENA_FLAG) == 0 && raw.wrapping_sub(2) < FAST_RC_CEIL - 2 {
+        const SPECIAL_FLAGS: u16 = REGION_ARENA_FLAG | DEAD_SLAB_FLAG;
+        if (flags & SPECIAL_FLAGS) == 0 && raw.wrapping_sub(2) < FAST_RC_CEIL - 2 {
             hdr.refcount.store(raw - 1, Ordering::Relaxed);
             return FastDec::Done;
+        }
+        if (flags & DEAD_SLAB_FLAG) != 0 {
+            return FastDec::DeadSlab;
         }
         if (flags & REGION_ARENA_FLAG) != 0 || raw == RC_REGION_ARENA {
             return FastDec::Arena;
@@ -143,7 +241,7 @@ pub(crate) fn try_dec_rc_atomic_fast(ptr: NonNull<RcHeader>) -> bool {
         }
         if !rc_is_atomic(raw)
             && raw > 1
-            && (hdr.flags & REGION_ARENA_FLAG) == 0
+            && (hdr.flags & (REGION_ARENA_FLAG | DEAD_SLAB_FLAG)) == 0
             && raw != RC_REGION_ARENA
         {
             hdr.refcount.store(raw - 1, Ordering::Relaxed);
@@ -266,5 +364,25 @@ mod tests {
             tptr.as_ref().refcount.store(1, Ordering::Relaxed);
         }
         heap.dec_rc_inner(tup).expect("cleanup tuple");
+    }
+
+    #[test]
+    fn dead_slab_flag_fails_closed_on_uaf_and_double_free() {
+        let mut heap = RtHeap::new();
+        let w = heap.alloc_flat_i64(&[1, 2, 3, 4], 4).expect("alloc flat");
+        heap.dec_rc_inner(w).expect("first free into FlatSlab");
+        assert!(matches!(
+            heap.inc_rc_inner(w),
+            Err(RtError::RefCount { .. })
+        ));
+        assert!(matches!(
+            heap.dec_rc_inner(w),
+            Err(RtError::RefCount { .. })
+        ));
+        assert!(matches!(
+            heap.drop_unique_inner(w),
+            Err(RtError::RefCount { .. })
+        ));
+        assert_eq!(heap.unique_poison_trips(), 3);
     }
 }

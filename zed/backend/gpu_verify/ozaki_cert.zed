@@ -34,13 +34,13 @@ local OC = {
   #bench_probes -> 256,
 };
 
-local OC_KMAX = { #fp4 -> 16384, #fp8 -> 32768, #default -> 65536 };
+local OC_KMAX = { #fp4 <-> 16384, #fp8 <-> 32768, #default <-> 65536 };
 
-local OC_RANK = { #fp8 -> 3, #fp6 -> 5, #fp4 -> 6 };
+local OC_RANK = { #fp8 <-> 3, #fp6 <-> 5, #fp4 <-> 6 };
 
-local OC_LIMB_MAX = { #int8 -> 127, #fp8 -> 8, #fp6 -> 4 };
+local OC_LIMB_MAX = { #int8 <-> 127, #fp8 <-> 8, #fp6 <-> 4 };
 
-local OC_EXACT_MAX = { #fp8 -> 16, #fp6 -> 7, #fp4 -> 4 };
+local OC_EXACT_MAX = { #fp8 <-> 16, #fp6 <-> 7, #fp4 <-> 4 };
 
 local oc_get(xs: [int], i: int, def: int) -> int = xs[i] else #outOfBounds -> def;
 

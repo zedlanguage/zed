@@ -19,6 +19,7 @@ import link_bytes.{
   push_u16,
   push_u32,
   push_u64,
+  push_zeros,
   read_u16,
 };
 import pe_consts.{PE_DIR, PE_HDR, PE_UW};
@@ -120,6 +121,16 @@ local dll_groups(img: UnitImage, io: ImportOrder) -> [int] = loop k {
   cur' = nxt;
 }.g;
 
+/// Computes the IAT/ILT entry count (`n + distinct_dll_groups`) in `O(n)` with zero allocations.
+///
+/// ## Params
+/// - [img]: Image.
+/// - [io]: Live import order (sorted by library).
+pe_import_entry_count(img: UnitImage, io: ImportOrder) -> int = if io.order.len == 0 { 0 } else {
+  g = dll_groups(img, io);
+  io.order.len + gb(g, io.order.len - 1) + 1
+};
+
 /// Synthesizes the import directory for imports laid out with the IAT at [iat_rva] and the IDT at [idt_rva].
 ///
 /// ## Params
@@ -132,24 +143,22 @@ pe_import_tables(img: UnitImage, io: ImportOrder, iat_rva: int, idt_rva: int) ->
   groups = dll_groups(img, io);
   ng = if n == 0 then 0 else gb(groups, n - 1) + 1;
   entries = n + ng;
-  slot_index = loop k {
-    initial .s: [int] = [];
-    while k < n;
-    s' = s.push(k + gb(groups, k));
-  }.s;
   idt_pad = align_up(idt_rva + PE_DIR[#idtEntrySize] * (ng + 1), PE_TBL[#peThunkBytes]) - idt_rva;
   ilt_rva = idt_rva + idt_pad;
   hn_rva = ilt_rva + PE_TBL[#peThunkBytes] * entries;
   hn = loop k {
     initial .bytes: [int] = [];
     initial .offs: [int] = [];
+    initial .slots: [int] = [];
     while k < n;
     offs' = offs.push(bytes.len);
+    slots' = slots.push(k + gb(groups, k));
     bytes' = pad_to(
       push_cstr(push_u16(bytes, 0), img.imp_name[gb(io.order, k)] else #outOfBounds -> ""),
       PE_TBL[#peNameAlign],
     );
   };
+  slot_index = hn.slots;
   dll = loop k {
     initial .bytes = hn.bytes;
     initial .offs: [int] = [];
@@ -180,13 +189,20 @@ pe_import_tables(img: UnitImage, io: ImportOrder, iat_rva: int, idt_rva: int) ->
       f' = f + 1;
     }.f;
     slot = gb(slot_index, first);
-    d' = if g == ng then append(d, fill(PE_DIR[#idtEntrySize], 0)) else push_u32(
-      push_u32(
-        push_u32(push_u32(push_u32(d, ilt_rva + PE_TBL[#peThunkBytes] * slot), 0), 0),
+    d' = if g == ng { push_zeros(d, PE_DIR[#idtEntrySize]) } else {
+      ws = [
+        ilt_rva + PE_TBL[#peThunkBytes] * slot,
+        0,
+        0,
         hn_rva + gb(dll.offs, g),
-      ),
-      iat_rva + PE_TBL[#peThunkBytes] * slot,
-    );
+        iat_rva + PE_TBL[#peThunkBytes] * slot,
+      ];
+      loop j {
+        initial .o = d;
+        while j < 5;
+        o' = push_u32(o, gb(ws, j));
+      }.o
+    };
     cur' = first;
   }.d;
   ImportTables(slot_index:, entries:, idt: pad_len(idt, idt_pad), ilt: thunks, iat: thunks, names: dll.bytes)
@@ -272,10 +288,10 @@ pe_base_relocs(rvas: [int]) -> [int] {
     initial pos = 0;
     while pos < perm.len && step < perm.len;
     page = gb(rvas, gb(perm, pos)) div PE_DIR[#relocPageSize] * PE_DIR[#relocPageSize];
+    page_end = page + PE_DIR[#relocPageSize];
     cnt = loop j {
       initial .c = 0;
-      while pos + j < perm.len
-        && gb(rvas, gb(perm, pos + j)) div PE_DIR[#relocPageSize] * PE_DIR[#relocPageSize] == page;
+      while pos + j < perm.len && gb(rvas, gb(perm, pos + j)) < page_end;
       c' = c + 1;
     }.c;
     padded = cnt + cnt mod PE_TBL[#peRelocEntryBytes];

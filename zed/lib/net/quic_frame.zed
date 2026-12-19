@@ -4,13 +4,13 @@ import net.http_types.{http_append_bytes};
 
 local QP = { #in -> 0, #zr -> 1, #hs -> 2, #rt -> 3, #sh -> 4, #kp -> 4, #sO -> 4, #sL -> 2, #sF -> 1 };
 
-local QF = { #pa -> 0, #pi -> 1, #ak -> 2, #ae -> 3, #cr -> 6, #st -> 8, #sm -> 15 };
+local QF = { #pa <-> 0, #pi <-> 1, #ak <-> 2, #ae <-> 3, #cr <-> 6, #st <-> 8 };
 
-local QG = { #md -> 16, #ms -> 17, #cc -> 28, #ac -> 29 };
+local QG = { #md <-> 16, #ms <-> 17, #cc <-> 28, #ac <-> 29 };
 
 local QB = { #b -> 255, #v6 -> 63, #v14 -> 16383, #v30 -> 1073741823, #v62 -> 4611686018427387903 };
 
-local QM = { #u16 -> 65535, #u24 -> 16777215, #u32 -> 4294967295, #cid -> 20 };
+local QM = { #u16 -> 65535, #u24 -> 16777215, #u32 -> 4294967295, #cid -> 20, #sm -> 15 };
 
 local QN = { #b2 -> 64, #b4 -> 128, #b8 -> 192 };
 
@@ -88,9 +88,9 @@ local q_push_u32(dst: [int], v: int) -> [int] = dst
 
 local q_ft_atom(ft: int) -> #pa | #pi | #ak | #ae | #cr | #st | #md | #ms | #cc | #ac | #unk = if ft
   >= QF[#st]
-  && ft <= QF[#sm] { #st } else if ft < 16 {
-  match ft { 0 -> #pa, 1 -> #pi, 2 -> #ak, 3 -> #ae, 6 -> #cr, _ -> #unk }
-} else { match ft { 16 -> #md, 17 -> #ms, 28 -> #cc, 29 -> #ac, _ -> #unk } };
+  && ft <= QM[#sm] { #st } else if ft < 16 { QF.inv[ft] else #notFound -> #unk } else {
+  QG.inv[ft] else #notFound -> #unk
+};
 
 /// Encodes a 62-bit unsigned integer [val] (`0 ..= 2^62 - 1`) in RFC 9000 §16 format onto [dst].
 quic_append_varint(dst: [int], val: int) -> [int] | #quicVarintOverflow = if val < 0 || val > QB[#v62] {

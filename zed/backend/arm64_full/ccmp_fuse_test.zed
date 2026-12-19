@@ -1,0 +1,260 @@
+//! Exhaustive round-trip, predicate-chain fusion, 4-instruction `div_s` guard, and fail-closed
+//! negative-control tests for `zed/backend/arm64_full/ccmp_fuse.zed` and `lower_alu.zed`.
+
+import ccmp_fuse.{
+  CCMP_CFG,
+  CcmpInst,
+  ccmp_to_arm_inst,
+  decode_ccmp_inst,
+  encode_ccmp_inst,
+  eval_ccmp_chain_words,
+  eval_cond_nzcv,
+  eval_div_s_guard_4insn,
+  fuse_ccmp_and_eq_regs,
+  fuse_ccmp_and_ne_consts,
+  fuse_ccmp_or_eq_consts,
+  fuse_ccmp_or_eq_regs,
+  fuse_ir_cmp_chain,
+  lower_div_s_guard_4insn,
+  mk_ccmn_imm,
+  mk_ccmn_reg,
+  mk_ccmp_imm,
+  mk_ccmp_reg,
+  reorder_u12_first,
+};
+import decode.{decode_word};
+import encode.{encode_inst};
+import encode_clever.{A64_CLEVER_OP};
+import ir.{IrFunc, vty_i64};
+import ir_consts.{IR_OP};
+import isa_tiers.{gi};
+import lower.{arm64_compile_cfg_fn};
+import mop_verify.{verify_meets};
+import programs.{mk_base_fn};
+import programs_ext.{prog_guarded_sdiv};
+
+local ccmp_eq(a: CcmpInst, b: CcmpInst) -> bool = a.sf == b.sf
+  && a.is_ccmn == b.is_ccmn
+  && a.is_imm == b.is_imm
+  && a.rn == b.rn
+  && a.op2 == b.op2
+  && a.cond == b.cond
+  && a.nzcv == b.nzcv;
+
+local roundtrip_ok(inst: CcmpInst) -> bool {
+  w = encode_ccmp_inst(inst);
+  if w < 0 { false } else {
+    dec_ok = match decode_ccmp_inst(w) { #invalidWord -> false, d -> ccmp_eq(inst, d) };
+    par_ok = if inst.sf == 1 {
+      match ccmp_to_arm_inst(inst) {
+        #notArm64 -> false,
+        ai -> encode_inst(ai) == w && decode_word(w).op == ai.op,
+      }
+    } else { match ccmp_to_arm_inst(inst) { #notArm64 -> true, _ -> false } };
+    dec_ok && par_ok
+  }
+}
+
+/// Verifies 32-bit & 64-bit `CCMP`/`CCMN` (imm + reg) golden encodings, round-trips, parity, and negs.
+test_ccmp_ccmn_32_64_roundtrip_and_parity() -> bool {
+  gold = encode_ccmp_inst(mk_ccmp_imm(0, 0, 1, 0, 0)) == 2051082240
+    && encode_ccmp_inst(mk_ccmp_imm(1, 0, 1, 0, 0)) == 4198565888
+    && encode_ccmp_inst(mk_ccmp_reg(0, 0, 1, 4, 1)) == 2051084292
+    && encode_ccmp_inst(mk_ccmn_imm(1, 2, 3, 0, 0)) == 3124955200
+    && encode_ccmp_inst(mk_ccmn_reg(0, 2, 3, 8, 11)) == 977514568;
+  sweep = loop idx {
+    initial .good = true;
+    while idx < 480 && good;
+    sf = idx mod 2;
+    cond = idx div 2 mod 15;
+    nzcv = idx div 30 mod 16;
+    rn = idx mod 31;
+    op2_r = (idx * 7 + 3) mod 31;
+    op2_i = (idx * 5 + 1) mod 32;
+    if !roundtrip_ok(mk_ccmp_imm(sf, rn, op2_i, nzcv, cond))
+      || !roundtrip_ok(mk_ccmp_reg(sf, rn, op2_r, nzcv, cond))
+      || !roundtrip_ok(mk_ccmn_imm(sf, rn, op2_i, nzcv, cond))
+      || !roundtrip_ok(mk_ccmn_reg(sf, rn, op2_r, nzcv, cond)) {
+      good' = false;
+    };
+  }.good;
+  enc_neg = encode_ccmp_inst(mk_ccmp_imm(2, 0, 1, 0, 0)) == -1
+    && encode_ccmp_inst(mk_ccmp_imm(0, 31, 1, 0, 0)) == -1
+    && encode_ccmp_inst(mk_ccmp_imm(0, 0, 32, 0, 0)) == -1
+    && encode_ccmp_inst(mk_ccmp_reg(1, 0, 31, 0, 0)) == -1
+    && encode_ccmp_inst(mk_ccmp_imm(1, 0, 1, 16, 0)) == -1
+    && encode_ccmp_inst(mk_ccmp_imm(1, 0, 1, 0, 15)) == -1;
+  wv = encode_ccmp_inst(mk_ccmp_imm(1, 0, 1, 0, 0));
+  dec_neg = match decode_ccmp_inst(bitOr(wv, 16)) { #invalidWord -> true, _ -> false }
+    && match decode_ccmp_inst(bitOr(bitAnd(wv, -3073), 1024)) { #invalidWord -> true, _ -> false }
+    && match decode_ccmp_inst(bitOr(wv, shl(15, 12))) { #invalidWord -> true, _ -> false }
+    && match decode_ccmp_inst(-1) { #invalidWord -> true, _ -> false };
+  gold && sweep && enc_neg && dec_neg
+}
+
+/// Builds a left-nested SSA `IrFunc` chain `(x == c0) || ...` (or `!=` with `&&`), returning
+/// `(fn, root_vid)`.
+local build_ir_cmp_chain(is_or: bool, consts: [int]) -> (IrFunc, int) {
+  ty = vty_i64();
+  cmp_op = if is_or then IR_OP[#cmp_eq] else IR_OP[#cmp_ne];
+  comb_op = if is_or then IR_OP[#or] else IR_OP[#and];
+  st = loop i {
+    initial .ops: [int] = [IR_OP[#param]];
+    initial .vt: [int] = [ty];
+    initial .blk: [int] = [0];
+    initial .a0: [int] = [0];
+    initial .a1: [int] = [-1];
+    initial .a2: [int] = [0];
+    initial .imm: [int] = [0];
+    initial .aux: [int] = [-1];
+    initial .acc = -1;
+    while i < consts.len;
+    vc = ops.len;
+    vcmp = vc + 1;
+    ops1 = ops.push(IR_OP[#const_i64]).push(cmp_op);
+    vt1 = vt.push(ty).push(ty);
+    blk1 = blk.push(0).push(0);
+    a01 = a0.push(0).push(0);
+    a11 = a1.push(-1).push(vc);
+    a21 = a2.push(0).push(0);
+    imm1 = imm.push(gi(consts, i, 0)).push(0);
+    aux1 = aux.push(-1).push(-1);
+    if acc < 0 {
+      ops' = ops1;
+      vt' = vt1;
+      blk' = blk1;
+      a0' = a01;
+      a1' = a11;
+      a2' = a21;
+      imm' = imm1;
+      aux' = aux1;
+      acc' = vcmp;
+    } else {
+      vcomb = vcmp + 1;
+      ops' = ops1.push(comb_op);
+      vt' = vt1.push(ty);
+      blk' = blk1.push(0);
+      a0' = a01.push(acc);
+      a1' = a11.push(vcmp);
+      a2' = a21.push(0);
+      imm' = imm1.push(0);
+      aux' = aux1.push(-1);
+      acc' = vcomb;
+    };
+  };
+  e: [int] = [];
+  fn = mk_base_fn(1, st.ops, st.vt, st.blk, st.a0, st.a1, st.a2, st.imm, st.aux, e, e, e, e);
+  (fn, st.acc)
+}
+
+/// Verifies `||`/`&&` multi-constant fusion, `> 31` hoisting, masked chains, and `NZCV` truth tables.
+test_ccmp_chain_fusion_and_nzcv_exec() -> bool {
+  ws_ord = match reorder_u12_first([9, 10, 13, 32]) { #invalidChain -> [], xs -> xs };
+  ord_ok = ws_ord.len == 4 && gi(ws_ord, 0, -1) == 32 && gi(ws_ord, 1, -1) == 9;
+  w64 = match fuse_ccmp_or_eq_consts([], 1, 0, [9, 10, 13, 32], -1) { #invalidChain -> [], xs -> xs };
+  w32 = match fuse_ccmp_or_eq_consts([], 0, 0, [9, 10, 13, 32], -1) { #invalidChain -> [], xs -> xs };
+  truth_ok = loop x {
+    initial .good = w64.len == 4 && w32.len == 4;
+    while x <= 40 && good;
+    want = x == 9 || x == 10 || x == 13 || x == 32;
+    g64 = match eval_ccmp_chain_words(w64, 1, x, -1) {
+      #invalidWord -> false,
+      fl -> eval_cond_nzcv(CCMP_CFG[#cond_eq], fl),
+    };
+    g32 = match eval_ccmp_chain_words(w32, 0, x, -1) {
+      #invalidWord -> false,
+      fl -> eval_cond_nzcv(CCMP_CFG[#cond_eq], fl),
+    };
+    if g64 != want || g32 != want {
+      good' = false;
+    };
+  }.good;
+  wm = match fuse_ccmp_or_eq_consts([], 1, 0, [9, 10, 13, 32], 255) { #invalidChain -> [], xs -> xs };
+  mask_ok = wm.len == 5
+    && match eval_ccmp_chain_words(wm, 1, 256 * 17 + 32, 255) {
+      #invalidWord -> false,
+      fl -> eval_cond_nzcv(CCMP_CFG[#cond_eq], fl),
+    }
+    && match eval_ccmp_chain_words(wm, 1, 256 * 17 + 33, 255) {
+      #invalidWord -> false,
+      fl -> !eval_cond_nzcv(CCMP_CFG[#cond_eq], fl),
+    };
+  wand = match fuse_ccmp_and_ne_consts([], 1, 0, [1, 5, 9]) { #invalidChain -> [], xs -> xs };
+  and_ok = wand.len == 3
+    && match eval_ccmp_chain_words(wand, 1, 7, -1) {
+      #invalidWord -> false,
+      fl -> eval_cond_nzcv(CCMP_CFG[#cond_ne], fl),
+    }
+    && match eval_ccmp_chain_words(wand, 1, 5, -1) {
+      #invalidWord -> false,
+      fl -> !eval_cond_nzcv(CCMP_CFG[#cond_ne], fl),
+    };
+  ord_ok && truth_ok && mask_ok && and_ok
+}
+
+/// Verifies multi-reg `&&`, reg-operand `||`, SSA `IrFunc` chain fusion, and fail-closed negatives.
+test_ccmp_reg_and_ir_chain_fusion() -> bool {
+  w_mreg = match fuse_ccmp_and_eq_regs([], 1, [0, 1, 2], [100, 3, 7]) { #invalidChain -> [], xs -> xs };
+  w_oreg = match fuse_ccmp_or_eq_regs([], 0, 0, [1, 2, 3]) { #invalidChain -> [], xs -> xs };
+  reg_ok = w_mreg.len == 3 && w_oreg.len == 3 && gi(w_oreg, 0, -1) == 1795227679;
+  w64 = match fuse_ccmp_or_eq_consts([], 1, 0, [9, 10, 13, 32], -1) { #invalidChain -> [], xs -> xs };
+  (ir_or, r_or) = build_ir_cmp_chain(true, [9, 10, 13, 32]);
+  (ir_and, r_and) = build_ir_cmp_chain(false, [1, 5, 9]);
+  (ir_bad, r_bad) = build_ir_cmp_chain(true, [32, 33]);
+  f_or = match fuse_ir_cmp_chain(ir_or, r_or, 1, 0) { #notFusable -> [], xs -> xs };
+  f_and = match fuse_ir_cmp_chain(ir_and, r_and, 1, 0) { #notFusable -> [], xs -> xs };
+  ir_ok = f_or.len == 4 && gi(f_or, 0, -1) == gi(w64, 0, -2) && f_and.len == 3;
+  neg_ok = match fuse_ccmp_or_eq_consts([], 1, 0, [32, 33], -1) { #invalidChain -> true, _ -> false }
+    && match fuse_ccmp_or_eq_consts([], 1, 0, [], -1) { #invalidChain -> true, _ -> false }
+    && match fuse_ccmp_or_eq_consts([], 0, 0, [1, 2], 255) { #invalidChain -> true, _ -> false }
+    && match fuse_ir_cmp_chain(ir_bad, r_bad, 1, 0) { #notFusable -> true, _ -> false };
+  reg_ok && ir_ok && neg_ok
+}
+
+local eval_guard_or_neg(ws: [int], sf: int, a: int, b: int) -> int = match eval_div_s_guard_4insn(
+  ws,
+  sf,
+  a,
+  b,
+) {
+  #invalidGuard -> -1,
+  r -> r,
+};
+
+/// Verifies 32/64-bit 4-instruction `div_s` guards, edge cases, negative controls, and `lower_alu`.
+test_div_s_guard_4insn_and_lower_alu() -> bool {
+  g32 = match lower_div_s_guard_4insn([], 0, 0, 1, 16, 20) { #invalidGuard -> [], xs -> xs };
+  gold32 = g32.len == 4
+    && gi(g32, 0, -1) == 872415361
+    && gi(g32, 1, -1) == 822084671
+    && gi(g32, 2, -1) == 2051082240
+    && gi(g32, 3, -1) == 1409286310;
+  min32 = -2147483648;
+  max32 = 2147483647;
+  exec32 = eval_guard_or_neg(g32, 0, min32, -1) == 2
+    && eval_guard_or_neg(g32, 0, min32, 1) == 0
+    && eval_guard_or_neg(g32, 0, min32 + 1, -1) == 0
+    && eval_guard_or_neg(g32, 0, max32, -1) == 0
+    && eval_guard_or_neg(g32, 0, 42, 0) == 1
+    && eval_guard_or_neg(g32, 0, 0, 0) == 1;
+  g64 = match lower_div_s_guard_4insn([], 1, 16, 17, 16, 20) { #invalidGuard -> [], xs -> xs };
+  min64 = -4611686018427387904 * 2;
+  exec64 = g64.len == 4
+    && eval_guard_or_neg(g64, 1, min64, -1) == 2
+    && eval_guard_or_neg(g64, 1, min64 + 1, -1) == 0
+    && eval_guard_or_neg(g64, 1, min64, 1) == 0
+    && eval_guard_or_neg(g64, 1, -1, -1) == 0
+    && eval_guard_or_neg(g64, 1, 99, 0) == 1;
+  neg_ok = match lower_div_s_guard_4insn([], 0, 0, 1, 2, 20) { #invalidGuard -> true, _ -> false }
+    && match lower_div_s_guard_4insn([], 1, 31, 1, 16, 20) { #invalidGuard -> true, _ -> false }
+    && match eval_div_s_guard_4insn([0, 0, 0, 0], 0, min32, -1) { #invalidGuard -> true, _ -> false };
+  img = arm64_compile_cfg_fn(prog_guarded_sdiv());
+  has_ccmp = loop i {
+    initial .found = false;
+    while i < img.words.len && !found;
+    if decode_word(gi(img.words, i, 0)).op == A64_CLEVER_OP[#ccmp_imm] {
+      found' = true;
+    };
+  }.found;
+  gold32 && exec32 && exec64 && neg_ok && has_ccmp && verify_meets(img.words).ok
+}

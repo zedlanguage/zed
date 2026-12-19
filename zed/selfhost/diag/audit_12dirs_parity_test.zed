@@ -1,5 +1,5 @@
 //! Consolidated lockstep parity test suite across the 12 audited `zed/selfhost/` mirror directories (`diag`
-//! 395-rule catalog including `W_DEPRECATED_FILTER` & `W_WHERE_MATCH_EMPTY`, `types.bimap`, `hash`, `span`,
+//! 397-rule catalog including `W_DEPRECATED_FILTER` & `W_WHERE_MATCH_EMPTY`, `types.bimap`, `hash`, `span`,
 //! `ds`, `intern`, and `cli`).
 
 import cli.targets.{all_release_targets};
@@ -12,14 +12,14 @@ import types.bimap.{BiMapType, bimap_classify_lookup, bimap_inv_involution, bima
 
 /// Expected catalog counts and sentinel constants.
 local K = {
-  #catalog_rule_count -> 395,
+  #catalog_rule_count -> 397,
   #digest_bytes -> 32,
   #release_targets -> 7,
   #sample_bit -> 42,
   #span_hi -> 12,
 };
 
-/// Verifies 395-rule `diag_catalog` parity including `W_DEPRECATED_FILTER` and `W_WHERE_MATCH_EMPTY`.
+/// Verifies 397-rule `diag_catalog` parity including `W_DEPRECATED_FILTER` and `W_WHERE_MATCH_EMPTY`.
 test_diag_catalog_parity_and_new_warnings() -> bool {
   rules = all_rules();
   has_df = match lookup_rule("W_DEPRECATED_FILTER") {

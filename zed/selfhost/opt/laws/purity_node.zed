@@ -185,6 +185,7 @@ local type PrimOpUpper = #setMake
   | #join3
   | #joinDiff
   | #joinNWay
+  | #collPartWin
   | #boxAllocZeroed
   | #writeHoleSlot
   | #targetHasIntrinsic(IntrinsicId)
@@ -252,6 +253,7 @@ local classify_prim_upper(op: PrimOpUpper) -> PrimPurityClass = match op {
   #join3 -> #join3,
   #joinDiff -> #impureFailable,
   #joinNWay -> #impureFailable,
+  #collPartWin -> #impureFailable,
   #boxAllocZeroed -> #impureFailable,
   #writeHoleSlot -> #impureFailable,
   #targetHasIntrinsic(_) -> #pureTotal,

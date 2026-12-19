@@ -59,7 +59,7 @@ local max_var_in_constraint(c: UtvpiConstraint) -> int = match c {
 
 /// Checks if `site.base_constraints ++ extra ++ [negated]` is refuted (`#utUnsat`) by `domains.utvpi`.
 solved_is_refuted(site: SolvedNumericSite, extra: [UtvpiConstraint], negated: UtvpiConstraint) -> bool {
-  all_cs = site.base_constraints ++ extra ++ [negated];
+  all_cs = (site.base_constraints ++ extra).push(negated);
   max_n = loop i {
     initial .m = site.bounds.len;
     while i < all_cs.len;

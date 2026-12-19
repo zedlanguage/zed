@@ -1,0 +1,429 @@
+//! Comprehensive unit, integration, ARMv8.4-DIT, negative-control, and scaling tests for
+//! `zed/backend/arm64_full/if_convert.zed` (DOCS/TODO §10.5, `PortCaps = []`).
+
+import consts.{A64_COND, A64_OP};
+import decode.{decode_word};
+import if_convert.{arm64_analyze_if_convert, arm64_if_arm_is_pure_trap_free};
+import ir.{IrFunc};
+import ir_consts.{IR_LIMIT, IR_OP, VTY};
+import isa_tiers.{feat_dit, fill_i, gi};
+import lower.{arm64_compile_cfg_fn};
+
+/// Test scoring weights and register budgets.
+local TK = {
+  #w1 -> 1,
+  #w2 -> 10,
+  #w3 -> 100,
+  #w4 -> 1000,
+  #w5 -> 10000,
+  #w6 -> 100000,
+  #max_gpr -> 10,
+  #max_fp -> 4,
+};
+
+/// Decoded AArch64 instruction metrics verifying branchless `CSEL`, zero `CSET`, and pure-before-`CMP`.
+struct A64Metrics { csels: int, csets: int, brs: int, first_cmp: int, last_add: int, first_csel: int }
+
+/// Scans encoded AArch64 instruction words for `CSEL`, `CSET`/`CSINC`, branches, `CMP`, and `ADD`.
+local scan_a64_words(words: [int]) -> A64Metrics {
+  res = loop k {
+    initial .csels = 0;
+    initial .csets = 0;
+    initial .brs = 0;
+    initial .fcmp = -1;
+    initial .ladd = -1;
+    initial .fcsel = -1;
+    while k < words.len;
+    ins = decode_word(gi(words, k, 0));
+    if ins.op == A64_OP[#csel] {
+      csels' = csels + 1;
+      if fcsel < 0 {
+        fcsel' = k;
+      };
+    } else if ins.op == A64_OP[#cset] || ins.op == A64_OP[#csinc] {
+      csets' = csets + 1;
+    } else if ins.op == A64_OP[#cbz] || ins.op == A64_OP[#cbnz] || ins.op == A64_OP[#b_cond] {
+      brs' = brs + 1;
+    } else if ins.op == A64_OP[#cmp_reg] && fcmp < 0 {
+      fcmp' = k;
+    } else if ins.op == A64_OP[#add_reg] {
+      ladd' = k;
+    };
+  };
+  A64Metrics(
+    csels: res.csels,
+    csets: res.csets,
+    brs: res.brs,
+    first_cmp: res.fcmp,
+    last_add: res.ladd,
+    first_csel: res.fcsel,
+  )
+}
+
+/// Helper to construct an [IrFunc] with default zeroed call/switch/rodata slices.
+local mk_fn(
+  num_blocks: int,
+  ops: [int],
+  vty: [int],
+  blk: [int],
+  a0: [int],
+  a1: [int],
+  a2: [int],
+  imm: [int],
+  aux: [int],
+  edge_start: [int],
+  edge_len: [int],
+  edge_dsts: [int],
+  edge_srcs: [int],
+  cryptosafe: bool,
+  host_feats: int,
+  is_secret: [int],
+) -> IrFunc = IrFunc(
+  num_blocks:,
+  ops:,
+  vty:,
+  blk:,
+  a0:,
+  a1:,
+  a2:,
+  imm:,
+  aux:,
+  is_secret:,
+  call_args: [],
+  edge_start:,
+  edge_len:,
+  edge_dsts:,
+  edge_srcs:,
+  switch_targets: [],
+  rodata_words: [],
+  cryptosafe:,
+  host_feats:,
+  max_gpr: TK[#max_gpr],
+  max_fp: TK[#max_fp],
+);
+
+/// Builds a 10-instruction 4-block diamond with custom then-arm op, `cryptosafe`, and `is_secret`.
+local mk_short_diamond(
+  then_op: int,
+  then_imm: int,
+  cryptosafe: bool,
+  host_feats: int,
+  is_secret: [int],
+) -> IrFunc {
+  i64 = VTY[#i64];
+  vd = VTY[#void];
+  mk_fn(
+    4,
+    [
+      IR_OP[#param],
+      IR_OP[#param],
+      IR_OP[#cmp_lt],
+      IR_OP[#br_if],
+      then_op,
+      IR_OP[#jmp],
+      IR_OP[#add],
+      IR_OP[#jmp],
+      IR_OP[#block_param],
+      IR_OP[#ret],
+    ],
+    [i64, i64, i64, vd, i64, vd, i64, vd, i64, vd],
+    [0, 0, 0, 0, 1, 1, 2, 2, 3, 3],
+    [0, 0, 0, 2, 0, 3, 0, 3, 0, 8],
+    [0, 0, 1, 1, 1, 0, 1, 0, 0, -1],
+    [0, 0, 0, 2, 0, 0, 0, 0, 0, 0],
+    [0, 1, 0, -1, then_imm, 0, 0, 1, 0, 0],
+    fill_i(10, -1),
+    [0, 1],
+    [1, 1],
+    [8, 8],
+    [4, 6],
+    cryptosafe,
+    host_feats,
+    is_secret,
+  )
+}
+
+/// 1-target diamond (`x == y`): `if a < b { x = a + 10 } else { x = b + 20 }`.
+test_a64_1target_diamond() -> bool {
+  i64 = VTY[#i64];
+  vd = VTY[#void];
+  fn = mk_fn(
+    4,
+    [
+      IR_OP[#param],
+      IR_OP[#param],
+      IR_OP[#cmp_lt],
+      IR_OP[#br_if],
+      IR_OP[#const_i64],
+      IR_OP[#add],
+      IR_OP[#jmp],
+      IR_OP[#const_i64],
+      IR_OP[#add],
+      IR_OP[#jmp],
+      IR_OP[#block_param],
+      IR_OP[#ret],
+    ],
+    [i64, i64, i64, vd, i64, i64, vd, i64, i64, vd, i64, vd],
+    [0, 0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3],
+    [0, 0, 0, 2, 0, 0, 3, 0, 1, 3, 0, 10],
+    [0, 0, 1, 1, 0, 4, 0, 0, 7, 0, 0, -1],
+    [0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0],
+    [0, 1, 0, -1, 10, 0, 0, 20, 0, 1, 0, 0],
+    fill_i(12, -1),
+    [0, 1],
+    [1, 1],
+    [10, 10],
+    [5, 8],
+    false,
+    0,
+    fill_i(12, 0),
+  );
+  img = arm64_compile_cfg_fn(fn);
+  m = scan_a64_words(img.words);
+  img.status == 0
+    && img.csel_count == 1
+    && img.branch_count == 0
+    && m.csels == 1
+    && m.csets == 0
+    && m.brs == 0
+    && m.last_add >= 0
+    && m.first_cmp > m.last_add
+    && m.first_csel > m.first_cmp
+}
+
+/// Builds a 2-target diamond (`x != y`) with same (`swap == false`) or swapped (`swap == true`) else phis.
+local make_a64_2target_diamond(swap: bool) -> IrFunc {
+  i64 = VTY[#i64];
+  vd = VTY[#void];
+  edsts = if swap then [14, 15, 15, 14] else [14, 15, 14, 15];
+  esrcs = if swap then [5, 7, 12, 10] else [5, 7, 10, 12];
+  mk_fn(
+    4,
+    [
+      IR_OP[#param],
+      IR_OP[#param],
+      IR_OP[#cmp_lt],
+      IR_OP[#br_if],
+      IR_OP[#const_i64],
+      IR_OP[#add],
+      IR_OP[#const_i64],
+      IR_OP[#add],
+      IR_OP[#jmp],
+      IR_OP[#const_i64],
+      IR_OP[#add],
+      IR_OP[#const_i64],
+      IR_OP[#add],
+      IR_OP[#jmp],
+      IR_OP[#block_param],
+      IR_OP[#block_param],
+      IR_OP[#add],
+      IR_OP[#ret],
+    ],
+    [i64, i64, i64, vd, i64, i64, i64, i64, vd, i64, i64, i64, i64, vd, i64, i64, i64, vd],
+    [0, 0, 0, 0, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 3, 3, 3, 3],
+    [0, 0, 0, 2, 0, 0, 0, 1, 3, 0, 0, 0, 1, 3, 0, 0, 14, 16],
+    [0, 0, 1, 1, 0, 4, 0, 6, 0, 0, 9, 0, 11, 0, 0, 0, 15, -1],
+    [0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    [0, 1, 0, -1, 1, 0, 2, 0, 0, 3, 0, 4, 0, 1, 0, 1, 0, 0],
+    fill_i(18, -1),
+    [0, 2],
+    [2, 2],
+    edsts,
+    esrcs,
+    false,
+    0,
+    fill_i(18, 0),
+  )
+}
+
+/// 2-target diamond (`x != y`): verifies both same-order and swapped-order else phis lower to 2 `CSEL`, zero
+/// branches, zero `CSET`, and exact `(else_x == 10, else_y == 12)` bindings.
+test_a64_2target_diamond() -> bool {
+  f_same = make_a64_2target_diamond(false);
+  f_swap = make_a64_2target_diamond(true);
+  p_swap = arm64_analyze_if_convert(f_swap);
+  ok_plan = p_swap.sites.len == 1
+    && match p_swap.sites[0] {
+      #outOfBounds -> false,
+      s -> s.num_targets == 2
+        && s.dst_x == 14
+        && s.then_x == 5
+        && s.else_x == 10
+        && s.dst_y == 15
+        && s.then_y == 7
+        && s.else_y == 12
+        && s.elide_cmp,
+    };
+  i_same = arm64_compile_cfg_fn(f_same);
+  i_swap = arm64_compile_cfg_fn(f_swap);
+  m_same = scan_a64_words(i_same.words);
+  m_swap = scan_a64_words(i_swap.words);
+  ok_plan
+    && i_same.status == 0
+    && i_swap.status == 0
+    && i_same.csel_count == 2
+    && i_same.branch_count == 0
+    && i_swap.csel_count == 2
+    && i_swap.branch_count == 0
+    && m_same.csels == 2
+    && m_same.csets == 0
+    && m_same.brs == 0
+    && m_swap.csels == 2
+    && m_swap.csets == 0
+    && m_swap.brs == 0
+    && m_same.first_csel > m_same.first_cmp
+}
+
+/// 1-arm `if-then` (normal `tb -> join == eb` and inverted `eb -> join == tb` with `cond ^ 1`).
+test_a64_1arm_normal_and_inverted() -> bool {
+  i64 = VTY[#i64];
+  vd = VTY[#void];
+  f_norm = mk_fn(
+    3,
+    [
+      IR_OP[#param],
+      IR_OP[#param],
+      IR_OP[#cmp_lt],
+      IR_OP[#br_if],
+      IR_OP[#const_i64],
+      IR_OP[#add],
+      IR_OP[#jmp],
+      IR_OP[#block_param],
+      IR_OP[#ret],
+    ],
+    [i64, i64, i64, vd, i64, i64, vd, i64, vd],
+    [0, 0, 0, 0, 1, 1, 1, 2, 2],
+    [0, 0, 0, 2, 0, 0, 2, 0, 7],
+    [0, 0, 1, 1, 0, 4, 0, 0, -1],
+    [0, 0, 0, 2, 0, 0, 0, 0, 0],
+    [0, 1, 0, -1, 7, 0, 0, 0, 0],
+    [-1, -1, -1, 1, -1, -1, -1, -1, -1],
+    [0, 1],
+    [1, 1],
+    [7, 7],
+    [5, 0],
+    false,
+    0,
+    fill_i(9, 0),
+  );
+  f_inv = f_norm with {
+    a1 = [0, 0, 1, 2, 0, 4, 0, 0, -1],
+    a2 = [0, 0, 0, 1, 0, 0, 0, 0, 0],
+    imm = [0, 1, 0, 1, 7, 0, 0, 0, 0],
+    aux = fill_i(9, -1),
+  };
+  p_inv = arm64_analyze_if_convert(f_inv);
+  ok_inv_c = p_inv.sites.len == 1
+    && match p_inv.sites[0] {
+      #outOfBounds -> false,
+      s -> !s.has_else && s.cond == bitXor(A64_COND[#lt], 1) && s.then_x == 5 && s.else_x == 0,
+    };
+  i_norm = arm64_compile_cfg_fn(f_norm);
+  i_inv = arm64_compile_cfg_fn(f_inv);
+  m_norm = scan_a64_words(i_norm.words);
+  m_inv = scan_a64_words(i_inv.words);
+  ok_inv_c
+    && i_norm.status == 0
+    && i_inv.status == 0
+    && m_norm.csels == 1
+    && m_norm.csets == 0
+    && m_norm.brs == 0
+    && m_inv.csels == 1
+    && m_inv.csets == 0
+    && m_inv.brs == 0
+}
+
+/// Multi-use `cmp_lt`: preserves `CSET`/`CSINC` when `cmp_v` is also used in the join block while still
+/// folding `br_if` into branchless `CSEL`.
+test_a64_multi_use_cmp_preserves_cset() -> bool {
+  i64 = VTY[#i64];
+  vd = VTY[#void];
+  fn = mk_fn(
+    4,
+    [
+      IR_OP[#param],
+      IR_OP[#param],
+      IR_OP[#cmp_lt],
+      IR_OP[#br_if],
+      IR_OP[#const_i64],
+      IR_OP[#add],
+      IR_OP[#jmp],
+      IR_OP[#const_i64],
+      IR_OP[#add],
+      IR_OP[#jmp],
+      IR_OP[#block_param],
+      IR_OP[#add],
+      IR_OP[#ret],
+    ],
+    [i64, i64, i64, vd, i64, i64, vd, i64, i64, vd, i64, i64, vd],
+    [0, 0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3],
+    [0, 0, 0, 2, 0, 0, 3, 0, 1, 3, 0, 10, 11],
+    [0, 0, 1, 1, 0, 4, 0, 0, 7, 0, 0, 2, -1],
+    [0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    [0, 1, 0, -1, 10, 0, 0, 20, 0, 1, 0, 0, 0],
+    fill_i(13, -1),
+    [0, 1],
+    [1, 1],
+    [10, 10],
+    [5, 8],
+    false,
+    0,
+    fill_i(13, 0),
+  );
+  plan = arm64_analyze_if_convert(fn);
+  not_elided = plan.sites.len == 1 && gi(plan.skip_inst, 2, -1) == 0;
+  img = arm64_compile_cfg_fn(fn);
+  m = scan_a64_words(img.words);
+  not_elided && img.status == 0 && m.csels == 1 && m.csets >= 1 && m.brs == 0
+}
+
+/// `@cryptosafe` ARMv8.4-DIT positive (public shift + ALU -> `CSEL` + `MSR DIT`) and negative (`#secret`
+/// shift amount rejected fail-closed).
+test_a64_cryptosafe_dit() -> bool {
+  f_pub = mk_short_diamond(IR_OP[#shl], 0, true, feat_dit(), fill_i(10, 0));
+  f_sec = mk_short_diamond(IR_OP[#shl], 0, true, feat_dit(), [0, 1, 0, 0, 1, 0, 0, 0, 0, 0]);
+  img_pub = arm64_compile_cfg_fn(f_pub);
+  p_sec = arm64_analyze_if_convert(f_sec);
+  img_pub.status == 0
+    && img_pub.csel_count == 1
+    && img_pub.branch_count == 0
+    && img_pub.dit_count >= 1
+    && !arm64_if_arm_is_pure_trap_free(f_sec, 4, 1)
+    && p_sec.sites.len == 0
+}
+
+/// Fail-closed negative controls: trapping `sdiv`, checked-int overflow op, and over-budget arm (`len == 5`).
+test_a64_negative_controls() -> bool {
+  f_div = mk_short_diamond(IR_OP[#sdiv], 0, false, 0, fill_i(10, 0));
+  f_chk = mk_short_diamond(IR_OP[#add], IR_LIMIT[#int_checked], false, 0, fill_i(10, 0));
+  img_div = arm64_compile_cfg_fn(f_div);
+  p_chk = arm64_analyze_if_convert(f_chk);
+  img_div.status == 0
+    && img_div.csel_count == 0
+    && img_div.branch_count == 1
+    && !arm64_if_arm_is_pure_trap_free(f_chk, 4, 1)
+    && p_chk.sites.len == 0
+    && !arm64_if_arm_is_pure_trap_free(f_div, 0, 5)
+}
+
+/// Linear `O(n)` scaling workload for Core-0 PMU verification (`n` compilations of 2-target diamond).
+bench_a64_if_convert_scaling(n: int) -> int {
+  f2 = make_a64_2target_diamond(true);
+  loop k {
+    initial .acc = 0;
+    while k < n;
+    img = arm64_compile_cfg_fn(f2);
+    acc' = acc + img.words.len + img.csel_count;
+  }.acc
+}
+
+/// Entrypoint returning `111111` when all 6 AArch64 CFG if-conversion test suites pass.
+main() -> int {
+  s1 = if test_a64_1target_diamond() then TK[#w1] else 0;
+  s2 = if test_a64_2target_diamond() then TK[#w2] else 0;
+  s3 = if test_a64_1arm_normal_and_inverted() then TK[#w3] else 0;
+  s4 = if test_a64_multi_use_cmp_preserves_cset() then TK[#w4] else 0;
+  s5 = if test_a64_cryptosafe_dit() then TK[#w5] else 0;
+  s6 = if test_a64_negative_controls() then TK[#w6] else 0;
+  s1 + s2 + s3 + s4 + s5 + s6
+}

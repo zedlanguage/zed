@@ -1,0 +1,417 @@
+//! Deterministic binary `.zedi` codec and BLAKE3 alpha-content-addressing for precompiled `S0` prelude
+//! summaries (`zed/selfhost/stage/prelude_zedi_codec.zed`, `docs/TODO.md` §9.2).
+
+import ds.id.{int_to_str};
+import hash.digest.{Digest, digest_eq, digest_from_bytes, digest_zero};
+import hash.hasher.{hasher_new};
+import zir.arr.{get_int};
+
+local W = {
+  #ver -> 1,
+  #max -> 67108864,
+  #dsz -> 32,
+  #hdr -> 8,
+  #u32 -> 4,
+  #mask -> 255,
+  #t_alpha -> 80,
+  #t_key -> 81,
+  #t_mac -> 82,
+  #t_item -> 83,
+  #lp -> 40,
+  #rp -> 41,
+  #comma -> 44,
+  #colon -> 58,
+  #sp -> 32,
+  #tab -> 9,
+  #lf -> 10,
+  #cr -> 13,
+  #tilde -> 126,
+};
+
+local W_MAGIC = [90, 69, 68, 73];
+
+local ASCII_PRINTABLE = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`"
+  ++ "abcdefghijklmnopqrstuvwxyz{|}~";
+
+/// Current `.zedi` prelude summary wire format version (`1`).
+PRELUDE_ZEDI_VERSION = W[#ver];
+
+/// Default compiler ABI tag baked into precompiled `S0` prelude summaries.
+PRELUDE_ZEDI_ABI_TAG = "s0.prelude.zedi.v1";
+
+/// One precompiled `S0` prelude symbol summary hashed into a module's `alpha_digest`.
+struct PreludeS0Item {
+  name: Utf8String,
+  signature: Utf8String,
+  s0_ir_nodes: int,
+  s0_thetas: int,
+  s0_body_hash: Digest,
+  effects_tag: Utf8String,
+}
+
+/// Inputs used to construct a canonical, integrity-tagged [PreludeZediSummary].
+struct PreludeZediInput {
+  module_path: Utf8String,
+  abi_tag: Utf8String,
+  source_digest: Digest,
+  items: [PreludeS0Item],
+  s0_payload: [int],
+}
+
+/// Verified precompiled `S0` prelude `.zedi` summary.
+struct PreludeZediSummary {
+  module_path: Utf8String,
+  abi_tag: Utf8String,
+  alpha_digest: Digest,
+  source_digest: Digest,
+  items: [PreludeS0Item],
+  s0_payload: [int],
+  integrity_tag: Digest,
+}
+
+/// Fail-closed `.zedi` validation and decode error variants.
+type PreludeZediError = #badMagic
+  | #unsupportedVersion
+  | #truncated
+  | #trailingBytes
+  | #digestMismatch
+  | #alphaDigestMismatch
+  | #invalidUtf8
+  | #frameTooLarge
+  | #invalidByte;
+
+local is_ws(b: int) -> bool = b == W[#sp] || b == W[#tab] || b == W[#lf] || b == W[#cr];
+
+local str_cmp(a: Utf8String, b: Utf8String) -> int {
+  ab = a.bytes();
+  bb = b.bytes();
+  lim = if ab.len < bb.len then ab.len else bb.len;
+  ord = loop i {
+    initial .r = 0;
+    while i < lim && r == 0;
+    ca = ab[i] else #outOfBounds -> 0;
+    cb = bb[i] else #outOfBounds -> 0;
+    r' = if ca < cb then -1 else if ca > cb then 1 else 0;
+  }.r;
+  if ord != 0 then ord else if ab.len < bb.len then -1 else if ab.len > bb.len then 1 else 0
+}
+
+local bytes_slice_str(bs: Bytes, lo: int, hi: int) -> Utf8String = if lo < 0 || hi <= lo || hi > bs.len {
+  ""
+} else { str_from_bytes(bs.slice(lo, hi)) else #badEncoding -> "" };
+
+local find_byte(bs: Bytes, needle: int, from_pos: int) -> int = loop {
+  initial pos = from_pos;
+  initial .found = -1;
+  while pos < bs.len && found < 0;
+  found' = if (bs[pos] else #outOfBounds -> -1) == needle then pos else -1;
+  pos' = pos + 1;
+}.found;
+
+/// Canonicalizes a public signature string so alpha-equivalent parameter renamings hash identically.
+alpha_normalize_signature(sig: Utf8String) -> Utf8String {
+  raw_bs = sig.bytes();
+  compact = loop i {
+    initial .acc = "";
+    while i < raw_bs.len;
+    b = raw_bs[i] else #outOfBounds -> 0;
+    acc' = if is_ws(b) { acc } else { acc ++ bytes_slice_str(raw_bs, i, i + 1) };
+  }.acc;
+  bs = compact.bytes();
+  open = find_byte(bs, W[#lp], 0);
+  if open < 0 { compact } else {
+    close = find_byte(bs, W[#rp], open + 1);
+    if close < 0 || close == open + 1 { compact } else {
+      body = loop {
+        initial .pos = open + 1;
+        initial .idx = 0;
+        initial .acc = "";
+        while pos <= close;
+        rc = find_byte(bs, W[#comma], pos);
+        seg_end = if rc >= 0 && rc < close then rc else close;
+        col = find_byte(bs, W[#colon], pos);
+        piece = if col >= pos && col < seg_end {
+          "$" ++ int_to_str(idx) ++ ":" ++ bytes_slice_str(bs, col + 1, seg_end)
+        } else { bytes_slice_str(bs, pos, seg_end) };
+        acc' = acc ++ if idx > 0 { "," } else { "" } ++ piece;
+        idx' = idx + 1;
+        pos' = seg_end + 1;
+      }.acc;
+      bytes_slice_str(bs, 0, open + 1) ++ body ++ bytes_slice_str(bs, close, bs.len)
+    }
+  }
+}
+
+local empty_item() -> PreludeS0Item = PreludeS0Item(
+  name: "",
+  signature: "",
+  s0_ir_nodes: 0,
+  s0_thetas: 0,
+  s0_body_hash: digest_zero(),
+  effects_tag: "",
+);
+
+local insert_item_sorted(sorted: [PreludeS0Item], item: PreludeS0Item) -> [PreludeS0Item] {
+  st = loop i {
+    initial .out: [PreludeS0Item] = [];
+    initial .ins = false;
+    while i < sorted.len;
+    cur = sorted[i] else #outOfBounds -> item;
+    take = !ins && str_cmp(item.name, cur.name) < 0;
+    out' = if take { out.push(item).push(cur) } else { out.push(cur) };
+    ins' = ins || take;
+  };
+  if st.ins { st.out } else { st.out.push(item) }
+}
+
+/// Canonically sorts [PreludeS0Item] entries by ascending `name`.
+sort_prelude_items(xs: [PreludeS0Item]) -> [PreludeS0Item] = loop i {
+  initial .acc: [PreludeS0Item] = [];
+  while i < xs.len;
+  acc' = match xs[i] { #outOfBounds -> acc, it -> insert_item_sorted(acc, it) };
+}.acc;
+
+/// Computes the canonical alpha-content-addressed BLAKE3-256 digest for a prelude module's `S0` items.
+compute_prelude_alpha_digest(module_path: Utf8String, abi_tag: Utf8String, items: [PreludeS0Item]) -> Digest {
+  sorted = sort_prelude_items(items);
+  h0 = hasher_new(#module)
+    .write_tag(W[#t_alpha])
+    .write_str(module_path)
+    .write_str(abi_tag)
+    .write_u32(sorted.len);
+  loop i {
+    initial .h = h0;
+    while i < sorted.len;
+    it = sorted[i] else #outOfBounds -> empty_item();
+    h' = h
+      .write_tag(W[#t_item])
+      .write_str(it.name)
+      .write_str(alpha_normalize_signature(it.signature))
+      .write_u32(it.s0_ir_nodes)
+      .write_u32(it.s0_thetas)
+      .write_digest(it.s0_body_hash)
+      .write_str(it.effects_tag);
+  }.h.finish
+}
+
+/// Computes the domain-separated BLAKE3-256 cache lookup key for a precompiled prelude summary.
+compute_prelude_cache_key(
+  module_path: Utf8String,
+  abi_tag: Utf8String,
+  alpha_digest: Digest,
+) -> Digest = hasher_new(#module)
+  .write_tag(W[#t_key])
+  .write_str(module_path)
+  .write_str(abi_tag)
+  .write_digest(alpha_digest).finish;
+
+local push_u32_le(out: [int], v: int) -> [int] = loop i {
+  initial .acc = out;
+  initial cur = v;
+  while i < 4;
+  acc' = acc.push(bitAnd(cur, 255));
+  cur' = shr(cur, 8);
+}.acc;
+
+local push_bytes(out: [int], src: [int]) -> [int] = out ++ src;
+
+local push_lp_str(out: [int], text: Utf8String) -> [int] {
+  bs = text.bytes();
+  loop i {
+    initial .acc = push_u32_le(out, bs.len);
+    while i < bs.len;
+    acc' = acc.push(bs[i] else #outOfBounds -> 0);
+  }.acc
+}
+
+local encode_item(acc: [int], it: PreludeS0Item) -> [int] {
+  a1 = push_u32_le(push_lp_str(push_lp_str(acc, it.name), it.signature), it.s0_ir_nodes);
+  push_lp_str(push_bytes(push_u32_le(a1, it.s0_thetas), it.s0_body_hash.bytes), it.effects_tag)
+}
+
+local encode_body(s: PreludeZediSummary) -> [int] {
+  b0 = push_lp_str(push_lp_str(push_u32_le(W_MAGIC, W[#ver]), s.module_path), s.abi_tag);
+  b1 = push_bytes(push_bytes(b0, s.alpha_digest.bytes), s.source_digest.bytes);
+  b2 = loop i {
+    initial .acc = push_u32_le(b1, s.items.len);
+    while i < s.items.len;
+    acc' = encode_item(acc, s.items[i] else #outOfBounds -> empty_item());
+  }.acc;
+  push_bytes(push_u32_le(b2, s.s0_payload.len), s.s0_payload)
+}
+
+/// Builds a canonical, alpha-content-addressed, integrity-tagged [PreludeZediSummary].
+build_prelude_zedi_summary(input: PreludeZediInput) -> PreludeZediSummary {
+  items = sort_prelude_items(input.items);
+  alpha_digest = compute_prelude_alpha_digest(input.module_path, input.abi_tag, items);
+  draft = PreludeZediSummary(
+    module_path: input.module_path,
+    abi_tag: input.abi_tag,
+    alpha_digest:,
+    source_digest: input.source_digest,
+    items:,
+    s0_payload: input.s0_payload,
+    integrity_tag: digest_zero(),
+  );
+  body = encode_body(draft);
+  draft with { integrity_tag = hasher_new(#cert).write_tag(W[#t_mac]).write_bytes(body).finish }
+}
+
+/// Encodes [summary] into a deterministic self-verifying binary `.zedi` frame.
+encode_prelude_zedi(summary: PreludeZediSummary) -> [int] {
+  body = encode_body(summary);
+  push_bytes(body, hasher_new(#cert).write_tag(W[#t_mac]).write_bytes(body).finish.bytes)
+}
+
+local u32_at(buf: [int], off: int) -> int = get_int(buf, off, 0)
+  + shl(get_int(buf, off + 1, 0), 8)
+  + shl(get_int(buf, off + 2, 0), 16)
+  + shl(get_int(buf, off + 3, 0), 24);
+
+local slice_ints(buf: [int], lo: int, hi: int) -> [int] = buf.slice(lo, hi);
+
+local read_lp_str(buf: [int], pos: int) -> #ok((Utf8String, int)) | PreludeZediError = if pos + W[#u32]
+  > buf.len { #truncated } else {
+  n = u32_at(buf, pos);
+  start = pos + W[#u32];
+  end = start + n;
+  if end > buf.len { #truncated } else {
+    tbl = ASCII_PRINTABLE.bytes();
+    st = loop i {
+      initial .acc = "";
+      initial .bad = false;
+      while i < n && !bad;
+      b = get_int(buf, start + i, -1);
+      if b >= W[#sp] && b <= W[#tilde] {
+        acc' = acc ++ bytes_slice_str(tbl, b - W[#sp], b - W[#sp] + 1);
+      } else {
+        bad' = true;
+      };
+    };
+    if st.bad { #invalidUtf8 } else { #ok((st.acc, end)) }
+  }
+};
+
+local decode_item(body: [int], pos: int) -> #ok((PreludeS0Item, int)) | PreludeZediError {
+  match read_lp_str(body, pos) {
+    #ok((name, p1)) -> match read_lp_str(body, p1) {
+      #ok((sig, p2)) -> {
+        h_lo = p2 + W[#hdr];
+        h_hi = h_lo + W[#dsz];
+        if h_hi > body.len { #truncated } else {
+          bh = digest_from_bytes(slice_ints(body, h_lo, h_hi));
+          match read_lp_str(body, h_hi) {
+            #ok((eff, p3)) -> #ok(
+              (
+                PreludeS0Item(
+                  name:,
+                  signature: sig,
+                  s0_ir_nodes: u32_at(body, p2),
+                  s0_thetas: u32_at(body, p2 + W[#u32]),
+                  s0_body_hash: bh,
+                  effects_tag: eff,
+                ),
+                p3,
+              ),
+            ),
+            e -> e,
+          }
+        }
+      },
+      e -> e,
+    },
+    e -> e,
+  }
+}
+
+local decode_tail(body: [int], start_pos: int, cnt: int, base: PreludeZediSummary) -> #ok(PreludeZediSummary)
+  | PreludeZediError {
+  st = loop i {
+    initial .pos = start_pos;
+    initial .items: [PreludeS0Item] = [];
+    initial .err: #none | PreludeZediError = #none;
+    while i < cnt && match err { #none -> true, _ -> false };
+    match decode_item(body, pos) {
+      #ok((it, np)) -> {
+        items' = items.push(it);
+        pos' = np;
+      },
+      e -> {
+        err' = e;
+      },
+    };
+  };
+  match st.err {
+    #none -> if st.pos + W[#u32] > body.len { #truncated } else {
+      p0 = st.pos + W[#u32];
+      p1 = p0 + u32_at(body, st.pos);
+      if p1 > body.len { #truncated } else if p1 != body.len { #trailingBytes } else {
+        payload = slice_ints(body, p0, p1);
+        bad_b = loop k {
+          initial .bad = false;
+          while k < payload.len && !bad;
+          v = get_int(payload, k, -1);
+          bad' = v < 0 || v > W[#mask];
+        }.bad;
+        if bad_b { #invalidByte } else {
+          recomp = compute_prelude_alpha_digest(base.module_path, base.abi_tag, st.items);
+          if !digest_eq(recomp, base.alpha_digest) { #alphaDigestMismatch } else {
+            #ok(base with { items = st.items, s0_payload = payload })
+          }
+        }
+      }
+    },
+    e -> e,
+  }
+}
+
+local decode_body_rest(body: [int], tag: Digest, mp: Utf8String, abi: Utf8String, p2: int) -> #ok(
+  PreludeZediSummary,
+)
+  | PreludeZediError {
+  d = W[#dsz];
+  coff = p2 + d + d;
+  if coff + W[#u32] > body.len { #truncated } else {
+    base = PreludeZediSummary(
+      module_path: mp,
+      abi_tag: abi,
+      alpha_digest: digest_from_bytes(slice_ints(body, p2, p2 + d)),
+      source_digest: digest_from_bytes(slice_ints(body, p2 + d, coff)),
+      items: [],
+      s0_payload: [],
+      integrity_tag: tag,
+    );
+    decode_tail(body, coff + W[#u32], u32_at(body, coff), base)
+  }
+}
+
+local decode_body(body: [int], tag: Digest) -> #ok(PreludeZediSummary) | PreludeZediError = match read_lp_str(
+  body,
+  W[#hdr],
+) {
+  #ok((mp, p1)) -> match read_lp_str(body, p1) {
+    #ok((abi, p2)) -> decode_body_rest(body, tag, mp, abi, p2),
+    e -> e,
+  },
+  e -> e,
+};
+
+/// Decodes and fail-closed verifies a binary `.zedi` prelude summary frame.
+decode_prelude_zedi(frame: [int]) -> #ok(PreludeZediSummary) | PreludeZediError {
+  d = W[#dsz];
+  bad_magic = get_int(frame, 0, -1) != 90
+    || get_int(frame, 1, -1) != 69
+    || get_int(frame, 2, -1) != 68
+    || get_int(frame, 3, -1) != 73;
+  if frame.len > W[#max] { #frameTooLarge } else if frame.len < W[#hdr] + d { #truncated } else if bad_magic {
+    #badMagic
+  } else {
+    if u32_at(frame, W[#u32]) != W[#ver] { #unsupportedVersion } else {
+      bend = frame.len - d;
+      body = slice_ints(frame, 0, bend);
+      tag = digest_from_bytes(slice_ints(frame, bend, frame.len));
+      exp = hasher_new(#cert).write_tag(W[#t_mac]).write_bytes(body).finish;
+      if !digest_eq(tag, exp) { #digestMismatch } else { decode_body(body, tag) }
+    }
+  }
+}

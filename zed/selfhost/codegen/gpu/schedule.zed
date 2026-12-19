@@ -207,12 +207,12 @@ local emit_control(
   #call(dst, fidx, args) -> {
     callee = p.functions[fidx] else #outOfBounds -> empty_gpu_func();
     copies = loop i {
-      initial .acc = "";
+      initial .acc: [Utf8String] = [];
       while i < args.len && i < callee.params.len;
       src = args[i] else #outOfBounds -> 0;
       d = callee.params[i] else #outOfBounds -> 0;
-      acc' = acc ++ "regs[base+STRIDE+" ++ fmt_int(d) ++ "]=regs[base+" ++ fmt_int(src) ++ "];\n";
-    }.acc;
+      acc' = acc.push("regs[base+STRIDE+" ++ fmt_int(d) ++ "]=regs[base+" ++ fmt_int(src) ++ "];\n");
+    }.acc.concat("");
     off = offsets[fidx] else #outOfBounds -> 0;
     "if(depth+1>=FRAMES){if(lane==0)fault();pc=-1;break;}\nif(lane==0){\n"
       ++ copies
@@ -254,7 +254,7 @@ gpu_emit_device(p: GpuProgram) -> Utf8String {
     ++ fmt_int(entry)
     ++ ";int depth=0;int base=0; while(pc>=0){switch(pc){\n";
   body = loop fi {
-    initial .acc = "";
+    initial .acc: [Utf8String] = [];
     while fi < p.functions.len;
     f = p.functions[fi] else #outOfBounds -> empty_gpu_func();
     start = offsets[fi] else #outOfBounds -> 0;
@@ -265,7 +265,7 @@ gpu_emit_device(p: GpuProgram) -> Utf8String {
     }.m;
     bs = gpu_batches(f);
     f_txt = loop bi {
-      initial .facc = "";
+      initial .facc: [Utf8String] = [];
       while bi < bs.len;
       a, b = bs[bi] else #outOfBounds -> (0, 0);
       first_op = f.ops[a] else #outOfBounds -> #label(0);
@@ -273,16 +273,16 @@ gpu_emit_device(p: GpuProgram) -> Utf8String {
         #none -> emit_control(first_op, start + b, labels, p, offsets),
         _ -> {
           assigns = loop lane {
-            initial .aacc = "";
+            initial .aacc: [Utf8String] = [];
             while a + lane < b;
-            aacc' = aacc ++ emit_assignment(lane, f.ops[a + lane] else #outOfBounds -> #label(0));
-          }.aacc;
+            aacc' = aacc.push(emit_assignment(lane, f.ops[a + lane] else #outOfBounds -> #label(0)));
+          }.aacc.concat("");
           assigns ++ "pc=" ++ fmt_int(start + b) ++ ";\n"
         },
       };
-      facc' = facc ++ "case " ++ fmt_int(start + a) ++ ": {\n" ++ arm ++ "break;}\n";
-    }.facc;
-    acc' = acc ++ f_txt;
-  }.acc;
+      facc' = facc.push("case " ++ fmt_int(start + a) ++ ": {\n" ++ arm ++ "break;}\n");
+    }.facc.concat("");
+    acc' = acc.push(f_txt);
+  }.acc.concat("");
   hdr ++ body ++ "default: if(lane==0)fault();pc=-1;break;} SYNC; } }\n"
 }

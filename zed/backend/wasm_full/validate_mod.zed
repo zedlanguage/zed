@@ -1,7 +1,7 @@
 //! Core WebAssembly 2.0 + WasmGC + SIMD128 module section dispatcher & structural metadata validator
 //! (`PortCaps = []`).
 
-import consts.{WASM_EXT, WASM_FLAGS, WASM_HDR, WASM_SEC, WASM_TY_KIND, WASM_VAL};
+import consts.{WASM_EXT, WASM_FLAGS, WASM_HDR, WASM_LIMITS, WASM_SEC, WASM_TY_KIND, WASM_VAL};
 import leb128.{get_byte};
 import validate_mod_types.{
   WasmModMeta,
@@ -294,10 +294,10 @@ local empty_mod_meta() -> WasmModMeta {
 parse_wasm_module_meta(bytes: [int]) -> WasmModMeta {
   init = empty_mod_meta();
   n = bytes.len;
-  hdr_ok = n >= 8
+  hdr_ok = n >= WASM_LIMITS[#hdrBytes]
     && loop k {
       initial .ok = true;
-      while k < 8 && ok;
+      while k < WASM_LIMITS[#hdrBytes] && ok;
       exp = match k {
         1 -> WASM_HDR[#magic1],
         2 -> WASM_HDR[#magic2],

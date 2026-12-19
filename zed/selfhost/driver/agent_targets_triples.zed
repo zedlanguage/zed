@@ -344,7 +344,7 @@ write_release_targets_json(w: JsonWriter) -> JsonWriter {
 append_release_targets_plain(base: Utf8String) -> Utf8String {
   ts = all_release_target_triples();
   loop i {
-    initial .out = base ++ "release targets (zero_external_sdk=true):\n";
+    initial .out: [Utf8String] = [base ++ "release targets (zero_external_sdk=true):\n"];
     while i < ts.len;
     t = ts[i] else #outOfBounds -> #x86_64Linux;
     s = release_target_spec_for(t);
@@ -364,6 +364,6 @@ append_release_targets_plain(base: Utf8String) -> Utf8String {
       ++ " threads="
       ++ thr
       ++ "\n";
-    out' = out ++ line;
-  }.out
+    out' = out.push(line);
+  }.out.concat("")
 }

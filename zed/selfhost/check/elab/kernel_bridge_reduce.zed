@@ -24,11 +24,8 @@ import check.elab.kernel_bridge_step.{
 };
 import check.elab.lower_reduce.{unwrap_op_func};
 
-/// Zero integer constant for empty-sequence length comparisons.
-local ZERO_INT = 0;
-
-/// Canonical fold depth (`1`) for flat ordered sequence reductions.
-local FOLD_DEPTH_FLAT = 1;
+/// Auto-total constant map of local numeric constants.
+local C = { #zeroInt -> 0, #foldDepthFlat -> 1 };
 
 /// Atom name returned when a `#compensated` or `#exact` reduction runs on an empty sequence.
 local EMPTY_ATOM_NAME = "empty";
@@ -114,7 +111,7 @@ concat_prim_for_elem(arena: TypeArena, elem_ty: TypeId) -> Prim {
     all_arrays = loop {
       initial .stack = [elem_ty];
       initial .ok = true;
-      while ok && stack.len > ZERO_INT;
+      while ok && stack.len > C[#zeroInt];
       (rest, top) = stack.pop() else #empty -> ([], elem_ty);
       (nxt_stack, nxt_ok) = match ty_arena_get(arena, top) {
         #array(_, _) -> (rest, true),
@@ -187,7 +184,7 @@ emit_empty_guarded_special_fold(
   (c2, ord_v1) = kalloc(c1, #var(ord_sym), span);
   (c3, ord_v2) = kalloc(c2, #var(ord_sym), span);
   (c4, len_t) = kalloc(c3, #prim(#arrayLen, [ord_v1]), span);
-  (va1, zv) = val_i64(c4.va, ZERO_INT);
+  (va1, zv) = val_i64(c4.va, C[#zeroInt]);
   (c5, zero_t) = kalloc(c4 with { va = va1 }, #lit(zv), span);
   (c6, is_empty) = kalloc(c5, #prim(#eq, [len_t, zero_t]), span);
   (in1, empty_sym) = interner_intern(c6.interner, EMPTY_ATOM_NAME);
@@ -195,7 +192,7 @@ emit_empty_guarded_special_fold(
   (c7, empty_atom) = kalloc(c6 with { interner = in1, va = va2 }, #lit(av), span);
   (c8, family) = kalloc(c7, #prim(#arrayToFamily, [ord_v2]), span);
   fop: FoldOp = #func(fn_term, false);
-  (c9, fold) = kalloc(c8, #fold(family, fop, #none, FOLD_DEPTH_FLAT, policy), span);
+  (c9, fold) = kalloc(c8, #fold(family, fop, #none, C[#foldDepthFlat], policy), span);
   (c10, cond) = kalloc(c9, #ifExpr(is_empty, empty_atom, fold), span);
   kalloc(c10, #letBind(ord_sym, ordered, cond), span)
 }
@@ -223,7 +220,7 @@ run_kernel_reduce(ctx: KernelLowerer, st: KReduceStep, vals: [TermId]) -> (Kerne
   } else {
     (c3, family) = kalloc(c2, #prim(#arrayToFamily, [ordered]), st.span);
     fop: FoldOp = #func(fn_term, false);
-    (c4, fold) = kalloc(c3, #fold(family, fop, #none, FOLD_DEPTH_FLAT, st.policy), st.span);
+    (c4, fold) = kalloc(c3, #fold(family, fop, #none, C[#foldDepthFlat], st.policy), st.span);
     (c4, v2.push(fold))
   }
 }
@@ -237,22 +234,22 @@ finish_kreduce(ctx: KernelLowerer, rhs_expr: ExprId, span: Span, vals: [TermId])
 ) = match unwrap_op_func(ctx.ast, rhs_expr) {
   #none -> {
     (v_rest, pair) = drain_terms(vals, 2);
-    lhs_t = pair[ZERO_INT] else #outOfBounds -> TermId(raw: ZERO_INT);
-    fn_t = pair[1] else #outOfBounds -> TermId(raw: ZERO_INT);
+    lhs_t = pair[C[#zeroInt]] else #outOfBounds -> TermId(raw: C[#zeroInt]);
+    fn_t = pair[1] else #outOfBounds -> TermId(raw: C[#zeroInt]);
     (c1, ordered) = kalloc(ctx, #prim(#seqOrderedValues, [lhs_t]), span);
     (c2, family) = kalloc(c1, #prim(#arrayToFamily, [ordered]), span);
     fop: FoldOp = #func(fn_t, false);
-    (c3, ft) = kalloc(c2, #fold(family, fop, #none, FOLD_DEPTH_FLAT, #canonicalTree), span);
+    (c3, ft) = kalloc(c2, #fold(family, fop, #none, C[#foldDepthFlat], #canonicalTree), span);
     (c3, v_rest.push(ft))
   },
   bop -> {
     (v_rest, pair) = drain_terms(vals, 1);
-    lhs_t = pair[ZERO_INT] else #outOfBounds -> TermId(raw: ZERO_INT);
+    lhs_t = pair[C[#zeroInt]] else #outOfBounds -> TermId(raw: C[#zeroInt]);
     (c1, ordered) = kalloc(ctx, #prim(#seqOrderedValues, [lhs_t]), span);
     (c2, family) = kalloc(c1, #prim(#arrayToFamily, [ordered]), span);
     (c3, lam) = emit_op_func_klambda(c2, bop, #concat, span);
     fop: FoldOp = #func(lam, false);
-    (c4, ft) = kalloc(c3, #fold(family, fop, #none, FOLD_DEPTH_FLAT, #canonicalTree), span);
+    (c4, ft) = kalloc(c3, #fold(family, fop, #none, C[#foldDepthFlat], #canonicalTree), span);
     (c4, v_rest.push(ft))
   },
 };

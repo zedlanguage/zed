@@ -419,39 +419,39 @@ local binary_op_str(tag: int) -> Utf8String {
 /// ## Returns
 /// Deterministic indexed expression string.
 sym_format_expr(arena: SymArena, root: int) -> Utf8String {
-  loop {
+  parts = loop {
     initial work = [FormatStep(is_emit: false, id: root, text: "")];
     initial wp = 1;
-    initial .out = "";
+    initial .acc: [Utf8String] = [];
     while wp > 0;
     wp1 = wp - 1;
     top = work[wp1] else #outOfBounds -> FormatStep(is_emit: true, id: 0, text: "");
     if top.is_emit {
-      out' = out ++ top.text;
+      acc' = acc.push(top.text);
       wp' = wp1;
     } else {
       match sym_arena_get(arena, top.id) {
         #none -> {
-          out' = out ++ "?";
+          acc' = acc.push("?");
           wp' = wp1;
         },
         nd -> if nd.tag == sn_var() {
-          out' = out ++ "v" ++ int_to_str(nd.var_idx);
+          acc' = acc.push("v" ++ int_to_str(nd.var_idx));
           wp' = wp1;
         } else if nd.tag == sn_const_int() {
-          out' = out ++ int_to_str(nd.int_val);
+          acc' = acc.push(int_to_str(nd.int_val));
           wp' = wp1;
         } else if nd.tag == sn_const_rat() {
-          out' = out ++ rat_to_str(nd.rat_val);
+          acc' = acc.push(rat_to_str(nd.rat_val));
           wp' = wp1;
         } else if nd.tag == sn_const_f64() {
-          out' = out ++ cf64_to_str(CanonF64(bits: nd.int_val)) ++ "f64";
+          acc' = acc.push(cf64_to_str(CanonF64(bits: nd.int_val)) ++ "f64");
           wp' = wp1;
         } else if nd.tag == sn_const_f32() {
-          out' = out ++ cf32_to_str(CanonF32(bits: nd.int_val)) ++ "f32";
+          acc' = acc.push(cf32_to_str(CanonF32(bits: nd.int_val)) ++ "f32");
           wp' = wp1;
         } else if nd.tag == sn_const_bool() {
-          out' = out ++ (if nd.bool_val then "true" else "false");
+          acc' = acc.push(if nd.bool_val then "true" else "false");
           wp' = wp1;
         } else if sym_tag_is_unary(nd.tag) {
           (pre, post) = unary_delims(nd.tag);
@@ -472,5 +472,6 @@ sym_format_expr(arena: SymArena, root: int) -> Utf8String {
         },
       };
     };
-  }.out
+  }.acc;
+  parts.concat("")
 }

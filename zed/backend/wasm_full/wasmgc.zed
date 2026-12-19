@@ -3,7 +3,7 @@
 //! `array.new_default`/`get`/`set`/`len`, `ref.test`/`cast`, `i31.new`/`i31.get_s`) for zero-GC-glue Zed
 //! structs, tuples, and arrays.
 
-import consts.{WASM_FLAGS, WASM_OP, WASM_TY, WASM_VAL};
+import consts.{WASM_FLAGS, WASM_LIMITS, WASM_OP, WASM_TY, WASM_VAL};
 import opcodes_ext.{GC_OP};
 import leb128.{append_bytes, get_byte, push_sleb_unchecked, push_uleb_unchecked};
 import sections.{
@@ -92,7 +92,7 @@ emit_gc_struct_type(field_types: [int], field_muts: [int]) -> [int] | #wasmGcMis
       while i < n && !bad;
       ft = get_byte(field_types, i, -1);
       fm = get_byte(field_muts, i, -1);
-      if ft < 0 || ft > 255 || fm != WASM_FLAGS[#mutConst] && fm != WASM_FLAGS[#mutVar] {
+      if ft < 0 || ft > WASM_LIMITS[#maxByte] || fm != WASM_FLAGS[#mutConst] && fm != WASM_FLAGS[#mutVar] {
         bad' = true;
       } else {
         out' = out.push(ft).push(fm);

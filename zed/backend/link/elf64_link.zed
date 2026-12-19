@@ -123,54 +123,59 @@ local count_live(live: [int]) -> int = loop i {
   n' = n + gb(live, i);
 }.n;
 
+/// Whether any element of [flags] is non-zero.
+local has_any(flags: [int]) -> bool = loop i {
+  initial .hit = false;
+  while i < flags.len && !hit;
+  hit' = gb(flags, i) != 0;
+}.hit;
+
 /// Iteratively lays out `.text` and converges AArch64 veneer islands until fixed point.
 local elf_plan_text(img: UnitImage, gc: GcResult, a64: bool, text_va: int, limit: int) -> TextLayout {
   na = img.atom_sect.len;
   nr = img.rel_kind.len;
   prov = ui_layout_section(img, gc, UI_SEC[#text], text_va, fill(na, 0));
-  nbr = loop r {
-    initial .n = 0;
-    while r < nr;
-    n' = n + (if is_branch26(gb(img.rel_kind, r)) then 1 else 0);
-  }.n;
-  zero_syms = LinkSyms(
-    atom_addr: prov.addr,
-    atom_got: fill(na, 0),
-    imp_call: [],
-    imp_slot: [],
-    veneer: fill(nr, 0),
-  );
-  need0 = if a64 then plan_veneers(img, gc, zero_syms, limit, ISA_ENC[#a64VeneerSize] * nbr) else fill(nr, 0);
-  tl0 = layout_text_islands(img, gc, need0, text_va, fill(na, 0));
-  if !a64 { tl0 } else {
-    loop step {
-      initial .cur_need = need0;
-      initial .cur_tl = tl0;
-      initial .done = false;
-      while step < 8 && !done;
-      step_syms = LinkSyms(
-        atom_addr: cur_tl.lay.addr,
-        atom_got: fill(na, 0),
-        imp_call: [],
-        imp_slot: [],
-        veneer: cur_tl.ven,
-      );
-      extra = plan_veneers(img, gc, step_syms, limit, 0);
-      merged = loop r {
-        initial .out: [int] = [];
-        initial .grew = false;
-        while r < nr;
-        v = if gb(cur_need, r) == 1 || gb(extra, r) == 1 then 1 else 0;
-        out' = out.push(v);
-        grew' = grew || v == 1 && gb(cur_need, r) == 0;
-      };
-      if !merged.grew {
-        done' = true;
-      } else {
-        cur_need' = merged.out;
-        cur_tl' = layout_text_islands(img, gc, merged.out, text_va, fill(na, 0));
-      };
-    }.cur_tl
+  if !a64 { TextLayout(lay: prov, ven: []) } else {
+    nbr = loop r {
+      initial .n = 0;
+      while r < nr;
+      n' = n + (if is_branch26(gb(img.rel_kind, r)) then 1 else 0);
+    }.n;
+    if nbr == 0 { TextLayout(lay: prov, ven: []) } else {
+      zero_syms = LinkSyms(atom_addr: prov.addr, atom_got: [], imp_call: [], imp_slot: [], veneer: []);
+      need0 = plan_veneers(img, gc, zero_syms, limit, ISA_ENC[#a64VeneerSize] * nbr);
+      if !has_any(need0) { TextLayout(lay: prov, ven: []) } else {
+        tl0 = layout_text_islands(img, gc, need0, text_va, fill(na, 0));
+        loop step {
+          initial .cur_need = need0;
+          initial .cur_tl = tl0;
+          initial .done = false;
+          while step < 8 && !done;
+          step_syms = LinkSyms(
+            atom_addr: cur_tl.lay.addr,
+            atom_got: [],
+            imp_call: [],
+            imp_slot: [],
+            veneer: cur_tl.ven,
+          );
+          extra = plan_veneers(img, gc, step_syms, limit, 0);
+          merged = loop r {
+            initial .out: [int] = [];
+            initial .grew = false;
+            while r < nr;
+            v = if gb(cur_need, r) == 1 || gb(extra, r) == 1 then 1 else 0;
+            out' = out.push(v);
+            grew' = grew || v == 1 && gb(cur_need, r) == 0;
+          };
+          if !merged.grew {
+            done' = true;
+          } else {
+            cur_need' = merged.out;
+            cur_tl' = layout_text_islands(img, gc, merged.out, text_va, fill(na, 0));
+          };
+        }.cur_tl
+      }
+    }
   }
 }
 
@@ -178,9 +183,9 @@ local elf_plan_text(img: UnitImage, gc: GcResult, a64: bool, text_va: int, limit
 ///
 /// ## Params
 /// - [img]: Validated image.
+/// - [gc]: Reachability result from `ui_gc_sections`.
 /// - [limit]: AArch64 branch reach used for veneer planning.
-local elf_plan(img: UnitImage, limit: int) -> ElfLayout | #linkError {
-  gc = ui_gc_sections(img);
+local elf_plan(img: UnitImage, gc: GcResult, limit: int) -> ElfLayout | #linkError {
   a64 = img.isa == #aarch64;
   na = img.atom_sect.len;
   page = if a64 then ELF_PAGE[#pageA64] else ELF_PAGE[#pageX64];
@@ -203,11 +208,13 @@ local elf_plan(img: UnitImage, limit: int) -> ElfLayout | #linkError {
     imp_slot: [],
     veneer: tl.ven,
   );
-  got = loop i {
-    initial .g = fill(8 * gp.count, 0);
-    while i < na;
-    g' = if gb(gp.has_slot, i) == 1 then patch_u64(g, 8 * gb(gp.slot_of, i), gb(bl.addr, i)) else g;
-  }.g;
+  got = if gp.count == 0 { [] } else {
+    loop i {
+      initial .g = fill(8 * gp.count, 0);
+      while i < na;
+      g' = if gb(gp.has_slot, i) == 1 then patch_u64(g, 8 * gb(gp.slot_of, i), gb(bl.addr, i)) else g;
+    }.g
+  };
   data0 = append(pad_len(dl.bytes, got_rel), got);
   match write_veneers(img, syms, tl.lay.bytes, text_va) {
     #relocOverflow -> #linkError,
@@ -360,10 +367,12 @@ local elf_emit_shdrs(buf: [int], l: ElfLayout, shstr_off: int, shstr_len: int) -
 /// `#linkError` on invalid images, Wasm images, live OS imports, or relocation overflow.
 elf64_link_with(img: UnitImage, branch_limit: int) -> [int] | #linkError = match ui_validate(img) {
   #invalidImage -> #linkError,
-  #ok -> if img.isa == #wasm32
-    || count_live(ui_gc_sections(img).imp_live) > 0 then #linkError else match elf_plan(img, branch_limit) {
-    #linkError -> #linkError,
-    l -> elf_emit(l),
+  #ok -> if img.isa == #wasm32 { #linkError } else {
+    gc = ui_gc_sections(img);
+    if count_live(gc.imp_live) > 0 then #linkError else match elf_plan(img, gc, branch_limit) {
+      #linkError -> #linkError,
+      l -> elf_emit(l),
+    }
   },
 };
 

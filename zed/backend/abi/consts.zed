@@ -187,6 +187,12 @@ RA_PACK = {
   #hintPropPasses -> 3,
 };
 
+/// Register allocator loop-depth spill-weighting and sentinel-cost constants.
+RA_WEIGHT = { #maxLoopDepth <-> 5, #loopWeightShift <-> 3, #infCost <-> 1048576 };
+
+/// Parallel-copy verifier sentinel values for missing or out-of-bounds state slots.
+PAR_COPY_SENTINEL = { #missingVal <-> -999999, #oob <-> -2 };
+
 /// AArch64 standard GPR argument registers (`x0..x7`).
 A64_ARG_GPRS: [int] = [
   A64_GPR[#x0],

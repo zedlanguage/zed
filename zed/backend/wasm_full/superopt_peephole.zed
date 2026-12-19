@@ -8,16 +8,13 @@
 //! - capability-gated SIMD128 emission (`#wasmSimdRequired` when disabled), while strictly preserving
 //!   `@cryptosafe` constant-time and stack-type invariants.
 
-import consts.{WASM_VAL};
+import consts.{WASM_LIMITS, WASM_VAL};
 import leb128.{get_byte};
 import lower_ir.{ZIR_OP, ZirBuilder, ZirFunc, ZirModule, zb_new, zb_op, zb_op1, zb_op2};
 import simd128.{emit_simd_f64x2_arith_module};
 
-/// Returns `true` iff `(f.ops[i..i+7])` is a 64-bit rotate idiom on a single local, returning
-/// `(matched, is_rotl, local_idx, rot_k)`. Bit width of WebAssembly `i64` values (`64`).
-local I64_BITS = 64;
-
-/// Shift exponents `k` for `(1 << k) + 1` strength-reduced `i64` multiplications.
+/// Returns `true` iff `(f.ops[i..i+7])` is a 64-bit rotate idiom on a single local, returning Shift exponents
+/// `k` for `(1 << k) + 1` strength-reduced `i64` multiplications.
 local MUL_ADD_SHIFT = { 3 -> 1, 5 -> 2, 9 -> 3, 17 -> 4, 33 -> 5 };
 
 /// Shift exponents `k` for `(1 << k) - 1` strength-reduced `i64` multiplications.
@@ -41,8 +38,8 @@ local match_zir_rotate(f: ZirFunc, i: int) -> (bool, bool, int, int) = if i + 7 
   consts_ok = o1 == ZIR_OP[#i64Const]
     && o4 == ZIR_OP[#i64Const]
     && k0 >= 1
-    && k0 <= 63
-    && k0 + k1 == I64_BITS;
+    && k0 <= WASM_LIMITS[#i64ShiftMax]
+    && k0 + k1 == WASM_LIMITS[#i64Bits];
   if same_loc && consts_ok && o6 == ZIR_OP[#i64Or] {
     if o2 == ZIR_OP[#i64Shl] && o5 == ZIR_OP[#i64ShrU] { (true, true, x0, k0) } else if o2 == ZIR_OP[#i64ShrU]
       && o5 == ZIR_OP[#i64Shl] { (true, false, x0, k0) } else { (false, false, 0, 0) }

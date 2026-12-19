@@ -220,10 +220,10 @@ local validate_hash8(hash8: Utf8String, full_key: Utf8String) -> #ok | #err(Diam
 /// ## Returns
 /// 8-character lowercase hex prefix string.
 digest_prefix8(digest: Digest) -> Utf8String = loop i {
-  initial .out = "";
+  initial .out: [Utf8String] = [];
   while i < SLUG_BYTE[#prefix_bytes];
-  out' = out ++ byte_hex(digest.bytes[i] else #outOfBounds -> 0);
-}.out;
+  out' = out.push(byte_hex(digest.bytes[i] else #outOfBounds -> 0));
+}.out.concat("");
 
 /// Parses and validates a `<pkg>@<hash8>` pin key at the boundary.
 ///

@@ -182,7 +182,7 @@ local ASCII_PRINTABLE = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTU
 /// Decodes a NUL-terminated ASCII string from [buf] in `[off, end)`.
 local read_cstr(buf: [int], off: int, end: int) -> Utf8String {
   res = loop i {
-    initial .s: Utf8String = "";
+    initial .s: [Utf8String] = [];
     initial .done: bool = false;
     while off + i < end && !done;
     ch = read_u8(buf, off + i);
@@ -190,10 +190,10 @@ local read_cstr(buf: [int], off: int, end: int) -> Utf8String {
       done' = true;
     } else if ch >= AR[#space] && ch < AR[#space] + ASCII_PRINTABLE.len {
       idx = ch - AR[#space];
-      s' = s ++ ASCII_PRINTABLE.slice(idx, idx + 1);
+      s' = s.push(ASCII_PRINTABLE.slice(idx, idx + 1));
     };
   };
-  res.s
+  res.s.concat("")
 }
 
 /// Parses an ASCII decimal integer in `buf[off..off+len]` ignoring surrounding spaces.

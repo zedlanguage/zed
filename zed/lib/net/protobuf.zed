@@ -2,7 +2,11 @@
 //! `ProtoFieldSpan` & branchless packed-varint validator, single-pass reverse-buffer encoder, and O(N) field
 //! scanner (`zed/lib/net/protobuf.zed`, `PortCaps = []`). Pure, zero I/O.
 
-PROTO_MAX_FIELD_NUM = 536870911;
+local PROTO_WT = { #vi <-> 0, #f64 <-> 1, #len <-> 2, #sg <-> 3, #eg <-> 4, #f32 <-> 5 };
+
+local PROTO_C = { #b -> 0xFF, #vm -> 0x7F, #vc -> 0x80, #wm -> 7, #ts -> 3, #mf -> 536870911 };
+
+PROTO_MAX_FIELD_NUM = PROTO_C[#mf];
 
 PROTO_LEGACY_MAX_DEPTH = 64;
 
@@ -19,7 +23,7 @@ struct ProtoFieldSpan { first_off: int = -1, end_off: int = 0, records: int = 0,
 
 struct ProtoScanStep { next: int = 0, e: int = 0 }
 
-local proto_b(buf: [int], i: int) -> int = bitAnd(buf[i] else #outOfBounds -> 0, 0xFF);
+local proto_b(buf: [int], i: int) -> int = bitAnd(buf[i] else #outOfBounds -> 0, PROTO_C[#b]);
 
 // --- 1. ZigZag, Tag & Varint Primitives ---
 
@@ -30,11 +34,11 @@ proto_zigzag_encode(v: int) -> int = if v >= 0 then v * 2 else 0 - v * 2 - 1;
 proto_zigzag_decode(u: int) -> int = if u mod 2 == 0 then u div 2 else 0 - (u + 1) div 2;
 
 /// Encodes `(field_num << 3) | wire_type`; fails with [#protoInvalidTag] or [#protoInvalidWireType].
-proto_make_tag(field_num: int, wire_type: int) -> int | #protoInvalidTag | #protoInvalidWireType {
-  if field_num <= 0 || field_num > PROTO_MAX_FIELD_NUM || field_num is int[19000..=19999] {
-    #protoInvalidTag
-  } else if !(wire_type is int[0..=2, 5]) { #protoInvalidWireType } else { shl(field_num, 3) + wire_type }
-}
+proto_make_tag(fnum: int, wt: int) -> int | #protoInvalidTag | #protoInvalidWireType = if fnum <= 0
+  || fnum > PROTO_MAX_FIELD_NUM
+  || fnum is int[19000..=19999] { #protoInvalidTag } else if !(wt is int[0..=2, 5]) {
+  #protoInvalidWireType
+} else { shl(fnum, PROTO_C[#ts]) + wt };
 
 /// Computes the exact base-128 varint byte length (`1..=10`) for unsigned 64-bit [val].
 proto_varint_len(val: int) -> int = if val < 128 { 1 } else if val < 16384 { 2 } else if val < 2097152 {
@@ -49,9 +53,9 @@ proto_encode_varint_into(out: [int], val: int) -> [int] | #protoVarintOverflow {
       initial cur = val;
       initial .acc = out;
       while step < 10 && cur > 0;
-      low = bitAnd(cur, 0x7F);
+      low = bitAnd(cur, PROTO_C[#vm]);
       nxt = shr(cur, 7);
-      acc' = acc.push(if nxt > 0 { bitOr(low, 0x80) } else { low });
+      acc' = acc.push(if nxt > 0 { bitOr(low, PROTO_C[#vc]) } else { low });
       cur' = nxt;
     }.acc
   }
@@ -67,7 +71,7 @@ proto_decode_varint(buf: [int], off: int) -> ProtoVarint | #protoTruncated | #pr
     b0 = proto_b(buf, off);
     if b0 < 128 { ProtoVarint(value: b0, next_off: off + 1) } else {
       lp = loop step {
-        initial .val = bitAnd(b0, 0x7F);
+        initial .val = bitAnd(b0, PROTO_C[#vm]);
         initial .done = false;
         initial .err = 0;
         initial .end_off = off;
@@ -76,10 +80,10 @@ proto_decode_varint(buf: [int], off: int) -> ProtoVarint | #protoTruncated | #pr
         p = off + idx;
         eof = p >= n;
         b = if !eof { proto_b(buf, p) } else { 0 };
-        cont = bitAnd(b, 0x80) != 0;
+        cont = bitAnd(b, PROTO_C[#vc]) != 0;
         ovf = !eof && idx == 9 && (cont || b > 1);
         err' = if eof { 1 } else if ovf { 2 } else { 0 };
-        val' = if !eof && !ovf { val + shl(bitAnd(b, 0x7F), idx * 7) } else { val };
+        val' = if !eof && !ovf { val + shl(bitAnd(b, PROTO_C[#vm]), idx * 7) } else { val };
         done' = !eof && !ovf && !cont;
         end_off' = if !eof && !ovf && !cont { p + 1 } else { end_off };
       };
@@ -108,7 +112,7 @@ proto_decode_tag_strict(buf: [int], off: int) -> ProtoTag
       }
     } else {
       lp = loop step {
-        initial .val = bitAnd(b0, 0x7F);
+        initial .val = bitAnd(b0, PROTO_C[#vm]);
         initial .done = false;
         initial .err = 0;
         initial .end_off = off;
@@ -117,10 +121,10 @@ proto_decode_tag_strict(buf: [int], off: int) -> ProtoTag
         p = off + idx;
         eof = p >= n;
         b = if !eof { proto_b(buf, p) } else { 0 };
-        cont = bitAnd(b, 0x80) != 0;
+        cont = bitAnd(b, PROTO_C[#vc]) != 0;
         ovf = !eof && idx == 4 && (cont || b > 15);
         err' = if eof { 1 } else if ovf { 2 } else { 0 };
-        val' = if !eof && !ovf { val + shl(bitAnd(b, 0x7F), idx * 7) } else { val };
+        val' = if !eof && !ovf { val + shl(bitAnd(b, PROTO_C[#vm]), idx * 7) } else { val };
         done' = !eof && !ovf && !cont;
         end_off' = if !eof && !ovf && !cont { p + 1 } else { end_off };
       };
@@ -191,13 +195,13 @@ local proto_enc_tag_v(out: [int], field_num: int, wt: int, val: int) -> [int]
 proto_encode_varint_field_into(out: [int], field_num: int, val: int) -> [int]
   | #protoInvalidTag
   | #protoInvalidWireType
-  | #protoVarintOverflow = proto_enc_tag_v(out, field_num, 0, val);
+  | #protoVarintOverflow = proto_enc_tag_v(out, field_num, PROTO_WT[#vi], val);
 
 /// Appends a length-delimited field (`wire_type = 2`) directly into [out] without intermediate buffers.
 proto_encode_len_field_into(out: [int], field_num: int, payload: [int]) -> [int]
   | #protoInvalidTag
   | #protoInvalidWireType
-  | #protoVarintOverflow = match proto_enc_tag_v(out, field_num, 2, payload.len()) {
+  | #protoVarintOverflow = match proto_enc_tag_v(out, field_num, PROTO_WT[#len], payload.len()) {
   #protoInvalidTag -> #protoInvalidTag,
   #protoInvalidWireType -> #protoInvalidWireType,
   #protoVarintOverflow -> #protoVarintOverflow,
@@ -255,7 +259,7 @@ proto_rev_varint(rev: [int], val: int) -> [int] | #protoVarintOverflow {
       rem = k - 1 - i;
       sh = if rem >= 0 { rem * 7 } else { 0 };
       low = bitAnd(shr(val, sh), 0x7F);
-      acc' = acc.push(if i > 0 { bitOr(low, 0x80) } else { low });
+      acc' = acc.push(if i > 0 { bitOr(low, PROTO_C[#vc]) } else { low });
     }.acc
   }
 }
@@ -294,14 +298,14 @@ local proto_rev_tag_v(rev: [int], field_num: int, wt: int, val: int) -> [int]
 proto_rev_varint_field(rev: [int], field_num: int, val: int) -> [int]
   | #protoInvalidTag
   | #protoInvalidWireType
-  | #protoVarintOverflow = proto_rev_tag_v(rev, field_num, 0, val);
+  | #protoVarintOverflow = proto_rev_tag_v(rev, field_num, PROTO_WT[#vi], val);
 
 /// Emits `[len][tag]` in reverse order into [rev] after a child submessage of [payload_len] bytes
 /// (`0 memmove`).
 proto_rev_len_header(rev: [int], field_num: int, payload_len: int) -> [int]
   | #protoInvalidTag
   | #protoInvalidWireType
-  | #protoVarintOverflow = proto_rev_tag_v(rev, field_num, 2, payload_len);
+  | #protoVarintOverflow = proto_rev_tag_v(rev, field_num, PROTO_WT[#len], payload_len);
 
 proto_rev_len_field(rev: [int], field_num: int, payload: [int]) -> [int]
   | #protoInvalidTag

@@ -3,135 +3,157 @@
 //! `CNT/ADDV` (popcount), `CLZ`, `RBIT+CLZ` (ctz), `REV`, `FMADD`, `FSQRT`, `FABS`, `AESE`, `PMULL`, plus
 //! soft-FP/CORDIC vs hardware FPU/NEON/Crypto tier dispatch and `@cryptosafe` `MSR DIT` gating.
 
+/// AArch64 target-intrinsic identifiers (`#atom <-> intrinsic_id`) as a bidirectional map.
+A64T_ID = {
+  #popcnt <-> 0,
+  #clz <-> 1,
+  #ctz <-> 2,
+  #bswap <-> 5,
+  #fsqrt <-> 7,
+  #fmadd <-> 8,
+  #fabs <-> 9,
+  #aese <-> 18,
+  #pmull <-> 21,
+};
+
+local A64T_ISA = { #neon -> 16384, #aes -> 65536, #pmull -> 262144, #cryptoAll -> 1032192 };
+
+/// Fixed 32-bit AArch64 intrinsic and system instruction words (`#atom <-> word`) as a bidirectional map.
+local A64T_WORD = {
+  #umovW0B0 <-> 0x0E01_3C00,
+  #cntV0_8b <-> 0x0E20_5800,
+  #addvB0_8b <-> 0x0E31_B800,
+  #pmullV0V1 <-> 0x0EE1_E000,
+  #fabsD0 <-> 0x1E60_C000,
+  #fsqrtD0 <-> 0x1E61_C000,
+  #fmaddD0 <-> 0x1F41_0800,
+  #aeseV0V1 <-> 0x4E28_4820,
+  #fmovD0X0 <-> 0x9E67_0000,
+  #msrDit0 <-> 0xD503_405F,
+  #msrDit1 <-> 0xD503_415F,
+  #ret <-> 0xD65F_03C0,
+  #rbitX0 <-> 0xDAC0_0000,
+  #revX0 <-> 0xDAC0_0C00,
+  #clzX0 <-> 0xDAC0_1000,
+};
+
+local A64T_ENC = {
+  #byteMask -> 255,
+  #u16Mask -> 65535,
+  #imm19Mask -> 524287,
+  #sh5 -> 5,
+  #sh8 -> 8,
+  #sh16 -> 16,
+  #sh21 -> 21,
+  #sh24 -> 24,
+  #sh32 -> 32,
+  #sh48 -> 48,
+  #bNeBase -> 0x5400_0001,
+  #andBase -> 0x8A00_0000,
+  #movzBase -> 0xD280_0000,
+  #cmpBase -> 0xEB00_001F,
+  #movkBase -> 0xF280_0000,
+};
+
 local a64t_gi(v: [int], i: int, d: int) -> int = v[i] else #outOfBounds -> d;
 
 local a64t_push_u32(buf: [int], w: int) -> [int] = buf
-  .push(bitAnd(w, 255))
-  .push(bitAnd(shr(w, 8), 255))
-  .push(bitAnd(shr(w, 16), 255))
-  .push(bitAnd(shr(w, 24), 255));
+  .push(bitAnd(w, A64T_ENC[#byteMask]))
+  .push(bitAnd(shr(w, A64T_ENC[#sh8]), A64T_ENC[#byteMask]))
+  .push(bitAnd(shr(w, A64T_ENC[#sh16]), A64T_ENC[#byteMask]))
+  .push(bitAnd(shr(w, A64T_ENC[#sh24]), A64T_ENC[#byteMask]));
 
-local a64t_movz(rd: int, imm16: int, hw: int) -> int = 3531603968
-  + shl(hw, 21)
-  + shl(bitAnd(imm16, 65535), 5)
+local a64t_movz(rd: int, imm16: int, hw: int) -> int = A64T_ENC[#movzBase]
+  + shl(hw, A64T_ENC[#sh21])
+  + shl(bitAnd(imm16, A64T_ENC[#u16Mask]), A64T_ENC[#sh5])
   + rd;
 
-local a64t_movk(rd: int, imm16: int, hw: int) -> int = 4068474880
-  + shl(hw, 21)
-  + shl(bitAnd(imm16, 65535), 5)
+local a64t_movk(rd: int, imm16: int, hw: int) -> int = A64T_ENC[#movkBase]
+  + shl(hw, A64T_ENC[#sh21])
+  + shl(bitAnd(imm16, A64T_ENC[#u16Mask]), A64T_ENC[#sh5])
   + rd;
 
 local a64t_mov_imm64(buf: [int], rd: int, v: int) -> [int] {
-  b0 = a64t_push_u32(buf, a64t_movz(rd, bitAnd(v, 65535), 0));
-  b1 = a64t_push_u32(b0, a64t_movk(rd, bitAnd(shr(v, 16), 65535), 1));
-  b2 = a64t_push_u32(b1, a64t_movk(rd, bitAnd(shr(v, 32), 65535), 2));
-  a64t_push_u32(b2, a64t_movk(rd, bitAnd(shr(v, 48), 65535), 3))
+  m16 = A64T_ENC[#u16Mask];
+  b0 = a64t_push_u32(buf, a64t_movz(rd, bitAnd(v, m16), 0));
+  b1 = a64t_push_u32(b0, a64t_movk(rd, bitAnd(shr(v, A64T_ENC[#sh16]), m16), 1));
+  b2 = a64t_push_u32(b1, a64t_movk(rd, bitAnd(shr(v, A64T_ENC[#sh32]), m16), 2));
+  a64t_push_u32(b2, a64t_movk(rd, bitAnd(shr(v, A64T_ENC[#sh48]), m16), 3))
 }
 
-local a64t_and(rd: int, rn: int, rm: int) -> int = 2315255808 + shl(rm, 16) + shl(rn, 5) + rd;
+local a64t_and(rd: int, rn: int, rm: int) -> int = A64T_ENC[#andBase]
+  + shl(rm, A64T_ENC[#sh16])
+  + shl(rn, A64T_ENC[#sh5])
+  + rd;
 
-local a64t_cmp(rn: int, rm: int) -> int = 3942645791 + shl(rm, 16) + shl(rn, 5);
+local a64t_cmp(rn: int, rm: int) -> int = A64T_ENC[#cmpBase]
+  + shl(rm, A64T_ENC[#sh16])
+  + shl(rn, A64T_ENC[#sh5]);
 
-local a64t_b_ne(delta_bytes: int) -> int = 1409286145 + shl(bitAnd(shr(delta_bytes, 2), 524287), 5);
-
-local a64t_ret() -> int = 3596551104;
-
-local a64t_msr_dit_1() -> int = 3573760351;
-
-local a64t_msr_dit_0() -> int = 3573760095;
-
-// Exact AArch64 intrinsic instruction words.
-local a64t_fmov_d0_x0() -> int = 2657550336;
-
-local a64t_cnt_v0_8b() -> int = 237000704;
-
-local a64t_addv_b0_8b() -> int = 238139392;
-
-local a64t_umov_w0_b0() -> int = 234961920;
-
-local a64t_clz_x0() -> int = 3670020096;
-
-local a64t_rbit_x0() -> int = 3670016000;
-
-local a64t_rev_x0() -> int = 3670019072;
-
-local a64t_fmadd_d0() -> int = 524355584;
-
-local a64t_fsqrt_d0() -> int = 509722624;
-
-local a64t_fabs_d0() -> int = 509657088;
-
-local a64t_aese_v0_v1() -> int = 1311262752;
-
-local a64t_pmull_v0_v1() -> int = 249683968;
+local a64t_b_ne(delta_bytes: int) -> int = A64T_ENC[#bNeBase]
+  + shl(bitAnd(shr(delta_bytes, 2), A64T_ENC[#imm19Mask]), A64T_ENC[#sh5]);
 
 local a64t_wrap_dit(words: [int], with_dit: bool) -> [int] {
-  b0 = if with_dit then a64t_push_u32([], a64t_msr_dit_1()) else [];
+  b0 = if with_dit then a64t_push_u32([], A64T_WORD[#msrDit1]) else [];
   b1 = loop i {
     while i < words.len;
     initial .cur = b0;
     cur' = a64t_push_u32(cur, a64t_gi(words, i, 0));
   }.cur;
-  b2 = if with_dit then a64t_push_u32(b1, a64t_msr_dit_0()) else b1;
-  a64t_push_u32(b2, a64t_ret())
+  b2 = if with_dit then a64t_push_u32(b1, A64T_WORD[#msrDit0]) else b1;
+  a64t_push_u32(b2, A64T_WORD[#ret])
 }
-
-// --- 1. Native AArch64 Scalar Bitwise, FP & Crypto Emitters ---
 
 /// Emits AArch64 `FMOV/CNT/ADDV/UMOV` popcount words, bracketing with `MSR DIT` when [with_dit] is true.
 arm64_emit_ti_popcnt_fn(with_dit: bool) -> [int] = a64t_wrap_dit(
-  [a64t_fmov_d0_x0(), a64t_cnt_v0_8b(), a64t_addv_b0_8b(), a64t_umov_w0_b0()],
+  [A64T_WORD[#fmovD0X0], A64T_WORD[#cntV0_8b], A64T_WORD[#addvB0_8b], A64T_WORD[#umovW0B0]],
   with_dit,
 );
 
 /// Emits AArch64 `CLZ x0, x0` words, bracketing with `MSR DIT` when [with_dit] is true.
-arm64_emit_ti_clz_fn(with_dit: bool) -> [int] = a64t_wrap_dit([a64t_clz_x0()], with_dit);
+arm64_emit_ti_clz_fn(with_dit: bool) -> [int] = a64t_wrap_dit([A64T_WORD[#clzX0]], with_dit);
 
 /// Emits AArch64 `RBIT; CLZ` trailing-zero count words, bracketing with `MSR DIT` when [with_dit] is true.
-arm64_emit_ti_ctz_fn(with_dit: bool) -> [int] = a64t_wrap_dit([a64t_rbit_x0(), a64t_clz_x0()], with_dit);
+arm64_emit_ti_ctz_fn(with_dit: bool) -> [int] = a64t_wrap_dit(
+  [A64T_WORD[#rbitX0], A64T_WORD[#clzX0]],
+  with_dit,
+);
 
 /// Emits AArch64 `REV x0, x0` byte-swap words, bracketing with `MSR DIT` when [with_dit] is true.
-arm64_emit_ti_bswap_fn(with_dit: bool) -> [int] = a64t_wrap_dit([a64t_rev_x0()], with_dit);
+arm64_emit_ti_bswap_fn(with_dit: bool) -> [int] = a64t_wrap_dit([A64T_WORD[#revX0]], with_dit);
 
 /// Emits AArch64 `FMADD d0, d0, d1, d2; RET` fused multiply-add words.
-arm64_emit_ti_fmadd_fn() -> [int] = a64t_wrap_dit([a64t_fmadd_d0()], false);
+arm64_emit_ti_fmadd_fn() -> [int] = a64t_wrap_dit([A64T_WORD[#fmaddD0]], false);
 
 /// Emits AArch64 `FSQRT d0, d0; RET` exact IEEE-754 square-root words.
-arm64_emit_ti_fsqrt_fn() -> [int] = a64t_wrap_dit([a64t_fsqrt_d0()], false);
+arm64_emit_ti_fsqrt_fn() -> [int] = a64t_wrap_dit([A64T_WORD[#fsqrtD0]], false);
 
 /// Emits AArch64 `FABS d0, d0; RET` exact IEEE-754 absolute-value words.
-arm64_emit_ti_fabs_fn() -> [int] = a64t_wrap_dit([a64t_fabs_d0()], false);
+arm64_emit_ti_fabs_fn() -> [int] = a64t_wrap_dit([A64T_WORD[#fabsD0]], false);
 
 /// Emits AArch64 `AESE v0.16b, v1.16b` crypto words, bracketing with `MSR DIT` when [with_dit] is true.
-arm64_emit_ti_aese_fn(with_dit: bool) -> [int] = a64t_wrap_dit([a64t_aese_v0_v1()], with_dit);
+arm64_emit_ti_aese_fn(with_dit: bool) -> [int] = a64t_wrap_dit([A64T_WORD[#aeseV0V1]], with_dit);
 
 /// Emits AArch64 `PMULL v0.1q, v0.1d, v1.1d` carryless-mul words, bracketing with `MSR DIT` when [with_dit]
 /// is true.
-arm64_emit_ti_pmull_fn(with_dit: bool) -> [int] = a64t_wrap_dit([a64t_pmull_v0_v1()], with_dit);
-
-// --- 2. Soft-FP/CORDIC (`0`) vs Hardware FPU/NEON (`1`) vs Crypto (`2`) Tier Dispatcher ---
+arm64_emit_ti_pmull_fn(with_dit: bool) -> [int] = a64t_wrap_dit([A64T_WORD[#pmullV0V1]], with_dit);
 
 /// Emits AArch64 capability-mask dispatcher returning `2` ([crypto_mask]), `1` ([neon_mask]), or `0`
 /// (soft-FP).
 arm64_emit_ti_tier_dispatch_fn(neon_mask: int, crypto_mask: int) -> [int] = if neon_mask < 0
   || crypto_mask < 0 { [] } else {
-  // Test `crypto_mask`: `MOV x10, crypto; AND x9, x0, x10; CMP x9, x10; B.NE +12; MOVZ x0, #2; RET`
   b0 = a64t_push_u32(a64t_push_u32(a64t_mov_imm64([], 10, crypto_mask), a64t_and(9, 0, 10)), a64t_cmp(9, 10));
-  b1 = a64t_push_u32(a64t_push_u32(a64t_push_u32(b0, a64t_b_ne(12)), a64t_movz(0, 2, 0)), a64t_ret());
-  // Test `neon_mask`: `MOV x10, neon; AND x9, x0, x10; CMP x9, x10; B.NE +12; MOVZ x0, #1; RET`
+  b1 = a64t_push_u32(a64t_push_u32(a64t_push_u32(b0, a64t_b_ne(12)), a64t_movz(0, 2, 0)), A64T_WORD[#ret]);
   b2 = a64t_push_u32(a64t_push_u32(a64t_mov_imm64(b1, 10, neon_mask), a64t_and(9, 0, 10)), a64t_cmp(9, 10));
-  b3 = a64t_push_u32(a64t_push_u32(a64t_push_u32(b2, a64t_b_ne(12)), a64t_movz(0, 1, 0)), a64t_ret());
-  // Fallback soft-FP / CORDIC (`0`): `MOVZ x0, #0; RET`
-  a64t_push_u32(a64t_push_u32(b3, a64t_movz(0, 0, 0)), a64t_ret())
+  b3 = a64t_push_u32(a64t_push_u32(a64t_push_u32(b2, a64t_b_ne(12)), a64t_movz(0, 1, 0)), A64T_WORD[#ret]);
+  a64t_push_u32(a64t_push_u32(b3, a64t_movz(0, 0, 0)), A64T_WORD[#ret])
 };
 
-// --- 3. Tier & `@cryptosafe` `MSR DIT` Gated Emitter ---
-
-local a64t_req_mask(id: int) -> int = match id {
-  (is int[0..=2, 5, 7..=9]) -> 16384,
-  18 -> 65536,
-  21 -> 262144,
-  _ -> -1,
+local a64t_req_mask(id: int) -> int = match A64T_ID.inv[id] {
+  (#popcnt | #clz | #ctz | #bswap | #fsqrt | #fmadd | #fabs) -> A64T_ISA[#neon],
+  #aese -> A64T_ISA[#aes],
+  #pmull -> A64T_ISA[#pmull],
+  #notFound -> -1,
 };
 
 local a64t_ct_safe(id: int) -> bool = !(id is int[7..=9]);
@@ -141,17 +163,17 @@ local a64t_ct_safe(id: int) -> bool = !(id is int[7..=9]);
 arm64_ti_emit_gated(id: int, tier_mask: int, ct_dit: bool, in_cs: bool) -> [int] {
   req = a64t_req_mask(id);
   if req < 0 || bitAnd(tier_mask, req) != req || in_cs && (!a64t_ct_safe(id) || !ct_dit) { [] } else {
-    match id {
-      0 -> arm64_emit_ti_popcnt_fn(in_cs),
-      1 -> arm64_emit_ti_clz_fn(in_cs),
-      2 -> arm64_emit_ti_ctz_fn(in_cs),
-      5 -> arm64_emit_ti_bswap_fn(in_cs),
-      7 -> arm64_emit_ti_fsqrt_fn(),
-      8 -> arm64_emit_ti_fmadd_fn(),
-      9 -> arm64_emit_ti_fabs_fn(),
-      18 -> arm64_emit_ti_aese_fn(in_cs),
-      21 -> arm64_emit_ti_pmull_fn(in_cs),
-      _ -> [],
+    match A64T_ID.inv[id] {
+      #popcnt -> arm64_emit_ti_popcnt_fn(in_cs),
+      #clz -> arm64_emit_ti_clz_fn(in_cs),
+      #ctz -> arm64_emit_ti_ctz_fn(in_cs),
+      #bswap -> arm64_emit_ti_bswap_fn(in_cs),
+      #fsqrt -> arm64_emit_ti_fsqrt_fn(),
+      #fmadd -> arm64_emit_ti_fmadd_fn(),
+      #fabs -> arm64_emit_ti_fabs_fn(),
+      #aese -> arm64_emit_ti_aese_fn(in_cs),
+      #pmull -> arm64_emit_ti_pmull_fn(in_cs),
+      #notFound -> [],
     }
   }
 }
@@ -165,13 +187,15 @@ arm64_ti_emit_batch(ids: [int], tier_mask: int) -> int = loop i {
 
 /// Self-check verifying [arm64_ti_emit_gated] and [arm64_emit_ti_tier_dispatch_fn].
 arm64_intrinsics_self_check() -> int {
-  d = arm64_emit_ti_tier_dispatch_fn(16384, 1032192);
-  ok = arm64_ti_emit_gated(0, 16384, true, true).len == 28
-    && arm64_ti_emit_gated(0, 16384, false, true).len == 0
-    && arm64_ti_emit_gated(7, 16384, true, true).len == 0
-    && arm64_ti_emit_gated(7, 0, true, false).len == 0
-    && arm64_ti_emit_gated(18, 1032192, true, true).len == 16
-    && arm64_ti_emit_gated(21, 1032192, true, true).len == 16
+  neon = A64T_ISA[#neon];
+  crypto = A64T_ISA[#cryptoAll];
+  d = arm64_emit_ti_tier_dispatch_fn(neon, crypto);
+  ok = arm64_ti_emit_gated(A64T_ID[#popcnt], neon, true, true).len == 28
+    && arm64_ti_emit_gated(A64T_ID[#popcnt], neon, false, true).len == 0
+    && arm64_ti_emit_gated(A64T_ID[#fsqrt], neon, true, true).len == 0
+    && arm64_ti_emit_gated(A64T_ID[#fsqrt], 0, true, false).len == 0
+    && arm64_ti_emit_gated(A64T_ID[#aese], crypto, true, true).len == 16
+    && arm64_ti_emit_gated(A64T_ID[#pmull], crypto, true, true).len == 16
     && d.len > 48;
   if ok then 1 else 0
 }

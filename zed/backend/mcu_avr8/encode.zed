@@ -1,0 +1,371 @@
+//! `zed::backend::mcu_avr8::encode` (`zed/backend/mcu_avr8/encode.zed`, `PortCaps = []`).
+//!
+//! Algorithmic pure-Zed AVR8 16-bit and 32-bit instruction encoder and decoder built on bijective opcode maps
+//! (`BiMap` + `.inv`) and explicit bitfield packing/unpacking. Covers `ATmega328P`, `ATmega2560` (22-bit
+//! `JMP`/`CALL`), and `ATtiny` (`RJMP`/`RCALL`) instruction sets with fail-closed operand range validation
+//! and `decode_avr(encode_avr(i), 0) == i` round-trip fidelity.
+
+/// Bitfield masks, shifts, and architectural bounds for AVR8 encoding/decoding.
+local AVR_K = {
+  #reg_max -> 31,
+  #upper_reg_min -> 16,
+  #imm8_max -> 255,
+  #io_max -> 63,
+  #iobit_port_max -> 31,
+  #iobit_bit_max -> 7,
+  #rel12_min -> -2048,
+  #rel12_max -> 2047,
+  #rel7_min -> -64,
+  #rel7_max -> 63,
+  #addr22_max -> 4194303,
+  #addr16_max -> 65535,
+  #mask1 -> 1,
+  #mask3 -> 7,
+  #mask4 -> 15,
+  #mask5 -> 31,
+  #mask6 -> 63,
+  #mask7 -> 127,
+  #mask8 -> 255,
+  #mask12 -> 4095,
+  #mask16 -> 65535,
+  #mask_stack_mem -> 0xFE0F,
+  #mask_unary -> 0xFE00,
+  #base_unary -> 0x9400,
+  #base_io -> 0xB000,
+  #base_iobit -> 0x9800,
+  #base_br -> 0xF000,
+  #top5_br -> 0x1E,
+  #top6_iobit -> 0x26,
+  #top4_io -> 0x0B,
+  #sign7_bit -> 64,
+  #sign7_sub -> 128,
+  #sign12_bit -> 2048,
+  #sign12_sub -> 4096,
+};
+
+/// Fail-closed AVR8 encode/decode error union.
+type AvrEncErr = #badReg
+  | #badUpperReg
+  | #badImm8
+  | #badIoPort
+  | #badIoBit
+  | #badRel12
+  | #badRel7
+  | #badAddr22
+  | #badAddr16
+  | #unknownOpcode
+  | #truncated32
+  | #outOfBounds;
+
+/// Zero-operand 16-bit AVR8 opcodes.
+type AvrZeroOp = #nop | #ret | #reti | #sleep | #wdr | #icall | #ijmp | #lpm | #sec | #clc | #sei | #cli;
+
+/// Two-register 16-bit AVR8 ALU/move/multiply opcodes (`Rd`, `Rr` in `0..=31`).
+type AvrRrOp = #cpc | #sbc | #add | #cpse | #cp | #sub | #adc | #and | #eor | #or | #mov | #mul;
+
+/// Upper-register immediate 16-bit AVR8 opcodes (`Rd` in `16..=31`, `K` in `0..=255`).
+type AvrImmOp = #cpi | #sbci | #subi | #ori | #andi | #ldi;
+
+/// Single-register 16-bit AVR8 unary ALU/shift opcodes (`Rd` in `0..=31`).
+type AvrUnaryOp = #com | #neg | #swap | #inc | #asr | #lsr | #ror | #dec;
+
+/// Stack push/pop 16-bit AVR8 opcodes (`Rd` in `0..=31`).
+type AvrStackOp = #pop | #push;
+
+/// Direct I/O port 16-bit opcodes (`Rd` in `0..=31`, `A` in `0..=63`).
+type AvrIoOp = #inPort | #outPort;
+
+/// Lower I/O bit-manipulation/skip 16-bit opcodes (`A` in `0..=31`, `b` in `0..=7`).
+type AvrIoBitOp = #cbi | #sbic | #sbi | #sbis;
+
+/// 12-bit signed PC-relative jump/call opcodes (`k` in `-2048..=2047`).
+type AvrRelOp = #rjmp | #rcall;
+
+/// 7-bit signed conditional SREG branch opcodes (`k` in `-64..=63`).
+type AvrBrOp = #brcs | #breq | #brmi | #brlt | #brcc | #brne | #brpl | #brge;
+
+/// 32-bit 22-bit-target absolute jump/call opcodes (`k` in `0..=4194303`).
+type AvrJump32Op = #jmp | #call;
+
+/// 32-bit direct 16-bit-address SRAM load/store opcodes (`Rd` in `0..=31`, `addr` in `0..=65535`).
+type AvrMem32Op = #lds | #sts;
+
+/// Closed AVR8 instruction representation (16-bit and 32-bit formats).
+type AvrInst = #zero(AvrZeroOp)
+  | #rr(AvrRrOp, int, int)
+  | #imm(AvrImmOp, int, int)
+  | #unary(AvrUnaryOp, int)
+  | #stack(AvrStackOp, int)
+  | #io(AvrIoOp, int, int)
+  | #ioBit(AvrIoBitOp, int, int)
+  | #rel(AvrRelOp, int)
+  | #branch(AvrBrOp, int)
+  | #jump32(AvrJump32Op, int)
+  | #mem32(AvrMem32Op, int, int);
+
+/// Result of decoding one 16-bit or 32-bit AVR8 instruction from a word stream.
+struct AvrDecoded { inst: AvrInst, words_consumed: int }
+
+/// BiMap of exact 16-bit zero-operand opcodes.
+AVR_ZERO_OP = {
+  #nop <-> 0x0000,
+  #ret <-> 0x9508,
+  #reti <-> 0x9518,
+  #sleep <-> 0x9588,
+  #wdr <-> 0x95A8,
+  #icall <-> 0x9509,
+  #ijmp <-> 0x9409,
+  #lpm <-> 0x95C8,
+  #sec <-> 0x9408,
+  #clc <-> 0x9488,
+  #sei <-> 0x9478,
+  #cli <-> 0x94F8,
+};
+
+/// BiMap of 6-bit prefixes (bits `15..10`) for 2-register opcodes.
+AVR_RR_OP = {
+  #cpc <-> 0x01,
+  #sbc <-> 0x02,
+  #add <-> 0x03,
+  #cpse <-> 0x04,
+  #cp <-> 0x05,
+  #sub <-> 0x06,
+  #adc <-> 0x07,
+  #and <-> 0x08,
+  #eor <-> 0x09,
+  #or <-> 0x0A,
+  #mov <-> 0x0B,
+  #mul <-> 0x27,
+};
+
+/// BiMap of 4-bit prefixes (bits `15..12`) for upper-register immediate opcodes.
+AVR_IMM_OP = { #cpi <-> 0x03, #sbci <-> 0x04, #subi <-> 0x05, #ori <-> 0x06, #andi <-> 0x07, #ldi <-> 0x0E };
+
+/// BiMap of low-nibble sub-opcodes (`bits 3..0`) under `1001 010 ddddd ssss`.
+AVR_UNARY_OP = {
+  #com <-> 0x00,
+  #neg <-> 0x01,
+  #swap <-> 0x02,
+  #inc <-> 0x03,
+  #asr <-> 0x05,
+  #lsr <-> 0x06,
+  #ror <-> 0x07,
+  #dec <-> 0x0A,
+};
+
+/// BiMap of base words (`mask 0xFE0F`) for stack `POP`/`PUSH`.
+AVR_STACK_OP = { #pop <-> 0x900F, #push <-> 0x920F };
+
+/// BiMap of direction bit (`bit 11`) for `IN`/`OUT`.
+AVR_IO_OP = { #inPort <-> 0, #outPort <-> 1 };
+
+/// BiMap of 2-bit sub-opcodes (`bits 9..8`) under `1001 10oo AAAAA bbb`.
+AVR_IOBIT_OP = { #cbi <-> 0, #sbic <-> 1, #sbi <-> 2, #sbis <-> 3 };
+
+/// BiMap of 4-bit prefixes (`bits 15..12`) for 12-bit relative `RJMP`/`RCALL`.
+AVR_REL_OP = { #rjmp <-> 0x0C, #rcall <-> 0x0D };
+
+/// BiMap of `(polarity << 3) | sreg_bit` for 7-bit conditional SREG branches.
+AVR_BR_OP = {
+  #brcs <-> 0x00,
+  #breq <-> 0x01,
+  #brmi <-> 0x02,
+  #brlt <-> 0x04,
+  #brcc <-> 0x08,
+  #brne <-> 0x09,
+  #brpl <-> 0x0A,
+  #brge <-> 0x0C,
+};
+
+/// BiMap of bit-1 selector under `1001 010 kkkkk 11ok` for 32-bit `JMP`/`CALL`.
+AVR_JUMP32_OP = { #jmp <-> 0, #call <-> 1 };
+
+/// BiMap of base words (`mask 0xFE0F`) for 32-bit `LDS`/`STS`.
+AVR_MEM32_OP = { #lds <-> 0x9000, #sts <-> 0x9200 };
+
+local is_reg(r: int) -> bool = r >= 0 && r <= AVR_K[#reg_max];
+
+local is_upper_reg(r: int) -> bool = r >= AVR_K[#upper_reg_min] && r <= AVR_K[#reg_max];
+
+local sign_ext7(v: int) -> int = if v >= AVR_K[#sign7_bit] then v - AVR_K[#sign7_sub] else v;
+
+local sign_ext12(v: int) -> int = if v >= AVR_K[#sign12_bit] then v - AVR_K[#sign12_sub] else v;
+
+/// Encodes one AVR8 instruction into 1 (16-bit) or 2 (32-bit) little-endian 16-bit words.
+encode_avr(ins: AvrInst) -> Vec(int) | AvrEncErr = match ins {
+  #zero(op) -> [AVR_ZERO_OP[op]],
+  #rr(op, rd, rr) -> if !is_reg(rd) || !is_reg(rr) { #badReg } else {
+    hi_r = shl(bitAnd(shr(rr, 4), AVR_K[#mask1]), 9);
+    [bitOr(bitOr(shl(AVR_RR_OP[op], 10), hi_r), bitOr(shl(rd, 4), bitAnd(rr, AVR_K[#mask4])))]
+  },
+  #imm(op, rd, k) -> if !is_upper_reg(rd) { #badUpperReg } else if k < 0 || k > AVR_K[#imm8_max] {
+    #badImm8
+  } else {
+    hi_k = shl(bitAnd(shr(k, 4), AVR_K[#mask4]), 8);
+    lo_d = shl(rd - AVR_K[#upper_reg_min], 4);
+    [bitOr(bitOr(shl(AVR_IMM_OP[op], 12), hi_k), bitOr(lo_d, bitAnd(k, AVR_K[#mask4])))]
+  },
+  #unary(op, rd) -> if !is_reg(rd) { #badReg } else {
+    [bitOr(bitOr(AVR_K[#base_unary], shl(rd, 4)), AVR_UNARY_OP[op])]
+  },
+  #stack(op, rd) -> if !is_reg(rd) { #badReg } else { [bitOr(AVR_STACK_OP[op], shl(rd, 4))] },
+  #io(op, rd, a) -> if !is_reg(rd) { #badReg } else if a < 0 || a > AVR_K[#io_max] { #badIoPort } else {
+    hi_a = shl(bitAnd(shr(a, 4), 3), 9);
+    dir = shl(AVR_IO_OP[op], 11);
+    [bitOr(bitOr(AVR_K[#base_io], dir), bitOr(hi_a, bitOr(shl(rd, 4), bitAnd(a, AVR_K[#mask4]))))]
+  },
+  #ioBit(op, a, b) -> if a < 0 || a > AVR_K[#iobit_port_max] { #badIoPort } else if b < 0
+    || b > AVR_K[#iobit_bit_max] { #badIoBit } else {
+    [bitOr(bitOr(AVR_K[#base_iobit], shl(AVR_IOBIT_OP[op], 8)), bitOr(shl(a, 3), b))]
+  },
+  #rel(op, k) -> if k < AVR_K[#rel12_min] || k > AVR_K[#rel12_max] { #badRel12 } else {
+    [bitOr(shl(AVR_REL_OP[op], 12), bitAnd(k, AVR_K[#mask12]))]
+  },
+  #branch(op, k) -> if k < AVR_K[#rel7_min] || k > AVR_K[#rel7_max] { #badRel7 } else {
+    code = AVR_BR_OP[op];
+    pol = shl(bitAnd(shr(code, 3), AVR_K[#mask1]), 10);
+    sreg = bitAnd(code, AVR_K[#mask3]);
+    [bitOr(bitOr(AVR_K[#base_br], pol), bitOr(shl(bitAnd(k, AVR_K[#mask7]), 3), sreg))]
+  },
+  #jump32(op, k) -> if k < 0 || k > AVR_K[#addr22_max] { #badAddr22 } else {
+    hi5 = shl(bitAnd(shr(k, 17), AVR_K[#mask5]), 4);
+    b16 = bitAnd(shr(k, 16), AVR_K[#mask1]);
+    sel = shl(AVR_JUMP32_OP[op], 1);
+    w0 = bitOr(bitOr(0x940C, sel), bitOr(hi5, b16));
+    [w0, bitAnd(k, AVR_K[#mask16])]
+  },
+  #mem32(op, rd, addr) -> if !is_reg(rd) { #badReg } else if addr < 0 || addr > AVR_K[#addr16_max] {
+    #badAddr16
+  } else { [bitOr(AVR_MEM32_OP[op], shl(rd, 4)), addr] },
+};
+
+local decode_word_0x9xxx(w0: int, words: Vec(int), pos: int) -> AvrDecoded | AvrEncErr {
+  masked = bitAnd(w0, AVR_K[#mask_stack_mem]);
+  rd = bitAnd(shr(w0, 4), AVR_K[#mask5]);
+  match AVR_STACK_OP.inv[masked] {
+    #notFound -> match AVR_MEM32_OP.inv[masked] {
+      #notFound -> if bitAnd(w0, AVR_K[#mask_unary]) == AVR_K[#base_unary] {
+        sub = bitAnd(w0, AVR_K[#mask4]);
+        if sub >= 12 {
+          if pos + 1 >= words.len { #truncated32 } else {
+            w1 = words[pos + 1] else #outOfBounds -> 0;
+            sel = bitAnd(shr(sub, 1), AVR_K[#mask1]);
+            jop = AVR_JUMP32_OP.inv[sel];
+            k = bitOr(bitOr(shl(rd, 17), shl(bitAnd(sub, AVR_K[#mask1]), 16)), bitAnd(w1, AVR_K[#mask16]));
+            AvrDecoded(inst: #jump32(jop, k), words_consumed: 2)
+          }
+        } else {
+          match AVR_UNARY_OP.inv[sub] {
+            #notFound -> #unknownOpcode,
+            uop -> AvrDecoded(inst: #unary(uop, rd), words_consumed: 1),
+          }
+        }
+      } else if shr(w0, 10) == AVR_K[#top6_iobit] {
+        sub = bitAnd(shr(w0, 8), 3);
+        a = bitAnd(shr(w0, 3), AVR_K[#mask5]);
+        b = bitAnd(w0, AVR_K[#mask3]);
+        AvrDecoded(inst: #ioBit(AVR_IOBIT_OP.inv[sub], a, b), words_consumed: 1)
+      } else { #unknownOpcode },
+      mop -> if pos + 1 >= words.len { #truncated32 } else {
+        w1 = words[pos + 1] else #outOfBounds -> 0;
+        AvrDecoded(inst: #mem32(mop, rd, bitAnd(w1, AVR_K[#mask16])), words_consumed: 2)
+      },
+    },
+    sop -> AvrDecoded(inst: #stack(sop, rd), words_consumed: 1),
+  }
+}
+
+/// Decodes one 16-bit or 32-bit AVR8 instruction starting at word index [pos].
+decode_avr(words: Vec(int), pos: int) -> AvrDecoded | AvrEncErr = if pos < 0 || pos >= words.len {
+  #outOfBounds
+} else {
+  w0 = bitAnd(words[pos] else #outOfBounds -> 0, AVR_K[#mask16]);
+  match AVR_ZERO_OP.inv[w0] {
+    #notFound -> {
+      top4 = shr(w0, 12);
+      top5 = shr(w0, 11);
+      top6 = shr(w0, 10);
+      match AVR_RR_OP.inv[top6] {
+        #notFound -> match AVR_IMM_OP.inv[top4] {
+          #notFound -> match AVR_REL_OP.inv[top4] {
+            #outOfBounds -> if top4 == AVR_K[#top4_io] {
+              dir = bitAnd(shr(w0, 11), AVR_K[#mask1]);
+              rd = bitAnd(shr(w0, 4), AVR_K[#mask5]);
+              a = bitOr(shl(bitAnd(shr(w0, 9), 3), 4), bitAnd(w0, AVR_K[#mask4]));
+              AvrDecoded(inst: #io(AVR_IO_OP.inv[dir], rd, a), words_consumed: 1)
+            } else if top5 == AVR_K[#top5_br] {
+              code = bitOr(shl(bitAnd(shr(w0, 10), AVR_K[#mask1]), 3), bitAnd(w0, AVR_K[#mask3]));
+              k = sign_ext7(bitAnd(shr(w0, 3), AVR_K[#mask7]));
+              match AVR_BR_OP.inv[code] {
+                #notFound -> #unknownOpcode,
+                bop -> AvrDecoded(inst: #branch(bop, k), words_consumed: 1),
+              }
+            } else { decode_word_0x9xxx(w0, words, pos) },
+            rop -> AvrDecoded(inst: #rel(rop, sign_ext12(bitAnd(w0, AVR_K[#mask12]))), words_consumed: 1),
+          },
+          iop -> {
+            rd = AVR_K[#upper_reg_min] + bitAnd(shr(w0, 4), AVR_K[#mask4]);
+            k = bitOr(shl(bitAnd(shr(w0, 8), AVR_K[#mask4]), 4), bitAnd(w0, AVR_K[#mask4]));
+            AvrDecoded(inst: #imm(iop, rd, k), words_consumed: 1)
+          },
+        },
+        rrop -> {
+          rd = bitAnd(shr(w0, 4), AVR_K[#mask5]);
+          rr = bitOr(shl(bitAnd(shr(w0, 9), AVR_K[#mask1]), 4), bitAnd(w0, AVR_K[#mask4]));
+          AvrDecoded(inst: #rr(rrop, rd, rr), words_consumed: 1)
+        },
+      }
+    },
+    zop -> AvrDecoded(inst: #zero(zop), words_consumed: 1),
+  }
+};
+
+local struct AvrProgAcc { out: Vec(int), err: AvrEncErr | #ok }
+
+/// Encodes a sequence of AVR8 instructions into a flat 16-bit word buffer.
+encode_avr_program(insts: Vec(AvrInst)) -> Vec(int) | AvrEncErr {
+  st = loop i {
+    initial .acc = AvrProgAcc(out: [], err: #ok);
+    while i < insts.len;
+    ins = insts[i] else #outOfBounds -> #zero(#nop);
+    acc' = match acc.err {
+      #ok -> match encode_avr(ins) {
+        (ws is Vec(int)) -> {
+          merged = loop j {
+            initial .buf: Vec(int) = acc.out;
+            while j < ws.len;
+            buf' = buf.push(ws[j] else #outOfBounds -> 0);
+          }.buf;
+          AvrProgAcc(out: merged, err: #ok)
+        },
+        e -> AvrProgAcc(out: acc.out, err: e),
+      },
+      e -> AvrProgAcc(out: acc.out, err: e),
+    };
+  }.acc;
+  match st.err { #ok -> st.out, e -> e }
+}
+
+/// Converts a 16-bit AVR8 instruction word stream into little-endian Flash bytes.
+avr_words_to_bytes(words: Vec(int)) -> Vec(int) = loop i {
+  initial .out: Vec(int) = [];
+  while i < words.len;
+  w = words[i] else #outOfBounds -> 0;
+  out' = out.push(bitAnd(w, AVR_K[#mask8])).push(bitAnd(shr(w, 8), AVR_K[#mask8]));
+}.out;
+
+/// Structural equality for two [AvrInst] values.
+avr_inst_eq(a: AvrInst, b: AvrInst) -> bool = match (a, b) {
+  (#zero(x), #zero(y)) -> AVR_ZERO_OP[x] == AVR_ZERO_OP[y],
+  (#rr(ox, d1, r1), #rr(oy, d2, r2)) -> AVR_RR_OP[ox] == AVR_RR_OP[oy] && d1 == d2 && r1 == r2,
+  (#imm(ox, d1, k1), #imm(oy, d2, k2)) -> AVR_IMM_OP[ox] == AVR_IMM_OP[oy] && d1 == d2 && k1 == k2,
+  (#unary(ox, d1), #unary(oy, d2)) -> AVR_UNARY_OP[ox] == AVR_UNARY_OP[oy] && d1 == d2,
+  (#stack(ox, d1), #stack(oy, d2)) -> AVR_STACK_OP[ox] == AVR_STACK_OP[oy] && d1 == d2,
+  (#io(ox, d1, a1), #io(oy, d2, a2)) -> AVR_IO_OP[ox] == AVR_IO_OP[oy] && d1 == d2 && a1 == a2,
+  (#ioBit(ox, a1, b1), #ioBit(oy, a2, b2)) -> AVR_IOBIT_OP[ox] == AVR_IOBIT_OP[oy] && a1 == a2 && b1 == b2,
+  (#rel(ox, k1), #rel(oy, k2)) -> AVR_REL_OP[ox] == AVR_REL_OP[oy] && k1 == k2,
+  (#branch(ox, k1), #branch(oy, k2)) -> AVR_BR_OP[ox] == AVR_BR_OP[oy] && k1 == k2,
+  (#jump32(ox, k1), #jump32(oy, k2)) -> AVR_JUMP32_OP[ox] == AVR_JUMP32_OP[oy] && k1 == k2,
+  (#mem32(ox, d1, a1), #mem32(oy, d2, a2)) -> AVR_MEM32_OP[ox] == AVR_MEM32_OP[oy] && d1 == d2 && a1 == a2,
+  _ -> false,
+};

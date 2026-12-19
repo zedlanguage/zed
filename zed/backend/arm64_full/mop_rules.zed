@@ -35,11 +35,28 @@ meets_writes_gpr_rd(op: int) -> bool = op <= A64_OP[#subs_imm]
   || op >= A64_OP[#bic_reg] && op <= A64_OP[#extr]
   || op >= A64_CLEVER_OP[#and_imm] && op <= A64_CLEVER_OP[#eor_imm];
 
+local meets_is_pre_prologue_early_ret(inst: ArmInst, sp_d: int, fp_s: int, fp_set: int) -> bool {
+  op = inst.op;
+  sp_d == 0
+    && fp_s == FRAME_SAVED[#none]
+    && fp_set == 0
+    && (op == A64_OP[#cmp_imm] && inst.rd == A64_REG[#zr] && !a64_is_frame_or_sp(inst.rn)
+      || op == A64_OP[#b_cond]
+      || (op == A64_OP[#cbz] || op == A64_OP[#cbnz]) && !a64_is_frame_or_sp(inst.rd)
+      || (op == A64_OP[#movz] || op == A64_OP[#movn] || op == A64_OP[#movk]) && inst.rd == A64_REG[#x0]
+      || op == A64_OP[#orr_reg]
+        && inst.rd == A64_REG[#x0]
+        && inst.rn == A64_REG[#zr]
+        && !a64_is_frame_or_sp(inst.rm)
+      || op == A64_OP[#ret] && inst.rn == A64_REG[#lr])
+}
+
 meets_is_prologue_op(inst: ArmInst, sp_d: int, fp_s: int, fp_set: int) -> bool {
   op = inst.op;
   scaled = a64_scaled_add_imm(inst.imm, inst.shift);
   is_save = a64_is_callee_saved_gpr(inst.rd);
-  op == A64_OP[#sub_imm] && inst.rd == A64_REG[#sp] && inst.rn == A64_REG[#sp] && scaled > 0
+  meets_is_pre_prologue_early_ret(inst, sp_d, fp_s, fp_set)
+    || op == A64_OP[#sub_imm] && inst.rd == A64_REG[#sp] && inst.rn == A64_REG[#sp] && scaled > 0
     || op == A64_OP[#stp_pre]
       && inst.rn == A64_REG[#sp]
       && inst.rd == A64_REG[#fp]

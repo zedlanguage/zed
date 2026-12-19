@@ -157,7 +157,11 @@ peel_decl_annots_list(ast: AstArena, decl_id: DeclId) -> ([Annot], DeclId) {
     while !done;
     match arena_decl(ast, cur) {
       #annotated(a) -> {
-        annots' = annots ++ a.annots;
+        annots' = loop k {
+          initial .acc = annots;
+          while k < a.annots.len;
+          acc' = match a.annots[k] { #outOfBounds -> acc, x -> acc.push(x) };
+        }.acc;
         cur' = a.decl;
       },
       _ -> {
@@ -431,10 +435,10 @@ collect_structural_record_fields(
           }.a;
         },
         #or(ms) -> {
-          stk' = rest ++ ms;
+          stk' = push_all_ints(rest, ms);
         },
         #and(ms) -> {
-          stk' = rest ++ ms;
+          stk' = push_all_ints(rest, ms);
         },
         #name(path) -> if path.len > 0 {
           sym = path[path.len - 1] else #outOfBounds -> SymId(raw: 0);
@@ -455,4 +459,11 @@ collect_structural_record_fields(
       };
     },
   };
+}.out;
+
+/// Appends all type-id integers in [src] onto [dst] in `O(src.len)` time.
+local push_all_ints(dst: [int], src: [int]) -> [int] = loop i {
+  initial .out = dst;
+  while i < src.len;
+  out' = match src[i] { #outOfBounds -> out, x -> out.push(x) };
 }.out;

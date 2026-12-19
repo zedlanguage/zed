@@ -4,11 +4,11 @@
 //! 1. Early-return shrink-wrapping before prologue (`if arg cmp C { return base }`), and
 //! 2. General 1-arm and 2-target (`x == y` and `x != y`) CFG if-conversion to branchless `CSEL`.
 
-import consts.{A64_REG, A64_COND, A64_ENC, A64_OP};
+import consts.{A64_REG, A64_COND, A64_OP};
 import encode.{mk_inst};
 import ir.{IrFunc};
 import ir_consts.{IR_OP};
-import isa_tiers.{fill_i, gi, set_i};
+import isa_tiers.{gi};
 import lower_ops.{emit_int_alu, emit_load_vreg, emit_mov_imm64, emit_store_vreg, emit_w};
 import regalloc.{RegAllocResult};
 
@@ -17,144 +17,6 @@ A64_IF_CONV = { #max_arm_insns -> 4 };
 
 /// Shrink-wrapping block threshold and condition inversion bit.
 local SHRINK_CFG = { #min_blocks -> 3, #cond_inv_bit -> 1 };
-
-// --- 1. Early-Return Shrink-Wrapping Before Prologue ---
-
-/// Verified closed base-case early-return prefix eligible for pre-prologue emission.
-///
-/// ## Fields
-/// - [arg_reg]: Incoming AAPCS64 argument register (`x0..x7`).
-/// - [cmp_imm]: 12-bit unsigned comparison immediate `C`.
-/// - [cond]: AArch64 condition code triggering the base-case return.
-/// - [ret_is_const]: `true` when base return is constant [ret_val], `false` when returning [arg_reg].
-/// - [ret_val]: Constant return value when [ret_is_const] is `true`.
-/// - [base_blk]: Basic block ID of the closed base-case return block.
-/// - [slow_blk]: Basic block ID of the slow-path continuation block.
-struct Arm64EarlyReturnPlan {
-  arg_reg: int,
-  cmp_imm: int,
-  cond: int,
-  ret_is_const: bool,
-  ret_val: int,
-  base_blk: int,
-  slow_blk: int,
-}
-
-/// Maps `IR_CMP_EQ..IR_CMP_GT` to its AArch64 condition code (`-1` if not a comparison op).
-local ir_cmp_to_cond(op: int) -> int = if op == IR_OP[#cmp_eq] then A64_COND[#eq] else if op
-  == IR_OP[#cmp_ne] then A64_COND[#ne] else if op == IR_OP[#cmp_lt] then A64_COND[#lt] else if op
-  == IR_OP[#cmp_le] then A64_COND[#le] else if op == IR_OP[#cmp_gt] then A64_COND[#gt] else -1;
-
-/// Counts incoming CFG edges for each basic block in [fn] (`O(V)`).
-local count_preds_a64(fn: IrFunc) -> [int] = loop i {
-  initial .preds = fill_i(fn.num_blocks, 0);
-  while i < fn.ops.len;
-  op = gi(fn.ops, i, -1);
-  if op == IR_OP[#jmp] {
-    t = gi(fn.a0, i, -1);
-    if t >= 0 && t < fn.num_blocks {
-      preds' = set_i(preds, t, gi(preds, t, 0) + 1);
-    };
-  } else if op == IR_OP[#br_if] {
-    t1 = gi(fn.a1, i, -1);
-    t2 = gi(fn.a2, i, -1);
-    p1 = if t1 >= 0 && t1 < fn.num_blocks then set_i(preds, t1, gi(preds, t1, 0) + 1) else preds;
-    preds' = if t2 >= 0 && t2 < fn.num_blocks then set_i(p1, t2, gi(p1, t2, 0) + 1) else p1;
-  };
-}.preds;
-
-/// Finds `(start, len)` of basic block [target_blk] in [fn].
-local find_blk_span(fn: IrFunc, target_blk: int) -> (int, int) {
-  res = loop i {
-    initial .st = -1;
-    initial .ln = 0;
-    while i < fn.ops.len;
-    if gi(fn.blk, i, -1) == target_blk {
-      if st < 0 {
-        st' = i;
-      };
-      ln' = ln + 1;
-    };
-  };
-  (res.st, res.ln)
-}
-
-/// Validates that [base_blk] is a closed pure early-return block returning a constant or [param_v].
-local match_base_ret_a64(fn: IrFunc, base_blk: int, param_v: int) -> (bool, bool, int) {
-  (st, ln) = find_blk_span(fn, base_blk);
-  if st < 0 { (false, false, 0) } else if ln == 1
-    && gi(fn.ops, st, -1) == IR_OP[#ret]
-    && gi(fn.a0, st, -1) == param_v { (true, false, 0) } else if ln == 2
-    && gi(fn.ops, st, -1) == IR_OP[#const_i64]
-    && gi(fn.ops, st + 1, -1) == IR_OP[#ret]
-    && gi(fn.a0, st + 1, -1) == st { (true, true, gi(fn.imm, st, 0)) } else { (false, false, 0) }
-}
-
-/// Detects a closed base-case early-return prefix (`if arg cmp C { return base }`) in entry block 0.
-///
-/// Fails closed returning `#noShrinkWrap` when [fn] is `@cryptosafe`, block 0 has incoming edges, the
-/// parameter is stack-passed (`idx >= 8`), `C` does not fit `imm12`, or the base block is impure.
-arm64_detect_early_return_prefix(fn: IrFunc) -> Arm64EarlyReturnPlan | #noShrinkWrap {
-  if fn.cryptosafe || fn.num_blocks < SHRINK_CFG[#min_blocks] { #noShrinkWrap } else {
-    preds = count_preds_a64(fn);
-    (b0_st, b0_ln) = find_blk_span(fn, 0);
-    if gi(preds, 0, 1) != 0 || b0_st < 0 || b0_ln < 2 { #noShrinkWrap } else {
-      ti = b0_st + b0_ln - 1;
-      if gi(fn.ops, ti, -1) != IR_OP[#br_if] { #noShrinkWrap } else {
-        cmp_v = gi(fn.a0, ti, -1);
-        base_blk = gi(fn.a1, ti, -1);
-        slow_blk = gi(fn.a2, ti, -1);
-        cond = ir_cmp_to_cond(gi(fn.ops, cmp_v, -1));
-        if base_blk <= 0 || slow_blk <= 0 || base_blk == slow_blk || gi(preds, base_blk, 0) != 1 || cond < 0 {
-          #noShrinkWrap
-        } else {
-          pv = gi(fn.a0, cmp_v, -1);
-          cv = gi(fn.a1, cmp_v, -1);
-          p_idx = gi(fn.imm, pv, -1);
-          c_val = gi(fn.imm, cv, -1);
-          if gi(fn.ops, pv, -1) != IR_OP[#param]
-            || p_idx < 0
-            || p_idx >= A64_REG[#arg_count]
-            || gi(fn.ops, cv, -1) != IR_OP[#const_i64]
-            || c_val < 0
-            || c_val > A64_ENC[#imm12_mask] { #noShrinkWrap } else {
-            (ok, is_c, rval) = match_base_ret_a64(fn, base_blk, pv);
-            if !ok { #noShrinkWrap } else {
-              Arm64EarlyReturnPlan(
-                arg_reg: p_idx,
-                cmp_imm: c_val,
-                cond:,
-                ret_is_const: is_c,
-                ret_val: rval,
-                base_blk:,
-                slow_blk:,
-              )
-            }
-          }
-        }
-      }
-    }
-  }
-}
-
-/// Emits the pre-prologue early-return fast path (`cmp x_arg, #C; b.!cond slow; mov x0, base; ret; slow:`).
-arm64_emit_early_return_prefix(plan: Arm64EarlyReturnPlan) -> [int] {
-  inv_c = bitXor(plan.cond, SHRINK_CFG[#cond_inv_bit]);
-  e: [int] = [];
-  ret_seq = if plan.ret_is_const { emit_mov_imm64(e, A64_REG[#x0], plan.ret_val) } else if plan.arg_reg
-    == A64_REG[#x0] { e } else {
-    emit_w(e, mk_inst(A64_OP[#orr_reg], A64_REG[#x0], A64_REG[#zr], plan.arg_reg, 0, 0, 0, 0))
-  };
-  ret_full = emit_w(ret_seq, mk_inst(A64_OP[#ret], 0, A64_REG[#lr], 0, 0, 0, 0, 0));
-  skip_bytes = (ret_full.len + 1) * A64_ENC[#insn_bytes];
-  w0 = emit_w(e, mk_inst(A64_OP[#cmp_imm], A64_REG[#zr], plan.arg_reg, 0, 0, plan.cmp_imm, 0, 0));
-  w1 = emit_w(w0, mk_inst(A64_OP[#b_cond], 0, 0, 0, 0, skip_bytes, inv_c, 0));
-  loop k {
-    initial .out = w1;
-    while k < ret_full.len;
-    out' = out.push(gi(ret_full, k, 0));
-  }.out
-}
 
 // --- 2. General 1- & 2-Target CFG If-Conversion to `CSEL` ---
 

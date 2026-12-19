@@ -1,0 +1,126 @@
+//! Parity & edge-case tests for `#123` pure-Zed selfhost mirrors (`span`, `diag`).
+import diag.diag_catalog.{all_rules, lookup_rule};
+import diag.repair.{TextEdit, repair_apply, repair_multi, repair_single};
+import diag.sanitize.{ELISION_MARKER, build_source_window};
+import diag.text_util.{json_quote_str, repeat_str};
+import span.line_index.{line_index_new};
+import span.types.{BytePos, FileId, Span};
+
+local K = {
+  .ascii_ctrl_1 = 1;
+  .block_pad = 127;
+  .catalog_count = 397;
+  .long_line_reps = 40;
+};
+
+/// Verifies `LineIndex` 128-byte ASCII block scan, CRLF at block boundary, UTF-8, and lookup windows.
+test_span_line_index_123() -> bool {
+  crlf_boundary = repeat_str("a", K.block_pad) ++ "\r\n" ++ repeat_str("x\n", 12) ++ "end";
+  li = line_index_new(crlf_boundary);
+  c_before = li.line_col(BytePos(raw: K.block_pad));
+  c_after = li.line_col(BytePos(raw: K.block_pad + 2));
+  c_end = li.line_col(BytePos(raw: crlf_boundary.byte_len));
+  utf8_src = repeat_str("b", K.block_pad) ++ "é\n🚀ok";
+  li_u = line_index_new(utf8_src);
+  cu = li_u.line_col(BytePos(raw: utf8_src.byte_len));
+  li_e = line_index_new("");
+  ce = li_e.line_col(BytePos(raw: 0));
+  c_before.line == 1
+    && c_before.col == K.block_pad + 1
+    && c_after.line == 2
+    && c_after.col == 1
+    && c_end.line == 14
+    && c_end.col == 4
+    && cu.line == 2
+    && cu.col == 4
+    && ce.line == 1
+    && ce.col == 1
+}
+
+/// Verifies `json_quote_str` bulk slice copying across clean, sparse-escape, control, and UTF-8 strings.
+test_diag_json_quote_123() -> bool {
+  clean_ok = json_quote_str("hello_world_123") == "\"hello_world_123\"";
+  lead_ok = json_quote_str("\"abc") == "\"\\\"abc\"";
+  trail_ok = json_quote_str("abc\\") == "\"abc\\\\\"";
+  sparse_ok = json_quote_str("prefix_clean\nmid\t\"q\"\\tail")
+    == "\"prefix_clean\\nmid\\t\\\"q\\\"\\\\tail\"";
+  ctrl_ok = json_quote_str("a" ++ from_codepoint(K.ascii_ctrl_1) ++ "b") == "\"a\\u0001b\"";
+  utf8_ok = json_quote_str("café\n🚀\"ok\"") == "\"café\\n🚀\\\"ok\\\"\"";
+  clean_ok && lead_ok && trail_ok && sparse_ok && ctrl_ok && utf8_ok
+}
+
+/// Verifies `build_source_window` printable-ASCII fast path and non-ASCII/control fallback parity.
+test_diag_source_window_123() -> bool {
+  ascii_line = "let x = foo(1, 2) + bar;";
+  w1 = build_source_window(ascii_line, 0);
+  ok1 = w1.rendered == ascii_line
+    && w1.byte_to_col.len == ascii_line.byte_len + 1
+    && (w1.byte_to_col[0] else #outOfBounds -> -1) == 0
+    && (w1.byte_to_col[ascii_line.byte_len] else #outOfBounds -> -1) == ascii_line.byte_len;
+  long_ascii = repeat_str("abcdefghij", K.long_line_reps);
+  w2 = build_source_window(long_ascii, 200);
+  ok2 = w2.win_start > 0
+    && w2.win_end < long_ascii.byte_len
+    && (w2.byte_to_col[0] else #outOfBounds -> -1) == ELISION_MARKER.byte_len;
+  tab_line = "a\tb";
+  w3 = build_source_window(tab_line, 0);
+  ok3 = w3.rendered == "a    b" && w3.byte_to_col.len == 4;
+  ok1 && ok2 && ok3
+}
+
+/// Verifies `repair_apply` single-edit fast path, already-sorted multi-edit, and stable unsorted edits.
+test_diag_repair_123() -> bool {
+  fid = FileId(raw: 1);
+  src = "alpha beta gamma";
+  sp1 = Span(file: fid, start: BytePos(raw: 6), end: BytePos(raw: 10));
+  out1 = repair_apply(repair_single(sp1, "BETA", "upper"), src, fid) else _ -> "";
+  r1 = out1 == "alpha BETA gamma";
+  sp_ins = Span(file: fid, start: BytePos(raw: 5), end: BytePos(raw: 5));
+  sp_end = Span(file: fid, start: BytePos(raw: 16), end: BytePos(raw: 16));
+  unsorted = repair_multi(
+    "multi",
+    [
+      TextEdit(span: sp_end, replacement: "!"),
+      TextEdit(span: sp_ins, replacement: "1"),
+      TextEdit(span: sp_ins, replacement: "2"),
+    ],
+  );
+  out2 = repair_apply(unsorted, src, fid) else _ -> "";
+  r2 = out2 == "alpha12 beta gamma!";
+  sp_ov1 = Span(file: fid, start: BytePos(raw: 0), end: BytePos(raw: 6));
+  sp_ov2 = Span(file: fid, start: BytePos(raw: 4), end: BytePos(raw: 8));
+  out3 = repair_apply(
+    repair_multi("ov", [TextEdit(span: sp_ov1, replacement: "x"), TextEdit(span: sp_ov2, replacement: "y")]),
+    src,
+    fid,
+  )
+    else #overlappingEdits(_, _) -> "OV", _ -> "";
+  r3 = out3 == "OV";
+  r1 && r2 && r3
+}
+
+/// Verifies the 397-rule diagnostic catalog including `E_DUP_BIMAP_KEY` and `E_DUP_BIMAP_VAL`.
+test_diag_catalog_397_123() -> bool {
+  n_ok = all_rules().len == K.catalog_count;
+  k_ok = match lookup_rule("E_DUP_BIMAP_KEY") {
+    #none -> false,
+    r -> r.code == "E_DUP_BIMAP_KEY"
+      && r.title == "Duplicate static literal key in bidirectional map literal",
+  };
+  v_ok = match lookup_rule("E_DUP_BIMAP_VAL") {
+    #none -> false,
+    r -> r.code == "E_DUP_BIMAP_VAL"
+      && r.title == "Duplicate static literal value in bidirectional map literal",
+  };
+  n_ok && k_ok && v_ok
+}
+
+/// Runs all `#123` parity checks and returns `0` on full pass.
+main() -> int {
+  ok = test_span_line_index_123()
+    && test_diag_json_quote_123()
+    && test_diag_source_window_123()
+    && test_diag_repair_123()
+    && test_diag_catalog_397_123();
+  if ok then 0 else 1
+}

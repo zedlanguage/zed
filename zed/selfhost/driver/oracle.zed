@@ -130,16 +130,16 @@ struct OracleReport {
 /// Sanitized safe filename tag matching Rust `oracle::sanitize_tag`.
 sanitize_oracle_tag(tag: Utf8String) -> Utf8String {
   s = loop i {
-    initial .out = "";
+    initial .out: [Utf8String] = [];
     initial cnt = 0;
     while i < tag.byte_len && cnt < 64;
     b = str_byte(tag, i);
     ch = if is_ascii_alnum(b) || b == SLUG_BYTE[#underscore] || b == SLUG_BYTE[#hyphen] {
       str_slice_bytes(tag, i, i + 1)
     } else { "_" };
-    out' = out ++ ch;
+    out' = out.push(ch);
     cnt' = cnt + 1;
-  }.out;
+  }.out.concat("");
   if s.byte_len == 0 then "unit" else s
 }
 

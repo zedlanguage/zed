@@ -14,11 +14,7 @@ import types.float_domain.{KeyRange, f64_to_key, float_domain_from_key_range};
 import types.subtype.{arena_is_subtype};
 
 /// Builds a string consisting of [n] ASCII `'0'` characters.
-local zeros(n: int) -> Utf8String = loop i {
-  initial .out = "";
-  while i < n;
-  out' = out ++ "0";
-}.out;
+local zeros(n: int) -> Utf8String = for _ in 0..<n { "0" }.concat("");
 
 /// Bug 1: `parse_dec_f32_bits` and `parse_dec_f64_bits` must not underflow long fractional literals.
 check_float_ieee_long_frac() -> bool {

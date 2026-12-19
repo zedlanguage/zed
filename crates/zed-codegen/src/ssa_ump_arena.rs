@@ -12,7 +12,7 @@ use zed_rt::{ObjTag, builtin_atom, tag};
 use zed_verify::verify_region_arena_placements;
 use zed_zir::{
     ArenaComponent, EdgeFact, ModuleRcPlan, NodeId, NodeKind, PrimOp, RegionId, StaticMemoryPlan,
-    ValueId, ValueOrigin, ZirModule, plan_region_arenas,
+    StaticPlacement, ValueId, ValueOrigin, ZirModule, plan_region_arenas,
 };
 
 use crate::abi_map::{SsaVal, ValRepr, box_to_word, convert_repr, unbox_from_word};
@@ -51,11 +51,26 @@ impl ArenaLowerState {
         is_stack_excluded: impl Fn(ValueId) -> bool,
         scalar: &ScalarRetState,
     ) -> Self {
-        let plan = plan_region_arenas(zir, rc, mem_plan);
-        if plan.components.is_empty() || verify_region_arena_placements(zir, rc, mem_plan).is_err()
+        let mut arena_plan = mem_plan.clone();
+        for (vid, pl) in arena_plan.value_placement.iter_mut() {
+            if pl.is_stack_local()
+                && let Some(vdef) = zir.values.get(vid)
+                && let ValueOrigin::NodeOutput { node, index: 0 } = vdef.origin
+                && matches!(
+                    zir.nodes.get(node).map(|n| n.kind),
+                    Some(NodeKind::Prim(PrimOp::ArrayMake | PrimOp::TupleMake))
+                )
+            {
+                *pl = StaticPlacement::Heap;
+            }
+        }
+        let plan = plan_region_arenas(zir, rc, &mut arena_plan);
+        if plan.components.is_empty()
+            || verify_region_arena_placements(zir, rc, &arena_plan).is_err()
         {
             return Self::default();
         }
+        *mem_plan = arena_plan;
         let mut uses = vec![Vec::new(); zir.values.len()];
         for (nid, _) in zir.nodes.iter_enumerated() {
             for &iv in zir.node_inputs(nid).unwrap_or(&[]) {
@@ -143,6 +158,7 @@ fn admit_comp(
             return None;
         };
         if opt.repr(vid) != ValRepr::BoxedWord
+            || reg_results.contains(&vid)
             || is_stack_excluded(vid)
             || scalar.plan.is_skipped_alloc(nid)
             || opt.node(nid).reuse_from.is_some()
@@ -293,13 +309,11 @@ fn emit_arena_flat_i64<M: Module>(fl: &mut FuncLowerCtx<'_, '_, M>, inputs: &[Va
         let mf = MachMemFlags::trusted();
         for (i, &iv) in inputs.iter().enumerate() {
             let ev = fl.val(iv);
-            let v = match convert_repr(&mut fl.builder, ev, ValRepr::UnboxedI64) {
-                SsaVal::I64(x) => x,
-                _ => fl.builder.ins().iconst(types::I64, 0),
-            };
-            fl.builder
-                .ins()
-                .store(mf, v, wp, FLAT_DATA_OFF + (i as i32) * 8);
+            if let SsaVal::I64(v) = convert_repr(&mut fl.builder, ev, ValRepr::UnboxedI64) {
+                fl.builder
+                    .ins()
+                    .store(mf, v, wp, FLAT_DATA_OFF + (i as i32) * 8);
+            }
         }
         fl.builder.ins().jump(done, &[]);
         switch_seal(&mut fl.builder, done);

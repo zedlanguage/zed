@@ -1,0 +1,322 @@
+//! Exhaustive round-trip, 110-column wrapping, packed-import, and idempotence tests for
+//! `zed/selfhost/syntax/fmt_indent4.zed` (`DOCS/TODO §1.2`).
+
+import intern.interner.{interner_new};
+import span.types.{file_id_new};
+import syntax.fmt_indent4.{
+  canon4,
+  canon4_imports_packed,
+  canon4_indent_width,
+  canon4_is_idempotent,
+  canon4_line_width,
+  canon4_max_line_cols,
+  canon4_options_custom,
+  canon4_options_default,
+  canon4_options_for_mode,
+  canon4_scale_indent,
+  format_module_canon4,
+  format_module_canon4_with_mode,
+  format_source_canon4,
+  format_source_canon4_with_mode,
+  format_source_canon4_with_options,
+};
+import syntax.parser.{parse_module_with_mode};
+
+/// Converts a boolean check into `1` (pass) or `0` (fail).
+local ok_i(b: bool) -> int = if b then 1 else 0;
+
+/// Returns `true` iff [needle] occurs as a substring of [haystack].
+local str_contains(haystack: Utf8String, needle: Utf8String) -> bool {
+  hb = haystack.bytes();
+  nb = needle.bytes();
+  if nb.len == 0 { true } else if nb.len > hb.len { false } else {
+    limit = hb.len - nb.len + 1;
+    loop i {
+      initial .found = false;
+      while i < limit && !found;
+      matched = loop j {
+        initial .eq = true;
+        while j < nb.len && eq;
+        eq' = (hb[i + j] else #outOfBounds -> -1) == (nb[j] else #outOfBounds -> -2);
+      }.eq;
+      if matched {
+        found' = true;
+      };
+    }.found
+  }
+}
+
+/// Runs `canon4` and verifies exact idempotence (`canon4(canon4(x)) == canon4(x)`), returning formatted text
+/// or `""` on failure.
+local canon4_checked(src: Utf8String) -> Utf8String = match canon4(src) {
+  #parseFailed(_) -> "",
+  #reparseFailed(_) -> "",
+  #astMismatch(_) -> "",
+  #commentRelocated(_) -> "",
+  first -> match canon4(first) {
+    #parseFailed(_) -> "",
+    #reparseFailed(_) -> "",
+    #astMismatch(_) -> "",
+    #commentRelocated(_) -> "",
+    second -> if second == first then first else "",
+  },
+};
+
+/// 1. Core option, indent-scaling, and helper unit invariants (6 checks).
+local test_options_and_helpers() -> int {
+  opt_def = canon4_options_default();
+  opt_leg = canon4_options_for_mode(#legacy);
+  opt_cus = canon4_options_custom(#dotAssign, 80, 4);
+  opt_fb = canon4_options_custom(#dotAssign, 0, 0);
+  c1 = ok_i(canon4_indent_width() == 4 && canon4_line_width() == 110);
+  c2 = ok_i(opt_def.indent_width == 4 && opt_def.line_width == 110 && opt_def.mode == #dotAssign);
+  c3 = ok_i(opt_leg.mode == #legacy && opt_cus.line_width == 80 && opt_fb.line_width == 110);
+  c4 = ok_i(
+    canon4_scale_indent(0, 4) == 0
+      && canon4_scale_indent(2, 4) == 4
+      && canon4_scale_indent(4, 4) == 8
+      && canon4_scale_indent(2, 0) == 4,
+  );
+  c5 = ok_i(canon4_max_line_cols("abc\nabcdef\nxy") == 6 && canon4_max_line_cols("") == 0);
+  c6 = ok_i(
+    canon4_imports_packed("import a.{x};\nimport b.{y};\n\nf() -> int = 1;\n")
+      && !canon4_imports_packed("import a.{x};\n\nimport b.{y};\n\nf() -> int = 1;\n"),
+  );
+  c1 + c2 + c3 + c4 + c5 + c6
+}
+
+/// 2. Exact 4-space indentation across 1, 2, and 3 nesting depths (5 checks).
+local test_four_space_indentation() -> int {
+  fid = file_id_new(0);
+  src_loop = "sum_to(n: int) -> int {\n  res = loop i {\n    initial .acc = 0;\n  "
+    ++ "  while i < n;\n    acc' = acc + i;\n  }.acc;\n  res\n}\n";
+  out_loop = canon4_checked(src_loop);
+  c1 = ok_i(
+    out_loop != ""
+      && str_contains(out_loop, "\n    res = loop i {\n        initial .acc = 0;\n")
+      && str_contains(out_loop, "\n        while i < n;\n        acc' = acc + i;\n    }.acc;\n"),
+  );
+
+  src_nest = "classify(x: int) -> int {\n  v = x + 1;\n  match v {\n    0 -> {\n  "
+    ++ "    a = 1;\n      a + 1\n    },\n    _ -> 3,\n  }\n}\n";
+  out_nest = canon4_checked(src_nest);
+  c2 = ok_i(
+    out_nest != ""
+      && str_contains(out_nest, "\n    v = x + 1;\n    match v {\n        0 -> {\n            a = 1;\n")
+      && str_contains(out_nest, "\n        _ -> 3,\n    }\n"),
+  );
+
+  src_struct = "/// Point record.\nstruct Point {\n  x: int,\n  y: int,\n  z: int,\n"
+    ++ "  w: int,\n  label: Utf8String,\n  tag: Utf8String,\n  weight: int,"
+    ++ "\n  score: int,\n  extra_field: int,\n}\n";
+  out_struct = canon4_checked(src_struct);
+  c3 = ok_i(
+    out_struct != ""
+      && str_contains(out_struct, "\n    x: int,\n    y: int,\n")
+      && canon4_max_line_cols(out_struct) <= 110,
+  );
+
+  src_deep = "deep(a: int, b: int) -> int {\n  base = a + 1;\n  match base {\n    "
+    ++ "1 -> loop k {\n      initial .s = 0;\n      while k < b;\n      s' ="
+    ++ " s + k;\n    }.s,\n    _ -> 0,\n  }\n}\n";
+  out_deep = canon4_checked(src_deep);
+  c4 = ok_i(
+    out_deep != ""
+      && str_contains(out_deep, "\n            initial .s = 0;\n")
+      && str_contains(out_deep, "\n        }.s,\n"),
+  );
+
+  c5 = ok_i(
+    canon4_is_idempotent(fid, src_loop, canon4_options_default())
+      && canon4_is_idempotent(fid, src_nest, canon4_options_default())
+      && canon4_is_idempotent(fid, src_struct, canon4_options_default())
+      && canon4_is_idempotent(fid, src_deep, canon4_options_default()),
+  );
+  c1 + c2 + c3 + c4 + c5
+}
+
+/// 3. Packed consecutive top-level imports and 4-space wrapped import lists (4 checks).
+local test_packed_imports() -> int {
+  fid = file_id_new(0);
+  messy_imports = "import alpha.one.{a, b};\n\n\nimport beta.two.{c, d};\n\nimport gamm"
+    ++ "a.three.{e};\n\nf(x: int) -> int = x + 1;\n";
+  out_imp = canon4_checked(messy_imports);
+  expected_imp = "import alpha.one.{a, b};\nimport beta.two.{c, d};\nimport gamma.thre"
+    ++ "e.{e};\n\nf(x: int) -> int = x + 1;\n";
+  c1 = ok_i(out_imp == expected_imp && canon4_imports_packed(out_imp));
+
+  long_import = "import syntax.format.canon_core.{BuildTask, CanonFmt, canon_close_fr"
+    ++ "ame, canon_emit_doc, canon_finish_root, canon_flush_pending, canon_n"
+    ++ "ew, canon_sym};\n\nimport span.types.{FileId};\n\ng(x: int) -> int ="
+    ++ " x;\n";
+  out_long_imp = canon4_checked(long_import);
+  c2 = ok_i(
+    out_long_imp != ""
+      && canon4_imports_packed(out_long_imp)
+      && canon4_max_line_cols(out_long_imp) <= 110
+      && str_contains(out_long_imp, "\n    BuildTask,\n    CanonFmt,\n")
+      && str_contains(out_long_imp, "\n};\nimport span.types.{FileId};\n\ng(x: int) -> int = x;\n"),
+  );
+
+  // Module doc comment before packed imports preserves blank line after module doc and packs imports.
+  doc_imports = "//! Module header.\n\nimport a.b.{x};\n\nimport c.d.{y};\n\nh() -> int = 0;\n";
+  out_doc_imp = canon4_checked(doc_imports);
+  c3 = ok_i(
+    out_doc_imp == "//! Module header.\n\nimport a.b.{x};\nimport c.d.{y};\n\nh() -> int = 0;\n"
+      && canon4_imports_packed(out_doc_imp),
+  );
+
+  c4 = ok_i(
+    canon4_is_idempotent(fid, messy_imports, canon4_options_default())
+      && canon4_is_idempotent(fid, long_import, canon4_options_default())
+      && canon4_is_idempotent(fid, doc_imports, canon4_options_default()),
+  );
+  c1 + c2 + c3 + c4
+}
+
+/// 4. 110-column wrapping under 4-space indentation, including 2-vs-4 boundary cases (5 checks).
+local test_110_col_wrapping() -> int {
+  fid = file_id_new(0);
+  // Long function signature exceeding 110 columns -> wraps params with 4-space indent.
+  long_sig = "compute_weighted_accumulator(first_parameter: int, second_parameter:"
+    ++ " int, third_parameter: int, fourth_parameter: int) -> int = first_pa"
+    ++ "rameter + second_parameter + third_parameter + fourth_parameter;\n";
+  out_sig = canon4_checked(long_sig);
+  c1 = ok_i(
+    out_sig != ""
+      && canon4_max_line_cols(out_sig) <= 110
+      && str_contains(out_sig, "\n    first_parameter: int,\n    second_parameter: int,\n"),
+  );
+
+  // Boundary case: a nested call that fits at 2-space indent (~109 cols) but exceeds 110 at 4-space indent.
+  boundary_src = "outer(a: int, b: int, c: int, d: int) -> int {\n  z = a + b;\n  comb"
+    ++ "ine_values_long_name(first_arg_value_alpha, second_arg_value_beta, t"
+    ++ "hird_arg_value_gamma, z + c + d)\n}\n";
+  out_bnd = canon4_checked(boundary_src);
+  c2 = ok_i(
+    out_bnd != ""
+      && canon4_max_line_cols(out_bnd) <= 110
+      && str_contains(out_bnd, "\n    combine_values_long_name("),
+  );
+
+  // Long binary chain wraps cleanly with 4-space continuation indent.
+  long_bin = "long_sum(alpha_val: int, beta_val: int, gamma_val: int, delta_val: i"
+    ++ "nt, eps_val: int) -> int = alpha_val + beta_val + gamma_val + delta_"
+    ++ "val + eps_val + alpha_val + beta_val + gamma_val;\n";
+  out_bin = canon4_checked(long_bin);
+  c3 = ok_i(out_bin != "" && canon4_max_line_cols(out_bin) <= 110);
+
+  // Long nested doc/line comment reflows to <= 110 columns at 4-space indentation.
+  long_cmt = "f(x: int) -> int {\n  // This is a deliberately verbose inner commen"
+    ++ "t explaining the invariant in enough detail to exceed one hundred te"
+    ++ "n columns once indented by four spaces.\n  y = x + 1;\n  y\n}\n";
+  out_cmt = canon4_checked(long_cmt);
+  c4 = ok_i(
+    out_cmt != ""
+      && canon4_max_line_cols(out_cmt) <= 110
+      && str_contains(out_cmt, "\n    // This is a deliberately verbose"),
+  );
+
+  // Narrow custom width (60 cols) also wraps cleanly and stays idempotent.
+  narrow_opt = canon4_options_custom(#dotAssign, 60, 4);
+  narrow_ok = match format_source_canon4_with_options(fid, long_sig, narrow_opt) {
+    #parseFailed(_) -> false,
+    #reparseFailed(_) -> false,
+    #astMismatch(_) -> false,
+    #commentRelocated(_) -> false,
+    out_n -> canon4_max_line_cols(out_n.formatted) <= 60 && canon4_is_idempotent(fid, long_sig, narrow_opt),
+  };
+  c5 = ok_i(
+    narrow_ok
+      && canon4_is_idempotent(fid, long_sig, canon4_options_default())
+      && canon4_is_idempotent(fid, boundary_src, canon4_options_default())
+      && canon4_is_idempotent(fid, long_bin, canon4_options_default())
+      && canon4_is_idempotent(fid, long_cmt, canon4_options_default()),
+  );
+  c1 + c2 + c3 + c4 + c5
+}
+
+/// 5. Round-trip AST equality, UTF-8 comments, `#legacy` vs `#dotAssign`, and `format_module_canon4` (5
+///    checks).
+local test_roundtrip_and_modes() -> int {
+  fid = file_id_new(0);
+  utf8_src = "/// UTF-8 doc: café & λ.\nsafe_get(xs: [int], i: int) -> int {\n  //"
+    ++ " inline note: π\n  idx = i;\n  xs[idx] else #outOfBounds -> -1\n}\n";
+  out_utf8 = canon4_checked(utf8_src);
+  c1 = ok_i(
+    out_utf8 != ""
+      && str_contains(out_utf8, "café & λ")
+      && str_contains(
+        out_utf8,
+        "\n    // inline note: π\n    idx = i;\n    xs[idx] else #outOfBounds -> -1\n",
+      ),
+  );
+
+  // Legacy mode round-trip and idempotence.
+  leg_src = "f(x: int) -> int {\n  local y = x + 1;\n  y * 2\n}\n";
+  c2 = ok_i(
+    match format_source_canon4_with_mode(fid, leg_src, #legacy) {
+      #parseFailed(_) -> false,
+      #reparseFailed(_) -> false,
+      #astMismatch(_) -> false,
+      #commentRelocated(_) -> false,
+      out_l -> str_contains(out_l.formatted, "\n    local y = x + 1;\n    y * 2\n")
+        && canon4_is_idempotent(fid, leg_src, canon4_options_for_mode(#legacy)),
+    },
+  );
+
+  // Direct AST-only entry points (`format_module_canon4` and `format_module_canon4_with_mode`).
+  (it, parsed) = parse_module_with_mode(fid, utf8_src, interner_new(), #dotAssign);
+  m1 = format_module_canon4(parsed.arena, it, parsed.top_decls);
+  m2 = format_module_canon4_with_mode(parsed.arena, it, parsed.top_decls, #dotAssign);
+  c3 = ok_i(
+    m1 == m2
+      && str_contains(m1, "\n    idx = i;\n    xs[idx] else #outOfBounds -> -1\n")
+      && canon4_is_idempotent(fid, m1, canon4_options_default()),
+  );
+
+  // Empty source and comment-only source remain valid and idempotent.
+  empty_ok = match format_source_canon4(fid, "") {
+    #parseFailed(_) -> false,
+    #reparseFailed(_) -> false,
+    #astMismatch(_) -> false,
+    #commentRelocated(_) -> false,
+    out_e -> out_e.formatted == "" && !out_e.changed,
+  };
+  cmt_only = "// just a comment\n";
+  cmt_ok = canon4_is_idempotent(fid, cmt_only, canon4_options_default());
+  c4 = ok_i(empty_ok && cmt_ok);
+
+  // Unindented / 3-space / 8-space messy inputs all converge to identical canonical 4-space output.
+  v0 = "f(x: int) -> int {\ny = x + 1;\ny\n}\n";
+  v3 = "f(x: int) -> int {\n   y = x + 1;\n   y\n}\n";
+  v8 = "f(x: int) -> int {\n        y = x + 1;\n        y\n}\n";
+  r0 = canon4_checked(v0);
+  r3 = canon4_checked(v3);
+  r8 = canon4_checked(v8);
+  c5 = ok_i(r0 != "" && r0 == r3 && r3 == r8 && str_contains(r0, "\n    y = x + 1;\n    y\n"));
+  c1 + c2 + c3 + c4 + c5
+}
+
+/// 6. Fail-closed negative controls (2 checks).
+local test_negative_controls() -> int {
+  fid = file_id_new(0);
+  bad_src = "f(x: int -> int = {\n";
+  c1 = ok_i(match format_source_canon4(fid, bad_src) { #parseFailed(_) -> true, _ -> false });
+  c2 = ok_i(!canon4_is_idempotent(fid, bad_src, canon4_options_default()));
+  c1 + c2
+}
+
+/// Total number of assertions in this test suite.
+local EXPECTED_PASSES = 27;
+
+/// Executes all 27 4-space `CanonFmt` tests and returns `0` iff every check passes.
+main() -> int {
+  passed = test_options_and_helpers()
+    + test_four_space_indentation()
+    + test_packed_imports()
+    + test_110_col_wrapping()
+    + test_roundtrip_and_modes()
+    + test_negative_controls();
+  if passed == EXPECTED_PASSES then 0 else passed - EXPECTED_PASSES
+}

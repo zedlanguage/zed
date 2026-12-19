@@ -368,12 +368,12 @@ local verify_entries_and_arities(
     prev_f' = if is_ok { fid } else { prev_f };
     prev_dir' = if is_ok { dir } else { prev_dir };
     prev_slot' = if is_ok { slot } else { prev_slot };
-    ret_delta' = if is_ok && is_ret {
-      ret_delta.set(fid, cur_r + delta) else #outOfBounds -> ret_delta
-    } else { ret_delta };
-    param_delta' = if is_ok && !is_ret {
-      param_delta.set(fid, cur_p + delta) else #outOfBounds -> param_delta
-    } else { param_delta };
+    ret_delta' = if is_ok && is_ret { ret_delta.set(fid, cur_r + delta) else #outOfBounds -> [] } else {
+      ret_delta
+    };
+    param_delta' = if is_ok && !is_ret { param_delta.set(fid, cur_p + delta) else #outOfBounds -> [] } else {
+      param_delta
+    };
     r_cnt' = if is_ok && is_ret { r_cnt + CONSTS[#stepOne] } else { r_cnt };
     p_cnt' = if is_ok && !is_ret { p_cnt + CONSTS[#stepOne] } else { p_cnt };
   };

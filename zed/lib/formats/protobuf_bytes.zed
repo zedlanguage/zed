@@ -3,7 +3,7 @@
 //! varint/fixed32/fixed64 encoders, `O(N)` `Bytes` message decoder, `O(1)` `BytesSlice` field projection, and
 //! `O(F log F)` canonical ascending field-number re-encoding. Pure, zero host I/O.
 
-local PBWB_WT = { #varint -> 0, #fixed64 -> 1, #len -> 2, #sgroup -> 3, #egroup -> 4, #fixed32 -> 5 };
+local PBWB_WT = { #varint <-> 0, #fixed64 <-> 1, #len <-> 2, #sgroup <-> 3, #egroup <-> 4, #fixed32 <-> 5 };
 
 local PBWB_C = { #bMask -> 0xFF, #vMask -> 0x7F, #vCont -> 0x80, #maxFnum -> 536870911, #maxDepth -> 64 };
 

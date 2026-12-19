@@ -229,9 +229,42 @@ region_arena_enter_token(arena: RegionArena) -> (RegionArena, int) {
 region_arena_leave_token(arena: RegionArena, token: int) -> RegionArena | RtError = if token <= 0
   || token != arena.depth
   || arena.marks.len == 0 { rt_err_ref_count("RegionArena::leave_region_token LIFO mismatch") } else {
-  empty_mark = ArenaMark(chunk_idx: -1, chunk_offset: 0, live_objects: 0, live_bytes: 0, depth: 0);
-  (rest, mark) = arena.marks.pop() else #empty -> (arena.marks, empty_mark);
-  region_arena_leave(arena with { marks = rest }, mark)
+  match arena {
+    RegionArena(
+      chunks:,
+      cur_chunk:,
+      cur_offset:,
+      live_objects:,
+      live_bytes:,
+      has_budget:,
+      max_live_bytes:,
+      peak_live_bytes:,
+      reset_count:,
+      depth:,
+      unique_poison_trips:,
+      marks:,
+    ) -> {
+      empty_mark = ArenaMark(chunk_idx: -1, chunk_offset: 0, live_objects: 0, live_bytes: 0, depth: 0);
+      (rest, mark) = marks.pop() else #empty -> ([], empty_mark);
+      region_arena_leave(
+        RegionArena(
+          chunks:,
+          cur_chunk:,
+          cur_offset:,
+          live_objects:,
+          live_bytes:,
+          has_budget:,
+          max_live_bytes:,
+          peak_live_bytes:,
+          reset_count:,
+          depth:,
+          unique_poison_trips:,
+          marks: rest,
+        ),
+        mark,
+      )
+    },
+  }
 };
 
 /// Ensures capacity for [aligned_size] bytes in [arena], reusing retained chunks before growing.

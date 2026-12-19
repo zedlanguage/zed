@@ -1,0 +1,325 @@
+//! Deterministic LEB128/bytecode verification, loop-invariant bounds-hoisting audits, and fail-closed scalar
+//! differential tests for `simd128_lower.zed` (`PortCaps = []`).
+
+import leb128.{WASM_MAX_U32, get_byte, set_byte};
+import opcodes_ext.{SIMD_OP};
+import simd128.{SIMD_PREFIX};
+import simd128_lower.{
+  DecodedSimdInst,
+  HoistPlan,
+  HoistStatus,
+  MemLoopSpec,
+  SIMD_I8X16_BITMASK,
+  Simd128Inst,
+  decode_simd128_inst,
+  emit_hoisted_bounds_guard,
+  emit_hoisted_v128_add_module,
+  emit_i32x4_add,
+  emit_i8x16_bitmask,
+  emit_simd128_inst,
+  emit_v128_load_checked,
+  emit_v128_store_checked,
+  plan_simd_bounds_hoist,
+  ref_f64x2_add,
+  ref_f64x2_mul,
+  ref_i32x4_add,
+  ref_i8x16_bitmask,
+  ref_i8x16_swizzle,
+  ref_v128_load,
+  ref_v128_store,
+  run_hoisted_i32x4_add_loop,
+  SimdModuleStats,
+  validate_simd128_module,
+  verify_hoisted_runtime_bounds,
+};
+
+/// Returns `true` iff byte arrays [a] and [b] are element-wise identical.
+local bytes_eq(a: [int], b: [int]) -> bool = if a.len != b.len { false } else {
+  loop i {
+    initial .ok = true;
+    while i < a.len && ok;
+    ok' = get_byte(a, i, -1) == get_byte(b, i, -2);
+  }.ok
+};
+
+/// Builds a deterministic test linear-memory buffer of length [n].
+local make_test_mem(n: int) -> [int] = loop i {
+  initial .buf: [int] = [];
+  while i < n;
+  buf' = buf.push((i * 37 + 13) mod 256);
+}.buf;
+
+/// Constructs a `MemLoopSpec` for hoisting positive and negative test cases.
+local make_spec(
+  trip_count: int,
+  stride: int,
+  offset: int,
+  mem_len: int,
+  base_invariant: bool,
+  mem_invariant: bool,
+  has_grow: bool,
+) -> MemLoopSpec = MemLoopSpec(
+  base_local: 0,
+  iv_local: 4,
+  stride:,
+  offset:,
+  trip_count:,
+  mem_len:,
+  base_invariant:,
+  mem_invariant:,
+  has_grow:,
+);
+
+/// Scalar unhoisted reference loop for `i32x4.add` over [mem], failing closed on OOB.
+local scalar_i32x4_add_loop(mem: [int], dst_base: int, src_a: int, src_b: int, trip_count: int) -> [int]
+  | #oobTrap {
+  if trip_count < 0 { #oobTrap } else {
+    res = loop i {
+      initial .cur = mem;
+      initial .trapped = false;
+      while i < trip_count && !trapped;
+      off = i * 16;
+      ea_a = src_a + off;
+      ea_b = src_b + off;
+      ea_d = dst_base + off;
+      if ea_a < 0
+        || ea_a + 16 > cur.len
+        || ea_b < 0
+        || ea_b + 16 > cur.len
+        || ea_d < 0
+        || ea_d + 16 > cur.len {
+        trapped' = true;
+      } else {
+        cur' = loop lane {
+          initial .m = cur;
+          while lane < 4;
+          lo = lane * 4;
+          a0 = get_byte(m, ea_a + lo, 0);
+          a1 = get_byte(m, ea_a + lo + 1, 0);
+          a2 = get_byte(m, ea_a + lo + 2, 0);
+          a3 = get_byte(m, ea_a + lo + 3, 0);
+          b0 = get_byte(m, ea_b + lo, 0);
+          b1 = get_byte(m, ea_b + lo + 1, 0);
+          b2 = get_byte(m, ea_b + lo + 2, 0);
+          b3 = get_byte(m, ea_b + lo + 3, 0);
+          va = a0 + a1 * 256 + a2 * 65536 + a3 * 16777216;
+          vb = b0 + b1 * 256 + b2 * 65536 + b3 * 16777216;
+          s = (va + vb) mod 4294967296;
+          m0 = set_byte(m, ea_d + lo, s mod 256);
+          m1 = set_byte(m0, ea_d + lo + 1, s div 256 mod 256);
+          m2 = set_byte(m1, ea_d + lo + 2, s div 65536 mod 256);
+          m' = set_byte(m2, ea_d + lo + 3, s div 16777216 mod 256);
+        }.m;
+      };
+    };
+    if res.trapped { #oobTrap } else { res.cur }
+  }
+}
+
+/// Unwraps a successful `emit_simd128_inst` result or returns `[]`.
+local emit_ok_bytes(inst: Simd128Inst, is_crypto: bool, secret: bool) -> [int] = match emit_simd128_inst(
+  [],
+  inst,
+  is_crypto,
+  secret,
+) {
+  #simdBadAlign -> [],
+  #simdBadOffset -> [],
+  #cryptosafeViolation -> [],
+  b -> b,
+};
+
+/// Checks `decode_simd128_inst(buf, 0)` against expected sub-opcode, align, offset, and byte length.
+local decode_matches(
+  buf: [int],
+  op_sub: int,
+  align: int,
+  offset: int,
+  next_pos: int,
+) -> bool = match decode_simd128_inst(buf, 0) {
+  #simdBadPrefix -> false,
+  #simdBadOpcode -> false,
+  #simdTruncated -> false,
+  #simdBadAlign -> false,
+  d -> d.op_sub == op_sub && d.align == align && d.offset == offset && d.next_pos == next_pos,
+};
+
+/// Verifies exact `0xFD` + ULEB128 bytecode encoding and round-trip decoding for all 7 SIMD128 opcodes.
+test_opcode_encoding_and_decode() -> bool {
+  b_ld0 = emit_ok_bytes(#v128Load(4, 0), false, false);
+  b_ld1 = emit_ok_bytes(#v128Load(4, 128), false, false);
+  b_ld2 = emit_ok_bytes(#v128Load(2, 16384), false, false);
+  b_st0 = emit_ok_bytes(#v128Store(4, 0), false, false);
+  b_st1 = emit_ok_bytes(#v128Store(3, 256), false, false);
+  b_swz = emit_ok_bytes(#i8x16Swizzle, true, false);
+  b_bmk = emit_ok_bytes(#i8x16Bitmask, false, false);
+  b_i32 = emit_ok_bytes(#i32x4Add, false, false);
+  b_fadd = emit_ok_bytes(#f64x2Add, false, false);
+  b_fmul = emit_ok_bytes(#f64x2Mul, false, false);
+  exact_ok = bytes_eq(b_ld0, [0xfd, 0x00, 0x04, 0x00])
+    && bytes_eq(b_ld1, [0xfd, 0x00, 0x04, 0x80, 0x01])
+    && bytes_eq(b_ld2, [0xfd, 0x00, 0x02, 0x80, 0x80, 0x01])
+    && bytes_eq(b_st0, [0xfd, 0x0b, 0x04, 0x00])
+    && bytes_eq(b_st1, [0xfd, 0x0b, 0x03, 0x80, 0x02])
+    && bytes_eq(b_swz, [0xfd, 0x0e])
+    && bytes_eq(b_bmk, [0xfd, 0x64])
+    && bytes_eq(emit_i8x16_bitmask([]), [0xfd, 0x64])
+    && bytes_eq(b_i32, [0xfd, 0xae, 0x01])
+    && bytes_eq(emit_i32x4_add([]), [0xfd, 0xae, 0x01])
+    && bytes_eq(b_fadd, [0xfd, 0xf0, 0x01])
+    && bytes_eq(b_fmul, [0xfd, 0xf2, 0x01]);
+  dec_ok = decode_matches(b_ld2, SIMD_OP[#v128Load], 2, 16384, 6)
+    && decode_matches(b_st1, SIMD_OP[#v128Store], 3, 256, 5)
+    && decode_matches(b_swz, SIMD_OP[#i8x16Swizzle], 0, 0, 2)
+    && decode_matches(b_bmk, SIMD_I8X16_BITMASK(), 0, 0, 2)
+    && decode_matches(b_i32, SIMD_OP[#i32x4Add], 0, 0, 3)
+    && decode_matches(b_fadd, SIMD_OP[#f64x2Add], 0, 0, 3)
+    && decode_matches(b_fmul, SIMD_OP[#f64x2Mul], 0, 0, 3);
+  exact_ok && dec_ok
+}
+
+/// Verifies fail-closed rejection on bad alignments, bad offsets, truncated/unknown ops, and `@cryptosafe`.
+test_opcode_negative_controls() -> bool {
+  bad_al_lo = match emit_v128_load_checked([], -1, 0) { #simdBadAlign -> true, _ -> false };
+  bad_al_hi = match emit_v128_store_checked([], 5, 0) { #simdBadAlign -> true, _ -> false };
+  bad_off = match emit_v128_load_checked([], 4, -1) { #simdBadOffset -> true, _ -> false };
+  bad_crypto = match emit_simd128_inst([], #i8x16Swizzle, true, true) {
+    #cryptosafeViolation -> true,
+    _ -> false,
+  };
+  bad_pfx = match decode_simd128_inst([0xfc, 0x00], 0) { #simdBadPrefix -> true, _ -> false };
+  bad_trunc = match decode_simd128_inst([SIMD_PREFIX()], 0) { #simdTruncated -> true, _ -> false };
+  bad_sub = match decode_simd128_inst([0xfd, 0x99, 0x01], 0) { #simdBadOpcode -> true, _ -> false };
+  bad_dec_al = match decode_simd128_inst([0xfd, 0x00, 0x05, 0x00], 0) { #simdBadAlign -> true, _ -> false };
+  bad_al_lo && bad_al_hi && bad_off && bad_crypto && bad_pfx && bad_trunc && bad_sub && bad_dec_al
+}
+
+/// Verifies single-check loop-invariant bounds hoisting (`ea + 16 <= mem_len`) and fail-closed rejections.
+test_bounds_hoisting_and_negatives() -> bool {
+  ok_spec = make_spec(64, 16, 32, 65536, true, true, false);
+  p_ok = plan_simd_bounds_hoist(ok_spec);
+  expected_end = 32 + 63 * 16 + 16;
+  hoist_ok = p_ok.hoisted
+    && p_ok.status == #hoisted
+    && p_ok.check_count == 1
+    && p_ok.min_rel_ea == 32
+    && p_ok.max_rel_end == expected_end
+    && verify_hoisted_runtime_bounds(0, ok_spec)
+    && verify_hoisted_runtime_bounds(65536 - expected_end, ok_spec)
+    && !verify_hoisted_runtime_bounds(65536 - expected_end + 1, ok_spec)
+    && !verify_hoisted_runtime_bounds(-1, ok_spec);
+  p_empty = plan_simd_bounds_hoist(make_spec(0, 16, 32, 65536, true, true, false));
+  p_grow = plan_simd_bounds_hoist(make_spec(64, 16, 32, 65536, true, true, true));
+  p_noninv = plan_simd_bounds_hoist(make_spec(64, 16, 32, 65536, false, true, false));
+  p_stride = plan_simd_bounds_hoist(make_spec(64, 0, 32, 65536, true, true, false));
+  p_off = plan_simd_bounds_hoist(make_spec(64, 16, -4, 65536, true, true, false));
+  p_ovf = plan_simd_bounds_hoist(make_spec(64, 16, WASM_MAX_U32(), 65536, true, true, false));
+  p_oob = plan_simd_bounds_hoist(make_spec(64, 16, 32, expected_end - 1, true, true, false));
+  neg_ok = !p_empty.hoisted
+    && p_empty.status == #emptyTrip
+    && !p_grow.hoisted
+    && p_grow.status == #nonInvariant
+    && p_grow.check_count == 64
+    && !p_noninv.hoisted
+    && p_noninv.status == #nonInvariant
+    && !p_stride.hoisted
+    && p_stride.status == #badStride
+    && !p_off.hoisted
+    && p_off.status == #badOffset
+    && !p_ovf.hoisted
+    && p_ovf.status == #overflowRisk
+    && !p_oob.hoisted
+    && p_oob.status == #outOfBounds;
+  guard_rej = match emit_hoisted_bounds_guard([], make_spec(64, 16, 32, 65536, true, true, true), 3) {
+    #hoistRejected -> true,
+    _ -> false,
+  };
+  guard_ok = match emit_hoisted_bounds_guard([], ok_spec, 3) {
+    #hoistRejected -> false,
+    g -> g.len > 10 && get_byte(g, g.len - 2, -1) == 0x00 && get_byte(g, g.len - 1, -1) == 0x0b,
+  };
+  hoist_ok && neg_ok && guard_rej && guard_ok
+}
+
+/// Verifies complete emitted Wasm SIMD128 hoisted-loop module passes `validate_core_module`.
+test_hoisted_module_validation() -> bool {
+  trips = [64, 0, 5000];
+  expect_valid = [1, 0, 0];
+  loop i {
+    initial .ok = true;
+    while i < trips.len && ok;
+    tc = trips[i] else #outOfBounds -> 0;
+    exp = expect_valid[i] else #outOfBounds -> 0;
+    ok' = match emit_hoisted_v128_add_module(tc, 1) {
+      #hoistRejected -> exp == 0,
+      raw -> if exp == 0 { false } else {
+        match validate_simd128_module(raw) {
+          #simdModInvalid -> false,
+          v -> raw.len > 60
+            && v.section_count == 5
+            && v.simd_op_count == 4
+            && v.preheader_guards == 3
+            && v.in_loop_traps == 0,
+        }
+      },
+    };
+  }.ok
+}
+
+/// Verifies lane-by-lane software SIMD128 reference semantics against scalar oracles.
+test_lane_semantics_differential() -> bool {
+  tbl = [10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150, 160];
+  idx = [15, 0, 16, 255, 7, 1, 14, 128, 2, 3, 4, 5, 6, 8, 9, 10];
+  swz_exp = [160, 10, 0, 0, 80, 20, 150, 0, 30, 40, 50, 60, 70, 90, 100, 110];
+  swz_ok = bytes_eq(ref_i8x16_swizzle(tbl, idx), swz_exp);
+  v_alt = [0, 128, 1, 255, 127, 128, 0, 200, 128, 0, 255, 0, 127, 128, 0, 255];
+  bmk_ok = ref_i8x16_bitmask([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]) == 0
+    && ref_i8x16_bitmask([128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128])
+      == 65535
+    && ref_i8x16_bitmask(v_alt) == 42410;
+  va = [255, 255, 255, 255, 255, 255, 255, 127, 1, 2, 3, 4, 10, 0, 0, 0];
+  vb = [1, 0, 0, 0, 1, 0, 0, 0, 5, 6, 7, 8, 20, 0, 0, 0];
+  vexp = [0, 0, 0, 0, 0, 0, 0, 128, 6, 8, 10, 12, 30, 0, 0, 0];
+  i32_ok = bytes_eq(ref_i32x4_add(va, vb), vexp);
+  fa = ref_f64x2_add([1.5, -2.25], [2.5, 4.75]);
+  fm = ref_f64x2_mul([1.5, -2.0], [4.0, 3.5]);
+  f_ok = (fa[0] else #outOfBounds -> 0.0) == 4.0
+    && (fa[1] else #outOfBounds -> 0.0) == 2.5
+    && (fm[0] else #outOfBounds -> 0.0) == 6.0
+    && (fm[1] else #outOfBounds -> 0.0) == -7.0;
+  mem = make_test_mem(32);
+  ld_ok = match ref_v128_load(mem, 16) {
+    #oobTrap -> false,
+    v -> v.len == 16 && get_byte(v, 0, -1) == get_byte(mem, 16, -2),
+  };
+  ld_oob = match ref_v128_load(mem, 17) { #oobTrap -> true, _ -> false };
+  st_oob = match ref_v128_store(mem, 17, tbl) { #oobTrap -> true, _ -> false };
+  swz_ok && bmk_ok && i32_ok && f_ok && ld_ok && ld_oob && st_oob
+}
+
+/// Verifies hoisted `i32x4.add` loop matches scalar unhoisted loop identically on valid & OOB cases.
+test_hoisted_loop_differential() -> bool {
+  mem = make_test_mem(1024);
+  r_hoist = run_hoisted_i32x4_add_loop(mem, 512, 0, 256, 16);
+  r_scal = scalar_i32x4_add_loop(mem, 512, 0, 256, 16);
+  eq_16 = match r_hoist {
+    #oobTrap -> false,
+    mh -> match r_scal { #oobTrap -> false, ms -> bytes_eq(mh, ms) },
+  };
+  r_zero = run_hoisted_i32x4_add_loop(mem, 512, 0, 256, 0);
+  eq_0 = match r_zero { #oobTrap -> false, mz -> bytes_eq(mz, mem) };
+  oob_h = match run_hoisted_i32x4_add_loop(mem, 784, 0, 256, 16) { #oobTrap -> true, _ -> false };
+  oob_s = match scalar_i32x4_add_loop(mem, 784, 0, 256, 16) { #oobTrap -> true, _ -> false };
+  eq_16 && eq_0 && oob_h && oob_s
+}
+
+/// Runs all SIMD128 lowering, bounds-hoisting, and differential tests; returns `0` iff all pass.
+main() -> int {
+  t1 = test_opcode_encoding_and_decode();
+  t2 = test_opcode_negative_controls();
+  t3 = test_bounds_hoisting_and_negatives();
+  t4 = test_hoisted_module_validation();
+  t5 = test_lane_semantics_differential();
+  t6 = test_hoisted_loop_differential();
+  if t1 && t2 && t3 && t4 && t5 && t6 { 0 } else { 1 }
+}

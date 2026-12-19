@@ -152,9 +152,13 @@ local build_topo_graph(m: ZirModule, rid: RegionId, nodes: [NodeId], idx_map: in
                   #notFound -> (a, d),
                   src -> if src != dst {
                     cur_list = a[src] else #outOfBounds -> empty_e;
-                    a2 = a.set(src, cur_list.push(dst)) else #outOfBounds -> a;
+                    a2 = if src >= 0 && src < a.len {
+                      a.set(src, cur_list.push(dst)) else #outOfBounds -> []
+                    } else { a };
                     cur_in = d[dst] else #outOfBounds -> 0;
-                    d2 = d.set(dst, cur_in + 1) else #outOfBounds -> d;
+                    d2 = if dst >= 0 && dst < d.len { d.set(dst, cur_in + 1) else #outOfBounds -> [] } else {
+                      d
+                    };
                     (a2, d2)
                   } else { (a, d) },
                 },
@@ -207,11 +211,13 @@ local run_kahn_depths(k: int, adj: [[int]], indeg0: [int]) -> [int] {
       while j < nbrs.len;
       v = nbrs[j] else #outOfBounds -> 0;
       cur_d = ds[v] else #outOfBounds -> 0;
-      if nd > cur_d {
-        ds' = ds.set(v, nd) else #outOfBounds -> ds;
+      if nd > cur_d && v >= 0 && v < ds.len {
+        ds' = ds.set(v, nd) else #outOfBounds -> [];
       };
       next_in = (ind[v] else #outOfBounds -> 1) - 1;
-      ind' = ind.set(v, next_in) else #outOfBounds -> ind;
+      if v >= 0 && v < ind.len {
+        ind' = ind.set(v, next_in) else #outOfBounds -> [];
+      };
       if next_in == 0 {
         qq' = qq.push(v);
       };

@@ -29,6 +29,13 @@ import intern.interner.{StringInterner, SymId};
 import syntax.ast.{AstArena};
 import types.arena_node.{TypeArena, TypeId};
 
+/// Appends all diagnostics in [src] onto [dst] in `O(src.len)` time.
+local push_all_diags(dst: [DiagDoc], src: [DiagDoc]) -> [DiagDoc] = loop i {
+  initial .out = dst;
+  while i < src.len;
+  out' = match src[i] { #outOfBounds -> out, x -> out.push(x) };
+}.out;
+
 /// Synthesizes coarse call-bound and static memory verdicts for one SCC member.
 local synth_call_and_memory(
   ending: EndingVerdict,
@@ -374,7 +381,7 @@ classify_scc(
         ar' = dec[0];
         cm = synth_call_and_memory(dec[1], m.analysis, ls.has_log_loop, is_rec);
         vds = emit_verdict_diagnostics(it, m, dec[1], cm[1], fuel_mm);
-        ds' = ds ++ dec[2] ++ vds;
+        ds' = push_all_diags(push_all_diags(ds, dec[2]), vds);
         verdict = DefTerminationVerdict(
           def_id: m.def_id,
           name: m.sig.name,

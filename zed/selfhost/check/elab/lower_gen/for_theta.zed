@@ -33,26 +33,16 @@ import check.elab.lower_gen_for_ops.{ForIterKind, for_rank_fact};
 import check.s4_core.util.{get_int_or};
 import check.s4_core.zir_step_types.{ScopeMark};
 
-/// Slot index of `src` inside `for` `Theta` carried outputs (`[i, len, src, acc, stopped, err, ports...]`).
-local FOR_THETA_SRC_SLOT = 2;
-
-/// Slot index of `err` inside outer `for` `Gamma` outputs (`[acc, stopped, err, ports...]`).
-local FOR_OUTER_ERR_SLOT = 2;
-
-/// Slot index of `acc` inside `for` `Theta` carried outputs (`[i, len, src, acc, stopped, err, ports...]`).
-local FOR_THETA_ACC_SLOT = 3;
-
-/// Slot index of `stopped` inside `for` `Theta` carried outputs.
-local FOR_THETA_STOPPED_SLOT = 4;
-
-/// Slot index of `err` inside `for` `Theta` carried outputs.
-local FOR_THETA_ERR_SLOT = 5;
-
-/// First threaded stdio-port slot index inside `for` `Theta` carried outputs.
-local FOR_THETA_PORT_OFFSET = 6;
-
-/// First threaded stdio-port slot index inside outer `for` `Gamma` outputs (`[acc, stopped, err, ports...]`).
-local FOR_OUTER_PORT_OFFSET = 3;
+/// Auto-total constant map of local numeric constants.
+local C = {
+  #forThetaSrcSlot -> 2,
+  #forOuterErrSlot -> 2,
+  #forThetaAccSlot -> 3,
+  #forThetaStoppedSlot -> 4,
+  #forThetaErrSlot -> 5,
+  #forThetaPortOffset -> 6,
+  #forOuterPortOffset -> 3,
+};
 
 /// Initialized `Theta` header bundle for lowering one `for` generator.
 ///
@@ -189,7 +179,7 @@ finish_for_theta(ctx: ZirLowerer, st: ForThetaCloseState, cont: ValueId, vals: [
     cont,
     next_i,
     get_int_or(st.cur_params, 1, 0),
-    get_int_or(st.cur_params, FOR_THETA_SRC_SLOT, 0),
+    get_int_or(st.cur_params, C[#forThetaSrcSlot], 0),
     st.next_acc,
     st.next_stopped,
     st.next_err,
@@ -215,11 +205,11 @@ local emit_for_outer_theta_gamma(
   br_run_params = match ctx.builder.module.regions[st.br_run] { #outOfBounds -> [], r -> r.params };
   (c1, touts) = zir_emit_theta(ctx, st.br_run, st.theta_body, br_run_params, carried_facts, st.span);
   run_res0 = [
-    get_int_or(touts, FOR_THETA_ACC_SLOT, 0),
-    get_int_or(touts, FOR_THETA_STOPPED_SLOT, 0),
-    get_int_or(touts, FOR_THETA_ERR_SLOT, 0),
+    get_int_or(touts, C[#forThetaAccSlot], 0),
+    get_int_or(touts, C[#forThetaStoppedSlot], 0),
+    get_int_or(touts, C[#forThetaErrSlot], 0),
   ];
-  run_res = append_vals_from(run_res0, touts, FOR_THETA_PORT_OFFSET);
+  run_res = append_vals_from(run_res0, touts, C[#forThetaPortOffset]);
   c2 = zir_set_region_results(c1, st.br_run, run_res);
   c3 = c2 with { cur_region = st.parent };
   outer_facts = with_port_facts([acc_f, edge_fact_typed(#bool), edge_fact_unknown()], st.port_syms);
@@ -232,7 +222,7 @@ local emit_for_outer_theta_gamma(
     outer_facts,
     st.span,
   );
-  c5 = store_for_ports(c4, st.parent, st.port_syms, outs, FOR_OUTER_PORT_OFFSET);
+  c5 = store_for_ports(c4, st.parent, st.port_syms, outs, C[#forOuterPortOffset]);
   (c6, out_v) = finalize_for_outer_val(c5, st, acc_f, outs);
   (c6, vals.push(out_v))
 }
@@ -245,7 +235,7 @@ local finalize_for_outer_val(ctx: ZirLowerer, st: ForThetaCloseState, acc_f: Edg
 ) {
   o0 = get_int_or(outs, 0, 0);
   o1 = get_int_or(outs, 1, 0);
-  o2 = get_int_or(outs, FOR_OUTER_ERR_SLOT, 0);
+  o2 = get_int_or(outs, C[#forOuterErrSlot], 0);
   if st.has_inherited_acc {
     tup_f = edge_fact_typed(#tuple([acc_f.ty, #bool, #unknown]));
     zir_emit_prim(ctx, st.parent, #tupleMake, [o0, o1, o2], tup_f, st.span)

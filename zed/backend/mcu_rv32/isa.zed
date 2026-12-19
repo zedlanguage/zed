@@ -1,0 +1,286 @@
+//! Architectural types, grouped `BiMap`s, const maps, and bitfield helpers for the pure-Zed RISC-V Embedded
+//! (`RV32IMAC` / `RV32E` + `Zba` / `Zbb`) MCU backend (`PortCaps = []`).
+
+/// Target RISC-V embedded ISA profile.
+type RvProfile = #rv32imac | #rv32e | #rv32imacZbaZbb | #rv32eZbaZbb;
+
+/// Fail-closed encoder/decoder error atoms.
+type RvEncErr = #badReg | #badImm | #misalignedImm | #unsupportedExt | #reservedEncoding | #truncatedStream;
+
+/// Closed union of supported RV32IMAC + Zba/Zbb + RV32C instruction opcodes.
+type RvOp = #add
+  | #sub
+  | #sll
+  | #slt
+  | #sltu
+  | #xor
+  | #srl
+  | #sra
+  | #or
+  | #and
+  | #mul
+  | #mulh
+  | #mulhsu
+  | #mulhu
+  | #div
+  | #divu
+  | #rem
+  | #remu
+  | #sh1add
+  | #sh2add
+  | #sh3add
+  | #andn
+  | #orn
+  | #xnor
+  | #min
+  | #minu
+  | #max
+  | #maxu
+  | #rol
+  | #ror
+  | #addi
+  | #slti
+  | #sltiu
+  | #xori
+  | #ori
+  | #andi
+  | #slli
+  | #srli
+  | #srai
+  | #rori
+  | #clz
+  | #ctz
+  | #cpop
+  | #sextB
+  | #sextH
+  | #orcB
+  | #rev8
+  | #lb
+  | #lh
+  | #lw
+  | #lbu
+  | #lhu
+  | #sb
+  | #sh
+  | #sw
+  | #beq
+  | #bne
+  | #blt
+  | #bge
+  | #bltu
+  | #bgeu
+  | #jal
+  | #jalr
+  | #lui
+  | #auipc
+  | #lrW
+  | #scW
+  | #amoswapW
+  | #amoaddW
+  | #amoxorW
+  | #amoandW
+  | #amoorW
+  | #amominW
+  | #amomaxW
+  | #amominuW
+  | #amomaxuW
+  | #ecall
+  | #ebreak
+  | #cNop
+  | #cAddi
+  | #cLi
+  | #cAddi16sp
+  | #cLui
+  | #cLwsp
+  | #cSwsp
+  | #cMv
+  | #cAdd
+  | #cJr
+  | #cJalr
+  | #cEbreak;
+
+/// Canonical decoded/encoded RISC-V instruction.
+struct RvInst { op: RvOp, rd: int, rs1: int, rs2: int, imm: int }
+
+/// Result of encoding a single RISC-V instruction.
+type RvEncResult = #enc32(int) | #enc16(int) | #encErr(RvEncErr);
+
+/// Architectural bitfield masks and fixed system/compressed words.
+RV_FMT = {
+  #m5 -> 31,
+  #m7 -> 127,
+  #m12 -> 4095,
+  #m16 -> 65535,
+  #m20 -> 1048575,
+  #cNopWord -> 0x0001,
+  #cEbreakWord -> 0x9002,
+  #ecallWord -> 0x00000073,
+  #ebreakWord -> 0x00100073,
+};
+
+/// Bijective ABI register map (`BiMap`) for core RISC-V architectural registers (`x0..x15` RV32E).
+RV_REG_ABI = {
+  #zero <-> 0,
+  #ra <-> 1,
+  #sp <-> 2,
+  #gp <-> 3,
+  #tp <-> 4,
+  #t0 <-> 5,
+  #t1 <-> 6,
+  #t2 <-> 7,
+  #s0 <-> 8,
+  #s1 <-> 9,
+  #a0 <-> 10,
+  #a1 <-> 11,
+  #a2 <-> 12,
+  #a3 <-> 13,
+  #a4 <-> 14,
+  #a5 <-> 15,
+};
+
+/// Bijective major 7-bit opcode map (`BiMap`).
+RV_OPC = {
+  #load <-> 0x03,
+  #opImm <-> 0x13,
+  #auipc <-> 0x17,
+  #store <-> 0x23,
+  #amo <-> 0x2F,
+  #op <-> 0x33,
+  #lui <-> 0x37,
+  #branch <-> 0x63,
+  #jalr <-> 0x67,
+  #jal <-> 0x6F,
+  #system <-> 0x73,
+};
+
+/// Bijective R-type `(funct7 << 3) | funct3` map (`BiMap`) covering RV32I, RV32M, Zba, and Zbb.
+RV_ALU_R = {
+  #add <-> 0x000,
+  #sll <-> 0x001,
+  #slt <-> 0x002,
+  #sltu <-> 0x003,
+  #xor <-> 0x004,
+  #srl <-> 0x005,
+  #or <-> 0x006,
+  #and <-> 0x007,
+  #sub <-> 0x100,
+  #sra <-> 0x105,
+  #mul <-> 0x008,
+  #mulh <-> 0x009,
+  #mulhsu <-> 0x00A,
+  #mulhu <-> 0x00B,
+  #div <-> 0x00C,
+  #divu <-> 0x00D,
+  #rem <-> 0x00E,
+  #remu <-> 0x00F,
+  #sh1add <-> 0x082,
+  #sh2add <-> 0x084,
+  #sh3add <-> 0x086,
+  #min <-> 0x02C,
+  #minu <-> 0x02D,
+  #max <-> 0x02E,
+  #maxu <-> 0x02F,
+  #xnor <-> 0x104,
+  #orn <-> 0x106,
+  #andn <-> 0x107,
+  #rol <-> 0x181,
+  #ror <-> 0x185,
+};
+
+/// Bijective I-type ALU `funct3` map (`BiMap`).
+RV_ALU_I = { #addi <-> 0, #slti <-> 2, #sltiu <-> 3, #xori <-> 4, #ori <-> 6, #andi <-> 7 };
+
+/// Bijective Zbb unary OP-IMM `(imm12 << 3) | funct3` map (`BiMap`).
+RV_ZBB_UNARY = {
+  #clz <-> 0x3001,
+  #ctz <-> 0x3009,
+  #cpop <-> 0x3011,
+  #sextB <-> 0x3021,
+  #sextH <-> 0x3029,
+  #orcB <-> 0x143D,
+  #rev8 <-> 0x34C5,
+};
+
+/// Bijective load, store, and branch `funct3` maps (`BiMap`).
+RV_LOAD_F3 = { #lb <-> 0, #lh <-> 1, #lw <-> 2, #lbu <-> 4, #lhu <-> 5 };
+
+RV_STORE_F3 = { #sb <-> 0, #sh <-> 1, #sw <-> 2 };
+
+RV_BR_F3 = { #beq <-> 0, #bne <-> 1, #blt <-> 4, #bge <-> 5, #bltu <-> 6, #bgeu <-> 7 };
+
+/// Bijective RV32A `funct5` map (`BiMap`, `.w` width `funct3 = 2`).
+RV_AMO_F5 = {
+  #amoaddW <-> 0x00,
+  #amoswapW <-> 0x01,
+  #lrW <-> 0x02,
+  #scW <-> 0x03,
+  #amoxorW <-> 0x04,
+  #amoorW <-> 0x08,
+  #amoandW <-> 0x0C,
+  #amominW <-> 0x10,
+  #amomaxW <-> 0x14,
+  #amominuW <-> 0x18,
+  #amomaxuW <-> 0x1C,
+};
+
+/// Constructs an [RvInst] from its architectural operands.
+mk_rv(op: RvOp, rd: int, rs1: int, rs2: int, imm: int) -> RvInst = RvInst(op:, rd:, rs1:, rs2:, imm:);
+
+/// Returns the maximum valid GPR index for [prof] (`15` for `RV32E`, `31` for `RV32IMAC`).
+rv_max_reg(prof: RvProfile) -> int = match prof {
+  #rv32e -> 15,
+  #rv32eZbaZbb -> 15,
+  #rv32imac -> 31,
+  #rv32imacZbaZbb -> 31,
+};
+
+/// Returns `true` when [prof] enables `Zba` + `Zbb` bitmanip extensions.
+rv_has_bitmanip(prof: RvProfile) -> bool = match prof {
+  #rv32imacZbaZbb -> true,
+  #rv32eZbaZbb -> true,
+  #rv32imac -> false,
+  #rv32e -> false,
+};
+
+/// Returns `true` when [op] requires the `Zba` or `Zbb` extension.
+rv_is_bitmanip_op(op: RvOp) -> bool = match op {
+  #sh1add -> true,
+  #sh2add -> true,
+  #sh3add -> true,
+  #andn -> true,
+  #orn -> true,
+  #xnor -> true,
+  #min -> true,
+  #minu -> true,
+  #max -> true,
+  #maxu -> true,
+  #rol -> true,
+  #ror -> true,
+  #rori -> true,
+  #clz -> true,
+  #ctz -> true,
+  #cpop -> true,
+  #sextB -> true,
+  #sextH -> true,
+  #orcB -> true,
+  #rev8 -> true,
+  _ -> false,
+};
+
+/// Validates register index [r] against [p] (`0..=15` for `RV32E`, `0..=31` for `RV32IMAC`).
+ok_r(r: int, p: RvProfile) -> bool = r >= 0 && r <= rv_max_reg(p);
+
+/// Extracts unsigned bitfield from [w] shifted right by [sh] and masked by [m].
+ub(w: int, sh: int[0..=31], m: int) -> int = bitAnd(shr(w, sh), m);
+
+/// Sign-extends an unsigned [bits]-wide integer [u].
+sext(u: int, bits: int[1..=31]) -> int {
+  h = shl(1, bits - 1);
+  if u >= h then u - shl(1, bits) else u
+}
+
+/// Checks whether [v] fits in a signed [bits]-wide two's-complement integer.
+in_s(v: int, bits: int[1..=31]) -> bool {
+  h = shl(1, bits - 1);
+  v >= -h && v < h
+}

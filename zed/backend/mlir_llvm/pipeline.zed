@@ -86,13 +86,16 @@ local pipe_int_to_str(val: int) -> Utf8String {
   }
 }
 
+/// Bijective GPU target ID table (`#cuda <-> 10` .. `#vulkan <-> 13`).
+local GPU_TGT = { #cuda <-> 10, #rocm <-> 11, #metal <-> 12, #vulkan <-> 13 };
+
+/// Bijective `PipelineBackend` mechanism tag table (`#cuda <-> 1` .. `#vulkan <-> 4`).
+local GPU_BE = { #cuda <-> 1, #rocm <-> 2, #metal <-> 3, #vulkan <-> 4 };
+
 /// Map GPU target (`10..=13`) to `PipelineBackend` mechanism tag (`1..=4`); fails closed with
 /// `#targetBlocker` on non-GPU targets.
-pipeline_backend_kind(target_id: int) -> int | #targetBlocker = if target_id == MPIPE[#tgt_cuda] {
-  MPIPE[#be_cuda]
-} else if target_id == MPIPE[#tgt_rocm] { MPIPE[#be_rocm] } else if target_id == MPIPE[#tgt_metal] {
-  MPIPE[#be_metal]
-} else if target_id == MPIPE[#tgt_vulkan] { MPIPE[#be_spirv] } else { #targetBlocker };
+pipeline_backend_kind(target_id: int) -> int | #targetBlocker = GPU_BE[GPU_TGT.inv[target_id]]
+  else #notFound -> #targetBlocker;
 
 /// Solve and certify a deadlock-free SDF asynchronous GPU pipeline schedule. Fails closed with
 /// `#targetBlocker` (non-GPU) or `#pipelineRejected` (deadlock/capacity/rate).

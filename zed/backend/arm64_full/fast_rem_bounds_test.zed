@@ -1,0 +1,205 @@
+//! Pure-Zed unit tests and negative controls for `zed/backend/arm64_full/fast_rem_bounds.zed`
+//! (`PortCaps = []`).
+
+import consts.{A64_OP, A64_REG};
+import decode.{decode_word};
+import fast_rem_bounds.{
+  Arm64LoopBounds1DSpec,
+  Arm64LoopBounds2DSpec,
+  arm64_can_hoist_1d_bounds,
+  arm64_can_hoist_2d_bounds,
+  arm64_emit_block_copy_idiom,
+  arm64_emit_const_fill_idiom,
+  arm64_emit_dyn_urem_pow2_guarded,
+  arm64_emit_signed_bounds_guard,
+  arm64_emit_signed_bounds_guard_8,
+  arm64_emit_strided_fill_4x,
+  arm64_emit_unroll2_counted_loop,
+  arm64_hoist_1d_bounds_guard,
+  arm64_hoist_2d_bounds_guard,
+};
+import isa_tiers.{gi};
+
+/// Returns `true` iff every 32-bit word in [ws] decodes to a valid AArch64 opcode.
+local all_decode_ok(ws: [int]) -> bool = loop i {
+  initial .ok = ws.len > 0;
+  while i < ws.len && ok;
+  if decode_word(gi(ws, i, -1)).op < 0 {
+    ok' = false;
+  };
+}.ok;
+
+/// Counts occurrences of [want_op] across all decoded words in [ws].
+local count_op(ws: [int], want_op: int) -> int = loop i {
+  initial .cnt = 0;
+  while i < ws.len;
+  if decode_word(gi(ws, i, -1)).op == want_op {
+    cnt' = cnt + 1;
+  };
+}.cnt;
+
+/// Verifies AArch64 `(d & (d - 1)) == 0 ? a & (d - 1) : a %u d` emission and `@cryptosafe` fail-closed.
+test_arm64_dyn_urem_pow2() -> bool {
+  ok_emit = match arm64_emit_dyn_urem_pow2_guarded([], A64_REG[#x0], A64_REG[#x1], A64_REG[#x2], false) {
+    #cryptosafeForbidden -> false,
+    #invalidReg -> false,
+    ws -> ws.len == 11
+      && all_decode_ok(ws)
+      && count_op(ws, A64_OP[#cbnz]) == 2
+      && count_op(ws, A64_OP[#and_reg]) == 2
+      && count_op(ws, A64_OP[#udiv]) == 1
+      && count_op(ws, A64_OP[#brk]) == 1,
+  };
+  neg_ct = match arm64_emit_dyn_urem_pow2_guarded([], A64_REG[#x0], A64_REG[#x1], A64_REG[#x2], true) {
+    #cryptosafeForbidden -> true,
+    _ -> false,
+  };
+  neg_scr = match arm64_emit_dyn_urem_pow2_guarded([], A64_REG[#x16], A64_REG[#x1], A64_REG[#x2], false) {
+    #invalidReg -> true,
+    _ -> false,
+  };
+  ok_emit && neg_ct && neg_scr
+}
+
+/// Verifies AArch64 single-compare signed bounds guard (`ea <=s len - 8` & general width) + controls.
+test_arm64_signed_bounds_guard() -> bool {
+  ok8 = match arm64_emit_signed_bounds_guard_8([], A64_REG[#x0], A64_REG[#x1], true) {
+    #unprovenNonNeg -> false,
+    #invalidReg -> false,
+    ws -> ws.len == 5
+      && all_decode_ok(ws)
+      && count_op(ws, A64_OP[#sub_imm]) == 1
+      && count_op(ws, A64_OP[#cmp_reg]) == 1
+      && count_op(ws, A64_OP[#b_cond]) == 1
+      && count_op(ws, A64_OP[#brk]) == 1,
+  };
+  ok32 = match arm64_emit_signed_bounds_guard([], A64_REG[#x2], A64_REG[#x3], 32, true) {
+    #unprovenNonNeg -> false,
+    #invalidWidth -> false,
+    #invalidReg -> false,
+    ws -> ws.len == 5 && all_decode_ok(ws),
+  };
+  neg_prov = match arm64_emit_signed_bounds_guard_8([], A64_REG[#x0], A64_REG[#x1], false) {
+    #unprovenNonNeg -> true,
+    _ -> false,
+  };
+  neg_w = match arm64_emit_signed_bounds_guard([], A64_REG[#x0], A64_REG[#x1], 5000, true) {
+    #invalidWidth -> true,
+    _ -> false,
+  };
+  neg_alias = match arm64_emit_signed_bounds_guard_8([], A64_REG[#x0], A64_REG[#x0], true) {
+    #invalidReg -> true,
+    _ -> false,
+  };
+  ok8 && ok32 && neg_prov && neg_w && neg_alias
+}
+
+/// Verifies AArch64 1D and 2D dynamic counted-loop bounds check hoisting and negative controls.
+test_arm64_hoist_1d_2d_bounds() -> bool {
+  s1 = Arm64LoopBounds1DSpec(
+    r_base: A64_REG[#x0],
+    r_trip: A64_REG[#x1],
+    r_len: A64_REG[#x2],
+    stride: 8,
+    elem_width: 8,
+    base_nonneg_proven: true,
+    trip_nonneg_proven: true,
+  );
+  ok1 = arm64_can_hoist_1d_bounds(s1)
+    && match arm64_hoist_1d_bounds_guard([], s1) {
+      #notHoistable -> false,
+      ws -> ws.len == 10
+        && all_decode_ok(ws)
+        && count_op(ws, A64_OP[#madd]) == 1
+        && count_op(ws, A64_OP[#b_cond]) == 2
+        && count_op(ws, A64_OP[#brk]) == 1,
+    };
+  neg1 = match arm64_hoist_1d_bounds_guard([], s1 with { stride = 0 }) { #notHoistable -> true, _ -> false };
+  s2 = Arm64LoopBounds2DSpec(
+    r_base: A64_REG[#x0],
+    r_rows: A64_REG[#x1],
+    r_cols: A64_REG[#x2],
+    r_len: A64_REG[#x3],
+    row_stride: 64,
+    col_stride: 8,
+    elem_width: 8,
+    nonneg_proven: true,
+  );
+  ok2 = arm64_can_hoist_2d_bounds(s2)
+    && match arm64_hoist_2d_bounds_guard([], s2) {
+      #notHoistable -> false,
+      ws -> ws.len == 15
+        && all_decode_ok(ws)
+        && count_op(ws, A64_OP[#madd]) == 2
+        && count_op(ws, A64_OP[#b_cond]) == 3
+        && count_op(ws, A64_OP[#brk]) == 1,
+    };
+  neg2_x8 = match arm64_hoist_2d_bounds_guard([], s2 with { r_len = A64_REG[#x8] }) {
+    #notHoistable -> true,
+    _ -> false,
+  };
+  neg2_prov = match arm64_hoist_2d_bounds_guard([], s2 with { nonneg_proven = false }) {
+    #notHoistable -> true,
+    _ -> false,
+  };
+  ok1 && neg1 && ok2 && neg2_x8 && neg2_prov
+}
+
+/// Verifies AArch64 `stp` constant-fill, 4x strided fill, `ldp`/`stp` block copy, and 2x unrolling idioms.
+test_arm64_native_loop_idioms() -> bool {
+  ok_zero = match arm64_emit_const_fill_idiom([], A64_REG[#x0], A64_REG[#x1], 0) {
+    #invalidReg -> false,
+    ws -> ws.len == 13
+      && all_decode_ok(ws)
+      && count_op(ws, A64_OP[#stp_off]) == 2
+      && count_op(ws, A64_OP[#str_uoff]) == 1,
+  };
+  ok_const = match arm64_emit_const_fill_idiom([], A64_REG[#x0], A64_REG[#x1], 42) {
+    #invalidReg -> false,
+    ws -> ws.len == 14
+      && all_decode_ok(ws)
+      && count_op(ws, A64_OP[#movz]) == 1
+      && count_op(ws, A64_OP[#stp_off]) == 2,
+  };
+  ok_strided = match arm64_emit_strided_fill_4x([], A64_REG[#x0], A64_REG[#x1], 16, 0) {
+    #invalidReg -> false,
+    #invalidStride -> false,
+    ws -> ws.len == 15 && all_decode_ok(ws) && count_op(ws, A64_OP[#str_uoff]) == 5,
+  };
+  neg_stride = match arm64_emit_strided_fill_4x([], A64_REG[#x0], A64_REG[#x1], 12, 0) {
+    #invalidStride -> true,
+    _ -> false,
+  };
+  ok_copy = match arm64_emit_block_copy_idiom([], A64_REG[#x0], A64_REG[#x1], A64_REG[#x2], true) {
+    #aliasingRisk -> false,
+    #invalidReg -> false,
+    ws -> ws.len == 18
+      && all_decode_ok(ws)
+      && count_op(ws, A64_OP[#ldp_off]) == 2
+      && count_op(ws, A64_OP[#stp_off]) == 2
+      && count_op(ws, A64_OP[#ldr_uoff]) == 1
+      && count_op(ws, A64_OP[#str_uoff]) == 1,
+  };
+  neg_copy = match arm64_emit_block_copy_idiom([], A64_REG[#x0], A64_REG[#x1], A64_REG[#x2], false) {
+    #aliasingRisk -> true,
+    _ -> false,
+  };
+  ok_u2_xor = match arm64_emit_unroll2_counted_loop([], 2, A64_REG[#x0], A64_REG[#x1], A64_REG[#x2]) {
+    #unsupportedBody -> false,
+    #invalidReg -> false,
+    ws -> ws.len == 13
+      && all_decode_ok(ws)
+      && count_op(ws, A64_OP[#ldr_uoff]) == 3
+      && count_op(ws, A64_OP[#eor_reg]) == 3,
+  };
+  ok_u2_scale = match arm64_emit_unroll2_counted_loop([], 3, A64_REG[#x0], A64_REG[#x1], A64_REG[#x2]) {
+    #unsupportedBody -> false,
+    #invalidReg -> false,
+    ws -> ws.len == 16 && all_decode_ok(ws) && count_op(ws, A64_OP[#str_uoff]) == 3,
+  };
+  neg_u2 = match arm64_emit_unroll2_counted_loop([], 0, A64_REG[#x0], A64_REG[#x1], A64_REG[#x2]) {
+    #unsupportedBody -> true,
+    _ -> false,
+  };
+  ok_zero && ok_const && ok_strided && neg_stride && ok_copy && neg_copy && ok_u2_xor && ok_u2_scale && neg_u2
+}

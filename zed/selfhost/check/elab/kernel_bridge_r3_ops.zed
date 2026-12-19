@@ -30,41 +30,21 @@ import check.elab.r3_plan_flags.{
 };
 import check.s4_core.plan_types.{CheckedJoinPlan, CheckedOrderPlan, CheckedScanPlan};
 
-/// Sort flag bit indicating descending order (`1`).
-local SORT_FLAG_DESC = 1;
-
-/// Sort flag bit indicating a user key-projection function is supplied (`2`).
-local SORT_FLAG_HAS_KEY_FN = 2;
-
-/// IEEE-754 bit pattern for `-0.0`.
-local F64_BITS_NEG_ZERO = -9223372036854775808;
-
-/// IEEE-754 bit pattern for `+1.0`.
-local F64_BITS_ONE = 4607182418800017408;
-
-/// IEEE-754 bit pattern for `+inf`.
-local F64_BITS_POS_INF = 9218868437227405312;
-
-/// IEEE-754 bit pattern for `-inf`.
-local F64_BITS_NEG_INF = -4503599627370496;
-
-/// Maximum signed 64-bit integer sentinel used for unbounded `SeqSlice` drop end.
-local I64_MAX_SENTINEL = 9223372036854775807;
-
-/// Minimum argument count for a sort with a key function (`[src, key_fn]`).
-local SORT_KEY_FN_MIN_ARGS = 2;
-
-/// Minimum argument count for a 3-region join with custom region handlers (`[l, r, h_l, h_b, h_r]`).
-local JOIN3_HANDLER_ARG_COUNT = 5;
-
-/// Zero integer constant for `SeqSlice` take start and numeric identities.
-local ZERO_INT = 0;
-
-/// One integer constant for numeric identities and argument offsets.
-local ONE_INT = 1;
-
-/// Minus-one integer constant for `#intMinusOne` scan identity.
-local MINUS_ONE_INT = -1;
+/// Auto-total constant map of local numeric constants.
+local C = {
+  #sortFlagDesc -> 1,
+  #sortFlagHasKeyFn -> 2,
+  #f64BitsNegZero -> -9223372036854775808,
+  #f64BitsOne -> 4607182418800017408,
+  #f64BitsPosInf -> 9218868437227405312,
+  #f64BitsNegInf -> -4503599627370496,
+  #i64MaxSentinel -> 9223372036854775807,
+  #sortKeyFnMinArgs -> 2,
+  #join3HandlerArgCount -> 5,
+  #zeroInt -> 0,
+  #oneInt -> 1,
+  #minusOneInt -> -1,
+};
 
 /// Sequence slice mode mirrored from `lower_r3_ops::SeqSliceMode`.
 type KSeqSliceMode = #take | #drop | #rangeArg;
@@ -86,15 +66,15 @@ local k_prim(ctx: KernelLowerer, prim: Prim, args: [TermId], span: Span) -> (Ker
 ///
 /// Mirrors `k_scan_identity` in `kernel_bridge_r3_ops.rs`.
 k_scan_identity(ctx: KernelLowerer, id: ScanIdentity, span: Span) -> (KernelLowerer, TermId) = match id {
-  #intZero -> k_i64(ctx, ZERO_INT, span),
-  #intOne -> k_i64(ctx, ONE_INT, span),
-  #intMinusOne -> k_i64(ctx, MINUS_ONE_INT, span),
+  #intZero -> k_i64(ctx, C[#zeroInt], span),
+  #intOne -> k_i64(ctx, C[#oneInt], span),
+  #intMinusOne -> k_i64(ctx, C[#minusOneInt], span),
   #ratZero -> {
-    (va1, rv) = val_rat(ctx.va, rat_from_int(int_from_zed(ZERO_INT)));
+    (va1, rv) = val_rat(ctx.va, rat_from_int(int_from_zed(C[#zeroInt])));
     kalloc(ctx with { va = va1 }, #lit(rv), span)
   },
   #ratOne -> {
-    (va1, rv) = val_rat(ctx.va, rat_from_int(int_from_zed(ONE_INT)));
+    (va1, rv) = val_rat(ctx.va, rat_from_int(int_from_zed(C[#oneInt])));
     kalloc(ctx with { va = va1 }, #lit(rv), span)
   },
   #boolTrue -> {
@@ -106,19 +86,19 @@ k_scan_identity(ctx: KernelLowerer, id: ScanIdentity, span: Span) -> (KernelLowe
     kalloc(ctx with { va = va1 }, #lit(bv), span)
   },
   #floatNegZero -> {
-    (va1, fv) = val_f64(ctx.va, canon_f64_from_bits(F64_BITS_NEG_ZERO));
+    (va1, fv) = val_f64(ctx.va, canon_f64_from_bits(C[#f64BitsNegZero]));
     kalloc(ctx with { va = va1 }, #lit(fv), span)
   },
   #floatOne -> {
-    (va1, fv) = val_f64(ctx.va, canon_f64_from_bits(F64_BITS_ONE));
+    (va1, fv) = val_f64(ctx.va, canon_f64_from_bits(C[#f64BitsOne]));
     kalloc(ctx with { va = va1 }, #lit(fv), span)
   },
   #floatPosInf -> {
-    (va1, fv) = val_f64(ctx.va, canon_f64_from_bits(F64_BITS_POS_INF));
+    (va1, fv) = val_f64(ctx.va, canon_f64_from_bits(C[#f64BitsPosInf]));
     kalloc(ctx with { va = va1 }, #lit(fv), span)
   },
   #floatNegInf -> {
-    (va1, fv) = val_f64(ctx.va, canon_f64_from_bits(F64_BITS_NEG_INF));
+    (va1, fv) = val_f64(ctx.va, canon_f64_from_bits(C[#f64BitsNegInf]));
     kalloc(ctx with { va = va1 }, #lit(fv), span)
   },
   #emptyStr -> {
@@ -144,11 +124,11 @@ emit_kseq_slice(ctx: KernelLowerer, mode: KSeqSliceMode, src: TermId, arg: TermI
   TermId,
 ) = match mode {
   #take -> {
-    (c1, z) = k_i64(ctx, ZERO_INT, span);
+    (c1, z) = k_i64(ctx, C[#zeroInt], span);
     k_prim(c1, #seqSlice, [src, z, arg], span)
   },
   #drop -> {
-    (c1, mx) = k_i64(ctx, I64_MAX_SENTINEL, span);
+    (c1, mx) = k_i64(ctx, C[#i64MaxSentinel], span);
     k_prim(c1, #seqSlice, [src, arg, mx], span)
   },
   #rangeArg -> {
@@ -205,13 +185,13 @@ emit_korder_op(ctx: KernelLowerer, plan: CheckedOrderPlan, args: [TermId], span:
 ) = match plan.op {
   #orderedValues -> k_prim(ctx, #seqOrderedValues, args, span),
   #sort(_) -> {
-    src = args[ZERO_INT] else #outOfBounds -> TermId(raw: ZERO_INT);
-    has_kf = args.len >= SORT_KEY_FN_MIN_ARGS;
-    f0 = if order_plan_is_descending(plan) then SORT_FLAG_DESC else ZERO_INT;
-    flags = if has_kf then bitOr(f0, SORT_FLAG_HAS_KEY_FN) else f0;
+    src = args[C[#zeroInt]] else #outOfBounds -> TermId(raw: C[#zeroInt]);
+    has_kf = args.len >= C[#sortKeyFnMinArgs];
+    f0 = if order_plan_is_descending(plan) then C[#sortFlagDesc] else C[#zeroInt];
+    flags = if has_kf then bitOr(f0, C[#sortFlagHasKeyFn]) else f0;
     (c1, fv) = k_i64(ctx, flags, span);
     op_args = if has_kf {
-      kf = args[ONE_INT] else #outOfBounds -> TermId(raw: ZERO_INT);
+      kf = args[C[#oneInt]] else #outOfBounds -> TermId(raw: C[#zeroInt]);
       [src, fv, kf]
     } else { [src, fv] };
     k_prim(c1, #seqSort, op_args, span)
@@ -261,16 +241,16 @@ emit_kjoin_op(ctx: KernelLowerer, plan: CheckedJoinPlan, args: [TermId], span: S
     nway_args = loop i {
       initial .out: [TermId] = [ft];
       while i < args.len;
-      a = args[i] else #outOfBounds -> TermId(raw: ZERO_INT);
+      a = args[i] else #outOfBounds -> TermId(raw: C[#zeroInt]);
       out' = out.push(a);
     }.out;
     k_prim(c1, #joinNWay, nway_args, span)
-  } else if args.len >= JOIN3_HANDLER_ARG_COUNT {
-    l = args[ZERO_INT] else #outOfBounds -> TermId(raw: ZERO_INT);
-    r = args[ONE_INT] else #outOfBounds -> TermId(raw: ZERO_INT);
-    h0 = args[SORT_KEY_FN_MIN_ARGS] else #outOfBounds -> TermId(raw: ZERO_INT);
-    h1 = args[SORT_KEY_FN_MIN_ARGS + ONE_INT] else #outOfBounds -> TermId(raw: ZERO_INT);
-    h2 = args[JOIN3_HANDLER_ARG_COUNT - ONE_INT] else #outOfBounds -> TermId(raw: ZERO_INT);
+  } else if args.len >= C[#join3HandlerArgCount] {
+    l = args[C[#zeroInt]] else #outOfBounds -> TermId(raw: C[#zeroInt]);
+    r = args[C[#oneInt]] else #outOfBounds -> TermId(raw: C[#zeroInt]);
+    h0 = args[C[#sortKeyFnMinArgs]] else #outOfBounds -> TermId(raw: C[#zeroInt]);
+    h1 = args[C[#sortKeyFnMinArgs] + C[#oneInt]] else #outOfBounds -> TermId(raw: C[#zeroInt]);
+    h2 = args[C[#join3HandlerArgCount] - C[#oneInt]] else #outOfBounds -> TermId(raw: C[#zeroInt]);
     k_prim(c1, #join3, [l, r, ft, h0, h1, h2], span)
   } else { k_prim(c1, #join3, args.push(ft), span) }
 }

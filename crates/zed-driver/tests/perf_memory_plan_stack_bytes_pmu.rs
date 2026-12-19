@@ -162,7 +162,7 @@ fn build_synthetic_promotion_module(blocks: usize) -> Res<SynthOut> {
         let l_sb = ep(m, r0, BytesLen, &[b_sb], &int_f)?;
         let g_rec = ep(m, r0, RecordMake, &[ka, g_out[0], kb, l_sb], &rec_f)?;
         let ser_b = ep(m, r0, GrammarSerialize, &[blob, ridx, g_rec], &bytes_f)?;
-        let parsed = ep(m, r0, GrammarParse, &[blob, ridx, ser_b], &gram_f)?;
+        let parsed = ep(m, r0, GrammarParse, &[blob, ridx, ser_b], &rec_f)?;
         let recov = ep(
             m,
             r0,
@@ -171,9 +171,8 @@ fn build_synthetic_promotion_module(blocks: usize) -> Res<SynthOut> {
             &gram_f,
         )?;
         let pf0 = ep(m, r0, RecordGet(f_a), &[parsed], &int_f)?;
-        let pf1 = ep(m, r0, RecordGet(f_b), &[recov], &int_f)?;
-        let p_sum = ep(m, r0, Add, &[pf0, pf1], &int_f)?;
-        let tup_s = ep(m, r0, TupleMake, &[p_sum, l_sb], &small_f)?;
+        let _recov_is_atom = ep(m, r0, IsAnyAtom, &[recov], &bool_f)?;
+        let tup_s = ep(m, r0, TupleMake, &[pf0, l_sb], &small_f)?;
         let ts0 = ep(m, r0, TupleGet(0), &[tup_s], &int_f)?;
         let tup_w = ep(m, r0, TupleMake, &vec![kb_true; wide_n], &wide_f)?;
         let _tw0 = ep(m, r0, TupleGet(0), &[tup_w], &bool_f)?;

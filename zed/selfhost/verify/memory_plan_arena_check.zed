@@ -96,7 +96,9 @@ local analyze_component_bfs(
   flow: VerifyFlowGraph,
   comp_of: [int],
 ) -> ([int], CompSummary) {
-  c0 = comp_of.set(start, comp_id) else #outOfBounds -> comp_of;
+  c0: [int] = if start >= 0 && start < comp_of.len {
+    comp_of.set(start, comp_id) else #outOfBounds -> []
+  } else { comp_of };
   init_shallow = value_def_region(module, start, 0);
   empty_ints: [int] = [];
   bfs = loop {
@@ -143,7 +145,7 @@ local analyze_component_bfs(
       while ni < nbrs.len;
       nbr = nbrs[ni] else #outOfBounds -> -1;
       unvisited = nbr >= 0 && nbr < co_n.len && (co_n[nbr] else #outOfBounds -> -1) == 0;
-      co_n' = if unvisited then (co_n.set(nbr, comp_id) else #outOfBounds -> co_n) else co_n;
+      co_n' = if unvisited then (co_n.set(nbr, comp_id) else #outOfBounds -> []) else co_n;
       q_n' = if unvisited then q_n.push(nbr) else q_n;
     };
     co' = enq.co_n;

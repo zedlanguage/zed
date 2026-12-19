@@ -159,9 +159,8 @@ local scan_call_region(
     initial .sc = scan0;
     initial work: [int] = [root];
     while work.len > 0;
-    top = work.len - 1;
-    rid = get_int(work, top, -1);
-    w0 = work.slice(0, top);
+    empty_w: [int] = [];
+    (w0, rid) = work.pop() else #empty -> (empty_w, -1);
     if rid >= 0 && rid < module.regions.len {
       reg: Region = module.regions[rid] else #outOfBounds -> def_reg;
       inner = loop i {

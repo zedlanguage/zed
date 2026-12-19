@@ -1,0 +1,369 @@
+//! Pure-Zed native `arm64_full` loop-idiom recognition & lowering (`docs/TODO.md §10.5`, `PortCaps = []`).
+//!
+//! Recognizes single-backedge counted loops on flat-arena AArch64 Low-ZIR (`IrFunc`) and lowers them directly
+//! into canonical 32-bit ARMv8-A instructions verified by exact `decode_word(encode_inst(i)) == i`:
+//! 1. Constant-fill (`stp xzr, xzr` 16B zero-fill / `stp xval, xval` 16B const-fill + 8B scalar `str` tail).
+//! 2. 4x-unrolled strided fill (`str xval, [dst, #k*s]` + `add dst, dst, #(4*s)` + scalar tail).
+//! 3. Block copy (`ldp`/`stp` 16B pair loop + 8B `ldr`/`str` scalar tail).
+//! 4. 2x straight-line counted-loop unrolling (paired pure ALU body + odd-trip `cbz` epilogue).
+
+import consts.{A64_COND, A64_ENC, A64_OP, A64_REG};
+import decode.{decode_word};
+import encode.{ArmInst, encode_inst, mk_inst};
+import encode_ext.{ok_r30};
+import ir.{IrFunc};
+import ir_consts.{IR_OP};
+import isa_tiers.{gi};
+
+/// Loop-idiom kind tags (`1..=4`).
+A64_LOOP_IDIOM = { #const_fill_stp -> 1, #strided_fill_4x -> 2, #block_copy_ldp_stp -> 3, #unroll_2x -> 4 };
+
+local ALOP = {
+  #word_bytes -> 8,
+  #pair_bytes -> 16,
+  #unroll_4x -> 4,
+  #unroll_2x -> 2,
+  #max_strided_s -> 1016,
+  #max_unroll_body -> 8,
+  #imm16_mask -> 65535,
+  #shift16 -> 16,
+  #shift32 -> 32,
+  #shift48 -> 48,
+};
+
+/// Certified plan for AArch64 16-byte `stp xzr, xzr` (or `stp xval, xval`) constant-fill lowering.
+struct Arm64ConstFillPlan { dst_reg: int, cnt_reg: int, val_imm: int, is_zero: bool, val_reg: int }
+
+/// Certified plan for AArch64 4x-unrolled strided fill lowering.
+struct Arm64StridedFillPlan {
+  dst_reg: int,
+  cnt_reg: int,
+  val_reg: int,
+  stride_bytes: int,
+  unroll_factor: int,
+}
+
+/// Certified plan for AArch64 16-byte `ldp`/`stp` block-copy lowering.
+struct Arm64BlockCopyPlan { dst_reg: int, src_reg: int, cnt_reg: int, tmp0_reg: int, tmp1_reg: int }
+
+/// Certified plan for AArch64 2x straight-line counted-loop unrolling.
+struct Arm64Unroll2xPlan {
+  header_blk: int,
+  body_blk: int,
+  exit_blk: int,
+  step: int,
+  body_ops: [int],
+  body_imms: [int],
+  count_reg: int,
+  acc_reg: int,
+}
+
+/// Checks whether [fn] has a canonical 4-block single-backedge counted loop (`0 -> 1(br_if) -> 2(jmp 1)`,
+/// exit `3`).
+local has_counted_loop_cfg(fn: IrFunc) -> bool {
+  if fn.cryptosafe || fn.num_blocks < 4 { false } else {
+    scan = loop i {
+      initial .h_ok = false;
+      initial .b_ok = false;
+      initial .b_count = 0;
+      while i < fn.ops.len;
+      b = gi(fn.blk, i, -1);
+      op = gi(fn.ops, i, -1);
+      h_ok' = h_ok || b == 1 && op == IR_OP[#br_if] && gi(fn.a1, i, -1) == 2 && gi(fn.a2, i, -1) == 3;
+      b_ok' = b_ok || b == 2 && op == IR_OP[#jmp] && gi(fn.a0, i, -1) == 1;
+      b_count' = if b == 2 && op != IR_OP[#jmp] then b_count + 1 else b_count;
+    };
+    scan.h_ok && scan.b_ok && scan.b_count >= 1
+  }
+}
+
+/// Finds the first instruction index in block 2 matching [target_op], or `-1`.
+local find_body_op(fn: IrFunc, target_op: int) -> int = loop i {
+  initial .found = -1;
+  while i < fn.ops.len && found < 0;
+  found' = if gi(fn.blk, i, -1) == 2 && gi(fn.ops, i, -1) == target_op then i else -1;
+}.found;
+
+/// Returns `true` iff block 2 contains no calls, RC ops, or wipes.
+local body_is_call_free(fn: IrFunc) -> bool = loop i {
+  initial .ok = true;
+  while i < fn.ops.len && ok;
+  b = gi(fn.blk, i, -1);
+  op = gi(fn.ops, i, -1);
+  bad = b == 2
+    && (op == IR_OP[#call_direct]
+      || op == IR_OP[#call_indirect]
+      || op == IR_OP[#tail_call_direct]
+      || op == IR_OP[#tail_call_indirect]
+      || op == IR_OP[#rc_op]
+      || op == IR_OP[#wipe]);
+  ok' = !bad;
+}.ok;
+
+/// Recognizes a constant-fill loop eligible for 16-byte `stp xzr, xzr` / `stp xval, xval` lowering.
+arm64_detect_const_fill(fn: IrFunc, dst_reg: int, cnt_reg: int, val_reg: int) -> Arm64ConstFillPlan
+  | #noConstFill {
+  regs_ok = ok_r30(dst_reg)
+    && ok_r30(cnt_reg)
+    && ok_r30(val_reg)
+    && dst_reg != cnt_reg
+    && dst_reg != val_reg
+    && cnt_reg != val_reg;
+  if !regs_ok || !has_counted_loop_cfg(fn) || !body_is_call_free(fn) { #noConstFill } else {
+    st_idx = find_body_op(fn, IR_OP[#store_off]);
+    add_idx = find_body_op(fn, IR_OP[#add]);
+    if st_idx < 0 || add_idx < 0 { #noConstFill } else {
+      val_id = gi(fn.a1, st_idx, -1);
+      val_op = gi(fn.ops, val_id, -1);
+      val_imm = gi(fn.imm, val_id, 0);
+      stride = gi(fn.imm, add_idx, 0);
+      if val_op != IR_OP[#const_i64] || stride != ALOP[#word_bytes] { #noConstFill } else {
+        Arm64ConstFillPlan(dst_reg:, cnt_reg:, val_imm:, is_zero: val_imm == 0, val_reg:)
+      }
+    }
+  }
+}
+
+/// Recognizes a strided fill loop eligible for 4x unrolling (`stride` multiple of 8, `8..=1016`).
+arm64_detect_strided_fill(fn: IrFunc, dst_reg: int, cnt_reg: int, val_reg: int) -> Arm64StridedFillPlan
+  | #noStridedFill {
+  regs_ok = ok_r30(dst_reg)
+    && ok_r30(cnt_reg)
+    && ok_r30(val_reg)
+    && dst_reg != cnt_reg
+    && dst_reg != val_reg
+    && cnt_reg != val_reg;
+  if !regs_ok || !has_counted_loop_cfg(fn) || !body_is_call_free(fn) { #noStridedFill } else {
+    st_idx = find_body_op(fn, IR_OP[#store_off]);
+    add_idx = find_body_op(fn, IR_OP[#add]);
+    stride = if add_idx >= 0 then gi(fn.imm, add_idx, 0) else 0;
+    if st_idx < 0
+      || stride < ALOP[#word_bytes]
+      || stride > ALOP[#max_strided_s]
+      || stride mod ALOP[#word_bytes] != 0 { #noStridedFill } else {
+      Arm64StridedFillPlan(
+        dst_reg:,
+        cnt_reg:,
+        val_reg:,
+        stride_bytes: stride,
+        unroll_factor: ALOP[#unroll_4x],
+      )
+    }
+  }
+}
+
+/// Recognizes a non-aliasing unit-stride copy loop eligible for 16-byte `ldp`/`stp` lowering.
+arm64_detect_block_copy(
+  fn: IrFunc,
+  dst_reg: int,
+  src_reg: int,
+  cnt_reg: int,
+  tmp0_reg: int,
+  tmp1_reg: int,
+) -> Arm64BlockCopyPlan | #noBlockCopy {
+  regs_ok = ok_r30(dst_reg)
+    && ok_r30(src_reg)
+    && ok_r30(cnt_reg)
+    && ok_r30(tmp0_reg)
+    && ok_r30(tmp1_reg)
+    && dst_reg != src_reg
+    && dst_reg != cnt_reg
+    && src_reg != cnt_reg
+    && tmp0_reg != tmp1_reg
+    && tmp0_reg != dst_reg
+    && tmp0_reg != src_reg
+    && tmp0_reg != cnt_reg
+    && tmp1_reg != dst_reg
+    && tmp1_reg != src_reg
+    && tmp1_reg != cnt_reg;
+  if !regs_ok || !has_counted_loop_cfg(fn) || !body_is_call_free(fn) { #noBlockCopy } else {
+    ld_idx = find_body_op(fn, IR_OP[#load_off]);
+    st_idx = find_body_op(fn, IR_OP[#store_off]);
+    add_idx = find_body_op(fn, IR_OP[#add]);
+    if ld_idx < 0 || st_idx < 0 || add_idx < 0 || ld_idx >= st_idx { #noBlockCopy } else {
+      same_val = gi(fn.a1, st_idx, -1) == ld_idx;
+      disjoint_ptr = gi(fn.a0, st_idx, -1) != gi(fn.a0, ld_idx, -2);
+      unit_stride = gi(fn.imm, add_idx, 0) == ALOP[#word_bytes];
+      if same_val && disjoint_ptr && unit_stride {
+        Arm64BlockCopyPlan(dst_reg:, src_reg:, cnt_reg:, tmp0_reg:, tmp1_reg:)
+      } else { #noBlockCopy }
+    }
+  }
+}
+
+/// Recognizes a pure straight-line counted loop eligible for 2x unrolling (`<= 8` pure imm ALU ops).
+arm64_detect_unroll_2x(fn: IrFunc, count_reg: int, acc_reg: int) -> Arm64Unroll2xPlan | #noUnroll2x {
+  regs_ok = ok_r30(count_reg) && ok_r30(acc_reg) && count_reg != acc_reg;
+  if !regs_ok || !has_counted_loop_cfg(fn) { #noUnroll2x } else {
+    scan = loop i {
+      initial .ok = true;
+      initial .bops: [int] = [];
+      initial .bimms: [int] = [];
+      while i < fn.ops.len && ok;
+      b = gi(fn.blk, i, -1);
+      op = gi(fn.ops, i, -1);
+      im = gi(fn.imm, i, 0);
+      in_body = b == 2 && op != IR_OP[#jmp];
+      is_pure = op == IR_OP[#add] || op == IR_OP[#sub];
+      im_ok = im >= 0 && im <= A64_ENC[#imm12_mask];
+      ok' = !in_body || is_pure && im_ok;
+      bops' = if in_body && ok' then bops.push(op) else bops;
+      bimms' = if in_body && ok' then bimms.push(im) else bimms;
+    };
+    if !scan.ok || scan.bops.len < 1 || scan.bops.len > ALOP[#max_unroll_body] { #noUnroll2x } else {
+      Arm64Unroll2xPlan(
+        header_blk: 1,
+        body_blk: 2,
+        exit_blk: 3,
+        step: 1,
+        body_ops: scan.bops,
+        body_imms: scan.bimms,
+        count_reg:,
+        acc_reg:,
+      )
+    }
+  }
+}
+
+/// Concatenates two instruction arrays in `$O(m)`.
+local append_insts(a: [ArmInst], b: [ArmInst]) -> [ArmInst] = loop i {
+  initial .out = a;
+  while i < b.len;
+  out' = out.push(b[i] else #_ -> mk_inst(-1, 0, 0, 0, 0, 0, 0, 0));
+}.out;
+
+/// Materializes an unsigned 64-bit constant [val] into [rd] via `MOVZ` + optional `MOVK`.
+local emit_const_u64(rd: int, val: int) -> [ArmInst] {
+  h0 = bitAnd(val, ALOP[#imm16_mask]);
+  h1 = bitAnd(shr(val, ALOP[#shift16]), ALOP[#imm16_mask]);
+  h2 = bitAnd(shr(val, ALOP[#shift32]), ALOP[#imm16_mask]);
+  h3 = bitAnd(shr(val, ALOP[#shift48]), ALOP[#imm16_mask]);
+  b0: [ArmInst] = [mk_inst(A64_OP[#movz], rd, 0, 0, 0, h0, 0, 0)];
+  b1: [ArmInst] = if h1 != 0 then b0.push(mk_inst(A64_OP[#movk], rd, 0, 0, 0, h1, 0, ALOP[#shift16])) else b0;
+  b2: [ArmInst] = if h2 != 0 then b1.push(mk_inst(A64_OP[#movk], rd, 0, 0, 0, h2, 0, ALOP[#shift32])) else b1;
+  if h3 != 0 then b2.push(mk_inst(A64_OP[#movk], rd, 0, 0, 0, h3, 0, ALOP[#shift48])) else b2
+}
+
+/// Lowers [plan] into AArch64 16-byte `stp xzr, xzr` (or `stp xval, xval`) loop + 8-byte `str` tail.
+arm64_emit_const_fill_stp(plan: Arm64ConstFillPlan) -> [ArmInst] {
+  pre: [ArmInst] = if plan.is_zero then [] else emit_const_u64(plan.val_reg, plan.val_imm);
+  fill_r = if plan.is_zero then A64_REG[#zr] else plan.val_reg;
+  vloop = [
+    mk_inst(A64_OP[#cmp_imm], A64_REG[#zr], plan.cnt_reg, 0, 0, ALOP[#unroll_2x], 0, 0),
+    mk_inst(A64_OP[#b_cond], 0, 0, 0, 0, 20, A64_COND[#lt], 0),
+    mk_inst(A64_OP[#stp_off], fill_r, plan.dst_reg, 0, fill_r, 0, 0, 0),
+    mk_inst(A64_OP[#add_imm], plan.dst_reg, plan.dst_reg, 0, 0, ALOP[#pair_bytes], 0, 0),
+    mk_inst(A64_OP[#sub_imm], plan.cnt_reg, plan.cnt_reg, 0, 0, ALOP[#unroll_2x], 0, 0),
+    mk_inst(A64_OP[#b], 0, 0, 0, 0, -20, 0, 0),
+  ];
+  tail = [
+    mk_inst(A64_OP[#cbz], plan.cnt_reg, 0, 0, 0, 16, 0, 0),
+    mk_inst(A64_OP[#str_uoff], fill_r, plan.dst_reg, 0, 0, 0, 0, 0),
+    mk_inst(A64_OP[#add_imm], plan.dst_reg, plan.dst_reg, 0, 0, ALOP[#word_bytes], 0, 0),
+    mk_inst(A64_OP[#sub_imm], plan.cnt_reg, plan.cnt_reg, 0, 0, 1, 0, 0),
+  ];
+  append_insts(append_insts(pre, vloop), tail)
+}
+
+/// Lowers [plan] into AArch64 4x-unrolled strided fill loop + scalar tail loop.
+arm64_emit_strided_fill_4x(plan: Arm64StridedFillPlan) -> [ArmInst] {
+  s = plan.stride_bytes;
+  u4 = [
+    mk_inst(A64_OP[#cmp_imm], A64_REG[#zr], plan.cnt_reg, 0, 0, ALOP[#unroll_4x], 0, 0),
+    mk_inst(A64_OP[#b_cond], 0, 0, 0, 0, 32, A64_COND[#lt], 0),
+    mk_inst(A64_OP[#str_uoff], plan.val_reg, plan.dst_reg, 0, 0, 0, 0, 0),
+    mk_inst(A64_OP[#str_uoff], plan.val_reg, plan.dst_reg, 0, 0, s, 0, 0),
+    mk_inst(A64_OP[#str_uoff], plan.val_reg, plan.dst_reg, 0, 0, s * 2, 0, 0),
+    mk_inst(A64_OP[#str_uoff], plan.val_reg, plan.dst_reg, 0, 0, s * 3, 0, 0),
+    mk_inst(A64_OP[#add_imm], plan.dst_reg, plan.dst_reg, 0, 0, s * ALOP[#unroll_4x], 0, 0),
+    mk_inst(A64_OP[#sub_imm], plan.cnt_reg, plan.cnt_reg, 0, 0, ALOP[#unroll_4x], 0, 0),
+    mk_inst(A64_OP[#b], 0, 0, 0, 0, -32, 0, 0),
+  ];
+  tail = [
+    mk_inst(A64_OP[#cbz], plan.cnt_reg, 0, 0, 0, 20, 0, 0),
+    mk_inst(A64_OP[#str_uoff], plan.val_reg, plan.dst_reg, 0, 0, 0, 0, 0),
+    mk_inst(A64_OP[#add_imm], plan.dst_reg, plan.dst_reg, 0, 0, s, 0, 0),
+    mk_inst(A64_OP[#sub_imm], plan.cnt_reg, plan.cnt_reg, 0, 0, 1, 0, 0),
+    mk_inst(A64_OP[#b], 0, 0, 0, 0, -16, 0, 0),
+  ];
+  append_insts(u4, tail)
+}
+
+/// Lowers [plan] into AArch64 16-byte `ldp`/`stp` block-copy loop + 8-byte `ldr`/`str` tail.
+arm64_emit_block_copy_ldp_stp(plan: Arm64BlockCopyPlan) -> [ArmInst] {
+  v16 = [
+    mk_inst(A64_OP[#cmp_imm], A64_REG[#zr], plan.cnt_reg, 0, 0, ALOP[#unroll_2x], 0, 0),
+    mk_inst(A64_OP[#b_cond], 0, 0, 0, 0, 28, A64_COND[#lt], 0),
+    mk_inst(A64_OP[#ldp_off], plan.tmp0_reg, plan.src_reg, 0, plan.tmp1_reg, 0, 0, 0),
+    mk_inst(A64_OP[#stp_off], plan.tmp0_reg, plan.dst_reg, 0, plan.tmp1_reg, 0, 0, 0),
+    mk_inst(A64_OP[#add_imm], plan.src_reg, plan.src_reg, 0, 0, ALOP[#pair_bytes], 0, 0),
+    mk_inst(A64_OP[#add_imm], plan.dst_reg, plan.dst_reg, 0, 0, ALOP[#pair_bytes], 0, 0),
+    mk_inst(A64_OP[#sub_imm], plan.cnt_reg, plan.cnt_reg, 0, 0, ALOP[#unroll_2x], 0, 0),
+    mk_inst(A64_OP[#b], 0, 0, 0, 0, -28, 0, 0),
+  ];
+  tail = [
+    mk_inst(A64_OP[#cbz], plan.cnt_reg, 0, 0, 0, 24, 0, 0),
+    mk_inst(A64_OP[#ldr_uoff], plan.tmp0_reg, plan.src_reg, 0, 0, 0, 0, 0),
+    mk_inst(A64_OP[#str_uoff], plan.tmp0_reg, plan.dst_reg, 0, 0, 0, 0, 0),
+    mk_inst(A64_OP[#add_imm], plan.src_reg, plan.src_reg, 0, 0, ALOP[#word_bytes], 0, 0),
+    mk_inst(A64_OP[#add_imm], plan.dst_reg, plan.dst_reg, 0, 0, ALOP[#word_bytes], 0, 0),
+    mk_inst(A64_OP[#sub_imm], plan.cnt_reg, plan.cnt_reg, 0, 0, 1, 0, 0),
+  ];
+  append_insts(v16, tail)
+}
+
+/// Emits one straight-line ALU body sequence for [plan].
+local emit_a64_body_once(plan: Arm64Unroll2xPlan) -> [ArmInst] = loop i {
+  initial .out: [ArmInst] = [];
+  while i < plan.body_ops.len;
+  op = gi(plan.body_ops, i, -1);
+  im = gi(plan.body_imms, i, 0);
+  aop = if op == IR_OP[#add] then A64_OP[#add_imm] else A64_OP[#sub_imm];
+  out' = out.push(mk_inst(aop, plan.acc_reg, plan.acc_reg, 0, 0, im, 0, 0));
+}.out;
+
+/// Lowers [plan] into AArch64 2x straight-line unrolled counted-loop instructions + `cbz` odd epilogue.
+arm64_emit_unroll_2x(plan: Arm64Unroll2xPlan) -> [ArmInst] {
+  one = emit_a64_body_once(plan);
+  pair = append_insts(one, one);
+  skip_bytes = (pair.len + 3) * A64_ENC[#insn_bytes];
+  back_bytes = 0 - (pair.len + 3) * A64_ENC[#insn_bytes];
+  u2_hdr = [
+    mk_inst(A64_OP[#cmp_imm], A64_REG[#zr], plan.count_reg, 0, 0, ALOP[#unroll_2x], 0, 0),
+    mk_inst(A64_OP[#b_cond], 0, 0, 0, 0, skip_bytes, A64_COND[#lt], 0),
+  ];
+  u2_latch = [
+    mk_inst(A64_OP[#sub_imm], plan.count_reg, plan.count_reg, 0, 0, ALOP[#unroll_2x], 0, 0),
+    mk_inst(A64_OP[#b], 0, 0, 0, 0, back_bytes, 0, 0),
+  ];
+  epi_skip = (one.len + 2) * A64_ENC[#insn_bytes];
+  epi = append_insts(
+    [mk_inst(A64_OP[#cbz], plan.count_reg, 0, 0, 0, epi_skip, 0, 0)],
+    one.push(mk_inst(A64_OP[#sub_imm], plan.count_reg, plan.count_reg, 0, 0, 1, 0, 0)),
+  );
+  append_insts(append_insts(append_insts(u2_hdr, pair), u2_latch), epi)
+}
+
+/// Encodes every [ArmInst] in [insts] to 32-bit machine words and verifies exact `decode_word(w) == inst`.
+arm64_encode_and_verify_loop(insts: [ArmInst]) -> [int] | #invalidInst {
+  res = loop i {
+    initial .words: [int] = [];
+    initial .ok = true;
+    while i < insts.len && ok;
+    inst = insts[i] else #_ -> mk_inst(-1, 0, 0, 0, 0, 0, 0, 0);
+    w = encode_inst(inst);
+    dec = if w >= 0 then decode_word(w) else mk_inst(-1, 0, 0, 0, 0, 0, 0, 0);
+    same = w >= 0
+      && dec.op == inst.op
+      && dec.rd == inst.rd
+      && dec.rn == inst.rn
+      && dec.rm == inst.rm
+      && dec.ra == inst.ra
+      && dec.imm == inst.imm
+      && dec.cond == inst.cond
+      && dec.shift == inst.shift;
+    ok' = same;
+    words' = if same then words.push(w) else words;
+  };
+  if res.ok then res.words else #invalidInst
+}
