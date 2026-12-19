@@ -1,0 +1,7 @@
+//! expect-reject: E_DOT_WILDCARD
+//!
+//! Wildcard `_` cannot be dot-exposed as `._`.
+
+bad_wild(x: int) = {
+  ._ = x;
+};

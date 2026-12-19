@@ -1,0 +1,6 @@
+// Package manifest for the pure-Zed syntax, parser, Unicode, dot-assign, loop, packed-import,
+// and CanonFmt test suite (`zed/tests/port_rust_suites/syntax_parser_fmt/`).
+// All modules under this directory are strictly pure (`PortCaps = []`).
+
+version = "0.1.0";
+compiler = "0.1.0";

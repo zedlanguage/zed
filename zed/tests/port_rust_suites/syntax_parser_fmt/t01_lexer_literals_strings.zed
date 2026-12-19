@@ -1,0 +1,79 @@
+//! Pure-Zed test port: lexer literals, numeric bases, escapes, string interpolation, atoms, and comments.
+//!
+//! - Ports: crates/zed-syntax/tests/syntax_unit.rs
+//! - Ports: crates/zed-syntax/tests/unicode_escape_regressions.rs
+//! - Ports: crates/zed-syntax/tests/string_dedent_interp.rs
+
+/// Absolute floating-point closeness helper.
+local close(a: f64, b: f64, tol: f64) -> bool = fabs(a - b) <= tol;
+
+/// Counts `true` entries in a boolean list.
+local count_true(bs: [bool]) -> int = loop i {
+  initial acc = 0;
+  while i < bs.len;
+  b = bs[i] else #outOfBounds -> false;
+  if b {
+    acc' = acc + 1;
+  };
+  acc'
+};
+
+/// Inline table exercising integer radix literals and underscore separators.
+radix_sum(k: int) -> int = 0x10 + 0b1010 + 0o12 + 1_000 + k test { 0 -> 1036, 4 -> 1040, -36 -> 1000 }
+
+/// Inline table exercising exact rational literals.
+rat_eval(x: rat) -> rat = 3r * x + 1r / 2r else #divByZero -> 0r test { 0r -> 0.5r, 1r -> 3.5r, -1r -> -2.5r }
+
+/// Exercises decimal, hex, binary, octal, and underscore-separated integer literals.
+test_int_radix_and_underscores() -> bool {
+  dec = 1_234_567;
+  hex = 0xDEAD_BEEF;
+  bin = 0b1101_0010;
+  oct = 0o755;
+  dec == 1234567 && hex == 3735928559 && bin == 210 && oct == 493
+}
+
+/// Exercises float literals with scientific notation and signs.
+test_float_scientific_literals() -> bool {
+  a = 1.5e-3;
+  b = 2.5e2;
+  c = 0.001_5;
+  d = 1.0e+2;
+  close(a, c, 1.0e-15) && close(b, 250.0, 1.0e-12) && close(d, 100.0, 1.0e-12)
+}
+
+/// Exercises standard string escapes and Unicode `\u{...}` scalar escapes.
+test_string_and_unicode_escapes() -> bool {
+  ascii_u = "\u{41}\u{42}\u{43}";
+  lambda_u = "\u{03BB}";
+  emoji_u = "\u{1F600}";
+  esc = "a\nb\tc\"d\\e";
+  ascii_u == "ABC" && lambda_u == "λ" && emoji_u == "😀" && esc.len == 9
+}
+
+/// Exercises string interpolation with `${expr}` and escaped `\$`.
+test_string_interpolation() -> bool {
+  x = 6;
+  y = 7;
+  s = "prod=${x * y}, sum=${x + y}, lit=\$1";
+  s == "prod=42, sum=13, lit=$1"
+}
+
+/// Exercises atoms, pattern matching on atoms, and nested block comments.
+local atom_code(a: #ok | #notFound | #empty) -> int = match a { #ok -> 1, #notFound -> 2, _ -> 0 };
+
+test_atoms_and_nested_comments() -> bool {
+  /* outer block comment /* nested comment */ still inside outer */
+  atom_code(#ok) == 1 && atom_code(#notFound) == 2 && atom_code(#empty) == 0
+}
+
+/// Entry point returning total passing checks for 4-way differential parity.
+main() -> int = count_true(
+  [
+    test_int_radix_and_underscores(),
+    test_float_scientific_literals(),
+    test_string_and_unicode_escapes(),
+    test_string_interpolation(),
+    test_atoms_and_nested_comments(),
+  ],
+);

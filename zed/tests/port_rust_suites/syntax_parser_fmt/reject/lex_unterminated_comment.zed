@@ -1,0 +1,6 @@
+//! expect-reject: E_LEX_UNTERMINATED_COMMENT
+//!
+//! Unterminated nested block comment must be rejected by the lexer.
+
+/* outer /* inner */
+bad_comment() -> int = 1;

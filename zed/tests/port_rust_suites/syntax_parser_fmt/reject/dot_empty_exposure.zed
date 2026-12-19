@@ -1,0 +1,7 @@
+//! expect-reject: E_EMPTY_DOT_EXPOSURE
+//!
+//! Whole-group `.` destructuring exposing only wildcards has zero targets.
+
+bad_empty(p: (int, int)) = {
+  .(_, _) = p;
+};

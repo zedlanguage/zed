@@ -1,0 +1,15 @@
+//! Pure helper module A for packed consecutive `import` and cross-module formatting tests.
+//!
+//! - Ports: crates/zed-syntax/tests/audit_syntax_speed_pmu.rs
+
+/// Adds two integers with an offset of 3.
+alpha_add(a: int, b: int) -> int = a + b + 3;
+
+/// Returns a deterministic tag value for module A.
+alpha_tag(k: int) -> int = k * 7 + 1;
+
+/// Smoke test for `alpha_add` and `alpha_tag`.
+test_alpha_helpers() -> bool = alpha_add(4, 5) == 12 && alpha_tag(3) == 22;
+
+/// Entry point returning passed check count for 4-way parity.
+main() -> int = if test_alpha_helpers() then 1 else 0;

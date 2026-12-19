@@ -1,0 +1,5 @@
+//! expect-reject: E_IF_THEN_MISSING_ELSE
+//!
+//! Brace-less `if .. then ..` without `else` must be rejected.
+
+bad_if(c: bool) -> int = if c then 1;

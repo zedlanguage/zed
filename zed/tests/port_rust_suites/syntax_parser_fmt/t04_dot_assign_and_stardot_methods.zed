@@ -1,0 +1,133 @@
+//! Pure-Zed test port: default-local / dot-exposed block syntax (`DotAssign`), destructuring, functional
+//! `with` field updates, and `inst*.method()` in-place mutation paths.
+//!
+//! - Ports: crates/zed-driver/tests/r9_dot_assign.rs
+//! - Ports: crates/zed-syntax/tests/r9_dot_assign_syntax.rs
+//! - Ports: crates/zed-driver/tests/audit_wave10_stardot_bimap_swar_fuzz/gen_stardot.rs
+
+/// Counts `true` entries in a boolean list.
+local count_true(bs: [bool]) -> int = loop i {
+  initial acc = 0;
+  while i < bs.len;
+  b = bs[i] else #outOfBounds -> false;
+  if b {
+    acc' = acc + 1;
+  };
+  acc'
+};
+
+/// Leaf accumulator struct for nested `*.` mutation tests.
+struct Leaf { v: int, k: int }
+
+/// Mid-level wrapper struct for `a.b*.m()` tests.
+struct Mid { leaf: Leaf, tag: int }
+
+/// Outer wrapper struct for `a.b.c*.m()` tests.
+struct Outer { mid: Mid, bias: int }
+
+/// State-only mutating method (`-> Leaf`).
+Leaf.add_val(d: int) -> Leaf = this with { v = this.v + d };
+
+/// Value-returning mutating method (`-> (Leaf, int)`).
+Leaf.swap_add(d: int) -> (Leaf, int) = (this with { v = this.v + d }, this.v * this.k);
+
+/// Helper returning a pair for dot-destructuring tests.
+local make_pair(n: int) -> (int, int) = (n + 1, n + 2);
+
+/// Helper returning a dot-exposed record block.
+local make_rec(n: int) {
+  h = n * 2;
+  .a = h;
+  .b: int = h + 1;
+}
+
+/// Exercises all dot-exposed binding shapes, destructuring, and single-bind shorthand.
+test_dot_assign_blocks_and_destructuring() -> bool {
+  w = {
+    .p, q = make_pair(3);
+    (.r, s) = make_pair(q);
+    .(u, v) = make_pair(s);
+    { a: .rx, b: ry } = make_rec(3);
+    .{ a, b } = make_rec(u);
+    .total = p + r + u + v + rx + ry + a + b;
+  };
+  single = {
+    .v = w.total + 7;
+  };
+  @checked
+  { v } = single;
+  w.total == 73 && v == 80
+}
+
+/// Exercises `inst*.method()` state-only and value-returning calls on direct struct bindings.
+test_stardot_direct_state_and_return() -> bool {
+  res = loop i {
+    initial lf_a = Leaf(v: 2, k: 3);
+    initial lf_b = Leaf(v: 1, k: 2);
+    initial sum = 0;
+    while i < 5;
+    lf_a*.add_val(i + 1);
+    old = lf_b*.swap_add(3);
+    sum' = sum + old;
+    (lf_a', lf_b', sum')
+  };
+  (fa, fb, total_old) = res;
+  fa.v == 17 && fb.v == 16 && total_old == 70
+}
+
+/// Exercises nested field paths (`o.mid.leaf*.m()`) for state-only and value-returning methods.
+test_stardot_nested_field_paths() -> bool {
+  o_state = loop i {
+    initial o = Outer(mid: Mid(leaf: Leaf(v: 1, k: 2), tag: 9), bias: 4);
+    while i < 4;
+    o.mid.leaf*.add_val(3);
+    o'
+  };
+  res = loop i {
+    initial o = Outer(mid: Mid(leaf: Leaf(v: 2, k: 3), tag: 7), bias: 1);
+    initial acc = 0;
+    while i < 4;
+    got = o.mid.leaf*.swap_add(i + 1);
+    acc' = acc + got;
+    (o', acc')
+  };
+  (o_ret, sum_got) = res;
+  o_state.mid.leaf.v == 13 && o_state.mid.tag == 9 && o_ret.mid.leaf.v == 12 && sum_got == 54
+}
+
+/// Exercises indexed array element `xs[i]*.method()` mutation inside a loop.
+test_stardot_indexed_array_path() -> bool {
+  res = loop i {
+    initial xs = [Leaf(v: 1, k: 2), Leaf(v: 5, k: 3), Leaf(v: 10, k: 4)];
+    initial acc = 0;
+    while i < 6;
+    idx = i mod 3;
+    got = xs[idx]*.swap_add(2);
+    acc' = acc + got;
+    (xs', acc')
+  };
+  (final_xs, sum_got) = res;
+  l0 = final_xs[0] else #outOfBounds -> Leaf(v: 0, k: 0);
+  l1 = final_xs[1] else #outOfBounds -> Leaf(v: 0, k: 0);
+  l2 = final_xs[2] else #outOfBounds -> Leaf(v: 0, k: 0);
+  l0.v == 5 && l1.v == 9 && l2.v == 14 && sum_got == 132
+}
+
+/// Exercises functional `with` field updates on structs and records.
+test_functional_with_updates() -> bool {
+  l0 = Leaf(v: 10, k: 2);
+  l1 = l0 with { v = l0.v + 5 };
+  l2 = l1 with { k = 4 };
+  l0.v == 10 && l1.v == 15 && l1.k == 2 && l2.v == 15 && l2.k == 4
+}
+
+/// Entry point returning total passing checks for 4-way differential parity.
+main() -> int = count_true(
+  [
+    test_dot_assign_blocks_and_destructuring(),
+    test_stardot_direct_state_and_return(),
+    test_stardot_nested_field_paths(),
+    test_stardot_indexed_array_path(),
+    test_functional_with_updates(),
+  ],
+);

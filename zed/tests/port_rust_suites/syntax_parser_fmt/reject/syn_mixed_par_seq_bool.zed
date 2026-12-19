@@ -1,0 +1,5 @@
+//! expect-reject: E_MIXED_PAR_SEQ_BOOL
+//!
+//! Unparenthesized mixing of parallel `&&&` and sequential `&&` boolean operators.
+
+bad_bool(a: bool, b: bool, c: bool) -> bool = a && b &&& c;

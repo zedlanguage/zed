@@ -1,0 +1,5 @@
+//! expect-reject: E_LEX_INVALID_ESCAPE
+//!
+//! Unknown string escape sequence `\q` must be rejected by the lexer.
+
+bad_escape() -> Utf8String = "hello\qworld";

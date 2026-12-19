@@ -1,0 +1,5 @@
+//! expect-reject: E_SYNTAX_CHAINED_ELSE
+//!
+//! Chained `else` clauses without parentheses must be rejected.
+
+bad_chained(xs: [int]) -> int = xs[0] else #outOfBounds -> 1 else #notFound -> 2;

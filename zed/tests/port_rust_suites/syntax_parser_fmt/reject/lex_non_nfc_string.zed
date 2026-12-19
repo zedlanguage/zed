@@ -1,0 +1,5 @@
+//! expect-reject: E_LEX_NON_NFC
+//!
+//! Non-NFC decomposed Unicode string (`e` + U+0301) must be rejected.
+
+bad_nfc() -> Utf8String = "café";

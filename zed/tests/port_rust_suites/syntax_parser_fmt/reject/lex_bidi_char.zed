@@ -1,0 +1,5 @@
+//! expect-reject: E_LEX_BIDI_CHAR
+//!
+//! Trojan-source bidirectional override control character must be rejected.
+
+bad_bidi() -> int = 1; // ‮ hidden

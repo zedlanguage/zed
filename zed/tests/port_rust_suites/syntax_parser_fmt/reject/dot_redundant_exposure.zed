@@ -1,0 +1,7 @@
+//! expect-reject: E_REDUNDANT_DOT_EXPOSURE
+//!
+//! Redundant inner `.` inside whole-group `.(...)` destructuring.
+
+bad_redundant(p: (int, int)) = {
+  .(.a, b) = p;
+};

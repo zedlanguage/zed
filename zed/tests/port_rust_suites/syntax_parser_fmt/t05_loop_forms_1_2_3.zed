@@ -1,0 +1,132 @@
+//! Pure-Zed test port: `loop` Forms 1, 2, and 3 (`while`, `until`, `break`, `::frames`, primed `acc'` final
+//! vs bare `acc` penultimate, and dot-exposed loop frames).
+//!
+//! - Ports: crates/zed-driver/tests/r6_block_elab.rs
+//! - Ports: crates/zed-driver/tests/r6_block_elab_edges.rs
+//! - Ports: crates/zed-driver/tests/r9_dot_assign.rs
+//! - Ports: crates/zed-driver/tests/r10_frontend_adversarial_audit.rs
+
+/// Counts `true` entries in a boolean list.
+local count_true(bs: [bool]) -> int = loop i {
+  initial acc = 0;
+  while i < bs.len;
+  b = bs[i] else #outOfBounds -> false;
+  if b {
+    acc' = acc + 1;
+  };
+  acc'
+};
+
+/// Inline table testing Form 1 bare-expression loop and zero-iteration `#outOfBounds`.
+form1_last(n: int) -> int = loop t {
+  while t < n;
+  t * 10
+}
+  else #outOfBounds -> -1 test { 0 -> -1, 1 -> 0, 4 -> 30 }
+
+/// Form 1 bare-expression loop with `while`, `until`, and `::frames[k]` indexing.
+test_loop_form1_bare_and_frames() -> bool {
+  r = loop t {
+    while t < 5;
+    t * t + 1
+  };
+  f0 = r::frames[0];
+  f3 = r::frames[3];
+  u = loop t {
+    until t == 3;
+    t + 10
+  };
+  r == 17 && f0 == 1 && f3 == 10 && u == 13
+}
+
+/// Form 2 dot-exposed loop (`initial .s` and top-level `.tag' = ...`) with `break` checkpoint.
+test_loop_form2_dot_exposed_and_break() -> bool {
+  r = loop t {
+    initial .s = 0;
+    while t < 6;
+    if t == 3 {
+      break;
+    };
+    s' = s + t * 2;
+    .after = s' + 1;
+  };
+  after_val = r.after else #skippedByBreak -> 99;
+  r.s == 6 && after_val == 99
+}
+
+/// Form 2 dot-exposed loop without break exposing both `initial .s` and top-level `.acc'`.
+test_loop_form2_full_completion() -> bool {
+  r = loop t {
+    initial .s = 1;
+    initial hidden = 0;
+    while t < 5;
+    s' = s + t;
+    .hidden' = hidden + s';
+  };
+  r.s == 11 && r.hidden' == 25
+}
+
+/// Form 3 bare-tail loop contrasting final `acc'` against penultimate `acc`.
+test_loop_form3_final_vs_penultimate() -> bool {
+  final_v = loop i {
+    initial acc = 10;
+    while i < 4;
+    acc' = acc + (i + 1) * 2;
+    acc'
+  };
+  penult_v = loop i {
+    initial acc = 10;
+    while i < 4;
+    acc' = acc + (i + 1) * 2;
+    acc
+  };
+  zero_v = loop i {
+    initial acc = 10;
+    while i < 0;
+    acc' = acc + 1;
+    acc'
+  };
+  final_v == 30 && penult_v == 22 && zero_v == 10
+}
+
+/// Form 3 loop with `break;` checkpoint and `::frames[k]` access on pre-break frames.
+test_loop_form3_break_and_frames() -> bool {
+  r = loop t {
+    while t < 6;
+    a = t * 3;
+    if a > 6 {
+      break;
+    };
+    a + 1
+  };
+  f2 = r::frames[2] else #notFound -> 0;
+  f2 == 7
+}
+
+/// Nested Form 2 inside Form 3 loop exercising combined state propagation.
+test_nested_loop_forms() -> bool {
+  total = loop i {
+    initial outer = 0;
+    while i < 4;
+    inner = loop j {
+      initial .sum = 0;
+      while j <= i;
+      sum' = sum + j + 1;
+    };
+    outer' = outer + inner.sum;
+    outer'
+  };
+  total == 20
+}
+
+/// Entry point returning total passing checks for 4-way differential parity.
+main() -> int = count_true(
+  [
+    test_loop_form1_bare_and_frames(),
+    test_loop_form2_dot_exposed_and_break(),
+    test_loop_form2_full_completion(),
+    test_loop_form3_final_vs_penultimate(),
+    test_loop_form3_break_and_frames(),
+    test_nested_loop_forms(),
+  ],
+);

@@ -1,0 +1,5 @@
+//! expect-reject: E_SYN_NON_ASSOCIATIVE
+//!
+//! Chained non-associative comparison operators must be rejected.
+
+bad_cmp(a: int, b: int, c: int) -> bool = a < b < c;

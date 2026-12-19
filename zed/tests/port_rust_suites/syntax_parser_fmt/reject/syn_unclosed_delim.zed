@@ -1,0 +1,5 @@
+//! expect-reject: E_SYN_UNCLOSED_DELIMITER
+//!
+//! Unclosed parenthesized expression must be rejected.
+
+bad_paren(x: int) -> int = (x + 1;

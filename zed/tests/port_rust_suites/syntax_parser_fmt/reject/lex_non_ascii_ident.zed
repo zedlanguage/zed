@@ -1,0 +1,5 @@
+//! expect-reject: E_LEX_UNEXPECTED_CHAR
+//!
+//! Non-ASCII character in identifier position must be rejected by the lexer.
+
+bad_ident(α: int) -> int = α + 1;

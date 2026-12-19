@@ -1,0 +1,69 @@
+//! Pure-Zed test port: packed consecutive `import` declarations, Markdown-aware comment reflow, and
+//! `CanonFmt(DotAssign)` 0-drift preservation across headings, fences, math, tables, and banners.
+//!
+//! - Ports: crates/zed-syntax/tests/audit_syntax_speed_pmu.rs
+//! - Ports: crates/zed-syntax/tests/r9_fmt_comment_reflow.rs
+//! - Ports: crates/zed-syntax/tests/canon_fmt.rs
+
+import imp_alpha.{alpha_add, alpha_tag};
+import imp_beta.{beta_mix, beta_mul};
+
+//// ======== PACKED IMPORTS & MARKDOWN COMMENT REFLOW ========
+
+/// # Overview Heading
+///
+/// Prose line with `#notFound` atom preserved under canonical 110-column wrapping.
+///
+/// ```zed
+///   raw_sample = 1   +   2;
+/// ```
+///
+/// $$
+///   \sum_{i=1}^{n} i = \frac{n(n+1)}{2}
+/// $$
+///
+/// | Col A | Col B |
+/// |-------|-------|
+/// | 1     | 2     |
+combined_score(a: int, b: int) -> int {
+  x = alpha_add(a, b);  // trailing comment stays attached
+  y = beta_mul(a, b);
+  /* block comment stays
+     verbatim across lines */
+  alpha_tag(x) + beta_mix(y, b)
+}
+
+/// Counts `true` entries in a boolean list.
+local count_true(bs: [bool]) -> int = loop i {
+  initial acc = 0;
+  while i < bs.len;
+  b = bs[i] else #outOfBounds -> false;
+  if b {
+    acc' = acc + 1;
+  };
+  acc'
+};
+
+/// Verifies packed sibling imports resolve and execute identically.
+test_packed_imports_execution() -> bool {
+  a = alpha_add(4, 5);
+  t = alpha_tag(a);
+  m = beta_mul(4, 5);
+  x = beta_mix(m, 5);
+  combined_score(4, 5) == t + x && combined_score(4, 5) == 195
+}
+
+/// Verifies multi-paragraph comment separation and canonical dot-assign block formatting.
+test_comment_and_block_canon() -> bool {
+  // Paragraph one stays separate from paragraph two.
+  //
+  // Paragraph two remains its own paragraph.
+  rec = {
+    .left = alpha_add(2, 3);
+    .right = beta_mul(3, 4);
+  };
+  rec.left == 8 && rec.right == 11
+}
+
+/// Entry point returning total passing checks.
+main() -> int = count_true([test_packed_imports_execution(), test_comment_and_block_canon()]);

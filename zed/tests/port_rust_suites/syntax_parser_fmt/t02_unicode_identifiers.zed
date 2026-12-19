@@ -1,0 +1,93 @@
+//! Pure-Zed test port: Unicode NFC strings/comments, `\u{...}` scalar escapes, ASCII/underscore/primed
+//! identifiers, and `~name~` custom infix identifiers.
+//!
+//! - Ports: crates/zed-syntax/tests/syntax_unit.rs
+//! - Ports: crates/zed-syntax/tests/unicode_escape_regressions.rs
+//! - Ports: crates/zed-syntax/tests/audit_syntax_lex_peg_soundness.rs
+
+/// Counts `true` entries in a boolean list.
+local count_true(bs: [bool]) -> int = loop i {
+  initial acc = 0;
+  while i < bs.len;
+  b = bs[i] else #outOfBounds -> false;
+  if b {
+    acc' = acc + 1;
+  };
+  acc'
+};
+
+/// Struct carrying UTF-8 NFC labels alongside numeric coordinates (点・座標).
+struct LabeledPoint { label: Utf8String, x: int, y: int }
+
+/// Pure method updating coordinates while preserving NFC Unicode label.
+LabeledPoint.shift(dx: int, dy: int) -> LabeledPoint = this with { x = this.x + dx, y = this.y + dy };
+
+/// Binary helper used via `~blend~` infix operator syntax.
+blend(a: int, b: int) -> int = a * 10 + b;
+
+/// Inline test table exercising underscore-prefixed identifiers and `~blend~` infix calls.
+ident_mix(_alpha: int, beta_2: int) -> int = _alpha ~blend~ beta_2 test {
+  (2, 5) -> 25,
+  (7, 3) -> 73,
+  (0, 9) -> 9,
+}
+
+/// Exercises NFC UTF-8 string literals across Latin, Greek, Cyrillic, CJK, and emoji scripts.
+test_unicode_nfc_strings_and_escapes() -> bool {
+  // Comments also carry NFC Unicode: café, naïve, αβγ, данные, 合計, 😀.
+  latin = "café naïve résumé";
+  latin_esc = "caf\u{00E9} na\u{00EF}ve r\u{00E9}sum\u{00E9}";
+  greek = "αβγΔλ";
+  greek_esc = "\u{03B1}\u{03B2}\u{03B3}\u{0394}\u{03BB}";
+  cjk = "合計";
+  cjk_esc = "\u{5408}\u{8A08}";
+  cyr = "данные";
+  emoji = "\u{1F600}\u{1F680}";
+  latin == latin_esc && greek == greek_esc && cjk == cjk_esc && cyr.len == 6 && emoji == "😀🚀"
+}
+
+/// Exercises Unicode NFC strings inside structs, `with` updates, and `inst*.method()` loops.
+test_unicode_struct_and_stardot() -> bool {
+  res = loop step {
+    initial pt = LabeledPoint(label: "点α-café", x: 1, y: 2);
+    while step < 4;
+    pt*.shift(2, 3);
+    pt'
+  };
+  res.label == "点α-café" && res.x == 9 && res.y == 14
+}
+
+/// Exercises leading-underscore identifiers, primed loop identifiers, and dot-exposed blocks.
+test_ident_forms_and_primed_state() -> bool {
+  _base = 4;
+  rec = {
+    _tmp = _base * 3;
+    .val_1 = _tmp + 1;
+    .val_2: int = val_1 * 2;
+  };
+  { val_1, val_2 } = rec;
+  out = loop k {
+    initial acc = 0;
+    while k < 3;
+    acc' = acc + val_1;
+    acc'
+  };
+  val_1 == 13 && val_2 == 26 && out == 39
+}
+
+/// Exercises custom `~name~` infix operator syntax and Unicode string interpolation.
+test_infix_ident_and_unicode_interp() -> bool {
+  v = 4 ~blend~ 2;
+  msg = "結果=${v} (λ)";
+  v == 42 && msg == "結果=42 (λ)"
+}
+
+/// Entry point returning total passing checks for 4-way differential parity.
+main() -> int = count_true(
+  [
+    test_unicode_nfc_strings_and_escapes(),
+    test_unicode_struct_and_stardot(),
+    test_ident_forms_and_primed_state(),
+    test_infix_ident_and_unicode_interp(),
+  ],
+);

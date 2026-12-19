@@ -1,0 +1,8 @@
+//! expect-reject: E_RETIRED_LOCAL_BINDING
+//!
+//! Block-level `local` binding is retired in DotAssign mode.
+
+bad_local(x: int) -> int {
+  local y = x + 1;
+  y
+}

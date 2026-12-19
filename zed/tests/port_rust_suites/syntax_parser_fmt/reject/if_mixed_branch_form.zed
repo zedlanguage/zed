@@ -1,0 +1,5 @@
+//! expect-reject: E_MIXED_IF_BRANCH_FORM
+//!
+//! Mixing braced `if c { ... }` with brace-less `else expr` must be rejected.
+
+bad_mixed_if(c: bool) -> int = if c { 1 } else 2;

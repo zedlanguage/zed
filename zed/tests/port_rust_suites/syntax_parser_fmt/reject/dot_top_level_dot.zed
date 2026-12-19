@@ -1,0 +1,5 @@
+//! expect-reject: E_TOP_LEVEL_DOT_BINDING
+//!
+//! Leading `.` binding is forbidden at module top-level.
+
+.top_bad = 42;

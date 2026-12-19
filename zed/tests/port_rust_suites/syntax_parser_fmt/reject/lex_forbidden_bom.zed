@@ -1,0 +1,5 @@
+﻿//! expect-reject: E_LEX_FORBIDDEN_BOM
+//!
+//! Leading UTF-8 BOM (U+FEFF) must be rejected by the lexer.
+
+bad_bom() -> int = 1;

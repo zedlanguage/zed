@@ -1,0 +1,15 @@
+//! Pure helper module B for packed consecutive `import` and cross-module formatting tests.
+//!
+//! - Ports: crates/zed-syntax/tests/audit_syntax_speed_pmu.rs
+
+/// Multiplies two integers and subtracts 1.
+beta_mul(a: int, b: int) -> int = a * b - 1;
+
+/// Mixes two integers deterministically.
+beta_mix(x: int, y: int) -> int = x * 5 + y * 3;
+
+/// Smoke test for `beta_mul` and `beta_mix`.
+test_beta_helpers() -> bool = beta_mul(4, 6) == 23 && beta_mix(2, 5) == 25;
+
+/// Entry point returning passed check count for 4-way parity.
+main() -> int = if test_beta_helpers() then 1 else 0;
