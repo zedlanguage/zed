@@ -352,8 +352,45 @@ fn match_eligible_call(
     let bad = reg.params.len() != node.inputs.len()
         || reg.results.len() != 1
         || node.outputs.len() != 1
+        || breaks_boundary_repr(zir, nid, reg, subst)
         || breaks_call_restitution_with_subst(zir, site.rid, nid, body, gamma_srcs, subst);
     (!bad).then_some(callee)
+}
+
+fn val_repr(zir: &ZirModule, v: ValueId) -> zed_zir::ValueRepr {
+    zir.edge_fact(v)
+        .map_or(zed_zir::ValueRepr::Mixed, zed_zir::EdgeFact::value_repr)
+}
+
+fn narrows_repr(old: zed_zir::ValueRepr, new: zed_zir::ValueRepr) -> bool {
+    new != zed_zir::ValueRepr::Mixed && new != old
+}
+
+fn breaks_boundary_repr(
+    zir: &ZirModule,
+    nid: NodeId,
+    reg: &zed_zir::Region,
+    subst: &FastHashMap<ValueId, ValueId>,
+) -> bool {
+    let (Some(ins), Some(outs)) = (zir.node_inputs(nid), zir.node_outputs(nid)) else {
+        return true;
+    };
+    if reg
+        .params
+        .iter()
+        .zip(ins)
+        .any(|(&p, &a)| narrows_repr(val_repr(zir, p), val_repr(zir, resolve_subst(subst, a))))
+    {
+        return true;
+    }
+    reg.results.iter().zip(outs).any(|(&cr, &co)| {
+        let src = reg
+            .params
+            .iter()
+            .position(|&p| p == cr)
+            .map_or(cr, |i| resolve_subst(subst, ins[i]));
+        narrows_repr(val_repr(zir, co), val_repr(zir, src))
+    })
 }
 
 fn splice_leaf_call(
@@ -396,3 +433,7 @@ fn splice_leaf_call(
 }
 
 pub(crate) use crate::ssa_o15b_fast::maybe_inline_leaf_calls;
+
+#[cfg(test)]
+#[path = "leaf_inline_repr_tests.rs"]
+mod repr_tests;

@@ -370,3 +370,7 @@ fn emit_arena_tuple_get<M: Module>(
     let ps = b.block_params(merge);
     unbox_from_word(b, out_repr, ps[0], ps[1])
 }
+
+#[cfg(test)]
+#[path = "ssa_ump_arena_tests.rs"]
+mod tests;

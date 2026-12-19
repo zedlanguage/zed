@@ -215,6 +215,7 @@ fn finish_early_exit<M: Module>(
         emit_prop_restitute_drops(fl, apply_nid, pmask, skip_mask, callee_untouched);
     }
     emit_drop_tail_borrowed_slots(fl);
+    crate::ssa_lower_ext::ssa_ump_arena::emit_arena_leave_all_active(fl);
     drop_all_frame_slots(fl);
     let result_reprs: Vec<ValRepr> = fl
         .mctx

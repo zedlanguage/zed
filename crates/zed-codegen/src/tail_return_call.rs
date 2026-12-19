@@ -214,6 +214,7 @@ pub(crate) fn finish_caller_tail_cleanup<M: Module>(
             lclo.use_atomic,
         );
     }
+    crate::ssa_lower_ext::ssa_ump_arena::emit_arena_leave_all_active(fl);
     drop_all_frame_slots(fl);
 }
 
