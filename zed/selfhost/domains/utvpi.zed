@@ -24,12 +24,13 @@ import domains.refusal.{DomainRefusal, refusal_invalid_constraint, refusal_var_o
 import domains.utvpi_model.{solve_integer_model_2sat, tighten_same_pair_bounds};
 import domains.utvpi_tight.{tighten_derived_diagonals};
 
+/// Maximum doubled vertex count matching Rust `u32::MAX`.
+local MAX_U32_VARS = 4294967295;
+
 /// Maximum valid UTVPI variable count (`(u32::MAX as usize) / 2 == 2_147_483_647`).
 ///
 /// ## Returns
-/// Maximum permitted `var_count`. Maximum doubled vertex count matching Rust `u32::MAX`.
-local MAX_U32_VARS = 4294967295;
-
+/// Maximum permitted `var_count`.
 max_utvpi_vars() -> int = 2147483647;
 
 /// Outcome of solving a [UtvpiSolver].

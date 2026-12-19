@@ -1,0 +1,229 @@
+//! Mirrors: crates/zed-rt/src/port_net/registry.rs
+
+import rt.port_io_retained.net_deadline.{TcpSocketModel};
+import rt.port_io_retained.net_error.{NetError};
+
+/// Kind tag for a registered network handle slot (`NetEntry`).
+///
+/// ## Variants
+/// - [#tcpStream]: Active TCP stream handle.
+/// - [#tcpListener]: Active TCP listener handle.
+/// - [#udpSocket]: Active UDP socket handle.
+/// - [#closed]: Released/closed slot.
+type NetSlotEntry = #tcpStream(TcpSocketModel)
+  | #tcpListener(Utf8String, bool)
+  | #udpSocket(Utf8String, bool, int | #none, int | #none)
+  | #closed;
+
+/// Handle pairing a registered network slot with its monotonic resource ID (`RegisteredNetHandle`).
+///
+/// ## Fields
+/// - [resource_id]: Monotonic resource identifier.
+/// - [slot]: Slot index inside [NetResourceTable].
+struct RegisteredNetHandle { resource_id: int, slot: int }
+
+/// LIFO finalizer table tracking open TCP/UDP sockets (`NetResourceTable`).
+///
+/// ## Fields
+/// - [slots]: Indexed socket slots.
+/// - [open_order]: Registration order stack for deterministic LIFO teardown.
+/// - [next_resource_id]: Next monotonic resource ID.
+/// - [open_count]: Number of currently open handles.
+/// - [closed_count]: Cumulative number of closed handles.
+struct NetResourceTable {
+  slots: [NetSlotEntry],
+  open_order: [int],
+  next_resource_id: int,
+  open_count: int,
+  closed_count: int,
+}
+
+/// Creates an empty [NetResourceTable] (`NetResourceTable::new`).
+///
+/// ## Returns
+/// Fresh [NetResourceTable].
+net_resource_table_new() -> NetResourceTable = NetResourceTable(
+  slots: [],
+  open_order: [],
+  next_resource_id: 1,
+  open_count: 0,
+  closed_count: 0,
+);
+
+/// Registers a [TcpSocketModel] in [table] (`NetResourceTable::register_tcp_stream`).
+///
+/// ## Params
+/// - [table]: Network resource table.
+/// - [sock]: Connected TCP socket model.
+///
+/// ## Returns
+/// `(updated_table, handle)` tuple.
+net_table_register_tcp_stream(table: NetResourceTable, sock: TcpSocketModel) -> (
+  NetResourceTable,
+  RegisteredNetHandle,
+) {
+  slot = table.slots.len;
+  rid = table.next_resource_id;
+  next_table = table with {
+    slots = table.slots.push(#tcpStream(sock)),
+    open_order = table.open_order.push(slot),
+    next_resource_id = rid + 1,
+    open_count = table.open_count + 1,
+  };
+  (next_table, RegisteredNetHandle(resource_id: rid, slot:))
+}
+
+/// Registers a TCP listener bound to [local_addr] (`NetResourceTable::register_tcp_listener`).
+///
+/// ## Params
+/// - [table]: Network resource table.
+/// - [local_addr]: Bound local address.
+///
+/// ## Returns
+/// `(updated_table, handle)` tuple.
+net_table_register_tcp_listener(table: NetResourceTable, local_addr: Utf8String) -> (
+  NetResourceTable,
+  RegisteredNetHandle,
+) {
+  slot = table.slots.len;
+  rid = table.next_resource_id;
+  next_table = table with {
+    slots = table.slots.push(#tcpListener(local_addr, false)),
+    open_order = table.open_order.push(slot),
+    next_resource_id = rid + 1,
+    open_count = table.open_count + 1,
+  };
+  (next_table, RegisteredNetHandle(resource_id: rid, slot:))
+}
+
+/// Registers a UDP socket bound to [local_addr] (`NetResourceTable::register_udp_socket`).
+///
+/// ## Params
+/// - [table]: Network resource table.
+/// - [local_addr]: Bound local address.
+///
+/// ## Returns
+/// `(updated_table, handle)` tuple.
+net_table_register_udp_socket(table: NetResourceTable, local_addr: Utf8String) -> (
+  NetResourceTable,
+  RegisteredNetHandle,
+) {
+  slot = table.slots.len;
+  rid = table.next_resource_id;
+  next_table = table with {
+    slots = table.slots.push(#udpSocket(local_addr, false, #none, #none)),
+    open_order = table.open_order.push(slot),
+    next_resource_id = rid + 1,
+    open_count = table.open_count + 1,
+  };
+  (next_table, RegisteredNetHandle(resource_id: rid, slot:))
+}
+
+/// Looks up an open TCP stream by [handle] (`NetResourceTable::tcp_stream_mut`).
+///
+/// ## Params
+/// - [table]: Network resource table.
+/// - [handle]: Registered handle.
+///
+/// ## Returns
+/// [TcpSocketModel] or `#netClosedHandle(handle.slot)`.
+net_table_get_tcp_stream(table: NetResourceTable, handle: RegisteredNetHandle) -> TcpSocketModel | NetError {
+  if handle.slot < 0 || handle.slot >= table.slots.len { #netClosedHandle(handle.slot) } else {
+    entry = table.slots[handle.slot] else #outOfBounds -> #closed;
+    match entry { #tcpStream(sock) -> sock, _ -> #netClosedHandle(handle.slot) }
+  }
+}
+
+/// Looks up an open TCP listener address by [handle] (`NetResourceTable::tcp_listener`).
+///
+/// ## Params
+/// - [table]: Network resource table.
+/// - [handle]: Registered handle.
+///
+/// ## Returns
+/// Bound local address or `#netClosedHandle(handle.slot)`.
+net_table_get_tcp_listener(table: NetResourceTable, handle: RegisteredNetHandle) -> Utf8String | NetError {
+  if handle.slot < 0 || handle.slot >= table.slots.len { #netClosedHandle(handle.slot) } else {
+    entry = table.slots[handle.slot] else #outOfBounds -> #closed;
+    match entry { #tcpListener(addr, _) -> addr, _ -> #netClosedHandle(handle.slot) }
+  }
+}
+
+/// Looks up an open UDP socket address by [handle] (`NetResourceTable::udp_socket`).
+///
+/// ## Params
+/// - [table]: Network resource table.
+/// - [handle]: Registered handle.
+///
+/// ## Returns
+/// Bound local address or `#netClosedHandle(handle.slot)`.
+net_table_get_udp_socket(table: NetResourceTable, handle: RegisteredNetHandle) -> Utf8String | NetError {
+  if handle.slot < 0 || handle.slot >= table.slots.len { #netClosedHandle(handle.slot) } else {
+    entry = table.slots[handle.slot] else #outOfBounds -> #closed;
+    match entry { #udpSocket(addr, _, _, _) -> addr, _ -> #netClosedHandle(handle.slot) }
+  }
+}
+
+/// Closes a single registered handle idempotently (`close_handle`).
+///
+/// ## Params
+/// - [table]: Network resource table.
+/// - [handle]: Handle to close.
+///
+/// ## Returns
+/// Updated [NetResourceTable].
+net_table_close_handle(table: NetResourceTable, handle: RegisteredNetHandle) -> NetResourceTable {
+  if handle.slot < 0 || handle.slot >= table.slots.len { table } else {
+    cur = table.slots[handle.slot] else #outOfBounds -> #closed;
+    match cur {
+      #closed -> table,
+      _ -> {
+        next_slots = table.slots.set(handle.slot, #closed) else #outOfBounds -> table.slots;
+        table with {
+          slots = next_slots,
+          open_count = table.open_count - 1,
+          closed_count = table.closed_count + 1,
+        }
+      },
+    }
+  }
+}
+
+/// Closes all remaining open handles in deterministic LIFO order (`NetResourceTable::drop`), returning
+/// `(drained_table, closed_slot_order)`.
+///
+/// ## Params
+/// - [table]: Network resource table.
+///
+/// ## Returns
+/// `(drained_table, closed_slot_order)` tuple.
+net_table_drain_lifo(table: NetResourceTable) -> (NetResourceTable, [int]) {
+  n = table.open_order.len;
+  res = loop i {
+    initial .slots = table.slots;
+    initial .open_c = table.open_count;
+    initial .closed_c = table.closed_count;
+    initial .order: [int] = [];
+    while i < n;
+    slot = table.open_order[n - 1 - i] else #outOfBounds -> -1;
+    cur = slots[slot] else #outOfBounds -> #closed;
+    (ns, no, nc, nord) = match cur {
+      #closed -> (slots, open_c, closed_c, order),
+      _ -> {
+        s2 = slots.set(slot, #closed) else #outOfBounds -> slots;
+        (s2, open_c - 1, closed_c + 1, order.push(slot))
+      },
+    };
+    slots' = ns;
+    open_c' = no;
+    closed_c' = nc;
+    order' = nord;
+  };
+  next_table = table with {
+    slots = res.slots,
+    open_order = [],
+    open_count = res.open_c,
+    closed_count = res.closed_c,
+  };
+  (next_table, res.order)
+}

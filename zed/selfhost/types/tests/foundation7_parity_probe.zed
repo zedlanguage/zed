@@ -1,0 +1,158 @@
+//! Pure-Zed differential parity probe and PMU benchmark harness for the 7 foundation selfhost crates
+//! (`types`, `domains`, `span`, `intern`, `hash`, `ds`, `diag`).
+//!
+//! Mirrors: crates/zed-types/src/interval_set.rs
+
+import diag.sanitize.{sanitize_inline};
+import diag.unicode_width.{display_cell_width};
+import domains.congruence.{cong_meet_default, cong_new};
+import domains.interval.{iv_add, iv_from_i64, iv_hi, iv_lo};
+import ds.bitset.{bitset_count_ones, bitset_insert, bitset_new};
+import ds.union_find.{uf_same_set, uf_union, uf_with_len};
+import hash.domain.{Domain};
+import hash.hasher.{hasher_hash_str};
+import intern.interner.{interner_intern, interner_len, interner_new};
+import span.line_index.{LineIndex, line_index_new};
+import span.types.{BytePos};
+import types.bimap.{BiMapType, bimap_arrow_op, bimap_inv, bimap_inv_involution};
+import types.interval_set.{CanonicalIntervalSet, ClosedInterval, cis_from_intervals, cis_union};
+
+/// Computes `(line, col)` for UTF-8 sample `"ab\nαβγ\nxyz"` at byte offset `7`.
+probe_span_line_col() -> (int, int) {
+  lc = line_index_new("ab\nαβγ\nxyz").line_col(BytePos(raw: 7));
+  (lc.line, lc.col)
+}
+
+/// Computes the 16-char short hex BLAKE3 framed digest of `"zed-foundation-7"` under `#source`.
+probe_hash_short_hex() -> Utf8String = hasher_hash_str(#source, "zed-foundation-7").to_short_hex;
+
+/// Exercises `BitSet` and `UnionFind`, returning `(popcount, same_04)`.
+probe_ds_bitset_uf() -> (int, bool) {
+  (b1, _) = bitset_insert(bitset_new(), 3);
+  (b2, _) = bitset_insert(b1, 65);
+  (b3, _) = bitset_insert(b2, 130);
+  (u1, _) = uf_union(uf_with_len(6), 0, 2);
+  (u2, _) = uf_union(u1, 2, 4);
+  (_, same_04) = uf_same_set(u2, 0, 4);
+  (bitset_count_ones(b3), same_04)
+}
+
+/// Exercises `StringInterner` deduplication, returning `(len, dedup_ok)`.
+probe_intern_dedup() -> (int, bool) {
+  (i1, a0) = interner_intern(interner_new(), "alpha");
+  (i2, a1) = interner_intern(i1, "beta");
+  (i3, a2) = interner_intern(i2, "alpha");
+  (interner_len(i3), a0.raw == a2.raw && a0.raw != a1.raw)
+}
+
+/// Sanitizes an inline diagnostic snippet with control chars and checks CJK display width.
+probe_diag_sanitize_and_width() -> (Utf8String, int) = (
+  sanitize_inline("ok\u{001b}[31m!"),
+  display_cell_width(20013),
+);
+
+/// Computes interval addition `[2, 5] + [10, 20]` and congruence meet `(4Z+2) & (6Z+0)`.
+probe_domains_iv_cong() -> (int, int, int, int) {
+  iv = iv_add(iv_from_i64(2, 5), iv_from_i64(10, 20));
+  (lo, hi) = match (iv_lo(iv), iv_hi(iv)) { (#finite(l), #finite(h)) -> (l, h), _ -> (-1, -1) };
+  (cm, cr) = match cong_meet_default(cong_new(4, 2), cong_new(6, 0)) {
+    #some(c) -> (c.modulus, c.residue),
+    _ -> (-1, -1),
+  };
+  (lo, hi, cm, cr)
+}
+
+/// Exercises `BiMapType` involution/formatting and `CanonicalIntervalSet` adjacent coalescing.
+probe_types_bimap_cis() -> (int, bool) {
+  bm = BiMapType(key: 1, val: 2, total: true);
+  cis = cis_from_intervals(
+    [ClosedInterval(lo: 10, hi: 12), ClosedInterval(lo: 1, hi: 5), ClosedInterval(lo: 6, hi: 9)],
+  );
+  (cis.intervals.len, bimap_inv_involution(bm) && bimap_inv(bm).key == 2 && bimap_arrow_op(true) == "<->")
+}
+
+/// Builds a [LineIndex] with [n] identical lines for $O(1)$ lookup PMU benchmarking.
+setup_line_index(n: int) -> LineIndex {
+  lines = loop i {
+    initial .out: [Utf8String] = [];
+    while i < n;
+    out' = out.push("line_payload_abcdefghij");
+  }.out;
+  line_index_new(lines.concat("\n"))
+}
+
+/// Runs 200 worst-case $O(1)$ `LineIndex.line_col` queries against prebuilt [li].
+bench_line_col_o1(li: LineIndex) -> int {
+  mid = li.text_len / 2;
+  loop i {
+    initial .acc = 0;
+    while i < 200;
+    lc = li.line_col(BytePos(raw: mid + i));
+    acc' = acc + lc.line + lc.col;
+  }.acc
+}
+
+/// Pass-through setup helper returning [n] for linear PMU benchmarks.
+setup_n(n: int) -> int = n;
+
+/// Linear $O(n)$ workload combining `ds.union_find` and `domains.interval`.
+bench_ds_domains_linear(n: int) -> int {
+  st = loop i {
+    initial .uf = uf_with_len(n + 1);
+    initial .acc = 0;
+    while i < n;
+    (u1, _) = uf_union(uf, i, i + 1);
+    lo = match iv_lo(iv_add(iv_from_i64(i, i + 4), iv_from_i64(1, 3))) { #finite(v) -> v, _ -> 0 };
+    uf' = u1;
+    acc' = acc + lo;
+  };
+  (_, ok) = uf_same_set(st.uf, 0, n);
+  st.acc + (if ok then 1 else 0)
+}
+
+/// Builds two disjoint canonical sets of [n] intervals each for $O(n)$ `cis_union` PMU benchmarking.
+setup_closed_intervals(n: int) -> (CanonicalIntervalSet, CanonicalIntervalSet) {
+  a = loop i {
+    initial .out: [ClosedInterval] = [];
+    while i < n;
+    lo = i * 8;
+    out' = out.push(ClosedInterval(lo:, hi: lo + 2));
+  }.out;
+  b = loop i {
+    initial .out: [ClosedInterval] = [];
+    while i < n;
+    lo = i * 8 + 4;
+    out' = out.push(ClosedInterval(lo:, hi: lo + 2));
+  }.out;
+  (CanonicalIntervalSet(intervals: a), CanonicalIntervalSet(intervals: b))
+}
+
+/// Linear $O(n)$ two-pointer `types.interval_set.cis_union` merge benchmark.
+bench_types_cis_build(pair: (CanonicalIntervalSet, CanonicalIntervalSet)) -> CanonicalIntervalSet {
+  (a, b) = pair;
+  cis_union(a, b)
+}
+
+/// Entrypoint exercising all 7 foundation selfhost crates, returning bitmask `127` when all pass.
+main() -> int {
+  (line, col) = probe_span_line_col();
+  span_ok = line == 2 && col == 3;
+  h_ok = probe_hash_short_hex().len == 16;
+  (pop, same) = probe_ds_bitset_uf();
+  ds_ok = pop == 3 && same;
+  (ilen, dedup) = probe_intern_dedup();
+  int_ok = ilen == 2 && dedup;
+  (san, cjk_w) = probe_diag_sanitize_and_width();
+  diag_ok = san.len > 2 && cjk_w == 2;
+  (lo, hi, cm, cr) = probe_domains_iv_cong();
+  dom_ok = lo == 12 && hi == 25 && cm == 12 && cr == 6;
+  (cis_len, bm_ok) = probe_types_bimap_cis();
+  ty_ok = cis_len == 1 && bm_ok;
+  (if span_ok then 1 else 0)
+    + (if h_ok then 2 else 0)
+    + (if ds_ok then 4 else 0)
+    + (if int_ok then 8 else 0)
+    + (if diag_ok then 16 else 0)
+    + (if dom_ok then 32 else 0)
+    + (if ty_ok then 64 else 0)
+}

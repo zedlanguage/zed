@@ -1,0 +1,295 @@
+//! Mirrors: crates/zed-rt/src/port_net.rs Mirrors: crates/zed-rt/src/port_proc.rs
+
+import rt.port_io_reason.{IoErrorInfo};
+import rt.port_io_retained.net_deadline.{
+  TcpSocketModel,
+  classify_deadline_io_error,
+  deadline_from_timeout,
+  decode_tcp_frame_bounded,
+  decode_tcp_frame_len,
+  encode_tcp_frame,
+  read_chunk_bounded_model,
+  remaining_deadline_ns,
+  tcp_socket_new,
+  tcp_socket_write_all,
+};
+import rt.port_io_retained.net_error.{
+  atom_timeout,
+  net_check_bounded_len,
+  net_check_budget,
+  net_error_oom_bytes,
+  net_error_to_atom,
+  net_error_to_port_error,
+  net_map_io_err,
+  parse_endpoint_host_port,
+};
+import rt.port_io_retained.net_registry.{
+  net_resource_table_new,
+  net_table_close_handle,
+  net_table_drain_lifo,
+  net_table_get_tcp_listener,
+  net_table_get_tcp_stream,
+  net_table_get_udp_socket,
+  net_table_register_tcp_listener,
+  net_table_register_tcp_stream,
+  net_table_register_udp_socket,
+};
+import rt.port_io_retained.proc_registry.{
+  ChildHandleModel,
+  child_handle_spawn,
+  child_reap_wstatus,
+  child_stop,
+  child_write_and_close_stdin,
+  proc_resource_table_new,
+  proc_table_drain_lifo,
+  proc_table_get_child,
+  proc_table_register_child,
+};
+import rt.port_io_retained.proc_types.{
+  atom_invalid_limit,
+  atom_ok,
+  exit_code_from_raw,
+  exit_code_is_reserved_runtime,
+  kill_policy_term,
+  proc_error_oom_bytes,
+  proc_error_to_atom,
+  proc_error_to_port_error,
+  proc_status_code,
+  proc_status_is_ok,
+  proc_status_to_atom,
+  spawn_spec_new,
+};
+import rt.port_io_retained.proc_unix.{
+  PipePumpResult,
+  decode_wait_status,
+  encode_exit_wstatus,
+  encode_signal_wstatus,
+  finalize_run_output,
+  plan_stop_signals,
+  pump_pipes_bounded_model,
+  sig_cont,
+  sig_kill,
+  sig_term,
+  validate_spawn_strings,
+};
+import rt.word_atoms.{atom_alloc_failed, atom_io_error, atom_permission_denied};
+
+/// Tests `net_error` and `net_deadline` error mapping, parsing, deadlines, and budgets.
+local test_net_errors_and_deadlines() -> int {
+  a_perm = net_error_to_atom(#netPermissionDenied("net.connect", "x:80")).payload == atom_permission_denied();
+  a_to = net_error_to_atom(#netTimeout("net.read", "x:80")).payload == atom_timeout();
+  a_oom = net_error_to_atom(#netBudgetExceeded(9, 4)).payload == atom_alloc_failed();
+  a_io = net_error_to_atom(#netClosedHandle(0)).payload == atom_io_error();
+  oom_b = net_error_oom_bytes(#netBudgetExceeded(9, 4)) == 9;
+  pe_ok = match net_error_to_port_error(#netTimeout("net.read", "127.0.0.1:80")) {
+    #io("net.read", _) -> true,
+    _ -> false,
+  };
+  ep_v4 = match parse_endpoint_host_port("127.0.0.1:443") {
+    (h, p) -> h == "127.0.0.1" && p == 443,
+    _ -> false,
+  };
+  ep_v6 = match parse_endpoint_host_port("[::1]:8080") { (h, p) -> h == "::1" && p == 8080, _ -> false };
+  ep_bad = parse_endpoint_host_port("127.0.0.1:70000") == #invalid;
+  bud_ok = match net_check_budget(10, 11) { #netBudgetExceeded(11, 10) -> true, _ -> false };
+  bnd_ok = match net_check_bounded_len(100, 50, 32) { #netBudgetExceeded(50, 32) -> true, _ -> false };
+  mio_to = match net_map_io_err("net.read", "a:1", IoErrorInfo(kind: #timedOut, raw_os_error: #none), "to") {
+    #netTimeout("net.read", "a:1") -> true,
+    _ -> false,
+  };
+  dl = deadline_from_timeout(100, 50);
+  rem_ok = match remaining_deadline_ns(120, dl, "net.read", "a:1") { (r is int) -> r == 30, _ -> false };
+  rem_exp = match remaining_deadline_ns(160, dl, "net.read", "a:1") {
+    #netTimeout("net.read", "a:1") -> true,
+    _ -> false,
+  };
+  act_retry = classify_deadline_io_error(
+    120,
+    dl,
+    "net.read",
+    "a:1",
+    IoErrorInfo(kind: #interrupted, raw_os_error: #none),
+    "eintr",
+  )
+    == #retry;
+  act_to = classify_deadline_io_error(
+    160,
+    dl,
+    "net.read",
+    "a:1",
+    IoErrorInfo(kind: #interrupted, raw_os_error: #none),
+    "eintr",
+  )
+    == #timeout;
+  if a_perm
+    && a_to
+    && a_oom
+    && a_io
+    && oom_b
+    && pe_ok
+    && ep_v4
+    && ep_v6
+    && ep_bad
+    && bud_ok
+    && bnd_ok
+    && mio_to
+    && rem_ok
+    && rem_exp
+    && act_retry
+    && act_to then 0 else 1
+}
+
+/// Tests TCP framing, chunk reading, and `NetResourceTable` LIFO teardown.
+local test_net_framing_and_registry() -> int {
+  frame_ok = match encode_tcp_frame([10, 20, 30]) {
+    #netPermissionDenied(_, _) -> false,
+    #netIo(_, _, _, _) -> false,
+    #netTimeout(_, _) -> false,
+    #netBudgetExceeded(_, _) -> false,
+    #netClosedHandle(_) -> false,
+    #netResource(_) -> false,
+    wire -> decode_tcp_frame_len(wire, 0) == 3
+      && match decode_tcp_frame_bounded(wire, 0, 16, 64, "a:1") {
+        (pl, next_off) -> pl.len == 3 && next_off == 7,
+        _ -> false,
+      },
+  };
+  chunk_ok = match read_chunk_bounded_model([1, 2, 3, 4], 1, 2, 10) {
+    (ch, noff) -> ch.len == 2 && noff == 3,
+    _ -> false,
+  };
+  s0 = tcp_socket_new("127.0.0.1:1000", "127.0.0.1:2000");
+  s1 = match tcp_socket_write_all(s0, [1, 2]) {
+    #netPermissionDenied(_, _) -> s0,
+    #netIo(_, _, _, _) -> s0,
+    #netTimeout(_, _) -> s0,
+    #netBudgetExceeded(_, _) -> s0,
+    #netClosedHandle(_) -> s0,
+    #netResource(_) -> s0,
+    ns -> ns,
+  };
+  (nt1, h_tcp) = net_table_register_tcp_stream(net_resource_table_new(), s1);
+  (nt2, h_lis) = net_table_register_tcp_listener(nt1, "127.0.0.1:8080");
+  (nt3, h_udp) = net_table_register_udp_socket(nt2, "127.0.0.1:8081");
+  lookup_ok = match net_table_get_tcp_stream(nt3, h_tcp) {
+    (s is TcpSocketModel) -> s.tx_buf.len == 2,
+    _ -> false,
+  }
+    && match net_table_get_tcp_listener(nt3, h_lis) { (a is Utf8String) -> a == "127.0.0.1:8080", _ -> false }
+    && match net_table_get_udp_socket(nt3, h_udp) { (a is Utf8String) -> a == "127.0.0.1:8081", _ -> false };
+  nt4 = net_table_close_handle(nt3, h_lis);
+  closed_err = match net_table_get_tcp_listener(nt4, h_lis) { #netClosedHandle(_) -> true, _ -> false };
+  (nt5, order) = net_table_drain_lifo(nt4);
+  lifo_ok = nt5.open_count == 0
+    && nt5.closed_count == 3
+    && order.len == 2
+    && (order[0] else #outOfBounds -> -1) == h_udp.slot
+    && (order[1] else #outOfBounds -> -1) == h_tcp.slot;
+  if frame_ok && chunk_ok && lookup_ok && closed_err && lifo_ok then 0 else 2
+}
+
+/// Tests `proc_types` and `proc_unix` status decoding, signals, and bounded pipe pumping.
+local test_proc_types_and_unix() -> int {
+  ec_ok = exit_code_from_raw(0) == 0
+    && exit_code_from_raw(256) == #none
+    && exit_code_is_reserved_runtime(2)
+    && !exit_code_is_reserved_runtime(0);
+  st_ok = proc_status_is_ok(#procOk)
+    && proc_status_to_atom(#procOk).payload == atom_ok()
+    && proc_status_to_atom(#procTimeout).payload == atom_timeout()
+    && proc_status_to_atom(#procOom(#cgroupOom)).payload == atom_alloc_failed()
+    && proc_status_code(#procOk) == 0
+    && proc_status_code(#procExit(42)) == 42
+    && proc_status_code(#procSignal(9)) == 137
+    && proc_status_code(#procTimeout) == 124
+    && proc_status_code(#procOom(#rlimitAs)) == 137;
+  kp_bad = match kill_policy_term(100, 100) { #procInvalidSpec(_) -> true, _ -> false };
+  kp_ok = match kill_policy_term(100, 20) { #killTerm(100, 20) -> true, _ -> false };
+  pa_ok = proc_error_to_atom(#procInvalidSpec("bad")).payload == atom_invalid_limit()
+    && proc_error_oom_bytes(#procBudgetExceeded(20, 10)) == 20
+    && match proc_error_to_port_error(#procPermissionDenied("proc.spawn", "/bin/sh")) {
+      #permissionDenied("proc.spawn", "/bin/sh") -> true,
+      _ -> false,
+    };
+  ws_ok = decode_wait_status(encode_exit_wstatus(0)) == #procOk
+    && decode_wait_status(encode_exit_wstatus(7)) == #procExit(7)
+    && decode_wait_status(encode_signal_wstatus(15)) == #procSignal(15);
+  spec_ok = validate_spawn_strings("/bin/echo", ["hi"]) == #ok
+    && match validate_spawn_strings("", []) { #procInvalidSpec(_) -> true, _ -> false };
+  sigs_ok = plan_stop_signals(#killImmediate, false).len == 1
+    && plan_stop_signals(#killTerm(100, 20), true).len == 2
+    && (plan_stop_signals(#killTerm(100, 20), false)[2] else #outOfBounds -> 0) == sig_kill()
+    && (plan_stop_signals(#killTerm(100, 20), true)[0] else #outOfBounds -> 0) == sig_term()
+    && (plan_stop_signals(#killTerm(100, 20), true)[1] else #outOfBounds -> 0) == sig_cont();
+  pump_ok = match pump_pipes_bounded_model([1, 2], [3, 4], [5], 10, 100, 50, 100) {
+    (p is PipePumpResult) -> {
+      ro = finalize_run_output(p, encode_exit_wstatus(0));
+      ro.stdout.len == 2 && ro.stderr.len == 1 && ro.status == #procOk
+    },
+    _ -> false,
+  };
+  pump_oom = match pump_pipes_bounded_model([], [1, 2, 3], [4, 5], 4, 100, 10, #none) {
+    #procBudgetExceeded(5, 4) -> true,
+    _ -> false,
+  };
+  if ec_ok
+    && st_ok
+    && kp_bad
+    && kp_ok
+    && pa_ok
+    && ws_ok
+    && spec_ok
+    && sigs_ok
+    && pump_ok
+    && pump_oom then 0 else 3
+}
+
+/// Tests `ChildHandleModel` lifecycle and `ProcResourceTable` LIFO teardown.
+local test_proc_registry() -> int {
+  spec = spawn_spec_new("/bin/true");
+  c0_ok = match child_handle_spawn(101, spec) {
+    (ch0 is ChildHandleModel) -> match child_write_and_close_stdin(ch0, [65, 66]) {
+      (ch1 is ChildHandleModel) -> {
+        (ch2, st2) = child_reap_wstatus(ch1, encode_exit_wstatus(0));
+        (ch3, st3) = child_stop(ch2, false);
+        ch1.stdin_written == 2 && st2 == #procOk && st3 == #procOk && ch3.signals_sent.len == 0
+      },
+      _ -> false,
+    },
+    _ -> false,
+  };
+  dflt_ch = ChildHandleModel(
+    pid: 0,
+    executable: "",
+    kill_policy: #killImmediate,
+    reaped: true,
+    stdin_closed: true,
+    stdin_written: 0,
+    signals_sent: [],
+    final_status: #procOk,
+  );
+  ch_a = match child_handle_spawn(201, spec) { (c is ChildHandleModel) -> c, _ -> dflt_ch };
+  ch_b = match child_handle_spawn(202, spec) { (c is ChildHandleModel) -> c, _ -> ch_a };
+  (pt1, ha) = proc_table_register_child(proc_resource_table_new(), ch_a);
+  (pt2, hb) = proc_table_register_child(pt1, ch_b);
+  got_ok = match proc_table_get_child(pt2, ha) { (c is ChildHandleModel) -> c.pid == 201, _ -> false };
+  (pt3, order) = proc_table_drain_lifo(pt2);
+  drain_ok = pt3.active_count == 0
+    && pt3.stopped_count == 2
+    && order.len == 2
+    && (order[0] else #outOfBounds -> -1) == hb.slot
+    && (order[1] else #outOfBounds -> -1) == ha.slot;
+  if c0_ok && got_ok && drain_ok then 0 else 4
+}
+
+/// Entrypoint running all Net and Proc unit tests (`0` = all pass).
+main() -> int {
+  r1 = test_net_errors_and_deadlines();
+  if r1 != 0 { r1 } else {
+    r2 = test_net_framing_and_registry();
+    if r2 != 0 { r2 } else {
+      r3 = test_proc_types_and_unix();
+      if r3 != 0 then r3 else test_proc_registry()
+    }
+  }
+}

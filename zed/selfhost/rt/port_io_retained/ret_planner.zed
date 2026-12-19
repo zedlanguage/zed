@@ -1,0 +1,316 @@
+//! Mirrors: crates/zed-rt/src/retained_port/planner.rs
+
+import rt.port_io_retained.ret_planner_types.{
+  PlannerProfile,
+  PortRetentionAction,
+  PortRetentionDecision,
+  PortRetentionPlan,
+  PortRetentionRejectReason,
+  PortSafety,
+  PortSiteCandidate,
+  PortStratum,
+  cmp_stratum,
+  compute_plan_digest,
+  planner_ppm,
+  stratum_join,
+};
+import rt.port_io_retained.ret_types.{u64_sat_add};
+import rt.word_atoms.{Ord, cmp_int, u64_max};
+
+/// Internal eligible candidate ranked by exact rational density `net_saved_scaled / resource_cost`.
+///
+/// ## Fields
+/// - [input_idx]: Original index into `candidates`.
+/// - [site_id]: Call-site ID for tie-breaking.
+/// - [density_quot]: Exact integer quotient.
+/// - [density_rem]: Exact integer remainder.
+/// - [resource_cost]: External resource cost.
+/// - [action]: Target retained action.
+local struct EligibleCandidate {
+  input_idx: int,
+  site_id: int,
+  density_quot: int,
+  density_rem: int,
+  resource_cost: int,
+  action: PortRetentionAction,
+}
+
+/// Evaluates a single [PortSiteCandidate] against Rule-6 profitability and safety gates.
+///
+/// ## Params
+/// - [input_idx]: Input slice index.
+/// - [c]: Candidate descriptor.
+/// - [profile]: Active [PlannerProfile].
+///
+/// ## Returns
+/// `#elig(EligibleCandidate, net_cycles_saved)` or `#rej(PortRetentionRejectReason, net_cycles_saved)`.
+local evaluate_candidate(input_idx: int, c: PortSiteCandidate, profile: PlannerProfile) -> #elig(
+  EligibleCandidate,
+  int,
+)
+  | #rej(PortRetentionRejectReason, int) {
+  if !c.adapter_verified { #rej(#rejectUnverifiedAdapter, 0) } else if c.safety == #safetySecretOrCryptosafe {
+    #rej(#rejectSecretOrCryptosafe, 0)
+  } else if c.resource_cost == 0 { #rej(#rejectZeroResourceCost, 0) } else if c.change_prob_ppm
+    > planner_ppm()
+    || c.change_prob_ppm < 0 { #rej(#rejectInvalidChangeProbability, 0) } else {
+    act_opt = match c.static_stratum {
+      #stratumStatic -> #retainPortStatic,
+      #stratumInitOnce -> #retainPortInitOnce,
+      #stratumLoopInvariant(d) -> #retainPortLoop(d),
+      _ -> #none,
+    };
+    match act_opt {
+      #none -> #rej(#rejectNonRetainableStaticStratum, 0),
+      act -> {
+        dyn_max = stratum_join(c.dynamic_stratum, c.hot_stratum);
+        if cmp_stratum(c.static_stratum, dyn_max) != #lt {
+          #rej(#rejectInsufficientStratumSeparation, 0)
+        } else {
+          ppm = planner_ppm();
+          per_wave = c.cost_immediate * ppm - c.cost_invoke * ppm - c.change_prob_ppm * c.cost_patch;
+          lhs_scaled = c.expected_waves * per_wave - c.cost_retain * ppm;
+          saved_raw = if lhs_scaled > 0 then (lhs_scaled div ppm else #divByZero -> 0) else 0;
+          net_saved = if saved_raw > u64_max() then u64_max() else saved_raw;
+          if profile.mem_weight >= u64_max() { #rej(#rejectUnprofitable, net_saved) } else {
+            rhs_scaled = profile.mem_weight * c.resource_cost * ppm;
+            if lhs_scaled <= rhs_scaled { #rej(#rejectUnprofitable, net_saved) } else {
+              q = lhs_scaled div c.resource_cost else #divByZero -> 0;
+              r = lhs_scaled mod c.resource_cost else #divByZero -> 0;
+              #elig(
+                EligibleCandidate(
+                  input_idx:,
+                  site_id: c.site_id,
+                  density_quot: q,
+                  density_rem: r,
+                  resource_cost: c.resource_cost,
+                  action: act,
+                ),
+                net_saved,
+              )
+            }
+          }
+        }
+      },
+    }
+  }
+}
+
+/// Compares two [EligibleCandidate] entries by descending exact density, then `site_id`, then `input_idx`.
+///
+/// ## Params
+/// - [a]: Left eligible candidate.
+/// - [b]: Right eligible candidate.
+///
+/// ## Returns
+/// [Ord].
+local cmp_eligible(a: EligibleCandidate, b: EligibleCandidate) -> Ord {
+  if a.density_quot != b.density_quot { cmp_int(b.density_quot, a.density_quot) } else {
+    lhs = a.density_rem * b.resource_cost;
+    rhs = b.density_rem * a.resource_cost;
+    if lhs != rhs { cmp_int(rhs, lhs) } else if a.site_id != b.site_id {
+      cmp_int(a.site_id, b.site_id)
+    } else { cmp_int(a.input_idx, b.input_idx) }
+  }
+}
+
+/// Sorts [xs] in `O(n log n)` via bottom-up merge sort using [cmp_eligible].
+///
+/// ## Params
+/// - [xs]: Unsorted eligible candidates.
+///
+/// ## Returns
+/// Deterministically ranked eligible candidates.
+local sort_eligible(xs: [EligibleCandidate]) -> [EligibleCandidate] {
+  n = xs.len;
+  if n <= 1 { xs } else {
+    loop {
+      initial .width = 1;
+      initial .cur = xs;
+      while width < n;
+      cur' = merge_elig_pass(cur, width);
+      width' = width * 2;
+    }.cur
+  }
+}
+
+/// Single bottom-up merge pass over [EligibleCandidate] array.
+local merge_elig_pass(xs: [EligibleCandidate], width: int) -> [EligibleCandidate] {
+  n = xs.len;
+  loop {
+    initial .start = 0;
+    initial .out: [EligibleCandidate] = [];
+    while start < n;
+    mid = if start + width < n then start + width else n;
+    end = if start + width * 2 < n then start + width * 2 else n;
+    out' = merge_elig_run(xs, start, mid, end, out);
+    start' = end;
+  }.out
+}
+
+/// Merges two sorted [EligibleCandidate] runs `[start..mid)` and `[mid..end)`.
+local merge_elig_run(
+  xs: [EligibleCandidate],
+  start: int,
+  mid: int,
+  end: int,
+  acc: [EligibleCandidate],
+) -> [EligibleCandidate] {
+  dflt = EligibleCandidate(
+    input_idx: 0,
+    site_id: 0,
+    density_quot: 0,
+    density_rem: 0,
+    resource_cost: 1,
+    action: #submitImmediate,
+  );
+  loop {
+    initial .l = start;
+    initial .r = mid;
+    initial .out = acc;
+    while l < mid || r < end;
+    if l < mid
+      && (r >= end || cmp_eligible(xs[l] else #outOfBounds -> dflt, xs[r] else #outOfBounds -> dflt) != #gt) {
+      out' = out.push(xs[l] else #outOfBounds -> dflt);
+      l' = l + 1;
+    } else {
+      out' = out.push(xs[r] else #outOfBounds -> dflt);
+      r' = r + 1;
+    };
+  }.out
+}
+
+/// Returns a default zeroed [PortSiteCandidate] for total array indexing fallbacks.
+local default_candidate() -> PortSiteCandidate = PortSiteCandidate(
+  site_id: 0,
+  port_id: 0,
+  adapter_verified: false,
+  static_stratum: #stratumHotTransient,
+  dynamic_stratum: #stratumHotTransient,
+  hot_stratum: #stratumHotTransient,
+  safety: #safetyTrusted,
+  expected_waves: 0,
+  change_prob_ppm: 0,
+  cost_immediate: 0,
+  cost_retain: 0,
+  cost_patch: 0,
+  cost_invoke: 0,
+  resource_cost: 0,
+);
+
+/// Applies per-port resource and untrusted-handle knapsack caps to [ranked] eligible candidates.
+local apply_knapsack_budget(
+  candidates: [PortSiteCandidate],
+  ranked: [EligibleCandidate],
+  profile: PlannerProfile,
+  initial_decs: [PortRetentionDecision],
+) -> ([PortRetentionDecision], int, int) {
+  dflt_c = default_candidate();
+  dflt_e = EligibleCandidate(
+    input_idx: 0,
+    site_id: 0,
+    density_quot: 0,
+    density_rem: 0,
+    resource_cost: 1,
+    action: #submitImmediate,
+  );
+  dflt_d = PortRetentionDecision(
+    site_id: 0,
+    port_id: 0,
+    action: #submitImmediate,
+    reject_reason: #none,
+    net_cycles_saved: 0,
+    resources_allocated: 0,
+  );
+  knap = loop i {
+    initial .decs = initial_decs;
+    initial .res_by_port: Map(int, int) = {};
+    initial .unt_by_port: Map(int, int) = {};
+    initial .tot_res = 0;
+    initial .ret_cnt = 0;
+    while i < ranked.len;
+    e = ranked[i] else #outOfBounds -> dflt_e;
+    c = candidates[e.input_idx] else #outOfBounds -> dflt_c;
+    cur_res = res_by_port.get(c.port_id) else #notFound -> 0;
+    cur_unt = unt_by_port.get(c.port_id) else #notFound -> 0;
+    cur_d = decs[e.input_idx] else #outOfBounds -> dflt_d;
+    if c.safety == #safetyUntrusted && cur_unt >= profile.max_untrusted_handles {
+      decs' = decs.set(e.input_idx, cur_d with { reject_reason = #rejectUntrustedHandleCapExceeded })
+        else #outOfBounds -> decs;
+    } else {
+      next_res = u64_sat_add(cur_res, e.resource_cost);
+      if next_res > profile.port_resource_budget {
+        decs' = decs.set(e.input_idx, cur_d with { reject_reason = #rejectBudgetCapacitySpill })
+          else #outOfBounds -> decs;
+      } else {
+        res_by_port' = res_by_port.set(c.port_id, next_res);
+        unt_by_port' = if c.safety == #safetyUntrusted { unt_by_port.set(c.port_id, cur_unt + 1) } else {
+          unt_by_port
+        };
+        admitted = cur_d with {
+          action = e.action,
+          reject_reason = #none,
+          resources_allocated = e.resource_cost,
+        };
+        decs' = decs.set(e.input_idx, admitted) else #outOfBounds -> decs;
+        tot_res' = u64_sat_add(tot_res, e.resource_cost);
+        ret_cnt' = ret_cnt + 1;
+      };
+    };
+  };
+  (knap.decs, knap.tot_res, knap.ret_cnt)
+}
+
+/// Solves Rule-6 cross-port retention admission for [candidates] under [profile]
+/// (`planner.rs::plan_port_retention`).
+///
+/// ## Params
+/// - [candidates]: Call-site candidates.
+/// - [profile]: Active [PlannerProfile].
+///
+/// ## Returns
+/// Deterministic [PortRetentionPlan] with bit-exact `plan_digest`.
+plan_port_retention(candidates: [PortSiteCandidate], profile: PlannerProfile) -> PortRetentionPlan {
+  dflt_c = default_candidate();
+  eval = loop i {
+    initial .decs: [PortRetentionDecision] = [];
+    initial .eligs: [EligibleCandidate] = [];
+    while i < candidates.len;
+    c = candidates[i] else #outOfBounds -> dflt_c;
+    (d, ne) = match evaluate_candidate(i, c, profile) {
+      #elig(e, saved) -> (
+        PortRetentionDecision(
+          site_id: c.site_id,
+          port_id: c.port_id,
+          action: #submitImmediate,
+          reject_reason: #none,
+          net_cycles_saved: saved,
+          resources_allocated: 0,
+        ),
+        eligs.push(e),
+      ),
+      #rej(reason, saved) -> (
+        PortRetentionDecision(
+          site_id: c.site_id,
+          port_id: c.port_id,
+          action: #submitImmediate,
+          reject_reason: reason,
+          net_cycles_saved: saved,
+          resources_allocated: 0,
+        ),
+        eligs,
+      ),
+    };
+    decs' = decs.push(d);
+    eligs' = ne;
+  };
+  ranked = sort_eligible(eval.eligs);
+  (final_decs, tot_res, ret_cnt) = apply_knapsack_budget(candidates, ranked, profile, eval.decs);
+  PortRetentionPlan(
+    profile:,
+    decisions: final_decs,
+    total_resources_allocated: tot_res,
+    retained_site_count: ret_cnt,
+    plan_digest: compute_plan_digest(profile, final_decs),
+  )
+}

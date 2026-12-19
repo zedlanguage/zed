@@ -357,6 +357,7 @@ local update_bound_agg(fin_sum: Rat, inf_cnt: int, old_b: BoundRat, new_b: Bound
   match new_b { #fin(r) -> (rat_add(f1, r), c1), _ -> (f1, c1 + 1) }
 }
 
+/// Propagates a single linear constraint [row] across variable [bounds], tightening each coordinate.
 propagate_row(bounds: [Interval], row: LinearConstraint) -> #ok(bounds: [Interval], changed: bool) | #unsat {
   use_upper = row.op == #eq || row.op == #le || row.op == #lt;
   use_lower = row.op == #eq || row.op == #ge || row.op == #gt;

@@ -1,0 +1,495 @@
+//! Mirrors: crates/zed-rt/src/retained_port/dom.rs
+
+import hash.blake3.{blake3_hash};
+import rt.port_io_retained.ret_handle_table.{
+  HandleSlotTable,
+  handle_table_alloc,
+  handle_table_check_live,
+  handle_table_new,
+  handle_table_release,
+};
+import rt.port_io_retained.ret_pool.{
+  pool_core_evict_for_admission,
+  pool_core_insert,
+  pool_core_record_dynamic,
+};
+import rt.port_io_retained.ret_pool_lru.{
+  PoolCore,
+  empty_pool_entry,
+  pool_core_can_admit,
+  pool_core_lookup,
+  pool_core_touch,
+};
+import rt.port_io_retained.ret_types.{
+  RetainedKey,
+  RetainedPortError,
+  RetentionTrust,
+  WaveDispatchKind,
+  i64_unsigned_abs,
+  i64_wrap_add,
+  i64_wrap_mul,
+  mix_c_fx,
+  mix_c_golden,
+  mix_c_split1,
+  mix_c_split2,
+  push_i64_le,
+  push_tag_bytes,
+  push_u32_le,
+  push_u64_le,
+  u64_rotl,
+  u64_rotr,
+  u64_sat_add,
+  u64_wrap_add,
+  u64_wrap_mul,
+};
+import rt.word_atoms.{i64_to_u64_bits, mask_u32, mask_u64, u64_bits_to_i64};
+
+/// Static DOM node descriptor (`dom.rs::DomNodeSpec`).
+///
+/// ## Fields
+/// - [tag_id]: Element tag identifier (`u32`).
+/// - [base_width]: Base layout width (`i64`).
+/// - [base_height]: Base layout height (`i64`).
+/// - [style_hash]: Static CSS style hash (`u64`).
+struct DomNodeSpec { tag_id: int, base_width: int, base_height: int, style_hash: int }
+
+/// Static DOM template payload (`dom.rs::DomTemplate`).
+///
+/// ## Fields
+/// - [template_id]: Template identifier (`u32`).
+/// - [static_nodes]: Static node descriptors.
+struct DomTemplate { template_id: int, static_nodes: [DomNodeSpec] }
+
+/// Dynamic DOM attributes patched on change (`dom.rs::DomDynamicAttrs`).
+///
+/// ## Fields
+/// - [theme_scale]: Layout theme scale multiplier (`i64`).
+/// - [scroll_offset]: Scroll offset (`i64`).
+/// - [visible_flags]: Visibility bitmask (`u64`).
+struct DomDynamicAttrs { theme_scale: int, scroll_offset: int, visible_flags: int }
+
+/// Hot per-frame DOM cursor payload (`dom.rs::DomHotCursor`).
+///
+/// ## Fields
+/// - [cursor_x]: Pointer X coordinate (`i64`).
+/// - [cursor_y]: Pointer Y coordinate (`i64`).
+/// - [hover_slot]: Active hover slot (`u32`).
+struct DomHotCursor { cursor_x: int, cursor_y: int, hover_slot: int }
+
+/// Observational output of DOM rendering (`dom.rs::DomRenderOutput`).
+///
+/// ## Fields
+/// - [layout_checksum]: Layout checksum (`u64`).
+/// - [hit_node]: Hit-tested node index (`u32`).
+/// - [viewport_area]: Scaled viewport area (`i64`).
+/// - [frame_digest]: 32-byte BLAKE3 frame digest.
+struct DomRenderOutput { layout_checksum: int, hit_node: int, viewport_area: int, frame_digest: [int] }
+
+/// Retained mounted DOM tree slot (`dom.rs::MountedDomTree`).
+///
+/// ## Fields
+/// - [template_id]: Template ID.
+/// - [node_count]: Number of static nodes.
+/// - [total_width]: Sum of `base_width`.
+/// - [total_height]: Sum of `base_height`.
+/// - [tree_fingerprint]: Static template fingerprint (`u64`).
+/// - [patched_scale]: Last patched `theme_scale`.
+/// - [patched_scroll]: Last patched `scroll_offset`.
+/// - [patched_flags]: Last patched `visible_flags`.
+/// - [scaled_area]: Cached `(total_width * scale) + (total_height * scale)`.
+/// - [attr_mix]: Cached attribute fingerprint mix (`u64`).
+struct MountedDomTree {
+  template_id: int,
+  node_count: int,
+  total_width: int,
+  total_height: int,
+  tree_fingerprint: int,
+  patched_scale: int,
+  patched_scroll: int,
+  patched_flags: int,
+  scaled_area: int,
+  attr_mix: int,
+}
+
+/// Retained DOM port adapter (`dom.rs::DomPortAdapter`).
+///
+/// ## Fields
+/// - [port_id]: Owning port ID.
+/// - [verified]: Whether observational equivalence is verified.
+/// - [handles]: Generational handle slot metadata.
+/// - [trees]: Mounted tree payloads parallel to [handles.slots].
+/// - [immediate_nodes_scanned]: Total nodes scanned in immediate mode.
+/// - [retained_mounts]: Cumulative `retain` calls.
+/// - [surgical_patches]: Cumulative `patch` calls.
+struct DomPortAdapter {
+  port_id: int,
+  verified: bool,
+  handles: HandleSlotTable,
+  trees: [MountedDomTree],
+  immediate_nodes_scanned: int,
+  retained_mounts: int,
+  surgical_patches: int,
+}
+
+/// Creates a verified [DomPortAdapter] for [port_id] (`DomPortAdapter::new`).
+dom_adapter_new(port_id: int) -> DomPortAdapter = dom_adapter_with_verified(port_id, true);
+
+/// Creates a [DomPortAdapter] with explicit [verified] flag (`DomPortAdapter::with_verified`).
+///
+/// ## Params
+/// - [port_id]: Owning port ID.
+/// - [verified]: Verification flag.
+///
+/// ## Returns
+/// Fresh [DomPortAdapter].
+dom_adapter_with_verified(port_id: int, verified: bool) -> DomPortAdapter = DomPortAdapter(
+  port_id:,
+  verified:,
+  handles: handle_table_new(),
+  trees: [],
+  immediate_nodes_scanned: 0,
+  retained_mounts: 0,
+  surgical_patches: 0,
+);
+
+/// Computes the 32-byte BLAKE3 static digest of [s] (`DomPortAdapter::static_digest`).
+///
+/// ## Params
+/// - [s]: DOM template.
+///
+/// ## Returns
+/// 32-byte BLAKE3 digest.
+dom_static_digest(s: DomTemplate) -> [int] {
+  b0 = push_tag_bytes([], "zed.rt.retained_port.dom.static.v1");
+  b1 = push_u32_le(b0, s.template_id);
+  b2 = push_u64_le(b1, s.static_nodes.len);
+  buf = loop i {
+    initial .out = b2;
+    while i < s.static_nodes.len;
+    nd = s.static_nodes[i]
+      else #outOfBounds -> DomNodeSpec(tag_id: 0, base_width: 0, base_height: 0, style_hash: 0);
+    o1 = push_u32_le(out, nd.tag_id);
+    o2 = push_i64_le(o1, nd.base_width);
+    o3 = push_i64_le(o2, nd.base_height);
+    out' = push_u64_le(o3, nd.style_hash);
+  }.out;
+  blake3_hash(buf)
+}
+
+/// Computes the 32-byte BLAKE3 dynamic digest of [d] (`DomPortAdapter::dynamic_digest`).
+///
+/// ## Params
+/// - [d]: Dynamic DOM attributes.
+///
+/// ## Returns
+/// 32-byte BLAKE3 digest.
+dom_dynamic_digest(d: DomDynamicAttrs) -> [int] {
+  b0 = push_tag_bytes([], "zed.rt.retained_port.dom.dyn.v1");
+  b1 = push_i64_le(b0, d.theme_scale);
+  b2 = push_i64_le(b1, d.scroll_offset);
+  b3 = push_u64_le(b2, d.visible_flags);
+  blake3_hash(b3)
+}
+
+/// Computes the resource cost in bytes of [s] (`DomPortAdapter::resource_cost`).
+///
+/// ## Params
+/// - [s]: DOM template.
+///
+/// ## Returns
+/// `64 + 16 * s.static_nodes.len`.
+dom_resource_cost(s: DomTemplate) -> int = u64_sat_add(64, s.static_nodes.len * 16);
+
+/// Summarizes static DOM template nodes into `(node_count, total_w, total_h, fp)`.
+///
+/// ## Params
+/// - [s]: DOM template.
+///
+/// ## Returns
+/// `(node_count, total_width, total_height, tree_fingerprint)` tuple.
+local summarize_dom_template(s: DomTemplate) -> (int, int, int, int) {
+  init_fp = u64_wrap_mul(mask_u32(s.template_id), mix_c_golden());
+  res = loop i {
+    initial .tw = 0;
+    initial .th = 0;
+    initial .fp = init_fp;
+    while i < s.static_nodes.len;
+    nd = s.static_nodes[i]
+      else #outOfBounds -> DomNodeSpec(tag_id: 0, base_width: 0, base_height: 0, style_hash: 0);
+    tw' = i64_wrap_add(tw, nd.base_width);
+    th' = i64_wrap_add(th, nd.base_height);
+    t_hi = shl(mask_u32(nd.tag_id), 32);
+    idx_m = u64_wrap_mul(i, mix_c_split1());
+    w_rot = u64_rotl(i64_to_u64_bits(nd.base_width), 13);
+    h_rot = u64_rotr(i64_to_u64_bits(nd.base_height), 7);
+    elem = bitXor(bitXor(bitXor(t_hi, idx_m), mask_u64(nd.style_hash)), bitXor(w_rot, h_rot));
+    fp' = u64_wrap_add(u64_rotl(fp, 17), elem);
+  };
+  (mask_u32(s.static_nodes.len), res.tw, res.th, res.fp)
+}
+
+/// Applies dynamic attributes [d] to [tree] in O(1) (`dom.rs::apply_attrs`).
+///
+/// ## Params
+/// - [tree]: Mounted DOM tree.
+/// - [d]: Dynamic attributes.
+///
+/// ## Returns
+/// Updated [MountedDomTree].
+local apply_dom_attrs(tree: MountedDomTree, d: DomDynamicAttrs) -> MountedDomTree {
+  ws = i64_wrap_mul(tree.total_width, d.theme_scale);
+  hs = i64_wrap_mul(tree.total_height, d.theme_scale);
+  scaled = i64_wrap_add(ws, hs);
+  scale_mix = u64_wrap_mul(i64_to_u64_bits(d.theme_scale), mix_c_split2());
+  scroll_rot = u64_rotl(i64_to_u64_bits(d.scroll_offset), 9);
+  flags_rot = u64_rotr(mask_u64(d.visible_flags), 11);
+  amix = bitXor(bitXor(u64_wrap_add(tree.tree_fingerprint, scale_mix), scroll_rot), flags_rot);
+  tree with {
+    patched_scale = d.theme_scale,
+    patched_scroll = d.scroll_offset,
+    patched_flags = mask_u64(d.visible_flags),
+    scaled_area = scaled,
+    attr_mix = amix,
+  }
+}
+
+/// Finalizes a [DomRenderOutput] from [tree] and [hot] in O(1) (`dom.rs::finalize_dom_output`).
+///
+/// ## Params
+/// - [tree]: Mounted and patched DOM tree.
+/// - [hot]: Per-frame cursor payload.
+///
+/// ## Returns
+/// Bit-exact [DomRenderOutput].
+local finalize_dom_output(tree: MountedDomTree, hot: DomHotCursor) -> DomRenderOutput {
+  hit_node = if tree.node_count == 0 { 0 } else {
+    shifted = i64_wrap_add(hot.cursor_x, tree.patched_scroll);
+    xored = bitXor(i64_to_u64_bits(shifted), i64_to_u64_bits(hot.cursor_y));
+    coord = i64_unsigned_abs(u64_bits_to_i64(xored));
+    mixed = u64_wrap_add(coord, mask_u32(hot.hover_slot));
+    mask_u32(mixed mod tree.node_count else #divByZero -> 0)
+  };
+  cx_rot = u64_rotl(i64_to_u64_bits(hot.cursor_x), 5);
+  cy_rot = u64_rotl(i64_to_u64_bits(hot.cursor_y), 11);
+  base_sum = u64_wrap_add(u64_wrap_add(tree.attr_mix, cx_rot), cy_rot);
+  hit_mix = u64_wrap_mul(hit_node, mix_c_fx());
+  checksum = bitXor(bitXor(base_sum, hit_mix), mask_u32(tree.template_id));
+  b0 = push_tag_bytes([], "zed.rt.retained_port.dom.out.v1");
+  b1 = push_u64_le(b0, checksum);
+  b2 = push_u32_le(b1, hit_node);
+  b3 = push_i64_le(b2, tree.scaled_area);
+  DomRenderOutput(
+    layout_checksum: checksum,
+    hit_node:,
+    viewport_area: tree.scaled_area,
+    frame_digest: blake3_hash(b3),
+  )
+}
+
+/// Returns a zeroed sentinel [MountedDomTree] for total fallbacks.
+///
+/// ## Returns
+/// Zeroed [MountedDomTree].
+local empty_dom_tree() -> MountedDomTree = MountedDomTree(
+  template_id: 0,
+  node_count: 0,
+  total_width: 0,
+  total_height: 0,
+  tree_fingerprint: 0,
+  patched_scale: 1,
+  patched_scroll: 0,
+  patched_flags: 0,
+  scaled_area: 0,
+  attr_mix: 0,
+);
+
+/// Retains a static [DomTemplate] and returns `(updated_adapter, handle_id)` (`DomPortAdapter::retain`).
+///
+/// ## Params
+/// - [adapter]: DOM adapter.
+/// - [s]: Static template.
+///
+/// ## Returns
+/// `(updated_adapter, handle_id)` tuple.
+dom_retain(adapter: DomPortAdapter, s: DomTemplate) -> (DomPortAdapter, int) {
+  (nc, tw, th, fp) = summarize_dom_template(s);
+  mounted = MountedDomTree(
+    template_id: mask_u32(s.template_id),
+    node_count: nc,
+    total_width: tw,
+    total_height: th,
+    tree_fingerprint: fp,
+    patched_scale: 1,
+    patched_scroll: 0,
+    patched_flags: 0,
+    scaled_area: i64_wrap_add(tw, th),
+    attr_mix: fp,
+  );
+  (next_ht, hid, idx, reused) = handle_table_alloc(adapter.handles);
+  next_trees = if reused { adapter.trees.set(idx, mounted) else #outOfBounds -> [] } else {
+    adapter.trees.push(mounted)
+  };
+  next = adapter with {
+    handles = next_ht,
+    trees = next_trees,
+    retained_mounts = adapter.retained_mounts + 1,
+  };
+  (next, hid)
+}
+
+/// Patches dynamic attributes on [handle] in O(1) (`DomPortAdapter::patch`).
+///
+/// ## Params
+/// - [adapter]: DOM adapter.
+/// - [handle]: Live handle ID.
+/// - [d]: Dynamic attributes.
+///
+/// ## Returns
+/// Updated [DomPortAdapter] or [RetainedPortError].
+dom_patch(adapter: DomPortAdapter, handle: int, d: DomDynamicAttrs) -> DomPortAdapter
+  | RetainedPortError = match handle_table_check_live(adapter.handles, handle) {
+  (idx is int) -> {
+    cur = adapter.trees[idx] else #outOfBounds -> empty_dom_tree();
+    next_trees = adapter.trees.set(idx, apply_dom_attrs(cur, d)) else #outOfBounds -> [];
+    adapter with { trees = next_trees, surgical_patches = adapter.surgical_patches + 1 }
+  },
+  err -> err,
+};
+
+/// Dispatches a hot cursor frame on [handle] in O(1) (`DomPortAdapter::dispatch_hot`).
+///
+/// ## Params
+/// - [adapter]: DOM adapter.
+/// - [handle]: Live handle ID.
+/// - [hot]: Hot cursor payload.
+///
+/// ## Returns
+/// [DomRenderOutput] or [RetainedPortError].
+dom_dispatch_hot(adapter: DomPortAdapter, handle: int, hot: DomHotCursor) -> DomRenderOutput
+  | RetainedPortError = match handle_table_check_live(adapter.handles, handle) {
+  (idx is int) -> {
+    cur = adapter.trees[idx] else #outOfBounds -> empty_dom_tree();
+    finalize_dom_output(cur, hot)
+  },
+  err -> err,
+};
+
+/// Releases [handle] from [adapter] (`DomPortAdapter::release`).
+///
+/// ## Params
+/// - [adapter]: DOM adapter.
+/// - [handle]: Handle ID to release.
+///
+/// ## Returns
+/// Updated [DomPortAdapter] or [RetainedPortError].
+dom_release(adapter: DomPortAdapter, handle: int) -> DomPortAdapter
+  | RetainedPortError = match handle_table_release(adapter.handles, handle) {
+  (next_ht, _) -> adapter with { handles = next_ht },
+  err -> err,
+};
+
+/// Executes immediate-mode DOM rendering (`DomPortAdapter::submit_immediate`).
+///
+/// ## Params
+/// - [adapter]: DOM adapter.
+/// - [s]: Static template.
+/// - [d]: Dynamic attributes.
+/// - [hot]: Hot cursor payload.
+///
+/// ## Returns
+/// `(updated_adapter, output)` tuple.
+dom_submit_immediate(adapter: DomPortAdapter, s: DomTemplate, d: DomDynamicAttrs, hot: DomHotCursor) -> (
+  DomPortAdapter,
+  DomRenderOutput,
+) {
+  (nc, tw, th, fp) = summarize_dom_template(s);
+  base = MountedDomTree(
+    template_id: mask_u32(s.template_id),
+    node_count: nc,
+    total_width: tw,
+    total_height: th,
+    tree_fingerprint: fp,
+    patched_scale: 1,
+    patched_scroll: 0,
+    patched_flags: 0,
+    scaled_area: i64_wrap_add(tw, th),
+    attr_mix: fp,
+  );
+  out = finalize_dom_output(apply_dom_attrs(base, d), hot);
+  next = adapter with { immediate_nodes_scanned = adapter.immediate_nodes_scanned + s.static_nodes.len };
+  (next, out)
+}
+
+/// Executes one wave through [pool] + [adapter] (`RetainedPortPool<DomPortAdapter>::submit_wave`).
+///
+/// ## Params
+/// - [pool]: Retained pool core.
+/// - [adapter]: DOM adapter.
+/// - [s]: Static template.
+/// - [d]: Dynamic attributes.
+/// - [hot]: Hot cursor.
+/// - [trust]: [RetentionTrust] provenance.
+///
+/// ## Returns
+/// `(updated_pool, updated_adapter, output, dispatch_kind)` or [RetainedPortError].
+dom_pool_submit_wave(
+  pool: PoolCore,
+  adapter: DomPortAdapter,
+  s: DomTemplate,
+  d: DomDynamicAttrs,
+  hot: DomHotCursor,
+  trust: RetentionTrust,
+) -> (PoolCore, DomPortAdapter, DomRenderOutput, WaveDispatchKind) | RetainedPortError {
+  if !adapter.verified { #unverifiedAdapter(adapter.port_id) } else {
+    sd = dom_static_digest(s);
+    dd = dom_dynamic_digest(d);
+    key = RetainedKey(port_id: adapter.port_id, static_digest: sd);
+    match pool_core_lookup(pool, key) {
+      (slot is int) -> {
+        p1 = pool_core_touch(pool, slot);
+        ent = p1.entries[slot] else #outOfBounds -> empty_pool_entry();
+        (p2, need_patch) = pool_core_record_dynamic(p1, slot, dd);
+        if need_patch {
+          match dom_patch(adapter, ent.handle, d) {
+            (a2 is DomPortAdapter) -> match dom_dispatch_hot(a2, ent.handle, hot) {
+              (out is DomRenderOutput) -> (p2, a2, out, #warmPatchAndDispatch),
+              err -> err,
+            },
+            err -> err,
+          }
+        } else {
+          match dom_dispatch_hot(adapter, ent.handle, hot) {
+            (out is DomRenderOutput) -> (p2, adapter, out, #warmHotOnly),
+            err -> err,
+          }
+        }
+      },
+      #none -> {
+        cost = dom_resource_cost(s);
+        if !pool_core_can_admit(pool, cost, trust) {
+          (a2, out) = dom_submit_immediate(adapter, s, d, hot);
+          next_stats = pool.stats with { immediate_fallbacks = pool.stats.immediate_fallbacks + 1 };
+          (pool with { stats = next_stats }, a2, out, #immediateBypass)
+        } else {
+          (p1, evicted) = pool_core_evict_for_admission(pool, cost, trust);
+          a1 = loop i {
+            initial .cur = adapter;
+            while i < evicted.len;
+            hid = evicted[i] else #outOfBounds -> 0;
+            cur' = match dom_release(cur, hid) { (na is DomPortAdapter) -> na, _ -> cur };
+          }.cur;
+          (a2, hid) = dom_retain(a1, s);
+          (p2, slot) = pool_core_insert(p1, key, hid, cost, trust);
+          (p3, _) = pool_core_record_dynamic(p2, slot, dd);
+          match dom_patch(a2, hid, d) {
+            (a3 is DomPortAdapter) -> match dom_dispatch_hot(a3, hid, hot) {
+              (out is DomRenderOutput) -> (p3, a3, out, #coldRetainAndPatch),
+              err -> err,
+            },
+            err -> err,
+          }
+        }
+      },
+    }
+  }
+}

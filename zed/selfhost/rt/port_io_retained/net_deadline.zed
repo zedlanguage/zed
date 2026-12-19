@@ -1,0 +1,274 @@
+//! Mirrors: crates/zed-rt/src/port_net/deadline.rs Mirrors: crates/zed-rt/src/port_net.rs
+
+import rt.port_io_reason.{
+  IoErrorInfo,
+  IoErrorKind,
+  MonotonicDeadline,
+  monotonic_deadline_after,
+  monotonic_deadline_remaining,
+};
+import rt.port_io_retained.net_error.{NetError, net_check_bounded_len, net_check_budget, net_map_io_err};
+import rt.word_atoms.{mask_u32};
+
+/// Length-prefix header size in bytes for framed TCP messages (`4`).
+///
+/// ## Returns
+/// Frame header byte length (`4`).
+frame_header_len() -> int = 4;
+
+/// Maximum payload size representable by a 32-bit big-endian frame header (`u32::MAX`).
+///
+/// ## Returns
+/// `4294967295`.
+frame_max_u32() -> int = 4294967295;
+
+/// Computes the effective monotonic deadline from an optional duration in nanoseconds
+/// (`deadline_from_timeout`).
+///
+/// ## Params
+/// - [now_ns]: Current monotonic clock reading in nanoseconds.
+/// - [timeout_ns]: Optional timeout duration in nanoseconds (`#none` means no deadline).
+///
+/// ## Returns
+/// [MonotonicDeadline] or `#none`.
+deadline_from_timeout(now_ns: int, timeout_ns: int | #none) -> MonotonicDeadline | #none = match timeout_ns {
+  #none -> #none,
+  dur -> monotonic_deadline_after(now_ns, dur),
+};
+
+/// Returns the remaining timeout in nanoseconds for [deadline] at [now_ns], or `#netTimeout` once the
+/// deadline has elapsed (`apply_remaining_deadline`).
+///
+/// ## Params
+/// - [now_ns]: Current monotonic clock reading in nanoseconds.
+/// - [deadline]: Optional active [MonotonicDeadline].
+/// - [op]: Operation name for timeout diagnostics.
+/// - [addr]: Socket address display string.
+///
+/// ## Returns
+/// Remaining nanoseconds (`#none` when unbounded) or `#netTimeout`.
+remaining_deadline_ns(
+  now_ns: int,
+  deadline: MonotonicDeadline | #none,
+  op: Utf8String,
+  addr: Utf8String,
+) -> (int | #none) | NetError = match deadline {
+  #none -> #none,
+  d -> match monotonic_deadline_remaining(d, now_ns) { #none -> #netTimeout(op, addr), #some(rem) -> rem },
+};
+
+/// Decides how a deadline-aware socket loop should react to a host [IoErrorInfo] (`deadline_retry_action`).
+///
+/// ## Variants
+/// - [#retry]: Retry the I/O step (EINTR / retryable under remaining deadline).
+/// - [#timeout]: Deadline expired or non-blocking timeout.
+/// - [#fatal]: Non-retryable socket error.
+type DeadlineStepAction = #retry | #timeout | #fatal(NetError);
+
+/// Classifies an [IoErrorInfo] under an optional [MonotonicDeadline] (`deadline_retry_action`).
+///
+/// ## Params
+/// - [now_ns]: Current monotonic clock reading in nanoseconds.
+/// - [deadline]: Optional active deadline.
+/// - [op]: Operation name.
+/// - [addr]: Socket address display string.
+/// - [info]: Host I/O error.
+///
+/// ## Returns
+/// [DeadlineStepAction] (`#retry`, `#timeout`, or `#fatal`).
+classify_deadline_io_error(
+  now_ns: int,
+  deadline: MonotonicDeadline | #none,
+  op: Utf8String,
+  addr: Utf8String,
+  info: IoErrorInfo,
+  detail: Utf8String,
+) -> DeadlineStepAction {
+  if info.kind == #interrupted {
+    match deadline {
+      #none -> #retry,
+      d -> match monotonic_deadline_remaining(d, now_ns) { #none -> #timeout, _ -> #retry },
+    }
+  } else if info.kind == #timedOut || info.kind == #wouldBlock { #timeout } else {
+    #fatal(net_map_io_err(op, addr, info, detail))
+  }
+}
+
+/// Encodes a 32-bit big-endian length-prefixed TCP frame (`TcpSocketHandle::write_frame`).
+///
+/// ## Params
+/// - [payload]: Frame payload bytes.
+///
+/// ## Returns
+/// 4-byte big-endian length header followed by [payload], or `#netBudgetExceeded`.
+encode_tcp_frame(payload: [int]) -> [int] | NetError {
+  n = payload.len;
+  if n > frame_max_u32() { #netBudgetExceeded(n, frame_max_u32()) } else {
+    b0 = bitAnd(shr(n, 24), 255);
+    b1 = bitAnd(shr(n, 16), 255);
+    b2 = bitAnd(shr(n, 8), 255);
+    b3 = bitAnd(n, 255);
+    header = [b0, b1, b2, b3];
+    loop i {
+      initial .out = header;
+      while i < n;
+      b = payload[i] else #outOfBounds -> 0;
+      out' = out.push(bitAnd(b, 255));
+    }.out
+  }
+}
+
+/// Decodes a 4-byte big-endian frame length header from [stream] starting at [offset].
+///
+/// ## Params
+/// - [stream]: Incoming byte stream.
+/// - [offset]: Starting byte index.
+///
+/// ## Returns
+/// Decoded unsigned 32-bit payload length or `#truncated`.
+decode_tcp_frame_len(stream: [int], offset: int) -> int | #truncated {
+  if offset < 0 || offset + frame_header_len() > stream.len { #truncated } else {
+    b0 = bitAnd(stream[offset] else #outOfBounds -> 0, 255);
+    b1 = bitAnd(stream[offset + 1] else #outOfBounds -> 0, 255);
+    b2 = bitAnd(stream[offset + 2] else #outOfBounds -> 0, 255);
+    b3 = bitAnd(stream[offset + 3] else #outOfBounds -> 0, 255);
+    mask_u32(bitOr(bitOr(shl(b0, 24), shl(b1, 16)), bitOr(shl(b2, 8), b3)))
+  }
+}
+
+/// Reads one length-prefixed TCP frame from [stream] at [offset], checking [max_bytes] and [remaining_budget]
+/// before copying payload bytes (`TcpSocketHandle::read_frame_into`).
+///
+/// ## Params
+/// - [stream]: Incoming byte stream.
+/// - [offset]: Starting byte index.
+/// - [max_bytes]: Explicit payload byte cap.
+/// - [remaining_budget]: Remaining heap byte budget.
+/// - [addr]: Peer address string for diagnostics.
+///
+/// ## Returns
+/// `(payload, next_offset)` tuple or [NetError].
+decode_tcp_frame_bounded(
+  stream: [int],
+  offset: int,
+  max_bytes: int,
+  remaining_budget: int,
+  addr: Utf8String,
+) -> ([int], int) | NetError = match decode_tcp_frame_len(stream, offset) {
+  #truncated -> #netIo("net.read_frame", addr, #lost, "unexpected EOF reading frame header"),
+  plen -> match net_check_bounded_len(remaining_budget, plen, max_bytes) {
+    #ok -> {
+      body_start = offset + frame_header_len();
+      body_end = body_start + plen;
+      if body_end > stream.len {
+        #netIo("net.read_frame", addr, #lost, "unexpected EOF reading frame payload")
+      } else {
+        payload = loop i {
+          initial .out: [int] = [];
+          while i < plen;
+          b = stream[body_start + i] else #outOfBounds -> 0;
+          out' = out.push(bitAnd(b, 255));
+        }.out;
+        (payload, body_end)
+      }
+    },
+    err -> err,
+  },
+};
+
+/// Reads up to `min(max_bytes, remaining)` bytes from [stream] starting at [offset]
+/// (`TcpSocketHandle::read_chunk_bounded`).
+///
+/// ## Params
+/// - [stream]: Incoming byte stream.
+/// - [offset]: Current read cursor.
+/// - [max_bytes]: Maximum bytes to read.
+/// - [remaining_budget]: Remaining heap byte budget.
+///
+/// ## Returns
+/// `(chunk, next_offset)` tuple or [NetError].
+read_chunk_bounded_model(stream: [int], offset: int, max_bytes: int, remaining_budget: int) -> ([int], int)
+  | NetError = match net_check_budget(remaining_budget, max_bytes) {
+  #ok -> {
+    avail = if offset < stream.len then stream.len - offset else 0;
+    take = if avail < max_bytes then avail else max_bytes;
+    chunk = loop i {
+      initial .out: [int] = [];
+      while i < take;
+      b = stream[offset + i] else #outOfBounds -> 0;
+      out' = out.push(bitAnd(b, 255));
+    }.out;
+    (chunk, offset + take)
+  },
+  err -> err,
+};
+
+/// Pure-Zed model of a TCP stream handle (`TcpSocketHandle`).
+///
+/// ## Fields
+/// - [local_addr]: Bound local `host:port`.
+/// - [peer_addr]: Connected remote `host:port`.
+/// - [nonblocking]: Non-blocking mode flag.
+/// - [nodelay]: `TCP_NODELAY` flag.
+/// - [read_timeout_ns]: Optional read timeout in nanoseconds.
+/// - [write_timeout_ns]: Optional write timeout in nanoseconds.
+/// - [rx_buf]: Buffered incoming bytes.
+/// - [rx_pos]: Current read cursor into [rx_buf].
+/// - [tx_buf]: Written outgoing bytes.
+/// - [shutdown_read]: Whether read half was shut down.
+/// - [shutdown_write]: Whether write half was shut down.
+struct TcpSocketModel {
+  local_addr: Utf8String,
+  peer_addr: Utf8String,
+  nonblocking: bool,
+  nodelay: bool,
+  read_timeout_ns: int | #none,
+  write_timeout_ns: int | #none,
+  rx_buf: [int],
+  rx_pos: int,
+  tx_buf: [int],
+  shutdown_read: bool,
+  shutdown_write: bool,
+}
+
+/// Constructs a connected [TcpSocketModel] with empty buffers and default flags.
+///
+/// ## Params
+/// - [local_addr]: Local socket address.
+/// - [peer_addr]: Remote peer address.
+///
+/// ## Returns
+/// Fresh [TcpSocketModel].
+tcp_socket_new(local_addr: Utf8String, peer_addr: Utf8String) -> TcpSocketModel = TcpSocketModel(
+  local_addr:,
+  peer_addr:,
+  nonblocking: false,
+  nodelay: false,
+  read_timeout_ns: #none,
+  write_timeout_ns: #none,
+  rx_buf: [],
+  rx_pos: 0,
+  tx_buf: [],
+  shutdown_read: false,
+  shutdown_write: false,
+);
+
+/// Appends [bytes] to [sock.tx_buf] unless the write half is shut down (`TcpSocketHandle::write_all`).
+///
+/// ## Params
+/// - [sock]: TCP socket model.
+/// - [bytes]: Outgoing payload bytes.
+///
+/// ## Returns
+/// Updated [TcpSocketModel] or [NetError].
+tcp_socket_write_all(sock: TcpSocketModel, bytes: [int]) -> TcpSocketModel | NetError {
+  if sock.shutdown_write { #netIo("net.write", sock.peer_addr, #lost, "write half is shut down") } else {
+    next_tx = loop i {
+      initial .out = sock.tx_buf;
+      while i < bytes.len;
+      b = bytes[i] else #outOfBounds -> 0;
+      out' = out.push(bitAnd(b, 255));
+    }.out;
+    sock with { tx_buf = next_tx }
+  }
+}

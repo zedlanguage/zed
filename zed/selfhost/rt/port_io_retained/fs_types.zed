@@ -1,0 +1,289 @@
+//! Mirrors: crates/zed-rt/src/port_fs/types.rs
+
+import rt.port_cap.{PortError};
+import rt.port_io_reason.{IoErrorInfo, IoErrorKind, IoReason, io_reason_display, io_reason_from_io_error};
+import rt.word.{Word, word_atom};
+import rt.word_atoms.{atom_alloc_failed, atom_io_error, atom_not_found, atom_permission_denied};
+
+/// Grouped ASCII constants for `fs_types`.
+local FS_ASCII = { #nul -> 0, #slash -> 47, #backslash -> 92, #unknownErrno -> -1 };
+
+/// File entry classification returned by `fs::dir` (`port_fs/types.rs::FileKind`).
+///
+/// ## Variants
+/// - [#file]: Regular file (`#file`).
+/// - [#dir]: Directory (`#dir`).
+/// - [#link]: Symbolic link (`#link`, never followed during listing).
+/// - [#other]: FIFO, socket, device node, or other non-regular entry (`#other`).
+type FileKind = #file | #dir | #link | #other;
+
+/// Canonical surface Zed atom name (without leading `#`) for a [FileKind].
+///
+/// ## Params
+/// - [kind]: File kind to encode.
+///
+/// ## Returns
+/// Canonical atom name string.
+file_kind_atom_name(kind: FileKind) -> Utf8String = match kind {
+  #file -> "file",
+  #dir -> "dir",
+  #link -> "link",
+  #other -> "other",
+};
+
+/// Directory mutation command for `fs::dir[path] <- DirEdit` (`port_fs/types.rs::DirEdit`).
+///
+/// ## Variants
+/// - [#create]: Create a single new directory (`#create`).
+/// - [#createParents]: Create a directory and missing parents inside the grant (`#createParents`).
+/// - [#remove]: Remove an empty directory (`#remove`).
+/// - [#removeTree]: Recursively remove a directory tree iteratively (`#removeTree`).
+type DirEdit = #create | #createParents | #remove | #removeTree;
+
+/// Canonical surface Zed atom name (without leading `#`) for a [DirEdit].
+///
+/// ## Params
+/// - [edit]: Directory edit command.
+///
+/// ## Returns
+/// Canonical atom name string.
+dir_edit_atom_name(edit: DirEdit) -> Utf8String = match edit {
+  #create -> "create",
+  #createParents -> "createParents",
+  #remove -> "remove",
+  #removeTree -> "removeTree",
+};
+
+/// One deterministic directory entry returned by sandboxed directory listing (`port_fs/types.rs::DirEntry`).
+///
+/// ## Fields
+/// - [name]: Validated UTF-8 filename (never `.` or `..`).
+/// - [kind]: Entry type classified without following symlinks.
+struct DirEntry { name: Utf8String, kind: FileKind }
+
+/// Structured filesystem error carrying canonical [IoReason] (`port_fs/types.rs::FsError`).
+///
+/// ## Variants
+/// - [#fsPermissionDenied]: Denied by capability grants or symlink escape (`capability`, `target`).
+/// - [#fsIo]: OS or name-validation failure (`op`, `path`, `reason`, `text`).
+/// - [#fsBudgetExceeded]: Byte or entry budget exceeded before allocation (`bytes`, `limit`).
+type FsError = #fsPermissionDenied(Utf8String, Utf8String)
+  | #fsIo(Utf8String, Utf8String, IoReason, Utf8String)
+  | #fsBudgetExceeded(int, int);
+
+/// Constructs a [#fsIo] error with [#badName] reason (`FsError::bad_name`).
+///
+/// ## Params
+/// - [op]: Operation name.
+/// - [path]: Target path string.
+/// - [text]: Diagnostic detail.
+///
+/// ## Returns
+/// [#fsIo] error with [#badName].
+fs_error_bad_name(op: Utf8String, path: Utf8String, text: Utf8String) -> FsError = #fsIo(
+  op,
+  path,
+  #badName,
+  text,
+);
+
+/// Returns `true` iff [err] represents a missing path (`FsError::is_not_found`).
+///
+/// ## Params
+/// - [err]: Filesystem error to inspect.
+///
+/// ## Returns
+/// `true` for [#fsIo] with [#notFound].
+fs_error_is_not_found(err: FsError) -> bool = match err { #fsIo(_, _, #notFound, _) -> true, _ -> false };
+
+/// Returns the canonical [IoReason] associated with [err] (`FsError::reason`).
+///
+/// ## Params
+/// - [err]: Filesystem error.
+///
+/// ## Returns
+/// Canonical [IoReason].
+fs_error_reason(err: FsError) -> IoReason = match err {
+  #fsPermissionDenied(_, _) -> #denied,
+  #fsIo(_, _, r, _) -> r,
+  #fsBudgetExceeded(_, _) -> #limit,
+};
+
+/// Maps [err] to its canonical built-in failure atom [Word] (`FsError::to_atom`).
+///
+/// ## Params
+/// - [err]: Filesystem error.
+///
+/// ## Returns
+/// Tagged failure atom [Word].
+fs_error_to_atom(err: FsError) -> Word = match err {
+  #fsPermissionDenied(_, _) -> word_atom(atom_permission_denied()),
+  #fsIo(_, _, #notFound, _) -> word_atom(atom_not_found()),
+  #fsIo(_, _, _, _) -> word_atom(atom_io_error()),
+  #fsBudgetExceeded(_, _) -> word_atom(atom_alloc_failed()),
+};
+
+/// Converts [err] into the crate-wide [PortError] representation (`FsError::to_port_error`).
+///
+/// ## Params
+/// - [err]: Filesystem error.
+///
+/// ## Returns
+/// Equivalent [PortError].
+fs_error_to_port_error(err: FsError) -> PortError = match err {
+  #fsPermissionDenied(cap, target) -> #permissionDenied(cap, target),
+  #fsIo(_, path, #notFound, _) -> #notFound(path),
+  #fsIo(op, _, reason, text) -> #io(op, io_reason_display(reason) ++ ": " ++ text),
+  #fsBudgetExceeded(bytes, limit) -> #budgetExceeded(bytes, limit),
+};
+
+/// Maps an OS [IoErrorInfo] into [FsError] (`port_fs/types.rs::map_io_err`).
+///
+/// ## Params
+/// - [op]: Operation name.
+/// - [path]: Target path.
+/// - [err]: OS I/O error info.
+/// - [text]: Diagnostic message.
+///
+/// ## Returns
+/// Structured [FsError].
+fs_map_io_err(op: Utf8String, path: Utf8String, err: IoErrorInfo, text: Utf8String) -> FsError {
+  reason = match io_reason_from_io_error(err) {
+    #ok(r) -> r,
+    #err(#interrupted) -> #busy,
+    #err(#badFileDescriptor) -> #other(
+      match err.raw_os_error { #some(c) -> c, #none -> FS_ASCII[#unknownErrno] },
+    ),
+    #err(#badAddress) -> #other(match err.raw_os_error { #some(c) -> c, #none -> FS_ASCII[#unknownErrno] }),
+  };
+  #fsIo(op, path, reason, text)
+}
+
+/// Validates a single directory entry name, rejecting empty, `.`, `..`, NUL, `/`, and `\`
+/// (`port_fs/types.rs::validate_entry_name`).
+///
+/// ## Params
+/// - [name]: Candidate entry name.
+///
+/// ## Returns
+/// `#ok` if valid, otherwise [#fsIo] with [#badName].
+validate_entry_name(name: Utf8String) -> #ok | FsError {
+  bad_basic = name.byte_len == 0 || name == "." || name == "..";
+  bad_char = loop i {
+    initial .hit = false;
+    while i < name.byte_len && !hit;
+    b = name.byte_at(i) else #outOfBounds -> 0;
+    if b == FS_ASCII[#nul] || b == FS_ASCII[#slash] || b == FS_ASCII[#backslash] {
+      hit' = true;
+    };
+  }.hit;
+  if bad_basic || bad_char {
+    fs_error_bad_name(
+      "fs.name",
+      name,
+      "entry name must be non-empty and exclude `.`, `..`, NUL, `/`, and `\\`",
+    )
+  } else { #ok }
+}
+
+/// Deterministic scriptable durable sink for close-failure durability verification.
+///
+/// ## Fields
+/// - [written]: Accumulated written bytes.
+/// - [write_eintr_left]: Number of transient `EINTR` faults before `write_all` succeeds.
+/// - [flush_eintr_left]: Number of transient `EINTR` faults before `flush` succeeds.
+/// - [sync_eintr_left]: Number of transient `EINTR` faults before `sync_durable` succeeds.
+/// - [write_fail]: Optional permanent error kind on write.
+/// - [sync_fail]: Optional permanent error kind on sync.
+/// - [close_fail]: Optional error kind returned by `close_durable` (`#interrupted` is ignored).
+/// - [closed]: Whether `close_durable` was invoked exactly once.
+/// - [close_calls]: Count of `close_durable` invocations (must never exceed `1`).
+struct DurableSinkModel {
+  written: [int],
+  write_eintr_left: int,
+  flush_eintr_left: int,
+  sync_eintr_left: int,
+  write_fail: IoErrorKind | #none,
+  sync_fail: IoErrorKind | #none,
+  close_fail: IoErrorKind | #none,
+  closed: bool,
+  close_calls: int,
+}
+
+/// Creates a clean [DurableSinkModel] with no injected failures.
+///
+/// ## Returns
+/// Fresh [DurableSinkModel].
+durable_sink_new() -> DurableSinkModel = DurableSinkModel(
+  written: [],
+  write_eintr_left: 0,
+  flush_eintr_left: 0,
+  sync_eintr_left: 0,
+  write_fail: #none,
+  sync_fail: #none,
+  close_fail: #none,
+  closed: false,
+  close_calls: 0,
+);
+
+/// Retries a simulated sink step until `eintr_left` reaches `0`, then checks `fail_kind`.
+///
+/// ## Params
+/// - [eintr_left]: Remaining `EINTR` count.
+/// - [fail_kind]: Optional terminal error kind.
+///
+/// ## Returns
+/// `#ok` or failing [IoErrorKind].
+local run_sink_step(eintr_left: int, fail_kind: IoErrorKind | #none) -> #ok | IoErrorKind {
+  _rem = loop {
+    initial .left = eintr_left;
+    while left > 0;
+    left' = left - 1;
+  }.left;
+  match fail_kind { #none -> #ok, k -> k }
+}
+
+/// Writes [bytes] to [sink], flushes, calls `sync_durable`, and checks `close_durable` (retrying `EINTR` on
+/// write/flush/sync, never repeating `close`, mirroring `port_fs/types.rs::write_and_close_durable`).
+///
+/// ## Params
+/// - [sink]: Durable sink model.
+/// - [path]: Display path for error reporting.
+/// - [bytes]: Payload bytes to write.
+///
+/// ## Returns
+/// `(updated_sink, #ok | FsError)`.
+write_and_close_durable(sink: DurableSinkModel, path: Utf8String, bytes: [int]) -> (
+  DurableSinkModel,
+  #ok | FsError,
+) {
+  w_res = run_sink_step(sink.write_eintr_left, sink.write_fail);
+  w_sink = match w_res {
+    #ok -> sink with { written = bytes, write_eintr_left = 0 },
+    _ -> sink with { write_eintr_left = 0 },
+  };
+  s_res = match w_res {
+    #ok -> run_sink_step(w_sink.flush_eintr_left + w_sink.sync_eintr_left, w_sink.sync_fail),
+    err -> err,
+  };
+  closed_sink = w_sink with {
+    flush_eintr_left = 0,
+    sync_eintr_left = 0,
+    closed = true,
+    close_calls = w_sink.close_calls + 1,
+  };
+  match s_res {
+    #ok -> match closed_sink.close_fail {
+      #none -> (closed_sink, #ok),
+      #interrupted -> (closed_sink, #ok),
+      ck -> (
+        closed_sink,
+        fs_map_io_err("fs.close", path, IoErrorInfo(kind: ck, raw_os_error: #none), "close failed"),
+      ),
+    },
+    fk -> (
+      closed_sink,
+      fs_map_io_err("fs.write", path, IoErrorInfo(kind: fk, raw_os_error: #none), "write failed"),
+    ),
+  }
+}

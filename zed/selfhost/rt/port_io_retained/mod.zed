@@ -1,0 +1,16 @@
+//! Mirrors: crates/zed-rt/src/ports.rs Mirrors: crates/zed-rt/src/port_host_ext.rs Mirrors:
+//! crates/zed-rt/src/port_fs.rs Mirrors: crates/zed-rt/src/port_net.rs Mirrors:
+//! crates/zed-rt/src/port_proc.rs Mirrors: crates/zed-rt/src/retained_port/mod.rs
+
+/// Pure-Zed selfhost runtime mirror package for capability-checked FS, Net, Proc, Host, and Retained-Port
+/// (DOM/GPU/SQL + Rule-6 planner + generational handle table + dual LRU pool) modules.
+///
+/// Submodules in `zed/selfhost/rt/port_io_retained/`:
+/// - `fs_types`, `fs_unix`, `fs_sandbox`, `fs_ops`
+/// - `net_error`, `net_deadline`, `net_registry`
+/// - `proc_types`, `proc_unix`, `proc_registry`
+/// - `host_types`, `host_ext`
+/// - `ret_types`, `ret_handle_table`, `ret_pool_lru`, `ret_pool`
+/// - `ret_dom`, `ret_gpu`, `ret_sql`, `ret_planner`
+/// - `tests_fs_host`, `tests_net_proc`, `tests_retained_pools`
+port_io_retained_module_count() -> int = 19;

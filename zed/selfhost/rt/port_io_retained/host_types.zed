@@ -1,0 +1,343 @@
+//! Mirrors: crates/zed-rt/src/ports.rs
+
+import rt.port_cap.{
+  ClockReading,
+  PortCaps,
+  PortError,
+  normalize_port_path,
+  port_caps_check_read,
+  port_caps_check_write,
+};
+import rt.port_io_retained.fs_unix.{cmp_utf8_bytes};
+
+/// Strips a trailing `\n` or `\r\n` from [line] (`ports.rs::strip_crlf`).
+///
+/// ## Params
+/// - [line]: Raw input line.
+///
+/// ## Returns
+/// Line without trailing LF or CRLF.
+strip_crlf(line: Utf8String) -> Utf8String {
+  n = line.byte_len;
+  lf = 10;
+  cr = 13;
+  if n == 0 { line } else {
+    last = line.byte_at(n - 1) else #outOfBounds -> 0;
+    if last == lf {
+      if n >= 2 {
+        prev = line.byte_at(n - 2) else #outOfBounds -> 0;
+        if prev == cr then line.slice(0, n - 2) else line.slice(0, n - 1)
+      } else { line.slice(0, n - 1) }
+    } else { line }
+  }
+}
+
+/// Deterministic in-memory [PortHost] implementation for unit testing and pure-Zed selfhosting
+/// (`ports.rs::MemoryPortHost`).
+///
+/// ## Fields
+/// - [caps]: Active [PortCaps] capability bundle.
+/// - [stdin_lines]: Preloaded stdin lines (consumed in FIFO order via [stdin_cursor]).
+/// - [stdin_cursor]: Next unread index into [stdin_lines].
+/// - [stdout]: Captured stdout chunks.
+/// - [stderr]: Captured stderr chunks.
+/// - [logs]: Captured structured log lines.
+/// - [clock_wall_ns]: Current wall clock reading in nanoseconds.
+/// - [clock_mono_ns]: Current monotonic clock reading in nanoseconds.
+/// - [clock_step_ns]: Monotonic advance applied on each `clock_now` read.
+/// - [files]: Virtual file contents keyed by normalized path.
+/// - [file_paths]: Registered file path keys (parallel to [files]).
+struct MemoryPortHost {
+  caps: PortCaps,
+  stdin_lines: [Utf8String],
+  stdin_cursor: int,
+  stdout: [Utf8String],
+  stderr: [Utf8String],
+  logs: [Utf8String],
+  clock_wall_ns: int,
+  clock_mono_ns: int,
+  clock_step_ns: int,
+  files: Map(Utf8String, [int]),
+  file_paths: [Utf8String],
+}
+
+/// Constructs an empty [MemoryPortHost] with [caps] (`MemoryPortHost::new`).
+///
+/// ## Params
+/// - [caps]: Capability bundle.
+///
+/// ## Returns
+/// Fresh [MemoryPortHost] starting at timestamp `0` with `clock_step_ns = 1`.
+memory_host_new(caps: PortCaps) -> MemoryPortHost = MemoryPortHost(
+  caps:,
+  stdin_lines: [],
+  stdin_cursor: 0,
+  stdout: [],
+  stderr: [],
+  logs: [],
+  clock_wall_ns: 0,
+  clock_mono_ns: 0,
+  clock_step_ns: 1,
+  files: {},
+  file_paths: [],
+);
+
+/// Reads the next line from [host.stdin_lines], checking `caps.stdin` (`MemoryPortHost::read_line`).
+///
+/// ## Params
+/// - [host]: In-memory host.
+///
+/// ## Returns
+/// `(updated_host, line_or_eof)` or [PortError].
+memory_host_read_line(host: MemoryPortHost) -> (MemoryPortHost, Utf8String | #none) | PortError {
+  if !host.caps.stdin { #permissionDenied("stdio.stdin", "stdin") } else if host.stdin_cursor
+    >= host.stdin_lines.len { (host, #none) } else {
+    raw = host.stdin_lines[host.stdin_cursor] else #outOfBounds -> "";
+    line = strip_crlf(raw);
+    (host with { stdin_cursor = host.stdin_cursor + 1 }, line)
+  }
+}
+
+/// Writes [text] to [host.stdout] if `caps.stdout` is granted (`MemoryPortHost::write_stdout`).
+///
+/// ## Params
+/// - [host]: In-memory host.
+/// - [text]: Output text.
+///
+/// ## Returns
+/// Updated [MemoryPortHost] or [PortError].
+memory_host_write_stdout(host: MemoryPortHost, text: Utf8String) -> MemoryPortHost | PortError {
+  if !host.caps.stdout { #permissionDenied("stdio.stdout", "stdout") } else {
+    host with { stdout = host.stdout.push(text) }
+  }
+}
+
+/// Writes [text] to [host.stderr] if `caps.stderr` is granted (`MemoryPortHost::write_stderr`).
+///
+/// ## Params
+/// - [host]: In-memory host.
+/// - [text]: Output text.
+///
+/// ## Returns
+/// Updated [MemoryPortHost] or [PortError].
+memory_host_write_stderr(host: MemoryPortHost, text: Utf8String) -> MemoryPortHost | PortError {
+  if !host.caps.stderr { #permissionDenied("stdio.stderr", "stderr") } else {
+    host with { stderr = host.stderr.push(text) }
+  }
+}
+
+/// Appends [line] to [host.logs] if `caps.log` is granted (`MemoryPortHost::log`).
+///
+/// ## Params
+/// - [host]: In-memory host.
+/// - [line]: Structured log line.
+///
+/// ## Returns
+/// Updated [MemoryPortHost] or [PortError].
+memory_host_log(host: MemoryPortHost, line: Utf8String) -> MemoryPortHost | PortError {
+  if !host.caps.log { #permissionDenied("log", "log") } else { host with { logs = host.logs.push(line) } }
+}
+
+/// Reads the current [ClockReading] and advances the monotonic clock by `clock_step_ns`
+/// (`MemoryPortHost::clock_now`).
+///
+/// ## Params
+/// - [host]: In-memory host.
+///
+/// ## Returns
+/// `(updated_host, reading)` or [PortError].
+memory_host_clock_now(host: MemoryPortHost) -> (MemoryPortHost, ClockReading) | PortError {
+  if !host.caps.clock { #permissionDenied("clock", "clock") } else {
+    reading = ClockReading(wall_ns: host.clock_wall_ns, monotonic_ns: host.clock_mono_ns);
+    next = host with {
+      clock_wall_ns = host.clock_wall_ns + host.clock_step_ns,
+      clock_mono_ns = host.clock_mono_ns + host.clock_step_ns,
+    };
+    (next, reading)
+  }
+}
+
+/// Reads file bytes at [path] after checking `port_caps_check_read` (`MemoryPortHost::read_file`).
+///
+/// ## Params
+/// - [host]: In-memory host.
+/// - [path]: Target file path.
+///
+/// ## Returns
+/// File bytes or [PortError].
+memory_host_read_file(host: MemoryPortHost, path: Utf8String) -> [int]
+  | PortError = match port_caps_check_read(host.caps, path) {
+  (norm is Utf8String) -> {
+    match host.files.get(norm) { #notFound -> #io("fs.read", "not found: " ++ norm), bytes -> bytes }
+  },
+  err -> err,
+};
+
+/// Writes [bytes] at [path] after checking `port_caps_check_write` (`MemoryPortHost::write_file`).
+///
+/// ## Params
+/// - [host]: In-memory host.
+/// - [path]: Target file path.
+/// - [bytes]: Payload bytes.
+///
+/// ## Returns
+/// Updated [MemoryPortHost] or [PortError].
+memory_host_write_file(host: MemoryPortHost, path: Utf8String, bytes: [int]) -> MemoryPortHost
+  | PortError = match port_caps_check_write(host.caps, path) {
+  (norm is Utf8String) -> {
+    existed = match host.files.get(norm) { #notFound -> false, _ -> true };
+    next_paths = if existed then host.file_paths else host.file_paths.push(norm);
+    host with { files = host.files.set(norm, bytes), file_paths = next_paths }
+  },
+  err -> err,
+};
+
+/// Removes file at [path] after checking `port_caps_check_write` (`MemoryPortHost::remove_file`).
+///
+/// ## Params
+/// - [host]: In-memory host.
+/// - [path]: Target file path.
+///
+/// ## Returns
+/// Updated [MemoryPortHost] or [PortError].
+memory_host_remove_file(host: MemoryPortHost, path: Utf8String) -> MemoryPortHost
+  | PortError = match port_caps_check_write(host.caps, path) {
+  (norm is Utf8String) -> {
+    match host.files.get(norm) {
+      #notFound -> #io("fs.remove", "not found: " ++ norm),
+      _ -> {
+        next_paths = loop i {
+          initial .out: [Utf8String] = [];
+          while i < host.file_paths.len;
+          p = host.file_paths[i] else #outOfBounds -> "";
+          out' = if p != norm then out.push(p) else out;
+        }.out;
+        host with { files = host.files.remove(norm), file_paths = next_paths }
+      },
+    }
+  },
+  err -> err,
+};
+
+/// Lists direct child names under [dir] in sorted UTF-8 byte order (`MemoryPortHost::list_dir`).
+///
+/// ## Params
+/// - [host]: In-memory host.
+/// - [dir]: Directory path.
+///
+/// ## Returns
+/// Sorted list of direct child names or [PortError].
+memory_host_list_dir(host: MemoryPortHost, dir: Utf8String) -> [Utf8String]
+  | PortError = match port_caps_check_read(host.caps, dir) {
+  (norm is Utf8String) -> {
+    prefix = if norm == "/" { "/" } else if norm == "." { "" } else { norm ++ "/" };
+    plen = prefix.byte_len;
+    names = loop i {
+      initial .out: [Utf8String] = [];
+      initial .seen: Map(Utf8String, bool) = {};
+      while i < host.file_paths.len;
+      p = host.file_paths[i] else #outOfBounds -> "";
+      (next_out, next_seen) = if p.byte_len > plen && p.slice(0, plen) == prefix {
+        rem = p.slice(plen, p.byte_len);
+        child = first_path_segment(rem);
+        already = match seen.get(child) { #notFound -> false, v -> v };
+        if child.byte_len > 0 && !already { (out.push(child), seen.set(child, true)) } else { (out, seen) }
+      } else { (out, seen) };
+      out' = next_out;
+      seen' = next_seen;
+    }.out;
+    sort_utf8_names(names)
+  },
+  err -> err,
+};
+
+/// Extracts the first `/` -delimited segment from [rel].
+///
+/// ## Params
+/// - [rel]: Relative path suffix.
+///
+/// ## Returns
+/// First path segment.
+local first_path_segment(rel: Utf8String) -> Utf8String {
+  slash = 47;
+  pos = loop i {
+    initial .found = -1;
+    while i < rel.byte_len && found < 0;
+    b = rel.byte_at(i) else #outOfBounds -> 0;
+    found' = if b == slash then i else found;
+  }.found;
+  if pos < 0 then rel else rel.slice(0, pos)
+}
+
+/// Sorts [names] in canonical UTF-8 byte order via bottom-up merge sort (`O(n log n)`).
+///
+/// ## Params
+/// - [names]: Unsorted names.
+///
+/// ## Returns
+/// Sorted names.
+local sort_utf8_names(names: [Utf8String]) -> [Utf8String] {
+  n = names.len;
+  if n <= 1 { names } else {
+    loop {
+      initial .width = 1;
+      initial .cur = names;
+      while width < n;
+      cur' = merge_name_pass(cur, width);
+      width' = width * 2;
+    }.cur
+  }
+}
+
+/// Performs one bottom-up merge pass over [xs] with run size [width].
+///
+/// ## Params
+/// - [xs]: Current array.
+/// - [width]: Run width.
+///
+/// ## Returns
+/// Merged array.
+local merge_name_pass(xs: [Utf8String], width: int) -> [Utf8String] {
+  n = xs.len;
+  loop {
+    initial .start = 0;
+    initial .out: [Utf8String] = [];
+    while start < n;
+    mid = if start + width < n then start + width else n;
+    end = if start + width * 2 < n then start + width * 2 else n;
+    out' = merge_name_run(xs, start, mid, end, out);
+    start' = end;
+  }.out
+}
+
+/// Merges sorted runs `[start..mid)` and `[mid..end)` into [acc].
+///
+/// ## Params
+/// - [xs]: Source array.
+/// - [start]: Left run start.
+/// - [mid]: Right run start.
+/// - [end]: Right run end.
+/// - [acc]: Output accumulator.
+///
+/// ## Returns
+/// Extended accumulator.
+local merge_name_run(
+  xs: [Utf8String],
+  start: int,
+  mid: int,
+  end: int,
+  acc: [Utf8String],
+) -> [Utf8String] = loop {
+  initial .l = start;
+  initial .r = mid;
+  initial .out = acc;
+  while l < mid || r < end;
+  if l < mid
+    && (r >= end || cmp_utf8_bytes(xs[l] else #outOfBounds -> "", xs[r] else #outOfBounds -> "") <= 0) {
+    out' = out.push(xs[l] else #outOfBounds -> "");
+    l' = l + 1;
+  } else {
+    out' = out.push(xs[r] else #outOfBounds -> "");
+    r' = r + 1;
+  };
+}.out;

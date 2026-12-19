@@ -1,0 +1,232 @@
+//! Mirrors: crates/zed-rt/src/port_fs.rs
+
+import rt.port_cap.{PortCaps, normalize_port_path, port_caps_check_read, port_caps_check_write};
+import rt.port_io_retained.fs_types.{FsError, fs_error_bad_name, validate_entry_name};
+
+/// Grouped ASCII constants for `fs_sandbox`.
+local FS_SANDBOX_ASCII = { #nul -> 0, #slash -> 47, #backslash -> 92 };
+
+/// Startup-pinned grant root mapping lexical prefix to canonical root (`port_fs.rs::PinnedGrant`).
+///
+/// ## Fields
+/// - [lexical]: Normalized lexical grant path.
+/// - [canonical]: Startup-canonicalized root path.
+struct PinnedGrant { lexical: Utf8String, canonical: Utf8String }
+
+/// Sentinel [PinnedGrant] for bounds guards.
+///
+/// ## Returns
+/// Empty [PinnedGrant].
+local empty_pinned_grant() -> PinnedGrant = PinnedGrant(lexical: "", canonical: "");
+
+/// Sorts [grants] by descending lexical length in `O(n log n)` (`port_fs.rs::build_pinned_grants`).
+///
+/// ## Params
+/// - [grants]: Unsorted pinned grants.
+///
+/// ## Returns
+/// Grants sorted longest-prefix-first.
+sort_pinned_grants(grants: [PinnedGrant]) -> [PinnedGrant] = if grants.len <= 1 { grants } else {
+  loop {
+    initial .cur = grants;
+    initial width = 1;
+    while width < grants.len;
+    next_arr = loop {
+      initial pos = 0;
+      initial .out: [PinnedGrant] = [];
+      while pos < grants.len;
+      mid = if pos + width < grants.len then pos + width else grants.len;
+      end = if pos + width * 2 < grants.len then pos + width * 2 else grants.len;
+      out' = loop {
+        initial i = pos;
+        initial j = mid;
+        initial .acc = out;
+        while i < mid || j < end;
+        gi = cur[i] else #outOfBounds -> empty_pinned_grant();
+        gj = cur[j] else #outOfBounds -> empty_pinned_grant();
+        if i < mid && (j >= end || gi.lexical.byte_len >= gj.lexical.byte_len) {
+          acc' = acc.push(gi);
+          i' = i + 1;
+        } else {
+          acc' = acc.push(gj);
+          j' = j + 1;
+        };
+      }.acc;
+      pos' = end;
+    }.out;
+    cur' = next_arr;
+    width' = width * 2;
+  }.cur
+};
+
+/// Returns `true` iff [text] starts with exact byte prefix [prefix].
+///
+/// ## Params
+/// - [text]: Candidate string.
+/// - [prefix]: Prefix to check.
+///
+/// ## Returns
+/// `true` if `text` starts with `prefix`.
+str_starts_with(text: Utf8String, prefix: Utf8String) -> bool = if prefix.byte_len > text.byte_len {
+  false
+} else {
+  loop i {
+    initial .ok = true;
+    while i < prefix.byte_len && ok;
+    tb = text.byte_at(i) else #outOfBounds -> 0;
+    pb = prefix.byte_at(i) else #outOfBounds -> 0;
+    if tb != pb {
+      ok' = false;
+    };
+  }.ok
+};
+
+/// Splits a slash-separated path into non-empty components.
+///
+/// ## Params
+/// - [path]: Slash-delimited path string.
+///
+/// ## Returns
+/// Non-empty path components.
+split_slash_components(path: Utf8String) -> [Utf8String] {
+  segs = path.split("/");
+  loop i {
+    initial .out: [Utf8String] = [];
+    while i < segs.len;
+    s = segs[i] else #outOfBounds -> "";
+    if s.byte_len > 0 {
+      out' = out.push(s);
+    };
+  }.out
+}
+
+/// Strips a lexical grant prefix from normalized path [norm] (`port_fs.rs::strip_grant_prefix`).
+///
+/// ## Params
+/// - [norm]: Normalized path.
+/// - [grant]: Normalized lexical grant root.
+///
+/// ## Returns
+/// Relative path components if [norm] is under [grant], or `#none`.
+strip_grant_prefix(norm: Utf8String, grant: Utf8String) -> [Utf8String] | #none {
+  if norm == grant { [] } else if grant == "/" {
+    if str_starts_with(norm, "/") { split_slash_components(norm) } else { #none }
+  } else if grant == "." {
+    if str_starts_with(norm, "/") { #none } else { split_slash_components(norm) }
+  } else if str_starts_with(norm, grant ++ "/") {
+    g_parts = split_slash_components(grant);
+    n_parts = split_slash_components(norm);
+    loop i {
+      initial .out: [Utf8String] = [];
+      while i < n_parts.len;
+      if i >= g_parts.len {
+        out' = out.push(n_parts[i] else #outOfBounds -> "");
+      };
+    }.out
+  } else { #none }
+}
+
+/// Finds the longest matching pinned grant for [norm] (`port_fs.rs::match_pinned_grant`).
+///
+/// ## Params
+/// - [grants]: Grants sorted longest-first.
+/// - [norm]: Normalized path.
+///
+/// ## Returns
+/// `(canonical_root, rel_components)` or `#none`.
+match_pinned_grant(grants: [PinnedGrant], norm: Utf8String) -> (Utf8String, [Utf8String]) | #none = loop i {
+  initial .found: (Utf8String, [Utf8String]) | #none = #none;
+  while i < grants.len && found == #none;
+  pg = grants[i] else #outOfBounds -> empty_pinned_grant();
+  found' = match strip_grant_prefix(norm, pg.lexical) { #none -> found, rel -> (pg.canonical, rel) };
+}.found;
+
+/// Splits relative path components into `(leaf, parent_components)` (`port_fs.rs::split_leaf`).
+///
+/// ## Params
+/// - [rel]: Relative components.
+/// - [op]: Operation name.
+/// - [norm]: Normalized display path.
+///
+/// ## Returns
+/// `(leaf, parents)` or [#fsPermissionDenied] if [rel] is empty (targeting grant root itself).
+split_leaf(rel: [Utf8String], op: Utf8String, norm: Utf8String) -> (Utf8String, [Utf8String]) | FsError {
+  if rel.len == 0 { #fsPermissionDenied(op, norm) } else {
+    leaf = rel[rel.len - 1] else #outOfBounds -> "";
+    parents = loop i {
+      initial .out: [Utf8String] = [];
+      while i < rel.len - 1;
+      out' = out.push(rel[i] else #outOfBounds -> "");
+    }.out;
+    (leaf, parents)
+  }
+}
+
+/// Joins [root] and [comps] into a normalized path string.
+///
+/// ## Params
+/// - [root]: Base root path.
+/// - [comps]: Relative path components.
+///
+/// ## Returns
+/// Joined path string.
+join_rel_path(root: Utf8String, comps: [Utf8String]) -> Utf8String = if comps.len == 0 { root } else {
+  joined = comps.concat("/");
+  if root == "/" { "/" ++ joined } else if root == "." { joined } else { root ++ "/" ++ joined }
+};
+
+/// Resolves a raw path against capability grants and startup-pinned roots (`SandboxedFs::resolve_grant`).
+///
+/// ## Params
+/// - [caps]: Active [PortCaps].
+/// - [read_grants]: Pinned read grants (longest-first).
+/// - [write_grants]: Pinned write grants (longest-first).
+/// - [raw]: Raw user path.
+/// - [write]: `true` for write operations, `false` for read operations.
+/// - [op]: Operation name.
+///
+/// ## Returns
+/// `(norm, canonical_root, rel_components)` or [FsError].
+resolve_sandbox_grant(
+  caps: PortCaps,
+  read_grants: [PinnedGrant],
+  write_grants: [PinnedGrant],
+  raw: Utf8String,
+  write: bool,
+  op: Utf8String,
+) -> (Utf8String, Utf8String, [Utf8String]) | FsError {
+  bad_raw = raw.byte_len == 0
+    || loop i {
+      initial .bad = false;
+      while i < raw.byte_len && !bad;
+      b = raw.byte_at(i) else #outOfBounds -> 0;
+      if b == FS_SANDBOX_ASCII[#nul] || b == FS_SANDBOX_ASCII[#backslash] {
+        bad' = true;
+      };
+    }.bad;
+  if bad_raw { fs_error_bad_name(op, raw, "path must be non-empty and exclude NUL and backslash") } else {
+    match normalize_port_path(raw) {
+      (norm is Utf8String) -> {
+        cap_ok = if write {
+          match port_caps_check_write(caps, norm) { (s is Utf8String) -> s.byte_len > 0, _ -> false }
+        } else { match port_caps_check_read(caps, norm) { (s is Utf8String) -> s.byte_len > 0, _ -> false } };
+        grants = if write then write_grants else read_grants;
+        if !cap_ok { #fsPermissionDenied(op, norm) } else {
+          match match_pinned_grant(grants, norm) {
+            #none -> #fsPermissionDenied(op, norm),
+            (root, rel) -> {
+              first_err = loop i {
+                initial .err: FsError | #none = #none;
+                while i < rel.len && err == #none;
+                comp = rel[i] else #outOfBounds -> "";
+                err' = match validate_entry_name(comp) { #ok -> err, e -> e };
+              }.err;
+              match first_err { #none -> (norm, root, rel), e -> e }
+            },
+          }
+        }
+      },
+      _ -> #fsPermissionDenied(op, raw),
+    }
+  }
+}

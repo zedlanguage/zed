@@ -1,0 +1,179 @@
+//! Mirrors: crates/zed-rt/src/retained_port/pool.rs
+
+import rt.port_io_retained.ret_types.{RetainedKey, RetentionTrust, digest_eq, retained_key_table_hash};
+import rt.port_io_retained.ret_pool_lru.{
+  LruLinks,
+  PoolCore,
+  PoolEntry,
+  empty_pool_entry,
+  index_insert_raw,
+  index_remove,
+  list_global,
+  list_untrusted,
+  lru_none,
+  pool_rehash,
+  push_front_list,
+  unlink_list,
+};
+
+/// Evicts [slot] from [pool], returning `(updated_pool, evicted_handle_id)` (`evict_slot`).
+///
+/// ## Params
+/// - [pool]: Pool core.
+/// - [slot]: Live slot index to evict.
+///
+/// ## Returns
+/// `(updated_pool, evicted_handle_id)` tuple.
+pool_core_evict_slot(pool: PoolCore, slot: int) -> (PoolCore, int) {
+  ent = pool.entries[slot] else #outOfBounds -> empty_pool_entry();
+  p1 = unlink_list(pool, list_global(), slot);
+  p2 = if ent.trust == #untrusted then unlink_list(p1, list_untrusted(), slot) else p1;
+  p3 = index_remove(p2, ent.key_hash, slot);
+  next_entries = p3.entries.set(slot, ent with { live = false }) else #outOfBounds -> p3.entries;
+  untrusted_dec = if ent.trust == #untrusted then 1 else 0;
+  next_stats = p3.stats with {
+    live_handles = p3.stats.live_handles - 1,
+    live_untrusted_handles = p3.stats.live_untrusted_handles - untrusted_dec,
+    used_resource_bytes = p3.stats.used_resource_bytes - ent.resource_cost,
+    evictions = p3.stats.evictions + 1,
+    releases = p3.stats.releases + 1,
+  };
+  p4 = p3 with { entries = next_entries, free_slots = p3.free_slots.push(slot), stats = next_stats };
+  (p4, ent.handle)
+}
+
+/// Evicts LRU victims until a new handle of [cost] and [trust] fits within `pool.budget`, returning
+/// `(updated_pool, evicted_handle_ids)` (`evict_for_admission`).
+///
+/// ## Params
+/// - [pool]: Pool core.
+/// - [cost]: Resource cost of incoming handle.
+/// - [trust]: [RetentionTrust] of incoming handle.
+///
+/// ## Returns
+/// `(updated_pool, evicted_handles)` tuple.
+pool_core_evict_for_admission(pool: PoolCore, cost: int, trust: RetentionTrust) -> (PoolCore, [int]) {
+  res = loop {
+    initial .cur = pool;
+    initial .evicted: [int] = [];
+    initial .done = false;
+    while !done;
+    need_untrusted_cap = trust == #untrusted
+      && cur.stats.live_untrusted_handles >= cur.budget.max_untrusted_handles;
+    need_handles_cap = cur.stats.live_handles >= cur.budget.max_handles;
+    need_bytes_cap = cur.stats.used_resource_bytes + cost > cur.budget.max_resource_bytes;
+    victim = if need_untrusted_cap { cur.untrusted_lru.tail } else if need_handles_cap || need_bytes_cap {
+      if trust == #untrusted && cur.untrusted_lru.tail != lru_none() { cur.untrusted_lru.tail } else {
+        cur.global_lru.tail
+      }
+    } else { lru_none() };
+    if victim == lru_none() {
+      done' = true;
+    } else {
+      (next_p, hid) = pool_core_evict_slot(cur, victim);
+      cur' = next_p;
+      evicted' = evicted.push(hid);
+    };
+  };
+  (res.cur, res.evicted)
+}
+
+/// Inserts a newly retained handle into [pool], rehashing if load >= 50% (`PoolCore::insert`).
+///
+/// ## Params
+/// - [pool]: Pool core (after admission eviction).
+/// - [key]: Content-addressed key.
+/// - [handle]: Adapter-issued 64-bit handle ID.
+/// - [cost]: Resource cost in bytes.
+/// - [trust]: [RetentionTrust] provenance.
+///
+/// ## Returns
+/// `(updated_pool, inserted_slot_idx)` tuple.
+pool_core_insert(pool: PoolCore, key: RetainedKey, handle: int, cost: int, trust: RetentionTrust) -> (
+  PoolCore,
+  int,
+) {
+  p0 = if (pool.dirty_buckets + 1) * 2 >= pool.index.len {
+    grow = if pool.stats.live_handles * 4 >= pool.index.len then pool.index.len * 2 else pool.index.len;
+    pool_rehash(pool, grow)
+  } else { pool };
+  kh = retained_key_table_hash(key);
+  entry = PoolEntry(
+    live: true,
+    key:,
+    key_hash: kh,
+    handle:,
+    resource_cost: cost,
+    trust:,
+    last_dynamic_digest: [],
+    has_dynamic: false,
+    global_links: LruLinks(prev: lru_none(), next: lru_none()),
+    untrusted_links: LruLinks(prev: lru_none(), next: lru_none()),
+  );
+  fl_len = p0.free_slots.len;
+  (p1, slot) = if fl_len > 0 {
+    s = p0.free_slots[fl_len - 1] else #outOfBounds -> 0;
+    next_fl = p0.free_slots.slice(0, fl_len - 1);
+    next_e = p0.entries.set(s, entry) else #outOfBounds -> p0.entries;
+    (p0 with { entries = next_e, free_slots = next_fl }, s)
+  } else {
+    s = p0.entries.len;
+    (p0 with { entries = p0.entries.push(entry) }, s)
+  };
+  (next_idx, inc) = index_insert_raw(p1.index, kh, slot);
+  untrusted_inc = if trust == #untrusted then 1 else 0;
+  next_stats = p1.stats with {
+    live_handles = p1.stats.live_handles + 1,
+    live_untrusted_handles = p1.stats.live_untrusted_handles + untrusted_inc,
+    used_resource_bytes = p1.stats.used_resource_bytes + cost,
+    retains = p1.stats.retains + 1,
+  };
+  p2 = p1 with { index = next_idx, dirty_buckets = p1.dirty_buckets + inc, stats = next_stats };
+  p3 = push_front_list(p2, list_global(), slot);
+  p4 = if trust == #untrusted then push_front_list(p3, list_untrusted(), slot) else p3;
+  (p4, slot)
+}
+
+/// Checks whether [slot] needs a dynamic patch for [dyn_digest], and updates cached digest & stats.
+///
+/// ## Params
+/// - [pool]: Pool core.
+/// - [slot]: Live slot index.
+/// - [dyn_digest]: 32-byte digest of the incoming dynamic payload.
+///
+/// ## Returns
+/// `(updated_pool, needs_patch)` tuple.
+pool_core_record_dynamic(pool: PoolCore, slot: int, dyn_digest: [int]) -> (PoolCore, bool) {
+  ent = pool.entries[slot] else #outOfBounds -> empty_pool_entry();
+  if ent.has_dynamic && digest_eq(ent.last_dynamic_digest, dyn_digest) {
+    next_stats = pool.stats with { hot_dispatches = pool.stats.hot_dispatches + 1 };
+    (pool with { stats = next_stats }, false)
+  } else {
+    next_ent = ent with { last_dynamic_digest = dyn_digest, has_dynamic = true };
+    next_entries = pool.entries.set(slot, next_ent) else #outOfBounds -> pool.entries;
+    next_stats = pool.stats with { patches = pool.stats.patches + 1 };
+    (pool with { entries = next_entries, stats = next_stats }, true)
+  }
+}
+
+/// Drains all live handles in deterministic global LRU order (tail to head), returning
+/// `(empty_pool, released_handles)` (`RetainedPortPool::drop_all_handles`).
+///
+/// ## Params
+/// - [pool]: Pool core.
+///
+/// ## Returns
+/// `(drained_pool, released_handle_ids)` tuple.
+pool_core_drain_all(pool: PoolCore) -> (PoolCore, [int]) {
+  res = loop {
+    initial .cur = pool;
+    initial .released: [int] = [];
+    while cur.global_lru.tail != lru_none();
+    (next_p, hid) = pool_core_evict_slot(cur, cur.global_lru.tail);
+    cur' = next_p;
+    released' = released.push(hid);
+  };
+  // Correct eviction count: explicit drop_all counts as releases, not evictions.
+  fixed_stats = res.cur.stats with { evictions = pool.stats.evictions };
+  (res.cur with { stats = fixed_stats }, res.released)
+}

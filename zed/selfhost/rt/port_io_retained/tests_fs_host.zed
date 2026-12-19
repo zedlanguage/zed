@@ -1,0 +1,303 @@
+//! Mirrors: crates/zed-rt/src/port_fs.rs Mirrors: crates/zed-rt/src/ports.rs Mirrors:
+//! crates/zed-rt/src/port_host_ext.rs
+
+import rt.port_cap.{
+  PortCaps,
+  PortError,
+  port_caps_allow_read,
+  port_caps_allow_write,
+  port_caps_deny_all,
+  port_caps_stdio,
+};
+import rt.port_io_reason.{IoErrorInfo};
+import rt.port_io_retained.fs_ops.{
+  FsNode,
+  SandboxedFsModel,
+  sandboxed_fs_apply_dir_edit,
+  sandboxed_fs_delete_file,
+  sandboxed_fs_list_dir_bounded,
+  sandboxed_fs_new,
+  sandboxed_fs_read_file_bounded,
+  sandboxed_fs_seed_node,
+  sandboxed_fs_write_file,
+};
+import rt.port_io_retained.fs_sandbox.{
+  PinnedGrant,
+  join_rel_path,
+  resolve_sandbox_grant,
+  split_slash_components,
+};
+import rt.port_io_retained.fs_types.{
+  DirEntry,
+  FsError,
+  dir_edit_atom_name,
+  file_kind_atom_name,
+  fs_error_bad_name,
+  fs_error_to_atom,
+  fs_map_io_err,
+  validate_entry_name,
+};
+import rt.port_io_retained.fs_unix.{cmp_utf8_bytes, mode_to_kind};
+import rt.port_io_retained.host_ext.{
+  HostNetTableModel,
+  host_net_accept,
+  host_net_close,
+  host_net_enqueue_peer,
+  host_net_insert_listener,
+  host_net_insert_udp,
+  host_net_local_addr,
+  host_net_table_new,
+  map_fs_err,
+  parse_sock_addr,
+};
+import rt.port_io_retained.host_types.{
+  MemoryPortHost,
+  memory_host_clock_now,
+  memory_host_list_dir,
+  memory_host_log,
+  memory_host_new,
+  memory_host_read_file,
+  memory_host_read_line,
+  memory_host_remove_file,
+  memory_host_write_file,
+  memory_host_write_stderr,
+  memory_host_write_stdout,
+  strip_crlf,
+};
+import rt.word_atoms.{atom_alloc_failed, atom_io_error, atom_not_found, atom_permission_denied};
+
+/// Unwraps a [SandboxedFsModel] result or returns [fallback].
+local unwrap_fs(res: SandboxedFsModel | FsError, fallback: SandboxedFsModel) -> SandboxedFsModel = match res {
+  #fsPermissionDenied(_, _) -> fallback,
+  #fsIo(_, _, _, _) -> fallback,
+  #fsBudgetExceeded(_, _) -> fallback,
+  f -> f,
+};
+
+/// Unwraps a [PortCaps] result or returns [fallback].
+local unwrap_caps(res: PortCaps | PortError, fallback: PortCaps) -> PortCaps = match res {
+  #permissionDenied(_, _) -> fallback,
+  #notFound(_) -> fallback,
+  #invalidPath(_) -> fallback,
+  #io(_, _) -> fallback,
+  #replayMismatch(_, _) -> fallback,
+  #corruptReplayLog(_, _) -> fallback,
+  #budgetExceeded(_, _) -> fallback,
+  c -> c,
+};
+
+/// Unwraps a [MemoryPortHost] result or returns [fallback].
+local unwrap_host(res: MemoryPortHost | PortError, fallback: MemoryPortHost) -> MemoryPortHost = match res {
+  #permissionDenied(_, _) -> fallback,
+  #notFound(_) -> fallback,
+  #invalidPath(_) -> fallback,
+  #io(_, _) -> fallback,
+  #replayMismatch(_, _) -> fallback,
+  #corruptReplayLog(_, _) -> fallback,
+  #budgetExceeded(_, _) -> fallback,
+  h -> h,
+};
+
+/// Unwraps a [HostNetTableModel] result or returns [fallback].
+local unwrap_net_table(
+  res: HostNetTableModel | PortError,
+  fallback: HostNetTableModel,
+) -> HostNetTableModel = match res {
+  #permissionDenied(_, _) -> fallback,
+  #notFound(_) -> fallback,
+  #invalidPath(_) -> fallback,
+  #io(_, _) -> fallback,
+  #replayMismatch(_, _) -> fallback,
+  #corruptReplayLog(_, _) -> fallback,
+  #budgetExceeded(_, _) -> fallback,
+  t -> t,
+};
+
+/// Tests `fs_types` and `fs_unix` validation, ordering, and error atom mapping.
+local test_fs_types_and_unix() -> int {
+  ok_names = file_kind_atom_name(#file) == "file"
+    && file_kind_atom_name(#dir) == "dir"
+    && file_kind_atom_name(#link) == "link"
+    && file_kind_atom_name(#other) == "other"
+    && dir_edit_atom_name(#create) == "create"
+    && dir_edit_atom_name(#createParents) == "createParents"
+    && dir_edit_atom_name(#remove) == "remove"
+    && dir_edit_atom_name(#removeTree) == "removeTree";
+  bad_dot = match validate_entry_name("..") { #fsIo(_, _, #badName, _) -> true, _ -> false };
+  bad_slash = match validate_entry_name("a/b") { #fsIo(_, _, #badName, _) -> true, _ -> false };
+  good_name = match validate_entry_name("data.txt") { #ok -> true, _ -> false };
+  a_perm = fs_error_to_atom(#fsPermissionDenied("fs.read", "/etc/passwd")).payload
+    == atom_permission_denied();
+  a_oom = fs_error_to_atom(#fsBudgetExceeded(10, 5)).payload == atom_alloc_failed();
+  a_nf = fs_error_to_atom(#fsIo("fs.read", "/x", #notFound, "nf")).payload == atom_not_found();
+  a_io = fs_error_to_atom(fs_error_bad_name("fs.read", "..", "bad")).payload == atom_io_error();
+  mapped = fs_map_io_err("fs.read", "/x", IoErrorInfo(kind: #notFound, raw_os_error: #none), "nf");
+  m_ok = match mapped { #fsIo(_, _, #notFound, _) -> true, _ -> false };
+  pe_ok = match map_fs_err(mapped) { #notFound("/x") -> true, _ -> false };
+  ord_ok = cmp_utf8_bytes("alpha", "beta") < 0 && cmp_utf8_bytes("beta", "beta") == 0;
+  mode_ok = mode_to_kind(32768) == #file && mode_to_kind(16384) == #dir && mode_to_kind(40960) == #link;
+  comps_ok = split_slash_components("a/b/c").len == 3;
+  join_ok = join_rel_path("/work", ["a", "b"]) == "/work/a/b";
+  if ok_names
+    && bad_dot
+    && bad_slash
+    && good_name
+    && a_perm
+    && a_oom
+    && a_nf
+    && a_io
+    && m_ok
+    && pe_ok
+    && ord_ok
+    && mode_ok
+    && comps_ok
+    && join_ok { 0 } else { 1 }
+}
+
+/// Tests `SandboxedFsModel` read, atomic write, mkdir, list_dir, remove, symlink refusal, and caps.
+local test_sandboxed_fs_ops() -> int {
+  c0 = unwrap_caps(port_caps_allow_read(port_caps_deny_all(), "/work"), port_caps_deny_all());
+  c1 = unwrap_caps(port_caps_allow_write(c0, "/work"), c0);
+  fs0 = sandboxed_fs_new(c1);
+  fs1 = sandboxed_fs_seed_node(fs0, "/work", FsNode(kind: #dir, bytes: []));
+  fs2 = sandboxed_fs_seed_node(fs1, "/work/evil", FsNode(kind: #link, bytes: []));
+  fs3 = unwrap_fs(sandboxed_fs_apply_dir_edit(fs2, "/work/sub", #create), fs2);
+  fs4 = unwrap_fs(sandboxed_fs_write_file(fs3, "/work/sub/b.txt", [65, 66]), fs3);
+  fs5 = unwrap_fs(sandboxed_fs_write_file(fs4, "/work/sub/a.txt", [67]), fs4);
+  read_ok = match sandboxed_fs_read_file_bounded(fs5, "/work/sub/b.txt", 10) {
+    #fsPermissionDenied(_, _) -> false,
+    #fsIo(_, _, _, _) -> false,
+    #fsBudgetExceeded(_, _) -> false,
+    bs -> bs.len == 2,
+  };
+  read_cap = match sandboxed_fs_read_file_bounded(fs5, "/work/sub/b.txt", 1) {
+    #fsBudgetExceeded(2, 1) -> true,
+    _ -> false,
+  };
+  link_denied = match sandboxed_fs_read_file_bounded(fs5, "/work/evil", 10) {
+    #fsPermissionDenied(_, _) -> true,
+    _ -> false,
+  };
+  grant = [PinnedGrant(lexical: "/work", canonical: "/work")];
+  outside_denied = match resolve_sandbox_grant(c1, grant, grant, "/etc/hosts", false, "fs.read") {
+    #fsPermissionDenied(_, _) -> true,
+    _ -> false,
+  };
+  dir_ok = match sandboxed_fs_list_dir_bounded(fs5, "/work/sub", 10) {
+    #fsPermissionDenied(_, _) -> false,
+    #fsIo(_, _, _, _) -> false,
+    #fsBudgetExceeded(_, _) -> false,
+    ents -> ents.len == 2 && (ents[0] else #outOfBounds -> DirEntry(name: "", kind: #other)).name == "a.txt",
+  };
+  dir_cap = match sandboxed_fs_list_dir_bounded(fs5, "/work/sub", 1) {
+    #fsBudgetExceeded(2, 1) -> true,
+    _ -> false,
+  };
+  rm_ok = match sandboxed_fs_delete_file(fs5, "/work/sub/a.txt") {
+    #fsPermissionDenied(_, _) -> false,
+    #fsIo(_, _, _, _) -> false,
+    #fsBudgetExceeded(_, _) -> false,
+    f6 -> match sandboxed_fs_read_file_bounded(f6, "/work/sub/a.txt", 10) {
+      #fsIo(_, _, #notFound, _) -> true,
+      _ -> false,
+    },
+  };
+  if read_ok && read_cap && link_denied && outside_denied && dir_ok && dir_cap && rm_ok { 0 } else { 2 }
+}
+
+/// Tests `MemoryPortHost` stdio, clock, log, and virtual filesystem operations.
+local test_memory_host() -> int {
+  crlf_ok = strip_crlf("hello\r\n") == "hello"
+    && strip_crlf("world\n") == "world"
+    && strip_crlf("plain") == "plain";
+  c0 = unwrap_caps(port_caps_allow_read(port_caps_stdio(), "/tmp"), port_caps_stdio());
+  c1 = unwrap_caps(port_caps_allow_write(c0, "/tmp"), c0);
+  caps = c1 with { clock = true, log = true };
+  h0 = memory_host_new(caps) with { stdin_lines = ["line1\r\n"] };
+  (h1, line1_ok) = match memory_host_read_line(h0) {
+    (nh, #none) -> (nh, false),
+    (nh, s) -> (nh, s == "line1"),
+    _ -> (h0, false),
+  };
+  eof_ok = match memory_host_read_line(h1) { (_, #none) -> true, _ -> false };
+  h2 = unwrap_host(memory_host_write_stdout(h1, "out"), h1);
+  h3 = unwrap_host(memory_host_write_stderr(h2, "err"), h2);
+  h4 = unwrap_host(memory_host_log(h3, "log1"), h3);
+  (h5, clk_ok) = match memory_host_clock_now(h4) {
+    (nh, rd) -> (nh, rd.monotonic_ns == 0 && nh.clock_mono_ns == 1),
+    _ -> (h4, false),
+  };
+  h6 = unwrap_host(memory_host_write_file(h5, "/tmp/z.txt", [1, 2, 3]), h5);
+  h7 = unwrap_host(memory_host_write_file(h6, "/tmp/a.txt", [4]), h6);
+  rf_ok = match memory_host_read_file(h7, "/tmp/z.txt") {
+    #permissionDenied(_, _) -> false,
+    #notFound(_) -> false,
+    #invalidPath(_) -> false,
+    #io(_, _) -> false,
+    #replayMismatch(_, _) -> false,
+    #corruptReplayLog(_, _) -> false,
+    #budgetExceeded(_, _) -> false,
+    bs -> bs.len == 3,
+  };
+  ld_ok = match memory_host_list_dir(h7, "/tmp") {
+    #permissionDenied(_, _) -> false,
+    #notFound(_) -> false,
+    #invalidPath(_) -> false,
+    #io(_, _) -> false,
+    #replayMismatch(_, _) -> false,
+    #corruptReplayLog(_, _) -> false,
+    #budgetExceeded(_, _) -> false,
+    ns -> ns.len == 2 && (ns[0] else #outOfBounds -> "") == "a.txt",
+  };
+  rm_ok = unwrap_host(memory_host_remove_file(h7, "/tmp/a.txt"), h7).file_paths.len == 1;
+  if crlf_ok && line1_ok && eof_ok && clk_ok && rf_ok && ld_ok && rm_ok then 0 else 3
+}
+
+/// Tests `HostNetTableModel` address parsing, listener accept, and double-close refusal.
+local test_host_net_table() -> int {
+  addr_ok = match parse_sock_addr("net.connect", "[::1]:8080") {
+    (h, p) -> h == "::1" && p == 8080,
+    _ -> false,
+  };
+  addr_bad = match parse_sock_addr("net.connect", "bad") { #io("net.connect", _) -> true, _ -> false };
+  (t1, lid) = host_net_insert_listener(host_net_table_new(), "127.0.0.1:9000");
+  (t2, uid) = host_net_insert_udp(t1, "127.0.0.1:9001");
+  la_ok = match host_net_local_addr(t2, uid) {
+    #permissionDenied(_, _) -> false,
+    #notFound(_) -> false,
+    #invalidPath(_) -> false,
+    #io(_, _) -> false,
+    #replayMismatch(_, _) -> false,
+    #corruptReplayLog(_, _) -> false,
+    #budgetExceeded(_, _) -> false,
+    s -> s == "127.0.0.1:9001",
+  };
+  t3 = unwrap_net_table(host_net_enqueue_peer(t2, lid, "127.0.0.1:50000"), t2);
+  acc_ok = match host_net_accept(t3, lid) {
+    (t4, sid, peer) -> peer == "127.0.0.1:50000"
+      && match host_net_close(t4, sid) {
+        #permissionDenied(_, _) -> false,
+        #notFound(_) -> false,
+        #invalidPath(_) -> false,
+        #io(_, _) -> false,
+        #replayMismatch(_, _) -> false,
+        #corruptReplayLog(_, _) -> false,
+        #budgetExceeded(_, _) -> false,
+        t5 -> match host_net_close(t5, sid) { #io("net.close", _) -> true, _ -> false },
+      },
+    _ -> false,
+  };
+  if addr_ok && addr_bad && la_ok && acc_ok then 0 else 4
+}
+
+/// Entrypoint running all FS and Host unit tests (`0` = all pass).
+main() -> int {
+  r1 = test_fs_types_and_unix();
+  if r1 != 0 { r1 } else {
+    r2 = test_sandboxed_fs_ops();
+    if r2 != 0 { r2 } else {
+      r3 = test_memory_host();
+      if r3 != 0 then r3 else test_host_net_table()
+    }
+  }
+}

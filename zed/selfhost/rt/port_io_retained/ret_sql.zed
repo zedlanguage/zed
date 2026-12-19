@@ -1,0 +1,469 @@
+//! Mirrors: crates/zed-rt/src/retained_port/sql.rs
+
+import hash.blake3.{blake3_hash};
+import rt.port_io_retained.ret_handle_table.{
+  HandleSlotTable,
+  handle_table_alloc,
+  handle_table_check_live,
+  handle_table_new,
+  handle_table_release,
+};
+import rt.port_io_retained.ret_pool.{
+  pool_core_evict_for_admission,
+  pool_core_insert,
+  pool_core_record_dynamic,
+};
+import rt.port_io_retained.ret_pool_lru.{
+  PoolCore,
+  empty_pool_entry,
+  pool_core_can_admit,
+  pool_core_lookup,
+  pool_core_touch,
+};
+import rt.port_io_retained.ret_types.{
+  RetainedKey,
+  RetainedPortError,
+  RetentionTrust,
+  WaveDispatchKind,
+  i64_abs_diff,
+  i64_wrap_add,
+  i64_wrap_mul,
+  mix_c_fx,
+  mix_c_golden,
+  mix_c_split1,
+  mix_c_split2,
+  push_i64_le,
+  push_tag_bytes,
+  push_u32_le,
+  push_u64_le,
+  u64_rotl,
+  u64_rotr,
+  u64_sat_add,
+  u64_sat_sub,
+  u64_wrap_add,
+  u64_wrap_mul,
+};
+import rt.word_atoms.{i64_to_u64_bits, mask_u32, mask_u64};
+
+/// Static SQL query AST payload (`sql.rs::SqlQueryAst`).
+///
+/// ## Fields
+/// - [table_id]: Target table identifier (`u32`).
+/// - [base_offset]: Query base offset (`i64`).
+/// - [column_weights]: Static column weight vector.
+struct SqlQueryAst { table_id: int, base_offset: int, column_weights: [int] }
+
+/// Dynamic SQL filter parameter bindings (`sql.rs::SqlFilterParams`).
+///
+/// ## Fields
+/// - [min_key]: Inclusive lower key bound (`i64`).
+/// - [max_key]: Inclusive upper key bound (`i64`).
+/// - [multiplier]: Scoring multiplier (`i64`).
+struct SqlFilterParams { min_key: int, max_key: int, multiplier: int }
+
+/// Hot per-page SQL cursor payload (`sql.rs::SqlHotCursor`).
+///
+/// ## Fields
+/// - [offset]: Page offset (`u32`).
+/// - [limit]: Page row limit (`u32`).
+/// - [page_token]: Opaque pagination token (`u64`).
+struct SqlHotCursor { offset: int, limit: int, page_token: int }
+
+/// Observational output of SQL cursor execution (`sql.rs::SqlQueryOutput`).
+///
+/// ## Fields
+/// - [row_count]: Rows returned (`u32`).
+/// - [aggregate_score]: Aggregate score (`i64`).
+/// - [plan_checksum]: Plan checksum (`u64`).
+/// - [result_digest]: 32-byte BLAKE3 result digest.
+struct SqlQueryOutput { row_count: int, aggregate_score: int, plan_checksum: int, result_digest: [int] }
+
+/// Retained compiled SQL `PREPARE` plan (`sql.rs::PreparedSqlPlan`).
+///
+/// ## Fields
+/// - [table_id]: Table ID.
+/// - [base_offset]: Base offset.
+/// - [col_count]: Column count (`i64`).
+/// - [weight_sum]: Sum of column weights (`i64`).
+/// - [plan_fingerprint]: Compiled AST fingerprint (`u64`).
+/// - [bound_min]: Last bound `min_key`.
+/// - [bound_max]: Last bound `max_key`.
+/// - [bound_span]: Key span (`u64`).
+/// - [bound_score_base]: Cached base score (`i64`).
+/// - [bound_mix]: Cached parameter mix (`u64`).
+struct PreparedSqlPlan {
+  table_id: int,
+  base_offset: int,
+  col_count: int,
+  weight_sum: int,
+  plan_fingerprint: int,
+  bound_min: int,
+  bound_max: int,
+  bound_span: int,
+  bound_score_base: int,
+  bound_mix: int,
+}
+
+/// Retained SQL prepared-statement port adapter (`sql.rs::SqlPortAdapter`).
+///
+/// ## Fields
+/// - [port_id]: Owning port ID.
+/// - [handles]: Generational handle slot metadata.
+/// - [plans]: Retained plans parallel to [handles.slots].
+/// - [immediate_cols_planned]: Total columns planned in immediate mode.
+/// - [statements_prepared]: Cumulative `retain` calls.
+/// - [param_bindings]: Cumulative `patch` calls.
+struct SqlPortAdapter {
+  port_id: int,
+  handles: HandleSlotTable,
+  plans: [PreparedSqlPlan],
+  immediate_cols_planned: int,
+  statements_prepared: int,
+  param_bindings: int,
+}
+
+/// Creates a verified [SqlPortAdapter] for [port_id] (`SqlPortAdapter::new`).
+///
+/// ## Params
+/// - [port_id]: Owning port ID.
+///
+/// ## Returns
+/// Fresh [SqlPortAdapter].
+sql_adapter_new(port_id: int) -> SqlPortAdapter = SqlPortAdapter(
+  port_id:,
+  handles: handle_table_new(),
+  plans: [],
+  immediate_cols_planned: 0,
+  statements_prepared: 0,
+  param_bindings: 0,
+);
+
+/// Computes the 32-byte BLAKE3 static digest of [s] (`SqlPortAdapter::static_digest`).
+///
+/// ## Params
+/// - [s]: Static SQL query AST.
+///
+/// ## Returns
+/// 32-byte BLAKE3 digest.
+sql_static_digest(s: SqlQueryAst) -> [int] {
+  b0 = push_tag_bytes([], "zed.rt.retained_port.sql.static.v1");
+  b1 = push_u32_le(b0, s.table_id);
+  b2 = push_i64_le(b1, s.base_offset);
+  b3 = push_u64_le(b2, s.column_weights.len);
+  buf = loop i {
+    initial .out = b3;
+    while i < s.column_weights.len;
+    w = s.column_weights[i] else #outOfBounds -> 0;
+    out' = push_i64_le(out, w);
+  }.out;
+  blake3_hash(buf)
+}
+
+/// Computes the 32-byte BLAKE3 dynamic digest of [d] (`SqlPortAdapter::dynamic_digest`).
+///
+/// ## Params
+/// - [d]: Dynamic SQL filter parameters.
+///
+/// ## Returns
+/// 32-byte BLAKE3 digest.
+sql_dynamic_digest(d: SqlFilterParams) -> [int] {
+  b0 = push_tag_bytes([], "zed.rt.retained_port.sql.dyn.v1");
+  b1 = push_i64_le(b0, d.min_key);
+  b2 = push_i64_le(b1, d.max_key);
+  b3 = push_i64_le(b2, d.multiplier);
+  blake3_hash(b3)
+}
+
+/// Computes the resource cost in bytes of [s] (`SqlPortAdapter::resource_cost`).
+///
+/// ## Params
+/// - [s]: Static SQL query AST.
+///
+/// ## Returns
+/// `96 + 16 * s.column_weights.len`.
+sql_resource_cost(s: SqlQueryAst) -> int = u64_sat_add(96, s.column_weights.len * 16);
+
+/// Compiles static SQL query AST into `(weight_sum, plan_fingerprint)` (`compile_sql_plan`).
+///
+/// ## Params
+/// - [s]: Static SQL query AST.
+///
+/// ## Returns
+/// `(weight_sum, plan_fingerprint)` tuple.
+local compile_sql_plan(s: SqlQueryAst) -> (int, int) {
+  init_fp = bitXor(u64_wrap_mul(mask_u32(s.table_id), mix_c_split2()), i64_to_u64_bits(s.base_offset));
+  res = loop i {
+    initial .wsum = 0;
+    initial .fp = init_fp;
+    while i < s.column_weights.len;
+    w = s.column_weights[i] else #outOfBounds -> 0;
+    wsum' = i64_wrap_add(wsum, w);
+    rot = bitAnd(i, 31) + 1;
+    elem = bitXor(u64_rotl(i64_to_u64_bits(w), rot), u64_wrap_mul(i, mix_c_split1()));
+    fp' = u64_wrap_add(u64_rotl(fp, 11), elem);
+  };
+  (res.wsum, res.fp)
+}
+
+/// Binds dynamic filter parameters [d] onto [plan] in O(1) (`bind_sql_params`).
+///
+/// ## Params
+/// - [plan]: Retained prepared SQL plan.
+/// - [d]: Dynamic filter parameters.
+///
+/// ## Returns
+/// Updated [PreparedSqlPlan].
+local bind_sql_params(plan: PreparedSqlPlan, d: SqlFilterParams) -> PreparedSqlPlan {
+  span = if d.max_key >= d.min_key then u64_sat_add(i64_abs_diff(d.max_key, d.min_key), 1) else 0;
+  score_base = i64_wrap_add(
+    i64_wrap_mul(plan.weight_sum, d.multiplier),
+    i64_wrap_mul(plan.col_count, plan.base_offset),
+  );
+  min_rot = u64_rotl(i64_to_u64_bits(d.min_key), 7);
+  max_rot = u64_rotr(i64_to_u64_bits(d.max_key), 13);
+  mul_mix = u64_wrap_mul(i64_to_u64_bits(d.multiplier), mix_c_golden());
+  bmix = bitXor(bitXor(u64_wrap_add(plan.plan_fingerprint, min_rot), max_rot), mul_mix);
+  plan with {
+    bound_min = d.min_key,
+    bound_max = d.max_key,
+    bound_span = span,
+    bound_score_base = score_base,
+    bound_mix = bmix,
+  }
+}
+
+/// Executes a hot page cursor on [plan] in O(1) (`execute_sql_cursor`).
+///
+/// ## Params
+/// - [plan]: Bound prepared SQL plan.
+/// - [hot]: Hot page cursor.
+///
+/// ## Returns
+/// Bit-exact [SqlQueryOutput].
+local execute_sql_cursor(plan: PreparedSqlPlan, hot: SqlHotCursor) -> SqlQueryOutput {
+  avail = u64_sat_sub(plan.bound_span, mask_u32(hot.offset));
+  lim = mask_u32(hot.limit);
+  row_count = mask_u32(if avail < lim then avail else lim);
+  tok_mask = 65535;
+  tok_lo = bitAnd(mask_u64(hot.page_token), tok_mask);
+  score1 = i64_wrap_add(plan.bound_score_base, i64_wrap_mul(row_count, i64_wrap_add(plan.bound_min, 1)));
+  agg_score = i64_wrap_add(score1, tok_lo);
+  chk = bitXor(
+    bitXor(
+      u64_wrap_add(plan.bound_mix, u64_wrap_mul(row_count, mix_c_fx())),
+      u64_rotl(mask_u64(hot.page_token), 9),
+    ),
+    mask_u32(plan.table_id),
+  );
+  b0 = push_tag_bytes([], "zed.rt.retained_port.sql.out.v1");
+  b1 = push_u32_le(b0, row_count);
+  b2 = push_i64_le(b1, agg_score);
+  b3 = push_u64_le(b2, chk);
+  SqlQueryOutput(row_count:, aggregate_score: agg_score, plan_checksum: chk, result_digest: blake3_hash(b3))
+}
+
+/// Returns a zeroed sentinel [PreparedSqlPlan] for total fallbacks.
+///
+/// ## Returns
+/// Zeroed [PreparedSqlPlan].
+local empty_sql_plan() -> PreparedSqlPlan = PreparedSqlPlan(
+  table_id: 0,
+  base_offset: 0,
+  col_count: 0,
+  weight_sum: 0,
+  plan_fingerprint: 0,
+  bound_min: 0,
+  bound_max: 0,
+  bound_span: 0,
+  bound_score_base: 0,
+  bound_mix: 0,
+);
+
+/// Retains a compiled SQL query AST (`SqlPortAdapter::retain`).
+///
+/// ## Params
+/// - [adapter]: SQL adapter.
+/// - [s]: Static SQL query AST.
+///
+/// ## Returns
+/// `(updated_adapter, handle_id)` tuple.
+sql_retain(adapter: SqlPortAdapter, s: SqlQueryAst) -> (SqlPortAdapter, int) {
+  (wsum, fp) = compile_sql_plan(s);
+  plan = PreparedSqlPlan(
+    table_id: mask_u32(s.table_id),
+    base_offset: s.base_offset,
+    col_count: s.column_weights.len,
+    weight_sum: wsum,
+    plan_fingerprint: fp,
+    bound_min: 0,
+    bound_max: 0,
+    bound_span: 0,
+    bound_score_base: 0,
+    bound_mix: fp,
+  );
+  (next_ht, hid, idx, reused) = handle_table_alloc(adapter.handles);
+  next_plans = if reused { adapter.plans.set(idx, plan) else #outOfBounds -> [] } else {
+    adapter.plans.push(plan)
+  };
+  next = adapter with {
+    handles = next_ht,
+    plans = next_plans,
+    statements_prepared = adapter.statements_prepared + 1,
+  };
+  (next, hid)
+}
+
+/// Binds dynamic parameters on [handle] in O(1) (`SqlPortAdapter::patch`).
+///
+/// ## Params
+/// - [adapter]: SQL adapter.
+/// - [handle]: Live handle ID.
+/// - [d]: Dynamic filter parameters.
+///
+/// ## Returns
+/// Updated [SqlPortAdapter] or [RetainedPortError].
+sql_patch(adapter: SqlPortAdapter, handle: int, d: SqlFilterParams) -> SqlPortAdapter
+  | RetainedPortError = match handle_table_check_live(adapter.handles, handle) {
+  (idx is int) -> {
+    cur = adapter.plans[idx] else #outOfBounds -> empty_sql_plan();
+    next_plans = adapter.plans.set(idx, bind_sql_params(cur, d)) else #outOfBounds -> [];
+    adapter with { plans = next_plans, param_bindings = adapter.param_bindings + 1 }
+  },
+  err -> err,
+};
+
+/// Dispatches a hot cursor page on [handle] in O(1) (`SqlPortAdapter::dispatch_hot`).
+///
+/// ## Params
+/// - [adapter]: SQL adapter.
+/// - [handle]: Live handle ID.
+/// - [hot]: Hot page cursor.
+///
+/// ## Returns
+/// [SqlQueryOutput] or [RetainedPortError].
+sql_dispatch_hot(adapter: SqlPortAdapter, handle: int, hot: SqlHotCursor) -> SqlQueryOutput
+  | RetainedPortError = match handle_table_check_live(adapter.handles, handle) {
+  (idx is int) -> {
+    cur = adapter.plans[idx] else #outOfBounds -> empty_sql_plan();
+    execute_sql_cursor(cur, hot)
+  },
+  err -> err,
+};
+
+/// Releases [handle] from [adapter] (`SqlPortAdapter::release`).
+///
+/// ## Params
+/// - [adapter]: SQL adapter.
+/// - [handle]: Handle ID to release.
+///
+/// ## Returns
+/// Updated [SqlPortAdapter] or [RetainedPortError].
+sql_release(adapter: SqlPortAdapter, handle: int) -> SqlPortAdapter
+  | RetainedPortError = match handle_table_release(adapter.handles, handle) {
+  (next_ht, _) -> adapter with { handles = next_ht },
+  err -> err,
+};
+
+/// Executes immediate-mode SQL planning + execution (`SqlPortAdapter::submit_immediate`).
+///
+/// ## Params
+/// - [adapter]: SQL adapter.
+/// - [s]: Static SQL query AST.
+/// - [d]: Dynamic filter parameters.
+/// - [hot]: Hot page cursor.
+///
+/// ## Returns
+/// `(updated_adapter, output)` tuple.
+sql_submit_immediate(adapter: SqlPortAdapter, s: SqlQueryAst, d: SqlFilterParams, hot: SqlHotCursor) -> (
+  SqlPortAdapter,
+  SqlQueryOutput,
+) {
+  (wsum, fp) = compile_sql_plan(s);
+  base = PreparedSqlPlan(
+    table_id: mask_u32(s.table_id),
+    base_offset: s.base_offset,
+    col_count: s.column_weights.len,
+    weight_sum: wsum,
+    plan_fingerprint: fp,
+    bound_min: 0,
+    bound_max: 0,
+    bound_span: 0,
+    bound_score_base: 0,
+    bound_mix: fp,
+  );
+  out = execute_sql_cursor(bind_sql_params(base, d), hot);
+  next = adapter with { immediate_cols_planned = adapter.immediate_cols_planned + s.column_weights.len };
+  (next, out)
+}
+
+/// Executes one wave through [pool] + [adapter] (`RetainedPortPool<SqlPortAdapter>::submit_wave`).
+///
+/// ## Params
+/// - [pool]: Retained pool core.
+/// - [adapter]: SQL adapter.
+/// - [s]: Static SQL query AST.
+/// - [d]: Dynamic filter parameters.
+/// - [hot]: Hot page cursor.
+/// - [trust]: [RetentionTrust] provenance.
+///
+/// ## Returns
+/// `(updated_pool, updated_adapter, output, dispatch_kind)` or [RetainedPortError].
+sql_pool_submit_wave(
+  pool: PoolCore,
+  adapter: SqlPortAdapter,
+  s: SqlQueryAst,
+  d: SqlFilterParams,
+  hot: SqlHotCursor,
+  trust: RetentionTrust,
+) -> (PoolCore, SqlPortAdapter, SqlQueryOutput, WaveDispatchKind) | RetainedPortError {
+  sd = sql_static_digest(s);
+  dd = sql_dynamic_digest(d);
+  key = RetainedKey(port_id: adapter.port_id, static_digest: sd);
+  match pool_core_lookup(pool, key) {
+    (slot is int) -> {
+      p1 = pool_core_touch(pool, slot);
+      ent = p1.entries[slot] else #outOfBounds -> empty_pool_entry();
+      (p2, need_patch) = pool_core_record_dynamic(p1, slot, dd);
+      if need_patch {
+        match sql_patch(adapter, ent.handle, d) {
+          (a2 is SqlPortAdapter) -> match sql_dispatch_hot(a2, ent.handle, hot) {
+            (out is SqlQueryOutput) -> (p2, a2, out, #warmPatchAndDispatch),
+            err -> err,
+          },
+          err -> err,
+        }
+      } else {
+        match sql_dispatch_hot(adapter, ent.handle, hot) {
+          (out is SqlQueryOutput) -> (p2, adapter, out, #warmHotOnly),
+          err -> err,
+        }
+      }
+    },
+    #none -> {
+      cost = sql_resource_cost(s);
+      if !pool_core_can_admit(pool, cost, trust) {
+        (a2, out) = sql_submit_immediate(adapter, s, d, hot);
+        next_stats = pool.stats with { immediate_fallbacks = pool.stats.immediate_fallbacks + 1 };
+        (pool with { stats = next_stats }, a2, out, #immediateBypass)
+      } else {
+        (p1, evicted) = pool_core_evict_for_admission(pool, cost, trust);
+        a1 = loop i {
+          initial .cur = adapter;
+          while i < evicted.len;
+          hid = evicted[i] else #outOfBounds -> 0;
+          cur' = match sql_release(cur, hid) { (na is SqlPortAdapter) -> na, _ -> cur };
+        }.cur;
+        (a2, hid) = sql_retain(a1, s);
+        (p2, slot) = pool_core_insert(p1, key, hid, cost, trust);
+        (p3, _) = pool_core_record_dynamic(p2, slot, dd);
+        match sql_patch(a2, hid, d) {
+          (a3 is SqlPortAdapter) -> match sql_dispatch_hot(a3, hid, hot) {
+            (out is SqlQueryOutput) -> (p3, a3, out, #coldRetainAndPatch),
+            err -> err,
+          },
+          err -> err,
+        }
+      }
+    },
+  }
+}

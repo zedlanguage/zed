@@ -1,0 +1,308 @@
+//! Mirrors: crates/zed-rt/src/retained_port/planner.rs
+
+import hash.blake3.{blake3_hash};
+import rt.memo.framing.{push_le_bytes};
+import rt.port_io_retained.ret_types.{push_tag_bytes, push_u32_le, push_u64_le, u64_sat_add};
+import rt.word_atoms.{Ord, cmp_int, u64_max};
+
+/// Parts-per-million scale factor (`1_000_000`).
+///
+/// ## Returns
+/// `1000000`.
+planner_ppm() -> int = 1000000;
+
+/// Variability stratum of a port payload (`types.rs::PortStratum`).
+///
+/// ## Variants
+/// - [#stratumStatic]: Compile-time constant (`S_0`).
+/// - [#stratumInitOnce]: Established once per run (`I_1`).
+/// - [#stratumLoopInvariant]: Loop-invariant at outer depth `d` (`L_d`).
+/// - [#stratumWaveReactive]: Wave-reactive at depth `d` (`W_d`).
+/// - [#stratumHotTransient]: Uncacheable hot-transient ceiling (`H_inf`).
+type PortStratum = #stratumStatic
+  | #stratumInitOnce
+  | #stratumLoopInvariant(int)
+  | #stratumWaveReactive(int)
+  | #stratumHotTransient;
+
+/// Returns the canonical `(tier, depth)` ordering key for [s] (`PortStratum::sort_key`).
+///
+/// ## Params
+/// - [s]: Variability stratum.
+///
+/// ## Returns
+/// `(tier, depth)` tuple.
+stratum_sort_key(s: PortStratum) -> (int, int) = match s {
+  #stratumStatic -> (0, 0),
+  #stratumInitOnce -> (1, 0),
+  #stratumLoopInvariant(d) -> (2, d),
+  #stratumWaveReactive(d) -> (3, d),
+  #stratumHotTransient -> (4, 0),
+};
+
+/// Compares two [PortStratum] values under total stratum order.
+///
+/// ## Params
+/// - [a]: Left stratum.
+/// - [b]: Right stratum.
+///
+/// ## Returns
+/// [Ord] (`#lt`, `#eq`, or `#gt`).
+cmp_stratum(a: PortStratum, b: PortStratum) -> Ord {
+  (ta, da) = stratum_sort_key(a);
+  (tb, db) = stratum_sort_key(b);
+  if ta != tb then cmp_int(ta, tb) else cmp_int(da, db)
+}
+
+/// Returns `max(a, b)` in the [PortStratum] lattice (`PortStratum::join`).
+///
+/// ## Params
+/// - [a]: Left stratum.
+/// - [b]: Right stratum.
+///
+/// ## Returns
+/// Higher stratum.
+stratum_join(a: PortStratum, b: PortStratum) -> PortStratum = if cmp_stratum(a, b) == #lt { b } else { a };
+
+/// Security/taint classification of a port static payload (`types.rs::PortSafety`).
+///
+/// ## Variants
+/// - [#safetyTrusted]: Trusted non-secret payload.
+/// - [#safetyUntrusted]: Untrusted dynamic payload subject to `max_untrusted_handles`.
+/// - [#safetySecretOrCryptosafe]: Secret/cryptosafe payload — retention forbidden.
+type PortSafety = #safetyTrusted | #safetyUntrusted | #safetySecretOrCryptosafe;
+
+/// Staging lowering action chosen by Rule-6 (`types.rs::PortRetentionAction`).
+///
+/// ## Variants
+/// - [#retainPortStatic]: Retain statically (`tag=0`).
+/// - [#retainPortInitOnce]: Retain at init-once (`tag=1`).
+/// - [#retainPortLoop]: Retain at loop depth `d` (`tag=2`).
+/// - [#submitImmediate]: Lower to immediate submission (`tag=3`).
+type PortRetentionAction = #retainPortStatic | #retainPortInitOnce | #retainPortLoop(int) | #submitImmediate;
+
+/// Rejection/spill reason when lowered to `#submitImmediate` (`types.rs::PortRetentionRejectReason`).
+///
+/// ## Variants
+/// - [#rejectUnverifiedAdapter]: Discriminant `0`.
+/// - [#rejectSecretOrCryptosafe]: Discriminant `1`.
+/// - [#rejectNonRetainableStaticStratum]: Discriminant `2`.
+/// - [#rejectInsufficientStratumSeparation]: Discriminant `3`.
+/// - [#rejectZeroResourceCost]: Discriminant `4`.
+/// - [#rejectInvalidChangeProbability]: Discriminant `5`.
+/// - [#rejectUnprofitable]: Discriminant `6`.
+/// - [#rejectUntrustedHandleCapExceeded]: Discriminant `7`.
+/// - [#rejectBudgetCapacitySpill]: Discriminant `8`.
+type PortRetentionRejectReason = #rejectUnverifiedAdapter
+  | #rejectSecretOrCryptosafe
+  | #rejectNonRetainableStaticStratum
+  | #rejectInsufficientStratumSeparation
+  | #rejectZeroResourceCost
+  | #rejectInvalidChangeProbability
+  | #rejectUnprofitable
+  | #rejectUntrustedHandleCapExceeded
+  | #rejectBudgetCapacitySpill;
+
+/// Maps [reason] to its wire tag `(discriminant as u8) + 1` for `compute_plan_digest`.
+///
+/// ## Params
+/// - [reason]: Optional rejection reason.
+///
+/// ## Returns
+/// Wire byte `0` for `#none`, or `1..=9`.
+reject_wire_tag(reason: PortRetentionRejectReason | #none) -> int = match reason {
+  #none -> 0,
+  #rejectUnverifiedAdapter -> 1,
+  #rejectSecretOrCryptosafe -> 2,
+  #rejectNonRetainableStaticStratum -> 3,
+  #rejectInsufficientStratumSeparation -> 4,
+  #rejectZeroResourceCost -> 5,
+  #rejectInvalidChangeProbability -> 6,
+  #rejectUnprofitable -> 7,
+  #rejectUntrustedHandleCapExceeded -> 8,
+  #rejectBudgetCapacitySpill -> 9,
+};
+
+/// Planner profile configuring per-port resource budget, memory weight, and untrusted cap
+/// (`types.rs::PortRetentionProfile`).
+///
+/// ## Fields
+/// - [port_resource_budget]: Per-port external resource cap.
+/// - [mem_weight]: Memory cost weight (`u64::MAX` disables retention).
+/// - [max_untrusted_handles]: Per-port `#safetyUntrusted` handle cap.
+struct PlannerProfile { port_resource_budget: int, mem_weight: int, max_untrusted_handles: int }
+
+/// Single port-submission call-site candidate (`planner.rs::PortSiteCandidate`).
+///
+/// ## Fields
+/// - [site_id]: Stable call-site ID (`u32`).
+/// - [port_id]: Target port ID (`u32`).
+/// - [adapter_verified]: Whether commutation-law adapter is verified.
+/// - [static_stratum]: Static payload stratum.
+/// - [dynamic_stratum]: Dynamic payload stratum.
+/// - [hot_stratum]: Hot payload stratum.
+/// - [safety]: Security/taint classification.
+/// - [expected_waves]: Expected wave count.
+/// - [change_prob_ppm]: Dynamic change probability in `0..=1_000_000`.
+/// - [cost_immediate]: Immediate work cost per wave.
+/// - [cost_retain]: One-time retain cost.
+/// - [cost_patch]: Incremental patch cost.
+/// - [cost_invoke]: Hot invoke cost.
+/// - [resource_cost]: External resource footprint (`>= 1`).
+struct PortSiteCandidate {
+  site_id: int,
+  port_id: int,
+  adapter_verified: bool,
+  static_stratum: PortStratum,
+  dynamic_stratum: PortStratum,
+  hot_stratum: PortStratum,
+  safety: PortSafety,
+  expected_waves: int,
+  change_prob_ppm: int,
+  cost_immediate: int,
+  cost_retain: int,
+  cost_patch: int,
+  cost_invoke: int,
+  resource_cost: int,
+}
+
+/// Admission decision for one call site (`planner.rs::PortRetentionDecision`).
+///
+/// ## Fields
+/// - [site_id]: Call-site ID.
+/// - [port_id]: Port ID.
+/// - [action]: Chosen lowering action.
+/// - [reject_reason]: Rejection reason when `#submitImmediate`.
+/// - [net_cycles_saved]: Estimated net cycles saved (clamped `>= 0`).
+/// - [resources_allocated]: Allocated external resource units (`0` if immediate).
+struct PortRetentionDecision {
+  site_id: int,
+  port_id: int,
+  action: PortRetentionAction,
+  reject_reason: PortRetentionRejectReason | #none,
+  net_cycles_saved: int,
+  resources_allocated: int,
+}
+
+/// Full deterministic retention plan (`planner.rs::PortRetentionPlan`).
+///
+/// ## Fields
+/// - [profile]: Active [PlannerProfile].
+/// - [decisions]: Per-candidate decisions in input order.
+/// - [total_resources_allocated]: Sum of allocated resources across admitted sites.
+/// - [retained_site_count]: Number of admitted sites.
+/// - [plan_digest]: Canonical 32-byte BLAKE3 plan digest.
+struct PortRetentionPlan {
+  profile: PlannerProfile,
+  decisions: [PortRetentionDecision],
+  total_resources_allocated: int,
+  retained_site_count: int,
+  plan_digest: [int],
+}
+
+/// Compares two [PortRetentionDecision] records by `(site_id, port_id, resources_allocated)`.
+local cmp_decision_key(a: PortRetentionDecision, b: PortRetentionDecision) -> Ord {
+  if a.site_id != b.site_id { cmp_int(a.site_id, b.site_id) } else if a.port_id != b.port_id {
+    cmp_int(a.port_id, b.port_id)
+  } else { cmp_int(a.resources_allocated, b.resources_allocated) }
+}
+
+/// Sorts [ds] by canonical decision order key in `O(n log n)`.
+local sort_decisions(ds: [PortRetentionDecision]) -> [PortRetentionDecision] {
+  n = ds.len;
+  if n <= 1 { ds } else {
+    loop {
+      initial .width = 1;
+      initial .cur = ds;
+      while width < n;
+      cur' = merge_dec_pass(cur, width);
+      width' = width * 2;
+    }.cur
+  }
+}
+
+/// Single bottom-up merge pass over [PortRetentionDecision] array.
+local merge_dec_pass(ds: [PortRetentionDecision], width: int) -> [PortRetentionDecision] {
+  n = ds.len;
+  loop {
+    initial .start = 0;
+    initial .out: [PortRetentionDecision] = [];
+    while start < n;
+    mid = if start + width < n then start + width else n;
+    end = if start + width * 2 < n then start + width * 2 else n;
+    out' = merge_dec_run(ds, start, mid, end, out);
+    start' = end;
+  }.out
+}
+
+/// Merges two sorted [PortRetentionDecision] runs `[start..mid)` and `[mid..end)`.
+local merge_dec_run(
+  ds: [PortRetentionDecision],
+  start: int,
+  mid: int,
+  end: int,
+  acc: [PortRetentionDecision],
+) -> [PortRetentionDecision] {
+  dflt = PortRetentionDecision(
+    site_id: 0,
+    port_id: 0,
+    action: #submitImmediate,
+    reject_reason: #none,
+    net_cycles_saved: 0,
+    resources_allocated: 0,
+  );
+  loop {
+    initial .l = start;
+    initial .r = mid;
+    initial .out = acc;
+    while l < mid || r < end;
+    if l < mid
+      && (r >= end
+        || cmp_decision_key(ds[l] else #outOfBounds -> dflt, ds[r] else #outOfBounds -> dflt) != #gt) {
+      out' = out.push(ds[l] else #outOfBounds -> dflt);
+      l' = l + 1;
+    } else {
+      out' = out.push(ds[r] else #outOfBounds -> dflt);
+      r' = r + 1;
+    };
+  }.out
+}
+
+/// Computes the canonical 32-byte BLAKE3 plan digest (`compute_plan_digest`).
+compute_plan_digest(profile: PlannerProfile, decisions: [PortRetentionDecision]) -> [int] {
+  sorted = sort_decisions(decisions);
+  tag = "zed.rt.retained_port.plan.v1";
+  b0 = push_u64_le([], tag.byte_len);
+  b1 = push_tag_bytes(b0, tag);
+  b2 = push_u64_le(b1, profile.port_resource_budget);
+  b3 = push_u64_le(b2, profile.mem_weight);
+  b4 = push_u64_le(b3, profile.max_untrusted_handles);
+  b5 = push_u64_le(b4, sorted.len);
+  dflt = PortRetentionDecision(
+    site_id: 0,
+    port_id: 0,
+    action: #submitImmediate,
+    reject_reason: #none,
+    net_cycles_saved: 0,
+    resources_allocated: 0,
+  );
+  buf = loop i {
+    initial .out = b5;
+    while i < sorted.len;
+    d = sorted[i] else #outOfBounds -> dflt;
+    (act_tag, act_depth) = match d.action {
+      #retainPortStatic -> (0, 0),
+      #retainPortInitOnce -> (1, 0),
+      #retainPortLoop(depth) -> (2, depth),
+      #submitImmediate -> (3, 0),
+    };
+    o1 = push_u32_le(out, d.site_id);
+    o2 = push_u32_le(o1, d.port_id);
+    o3 = o2.push(act_tag);
+    o4 = push_le_bytes(o3, act_depth, 2);
+    o5 = o4.push(reject_wire_tag(d.reject_reason));
+    o6 = push_u64_le(o5, d.net_cycles_saved);
+    out' = push_u64_le(o6, d.resources_allocated);
+  }.out;
+  blake3_hash(buf)
+}

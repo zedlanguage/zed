@@ -1,0 +1,280 @@
+//! Mirrors: crates/zed-rt/src/port_proc/types.rs
+
+import rt.port_cap.{PortError};
+import rt.port_io_reason.{IoReason, io_reason_display};
+import rt.port_io_retained.net_error.{atom_timeout};
+import rt.word.{Word, word_atom};
+import rt.word_atoms.{atom_alloc_failed, atom_io_error, atom_permission_denied};
+import num.error.{int_dec_str};
+
+/// Default SIGTERM-to-SIGKILL grace period (`10_000_000_000` ns = 10 s).
+///
+/// ## Returns
+/// `10000000000`.
+default_stop_grace_ns() -> int = 10000000000;
+
+/// Default warning delay before escalating to SIGKILL (`2_000_000_000` ns = 2 s).
+///
+/// ## Returns
+/// `2000000000`.
+default_warn_after_ns() -> int = 2000000000;
+
+/// Built-in failure atom ID for `#invalidLimit` (`14`, mirroring `builtin_atom::INVALID_LIMIT`).
+///
+/// ## Returns
+/// Atom ID `14`.
+atom_invalid_limit() -> int = 14;
+
+/// Built-in status atom ID for `#ok` (`15`, mirroring `builtin_atom::OK`).
+///
+/// ## Returns
+/// Atom ID `15`.
+atom_ok() -> int = 15;
+
+/// Exit code `0` — normal successful termination (`ExitCode::OK`).
+///
+/// ## Returns
+/// `0`.
+exit_code_ok() -> int = 0;
+
+/// Exit code `1` — unhandled failure (`ExitCode::UNHANDLED_FAILURE`).
+///
+/// ## Returns
+/// `1`.
+exit_code_unhandled_failure() -> int = 1;
+
+/// Exit code `2` — CLI usage error (`ExitCode::CLI_USAGE`).
+///
+/// ## Returns
+/// `2`.
+exit_code_cli_usage() -> int = 2;
+
+/// Exit code `3` — runtime limit or fault (`ExitCode::LIMIT_OR_FAULT`).
+///
+/// ## Returns
+/// `3`.
+exit_code_limit_or_fault() -> int = 3;
+
+/// Validates a raw integer process exit status into `[0, 255]` (`ExitCode::from_raw`).
+///
+/// ## Params
+/// - [raw]: Raw integer exit code.
+///
+/// ## Returns
+/// Normalized exit code in `0..=255`, or `#none` when out of range.
+exit_code_from_raw(raw: int) -> int | #none {
+  max_byte = 255;
+  if raw >= 0 && raw <= max_byte then raw else #none
+}
+
+/// Returns `true` when [code] is a reserved runtime exit code (`1`, `2`, or `3`)
+/// (`ExitCode::is_reserved_runtime`).
+///
+/// ## Params
+/// - [code]: Exit code byte.
+///
+/// ## Returns
+/// `true` iff `code` is in `1..=3`.
+exit_code_is_reserved_runtime(code: int) -> bool = code >= 1 && code <= 3;
+
+/// Provenance of an out-of-memory child termination (`OomCause`).
+///
+/// ## Variants
+/// - [#cgroupOom]: Kernel cgroup OOM-killer terminated the process group.
+/// - [#rlimitAs]: Address-space `RLIMIT_AS` limit reached.
+type OomCause = #cgroupOom | #rlimitAs;
+
+/// Outcome of a completed child process (`ProcStatus`).
+///
+/// ## Variants
+/// - [#procOk]: Exited cleanly with status 0.
+/// - [#procExit]: Exited with non-zero status code (`1..=255`).
+/// - [#procSignal]: Terminated by POSIX signal number.
+/// - [#procTimeout]: Timed out and stopped by the host.
+/// - [#procOom]: Terminated due to memory limit ([OomCause]).
+type ProcStatus = #procOk | #procExit(int) | #procSignal(int) | #procTimeout | #procOom(OomCause);
+
+/// Returns `true` when [status] is `#procOk` (`ProcStatus::is_ok`).
+///
+/// ## Params
+/// - [status]: Process termination status.
+///
+/// ## Returns
+/// `true` iff [status] is `#procOk`.
+proc_status_is_ok(status: ProcStatus) -> bool = match status { #procOk -> true, _ -> false };
+
+/// Maps a [ProcStatus] to its canonical built-in [Word] atom (`ProcStatus::to_atom`).
+///
+/// ## Params
+/// - [status]: Process termination status.
+///
+/// ## Returns
+/// Canonical status/failure atom [Word].
+proc_status_to_atom(status: ProcStatus) -> Word {
+  id = match status {
+    #procOk -> atom_ok(),
+    #procTimeout -> atom_timeout(),
+    #procOom(_) -> atom_alloc_failed(),
+    #procExit(_) -> atom_io_error(),
+    #procSignal(_) -> atom_io_error(),
+  };
+  word_atom(id)
+}
+
+/// Maps a [ProcStatus] to its shell-conventional numeric exit code (`port_host_ext::proc_status_code`).
+///
+/// ## Params
+/// - [status]: Process termination status.
+///
+/// ## Returns
+/// Numeric exit code (`0`, `c`, `128 + sig`, `124` for timeout, `137` for OOM).
+proc_status_code(status: ProcStatus) -> int {
+  sig_base = 128;
+  timeout_code = 124;
+  oom_code = 137;
+  match status {
+    #procOk -> 0,
+    #procExit(c) -> c,
+    #procSignal(s) -> sig_base + s,
+    #procTimeout -> timeout_code,
+    #procOom(_) -> oom_code,
+  }
+}
+
+/// Child process termination escalation policy (`KillPolicy`).
+///
+/// ## Variants
+/// - [#killTerm]: Send `SIGTERM` to the process group, optionally warn after `warn_after_ns`, then escalate
+///   to `SIGKILL` after `grace_ns`.
+/// - [#killImmediate]: Send `SIGKILL` immediately to the process group.
+type KillPolicy = #killTerm(int, int | #none) | #killImmediate;
+
+/// Structured error returned by capability-checked subprocess operations (`ProcError`).
+///
+/// ## Variants
+/// - [#procPermissionDenied]: Executable or cwd denied by `PortCaps`.
+/// - [#procIo]: OS spawn/pipe/wait I/O failure mapped to [IoReason].
+/// - [#procInvalidSpec]: Invalid spawn or kill-policy specification.
+/// - [#procBudgetExceeded]: Captured stdout/stderr exceeded `max_output_bytes` or heap budget.
+/// - [#procClosedHandle]: Registered child handle slot is already stopped/closed.
+/// - [#procResource]: Resource finalizer registry error.
+type ProcError = #procPermissionDenied(Utf8String, Utf8String)
+  | #procIo(Utf8String, Utf8String, IoReason, Utf8String)
+  | #procInvalidSpec(Utf8String)
+  | #procBudgetExceeded(int, int)
+  | #procClosedHandle(int)
+  | #procResource(Utf8String);
+
+/// Validates and constructs a `#killTerm` policy (`KillPolicy::term`).
+///
+/// Rejects `grace_ns == 0` or `warn_after_ns >= grace_ns` with `#procInvalidSpec`.
+///
+/// ## Params
+/// - [grace_ns]: Grace period in nanoseconds before `SIGKILL`.
+/// - [warn_after_ns]: Optional warning delay in nanoseconds.
+///
+/// ## Returns
+/// Validated [KillPolicy] or `#procInvalidSpec`.
+kill_policy_term(grace_ns: int, warn_after_ns: int | #none) -> KillPolicy | ProcError {
+  if grace_ns <= 0 { #procInvalidSpec("grace_ns must be positive") } else {
+    bad_warn = match warn_after_ns { #none -> false, w -> w < 0 || w >= grace_ns };
+    if bad_warn { #procInvalidSpec("warn_after_ns must be in 0..grace_ns") } else {
+      #killTerm(grace_ns, warn_after_ns)
+    }
+  }
+}
+
+/// Specification for spawning a capability-checked child process (`SpawnSpec`).
+///
+/// ## Fields
+/// - [executable]: Executable path or program name.
+/// - [args]: Argument vector.
+/// - [env_keys]: Environment variable keys (parallel to [env_vals]).
+/// - [env_vals]: Environment variable values.
+/// - [cwd]: Optional working directory.
+/// - [kill_policy]: Escalation policy on cancellation/drop.
+/// - [max_output_bytes]: Optional combined stdout+stderr capture budget.
+/// - [timeout_ns]: Optional wall/monotonic execution timeout in nanoseconds.
+struct SpawnSpec {
+  executable: Utf8String,
+  args: [Utf8String],
+  env_keys: [Utf8String],
+  env_vals: [Utf8String],
+  cwd: Utf8String | #none,
+  kill_policy: KillPolicy,
+  max_output_bytes: int | #none,
+  timeout_ns: int | #none,
+}
+
+/// Constructs a default [SpawnSpec] for [executable] (`SpawnSpec::new`).
+///
+/// ## Params
+/// - [executable]: Program path or name.
+///
+/// ## Returns
+/// Default [SpawnSpec] with `default_stop_grace_ns()` and `default_warn_after_ns()`.
+spawn_spec_new(executable: Utf8String) -> SpawnSpec = SpawnSpec(
+  executable:,
+  args: [],
+  env_keys: [],
+  env_vals: [],
+  cwd: #none,
+  kill_policy: #killTerm(default_stop_grace_ns(), default_warn_after_ns()),
+  max_output_bytes: #none,
+  timeout_ns: #none,
+);
+
+/// Captured output and exit status of a completed child process (`RunOutput`).
+///
+/// ## Fields
+/// - [stdout]: Captured standard output bytes.
+/// - [stderr]: Captured standard error bytes.
+/// - [status]: Process termination [ProcStatus].
+struct RunOutput { stdout: [int], stderr: [int], status: ProcStatus }
+
+/// Maps a [ProcError] to its canonical built-in failure atom [Word] (`ProcError::to_atom`).
+///
+/// ## Params
+/// - [err]: Process error value.
+///
+/// ## Returns
+/// Canonical failure atom [Word].
+proc_error_to_atom(err: ProcError) -> Word {
+  id = match err {
+    #procPermissionDenied(_, _) -> atom_permission_denied(),
+    #procBudgetExceeded(_, _) -> atom_alloc_failed(),
+    #procInvalidSpec(_) -> atom_invalid_limit(),
+    #procIo(_, _, _, _) -> atom_io_error(),
+    #procClosedHandle(_) -> atom_io_error(),
+    #procResource(_) -> atom_io_error(),
+  };
+  word_atom(id)
+}
+
+/// Returns the required byte count when [err] is `#procBudgetExceeded` (`ProcError::to_rt_error`).
+///
+/// ## Params
+/// - [err]: Process error value.
+///
+/// ## Returns
+/// Required byte count or `#none`.
+proc_error_oom_bytes(err: ProcError) -> int | #none = match err {
+  #procBudgetExceeded(bytes, _) -> bytes,
+  _ -> #none,
+};
+
+/// Converts a [ProcError] into the crate-wide [PortError] representation (`ProcError::to_port_error`).
+///
+/// ## Params
+/// - [err]: Process error value.
+///
+/// ## Returns
+/// Equivalent [PortError].
+proc_error_to_port_error(err: ProcError) -> PortError = match err {
+  #procPermissionDenied(cap, target) -> #permissionDenied(cap, target),
+  #procBudgetExceeded(bytes, limit) -> #budgetExceeded(bytes, limit),
+  #procInvalidSpec(msg) -> #io("proc.spec", msg),
+  #procIo(op, _, reason, text) -> #io(op, io_reason_display(reason) ++ ": " ++ text),
+  #procClosedHandle(slot) -> #io("proc.handle", "slot " ++ int_dec_str(slot) ++ " is closed"),
+  #procResource(msg) -> #io("proc.resource", msg),
+};

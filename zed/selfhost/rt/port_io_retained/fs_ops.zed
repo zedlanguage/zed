@@ -1,0 +1,446 @@
+//! Mirrors: crates/zed-rt/src/port_fs.rs
+
+import rt.port_cap.{PortCaps};
+import rt.port_io_retained.fs_sandbox.{
+  PinnedGrant,
+  join_rel_path,
+  resolve_sandbox_grant,
+  sort_pinned_grants,
+  split_leaf,
+  strip_grant_prefix,
+};
+import rt.port_io_retained.fs_types.{DirEdit, DirEntry, FileKind, FsError};
+import rt.port_io_retained.fs_unix.{sort_dir_entries};
+
+/// Deterministic in-memory anti-TOCTOU filesystem node for pure-Zed [SandboxedFsModel].
+///
+/// ## Fields
+/// - [kind]: Entry classification ([FileKind]).
+/// - [bytes]: File payload (empty for directories/links).
+struct FsNode { kind: FileKind, bytes: [int] }
+
+/// Pure-Zed sandboxed filesystem model enforcing pinned grants, symlink refusal, bounded reads, directory
+/// edits, and deterministic UTF-8 sorted listings.
+///
+/// ## Fields
+/// - [caps]: Active [PortCaps].
+/// - [read_grants]: Pinned read grants sorted longest-first.
+/// - [write_grants]: Pinned write grants sorted longest-first.
+/// - [nodes]: Normalized path to [FsNode] map.
+/// - [paths]: Tracked normalized paths present in [nodes].
+struct SandboxedFsModel {
+  caps: PortCaps,
+  read_grants: [PinnedGrant],
+  write_grants: [PinnedGrant],
+  nodes: Utf8String ->? FsNode,
+  paths: [Utf8String],
+}
+
+/// Creates a [SandboxedFsModel] with pinned read/write grants from [caps].
+///
+/// ## Params
+/// - [caps]: Capability descriptor.
+///
+/// ## Returns
+/// Initialized [SandboxedFsModel].
+sandboxed_fs_new(caps: PortCaps) -> SandboxedFsModel {
+  rg = sort_pinned_grants(
+    loop i {
+      initial .out: [PinnedGrant] = [];
+      while i < caps.read_paths.len;
+      p = caps.read_paths[i] else #outOfBounds -> "";
+      out' = out.push(PinnedGrant(lexical: p, canonical: p));
+    }.out,
+  );
+  wg = sort_pinned_grants(
+    loop i {
+      initial .out: [PinnedGrant] = [];
+      while i < caps.write_paths.len;
+      p = caps.write_paths[i] else #outOfBounds -> "";
+      out' = out.push(PinnedGrant(lexical: p, canonical: p));
+    }.out,
+  );
+  empty_nodes: Utf8String ->? FsNode = Map();
+  SandboxedFsModel(caps:, read_grants: rg, write_grants: wg, nodes: empty_nodes, paths: [])
+}
+
+/// Inserts or updates a node at normalized [path] in [fs], keeping [paths] in sync.
+///
+/// ## Params
+/// - [fs]: Filesystem model.
+/// - [path]: Normalized path.
+/// - [node]: Node payload.
+///
+/// ## Returns
+/// Updated [SandboxedFsModel].
+sandboxed_fs_seed_node(fs: SandboxedFsModel, path: Utf8String, node: FsNode) -> SandboxedFsModel {
+  existed = match fs.nodes.get(path) { #notFound -> false, _ -> true };
+  next_paths = if existed then fs.paths else fs.paths.push(path);
+  fs with { nodes = fs.nodes.set(path, node), paths = next_paths }
+}
+
+/// Removes [path] from [fs] if present.
+///
+/// ## Params
+/// - [fs]: Filesystem model.
+/// - [path]: Normalized path to remove.
+///
+/// ## Returns
+/// Updated [SandboxedFsModel].
+local remove_node_path(fs: SandboxedFsModel, path: Utf8String) -> SandboxedFsModel {
+  next_paths = loop i {
+    initial .out: [Utf8String] = [];
+    while i < fs.paths.len;
+    cur = fs.paths[i] else #outOfBounds -> "";
+    out' = if cur != path then out.push(cur) else out;
+  }.out;
+  fs with { nodes = fs.nodes.remove(path), paths = next_paths }
+}
+
+/// Verifies every intermediate directory component under [root] exists as `#dir` (never `#link`).
+///
+/// ## Params
+/// - [fs]: Filesystem model.
+/// - [root]: Canonical grant root.
+/// - [parents]: Intermediate directory components.
+/// - [op]: Operation name.
+/// - [norm]: Display path.
+///
+/// ## Returns
+/// `#ok` or [FsError].
+local verify_dir_walk(
+  fs: SandboxedFsModel,
+  root: Utf8String,
+  parents: [Utf8String],
+  op: Utf8String,
+  norm: Utf8String,
+) -> #ok | FsError = loop i {
+  initial .cur = root;
+  initial .res: #ok | FsError = #ok;
+  while i < parents.len && res == #ok;
+  comp = parents[i] else #outOfBounds -> "";
+  nxt = if cur == "/" { "/" ++ comp } else if cur == "." { comp } else { cur ++ "/" ++ comp };
+  match fs.nodes.get(nxt) {
+    #notFound -> {
+      res' = #fsIo(op, norm, #notFound, "directory not found");
+    },
+    node -> {
+      if node.kind == #link {
+        res' = #fsPermissionDenied(op, norm);
+      } else if node.kind != #dir {
+        res' = #fsIo(op, norm, #notADirectory, "component is not a directory");
+      } else {
+        cur' = nxt;
+      };
+    },
+  };
+}.res;
+
+/// Lists direct children of [path] sorted in UTF-8 byte order (`SandboxedFs::list_dir_bounded`).
+///
+/// ## Params
+/// - [fs]: Filesystem model.
+/// - [path]: Directory path.
+/// - [max_entries]: Optional maximum entry count cap.
+///
+/// ## Returns
+/// Sorted [DirEntry] list or [FsError].
+sandboxed_fs_list_dir_bounded(fs: SandboxedFsModel, path: Utf8String, max_entries: int | #none) -> [DirEntry]
+  | FsError = match resolve_sandbox_grant(fs.caps, fs.read_grants, fs.write_grants, path, false, "fs.dir") {
+  (norm, root, rel) -> match verify_dir_walk(fs, root, rel, "fs.dir", norm) {
+    #ok -> {
+      dir_path = join_rel_path(root, rel);
+      collected = loop i {
+        initial .out: [DirEntry] = [];
+        initial .err: FsError | #none = #none;
+        while i < fs.paths.len && err == #none;
+        k = fs.paths[i] else #outOfBounds -> "";
+        sub_opt = strip_grant_prefix(k, dir_path);
+        (next_out, next_err) = match sub_opt {
+          #none -> (out, err),
+          sub -> if sub.len == 1 {
+            child_name = sub[0] else #outOfBounds -> "";
+            limit_hit = match max_entries { #none -> false, lim -> out.len >= lim };
+            if limit_hit {
+              lim_v = match max_entries { #none -> 0, l -> l };
+              (out, #fsBudgetExceeded(out.len + 1, lim_v))
+            } else {
+              node = fs.nodes.get(k) else #notFound -> FsNode(kind: #other, bytes: []);
+              (out.push(DirEntry(name: child_name, kind: node.kind)), err)
+            }
+          } else { (out, err) },
+        };
+        out' = next_out;
+        err' = next_err;
+      };
+      match collected.err { #none -> sort_dir_entries(collected.out), e -> e }
+    },
+    e -> e,
+  },
+  e -> e,
+};
+
+/// Reads file bytes inside pinned read grants, enforcing [max_bytes] before returning
+/// (`SandboxedFs::read_file_bounded`).
+///
+/// ## Params
+/// - [fs]: Filesystem model.
+/// - [path]: Target file path.
+/// - [max_bytes]: Optional byte cap.
+///
+/// ## Returns
+/// File byte array or [FsError].
+sandboxed_fs_read_file_bounded(fs: SandboxedFsModel, path: Utf8String, max_bytes: int | #none) -> [int]
+  | FsError = match resolve_sandbox_grant(fs.caps, fs.read_grants, fs.write_grants, path, false, "fs.read") {
+  (norm, root, rel) -> match split_leaf(rel, "fs.read", norm) {
+    (leaf, parents) -> match verify_dir_walk(fs, root, parents, "fs.read", norm) {
+      #ok -> {
+        full = join_rel_path(root, parents.push(leaf));
+        match fs.nodes.get(full) {
+          #notFound -> #fsIo("fs.read", norm, #notFound, "file not found"),
+          node -> if node.kind == #link { #fsPermissionDenied("fs.read", norm) } else if node.kind != #file {
+            #fsIo("fs.read", norm, #notAFile, "read target is not a regular file")
+          } else {
+            match max_bytes {
+              #none -> node.bytes,
+              lim -> if node.bytes.len > lim { #fsBudgetExceeded(node.bytes.len, lim) } else { node.bytes },
+            }
+          },
+        }
+      },
+      e -> e,
+    },
+    e -> e,
+  },
+  e -> e,
+};
+
+/// Writes [bytes] durably to [path] inside pinned write grants without following symlinks
+/// (`SandboxedFs::write_file_durable`).
+///
+/// ## Params
+/// - [fs]: Filesystem model.
+/// - [path]: Target file path.
+/// - [bytes]: Payload bytes.
+///
+/// ## Returns
+/// Updated [SandboxedFsModel] or [FsError].
+sandboxed_fs_write_file(fs: SandboxedFsModel, path: Utf8String, bytes: [int]) -> SandboxedFsModel
+  | FsError = match resolve_sandbox_grant(fs.caps, fs.read_grants, fs.write_grants, path, true, "fs.write") {
+  (norm, root, rel) -> match split_leaf(rel, "fs.write", norm) {
+    (leaf, parents) -> match verify_dir_walk(fs, root, parents, "fs.write", norm) {
+      #ok -> {
+        full = join_rel_path(root, parents.push(leaf));
+        match fs.nodes.get(full) {
+          #notFound -> sandboxed_fs_seed_node(fs, full, FsNode(kind: #file, bytes:)),
+          node -> if node.kind == #link { #fsPermissionDenied("fs.write", norm) } else if node.kind != #file {
+            #fsIo("fs.write", norm, #notAFile, "write target is not a regular file")
+          } else { sandboxed_fs_seed_node(fs, full, FsNode(kind: #file, bytes:)) },
+        }
+      },
+      e -> e,
+    },
+    e -> e,
+  },
+  e -> e,
+};
+
+/// Deletes a regular file or symlink without following its target (`SandboxedFs::delete_file`).
+///
+/// ## Params
+/// - [fs]: Filesystem model.
+/// - [path]: Target path.
+///
+/// ## Returns
+/// Updated [SandboxedFsModel] or [FsError].
+sandboxed_fs_delete_file(fs: SandboxedFsModel, path: Utf8String) -> SandboxedFsModel
+  | FsError = match resolve_sandbox_grant(fs.caps, fs.read_grants, fs.write_grants, path, true, "fs.delete") {
+  (norm, root, rel) -> match split_leaf(rel, "fs.delete", norm) {
+    (leaf, parents) -> match verify_dir_walk(fs, root, parents, "fs.delete", norm) {
+      #ok -> {
+        full = join_rel_path(root, parents.push(leaf));
+        match fs.nodes.get(full) {
+          #notFound -> #fsIo("fs.delete", norm, #notFound, "file not found"),
+          node -> if node.kind == #dir {
+            #fsIo("fs.delete", norm, #notAFile, "cannot delete directory with file #delete")
+          } else { remove_node_path(fs, full) },
+        }
+      },
+      e -> e,
+    },
+    e -> e,
+  },
+  e -> e,
+};
+
+/// Applies a [DirEdit] (`#create`, `#createParents`, `#remove`, `#removeTree`) on [fs]
+/// (`SandboxedFs::apply_dir_edit`).
+///
+/// ## Params
+/// - [fs]: Filesystem model.
+/// - [path]: Target directory path.
+/// - [edit]: Directory edit command.
+///
+/// ## Returns
+/// Updated [SandboxedFsModel] or [FsError].
+sandboxed_fs_apply_dir_edit(fs: SandboxedFsModel, path: Utf8String, edit: DirEdit) -> SandboxedFsModel
+  | FsError {
+  op = match edit {
+    #create -> "fs.dir.create",
+    #createParents -> "fs.dir.createParents",
+    #remove -> "fs.dir.remove",
+    #removeTree -> "fs.dir.removeTree",
+  };
+  match resolve_sandbox_grant(fs.caps, fs.read_grants, fs.write_grants, path, true, op) {
+    (norm, root, rel) -> match split_leaf(rel, op, norm) {
+      (leaf, parents) -> match edit {
+        #createParents -> apply_create_parents(fs, root, rel, op, norm),
+        #create -> match verify_dir_walk(fs, root, parents, op, norm) {
+          #ok -> {
+            full = join_rel_path(root, parents.push(leaf));
+            match fs.nodes.get(full) {
+              #notFound -> sandboxed_fs_seed_node(fs, full, FsNode(kind: #dir, bytes: [])),
+              _ -> #fsIo(op, norm, #exists, "directory already exists"),
+            }
+          },
+          e -> e,
+        },
+        #remove -> apply_remove_empty_dir(fs, root, parents, leaf, op, norm),
+        #removeTree -> apply_remove_tree(fs, root, parents, leaf, op, norm),
+      },
+      e -> e,
+    },
+    e -> e,
+  }
+}
+
+/// Iteratively creates missing intermediate directories without following symlinks.
+///
+/// ## Params
+/// - [fs]: Filesystem model.
+/// - [root]: Grant root.
+/// - [rel]: Relative path components.
+/// - [op]: Operation name.
+/// - [norm]: Display path.
+///
+/// ## Returns
+/// Updated [SandboxedFsModel] or [FsError].
+local apply_create_parents(
+  fs: SandboxedFsModel,
+  root: Utf8String,
+  rel: [Utf8String],
+  op: Utf8String,
+  norm: Utf8String,
+) -> SandboxedFsModel | FsError {
+  st = loop i {
+    initial .cur_path = root;
+    initial .cur_fs = fs;
+    initial .err: FsError | #none = #none;
+    while i < rel.len && err == #none;
+    c = rel[i] else #outOfBounds -> "";
+    nxt = if cur_path == "/" { "/" ++ c } else if cur_path == "." { c } else { cur_path ++ "/" ++ c };
+    match cur_fs.nodes.get(nxt) {
+      #notFound -> {
+        cur_fs' = sandboxed_fs_seed_node(cur_fs, nxt, FsNode(kind: #dir, bytes: []));
+        cur_path' = nxt;
+      },
+      node -> if node.kind == #link {
+        err' = #fsPermissionDenied(op, norm);
+      } else if node.kind != #dir {
+        err' = #fsIo(op, norm, #notADirectory, "parent component is not a directory");
+      } else {
+        cur_path' = nxt;
+      },
+    };
+  };
+  match st.err { #none -> st.cur_fs, e -> e }
+}
+
+/// Removes an empty directory without following symlinks.
+///
+/// ## Params
+/// - [fs]: Filesystem model.
+/// - [root]: Grant root.
+/// - [parents]: Parent components.
+/// - [leaf]: Target leaf directory name.
+/// - [op]: Operation name.
+/// - [norm]: Display path.
+///
+/// ## Returns
+/// Updated [SandboxedFsModel] or [FsError].
+local apply_remove_empty_dir(
+  fs: SandboxedFsModel,
+  root: Utf8String,
+  parents: [Utf8String],
+  leaf: Utf8String,
+  op: Utf8String,
+  norm: Utf8String,
+) -> SandboxedFsModel | FsError = match verify_dir_walk(fs, root, parents, op, norm) {
+  #ok -> {
+    full = join_rel_path(root, parents.push(leaf));
+    match fs.nodes.get(full) {
+      #notFound -> #fsIo(op, norm, #notFound, "directory not found"),
+      node -> if node.kind == #link { #fsPermissionDenied(op, norm) } else if node.kind != #dir {
+        #fsIo(op, norm, #notADirectory, "target is not a directory")
+      } else {
+        has_child = loop i {
+          initial .found = false;
+          while i < fs.paths.len && !found;
+          k = fs.paths[i] else #outOfBounds -> "";
+          if k != full && strip_grant_prefix(k, full) != #none {
+            found' = true;
+          };
+        }.found;
+        if has_child { #fsIo(op, norm, #exists, "directory is not empty") } else {
+          remove_node_path(fs, full)
+        }
+      },
+    }
+  },
+  e -> e,
+};
+
+/// Iteratively removes an entire directory subtree without following symlinks.
+///
+/// ## Params
+/// - [fs]: Filesystem model.
+/// - [root]: Grant root.
+/// - [parents]: Parent components.
+/// - [leaf]: Target subtree root name.
+/// - [op]: Operation name.
+/// - [norm]: Display path.
+///
+/// ## Returns
+/// Updated [SandboxedFsModel] or [FsError].
+local apply_remove_tree(
+  fs: SandboxedFsModel,
+  root: Utf8String,
+  parents: [Utf8String],
+  leaf: Utf8String,
+  op: Utf8String,
+  norm: Utf8String,
+) -> SandboxedFsModel | FsError = match verify_dir_walk(fs, root, parents, op, norm) {
+  #ok -> {
+    full = join_rel_path(root, parents.push(leaf));
+    match fs.nodes.get(full) {
+      #notFound -> #fsIo(op, norm, #notFound, "directory not found"),
+      node -> if node.kind == #link { #fsPermissionDenied(op, norm) } else if node.kind != #dir {
+        #fsIo(op, norm, #notADirectory, "target is not a directory")
+      } else {
+        st = loop i {
+          initial .m = fs.nodes;
+          initial .kept: [Utf8String] = [];
+          while i < fs.paths.len;
+          k = fs.paths[i] else #outOfBounds -> "";
+          if k == full || strip_grant_prefix(k, full) != #none {
+            m' = m.remove(k);
+          } else {
+            kept' = kept.push(k);
+          };
+        };
+        fs with { nodes = st.m, paths = st.kept }
+      },
+    }
+  },
+  e -> e,
+};

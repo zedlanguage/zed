@@ -1,0 +1,196 @@
+//! Mirrors: crates/zed-rt/src/port_net/error.rs
+
+import rt.port_cap.{PortError};
+import rt.port_io_reason.{IoErrorInfo, IoErrorKind, IoReason, io_reason_display, io_reason_from_io_error};
+import rt.word.{Word, word_atom};
+import rt.word_atoms.{atom_alloc_failed, atom_io_error, atom_permission_denied};
+import num.error.{int_dec_str};
+
+/// Built-in failure atom ID for `#timeout` (`10`, mirroring `builtin_atom::TIMEOUT`).
+///
+/// ## Returns
+/// Atom ID `10`.
+atom_timeout() -> int = 10;
+
+/// Error returned by capability-checked TCP/UDP port operations (`NetError`).
+///
+/// ## Variants
+/// - [#netPermissionDenied]: Endpoint rejected by capability grants.
+/// - [#netIo]: Socket I/O error mapped to [IoReason].
+/// - [#netTimeout]: Configured connect/read/write timeout expired.
+/// - [#netBudgetExceeded]: Required buffer exceeds `max_bytes` or remaining heap budget.
+/// - [#netClosedHandle]: Registered socket handle was already closed or wrong kind.
+/// - [#netResource]: Resource finalizer registry rejected registration or edge.
+type NetError = #netPermissionDenied(Utf8String, Utf8String)
+  | #netIo(Utf8String, Utf8String, IoReason, Utf8String)
+  | #netTimeout(Utf8String, Utf8String)
+  | #netBudgetExceeded(int, int)
+  | #netClosedHandle(int)
+  | #netResource(Utf8String);
+
+/// Maps a [NetError] to its canonical built-in failure atom [Word] (`NetError::to_atom`).
+///
+/// ## Params
+/// - [err]: Network error value.
+///
+/// ## Returns
+/// Canonical failure atom [Word].
+net_error_to_atom(err: NetError) -> Word {
+  id = match err {
+    #netPermissionDenied(_, _) -> atom_permission_denied(),
+    #netTimeout(_, _) -> atom_timeout(),
+    #netBudgetExceeded(_, _) -> atom_alloc_failed(),
+    #netIo(_, _, _, _) -> atom_io_error(),
+    #netClosedHandle(_) -> atom_io_error(),
+    #netResource(_) -> atom_io_error(),
+  };
+  word_atom(id)
+}
+
+/// Returns `true` when [err] is a `#netBudgetExceeded` violation (`NetError::to_rt_error().is_some()`).
+///
+/// ## Params
+/// - [err]: Network error value.
+///
+/// ## Returns
+/// Budget byte count when [err] is `#netBudgetExceeded`, or `#none`.
+net_error_oom_bytes(err: NetError) -> int | #none = match err {
+  #netBudgetExceeded(bytes, _) -> bytes,
+  _ -> #none,
+};
+
+/// Converts a [NetError] into the crate-wide [PortError] representation (`NetError::to_port_error`).
+///
+/// ## Params
+/// - [err]: Network error value.
+///
+/// ## Returns
+/// Equivalent [PortError].
+net_error_to_port_error(err: NetError) -> PortError = match err {
+  #netPermissionDenied(cap, target) -> #permissionDenied(cap, target),
+  #netBudgetExceeded(bytes, limit) -> #budgetExceeded(bytes, limit),
+  #netTimeout(op, addr) -> #io(op, "#timeout on " ++ addr),
+  #netIo(op, _, reason, text) -> #io(op, io_reason_display(reason) ++ ": " ++ text),
+  #netClosedHandle(slot) -> #io("net.handle", "slot " ++ int_dec_str(slot) ++ " is closed"),
+  #netResource(msg) -> #io("net.resource", msg),
+};
+
+/// Maps a host [IoErrorInfo] into [NetError], promoting `#timedOut` / `#wouldBlock` to `#netTimeout`
+/// (`map_io_err`).
+///
+/// ## Params
+/// - [op]: Operation name.
+/// - [addr]: Socket address display string.
+/// - [info]: Structured host I/O error.
+///
+/// ## Returns
+/// Classified [NetError].
+net_map_io_err(op: Utf8String, addr: Utf8String, info: IoErrorInfo, detail: Utf8String) -> NetError {
+  if info.kind == #timedOut || info.kind == #wouldBlock { #netTimeout(op, addr) } else {
+    reason = match io_reason_from_io_error(info) {
+      #ok(r) -> r,
+      #err(_) -> #other(match info.raw_os_error { #some(c) -> c, #none -> -1 }),
+    };
+    #netIo(op, addr, reason, detail)
+  }
+}
+
+/// Checks whether a required byte allocation [needed] fits within [remaining_budget] (`check_budget`).
+///
+/// ## Params
+/// - [remaining_budget]: Remaining heap byte budget.
+/// - [needed]: Required buffer size in bytes.
+///
+/// ## Returns
+/// `#ok` or `#netBudgetExceeded(needed, remaining_budget)`.
+net_check_budget(remaining_budget: int, needed: int) -> #ok | NetError {
+  if needed > remaining_budget { #netBudgetExceeded(needed, remaining_budget) } else { #ok }
+}
+
+/// Checks that [needed] fits within both [max_bytes] and [remaining_budget] (`check_bounded_len`).
+///
+/// ## Params
+/// - [remaining_budget]: Remaining heap byte budget.
+/// - [needed]: Required buffer size in bytes.
+/// - [max_bytes]: Explicit operation cap.
+///
+/// ## Returns
+/// `#ok` or `#netBudgetExceeded`.
+net_check_bounded_len(remaining_budget: int, needed: int, max_bytes: int) -> #ok | NetError {
+  if needed > max_bytes { #netBudgetExceeded(needed, max_bytes) } else {
+    net_check_budget(remaining_budget, needed)
+  }
+}
+
+/// Parses a `host:port` or `[ipv6]:port` endpoint string into `(host, port)` for grant matching.
+///
+/// ## Params
+/// - [endpoint]: Endpoint string.
+///
+/// ## Returns
+/// `(host, port)` tuple or `#invalid`.
+parse_endpoint_host_port(endpoint: Utf8String) -> (Utf8String, int) | #invalid {
+  n = endpoint.byte_len;
+  if n < 3 { #invalid } else {
+    colon_pos = loop i {
+      initial .found = -1;
+      while i < n;
+      b = endpoint.byte_at(n - 1 - i) else #outOfBounds -> 0;
+      found' = if found < 0 && b == 58 then n - 1 - i else found;
+    }.found;
+    if colon_pos <= 0 || colon_pos >= n - 1 { #invalid } else {
+      raw_host = endpoint.slice(0, colon_pos);
+      port_str = endpoint.slice(colon_pos + 1, n);
+      port_res = parse_u16_port(port_str);
+      match port_res {
+        #invalid -> #invalid,
+        port -> {
+          host = strip_ipv6_brackets(raw_host);
+          if host.byte_len == 0 then #invalid else (host, port)
+        },
+      }
+    }
+  }
+}
+
+/// Strips surrounding `[` and `]` brackets from an IPv6 literal host if present.
+///
+/// ## Params
+/// - [raw_host]: Raw host substring before `:port`.
+///
+/// ## Returns
+/// Unbracketed host string.
+local strip_ipv6_brackets(raw_host: Utf8String) -> Utf8String {
+  hn = raw_host.byte_len;
+  if hn >= 2 {
+    first = raw_host.byte_at(0) else #outOfBounds -> 0;
+    last = raw_host.byte_at(hn - 1) else #outOfBounds -> 0;
+    if first == 91 && last == 93 { raw_host.slice(1, hn - 1) } else { raw_host }
+  } else { raw_host }
+}
+
+/// Parses an unsigned decimal TCP/UDP port in `0..=65535`.
+///
+/// ## Params
+/// - [s]: Decimal port string.
+///
+/// ## Returns
+/// Parsed port number or `#invalid`.
+local parse_u16_port(s: Utf8String) -> int | #invalid {
+  n = s.byte_len;
+  max_port = 65535;
+  if n == 0 || n > 5 { #invalid } else {
+    parsed = loop i {
+      initial .acc = 0;
+      initial .ok = true;
+      while i < n && ok;
+      b = s.byte_at(i) else #outOfBounds -> 0;
+      if b >= 48 && b <= 57 {
+        acc' = acc * 10 + (b - 48);
+      } else {
+        ok' = false;
+      };
+    };
+    if parsed.ok && parsed.acc <= max_port then parsed.acc else #invalid
+  }
+}

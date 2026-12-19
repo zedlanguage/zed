@@ -1,0 +1,427 @@
+//! Mirrors: crates/zed-rt/src/retained_port/pool_lru.rs Mirrors: crates/zed-rt/src/retained_port/pool.rs
+
+import rt.port_io_retained.ret_types.{
+  RetainedKey,
+  RetainedPortError,
+  RetainedPortStats,
+  RetentionBudget,
+  RetentionTrust,
+  digest_eq,
+  retained_key_eq,
+  retained_key_table_hash,
+  retained_stats_zero,
+};
+
+/// Sentinel index for empty intrusive LRU pointers (`NONE_IDX = -1`).
+///
+/// ## Returns
+/// `-1`.
+lru_none() -> int = -1;
+
+/// Intrusive LRU list index for the global eviction list (`LIST_GLOBAL = 0`).
+///
+/// ## Returns
+/// `0`.
+list_global() -> int = 0;
+
+/// Intrusive LRU list index for the untrusted-handle eviction list (`LIST_UNTRUSTED = 1`).
+///
+/// ## Returns
+/// `1`.
+list_untrusted() -> int = 1;
+
+/// Open-addressed hash bucket state (`pool_lru.rs::IndexBucket`).
+///
+/// ## Variants
+/// - [#bucketEmpty]: Never occupied bucket (terminates linear probe).
+/// - [#bucketTombstone]: Previously deleted bucket (reusable on insert).
+/// - [#bucketOccupied]: Occupied bucket `(key_hash, slot_idx)`.
+type IndexBucket = #bucketEmpty | #bucketTombstone | #bucketOccupied(int, int);
+
+/// Intrusive doubly-linked LRU node pointers for a single list.
+///
+/// ## Fields
+/// - [prev]: Previous slot index (`-1` if MRU head).
+/// - [next]: Next slot index (`-1` if LRU tail).
+struct LruLinks { prev: int, next: int }
+
+/// Head and tail pointers of one intrusive doubly-linked LRU list.
+///
+/// ## Fields
+/// - [head]: Most-recently-used slot index (`-1` if empty).
+/// - [tail]: Least-recently-used slot index (`-1` if empty).
+struct LruEnds { head: int, tail: int }
+
+/// One retained entry stored in [PoolCore] (`pool_lru.rs::PoolEntry`).
+///
+/// ## Fields
+/// - [live]: `true` when occupied.
+/// - [key]: Content-addressed [RetainedKey].
+/// - [key_hash]: Precomputed 64-bit table hash.
+/// - [handle]: Adapter-issued 64-bit `HandleId`.
+/// - [resource_cost]: Resource cost in bytes.
+/// - [trust]: [RetentionTrust] provenance (`#trusted` or `#untrusted`).
+/// - [last_dynamic_digest]: 32-byte digest of the last applied dynamic payload (empty if never patched).
+/// - [has_dynamic]: `true` once `patch` has been applied at least once.
+/// - [global_links]: Intrusive links in `LIST_GLOBAL`.
+/// - [untrusted_links]: Intrusive links in `LIST_UNTRUSTED`.
+struct PoolEntry {
+  live: bool,
+  key: RetainedKey,
+  key_hash: int,
+  handle: int,
+  resource_cost: int,
+  trust: RetentionTrust,
+  last_dynamic_digest: [int],
+  has_dynamic: bool,
+  global_links: LruLinks,
+  untrusted_links: LruLinks,
+}
+
+/// Core retained-handle pool with dual O(1) intrusive LRU lists and open-addressed lookup index
+/// (`pool_lru.rs::PoolCore` + `pool.rs::RetainedPortPool`).
+///
+/// ## Fields
+/// - [budget]: Active [RetentionBudget].
+/// - [entries]: Slot array storing [PoolEntry] records.
+/// - [free_slots]: LIFO stack of free slot indices.
+/// - [index]: Power-of-two open-addressed hash table.
+/// - [dirty_buckets]: Count of occupied + tombstone buckets (triggers rehash at 50% load).
+/// - [global_lru]: Head/tail of `LIST_GLOBAL`.
+/// - [untrusted_lru]: Head/tail of `LIST_UNTRUSTED`.
+/// - [stats]: Cumulative [RetainedPortStats].
+struct PoolCore {
+  budget: RetentionBudget,
+  entries: [PoolEntry],
+  free_slots: [int],
+  index: [IndexBucket],
+  dirty_buckets: int,
+  global_lru: LruEnds,
+  untrusted_lru: LruEnds,
+  stats: RetainedPortStats,
+}
+
+/// Returns the smallest power of two `>= max(16, initial_slots * 4)`.
+///
+/// ## Params
+/// - [initial_slots]: Expected handle count.
+///
+/// ## Returns
+/// Power-of-two bucket table length.
+local initial_index_cap(initial_slots: int) -> int {
+  target = if initial_slots * 4 > 16 then initial_slots * 4 else 16;
+  loop {
+    initial .cap = 16;
+    while cap < target;
+    cap' = cap * 2;
+  }.cap
+}
+
+/// Allocates an array of [n] `#bucketEmpty` buckets.
+///
+/// ## Params
+/// - [n]: Number of buckets.
+///
+/// ## Returns
+/// Empty bucket table.
+local make_empty_buckets(n: int) -> [IndexBucket] = loop i {
+  initial .out: [IndexBucket] = [];
+  while i < n;
+  out' = out.push(#bucketEmpty);
+}.out;
+
+/// Creates a new empty [PoolCore] governed by [budget] (`PoolCore::new`).
+///
+/// ## Params
+/// - [budget]: [RetentionBudget] caps.
+///
+/// ## Returns
+/// Fresh [PoolCore].
+pool_core_new(budget: RetentionBudget) -> PoolCore {
+  cap = initial_index_cap(budget.max_handles);
+  PoolCore(
+    budget:,
+    entries: [],
+    free_slots: [],
+    index: make_empty_buckets(cap),
+    dirty_buckets: 0,
+    global_lru: LruEnds(head: lru_none(), tail: lru_none()),
+    untrusted_lru: LruEnds(head: lru_none(), tail: lru_none()),
+    stats: retained_stats_zero(),
+  )
+}
+
+/// Looks up [key] in [pool] in O(1) expected time (`PoolCore::lookup`).
+///
+/// ## Params
+/// - [pool]: Pool core.
+/// - [key]: Retained key.
+///
+/// ## Returns
+/// Live `slot_idx` or `#none`.
+pool_core_lookup(pool: PoolCore, key: RetainedKey) -> int | #none {
+  h = retained_key_table_hash(key);
+  mask = pool.index.len - 1;
+  loop i {
+    initial .pos = bitAnd(h, mask);
+    initial .res: int | #none = #none;
+    initial .done = false;
+    while i < pool.index.len && !done;
+    bucket = pool.index[pos] else #outOfBounds -> #bucketEmpty;
+    (next_res, next_done) = match bucket {
+      #bucketEmpty -> (#none, true),
+      #bucketTombstone -> (#none, false),
+      #bucketOccupied(bh, slot) -> if bh == h {
+        ent = pool.entries[slot] else #outOfBounds -> empty_pool_entry();
+        if ent.live && retained_key_eq(ent.key, key) then (slot, true) else (#none, false)
+      } else { (#none, false) },
+    };
+    res' = next_res;
+    done' = next_done;
+    pos' = bitAnd(pos + 1, mask);
+  }.res
+}
+
+/// Returns a dead sentinel [PoolEntry] for total out-of-bounds fallbacks.
+///
+/// ## Returns
+/// Dead [PoolEntry].
+empty_pool_entry() -> PoolEntry = PoolEntry(
+  live: false,
+  key: RetainedKey(port_id: 0, static_digest: []),
+  key_hash: 0,
+  handle: 0,
+  resource_cost: 0,
+  trust: #trusted,
+  last_dynamic_digest: [],
+  has_dynamic: false,
+  global_links: LruLinks(prev: lru_none(), next: lru_none()),
+  untrusted_links: LruLinks(prev: lru_none(), next: lru_none()),
+);
+
+/// Checks whether a handle of [cost] and [trust] can be admitted after eviction (`can_admit`).
+///
+/// ## Params
+/// - [pool]: Pool core.
+/// - [cost]: Resource cost in bytes.
+/// - [trust]: [RetentionTrust] provenance.
+///
+/// ## Returns
+/// `true` iff admission is possible within `pool.budget`.
+pool_core_can_admit(pool: PoolCore, cost: int, trust: RetentionTrust) -> bool {
+  if pool.budget.max_handles <= 0 || cost > pool.budget.max_resource_bytes { false } else {
+    match trust {
+      #trusted -> true,
+      #untrusted -> if pool.budget.max_untrusted_handles <= 0 { false } else {
+        trusted_res = pool_trusted_resource_bytes(pool);
+        trusted_res + cost <= pool.budget.max_resource_bytes
+      },
+    }
+  }
+}
+
+/// Computes total resource bytes currently held by `#trusted` handles.
+///
+/// ## Params
+/// - [pool]: Pool core.
+///
+/// ## Returns
+/// Trusted resource byte sum.
+local pool_trusted_resource_bytes(pool: PoolCore) -> int = loop i {
+  initial .sum = 0;
+  while i < pool.entries.len;
+  ent = pool.entries[i] else #outOfBounds -> empty_pool_entry();
+  sum' = if ent.live && ent.trust == #trusted then sum + ent.resource_cost else sum;
+}.sum;
+
+/// Reads the [LruLinks] of [ent] for list [list_id].
+///
+/// ## Params
+/// - [ent]: Pool entry.
+/// - [list_id]: `0` (`LIST_GLOBAL`) or `1` (`LIST_UNTRUSTED`).
+///
+/// ## Returns
+/// [LruLinks] for that list.
+local get_links(ent: PoolEntry, list_id: int) -> LruLinks = if list_id == list_global() {
+  ent.global_links
+} else { ent.untrusted_links };
+
+/// Updates the [LruLinks] of [ent] for list [list_id].
+///
+/// ## Params
+/// - [ent]: Pool entry.
+/// - [list_id]: `0` or `1`.
+/// - [links]: Replacement [LruLinks].
+///
+/// ## Returns
+/// Updated [PoolEntry].
+local set_links(ent: PoolEntry, list_id: int, links: LruLinks) -> PoolEntry = if list_id == list_global() {
+  ent with { global_links = links }
+} else { ent with { untrusted_links = links } };
+
+/// Unlinks [slot] from intrusive list [list_id] in O(1) (`unlink_list`).
+///
+/// ## Params
+/// - [pool]: Pool core.
+/// - [list_id]: `0` (`LIST_GLOBAL`) or `1` (`LIST_UNTRUSTED`).
+/// - [slot]: Slot index to unlink.
+///
+/// ## Returns
+/// Updated [PoolCore].
+unlink_list(pool: PoolCore, list_id: int, slot: int) -> PoolCore {
+  ent = pool.entries[slot] else #outOfBounds -> empty_pool_entry();
+  lk = get_links(ent, list_id);
+  ends = if list_id == list_global() then pool.global_lru else pool.untrusted_lru;
+  e1 = if lk.prev != lru_none() {
+    pe = pool.entries[lk.prev] else #outOfBounds -> empty_pool_entry();
+    plk = get_links(pe, list_id);
+    pool.entries.set(lk.prev, set_links(pe, list_id, plk with { next = lk.next }))
+      else #outOfBounds -> pool.entries
+  } else { pool.entries };
+  e2 = if lk.next != lru_none() {
+    ne = e1[lk.next] else #outOfBounds -> empty_pool_entry();
+    nlk = get_links(ne, list_id);
+    e1.set(lk.next, set_links(ne, list_id, nlk with { prev = lk.prev })) else #outOfBounds -> e1
+  } else { e1 };
+  cur = e2[slot] else #outOfBounds -> empty_pool_entry();
+  e3 = e2.set(slot, set_links(cur, list_id, LruLinks(prev: lru_none(), next: lru_none())))
+    else #outOfBounds -> e2;
+  new_head = if lk.prev == lru_none() then lk.next else ends.head;
+  new_tail = if lk.next == lru_none() then lk.prev else ends.tail;
+  new_ends = LruEnds(head: new_head, tail: new_tail);
+  if list_id == list_global() { pool with { entries = e3, global_lru = new_ends } } else {
+    pool with { entries = e3, untrusted_lru = new_ends }
+  }
+}
+
+/// Pushes [slot] to the MRU head of intrusive list [list_id] in O(1) (`push_front_list`).
+///
+/// ## Params
+/// - [pool]: Pool core.
+/// - [list_id]: `0` (`LIST_GLOBAL`) or `1` (`LIST_UNTRUSTED`).
+/// - [slot]: Slot index to insert at head.
+///
+/// ## Returns
+/// Updated [PoolCore].
+push_front_list(pool: PoolCore, list_id: int, slot: int) -> PoolCore {
+  ends = if list_id == list_global() then pool.global_lru else pool.untrusted_lru;
+  old_head = ends.head;
+  e1 = if old_head != lru_none() {
+    he = pool.entries[old_head] else #outOfBounds -> empty_pool_entry();
+    hlk = get_links(he, list_id);
+    pool.entries.set(old_head, set_links(he, list_id, hlk with { prev = slot }))
+      else #outOfBounds -> pool.entries
+  } else { pool.entries };
+  se = e1[slot] else #outOfBounds -> empty_pool_entry();
+  e2 = e1.set(slot, set_links(se, list_id, LruLinks(prev: lru_none(), next: old_head)))
+    else #outOfBounds -> e1;
+  new_tail = if ends.tail == lru_none() then slot else ends.tail;
+  new_ends = LruEnds(head: slot, tail: new_tail);
+  if list_id == list_global() { pool with { entries = e2, global_lru = new_ends } } else {
+    pool with { entries = e2, untrusted_lru = new_ends }
+  }
+}
+
+/// Promotes live [slot] to MRU head in O(1) (`PoolCore::touch`).
+///
+/// ## Params
+/// - [pool]: Pool core.
+/// - [slot]: Live slot index.
+///
+/// ## Returns
+/// Updated [PoolCore].
+pool_core_touch(pool: PoolCore, slot: int) -> PoolCore {
+  ent = pool.entries[slot] else #outOfBounds -> empty_pool_entry();
+  p1 = if pool.global_lru.head == slot { pool } else {
+    push_front_list(unlink_list(pool, list_global(), slot), list_global(), slot)
+  };
+  if ent.trust == #untrusted && p1.untrusted_lru.head != slot {
+    push_front_list(unlink_list(p1, list_untrusted(), slot), list_untrusted(), slot)
+  } else { p1 }
+}
+
+/// Inserts `(key_hash, slot)` into [buckets], returning `(updated_buckets, added_dirty)`.
+///
+/// ## Params
+/// - [buckets]: Open-addressed bucket table.
+/// - [key_hash]: 64-bit key hash.
+/// - [slot]: Slot index.
+///
+/// ## Returns
+/// `(updated_buckets, added_dirty)` tuple.
+index_insert_raw(buckets: [IndexBucket], key_hash: int, slot: int) -> ([IndexBucket], int) {
+  mask = buckets.len - 1;
+  found = loop i {
+    initial .pos = bitAnd(key_hash, mask);
+    initial .target = -1;
+    initial .was_empty = false;
+    while i < buckets.len && target < 0;
+    b = buckets[pos] else #outOfBounds -> #bucketEmpty;
+    (nt, ne) = match b {
+      #bucketEmpty -> (pos, true),
+      #bucketTombstone -> (pos, false),
+      #bucketOccupied(_, _) -> (-1, false),
+    };
+    target' = nt;
+    was_empty' = ne;
+    pos' = bitAnd(pos + 1, mask);
+  };
+  next_b = buckets.set(found.target, #bucketOccupied(key_hash, slot)) else #outOfBounds -> buckets;
+  (next_b, if found.was_empty then 1 else 0)
+}
+
+/// Rehashes [pool.index] to `new_cap` buckets, clearing tombstones (`rehash`).
+///
+/// ## Params
+/// - [pool]: Pool core.
+/// - [new_cap]: New power-of-two capacity.
+///
+/// ## Returns
+/// Rehashed [PoolCore].
+pool_rehash(pool: PoolCore, new_cap: int) -> PoolCore {
+  rebuilt = loop i {
+    initial .buckets = make_empty_buckets(new_cap);
+    initial .dirty = 0;
+    while i < pool.entries.len;
+    ent = pool.entries[i] else #outOfBounds -> empty_pool_entry();
+    (nb, nd) = if ent.live {
+      (b2, inc) = index_insert_raw(buckets, ent.key_hash, i);
+      (b2, dirty + inc)
+    } else { (buckets, dirty) };
+    buckets' = nb;
+    dirty' = nd;
+  };
+  pool with { index = rebuilt.buckets, dirty_buckets = rebuilt.dirty }
+}
+
+/// Removes [slot] from [pool.index] by marking its bucket `#bucketTombstone`.
+///
+/// ## Params
+/// - [pool]: Pool core.
+/// - [key_hash]: Key hash of the removed entry.
+/// - [slot]: Slot index to remove.
+///
+/// ## Returns
+/// Updated [PoolCore].
+index_remove(pool: PoolCore, key_hash: int, slot: int) -> PoolCore {
+  mask = pool.index.len - 1;
+  found = loop i {
+    initial .pos = bitAnd(key_hash, mask);
+    initial .target = -1;
+    initial .stop = false;
+    while i < pool.index.len && target < 0 && !stop;
+    b = pool.index[pos] else #outOfBounds -> #bucketEmpty;
+    (nt, ns) = match b {
+      #bucketEmpty -> (-1, true),
+      #bucketTombstone -> (-1, false),
+      #bucketOccupied(_, s) -> if s == slot then (pos, true) else (-1, false),
+    };
+    target' = nt;
+    stop' = ns;
+    pos' = bitAnd(pos + 1, mask);
+  }.target;
+  if found >= 0 {
+    next_idx = pool.index.set(found, #bucketTombstone) else #outOfBounds -> pool.index;
+    pool with { index = next_idx }
+  } else { pool }
+}

@@ -235,6 +235,7 @@ local join_wto_chunks(parts: [Utf8String]) -> Utf8String = if parts.len == 0 { "
     else #outOfBounds -> ""
 };
 
+/// Renders a single Bourdoncle [WtoElem] in canonical parenthesized debug notation.
 wto_debug(elem: WtoElem) -> Utf8String {
   chunks = loop {
     initial stk: [WtoDebugStep] = [#elem(elem)];

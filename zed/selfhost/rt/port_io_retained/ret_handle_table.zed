@@ -1,0 +1,140 @@
+//! Mirrors: crates/zed-rt/src/retained_port/handle_table.rs
+
+import rt.port_io_retained.ret_types.{RetainedPortError};
+import rt.word_atoms.{mask_u32};
+
+/// Packs a 32-bit generation and 32-bit slot index into a 64-bit `HandleId` (`pack_handle`).
+///
+/// ## Params
+/// - [gen]: Non-zero 32-bit generation counter.
+/// - [idx]: 32-bit slot index.
+///
+/// ## Returns
+/// `(gen << 32) | idx`.
+pack_handle(gen: int, idx: int) -> int = bitOr(shl(mask_u32(gen), 32), mask_u32(idx));
+
+/// Extracts the 32-bit generation counter from a packed `HandleId` (`handle_gen`).
+///
+/// ## Params
+/// - [handle]: Packed 64-bit handle ID.
+///
+/// ## Returns
+/// Upper 32 bits (`gen`).
+handle_gen(handle: int) -> int = mask_u32(shr(handle, 32));
+
+/// Extracts the 32-bit slot index from a packed `HandleId` (`handle_idx`).
+///
+/// ## Params
+/// - [handle]: Packed 64-bit handle ID.
+///
+/// ## Returns
+/// Lower 32 bits (`idx`).
+handle_idx(handle: int) -> int = mask_u32(handle);
+
+/// Increments a 32-bit generation counter with wrapping, skipping `0` (`(gen + 1).max(1)`).
+///
+/// ## Params
+/// - [gen]: Current 32-bit generation.
+///
+/// ## Returns
+/// Next non-zero 32-bit generation.
+next_generation(gen: int) -> int {
+  wrapped = mask_u32(gen + 1);
+  if wrapped == 0 then 1 else wrapped
+}
+
+/// Metadata slot inside [HandleSlotMeta] (`handle_table.rs::Slot`).
+///
+/// ## Fields
+/// - [gen]: Current non-zero 32-bit generation counter.
+/// - [occupied]: `true` when the slot currently holds a live entry.
+struct HandleSlotMeta { gen: int, occupied: bool }
+
+/// Generational handle table managing O(1) allocation, lookup validation, and ABA-safe release
+/// (`handle_table.rs::HandleSlotTable`).
+///
+/// ## Fields
+/// - [slots]: Parallel metadata array of `(gen, occupied)`.
+/// - [free_list]: LIFO stack of recycled slot indices.
+/// - [live_count]: Number of currently occupied slots.
+struct HandleSlotTable { slots: [HandleSlotMeta], free_list: [int], live_count: int }
+
+/// Creates an empty [HandleSlotTable] (`HandleSlotTable::new`).
+///
+/// ## Returns
+/// Fresh empty [HandleSlotTable].
+handle_table_new() -> HandleSlotTable = HandleSlotTable(slots: [], free_list: [], live_count: 0);
+
+/// Allocates a slot from [table], recycling from `free_list` in O(1) when available
+/// (`HandleSlotTable::alloc`).
+///
+/// ## Params
+/// - [table]: Generational slot table.
+///
+/// ## Returns
+/// `(updated_table, handle_id, slot_idx, was_reused)` tuple.
+handle_table_alloc(table: HandleSlotTable) -> (HandleSlotTable, int, int, bool) {
+  fl_len = table.free_list.len;
+  if fl_len > 0 {
+    idx = table.free_list[fl_len - 1] else #outOfBounds -> 0;
+    next_fl = table.free_list.slice(0, fl_len - 1);
+    meta = table.slots[idx] else #outOfBounds -> HandleSlotMeta(gen: 1, occupied: false);
+    next_slots = table.slots.set(idx, HandleSlotMeta(gen: meta.gen, occupied: true))
+      else #outOfBounds -> table.slots;
+    hid = pack_handle(meta.gen, idx);
+    next_table = table with { slots = next_slots, free_list = next_fl, live_count = table.live_count + 1 };
+    (next_table, hid, idx, true)
+  } else {
+    idx = table.slots.len;
+    next_slots = table.slots.push(HandleSlotMeta(gen: 1, occupied: true));
+    hid = pack_handle(1, idx);
+    next_table = table with { slots = next_slots, live_count = table.live_count + 1 };
+    (next_table, hid, idx, false)
+  }
+}
+
+/// Validates [handle] against [table], distinguishing `#unknownHandle` from `#handleAlreadyReleased`
+/// (`HandleSlotTable::check_live`).
+///
+/// ## Params
+/// - [table]: Generational slot table.
+/// - [handle]: Packed 64-bit handle ID.
+///
+/// ## Returns
+/// Valid live `slot_idx` or [RetainedPortError].
+handle_table_check_live(table: HandleSlotTable, handle: int) -> int | RetainedPortError {
+  req_gen = handle_gen(handle);
+  idx = handle_idx(handle);
+  if req_gen == 0 || idx < 0 || idx >= table.slots.len { #unknownHandle(handle) } else {
+    meta = table.slots[idx] else #outOfBounds -> HandleSlotMeta(gen: 0, occupied: false);
+    if meta.occupied && meta.gen == req_gen { idx } else if meta.gen > req_gen {
+      #handleAlreadyReleased(handle)
+    } else { #unknownHandle(handle) }
+  }
+}
+
+/// Releases [handle] from [table], bumping its generation counter and pushing its slot index onto `free_list`
+/// (`HandleSlotTable::release`).
+///
+/// ## Params
+/// - [table]: Generational slot table.
+/// - [handle]: Packed 64-bit handle ID.
+///
+/// ## Returns
+/// `(updated_table, released_slot_idx)` or [RetainedPortError].
+handle_table_release(table: HandleSlotTable, handle: int) -> (HandleSlotTable, int)
+  | RetainedPortError = match handle_table_check_live(table, handle) {
+  (idx is int) -> {
+    meta = table.slots[idx] else #outOfBounds -> HandleSlotMeta(gen: 1, occupied: true);
+    bumped = next_generation(meta.gen);
+    next_slots = table.slots.set(idx, HandleSlotMeta(gen: bumped, occupied: false))
+      else #outOfBounds -> table.slots;
+    next_table = table with {
+      slots = next_slots,
+      free_list = table.free_list.push(idx),
+      live_count = table.live_count - 1,
+    };
+    (next_table, idx)
+  },
+  err -> err,
+};

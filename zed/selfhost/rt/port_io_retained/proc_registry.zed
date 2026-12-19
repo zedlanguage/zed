@@ -1,0 +1,227 @@
+//! Mirrors: crates/zed-rt/src/port_proc/registry.rs Mirrors: crates/zed-rt/src/port_proc.rs
+
+import rt.port_io_retained.proc_types.{KillPolicy, ProcError, ProcStatus, SpawnSpec};
+import rt.port_io_retained.proc_unix.{decode_wait_status, plan_stop_signals, validate_spawn_strings};
+
+/// Pure-Zed model of a live or reaped child process handle (`port_proc::ChildHandle`).
+///
+/// ## Fields
+/// - [pid]: Process/process-group ID (`pgid == pid`).
+/// - [executable]: Spawned executable path.
+/// - [kill_policy]: Escalation policy on `stop` / `Drop`.
+/// - [reaped]: Whether the child has already been waited/reaped.
+/// - [stdin_closed]: Whether the stdin pipe has been closed.
+/// - [stdin_written]: Total bytes written to stdin.
+/// - [signals_sent]: Signal numbers delivered to `-pgid`.
+/// - [final_status]: Cached [ProcStatus] once reaped.
+struct ChildHandleModel {
+  pid: int,
+  executable: Utf8String,
+  kill_policy: KillPolicy,
+  reaped: bool,
+  stdin_closed: bool,
+  stdin_written: int,
+  signals_sent: [int],
+  final_status: ProcStatus | #none,
+}
+
+/// Constructs a live [ChildHandleModel] after validating [spec].
+///
+/// ## Params
+/// - [pid]: Assigned positive PID.
+/// - [spec]: Validated [SpawnSpec].
+///
+/// ## Returns
+/// Live [ChildHandleModel] or [ProcError].
+child_handle_spawn(pid: int, spec: SpawnSpec) -> ChildHandleModel | ProcError = match validate_spawn_strings(
+  spec.executable,
+  spec.args,
+) {
+  #ok -> if pid <= 0 { #procInvalidSpec("pid must be positive") } else {
+    ChildHandleModel(
+      pid:,
+      executable: spec.executable,
+      kill_policy: spec.kill_policy,
+      reaped: false,
+      stdin_closed: false,
+      stdin_written: 0,
+      signals_sent: [],
+      final_status: #none,
+    )
+  },
+  err -> err,
+};
+
+/// Writes [bytes] to child stdin and closes the pipe (`ChildHandle::write_and_close_stdin`).
+///
+/// ## Params
+/// - [child]: Child handle model.
+/// - [bytes]: Stdin payload bytes.
+///
+/// ## Returns
+/// Updated [ChildHandleModel] or [ProcError].
+child_write_and_close_stdin(child: ChildHandleModel, bytes: [int]) -> ChildHandleModel | ProcError {
+  if child.stdin_closed { #procIo("proc.stdin", child.executable, #lost, "stdin already closed") } else {
+    child with { stdin_closed = true, stdin_written = child.stdin_written + bytes.len }
+  }
+}
+
+/// Marks [child] as reaped with [wstatus] (`ChildHandle::wait` / `try_wait`).
+///
+/// ## Params
+/// - [child]: Child handle model.
+/// - [wstatus]: Raw POSIX wait status.
+///
+/// ## Returns
+/// `(updated_child, status)` tuple.
+child_reap_wstatus(child: ChildHandleModel, wstatus: int) -> (ChildHandleModel, ProcStatus) {
+  match child.final_status {
+    #none -> {
+      st = decode_wait_status(wstatus);
+      next = child with { reaped = true, stdin_closed = true, final_status = st };
+      (next, st)
+    },
+    st -> (child, st),
+  }
+}
+
+/// Stops [child]'s process group according to its [KillPolicy] and reaps it (`ChildHandle::stop`).
+///
+/// Idempotent: if already reaped, returns the cached status without sending signals.
+///
+/// ## Params
+/// - [child]: Child handle model.
+/// - [exited_before_grace]: Whether the child exited after `SIGTERM` within the grace period.
+///
+/// ## Returns
+/// `(stopped_child, status)` tuple.
+child_stop(child: ChildHandleModel, exited_before_grace: bool) -> (ChildHandleModel, ProcStatus) {
+  match child.final_status {
+    #none -> {
+      sigs = plan_stop_signals(child.kill_policy, exited_before_grace);
+      last_sig = sigs[sigs.len - 1] else #outOfBounds -> 9;
+      st = #procSignal(last_sig);
+      next = child with { reaped = true, stdin_closed = true, signals_sent = sigs, final_status = st };
+      (next, st)
+    },
+    st -> (child, st),
+  }
+}
+
+/// Handle pairing a registered child slot with its monotonic resource ID (`RegisteredProcHandle`).
+///
+/// ## Fields
+/// - [resource_id]: Monotonic resource identifier.
+/// - [slot]: Slot index inside [ProcResourceTable].
+struct RegisteredProcHandle { resource_id: int, slot: int }
+
+/// Slot state inside [ProcResourceTable].
+///
+/// ## Variants
+/// - [#activeChild]: Live registered child process.
+/// - [#stoppedChild]: Stopped/released slot.
+type ProcSlotEntry = #activeChild(ChildHandleModel) | #stoppedChild;
+
+/// LIFO finalizer table ensuring every spawned child process group is stopped on drop (`ProcResourceTable`).
+///
+/// ## Fields
+/// - [slots]: Indexed child slots.
+/// - [spawn_order]: Registration order stack for deterministic LIFO stop.
+/// - [next_resource_id]: Next monotonic resource ID.
+/// - [active_count]: Number of active registered children.
+/// - [stopped_count]: Cumulative number of stopped children.
+struct ProcResourceTable {
+  slots: [ProcSlotEntry],
+  spawn_order: [int],
+  next_resource_id: int,
+  active_count: int,
+  stopped_count: int,
+}
+
+/// Creates an empty [ProcResourceTable] (`ProcResourceTable::new`).
+///
+/// ## Returns
+/// Fresh [ProcResourceTable].
+proc_resource_table_new() -> ProcResourceTable = ProcResourceTable(
+  slots: [],
+  spawn_order: [],
+  next_resource_id: 1,
+  active_count: 0,
+  stopped_count: 0,
+);
+
+/// Registers [child] in [table] (`ProcResourceTable::register_child`).
+///
+/// ## Params
+/// - [table]: Process resource table.
+/// - [child]: Live child handle model.
+///
+/// ## Returns
+/// `(updated_table, handle)` tuple.
+proc_table_register_child(table: ProcResourceTable, child: ChildHandleModel) -> (
+  ProcResourceTable,
+  RegisteredProcHandle,
+) {
+  slot = table.slots.len;
+  rid = table.next_resource_id;
+  next_table = table with {
+    slots = table.slots.push(#activeChild(child)),
+    spawn_order = table.spawn_order.push(slot),
+    next_resource_id = rid + 1,
+    active_count = table.active_count + 1,
+  };
+  (next_table, RegisteredProcHandle(resource_id: rid, slot:))
+}
+
+/// Looks up an active child handle by [handle] (`ProcResourceTable::child_mut`).
+///
+/// ## Params
+/// - [table]: Process resource table.
+/// - [handle]: Registered process handle.
+///
+/// ## Returns
+/// [ChildHandleModel] or `#procClosedHandle(handle.slot)`.
+proc_table_get_child(table: ProcResourceTable, handle: RegisteredProcHandle) -> ChildHandleModel | ProcError {
+  if handle.slot < 0 || handle.slot >= table.slots.len { #procClosedHandle(handle.slot) } else {
+    entry = table.slots[handle.slot] else #outOfBounds -> #stoppedChild;
+    match entry { #activeChild(c) -> c, #stoppedChild -> #procClosedHandle(handle.slot) }
+  }
+}
+
+/// Stops all remaining active children in deterministic LIFO order (`ProcResourceTable::drop`).
+///
+/// ## Params
+/// - [table]: Process resource table.
+///
+/// ## Returns
+/// `(drained_table, stopped_slot_order)` tuple.
+proc_table_drain_lifo(table: ProcResourceTable) -> (ProcResourceTable, [int]) {
+  n = table.spawn_order.len;
+  res = loop i {
+    initial .slots = table.slots;
+    initial .active_c = table.active_count;
+    initial .stopped_c = table.stopped_count;
+    initial .order: [int] = [];
+    while i < n;
+    slot = table.spawn_order[n - 1 - i] else #outOfBounds -> -1;
+    cur = slots[slot] else #outOfBounds -> #stoppedChild;
+    (ns, na, nst, nord) = match cur {
+      #stoppedChild -> (slots, active_c, stopped_c, order),
+      #activeChild(_) -> {
+        s2 = slots.set(slot, #stoppedChild) else #outOfBounds -> slots;
+        (s2, active_c - 1, stopped_c + 1, order.push(slot))
+      },
+    };
+    slots' = ns;
+    active_c' = na;
+    stopped_c' = nst;
+    order' = nord;
+  };
+  next_table = table with {
+    slots = res.slots,
+    spawn_order = [],
+    active_count = res.active_c,
+    stopped_count = res.stopped_c,
+  };
+  (next_table, res.order)
+}

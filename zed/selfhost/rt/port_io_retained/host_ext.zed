@@ -1,0 +1,189 @@
+//! Mirrors: crates/zed-rt/src/port_host_ext.rs
+
+import rt.port_cap.{PortError};
+import rt.port_io_retained.fs_types.{FsError, fs_error_to_port_error};
+import rt.port_io_retained.net_deadline.{TcpSocketModel, tcp_socket_new};
+import rt.port_io_retained.net_error.{NetError, net_error_to_port_error, parse_endpoint_host_port};
+import rt.port_io_retained.proc_types.{ProcError, proc_error_to_port_error};
+import num.error.{int_dec_str};
+
+/// Maps an [FsError] into the host [PortError] surface (`port_host_ext::map_fs_err`).
+///
+/// ## Params
+/// - [err]: Filesystem error.
+///
+/// ## Returns
+/// Equivalent [PortError].
+map_fs_err(err: FsError) -> PortError = fs_error_to_port_error(err);
+
+/// Maps a [NetError] into the host [PortError] surface (`port_host_ext::map_net_err`).
+///
+/// ## Params
+/// - [err]: Network error.
+///
+/// ## Returns
+/// Equivalent [PortError].
+map_net_err(err: NetError) -> PortError = net_error_to_port_error(err);
+
+/// Maps a [ProcError] into the host [PortError] surface (`port_host_ext::map_proc_err`).
+///
+/// ## Params
+/// - [err]: Process error.
+///
+/// ## Returns
+/// Equivalent [PortError].
+map_proc_err(err: ProcError) -> PortError = proc_error_to_port_error(err);
+
+/// Parses a `host:port` or `[ipv6]:port` socket address string (`port_host_ext::parse_sock_addr`).
+///
+/// ## Params
+/// - [op]: Operation name for error reporting.
+/// - [addr]: Socket address string.
+///
+/// ## Returns
+/// `(host, port)` tuple or `#io(op, ...)` [PortError].
+parse_sock_addr(op: Utf8String, addr: Utf8String) -> (Utf8String, int)
+  | PortError = match parse_endpoint_host_port(addr) {
+  #invalid -> #io(op, "invalid socket address `" ++ addr ++ "`"),
+  pair -> pair,
+};
+
+/// Handle entry stored inside [HostNetTableModel] (`port_host_ext::StdNetTable`).
+///
+/// ## Variants
+/// - [#hostStream]: Open TCP stream model.
+/// - [#hostListener]: Open TCP listener bound to `(local_addr, pending_peers)`.
+/// - [#hostUdp]: Open UDP socket bound to `(local_addr, pending_datagrams)`.
+type HostNetEntry = #hostStream(TcpSocketModel)
+  | #hostListener(Utf8String, [Utf8String])
+  | #hostUdp(Utf8String, [(Utf8String, [int])]);
+
+/// Pure-Zed mirror of `port_host_ext::StdNetTable` tracking opaque integer socket handles.
+///
+/// ## Fields
+/// - [next_handle]: Next monotonic handle ID (starts at `1`).
+/// - [entries]: Open socket handles keyed by integer handle ID.
+struct HostNetTableModel { next_handle: int, entries: Map(int, HostNetEntry) }
+
+/// Constructs an empty [HostNetTableModel] (`StdNetTable::new`).
+///
+/// ## Returns
+/// Fresh [HostNetTableModel] starting at handle `1`.
+host_net_table_new() -> HostNetTableModel = HostNetTableModel(next_handle: 1, entries: {});
+
+/// Inserts a TCP stream into [table] and returns `(updated_table, handle_id)`.
+///
+/// ## Params
+/// - [table]: Host network table.
+/// - [sock]: Connected [TcpSocketModel].
+///
+/// ## Returns
+/// `(updated_table, handle_id)` tuple.
+host_net_insert_stream(table: HostNetTableModel, sock: TcpSocketModel) -> (HostNetTableModel, int) {
+  id = table.next_handle;
+  next = table with { next_handle = id + 1, entries = table.entries.set(id, #hostStream(sock)) };
+  (next, id)
+}
+
+/// Inserts a TCP listener into [table] and returns `(updated_table, handle_id)`.
+///
+/// ## Params
+/// - [table]: Host network table.
+/// - [local_addr]: Bound listener address.
+///
+/// ## Returns
+/// `(updated_table, handle_id)` tuple.
+host_net_insert_listener(table: HostNetTableModel, local_addr: Utf8String) -> (HostNetTableModel, int) {
+  id = table.next_handle;
+  next = table with { next_handle = id + 1, entries = table.entries.set(id, #hostListener(local_addr, [])) };
+  (next, id)
+}
+
+/// Inserts a UDP socket into [table] and returns `(updated_table, handle_id)`.
+///
+/// ## Params
+/// - [table]: Host network table.
+/// - [local_addr]: Bound UDP address.
+///
+/// ## Returns
+/// `(updated_table, handle_id)` tuple.
+host_net_insert_udp(table: HostNetTableModel, local_addr: Utf8String) -> (HostNetTableModel, int) {
+  id = table.next_handle;
+  next = table with { next_handle = id + 1, entries = table.entries.set(id, #hostUdp(local_addr, [])) };
+  (next, id)
+}
+
+/// Returns the local address of handle [id] (`net_local_addr`).
+///
+/// ## Params
+/// - [table]: Host network table.
+/// - [id]: Handle ID.
+///
+/// ## Returns
+/// Local address string or [PortError].
+host_net_local_addr(table: HostNetTableModel, id: int) -> Utf8String | PortError = match table.entries.get(
+  id,
+) {
+  #notFound -> #io("net.local_addr", "unknown handle " ++ int_dec_str(id)),
+  #hostStream(sock) -> sock.local_addr,
+  #hostListener(addr, _) -> addr,
+  #hostUdp(addr, _) -> addr,
+};
+
+/// Enqueues a simulated incoming peer connection on listener [id].
+///
+/// ## Params
+/// - [table]: Host network table.
+/// - [id]: Listener handle ID.
+/// - [peer_addr]: Incoming peer address.
+///
+/// ## Returns
+/// Updated [HostNetTableModel] or [PortError].
+host_net_enqueue_peer(table: HostNetTableModel, id: int, peer_addr: Utf8String) -> HostNetTableModel
+  | PortError = match table.entries.get(id) {
+  #hostListener(addr, peers) -> table with {
+    entries = table.entries.set(id, #hostListener(addr, peers.push(peer_addr))),
+  },
+  _ -> #io("net.accept", "handle " ++ int_dec_str(id) ++ " is not a TCP listener"),
+};
+
+/// Accepts the oldest pending connection on listener [id] (`net_accept`).
+///
+/// ## Params
+/// - [table]: Host network table.
+/// - [id]: Listener handle ID.
+///
+/// ## Returns
+/// `(updated_table, accepted_stream_handle, peer_addr)` or [PortError].
+host_net_accept(table: HostNetTableModel, id: int) -> (HostNetTableModel, int, Utf8String)
+  | PortError = match table.entries.get(id) {
+  #hostListener(addr, peers) -> if peers.len == 0 {
+    #io("net.accept", "no pending connection on " ++ addr)
+  } else {
+    peer = peers[0] else #outOfBounds -> "";
+    rest = loop i {
+      initial .out: [Utf8String] = [];
+      while i + 1 < peers.len;
+      out' = out.push(peers[i + 1] else #outOfBounds -> "");
+    }.out;
+    t1 = table with { entries = table.entries.set(id, #hostListener(addr, rest)) };
+    (t2, stream_id) = host_net_insert_stream(t1, tcp_socket_new(addr, peer));
+    (t2, stream_id, peer)
+  },
+  _ -> #io("net.accept", "handle " ++ int_dec_str(id) ++ " is not a TCP listener"),
+};
+
+/// Closes and removes handle [id] from [table] (`net_close`).
+///
+/// ## Params
+/// - [table]: Host network table.
+/// - [id]: Handle ID.
+///
+/// ## Returns
+/// Updated [HostNetTableModel] or [PortError].
+host_net_close(table: HostNetTableModel, id: int) -> HostNetTableModel | PortError = match table.entries.get(
+  id,
+) {
+  #notFound -> #io("net.close", "unknown handle " ++ int_dec_str(id)),
+  _ -> table with { entries = table.entries.remove(id) },
+};

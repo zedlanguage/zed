@@ -1,0 +1,194 @@
+//! Mirrors: crates/zed-rt/src/port_proc/unix_pipes.rs Mirrors: crates/zed-rt/src/port_proc/unix_proc.rs
+
+import rt.port_io_retained.proc_types.{KillPolicy, ProcError, ProcStatus, RunOutput};
+
+/// Maximum bytes transferred per poll turn on a non-blocking pipe (`MAX_TURN_BYTES = 64 KiB`).
+///
+/// ## Returns
+/// `65536`.
+pipe_max_turn_bytes() -> int = 65536;
+
+/// POSIX `SIGKILL` signal number (`9`).
+///
+/// ## Returns
+/// `9`.
+sig_kill() -> int = 9;
+
+/// POSIX `SIGTERM` signal number (`15`).
+///
+/// ## Returns
+/// `15`.
+sig_term() -> int = 15;
+
+/// POSIX `SIGCONT` signal number (`18`).
+///
+/// ## Returns
+/// `18`.
+sig_cont() -> int = 18;
+
+/// Decodes a POSIX `waitpid` raw `wstatus` integer into a canonical [ProcStatus]
+/// (`unix_proc::decode_wait_status`).
+///
+/// Matches POSIX `WTERMSIG = wstatus & 0x7f` and `WEXITSTATUS = (wstatus >> 8) & 0xff`:
+/// - `sig == 0` and `code == 0` -> `#procOk`
+/// - `sig == 0` and `code != 0` -> `#procExit(code)`
+/// - `sig != 0` -> `#procSignal(sig)`
+///
+/// ## Params
+/// - [wstatus]: Raw POSIX wait status integer.
+///
+/// ## Returns
+/// Decoded [ProcStatus].
+decode_wait_status(wstatus: int) -> ProcStatus {
+  sig_mask = 127;
+  byte_mask = 255;
+  sig = bitAnd(wstatus, sig_mask);
+  if sig == 0 {
+    code = bitAnd(shr(wstatus, 8), byte_mask);
+    if code == 0 then #procOk else #procExit(code)
+  } else { #procSignal(sig) }
+}
+
+/// Encodes a normal exit code `code` into a POSIX `waitpid` `wstatus` (`(code & 0xff) << 8`).
+///
+/// ## Params
+/// - [code]: Exit status byte in `0..=255`.
+///
+/// ## Returns
+/// Encoded POSIX `wstatus`.
+encode_exit_wstatus(code: int) -> int {
+  byte_mask = 255;
+  shl(bitAnd(code, byte_mask), 8)
+}
+
+/// Encodes a signal number `sig` into a POSIX `waitpid` `wstatus` (`sig & 0x7f`).
+///
+/// ## Params
+/// - [sig]: Signal number in `1..=127`.
+///
+/// ## Returns
+/// Encoded POSIX `wstatus`.
+encode_signal_wstatus(sig: int) -> int {
+  sig_mask = 127;
+  bitAnd(sig, sig_mask)
+}
+
+/// Validates a `SpawnSpec` executable and argument strings for embedded NUL bytes (`cstring_arg`).
+///
+/// ## Params
+/// - [executable]: Executable path.
+/// - [args]: Argument strings.
+///
+/// ## Returns
+/// `#ok` or `#procInvalidSpec`.
+validate_spawn_strings(executable: Utf8String, args: [Utf8String]) -> #ok | ProcError {
+  if executable.byte_len == 0 { #procInvalidSpec("executable path must be non-empty") } else if has_nul_byte(
+    executable,
+  ) { #procInvalidSpec("executable path contains interior NUL byte") } else {
+    bad_idx = loop i {
+      initial .found = -1;
+      while i < args.len && found < 0;
+      a = args[i] else #outOfBounds -> "";
+      found' = if has_nul_byte(a) then i else found;
+    }.found;
+    if bad_idx >= 0 then #procInvalidSpec("argument contains interior NUL byte") else #ok
+  }
+}
+
+/// Returns `true` iff [s] contains a `0` byte.
+///
+/// ## Params
+/// - [s]: String to scan.
+///
+/// ## Returns
+/// `true` if a NUL byte is present.
+local has_nul_byte(s: Utf8String) -> bool = loop i {
+  initial .found = false;
+  while i < s.byte_len && !found;
+  b = s.byte_at(i) else #outOfBounds -> 1;
+  found' = b == 0;
+}.found;
+
+/// Computes the deterministic signal sequence emitted by `stop_process_group` for a given [KillPolicy] and
+/// child exit timing (`unix_proc::stop_process_group`).
+///
+/// ## Params
+/// - [policy]: Configured [KillPolicy].
+/// - [exited_before_grace]: `true` if the child exited after `SIGTERM`+`SIGCONT` within grace.
+///
+/// ## Returns
+/// Ordered list of signal numbers sent to `-pgid`.
+plan_stop_signals(policy: KillPolicy, exited_before_grace: bool) -> [int] = match policy {
+  #killImmediate -> [sig_kill()],
+  #killTerm(_, _) -> if exited_before_grace { [sig_term(), sig_cont()] } else {
+    [sig_term(), sig_cont(), sig_kill()]
+  },
+};
+
+/// Result of bounded simultaneous stdin/stdout/stderr pipe pumping (`unix_pipes::pump_pipes`).
+///
+/// ## Fields
+/// - [stdout]: Captured stdout bytes.
+/// - [stderr]: Captured stderr bytes.
+/// - [stdin_written]: Number of stdin bytes written before EOF/close.
+/// - [timed_out]: `true` if the configured deadline elapsed before pipes drained.
+struct PipePumpResult { stdout: [int], stderr: [int], stdin_written: int, timed_out: bool }
+
+/// Models deadlock-free bounded pipe pumping with combined stdout+stderr budget enforcement
+/// (`unix_pipes::pump_pipes`).
+///
+/// Enforces `stdout.len + stderr.len <= effective_limit` where
+/// `effective_limit = min(max_output_bytes, remaining_budget)`.
+///
+/// ## Params
+/// - [stdin_bytes]: Bytes to feed to child stdin.
+/// - [child_stdout]: Bytes produced by child stdout.
+/// - [child_stderr]: Bytes produced by child stderr.
+/// - [max_output_bytes]: Optional explicit combined output cap.
+/// - [remaining_budget]: Remaining heap byte budget.
+/// - [elapsed_ns]: Simulated execution duration in nanoseconds.
+/// - [timeout_ns]: Optional timeout deadline in nanoseconds.
+///
+/// ## Returns
+/// [PipePumpResult] or `#procBudgetExceeded`.
+pump_pipes_bounded_model(
+  stdin_bytes: [int],
+  child_stdout: [int],
+  child_stderr: [int],
+  max_output_bytes: int | #none,
+  remaining_budget: int,
+  elapsed_ns: int,
+  timeout_ns: int | #none,
+) -> PipePumpResult | ProcError {
+  eff_limit = match max_output_bytes {
+    #none -> remaining_budget,
+    cap -> if cap < remaining_budget then cap else remaining_budget,
+  };
+  timed_out = match timeout_ns { #none -> false, t -> elapsed_ns > t };
+  if timed_out {
+    PipePumpResult(stdout: [], stderr: [], stdin_written: stdin_bytes.len, timed_out: true)
+  } else {
+    total = child_stdout.len + child_stderr.len;
+    if total > eff_limit { #procBudgetExceeded(total, eff_limit) } else {
+      PipePumpResult(
+        stdout: child_stdout,
+        stderr: child_stderr,
+        stdin_written: stdin_bytes.len,
+        timed_out: false,
+      )
+    }
+  }
+}
+
+/// Combines a [PipePumpResult] and raw POSIX `wstatus` into a final [RunOutput].
+///
+/// ## Params
+/// - [pump]: Pipe pump result.
+/// - [wstatus]: Raw POSIX wait status from the reaped child.
+///
+/// ## Returns
+/// Final [RunOutput] (with `#procTimeout` when `pump.timed_out` is `true`).
+finalize_run_output(pump: PipePumpResult, wstatus: int) -> RunOutput {
+  status = if pump.timed_out then #procTimeout else decode_wait_status(wstatus);
+  RunOutput(stdout: pump.stdout, stderr: pump.stderr, status:)
+}

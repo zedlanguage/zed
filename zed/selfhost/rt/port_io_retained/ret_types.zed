@@ -1,0 +1,392 @@
+//! Mirrors: crates/zed-rt/src/retained_port/types.rs
+
+import hash.blake3.{blake3_hash};
+import rt.memo.framing.{push_le_bytes, str_to_utf8_bytes};
+import rt.word_atoms.{i64_to_u64_bits, mask_u32, mask_u64, u64_bits_to_i64, u64_max};
+
+/// Multiplicative golden-ratio constant `0x9E37_79B9_7F4A_7C15` (`11400714819323198485`).
+///
+/// ## Returns
+/// Exact 64-bit unsigned constant.
+mix_c_golden() -> int = 11400714819323198485;
+
+/// SplitMix64 multiplier 1 (`0xBF58_476D_1CE4_E5B9` = `13787848793156543929`).
+///
+/// ## Returns
+/// Exact 64-bit unsigned constant.
+mix_c_split1() -> int = 13787848793156543929;
+
+/// SplitMix64 multiplier 2 (`0x94D0_49BB_1331_11EB` = `10723151780598845931`).
+///
+/// ## Returns
+/// Exact 64-bit unsigned constant.
+mix_c_split2() -> int = 10723151780598845931;
+
+/// FX-hash multiplier (`0x517C_C1B7_2722_0A95` = `5871781006564002453`).
+///
+/// ## Returns
+/// Exact 64-bit unsigned constant.
+mix_c_fx() -> int = 5871781006564002453;
+
+/// GPU shader mix constant (`0xD1B5_4A32_D192_ED03` = `15111065706836454659`).
+///
+/// ## Returns
+/// Exact 64-bit unsigned constant.
+mix_c_gpu() -> int = 15111065706836454659;
+
+/// Unsigned 64-bit wrapping addition (`a.wrapping_add(b)`).
+///
+/// ## Params
+/// - [a]: Left u64 operand.
+/// - [b]: Right u64 operand.
+///
+/// ## Returns
+/// `(a + b) mod 2^64`.
+u64_wrap_add(a: int, b: int) -> int = mask_u64(mask_u64(a) + mask_u64(b));
+
+/// Unsigned 64-bit wrapping multiplication (`a.wrapping_mul(b)`).
+///
+/// ## Params
+/// - [a]: Left u64 operand.
+/// - [b]: Right u64 operand.
+///
+/// ## Returns
+/// `(a * b) mod 2^64`.
+u64_wrap_mul(a: int, b: int) -> int = mask_u64(mask_u64(a) * mask_u64(b));
+
+/// Unsigned 64-bit saturating addition (`a.saturating_add(b)`).
+///
+/// ## Params
+/// - [a]: Left u64 operand.
+/// - [b]: Right u64 operand.
+///
+/// ## Returns
+/// `min(a + b, u64::MAX)`.
+u64_sat_add(a: int, b: int) -> int {
+  s = a + b;
+  m = u64_max();
+  if s > m then m else s
+}
+
+/// Unsigned 64-bit saturating subtraction (`a.saturating_sub(b)`).
+///
+/// ## Params
+/// - [a]: Minuend.
+/// - [b]: Subtrahend.
+///
+/// ## Returns
+/// `max(a - b, 0)`.
+u64_sat_sub(a: int, b: int) -> int = if a > b then a - b else 0;
+
+/// Unsigned 64-bit left rotation (`x.rotate_left(r)`).
+///
+/// ## Params
+/// - [x]: Unsigned 64-bit value.
+/// - [r]: Rotation count (taken mod 64).
+///
+/// ## Returns
+/// Rotated 64-bit unsigned integer.
+u64_rotl(x: int, r: int) -> int {
+  u = mask_u64(x);
+  k = bitAnd(r, 63);
+  if k == 0 then u else mask_u64(bitOr(shl(u, k), shr(u, 64 - k)))
+}
+
+/// Unsigned 64-bit right rotation (`x.rotate_right(r)`).
+///
+/// ## Params
+/// - [x]: Unsigned 64-bit value.
+/// - [r]: Rotation count (taken mod 64).
+///
+/// ## Returns
+/// Rotated 64-bit unsigned integer.
+u64_rotr(x: int, r: int) -> int {
+  u = mask_u64(x);
+  k = bitAnd(r, 63);
+  if k == 0 then u else mask_u64(bitOr(shr(u, k), shl(u, 64 - k)))
+}
+
+/// Signed 64-bit wrapping addition (`a.wrapping_add(b)`).
+///
+/// ## Params
+/// - [a]: Left i64 operand.
+/// - [b]: Right i64 operand.
+///
+/// ## Returns
+/// Signed 64-bit sum.
+i64_wrap_add(a: int, b: int) -> int = u64_bits_to_i64(mask_u64(i64_to_u64_bits(a) + i64_to_u64_bits(b)));
+
+/// Signed 64-bit wrapping multiplication (`a.wrapping_mul(b)`).
+///
+/// ## Params
+/// - [a]: Left i64 operand.
+/// - [b]: Right i64 operand.
+///
+/// ## Returns
+/// Signed 64-bit product.
+i64_wrap_mul(a: int, b: int) -> int = u64_bits_to_i64(mask_u64(i64_to_u64_bits(a) * i64_to_u64_bits(b)));
+
+/// Signed 64-bit unsigned absolute value (`x.unsigned_abs()`).
+///
+/// ## Params
+/// - [x]: Signed 64-bit integer.
+///
+/// ## Returns
+/// Non-negative unsigned 64-bit magnitude.
+i64_unsigned_abs(x: int) -> int = if x < 0 then -x else x;
+
+/// Signed 64-bit unsigned absolute difference (`a.abs_diff(b)`).
+///
+/// ## Params
+/// - [a]: Left i64 operand.
+/// - [b]: Right i64 operand.
+///
+/// ## Returns
+/// Non-negative `|a - b|`.
+i64_abs_diff(a: int, b: int) -> int = if a >= b then a - b else b - a;
+
+/// Appends [tag_bytes] directly to [buf].
+///
+/// ## Params
+/// - [buf]: Target byte buffer.
+/// - [tag]: ASCII domain tag string.
+///
+/// ## Returns
+/// Extended byte buffer.
+push_tag_bytes(buf: [int], tag: Utf8String) -> [int] {
+  tb = str_to_utf8_bytes(tag);
+  loop i {
+    initial .out = buf;
+    while i < tb.len;
+    b = tb[i] else #outOfBounds -> 0;
+    out' = out.push(b);
+  }.out
+}
+
+/// Appends a signed 64-bit integer in little-endian two's-complement bytes to [buf].
+///
+/// ## Params
+/// - [buf]: Target byte buffer.
+/// - [v]: Signed 64-bit integer.
+///
+/// ## Returns
+/// Extended byte buffer.
+push_i64_le(buf: [int], v: int) -> [int] = push_le_bytes(buf, i64_to_u64_bits(v), 8);
+
+/// Appends an unsigned 64-bit integer in little-endian bytes to [buf].
+///
+/// ## Params
+/// - [buf]: Target byte buffer.
+/// - [v]: Unsigned 64-bit integer.
+///
+/// ## Returns
+/// Extended byte buffer.
+push_u64_le(buf: [int], v: int) -> [int] = push_le_bytes(buf, mask_u64(v), 8);
+
+/// Appends an unsigned 32-bit integer in little-endian bytes to [buf].
+///
+/// ## Params
+/// - [buf]: Target byte buffer.
+/// - [v]: Unsigned 32-bit integer.
+///
+/// ## Returns
+/// Extended byte buffer.
+push_u32_le(buf: [int], v: int) -> [int] = push_le_bytes(buf, mask_u32(v), 4);
+
+/// Extracts the low 64 bits of a 32-byte digest in little-endian order.
+///
+/// ## Params
+/// - [digest]: 32-byte BLAKE3 digest.
+///
+/// ## Returns
+/// Unsigned 64-bit integer from `digest[0..8]`.
+digest_lo_u64(digest: [int]) -> int = loop i {
+  initial .acc = 0;
+  while i < 8;
+  b = bitAnd(digest[i] else #outOfBounds -> 0, 255);
+  acc' = bitOr(acc, shl(b, i * 8));
+}.acc;
+
+/// Compares two 32-byte digests for byte-for-byte equality.
+///
+/// ## Params
+/// - [a]: First 32-byte digest.
+/// - [b]: Second 32-byte digest.
+///
+/// ## Returns
+/// `true` iff both digests have equal length and identical bytes.
+digest_eq(a: [int], b: [int]) -> bool {
+  if a.len != b.len { false } else {
+    loop i {
+      initial .same = true;
+      while i < a.len && same;
+      va = a[i] else #outOfBounds -> -1;
+      vb = b[i] else #outOfBounds -> -2;
+      same' = va == vb;
+    }.same
+  }
+}
+
+/// Computes the domain-separated BLAKE3 digest of a port payload (`types.rs::hash_port_payload`).
+///
+/// Encodes `tag.len (u64 LE) || tag || bytes.len (u64 LE) || bytes`.
+///
+/// ## Params
+/// - [tag]: Domain separation tag.
+/// - [bytes]: Raw payload bytes.
+///
+/// ## Returns
+/// 32-byte BLAKE3 digest.
+hash_port_payload(tag: Utf8String, bytes: [int]) -> [int] {
+  tb = str_to_utf8_bytes(tag);
+  b0 = push_u64_le([], tb.len);
+  b1 = loop i {
+    initial .out = b0;
+    while i < tb.len;
+    out' = out.push(tb[i] else #outOfBounds -> 0);
+  }.out;
+  b2 = push_u64_le(b1, bytes.len);
+  b3 = loop i {
+    initial .out = b2;
+    while i < bytes.len;
+    out' = out.push(bitAnd(bytes[i] else #outOfBounds -> 0, 255));
+  }.out;
+  blake3_hash(b3)
+}
+
+/// Content-addressed key for a retained host handle (`types.rs::RetainedKey`).
+///
+/// ## Fields
+/// - [port_id]: Owning port identifier.
+/// - [static_digest]: 32-byte BLAKE3 digest of the static payload.
+struct RetainedKey { port_id: int, static_digest: [int] }
+
+/// Computes the 64-bit hash table key for [key] (`RetainedKey::table_hash`).
+///
+/// Formula: `u64::from_le_bytes(digest[..8]) ^ (port_id * 0x9E37_79B9_7F4A_7C15)`.
+///
+/// ## Params
+/// - [key]: Retained key.
+///
+/// ## Returns
+/// Unsigned 64-bit table hash.
+retained_key_table_hash(key: RetainedKey) -> int = bitXor(
+  digest_lo_u64(key.static_digest),
+  u64_wrap_mul(key.port_id, mix_c_golden()),
+);
+
+/// Compares two [RetainedKey] values for exact equality.
+///
+/// ## Params
+/// - [a]: Left key.
+/// - [b]: Right key.
+///
+/// ## Returns
+/// `true` iff `port_id` and `static_digest` match.
+retained_key_eq(a: RetainedKey, b: RetainedKey) -> bool = a.port_id == b.port_id
+  && digest_eq(a.static_digest, b.static_digest);
+
+/// Trust provenance of a retention request (`types.rs::RetentionTrust`).
+///
+/// ## Variants
+/// - [#trusted]: Compiler-verified or trusted static callsite.
+/// - [#untrusted]: Dynamic/untrusted key subject to `max_untrusted_handles` cap.
+type RetentionTrust = #trusted | #untrusted;
+
+/// Budget configuration for a retained port pool (`types.rs::RetentionBudget`).
+///
+/// ## Fields
+/// - [max_handles]: Hard cap on total live retained handles.
+/// - [max_resource_bytes]: Hard cap on total retained resource cost bytes.
+/// - [max_untrusted_handles]: Hard cap on live `#untrusted` handles (prevents thrashing).
+struct RetentionBudget { max_handles: int, max_resource_bytes: int, max_untrusted_handles: int }
+
+/// Default [RetentionBudget] (`max_handles=64`, `max_resource_bytes=16 MiB`, `max_untrusted=16`).
+///
+/// ## Returns
+/// Default [RetentionBudget].
+retention_budget_default() -> RetentionBudget {
+  sixteen_mib = 16777216;
+  RetentionBudget(max_handles: 64, max_resource_bytes: sixteen_mib, max_untrusted_handles: 16)
+}
+
+/// Retention eligibility profile declared by a port (`types.rs::PortRetentionProfile`).
+///
+/// ## Fields
+/// - [supports_retained]: Whether the port implements `retain`/`patch`/`dispatch`/`release`.
+/// - [verified_equivalence]: Whether observational equivalence with immediate mode is verified.
+/// - [min_reuse_waves]: Minimum expected wave reuse count before promoting to retained mode.
+/// - [estimated_retain_cost]: One-time cost of mounting/compiling the retained handle.
+/// - [estimated_immediate_cost]: Per-wave cost of immediate-mode re-execution.
+struct PortRetentionProfile {
+  supports_retained: bool,
+  verified_equivalence: bool,
+  min_reuse_waves: int,
+  estimated_retain_cost: int,
+  estimated_immediate_cost: int,
+}
+
+/// Error returned by retained port adapters and pools (`types.rs::RetainedPortError`).
+///
+/// ## Variants
+/// - [#unverifiedAdapter]: Refused retention because `is_verified()` is `false`.
+/// - [#budgetExceeded]: Single handle cost exceeds total pool budget (`needed`, `budget`).
+/// - [#unknownHandle]: Handle ID was never allocated or out of range.
+/// - [#handleAlreadyReleased]: Stale generation — handle was already released.
+/// - [#handleTableExhausted]: Slot table reached capacity.
+/// - [#adapterFault]: Backend adapter fault message.
+type RetainedPortError = #unverifiedAdapter(int)
+  | #budgetExceeded(int, int)
+  | #unknownHandle(int)
+  | #handleAlreadyReleased(int)
+  | #handleTableExhausted
+  | #adapterFault(Utf8String);
+
+/// Classification of how a wave was executed (`types.rs::WaveDispatchKind`).
+///
+/// ## Variants
+/// - [#coldRetainAndPatch]: Cold miss — retained static handle, patched dynamic payload, dispatched.
+/// - [#warmPatchAndDispatch]: Warm static hit with changed dynamic payload — patched + dispatched.
+/// - [#warmHotOnly]: Warm static + dynamic hit — O(1) hot-only dispatch (zero patch).
+/// - [#immediateBypass]: Fell back to immediate mode (untrusted cap or oversized cost).
+type WaveDispatchKind = #coldRetainAndPatch | #warmPatchAndDispatch | #warmHotOnly | #immediateBypass;
+
+/// Cumulative telemetry counters for a retained port pool (`types.rs::RetainedPortStats`).
+///
+/// ## Fields
+/// - [live_handles]: Currently live retained handles.
+/// - [live_untrusted_handles]: Currently live `#untrusted` handles.
+/// - [used_resource_bytes]: Total resource bytes across live handles.
+/// - [retains]: Cumulative `retain` calls.
+/// - [patches]: Cumulative `patch` calls.
+/// - [hot_dispatches]: Cumulative hot-only dispatches (skipped `retain` and `patch`).
+/// - [evictions]: Cumulative LRU evictions.
+/// - [immediate_fallbacks]: Cumulative immediate-mode bypasses.
+/// - [releases]: Cumulative `release` calls.
+struct RetainedPortStats {
+  live_handles: int,
+  live_untrusted_handles: int,
+  used_resource_bytes: int,
+  retains: int,
+  patches: int,
+  hot_dispatches: int,
+  evictions: int,
+  immediate_fallbacks: int,
+  releases: int,
+}
+
+/// Returns a zero-initialized [RetainedPortStats].
+///
+/// ## Returns
+/// Zeroed [RetainedPortStats].
+retained_stats_zero() -> RetainedPortStats = RetainedPortStats(
+  live_handles: 0,
+  live_untrusted_handles: 0,
+  used_resource_bytes: 0,
+  retains: 0,
+  patches: 0,
+  hot_dispatches: 0,
+  evictions: 0,
+  immediate_fallbacks: 0,
+  releases: 0,
+);

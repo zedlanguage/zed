@@ -1,8 +1,13 @@
 //! Semantic bijective map type representation, O(1) involution, subtyping, emptiness, and forward/inverse
 //! lookup classification (`zed/selfhost/types/bimap.zed`).
 //!
-//! Mirrors: crates/zed-types/src/arena_repr.rs, crates/zed-types/src/coll_lookup.rs,
-//! crates/zed-types/src/empty_map.rs, crates/zed-types/src/print_doc.rs
+//! Mirrors: crates/zed-types/src/arena_repr.rs
+//!
+//! Mirrors: crates/zed-types/src/coll_lookup.rs
+//!
+//! Mirrors: crates/zed-types/src/empty_map.rs
+//!
+//! Mirrors: crates/zed-types/src/print_doc.rs
 
 /// Semantic representation of `TypeNode::BiMap { key, val, total }`.
 ///

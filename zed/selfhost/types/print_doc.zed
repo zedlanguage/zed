@@ -26,12 +26,13 @@ import types.print.tydoc_pool.{
   tydoc_pool_text,
 };
 
+/// Precedence table mapping type operator tags to integer binding strengths.
+local PREC = { #mu -> 0, #arrow -> 1, #union -> 2, #inter -> 3, #diff -> 4, #not -> 5, #atom -> 6 };
+
 /// Operator precedence for recursive `mu X. T` types (`0`, lowest).
 ///
 /// ## Returns
 /// Precedence level `0`.
-local PREC = { #mu -> 0, #arrow -> 1, #union -> 2, #inter -> 3, #diff -> 4, #not -> 5, #atom -> 6 };
-
 prec_mu() -> int = PREC[#mu];
 
 /// Operator precedence for function and morphism arrows `A -> B` (`1`).

@@ -1,0 +1,196 @@
+//! Mirrors: crates/zed-rt/src/retained_port/mod.rs
+
+import rt.port_io_retained.ret_dom.{
+  DomDynamicAttrs,
+  DomHotCursor,
+  DomNodeSpec,
+  DomTemplate,
+  dom_adapter_new,
+  dom_adapter_with_verified,
+  dom_pool_submit_wave,
+  dom_submit_immediate,
+};
+import rt.port_io_retained.ret_gpu.{
+  GpuHotParticles,
+  GpuShaderMesh,
+  GpuUniforms,
+  Vec3I64,
+  gpu_adapter_new,
+  gpu_pool_submit_wave,
+  gpu_submit_immediate,
+};
+import rt.port_io_retained.ret_handle_table.{
+  handle_gen,
+  handle_idx,
+  handle_table_alloc,
+  handle_table_check_live,
+  handle_table_new,
+  handle_table_release,
+};
+import rt.port_io_retained.ret_planner.{plan_port_retention};
+import rt.port_io_retained.ret_planner_types.{PlannerProfile, PortSiteCandidate};
+import rt.port_io_retained.ret_pool.{pool_core_drain_all};
+import rt.port_io_retained.ret_pool_lru.{pool_core_new};
+import rt.port_io_retained.ret_sql.{
+  SqlFilterParams,
+  SqlHotCursor,
+  SqlQueryAst,
+  sql_adapter_new,
+  sql_pool_submit_wave,
+  sql_submit_immediate,
+};
+import rt.port_io_retained.ret_types.{
+  RetentionBudget,
+  digest_eq,
+  hash_port_payload,
+  retention_budget_default,
+};
+
+/// Tests generational `HandleSlotTable` ABA safety, reuse, and error classification.
+local test_handle_table() -> int {
+  (t1, h1, i1, r1) = handle_table_alloc(handle_table_new());
+  (t2, _, i2, _) = handle_table_alloc(t1);
+  ok1 = !r1 && i1 == 0 && i2 == 1 && handle_gen(h1) == 1 && handle_idx(h1) == 0;
+  (t3, rel_ok) = match handle_table_release(t2, h1) { (nt, idx) -> (nt, idx == 0), _ -> (t2, false) };
+  stale_err = match handle_table_check_live(t3, h1) { #handleAlreadyReleased(_) -> true, _ -> false };
+  unk_err = match handle_table_check_live(t3, 0) { #unknownHandle(0) -> true, _ -> false };
+  (t4, h3, i3, r3) = handle_table_alloc(t3);
+  reuse_ok = r3 && i3 == 0 && handle_gen(h3) == 2 && t4.live_count == 2;
+  live_ok = match handle_table_check_live(t4, h3) { (idx is int) -> idx == 0, _ -> false };
+  hp_ok = hash_port_payload("tag", [1, 2, 3]).len == 32;
+  if ok1 && rel_ok && stale_err && unk_err && reuse_ok && live_ok && hp_ok then 0 else 1
+}
+
+/// Tests DOM retained-port pool: unverified refusal, cold->warm hot-only, and drain.
+local test_dom_pool() -> int {
+  dom_tpl = DomTemplate(
+    template_id: 7,
+    static_nodes: [
+      DomNodeSpec(tag_id: 1, base_width: 100, base_height: 40, style_hash: 111),
+      DomNodeSpec(tag_id: 2, base_width: 200, base_height: 80, style_hash: 222),
+    ],
+  );
+  dom_dyn = DomDynamicAttrs(theme_scale: 2, scroll_offset: 15, visible_flags: 3);
+  dom_hot = DomHotCursor(cursor_x: 50, cursor_y: 25, hover_slot: 1);
+  (_, imm_dom) = dom_submit_immediate(dom_adapter_new(1), dom_tpl, dom_dyn, dom_hot);
+  unver_ok = match dom_pool_submit_wave(
+    pool_core_new(retention_budget_default()),
+    dom_adapter_with_verified(1, false),
+    dom_tpl,
+    dom_dyn,
+    dom_hot,
+    #trusted,
+  ) {
+    #unverifiedAdapter(1) -> true,
+    _ -> false,
+  };
+  dom_ok = match dom_pool_submit_wave(
+    pool_core_new(retention_budget_default()),
+    dom_adapter_new(1),
+    dom_tpl,
+    dom_dyn,
+    dom_hot,
+    #trusted,
+  ) {
+    (p1, a1, o1, k1) -> match dom_pool_submit_wave(p1, a1, dom_tpl, dom_dyn, dom_hot, #trusted) {
+      (p2, _, o2, k2) -> {
+        (p3, rels) = pool_core_drain_all(p2);
+        k1 == #coldRetainAndPatch
+          && k2 == #warmHotOnly
+          && o1.layout_checksum == imm_dom.layout_checksum
+          && digest_eq(o1.frame_digest, imm_dom.frame_digest)
+          && digest_eq(o2.frame_digest, imm_dom.frame_digest)
+          && p3.stats.live_handles == 0
+          && rels.len == 1
+      },
+      _ -> false,
+    },
+    _ -> false,
+  };
+  if unver_ok && dom_ok then 0 else 2
+}
+
+/// Tests GPU and SQL retained-port pools including untrusted bypass fallback.
+local test_gpu_and_sql_pools() -> int {
+  gpu_mesh = GpuShaderMesh(shader_id: 3, vertices: [Vec3I64(x: 1, y: 2, z: 3), Vec3I64(x: 4, y: 5, z: 6)]);
+  gpu_uni = GpuUniforms(
+    scale_xyz: Vec3I64(x: 2, y: 3, z: 4),
+    translate_xyz: Vec3I64(x: 10, y: 20, z: 30),
+    material_id: 9,
+  );
+  gpu_hot = GpuHotParticles(particle_seed: 42, particle_count: 16, frame_tick: 5);
+  (_, imm_gpu) = gpu_submit_immediate(gpu_adapter_new(2), gpu_mesh, gpu_uni, gpu_hot);
+  gpu_ok = match gpu_pool_submit_wave(
+    pool_core_new(retention_budget_default()),
+    gpu_adapter_new(2),
+    gpu_mesh,
+    gpu_uni,
+    gpu_hot,
+    #trusted,
+  ) {
+    (_, _, og, kg) -> kg == #coldRetainAndPatch
+      && og.draw_checksum == imm_gpu.draw_checksum
+      && digest_eq(og.frame_digest, imm_gpu.frame_digest),
+    _ -> false,
+  };
+  sql_ast = SqlQueryAst(table_id: 5, base_offset: 10, column_weights: [3, 7, 11]);
+  sql_flt = SqlFilterParams(min_key: 100, max_key: 150, multiplier: 2);
+  sql_hot = SqlHotCursor(offset: 5, limit: 20, page_token: 999);
+  (_, imm_sql) = sql_submit_immediate(sql_adapter_new(3), sql_ast, sql_flt, sql_hot);
+  tiny_budget = RetentionBudget(max_handles: 1, max_resource_bytes: 1024, max_untrusted_handles: 0);
+  sql_ok = match sql_pool_submit_wave(
+    pool_core_new(tiny_budget),
+    sql_adapter_new(3),
+    sql_ast,
+    sql_flt,
+    sql_hot,
+    #untrusted,
+  ) {
+    (pb, _, os, ks) -> ks == #immediateBypass
+      && pb.stats.immediate_fallbacks == 1
+      && os.plan_checksum == imm_sql.plan_checksum
+      && digest_eq(os.result_digest, imm_sql.result_digest),
+    _ -> false,
+  };
+  if gpu_ok && sql_ok then 0 else 3
+}
+
+/// Tests Rule-6 `plan_port_retention`: profitability, secret refusal, knapsack spill, digest stability.
+local test_rule6_planner() -> int {
+  prof = PlannerProfile(port_resource_budget: 150, mem_weight: 1, max_untrusted_handles: 1);
+  c_high = PortSiteCandidate(
+    site_id: 10,
+    port_id: 1,
+    adapter_verified: true,
+    static_stratum: #stratumStatic,
+    dynamic_stratum: #stratumWaveReactive(1),
+    hot_stratum: #stratumHotTransient,
+    safety: #safetyTrusted,
+    expected_waves: 100,
+    change_prob_ppm: 100000,
+    cost_immediate: 500,
+    cost_retain: 1000,
+    cost_patch: 50,
+    cost_invoke: 10,
+    resource_cost: 100,
+  );
+  c_spill = c_high with { site_id = 11, expected_waves = 20, resource_cost = 100 };
+  c_secret = c_high with { site_id = 12, safety = #safetySecretOrCryptosafe };
+  plan_a = plan_port_retention([c_high, c_spill, c_secret], prof);
+  plan_b = plan_port_retention([c_secret, c_spill, c_high], prof);
+  same_digest = digest_eq(plan_a.plan_digest, plan_b.plan_digest);
+  counts_ok = plan_a.retained_site_count == 1 && plan_a.total_resources_allocated == 100;
+  if same_digest && counts_ok then 0 else 4
+}
+
+/// Entrypoint running all Retained-Port unit tests (`0` = all pass).
+main() -> int {
+  r1 = test_handle_table();
+  if r1 != 0 { r1 } else {
+    r2 = test_dom_pool();
+    if r2 != 0 { r2 } else {
+      r3 = test_gpu_and_sql_pools();
+      if r3 != 0 then r3 else test_rule6_planner()
+    }
+  }
+}
