@@ -16,8 +16,27 @@ import net.http_types.{
   http_trim_right,
 };
 
-/// RFC 7578 multipart header limits.
-local MP_K = { #max_hdrs -> 64, #max_hdr_bytes -> 16384 };
+/// RFC 2046 / RFC 7578 multipart header limits, delimiters, and CRC-32 seed.
+local MP_K = {
+  #max_hdrs -> 64,
+  #max_hdr_bytes -> 16384,
+  #max_bnd -> 70,
+  #lf -> 10,
+  #cr -> 13,
+  #sp -> 32,
+  #quote -> 34,
+  #dash -> 45,
+  #colon -> 58,
+  #crlf_len -> 2,
+  #byte_mask -> 255,
+  #crc_init -> 4294967295,
+};
+
+/// RFC 2046 multipart boundary prefix (`"--"`).
+local MP_DASH2 = [MP_K[#dash], MP_K[#dash]];
+
+/// RFC 2046 CRLF delimiter (`"\r\n"`).
+local MP_CRLF = [MP_K[#cr], MP_K[#lf]];
 
 /// Internal header parse state for one multipart part.
 local struct MpPartHdrs {
@@ -38,7 +57,7 @@ local mp_extract_quoted(buf: [int], start: int, end: int, key_eq: [int]) -> [int
     s = idx + key_eq.len;
     e = loop {
       initial .p = s;
-      while p < end && (buf[p] else #outOfBounds -> 0) != 34;
+      while p < end && (buf[p] else #outOfBounds -> 0) != MP_K[#quote];
       p' = p + 1;
     }.p;
     if e >= end then [] else buf.slice(s, e)
@@ -60,14 +79,14 @@ local mp_parse_part_headers(body: [int], start: int) -> MpPartHdrs {
       herr' = true;
     } else if le == hp {
       hdone' = true;
-      hp' = le + 2;
+      hp' = le + MP_K[#crlf_len];
     } else if hcnt >= MP_K[#max_hdrs] {
       herr' = true;
     } else {
       hcnt' = hcnt + 1;
       col = loop {
         initial .p = hp;
-        while p < le && (body[p] else #outOfBounds -> 0) != 58;
+        while p < le && (body[p] else #outOfBounds -> 0) != MP_K[#colon];
         p' = p + 1;
       }.p;
       nsp = ByteSpan(off: hp, len: col - hp);
@@ -79,7 +98,7 @@ local mp_parse_part_headers(body: [int], start: int) -> MpPartHdrs {
         ve = http_trim_right(body, vs, le);
         ctype' = body.slice(vs, ve);
       };
-      hp' = le + 2;
+      hp' = le + MP_K[#crlf_len];
     };
   };
   MpPartHdrs(
@@ -102,12 +121,12 @@ http1_extract_boundary(raw: [int], ct: ByteSpan) -> [int] | #badRequest {
     idx = http_kmp_find(raw, ct, key);
     if idx < 0 { #badRequest } else {
       vs = idx + key.len;
-      quoted = vs < end && (raw[vs] else #outOfBounds -> 0) == 34;
+      quoted = vs < end && (raw[vs] else #outOfBounds -> 0) == MP_K[#quote];
       s = if quoted then vs + 1 else vs;
       ve = loop {
         initial .p = s;
         while p < end
-          && (if quoted then (raw[p] else #outOfBounds -> 0) != 34 else !((raw[p]
+          && (if quoted then (raw[p] else #outOfBounds -> 0) != MP_K[#quote] else !((raw[p]
             else #outOfBounds -> 0) is int[9, 32, 59]));
         p' = p + 1;
       }.p;
@@ -120,9 +139,9 @@ http1_extract_boundary(raw: [int], ct: ByteSpan) -> [int] | #badRequest {
       }.ok;
       if quoted && ve >= end
         || blen < 1
-        || blen > 70
+        || blen > MP_K[#max_bnd]
         || !bnd_ok
-        || (raw[ve - 1] else #outOfBounds -> 0) == 32 { #badRequest } else { raw.slice(s, ve) }
+        || (raw[ve - 1] else #outOfBounds -> 0) == MP_K[#sp] { #badRequest } else { raw.slice(s, ve) }
     }
   }
 }
@@ -131,8 +150,8 @@ http1_extract_boundary(raw: [int], ct: ByteSpan) -> [int] | #badRequest {
 http1_parse_multipart(body: [int], boundary: [int], max_parts: int) -> [MultipartPart]
   | #badRequest
   | #payloadTooLarge {
-  delim = http_append_bytes([45, 45], boundary);
-  crlf_delim = http_append_bytes([13, 10], delim);
+  delim = http_append_bytes(MP_DASH2, boundary);
+  crlf_delim = http_append_bytes(MP_CRLF, delim);
   first = http_kmp_find(body, ByteSpan(off: 0, len: body.len), delim);
   if boundary.len == 0 || first < 0 { #badRequest } else {
     lp = loop {
@@ -143,14 +162,14 @@ http1_parse_multipart(body: [int], boundary: [int], max_parts: int) -> [Multipar
       while !done && err == #ok;
       b0 = body[pos] else #outOfBounds -> -1;
       b1 = body[pos + 1] else #outOfBounds -> -1;
-      if b0 == 45 && b1 == 45 {
+      if b0 == MP_K[#dash] && b1 == MP_K[#dash] {
         done' = true;
-      } else if b0 != 13 || b1 != 10 {
+      } else if b0 != MP_K[#cr] || b1 != MP_K[#lf] {
         err' = #badRequest;
       } else if parts.len >= max_parts {
         err' = #payloadTooLarge;
       } else {
-        hdr = mp_parse_part_headers(body, pos + 2);
+        hdr = mp_parse_part_headers(body, pos + MP_K[#crlf_len]);
         if !hdr.ok {
           err' = #badRequest;
         } else {
@@ -183,21 +202,21 @@ http1_stream_upload_stats(body: [int], parts: [MultipartPart]) -> HttpUploadStat
     sum = loop i {
       initial .s = 0;
       while i < body.len;
-      s' = s + bitAnd(body[i] else #outOfBounds -> 0, 0xFF);
+      s' = s + bitAnd(body[i] else #outOfBounds -> 0, MP_K[#byte_mask]);
     }.s;
-    crc = bitXor(http_crc32_update(tbl, 4294967295, body, 0, body.len), 4294967295);
+    crc = bitXor(http_crc32_update(tbl, MP_K[#crc_init], body, 0, body.len), MP_K[#crc_init]);
     HttpUploadStats(total_bytes: body.len, byte_sum: sum, crc32: crc, part_count: 1)
   } else {
     lp = loop i {
       initial .tot = 0;
       initial .sum = 0;
-      initial .crc = 4294967295;
+      initial .crc = MP_K[#crc_init];
       while i < parts.len;
       pt = parts[i] else #outOfBounds -> MultipartPart();
       p_sum = loop j {
         initial .s = 0;
         while j < pt.body_len;
-        s' = s + bitAnd(body[pt.body_off + j] else #outOfBounds -> 0, 0xFF);
+        s' = s + bitAnd(body[pt.body_off + j] else #outOfBounds -> 0, MP_K[#byte_mask]);
       }.s;
       tot' = tot + pt.body_len;
       sum' = sum + p_sum;
@@ -206,7 +225,7 @@ http1_stream_upload_stats(body: [int], parts: [MultipartPart]) -> HttpUploadStat
     HttpUploadStats(
       total_bytes: lp.tot,
       byte_sum: lp.sum,
-      crc32: bitXor(lp.crc, 4294967295),
+      crc32: bitXor(lp.crc, MP_K[#crc_init]),
       part_count: parts.len,
     )
   }

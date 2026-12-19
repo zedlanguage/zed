@@ -1,7 +1,46 @@
 //! Fail-closed RFC 9112 HTTP/1.1 parser & serializer (`zed/lib/net.zed`, `PortCaps = []`): pure
 //! anti-smuggling and anti-CRLF wire codec with zero host socket dependencies.
 
-// --- 1. Strict HTTP/1.1 Byte Classification & Early-Stopping Scanners ---
+// --- 1. Wire Constants, Byte Classification & Early-Stopping Scanners ---
+
+/// Auto-total map of ASCII control/delimiter bytes and radix offsets for HTTP/1.1 wire parsing.
+local NET_C = { #tb -> 9, #lf -> 10, #cr -> 13, #sp -> 32, #z0 -> 48, #co -> 58, #uA -> 65, #bm -> 255 };
+
+local NET_R = { #hu -> 55, #hl -> 87, #al -> 26, #db -> 10, #hb -> 16, #cl -> 2 };
+
+/// Auto-total map of HTTP/1.1 parser sentinels and DoS bounds.
+local NET_L = { #eof -> -1, #bad -> -2, #mDec -> 10, #mHex -> 7, #mHdr -> 256, #mBn -> 16384 };
+
+local NET_U = {
+  #uMul -> 100000000,
+  #uMax -> 1000000000,
+  #uOv -> 1000000001,
+  #cMul -> 1048576,
+  #cMax -> 16777216,
+};
+
+/// Grouped wire byte sequences for HTTP/1.1 parsing, serialization, and self-checks.
+local NET_W = {
+  #http11 -> [72, 84, 84, 80, 47, 49, 46, 49],
+  #cl -> [99, 111, 110, 116, 101, 110, 116, 45, 108, 101, 110, 103, 116, 104],
+  #te -> [116, 114, 97, 110, 115, 102, 101, 114, 45, 101, 110, 99, 111, 100, 105, 110, 103],
+  #chunked -> [99, 104, 117, 110, 107, 101, 100],
+  #host -> [104, 111, 115, 116],
+  #verHost -> [32, 72, 84, 84, 80, 47, 49, 46, 49, 13, 10, 72, 111, 115, 116, 58, 32],
+  #clHdr -> [13, 10, 67, 111, 110, 116, 101, 110, 116, 45, 76, 101, 110, 103, 116, 104, 58, 32],
+  #crlf2 -> [13, 10, 13, 10],
+  #post -> [80, 79, 83, 84],
+  #api -> [47, 97, 112, 105],
+  #zed -> [122, 101, 100],
+  #get -> [71, 69, 84],
+  #health -> [47, 104, 101, 97, 108, 116, 104],
+  #exIo -> [101, 120, 46, 105, 111],
+  #ok -> [111, 107],
+  #ex -> [101, 120],
+  #crlfTgt -> [47, 13, 10, 88],
+  #badM -> [71, 69, 84, 47, 49],
+  #slash -> [47],
+};
 
 /// Returns `true` iff [b] is a valid RFC 9110 HTTP token byte (`tchar`).
 http_is_tchar(
@@ -9,7 +48,7 @@ http_is_tchar(
 ) -> bool = b is int[33, 35..=39, 42..=43, 45..=46, 48..=57, 65..=90, 94..=96, 97..=122, 124, 126];
 
 /// Lowercases an ASCII uppercase byte [b].
-http_lower_ascii(b: int) -> int = if b is int[65..=90] then b + 32 else b;
+http_lower_ascii(b: int) -> int = if b is int[65..=90] then b + NET_C[#sp] else b;
 
 /// Compares `[start, end)` in [buf] against [target], case-insensitively when [ci] is `true`.
 local http_eq_bytes(buf: [int], start: int, end: int, target: [int], ci: bool) -> bool {
@@ -18,9 +57,9 @@ local http_eq_bytes(buf: [int], start: int, end: int, target: [int], ci: bool) -
     loop i {
       initial .ok = true;
       while i < span && ok;
-      raw_a = buf[start + i] else #outOfBounds -> -1;
+      raw_a = buf[start + i] else #outOfBounds -> NET_L[#eof];
       a = if ci then http_lower_ascii(raw_a) else raw_a;
-      ok' = a == (target[i] else #outOfBounds -> -2);
+      ok' = a == (target[i] else #outOfBounds -> NET_L[#bad]);
     }.ok
   }
 }
@@ -56,20 +95,20 @@ http_has_forbidden_ctl(buf: [int], allow_tab: bool) -> bool = loop i {
   initial .bad = false;
   while i < buf.len() && !bad;
   b = buf[i] else #outOfBounds -> 0;
-  is_ctl = b <= 32 || b == 127;
-  bad' = (if allow_tab && b == 9 then false else is_ctl) || b > 255;
+  bad' = !(b is int[33..=126, 128..=255] || allow_tab && b == NET_C[#tb]);
 }.bad;
 
 /// Finds next CRLF starting at [pos] in [raw]; returns index of CR, `-1` on EOF, or `-2` on bare CR/LF.
 http_find_crlf(raw: [int], pos: int) -> int {
   n = raw.len();
   loop i {
-    initial .found = -1;
-    while pos + i < n && found == -1;
+    initial .found = NET_L[#eof];
+    while pos + i < n && found == NET_L[#eof];
     p = pos + i;
-    b = raw[p] else #outOfBounds -> -1;
-    nxt = if p + 1 < n then (raw[p + 1] else #outOfBounds -> -1) else -1;
-    found' = if b == 13 then if nxt == 10 then p else -2 else if b == 10 then -2 else -1;
+    b = raw[p] else #outOfBounds -> NET_L[#eof];
+    nxt = if p + 1 < n then (raw[p + 1] else #outOfBounds -> NET_L[#eof]) else NET_L[#eof];
+    found' = if b == NET_C[#cr] then if nxt == NET_C[#lf] then p else NET_L[#bad] else if b
+      == NET_C[#lf] then NET_L[#bad] else NET_L[#eof];
   }.found
 }
 
@@ -91,15 +130,15 @@ http_trim_right(raw: [int], start: int, end: int) -> int = loop i {
 http_parse_uint_strict(raw: [int], start: int, end: int) -> int | #httpInvalidHeader {
   s = http_trim_left(raw, start, end);
   e = http_trim_right(raw, s, end);
-  if s >= e || e - s > 10 { #httpInvalidHeader } else {
+  if s >= e || e - s > NET_L[#mDec] { #httpInvalidHeader } else {
     lp = loop i {
       initial .val = 0;
       initial .ok = true;
       while s + i < e && ok;
       b = raw[s + i] else #outOfBounds -> 0;
       is_d = b is int[48..=57];
-      next_v = if is_d && val <= 100000000 then val * 10 + (b - 48) else 1000000001;
-      ok' = is_d && next_v <= 1000000000;
+      next_v = if is_d && val <= NET_U[#uMul] then val * NET_R[#db] + (b - NET_C[#z0]) else NET_U[#uOv];
+      ok' = is_d && next_v <= NET_U[#uMax];
       val' = next_v;
     };
     if lp.ok then lp.val else #httpInvalidHeader
@@ -107,27 +146,27 @@ http_parse_uint_strict(raw: [int], start: int, end: int) -> int | #httpInvalidHe
 }
 
 /// Decodes ASCII hex byte [b] to `0..=15`, or `-1` if invalid.
-http_hex_val(b: int) -> int = if b is int[48..=57] then b - 48 else if b is int[65..=70] then b
-  - 55 else if b is int[97..=102] then b - 87 else -1;
+http_hex_val(b: int) -> int = if b is int[48..=57] then b - NET_C[#z0] else if b is int[65..=70] then b
+  - NET_R[#hu] else if b is int[97..=102] then b - NET_R[#hl] else NET_L[#eof];
 
 /// Parses a chunk-size hex prefix (`1..=7` hex digits, capped at 16 MiB); returns `-1` on error.
 http_parse_hex_chunk_size(raw: [int], start: int, end: int) -> int {
-  if start >= end || end - start > 7 { -1 } else {
+  if start >= end || end - start > NET_L[#mHex] { NET_L[#eof] } else {
     lp = loop i {
       initial .val = 0;
       initial .ok = true;
       while start + i < end && ok;
-      d = http_hex_val(raw[start + i] else #outOfBounds -> -1);
-      ok' = d >= 0 && val <= 1048576;
-      val' = if d >= 0 then val * 16 + d else 0;
+      d = http_hex_val(raw[start + i] else #outOfBounds -> NET_L[#eof]);
+      ok' = d >= 0 && val <= NET_U[#cMul];
+      val' = if d >= 0 then val * NET_R[#hb] + d else 0;
     };
-    if lp.ok && lp.val <= 16777216 then lp.val else -1
+    if lp.ok && lp.val <= NET_U[#cMax] then lp.val else NET_L[#eof]
   }
 }
 
 /// Strict RFC 9112 §7.1 single-pass O(N) chunked body validator; returns decoded byte count or `-1`.
 http_validate_chunked_body(raw: [int], body_off: int) -> int = match http_chunked_body(raw, body_off) {
-  #httpSmuggling -> -1,
+  #httpSmuggling -> NET_L[#eof],
   out -> out.len(),
 };
 
@@ -142,27 +181,27 @@ http_chunked_body(raw: [int], body_off: int) -> [int] | #httpSmuggling {
     initial .err = false;
     while !done && !err && step <= n;
     cr = http_find_crlf(raw, pos);
-    sz = if cr > pos then http_parse_hex_chunk_size(raw, pos, cr) else -1;
-    ds = cr + 2;
+    sz = if cr > pos then http_parse_hex_chunk_size(raw, pos, cr) else NET_L[#eof];
+    ds = cr + NET_R[#cl];
     z_ok = sz == 0
-      && ds + 2 == n
-      && (raw[ds] else #outOfBounds -> 0) == 13
-      && (raw[ds + 1] else #outOfBounds -> 0) == 10;
+      && ds + NET_R[#cl] == n
+      && (raw[ds] else #outOfBounds -> 0) == NET_C[#cr]
+      && (raw[ds + 1] else #outOfBounds -> 0) == NET_C[#lf];
     ce = ds + sz;
     c_ok = sz > 0
-      && ce + 2 <= n
-      && (raw[ce] else #outOfBounds -> 0) == 13
-      && (raw[ce + 1] else #outOfBounds -> 0) == 10;
+      && ce + NET_R[#cl] <= n
+      && (raw[ce] else #outOfBounds -> 0) == NET_C[#cr]
+      && (raw[ce + 1] else #outOfBounds -> 0) == NET_C[#lf];
     err' = sz == 0 && !z_ok || sz != 0 && !c_ok;
     done' = z_ok;
     out' = if c_ok {
       loop j {
         initial .acc = out;
         while j < sz;
-        acc' = acc.push(bitAnd(raw[ds + j] else #outOfBounds -> 0, 0xFF));
+        acc' = acc.push(bitAnd(raw[ds + j] else #outOfBounds -> 0, NET_C[#bm]));
       }.acc
     } else { out };
-    pos' = if c_ok then ce + 2 else if z_ok then n else pos;
+    pos' = if c_ok then ce + NET_R[#cl] else if z_ok then n else pos;
   };
   if lp.done && !lp.err then lp.out else #httpSmuggling
 }
@@ -207,28 +246,25 @@ struct HttpReqLine { ok: bool = false, crlf_bad: bool = false, method_len: int =
 
 http_validate_request_line(raw: [int], line_end: int) -> HttpReqLine {
   lp = loop i {
-    initial .sp1 = -1;
-    initial .sp2 = -1;
+    initial .sp1 = NET_L[#eof];
+    initial .sp2 = NET_L[#eof];
     initial .extra_sp = false;
     initial .bad_ctl = false;
     while i < line_end;
     b = raw[i] else #outOfBounds -> 0;
-    is_sp = b == 32;
-    bad_ctl' = bad_ctl || b < 32 || b == 127 || b > 255;
-    extra_sp' = extra_sp || is_sp && sp1 != -1 && sp2 != -1;
-    sp2' = if is_sp && sp1 != -1 && sp2 == -1 { i } else { sp2 };
-    sp1' = if is_sp && sp1 == -1 { i } else { sp1 };
+    is_sp = b == NET_C[#sp];
+    bad_ctl' = bad_ctl || !(b is int[32..=126, 128..=255]);
+    extra_sp' = extra_sp || is_sp && sp1 != NET_L[#eof] && sp2 != NET_L[#eof];
+    sp2' = if is_sp && sp1 != NET_L[#eof] && sp2 == NET_L[#eof] { i } else { sp2 };
+    sp1' = if is_sp && sp1 == NET_L[#eof] { i } else { sp1 };
   };
-  m_ok = if lp.sp1 <= 0 { false } else {
-    ml = loop i {
+  m_ok = lp.sp1 > 0
+    && loop i {
       initial .ok = true;
       while i < lp.sp1 && ok;
       ok' = http_is_tchar(raw[i] else #outOfBounds -> 0);
-    };
-    ml.ok
-  };
-  // RFC 9112 §2.6 requires exact case-sensitive uppercase `HTTP/1.1`.
-  ver_ok = lp.sp2 > lp.sp1 + 1 && http_eq_exact(raw, lp.sp2 + 1, line_end, [72, 84, 84, 80, 47, 49, 46, 49]);
+    }.ok;
+  ver_ok = lp.sp2 > lp.sp1 + 1 && http_eq_exact(raw, lp.sp2 + 1, line_end, NET_W[#http11]);
   {
     ok: m_ok && !lp.extra_sp && !lp.bad_ctl && ver_ok,
     crlf_bad: lp.bad_ctl,
@@ -240,53 +276,39 @@ http_validate_request_line(raw: [int], line_end: int) -> HttpReqLine {
 http_parse_header_line(raw: [int], start: int, end: int) -> HttpHeaderInfo {
   first = raw[start] else #outOfBounds -> 0;
   obs_fold = first is int[9, 32];
-  lp_col = loop i {
-    initial .col = -1;
-    while start + i < end && col == -1;
-    b = raw[start + i] else #outOfBounds -> 0;
-    col' = if b == 58 { start + i } else { -1 };
-  };
-  col = lp_col.col;
-  name_ok = if col <= start { false } else {
-    nl = loop i {
+  col = loop i {
+    initial .c = NET_L[#eof];
+    while start + i < end && c == NET_L[#eof];
+    c' = if (raw[start + i] else #outOfBounds -> 0) == NET_C[#co] { start + i } else { NET_L[#eof] };
+  }.c;
+  name_ok = col > start
+    && loop i {
       initial .ok = true;
       while start + i < col && ok;
       ok' = http_is_tchar(raw[start + i] else #outOfBounds -> 0);
-    };
-    nl.ok
-  };
-  val_ctl_bad = if col < 0 { false } else {
-    vl = loop i {
+    }.ok;
+  val_ctl_bad = col >= 0
+    && loop i {
       initial .bad = false;
       while col + 1 + i < end && !bad;
       b = raw[col + 1 + i] else #outOfBounds -> 0;
-      bad' = b < 32 && b != 9 || b == 127 || b > 255;
-    };
-    vl.bad
-  };
+      bad' = !(b is int[9, 32..=126, 128..=255]);
+    }.bad;
   vs = if col >= 0 { http_trim_left(raw, col + 1, end) } else { end };
   ve = if col >= 0 { http_trim_right(raw, vs, end) } else { end };
-  is_cl = name_ok
-    && http_eq_ci(raw, start, col, [99, 111, 110, 116, 101, 110, 116, 45, 108, 101, 110, 103, 116, 104]);
-  is_te = name_ok
-    && http_eq_ci(
-      raw,
-      start,
-      col,
-      [116, 114, 97, 110, 115, 102, 101, 114, 45, 101, 110, 99, 111, 100, 105, 110, 103],
-    );
-  te_chunked = is_te && http_eq_ci(raw, vs, ve, [99, 104, 117, 110, 107, 101, 100]);
-  is_host = name_ok && http_eq_ci(raw, start, col, [104, 111, 115, 116]);
-  host_ok = if !is_host || vs >= ve { false } else {
-    hl = loop i {
+  is_cl = name_ok && http_eq_ci(raw, start, col, NET_W[#cl]);
+  is_te = name_ok && http_eq_ci(raw, start, col, NET_W[#te]);
+  te_chunked = is_te && http_eq_ci(raw, vs, ve, NET_W[#chunked]);
+  is_host = name_ok && http_eq_ci(raw, start, col, NET_W[#host]);
+  host_ok = is_host
+    && vs < ve
+    && loop i {
       initial .ok = true;
       while vs + i < ve && ok;
-      b = raw[vs + i] else #outOfBounds -> 0;
-      ok' = b > 32 && b != 127 && b <= 255;
-    };
-    hl.ok
-  };
-  cl_val = if is_cl then (http_parse_uint_strict(raw, col + 1, end) else #httpInvalidHeader -> -1) else 0;
+      ok' = (raw[vs + i] else #outOfBounds -> 0) is int[33..=126, 128..=255];
+    }.ok;
+  cl_val = if is_cl then (http_parse_uint_strict(raw, col + 1, end)
+    else #httpInvalidHeader -> NET_L[#eof]) else 0;
   { obs_fold:, name_ok:, val_ctl_bad:, is_cl:, is_te:, te_chunked:, is_host:, host_ok:, cl_val: }
 }
 
@@ -313,16 +335,18 @@ local http_scan_headers(raw: [int], start_pos: int) -> HttpHdrScan = loop step {
   initial .has_te = false;
   initial .cl_len = 0;
   initial .body_off = 0;
-  while step < 256 && !done && err is #ok;
+  while step < NET_L[#mHdr] && !done && err is #ok;
   line_end = http_find_crlf(raw, pos);
   is_blank = line_end == pos;
   hl = if line_end > pos then http_parse_header_line(raw, pos, line_end) else HttpHeaderInfo();
   next_err: #ok | #httpCrlfInjection | #httpSmuggling | #httpInvalidHeader | #httpMalformed = if line_end
-    == -2 { #httpCrlfInjection } else if line_end == -1 { #httpMalformed } else if is_blank {
-    #ok
-  } else if hl.obs_fold { #httpSmuggling } else if hl.val_ctl_bad { #httpCrlfInjection } else if !hl.name_ok
-    || hl.is_cl && hl.cl_val < 0
-    || hl.is_host && !hl.host_ok { #httpInvalidHeader } else if hl.is_cl && has_cl
+    == NET_L[#bad] { #httpCrlfInjection } else if line_end == NET_L[#eof] {
+    #httpMalformed
+  } else if is_blank { #ok } else if hl.obs_fold { #httpSmuggling } else if hl.val_ctl_bad {
+    #httpCrlfInjection
+  } else if !hl.name_ok || hl.is_cl && hl.cl_val < 0 || hl.is_host && !hl.host_ok {
+    #httpInvalidHeader
+  } else if hl.is_cl && has_cl
     || hl.is_te && has_te
     || hl.is_cl && has_te
     || hl.is_te && has_cl
@@ -331,13 +355,13 @@ local http_scan_headers(raw: [int], start_pos: int) -> HttpHdrScan = loop step {
   is_ok = next_err is #ok;
   err' = next_err;
   done' = is_blank;
-  body_off' = if is_blank then pos + 2 else body_off;
+  body_off' = if is_blank then pos + NET_R[#cl] else body_off;
   h_count' = if is_ok && !is_blank then h_count + 1 else h_count;
   host_count' = if is_ok && !is_blank && hl.is_host then host_count + 1 else host_count;
   has_cl' = has_cl || is_ok && !is_blank && hl.is_cl;
   has_te' = has_te || is_ok && !is_blank && hl.is_te;
   cl_len' = if is_ok && !is_blank && hl.is_cl then hl.cl_val else cl_len;
-  pos' = if is_ok && !is_blank then line_end + 2 else pos;
+  pos' = if is_ok && !is_blank then line_end + NET_R[#cl] else pos;
 };
 
 /// Strict RFC 9112 HTTP/1.1 parser rejecting [#httpCrlfInjection], [#httpSmuggling], [#httpInvalidHeader],
@@ -348,10 +372,10 @@ http_parse_request(raw: [int]) -> HttpRequest
   | #httpSmuggling
   | #httpInvalidHeader {
   rline_end = http_find_crlf(raw, 0);
-  if rline_end == -2 { #httpCrlfInjection } else if rline_end <= 0 { #httpMalformed } else {
+  if rline_end == NET_L[#bad] { #httpCrlfInjection } else if rline_end <= 0 { #httpMalformed } else {
     rl = http_validate_request_line(raw, rline_end);
     if rl.crlf_bad { #httpCrlfInjection } else if !rl.ok { #httpMalformed } else {
-      lp = http_scan_headers(raw, rline_end + 2);
+      lp = http_scan_headers(raw, rline_end + NET_R[#cl]);
       match lp.err {
         #httpCrlfInjection -> #httpCrlfInjection,
         #httpSmuggling -> #httpSmuggling,
@@ -395,20 +419,20 @@ http_parse_request(raw: [int]) -> HttpRequest
 http_append_bytes(dst: [int], src: [int]) -> [int] = loop i {
   initial .acc = dst;
   while i < src.len();
-  acc' = acc.push(bitAnd(src[i] else #outOfBounds -> 0, 0xFF));
+  acc' = acc.push(bitAnd(src[i] else #outOfBounds -> 0, NET_C[#bm]));
 }.acc;
 
 /// Formats non-negative integer [n] as ASCII decimal bytes.
 http_uint_ascii(n: int) -> [int] {
-  if n <= 0 { [48] } else {
+  if n <= 0 { [NET_C[#z0]] } else {
     rev = loop {
       initial cur = n;
       initial .rev: [int] = [];
       while cur > 0;
-      rev' = rev.push(48 + cur mod 10);
-      cur' = cur div 10;
+      rev' = rev.push(NET_C[#z0] + cur mod NET_R[#db]);
+      cur' = cur div NET_R[#db];
     }.rev;
-    for i in 0..<rev.len() { rev[rev.len() - 1 - i] else #outOfBounds -> 48 }
+    for i in 0..<rev.len() { rev[rev.len() - 1 - i] else #outOfBounds -> NET_C[#z0] }
   }
 }
 
@@ -425,33 +449,26 @@ http_serialize_request(method: [int], target: [int], host: [int], body: [int]) -
     || http_has_forbidden_ctl(host, false) { #httpCrlfInjection } else if !http_is_valid_token(method) {
     #httpInvalidHeader
   } else {
-    p0 = http_append_bytes([], method).push(32);
-    p1 = http_append_bytes(p0, target);
-    p2 = http_append_bytes(p1, [32, 72, 84, 84, 80, 47, 49, 46, 49, 13, 10, 72, 111, 115, 116, 58, 32]);
-    p3 = http_append_bytes(p2, host);
-    p4 = http_append_bytes(
-      p3,
-      [13, 10, 67, 111, 110, 116, 101, 110, 116, 45, 76, 101, 110, 103, 116, 104, 58, 32],
-    );
-    p5 = http_append_bytes(p4, http_uint_ascii(body.len()));
-    p6 = http_append_bytes(p5, [13, 10, 13, 10]);
-    http_append_bytes(p6, body)
+    p1 = http_append_bytes(http_append_bytes([], method).push(NET_C[#sp]), target);
+    p3 = http_append_bytes(http_append_bytes(p1, NET_W[#verHost]), host);
+    p5 = http_append_bytes(http_append_bytes(p3, NET_W[#clHdr]), http_uint_ascii(body.len()));
+    http_append_bytes(http_append_bytes(p5, NET_W[#crlf2]), body)
   }
 }
 
 // --- 3. Benchmark Entrypoint & Self-Check ---
 
 /// Returns the self-check sentinel vector.
-http_sentinel_bytes() -> [int] = [255];
+http_sentinel_bytes() -> [int] = [NET_C[#bm]];
 
 /// Strictly O(N) HTTP/1.1 serialize + parse round-trip over an [n]-byte request body.
 net_bench_http_bytes(n: int) -> int {
-  count = if n < 0 then 0 else if n > 16384 then 16384 else n;
+  count = if n < 0 then 0 else if n > NET_L[#mBn] then NET_L[#mBn] else n;
   wire = http_serialize_request(
-    [80, 79, 83, 84],
-    [47, 97, 112, 105],
-    [122, 101, 100],
-    for i in 0..<count { 65 + i mod 26 },
+    NET_W[#post],
+    NET_W[#api],
+    NET_W[#zed],
+    for i in 0..<count { NET_C[#uA] + i mod NET_R[#al] },
   )
     else (#httpCrlfInjection | #httpInvalidHeader) -> [];
   req = http_parse_request(wire)
@@ -461,26 +478,21 @@ net_bench_http_bytes(n: int) -> int {
 
 /// Runs HTTP/1.1 request round-trip and CRLF/method rejection self-checks.
 http_self_check() -> int {
-  wire = http_serialize_request(
-    [71, 69, 84],
-    [47, 104, 101, 97, 108, 116, 104],
-    [101, 120, 46, 105, 111],
-    [111, 107],
-  )
+  wire = http_serialize_request(NET_W[#get], NET_W[#health], NET_W[#exIo], NET_W[#ok])
     else (#httpCrlfInjection | #httpInvalidHeader) -> [];
   req = http_parse_request(wire)
     else (#httpMalformed | #httpCrlfInjection | #httpSmuggling | #httpInvalidHeader) -> HttpRequest();
-  crlf_rej = http_serialize_request([71, 69, 84], [47, 13, 10, 88], [101, 120], [])
+  crlf_rej = http_serialize_request(NET_W[#get], NET_W[#crlfTgt], NET_W[#ex], [])
     else #httpCrlfInjection -> http_sentinel_bytes(), #httpInvalidHeader -> [];
-  bad_m = http_serialize_request([71, 69, 84, 47, 49], [47], [101, 120], [])
+  bad_m = http_serialize_request(NET_W[#badM], NET_W[#slash], NET_W[#ex], [])
     else #httpInvalidHeader -> http_sentinel_bytes(), #httpCrlfInjection -> [];
-  ok1 = if req.method_len == 3
-    && req.target_len == 7
+  ok1 = if req.method_len == NET_W[#get].len()
+    && req.target_len == NET_W[#health].len()
     && req.header_count == 2
-    && req.content_length == 2
-    && req.body_len == 2 then 1 else 0;
+    && req.content_length == NET_W[#ok].len()
+    && req.body_len == NET_W[#ok].len() then 1 else 0;
   ok2 = if crlf_rej.len() == 1 && bad_m.len() == 1 then 1 else 0;
-  ok1 * 10 + ok2
+  ok1 * NET_R[#db] + ok2
 }
 
 /// Runs the standalone module self-check via [http_self_check].

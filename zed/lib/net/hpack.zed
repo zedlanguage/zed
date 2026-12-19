@@ -20,6 +20,12 @@ local HP_K = {
   #max_decoded_bytes -> 65536,
 };
 
+/// RFC 7541 §6 wire prefix-bit widths (`4..=7`).
+local HP_PRE = { #idx -> 7, #str -> 7, #lit_idx -> 6, #size -> 5, #lit_no_idx -> 4 };
+
+/// RFC 7541 §6 wire representation bitmasks.
+local HP_MASK = { #byte -> 255, #idx -> 128, #huff -> 128, #lit_idx -> 64, #size -> 32 };
+
 /// Stateful HPACK encoder/decoder context carrying dynamic table and prebuilt Huffman table.
 struct HpackContext {
   max_protocol_size: int = 4096,
@@ -219,15 +225,15 @@ local hp_find_header(ctx: HpackContext, h: HttpHeader) -> HpackFindOut {
 local hp_encode_str(dst: [int], huff: HpackHuffTable, raw: [int], use_huffman: bool) -> [int] {
   if use_huffman {
     enc = hpack_huff_encode_with(huff, raw);
-    http_append_bytes(hpack_encode_int(dst, 7, 128, enc.len), enc)
-  } else { http_append_bytes(hpack_encode_int(dst, 7, 0, raw.len), raw) }
+    http_append_bytes(hpack_encode_int(dst, HP_PRE[#str], HP_MASK[#huff], enc.len), enc)
+  } else { http_append_bytes(hpack_encode_int(dst, HP_PRE[#str], 0, raw.len), raw) }
 }
 
 /// Decodes one HPACK string literal (raw or Huffman) starting at [off] in [buf].
 local hp_decode_str(buf: [int], off: int, huff: HpackHuffTable) -> HpackStrOut | #hpackError {
   if off < 0 || off >= buf.len { #hpackError } else {
-    is_huff = bitAnd(buf[off] else #outOfBounds -> 0, 128) != 0;
-    match hpack_decode_int(buf, off, 7) {
+    is_huff = bitAnd(buf[off] else #outOfBounds -> 0, HP_MASK[#huff]) != 0;
+    match hpack_decode_int(buf, off, HP_PRE[#str]) {
       #hpackError -> #hpackError,
       lo -> if lo.next_off + lo.value > buf.len { #hpackError } else {
         raw = buf.slice(lo.next_off, lo.next_off + lo.value);
@@ -246,9 +252,9 @@ local hp_decode_str(buf: [int], off: int, huff: HpackHuffTable) -> HpackStrOut |
 hpack_encode(ctx: HpackContext, headers: [HttpHeader], use_huffman: bool) -> HpackEncodeOut {
   init_out: [int] = if ctx.pending_size_update >= 0 {
     p0 = if ctx.pending_min_size >= 0 && ctx.pending_min_size < ctx.pending_size_update {
-      hpack_encode_int([], 5, 32, ctx.pending_min_size)
+      hpack_encode_int([], HP_PRE[#size], HP_MASK[#size], ctx.pending_min_size)
     } else { [] };
-    hpack_encode_int(p0, 5, 32, ctx.pending_size_update)
+    hpack_encode_int(p0, HP_PRE[#size], HP_MASK[#size], ctx.pending_size_update)
   } else { [] };
   c0 = if ctx.pending_size_update >= 0 { ctx with { pending_size_update = -1, pending_min_size = -1 } } else {
     ctx
@@ -260,13 +266,13 @@ hpack_encode(ctx: HpackContext, headers: [HttpHeader], use_huffman: bool) -> Hpa
     h = headers[i] else #outOfBounds -> HttpHeader();
     hit = hp_find_header(c, h);
     if hit.exact_idx > 0 {
-      out' = hpack_encode_int(out, 7, 128, hit.exact_idx);
+      out' = hpack_encode_int(out, HP_PRE[#idx], HP_MASK[#idx], hit.exact_idx);
     } else if hit.name_idx > 0 {
-      p0 = hpack_encode_int(out, 6, 64, hit.name_idx);
+      p0 = hpack_encode_int(out, HP_PRE[#lit_idx], HP_MASK[#lit_idx], hit.name_idx);
       out' = hp_encode_str(p0, c.huff, h.value, use_huffman);
       c' = hpack_dyn_insert(c, h);
     } else {
-      p0 = out.push(64);
+      p0 = out.push(HP_MASK[#lit_idx]);
       p1 = hp_encode_str(p0, c.huff, h.name, use_huffman);
       out' = hp_encode_str(p1, c.huff, h.value, use_huffman);
       c' = hpack_dyn_insert(c, h);
@@ -322,10 +328,10 @@ local hp_decode_step(
   seen_hdr: bool,
   max_headers: int,
 ) -> (HpackContext, [HttpHeader], int, bool) | #hpackError {
-  b = bitAnd(block[pos] else #outOfBounds -> 0, 255);
-  if bitAnd(b, 128) != 0 {
+  b = bitAnd(block[pos] else #outOfBounds -> 0, HP_MASK[#byte]);
+  if bitAnd(b, HP_MASK[#idx]) != 0 {
     if headers.len >= max_headers { #hpackError } else {
-      match hpack_decode_int(block, pos, 7) {
+      match hpack_decode_int(block, pos, HP_PRE[#idx]) {
         #hpackError -> #hpackError,
         io -> match hpack_lookup_index(c, io.value) {
           #hpackError -> #hpackError,
@@ -333,16 +339,16 @@ local hp_decode_step(
         },
       }
     }
-  } else if bitAnd(b, 64) != 0 {
+  } else if bitAnd(b, HP_MASK[#lit_idx]) != 0 {
     if headers.len >= max_headers { #hpackError } else {
-      match hp_decode_literal(c, block, pos, 6, true) {
+      match hp_decode_literal(c, block, pos, HP_PRE[#lit_idx], true) {
         #hpackError -> #hpackError,
         (nc, hdr, np) -> (nc, headers.push(hdr), np, true),
       }
     }
-  } else if bitAnd(b, 32) != 0 {
+  } else if bitAnd(b, HP_MASK[#size]) != 0 {
     if seen_hdr { #hpackError } else {
-      match hpack_decode_int(block, pos, 5) {
+      match hpack_decode_int(block, pos, HP_PRE[#size]) {
         #hpackError -> #hpackError,
         io -> if io.value > c.max_protocol_size { #hpackError } else {
           (hp_evict(c, io.value) with { max_size = io.value }, headers, io.next_off, seen_hdr)
@@ -350,7 +356,7 @@ local hp_decode_step(
       }
     }
   } else if headers.len >= max_headers { #hpackError } else {
-    match hp_decode_literal(c, block, pos, 4, false) {
+    match hp_decode_literal(c, block, pos, HP_PRE[#lit_no_idx], false) {
       #hpackError -> #hpackError,
       (nc, hdr, np) -> (nc, headers.push(hdr), np, true),
     }

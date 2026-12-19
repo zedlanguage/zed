@@ -26,6 +26,8 @@ local H2W = { #h -> 9, #pf -> 24, #hp -> 4096, #w -> 65535, #pg -> 8, #b -> 255,
 
 local H2M = { #m31 -> 2147483647, #b31 -> 2147483648, #minF -> 16384, #maxF -> 16777215, #maxH -> 128 };
 
+local H2O = { #tO -> 3, #fO -> 4, #sO -> 5, #wO -> 4, #vO -> 2 };
+
 H2_DATA = H2_FT[#da];
 
 H2_HEADERS = H2_FT[#hd];
@@ -168,9 +170,9 @@ h2_decode_frame(b: [int], o: int, mfs: int) -> H2DecodeOut
     b0 = bitAnd(b[o] else #outOfBounds -> 0, H2W[#b]);
     b1 = bitAnd(b[o + 1] else #outOfBounds -> 0, H2W[#b]);
     plen = shl(b0, H2W[#s2]) + shl(b1, H2W[#s1]) + bitAnd(b[o + 2] else #outOfBounds -> 0, H2W[#b]);
-    ft = bitAnd(b[o + 3] else #outOfBounds -> 0, H2W[#b]);
-    fl = bitAnd(b[o + 4] else #outOfBounds -> 0, H2W[#b]);
-    sid = bitAnd(h2_u32be(b, o + 5), H2M[#m31]);
+    ft = bitAnd(b[o + H2O[#tO]] else #outOfBounds -> 0, H2W[#b]);
+    fl = bitAnd(b[o + H2O[#fO]] else #outOfBounds -> 0, H2W[#b]);
+    sid = bitAnd(h2_u32be(b, o + H2O[#sO]), H2M[#m31]);
     end = o + H2W[#h] + plen;
     if plen > mfs { #h2FrameSizeError } else if end > b.len { #incomplete } else {
       f0 = H2Frame(frame_type: ft, flags: fl, stream_id: sid, payload: b.slice(o + H2W[#h], end));
@@ -299,7 +301,7 @@ local h2_set(conn: H2Conn, f: H2Frame) -> H2StepOut | #h2ProtocolError | #h2Flow
     off = i * H2P[#str];
     id = shl(bitAnd(f.payload[off] else #outOfBounds -> 0, H2W[#b]), H2W[#s1])
       + bitAnd(f.payload[off + 1] else #outOfBounds -> 0, H2W[#b]);
-    val = h2_u32be(f.payload, off + 2);
+    val = h2_u32be(f.payload, off + H2O[#vO]);
     if id == H2P[#ht] {
       c' = c with { hpack_enc = hpack_set_max_size(c.hpack_enc, min(val, c.max_header_block_bytes)) };
     } else if id == H2P[#ep] && val != 0 && val != 1
@@ -423,7 +425,7 @@ h2_conn_step(conn: H2Conn, f: H2Frame) -> H2StepOut
       #hd -> h2_hdr(conn, f, false),
       #pr -> {
         dep = bitAnd(h2_u32be(f.payload, 0), H2M[#m31]);
-        wt = bitAnd(f.payload[4] else #outOfBounds -> 0, H2W[#b]) + 1;
+        wt = bitAnd(f.payload[H2O[#wO]] else #outOfBounds -> 0, H2W[#b]) + 1;
         if dep == f.stream_id then #h2ProtocolError else match h2_open(conn, f.stream_id, false) {
           #h2ProtocolError -> #h2ProtocolError,
           (c1, sl) -> {

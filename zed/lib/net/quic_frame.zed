@@ -10,9 +10,11 @@ local QG = { #md <-> 16, #ms <-> 17, #cc <-> 28, #ac <-> 29 };
 
 local QB = { #b -> 255, #v6 -> 63, #v14 -> 16383, #v30 -> 1073741823, #v62 -> 4611686018427387903 };
 
-local QM = { #u16 -> 65535, #u24 -> 16777215, #u32 -> 4294967295, #cid -> 20, #sm -> 15 };
+local QM = { #u16 -> 65535, #u24 -> 16777215, #u32 -> 4294967295, #cid -> 20, #sm -> 15, #ec -> 3 };
 
-local QN = { #b2 -> 64, #b4 -> 128, #b8 -> 192 };
+local QN = { #b2 -> 64, #b4 -> 128, #b8 -> 192, #m2 -> 3, #pt -> 4, #dl -> 5, #do -> 6, #lm -> 7 };
+
+local QS = { #s8 -> 8, #s16 -> 16, #s24 -> 24, #s32 -> 32 };
 
 QUIC_V1 = 1;
 
@@ -81,14 +83,14 @@ struct QuicFrameOut { frame: QuicFrame, next_off: int = 0 }
 local q_b(buf: [int], idx: int) -> int = bitAnd(buf[idx] else #outOfBounds -> 0, QB[#b]);
 
 local q_push_u32(dst: [int], v: int) -> [int] = dst
-  .push(bitAnd(shr(v, 24), QB[#b]))
-  .push(bitAnd(shr(v, 16), QB[#b]))
-  .push(bitAnd(shr(v, 8), QB[#b]))
+  .push(bitAnd(shr(v, QS[#s24]), QB[#b]))
+  .push(bitAnd(shr(v, QS[#s16]), QB[#b]))
+  .push(bitAnd(shr(v, QS[#s8]), QB[#b]))
   .push(bitAnd(v, QB[#b]));
 
 local q_ft_atom(ft: int) -> #pa | #pi | #ak | #ae | #cr | #st | #md | #ms | #cc | #ac | #unk = if ft
   >= QF[#st]
-  && ft <= QM[#sm] { #st } else if ft < 16 { QF.inv[ft] else #notFound -> #unk } else {
+  && ft <= QM[#sm] { #st } else if ft < QG[#md] { QF.inv[ft] else #notFound -> #unk } else {
   QG.inv[ft] else #notFound -> #unk
 };
 
@@ -96,9 +98,9 @@ local q_ft_atom(ft: int) -> #pa | #pi | #ak | #ae | #cr | #st | #md | #ms | #cc 
 quic_append_varint(dst: [int], val: int) -> [int] | #quicVarintOverflow = if val < 0 || val > QB[#v62] {
   #quicVarintOverflow
 } else if val <= QB[#v6] { dst.push(val) } else if val <= QB[#v14] {
-  dst.push(bitOr(QN[#b2], bitAnd(shr(val, 8), QB[#v6]))).push(bitAnd(val, QB[#b]))
-} else if val <= QB[#v30] { q_push_u32(dst, bitOr(shl(QN[#b4], 24), val)) } else {
-  q_push_u32(q_push_u32(dst, bitOr(shl(QN[#b8], 24), shr(val, 32))), val)
+  dst.push(bitOr(QN[#b2], bitAnd(shr(val, QS[#s8]), QB[#v6]))).push(bitAnd(val, QB[#b]))
+} else if val <= QB[#v30] { q_push_u32(dst, bitOr(shl(QN[#b4], QS[#s24]), val)) } else {
+  q_push_u32(q_push_u32(dst, bitOr(shl(QN[#b8], QS[#s24]), shr(val, QS[#s32]))), val)
 };
 
 /// Decodes an RFC 9000 §16 variable-length integer starting at [off] in [buf] with a 1-byte fast path.
@@ -110,17 +112,17 @@ quic_decode_varint(buf: [int], off: int) -> QuicVarintOut | #incomplete = if off
     v0 = bitAnd(b0, QB[#v6]);
     if b0 < QN[#b4] {
       if off + 2 > buf.len then #incomplete else QuicVarintOut(
-        value: shl(v0, 8) + q_b(buf, off + 1),
+        value: shl(v0, QS[#s8]) + q_b(buf, off + 1),
         next_off: off + 2,
       )
     } else if b0 < QN[#b8] {
       if off + 4 > buf.len then #incomplete else QuicVarintOut(
-        value: shl(v0, 24) + shl(q_b(buf, off + 1), 16) + shl(q_b(buf, off + 2), 8) + q_b(buf, off + 3),
+        value: shl(v0, QS[#s24]) + q_read_be(buf, off + 1, 3),
         next_off: off + 4,
       )
     } else if off + 8 > buf.len { #incomplete } else {
-      hi = shl(v0, 24) + shl(q_b(buf, off + 1), 16) + shl(q_b(buf, off + 2), 8) + q_b(buf, off + 3);
-      QuicVarintOut(value: shl(hi, 32) + q_read_be(buf, off + 4, 4), next_off: off + 8)
+      hi = shl(v0, QS[#s24]) + q_read_be(buf, off + 1, 3);
+      QuicVarintOut(value: shl(hi, QS[#s32]) + q_read_be(buf, off + 4, 4), next_off: off + 8)
     }
   }
 };
@@ -128,19 +130,18 @@ quic_decode_varint(buf: [int], off: int) -> QuicVarintOut | #incomplete = if off
 local q_pn_len(pn: int) -> int[1..=4] = if pn <= QB[#b] then 1 else if pn <= QM[#u16] then 2 else if pn
   <= QM[#u24] then 3 else 4;
 
-local q_append_pn(dst: [int], pn: int, plen: int[1..=4]) -> [int] = match plen {
-  1 -> dst.push(bitAnd(pn, QB[#b])),
-  2 -> dst.push(bitAnd(shr(pn, 8), QB[#b])).push(bitAnd(pn, QB[#b])),
-  3 -> dst.push(bitAnd(shr(pn, 16), QB[#b])).push(bitAnd(shr(pn, 8), QB[#b])).push(bitAnd(pn, QB[#b])),
-  _ -> q_push_u32(dst, pn),
-};
+local q_append_pn(dst: [int], pn: int, plen: int[1..=4]) -> [int] = loop i {
+  initial .o = dst;
+  while i < plen;
+  sh = max(plen - 1 - i, 0) * QS[#s8];
+  o' = o.push(bitAnd(shr(pn, sh), QB[#b]));
+}.o;
 
-local q_read_be(buf: [int], off: int, nbytes: int[1..=4]) -> int = match nbytes {
-  1 -> q_b(buf, off),
-  2 -> shl(q_b(buf, off), 8) + q_b(buf, off + 1),
-  3 -> shl(q_b(buf, off), 16) + shl(q_b(buf, off + 1), 8) + q_b(buf, off + 2),
-  _ -> shl(q_b(buf, off), 24) + shl(q_b(buf, off + 1), 16) + shl(q_b(buf, off + 2), 8) + q_b(buf, off + 3),
-};
+local q_read_be(buf: [int], off: int, nbytes: int[1..=4]) -> int = loop i {
+  initial .v = 0;
+  while i < nbytes;
+  v' = shl(v, QS[#s8]) + q_b(buf, off + i);
+}.v;
 
 local q_vi(dst: [int], v: int) -> [int] | #quicProtocolError = quic_append_varint(dst, v)
   else #quicVarintOverflow -> #quicProtocolError;
@@ -163,7 +164,7 @@ quic_encode_long_packet(
     #quicProtocolError
   } else {
     pn_len = q_pn_len(packet_num);
-    first = bitOr(QN[#b8], bitOr(shl(pkt_type, 4), pn_len - 1));
+    first = bitOr(QN[#b8], bitOr(shl(pkt_type, QN[#pt]), pn_len - 1));
     p0 = http_append_bytes(q_push_u32([first], version).push(dcid.len), dcid);
     p1 = http_append_bytes(p0.push(scid.len), scid);
     match if pkt_type == QP[#in] then match q_vi(p1, token.len) {
@@ -191,17 +192,17 @@ quic_encode_short_packet(dcid: [int], pn: int, kp: bool, pl: [int]) -> [int] | #
 }
 
 local q_decode_long(buf: [int], off: int, b0: int) -> QuicPacketOut | #incomplete | #quicProtocolError {
-  if off + 7 > buf.len { #incomplete } else {
-    pt = bitAnd(shr(b0, 4), 3);
-    pn_len = bitAnd(b0, 3) + 1;
+  if off + QN[#lm] > buf.len { #incomplete } else {
+    pt = bitAnd(shr(b0, QN[#pt]), QN[#m2]);
+    pn_len = bitAnd(b0, QN[#m2]) + 1;
     ver = q_read_be(buf, off + 1, 4);
-    dlen = q_b(buf, off + 5);
-    so = off + 6 + dlen;
+    dlen = q_b(buf, off + QN[#dl]);
+    so = off + QN[#do] + dlen;
     if dlen > QM[#cid] || so + 1 > buf.len { #quicProtocolError } else {
       slen = q_b(buf, so);
       pai = so + 1 + slen;
       if slen > QM[#cid] || pai > buf.len { #quicProtocolError } else {
-        dcid = buf.slice(off + 6, so);
+        dcid = buf.slice(off + QN[#do], so);
         scid = buf.slice(so + 1, pai);
         (at, tok) = if pt == QP[#in] then match quic_decode_varint(buf, pai) {
           #incomplete -> (-1, []),
@@ -210,9 +211,24 @@ local q_decode_long(buf: [int], off: int, b0: int) -> QuicPacketOut | #incomplet
             buf.slice(tv.next_off, tv.next_off + tv.value),
           ),
         } else (pai, []);
-        if at < 0 { #incomplete } else {
-          if pt == QP[#rt] {
-            QuicPacketOut(
+        if at < 0 { #incomplete } else if pt == QP[#rt] {
+          QuicPacketOut(
+            packet: QuicPacket(
+              is_long: true,
+              packet_type: pt,
+              version: ver,
+              dcid:,
+              scid:,
+              token: tok,
+              payload: buf.slice(at, buf.len),
+            ),
+            next_off: buf.len,
+          )
+        } else {
+          match quic_decode_varint(buf, at) {
+            #incomplete -> #incomplete,
+            lv -> if lv.value < pn_len then #quicProtocolError else if lv.next_off + lv.value
+              > buf.len then #incomplete else QuicPacketOut(
               packet: QuicPacket(
                 is_long: true,
                 packet_type: pt,
@@ -220,28 +236,11 @@ local q_decode_long(buf: [int], off: int, b0: int) -> QuicPacketOut | #incomplet
                 dcid:,
                 scid:,
                 token: tok,
-                payload: buf.slice(at, buf.len),
+                packet_num: q_read_be(buf, lv.next_off, pn_len),
+                payload: buf.slice(lv.next_off + pn_len, lv.next_off + lv.value),
               ),
-              next_off: buf.len,
-            )
-          } else {
-            match quic_decode_varint(buf, at) {
-              #incomplete -> #incomplete,
-              lv -> if lv.value < pn_len then #quicProtocolError else if lv.next_off + lv.value
-                > buf.len then #incomplete else QuicPacketOut(
-                packet: QuicPacket(
-                  is_long: true,
-                  packet_type: pt,
-                  version: ver,
-                  dcid:,
-                  scid:,
-                  token: tok,
-                  packet_num: q_read_be(buf, lv.next_off, pn_len),
-                  payload: buf.slice(lv.next_off + pn_len, lv.next_off + lv.value),
-                ),
-                next_off: lv.next_off + lv.value,
-              ),
-            }
+              next_off: lv.next_off + lv.value,
+            ),
           }
         }
       }
@@ -255,7 +254,7 @@ quic_decode_packet(buf: [int], off: int, sd: int) -> QuicPacketOut | #incomplete
     if bitAnd(b0, QN[#b2]) == 0 { #quicProtocolError } else if bitAnd(b0, QN[#b4]) != 0 {
       q_decode_long(buf, off, b0)
     } else if sd < 0 || sd > QM[#cid] { #quicProtocolError } else {
-      pn_len = bitAnd(b0, 3) + 1;
+      pn_len = bitAnd(b0, QN[#m2]) + 1;
       he = off + 1 + sd + pn_len;
       p = QuicPacket(
         dcid: buf.slice(off + 1, off + 1 + sd),
@@ -395,7 +394,7 @@ local q_dec_ak(b: [int], off: int, ft: int) -> QuicFrameOut
             #ok -> {
               ep = if ft != QF[#ae] then rp.p else loop j {
                 initial .q = rp.p;
-                while j < 3 && q >= 0;
+                while j < QM[#ec] && q >= 0;
                 q' = match quic_decode_varint(b, q) { #incomplete -> -1, v -> v.next_off };
               }.q;
               f0 = QuicFrame(

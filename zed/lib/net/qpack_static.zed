@@ -1,7 +1,10 @@
 //! Complete RFC 9204 Appendix A QPACK static table (`0..=98`) for HTTP/3 header compression
 //! (`zed/lib/net/qpack_static.zed`, `PortCaps = []`).
 
-/// Returns RFC 9204 Appendix A static-table name for indices `0..=49`.
+/// RFC 9204 Appendix A QPACK static-table split/size bounds.
+local QPS_K = { #split -> 50, #count -> 99, #none -> -1 };
+
+/// Returns RFC 9204 Appendix A static-table name for indices `0..=50`.
 local qp_name_lo(idx: int) -> Utf8String = match idx {
   0 -> ":authority",
   1 -> ":path",
@@ -67,7 +70,7 @@ local qp_name_hi(idx: int) -> Utf8String = match idx {
 };
 
 /// Returns the RFC 9204 Appendix A static-table header name for index [idx] (`0..=98`).
-qpack_static_name(idx: int) -> Utf8String = if idx <= 50 then qp_name_lo(idx) else qp_name_hi(idx);
+qpack_static_name(idx: int) -> Utf8String = if idx <= QPS_K[#split] then qp_name_lo(idx) else qp_name_hi(idx);
 
 /// Returns RFC 9204 Appendix A static-table value for indices `0..=50`.
 local qp_val_lo(idx: int) -> Utf8String = match idx {
@@ -158,14 +161,14 @@ local qp_val_hi(idx: int) -> Utf8String = match idx {
 };
 
 /// Returns the RFC 9204 Appendix A static-table header value for index [idx] (`0..=98`).
-qpack_static_value(idx: int) -> Utf8String = if idx <= 50 then qp_val_lo(idx) else qp_val_hi(idx);
+qpack_static_value(idx: int) -> Utf8String = if idx <= QPS_K[#split] then qp_val_lo(idx) else qp_val_hi(idx);
 
 /// Searches RFC 9204 static table (`0..=98`) for exact `(name, value)` match or first name match.
 qpack_static_find(name: [int], value: [int]) -> (int, int) {
   lp = loop i {
-    initial .ex = -1;
-    initial .nm = -1;
-    while i < 99 && ex == -1;
+    initial .ex = QPS_K[#none];
+    initial .nm = QPS_K[#none];
+    while i < QPS_K[#count] && ex == QPS_K[#none];
     sn = qpack_static_name(i);
     n_ok = name.len == sn.byte_len
       && loop j {
@@ -174,7 +177,7 @@ qpack_static_find(name: [int], value: [int]) -> (int, int) {
         eq' = (name[j] else #outOfBounds -> -1) == (sn.byte_at(j) else #outOfBounds -> -2);
       }.eq;
     if n_ok {
-      nm' = if nm == -1 then i else nm;
+      nm' = if nm == QPS_K[#none] then i else nm;
       sv = qpack_static_value(i);
       v_ok = value.len == sv.byte_len
         && loop j {

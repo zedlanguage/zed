@@ -23,6 +23,12 @@ import net.http_types.{
   http_trim_right,
 };
 
+local H1_C = { #lf -> 10, #cr -> 13, #sp -> 32, #ha -> 35, #cm -> 44, #co -> 58, #sm -> 59, #qm -> 63 };
+
+local H1_L = { #bm -> 255, #cl -> 2, #hb -> 16, #mh -> 7, #cc -> 16777215, #dc -> 1024, #rc -> 4096 };
+
+local H1_F = { #eof -> -1, #bad -> -2, #big -> -3, #none -> -1 };
+
 /// Result of decoding a chunked HTTP/1.1 body with exact [consumed] wire offset.
 struct H1ChunkedOut { body: [int] = [], consumed: int = 0 }
 
@@ -60,7 +66,6 @@ local struct H1OneHdr {
   conn_mode: H1ConnMode = #none,
 }
 
-/// Returns `true` iff every byte in [raw] within [sp] is a valid RFC 9110 token char.
 local h1_all_tchar(raw: [int], sp: ByteSpan) -> bool = sp.len > 0
   && loop i {
     initial .ok = true;
@@ -68,22 +73,19 @@ local h1_all_tchar(raw: [int], sp: ByteSpan) -> bool = sp.len > 0
     ok' = http_is_tchar(raw[sp.off + i] else #outOfBounds -> 0);
   }.ok;
 
-/// Returns `true` iff [raw] within [sp] contains any forbidden header-value control octet.
 local h1_val_has_ctl(raw: [int], sp: ByteSpan) -> bool = loop i {
   initial .bad = false;
   while i < sp.len && !bad;
-  b = raw[sp.off + i] else #outOfBounds -> 0;
-  bad' = b < 32 && b != 9 || b == 127 || b > 255;
+  bad' = !((raw[sp.off + i] else #outOfBounds -> 0) is int[9, 32..=126, 128..=255]);
 }.bad;
 
-/// Checks if comma-delimited header value `[start, end)` contains ASCII token [tok] (case-insensitive).
 local h1_has_token(raw: [int], start: int, end: int, tok: [int]) -> bool = loop {
   initial pos = start;
   initial .hit = false;
   while pos < end && !hit;
   comma = loop {
     initial .p = pos;
-    while p < end && (raw[p] else #outOfBounds -> 0) != 44;
+    while p < end && (raw[p] else #outOfBounds -> 0) != H1_C[#cm];
     p' = p + 1;
   }.p;
   ts = http_trim_left(raw, pos, comma);
@@ -92,21 +94,20 @@ local h1_has_token(raw: [int], start: int, end: int, tok: [int]) -> bool = loop 
   pos' = comma + 1;
 }.hit;
 
-/// Parses and validates an RFC 9112 request line `[start, end)` zero-copy.
 local h1_parse_req_line(raw: [int], start: int, end: int) -> H1ReqLine {
   lp = loop i {
-    initial .sp1 = -1;
-    initial .sp2 = -1;
+    initial .sp1 = H1_F[#none];
+    initial .sp2 = H1_F[#none];
     initial .extra = false;
     initial .bad_ctl = false;
     while start + i < end;
     p = start + i;
     b = raw[p] else #outOfBounds -> 0;
-    is_sp = b == 32;
-    bad_ctl' = bad_ctl || b < 32 || b == 127 || b > 255;
-    extra' = extra || is_sp && sp1 != -1 && sp2 != -1;
-    sp2' = if is_sp && sp1 != -1 && sp2 == -1 then p else sp2;
-    sp1' = if is_sp && sp1 == -1 then p else sp1;
+    is_sp = b == H1_C[#sp];
+    bad_ctl' = bad_ctl || !(b is int[32..=126, 128..=255]);
+    extra' = extra || is_sp && sp1 != H1_F[#none] && sp2 != H1_F[#none];
+    sp2' = if is_sp && sp1 != H1_F[#none] && sp2 == H1_F[#none] then p else sp2;
+    sp1' = if is_sp && sp1 == H1_F[#none] then p else sp1;
   };
   m_ok = lp.sp1 > start && h1_all_tchar(raw, ByteSpan(off: start, len: lp.sp1 - start));
   v_sp = ByteSpan(off: lp.sp2 + 1, len: end - lp.sp2 - 1);
@@ -116,12 +117,12 @@ local h1_parse_req_line(raw: [int], start: int, end: int) -> H1ReqLine {
     t_off = lp.sp1 + 1;
     t_len = lp.sp2 - t_off;
     q_scan = loop i {
-      initial .q = -1;
+      initial .q = H1_F[#none];
       initial .has_hash = false;
       while i < t_len;
       b = raw[t_off + i] else #outOfBounds -> 0;
-      has_hash' = has_hash || b == 35;
-      q' = if q == -1 && b == 63 then i else q;
+      has_hash' = has_hash || b == H1_C[#ha];
+      q' = if q == H1_F[#none] && b == H1_C[#qm] then i else q;
     };
     if q_scan.has_hash { H1ReqLine(err: #badRequest) } else {
       p_len = if q_scan.q >= 0 then q_scan.q else t_len;
@@ -139,11 +140,10 @@ local h1_parse_req_line(raw: [int], start: int, end: int) -> H1ReqLine {
   }
 }
 
-/// Validates and classifies one header line `[pos, le)` against anti-smuggling and [lim] bounds.
 local h1_parse_one_hdr(raw: [int], pos: int, le: int, lim: HttpLimits) -> H1OneHdr {
   col = loop {
     initial .p = pos;
-    while p < le && (raw[p] else #outOfBounds -> 0) != 58;
+    while p < le && (raw[p] else #outOfBounds -> 0) != H1_C[#co];
     p' = p + 1;
   }.p;
   first = raw[pos] else #outOfBounds -> 0;
@@ -159,7 +159,7 @@ local h1_parse_one_hdr(raw: [int], pos: int, le: int, lim: HttpLimits) -> H1OneH
     is_cl = http_span_eq_str(raw, nsp, "content-length", true);
     is_te = http_span_eq_str(raw, nsp, "transfer-encoding", true);
     is_conn = http_span_eq_str(raw, nsp, "connection", true);
-    cl_val = if is_cl then (http_parse_uint_span(raw, vs, ve) else #badRequest -> -1) else 0;
+    cl_val = if is_cl then (http_parse_uint_span(raw, vs, ve) else #badRequest -> H1_F[#none]) else 0;
     te_ok = !is_te || http_span_eq_str(raw, vsp, "chunked", true);
     err: H1Err = if is_host && vsp.len == 0 || is_cl && cl_val < 0 || !te_ok { #badRequest } else if is_cl
       && cl_val > lim.max_body_bytes { #payloadTooLarge } else { #ok };
@@ -170,7 +170,6 @@ local h1_parse_one_hdr(raw: [int], pos: int, le: int, lim: HttpLimits) -> H1OneH
   }
 }
 
-/// Scans header lines from [start] enforcing [lim] DoS bounds and RFC 9112 anti-smuggling rules.
 local h1_scan_headers(raw: [int], start: int, lim: HttpLimits, ver_minor: int) -> H1HdrScan {
   hdr_cap = start + lim.max_header_bytes;
   lp = loop {
@@ -186,15 +185,15 @@ local h1_scan_headers(raw: [int], start: int, lim: HttpLimits, ver_minor: int) -
     initial .body_off = start;
     while !done && err == #ok;
     le = http_find_crlf(raw, pos, hdr_cap);
-    if le == -1 {
+    if le == H1_F[#eof] {
       err' = #incomplete;
-    } else if le == -2 {
+    } else if le == H1_F[#bad] {
       err' = #badRequest;
-    } else if le == -3 {
+    } else if le == H1_F[#big] {
       err' = #headersTooLarge;
     } else if le == pos {
       done' = true;
-      body_off' = pos + 2;
+      body_off' = pos + H1_L[#cl];
     } else if headers.len >= lim.max_headers {
       err' = #headersTooLarge;
     } else {
@@ -214,7 +213,7 @@ local h1_scan_headers(raw: [int], start: int, lim: HttpLimits, ver_minor: int) -
         cl_val' = if oh.is_cl then oh.cl_val else cl_val;
         keep_alive' = if oh.conn_mode == #close then false else if oh.conn_mode
           == #keepAlive then true else keep_alive;
-        pos' = le + 2;
+        pos' = le + H1_L[#cl];
       };
     };
   };
@@ -232,25 +231,24 @@ local h1_scan_headers(raw: [int], start: int, lim: HttpLimits, ver_minor: int) -
   )
 }
 
-/// Parses a hex chunk size line `[start, end)` allowing optional `;ext`, returning `-1` on error.
 local h1_parse_chunk_size(raw: [int], start: int, end: int) -> int {
   semi = loop {
     initial .p = start;
-    while p < end && (raw[p] else #outOfBounds -> 0) != 59;
+    while p < end && (raw[p] else #outOfBounds -> 0) != H1_C[#sm];
     p' = p + 1;
   }.p;
   e = if semi < end then http_trim_right(raw, start, semi) else end;
   ext_bad = semi < end && h1_val_has_ctl(raw, ByteSpan(off: semi + 1, len: end - semi - 1));
-  if start >= e || e - start > 7 || ext_bad { -1 } else {
+  if start >= e || e - start > H1_L[#mh] || ext_bad { H1_F[#none] } else {
     lp = loop i {
       initial .val = 0;
       initial .ok = true;
       while start + i < e && ok;
-      d = http_hex_val(raw[start + i] else #outOfBounds -> -1);
-      ok' = d >= 0 && val <= 16777215;
-      val' = if d >= 0 then val * 16 + d else 0;
+      d = http_hex_val(raw[start + i] else #outOfBounds -> H1_F[#none]);
+      ok' = d >= 0 && val <= H1_L[#cc];
+      val' = if d >= 0 then val * H1_L[#hb] + d else 0;
     };
-    if lp.ok then lp.val else -1
+    if lp.ok then lp.val else H1_F[#none]
   }
 }
 
@@ -267,13 +265,13 @@ http1_decode_chunked(raw: [int], off: int, max_bytes: int) -> H1ChunkedOut
     initial .err: #ok | #badRequest | #payloadTooLarge | #incomplete = if off < 0 then #badRequest else #ok;
     while !done && err == #ok;
     cr = http_find_crlf(raw, pos, n);
-    if cr == -1 {
+    if cr == H1_F[#eof] {
       err' = #incomplete;
     } else if cr <= pos {
       err' = #badRequest;
     } else {
       sz = h1_parse_chunk_size(raw, pos, cr);
-      ds = cr + 2;
+      ds = cr + H1_L[#cl];
       if sz < 0 {
         err' = #badRequest;
       } else if sz == 0 {
@@ -287,13 +285,13 @@ http1_decode_chunked(raw: [int], off: int, max_bytes: int) -> H1ChunkedOut
           while !tdone && terr == #ok;
           tl = http_find_crlf(raw, tp, n);
           if tl < 0 {
-            terr' = if tl == -1 then #incomplete else #badRequest;
+            terr' = if tl == H1_F[#eof] then #incomplete else #badRequest;
           } else if tl == tp {
             tdone' = true;
-            tp' = tl + 2;
+            tp' = tl + H1_L[#cl];
           } else {
             oh = h1_parse_one_hdr(raw, tp, tl, lm);
-            nb = tbytes + tl - tp + 2;
+            nb = tbytes + tl - tp + H1_L[#cl];
             bad_tr = oh.err != #ok
               || oh.is_host
               || oh.is_cl
@@ -303,7 +301,7 @@ http1_decode_chunked(raw: [int], off: int, max_bytes: int) -> H1ChunkedOut
             terr' = if bad_tr then #badRequest else #ok;
             tcnt' = tcnt + 1;
             tbytes' = nb;
-            tp' = tl + 2;
+            tp' = tl + H1_L[#cl];
           };
         };
         err' = tr.terr;
@@ -311,18 +309,18 @@ http1_decode_chunked(raw: [int], off: int, max_bytes: int) -> H1ChunkedOut
         pos' = tr.tp;
       } else if out.len + sz > max_bytes {
         err' = #payloadTooLarge;
-      } else if ds + sz + 2 > n {
+      } else if ds + sz + H1_L[#cl] > n {
         err' = #incomplete;
-      } else if (raw[ds + sz] else #outOfBounds -> 0) != 13
-        || (raw[ds + sz + 1] else #outOfBounds -> 0) != 10 {
+      } else if (raw[ds + sz] else #outOfBounds -> 0) != H1_C[#cr]
+        || (raw[ds + sz + 1] else #outOfBounds -> 0) != H1_C[#lf] {
         err' = #badRequest;
       } else {
         out' = loop j {
           initial .acc = out;
           while j < sz;
-          acc' = acc.push(bitAnd(raw[ds + j] else #outOfBounds -> 0, 0xFF));
+          acc' = acc.push(bitAnd(raw[ds + j] else #outOfBounds -> 0, H1_L[#bm]));
         }.acc;
-        pos' = ds + sz + 2;
+        pos' = ds + sz + H1_L[#cl];
       };
     };
   };
@@ -334,7 +332,6 @@ http1_decode_chunked(raw: [int], off: int, max_bytes: int) -> H1ChunkedOut
   }
 }
 
-/// Builds an `HttpRequestView` from validated request-line [rl], headers [hs], and framing fields.
 local h1_build_req(
   rl: H1ReqLine,
   hs: H1HdrScan,
@@ -364,12 +361,13 @@ http1_parse_request(raw: [int], start: int, lim: HttpLimits) -> HttpRequestView
   | #payloadTooLarge
   | #headersTooLarge
   | #incomplete {
-  rl_end = if start < 0 then -2 else http_find_crlf(raw, start, start + lim.max_req_line);
-  if rl_end == -1 { #incomplete } else if rl_end == -2 || rl_end <= start { #badRequest } else if rl_end
-    == -3 { #headersTooLarge } else {
+  rl_end = if start < 0 then H1_F[#bad] else http_find_crlf(raw, start, start + lim.max_req_line);
+  if rl_end == H1_F[#eof] { #incomplete } else if rl_end == H1_F[#bad] || rl_end <= start {
+    #badRequest
+  } else if rl_end == H1_F[#big] { #headersTooLarge } else {
     rl = h1_parse_req_line(raw, start, rl_end);
     if rl.err != #ok { #badRequest } else {
-      hs = h1_scan_headers(raw, rl_end + 2, lim, rl.version_minor);
+      hs = h1_scan_headers(raw, rl_end + H1_L[#cl], lim, rl.version_minor);
       match hs.err {
         #badRequest -> #badRequest,
         #payloadTooLarge -> #payloadTooLarge,
@@ -429,10 +427,10 @@ http1_parse_pipeline(raw: [int], lim: HttpLimits) -> [HttpRequestView]
 /// Finds the first header matching lowercase [name_lower] inside [req] without copying.
 http1_find_header(raw: [int], req: HttpRequestView, name_lower: Utf8String) -> ByteSpan | #notFound {
   lp = loop i {
-    initial .idx = -1;
-    while i < req.headers.len && idx == -1;
+    initial .idx = H1_F[#none];
+    while i < req.headers.len && idx == H1_F[#none];
     h = req.headers[i] else #outOfBounds -> HttpHeaderSpan();
-    idx' = if http_span_eq_str(raw, h.name, name_lower, true) then i else -1;
+    idx' = if http_span_eq_str(raw, h.name, name_lower, true) then i else H1_F[#none];
   }.idx;
   if lp < 0 then #notFound else (req.headers[lp] else #outOfBounds -> HttpHeaderSpan()).value
 }
@@ -444,20 +442,20 @@ http1_request_body(raw: [int], req: HttpRequestView) -> [int] = if req.chunked {
 
 /// Encodes [body] into RFC 9112 chunked transfer format using chunks of size [chunk_size].
 http1_encode_chunked(body: [int], chunk_size: int) -> [int] {
-  cs = if chunk_size <= 0 then 1024 else chunk_size;
+  cs = if chunk_size <= 0 then H1_L[#dc] else chunk_size;
   lp = loop {
     initial pos = 0;
     initial .out: [int] = [];
     while pos < body.len;
     rem = body.len - pos;
     take = if rem < cs then rem else cs;
-    h = http_append_hex(out, take, 1).push(13).push(10);
+    h = http_append_hex(out, take, 1).push(H1_C[#cr]).push(H1_C[#lf]);
     d = loop j {
       initial .acc = h;
       while j < take;
-      acc' = acc.push(bitAnd(body[pos + j] else #outOfBounds -> 0, 0xFF));
+      acc' = acc.push(bitAnd(body[pos + j] else #outOfBounds -> 0, H1_L[#bm]));
     }.acc;
-    out' = d.push(13).push(10);
+    out' = d.push(H1_C[#cr]).push(H1_C[#lf]);
     pos' = pos + take;
   }.out;
   http_append_str(lp, "0\r\n\r\n")
@@ -465,8 +463,8 @@ http1_encode_chunked(body: [int], chunk_size: int) -> [int] {
 
 /// Serializes an `HttpResponse` [resp] to HTTP/1.1 wire bytes, rejecting header CRLF/control injection.
 http1_serialize_response(resp: HttpResponse, chunked: bool) -> [int] | #badRequest {
-  if resp.status < 100 || resp.status > 999 { #badRequest } else {
-    p0 = http_append_uint(http_append_str([], "HTTP/1.1 "), resp.status).push(32);
+  if !(resp.status is int[100..=999]) { #badRequest } else {
+    p0 = http_append_uint(http_append_str([], "HTTP/1.1 "), resp.status).push(H1_C[#sp]);
     p1 = http_append_str(http_append_str(p0, http_status_reason(resp.status)), "\r\nConnection: ");
     p2 = http_append_str(p1, if resp.keep_alive then "keep-alive\r\n" else "close\r\n");
     p3 = if chunked { http_append_str(p2, "Transfer-Encoding: chunked\r\n") } else {
@@ -485,16 +483,16 @@ http1_serialize_response(resp: HttpResponse, chunked: bool) -> [int] | #badReque
         || http_span_eq_str(h.name, ns, "connection", true) {
         bad' = true;
       } else {
-        o1 = http_append_bytes(out, h.name).push(58).push(32);
-        out' = http_append_bytes(o1, h.value).push(13).push(10);
+        o1 = http_append_bytes(out, h.name).push(H1_C[#co]).push(H1_C[#sp]);
+        out' = http_append_bytes(o1, h.value).push(H1_C[#cr]).push(H1_C[#lf]);
       };
     };
     if hdr_lp.bad { #badRequest } else {
-      head = hdr_lp.out.push(13).push(10);
-      if chunked then http_append_bytes(head, http1_encode_chunked(resp.body, 4096)) else http_append_bytes(
+      head = hdr_lp.out.push(H1_C[#cr]).push(H1_C[#lf]);
+      if chunked then http_append_bytes(
         head,
-        resp.body,
-      )
+        http1_encode_chunked(resp.body, H1_L[#rc]),
+      ) else http_append_bytes(head, resp.body)
     }
   }
 }

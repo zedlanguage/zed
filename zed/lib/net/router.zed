@@ -43,25 +43,41 @@ struct RouteMatch { handler_id: int = -1, params: [RouteParam] = [], wildcard: [
 /// Static file entry stored in a confined virtual root.
 struct StaticEntry { path: [int] = [], content_type: [int] = [], body: [int] = [], etag: [int] = [] }
 
-/// Auto-total map of HTTP router path delimiter and forbidden character bytes.
 local RT_CH = { #sp -> 32, #st -> 42, #dt -> 46, #sl -> 47, #co -> 58, #bs -> 92, #dl -> 127, #an -> 7 };
 
-/// Maps an HTTP method span [sp] in [buf] to `0=GET..6=PATCH`, or `-1` if unknown.
-router_method_id(buf: [int], sp: ByteSpan) -> int {
-  if sp.len == 3 {
-    if http_span_eq_str(buf, sp, "GET", false) { 0 } else if http_span_eq_str(buf, sp, "PUT", false) {
-      2
-    } else { -1 }
-  } else if sp.len == 4 {
-    if http_span_eq_str(buf, sp, "POST", false) { 1 } else if http_span_eq_str(buf, sp, "HEAD", false) {
-      4
-    } else { -1 }
-  } else if sp.len == 5 && http_span_eq_str(buf, sp, "PATCH", false) { 6 } else if sp.len == 6
-    && http_span_eq_str(buf, sp, "DELETE", false) { 3 } else if sp.len == 7
-    && http_span_eq_str(buf, sp, "OPTIONS", false) { 5 } else { -1 }
-}
+local RT_METH = { #get <-> 0, #post <-> 1, #put <-> 2, #del <-> 3, #head <-> 4, #opt <-> 5, #pat <-> 6 };
 
-/// Splits URL path [path] on `/` into non-empty path segments.
+local RT_ST = { #ok <-> 200, #notMod <-> 304 };
+
+local RT_JS = { #tb -> 9, #lf -> 10, #cr -> 13, #qt -> 34, #cm -> 44, #da -> 45, #lb -> 123, #rb -> 125 };
+
+local RT_EC = { #n -> 110, #r -> 114, #t -> 116, #nS -> 4, #nM -> 15, #bm -> 255, #ch -> 8 };
+
+local RT_GZ = { #u16 -> 65535, #ch -> 16384, #bh -> 5, #id1 -> 0x1F, #id2 -> 0x8B, #gh -> 10, #gm -> 18 };
+
+local RT_SH = { #s8 -> 8, #s16 -> 16, #s24 -> 24, #u32 -> 0xFFFFFFFF, #btM -> 3, #btS -> 3 };
+
+local RT_W = { #df -> [1, 0, 0, 255, 255], #gz -> [0x1F, 0x8B, 8, 0, 0, 0, 0, 0, 0, 255] };
+
+/// Maps an HTTP method span [sp] in [buf] to `0=GET..6=PATCH`, or `-1` if unknown.
+router_method_id(buf: [int], sp: ByteSpan) -> int = if sp.len == 3 {
+  if http_span_eq_str(buf, sp, "GET", false) then RT_METH[#get] else if http_span_eq_str(
+    buf,
+    sp,
+    "PUT",
+    false,
+  ) then RT_METH[#put] else -1
+} else if sp.len == 4 {
+  if http_span_eq_str(buf, sp, "POST", false) then RT_METH[#post] else if http_span_eq_str(
+    buf,
+    sp,
+    "HEAD",
+    false,
+  ) then RT_METH[#head] else -1
+} else if sp.len == 5 && http_span_eq_str(buf, sp, "PATCH", false) { RT_METH[#pat] } else if sp.len == 6
+  && http_span_eq_str(buf, sp, "DELETE", false) { RT_METH[#del] } else if sp.len == 7
+  && http_span_eq_str(buf, sp, "OPTIONS", false) { RT_METH[#opt] } else { -1 };
+
 local rt_split_path(path: [int]) -> [[int]] = loop {
   initial pos = 0;
   initial .segs: [[int]] = [];
@@ -80,7 +96,6 @@ local rt_split_path(path: [int]) -> [[int]] = loop {
   pos' = e;
 }.segs;
 
-/// Finds static child of node [nid] whose edge equals [seg], or `-1` if absent.
 local rt_find_child(nodes: [RouteNode], nid: int, seg: [int]) -> int {
   first = (nodes[nid] else #outOfBounds -> RouteNode()).first_child;
   loop {
@@ -96,7 +111,6 @@ local rt_find_child(nodes: [RouteNode], nid: int, seg: [int]) -> int {
   }.found
 }
 
-/// Updates node at index [idx] in [ns] with unique `RC=1` Perceus reuse.
 local rt_set_node(ns: [RouteNode], idx: int, val: RouteNode) -> [RouteNode] = if idx >= 0 && idx < ns.len {
   ns.set(idx, val) else #outOfBounds -> []
 } else { ns };
@@ -156,7 +170,6 @@ router_add(r: Router, method: int[0..=7], pattern: Utf8String, handler_id: int) 
   Router(nodes: rt_set_node(walk.nodes, walk.cur, leaf with { handlers = nh }))
 }
 
-/// Resolves handler at [leaf] for [method], returning `#methodNotAllowed` if only another method matches.
 local rt_leaf_match(leaf: RouteNode, method: int[0..=7], params: [RouteParam], wild: [int]) -> RouteMatch
   | #notFound
   | #methodNotAllowed {
@@ -173,7 +186,6 @@ local rt_leaf_match(leaf: RouteNode, method: int[0..=7], params: [RouteParam], w
   }
 }
 
-/// Recursively matches [segs] from index [i] with backtracking from static -> `:param` -> `*wildcard`.
 local rt_match_from(
   nodes: [RouteNode],
   cur: int,
@@ -242,7 +254,7 @@ static_confine_path(raw_rel: [int]) -> [int] | #forbidden {
         initial .bad = false;
         while i < dec.len && !bad;
         b = dec[i] else #outOfBounds -> 0;
-        bad' = b < RT_CH[#sp] || b > 255 || b == RT_CH[#bs] || b == RT_CH[#co] || b == RT_CH[#dl];
+        bad' = !(b is int[32..=126, 128..=255]) || b == RT_CH[#bs] || b == RT_CH[#co];
       }.bad;
       if bad_char { #forbidden } else {
         segs = rt_split_path(dec);
@@ -269,11 +281,10 @@ static_confine_path(raw_rel: [int]) -> [int] | #forbidden {
 
 /// Computes a strong RFC 9110 `ETag` (`"<crc32hex>-<lenhex>"`) for [body].
 static_etag(body: [int]) -> [int] {
-  p0 = http_append_hex([34], http_crc32(body), 8).push(45);
-  http_append_hex(p0, body.len, 1).push(34)
+  p0 = http_append_hex([RT_JS[#qt]], http_crc32(body), RT_EC[#ch]).push(RT_JS[#da]);
+  http_append_hex(p0, body.len, 1).push(RT_JS[#qt])
 }
 
-/// Returns `true` iff [path] ends with ASCII suffix [suf].
 local rt_ends_with(path: [int], suf: Utf8String) -> bool = path.len >= suf.byte_len
   && http_span_eq_str(path, ByteSpan(off: path.len - suf.byte_len, len: suf.byte_len), suf, true);
 
@@ -312,8 +323,8 @@ static_serve(files: [StaticEntry], rel_path: [int], if_none_match: [int]) -> Htt
           HttpHeader(name: http_str_bytes("cache-control"), value: http_str_bytes("public, max-age=3600")),
         ];
         if if_none_match.len > 0 && http_bytes_eq(if_none_match, tag, false) {
-          HttpResponse(status: 304, keep_alive: true, headers: hdrs, body: [])
-        } else { HttpResponse(status: 200, keep_alive: true, headers: hdrs, body: ent.body) }
+          HttpResponse(status: RT_ST[#notMod], keep_alive: true, headers: hdrs, body: [])
+        } else { HttpResponse(status: RT_ST[#ok], keep_alive: true, headers: hdrs, body: ent.body) }
       }
     },
   }
@@ -323,20 +334,21 @@ static_serve(files: [StaticEntry], rel_path: [int], if_none_match: [int]) -> Htt
 json_escape_bytes(s: [int]) -> [int] = loop i {
   initial .out: [int] = [];
   while i < s.len;
-  b = bitAnd(s[i] else #outOfBounds -> 0, 0xFF);
-  out' = if b == 34 { out.push(92).push(34) } else if b == 92 { out.push(92).push(92) } else if b == 10 {
-    out.push(92).push(110)
-  } else if b == 13 { out.push(92).push(114) } else if b == 9 { out.push(92).push(116) } else if b < 32 {
-    hi: int[0..=15] = bitAnd(shr(b, 4), 15);
-    lo: int[0..=15] = bitAnd(b, 15);
+  b = bitAnd(s[i] else #outOfBounds -> 0, RT_EC[#bm]);
+  out' = if b == RT_JS[#qt] { out.push(RT_CH[#bs]).push(RT_JS[#qt]) } else if b == RT_CH[#bs] {
+    out.push(RT_CH[#bs]).push(RT_CH[#bs])
+  } else if b == RT_JS[#lf] { out.push(RT_CH[#bs]).push(RT_EC[#n]) } else if b == RT_JS[#cr] {
+    out.push(RT_CH[#bs]).push(RT_EC[#r])
+  } else if b == RT_JS[#tb] { out.push(RT_CH[#bs]).push(RT_EC[#t]) } else if b < RT_CH[#sp] {
+    hi: int[0..=15] = bitAnd(shr(b, RT_EC[#nS]), RT_EC[#nM]);
+    lo: int[0..=15] = bitAnd(b, RT_EC[#nM]);
     http_append_str(out, "\\u00").push(http_hex_digit(hi)).push(http_hex_digit(lo))
   } else { out.push(b) };
 }.out;
 
-/// Appends one JSON `"key":raw_val` entry onto [dst] using pre-encoded byte slices.
 local json_append_kv_raw(dst: [int], key: [int], raw_val: [int], first: bool) -> [int] {
-  p0 = if first then dst else dst.push(44);
-  p1 = http_append_bytes(p0.push(34), key).push(34).push(58);
+  p0 = if first then dst else dst.push(RT_JS[#cm]);
+  p1 = http_append_bytes(p0.push(RT_JS[#qt]), key).push(RT_JS[#qt]).push(RT_CH[#co]);
   http_append_bytes(p1, raw_val)
 }
 
@@ -344,7 +356,7 @@ local json_append_kv_raw(dst: [int], key: [int], raw_val: [int], first: bool) ->
 json_append_kv_str(dst: [int], key: Utf8String, val: [int], first: bool) -> [int] = json_append_kv_raw(
   dst,
   http_str_bytes(key),
-  http_append_bytes([34], json_escape_bytes(val)).push(34),
+  http_append_bytes([RT_JS[#qt]], json_escape_bytes(val)).push(RT_JS[#qt]),
   first,
 );
 
@@ -357,37 +369,37 @@ json_append_kv_int(dst: [int], key: Utf8String, val: int, first: bool) -> [int] 
 );
 
 /// Encodes `{"message":"<msg>"}` for the HttpArena `/json` endpoint.
-json_encode_message(msg: Utf8String) -> [int] = json_append_kv_str(
-  [123],
-  "message",
-  http_str_bytes(msg),
-  true,
-).push(125);
+json_encode_message(msg: Utf8String) -> [int] {
+  json_append_kv_str([RT_JS[#lb]], "message", http_str_bytes(msg), true).push(RT_JS[#rb])
+}
 
 /// Encodes `{"id":<id>,"randomNumber":<random_number>}` for the HttpArena `/db` endpoint.
 json_encode_db_row(id: int, random_number: int) -> [int] {
-  p0 = json_append_kv_int([123], "id", id, true);
-  json_append_kv_int(p0, "randomNumber", random_number, false).push(125)
+  p0 = json_append_kv_int([RT_JS[#lb]], "id", id, true);
+  json_append_kv_int(p0, "randomNumber", random_number, false).push(RT_JS[#rb])
 }
 
-/// Returns `true` iff `[off, off + n)` in [buf] are all valid unsigned octets (`0..=255`).
 local rt_all_octets(buf: [int], off: int, n: int) -> bool = loop i {
   initial .ok = true;
   while i < n && ok;
   ok' = (buf[off + i] else #outOfBounds -> -1) is int[0..=255];
 }.ok;
 
-/// Appends 32-bit little-endian integer [v] onto [dst].
 local rt_push_u32le(dst: [int], v: int) -> [int] = dst
-  .push(bitAnd(v, 255))
-  .push(bitAnd(shr(v, 8), 255))
-  .push(bitAnd(shr(v, 16), 255))
-  .push(bitAnd(shr(v, 24), 255));
+  .push(bitAnd(v, RT_EC[#bm]))
+  .push(bitAnd(shr(v, RT_SH[#s8]), RT_EC[#bm]))
+  .push(bitAnd(shr(v, RT_SH[#s16]), RT_EC[#bm]))
+  .push(bitAnd(shr(v, RT_SH[#s24]), RT_EC[#bm]));
+
+local rt_u32le(b: [int], o: int) -> int = (b[o] else #outOfBounds -> 0)
+  + shl(b[o + 1] else #outOfBounds -> 0, RT_SH[#s8])
+  + shl(b[o + 2] else #outOfBounds -> 0, RT_SH[#s16])
+  + shl(b[o + 3] else #outOfBounds -> 0, RT_SH[#s24]);
 
 /// Encodes [data] as a valid streaming RFC 1951 DEFLATE stored-block stream (`chunk_limit <= 65535`).
 deflate_compress_stream(data: [int], chunk_limit: int) -> [int] {
-  lim = if chunk_limit <= 0 || chunk_limit > 65535 then 16384 else chunk_limit;
-  if data.len == 0 { [1, 0, 0, 255, 255] } else {
+  lim = if chunk_limit <= 0 || chunk_limit > RT_GZ[#u16] then RT_GZ[#ch] else chunk_limit;
+  if data.len == 0 { RT_W[#df] } else {
     loop {
       initial pos = 0;
       initial .out: [int] = [];
@@ -395,17 +407,14 @@ deflate_compress_stream(data: [int], chunk_limit: int) -> [int] {
       rem = data.len - pos;
       take = if rem <= lim then rem else lim;
       is_last = pos + take >= data.len;
-      nlen = bitXor(take, 65535);
-      h = out
-        .push(if is_last then 1 else 0)
-        .push(bitAnd(take, 255))
-        .push(bitAnd(shr(take, 8), 255))
-        .push(bitAnd(nlen, 255))
-        .push(bitAnd(shr(nlen, 8), 255));
+      nlen = bitXor(take, RT_GZ[#u16]);
+      h0 = out.push(if is_last then 1 else 0).push(bitAnd(take, RT_EC[#bm]));
+      h1 = h0.push(bitAnd(shr(take, RT_SH[#s8]), RT_EC[#bm])).push(bitAnd(nlen, RT_EC[#bm]));
+      h = h1.push(bitAnd(shr(nlen, RT_SH[#s8]), RT_EC[#bm]));
       out' = loop j {
         initial .acc = h;
         while j < take;
-        acc' = acc.push(bitAnd(data[pos + j] else #outOfBounds -> 0, 0xFF));
+        acc' = acc.push(bitAnd(data[pos + j] else #outOfBounds -> 0, RT_EC[#bm]));
       }.acc;
       pos' = pos + take;
     }.out
@@ -420,27 +429,27 @@ deflate_decompress_stream(raw: [int]) -> [int] | #badRequest {
     initial .done = false;
     initial .bad = false;
     while !done && !bad;
-    if pos + 5 > raw.len {
+    if pos + RT_GZ[#bh] > raw.len {
       bad' = true;
     } else {
       hdr = raw[pos] else #outOfBounds -> 0;
-      btype = bitAnd(shr(hdr, 1), 3);
+      btype = bitAnd(shr(hdr, 1), RT_SH[#btM]);
       bfinal = bitAnd(hdr, 1);
-      blen = (raw[pos + 1] else #outOfBounds -> 0) + shl(raw[pos + 2] else #outOfBounds -> 0, 8);
-      nlen = (raw[pos + 3] else #outOfBounds -> 0) + shl(raw[pos + 4] else #outOfBounds -> 0, 8);
-      if !rt_all_octets(raw, pos, 5)
+      blen = (raw[pos + 1] else #outOfBounds -> 0) + shl(raw[pos + 2] else #outOfBounds -> 0, RT_SH[#s8]);
+      nlen = (raw[pos + 3] else #outOfBounds -> 0) + shl(raw[pos + 4] else #outOfBounds -> 0, RT_SH[#s8]);
+      if !rt_all_octets(raw, pos, RT_GZ[#bh])
         || btype != 0
-        || shr(hdr, 3) != 0
-        || bitXor(blen, nlen) != 65535
-        || pos + 5 + blen > raw.len {
+        || shr(hdr, RT_SH[#btS]) != 0
+        || bitXor(blen, nlen) != RT_GZ[#u16]
+        || pos + RT_GZ[#bh] + blen > raw.len {
         bad' = true;
       } else {
         out' = loop j {
           initial .acc = out;
           while j < blen;
-          acc' = acc.push(bitAnd(raw[pos + 5 + j] else #outOfBounds -> 0, 0xFF));
+          acc' = acc.push(bitAnd(raw[pos + RT_GZ[#bh] + j] else #outOfBounds -> 0, RT_EC[#bm]));
         }.acc;
-        pos' = pos + 5 + blen;
+        pos' = pos + RT_GZ[#bh] + blen;
         done' = bfinal == 1;
       };
     };
@@ -450,34 +459,23 @@ deflate_decompress_stream(raw: [int]) -> [int] | #badRequest {
 
 /// Compresses [data] into a valid RFC 1952 GZIP stream (header + DEFLATE blocks + CRC-32 + ISIZE).
 gzip_compress(data: [int]) -> [int] {
-  hdr = [0x1F, 0x8B, 8, 0, 0, 0, 0, 0, 0, 255];
-  body = http_append_bytes(hdr, deflate_compress_stream(data, 16384));
-  rt_push_u32le(rt_push_u32le(body, http_crc32(data)), bitAnd(data.len, 0xFFFFFFFF))
+  body = http_append_bytes(RT_W[#gz], deflate_compress_stream(data, RT_GZ[#ch]));
+  rt_push_u32le(rt_push_u32le(body, http_crc32(data)), bitAnd(data.len, RT_SH[#u32]))
 }
 
 /// Decompresses an RFC 1952 GZIP stream [gz], validating magic, CRC-32, and ISIZE.
 gzip_decompress(gz: [int]) -> [int] | #badRequest {
-  if gz.len < 18
-    || (gz[0] else #outOfBounds -> 0) != 0x1F
-    || (gz[1] else #outOfBounds -> 0) != 0x8B
-    || (gz[2] else #outOfBounds -> 0) != 8
+  if gz.len < RT_GZ[#gm]
+    || (gz[0] else #outOfBounds -> 0) != RT_GZ[#id1]
+    || (gz[1] else #outOfBounds -> 0) != RT_GZ[#id2]
+    || (gz[2] else #outOfBounds -> 0) != RT_SH[#s8]
     || (gz[3] else #outOfBounds -> 0) != 0 { #badRequest } else {
-    t = gz.len - 8;
-    match deflate_decompress_stream(gz.slice(10, t)) {
+    t = gz.len - RT_SH[#s8];
+    match deflate_decompress_stream(gz.slice(RT_GZ[#gh], t)) {
       #badRequest -> #badRequest,
-      out -> {
-        want_crc = (gz[t] else #outOfBounds -> 0)
-          + shl(gz[t + 1] else #outOfBounds -> 0, 8)
-          + shl(gz[t + 2] else #outOfBounds -> 0, 16)
-          + shl(gz[t + 3] else #outOfBounds -> 0, 24);
-        want_sz = (gz[t + 4] else #outOfBounds -> 0)
-          + shl(gz[t + 5] else #outOfBounds -> 0, 8)
-          + shl(gz[t + 6] else #outOfBounds -> 0, 16)
-          + shl(gz[t + 7] else #outOfBounds -> 0, 24);
-        if rt_all_octets(gz, t, 8)
-          && http_crc32(out) == want_crc
-          && bitAnd(out.len, 0xFFFFFFFF) == want_sz then out else #badRequest
-      },
+      out -> if rt_all_octets(gz, t, RT_SH[#s8])
+        && http_crc32(out) == rt_u32le(gz, t)
+        && bitAnd(out.len, RT_SH[#u32]) == rt_u32le(gz, t + 4) then out else #badRequest,
     }
   }
 }
@@ -493,7 +491,7 @@ http_compress_response(resp: HttpResponse, accept_encoding: [int]) -> HttpRespon
     nh = resp.headers
       .push(HttpHeader(name: http_str_bytes("content-encoding"), value: http_str_bytes(enc)))
       .push(HttpHeader(name: http_str_bytes("vary"), value: http_str_bytes("Accept-Encoding")));
-    body = if want_gz then gzip_compress(resp.body) else deflate_compress_stream(resp.body, 16384);
+    body = if want_gz then gzip_compress(resp.body) else deflate_compress_stream(resp.body, RT_GZ[#ch]);
     resp with { headers = nh, body = body }
   } else { resp }
 }

@@ -23,8 +23,20 @@ import net.quic_frame.{
   quic_encode_short_packet,
 };
 
-/// RFC 9114 HTTP/3 frame type identifiers.
-H3_FRAME = { #data -> 0, #headers -> 1, #settings -> 4, #goaway -> 7 };
+/// RFC 9114 HTTP/3 frame type identifiers (`BiMap`).
+H3_FRAME = { #data <-> 0, #headers <-> 1, #settings <-> 4, #goaway <-> 7 };
+
+local H3_SET = { #qCap <-> 0x01, #maxFs <-> 0x06, #qBlk <-> 0x07 };
+
+local QP_K = { #oh -> 32, #cm -> 64, #st -> 99, #maxB -> 65536, #maxH -> 128, #bm -> 255 };
+
+local QP_P = { #ric -> 8, #del -> 7, #idx -> 6, #ln -> 4, #lr -> 3 };
+
+local QP_SP = { #val -> 7, #raw -> 3 };
+
+local QP_M = { #iSt -> 0xC0, #iDy -> 0x80, #lSt -> 0x50, #lDy -> 0x40, #lRw -> 0x20 };
+
+local QP_F = { #pIx -> 0xF0, #stB -> 0x10, #pLt -> 0xE0 };
 
 /// Decoded or outbound RFC 9114 HTTP/3 frame.
 struct H3Frame { frame_type: int = 0, payload: [int] = [] }
@@ -56,7 +68,6 @@ struct QpackEncodeOut { table: QpackTable, wire: [int] = [] }
 /// Decoded HTTP/3 request or response extracted from a QUIC packet.
 struct H3QuicMessage { stream_id: int = 0, headers: [HttpHeader] = [], body: [int] = [] }
 
-/// Internal decoded string literal paired with next offset.
 local struct QpStrOut { value: [int] = [], next_off: int = 0 }
 
 /// Initializes an RFC 9204 [QpackTable] with capacity [max_capacity] and prebuilt Huffman table.
@@ -92,7 +103,6 @@ h3_decode_frame(buf: [int], off: int) -> H3FrameOut | #incomplete | #h3FrameErro
   }
 }
 
-/// Appends one `(id, val)` setting pair onto [dst].
 local h3_append_setting(dst: [int], id: int, val: int) -> [int] {
   p0 = quic_append_varint(dst, id) else #quicVarintOverflow -> [];
   if p0.len == 0 then [] else quic_append_varint(p0, val) else #quicVarintOverflow -> []
@@ -100,9 +110,9 @@ local h3_append_setting(dst: [int], id: int, val: int) -> [int] {
 
 /// Encodes an RFC 9114 `SETTINGS` frame payload from [s].
 h3_encode_settings(s: H3Settings) -> [int] {
-  p0 = h3_append_setting([], 0x01, s.qpack_max_table_capacity);
-  p1 = if p0.len == 0 then [] else h3_append_setting(p0, 0x06, s.max_field_section_size);
-  if p1.len == 0 then [] else h3_append_setting(p1, 0x07, s.qpack_blocked_streams)
+  p0 = h3_append_setting([], H3_SET[#qCap], s.qpack_max_table_capacity);
+  p1 = if p0.len == 0 then [] else h3_append_setting(p0, H3_SET[#maxFs], s.max_field_section_size);
+  if p1.len == 0 then [] else h3_append_setting(p1, H3_SET[#qBlk], s.qpack_blocked_streams)
 }
 
 /// Decodes an RFC 9114 `SETTINGS` payload, rejecting HTTP/2 IDs `0x02..=0x05` and duplicates.
@@ -110,7 +120,7 @@ h3_decode_settings(payload: [int]) -> H3Settings | #h3SettingsError {
   lp = loop {
     initial pos = 0;
     initial .cap = 0;
-    initial .max_fs = 65536;
+    initial .max_fs = QP_K[#maxB];
     initial .blk = 0;
     initial seen: Map(int, bool) = Map();
     initial .bad = false;
@@ -128,9 +138,9 @@ h3_decode_settings(payload: [int]) -> H3Settings | #h3SettingsError {
           if iv.value is int[0x02..=0x05] || dup {
             bad' = true;
           } else {
-            cap' = if iv.value == 0x01 then vv.value else cap;
-            max_fs' = if iv.value == 0x06 then vv.value else max_fs;
-            blk' = if iv.value == 0x07 then vv.value else blk;
+            cap' = if iv.value == H3_SET[#qCap] then vv.value else cap;
+            max_fs' = if iv.value == H3_SET[#maxFs] then vv.value else max_fs;
+            blk' = if iv.value == H3_SET[#qBlk] then vv.value else blk;
             seen' = seen.set(iv.value, true);
             pos' = vv.next_off;
           };
@@ -163,7 +173,7 @@ h3_decode_goaway(payload: [int]) -> int | #h3FrameError = match quic_decode_vari
 
 /// Inserts header [h] into RFC 9204 [tbl] with FIFO eviction (`name.len + value.len + 32`).
 qpack_table_insert(tbl: QpackTable, h: HttpHeader) -> QpackTable {
-  esz = h.name.len + h.value.len + 32;
+  esz = h.name.len + h.value.len + QP_K[#oh];
   if esz > tbl.max_capacity { tbl } else {
     ev = loop {
       initial .head = tbl.dyn_head;
@@ -171,14 +181,14 @@ qpack_table_insert(tbl: QpackTable, h: HttpHeader) -> QpackTable {
       initial .dropped = tbl.dropped_count;
       while sz + esz > tbl.max_capacity && head < tbl.dyn.len;
       old = tbl.dyn[head] else #outOfBounds -> HttpHeader();
-      sz' = sz - (old.name.len + old.value.len + 32);
+      sz' = sz - (old.name.len + old.value.len + QP_K[#oh]);
       head' = head + 1;
       dropped' = dropped + 1;
     };
-    ndyn = if ev.head >= 64 && ev.head * 2 >= tbl.dyn.len {
+    ndyn = if ev.head >= QP_K[#cm] && ev.head * 2 >= tbl.dyn.len {
       tbl.dyn.slice(ev.head, tbl.dyn.len).push(h)
     } else { tbl.dyn.push(h) };
-    nhead = if ev.head >= 64 && ev.head * 2 >= tbl.dyn.len then 0 else ev.head;
+    nhead = if ev.head >= QP_K[#cm] && ev.head * 2 >= tbl.dyn.len then 0 else ev.head;
     tbl with {
       cur_size = ev.sz + esz,
       insert_count = tbl.insert_count + 1,
@@ -197,7 +207,6 @@ qpack_lookup_dynamic(tbl: QpackTable, abs_idx: int) -> HttpHeader | #qpackError 
   }
 }
 
-/// Encodes a QPACK prefixed string literal (`H` bit at `1 << prefix_bits`).
 local qp_encode_str(
   dst: [int],
   huff: HpackHuffTable,
@@ -212,7 +221,6 @@ local qp_encode_str(
   } else { http_append_bytes(hpack_encode_int(dst, pbits, mask, raw.len), raw) }
 }
 
-/// Decodes a QPACK prefixed string literal starting at [off] with length prefix [pbits].
 local qp_decode_str(buf: [int], off: int, huff: HpackHuffTable, pbits: int[1..=7]) -> QpStrOut | #qpackError {
   if off < 0 || off >= buf.len { #qpackError } else {
     is_huff = bitAnd(buf[off] else #outOfBounds -> 0, shl(1, pbits)) != 0;
@@ -231,7 +239,6 @@ local qp_decode_str(buf: [int], off: int, huff: HpackHuffTable, pbits: int[1..=7
   }
 }
 
-/// Searches static (`0..=98`) and dynamic entries in [tbl] for exact or name match to [h].
 local qp_find(tbl: QpackTable, h: HttpHeader) -> (int, int, int, int) {
   (st_ex, st_nm) = qpack_static_find(h.name, h.value);
   if st_ex >= 0 { (1, st_ex, -1, st_nm) } else {
@@ -263,47 +270,45 @@ qpack_encode_headers(tbl: QpackTable, headers: [HttpHeader], use_huffman: bool) 
     h = headers[i] else #outOfBounds -> HttpHeader();
     (is_st_ex, ex_idx, dyn_nm, st_nm) = qp_find(tbl, h);
     if is_st_ex == 1 {
-      out' = hpack_encode_int(out, 6, 0xC0, ex_idx);
+      out' = hpack_encode_int(out, QP_P[#idx], QP_M[#iSt], ex_idx);
     } else if ex_idx >= 0 {
-      out' = hpack_encode_int(out, 6, 0x80, base - 1 - ex_idx);
+      out' = hpack_encode_int(out, QP_P[#idx], QP_M[#iDy], base - 1 - ex_idx);
       max_ref' = if ex_idx + 1 > max_ref then ex_idx + 1 else max_ref;
     } else if st_nm >= 0 {
-      p0 = hpack_encode_int(out, 4, 0x50, st_nm);
-      out' = qp_encode_str(p0, tbl.huff, h.value, 7, 0, use_huffman);
+      p0 = hpack_encode_int(out, QP_P[#ln], QP_M[#lSt], st_nm);
+      out' = qp_encode_str(p0, tbl.huff, h.value, QP_SP[#val], 0, use_huffman);
     } else if dyn_nm >= 0 {
-      p0 = hpack_encode_int(out, 4, 0x40, base - 1 - dyn_nm);
-      out' = qp_encode_str(p0, tbl.huff, h.value, 7, 0, use_huffman);
+      p0 = hpack_encode_int(out, QP_P[#ln], QP_M[#lDy], base - 1 - dyn_nm);
+      out' = qp_encode_str(p0, tbl.huff, h.value, QP_SP[#val], 0, use_huffman);
       max_ref' = if dyn_nm + 1 > max_ref then dyn_nm + 1 else max_ref;
     } else {
-      p0 = qp_encode_str(out, tbl.huff, h.name, 3, 0x20, use_huffman);
-      out' = qp_encode_str(p0, tbl.huff, h.value, 7, 0, use_huffman);
+      p0 = qp_encode_str(out, tbl.huff, h.name, QP_SP[#raw], QP_M[#lRw], use_huffman);
+      out' = qp_encode_str(p0, tbl.huff, h.value, QP_SP[#val], 0, use_huffman);
     };
   };
   ric = body_lp.max_ref;
-  max_ent = tbl.max_capacity div 32;
+  max_ent = tbl.max_capacity div QP_K[#oh];
   enc_ric = if ric == 0 || max_ent <= 0 then 0 else ric mod (2 * max_ent) + 1;
-  sign_mask = if ric > base then 0x80 else 0;
+  sign_mask = if ric > base then QP_M[#iDy] else 0;
   delta = if ric > base then ric - base - 1 else base - ric;
-  pre = hpack_encode_int(hpack_encode_int([], 8, 0, enc_ric), 7, sign_mask, delta);
+  pre = hpack_encode_int(hpack_encode_int([], QP_P[#ric], 0, enc_ric), QP_P[#del], sign_mask, delta);
   QpackEncodeOut(table: tbl, wire: http_append_bytes(pre, body_lp.out))
 }
 
-/// Resolves either static entry [idx] or dynamic absolute entry [idx] bounded by [ric] in [tbl].
 local qp_resolve(tbl: QpackTable, is_static: bool, idx: int, ric: int) -> HttpHeader
   | #qpackError = if is_static {
-  if idx < 0 || idx >= 99 { #qpackError } else {
+  if idx < 0 || idx >= QP_K[#st] { #qpackError } else {
     HttpHeader(name: http_str_bytes(qpack_static_name(idx)), value: http_str_bytes(qpack_static_value(idx)))
   }
 } else if idx < 0 || idx >= ric { #qpackError } else { qpack_lookup_dynamic(tbl, idx) };
 
-/// Decodes one RFC 9204 §4.5 field line starting at [pos] under dynamic [base] and [ric].
 local qp_decode_line(tbl: QpackTable, block: [int], pos: int, base: int, ric: int) -> (HttpHeader, int)
   | #qpackError {
-  b = bitAnd(block[pos] else #outOfBounds -> 0, 255);
-  if bitAnd(b, 0x80) != 0 || bitAnd(b, 0xF0) == 0x10 {
-    is_st = bitAnd(b, 0x80) != 0 && bitAnd(b, 0x40) != 0;
-    post = bitAnd(b, 0x80) == 0;
-    pb: int[1..=8] = if post then 4 else 6;
+  b = bitAnd(block[pos] else #outOfBounds -> 0, QP_K[#bm]);
+  if bitAnd(b, QP_M[#iDy]) != 0 || bitAnd(b, QP_F[#pIx]) == QP_F[#stB] {
+    is_st = bitAnd(b, QP_M[#iDy]) != 0 && bitAnd(b, QP_M[#lDy]) != 0;
+    post = bitAnd(b, QP_M[#iDy]) == 0;
+    pb: int[1..=8] = if post then QP_P[#ln] else QP_P[#idx];
     match hpack_decode_int(block, pos, pb) {
       #hpackError -> #qpackError,
       io -> {
@@ -311,17 +316,17 @@ local qp_decode_line(tbl: QpackTable, block: [int], pos: int, base: int, ric: in
         match qp_resolve(tbl, is_st, idx, ric) { #qpackError -> #qpackError, hdr -> (hdr, io.next_off) }
       },
     }
-  } else if bitAnd(b, 0x40) != 0 || bitAnd(b, 0xE0) == 0 {
-    is_st = bitAnd(b, 0x40) != 0 && bitAnd(b, 0x10) != 0;
-    post = bitAnd(b, 0x40) == 0;
-    pb: int[1..=8] = if post then 3 else 4;
+  } else if bitAnd(b, QP_M[#lDy]) != 0 || bitAnd(b, QP_F[#pLt]) == 0 {
+    is_st = bitAnd(b, QP_M[#lDy]) != 0 && bitAnd(b, QP_F[#stB]) != 0;
+    post = bitAnd(b, QP_M[#lDy]) == 0;
+    pb: int[1..=8] = if post then QP_P[#lr] else QP_P[#ln];
     match hpack_decode_int(block, pos, pb) {
       #hpackError -> #qpackError,
       io -> {
         idx = if is_st then io.value else if post then base + io.value else base - 1 - io.value;
         match qp_resolve(tbl, is_st, idx, ric) {
           #qpackError -> #qpackError,
-          bh -> match qp_decode_str(block, io.next_off, tbl.huff, 7) {
+          bh -> match qp_decode_str(block, io.next_off, tbl.huff, QP_SP[#val]) {
             #qpackError -> #qpackError,
             vs -> (HttpHeader(name: bh.name, value: vs.value), vs.next_off),
           },
@@ -329,9 +334,9 @@ local qp_decode_line(tbl: QpackTable, block: [int], pos: int, base: int, ric: in
       },
     }
   } else {
-    match qp_decode_str(block, pos, tbl.huff, 3) {
+    match qp_decode_str(block, pos, tbl.huff, QP_SP[#raw]) {
       #qpackError -> #qpackError,
-      ns -> match qp_decode_str(block, ns.next_off, tbl.huff, 7) {
+      ns -> match qp_decode_str(block, ns.next_off, tbl.huff, QP_SP[#val]) {
         #qpackError -> #qpackError,
         vs -> (HttpHeader(name: ns.value, value: vs.value), vs.next_off),
       },
@@ -341,12 +346,12 @@ local qp_decode_line(tbl: QpackTable, block: [int], pos: int, base: int, ric: in
 
 /// Decodes an RFC 9204 QPACK field section [block] into up to [max_headers] headers against [tbl].
 qpack_decode_headers(tbl: QpackTable, block: [int], max_headers: int) -> [HttpHeader] | #qpackError {
-  match hpack_decode_int(block, 0, 8) {
+  match hpack_decode_int(block, 0, QP_P[#ric]) {
     #hpackError -> #qpackError,
-    ric_enc -> match hpack_decode_int(block, ric_enc.next_off, 7) {
+    ric_enc -> match hpack_decode_int(block, ric_enc.next_off, QP_P[#del]) {
       #hpackError -> #qpackError,
       db -> {
-        max_ent = tbl.max_capacity div 32;
+        max_ent = tbl.max_capacity div QP_K[#oh];
         ric = if ric_enc.value == 0 { 0 } else if max_ent <= 0 || ric_enc.value > 2 * max_ent { -1 } else {
           full = 2 * max_ent;
           max_v = tbl.insert_count + max_ent;
@@ -354,7 +359,7 @@ qpack_decode_headers(tbl: QpackTable, block: [int], max_headers: int) -> [HttpHe
           cand = wrapped + ric_enc.value - 1;
           if cand > max_v then if cand <= full then -1 else cand - full else cand
         };
-        sign = bitAnd(block[ric_enc.next_off] else #outOfBounds -> 0, 0x80) != 0;
+        sign = bitAnd(block[ric_enc.next_off] else #outOfBounds -> 0, QP_M[#iDy]) != 0;
         base = if sign then ric - db.value - 1 else ric + db.value;
         if ric < 0 || ric > tbl.insert_count || base < 0 { #qpackError } else {
           lp = loop {
@@ -371,9 +376,9 @@ qpack_decode_headers(tbl: QpackTable, block: [int], max_headers: int) -> [HttpHe
                   bad' = true;
                 },
                 (hdr, np) -> {
-                  nb = dec_bytes + hdr.name.len + hdr.value.len + 32;
-                  bad' = nb > 65536;
-                  if nb <= 65536 {
+                  nb = dec_bytes + hdr.name.len + hdr.value.len + QP_K[#oh];
+                  bad' = nb > QP_K[#maxB];
+                  if nb <= QP_K[#maxB] {
                     out' = out.push(hdr);
                     dec_bytes' = nb;
                     pos' = np;
@@ -418,7 +423,6 @@ h3_encode_message_quic(
   }
 }
 
-/// Internal helper decoding HTTP/3 frames from one QUIC `STREAM` payload [sdata].
 local h3_decode_stream_frames(tbl: QpackTable, sid: int, sdata: [int]) -> H3QuicMessage
   | #incomplete
   | #h3FrameError
@@ -438,7 +442,7 @@ local h3_decode_stream_frames(tbl: QpackTable, sid: int, sdata: [int]) -> H3Quic
       },
       fo -> {
         if fo.frame.frame_type == H3_FRAME[#headers] {
-          match qpack_decode_headers(tbl, fo.frame.payload, 128) {
+          match qpack_decode_headers(tbl, fo.frame.payload, QP_K[#maxH]) {
             #qpackError -> {
               err' = #qpackError;
             },
