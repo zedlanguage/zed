@@ -375,7 +375,14 @@ pub(super) fn param_type_name<'a>(
     type_name(ast, param.ty?, interner)
 }
 
-pub(super) fn type_name<'a>(ast: &AstArena, ty: TypeId, interner: &'a Interner) -> Option<&'a str> {
+pub(super) fn type_name<'a>(
+    ast: &AstArena,
+    mut ty: TypeId,
+    interner: &'a Interner,
+) -> Option<&'a str> {
+    while let Some(Type::Range { base, .. }) = ast.ty(ty) {
+        ty = *base;
+    }
     match ast.ty(ty)? {
         Type::Name(path) => interner.resolve(*path.last()?),
         _ => None,

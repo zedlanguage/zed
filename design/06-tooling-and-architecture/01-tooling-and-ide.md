@@ -115,6 +115,17 @@ To measure machine-readability and specification clarity quantitatively (Goal `G
 - **Offline LaTeX-to-MathML rendering:** Inline `$...$` (guarding currency literals like `$5 and $10`, honoring `\$` escapes, and ignored inside code spans/fences) and display `$$...$$` math blocks compile directly to self-contained HTML5 `<math xmlns="http://www.w3.org/1998/Math/MathML">` elements with zero external JavaScript or CDN dependencies, supporting grouping, sub/superscripts and big-operator limits, `\frac`, `\sqrt`, `\binom`, `\left`/`\right` delimiters, `cases` and matrix/aligned environments, Greek letters, font/text macros, accents, and standard mathematical operators.
 - **Deterministic static site output (`--out <dir>`):** Emits a self-contained offline HTML site (`index.html`, `modules/<pkg>/<mod>.html`, `assets/style.css`, `assets/search.js`, `assets/search_index.json`) with byte-identical rebuilds and `O(N log N)` whole-codebase scaling.
 
+#### Normative Docstring & Commenting Standard
+
+For all durable Zed modules, libraries, and compiler/application packages (as opposed to throwaway REPL experiments or one-off scripts):
+
+1. **Module header (`//!`):** Every `.zed` file MUST begin with a `//!` module docstring stating the module's responsibility, architectural layer/invariants, and primary exports.
+2. **Declaration & field docstrings (`///`):** Every public declaration (`fn`, `method`, `struct`, `interface`, `type`) and durable `local` helper MUST carry a preceding `///` CommonMark docstring opening with a single concise summary sentence, followed as appropriate by structured level-2 headings (`## Type Params`, `## Params`, `## Fields`, `## Variants`, `## Returns`, `## Fails`, `## Invariants`, `## Laws`, `## Examples`, `## Notes` — including asymptotic time/space complexity or `@cost(...)` expectations where non-trivial). Document non-obvious struct fields with inline `///` lines.
+3. **Checked cross-links vs. code spans:** Write `[param]`, `[field]`, `[#atom]`, `[Type]`, `[Type.method]`, `[Type::field]`, and `[mod.sym]` for compiler-verified cross-links. Always wrap non-link square brackets (`[int]`, `xs[i]`, `int[0..=15]`, `[0, n)`) in backticks `` `...` `` so `zedc doc --test --document-private --strict-links --dot-assign` passes with zero unresolved links.
+4. **Executable examples:** Prefer minimal runnable ```` ```zed ```` doc fences verified by `zedc doc --test`; explicitly tag compile-only snippets ```` ```zed no-run ```` and illustrative sketches ```` ```zed pseudo ````.
+5. **Inline `//` comments:** Explain *why* (invariants, boundary proofs, Perceus `RC=1` ownership requirements, complexity rationale, or non-obvious algorithm steps) rather than restating obvious code; rely on `zedc fmt` Markdown-aware comment reflow (`<= 110` cols).
+6. **Hiding internal plumbing:** Apply `@docHidden` only to internal cross-module plumbing that must remain importable without polluting public API reference pages.
+
 ### Boundary-Condition and Formal-Spec Mutation Testing (`zedc test --mutate`)
 
 Standard code coverage measures only whether an expression executed, not whether the test suite distinguishes correct boundary logic from off-by-one or operator errors. `zedc test --mutate` performs deterministic, compiler-integrated boundary mutation testing over checked AST/ZIR nodes (`[Offutt96]`, `[Kuhn99]`, `[Laurent16]`).

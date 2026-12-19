@@ -274,7 +274,7 @@ fn repl_cmd_futamura_inspect_stats_promotion_cache_reset_and_parity() -> anyhow:
     );
     // Impure `native::evaluate` error propagation (stack limit hit inside native JIT fallback).
     let native_err = run_repl_script(
-        "deep(n: int, acc: int) -> int = if n <= 0 { acc } else { 1 + deep(n - 1, acc + n) };\ndeep(((now() else _ -> 0) mod 2 else _ -> 0) + 8, 0)\n:quit\n",
+        "deep(n: int, acc: int) -> int = if n <= 0 { acc } else { deep(n - 1, acc + n) - deep(n - 1, acc) };\ndeep(((now() else _ -> 0) mod 2 else _ -> 0) + 8, 0)\n:quit\n",
         true,
         true,
         2,

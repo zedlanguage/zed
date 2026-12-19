@@ -1,6 +1,8 @@
 # Zed Authoring Prompt (Authoritative Idiomatic `DotAssign` Reference)
 
-> **Usage:** Copy this document verbatim as a system prompt for authoring idiomatic, bounded, warning-free **Zed** code (`SyntaxMode::DotAssign`, **2-space** indent, `110`-col `CanonFmt`), including pure-Zed self-hosting compiler modules (`zed/selfhost/`). Every section links to [`design/`](./README.md).
+> **Usage:** Copy this document verbatim as a system prompt for authoring idiomatic, bounded, warning-free **Zed** code (`SyntaxMode::DotAssign`, **2-space** indent, `110`-col `CanonFmt`), including durable multi-module codebases (Section 10) and pure-Zed self-hosting compiler modules (`zed/selfhost/`). Every section links to [`design/`](./README.md).
+> **Full Normative Grammar (PEG):** To check exact valid Zed syntax or lexical productions, read [`zed/grammar/syntax.peg`](../zed/grammar/syntax.peg), [`zed/grammar/lexical.peg`](../zed/grammar/lexical.peg), and [`zed/grammar/notation.peg`](../zed/grammar/notation.peg) ([online on GitHub](https://github.com/ZedPL/zedc/tree/main/zed/grammar)), or fetch MCP resources `zed://grammar/full` (`zed://grammar/syntax`, `zed://grammar/lexical`, `zed://grammar/notation`) / MCP prompt `zed-grammar` from `zedc mcp`.
+> **Normative Docstring & Commenting Standard:** See [`06-01 §1.2 Normative Docstring & Commenting Standard`](./06-tooling-and-architecture/01-tooling-and-ide.md#normative-docstring--commenting-standard) ([online on GitHub](https://github.com/ZedPL/zedc/blob/main/design/06-tooling-and-architecture/01-tooling-and-ide.md#normative-docstring--commenting-standard)).
 
 ## Core Mental Model ([`01-01`](./01-philosophy-and-overview/01-design-philosophy.md))
 
@@ -497,6 +499,7 @@ main() -> int {
   - Doc fences: ```` ```zed ```` is compiled and run by `zedc doc --test`; tag compile-only snippets ```` ```zed no-run ```` and illustrative sketches ```` ```zed pseudo ````.
 - **Essential `zedc` verification & agent-review commands ([`06-01 §1.1`](./06-tooling-and-architecture/01-tooling-and-ide.md#11-the-zedc-command-line-interface-and-build-modes)):**
   - `zedc skill --full` — prints this exact embedded authoring prompt (`--json`, `zedc.skill.v1`).
+  - `zedc mcp` — stdio MCP server exposing 19 compiler/LSP tools plus resources `zed://prompt/authoring`, `zed://grammar/full` (`syntax`/`lexical`/`notation`), and `zed://skills/index` (and prompts `zed-authoring`, `zed-engineering`, `zed-grammar`, `zed-skill`).
   - `zedc explain --json <CODE>` — offline `O(1)` lookup across all **`393`** cataloged diagnostic codes (`crates/zed-diag/src/diag_catalog*.rs`).
   - `zedc spec <file> --dot-assign --json` / `zedc context <file> --budget <N> --dot-assign --json` — compiler-verified signature/effect/capability/contract extraction (`zedc.spec.v1`) and `O(V + E)` BFS token-budgeted digests (`zedc.context.v1`).
   - `zedc diff <old> <new> --json --dry-run --dot-assign` — α-invariant semantic diff with **`capability_escalation`** authority auditing and deterministic external effect-plan preview.
@@ -531,6 +534,37 @@ main(m: MainArgs) {
 }
 ```
 
+## 10. Durable Software Engineering Standards (Moderate-to-Large Codebases)
+
+> **Scope:** Apply the engineering rules in this section whenever writing **durable** software (moderate-to-large codebases, reusable libraries, services, compilers, or long-lived modules). Quick throwaway one-liners, exploratory REPL sessions, and ad-hoc just-in-time scripts do not need full multi-ring planning or PMU suites — though idiomatic Zed syntax, bounded types, and clean error handling remain good practice everywhere.
+
+1. **Nested-Ring Multi-Level DAG Architecture ([`make-no-mistakes`](https://github.com/ZedPL/make-no-mistakes)):** Before implementing a moderate-to-large codebase, structure the architecture explicitly across **three strictly acyclic DAG levels**:
+   - **Outer level — Nested Architectural Rings / Phases (`R0 -> R1 -> ...` / `P0 -> P1 -> ...`):** Layer from the foundational axiomatic core outward so every inner ring is a complete, independently verified working system that outer rings extend without breaking invariants or introducing unconstrained layer-skipping edges.
+   - **Middle level — Goal / Module DAG:** Organize packages and modules into a transitively reduced acyclic dependency graph with disjoint ownership boundaries and thin acyclic facades (zero circular dependencies, zero backdoor layer bypasses).
+   - **Inner level — Task / Source-File Sub-DAG:** Decompose each goal/module into an acyclic sub-DAG of cohesive source files and tasks, pairing every decomposition level with matching V-model verification and per-node falsifiability negative controls.
+2. **Strict File & Function Modularity (No God-Files):** Keep every durable source file **`<= 500` LOC** (`OVER_500 = 0`), every production function **`<= 80` LOC**, and lines **`<= 110` cols** (`zedc fmt` / `CanonFmt`). Split cleanly along cohesive responsibilities before crossing ceilings.
+3. **DRY, Library-First Reuse, & Downward Layer Promotion:**
+   - Before writing any utility, data structure, parser, codec, or algorithm, **always search** `zed/prelude`, `zed/lib` (standard library), `libzed` (`libzed.<domain>.<mod>`), and lower architectural layers of the current project first.
+   - Whenever newly written code is generally useful beyond one caller, **push it down** into the appropriate lower ring/layer or extract it into an existing or new reusable library rather than copy-pasting across sibling modules. Keep a single source of truth for constants, schemas, grammars, and state machines.
+4. **Thorough Testing, Near-Perfect Coverage, Negative Controls, & Differential Parity:**
+   - Write comprehensive unit, edge-case, property/oracle, and integration tests targeting **near-perfect coverage** (`>= 95.0%` unrounded regions, functions, and lines on durable modules; zero skipped, ignored, or flaky tests).
+   - Pair every invariant, check, and optimization gate with **fail-closed negative controls** proving the test catches regressions; use `zedc cover` (static branch reachability & witness synthesis), `zedc test --mutate` (boundary mutation testing), and `--distrust`/`--hostile`/`--fault-all` hardening probes.
+   - Verify **differential parity** across execution tiers (`--interp == --opt off == --opt release == stripped AOT ELF`, checking zero memory leaks / `live_objects == 0` and clean standalone binary footprint).
+5. **Asymptotic `<= O(n log n)` Scaling Benchmarks (`1x -> 8x` Hardware-PMU Discipline):**
+   - Benchmark every non-trivial algorithm, pass, codec, and data structure at **`1x -> 8x` input scale** (`zedc bench --require-pmu`, pinned to a quiet core, measuring retired CPU instructions and heap bytes).
+   - Keep each layer **`<= O(n log n)`** so composing layers preserves `~O(n log n)` end-to-end scaling: **`<= 9.0x` preferred (`< 10.5x` hard cap)** for `O(n)` / `O(n log n)`, **`<= 1.5x`** for `O(1)`, and **`<= 2.0x`** for `O(log n)`.
+   - Declare explicit heap-allocation expectations (`0 B` on `O(1)` / fused / register-resident hot paths), keep all setup/teardown outside measured closures, and include a synthetic `O(n^2)` negative control proving the benchmark gate rejects quadratic blowups.
+6. **Well-Commented Code & Normative Markdown Docstrings ([`06-01 §1.2`](./06-tooling-and-architecture/01-tooling-and-ide.md#normative-docstring--commenting-standard) / [online](https://github.com/ZedPL/zedc/blob/main/design/06-tooling-and-architecture/01-tooling-and-ide.md#normative-docstring--commenting-standard)):**
+   - Open every durable module with `//!` module docs and precede every top-level declaration (plus non-obvious struct fields) with Markdown-formatted `///` docstrings (`## Type Params`, `## Params`, `## Fields`, `## Returns`, `## Fails`, `## Invariants`, `## Laws`, `## Examples`, `## Notes`), using checked `[sym]` cross-links and backticking non-link brackets (`[int]`, `xs[i]`, `int[0..=15]`).
+   - Verify zero unresolved links and passing executable doc fences via `zedc doc --test --document-private --strict-links --dot-assign`.
+   - Use inline `//` comments to explain *why* (invariants, complexity guarantees, boundary proofs, Perceus ownership), never to restate obvious code.
+7. **Idiomatic Zed, Static Totality, Capabilities, Determinism, Security, & Sealing Discipline:**
+   - **Static totality & zero-panic proofs:** Prove array bounds, map membership, non-zero divisors, and state invariants statically via refinement types (`int[0..<xs.len]`, `int[1..]`, `where`, `@ensure`, `lemma(...)`) rather than masking defects with silent `else #outOfBounds -> sentinel` fallbacks or unreachable traps; if `zedc` cannot statically prove a site safe, tighten types/preconditions or fix the bug.
+   - **Maximal idiomatic Zed syntax & semantics:** Use bare `#atom` discriminants, grouped auto-total constant maps / bijective maps (`K <-> V` with `.inv`), `IntervalSet` / multi-range `is int[...]`, `struct ... grammar { ... }` bijective codecs, declarative `.where`/`.map`/`.foldl`/`><` pipelines (auto-fused without intermediate allocations via UMP), pure `inst*.method()` updates with `RC=1` Perceus reuse, canonical punning (`x:`), zero bare magic numbers, zero trivial 1-line forwarding wrappers, packed imports, and zero compiler warnings (`zedc fmt --check`, `zedc check --deny-warnings --dot-assign`).
+   - **Explicit capabilities & determinism:** Keep core modules strictly pure (`PortCaps = []`), pass I/O/clocks/RNG explicitly through typed ports from `main(m: MainArgs)`, test deterministically with `test with p = ...` doubles, never depend on hash iteration order or wall-clock time in semantic output (sort canonically; use `>< (+) tree`), and audit authority changes with `zedc ports` and `zedc diff`.
+   - **Security & constant-time boundaries:** Tag untrusted external inputs `with taint(...)` cleared only via `@sanitizer`; mark secret-bearing cryptographic code `@cryptosafe(#secret)` (bounded integers, branchless/cache-oblivious); never hardcode local host paths or secrets.
+   - **Verify-before-sealing & hygiene:** Independently verify every claim, optimization, and audit finding against actual source, tests, coverage, and PMU measurements before committing, and clean up temporary build/scratch artifacts once sealed.
+
 ### Pre-Emit Authoring Checklist
 
 1. Zero `local` inside blocks (`x = e;` private; `.x = e;` exposed only in bindable Form 2 blocks).
@@ -543,3 +577,4 @@ main(m: MainArgs) {
 8. Canonical punning (`name:` not `name: name`), parenthesized operator patterns (`(a | b)`, `(0..=9)`), `is int[...]` / `IntervalSet` methods directly inline, and zero trivial 1-line constructor/forwarding wrapper functions.
 9. Pure modules (`PortCaps = []`) separated from `main(m: MainArgs)` / `libzed-io-sys`; selective imports & `libzed.<domain>.<mod>`; `//! Mirrors:` header in `zed/selfhost/`.
 10. **Always auto-format with `zedc fmt <file.zed>` (NEVER manually wrap 110-col lines or hand-format `.zed` files):** Build or invoke `zedc fmt <path/to/file.zed>` (edits IN-PLACE, 1 file per call; e.g. `./build/cargo/release/zedc fmt foo.zed`) and verify 0-drift with `zedc fmt --check <path/to/file.zed>` (`CanonFmt(DotAssign)`, `2`-space indent, `<= 110` cols, `<= 500` LOC/file, `<= 80` LOC/fn) + `///` docs passing `zedc doc --test --document-private --strict-links --dot-assign` (wrap non-link `[...]` in backticks).
+11. **For durable moderate-to-large codebases (Section 10):** Enforce nested-ring / goal-module / task-file acyclic DAG architecture (`make-no-mistakes`), `<= 500` LOC/file, DRY stdlib-first reuse + downward layer promotion, `>= 95%` unit/property/negative-control coverage, `1x -> 8x` `<= O(n log n)` (`<= 9.0x`) hardware-PMU scaling benchmarks, Markdown `///`/`//!` docstrings per [`06-01 §1.2`](./06-tooling-and-architecture/01-tooling-and-ide.md#normative-docstring--commenting-standard), static totality, and explicit capability isolation.

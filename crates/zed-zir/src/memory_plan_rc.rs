@@ -145,4 +145,58 @@ impl Analyzer<'_> {
         }
         self.write_live(v, st);
     }
+
+    pub(crate) fn widen_theta_cards(&self, body: RegionId, cards: &mut [StaticCard]) {
+        if let Some(reg) = self.module.regions.get(body) {
+            for (i, c) in cards.iter_mut().enumerate() {
+                if reg
+                    .params
+                    .get(i)
+                    .is_none_or(|&p| value_needs_rc(self.module, p))
+                {
+                    *c = StaticCard::Dynamic;
+                }
+            }
+        }
+    }
+
+    pub(crate) fn run_theta_fixpoint(
+        &mut self,
+        body: RegionId,
+        converged: &mut Vec<StaticCard>,
+        touched: &mut Vec<usize>,
+        in_par: bool,
+        in_crypto: bool,
+    ) -> Vec<StaticCard> {
+        const MAX_EXACT_THETA_DEPTH: u32 = 3;
+        let deep = self.theta_depth >= MAX_EXACT_THETA_DEPTH;
+        if deep {
+            self.widen_theta_cards(body, converged);
+        }
+        let max_iters = if deep { 1 } else { 3 };
+        let mut pass2 = Vec::new();
+        self.theta_depth += 1;
+        for iter in 0..max_iters {
+            if iter == 2 {
+                self.widen_theta_cards(body, converged);
+            }
+            let mark = self.undo.len();
+            pass2 = self.eval_region(body, converged, in_par, in_crypto, true);
+            self.rollback(mark, touched, body);
+            if deep || iter == 2 {
+                break;
+            }
+            let next: Vec<StaticCard> = converged
+                .iter()
+                .enumerate()
+                .map(|(i, &ic)| ic.join(pass2.get(1 + i).copied().unwrap_or(StaticCard::Dynamic)))
+                .collect();
+            if next == *converged {
+                break;
+            }
+            *converged = next;
+        }
+        self.theta_depth -= 1;
+        pass2
+    }
 }

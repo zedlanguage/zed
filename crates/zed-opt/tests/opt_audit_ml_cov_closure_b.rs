@@ -351,8 +351,8 @@ fn vmap_batch_lift_non_affine_strides_and_scan_unit_mismatch() {
         .emit_prim(ib, PrimOp::ArrayMake, &[ip[1]], arr_f_f(), sp())
         .expect("la");
     let (_, non_aff) = b
-        .emit_prim(ib, PrimOp::Sub, &[op[0], ip[0]], int_f(), sp())
-        .expect("sub");
+        .emit_prim(ib, PrimOp::BitXor, &[op[0], ip[0]], int_f(), sp())
+        .expect("xor");
     let (_, add_l) = b
         .emit_prim(ib, PrimOp::Add, &[non_aff, ip[0]], int_f(), sp())
         .expect("al");

@@ -17,6 +17,7 @@ use crate::TypedUnit;
 use crate::approx::check_unit_approx;
 use crate::cost_check::{CostCheckConfig, check_unit_cost_plan};
 use crate::erased::check_unit_erased;
+use crate::lemma_refines::check_unit_lemma_refines;
 use crate::obligations::{CheckBuildPolicy, check_unit_obligations};
 
 /// Facts from the same checked compilation used to construct replay subjects.
@@ -63,6 +64,10 @@ pub fn check_contracts(
     } else {
         Vec::new()
     };
+    if interner.get("lemma").is_some() || interner.get("refines").is_some() {
+        let lr = check_unit_lemma_refines(ast, decls, resolved, typed, interner);
+        typed.diags.extend_docs(lr.diags);
+    }
     typed.contracts = ContractEvidence {
         obligations: obligations.obligations,
         required_targets,
@@ -88,7 +93,7 @@ fn check_placements(
             false
         }
     };
-    if !["cost", "require", "approx", "erased"]
+    if !["cost", "require", "approx", "erased", "refines"]
         .iter()
         .any(|name| interner.get(name).is_some())
     {
@@ -106,7 +111,9 @@ fn check_placements(
         let id = DeclId(index as u32);
         match ast.decl(id) {
             Some(Decl::UnitAnnot(a)) if !placement(a) => {
-                if let Some(name @ ("require" | "approx" | "erased")) = interner.resolve(a.name) {
+                if let Some(name @ ("require" | "approx" | "erased" | "refines")) =
+                    interner.resolve(a.name)
+                {
                     reject(a, name);
                 } else if interner.resolve(a.name) == Some("cost") && !top.contains(&id) {
                     reject(a, "cost");
@@ -140,7 +147,7 @@ fn check_placements(
         if let Some(Expr::Annotated { annots, .. }) = ast.expr(ExprId(index as u32)) {
             for a in annots {
                 if !placement(a)
-                    && let Some(name @ ("require" | "cost")) = interner.resolve(a.name)
+                    && let Some(name @ ("require" | "cost" | "refines")) = interner.resolve(a.name)
                 {
                     reject(a, name);
                 }

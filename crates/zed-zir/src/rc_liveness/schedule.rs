@@ -133,15 +133,25 @@ pub(super) fn tighten_region_order(
     region: &Region,
     base_order: Vec<NodeId>,
     tree: &RegionTreeIndex,
-    local_pos: &mut [u32],
-    child_buf: &mut Vec<RegionId>,
+    (local_pos, child_buf, seen, touched): (
+        &mut [u32],
+        &mut Vec<RegionId>,
+        &mut BitSet,
+        &mut Vec<ValueId>,
+    ),
 ) -> Result<Vec<NodeId>, ZirError> {
     if base_order.len() <= 1 {
         return Ok(base_order);
     }
     let pinned_result = else_body_result_node(module, rid, region);
-    let Some((anchored, mut promote)) =
-        classify_nodes(module, &base_order, tree, pinned_result, child_buf)?
+    let Some((anchored, mut promote)) = classify_nodes(
+        module,
+        &base_order,
+        tree,
+        pinned_result,
+        child_buf,
+        (seen, touched),
+    )?
     else {
         return Ok(base_order);
     };
@@ -215,39 +225,52 @@ fn classify_nodes(
     tree: &RegionTreeIndex,
     pinned_result: Option<NodeId>,
     child_buf: &mut Vec<RegionId>,
+    (consumed_rc, touched): (&mut BitSet, &mut Vec<ValueId>),
 ) -> Result<Option<PromotionMasks>, ZirError> {
     let n = base_order.len();
     let mut anchored = vec![false; n];
     let mut promote = vec![false; n];
-    let mut consumed_rc = BitSet::with_capacity(module.values.len());
     let mut has_candidate = false;
-
-    for (pos, &nid) in base_order.iter().enumerate() {
-        let Some(node) = module.nodes.get(nid) else {
-            return Ok(None);
-        };
-        if matches!(node.kind, NodeKind::Prim(PrimOp::WriteHoleSlot)) {
-            return Ok(None);
-        }
-        let is_anc = pinned_result == Some(nid) || !is_pure_hoist_dep(node.kind);
-        anchored[pos] = is_anc;
-        if is_anc {
-            if is_cow_or_ctrl_consumer(node.kind) {
-                record_consumed_rc(module, nid, node.kind, tree, child_buf, &mut consumed_rc)?;
+    let res = (|| -> Result<bool, ZirError> {
+        for (pos, &nid) in base_order.iter().enumerate() {
+            let Some(node) = module.nodes.get(nid) else {
+                return Ok(false);
+            };
+            if matches!(node.kind, NodeKind::Prim(PrimOp::WriteHoleSlot)) {
+                return Ok(false);
             }
-        } else if let NodeKind::Prim(op) = node.kind
-            && is_pure_borrow_read_prim(op)
-            && module
-                .node_inputs(nid)
-                .unwrap_or(&[])
-                .iter()
-                .any(|&inp| consumed_rc.contains(inp.index()))
-        {
-            promote[pos] = true;
-            has_candidate = true;
+            let is_anc = pinned_result == Some(nid) || !is_pure_hoist_dep(node.kind);
+            anchored[pos] = is_anc;
+            if is_anc {
+                if is_cow_or_ctrl_consumer(node.kind) {
+                    record_consumed_rc(
+                        module,
+                        nid,
+                        node.kind,
+                        tree,
+                        child_buf,
+                        consumed_rc,
+                        touched,
+                    )?;
+                }
+            } else if let NodeKind::Prim(op) = node.kind
+                && is_pure_borrow_read_prim(op)
+                && module
+                    .node_inputs(nid)
+                    .unwrap_or(&[])
+                    .iter()
+                    .any(|&inp| consumed_rc.contains(inp.index()))
+            {
+                promote[pos] = true;
+                has_candidate = true;
+            }
         }
+        Ok(has_candidate)
+    })();
+    for vid in touched.drain(..) {
+        consumed_rc.remove(vid.index());
     }
-    Ok(has_candidate.then_some((anchored, promote)))
+    Ok(res?.then_some((anchored, promote)))
 }
 
 fn record_consumed_rc(
@@ -257,18 +280,19 @@ fn record_consumed_rc(
     tree: &RegionTreeIndex,
     child_buf: &mut Vec<RegionId>,
     consumed_rc: &mut BitSet,
+    touched: &mut Vec<ValueId>,
 ) -> Result<(), ZirError> {
     for &inp in module.node_inputs(nid).unwrap_or(&[]) {
-        if value_needs_rc(module, inp) {
-            consumed_rc.insert(inp.index());
+        if value_needs_rc(module, inp) && consumed_rc.insert(inp.index()) {
+            touched.push(inp);
         }
     }
     child_buf.clear();
     collect_child_regions(module, kind, child_buf)?;
     for &child in child_buf.iter() {
         for &ov in tree.outer_live_in(child) {
-            if value_needs_rc(module, ov) {
-                consumed_rc.insert(ov.index());
+            if value_needs_rc(module, ov) && consumed_rc.insert(ov.index()) {
+                touched.push(ov);
             }
         }
     }

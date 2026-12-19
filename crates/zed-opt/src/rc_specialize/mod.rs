@@ -307,29 +307,14 @@ pub fn specialize_rc_ownership(
         trial = retried;
     }
 
-    // Pass 3 (at most once): prune non-profitable or unproved clones atomically.
-    let mut keep_cands = Vec::with_capacity(trial.applied.len());
-    let mut keep_self = Vec::with_capacity(trial.applied.len());
-    let mut all_kept = trial.failed_clones == 0;
-    for ac in &trial.applied {
-        let ok = seed_preserved(&trial.memory_plan, &ac.entry)
-            && clone_elision_gain(module, &base_plan, &trial, &ac.entry) > 0;
-        if ok {
-            keep_cands.push(candidates[ac.cand_idx].clone());
-            keep_self.push(allow_self_rec[ac.cand_idx]);
-        } else {
-            all_kept = false;
-        }
-    }
-    let dropped = candidates.len().saturating_sub(keep_cands.len());
-    stats.rollbacks += dropped;
-    let final_opt = if keep_cands.is_empty() {
-        None
-    } else if all_kept {
-        Some(trial)
-    } else {
-        run_batch_trial(module, &keep_cands, &keep_self)
-    };
+    let final_opt = prune_unprofitable_clones(
+        module,
+        &base_plan,
+        &candidates,
+        &allow_self_rec,
+        trial,
+        &mut stats,
+    );
     let Some(final_trial) = final_opt
         .filter(|ft| verify_param_seeds_inductive(&ft.module, &ft.rc_plan, &ft.seeds).is_ok())
     else {
@@ -353,4 +338,35 @@ pub fn specialize_rc_ownership(
         cert,
         stats,
     })
+}
+
+fn prune_unprofitable_clones(
+    module: &ZirModule,
+    base_plan: &StaticMemoryPlan,
+    candidates: &[SpecCandidate],
+    allow_self_rec: &[bool],
+    trial: BatchTrial,
+    stats: &mut RcSpecStats,
+) -> Option<BatchTrial> {
+    let mut keep_cands = Vec::with_capacity(trial.applied.len());
+    let mut keep_self = Vec::with_capacity(trial.applied.len());
+    let mut all_kept = trial.failed_clones == 0;
+    for ac in &trial.applied {
+        let ok = seed_preserved(&trial.memory_plan, &ac.entry)
+            && clone_elision_gain(module, base_plan, &trial, &ac.entry) > 0;
+        if ok {
+            keep_cands.push(candidates[ac.cand_idx].clone());
+            keep_self.push(allow_self_rec[ac.cand_idx]);
+        } else {
+            all_kept = false;
+        }
+    }
+    stats.rollbacks += candidates.len().saturating_sub(keep_cands.len());
+    if keep_cands.is_empty() {
+        None
+    } else if all_kept {
+        Some(trial)
+    } else {
+        run_batch_trial(module, &keep_cands, &keep_self)
+    }
 }

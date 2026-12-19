@@ -436,15 +436,24 @@ fn run_egraph_and_fusion_passes(
     allow: bool,
     report: &mut MiddleEndReport,
 ) -> Result<Vec<EGraphCertEntry>, DriverError> {
-    let mut needs_rc =
-        cross_fn_fuse_pass::run_cross_fn_fuse_pass(opt, rc, interner, allow, report)?;
-    needs_rc |= sm_fuse_pass::run_sm_fuse_pass(opt, rc, interner, allow)?;
-    needs_rc |=
-        middle_end_defunc::run_closure_defunc_and_inline_phase(opt, interner, allow, report)?;
+    let mut needs_rc = cross_fn_fuse_pass::run_cross_fn_fuse_pass(opt, rc, interner, allow, report)
+        .and_then(|c| sm_fuse_pass::run_sm_fuse_pass(opt, rc, interner, allow).map(|s| c | s))
+        .and_then(|c| {
+            middle_end_defunc::run_closure_defunc_and_inline_phase(opt, interner, allow, report)
+                .map(|d| c | d)
+        })?;
     needs_rc |= zed_opt::lower_const_maps_validated(opt, interner).changed();
     let fp = run_rec_dp_pass(opt, rc, interner, allow, report)
         .and_then(|()| run_contify_scc_pass(opt, rc, interner, allow, report))
         .and_then(|()| {
+            if allow {
+                let at =
+                    zed_opt::assoc_tre_module_validated(opt, &zed_opt::AssocTreConfig::release())
+                        .map_err(OptError::from)?;
+                if at.stats.funcs_lowered > 0 {
+                    (*opt, *rc, needs_rc) = (at.module, ModuleRcPlan::default(), true);
+                }
+            }
             apply_fold_plans(opt, Determinism::BitIdentical).map_err(DriverError::from)
         })?;
     report.fold_plans = fp.total_plans;
@@ -474,8 +483,8 @@ fn run_egraph_and_fusion_passes(
     needs_rc |= allow && zed_opt::inline_small_leaf_calls(opt).calls_inlined > 0;
     needs_rc |= zed_opt::lower_const_maps_validated(opt, interner).changed();
     let had_ddg = !opt.ddg_ranks.is_empty();
-    run_wave_o8_fusion_and_loop_nests(opt, rc, interner, allow, had_ddg, needs_rc, report)?;
-    ump_interproc_sroa_pass::run_pass(opt, rc, interner, allow, report)
+    run_wave_o8_fusion_and_loop_nests(opt, rc, interner, allow, had_ddg, needs_rc, report)
+        .and_then(|()| ump_interproc_sroa_pass::run_pass(opt, rc, interner, allow, report))
         .and_then(|_| ump_rc_spec_pass::run_ump_rc_spec_pass(opt, rc, interner, allow, report))?;
     Ok(eg.certs)
 }

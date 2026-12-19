@@ -151,7 +151,8 @@ pub fn analyze_liveness(module: &ZirModule) -> Result<ModuleLiveness, ZirError> 
     let mut child_buf: Vec<RegionId> = Vec::new();
 
     for &rid in &region_postorder {
-        let node_order = compute_region_order(module, rid, &tree, &mut local_pos, &mut child_buf)?;
+        let sc = (&mut local_pos[..], &mut child_buf, &mut seen, &mut touched);
+        let node_order = compute_region_order(module, rid, &tree, sc)?;
         let summary = analyze_single_region(
             module,
             rid,
@@ -261,8 +262,12 @@ fn compute_region_order(
     module: &ZirModule,
     rid: RegionId,
     tree: &RegionTreeIndex,
-    local_pos: &mut [u32],
-    child_buf: &mut Vec<RegionId>,
+    (local_pos, child_buf, seen, touched): (
+        &mut [u32],
+        &mut Vec<RegionId>,
+        &mut BitSet,
+        &mut Vec<ValueId>,
+    ),
 ) -> Result<Vec<NodeId>, ZirError> {
     let region = module.regions.get(rid).ok_or(ZirError::RegionOutOfBounds {
         region: rid,
@@ -308,7 +313,14 @@ fn compute_region_order(
     for &nid in &region.nodes {
         local_pos[nid.index()] = u32::MAX;
     }
-    tighten_region_order(module, rid, region, order, tree, local_pos, child_buf)
+    tighten_region_order(
+        module,
+        rid,
+        region,
+        order,
+        tree,
+        (local_pos, child_buf, seen, touched),
+    )
 }
 
 fn for_each_local_producer_tree(

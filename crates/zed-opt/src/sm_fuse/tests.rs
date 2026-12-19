@@ -423,3 +423,69 @@ fn covers_default_config_and_growth_rollback() {
     assert!(res.stats.rollbacks >= 1);
     assert_eq!(m.nodes.len(), before.nodes.len());
 }
+
+#[test]
+fn skips_inter_proc_clone_when_callees_lack_theta_loops() {
+    let mut interner = Interner::new();
+    let sp = Span::synthetic();
+    let i_f = EdgeFact::typed(ZirType::Int);
+    let arr_ty = ZirType::Array(Box::new(ZirType::Int));
+    let arr_f = EdgeFact::typed(arr_ty.clone());
+    let mut b = ModuleBuilder::new();
+
+    // Non-loop producer: make_one(x) -> [x]
+    let (pr, pp) = b
+        .create_region(
+            RegionKind::Function,
+            &[ParamSpec::typed(None, ZirType::Int)],
+        )
+        .expect("pr");
+    let (_, a0) = b
+        .emit_prim(pr, PrimOp::ArrayMake, &[], arr_f.clone(), sp)
+        .expect("a0");
+    let (_, a1) = b
+        .emit_prim(pr, PrimOp::ArrayPush, &[a0, pp[0]], arr_f.clone(), sp)
+        .expect("a1");
+    b.set_region_results(pr, &[a1]).expect("pr_r");
+    let prod_fn = b
+        .add_function(interner.intern("make_one"), pr, false, sp)
+        .expect("pf");
+
+    // Non-loop consumer: get_len(arr) -> arr.len
+    let (cr, cp) = b
+        .create_region(RegionKind::Function, &[ParamSpec::typed(None, arr_ty)])
+        .expect("cr");
+    let (_, ln) = b
+        .emit_prim(cr, PrimOp::ArrayLen, &[cp[0]], i_f.clone(), sp)
+        .expect("ln");
+    b.set_region_results(cr, &[ln]).expect("cr_r");
+    let cons_fn = b
+        .add_function(interner.intern("get_len"), cr, false, sp)
+        .expect("cf");
+
+    // Caller: get_len(make_one(x)) — matches find_inter_proc_candidate but lacks Theta loops
+    let (mr, mp) = b
+        .create_region(
+            RegionKind::Function,
+            &[ParamSpec::typed(None, ZirType::Int)],
+        )
+        .expect("mr");
+    let (_, p_out) = b
+        .emit_apply(mr, ApplyTarget::Direct(prod_fn), &[mp[0]], &[arr_f], sp)
+        .expect("pcall");
+    let (_, c_out) = b
+        .emit_apply(mr, ApplyTarget::Direct(cons_fn), &[p_out[0]], &[i_f], sp)
+        .expect("ccall");
+    b.set_region_results(mr, &[c_out[0]]).expect("mr_r");
+    let _main = b
+        .add_function(interner.intern("main"), mr, true, sp)
+        .expect("mf");
+
+    let mut m = b.finish();
+    let res = fuse_state_machines(&mut m, &interner, &SmFuseConfig::release());
+    assert_eq!(res.stats.total_fusions(), 0);
+    assert_eq!(
+        res.stats.rollbacks, 0,
+        "must reject without speculative clone/rollback"
+    );
+}

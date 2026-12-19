@@ -30,6 +30,9 @@ pub(crate) fn enter_call(
     if let Some(r) = try_enter_target_has_intrinsic_zir(ctx, call_id, callee, args, span, work) {
         return r;
     }
+    if let Some(r) = crate::lemma_refines::try_enter_lemma_zir(ctx, call_id, callee, span, work) {
+        return r;
+    }
     if let Some(r) =
         crate::elab::lower_ad::try_enter_ad_call(ctx, call_id, ret_fact.clone(), span, work)
     {
@@ -251,6 +254,12 @@ pub(crate) fn finish_call_with_args(
             PrimOp::TargetHasIntrinsic(id),
             &[],
             ret_fact,
+            span,
+        )),
+        CallFinishKind::ErasedLemma => Ok(ctx.emit_const(
+            ctx.cur_region,
+            zed_zir::ConstVal::Unit,
+            EdgeFact::typed(ZirType::Unit),
             span,
         )),
         CallFinishKind::AdCall(ad) => {

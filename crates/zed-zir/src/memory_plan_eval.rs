@@ -42,6 +42,7 @@ pub(crate) struct Analyzer<'a> {
     pub(crate) cryptosafe_mask: BitSet,
     pub(crate) stack_disqualified: BitSet,
     pub(crate) branch_consumed: Vec<bool>,
+    pub(crate) theta_depth: u32,
 }
 
 pub(crate) fn analyze_static_memory(
@@ -136,6 +137,7 @@ impl<'a> Analyzer<'a> {
             cryptosafe_mask,
             stack_disqualified: BitSet::with_capacity(nv),
             branch_consumed: vec![false; nv],
+            theta_depth: 0,
         }
     }
 

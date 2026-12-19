@@ -76,6 +76,7 @@ pub mod introspect;
 pub mod join;
 pub mod keypath_check;
 pub mod layout;
+pub mod lemma_refines;
 pub mod linalg;
 pub mod lit;
 mod match_bind;

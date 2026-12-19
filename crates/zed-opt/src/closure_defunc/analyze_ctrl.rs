@@ -321,7 +321,9 @@ fn build_gamma_switch_variants(
                 extra_idx,
             });
             for (b_idx, t) in per_branch.iter().enumerate() {
-                let val = (branch_tags[b_idx] as usize == v_idx).then_some(t.captures[c_idx]);
+                let val = (branch_tags[b_idx] as usize == v_idx)
+                    .then(|| t.captures.get(c_idx).copied())
+                    .flatten();
                 entry.branch_values[b_idx].push(val);
             }
         }

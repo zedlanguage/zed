@@ -178,7 +178,7 @@ fn is_builtin_void_sink_call(
     is_builtin_or_unresolved_callee(resolved, callee)
         && interner
             .resolve(*sym)
-            .is_some_and(|n| is_builtin_void_sink_name(n) || n == "emit")
+            .is_some_and(|n| is_builtin_void_sink_name(n) || n == "emit" || n == "lemma")
 }
 
 /// Emits a Form 2 `PrimOp::RecordMake` in canonical sorted field order from

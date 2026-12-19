@@ -157,6 +157,10 @@ pub(crate) fn try_check_builtin_callee(
             site.span,
         );
     }
+    if let Some(ty) = crate::lemma_refines::try_check_lemma_builtin(env, inputs, site, cname, args)
+    {
+        return Some(ty);
+    }
     if cname == "compile" {
         return crate::rt_compile_wire::try_check_rt_compile_call(env, inputs, site, args);
     }

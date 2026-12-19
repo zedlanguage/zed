@@ -138,13 +138,30 @@ pub fn fuse_state_machines(
         return SmFuseResult { stats, certs };
     }
 
+    let mut cached_nodes: Option<usize> = None;
     let func_ids: Vec<FuncId> = module.funcs.iter_enumerated().map(|(fid, _)| fid).collect();
     for fid in func_ids {
         // Phase 1: Intra-procedural state-machine pairs in `fid`.
-        while try_fuse_intra_once(module, fid, interner, config, &mut stats, &mut certs) {}
+        while try_fuse_intra_once(
+            module,
+            fid,
+            interner,
+            config,
+            &mut cached_nodes,
+            &mut stats,
+            &mut certs,
+        ) {}
 
         // Phase 2: Inter-procedural `consume(produce(x))` pipelines in `fid`.
-        while try_fuse_inter_once(module, fid, interner, config, &mut stats, &mut certs) {}
+        while try_fuse_inter_once(
+            module,
+            fid,
+            interner,
+            config,
+            &mut cached_nodes,
+            &mut stats,
+            &mut certs,
+        ) {}
     }
 
     SmFuseResult { stats, certs }
@@ -160,17 +177,18 @@ fn emit_and_certify_candidate(
     module: &mut ZirModule,
     pre_snapshot: &ZirModule,
     pre_nodes: usize,
+    pre_func_nodes: usize,
     cand: &product::ProductCandidate,
     interner: &Interner,
     config: &SmFuseConfig,
-) -> Option<SmFuseCert> {
+) -> Option<(SmFuseCert, usize)> {
     let pre_digest = alpha_hash_module(pre_snapshot, interner).ok()?;
     emit_fused_product(module, cand)?;
-    if exceeds_growth_budget(
-        pre_nodes,
-        live_module_nodes(module),
-        config.max_module_growth,
-    ) || validate_module(module).is_err()
+    let post_nodes = pre_nodes
+        .saturating_sub(pre_func_nodes)
+        .saturating_add(live_func_nodes(module, cand.func));
+    if exceeds_growth_budget(pre_nodes, post_nodes, config.max_module_growth)
+        || validate_module(module).is_err()
     {
         return None;
     }
@@ -186,7 +204,7 @@ fn emit_and_certify_candidate(
         producer_proved_total: cand.producer.proved_total,
     });
     verify_sm_fuse_cert(pre_snapshot, module, &cert, interner).ok()?;
-    Some(cert)
+    Some((cert, post_nodes))
 }
 
 fn try_fuse_intra_once(
@@ -194,19 +212,28 @@ fn try_fuse_intra_once(
     fid: FuncId,
     interner: &Interner,
     config: &SmFuseConfig,
+    cached_nodes: &mut Option<usize>,
     stats: &mut SmFuseStats,
     certs: &mut Vec<SmFuseCert>,
 ) -> bool {
     let Some(cand) = find_intra_proc_candidate(module, fid, config) else {
         return false;
     };
+    let pre_nodes = cached_live_nodes(module, cached_nodes);
+    let pre_func_nodes = live_func_nodes(module, fid);
     let snapshot = module.clone();
-    let pre_nodes = live_module_nodes(&snapshot);
-    let Some(cert) =
-        emit_and_certify_candidate(module, &snapshot, pre_nodes, &cand, interner, config)
-    else {
+    let Some((cert, post_nodes)) = emit_and_certify_candidate(
+        module,
+        &snapshot,
+        pre_nodes,
+        pre_func_nodes,
+        &cand,
+        interner,
+        config,
+    ) else {
         return rollback(module, snapshot, stats);
     };
+    *cached_nodes = Some(post_nodes);
     stats.intra_proc_fusions += 1;
     if cand.early_exit_short_circuit {
         stats.early_exit_short_circuits += 1;
@@ -220,27 +247,39 @@ fn try_fuse_inter_once(
     fid: FuncId,
     interner: &Interner,
     config: &SmFuseConfig,
+    cached_nodes: &mut Option<usize>,
     stats: &mut SmFuseStats,
     certs: &mut Vec<SmFuseCert>,
 ) -> bool {
     let Some(icand) = find_inter_proc_candidate(module, fid, config) else {
         return false;
     };
+    if !inter_candidate_has_sm_loops(module, icand) {
+        return false;
+    }
     let snapshot = module.clone();
-    let pre_nodes = live_module_nodes(&snapshot);
     if !inline_inter_calls(module, icand) {
         return rollback(module, snapshot, stats);
     }
     crate::inline_small_clone::commit_inlined_module(module);
+    let Some(cand) = find_intra_proc_candidate(module, fid, config) else {
+        return rollback(module, snapshot, stats);
+    };
+    let pre_nodes = cached_live_nodes(&snapshot, cached_nodes);
+    let pre_func_nodes = live_func_nodes(&snapshot, fid);
     let inlined_pre = module.clone();
-    let Some(cand) = find_intra_proc_candidate(&inlined_pre, fid, config) else {
+    let Some((cert, post_nodes)) = emit_and_certify_candidate(
+        module,
+        &inlined_pre,
+        pre_nodes,
+        pre_func_nodes,
+        &cand,
+        interner,
+        config,
+    ) else {
         return rollback(module, snapshot, stats);
     };
-    let Some(cert) =
-        emit_and_certify_candidate(module, &inlined_pre, pre_nodes, &cand, interner, config)
-    else {
-        return rollback(module, snapshot, stats);
-    };
+    *cached_nodes = Some(post_nodes);
     stats.inter_proc_fusions += 1;
     if cand.early_exit_short_circuit {
         stats.early_exit_short_circuits += 1;
@@ -256,18 +295,59 @@ fn exceeds_growth_budget(pre_nodes: usize, post_nodes: usize, max_growth: f64) -
     (post_nodes as f64) > base * max_growth
 }
 
-fn live_module_nodes(module: &ZirModule) -> usize {
+fn cached_live_nodes(module: &ZirModule, cache: &mut Option<usize>) -> usize {
+    *cache.get_or_insert_with(|| live_module_nodes(module))
+}
+
+fn live_func_nodes(module: &ZirModule, fid: FuncId) -> usize {
     let mut total = 0usize;
-    let mut stack: Vec<zed_zir::RegionId> = module.funcs.values().map(|f| f.body).collect();
+    let mut stack: Vec<zed_zir::RegionId> =
+        module.funcs.get(fid).map(|f| f.body).into_iter().collect();
     while let Some(rid) = stack.pop() {
-        let _ = module.regions.get(rid).map(|reg| {
+        for reg in module.regions.get(rid).into_iter() {
             total += reg.nodes.len();
             for n in reg.nodes.iter().filter_map(|&nid| module.nodes.get(nid)) {
                 crate::inline_small_clone::push_child_regions(module, n.kind, &mut stack);
             }
-        });
+        }
     }
     total
+}
+
+fn live_module_nodes(module: &ZirModule) -> usize {
+    module
+        .funcs
+        .iter_enumerated()
+        .map(|(fid, _)| live_func_nodes(module, fid))
+        .sum()
+}
+
+fn func_contains_theta(module: &ZirModule, fid: FuncId) -> bool {
+    let mut stack: Vec<zed_zir::RegionId> =
+        module.funcs.get(fid).map(|f| f.body).into_iter().collect();
+    while let Some(rid) = stack.pop() {
+        for reg in module.regions.get(rid).into_iter() {
+            for n in reg.nodes.iter().filter_map(|&nid| module.nodes.get(nid)) {
+                if matches!(n.kind, zed_zir::NodeKind::Theta { .. }) {
+                    return true;
+                }
+                crate::inline_small_clone::push_child_regions(module, n.kind, &mut stack);
+            }
+        }
+    }
+    false
+}
+
+fn inter_candidate_has_sm_loops(module: &ZirModule, icand: product::InterProcCandidate) -> bool {
+    let prod_ok = icand
+        .prod_call
+        .is_none_or(|(_, pf)| func_contains_theta(module, pf));
+    let cons_ok = icand
+        .cons_call
+        .is_none_or(|(_, cf)| func_contains_theta(module, cf));
+    let caller_ok = (icand.prod_call.is_some() && icand.cons_call.is_some())
+        || func_contains_theta(module, icand.caller);
+    prod_ok && cons_ok && caller_ok
 }
 
 fn inline_inter_calls(module: &mut ZirModule, icand: product::InterProcCandidate) -> bool {

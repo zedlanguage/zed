@@ -462,9 +462,12 @@ fn rec_fuse_effects_reject_untrusted_unknown_and_accept_typed_total_pure_interve
         params: vec![ZirType::Int],
         results: vec![ZirType::Int],
     });
-    assert!(!deforest_allows_intervening_prim(f_int(), |b, r, x| {
-        Ok(b.emit_prim(r, PrimOp::RecordMake, &[x], f_unk(), sp())?.1)
-    })?);
+    assert!(
+        deforest_allows_intervening_prim(f_int(), |b, r, x| {
+            Ok(b.emit_prim(r, PrimOp::RecordMake, &[x], f_unk(), sp())?.1)
+        })
+        .is_err()
+    );
     assert!(!deforest_allows_intervening_prim(f_int(), |b, r, x| {
         Ok(b.emit_prim(r, PrimOp::RecordMake, &[x, x], f_unk(), sp())?
             .1)

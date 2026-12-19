@@ -191,6 +191,9 @@ fn lower_one_tail_region(
             continue;
         }
         let node = get_node(module, nid)?;
+        if matches!(node.kind, NodeKind::Return) {
+            continue;
+        }
         if let NodeKind::LoadParam { index } = node.kind {
             if let Some(&orig_pv) = src_reg.params.get(index as usize)
                 && let Some(&mapped) = vmap.get(orig_pv)

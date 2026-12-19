@@ -136,6 +136,7 @@ pub fn standard_prelude_with_collections(interner: &mut Interner) -> PreludeConf
         "keypath_shard",
         "char32",
         "mix",
+        "lemma",
     ]
     .into_iter()
     .chain(crate::stream_ops::STREAM_PRELUDE_FUNCS.iter().copied())

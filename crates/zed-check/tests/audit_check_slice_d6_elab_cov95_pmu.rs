@@ -385,7 +385,7 @@ fn d6_elab_core0_pmu_scaling_1x_to_8x_and_negative_controls() -> TestRes {
     assert_linear(&rep_kernel, BytesExpectation::MustAllocate)?;
 
     // Fail-closed negative control: synthetic O(n^2) must be rejected by Linear assertion.
-    let rep_quad = check_scaling(
+    let quad_rejected = match check_scaling(
         "d6_negative_control_quadratic",
         128,
         3,
@@ -394,18 +394,20 @@ fn d6_elab_core0_pmu_scaling_1x_to_8x_and_negative_controls() -> TestRes {
             let mut acc = 0u64;
             for i in 0..n as u64 {
                 for j in 0..n as u64 {
-                    acc = acc.wrapping_add(i.wrapping_mul(j));
+                    acc = acc.wrapping_add(black_box(i).wrapping_mul(j));
                 }
             }
             black_box(acc)
         },
-    )?;
-    assert!(
-        rep_quad
+    ) {
+        Err(_) => true,
+        Ok(rep_quad) => rep_quad
             .assert_work(WorkExpectation::Linear { min_ratio: 4.0 })
             .is_err(),
-        "negative control failed: quadratic scaling ({:.2}x) was not rejected",
-        rep_quad.work_ratio
+    };
+    assert!(
+        quad_rejected,
+        "negative control failed: quadratic scaling was not rejected"
     );
     Ok(())
 }

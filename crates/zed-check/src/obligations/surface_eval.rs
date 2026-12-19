@@ -17,7 +17,7 @@ use super::surface_poly::{
 
 /// Outcome of lightweight surface discharge on an AST proposition.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum SurfaceEvalOutcome {
+pub(crate) enum SurfaceEvalOutcome {
     Proved(SurfaceGrade),
     Refuted { witness: String },
     Open,
@@ -25,7 +25,7 @@ pub(super) enum SurfaceEvalOutcome {
 
 /// Evaluates surface obligations over ground constants, finite `bool` params,
 /// multivariate integer polynomial identities, and `zed-domains` intervals.
-pub(super) fn eval_surface_obligation(
+pub(crate) fn eval_surface_obligation(
     ast: &AstArena,
     expr_id: ExprId,
     params: &[Param],
@@ -96,6 +96,17 @@ pub(super) fn eval_surface_obligation(
                     let intervals = build_param_intervals(ast, params, interner);
                     if check_interval_cmp(*op, &pl, &pr, &intervals) {
                         return SurfaceEvalOutcome::Proved(SurfaceGrade::Proved);
+                    }
+                    let neg = match op {
+                        BinOp::Ge => BinOp::Lt,
+                        BinOp::Gt => BinOp::Le,
+                        BinOp::Le => BinOp::Gt,
+                        _ => BinOp::Ge,
+                    };
+                    if target == expr_id && check_interval_cmp(neg, &pl, &pr, &intervals) {
+                        return SurfaceEvalOutcome::Refuted {
+                            witness: "interval bounds refute comparison".to_owned(),
+                        };
                     }
                 }
                 _ => {}

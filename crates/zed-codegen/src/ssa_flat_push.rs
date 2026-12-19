@@ -70,32 +70,17 @@ fn call_array_push_slow_word<M: Module>(
 
 /// Classifies `val_v` into unboxed `FlatI64`/`FlatF64` when statically known,
 /// or `None` when it should use the boxed `ObjTag::Array` + flat fallback fast path.
-fn classify_unboxed_flat_elem<M: Module>(
-    fl: &FuncLowerCtx<'_, '_, M>,
-    val_v: SsaVal,
-    vvid: Option<ValueId>,
-) -> Option<FlatElemSsa> {
+///
+/// Only already-unboxed `SsaVal::I64`/`SsaVal::F64` values bypass the runtime tag check;
+/// `SsaVal::Word` values (which may hold a heap `BigInt` or runtime failure `#atom` like
+/// `#divByZero`) route through `emit_boxed_array_push_fast`, which checks `vt == tag::INT`
+/// inline before storing into `FlatI64`.
+fn classify_unboxed_flat_elem(val_v: SsaVal) -> Option<FlatElemSsa> {
     match val_v {
-        SsaVal::I64(x) => return Some(FlatElemSsa::I64(x)),
-        SsaVal::F64(x) => return Some(FlatElemSsa::F64(x)),
-        SsaVal::Word(_, vp) => {
-            if let Some(vid) = vvid
-                && fl.mctx.opt.enabled
-                && !fl
-                    .mctx
-                    .opt
-                    .atom_tainted
-                    .get(vid.index())
-                    .copied()
-                    .unwrap_or(true)
-                && let Some(ZirType::Int) = fl.mctx.zir.edge_fact(vid).map(|f| &f.ty)
-            {
-                return Some(FlatElemSsa::I64(vp));
-            }
-        }
-        _ => {}
+        SsaVal::I64(x) => Some(FlatElemSsa::I64(x)),
+        SsaVal::F64(x) => Some(FlatElemSsa::F64(x)),
+        _ => None,
     }
-    None
 }
 
 fn try_emit_fast_loop_push<M: Module>(
@@ -249,7 +234,7 @@ pub(crate) fn emit_array_push_fast<M: Module>(
         let (rt, rp) = call_array_push_slow_word(fl, at, ap, val_v);
         return unbox_from_word(&mut fl.builder, out_repr, rt, rp);
     }
-    let Some(elem) = classify_unboxed_flat_elem(fl, val_v, inputs.get(1).copied()) else {
+    let Some(elem) = classify_unboxed_flat_elem(val_v) else {
         return emit_boxed_array_push_fast(fl, inputs, (at, ap), val_v, out_repr);
     };
     if let Some(res) = try_emit_fast_loop_push(fl, inputs, at, ap, elem, out_repr) {

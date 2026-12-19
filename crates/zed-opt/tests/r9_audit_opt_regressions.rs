@@ -259,7 +259,7 @@ fn o2_hoist_rejects_fallible_prims_and_atom_admitting_outputs_in_zero_trip_loop(
         arr_int_f(),
         sp(),
     )?;
-    let (n_tget, _) = b.emit_prim(tb, PrimOp::TupleGet(0), &[tp[3]], int_f(), sp())?;
+    let (n_tget, _) = b.emit_prim(tb, PrimOp::TupleGet(1), &[tp[3]], int_f(), sp())?;
     // Pure Add whose output fact admits an atom (`Int | #err`) -> MUST ALSO refuse!
     let atom_union_f = EdgeFact {
         ty: ZirType::Union(vec![ZirType::Int, ZirType::Atom(Some(tag_sym))]),

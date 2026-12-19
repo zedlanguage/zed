@@ -327,6 +327,7 @@ pub(crate) fn finish_kcall_with_args(
         KCallKind::TargetHasIntrinsic => {
             ctx.arena.alloc_spanned(Term::Lit(Value::Bool(false)), span)
         }
+        KCallKind::ErasedLemma => ctx.arena.alloc_spanned(Term::Lit(Value::Unit), span),
         KCallKind::Atom(name) => {
             crate::elab::corpus_khelpers::emit_kernel_atom_wrap(ctx, call_id, name, args, span)
         }

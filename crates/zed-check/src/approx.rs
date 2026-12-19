@@ -44,6 +44,7 @@ pub use self::oracle::{
     ApproxOracleVerdict, OracleFailure, OracleValue, check_approx_oracle,
     parse_canonical_float_token, total_order_key_f32, total_order_key_f64,
 };
+pub(crate) use self::spec::classify_tolerance;
 pub use self::spec::{ToleranceValue, parse_approx_args};
 
 /// Unknown named `@approx` parameter (only `relErr`, `absErr`, `prefer`, `strategy`).

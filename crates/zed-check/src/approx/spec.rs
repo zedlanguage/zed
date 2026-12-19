@@ -301,7 +301,7 @@ fn parse_vocab<T>(
 
 /// Iteratively classifies a constant tolerance expression exactly.
 #[must_use]
-pub(super) fn classify_tolerance(
+pub(crate) fn classify_tolerance(
     ast: &AstArena,
     interner: &Interner,
     root: ExprId,

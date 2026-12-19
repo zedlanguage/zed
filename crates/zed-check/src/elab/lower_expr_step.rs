@@ -67,6 +67,7 @@ pub(crate) enum CallFinishKind {
     Indirect,
     AtomWrap(SymId),
     TargetHasIntrinsic(zed_zir::IntrinsicId),
+    ErasedLemma,
     AdCall(Box<crate::elab::lower_ad::AdCallFinish>),
     Prelude {
         name: SymId,

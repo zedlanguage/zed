@@ -125,7 +125,49 @@ fn clone_node_rec(
     let span = module.node_span(src_nid).unwrap_or(Span::synthetic());
     let src_ins: Vec<ValueId> = module.node_inputs(src_nid).unwrap_or(&[]).to_vec();
     let src_outs: Vec<ValueId> = module.node_outputs(src_nid).unwrap_or(&[]).to_vec();
-    let new_kind = match src_kind {
+    let new_kind = clone_node_kind(module, src_kind, vmap);
+
+    let mapped_ins: Vec<ValueId> = src_ins
+        .iter()
+        .map(|v| vmap.get(v).copied().unwrap_or(*v))
+        .collect();
+    let in_span = push_vals(module, &mapped_ins);
+    let dst_nid = module.nodes.push(Node {
+        region: dst_rid,
+        kind: new_kind,
+        inputs: in_span,
+        outputs: IdSpan::EMPTY,
+    });
+    module.node_spans.push(span);
+
+    let mut mapped_outs = Vec::with_capacity(src_outs.len());
+    for (idx, &so) in src_outs.iter().enumerate() {
+        let fact = sanitize_fact(module.edge_fact(so));
+        let name = module.values.get(so).and_then(|d| d.name);
+        let nv = alloc_value_pub(
+            module,
+            dst_rid,
+            ValueOrigin::NodeOutput {
+                node: dst_nid,
+                index: idx as u32,
+            },
+            name,
+            fact,
+        );
+        vmap.insert(so, nv);
+        mapped_outs.push(nv);
+    }
+    let out_span = push_vals(module, &mapped_outs);
+    let _ = module.nodes.get_mut(dst_nid).map(|n| n.outputs = out_span);
+    dst_nid
+}
+
+fn clone_node_kind(
+    module: &mut ZirModule,
+    src_kind: NodeKind,
+    vmap: &mut FastHashMap<ValueId, ValueId>,
+) -> NodeKind {
+    match src_kind {
         NodeKind::Theta { body } => NodeKind::Theta {
             body: clone_region_rec(module, body, vmap),
         },
@@ -173,41 +215,7 @@ fn clone_node_rec(
             }
         }
         other => other,
-    };
-
-    let mapped_ins: Vec<ValueId> = src_ins
-        .iter()
-        .map(|v| vmap.get(v).copied().unwrap_or(*v))
-        .collect();
-    let in_span = push_vals(module, &mapped_ins);
-    let dst_nid = module.nodes.push(Node {
-        region: dst_rid,
-        kind: new_kind,
-        inputs: in_span,
-        outputs: IdSpan::EMPTY,
-    });
-    module.node_spans.push(span);
-
-    let mut mapped_outs = Vec::with_capacity(src_outs.len());
-    for (idx, &so) in src_outs.iter().enumerate() {
-        let fact = sanitize_fact(module.edge_fact(so));
-        let name = module.values.get(so).and_then(|d| d.name);
-        let nv = alloc_value_pub(
-            module,
-            dst_rid,
-            ValueOrigin::NodeOutput {
-                node: dst_nid,
-                index: idx as u32,
-            },
-            name,
-            fact,
-        );
-        vmap.insert(so, nv);
-        mapped_outs.push(nv);
     }
-    let out_span = push_vals(module, &mapped_outs);
-    let _ = module.nodes.get_mut(dst_nid).map(|n| n.outputs = out_span);
-    dst_nid
 }
 
 /// Deep-clones `base_func` into a new private (`exported: false`) [`FuncId`] inside `module`,

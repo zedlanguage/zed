@@ -318,7 +318,7 @@ main(m) {
     let trap_f = dir.join("trap.zed");
     fs::write(
         &trap_f,
-        "rec(n: int[0..=12], acc: int) -> int = if n <= 0 { acc } else { 1 + rec(n - 1, acc + n) };\nmain() -> int = rec(1, 0);\n",
+        "rec(n: int[0..=12], acc: int) -> int = if n <= 0 { acc } else { rec(n - 1, acc + n) - rec(n - 1, acc) };\nmain() -> int = rec(1, 0);\n",
     )?;
     let trap_args = TestArgs {
         file: trap_f,

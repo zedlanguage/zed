@@ -172,22 +172,7 @@ fn scan_region_calls(ctx: &mut ScanCtx<'_>, rid: RegionId, in_par: bool, in_thet
         if let Some(nops) = ctx.rc.node(nid) {
             ctx.taint_ops(&nops.post);
         }
-        for (idx, &iv) in ctx
-            .module
-            .node_inputs(nid)
-            .unwrap_or(&[])
-            .iter()
-            .enumerate()
-        {
-            let mode = ctx
-                .rc
-                .node(nid)
-                .and_then(|n| n.input_modes.get(idx).copied())
-                .unwrap_or(OwnershipMode::Owned);
-            if mode == OwnershipMode::Owned {
-                ctx.taint(iv);
-            }
-        }
+        taint_owned_node_inputs(ctx, nid);
     }
     ctx.rollback_taint(mark);
 }
@@ -222,27 +207,7 @@ pub(super) fn discover_spec_candidates(
     let mut out = Vec::new();
 
     for ((_, _), (callee, sig, sites)) in ctx.groups {
-        let base_seeds = plan
-            .func_param_seeds
-            .get(callee)
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
-        let new_unique_slots: Vec<usize> = sig
-            .iter()
-            .enumerate()
-            .filter_map(|(i, &c)| {
-                if c.is_unique()
-                    && !base_seeds
-                        .get(i)
-                        .copied()
-                        .is_some_and(StaticCard::is_unique)
-                {
-                    Some(i)
-                } else {
-                    None
-                }
-            })
-            .collect();
+        let new_unique_slots = collect_new_unique_slots(plan, callee, &sig);
         if new_unique_slots.is_empty() {
             continue;
         }
@@ -280,4 +245,50 @@ pub(super) fn discover_spec_candidates(
         });
     }
     out
+}
+
+fn taint_owned_node_inputs(ctx: &mut ScanCtx<'_>, nid: NodeId) {
+    for (idx, &iv) in ctx
+        .module
+        .node_inputs(nid)
+        .unwrap_or(&[])
+        .iter()
+        .enumerate()
+    {
+        let mode = ctx
+            .rc
+            .node(nid)
+            .and_then(|n| n.input_modes.get(idx).copied())
+            .unwrap_or(OwnershipMode::Owned);
+        if mode == OwnershipMode::Owned {
+            ctx.taint(iv);
+        }
+    }
+}
+
+fn collect_new_unique_slots(
+    plan: &StaticMemoryPlan,
+    callee: FuncId,
+    sig: &[StaticCard],
+) -> Vec<usize> {
+    let base_seeds = plan
+        .func_param_seeds
+        .get(callee)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    sig.iter()
+        .enumerate()
+        .filter_map(|(i, &c)| {
+            if c.is_unique()
+                && !base_seeds
+                    .get(i)
+                    .copied()
+                    .is_some_and(StaticCard::is_unique)
+            {
+                Some(i)
+            } else {
+                None
+            }
+        })
+        .collect()
 }

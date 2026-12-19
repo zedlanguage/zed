@@ -786,9 +786,10 @@ fn optimize_reuse_borrowed_shared_and_swap_alias_writeback_preserves_digest() ->
         &interner,
     )?;
 
-    // 3. Net-zero Unique count swap: param starts `Unique` (downgraded to `Borrowed`),
-    //    fresh `TupleMake` starts `Unknown` (upgraded to `Unique`) -> net delta 0, yet
-    //    both edges changed, so `plan.digest` must still refresh and verify!
+    // 3. Net-zero Unique count swap: param starts `Unique` (sanitized to `Unknown`
+    //    when reuse-promoted to `Owned`), fresh `TupleMake` starts `Unknown` (upgraded
+    //    to `Unique`) -> net delta 0, yet both edges changed, so `plan.digest` must
+    //    still refresh and verify!
     let f_swp = interner.intern("swap_alias");
     let mut bw = ModuleBuilder::new();
     let mut uniq_tup = f_tup2();
@@ -805,7 +806,7 @@ fn optimize_reuse_borrowed_shared_and_swap_alias_writeback_preserves_digest() ->
     assert_eq!(res_swp.stats.unique_edges_written, 1);
     assert_eq!(
         res_swp.module.edge_fact(wps[0]).map(|ef| ef.alias),
-        Some(AliasClass::Borrowed)
+        Some(AliasClass::Unknown)
     );
     assert_eq!(
         res_swp.module.edge_fact(wt).map(|ef| ef.alias),

@@ -13,6 +13,17 @@
 /// Reverse-mode AD optimizer, Griewank-Walther Revolve checkpointing planner,
 /// and higher-order Hessian-vector product (`hvp`) composition (`R6-02b/rev-vjp`).
 pub mod ad_opt;
+/// Associative-accumulator tail-recursion elimination with 1-level base-case specialization (§10.5).
+pub mod assoc_tre;
+#[cfg(test)]
+mod assoc_tre_cov_tests;
+mod assoc_tre_lower;
+#[cfg(test)]
+mod assoc_tre_tests;
+pub use assoc_tre::{
+    AssocTreConfig, AssocTreResult, AssocTreStats, DEFAULT_MAX_ASSOC_TRE_NODES, assoc_tre_module,
+    assoc_tre_module_validated,
+};
 /// Checked-in `BilinearCert`-verified exact-ring lowering and `@approx` + `FPTaylor` float Strassen (`R7-02b/approx-math`).
 pub mod bilinear_lower;
 /// Loop-range `0 <= i < arr.len` bounds-check and `#outOfBounds` `ElseHandle` elimination.

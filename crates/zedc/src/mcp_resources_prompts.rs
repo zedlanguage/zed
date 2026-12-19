@@ -11,14 +11,42 @@ use zed_driver::{
 };
 
 pub(crate) const AUTHORING_PROMPT: &str = include_str!("../../../design/ZED_AUTHORING_PROMPT.md");
+/// Embedded normative Zed PEG notation specification (`zed/grammar/notation.peg`).
+pub(crate) const GRAMMAR_NOTATION: &str = include_str!("../../../zed/grammar/notation.peg");
+/// Embedded normative Zed PEG lexical grammar (`zed/grammar/lexical.peg`).
+pub(crate) const GRAMMAR_LEXICAL: &str = include_str!("../../../zed/grammar/lexical.peg");
+/// Embedded normative Zed PEG syntax grammar (`zed/grammar/syntax.peg`).
+pub(crate) const GRAMMAR_SYNTAX: &str = include_str!("../../../zed/grammar/syntax.peg");
 use crate::lsp_json::JsonVal;
 
 /// Canonical MCP resource URI for the embedded Zed authoring prompt.
 pub(crate) const URI_AUTHORING_PROMPT: &str = "zed://prompt/authoring";
+/// Canonical MCP resource URI for the complete normative Zed PEG grammar.
+pub(crate) const URI_GRAMMAR_FULL: &str = "zed://grammar/full";
+/// Canonical MCP resource URI for the normative Zed PEG syntax grammar (`syntax.peg`).
+pub(crate) const URI_GRAMMAR_SYNTAX: &str = "zed://grammar/syntax";
+/// Canonical MCP resource URI for the normative Zed PEG lexical grammar (`lexical.peg`).
+pub(crate) const URI_GRAMMAR_LEXICAL: &str = "zed://grammar/lexical";
+/// Canonical MCP resource URI for the normative Zed PEG notation guide (`notation.peg`).
+pub(crate) const URI_GRAMMAR_NOTATION: &str = "zed://grammar/notation";
 /// Canonical MCP resource URI for the JSON index of embedded skill topics.
 pub(crate) const URI_SKILLS_INDEX: &str = "zed://skills/index";
 /// URI prefix for individual embedded skill topic Markdown documents.
 const URI_SKILLS_PREFIX: &str = "zed://skills/";
+
+/// Builds the full concatenated normative Zed PEG grammar (`notation` + `lexical` + `syntax`).
+pub(crate) fn render_full_grammar() -> String {
+    let mut out = String::with_capacity(
+        GRAMMAR_NOTATION.len() + GRAMMAR_LEXICAL.len() + GRAMMAR_SYNTAX.len() + 128,
+    );
+    out.push_str("# === zed/grammar/notation.peg ===\n");
+    out.push_str(GRAMMAR_NOTATION);
+    out.push_str("\n# === zed/grammar/lexical.peg ===\n");
+    out.push_str(GRAMMAR_LEXICAL);
+    out.push_str("\n# === zed/grammar/syntax.peg ===\n");
+    out.push_str(GRAMMAR_SYNTAX);
+    out
+}
 
 const JSONRPC_INVALID_PARAMS: i64 = -32602;
 const JSONRPC_RESOURCE_NOT_FOUND: i64 = -32002;
@@ -90,6 +118,7 @@ pub(crate) fn handle_skill_prompt_tool(
     w.field_str("schema", "zedc.skill_prompt.v1");
     w.field_str("version", version);
     w.field_str("prompt_blake3", &digest);
+    w.field_str("grammar_uri", URI_GRAMMAR_FULL);
     w.field_bool("full", want_full && sec_filter.is_none());
     w.field_usize("bytes", AUTHORING_PROMPT.len());
     w.field_usize("approx_tokens", AUTHORING_PROMPT.len().div_ceil(4));
@@ -111,8 +140,13 @@ pub(crate) fn write_mcp_resources_list_result(w: &mut JsonWriter) {
     let digest = hash_source_hex(AUTHORING_PROMPT);
     let short_hash = &digest[..12.min(digest.len())];
     let prompt_desc = format!(
-        "Version-pinned Zed language authoring prompt (zedc {}, blake3:{short_hash}).",
+        "Version-pinned Zed authoring & durable software engineering prompt (zedc {}, blake3:{short_hash}; DAG architecture, <=500 LOC, DRY, >=95% coverage, 1x->8x O(n log n) PMU benchmarks, Markdown docstrings; full PEG grammar at {URI_GRAMMAR_FULL}).",
         env!("CARGO_PKG_VERSION")
+    );
+    let gram_digest = hash_source_hex(&render_full_grammar());
+    let gram_short = &gram_digest[..12.min(gram_digest.len())];
+    let gram_desc = format!(
+        "Complete normative Zed PEG grammar (notation.peg + lexical.peg + syntax.peg, blake3:{gram_short})."
     );
     w.begin_field_obj("result");
     w.begin_field_arr("resources");
@@ -122,6 +156,34 @@ pub(crate) fn write_mcp_resources_list_result(w: &mut JsonWriter) {
         "Zed Authoring Prompt",
         &prompt_desc,
         "text/markdown",
+    );
+    write_resource_entry(
+        w,
+        URI_GRAMMAR_FULL,
+        "Zed Full Normative Grammar (PEG)",
+        &gram_desc,
+        "text/plain",
+    );
+    write_resource_entry(
+        w,
+        URI_GRAMMAR_SYNTAX,
+        "Zed Syntax Grammar (zed/grammar/syntax.peg)",
+        "Normative Zed PEG syntax productions (`zed/grammar/syntax.peg`).",
+        "text/plain",
+    );
+    write_resource_entry(
+        w,
+        URI_GRAMMAR_LEXICAL,
+        "Zed Lexical Grammar (zed/grammar/lexical.peg)",
+        "Normative Zed PEG lexical tokens and literals (`zed/grammar/lexical.peg`).",
+        "text/plain",
+    );
+    write_resource_entry(
+        w,
+        URI_GRAMMAR_NOTATION,
+        "Zed Grammar Notation (zed/grammar/notation.peg)",
+        "PEG operator notation conventions (`zed/grammar/notation.peg`).",
+        "text/plain",
     );
     write_resource_entry(
         w,
@@ -157,11 +219,14 @@ fn write_resource_entry(
 pub(crate) fn read_mcp_resource(
     uri: &str,
 ) -> std::result::Result<(&'static str, String), (i64, String)> {
-    if uri == URI_AUTHORING_PROMPT {
-        return Ok(("text/markdown", AUTHORING_PROMPT.to_owned()));
-    }
-    if uri == URI_SKILLS_INDEX {
-        return Ok(("application/json", render_skills_list(true)));
+    match uri {
+        URI_AUTHORING_PROMPT => return Ok(("text/markdown", AUTHORING_PROMPT.to_owned())),
+        URI_GRAMMAR_FULL => return Ok(("text/plain", render_full_grammar())),
+        URI_GRAMMAR_SYNTAX => return Ok(("text/plain", GRAMMAR_SYNTAX.to_owned())),
+        URI_GRAMMAR_LEXICAL => return Ok(("text/plain", GRAMMAR_LEXICAL.to_owned())),
+        URI_GRAMMAR_NOTATION => return Ok(("text/plain", GRAMMAR_NOTATION.to_owned())),
+        URI_SKILLS_INDEX => return Ok(("application/json", render_skills_list(true))),
+        _ => {}
     }
     if let Some(topic_id) = uri.strip_prefix(URI_SKILLS_PREFIX)
         && let Some(topic) = find_skill_topic(topic_id)
@@ -199,7 +264,7 @@ pub(crate) fn write_mcp_prompts_list_result(w: &mut JsonWriter) {
     write_prompt_entry(
         w,
         "zed-authoring",
-        "Version-pinned Zed language authoring prompt (or a targeted section).",
+        "Version-pinned Zed language authoring & durable software engineering prompt (or a targeted section such as `Durable`); see `zed://grammar/full` for exact PEG grammar.",
         &[
             (
                 "section",
@@ -212,6 +277,22 @@ pub(crate) fn write_mcp_prompts_list_result(w: &mut JsonWriter) {
                 false,
             ),
         ],
+    );
+    write_prompt_entry(
+        w,
+        "zed-engineering",
+        "Durable software engineering standards for moderate-to-large Zed codebases (nested-ring DAG architecture, <=500 LOC, DRY/layer promotion, >=95% coverage, 1x->8x O(n log n) PMU benchmarks, Markdown docstrings, idiomatic Zed).",
+        &[],
+    );
+    write_prompt_entry(
+        w,
+        "zed-grammar",
+        "Complete normative Zed PEG grammar (`notation.peg` + `lexical.peg` + `syntax.peg`) or a single grammar file.",
+        &[(
+            "part",
+            "Optional part: `full` (default), `syntax`, `lexical`, or `notation`.",
+            false,
+        )],
     );
     write_prompt_entry(
         w,
@@ -284,6 +365,18 @@ pub(crate) fn get_mcp_prompt(
             );
             Ok((desc, text))
         }
+        "zed-engineering" => {
+            let text = match extract_markdown_section(AUTHORING_PROMPT, "10. Durable") {
+                Some(s) => s,
+                None => AUTHORING_PROMPT.to_owned(),
+            };
+            let desc = format!(
+                "Durable software engineering standards for moderate-to-large Zed codebases (zedc {})",
+                env!("CARGO_PKG_VERSION")
+            );
+            Ok((desc, text))
+        }
+        "zed-grammar" => resolve_grammar_prompt(arg_str("part").unwrap_or("full")),
         "zed-skill" => {
             let Some(topic) = arg_str("topic") else {
                 return Err((
@@ -296,6 +389,33 @@ pub(crate) fn get_mcp_prompt(
             Ok((slice.title.to_owned(), slice.content))
         }
         _ => Err((JSONRPC_INVALID_PARAMS, format!("unknown prompt `{name}`"))),
+    }
+}
+
+fn resolve_grammar_prompt(part: &str) -> std::result::Result<(String, String), (i64, String)> {
+    match part {
+        "full" => Ok((
+            "Full normative Zed PEG grammar (notation + lexical + syntax)".to_owned(),
+            render_full_grammar(),
+        )),
+        "syntax" => Ok((
+            "Normative Zed PEG syntax grammar (zed/grammar/syntax.peg)".to_owned(),
+            GRAMMAR_SYNTAX.to_owned(),
+        )),
+        "lexical" => Ok((
+            "Normative Zed PEG lexical grammar (zed/grammar/lexical.peg)".to_owned(),
+            GRAMMAR_LEXICAL.to_owned(),
+        )),
+        "notation" => Ok((
+            "Normative Zed PEG notation guide (zed/grammar/notation.peg)".to_owned(),
+            GRAMMAR_NOTATION.to_owned(),
+        )),
+        other => Err((
+            JSONRPC_INVALID_PARAMS,
+            format!(
+                "unknown `part` `{other}` for `zed-grammar`; expected `full`, `syntax`, `lexical`, or `notation`"
+            ),
+        )),
     }
 }
 
@@ -314,3 +434,7 @@ pub(crate) fn write_mcp_prompt_get_result(w: &mut JsonWriter, description: &str,
     w.end_arr();
     w.end_obj();
 }
+
+#[cfg(test)]
+#[path = "mcp_grammar_tests.rs"]
+mod grammar_tests;

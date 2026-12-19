@@ -25,7 +25,7 @@ mod kernel_bridge_record;
 mod kernel_bridge_reduce;
 mod kernel_bridge_remap;
 mod kernel_bridge_remap_expr;
-mod kernel_bridge_step;
+pub(crate) mod kernel_bridge_step;
 mod kernel_bridge_with;
 mod kernel_call_args;
 mod kernel_coll_corpus;

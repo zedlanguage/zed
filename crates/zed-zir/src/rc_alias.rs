@@ -30,12 +30,12 @@ pub(crate) const fn input_alias(f: &EdgeFact) -> AliasClass {
 }
 
 /// Writes proven static [`AliasClass`] refinements (`Unique`, `Borrowed`, `Shared`)
-/// from `plan` onto `module.edge_facts`.
+/// from `plan` onto `module.edge_facts`, clearing any unverified input `Unique` claim.
 pub fn apply_alias_facts(module: &mut ZirModule, plan: &ModuleRcPlan) {
     for (idx, fact) in module.edge_facts.iter_mut().enumerate() {
         let vid = ValueId(u32::try_from(idx).unwrap_or(u32::MAX));
         let alias = plan.alias(vid);
-        if alias != AliasClass::Unknown {
+        if alias != AliasClass::Unknown || fact.alias == AliasClass::Unique {
             fact.alias = alias;
         }
     }

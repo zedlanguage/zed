@@ -332,6 +332,10 @@ pub(crate) fn enter_kcall(
     ) {
         return r;
     }
+    if let Some(r) = crate::lemma_refines::try_enter_lemma_kernel(ctx, call_id, callee, span, work)
+    {
+        return r;
+    }
     if let Some(Expr::Atom(tag)) = ctx.ast.expr(callee) {
         let sources = raw_karg_sources(call_id, 0, args);
         work.push(KStep::FinishCall {

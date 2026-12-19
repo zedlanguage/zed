@@ -329,22 +329,7 @@ impl Analyzer<'_> {
     ) {
         let mut touched = Vec::new();
         let mut converged: Vec<StaticCard> = in_cards.to_vec();
-        let mut pass2 = Vec::new();
-        let max_iters = converged.len().saturating_mul(2).saturating_add(2);
-        for _ in 0..max_iters {
-            let mark = self.undo.len();
-            pass2 = self.eval_region(body, &converged, in_par, in_crypto, true);
-            self.rollback(mark, &mut touched, body);
-            let next: Vec<StaticCard> = converged
-                .iter()
-                .enumerate()
-                .map(|(i, &ic)| ic.join(pass2.get(1 + i).copied().unwrap_or(StaticCard::Dynamic)))
-                .collect();
-            if next == converged {
-                break;
-            }
-            converged = next;
-        }
+        let pass2 = self.run_theta_fixpoint(body, &mut converged, &mut touched, in_par, in_crypto);
         self.demote_touched_outer(&touched, false);
         for (i, &ov) in outs.iter().enumerate() {
             if !value_needs_rc(self.module, ov) {

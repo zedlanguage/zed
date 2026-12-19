@@ -23,6 +23,7 @@ pub(crate) enum KCallKind {
     Indirect,
     Atom(SymId),
     TargetHasIntrinsic,
+    ErasedLemma,
     Prelude {
         name: SymId,
         arg_is_str: bool,

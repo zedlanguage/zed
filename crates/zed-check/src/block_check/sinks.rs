@@ -32,7 +32,7 @@ pub(super) fn is_builtin_void_sink_call(inputs: &CheckInputs<'_>, callee: ExprId
         && inputs
             .interner
             .resolve(*sym)
-            .is_some_and(|n| is_builtin_void_sink_name(n) || n == "emit")
+            .is_some_and(|n| is_builtin_void_sink_name(n) || n == "emit" || n == "lemma")
 }
 
 pub(super) fn is_statement_only_expr(env: &TypeEnv, inputs: &CheckInputs<'_>, eid: ExprId) -> bool {
