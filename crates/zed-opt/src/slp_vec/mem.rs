@@ -14,6 +14,11 @@ use zed_zir::{
 
 use crate::vectorize::SimdElemKind;
 
+#[cfg(test)]
+pub(super) use super::affinity::aggregate_lane_source;
+pub(super) use super::affinity::{
+    PackInputMatch, lanes_share_aggregate, match_producer_pack, producer_affinity_key,
+};
 use super::analyze::{CandPack, PlanAcc};
 use super::{MAX_SLP_LANES, SlpConfig, SlpOp};
 
@@ -115,6 +120,7 @@ pub(super) fn classify_index(module: &ZirModule, vid: ValueId) -> (IndexBase, i6
 fn flat_elem_of(ty: &ZirType) -> Option<SimdElemKind> {
     match ty {
         ZirType::F64 => Some(SimdElemKind::F64),
+        ZirType::F32 => Some(SimdElemKind::F32),
         ZirType::Int => Some(SimdElemKind::I64),
         _ => None,
     }

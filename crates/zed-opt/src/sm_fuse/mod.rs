@@ -13,11 +13,14 @@ mod emit_helpers;
 mod emit_zir;
 mod extract;
 mod extract_consumer;
+mod extract_producer;
 mod product;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod tests_cov;
+#[cfg(test)]
+mod tests_ext;
 #[cfg(test)]
 mod tests_neg;
 #[cfg(test)]

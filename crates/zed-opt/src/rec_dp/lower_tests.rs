@@ -21,11 +21,9 @@ pub(super) type Res = Result<(), Box<dyn Error>>;
 pub(super) fn sp() -> Span {
     Span::synthetic()
 }
-
 pub(super) fn i_f() -> EdgeFact {
     EdgeFact::typed(ZirType::Int)
 }
-
 pub(super) fn b_f() -> EdgeFact {
     EdgeFact::typed(ZirType::Bool)
 }
@@ -477,4 +475,26 @@ fn slab_2d_skewed_unanchored_descending_3d_and_4d_wavefronts_match_jit() -> Res 
     assert_jit_eq(&before, &after, &it, p4_sym, &[2, 2, 2, 2])?;
     assert_jit_eq(&before, &after, &it, p4_sym, &[0, 1000, 1000, 10])?;
     Ok(())
+}
+
+pub(super) fn finish_r2(
+    b: &mut ModuleBuilder,
+    r: RegionId,
+    ob: RegionId,
+    vs: [ValueId; 5],
+) -> Result<ValueId, Box<dyn Error>> {
+    let af = EdgeFact::typed(ZirType::Array(Box::new(ZirType::Int)));
+    let ps = [ParamSpec::new(af.clone()), ParamSpec::new(af.clone())];
+    let (oz, ozp) = b.create_region(RegionKind::GammaBranch, &ps)?;
+    b.set_region_results(oz, &[ozp[0]])?;
+    let (or, orp) = b.create_region(RegionKind::GammaBranch, &ps)?;
+    let ins = [vs[2], orp[0], orp[1]];
+    let fs = [i_f(), af.clone(), af.clone()];
+    let oto = b.emit_theta(or, ob, &ins, &fs, sp())?.1;
+    b.set_region_results(or, &[oto[1]])?;
+    let op = b.emit_prim(r, PrimOp::Ge, &[vs[0], vs[2]], b_f(), sp())?.1;
+    let fin = b
+        .emit_gamma(r, op, &[vs[3], vs[4]], &[oz, or], &[af], sp())?
+        .1;
+    super::cov_a_tests::r2_pr(b, r, PrimOp::ArrayGet, &[fin[0], vs[1]])
 }

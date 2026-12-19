@@ -1,13 +1,15 @@
-//! In-place ELF64 `ET_REL` panic/OOM backtrace-root pruning for `libzed_aot_rt.a`.
+//! In-place ELF64 `ET_REL` panic/OOM/backtrace/unwind-root pruning for `libzed_aot_rt.a`.
 //!
 //! Standalone AOT binaries compile with `panic = "abort"`, yet Rust's prebuilt
-//! `libstd` still wires `rust_begin_unwind` -> `std::panicking::panic_with_hook`
-//! and `std::alloc::default_alloc_error_hook` into `std::backtrace_rs::symbolize::gimli`
-//! (~165 KB of DWARF/addr2line/miniz_oxide/rustc_demangle plus `.rodata` and
-//! relocations). Replacing those three cold abort-only entrypoints in the
-//! archive's relocatable `.o` members with immediate trap instructions and
-//! clearing their relocations lets `--gc-sections` drop the entire backtrace
-//! subsystem offline with zero `rust-src` dependency.
+//! `libstd`/`libcore`/`liballoc` still wire `rust_begin_unwind` -> `panic_with_hook`,
+//! `rust_oom`/`handle_alloc_error` -> `default_alloc_error_hook`, and cold slice/bounds/
+//! overflow/assert formatting stubs into `std::backtrace_rs::symbolize::gimli` and
+//! `core::fmt` (~165 KB+ of DWARF/addr2line/miniz_oxide/rustc_demangle plus `.rodata`
+//! panic strings and `.eh_frame` tables). Replacing those diverging abort-only
+//! entrypoints in the archive's relocatable `.o` members with immediate trap
+//! instructions and clearing their relocations (plus `.eh_frame`, `.gcc_except_table*`,
+//! `.comment`, and `.note.rustc`) lets `--gc-sections` drop the entire backtrace,
+//! unwind, and cold panic-formatting subsystems offline with zero `rust-src` dependency.
 
 use std::fs;
 use std::io;
@@ -23,8 +25,65 @@ const EM_X86_64: u16 = 62;
 const EM_AARCH64: u16 = 183;
 const SHDR64_MIN_SIZE: usize = 64;
 
-/// Prunes panic/OOM backtrace roots inside `archive_path` in place, returning
-/// the number of ELF sections patched across all archive members.
+/// Mangled symbol substrings identifying diverging panic/OOM/backtrace-only `.text.*`
+/// sections in prebuilt `libstd`/`libcore`/`liballoc` archive members that can be
+/// replaced with an immediate trap (`ud2` / `brk #0`) under `panic = "abort"`.
+const PRUNABLE_PANIC_ROOT_PATTERNS: &[&str] = &[
+    // Unwind and panic hook diverging entrypoints (lets --gc-sections drop backtrace/gimli/
+    // addr2line/miniz_oxide/rustc_demangle cleanly without matching monomorphized `core`/`alloc`
+    // generics whose Rust v0 mangling carries an instantiating-crate suffix like `_9addr2line`).
+    "rust_begin_unwind",
+    "panic_with_hook",
+    "__rust_panic_cleanup",
+    "9panicking5panic",
+    "9panicking11begin_panic",
+    "9panicking12default_hook",
+    "handle_rt_panic",
+    // OOM / allocator abort roots (keep `raw_vec` prefix so fallible `hashbrown` is untouched)
+    "default_alloc_error_hook",
+    "alloc_error_handler",
+    "handle_alloc_error",
+    "rust_oom",
+    "raw_vec12handle_error",
+    "raw_vec17capacity_overflow",
+    "panic_arc_overflow",
+    // Core/alloc diverging panic, assert, unwrap, slice-bounds & overflow roots
+    "panic_fmt",
+    "const_panic_fmt",
+    "panic_nounwind",
+    "panic_bounds_check",
+    "panic_const_",
+    "overflow_panic",
+    "panic_in_cleanup",
+    "panic_cannot_unwind",
+    "panic_null_pointer_dereference",
+    "panic_misaligned_pointer_dereference",
+    "panic_invalid_enum_construction",
+    "panic_null_reference_constructed",
+    "panic_already_borrowed",
+    "panic_already_mutably_borrowed",
+    "panic_poisoned",
+    "panic_on_ord_violation",
+    "panic_default_msg",
+    "todo_default_msg",
+    "unreachable_default_msg",
+    "unimplemented_default_msg",
+    "from_ascii_bytes_radix_panic",
+    "panic_for_negative_argument",
+    "panic_for_nonpositive_argument",
+    "assert_failed",
+    "unwrap_failed",
+    "expect_failed",
+    "slice_error_fail",
+    "slice_index_fail",
+    "slice_index_order_fail",
+    "slice_start_index_len_fail",
+    "slice_end_index_len_fail",
+    "len_mismatch_fail",
+];
+
+/// Prunes panic/OOM/backtrace roots and unwind/comment metadata inside `archive_path`
+/// in place, returning the number of ELF sections patched across all archive members.
 pub(crate) fn prune_archive_panic_backtrace_roots(archive_path: &Path) -> io::Result<usize> {
     let mut bytes = fs::read(archive_path)?;
     let patched = prune_archive_bytes(&mut bytes);
@@ -34,8 +93,8 @@ pub(crate) fn prune_archive_panic_backtrace_roots(archive_path: &Path) -> io::Re
     Ok(patched)
 }
 
-/// Walks a GNU/BSD `!<arch>\n` archive buffer in place and prunes panic/OOM
-/// backtrace-root sections inside every supported ELF64 `ET_REL` member.
+/// Walks a GNU/BSD `!<arch>\n` archive buffer in place and prunes panic/OOM/backtrace
+/// root sections and unwind/comment metadata inside every supported ELF64 `ET_REL` member.
 pub(crate) fn prune_archive_bytes(buf: &mut [u8]) -> usize {
     if buf.len() < AR_MAGIC.len() || &buf[..AR_MAGIC.len()] != AR_MAGIC {
         return 0;
@@ -67,18 +126,19 @@ fn parse_ar_decimal(field: &[u8]) -> Option<usize> {
     s.parse::<usize>().ok()
 }
 
+fn is_prunable_metadata_section(sec_name: &str) -> bool {
+    sec_name == ".eh_frame"
+        || sec_name == ".rela.eh_frame"
+        || sec_name == ".comment"
+        || sec_name == ".note.rustc"
+        || sec_name.starts_with(".gcc_except_table")
+        || sec_name.starts_with(".rela.gcc_except_table")
+}
+
 fn is_prunable_panic_root(sec_name: &str) -> bool {
-    sec_name.contains("rust_begin_unwind")
-        || sec_name.contains("panic_with_hook")
-        || sec_name.contains("default_alloc_error_hook")
-        || sec_name.contains("panic_fmt")
-        || sec_name.contains("assert_failed_inner")
-        || sec_name.contains("__rust_panic_cleanup")
-        || sec_name.contains("unwrap_failed")
-        || sec_name.contains("expect_failed")
-        || sec_name.contains("slice_error_fail")
-        || sec_name.contains("panic_nounwind")
-        || sec_name.contains("panic_bounds_check")
+    PRUNABLE_PANIC_ROOT_PATTERNS
+        .iter()
+        .any(|pat| sec_name.contains(pat))
 }
 
 fn u16_le(buf: &[u8], off: usize) -> u16 {
@@ -183,11 +243,7 @@ fn prune_elf64_rel_panic_roots(obj: &mut [u8]) -> usize {
         let Some(sec_name) = cstr_at(shstr, name_off) else {
             continue;
         };
-        if sec_name == ".eh_frame"
-            || sec_name == ".rela.eh_frame"
-            || sec_name.starts_with(".gcc_except_table")
-            || sec_name.starts_with(".rela.gcc_except_table")
-        {
+        if is_prunable_metadata_section(sec_name) {
             ops.push((false, hdr + 32, 0));
             continue;
         }

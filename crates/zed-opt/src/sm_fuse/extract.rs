@@ -301,12 +301,13 @@ pub(crate) fn extract_producer(
     let mut coll_vals = FastHashSet::default();
     coll_vals.insert(coll_param);
     let mut emission_sites = 0usize;
-    if !validate_producer_region(
+    if !super::extract_producer::validate_producer_region(
         module,
         body_region,
         &mut coll_vals,
         &mut emission_sites,
         max_emission_sites,
+        0,
     ) {
         return None;
     }
@@ -334,81 +335,6 @@ pub(crate) fn extract_producer(
         init_values: uw.init_values,
         gamma_param_map: uw.gamma_param_map,
     })
-}
-
-fn validate_producer_region(
-    module: &ZirModule,
-    rid: RegionId,
-    coll_vals: &mut FastHashSet<ValueId>,
-    emission_sites: &mut usize,
-    max_sites: usize,
-) -> bool {
-    let Some(reg) = module.regions.get(rid) else {
-        return false;
-    };
-    for (nid, node) in reg
-        .nodes
-        .iter()
-        .filter_map(|&nid| module.nodes.get(nid).map(|n| (nid, n)))
-    {
-        let ins = module.node_inputs(nid).unwrap_or(&[]);
-        let touches_coll = ins.iter().any(|v| coll_vals.contains(v));
-        match node.kind {
-            NodeKind::Prim(PrimOp::ArrayPush) if touches_coll => {
-                if ins.len() != 2 || !coll_vals.contains(&ins[0]) || coll_vals.contains(&ins[1]) {
-                    return false;
-                }
-                *emission_sites += 1;
-                if *emission_sites > max_sites {
-                    return false;
-                }
-                let _ = module
-                    .node_outputs(nid)
-                    .and_then(|o| o.first())
-                    .map(|&out| coll_vals.insert(out));
-            }
-            NodeKind::Gamma { branches } => {
-                if touches_coll
-                    || !validate_producer_gamma(
-                        module,
-                        nid,
-                        branches,
-                        coll_vals,
-                        emission_sites,
-                        max_sites,
-                    )
-                {
-                    return false;
-                }
-            }
-            NodeKind::Theta { .. } => {
-                // Nested inner loops touching the collection are excluded in v1.
-                if touches_coll {
-                    return false;
-                }
-                for sub in collect_subtree_regions(module, nid) {
-                    if let Some(sr) = module.regions.get(sub) {
-                        for &sn in &sr.nodes {
-                            if module
-                                .node_inputs(sn)
-                                .unwrap_or(&[])
-                                .iter()
-                                .any(|v| coll_vals.contains(v))
-                            {
-                                return false;
-                            }
-                        }
-                    }
-                }
-            }
-            _ => {
-                if touches_coll {
-                    return false;
-                }
-            }
-        }
-    }
-    true
 }
 
 /// Returns the [`NodeId`] that defines `v`, if `v` is a `NodeOutput`.
@@ -442,40 +368,3 @@ pub(crate) fn is_const_bool(module: &ZirModule, v: ValueId, expected: bool) -> b
 }
 
 pub(crate) use super::extract_consumer::extract_consumer;
-
-fn validate_producer_gamma(
-    module: &ZirModule,
-    nid: NodeId,
-    branches: zed_zir::IdSpan,
-    coll_vals: &mut FastHashSet<ValueId>,
-    emission_sites: &mut usize,
-    max_sites: usize,
-) -> bool {
-    let Some(brs) = module.gamma_branches(branches) else {
-        return false;
-    };
-    for &br in brs {
-        if !validate_producer_region(module, br, coll_vals, emission_sites, max_sites) {
-            return false;
-        }
-    }
-    let outs = module.node_outputs(nid).unwrap_or(&[]);
-    for (oi, &ov) in outs.iter().enumerate() {
-        let is_c = |&br: &RegionId| {
-            module
-                .regions
-                .get(br)
-                .and_then(|r| r.results.get(oi))
-                .is_some_and(|rv| coll_vals.contains(rv))
-        };
-        let any_coll = brs.iter().any(is_c);
-        let all_coll = brs.iter().all(is_c);
-        if any_coll != all_coll {
-            return false;
-        }
-        if all_coll {
-            coll_vals.insert(ov);
-        }
-    }
-    true
-}

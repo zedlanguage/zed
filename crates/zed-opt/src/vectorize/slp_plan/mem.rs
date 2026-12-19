@@ -1,4 +1,5 @@
-//! Memory-access and integer-overflow helpers for [`super::plan_module_slp_packs`].
+//! Memory-access, struct/tuple producer-affinity, and integer-overflow helpers
+//! for [`super::plan_module_slp_packs`].
 
 #![forbid(unsafe_code)]
 
@@ -156,6 +157,35 @@ fn affine_const_offset(module: &ZirModule, idx: ValueId) -> (Option<ValueId>, i6
     (Some(idx), 0)
 }
 
+/// Deterministic `O(1)` producer-affinity sort key keeping contiguous array elements
+/// (`a[i..i+4]`), tuple lanes (`t.0..t.3`), and struct fields (`v.x..v.w`) aligned.
+pub(super) fn producer_affinity_key(
+    module: &ZirModule,
+    nid: NodeId,
+) -> (u8, u32, u32, i64, NodeId) {
+    if let Some(&first_in) = module.node_inputs(nid).and_then(|ins| ins.first())
+        && let Some(ValueOrigin::NodeOutput { node, .. }) =
+            module.values.get(first_in).map(|d| d.origin)
+        && let Some(kind) = module.nodes.get(node).map(|n| n.kind)
+    {
+        match (kind, module.node_inputs(node)) {
+            (NodeKind::Prim(PrimOp::ArrayGet), Some(&[arr, idx])) => {
+                let (base, off) = affine_const_offset(module, idx);
+                let base_id = base.map_or(0, |b| b.0.saturating_add(1));
+                return (0, arr.0, base_id, off, nid);
+            }
+            (NodeKind::Prim(PrimOp::TupleGet(field)), Some(&[agg])) => {
+                return (1, agg.0, 0, i64::from(field), nid);
+            }
+            (NodeKind::Prim(PrimOp::RecordGet(sym)), Some(&[agg])) => {
+                return (2, agg.0, 0, i64::from(sym.0), nid);
+            }
+            _ => {}
+        }
+    }
+    (3, 0, 0, 0, nid)
+}
+
 fn array_set_chain_root(module: &ZirModule, rid: RegionId, mut arr: ValueId) -> ValueId {
     let mut steps = 0usize;
     while steps < 32 {
@@ -195,21 +225,29 @@ pub(super) fn classify_mem_slp(
         PrimOp::ArrayGet if ins.len() == 2 => {
             let op = match out_fact.ty {
                 ZirType::F64 => SlpPackOp::LoadF64,
+                ZirType::F32 => SlpPackOp::LoadF32,
                 ZirType::Int => SlpPackOp::LoadI64,
                 _ => return None,
             };
             let (base, off) = affine_const_offset(module, ins[1]);
+            if base.is_none() && off < 0 {
+                return None;
+            }
             Some((depth, op, ins[0], base, off))
         }
         PrimOp::ArraySet if ins.len() == 3 => {
             let vty = &module.edge_fact(ins[2])?.ty;
             let op = match vty {
                 ZirType::F64 => SlpPackOp::StoreF64,
+                ZirType::F32 => SlpPackOp::StoreF32,
                 ZirType::Int => SlpPackOp::StoreI64,
                 _ => return None,
             };
             let root = array_set_chain_root(module, rid, ins[0]);
             let (base, off) = affine_const_offset(module, ins[1]);
+            if base.is_none() && off < 0 {
+                return None;
+            }
             Some((0, op, root, base, off))
         }
         _ => None,

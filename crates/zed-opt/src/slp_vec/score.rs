@@ -38,23 +38,6 @@ fn all_const_lanes(module: &ZirModule, lanes: &[ValueId]) -> bool {
     !lanes.is_empty() && lanes.iter().all(|&vid| is_const_val(module, vid))
 }
 
-fn lanes_from_same_pack(
-    lanes: &[ValueId],
-    val_to_pack: &FastHashMap<ValueId, (usize, usize)>,
-) -> Option<usize> {
-    let &(first_p, first_l) = val_to_pack.get(lanes.first()?)?;
-    if first_l != 0 {
-        return None;
-    }
-    for (i, &vid) in lanes.iter().enumerate() {
-        let &(p, l) = val_to_pack.get(&vid)?;
-        if p != first_p || l != i {
-            return None;
-        }
-    }
-    Some(first_p)
-}
-
 pub(super) fn score_and_emit(
     module: &ZirModule,
     rid: RegionId,
@@ -138,14 +121,27 @@ fn score_one_pack(
         if prev_lanes.as_deref() == Some(lanes.as_slice()) {
             continue;
         }
-        if let Some(prod_p) = lanes_from_same_pack(&lanes, val_to_pack)
-            && cp.topo_depth.saturating_sub(cands[prod_p].topo_depth) <= max_span
-        {
-            uf_union(parent, pi, prod_p);
-        } else if lanes.windows(2).all(|w| w[0] == w[1]) || all_const_lanes(module, &lanes) {
-            insert_cost += 1;
-        } else {
-            insert_cost += cp.lanes as u32;
+        match super::mem::match_producer_pack(&lanes, val_to_pack) {
+            super::mem::PackInputMatch::Identity(prod_p)
+                if cp.topo_depth.saturating_sub(cands[prod_p].topo_depth) <= max_span =>
+            {
+                uf_union(parent, pi, prod_p);
+            }
+            super::mem::PackInputMatch::Shuffle(prod_p)
+                if cp.topo_depth.saturating_sub(cands[prod_p].topo_depth) <= max_span =>
+            {
+                uf_union(parent, pi, prod_p);
+                insert_cost += 1;
+            }
+            _ if lanes.windows(2).all(|w| w[0] == w[1]) || all_const_lanes(module, &lanes) => {
+                insert_cost += 1;
+            }
+            _ if super::mem::lanes_share_aggregate(module, &lanes) => {
+                insert_cost += (cp.lanes as u32).saturating_sub(1).max(1);
+            }
+            _ => {
+                insert_cost += cp.lanes as u32;
+            }
         }
         prev_lanes = Some(lanes);
     }

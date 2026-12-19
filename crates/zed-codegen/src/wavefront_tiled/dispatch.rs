@@ -16,7 +16,7 @@ use zed_rt::abi::{
     WF_FAM_HAS_B_DEFAULT, WF_FAM_NEEDS_LAST_COL, WF_FAM_UNBOXED_PROVEN, WavefrontFamily2DCallArgs,
 };
 use zed_rt::{ObjTag, tag};
-use zed_zir::{NodeId, ValueId, ZirModule};
+use zed_zir::{NodeId, ValueId};
 
 use crate::CodegenError;
 use crate::abi_map::{
@@ -24,14 +24,10 @@ use crate::abi_map::{
 };
 use crate::loop_gen_body::LoopBodyProgram;
 use crate::loop_gen_body_ssa::{FailSink, emit_body_ssa};
-use crate::proof_opts::ModuleOptPlan;
 use crate::ssa_flat_vec::{FLAT_DATA_OFF, FLAT_LEN_OFF, FLAT_RC_OFF, FLAT_TAG_OFF};
 use crate::ssa_lower::FuncLowerCtx;
-use crate::ssa_vec_backends::BackendKernelBundle;
-use crate::strategy::TargetKind;
 use crate::wavefront_tiled::extract::ExtractedWavefront2DFamily;
 use crate::wavefront_tiled::unswitch::SeqElemKind;
-use crate::wavefront_tiled::{WavefrontEmitOut, emit_wavefront_tiled_kernels};
 
 /// Lowered Cranelift handles for one certified declarative 2D `Ring2` family.
 #[derive(Clone, Debug)]
@@ -441,19 +437,6 @@ fn store_i64_call_args<M: Module>(
     ] {
         store_i64_slot(fl, args_slot, off, val);
     }
-}
-
-/// Lowers only live-dispatched 2D `Ring2` wavefront families (plus any explicitly
-/// configured `bundle.wavefront_tiled_plans`), with zero dead `zed_wf_auto_t*` stubs.
-pub(crate) fn emit_real_wavefront_tiled_kernels<M: Module>(
-    zir: &ZirModule,
-    opt: &ModuleOptPlan,
-    clif: &mut M,
-    rt_wf_tiled: Option<ClifFuncId>,
-    target: TargetKind,
-    bundle: Option<&BackendKernelBundle>,
-) -> Result<WavefrontEmitOut, CodegenError> {
-    emit_wavefront_tiled_kernels(zir, opt, clif, rt_wf_tiled, target, bundle)
 }
 
 /// Dispatches a `Theta` entry through the lowered 2D wavefront fast path when `nid`

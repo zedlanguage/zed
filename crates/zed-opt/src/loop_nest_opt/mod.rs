@@ -16,6 +16,8 @@ pub mod nested_licm;
 /// General independent-loop auto-vectorization and multi-core parallelization planner.
 pub mod par_vec_plan;
 mod signs;
+/// Cache-friendly 2D and 3D `Theta` loop-nest tiling and interchange planner.
+pub mod tile_interchange;
 /// Deterministic 4x inner-`Theta` unrolling / blocking for dense numeric and array loops.
 pub mod unroll_tile;
 mod util;
@@ -30,6 +32,8 @@ mod tests_cov_b;
 mod tests_cov_c;
 #[cfg(test)]
 mod tests_cov_d;
+#[cfg(test)]
+mod tile_interchange_tests;
 #[cfg(test)]
 mod unroll_tile_tests;
 
@@ -52,6 +56,10 @@ pub use self::par_vec_plan::{
     LoopParVecPlan, ParVecRejectReason, ThetaLoopPlanEntry, plan_loop_nest_par_vec,
 };
 use self::signs::{const_int_i64, int_interval_fact, is_float_carrier};
+pub use self::tile_interchange::{
+    DEFAULT_L1_TILE_BYTES, InterchangeDecision, TileFactors, TileInterchangePlan, TileRejectReason,
+    compute_l1_tile_factors, plan_loop_nest_tile_interchange,
+};
 pub use self::unroll_tile::{INNER_UNROLL_FACTOR, unroll_inner_counted_thetas};
 
 /// Default minimum work quantum (`65_536` scalar steps) required before multi-core dispatch.

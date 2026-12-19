@@ -74,6 +74,19 @@ fn check_unary_or_binary_closure(fn_val: &Value) -> Result<bool, KernelError> {
 }
 
 impl EvalSession<'_, '_> {
+    pub(crate) fn bind_traced_var(
+        &mut self,
+        name: zed_intern::SymId,
+        val: Value,
+        frames: &mut Vec<Frame>,
+    ) {
+        if self.value_trace.is_some() {
+            self.trace_var_bind(name, &val);
+        }
+        let prev = self.env.insert(name, val);
+        frames.push(Frame::RestoreBind { name, prev });
+    }
+
     pub(crate) fn start_trampoline_prim(
         &mut self,
         prim: Prim,
@@ -114,13 +127,13 @@ impl EvalSession<'_, '_> {
                 Ok(FrameResult::Next(StepTarget::Apply(val)))
             }
             Frame::RefineWait(orig) => self.step_refine_wait(orig, val),
-            Frame::CursorPred(st) => break_to_frame_result(self.step_cursor_pred(*st, val, frames)),
-            Frame::GroupStep(st) => break_to_frame_result(self.step_group_entry(*st, val, frames)),
-            Frame::FoldFlat(st) => break_to_frame_result(self.step_fold_flat(*st, val, frames)),
-            Frame::FoldNested(st) => break_to_frame_result(self.step_fold_nested(*st, val, frames)),
-            Frame::LatticeStep(st) => self.step_lattice_step(*st, val, frames),
+            Frame::CursorPred(st) => break_to_frame_result(self.step_cursor_pred(st, val, frames)),
+            Frame::GroupStep(st) => break_to_frame_result(self.step_group_entry(st, val, frames)),
+            Frame::FoldFlat(st) => break_to_frame_result(self.step_fold_flat(st, val, frames)),
+            Frame::FoldNested(st) => break_to_frame_result(self.step_fold_nested(st, val, frames)),
+            Frame::LatticeStep(st) => self.step_lattice_step(st, val, frames),
             Frame::LatticeJoin(st) => {
-                break_to_frame_result(self.step_lattice_join(*st, val, frames))
+                break_to_frame_result(self.step_lattice_join(st, val, frames))
             }
             f @ Frame::ParFork { .. } => self.apply_par_fork_frame(f, val, frames),
             f @ Frame::DagSchedule { .. } => self.apply_dag_schedule_frame(f, val, frames),
@@ -262,7 +275,7 @@ impl EvalSession<'_, '_> {
 
     fn step_cursor_pred(
         &mut self,
-        st: CursorPredState,
+        mut st: Box<CursorPredState>,
         res: Value,
         frames: &mut Vec<Frame>,
     ) -> Result<FrameResult, EvalBreak> {
@@ -277,7 +290,24 @@ impl EvalSession<'_, '_> {
                 Ok(FrameResult::Next(StepTarget::Apply(Value::Bool(false))))
             }
             (_, Value::Bool(_)) => {
-                self.advance_cursor_pred(st.mode, st.cursor, st.pred, st.two_arg, frames)
+                let Some((key, val)) = self.next_cursor_item(&mut st.cursor)? else {
+                    let done = match st.mode {
+                        CursorPredMode::Find => Value::atom(self.atoms.none),
+                        CursorPredMode::Any => Value::Bool(false),
+                        CursorPredMode::All => Value::Bool(true),
+                    };
+                    return Ok(FrameResult::Next(StepTarget::Apply(done)));
+                };
+                let pred = st.pred.clone();
+                let call_args = if st.two_arg {
+                    vec![key, val.clone()]
+                } else {
+                    vec![val.clone()]
+                };
+                st.cur_val = val;
+                frames.push(Frame::CursorPred(st));
+                self.invoke_closure_frame(pred, call_args, frames)
+                    .map_err(EvalBreak::Err)
             }
             (_, a) if a.is_atom() => Ok(FrameResult::Next(StepTarget::Apply(a))),
             (mode, _) => Err(KernelError::TypeMismatch { prim: mode.prim() }.into()),
@@ -334,12 +364,14 @@ impl EvalSession<'_, '_> {
 
     fn step_group_entry(
         &mut self,
-        mut st: GroupStepState,
+        mut st: Box<GroupStepState>,
         gv: Value,
         frames: &mut Vec<Frame>,
     ) -> Result<FrameResult, EvalBreak> {
         let gk = self.normalize_key_if_lazy(gv)?;
-        st.groups.entry(gk).or_default().push((st.cur_k, st.cur_v));
+        let prev_k = std::mem::replace(&mut st.cur_k, Value::Unit);
+        let prev_v = std::mem::replace(&mut st.cur_v, Value::Unit);
+        st.groups.entry(gk).or_default().push((prev_k, prev_v));
         if let Some((nk, nv)) = st.iter.next() {
             let call_args = if st.two_arg {
                 vec![nk.clone(), nv.clone()]
@@ -349,7 +381,7 @@ impl EvalSession<'_, '_> {
             let key_fn = st.key_fn.clone();
             st.cur_k = nk;
             st.cur_v = nv;
-            frames.push(Frame::GroupStep(Box::new(st)));
+            frames.push(Frame::GroupStep(st));
             return self
                 .invoke_closure_frame(key_fn, call_args, frames)
                 .map_err(EvalBreak::Err);
@@ -395,19 +427,19 @@ impl EvalSession<'_, '_> {
 
     fn step_lattice_step(
         &mut self,
-        st: LatticeFixState,
+        st: Box<LatticeFixState>,
         next_raw: Value,
         frames: &mut Vec<Frame>,
     ) -> Result<FrameResult, KernelError> {
         let join = st.join.clone();
         let cur = st.current.clone();
-        frames.push(Frame::LatticeJoin(Box::new(st)));
+        frames.push(Frame::LatticeJoin(st));
         self.invoke_closure_frame(join, vec![cur, next_raw], frames)
     }
 
     fn step_lattice_join(
         &mut self,
-        mut st: LatticeFixState,
+        mut st: Box<LatticeFixState>,
         joined_raw: Value,
         frames: &mut Vec<Frame>,
     ) -> Result<FrameResult, EvalBreak> {
@@ -423,7 +455,7 @@ impl EvalSession<'_, '_> {
         let prev = self.env.insert(st.self_var, joined);
         let step = st.step;
         let self_var = st.self_var;
-        frames.push(Frame::LatticeStep(Box::new(st)));
+        frames.push(Frame::LatticeStep(st));
         frames.push(Frame::RestoreBind {
             name: self_var,
             prev,

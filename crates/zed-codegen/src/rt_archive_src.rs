@@ -125,8 +125,8 @@ zed-rt = {{ path = {:?} }}
 opt-level = "z"
 lto = "{lto_mode}"
 codegen-units = {cgu}
-strip = "debuginfo"
 panic = "abort"
+strip = "debuginfo"
 
 [lints.rust]
 unsafe_code = "deny"

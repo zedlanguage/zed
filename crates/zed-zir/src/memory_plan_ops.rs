@@ -107,7 +107,7 @@ impl LiveState {
     }
 }
 
-/// Returns `true` iff `op` always allocates a brand-new heap container/aggregate with `rc == 1`.
+/// Returns `true` iff `op` unconditionally allocates a brand-new heap container/aggregate with `rc == 1`.
 #[must_use]
 pub(crate) const fn is_fresh_alloc_prim(op: PrimOp) -> bool {
     matches!(
@@ -128,6 +128,7 @@ pub(crate) const fn is_fresh_alloc_prim(op: PrimOp) -> bool {
             | PrimOp::MapKeys
             | PrimOp::MapValues
             | PrimOp::MapImage
+            | PrimOp::GrammarParseRecover
     )
 }
 
@@ -258,6 +259,10 @@ pub(crate) const fn escapes_container_elements(kind: NodeKind) -> bool {
                 | PrimOp::MapMake
                 | PrimOp::SetMake
                 | PrimOp::SeqMake
+                | PrimOp::AtomWrap(_)
+                | PrimOp::BoxAllocZeroed
+                | PrimOp::WriteHoleSlot
+                | PrimOp::CollPatch
                 | PrimOp::ArrayPush
                 | PrimOp::ArraySet
                 | PrimOp::MapSet

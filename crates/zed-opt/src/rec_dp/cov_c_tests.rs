@@ -445,3 +445,53 @@ fn slab_lowerer_and_reads_fail_closed_on_malformed_plans() -> Res {
     });
     Ok(())
 }
+
+pub(super) fn push_1d_gt(
+    b: &mut ModuleBuilder,
+    r: RegionId,
+    vs: [ValueId; 3],
+    tb: RegionId,
+) -> Result<ValueId, Box<dyn std::error::Error>> {
+    let [pred, lo, arr] = vs;
+    let af = zed_zir::EdgeFact::typed(ZirType::Array(Box::new(ZirType::Int)));
+    let (ez, ezp) = b.create_region(RegionKind::GammaBranch, &[ParamSpec::new(af.clone())])?;
+    b.set_region_results(ez, &[ezp[0]])?;
+    let (er, erp) = b.create_region(RegionKind::GammaBranch, &[ParamSpec::new(af.clone())])?;
+    let to = b
+        .emit_theta(er, tb, &[lo, erp[0]], &[i_f(), af.clone()], sp())?
+        .1;
+    b.set_region_results(er, &[to[1]])?;
+    Ok(b.emit_gamma(r, pred, &[arr], &[ez, er], &[af], sp())?.1[0])
+}
+
+pub(super) fn push_r2_pre(
+    b: &mut ModuleBuilder,
+    body: RegionId,
+    vs: [ValueId; 3],
+    mode: u8,
+) -> Result<ValueId, Box<dyn std::error::Error>> {
+    let [n, c0, c1] = vs;
+    let af = zed_zir::EdgeFact::typed(ZirType::Array(Box::new(ZirType::Int)));
+    let pair = if mode == 1 { [c1, n] } else { [n, c1] };
+    let st = b.emit_prim(body, PrimOp::Add, &pair, i_f(), sp())?.1;
+    let mk = b
+        .emit_prim(body, PrimOp::ArrayMake, &[], af.clone(), sp())?
+        .1;
+    let (tb, tbp) = b.create_region(
+        RegionKind::ThetaBody,
+        &[ParamSpec::new(i_f()), ParamSpec::new(af.clone())],
+    )?;
+    let nxt = b.emit_prim(tb, PrimOp::Add, &[tbp[0], c1], i_f(), sp())?.1;
+    let cond = b.emit_prim(tb, PrimOp::Lt, &[nxt, st], b_f(), sp())?.1;
+    let push = b
+        .emit_prim(tb, PrimOp::ArrayPush, &[tbp[1], c0], af, sp())?
+        .1;
+    b.set_region_results(tb, &[cond, nxt, push])?;
+    let st2 = b.emit_prim(body, PrimOp::Add, &pair, i_f(), sp())?.1;
+    let gp = match mode {
+        0 => b.emit_prim(body, PrimOp::Lt, &[c0, st2], b_f(), sp())?.1,
+        2 => b.emit_prim(body, PrimOp::Ge, &[st2, c0], b_f(), sp())?.1,
+        _ => b.emit_prim(body, PrimOp::Le, &[c1, st2], b_f(), sp())?.1,
+    };
+    push_1d_gt(b, body, [gp, c0, mk], tb)
+}

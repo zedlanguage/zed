@@ -6,10 +6,14 @@
 use zed_ds::Id;
 
 use crate::ir::{ApplyTarget, IdSpan, NodeKind, RegionId, ValueId};
+use crate::memory_plan::classify::{
+    allows_branch_drop_stack_local, is_fresh_unique_node_output, is_stack_local_eligible_node,
+    propagate_reuse_stack_disqualifications,
+};
 use crate::memory_plan::{StaticCard, StaticMemoryPlan, StaticMemoryPlanStats, StaticPlacement};
 use crate::memory_plan_eval::Analyzer;
 use crate::memory_plan_ops::{
-    LiveState, is_fresh_alloc_prim, record_call_site_cards, state_from_joined_card, vec_to_dense,
+    LiveState, record_call_site_cards, state_from_joined_card, vec_to_dense,
 };
 use crate::rc_borrow::value_needs_rc;
 
@@ -33,15 +37,7 @@ impl Analyzer<'_> {
         match kind {
             NodeKind::Const(_) => self.eval_const_outputs(outs),
             NodeKind::Prim(op) => {
-                self.eval_prim_outputs(
-                    rid,
-                    op,
-                    !ins.is_empty(),
-                    outs,
-                    cow_slot0_unique,
-                    in_par,
-                    in_crypto,
-                );
+                self.eval_prim_outputs(rid, op, ins, outs, cow_slot0_unique, in_par, in_crypto);
             }
             NodeKind::Lambda { body, .. } => {
                 self.eval_lambda_outputs(rid, body, outs, in_par, in_crypto);
@@ -97,26 +93,30 @@ impl Analyzer<'_> {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "evaluates primitive node outputs with input-arity and isolation flags"
+        reason = "evaluates primitive node outputs with input operands and isolation flags"
     )]
     fn eval_prim_outputs(
         &mut self,
         rid: RegionId,
         op: crate::ir::PrimOp,
-        has_inputs: bool,
+        ins: &[ValueId],
         outs: &[ValueId],
         cow_slot0_unique: bool,
         in_par: bool,
         in_crypto: bool,
     ) {
-        let fresh = !in_par
-            && (is_fresh_alloc_prim(op)
-                || (matches!(op, crate::ir::PrimOp::AtomWrap(_)) && has_inputs));
+        let kind = NodeKind::Prim(op);
+        let fresh_uniq = !in_par && is_fresh_unique_node_output(self.module, kind, ins, outs);
+        let fresh_stack =
+            fresh_uniq && !in_crypto && is_stack_local_eligible_node(self.module, kind, ins, outs);
         for (idx, &ov) in outs.iter().enumerate() {
             if !value_needs_rc(self.module, ov) {
                 self.define_val(ov, LiveState::scalar());
-            } else if idx == 0 && (fresh || cow_slot0_unique) {
-                self.define_val(ov, LiveState::unique(Some(rid), fresh && !in_crypto));
+            } else if idx == 0 && (fresh_uniq || cow_slot0_unique) {
+                self.define_val(ov, LiveState::unique(Some(rid), fresh_stack));
+                if !fresh_stack {
+                    self.stack_disqualified.insert(ov.index());
+                }
             } else {
                 self.define_val(ov, LiveState::dynamic());
                 self.stack_disqualified.insert(ov.index());
@@ -162,7 +162,7 @@ impl Analyzer<'_> {
                 let _ = self.eval_region(br, &[], true, in_crypto, false);
                 self.rollback(mark, &mut touched, br);
             }
-            self.demote_touched_outer(&touched);
+            self.demote_touched_outer(&touched, false);
         }
         self.set_outputs_dynamic(outs);
     }
@@ -204,16 +204,26 @@ impl Analyzer<'_> {
         }
     }
 
-    fn demote_touched_outer(&mut self, touched: &[usize]) {
+    fn demote_touched_outer(&mut self, touched: &[usize], preserve_branch_stack: bool) {
         for &idx in touched {
             let Ok(raw) = u32::try_from(idx) else {
                 continue;
             };
             let vid = ValueId(raw);
-            self.stack_disqualified.insert(idx);
             let mut st = self.live.get(idx).copied().unwrap_or(LiveState::dynamic());
-            st.escaped = true;
-            st.exact_rc = 0;
+            let keep_stack = preserve_branch_stack
+                && !self.stack_disqualified.contains(idx)
+                && self.branch_consumed.get(idx).copied().unwrap_or(false)
+                && allows_branch_drop_stack_local(self.module, vid);
+            if keep_stack {
+                st.local_handles = 0;
+                st.exact_rc = 0;
+                st.linearly_consumed_locally = true;
+            } else {
+                self.stack_disqualified.insert(idx);
+                st.escaped = true;
+                st.exact_rc = 0;
+            }
             if st.card.is_unique() {
                 st.card = StaticCard::Dynamic;
             }
@@ -291,7 +301,7 @@ impl Analyzer<'_> {
                 *slot = if bi == 0 { c } else { slot.join(c) };
             }
         }
-        self.demote_touched_outer(&touched);
+        self.demote_touched_outer(&touched, !in_par);
         for (oi, &ov) in outs.iter().enumerate() {
             if !value_needs_rc(self.module, ov) {
                 self.define_val(ov, LiveState::scalar());
@@ -335,7 +345,7 @@ impl Analyzer<'_> {
             }
             converged = next;
         }
-        self.demote_touched_outer(&touched);
+        self.demote_touched_outer(&touched, false);
         for (i, &ov) in outs.iter().enumerate() {
             if !value_needs_rc(self.module, ov) {
                 self.define_val(ov, LiveState::scalar());
@@ -400,7 +410,7 @@ impl Analyzer<'_> {
                 *slot = slot.join(dres.get(oi).copied().unwrap_or(StaticCard::Dynamic));
             }
         }
-        self.demote_touched_outer(&touched);
+        self.demote_touched_outer(&touched, !in_par);
         for (oi, &ov) in outs.iter().enumerate() {
             if !value_needs_rc(self.module, ov) {
                 self.define_val(ov, LiveState::scalar());
@@ -432,7 +442,7 @@ impl Analyzer<'_> {
             }
             if st.fresh_alloc
                 && !st.escaped
-                && (st.linearly_consumed_locally || self.consumed_local.contains(idx))
+                && st.linearly_consumed_locally
                 && !self.stack_disqualified.contains(idx)
                 && let Some(enclosing_region) = st.origin_region
             {
@@ -442,6 +452,12 @@ impl Analyzer<'_> {
                 self.value_placement[idx] = StaticPlacement::Heap;
             }
         }
+        propagate_reuse_stack_disqualifications(
+            self.module,
+            self.rc,
+            &mut self.value_placement,
+            &mut stats.stack_local_values,
+        );
         tally_elision_stats(&self.node_elisions, &self.region_elisions, &mut stats);
         StaticMemoryPlan {
             value_card: vec_to_dense(self.value_card),

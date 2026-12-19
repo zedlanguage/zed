@@ -47,6 +47,16 @@ pub(crate) fn check_guards(
             reason: SkipReason::FuelBoundedLoop,
         });
     }
+    if module.regions.get(consumer.body_region).is_some_and(|r| {
+        r.params
+            .iter()
+            .any(|&p| matches!(module.edge_fact(p).map(|f| &f.ty), Some(ZirType::State(_))))
+    }) {
+        return Err(StreamBridgeSkip {
+            node: outer,
+            reason: SkipReason::EffectfulPredicate,
+        });
+    }
     let mut regions_to_check = vec![(consumer.body_region, consumer.access.elem_node)];
     for st in stages {
         regions_to_check.push((st.body_region, st.access.elem_node));

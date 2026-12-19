@@ -150,12 +150,14 @@ fn rejects_malformed_ar_elf_and_short_trap_buffers() {
 }
 
 #[test]
-fn prunes_eh_frame_and_skips_oob_alloc_error_hook_section() {
+fn prunes_eh_frame_comment_note_rustc_and_skips_oob_alloc_error_hook_section() {
     let names = [
         "",
         ".shstrtab",
         ".eh_frame",
         ".rela.eh_frame",
+        ".comment",
+        ".note.rustc",
         ".text.default_alloc_error_hook",
     ];
     let mut shstr = Vec::new();
@@ -193,29 +195,69 @@ fn prunes_eh_frame_and_skips_oob_alloc_error_hook_section() {
     add_h(noffs[1], shstr_off, shstr.len());
     add_h(noffs[2], eh_off, 16);
     add_h(noffs[3], eh_off, 16);
-    add_h(noffs[4], 999_999, 8);
-    add_h(noffs[4], tiny_off, 1);
+    add_h(noffs[4], eh_off, 16);
+    add_h(noffs[5], eh_off, 16);
+    add_h(noffs[6], 999_999, 8);
+    add_h(noffs[6], tiny_off, 1);
     add_h(999_999, eh_off, 4); // OOB sh_name -> cstr_at None
-    assert_eq!(prune_elf64_rel_panic_roots(&mut obj), 2);
+    assert_eq!(prune_elf64_rel_panic_roots(&mut obj), 4);
     assert!(cstr_at(b"no_nul", 0).is_none());
 }
 
 #[test]
-fn recognizes_extended_diverging_panic_and_unwrap_roots() {
+fn recognizes_extended_diverging_panic_oom_backtrace_and_metadata_roots() {
     for name in [
         ".text._ZN4core9panicking9panic_fmt17h",
         ".text._ZN4core9panicking19assert_failed_inner17h",
+        ".text.unlikely._RINvNtCs_4core9panicking13assert_failedyyEB4_",
         ".text.__rust_panic_cleanup",
         ".text._ZN4core6result13unwrap_failed17h",
         ".text._ZN4core6option13expect_failed17h",
         ".text._ZN4core3str16slice_error_fail17h",
+        ".text.unlikely._RNvNtNtCs_4core5slice5index16slice_index_fail",
+        ".text.unlikely._RNvNvNtCs_4core5slice20copy_from_slice_impl17len_mismatch_fail",
         ".text._ZN4core9panicking14panic_nounwind17h",
         ".text._ZN4core9panicking18panic_bounds_check17h",
+        ".text.unlikely._RNvNtCsa_5alloc5alloc18handle_alloc_error",
+        ".text.unlikely._RNvNtCsa_5alloc7raw_vec17capacity_overflow",
+        ".text.unlikely._RNvNtCsa_5alloc7raw_vec12handle_error",
+        ".text.unlikely._RNvNtCs6_3std5alloc8rust_oom",
+        ".text.unlikely._RNvCs7_7___rustc26___rust_alloc_error_handler",
+        ".text.unlikely._RNvNtNtCs_4core9panicking11panic_const24panic_const_add_overflow",
+        ".text.unlikely._RNvNtNtNtCs_4core3num3imp14overflow_panic3add",
+        ".text._RNvNtCs_3std9panicking15panic_with_hook",
+        ".text._RNvNtCs_3std9panicking12default_hook",
     ] {
         assert!(is_prunable_panic_root(name), "expected prunable: {name}");
     }
-    assert!(!is_prunable_panic_root(".text.zed_aot_run_pure_imm"));
-    assert!(!is_prunable_panic_root(".text.main"));
+    for keep in [
+        ".text.zed_aot_run_pure_imm",
+        ".text.zed_aot_run",
+        ".text.main",
+        ".text.zed_jit_prim_binary",
+        ".text.format_word_canonical",
+        // Monomorphized `core`/`alloc` generics whose Rust v0 mangling ends in an instantiating
+        // crate suffix (`_9addr2line`, `_11miniz_oxide`, `_14rustc_demangle`, `_5gimli4read`)
+        // plus fallible `hashbrown::Fallibility::capacity_overflow` must NEVER be pruned.
+        ".text._RNvMs_NtCsa_5alloc3vecINtB4_3VechE7reserveCsd_9addr2line",
+        ".text._RINvNtCsb_4core5slice20copy_from_slice_implhECsg_11miniz_oxide",
+        ".text._RNvXs1g_NtCsb_4core3fmtRhNtB6_5Debug3fmtCs7_14rustc_demangle",
+        ".text._RNvMNtCsj_9hashbrown3rawNtB2_11Fallibility17capacity_overflow",
+    ] {
+        assert!(!is_prunable_panic_root(keep), "must not prune: {keep}");
+    }
+    for meta in [
+        ".eh_frame",
+        ".rela.eh_frame",
+        ".comment",
+        ".note.rustc",
+        ".gcc_except_table.foo",
+        ".rela.gcc_except_table.foo",
+    ] {
+        assert!(is_prunable_metadata_section(meta), "expected meta: {meta}");
+    }
+    assert!(!is_prunable_metadata_section(".note.GNU-stack"));
+    assert!(!is_prunable_metadata_section(".rodata"));
 }
 
 #[test]

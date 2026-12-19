@@ -19,6 +19,7 @@
 
 #![forbid(unsafe_code)]
 
+mod affinity;
 mod analyze;
 mod iso;
 mod mem;

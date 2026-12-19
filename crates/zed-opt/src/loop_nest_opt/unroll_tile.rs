@@ -26,7 +26,7 @@ use crate::laws::compact::compact_module;
 use crate::laws::index::{ModuleIndex, RewriteBatch};
 use crate::wave_o8_util::compute_region_preorder_and_crypto;
 
-use super::signs::{is_exact_int_carrier, is_unit_increment_of, peel_load_param};
+use super::signs::{is_exact_int_carrier, is_float_carrier, is_unit_increment_of, peel_load_param};
 use super::util::{push_owned_child_regions, region_subtree_is_pure};
 use super::{LoopEmit, LoopNestOptReport, node_output_facts};
 
@@ -127,6 +127,26 @@ pub(crate) fn unroll_inner_in_place(module: &mut ZirModule, report: &mut LoopNes
     }
 }
 
+fn node_is_numeric_work(module: &ZirModule, nid: NodeId, kind: NodeKind) -> bool {
+    match kind {
+        NodeKind::Prim(
+            PrimOp::ArrayGet
+            | PrimOp::ArraySet
+            | PrimOp::BytesGet
+            | PrimOp::StrByteAt
+            | PrimOp::Mul,
+        ) => true,
+        NodeKind::Prim(PrimOp::Add | PrimOp::Sub | PrimOp::Div | PrimOp::Neg | PrimOp::Abs) => {
+            module
+                .node_outputs(nid)
+                .and_then(|outs| outs.first())
+                .and_then(|&v| module.edge_fact(v))
+                .is_some_and(|f| is_float_carrier(&f.ty))
+        }
+        _ => false,
+    }
+}
+
 fn body_is_innermost_numeric(
     module: &ZirModule,
     body_rid: RegionId,
@@ -156,16 +176,7 @@ fn body_is_innermost_numeric(
             ) {
                 return None;
             }
-            if matches!(
-                node.kind,
-                NodeKind::Prim(
-                    PrimOp::ArrayGet
-                        | PrimOp::ArraySet
-                        | PrimOp::BytesGet
-                        | PrimOp::StrByteAt
-                        | PrimOp::Mul
-                )
-            ) {
+            if node_is_numeric_work(module, nid, node.kind) {
                 has_work = true;
             }
             push_owned_child_regions(module, node.kind, &mut stack);
@@ -288,6 +299,51 @@ fn build_quad_theta_body(
     quad_body
 }
 
+fn build_quad_branch(
+    module: &mut ZirModule,
+    idx: &ModuleIndex,
+    batch: &mut RewriteBatch,
+    c: &UnrollCand,
+    lim_m3: ValueId,
+    (theta_ins, out_facts): (&[ValueId], &[EdgeFact]),
+    sp: Span,
+) -> RegionId {
+    let (br_quad, _) = batch.create_region(module, RegionKind::GammaBranch, &[]);
+    let quad_body = build_quad_theta_body(module, idx, batch, c, lim_m3, sp);
+    let q_outs =
+        LoopEmit::new(module, batch, sp).theta(br_quad, None, quad_body, theta_ins, out_facts);
+    let has_tail = LoopEmit::new(module, batch, sp).prim(
+        br_quad,
+        None,
+        PrimOp::Lt,
+        &[q_outs[c.iv_slot], c.limit_outer],
+        EdgeFact::typed(ZirType::Bool),
+    );
+    let (br_done, _) = batch.create_region(module, RegionKind::GammaBranch, &[]);
+    set_region_results(module, br_done, q_outs.clone());
+    let (br_tail, _) = batch.create_region(module, RegionKind::GammaBranch, &[]);
+    let tail_body = clone_region_tree(
+        batch,
+        module,
+        idx,
+        c.body_rid,
+        RegionKind::ThetaBody,
+        &FxHashMap::default(),
+    );
+    let tail_outs =
+        LoopEmit::new(module, batch, sp).theta(br_tail, None, tail_body, &q_outs, out_facts);
+    set_region_results(module, br_tail, tail_outs);
+    let quad_final = LoopEmit::new(module, batch, sp).gamma2(
+        br_quad,
+        None,
+        (br_done, br_tail),
+        &[has_tail],
+        out_facts,
+    );
+    set_region_results(module, br_quad, quad_final);
+    br_quad
+}
+
 fn rewrite_theta_unroll4(
     module: &mut ZirModule,
     idx: &ModuleIndex,
@@ -308,28 +364,7 @@ fn rewrite_theta_unroll4(
         emit_scalar_theta_branch(module, idx, batch, c.body_rid, &theta_ins, &out_facts, sp);
 
     // True branch (`>= 4` trips): 4x unrolled `Theta` + guarded `0..3` scalar tail.
-    let (br_quad, _) = batch.create_region(module, RegionKind::GammaBranch, &[]);
-    let quad_body = build_quad_theta_body(module, idx, batch, c, lim_m3, sp);
-    let q_outs =
-        LoopEmit::new(module, batch, sp).theta(br_quad, None, quad_body, &theta_ins, &out_facts);
-    let has_tail = LoopEmit::new(module, batch, sp).prim(
-        br_quad,
-        None,
-        PrimOp::Lt,
-        &[q_outs[c.iv_slot], c.limit_outer],
-        EdgeFact::typed(ZirType::Bool),
-    );
-    let (br_done, _) = batch.create_region(module, RegionKind::GammaBranch, &[]);
-    set_region_results(module, br_done, q_outs.clone());
-    let br_tail = emit_scalar_theta_branch(module, idx, batch, c.body_rid, &q_outs, &out_facts, sp);
-    let quad_final = LoopEmit::new(module, batch, sp).gamma2(
-        br_quad,
-        None,
-        (br_done, br_tail),
-        &[has_tail],
-        &out_facts,
-    );
-    set_region_results(module, br_quad, quad_final);
+    let br_quad = build_quad_branch(module, idx, batch, c, lim_m3, (&theta_ins, &out_facts), sp);
 
     let g_outs = LoopEmit::new(module, batch, sp).gamma2(
         c.parent_rid,

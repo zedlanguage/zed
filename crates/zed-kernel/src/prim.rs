@@ -11,6 +11,45 @@ use crate::value::{
     try_surface_eq,
 };
 
+/// Returns `true` for unary primitives dispatched via `Frame::Prim1` with zero `Vec` arg buffer.
+pub(crate) const fn is_fast_unary_scalar(prim: Prim) -> bool {
+    matches!(
+        prim,
+        Prim::Neg | Prim::Abs | Prim::Not | Prim::BitNot | Prim::StrLen | Prim::PathLen
+    )
+}
+
+/// Returns `true` for binary primitives dispatched via `Frame::Prim2Lhs`/`Prim2Rhs`.
+pub(crate) const fn is_fast_binary_scalar(prim: Prim) -> bool {
+    matches!(
+        prim,
+        Prim::Add
+            | Prim::Sub
+            | Prim::Mul
+            | Prim::Div
+            | Prim::Mod
+            | Prim::FDiv
+            | Prim::Pow
+            | Prim::Min
+            | Prim::Max
+            | Prim::And
+            | Prim::Or
+            | Prim::BitAnd
+            | Prim::BitOr
+            | Prim::BitXor
+            | Prim::Concat
+            | Prim::Eq
+            | Prim::Ne
+            | Prim::Lt
+            | Prim::Le
+            | Prim::Gt
+            | Prim::Ge
+            | Prim::IsAtom
+            | Prim::TupleGet
+            | Prim::PathGet
+    )
+}
+
 /// Homogeneous value carrier recognized by built-in binary primitives and folds.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum CarrierKind {
@@ -154,6 +193,10 @@ fn eval_unary_prim(prim: Prim, args: &[Value]) -> Result<Value, KernelError> {
     let [arg] = args else {
         return Err(KernelError::TypeMismatch { prim });
     };
+    eval_unary_prim_val(prim, arg)
+}
+
+pub(crate) fn eval_unary_prim_val(prim: Prim, arg: &Value) -> Result<Value, KernelError> {
     if arg.is_atom() {
         return Ok(arg.clone());
     }
@@ -165,7 +208,10 @@ fn eval_unary_prim(prim: Prim, args: &[Value]) -> Result<Value, KernelError> {
         (Prim::Abs, Value::Rat(a)) => Ok(Value::Rat(a.abs())),
         (Prim::Abs, Value::F64(a)) => Ok(Value::F64(CanonF64::new(a.get().abs()))),
         (Prim::Not, Value::Bool(b)) => Ok(Value::Bool(!b)),
-        (Prim::BitNot, Value::Int(a)) => Ok(Value::Int(Int::from_bigint(!a.as_bigint()))),
+        (Prim::BitNot, Value::Int(a)) => Ok(Value::Int(
+            a.to_i64()
+                .map_or_else(|| Int::from_bigint(!a.as_bigint()), |x| Int::from(!x)),
+        )),
         (Prim::StrLen, Value::Str(s)) => {
             let n = i64::try_from(s.chars().count()).unwrap_or(i64::MAX);
             Ok(Value::Int(Int::from(n)))
@@ -183,6 +229,24 @@ fn eval_binary_prim(prim: Prim, args: &[Value], atoms: BuiltinAtoms) -> Result<V
     let [lhs, rhs] = args else {
         return Err(KernelError::TypeMismatch { prim });
     };
+    eval_binary_prim_vals(prim, lhs, rhs, atoms)
+}
+
+pub(crate) fn eval_binary_prim_vals(
+    prim: Prim,
+    lhs: &Value,
+    rhs: &Value,
+    atoms: BuiltinAtoms,
+) -> Result<Value, KernelError> {
+    if prim == Prim::IsAtom {
+        return match (lhs, rhs) {
+            (Value::Atom { name, .. }, Value::Atom { name: tag, .. }) => {
+                Ok(Value::Bool(name == tag))
+            }
+            (_, Value::Atom { .. }) => Ok(Value::Bool(false)),
+            _ => Err(KernelError::TypeMismatch { prim }),
+        };
+    }
     if lhs.is_atom() || rhs.is_atom() {
         return propagate_binary_atoms(prim, lhs, rhs, atoms);
     }
@@ -259,13 +323,22 @@ fn eval_misc_binary_prim(
         (Prim::And, Value::Bool(a), Value::Bool(b)) => Ok(Value::Bool(*a && *b)),
         (Prim::Or, Value::Bool(a), Value::Bool(b)) => Ok(Value::Bool(*a || *b)),
         (Prim::BitAnd, Value::Int(a), Value::Int(b)) => {
-            Ok(Value::Int(Int::from_bigint(a.as_bigint() & b.as_bigint())))
+            Ok(Value::Int(match (a.to_i64(), b.to_i64()) {
+                (Some(x), Some(y)) => Int::from(x & y),
+                _ => Int::from_bigint(a.as_bigint() & b.as_bigint()),
+            }))
         }
         (Prim::BitOr, Value::Int(a), Value::Int(b)) => {
-            Ok(Value::Int(Int::from_bigint(a.as_bigint() | b.as_bigint())))
+            Ok(Value::Int(match (a.to_i64(), b.to_i64()) {
+                (Some(x), Some(y)) => Int::from(x | y),
+                _ => Int::from_bigint(a.as_bigint() | b.as_bigint()),
+            }))
         }
         (Prim::BitXor, Value::Int(a), Value::Int(b)) => {
-            Ok(Value::Int(Int::from_bigint(a.as_bigint() ^ b.as_bigint())))
+            Ok(Value::Int(match (a.to_i64(), b.to_i64()) {
+                (Some(x), Some(y)) => Int::from(x ^ y),
+                _ => Int::from_bigint(a.as_bigint() ^ b.as_bigint()),
+            }))
         }
         (Prim::Concat, Value::Str(a), Value::Str(b)) => Ok(Value::Str(format!("{a}{b}"))),
         (Prim::TupleGet, Value::Tuple(xs), Value::Int(idx)) => {
@@ -358,6 +431,17 @@ fn validate_binary_arg_for_atom_propagation(
 }
 
 fn is_orderable_carrier(val: &Value) -> bool {
+    if !matches!(val, Value::Tuple(_)) {
+        return matches!(
+            val,
+            Value::Int(_)
+                | Value::Rat(_)
+                | Value::F64(_)
+                | Value::Bool(_)
+                | Value::Str(_)
+                | Value::Bytes(_)
+        );
+    }
     let mut stack = vec![val];
     while let Some(v) = stack.pop() {
         match v {

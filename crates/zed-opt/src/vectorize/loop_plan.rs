@@ -153,6 +153,8 @@ fn summarize_region_local(
                         PrimOp::Add
                         | PrimOp::Sub
                         | PrimOp::Mul
+                        | PrimOp::Neg
+                        | PrimOp::Abs
                         | PrimOp::BitAnd
                         | PrimOp::BitOr
                         | PrimOp::BitXor,
@@ -334,24 +336,12 @@ fn record_theta_decision(
     vectorized: &mut Vec<VectorizedLoopEntry>,
     rejected: &mut Vec<RejectedLoopEntry>,
 ) {
-    if body_sum.has_non_affine {
-        rejected.push(RejectedLoopEntry {
-            theta_node,
-            body_region,
-            reason: LoopVecRejectReason::NonAffineSwizzleGuard,
-        });
+    let rej = if body_sum.has_non_affine {
+        Some(LoopVecRejectReason::NonAffineSwizzleGuard)
     } else if body_sum.has_impure {
-        rejected.push(RejectedLoopEntry {
-            theta_node,
-            body_region,
-            reason: LoopVecRejectReason::ImpureLoopBody,
-        });
+        Some(LoopVecRejectReason::ImpureLoopBody)
     } else if body_sum.has_unsupported_ctrl {
-        rejected.push(RejectedLoopEntry {
-            theta_node,
-            body_region,
-            reason: LoopVecRejectReason::UnsupportedControlOp,
-        });
+        Some(LoopVecRejectReason::UnsupportedControlOp)
     } else if !body_sum.has_uncertified_ddg
         && let Some(basis) = certified_basis
     {
@@ -365,11 +355,15 @@ fn record_theta_decision(
             body_arith_ops: body_sum.arith_ops,
             proof_basis: basis,
         });
+        None
     } else {
+        Some(LoopVecRejectReason::UnprovenDependenceOrAlias)
+    };
+    if let Some(reason) = rej {
         rejected.push(RejectedLoopEntry {
             theta_node,
             body_region,
-            reason: LoopVecRejectReason::UnprovenDependenceOrAlias,
+            reason,
         });
     }
 }

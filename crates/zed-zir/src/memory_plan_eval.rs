@@ -9,14 +9,16 @@
 
 use zed_ds::{BitSet, DenseMap, Id};
 
-use crate::ir::{FuncId, NodeId, NodeKind, PrimOp, RegionId, ValueId, ZirModule};
+use crate::ir::{FuncId, NodeId, NodeKind, RegionId, ValueId, ZirModule};
+use crate::memory_plan::classify::borrowed_slot_may_retain;
 use crate::memory_plan::{
     MemoryPlanSeedViolation, NodeElisionPlan, RegionElisionPlan, StaticCard, StaticMemoryPlan,
 };
+use crate::memory_plan_arena_tree::RegionTree;
 use crate::memory_plan_ops::{
     LiveState, build_external_root_mask, build_func_seed_tables, check_pre_reuse_dismantle,
-    clamp_param_seed, escapes_container_elements, is_linear_cow_mutator, snapshot_input_cards,
-    state_from_param_card, validate_observed_seeds,
+    clamp_param_seed, is_linear_cow_mutator, snapshot_input_cards, state_from_param_card,
+    validate_observed_seeds,
 };
 use crate::rc_borrow::value_needs_rc;
 use crate::rc_model::{ModuleRcPlan, NodeRcOps};
@@ -25,6 +27,7 @@ use crate::rc_plan::OwnershipMode;
 pub(crate) struct Analyzer<'a> {
     pub(crate) module: &'a ZirModule,
     pub(crate) rc: &'a ModuleRcPlan,
+    pub(crate) region_tree: RegionTree,
     pub(crate) live: Vec<LiveState>,
     pub(crate) undo: Vec<(usize, LiveState)>,
     pub(crate) value_card: Vec<StaticCard>,
@@ -38,7 +41,7 @@ pub(crate) struct Analyzer<'a> {
     pub(crate) memoized_mask: BitSet,
     pub(crate) cryptosafe_mask: BitSet,
     pub(crate) stack_disqualified: BitSet,
-    pub(crate) consumed_local: BitSet,
+    pub(crate) branch_consumed: Vec<bool>,
 }
 
 pub(crate) fn analyze_static_memory(
@@ -118,6 +121,7 @@ impl<'a> Analyzer<'a> {
         Self {
             module,
             rc,
+            region_tree: RegionTree::build(module),
             live: vec![LiveState::scalar(); nv],
             undo: Vec::new(),
             value_card: vec![StaticCard::Scalar; nv],
@@ -131,7 +135,7 @@ impl<'a> Analyzer<'a> {
             memoized_mask,
             cryptosafe_mask,
             stack_disqualified: BitSet::with_capacity(nv),
-            consumed_local: BitSet::with_capacity(nv),
+            branch_consumed: vec![false; nv],
         }
     }
 
@@ -201,7 +205,7 @@ impl<'a> Analyzer<'a> {
         self.observed_call_cards.fill(None);
         let nv = self.module.values.len();
         self.stack_disqualified = BitSet::with_capacity(nv);
-        self.consumed_local = BitSet::with_capacity(nv);
+        self.branch_consumed.fill(false);
     }
 
     pub(crate) fn write_live(&mut self, vid: ValueId, st: LiveState) {
@@ -214,8 +218,10 @@ impl<'a> Analyzer<'a> {
 
     pub(crate) fn define_val(&mut self, vid: ValueId, st: LiveState) {
         self.write_live(vid, st);
-        if vid.index() < self.value_card.len() {
-            self.value_card[vid.index()] = st.card;
+        let i = vid.index();
+        if i < self.value_card.len() {
+            self.value_card[i] = st.card;
+            self.branch_consumed[i] = false;
         }
     }
 
@@ -227,14 +233,14 @@ impl<'a> Analyzer<'a> {
     ) {
         while self.undo.len() > mark {
             if let Some((idx, old)) = self.undo.pop() {
-                let def_reg = u32::try_from(idx)
+                let in_subtree = u32::try_from(idx)
                     .ok()
                     .and_then(|raw| self.module.values.get(ValueId(raw)))
-                    .map(|d| d.region);
-                if def_reg != Some(cur_region) {
+                    .is_some_and(|d| self.region_tree.is_ancestor(cur_region, d.region));
+                if !in_subtree {
                     touched_outer.push(idx);
+                    self.live[idx] = old;
                 }
-                self.live[idx] = old;
             }
         }
     }
@@ -381,7 +387,7 @@ impl<'a> Analyzer<'a> {
             in_par,
             in_theta,
         );
-        self.consume_owned_inputs(node.kind, &ins, &nops.input_modes);
+        self.consume_owned_inputs(node.kind, &ins, &outs, &nops.input_modes);
         self.eval_node_outputs(
             rid,
             node.kind,
@@ -406,8 +412,13 @@ impl<'a> Analyzer<'a> {
         }
     }
 
-    fn consume_owned_inputs(&mut self, kind: NodeKind, ins: &[ValueId], modes: &[OwnershipMode]) {
-        let escapes_elements = escapes_container_elements(kind);
+    fn consume_owned_inputs(
+        &mut self,
+        kind: NodeKind,
+        ins: &[ValueId],
+        outs: &[ValueId],
+        modes: &[OwnershipMode],
+    ) {
         for (idx, &v) in ins.iter().enumerate() {
             if !value_needs_rc(self.module, v) {
                 continue;
@@ -424,19 +435,8 @@ impl<'a> Analyzer<'a> {
                 st.exact_rc = 0;
                 st.card = StaticCard::Dynamic;
                 self.write_live(v, st);
-                let linear_self =
-                    idx == 0 && matches!(kind, NodeKind::Prim(op) if is_linear_cow_mutator(op));
-                if (escapes_elements && !linear_self)
-                    || matches!(
-                        kind,
-                        NodeKind::Apply { .. }
-                            | NodeKind::PortCall { .. }
-                            | NodeKind::Lambda { .. }
-                    )
-                {
-                    self.stack_disqualified.insert(v.index());
-                }
-            } else if borrowed_input_may_retain(kind) {
+                self.stack_disqualified.insert(v.index());
+            } else if borrowed_slot_may_retain(self.module, kind, idx, ins, outs) {
                 let mut st = self
                     .live
                     .get(v.index())
@@ -451,36 +451,5 @@ impl<'a> Analyzer<'a> {
                 self.stack_disqualified.insert(v.index());
             }
         }
-    }
-}
-
-const fn borrowed_input_may_retain(kind: NodeKind) -> bool {
-    match kind {
-        NodeKind::Const(_) | NodeKind::LoadParam { .. } | NodeKind::Return => false,
-        NodeKind::Prim(op) => !matches!(
-            op,
-            PrimOp::ArrayLen
-                | PrimOp::ArrayGet
-                | PrimOp::TupleGet(_)
-                | PrimOp::RecordGet(_)
-                | PrimOp::MapLen
-                | PrimOp::MapGet
-                | PrimOp::MapContains
-                | PrimOp::SetLen
-                | PrimOp::SetContains
-                | PrimOp::BytesLen
-                | PrimOp::BytesGet
-                | PrimOp::StrLen
-                | PrimOp::Eq
-                | PrimOp::Ne
-                | PrimOp::Lt
-                | PrimOp::Le
-                | PrimOp::Gt
-                | PrimOp::Ge
-                | PrimOp::AtomIs(_)
-                | PrimOp::AtomTag
-                | PrimOp::AtomPayload
-        ),
-        _ => true,
     }
 }

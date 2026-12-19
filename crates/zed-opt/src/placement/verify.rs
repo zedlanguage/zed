@@ -14,6 +14,8 @@ use super::model::{
 };
 
 struct ExpectedNodeFacts {
+    level: u32,
+    upward_rank: u64,
     work_us: u64,
     transfer_bytes: u64,
     is_secret: bool,
@@ -78,9 +80,13 @@ fn check_single_placement(
     expected: ExpectedNodeFacts,
     non_affine: &FastHashSet<NodeId>,
 ) -> Result<(), PlacementError> {
-    if p.work_us != expected.work_us || p.transfer_bytes != expected.transfer_bytes {
+    if p.work_us != expected.work_us
+        || p.transfer_bytes != expected.transfer_bytes
+        || p.upward_rank != expected.upward_rank
+        || p.level != expected.level
+    {
         return Err(PlacementError::PlanInvariantViolation(
-            "placement metrics disagree with recomputed DDG metrics",
+            "placement metrics or antichain level disagree with recomputed DDG metrics",
         ));
     }
     match p.device {
@@ -175,17 +181,34 @@ fn verify_levels_and_counts(
     plan: &PlacementPlan,
     by_val: &FastHashMap<ValueId, &NodePlacement>,
     expected_secret_pinned: usize,
+    expected_critical_path_us: u64,
 ) -> Result<(), PlacementError> {
     let (mut level_total, mut total_gpu, mut total_cpu_par) = (0usize, 0usize, 0usize);
+    let (mut sum_work, mut max_width) = (0u64, 0usize);
     for (idx, lvl) in plan.levels.iter().enumerate() {
         let (cnt, gpu, cpu_par) = verify_single_level(idx, lvl, by_val)?;
         level_total += cnt;
         total_gpu += gpu;
         total_cpu_par += cpu_par;
+        sum_work = sum_work.saturating_add(lvl.total_work_us);
+        max_width = max_width.max(lvl.parallel_width);
     }
     if level_total != plan.placements.len() {
         return Err(PlacementError::PlanInvariantViolation(
             "antichain level coverage does not match placement count",
+        ));
+    }
+    let expected_brent = sum_work
+        .saturating_mul(100)
+        .checked_div(plan.estimated_makespan_us)
+        .unwrap_or(100);
+    if plan.total_work_us != sum_work
+        || plan.max_antichain_width != max_width
+        || plan.critical_path_us != expected_critical_path_us
+        || plan.brent_speedup_x100 != expected_brent
+    {
+        return Err(PlacementError::PlanInvariantViolation(
+            "placement summary work, width, critical path, or speedup mismatch",
         ));
     }
     let secret_reason_cnt = plan
@@ -207,10 +230,10 @@ fn verify_levels_and_counts(
 
 /// Independently verifies every placement invariant on `plan` against `(module, config)`
 /// in `O(V + E)` time: profile equality & validity, digest integrity, 1-to-1 coverage
-/// of acyclic ranked values, recomputed work/transfer metrics, strict antichain level
-/// precedence along all DDG edges, transitive `@cryptosafe`/impure CPU pinning,
-/// `tau_fork_us` quantum guards on both `CpuWorker` and `GpuKernel`, GPU
-/// `f64`/non-affine/`ParBool` guards, per-level tallies, and summary counts.
+/// of acyclic ranked values, recomputed work/transfer/upward-rank/level metrics, strict
+/// antichain level precedence along all DDG edges, transitive `@cryptosafe`/impure CPU
+/// pinning, `tau_fork_us` quantum guards on both `CpuWorker` and `GpuKernel`, GPU
+/// `f64`/non-affine/`ParBool` guards, per-level tallies, and summary counts/metrics.
 pub fn verify_placement_plan(
     module: &ZirModule,
     plan: &PlacementPlan,
@@ -257,16 +280,6 @@ pub fn verify_placement_plan(
                 "ranked value missing from placement plan",
             ));
         };
-        let is_secret = metrics.secret[idx];
-        if is_secret && config.profile.cryptosafe_lock_cpu {
-            expected_secret_pinned += 1;
-        }
-        let facts = ExpectedNodeFacts {
-            work_us: metrics.work_us[idx],
-            transfer_bytes: metrics.transfer_bytes[idx],
-            is_secret,
-        };
-        check_single_placement(module, dst, &config.profile, facts, &non_affine)?;
         if let Some(src_val) = r.source {
             let Some(&src) = by_val.get(&src_val) else {
                 return Err(PlacementError::PlanInvariantViolation(
@@ -279,6 +292,23 @@ pub fn verify_placement_plan(
                 ));
             }
         }
+        let is_secret = metrics.secret[idx];
+        if is_secret && config.profile.cryptosafe_lock_cpu {
+            expected_secret_pinned += 1;
+        }
+        let facts = ExpectedNodeFacts {
+            level: metrics.levels[idx],
+            upward_rank: metrics.upward_rank[idx],
+            work_us: metrics.work_us[idx],
+            transfer_bytes: metrics.transfer_bytes[idx],
+            is_secret,
+        };
+        check_single_placement(module, dst, &config.profile, facts, &non_affine)?;
     }
-    verify_levels_and_counts(plan, &by_val, expected_secret_pinned)
+    verify_levels_and_counts(
+        plan,
+        &by_val,
+        expected_secret_pinned,
+        metrics.critical_path_us,
+    )
 }

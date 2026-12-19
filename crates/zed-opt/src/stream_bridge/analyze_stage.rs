@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+use zed_ds::Id;
 use zed_hash::FxHashSet;
 use zed_zir::{ConstVal, NodeId, NodeKind, PrimOp, RegionId, ValueId, ZirModule};
 
@@ -149,12 +150,14 @@ pub(super) fn recognize_consumer(
     let theta_inputs = node_ins(module, theta_nid);
     let params = region_params(module, body_rid);
     let results = region_results(module, body_rid);
-    let outer_outputs = node_outs(module, outer_nid).to_vec();
-    let is_stage_builder = theta_inputs
-        .get(1)
-        .and_then(|&v| idx.producer(v))
-        .is_some_and(|p| node_kind(module, p) == NodeKind::Prim(PrimOp::ArrayMake));
-    if params.len() < 2 || results.len() < 3 || is_stage_builder {
+    if theta_inputs.len() != params.len() || results.len() != params.len() + 1 {
+        return None;
+    }
+    let is_stage_builder = theta_inputs[1..].iter().any(|&v| {
+        idx.producer(v)
+            .is_some_and(|p| node_kind(module, p) == NodeKind::Prim(PrimOp::ArrayMake))
+    });
+    if params.len() < 2 || params.len() > 3 || is_stage_builder {
         return None;
     }
 
@@ -167,6 +170,8 @@ pub(super) fn recognize_consumer(
     if let Some((terminal, sc_pred, init_accs, acc_params, next_accs, extra_scaf)) =
         classify_short_circuit(module, idx, theta_inputs, params, results, cont_nid)
     {
+        let outer_outputs =
+            resolve_consumer_outer_outputs(module, idx, outer_nid, theta_nid, acc_params.len())?;
         scaffold.extend(extra_scaf);
         return Some(AnalyzedConsumer {
             parent_region,
@@ -184,7 +189,23 @@ pub(super) fn recognize_consumer(
         });
     }
 
-    (node_kind(module, cont_nid) == NodeKind::Prim(PrimOp::Lt)).then(|| AnalyzedConsumer {
+    if node_kind(module, cont_nid) != NodeKind::Prim(PrimOp::Lt) {
+        return None;
+    }
+    let has_trailing_state = params.len() == 3
+        && matches!(
+            module.edge_fact(params[2]).map(|f| &f.ty),
+            Some(zed_zir::ZirType::State(_))
+        );
+    if params.len() != 2 && !has_trailing_state {
+        return None;
+    }
+    let outer_outputs = if has_trailing_state {
+        node_outs(module, outer_nid).to_vec()
+    } else {
+        resolve_consumer_outer_outputs(module, idx, outer_nid, theta_nid, 1)?
+    };
+    Some(AnalyzedConsumer {
         parent_region,
         outer_node: outer_nid,
         theta_node: theta_nid,
@@ -198,6 +219,39 @@ pub(super) fn recognize_consumer(
         scaffold_nodes: scaffold,
         outer_outputs,
     })
+}
+
+fn resolve_consumer_outer_outputs(
+    module: &ZirModule,
+    idx: &ModuleIndex,
+    outer_nid: NodeId,
+    theta_nid: NodeId,
+    acc_arity: usize,
+) -> Option<Vec<ValueId>> {
+    let theta_outs = node_outs(module, theta_nid);
+    if theta_outs.len() != 1 + acc_arity {
+        return None;
+    }
+    if outer_nid == theta_nid {
+        let idx_uses = idx
+            .use_counts
+            .get(theta_outs[0].index())
+            .copied()
+            .unwrap_or(0);
+        return (idx_uses == 0).then(|| theta_outs[1..].to_vec());
+    }
+    let outer_outputs = node_outs(module, outer_nid);
+    if outer_outputs.len() != acc_arity {
+        return None;
+    }
+    let NodeKind::Gamma { branches } = node_kind(module, outer_nid) else {
+        return None;
+    };
+    let brs = gamma_brs(module, branches);
+    if brs.len() != 2 || region_results(module, brs[1]) != &theta_outs[1..] {
+        return None;
+    }
+    Some(outer_outputs.to_vec())
 }
 
 type ShortCircuitInfo = (
@@ -296,7 +350,7 @@ fn classify_sc_false_init(
     }
     let hit = k_ins[0];
     extra.push(keep_nid);
-    if params.len() >= 3 && results.len() >= 4 {
+    if params.len() == 3 && results.len() == 4 {
         extra.extend(idx.producer(results[3]));
         return Some((
             StreamTerminalKind::Find,
@@ -306,6 +360,9 @@ fn classify_sc_false_init(
             vec![results[2], results[3]],
             extra,
         ));
+    }
+    if params.len() != 2 || results.len() != 3 {
+        return None;
     }
     Some((
         StreamTerminalKind::Any,
@@ -326,6 +383,9 @@ fn classify_sc_true_init(
     keep_val: ValueId,
     mut extra: Vec<NodeId>,
 ) -> Option<ShortCircuitInfo> {
+    if params.len() != 2 || results.len() != 3 {
+        return None;
+    }
     let next_flag = results[2];
     if keep_val != next_flag {
         return None;

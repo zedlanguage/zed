@@ -41,7 +41,6 @@ fn add_basic_reject_funcs(
     let n1 = shift(b, r_nr, p_nr[0], PrimOp::Sub, 1)?;
     let c1 = call_self(b, r_nr, f_nr, &[n1])?;
     b.set_region_results(r_nr, &[c1])?;
-
     let (f_pa, r_pa, p_pa) = b.begin_function(it.intern("pa"), &ps1, false, sp())?;
     let two = int_c(b, r_pa, 2)?;
     let m2 = b
@@ -53,7 +52,6 @@ fn add_basic_reject_funcs(
     );
     let sp_a = b.emit_prim(r_pa, PrimOp::Add, &[ca, cb], i_f(), sp())?.1;
     b.set_region_results(r_pa, &[sp_a])?;
-
     let (f_dp, r_dp, p_dp) = b.begin_function(it.intern("dp"), &ps1, false, sp())?;
     let dm1 = shift(b, r_dp, p_dp[0], PrimOp::Sub, 1)?;
     let (d0, d1) = (
@@ -467,5 +465,35 @@ fn domain_fallbacks_and_branch_variants_match_jit() -> Res {
     let mut ml = bl.finish();
     let stl = rec_dp_module(&mut ml, &it, &RecDpConfig::default())?;
     assert_eq!((stl.rolling_lowered, stl.matrix_lowered), (10, 0));
+    Ok(())
+}
+
+#[test]
+fn ring2_rich_variants_parity() -> Result<(), Box<dyn Error>> {
+    use super::cov_d_tests::build_r2_body as b2;
+    use super::lower_tests::{assert_jit_eq, int_c, iv_fact, sp};
+    use zed_zir::{ModuleBuilder, ParamSpec as P};
+    assert!(
+        super::emit::widen_step_fact(&iv_fact(Some(1), Some(64)))
+            .domain
+            .is_some()
+    );
+    for var in 0u8..=15 {
+        let (mut it, mut b) = (zed_intern::Interner::new(), ModuleBuilder::new());
+        let (sym, bi) = (it.intern("r2"), iv_fact(Some(0), Some(64)));
+        let (_, r, p) = b.begin_function(sym, &[P::new(bi.clone()), P::new(bi)], true, sp())?;
+        let vs = [p[0], p[1], int_c(&mut b, r, 0)?, int_c(&mut b, r, 1)?];
+        let a = b2(&mut b, r, vs, var)?;
+        b.set_region_results(r, &[a])?;
+        let src = b.finish();
+        let mut opt = src.clone();
+        let st = super::rec_dp_module(&mut opt, &it, &super::RecDpConfig::default())?;
+        assert_eq!(st.wavefront_lowered, usize::from(var < 2));
+        if var < 2 {
+            for xy in [[0, 4], [4, 0], [2, 5], [5, 2]] {
+                assert_jit_eq(&src, &opt, &it, sym, &xy)?;
+            }
+        }
+    }
     Ok(())
 }

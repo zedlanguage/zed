@@ -9,6 +9,11 @@
 
 #![forbid(unsafe_code)]
 
+/// Precision fresh-allocation, non-retaining borrow, and small-tuple arity classifiers.
+#[path = "memory_plan_classify.rs"]
+pub mod classify;
+
+pub use classify::MAX_STACK_LOCAL_TUPLE_ARITY;
 use zed_ds::{DenseMap, Id};
 use zed_hash::{Digest, Domain, Hasher};
 

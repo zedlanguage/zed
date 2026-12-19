@@ -1,29 +1,15 @@
-//! Path-condition guard formulas over recursion indices and their exact
-//! representative-point decision procedure for recursive-to-DP lowering
-//! (`Wave O22A`).
-//!
-//! Guards are boolean combinations of single-index threshold atoms
-//! `q_r <op> c` parsed from `Gamma` predicates (including short-circuit
-//! `&&`/`||` `Gamma` chains). Every atom on index `r` only changes truth at its
-//! constant `c`, so the integer line of each index splits into finitely many
-//! classes (`(-inf, c_0 - 1]`, `{c_0}`, `[c_0 + 1, c_1 - 1]`, ...). One
-//! representative per non-empty class intersected with a query interval is a
-//! complete witness set, which makes `forall q in box: !g(q)` decidable exactly
-//! by enumerating the product of representatives.
+//! Path-condition guard formulas (`q_r <op> c`) over recursion indices and
+//! exact representative-point witness evaluation (`Wave O22A`).
 
 #![forbid(unsafe_code)]
 
 use zed_num::Int;
 use zed_zir::{ConstVal, NodeKind, PrimOp, ValueId, ValueOrigin, ZirModule, ZirType};
 
-/// Largest constant magnitude admitted in a threshold atom (keeps `c +/- lag` exact).
 const MAX_ATOM_CONST: i64 = 1 << 40;
-/// Maximum representative-product size enumerated before refusing (fail closed).
 const MAX_REPRESENTATIVES: usize = 4096;
-/// Maximum predicate nesting depth parsed before refusing (fail closed).
 const MAX_PARSE_DEPTH: u32 = 32;
 
-/// Integer comparison operator of a threshold atom `q_r <op> c`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CmpOp {
     Lt,
@@ -46,15 +32,13 @@ impl CmpOp {
         }
     }
 
-    /// Operator for `c <op'> x` written as `x <op> c`.
     const fn flipped(self) -> Self {
         match self {
             Self::Lt => Self::Gt,
             Self::Le => Self::Ge,
             Self::Gt => Self::Lt,
             Self::Ge => Self::Le,
-            Self::Eq => Self::Eq,
-            Self::Ne => Self::Ne,
+            Self::Eq | Self::Ne => self,
         }
     }
 
@@ -71,7 +55,6 @@ impl CmpOp {
     }
 }
 
-/// One node of a bottom-up guard arena (children always precede parents).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum GuardNode {
     Const(bool),
@@ -81,7 +64,6 @@ pub(crate) enum GuardNode {
     Or(u32, u32),
 }
 
-/// Inclusive integer interval (`None` = unbounded side).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct DimRange {
     pub(crate) lo: Option<i64>,
@@ -98,7 +80,6 @@ impl DimRange {
         }
     }
 
-    /// Intersection of two intervals.
     pub(crate) fn meet(self, other: Self) -> Self {
         let lo = match (self.lo, other.lo) {
             (Some(a), Some(b)) => Some(a.max(b)),
@@ -116,7 +97,6 @@ impl DimRange {
     }
 }
 
-/// Bottom-up arena of guard formulas over `dims` recursion indices.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct GuardArena {
     nodes: Vec<GuardNode>,
@@ -136,7 +116,6 @@ impl GuardArena {
         self.push(GuardNode::And(a, b))
     }
 
-    /// Evaluates guard `root` at integer point `q`.
     pub(crate) fn eval(&self, root: u32, q: &[i64]) -> bool {
         if self.nodes.is_empty() {
             return false;
@@ -157,7 +136,6 @@ impl GuardArena {
         vals.last().copied().unwrap_or(false)
     }
 
-    /// Sorted unique atom constants appearing on index `dim`.
     fn consts_on(&self, dim: usize) -> Vec<i64> {
         let mut cs: Vec<i64> = self
             .nodes
@@ -172,13 +150,10 @@ impl GuardArena {
         cs
     }
 
-    /// Sorted unique atom constants on `dim` (public view for anchor candidates).
     pub(crate) fn anchor_consts(&self, dim: usize) -> Vec<i64> {
         self.consts_on(dim)
     }
 
-    /// Decides `forall q in prod(ranges): !g(q)` exactly; `None` when the
-    /// representative product exceeds the refusal budget.
     pub(crate) fn forall_not(&self, g: u32, ranges: &[DimRange]) -> Option<bool> {
         if ranges.iter().any(|r| r.is_empty()) {
             return Some(true);
@@ -186,10 +161,11 @@ impl GuardArena {
         let reps: Vec<Vec<i64>> = (0..ranges.len())
             .map(|r| representatives(&self.consts_on(r), ranges[r]))
             .collect();
-        let total = reps
+        if reps
             .iter()
-            .try_fold(1usize, |acc, r| acc.checked_mul(r.len()))?;
-        if total > MAX_REPRESENTATIVES {
+            .try_fold(1usize, |acc, r| acc.checked_mul(r.len()))?
+            > MAX_REPRESENTATIVES
+        {
             return None;
         }
         let mut cursor = vec![0usize; reps.len()];
@@ -218,14 +194,12 @@ impl GuardArena {
         }
     }
 
-    /// Decides `forall q in prod(ranges): g(q)` exactly (see [`Self::forall_not`]).
     pub(crate) fn forall_holds(&mut self, g: u32, ranges: &[DimRange]) -> Option<bool> {
         let ng = self.not(g);
         self.forall_not(ng, ranges)
     }
 }
 
-/// One representative per non-empty atom-truth class of `range`.
 fn representatives(consts: &[i64], range: DimRange) -> Vec<i64> {
     let mut classes: Vec<DimRange> = Vec::with_capacity(2 * consts.len() + 1);
     let mut prev_hi: Option<i64> = None;
@@ -252,17 +226,13 @@ fn representatives(consts: &[i64], range: DimRange) -> Vec<i64> {
         .collect()
 }
 
-/// Read-only context for parsing `Gamma` predicates into guard atoms.
 pub(crate) struct GuardCtx<'a> {
     pub(crate) module: &'a ZirModule,
-    /// Function parameter values per recursion index (`dims` entries).
     pub(crate) rec_params: &'a [ValueId],
-    /// Resolves a value through `LoadParam` and `Gamma` branch parameters.
     pub(crate) resolve: &'a dyn Fn(ValueId) -> ValueId,
 }
 
 impl GuardCtx<'_> {
-    /// Parses boolean value `v` into a guard node, or `None` when unanalyzable.
     pub(crate) fn parse(&self, arena: &mut GuardArena, v: ValueId) -> Option<u32> {
         self.parse_depth(arena, v, 0)
     }
@@ -271,12 +241,15 @@ impl GuardCtx<'_> {
         if depth > MAX_PARSE_DEPTH {
             return None;
         }
-        let v = (self.resolve)(v);
-        let ValueOrigin::NodeOutput { node, index } = self.module.values.get(v)?.origin else {
+        let ValueOrigin::NodeOutput { node, index } =
+            self.module.values.get((self.resolve)(v))?.origin
+        else {
             return None;
         };
-        let kind = self.module.nodes.get(node)?.kind;
-        let ins = self.module.node_inputs(node)?;
+        let (kind, ins) = (
+            self.module.nodes.get(node)?.kind,
+            self.module.node_inputs(node)?,
+        );
         match kind {
             NodeKind::Const(cid) => match self.module.const_val(cid)? {
                 ConstVal::Bool(b) => Some(arena.push(GuardNode::Const(*b))),
@@ -289,11 +262,12 @@ impl GuardCtx<'_> {
             NodeKind::Prim(op @ (PrimOp::And | PrimOp::Or)) => {
                 let a = self.parse_depth(arena, *ins.first()?, depth + 1)?;
                 let b = self.parse_depth(arena, *ins.get(1)?, depth + 1)?;
-                Some(arena.push(if op == PrimOp::And {
+                let node = if op == PrimOp::And {
                     GuardNode::And(a, b)
                 } else {
                     GuardNode::Or(a, b)
-                }))
+                };
+                Some(arena.push(node))
             }
             NodeKind::Prim(op) => self.parse_atom(arena, CmpOp::from_prim(op)?, ins),
             NodeKind::Gamma { branches } => {
@@ -314,7 +288,6 @@ impl GuardCtx<'_> {
         Some(arena.push(GuardNode::Atom { dim, op, c }))
     }
 
-    /// `Gamma(p, [b0, b1])` yielding a bool: `(!p && R0) || (p && R1)`.
     fn parse_bool_gamma(
         &self,
         arena: &mut GuardArena,
@@ -323,8 +296,7 @@ impl GuardCtx<'_> {
         out_index: u32,
         depth: u32,
     ) -> Option<u32> {
-        let brs = self.module.gamma_branches(branches)?;
-        let pred = *ins.first()?;
+        let (brs, pred) = (self.module.gamma_branches(branches)?, *ins.first()?);
         if brs.len() != 2 || !self.is_bool(pred) {
             return None;
         }
@@ -344,8 +316,7 @@ impl GuardCtx<'_> {
         let g0 = self.parse_depth(arena, r0, depth + 1)?;
         let g1 = self.parse_depth(arena, r1, depth + 1)?;
         let np = arena.not(p);
-        let left = arena.and(np, g0);
-        let right = arena.and(p, g1);
+        let (left, right) = (arena.and(np, g0), arena.and(p, g1));
         Some(arena.push(GuardNode::Or(left, right)))
     }
 
@@ -355,13 +326,11 @@ impl GuardCtx<'_> {
             .is_some_and(|f| f.ty == ZirType::Bool)
     }
 
-    /// Exact small integer constant behind `v` (`|c| <= 2^40`).
     pub(crate) fn const_int(&self, v: ValueId) -> Option<i64> {
         const_int_of(self.module, (self.resolve)(v))
     }
 }
 
-/// Exact small integer constant produced by a `Const` node (`|c| <= 2^40`).
 pub(crate) fn const_int_of(module: &ZirModule, v: ValueId) -> Option<i64> {
     let ValueOrigin::NodeOutput { node, .. } = module.values.get(v)?.origin else {
         return None;
@@ -372,6 +341,157 @@ pub(crate) fn const_int_of(module: &ZirModule, v: ValueId) -> Option<i64> {
     let ConstVal::Int(i) = module.const_val(cid)? else {
         return None;
     };
-    let c = Int::to_i64(i)?;
-    (c.abs() <= MAX_ATOM_CONST).then_some(c)
+    Int::to_i64(i).filter(|c| c.abs() <= MAX_ATOM_CONST)
+}
+
+pub(super) mod ring2_match {
+    use zed_hash::FastHashMap;
+    use zed_zir::{NodeId, NodeKind, PrimOp, ValueId, ValueOrigin, ZirModule};
+
+    use super::const_int_of;
+    use crate::rec_dp::resolve_alias;
+
+    pub(in crate::rec_dp) fn prim_of(
+        src: &ZirModule,
+        vid: ValueId,
+    ) -> Option<(NodeId, PrimOp, &[ValueId])> {
+        let ValueOrigin::NodeOutput { node, index: 0 } = src.values.get(vid)?.origin else {
+            return None;
+        };
+        let NodeKind::Prim(op) = src.nodes.get(node)?.kind else {
+            return None;
+        };
+        Some((node, op, src.node_inputs(node).unwrap_or(&[])))
+    }
+
+    pub(in crate::rec_dp) fn same_int_expr(src: &ZirModule, a: ValueId, b: ValueId, d: u8) -> bool {
+        if a == b || const_int_of(src, a).is_some_and(|x| Some(x) == const_int_of(src, b)) {
+            return true;
+        }
+        let (Some(va), Some(vb)) = (src.values.get(a), src.values.get(b)) else {
+            return false;
+        };
+        let (
+            ValueOrigin::NodeOutput { node: na, index: x },
+            ValueOrigin::NodeOutput { node: nb, index: y },
+        ) = (va.origin, vb.origin)
+        else {
+            return false;
+        };
+        if d == 0 || va.region != vb.region || x != y {
+            return false;
+        }
+        match (
+            src.nodes.get(na).map(|n| n.kind),
+            src.nodes.get(nb).map(|n| n.kind),
+        ) {
+            (Some(NodeKind::LoadParam { index: i }), Some(NodeKind::LoadParam { index: j })) => {
+                i == j
+            }
+            (Some(NodeKind::Prim(oa)), Some(NodeKind::Prim(ob))) if oa == ob => {
+                let (ia, ib) = (
+                    src.node_inputs(na).unwrap_or(&[]),
+                    src.node_inputs(nb).unwrap_or(&[]),
+                );
+                ia.len() == ib.len()
+                    && ia
+                        .iter()
+                        .zip(ib)
+                        .all(|(&u, &v)| same_int_expr(src, u, v, d - 1))
+            }
+            _ => false,
+        }
+    }
+
+    pub(in crate::rec_dp) fn is_plus_c(
+        src: &ZirModule,
+        vid: ValueId,
+        base: ValueId,
+        c: i64,
+    ) -> bool {
+        const_int_of(src, base)
+            .zip(const_int_of(src, vid))
+            .is_some_and(|(b, v)| b.checked_add(c) == Some(v))
+            || prim_of(src, vid).is_some_and(|(_, op, ins)| {
+                op == PrimOp::Add
+                    && ins.len() == 2
+                    && ((same_int_expr(src, ins[0], base, 2)
+                        && const_int_of(src, ins[1]) == Some(c))
+                        || (same_int_expr(src, ins[1], base, 2)
+                            && const_int_of(src, ins[0]) == Some(c)))
+            })
+    }
+
+    pub(in crate::rec_dp) fn match_ge_pred(
+        src: &ZirModule,
+        pred: ValueId,
+        lo: i64,
+    ) -> Option<ValueId> {
+        let (_, op, ins) = prim_of(src, pred)?;
+        (ins.len() == 2)
+            .then(|| match op {
+                PrimOp::Le if const_int_of(src, ins[0]) == Some(lo) => Some(ins[1]),
+                PrimOp::Ge if const_int_of(src, ins[1]) == Some(lo) => Some(ins[0]),
+                PrimOp::Lt if const_int_of(src, ins[0]) == Some(lo - 1) => Some(ins[1]),
+                PrimOp::Gt if const_int_of(src, ins[1]) == Some(lo - 1) => Some(ins[0]),
+                _ => None,
+            })
+            .flatten()
+    }
+
+    pub(in crate::rec_dp) fn match_le_bound(
+        src: &ZirModule,
+        cont: ValueId,
+        next_v: ValueId,
+    ) -> Option<ValueId> {
+        let (_, op, ins) = prim_of(src, cont)?;
+        (ins.len() == 2)
+            .then(|| match op {
+                PrimOp::Le if ins[0] == next_v => Some(ins[1]),
+                PrimOp::Ge if ins[1] == next_v => Some(ins[0]),
+                _ => None,
+            })
+            .flatten()
+    }
+
+    pub(in crate::rec_dp) fn strip_zero_off(
+        src: &ZirModule,
+        aliases: &FastHashMap<ValueId, ValueId>,
+        mut v: ValueId,
+    ) -> ValueId {
+        for _ in 0..4 {
+            v = resolve_alias(aliases, v);
+            let Some((_, PrimOp::Sub | PrimOp::Add, ins)) = prim_of(src, v) else {
+                break;
+            };
+            if ins.len() == 2 && const_int_of(src, resolve_alias(aliases, ins[1])) == Some(0) {
+                v = ins[0];
+            } else {
+                break;
+            }
+        }
+        resolve_alias(aliases, v)
+    }
+
+    pub(in crate::rec_dp) fn is_minus_one(
+        src: &ZirModule,
+        aliases: &FastHashMap<ValueId, ValueId>,
+        vid: ValueId,
+        target: ValueId,
+    ) -> bool {
+        let Some((_, op, ins)) = prim_of(src, strip_zero_off(src, aliases, vid)) else {
+            return false;
+        };
+        if ins.len() != 2 {
+            return false;
+        }
+        let (a, b) = (
+            strip_zero_off(src, aliases, ins[0]),
+            strip_zero_off(src, aliases, ins[1]),
+        );
+        (op == PrimOp::Sub && a == target && const_int_of(src, b) == Some(1))
+            || (op == PrimOp::Add
+                && ((a == target && const_int_of(src, b) == Some(-1))
+                    || (b == target && const_int_of(src, a) == Some(-1))))
+    }
 }

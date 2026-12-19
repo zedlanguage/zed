@@ -34,6 +34,8 @@ mod agent_size_chains;
 pub mod agent_targets;
 mod agent_targets_triples;
 pub mod agent_view;
+pub mod analyzer_plugin;
+mod analyzer_plugin_meta;
 mod codec_eval;
 mod dbsp_eval;
 pub mod ddg_emit;
@@ -73,6 +75,7 @@ pub mod prelude;
 mod prelude_scan;
 pub mod proof_discharge;
 pub mod pure_zed_be;
+pub mod quartz_prof;
 mod r7_wire_eval;
 pub mod remarks;
 mod replay_host;
@@ -148,6 +151,7 @@ pub use agent_targets::*;
 pub use agent_view::{
     DEFAULT_AROUND_RADIUS, ViewLine, ViewMode, ViewOptions, ViewOutput, render_view, view_source,
 };
+pub use analyzer_plugin::*;
 pub use ddg_emit::{
     emit_module_ddg_ranks, emit_module_ddg_ranks_with_effects, verify_compiled_trace_order,
 };
@@ -246,7 +250,6 @@ pub use pipeline::{
 pub use zed_codegen::mlir::{
     MlirCompileConfig, MlirLlvmToolPlan, MlirPgoMode, compile_mlir_with_config, mlir_llvm_tool_plan,
 };
-
 /// Compiles `source` under an explicit [`SyntaxMode`] (`Legacy` or `DotAssign`).
 pub fn compile_source_with_mode(
     file_name: &str,
@@ -415,7 +418,6 @@ pub enum DriverError {
         actual: String,
     },
 }
-
 pub(crate) fn rt_err(err: impl std::fmt::Display) -> DriverError {
     DriverError::Runtime(err.to_string())
 }
@@ -473,7 +475,6 @@ pub fn optimize_verify_and_run_i64(
         result,
     })
 }
-
 #[cfg(test)]
 #[path = "audit_cov_a_tests.rs"]
 mod audit_cov_a_tests;
@@ -493,8 +494,7 @@ mod cov_tests_final2;
 #[path = "coverage_final3_tests.rs"]
 mod cov_tests_final3;
 #[cfg(test)]
+mod security_audit_tests;
+#[cfg(test)]
 #[path = "lib_smoke_tests.rs"]
 mod tests;
-
-#[cfg(test)]
-mod security_audit_tests;

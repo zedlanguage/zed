@@ -3,16 +3,20 @@
 //! All allocations append directly into [`ZirModule`]'s flat arenas and pools
 //! with parallel `node_spans` and `edge_facts` maintained in lockstep.
 
+mod emit;
+
 use zed_ds::{BitSet, Id};
+
+use self::emit::push_pool_slice;
 use zed_intern::SymId;
 use zed_span::Span;
 
 use crate::error::ZirError;
-use crate::facts::{EdgeFact, Purity, ZirType};
+use crate::facts::{EdgeFact, ZirType};
 use crate::ir::{
-    ApplyTarget, ConstId, ConstVal, ElseArm, FuncDef, FuncId, IdSpan, Node, NodeId, NodeKind,
-    PortOp, PrimOp, Region, RegionId, RegionKind, ValueDef, ValueId, ValueOrigin, ZirModule,
-    arena_push, checked_u32,
+    ApplyTarget, ConstId, ConstVal, ElseArm, FuncDef, FuncId, NodeId, NodeKind, PortOp, PrimOp,
+    Region, RegionId, RegionKind, ValueDef, ValueId, ValueOrigin, ZirModule, arena_push,
+    checked_u32,
 };
 use crate::keypath::ValueKeyPath;
 use crate::keypath_hash::validate_keypath_entry;
@@ -116,32 +120,25 @@ impl ModuleBuilder {
         kind: RegionKind,
         params: &[ParamSpec],
     ) -> Result<(RegionId, Vec<ValueId>), ZirError> {
-        let rid = arena_push(
-            &mut self.module.regions,
-            Region {
-                kind,
-                params: Vec::with_capacity(params.len()),
-                nodes: Vec::new(),
-                results: Vec::new(),
-            },
-            "regions",
-        )?;
-
+        let reg = Region {
+            kind,
+            params: Vec::new(),
+            nodes: Vec::new(),
+            results: Vec::new(),
+        };
+        let rid = arena_push(&mut self.module.regions, reg, "regions")?;
         let mut param_ids = Vec::with_capacity(params.len());
         for (idx, spec) in params.iter().enumerate() {
-            let slot = checked_u32(idx, "params")?;
-            let vid = self.push_value(
-                ValueDef {
-                    region: rid,
-                    origin: ValueOrigin::RegionParam {
-                        region: rid,
-                        index: slot,
-                    },
-                    name: spec.name,
-                },
-                spec.fact.clone(),
-            )?;
-            param_ids.push(vid);
+            let origin = ValueOrigin::RegionParam {
+                region: rid,
+                index: checked_u32(idx, "params")?,
+            };
+            let def = ValueDef {
+                region: rid,
+                origin,
+                name: spec.name,
+            };
+            param_ids.push(self.push_value(def, spec.fact.clone())?);
         }
         if let Some(region) = self.module.regions.get_mut(rid) {
             region.params = param_ids.clone();
@@ -306,21 +303,17 @@ impl ModuleBuilder {
         out_facts: &[EdgeFact],
         span: Span,
     ) -> Result<(NodeId, Vec<ValueId>), ZirError> {
-        let branch_res = push_pool_slice(&mut self.module.region_pool, branches, "region_pool");
-        branch_res.and_then(|branch_span| {
-            let mut inputs = Vec::with_capacity(1 + forwarded.len());
-            inputs.push(predicate);
-            inputs.extend_from_slice(forwarded);
-            self.emit_node(
-                region,
-                NodeKind::Gamma {
-                    branches: branch_span,
-                },
-                &inputs,
-                out_facts,
-                span,
-            )
-        })
+        self.check_region(region)?;
+        let branches = push_pool_slice(&mut self.module.region_pool, branches, "region_pool")?;
+        self.emit_node_core(
+            region,
+            NodeKind::Gamma { branches },
+            Some(predicate),
+            forwarded,
+            out_facts,
+            false,
+            span,
+        )
     }
 
     /// Emits a `Theta` structured loop node owning `body`.
@@ -356,15 +349,13 @@ impl ModuleBuilder {
         out_facts: &[EdgeFact],
         span: Span,
     ) -> Result<(NodeId, Vec<ValueId>), ZirError> {
-        let arm_res = push_pool_slice(&mut self.module.else_arm_pool, arms, "else_arm_pool");
-        arm_res.and_then(|arm_span| {
-            let kind = NodeKind::ElseHandle {
-                body,
-                arms: arm_span,
-                default_arm,
-            };
-            self.emit_node(region, kind, inputs, out_facts, span)
-        })
+        let arms = push_pool_slice(&mut self.module.else_arm_pool, arms, "else_arm_pool")?;
+        let kind = NodeKind::ElseHandle {
+            body,
+            arms,
+            default_arm,
+        };
+        self.emit_node(region, kind, inputs, out_facts, span)
     }
 
     /// Emits a `PortCall` node into `region`.
@@ -377,15 +368,13 @@ impl ModuleBuilder {
         out_facts: &[EdgeFact],
         span: Span,
     ) -> Result<(NodeId, Vec<ValueId>), ZirError> {
-        let mut impure_facts = out_facts.to_vec();
-        for f in &mut impure_facts {
-            f.purity = Purity::Impure;
-        }
-        self.emit_node(
+        self.emit_node_core(
             region,
             NodeKind::PortCall { port, op },
+            None,
             inputs,
-            &impure_facts,
+            out_facts,
+            true,
             span,
         )
     }
@@ -421,78 +410,6 @@ impl ModuleBuilder {
         out_facts: &[EdgeFact],
         span: Span,
     ) -> Result<(NodeId, Vec<ValueId>), ZirError> {
-        let reg_count = self.module.regions.len();
-        if region.index() >= reg_count {
-            return Err(ZirError::RegionOutOfBounds {
-                region,
-                count: reg_count,
-            });
-        }
-        let in_span = push_pool_slice(&mut self.module.value_pool, inputs, "value_pool")?;
-        let nid = NodeId(checked_u32(self.module.nodes.len(), "nodes")?);
-
-        let mut out_ids = Vec::with_capacity(out_facts.len());
-        for (idx, fact) in out_facts.iter().enumerate() {
-            let slot = checked_u32(idx, "outputs")?;
-            let vid = self.push_value(
-                ValueDef {
-                    region,
-                    origin: ValueOrigin::NodeOutput {
-                        node: nid,
-                        index: slot,
-                    },
-                    name: None,
-                },
-                fact.clone(),
-            )?;
-            out_ids.push(vid);
-        }
-        let out_span = push_pool_slice(&mut self.module.value_pool, &out_ids, "value_pool")?;
-        let pushed_nid = arena_push(
-            &mut self.module.nodes,
-            Node {
-                region,
-                kind,
-                inputs: in_span,
-                outputs: out_span,
-            },
-            "nodes",
-        )?;
-        self.module.node_spans.push(span);
-        if let Some(reg) = self.module.regions.get_mut(region) {
-            reg.nodes.push(pushed_nid);
-        }
-        Ok((pushed_nid, out_ids))
+        self.emit_node_core(region, kind, None, inputs, out_facts, false, span)
     }
-
-    fn emit_single_out(
-        &mut self,
-        region: RegionId,
-        kind: NodeKind,
-        inputs: &[ValueId],
-        fact: EdgeFact,
-        span: Span,
-    ) -> Result<(NodeId, ValueId), ZirError> {
-        let (nid, outs) = self.emit_node(region, kind, inputs, &[fact], span)?;
-        Ok((nid, outs[0]))
-    }
-
-    fn push_value(&mut self, def: ValueDef, fact: EdgeFact) -> Result<ValueId, ZirError> {
-        arena_push(&mut self.module.values, def, "values").inspect(|_| {
-            self.module.edge_facts.push(fact);
-        })
-    }
-}
-
-fn push_pool_slice<T: Copy>(
-    pool: &mut Vec<T>,
-    slice: &[T],
-    what: &'static str,
-) -> Result<IdSpan, ZirError> {
-    checked_u32(pool.len(), what).and_then(|start| {
-        checked_u32(slice.len(), what).map(|len| {
-            pool.extend_from_slice(slice);
-            IdSpan::new(start, len)
-        })
-    })
 }

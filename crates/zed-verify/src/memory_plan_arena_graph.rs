@@ -4,8 +4,9 @@
 #![forbid(unsafe_code)]
 
 use zed_ds::{BitSet, Id};
+use zed_zir::memory_plan::classify::prim_links_slot0_only;
 use zed_zir::{
-    ModuleRcPlan, NodeKind, RcOp, RegionId, RegionKind, ValueId, ValueOrigin, ZirModule,
+    ModuleRcPlan, NodeKind, PrimOp, RcOp, RegionId, RegionKind, ValueId, ValueOrigin, ZirModule,
     is_arena_fresh_alloc, prim_links_heap_values,
 };
 
@@ -182,22 +183,28 @@ impl VerifyFlowGraph {
         is_rc: &[bool],
     ) -> Self {
         let nv = module.values.len();
-        let mut adj = vec![Vec::new(); nv];
-        let mut hard_escape = vec![false; nv];
-        let mut val_res_regions = vec![Vec::new(); nv];
-        let mut val_use_regions = vec![Vec::new(); nv];
+        let mut g = Self {
+            adj: vec![Vec::new(); nv],
+            hard_escape: vec![false; nv],
+            val_res_regions: vec![Vec::new(); nv],
+            val_use_regions: vec![Vec::new(); nv],
+        };
 
-        mark_non_fresh_origins(module, ridx, is_rc, &mut hard_escape);
+        mark_non_fresh_origins(module, ridx, is_rc, &mut g.hard_escape);
         for (rid, reg) in module.regions.iter_enumerated() {
             let ri = rid.index();
             let blocked = ri >= ridx.in_crypto.len() || ridx.in_crypto[ri] || ridx.in_par[ri];
             for &rv in &reg.results {
                 if is_rc[rv.index()] {
-                    val_res_regions[rv.index()].push(rid);
+                    g.val_res_regions[rv.index()].push(rid);
                     if reg.kind == RegionKind::Function {
-                        hard_escape[rv.index()] = true;
+                        g.hard_escape[rv.index()] = true;
                     }
                 }
+            }
+            if let Some(rplan) = rc_plan.region(rid) {
+                g.add_rc_op_edges(module, &rplan.entry_ops, is_rc);
+                g.add_rc_op_edges(module, &rplan.exit_ops, is_rc);
             }
             for &nid in &reg.nodes {
                 let Some(node) = module.nodes.get(nid) else {
@@ -206,42 +213,179 @@ impl VerifyFlowGraph {
                 let ins = module.node_inputs(nid).unwrap_or(&[]);
                 let outs = module.node_outputs(nid).unwrap_or(&[]);
                 for &iv in ins {
-                    if !is_rc[iv.index()] {
-                        continue;
-                    }
-                    val_use_regions[iv.index()].push(rid);
-                    if blocked {
-                        hard_escape[iv.index()] = true;
+                    if is_rc[iv.index()] {
+                        g.val_use_regions[iv.index()].push(rid);
+                        if blocked {
+                            g.hard_escape[iv.index()] = true;
+                        }
                     }
                 }
-                add_node_adj(
-                    module,
-                    node.kind,
-                    ins,
-                    outs,
-                    is_rc,
-                    &mut adj,
-                    &mut hard_escape,
-                );
+                g.add_node_adj(module, rid, node.kind, ins, outs, is_rc);
                 if let Some(nops) = rc_plan.node(nid) {
-                    for &op in &nops.pre {
-                        if let RcOp::TryReuse { from, target_node } = op
-                            && let Some(&ov) =
-                                module.node_outputs(target_node).and_then(|o| o.first())
-                            && is_rc[from.index()]
-                            && is_rc[ov.index()]
-                        {
-                            add_edge(&mut adj, from.index(), ov.index());
+                    g.add_rc_op_edges(module, &nops.pre, is_rc);
+                    g.add_rc_op_edges(module, &nops.post, is_rc);
+                }
+            }
+        }
+        g
+    }
+
+    fn edge_if_rc(&mut self, is_rc: &[bool], a: ValueId, b: ValueId) {
+        if is_rc[a.index()] && is_rc[b.index()] && a != b {
+            self.adj[a.index()].push(b.index());
+            self.adj[b.index()].push(a.index());
+        }
+    }
+
+    fn pair_edges(&mut self, is_rc: &[bool], a: &[ValueId], b: &[ValueId]) {
+        for (&va, &vb) in a.iter().zip(b.iter()) {
+            self.edge_if_rc(is_rc, va, vb);
+        }
+    }
+
+    fn add_rc_op_edges(&mut self, module: &ZirModule, ops: &[RcOp], is_rc: &[bool]) {
+        for &op in ops {
+            match op {
+                RcOp::TryReuse { from, target_node } => {
+                    for &ov in [module.node_outputs(target_node).and_then(|o| o.first())]
+                        .into_iter()
+                        .flatten()
+                    {
+                        self.edge_if_rc(is_rc, from, ov);
+                    }
+                }
+                RcOp::DismantleTake { agg, dst, .. } => self.edge_if_rc(is_rc, agg, dst),
+                RcOp::Restitute { value, .. }
+                    if value.index() < self.hard_escape.len() && is_rc[value.index()] =>
+                {
+                    self.hard_escape[value.index()] = true;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn add_node_adj(
+        &mut self,
+        module: &ZirModule,
+        rid: RegionId,
+        kind: NodeKind,
+        ins: &[ValueId],
+        outs: &[ValueId],
+        is_rc: &[bool],
+    ) {
+        match kind {
+            NodeKind::Apply { .. }
+            | NodeKind::PortCall { .. }
+            | NodeKind::Return
+            | NodeKind::ParBool { .. }
+            | NodeKind::ParFork { .. }
+            | NodeKind::DagSchedule { .. } => {
+                for &iv in ins {
+                    if is_rc[iv.index()] {
+                        self.hard_escape[iv.index()] = true;
+                    }
+                }
+            }
+            NodeKind::Prim(PrimOp::WriteHoleSlot) => {
+                for &cell in [ins.first()].into_iter().flatten() {
+                    for &iv in &ins[1..] {
+                        self.edge_if_rc(is_rc, cell, iv);
+                    }
+                }
+            }
+            NodeKind::Prim(op) if prim_links_heap_values(op) => {
+                let srcs = if prim_links_slot0_only(op) {
+                    &ins[..ins.len().min(1)]
+                } else {
+                    ins
+                };
+                for &ov in outs {
+                    for &iv in srcs {
+                        self.edge_if_rc(is_rc, iv, ov);
+                    }
+                }
+            }
+            NodeKind::LoadParam { index } => {
+                if let Some(pv) = module
+                    .regions
+                    .get(rid)
+                    .and_then(|r| r.params.get(index as usize))
+                    .copied()
+                {
+                    for &ov in outs {
+                        self.edge_if_rc(is_rc, pv, ov);
+                    }
+                }
+            }
+            NodeKind::Const(_) | NodeKind::Prim(_) => {}
+            _ => self.add_structured_adj(module, kind, ins, outs, is_rc),
+        }
+    }
+
+    fn add_structured_adj(
+        &mut self,
+        module: &ZirModule,
+        kind: NodeKind,
+        ins: &[ValueId],
+        outs: &[ValueId],
+        is_rc: &[bool],
+    ) {
+        match kind {
+            NodeKind::Lambda { body, .. } => {
+                if let Some(&lo) = outs.first() {
+                    for &iv in ins {
+                        self.edge_if_rc(is_rc, iv, lo);
+                    }
+                    for reg in [module.regions.get(body)].into_iter().flatten() {
+                        for &rv in &reg.results {
+                            self.edge_if_rc(is_rc, rv, lo);
                         }
                     }
                 }
             }
-        }
-        Self {
-            adj,
-            hard_escape,
-            val_res_regions,
-            val_use_regions,
+            NodeKind::Gamma { branches } => {
+                let fwd = if ins.len() > 1 { &ins[1..] } else { &[] };
+                for &br in module.gamma_branches(branches).unwrap_or(&[]) {
+                    for reg in [module.regions.get(br)].into_iter().flatten() {
+                        self.pair_edges(is_rc, fwd, &reg.params);
+                        self.pair_edges(is_rc, &reg.results, outs);
+                    }
+                }
+            }
+            NodeKind::Theta { body } => {
+                for reg in [module.regions.get(body)].into_iter().flatten() {
+                    let tail = if reg.results.len() > 1 {
+                        &reg.results[1..]
+                    } else {
+                        &[]
+                    };
+                    self.pair_edges(is_rc, ins, &reg.params);
+                    self.pair_edges(is_rc, tail, &reg.params);
+                    self.pair_edges(is_rc, tail, outs);
+                }
+            }
+            NodeKind::ElseHandle {
+                body,
+                arms,
+                default_arm,
+            } => {
+                for reg in [module.regions.get(body)].into_iter().flatten() {
+                    self.pair_edges(is_rc, ins, &reg.params);
+                    self.pair_edges(is_rc, &reg.results, outs);
+                }
+                for arm in module.else_arms(arms).unwrap_or(&[]) {
+                    for hreg in [module.regions.get(arm.handler)].into_iter().flatten() {
+                        self.pair_edges(is_rc, &hreg.results, outs);
+                    }
+                }
+                if let Some(dr) = default_arm
+                    && let Some(dreg) = module.regions.get(dr)
+                {
+                    self.pair_edges(is_rc, &dreg.results, outs);
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -283,114 +427,74 @@ fn mark_non_fresh_origins(
     }
 }
 
-#[inline]
-fn add_edge(adj: &mut [Vec<usize>], a: usize, b: usize) {
-    if a != b {
-        adj[a].push(b);
-        adj[b].push(a);
-    }
-}
+#[cfg(test)]
+mod tests {
+    use zed_intern::Interner;
+    use zed_num::Int;
+    use zed_span::Span;
+    use zed_zir::{
+        ConstVal, EdgeFact, ModuleBuilder, ModuleRcPlan, ParamSpec, PrimOp, RcOp, RegionKind,
+        RegionRcPlan, StaticPlacement, ZirType, plan_module_rc, plan_static_memory,
+    };
 
-fn add_pair_edges(adj: &mut [Vec<usize>], is_rc: &[bool], a: &[ValueId], b: &[ValueId]) {
-    for (&va, &vb) in a.iter().zip(b.iter()) {
-        if is_rc[va.index()] && is_rc[vb.index()] {
-            add_edge(adj, va.index(), vb.index());
+    use crate::memory_plan_arena_check::verify_stack_local_placements;
+
+    fn ok<V, E>(r: Result<V, E>) -> V {
+        match r {
+            Ok(v) => v,
+            Err(_) => unreachable!(),
         }
     }
-}
 
-fn add_node_adj(
-    module: &ZirModule,
-    kind: NodeKind,
-    ins: &[ValueId],
-    outs: &[ValueId],
-    is_rc: &[bool],
-    adj: &mut [Vec<usize>],
-    hard_escape: &mut [bool],
-) {
-    match kind {
-        NodeKind::Apply { .. }
-        | NodeKind::PortCall { .. }
-        | NodeKind::Return
-        | NodeKind::ParBool { .. }
-        | NodeKind::ParFork { .. }
-        | NodeKind::DagSchedule { .. } => {
-            for &iv in ins {
-                if is_rc[iv.index()] {
-                    hard_escape[iv.index()] = true;
-                }
-            }
+    #[test]
+    fn stack_verifier_rejects_return_dup_unconsumed_and_array_branch_drop() {
+        let (sp, mut it, ef) = (Span::synthetic(), Interner::new(), EdgeFact::typed);
+        let (int_f, bool_f, bytes_f) = (ef(ZirType::Int), ef(ZirType::Bool), ef(ZirType::Bytes));
+        let arr_f = ef(ZirType::Array(Box::new(ZirType::Int)));
+        let tup_f = ef(ZirType::Tuple(vec![ZirType::Bytes, ZirType::Bytes]));
+
+        let mut mb = ModuleBuilder::new();
+        let (fid, r0, ps) =
+            ok(mb.begin_function(it.intern("sv_t"), &[ParamSpec::new(bool_f)], true, sp));
+        mb.set_entry(fid);
+        let (_, c0) = ok(mb.emit_const(r0, ConstVal::Int(Int::from(0)), int_f.clone(), sp));
+        let (_, b_ret) = ok(mb.emit_prim(r0, PrimOp::BytesMake, &[c0], bytes_f.clone(), sp));
+        let (_, b_dup) = ok(mb.emit_prim(r0, PrimOp::BytesMake, &[c0], bytes_f, sp));
+        let (_, dup_t) = ok(mb.emit_prim(r0, PrimOp::TupleMake, &[b_dup, b_dup], tup_f, sp));
+        let (_, arr) = ok(mb.emit_prim(r0, PrimOp::ArrayMake, &[c0], arr_f, sp));
+        let (g0, _) = ok(mb.create_region(RegionKind::GammaBranch, &[]));
+        let (_, a0) = ok(mb.emit_prim(g0, PrimOp::ArrayLen, &[arr], int_f.clone(), sp));
+        ok(mb.set_region_results(g0, &[a0]));
+        let (g1, _) = ok(mb.create_region(RegionKind::GammaBranch, &[]));
+        ok(mb.set_region_results(g1, &[c0]));
+        let _ = ok(mb.emit_gamma(r0, ps[0], &[], &[g0, g1], std::slice::from_ref(&int_f), sp));
+        ok(mb.set_region_results(r0, &[b_ret, dup_t]));
+
+        let m = mb.finish();
+        let rc = ok(plan_module_rc(&m));
+        let base = ok(plan_static_memory(&m, &rc));
+        let sl = StaticPlacement::StackLocal {
+            enclosing_region: r0,
+        };
+        for v in [b_ret, b_dup] {
+            let mut bad = base.clone();
+            bad.value_placement.insert(v, sl);
+            assert!(verify_stack_local_placements(&m, &rc, &bad).is_err());
         }
-        NodeKind::Prim(op) if prim_links_heap_values(op) => {
-            for &ov in outs {
-                if is_rc[ov.index()] {
-                    for &iv in ins {
-                        if is_rc[iv.index()] {
-                            add_edge(adj, iv.index(), ov.index());
-                        }
-                    }
-                }
-            }
-        }
-        NodeKind::Lambda { body, .. } => {
-            if let Some(&lo) = outs.first()
-                && is_rc[lo.index()]
-            {
-                for &iv in ins {
-                    if is_rc[iv.index()] {
-                        add_edge(adj, iv.index(), lo.index());
-                    }
-                }
-                if let Some(reg) = module.regions.get(body) {
-                    for &rv in &reg.results {
-                        if is_rc[rv.index()] {
-                            add_edge(adj, rv.index(), lo.index());
-                        }
-                    }
-                }
-            }
-        }
-        NodeKind::Gamma { branches } => {
-            let fwd = if ins.len() > 1 { &ins[1..] } else { &[] };
-            for &br in module.gamma_branches(branches).unwrap_or(&[]) {
-                if let Some(reg) = module.regions.get(br) {
-                    add_pair_edges(adj, is_rc, fwd, &reg.params);
-                    add_pair_edges(adj, is_rc, &reg.results, outs);
-                }
-            }
-        }
-        NodeKind::Theta { body } => {
-            if let Some(reg) = module.regions.get(body) {
-                let tail = if reg.results.len() > 1 {
-                    &reg.results[1..]
-                } else {
-                    &[]
-                };
-                add_pair_edges(adj, is_rc, ins, &reg.params);
-                add_pair_edges(adj, is_rc, tail, &reg.params);
-                add_pair_edges(adj, is_rc, tail, outs);
-            }
-        }
-        NodeKind::ElseHandle {
-            body,
-            arms,
-            default_arm,
-        } => {
-            if let Some(reg) = module.regions.get(body) {
-                add_pair_edges(adj, is_rc, ins, &reg.params);
-                add_pair_edges(adj, is_rc, &reg.results, outs);
-            }
-            for arm in module.else_arms(arms).unwrap_or(&[]) {
-                if let Some(hreg) = module.regions.get(arm.handler) {
-                    add_pair_edges(adj, is_rc, &hreg.results, outs);
-                }
-            }
-            if let Some(dr) = default_arm
-                && let Some(dreg) = module.regions.get(dr)
-            {
-                add_pair_edges(adj, is_rc, &dreg.results, outs);
-            }
-        }
-        NodeKind::LoadParam { .. } | NodeKind::Const(_) | NodeKind::Prim(_) => {}
+        let mut rc_branch = ModuleRcPlan::default();
+        rc_branch.regions.insert(
+            g0,
+            RegionRcPlan {
+                region: g0,
+                node_order: vec![],
+                param_modes: vec![],
+                entry_ops: vec![],
+                exit_ops: vec![RcOp::Drop(arr)],
+            },
+        );
+        let mut bad_arr = base.clone();
+        bad_arr.value_placement.insert(arr, sl);
+        assert!(verify_stack_local_placements(&m, &rc_branch, &bad_arr).is_err());
+        assert!(verify_stack_local_placements(&m, &ModuleRcPlan::default(), &bad_arr).is_err());
     }
 }

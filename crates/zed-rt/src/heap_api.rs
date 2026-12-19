@@ -379,99 +379,103 @@ impl RtHeap {
     }
 
     /// Materializes a borrowed rope string into an immutable `BytesSlice`.
-    ///
     /// # Safety
-    /// If `word.is_heap_ptr()`, `word` must point to a live object allocated by `self`.
+    /// `word` must be scalar or live in `self`.
     pub unsafe fn rope_to_bytes(&mut self, word: Word) -> Result<Word, RtError> {
         self.rope_to_bytes_inner(word)
     }
-
     /// Validates a borrowed `BytesSlice` as strict UTF-8 and allocates a balanced rope.
-    ///
     /// # Safety
-    /// If `word.is_heap_ptr()`, `word` must point to a live object allocated by `self`.
+    /// `word` must be scalar or live in `self`.
     pub unsafe fn bytes_to_rope(&mut self, word: Word) -> Result<Word, RtError> {
         self.bytes_to_rope_inner(word)
     }
-
-    /// Returns the length in bytes of a `BytesSlice` word.
-    ///
+    /// Returns the byte length of `word`.
     /// # Safety
-    /// If `word.is_heap_ptr()`, `word` must point to a live object allocated by `self`.
+    /// `word` must be scalar or live in `self`.
     pub unsafe fn bytes_len(&self, word: Word) -> Result<usize, RtError> {
         self.bytes_len_inner(word)
     }
-
-    /// Returns the borrowed or inline byte view of a `SmallBytes` or `BytesSlice` word.
-    ///
+    /// Borrows the byte view of `word`.
     /// # Safety
-    /// If `word.is_heap_ptr()`, `word` must point to a live object allocated by `self`.
+    /// `word` must be scalar or live in `self`.
     pub unsafe fn bytes_as_slice(&self, word: Word) -> Result<BytesView<'_>, RtError> {
         self.bytes_as_slice_inner(word)
     }
-
-    /// Returns the byte at `idx` inside a `BytesSlice` word.
-    ///
+    /// Reads byte `idx` of `word`.
     /// # Safety
-    /// If `word.is_heap_ptr()`, `word` must point to a live object allocated by `self`.
+    /// `word` must be scalar or live in `self`.
     pub unsafe fn bytes_get(&self, word: Word, idx: usize) -> Result<u8, RtError> {
         self.bytes_get_inner(word, idx)
     }
-
-    /// Creates a zero-copy refcounted `BytesSlice` view over `[start..end)`.
-    ///
+    /// Reads LE `u32` at `off`.
     /// # Safety
-    /// If `word.is_heap_ptr()`, `word` must point to a live object allocated by `self`.
-    pub unsafe fn bytes_slice(
-        &mut self,
-        word: Word,
-        start: usize,
-        end: usize,
-    ) -> Result<Word, RtError> {
-        self.bytes_slice_inner(word, start, end)
+    /// `word` must be scalar or live in `self`.
+    pub unsafe fn bytes_get_u32_le(&self, word: Word, off: usize) -> Result<u32, RtError> {
+        self.bytes_get_u32_le_inner(word, off)
     }
-
-    /// Slices `old` to `[start..end)` reusing its descriptor in place when unique.
-    ///
+    /// Reads LE `u64` at `off`.
     /// # Safety
-    /// `old` (consumed) must be a scalar or live object allocated by `self`.
+    /// `word` must be scalar or live in `self`.
+    pub unsafe fn bytes_get_u64_le(&self, word: Word, off: usize) -> Result<u64, RtError> {
+        self.bytes_get_u64_le_inner(word, off)
+    }
+    /// Slices `word[s..e]`.
+    /// # Safety
+    /// `word` must be scalar or live in `self`.
+    pub unsafe fn bytes_slice(&mut self, word: Word, s: usize, e: usize) -> Result<Word, RtError> {
+        self.bytes_slice_inner(word, s, e)
+    }
+    /// Slices `old[s..e]` reusing in place.
+    /// # Safety
+    /// `old` (consumed) must be scalar or live in `self`.
     pub unsafe fn bytes_slice_or_reuse(
         &mut self,
-        old: Word,
-        start: usize,
-        end: usize,
+        o: Word,
+        s: usize,
+        e: usize,
     ) -> Result<Word, RtError> {
-        self.bytes_slice_or_reuse_inner(old, start, end)
+        self.bytes_slice_or_reuse_inner(o, s, e)
     }
-
-    /// Concatenates two borrowed `BytesSlice` words into a new byte buffer slice.
-    ///
+    /// Concatenates borrowed `a` and `b`.
     /// # Safety
-    /// `a` and `b` must be scalars or live objects allocated by `self`.
+    /// `a` and `b` must be scalar or live in `self`.
     pub unsafe fn bytes_concat(&mut self, a: Word, b: Word) -> Result<Word, RtError> {
         self.bytes_concat_inner(a, b)
     }
-
-    /// Lexicographically compares two `BytesSlice` words.
-    ///
+    /// Pushes one byte to owned `old`.
     /// # Safety
-    /// `a` and `b` must be scalars or live objects allocated by `self`.
+    /// `old` (consumed on `Ok`) must be scalar or live in `self`.
+    pub unsafe fn bytes_push_byte(&mut self, old: Word, byte: u8) -> Result<Word, RtError> {
+        self.bytes_push_byte_inner(old, byte)
+    }
+    /// Pushes LE `u32` to owned `old`.
+    /// # Safety
+    /// `old` (consumed on `Ok`) must be scalar or live in `self`.
+    pub unsafe fn bytes_push_u32_le(&mut self, old: Word, val: u32) -> Result<Word, RtError> {
+        self.bytes_push_u32_le_inner(old, val)
+    }
+    /// Pushes LE `u64` to owned `old`.
+    /// # Safety
+    /// `old` (consumed on `Ok`) must be scalar or live in `self`.
+    pub unsafe fn bytes_push_u64_le(&mut self, old: Word, val: u64) -> Result<Word, RtError> {
+        self.bytes_push_u64_le_inner(old, val)
+    }
+    /// Compares `a` and `b` lexicographically.
+    /// # Safety
+    /// `a` and `b` must be scalar or live in `self`.
     pub unsafe fn bytes_cmp(&self, a: Word, b: Word) -> Result<Ordering, RtError> {
         self.bytes_cmp_inner(a, b)
     }
-
-    /// Returns `true` iff two `BytesSlice` words have identical byte contents.
-    ///
+    /// Tests byte equality of `a` and `b`.
     /// # Safety
-    /// `a` and `b` must be scalars or live objects allocated by `self`.
+    /// `a` and `b` must be scalar or live in `self`.
     pub unsafe fn bytes_eq(&self, a: Word, b: Word) -> Result<bool, RtError> {
         self.bytes_eq_inner(a, b)
     }
-
-    /// Returns the underlying `BytesBuf` backing word of a `BytesSlice` (unretained borrow).
-    ///
+    /// Returns backing `BytesBuf` word.
     /// # Safety
-    /// If `word.is_heap_ptr()`, `word` must point to a live object allocated by `self`.
+    /// `word` must be scalar or live in `self`.
     pub unsafe fn bytes_backing_word(&self, word: Word) -> Result<Word, RtError> {
         self.bytes_backing_word_inner(word)
     }

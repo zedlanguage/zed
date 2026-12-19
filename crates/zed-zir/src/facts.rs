@@ -291,7 +291,8 @@ pub enum CostHint {
 }
 
 impl CostHint {
-    /// Returns `true` iff this cost hint satisfies structural bounds (`work_lb <= work_ub` and `depth_ub <= work_ub`).
+    /// Returns `true` iff this cost hint satisfies structural bounds
+    /// (`work_lb <= work_ub` and `depth_ub <= work_ub`).
     #[must_use]
     pub const fn is_valid(self) -> bool {
         match self {
@@ -408,50 +409,55 @@ impl ZirType {
     /// integer [`DomainSummary`] for machine-word unboxing checks.
     #[must_use]
     pub fn value_repr(&self, domain: Option<&DomainSummary>) -> ValueRepr {
+        if let Some(repr) = classify_non_union_repr(self, domain) {
+            return repr;
+        }
         let mut stack: Vec<&Self> = vec![self];
         let mut acc: Option<ValueRepr> = None;
-
         while let Some(cur) = stack.pop() {
-            let part = match cur {
-                Self::Unit
-                | Self::Bool
-                | Self::F64
-                | Self::F32
-                | Self::State(_)
-                | Self::Atom(Some(_)) => ValueRepr::UnboxedScalar,
-                Self::Int => {
-                    if domain.is_some_and(int_domain_fits_machine_word) {
-                        ValueRepr::UnboxedScalar
-                    } else {
-                        ValueRepr::Mixed
-                    }
-                }
-                Self::Rat
-                | Self::Str
-                | Self::Bytes
-                | Self::Tuple(_)
-                | Self::Record(_)
-                | Self::Array(_)
-                | Self::Map(_, _)
-                | Self::Set(_)
-                | Self::Range(_)
-                | Self::Function { .. } => ValueRepr::HeapRc,
-                Self::Unknown | Self::Atom(None) => ValueRepr::Mixed,
-                Self::Union(arms) => {
+            let Some(part) = classify_non_union_repr(cur, domain) else {
+                if let Self::Union(arms) = cur {
                     stack.extend(arms.iter());
-                    continue;
                 }
+                continue;
             };
-            acc = Some(match acc {
-                None => part,
-                Some(prev) => prev.union(part),
-            });
+            acc = Some(acc.map_or(part, |prev| prev.union(part)));
             if acc == Some(ValueRepr::Mixed) {
                 return ValueRepr::Mixed;
             }
         }
         acc.unwrap_or(ValueRepr::UnboxedScalar)
     }
+}
+
+fn classify_non_union_repr(ty: &ZirType, domain: Option<&DomainSummary>) -> Option<ValueRepr> {
+    Some(match ty {
+        ZirType::Unit
+        | ZirType::Bool
+        | ZirType::F64
+        | ZirType::F32
+        | ZirType::State(_)
+        | ZirType::Atom(Some(_)) => ValueRepr::UnboxedScalar,
+        ZirType::Int => {
+            if domain.is_some_and(int_domain_fits_machine_word) {
+                ValueRepr::UnboxedScalar
+            } else {
+                ValueRepr::Mixed
+            }
+        }
+        ZirType::Rat
+        | ZirType::Str
+        | ZirType::Bytes
+        | ZirType::Tuple(_)
+        | ZirType::Record(_)
+        | ZirType::Array(_)
+        | ZirType::Map(_, _)
+        | ZirType::Set(_)
+        | ZirType::Range(_)
+        | ZirType::Function { .. } => ValueRepr::HeapRc,
+        ZirType::Unknown | ZirType::Atom(None) => ValueRepr::Mixed,
+        ZirType::Union(_) => return None,
+    })
 }
 
 /// Returns `true` iff every value of the integer domain is representable as an

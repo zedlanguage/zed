@@ -69,16 +69,18 @@ pub(crate) fn build_region_dominators(
             return Err(ZirError::OrphanRegion { region: rid });
         }
     }
-    let dom = Dominators::compute(&graph, root_id).map_err(|_| ZirError::CapacityOverflow {
-        what: "region dominators",
-    })?;
+    let Ok(dom) = Dominators::compute(&graph, root_id) else {
+        return Err(ZirError::CapacityOverflow {
+            what: "region dominators",
+        });
+    };
     Ok((dom, root_regions))
 }
 
 pub(crate) fn check_intra_region_acyclicity(
     module: &ZirModule,
     dom: &Dominators,
-) -> Result<Vec<Vec<NodeId>>, ZirError> {
+) -> Result<Vec<Option<Vec<NodeId>>>, ZirError> {
     let mut local_pos = vec![u32::MAX; module.nodes.len()];
     for (_, region) in module.regions.iter_enumerated() {
         for (pos, &nid) in region.nodes.iter().enumerate() {
@@ -90,7 +92,6 @@ pub(crate) fn check_intra_region_acyclicity(
 
     let mut orders = Vec::with_capacity(module.regions.len());
     for (rid, region) in module.regions.iter_enumerated() {
-        let mut gb = DiGraphBuilder::with_nodes(region.nodes.len());
         let mut already_ordered = true;
         for (u_pos, &nid) in region.nodes.iter().enumerate() {
             record_region_node_deps(
@@ -103,23 +104,38 @@ pub(crate) fn check_intra_region_acyclicity(
                 &node_kp_deps,
                 &ctrl_cap_deps,
                 &mut already_ordered,
-                &mut gb,
+                None,
+            )?;
+        }
+        if already_ordered {
+            orders.push(None);
+            continue;
+        }
+        let mut gb = DiGraphBuilder::with_nodes(region.nodes.len());
+        for (u_pos, &nid) in region.nodes.iter().enumerate() {
+            record_region_node_deps(
+                module,
+                dom,
+                rid,
+                nid,
+                u_pos,
+                &local_pos,
+                &node_kp_deps,
+                &ctrl_cap_deps,
+                &mut already_ordered,
+                Some(&mut gb),
             )?;
         }
         let sorted = topo_sort(&gb.build()).map_err(|cycle| ZirError::ValueCycle {
             region: rid,
             nodes: cycle.into_iter().map(|n| region.nodes[n.index()]).collect(),
         })?;
-        if already_ordered {
-            orders.push(region.nodes.clone());
-        } else {
-            orders.push(
-                sorted
-                    .into_iter()
-                    .map(|n| region.nodes[n.index()])
-                    .collect(),
-            );
-        }
+        orders.push(Some(
+            sorted
+                .into_iter()
+                .map(|n| region.nodes[n.index()])
+                .collect(),
+        ));
     }
     Ok(orders)
 }
@@ -138,7 +154,7 @@ fn record_region_node_deps(
     node_kp_deps: &DenseMap<NodeId, Vec<ValueId>>,
     ctrl_cap_deps: &DenseMap<NodeId, Vec<NodeId>>,
     already_ordered: &mut bool,
-    gb: &mut DiGraphBuilder,
+    mut gb: Option<&mut DiGraphBuilder>,
 ) -> Result<(), ZirError> {
     for &inp in module.node_inputs(nid).unwrap_or(&[]) {
         record_node_dep(
@@ -150,7 +166,7 @@ fn record_region_node_deps(
             inp,
             local_pos,
             already_ordered,
-            gb,
+            gb.as_deref_mut(),
         )?;
     }
     if let Some(deps) = node_kp_deps.get(nid) {
@@ -164,20 +180,22 @@ fn record_region_node_deps(
                 dep,
                 local_pos,
                 already_ordered,
-                gb,
+                gb.as_deref_mut(),
             )?;
         }
     }
     if let Some(producers) = ctrl_cap_deps.get(nid) {
         let u_ds = DsNodeId(u32::try_from(u_pos).unwrap_or(u32::MAX));
         for &def_nid in producers {
-            if let Some(&d_raw) = local_pos.get(def_nid.index())
-                && d_raw != u32::MAX
-            {
-                if (d_raw as usize) >= u_pos {
-                    *already_ordered = false;
-                }
-                gb.add_edge(DsNodeId(d_raw), u_ds);
+            let Some(&d_raw) = local_pos.get(def_nid.index()) else {
+                continue;
+            };
+            if d_raw == u32::MAX {
+                continue;
+            }
+            *already_ordered &= (d_raw as usize) < u_pos;
+            if let Some(ref mut g) = gb {
+                g.add_edge(DsNodeId(d_raw), u_ds);
             }
         }
     }
@@ -197,7 +215,7 @@ fn record_node_dep(
     dep: ValueId,
     local_pos: &[u32],
     already_ordered: &mut bool,
-    gb: &mut DiGraphBuilder,
+    gb: Option<&mut DiGraphBuilder>,
 ) -> Result<(), ZirError> {
     let def = get_value(module, dep)?;
     if !dom.dominates(DsNodeId(def.region.0), DsNodeId(rid.0)) {
@@ -212,13 +230,13 @@ fn record_node_dep(
         && let ValueOrigin::NodeOutput { node: def_nid, .. } = def.origin
     {
         let d_pos = local_pos[def_nid.index()] as usize;
-        if d_pos >= u_pos {
-            *already_ordered = false;
+        *already_ordered &= d_pos < u_pos;
+        if let Some(g) = gb {
+            g.add_edge(
+                DsNodeId(u32::try_from(d_pos).unwrap_or(u32::MAX)),
+                DsNodeId(u32::try_from(u_pos).unwrap_or(u32::MAX)),
+            );
         }
-        gb.add_edge(
-            DsNodeId(u32::try_from(d_pos).unwrap_or(u32::MAX)),
-            DsNodeId(u32::try_from(u_pos).unwrap_or(u32::MAX)),
-        );
     }
     Ok(())
 }
@@ -259,7 +277,7 @@ struct TourFrame {
     rid: RegionId,
     cursor: usize,
     active_node: Option<NodeId>,
-    pending_children: Vec<RegionId>,
+    pending_start: usize,
 }
 
 struct TourState {
@@ -283,7 +301,13 @@ impl TourState {
         }
     }
 
-    fn enter(&mut self, module: &ZirModule, rid: RegionId, stack: &mut Vec<TourFrame>) {
+    fn enter(
+        &mut self,
+        module: &ZirModule,
+        rid: RegionId,
+        pending_start: usize,
+        stack: &mut Vec<TourFrame>,
+    ) {
         self.timer = self.timer.saturating_add(1);
         self.region_start[rid.index()] = self.timer;
         if let Some(reg) = module.regions.get(rid) {
@@ -295,7 +319,7 @@ impl TourState {
             rid,
             cursor: 0,
             active_node: None,
-            pending_children: Vec::new(),
+            pending_start,
         });
     }
 }
@@ -304,15 +328,18 @@ pub(crate) fn check_dominance_and_scoping(
     module: &ZirModule,
     dom: &Dominators,
     root_regions: &[RegionId],
-    region_orders: &[Vec<NodeId>],
+    region_orders: &[Option<Vec<NodeId>>],
 ) -> Result<(), ZirError> {
     let mut st = TourState::new(module);
     let mut stack: Vec<TourFrame> = Vec::new();
+    let mut pending_children: Vec<RegionId> = Vec::new();
     for &root in root_regions {
-        st.enter(module, root, &mut stack);
+        st.enter(module, root, pending_children.len(), &mut stack);
         while let Some(frame) = stack.last_mut() {
-            if let Some(child) = frame.pending_children.pop() {
-                st.enter(module, child, &mut stack);
+            if pending_children.len() > frame.pending_start
+                && let Some(child) = pending_children.pop()
+            {
+                st.enter(module, child, pending_children.len(), &mut stack);
                 continue;
             }
             if let Some(finished) = frame.active_node.take() {
@@ -322,7 +349,9 @@ pub(crate) fn check_dominance_and_scoping(
                     st.live_from[out_vid.index()] = st.timer;
                 }
             }
-            let order = &region_orders[frame.rid.index()];
+            let order = region_orders[frame.rid.index()]
+                .as_deref()
+                .unwrap_or_else(|| &module.regions.as_slice()[frame.rid.index()].nodes);
             if frame.cursor < order.len() {
                 let nid = order[frame.cursor];
                 frame.cursor += 1;
@@ -330,7 +359,7 @@ pub(crate) fn check_dominance_and_scoping(
                 st.node_start[nid.index()] = st.timer;
                 frame.active_node = Some(nid);
                 if let Some(node) = module.nodes.get(nid) {
-                    collect_child_regions_rev(module, node.kind, &mut frame.pending_children);
+                    collect_child_regions_rev(module, node.kind, &mut pending_children);
                 }
             } else {
                 st.timer = st.timer.saturating_add(1);

@@ -39,8 +39,9 @@ use crate::simd::{
     lower_simd_plan_into_module,
 };
 use crate::ssa_par_fork::{ParForkAuditSummary, audit_module_par_forks};
-use crate::wavefront_tiled::dispatch::emit_real_wavefront_tiled_kernels;
-use crate::wavefront_tiled::{LoweredWavefront2DFamily, WavefrontTiled2DPlan};
+use crate::wavefront_tiled::{
+    LoweredWavefront2DFamily, WavefrontTiled2DPlan, emit_wavefront_tiled_kernels,
+};
 use crate::{CodegenError, OptLevel};
 
 /// Optional bundle of validated SIMD, quantized SIMD, `@approx` math, and
@@ -215,14 +216,7 @@ pub(crate) fn prepare_vec_backends<M: Module>(
         None => (0, 0, 0),
     };
     let (wavefront_certified_thetas, wavefront_tiled_2d_kernels, wavefront_2d_families) =
-        emit_real_wavefront_tiled_kernels(
-            zir,
-            opt,
-            clif,
-            rt_wf_tiled,
-            isa_tier.target_kind(),
-            bundle,
-        )?;
+        emit_wavefront_tiled_kernels(zir, opt, clif, rt_wf_tiled, isa_tier.target_kind(), bundle)?;
     Ok(PreparedVecBackends {
         isa_tier,
         simd_kernels_lowered,

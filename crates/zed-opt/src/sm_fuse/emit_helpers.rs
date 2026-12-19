@@ -5,14 +5,16 @@
 use zed_hash::FastHashMap;
 use zed_span::Span;
 use zed_zir::{
-    EdgeFact, IdSpan, Node, NodeId, NodeKind, RegionId, RegionKind, ValueId, ValueOrigin,
+    EdgeFact, IdSpan, Node, NodeId, NodeKind, PrimOp, RegionId, RegionKind, ValueId, ValueOrigin,
     ZirModule, ZirType,
 };
 
 use crate::inline_small_clone::{alloc_value_pub, resolve_subst};
 
-use super::emit::{CollState, EmitCtx};
-use super::emit_zir::{emit_const_bool, emit_gamma_node, new_region};
+use super::emit::{CollState, EmitCtx, alloc_fused_body_region, rewrite_producer_region};
+use super::emit_zir::{
+    emit_const_bool, emit_gamma_node, emit_prim_node, emit_theta_node, new_region,
+};
 
 pub(super) fn emit_consumer_step_at_push(
     module: &mut ZirModule,
@@ -300,4 +302,155 @@ fn clone_node_kind(
         }
         other => other,
     }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "inner theta rewriter threads ZIR maps and consumer state context"
+)]
+pub(super) fn rewrite_producer_theta(
+    module: &mut ZirModule,
+    src_nid: NodeId,
+    src_body: RegionId,
+    src_ins: &[ValueId],
+    src_outs: &[ValueId],
+    dst_rid: RegionId,
+    val_map: &mut FastHashMap<ValueId, ValueId>,
+    coll_map: &mut FastHashMap<ValueId, CollState>,
+    ctx: &EmitCtx<'_>,
+) -> Option<()> {
+    let span = module.node_span(src_nid).unwrap_or(ctx.span);
+    let coll_slot = src_ins.iter().position(|v| coll_map.contains_key(v))?;
+    let init_coll = coll_map.get(&src_ins[coll_slot])?.clone();
+    let old_reg = module.regions.get(src_body)?;
+    let old_params = old_reg.params.clone();
+    let old_results = old_reg.results.clone();
+    let pure_slots: Vec<usize> = (0..src_ins.len()).filter(|&s| s != coll_slot).collect();
+    let (new_inits, new_facts) =
+        build_inner_theta_inits(module, src_ins, &pure_slots, &init_coll, val_map, ctx);
+    let (new_body, new_params) = alloc_fused_body_region(module, &new_facts);
+
+    let c_off = pure_slots.len();
+    let mut inner_val_map = val_map.clone();
+    for (k, &s) in pure_slots.iter().enumerate() {
+        inner_val_map.insert(old_params[s], new_params[k]);
+    }
+    let mut inner_coll_map = FastHashMap::default();
+    inner_coll_map.insert(
+        old_params[coll_slot],
+        CollState {
+            c_vals: new_params[c_off..c_off + ctx.kept_c_slots.len()].to_vec(),
+            alive: ctx
+                .has_early_exit
+                .then(|| *new_params.last().unwrap_or(&ValueId(0))),
+        },
+    );
+    rewrite_producer_region(
+        module,
+        src_body,
+        new_body,
+        &mut inner_val_map,
+        &mut inner_coll_map,
+        ctx,
+    )?;
+    finalize_inner_theta_results(
+        module,
+        new_body,
+        &old_results,
+        &pure_slots,
+        coll_slot,
+        &inner_val_map,
+        &inner_coll_map,
+        ctx,
+        span,
+    )?;
+    let (_, new_outs) = emit_theta_node(module, dst_rid, new_body, &new_inits, &new_facts, span);
+    for (k, &s) in pure_slots.iter().enumerate() {
+        val_map.insert(src_outs[s], new_outs[k]);
+    }
+    let out_c_vals = new_outs[c_off..c_off + ctx.kept_c_slots.len()].to_vec();
+    let out_alive = ctx
+        .has_early_exit
+        .then(|| new_outs[c_off + ctx.kept_c_slots.len()]);
+    coll_map.insert(
+        src_outs[coll_slot],
+        CollState {
+            c_vals: out_c_vals,
+            alive: out_alive,
+        },
+    );
+    Some(())
+}
+
+fn build_inner_theta_inits(
+    module: &ZirModule,
+    src_ins: &[ValueId],
+    pure_slots: &[usize],
+    init_coll: &CollState,
+    val_map: &FastHashMap<ValueId, ValueId>,
+    ctx: &EmitCtx<'_>,
+) -> (Vec<ValueId>, Vec<EdgeFact>) {
+    let cap = pure_slots.len() + ctx.c_facts.len() + usize::from(ctx.has_early_exit);
+    let mut inits = Vec::with_capacity(cap);
+    let mut facts = Vec::with_capacity(cap);
+    for &s in pure_slots {
+        inits.push(resolve_subst(val_map, src_ins[s]));
+        let mut f = module.edge_fact(src_ins[s]).cloned().unwrap_or_default();
+        f.domain = None;
+        f.fact_addr = None;
+        facts.push(f);
+    }
+    inits.extend_from_slice(&init_coll.c_vals);
+    facts.extend(ctx.c_facts.iter().cloned());
+    if let Some(av) = init_coll.alive {
+        inits.push(av);
+        facts.push(EdgeFact::typed(ZirType::Bool));
+    }
+    (inits, facts)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "inner theta result finalizer threads slot maps and early-exit context"
+)]
+fn finalize_inner_theta_results(
+    module: &mut ZirModule,
+    new_body: RegionId,
+    old_results: &[ValueId],
+    pure_slots: &[usize],
+    coll_slot: usize,
+    inner_val_map: &FastHashMap<ValueId, ValueId>,
+    inner_coll_map: &FastHashMap<ValueId, CollState>,
+    ctx: &EmitCtx<'_>,
+    span: Span,
+) -> Option<()> {
+    let inner_cont = resolve_subst(inner_val_map, old_results[0]);
+    let next_coll = inner_coll_map.get(&old_results[1 + coll_slot])?.clone();
+    let new_cont = if ctx.early_exit_short_circuit {
+        let av = next_coll.alive?;
+        emit_prim_node(
+            module,
+            new_body,
+            PrimOp::And,
+            &[inner_cont, av],
+            EdgeFact::typed(ZirType::Bool),
+            span,
+        )
+    } else {
+        inner_cont
+    };
+    let mut results = Vec::with_capacity(1 + pure_slots.len() + next_coll.c_vals.len() + 1);
+    results.push(new_cont);
+    for &s in pure_slots {
+        results.push(resolve_subst(inner_val_map, old_results[1 + s]));
+    }
+    results.extend_from_slice(&next_coll.c_vals);
+    if let Some(av) = next_coll.alive {
+        results.push(av);
+    }
+    let _ = module
+        .regions
+        .get_mut(new_body)
+        .map(|r| r.results = results);
+    Some(())
 }

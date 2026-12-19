@@ -52,6 +52,8 @@ pub mod cross_fn_fuse;
 pub mod cse_record_len;
 /// Interprocedural dead-argument and unused-return-slot elimination across private calls.
 pub mod dead_arg_elim;
+/// Provably unboxed `Int64` demanded-bits mask narrowing and bit-identity folding (`docs/TODO.md` §6.1).
+pub mod demanded_bits;
 /// Flat-arena e-graph congruence closure core with sorted AC multisets, framed BLAKE3 hashing, and `@cryptosafe` guards (`R7-02a/egraph-core`).
 pub mod egraph;
 /// Granlund-Montgomery constant-divisor division and modulo strength reduction (`fast_div_const`).
@@ -71,6 +73,8 @@ mod fold_plan_zir_map;
 pub mod fuse;
 /// Dominator-scoped path-sensitive constant/tag propagation and dead `Gamma` arm folding.
 pub mod gamma_const_fold;
+/// General `Gamma` common-expression hoisting and single-branch sinking (`docs/TODO.md` §6.1).
+pub mod gamma_hoist_sink;
 /// `Gamma` branch-predicate `EdgeFact` domain refinement (`Wave O8`).
 pub mod gamma_refine;
 /// Tuple-returning `Gamma` scalarization into multi-output `Gamma` joins (`Wave O25`).
@@ -88,6 +92,8 @@ mod inline_small_tests;
 mod inline_small_theta;
 /// Forward `O(V + E)` integer-interval `EdgeFact` tightening (`Wave O21`).
 pub mod int_interval_prop;
+/// Fail-closed untrusted PGO profile loader, codec, and advisory-only heuristic queries.
+pub mod pgo_profile;
 pub mod sm_fuse;
 pub use inline_small::{
     DEFAULT_MAX_GAMMA_PER_CALLEE, DEFAULT_MAX_INLINE_NODES, DEFAULT_MAX_THETA_PER_CALLEE,
@@ -232,6 +238,7 @@ pub use cross_fn_fuse::{
 };
 pub use cse_record_len::{CseRecordLenReport, cse_record_len, cse_record_len_validated};
 pub use dead_arg_elim::{DeadArgElimReport, eliminate_dead_args, eliminate_dead_args_validated};
+pub use demanded_bits::{DemandedBitsReport, narrow_demanded_bits, narrow_demanded_bits_validated};
 pub use egraph::{
     AcyclicityReport, BackoffScheduler, CanonicalDigests, ConstLattice, ConstPat, CostModel,
     DEFAULT_MAX_PAT_NODES, DefaultCostModel, EAcOp, EBinOp, EClassId, EGRAPH_HASH_DOMAIN, EGraph,
@@ -270,6 +277,9 @@ pub use fuse::{
 };
 pub use gamma_const_fold::{
     GammaConstFoldReport, fold_gamma_constants, fold_gamma_constants_validated,
+};
+pub use gamma_hoist_sink::{
+    GammaHoistSinkReport, hoist_and_sink_gamma, hoist_and_sink_gamma_validated,
 };
 pub use gamma_refine::{GammaRefineReport, refine_gamma_predicates};
 pub use gamma_tuple_split::{

@@ -10,7 +10,10 @@ use crate::eval_frames::Frame;
 use crate::family::is_contiguous_int_interval;
 use crate::fix_tx::{fix_pending_atom, value_contains_fix_pending};
 use crate::port::{PureRegionCtx, PureRegionKind};
-use crate::prim::eval_prim_scalar;
+use crate::prim::{
+    eval_binary_prim_vals, eval_prim_scalar, eval_unary_prim_val, is_fast_binary_scalar,
+    is_fast_unary_scalar,
+};
 use crate::term::{ParBoolOp, Prim, Term, TermId};
 use crate::value::Value;
 use crate::value_ord::value_has_lazy;
@@ -189,7 +192,7 @@ impl EvalSession<'_, '_> {
             return Ok(EvalOutcome::Value(fix_pending_atom()));
         }
         match prim {
-            Prim::Eq | Prim::Ne => break_to_outcome(self.eval_prim_eq_ne(prim, &args)),
+            Prim::Eq | Prim::Ne => Err(KernelError::TypeMismatch { prim }),
             Prim::At
             | Prim::ContainsKey
             | Prim::Count
@@ -204,11 +207,6 @@ impl EvalSession<'_, '_> {
             p if p.is_coll_prim() => self.eval_coll_prim(p, args),
             p if p.is_r3_prim() => self.eval_r3_prim(p, args),
             Prim::TupleGet => self.eval_tuple_get_prim(args),
-            Prim::Min | Prim::Max | Prim::Lt | Prim::Le | Prim::Gt | Prim::Ge
-                if args.iter().any(value_has_lazy) =>
-            {
-                break_to_outcome(self.eval_lazy_order_prim(prim, args))
-            }
             _ => eval_prim_scalar(prim, &args, self.atoms).map(EvalOutcome::Value),
         }
     }
@@ -244,10 +242,21 @@ impl EvalSession<'_, '_> {
         eval_prim_scalar(Prim::TupleGet, &args, self.atoms).map(EvalOutcome::Value)
     }
 
-    fn eval_prim_eq_ne(&mut self, prim: Prim, args: &[Value]) -> Result<EvalOutcome, EvalBreak> {
-        let [lhs, rhs] = args else {
-            return Err(KernelError::TypeMismatch { prim }.into());
-        };
+    fn eval_eq_ne_vals(
+        &mut self,
+        prim: Prim,
+        lhs: &Value,
+        rhs: &Value,
+    ) -> Result<EvalOutcome, EvalBreak> {
+        if !value_has_lazy(lhs) && !value_has_lazy(rhs) {
+            let eq =
+                crate::value::try_surface_eq(lhs, rhs).ok_or(KernelError::TypeMismatch { prim })?;
+            return Ok(EvalOutcome::Value(Value::Bool(if prim == Prim::Eq {
+                eq
+            } else {
+                !eq
+            })));
+        }
         let lhs_m = self.materialize_finite_lazy_deep(lhs.clone())?;
         let rhs_m = self.materialize_finite_lazy_deep(rhs.clone())?;
         if self.in_fix_discovery()
@@ -255,9 +264,71 @@ impl EvalSession<'_, '_> {
         {
             return Ok(EvalOutcome::Value(fix_pending_atom()));
         }
-        eval_prim_scalar(prim, &[lhs_m, rhs_m], self.atoms)
-            .map(EvalOutcome::Value)
-            .map_err(EvalBreak::Err)
+        let eq = crate::value::try_surface_eq(&lhs_m, &rhs_m)
+            .ok_or(KernelError::TypeMismatch { prim })?;
+        Ok(EvalOutcome::Value(Value::Bool(if prim == Prim::Eq {
+            eq
+        } else {
+            !eq
+        })))
+    }
+
+    pub(crate) fn try_start_scalar_prim(
+        prim: Prim,
+        args: &[TermId],
+        frames: &mut Vec<Frame>,
+    ) -> Option<StepTarget> {
+        match args {
+            [a0] if is_fast_unary_scalar(prim) => {
+                frames.push(Frame::Prim1(prim));
+                Some(StepTarget::Eval(*a0))
+            }
+            [a0, a1] if is_fast_binary_scalar(prim) => {
+                frames.push(Frame::Prim2Lhs(prim, *a1));
+                Some(StepTarget::Eval(*a0))
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn apply_prim1_fast(
+        &mut self,
+        prim: Prim,
+        val: Value,
+    ) -> Result<FrameResult, KernelError> {
+        if self.in_fix_discovery() && value_contains_fix_pending(&val) {
+            return Ok(FrameResult::Next(StepTarget::Apply(fix_pending_atom())));
+        }
+        eval_unary_prim_val(prim, &val).map(|v| FrameResult::Next(StepTarget::Apply(v)))
+    }
+
+    pub(crate) fn apply_prim2_fast(
+        &mut self,
+        prim: Prim,
+        lhs: Value,
+        rhs: Value,
+    ) -> Result<FrameResult, KernelError> {
+        if self.in_fix_discovery()
+            && (value_contains_fix_pending(&lhs) || value_contains_fix_pending(&rhs))
+        {
+            return Ok(FrameResult::Next(StepTarget::Apply(fix_pending_atom())));
+        }
+        match prim {
+            Prim::Eq | Prim::Ne => {
+                break_to_outcome(self.eval_eq_ne_vals(prim, &lhs, &rhs)).map(outcome_to_frame)
+            }
+            Prim::TupleGet if matches!(lhs, Value::Lazy(_)) => self
+                .eval_tuple_get_prim(vec![lhs, rhs])
+                .map(outcome_to_frame),
+            Prim::Min | Prim::Max | Prim::Lt | Prim::Le | Prim::Gt | Prim::Ge
+                if value_has_lazy(&lhs) || value_has_lazy(&rhs) =>
+            {
+                break_to_outcome(self.eval_lazy_order_prim(prim, vec![lhs, rhs]))
+                    .map(outcome_to_frame)
+            }
+            _ => eval_binary_prim_vals(prim, &lhs, &rhs, self.atoms)
+                .map(|v| FrameResult::Next(StepTarget::Apply(v))),
+        }
     }
 
     /// Evaluates `var[idx_val]` for `TupleGet`, `At`, `MapGet`, and `BytesGet`
@@ -384,5 +455,31 @@ impl EvalSession<'_, '_> {
             })),
             _ => None,
         }
+    }
+}
+
+pub(crate) fn apply_record_with(
+    updates: &[(SymId, TermId)],
+    vals: Vec<Value>,
+) -> Result<FrameResult, KernelError> {
+    let mut iter = vals.into_iter();
+    let fallback_sym = updates.first().map_or(SymId(0), |&(n, _)| n);
+    let mut base = iter.next().ok_or(KernelError::MissingField(fallback_sym))?;
+    match base {
+        Value::Atom { .. } => Ok(FrameResult::Next(StepTarget::Apply(base))),
+        Value::Record(ref mut map) => {
+            for (&(name, _), val) in updates.iter().zip(iter) {
+                *map.get_mut(&name).ok_or(KernelError::MissingField(name))? = val;
+            }
+            Ok(FrameResult::Next(StepTarget::Apply(base)))
+        }
+        _ => Err(KernelError::MissingField(fallback_sym)),
+    }
+}
+
+fn outcome_to_frame(outcome: EvalOutcome) -> FrameResult {
+    match outcome {
+        EvalOutcome::Value(v) => FrameResult::Next(StepTarget::Apply(v)),
+        dep @ EvalOutcome::UndefinedDep { .. } => FrameResult::Suspend(dep),
     }
 }

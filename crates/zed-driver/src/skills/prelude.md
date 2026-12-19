@@ -14,11 +14,11 @@ Demand-linked automatically whenever referenced (zero unused prelude code in bin
 ## Using Prelude Helpers Directly
 
 ```zed
-main() -> int = {
-    c = clamp(42, 0, 10);
-    s = sign(-7);
-    e = if is_even(c) { 1 } else { 0 };
-    g = gcd(24, 18);
-    c + s + e + g
-};
+main() -> int {
+  c = clamp(42, 0, 10);
+  s = sign(-7);
+  e = if is_even(c) { 1 } else { 0 };
+  g = gcd(24, 18);
+  c + s + e + g
+}
 ```

@@ -77,6 +77,7 @@ pub struct EvalSession<'a, 'p> {
     pub(crate) func_memo: Option<Box<FuncMemoState>>,
     pub(crate) value_trace: Option<Box<EvalValueTrace>>,
     pub(crate) ext_store_state: Option<Box<dyn std::any::Any>>,
+    pub(crate) scratch_frames: Vec<Frame>,
 }
 
 pub(crate) enum FoldOpEval {
@@ -128,6 +129,7 @@ impl<'a, 'p> EvalSession<'a, 'p> {
             func_memo: None,
             value_trace: None,
             ext_store_state: None,
+            scratch_frames: Vec::new(),
         }
     }
 
@@ -200,7 +202,7 @@ impl<'a, 'p> EvalSession<'a, 'p> {
 
     /// Core explicit iterative stack-machine loop (zero native recursion).
     pub(crate) fn eval_term_internal(&mut self, root: TermId) -> Result<EvalOutcome, KernelError> {
-        let mut frames: Vec<Frame> = Vec::new();
+        let mut frames = std::mem::take(&mut self.scratch_frames);
         let mut target = StepTarget::Eval(root);
 
         let outcome = loop {
@@ -235,6 +237,7 @@ impl<'a, 'p> EvalSession<'a, 'p> {
         };
 
         self.unwind_all_eval_frames(&mut frames);
+        self.scratch_frames = frames;
         outcome
     }
 
@@ -280,10 +283,11 @@ impl<'a, 'p> EvalSession<'a, 'p> {
                 Ok(StepTarget::Eval(*target))
             }
             Term::Prim { prim, args } => {
-                if matches!(
-                    prim,
-                    Prim::TupleGet | Prim::At | Prim::MapGet | Prim::BytesGet
-                ) && let [base_tid, idx_tid] = args.as_slice()
+                if let [base_tid, idx_tid] = args.as_slice()
+                    && matches!(
+                        prim,
+                        Prim::TupleGet | Prim::At | Prim::MapGet | Prim::BytesGet
+                    )
                     && let Some(Term::Var(var)) = self.arena.get(*base_tid)
                     && self.lookup_var_ref(*var).is_some()
                 {
@@ -300,6 +304,9 @@ impl<'a, 'p> EvalSession<'a, 'p> {
                     if *prim == Prim::SetMake {
                         return Ok(StepTarget::Apply(self.make_pset(BTreeMap::new())));
                     }
+                }
+                if let Some(next) = Self::try_start_scalar_prim(*prim, args, frames) {
+                    return Ok(next);
                 }
                 start_seq_term(self.arena, tid, None, frames)
             }
@@ -329,11 +336,7 @@ impl<'a, 'p> EvalSession<'a, 'p> {
             }
             Frame::ExitLoopScope { .. } => Ok(FrameResult::Next(StepTarget::Apply(val))),
             Frame::LetValue { name, body } => {
-                if self.value_trace.is_some() {
-                    self.trace_var_bind(name, &val);
-                }
-                let prev = self.env.insert(name, val);
-                frames.push(Frame::RestoreBind { name, prev });
+                self.bind_traced_var(name, val, frames);
                 Ok(FrameResult::Next(StepTarget::Eval(body)))
             }
             Frame::IfCond { then_br, else_br } => match val {
@@ -353,6 +356,12 @@ impl<'a, 'p> EvalSession<'a, 'p> {
                 other => self.eval_collection_field(other, field),
             },
             Frame::VarIndex { prim, var } => self.apply_var_index_fast(prim, var, val),
+            Frame::Prim1(prim) => self.apply_prim1_fast(prim, val),
+            Frame::Prim2Lhs(prim, rhs) => {
+                frames.push(Frame::Prim2Rhs(prim, val));
+                Ok(FrameResult::Next(StepTarget::Eval(rhs)))
+            }
+            Frame::Prim2Rhs(prim, lhs) => self.apply_prim2_fast(prim, lhs, val),
             Frame::RangeStart { end, inclusive } => apply_range_start(val, end, inclusive, frames),
             Frame::RangeEnd { start, inclusive } => range_end(start, val, inclusive, self.atoms),
             Frame::SeqEval {
@@ -396,11 +405,7 @@ impl<'a, 'p> EvalSession<'a, 'p> {
             && atoms.contains(name)
         {
             if let Some(sym) = *bind {
-                if self.value_trace.is_some() {
-                    self.trace_var_bind(sym, &val);
-                }
-                let prev = self.env.insert(sym, val);
-                frames.push(Frame::RestoreBind { name: sym, prev });
+                self.bind_traced_var(sym, val, frames);
             }
             return Ok(FrameResult::Next(StepTarget::Eval(*fallback)));
         }
@@ -442,8 +447,7 @@ impl<'a, 'p> EvalSession<'a, 'p> {
         if args.is_empty() {
             return self.invoke_closure_frame(val, Vec::new(), frames);
         }
-        let next = start_seq_term(self.arena, tid, Some(val), frames)?;
-        Ok(FrameResult::Next(next))
+        start_seq_term(self.arena, tid, Some(val), frames).map(FrameResult::Next)
     }
 
     fn finish_seq(
@@ -469,7 +473,7 @@ impl<'a, 'p> EvalSession<'a, 'p> {
                 Ok(FrameResult::Next(StepTarget::Apply(Value::Record(map))))
             }
             Some(Term::RecordWith { updates, .. }) => {
-                crate::eval_frames::apply_record_with(updates, vals)
+                crate::eval_dispatch::apply_record_with(updates, vals)
             }
             Some(Term::Prim { prim, .. }) => {
                 if matches!(

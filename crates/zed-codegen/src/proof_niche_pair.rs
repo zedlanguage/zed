@@ -4,8 +4,8 @@
 
 use zed_ds::{DenseMap, Id};
 use zed_zir::{
-    ApplyTarget, CanonicalNicheContext, CanonicalNicheKind, ConstVal, FuncId, ModuleRcPlan,
-    NodeKind, PrimOp, RcOp, RegionId, ValueId, ZirModule, ZirType, classify_canonical_niche,
+    ApplyTarget, ConstVal, FuncId, ModuleRcPlan, NodeKind, PrimOp, RcOp, RegionId, ValueId,
+    ZirModule, ZirType,
 };
 
 use crate::abi_map::ValRepr;
@@ -13,32 +13,27 @@ use crate::abi_map::ValRepr;
 /// Extracts the single bare sentinel atom ID when `ty` is a closed pair-tree union
 /// (`#atom | (a, b)`) classified as `CanonicalNicheKind::NichedPtr { bare_atom_count: 1 }`.
 fn niched_pair_sentinel(ty: &ZirType) -> Option<u32> {
-    let info = classify_canonical_niche(ty, None, CanonicalNicheContext::default());
-    if !matches!(
-        info.kind,
-        CanonicalNicheKind::NichedPtr { bare_atom_count: 1 }
-    ) {
-        return None;
-    }
     let ZirType::Union(variants) = ty else {
         return None;
     };
-    let mut pair_elems: Option<&[ZirType]> = None;
+    let mut has_pair = false;
     let mut sentinel: Option<u32> = None;
     for v in variants {
         match v {
-            ZirType::Atom(Some(s)) if sentinel.is_none() => sentinel = Some(s.0),
-            ZirType::Tuple(elems) if elems.len() == 2 && pair_elems.is_none() => {
-                pair_elems = Some(elems.as_slice());
+            ZirType::Atom(Some(s)) if sentinel.is_none() || sentinel == Some(s.0) => {
+                sentinel = Some(s.0);
             }
+            ZirType::Tuple(elems) if elems.len() == 2 => has_pair = true,
             _ => return None,
         }
     }
-    let s = sentinel?;
-    let elems = pair_elems?;
-    elems
+    let s = has_pair.then_some(sentinel?)?;
+    variants
         .iter()
-        .all(|e| is_compatible_boxed_type(e, s))
+        .all(|v| match v {
+            ZirType::Tuple(elems) => elems.iter().all(|e| is_compatible_boxed_type(e, s)),
+            _ => true,
+        })
         .then_some(s)
 }
 
@@ -174,7 +169,12 @@ fn is_compatible_boxed_type(ty: &ZirType, sentinel: u32) -> bool {
         ZirType::Tuple(elems) => {
             elems.len() == 2 && elems.iter().all(|e| is_compatible_boxed_type(e, sentinel))
         }
-        ZirType::Union(_) => niched_pair_sentinel(ty) == Some(sentinel),
+        ZirType::Union(variants) => {
+            !variants.is_empty()
+                && variants
+                    .iter()
+                    .all(|v| is_compatible_boxed_type(v, sentinel))
+        }
         _ => false,
     }
 }
@@ -269,6 +269,9 @@ fn link_and_audit_nodes(
                     disqualified,
                 );
             }
+            NodeKind::Theta { body } => {
+                link_theta(module, body, inputs, outputs, uf, disqualified);
+            }
             _ => {
                 mark_all(inputs, disqualified);
                 mark_all(outputs, disqualified);
@@ -316,7 +319,8 @@ fn link_gamma(
     uf: &mut UnionFind,
     disqualified: &mut [bool],
 ) {
-    if let Some(&pred) = inputs.first()
+    if branches.len() != 2
+        && let Some(&pred) = inputs.first()
         && let Some(slot) = disqualified.get_mut(pred.index())
     {
         *slot = true;
@@ -342,9 +346,45 @@ fn link_gamma(
     }
 }
 
+fn link_theta(
+    module: &ZirModule,
+    body: RegionId,
+    inputs: &[ValueId],
+    outputs: &[ValueId],
+    uf: &mut UnionFind,
+    disqualified: &mut [bool],
+) {
+    let reg = match module.regions.get(body) {
+        Some(reg)
+            if reg.params.len() == inputs.len()
+                && reg.results.len() == inputs.len() + 1
+                && outputs.len() == inputs.len() =>
+        {
+            reg
+        }
+        _ => {
+            mark_all(inputs, disqualified);
+            mark_all(outputs, disqualified);
+            disqualify_region_boundary(module, body, disqualified);
+            return;
+        }
+    };
+    if let Some(&cond) = reg.results.first()
+        && let Some(slot) = disqualified.get_mut(cond.index())
+    {
+        *slot = true;
+    }
+    for i in 0..inputs.len() {
+        let p = reg.params[i].index();
+        uf.union(inputs[i].index(), p);
+        uf.union(p, reg.results[i + 1].index());
+        uf.union(p, outputs[i].index());
+    }
+}
+
 fn disqualify_subregions(module: &ZirModule, kind: NodeKind, disqualified: &mut [bool]) {
     match kind {
-        NodeKind::Theta { body } | NodeKind::Lambda { body, .. } => {
+        NodeKind::Lambda { body, .. } => {
             disqualify_region_boundary(module, body, disqualified);
         }
         NodeKind::ParBool { branches, .. }
@@ -414,5 +454,44 @@ fn mark_all(vids: &[ValueId], disqualified: &mut [bool]) {
         if let Some(slot) = disqualified.get_mut(v.index()) {
             *slot = true;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn niche_pair_edge_guards() {
+        let leaf = ZirType::Atom(Some(zed_intern::SymId(7)));
+        assert_eq!(niched_pair_sentinel(&ZirType::Union(vec![leaf])), None);
+        let (mut uf, mut m, mut dq) = (UnionFind::new(5), ZirModule::new(), vec![false; 5]);
+        let v = ValueId::from_u32;
+        assert_eq!(uf.find(9), 9);
+        uf.union(9, 0);
+        link_theta(
+            &m,
+            RegionId::from_u32(0),
+            &[v(0)],
+            &[v(0)],
+            &mut uf,
+            &mut dq,
+        );
+        assert!(dq[0]);
+        let rid = m.regions.push(zed_zir::Region {
+            kind: zed_zir::RegionKind::Function,
+            params: vec![v(1)],
+            nodes: Vec::new(),
+            results: vec![v(2), v(3)],
+        });
+        link_theta(&m, rid, &[v(0)], &[v(4)], &mut uf, &mut dq);
+        assert!(dq[2] && uf.find(0) == uf.find(4));
+        let lam = NodeKind::Lambda {
+            body: rid,
+            param_count: 0,
+            result_count: 0,
+        };
+        disqualify_subregions(&m, lam, &mut dq);
+        assert!(dq[1] && dq[3]);
     }
 }

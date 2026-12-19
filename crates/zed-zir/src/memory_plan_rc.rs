@@ -40,10 +40,21 @@ impl Analyzer<'_> {
                         .get(from.index())
                         .copied()
                         .unwrap_or(LiveState::dynamic());
-                    st.local_handles = 0;
-                    st.exact_rc = 0;
-                    st.linearly_consumed_locally = true;
-                    self.consumed_local.insert(from.index());
+                    let outer_loop = self.is_outer_in_theta(from, rid, in_theta);
+                    if !in_par && !outer_loop && st.is_provably_unique() {
+                        st.local_handles = 0;
+                        st.exact_rc = 0;
+                        st.linearly_consumed_locally = true;
+                        if from.index() < self.branch_consumed.len() {
+                            self.branch_consumed[from.index()] = true;
+                        }
+                    } else {
+                        st.local_handles = 0;
+                        st.exact_rc = 0;
+                        st.escaped = true;
+                        st.card = StaticCard::Dynamic;
+                        self.stack_disqualified.insert(from.index());
+                    }
                     self.write_live(from, st);
                 }
                 RcOp::DismantleTake { dst, .. } => {
@@ -93,7 +104,9 @@ impl Analyzer<'_> {
             st.local_handles = 0;
             st.exact_rc = 0;
             st.linearly_consumed_locally = true;
-            self.consumed_local.insert(v.index());
+            if v.index() < self.branch_consumed.len() {
+                self.branch_consumed[v.index()] = true;
+            }
         } else if idx < 64 && !in_par && !outer_loop && st.is_provably_non_immortal_shared() {
             *shared_drop_mask |= 1u64 << idx;
             st.local_handles = st.local_handles.saturating_sub(1);
@@ -103,11 +116,13 @@ impl Analyzer<'_> {
             } else {
                 StaticCard::KnownShared
             };
+            self.stack_disqualified.insert(v.index());
         } else {
             st.local_handles = st.local_handles.saturating_sub(1);
             st.exact_rc = 0;
             st.escaped = true;
             st.card = StaticCard::Dynamic;
+            self.stack_disqualified.insert(v.index());
         }
         self.write_live(v, st);
     }

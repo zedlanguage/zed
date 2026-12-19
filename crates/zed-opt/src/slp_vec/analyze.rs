@@ -262,7 +262,7 @@ fn match_arith_packs(
         &mut arith_cands,
     );
     arith_cands.extend(pack_fallback_buckets(
-        cfg, reg_nodes, eligible, &claimed, acc,
+        module, cfg, reg_nodes, eligible, &claimed, acc,
     ));
     arith_cands
 }
@@ -336,6 +336,7 @@ fn collect_candidate(
 }
 
 fn pack_fallback_buckets(
+    module: &ZirModule,
     cfg: &SlpConfig,
     reg_nodes: &[NodeId],
     eligible: &EligibleMap,
@@ -364,7 +365,7 @@ fn pack_fallback_buckets(
     let mut cands = Vec::new();
     for key in keys {
         if let Some(items) = buckets.get_mut(&key) {
-            items.sort_unstable_by_key(|&(nid, _)| nid);
+            items.sort_unstable_by_key(|&(nid, _)| super::mem::producer_affinity_key(module, nid));
             let max_lanes = cfg.target.lanes_for(key.2).min(MAX_SLP_LANES);
             let mut pos = 0usize;
             while items.len() - pos >= 2 {
@@ -389,3 +390,7 @@ fn pack_fallback_buckets(
     }
     cands
 }
+
+#[cfg(test)]
+#[path = "f64_3d_tests.rs"]
+mod f64_3d_tests;

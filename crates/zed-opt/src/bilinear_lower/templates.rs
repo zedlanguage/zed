@@ -378,9 +378,7 @@ pub fn eval_bilinear_cert_exact(
     }
     let mut out = Vec::with_capacity(cert.dim_c as usize);
     for num in c_scaled {
-        let Ok(q) = num.div_floor(&cert.scale) else {
-            return Err(BilinearLowerError::InvalidProblemSize { size: 0 });
-        };
+        let q = num.div_floor(&cert.scale).ok().unwrap_or(Int::zero());
         out.push(q);
     }
     Ok(out)

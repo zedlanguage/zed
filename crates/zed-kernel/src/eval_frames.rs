@@ -131,6 +131,9 @@ pub(crate) enum Frame {
         prim: Prim,
         var: SymId,
     },
+    Prim1(Prim),
+    Prim2Lhs(Prim, TermId),
+    Prim2Rhs(Prim, Value),
     RangeStart {
         end: Option<TermId>,
         inclusive: bool,
@@ -364,8 +367,9 @@ pub(crate) fn apply_match_arms(
     val: &Value,
     frames: &mut Vec<Frame>,
 ) -> Result<FrameResult, KernelError> {
+    let mut bindings = Vec::new();
     for arm in arms {
-        let mut bindings = Vec::new();
+        bindings.clear();
         if match_pattern(&arm.pattern, val, families, &mut bindings) {
             for (sym, bval) in bindings {
                 let prev = env.insert(sym, bval);
@@ -377,45 +381,64 @@ pub(crate) fn apply_match_arms(
     Err(KernelError::NonExhaustiveMatch)
 }
 
+fn match_leaf(
+    pat: &Pattern,
+    val: &Value,
+    families: &crate::family::FamilyArena,
+    bindings: &mut Vec<(SymId, Value)>,
+) -> Option<bool> {
+    match pat {
+        Pattern::Wildcard => Some(true),
+        Pattern::Bind(sym) => {
+            bindings.push((*sym, val.clone()));
+            Some(true)
+        }
+        Pattern::Lit(lit) => Some(match (lit, val) {
+            (Value::Tuple(_), Value::Lazy(fid)) => families
+                .pvec_root(*fid)
+                .is_some_and(|r| surface_eq(lit, &Value::Tuple(families.pvecs.to_vec(r)))),
+            (Value::Bytes(_), Value::Lazy(fid)) => families
+                .pbytes_root(*fid)
+                .is_some_and(|r| surface_eq(lit, &Value::Bytes(families.pbytes.to_vec(r)))),
+            (Value::Family(_), Value::Lazy(fid)) => match families.get(*fid) {
+                Some(LazyFamilyNode::PMap { root }) => {
+                    surface_eq(lit, &Value::Family(families.pmaps.to_btree(*root)))
+                }
+                _ => false,
+            },
+            _ => surface_eq(lit, val),
+        }),
+        Pattern::AnyAtom(maybe_sym) => {
+            if !val.is_atom() {
+                return Some(false);
+            }
+            if let Some(sym) = maybe_sym {
+                bindings.push((*sym, val.clone()));
+            }
+            Some(true)
+        }
+        _ => None,
+    }
+}
+
 fn match_pattern(
     pattern: &Pattern,
     value: &Value,
     families: &crate::family::FamilyArena,
     bindings: &mut Vec<(SymId, Value)>,
 ) -> bool {
+    if let Some(res) = match_leaf(pattern, value, families, bindings) {
+        return res;
+    }
     let mut work: Vec<(&Pattern, &Value)> = vec![(pattern, value)];
     while let Some((pat, val)) = work.pop() {
+        if let Some(res) = match_leaf(pat, val, families, bindings) {
+            if !res {
+                return false;
+            }
+            continue;
+        }
         match pat {
-            Pattern::Wildcard => {}
-            Pattern::Bind(sym) => bindings.push((*sym, val.clone())),
-            Pattern::Lit(lit) => {
-                let eq = match (lit, val) {
-                    (Value::Tuple(_), Value::Lazy(fid)) => families
-                        .pvec_root(*fid)
-                        .is_some_and(|r| surface_eq(lit, &Value::Tuple(families.pvecs.to_vec(r)))),
-                    (Value::Bytes(_), Value::Lazy(fid)) => families
-                        .pbytes_root(*fid)
-                        .is_some_and(|r| surface_eq(lit, &Value::Bytes(families.pbytes.to_vec(r)))),
-                    (Value::Family(_), Value::Lazy(fid)) => match families.get(*fid) {
-                        Some(LazyFamilyNode::PMap { root }) => {
-                            surface_eq(lit, &Value::Family(families.pmaps.to_btree(*root)))
-                        }
-                        _ => false,
-                    },
-                    _ => surface_eq(lit, val),
-                };
-                if !eq {
-                    return false;
-                }
-            }
-            Pattern::AnyAtom(maybe_sym) => {
-                if !val.is_atom() {
-                    return false;
-                }
-                if let Some(sym) = maybe_sym {
-                    bindings.push((*sym, val.clone()));
-                }
-            }
             Pattern::Atom { name, payload } => {
                 let Value::Atom {
                     name: vn,
@@ -429,13 +452,8 @@ fn match_pattern(
                 }
             }
             Pattern::Tuple(pats) => match val {
-                Value::Tuple(vals) => {
-                    if pats.len() != vals.len() {
-                        return false;
-                    }
-                    for (sp, sv) in pats.iter().zip(vals.iter()).rev() {
-                        work.push((sp, sv));
-                    }
+                Value::Tuple(vals) if pats.len() == vals.len() => {
+                    work.extend(pats.iter().zip(vals.iter()).rev());
                 }
                 Value::Lazy(fid) => {
                     let Some(root) = families.pvec_root(*fid) else {
@@ -453,6 +471,7 @@ fn match_pattern(
                 }
                 _ => return false,
             },
+            _ => return false,
         }
     }
     true
@@ -476,24 +495,5 @@ impl EvalSession<'_, '_> {
         args: Vec<Value>,
     ) -> Result<EvalOutcome, KernelError> {
         self.apply_closure_with_fuel(callee, args)
-    }
-}
-
-pub(crate) fn apply_record_with(
-    updates: &[(SymId, TermId)],
-    vals: Vec<Value>,
-) -> Result<FrameResult, KernelError> {
-    let mut iter = vals.into_iter();
-    let fallback_sym = updates.first().map_or(SymId(0), |&(n, _)| n);
-    let mut base = iter.next().ok_or(KernelError::MissingField(fallback_sym))?;
-    match base {
-        Value::Atom { .. } => Ok(FrameResult::Next(StepTarget::Apply(base))),
-        Value::Record(ref mut map) => {
-            for (&(name, _), val) in updates.iter().zip(iter) {
-                *map.get_mut(&name).ok_or(KernelError::MissingField(name))? = val;
-            }
-            Ok(FrameResult::Next(StepTarget::Apply(base)))
-        }
-        _ => Err(KernelError::MissingField(fallback_sym)),
     }
 }

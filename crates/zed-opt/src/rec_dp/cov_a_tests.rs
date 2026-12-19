@@ -486,3 +486,13 @@ fn analyze_rejection_edges_and_deep_value_resolution() -> Res {
     assert_ne!(resolve_value(&m2, root, &parent, cur_v), ps[0]);
     Ok(())
 }
+
+pub(super) fn r2_pr(
+    b: &mut ModuleBuilder,
+    r: zed_zir::RegionId,
+    op: PrimOp,
+    ins: &[ValueId],
+) -> Result<ValueId, Box<dyn std::error::Error>> {
+    use super::lower_tests::{i_f, sp};
+    Ok(b.emit_prim(r, op, ins, i_f(), sp())?.1)
+}

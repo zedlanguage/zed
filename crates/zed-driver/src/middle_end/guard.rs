@@ -211,6 +211,9 @@ pub(super) fn run_wave_o8_pre_fusion_passes(
         certify_and_verify_middle_end_pass(MiddleEndPassKind::WaveO8, &before_o8, opt, o8_changes)?;
         report.cert_steps += 1;
     }
+    drop(before_o8);
+    let gh = zed_opt::hoist_and_sink_gamma_validated(opt);
+    let db = zed_opt::narrow_demanded_bits_validated(opt);
     Ok(pc.changed()
         | gcf.changed()
         | rs.changed()
@@ -218,7 +221,9 @@ pub(super) fn run_wave_o8_pre_fusion_passes(
         | fdc.changed()
         | sb.changed()
         | (gs.gammas_split > 0)
-        | (o8_changes > 0))
+        | (o8_changes > 0)
+        | gh.changed()
+        | db.changed())
 }
 
 pub(super) fn run_loop_nest_passes(

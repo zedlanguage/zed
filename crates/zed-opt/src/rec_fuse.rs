@@ -191,7 +191,6 @@ pub fn optimize_rec_fuse(
     });
     let any_enabled =
         (config.enable_deforest || config.enable_trmc_stage_fuse || config.enable_container_fuse)
-            && module.cryptosafe_funcs.is_empty()
             && !has_unclonable_par;
     let out_module =
         if config.opt_level == OptLevel::Release && config.max_fusions > 0 && any_enabled {

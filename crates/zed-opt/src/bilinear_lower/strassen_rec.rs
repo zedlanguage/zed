@@ -48,10 +48,7 @@ pub(super) fn recursive_strassen_error_bounds(
         ));
     }
     let denom = one.sub(&bu);
-    let gamma_b = match bu.div(&denom) {
-        Ok(g) => g,
-        Err(_) => bu.add(&bu),
-    };
+    let gamma_b = bu.div(&denom).ok().unwrap_or(bu);
     let mut coeff = gamma_b.mul(&b_rat);
 
     // Exact Winograd per-level amplification: max output combines 4 of 7 products
@@ -199,6 +196,62 @@ mod tests {
         };
         assert!(matches!(
             check_recursive_budget(&spec_both, &tot_abs, tot_rel.as_ref()),
+            Err(BilinearLowerError::FpTaylorVerification(
+                FpTaylorError::BudgetExceeded { .. }
+            ))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn recursive_strassen_rel_bound_both_and_overflow_guard() -> Result<(), Box<dyn Error>> {
+        let pos = RatInterval::new(Rat::from_int(Int::from(1)), Rat::from_int(Int::from(2)))
+            .ok_or("pos")?;
+        let neg = RatInterval::new(Rat::from_int(Int::from(-4)), Rat::from_int(Int::from(-2)))
+            .ok_or("neg")?;
+        let spec_both = FloatStrassenSpec {
+            format: FpFormat::F64,
+            budget: ErrorBudget::Both {
+                abs: Rat::from_int(Int::from(10)),
+                rel: Rat::from_int(Int::from(10)),
+            },
+            a_domain: neg.clone(),
+            b_domain: pos.clone(),
+        };
+        let zero = Rat::from_int(Int::zero());
+        let (tot_abs, tot_rel) = recursive_strassen_error_bounds(&spec_both, 256, 32, &zero)?;
+        assert!(tot_rel.is_some());
+        check_recursive_budget(&spec_both, &tot_abs, tot_rel.as_ref())?;
+        let spec_tight = FloatStrassenSpec {
+            budget: ErrorBudget::Rel(Rat::from_int(Int::zero())),
+            a_domain: pos.clone(),
+            b_domain: neg,
+            ..spec_both
+        };
+        assert!(matches!(
+            check_recursive_budget(&spec_tight, &tot_abs, tot_rel.as_ref()),
+            Err(BilinearLowerError::FpTaylorVerification(
+                FpTaylorError::BudgetExceeded { .. }
+            ))
+        ));
+        let huge_abs = FloatStrassenSpec {
+            format: FpFormat::F32,
+            budget: ErrorBudget::Abs(Rat::from_int(Int::one())),
+            a_domain: pos.clone(),
+            b_domain: pos.clone(),
+        };
+        assert!(matches!(
+            recursive_strassen_error_bounds(&huge_abs, 1 << 24, 1 << 25, &zero),
+            Err(BilinearLowerError::FpTaylorVerification(
+                FpTaylorError::BudgetExceeded { .. }
+            ))
+        ));
+        let huge_rel = FloatStrassenSpec {
+            budget: ErrorBudget::Rel(Rat::from_int(Int::one())),
+            ..huge_abs
+        };
+        assert!(matches!(
+            recursive_strassen_error_bounds(&huge_rel, 1 << 24, 1 << 25, &zero),
             Err(BilinearLowerError::FpTaylorVerification(
                 FpTaylorError::BudgetExceeded { .. }
             ))

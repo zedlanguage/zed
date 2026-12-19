@@ -15,6 +15,27 @@ fn ord_to_i32(ord: Ordering) -> i32 {
     }
 }
 
+#[inline]
+fn word_or_err(res: Result<Word, crate::heap::RtError>) -> Word {
+    res.unwrap_or_else(|err| error_atom(&err))
+}
+
+#[expect(
+    unsafe_code,
+    reason = "centralized null-checked mutable RtContext C-ABI dispatch"
+)]
+#[inline]
+unsafe fn with_mut_word(
+    ctx: *mut RtContext,
+    f: impl FnOnce(&mut RtContext) -> Result<Word, crate::heap::RtError>,
+) -> Word {
+    // SAFETY: Caller upholds C-ABI exclusive-context precondition on `ctx`.
+    let Some(c) = (unsafe { ctx_mut(ctx) }) else {
+        return Word::atom(builtin_atom::TYPE_MISMATCH);
+    };
+    word_or_err(f(c))
+}
+
 /// Allocates an empty persistent vector (`ObjTag::PVecRoot`).
 ///
 /// # Safety
@@ -22,14 +43,8 @@ fn ord_to_i32(ord: Ordering) -> i32 {
 #[expect(unsafe_code, reason = "C-ABI empty persistent vector constructor")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zed_rt_pvec_empty(ctx: *mut RtContext) -> Word {
-    // SAFETY: Forwarded to `ctx_mut` with caller's exclusive context precondition.
-    let Some(c) = (unsafe { ctx_mut(ctx) }) else {
-        return Word::atom(builtin_atom::TYPE_MISMATCH);
-    };
-    match c.heap.alloc_pvec_empty() {
-        Ok(w) => w,
-        Err(ref err) => error_atom(err),
-    }
+    // SAFETY: Forwarded to `with_mut_word` with caller's exclusive context precondition.
+    unsafe { with_mut_word(ctx, |c| c.heap.alloc_pvec_empty()) }
 }
 
 /// Allocates a persistent vector populated from `(ptr, len)`.
@@ -49,10 +64,7 @@ pub unsafe extern "C" fn zed_rt_pvec_new(
     else {
         return Word::atom(builtin_atom::TYPE_MISMATCH);
     };
-    match c.heap.alloc_pvec_inner(items) {
-        Ok(w) => w,
-        Err(ref err) => error_atom(err),
-    }
+    word_or_err(c.heap.alloc_pvec_inner(items))
 }
 
 /// Returns the element count of a persistent vector, or `-1` on error.
@@ -88,10 +100,7 @@ pub unsafe extern "C" fn zed_rt_pvec_get(ctx: *const RtContext, vec: Word, idx: 
     let Some(c) = (unsafe { ctx_ref(ctx) }) else {
         return Word::atom(builtin_atom::TYPE_MISMATCH);
     };
-    match c.heap.pvec_get_inner(vec, idx) {
-        Ok(w) => w,
-        Err(ref err) => error_atom(err),
-    }
+    word_or_err(c.heap.pvec_get_inner(vec, idx))
 }
 
 /// Updates element `idx` of persistent vector `old` to `val` with Perceus in-place reuse.
@@ -106,14 +115,8 @@ pub unsafe extern "C" fn zed_rt_pvec_set(
     idx: u64,
     val: Word,
 ) -> Word {
-    // SAFETY: Forwarded to `ctx_mut` with caller's exclusive context precondition.
-    let Some(c) = (unsafe { ctx_mut(ctx) }) else {
-        return Word::atom(builtin_atom::TYPE_MISMATCH);
-    };
-    match c.heap.pvec_set_inner(old, idx, val) {
-        Ok(w) => w,
-        Err(ref err) => error_atom(err),
-    }
+    // SAFETY: Forwarded to `with_mut_word` with caller's exclusive context precondition.
+    unsafe { with_mut_word(ctx, |c| c.heap.pvec_set_inner(old, idx, val)) }
 }
 
 /// Appends `val` to persistent vector `old` with Perceus in-place tail reuse.
@@ -123,14 +126,8 @@ pub unsafe extern "C" fn zed_rt_pvec_set(
 #[expect(unsafe_code, reason = "C-ABI persistent vector Perceus push")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zed_rt_pvec_push(ctx: *mut RtContext, old: Word, val: Word) -> Word {
-    // SAFETY: Forwarded to `ctx_mut` with caller's exclusive context precondition.
-    let Some(c) = (unsafe { ctx_mut(ctx) }) else {
-        return Word::atom(builtin_atom::TYPE_MISMATCH);
-    };
-    match c.heap.pvec_push_inner(old, val) {
-        Ok(w) => w,
-        Err(ref err) => error_atom(err),
-    }
+    // SAFETY: Forwarded to `with_mut_word` with caller's exclusive context precondition.
+    unsafe { with_mut_word(ctx, |c| c.heap.pvec_push_inner(old, val)) }
 }
 
 /// Pops the last element from persistent vector `old`, returning a 2-tuple `(new_vec, val)`.
@@ -140,14 +137,8 @@ pub unsafe extern "C" fn zed_rt_pvec_push(ctx: *mut RtContext, old: Word, val: W
 #[expect(unsafe_code, reason = "C-ABI persistent vector Perceus pop")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zed_rt_pvec_pop(ctx: *mut RtContext, old: Word) -> Word {
-    // SAFETY: Forwarded to `ctx_mut` with caller's exclusive context precondition.
-    let Some(c) = (unsafe { ctx_mut(ctx) }) else {
-        return Word::atom(builtin_atom::TYPE_MISMATCH);
-    };
-    match c.heap.pvec_pop_tuple(old) {
-        Ok(w) => w,
-        Err(ref err) => error_atom(err),
-    }
+    // SAFETY: Forwarded to `with_mut_word` with caller's exclusive context precondition.
+    unsafe { with_mut_word(ctx, |c| c.heap.pvec_pop_tuple(old)) }
 }
 
 /// Slices persistent vector `vec[start..end]`.
@@ -162,14 +153,8 @@ pub unsafe extern "C" fn zed_rt_pvec_slice(
     start: u64,
     end: u64,
 ) -> Word {
-    // SAFETY: Forwarded to `ctx_mut` with caller's exclusive context precondition.
-    let Some(c) = (unsafe { ctx_mut(ctx) }) else {
-        return Word::atom(builtin_atom::TYPE_MISMATCH);
-    };
-    match c.heap.pvec_slice_inner(vec, start, end) {
-        Ok(w) => w,
-        Err(ref err) => error_atom(err),
-    }
+    // SAFETY: Forwarded to `with_mut_word` with caller's exclusive context precondition.
+    unsafe { with_mut_word(ctx, |c| c.heap.pvec_slice_inner(vec, start, end)) }
 }
 
 /// Allocates a zero-copy refcounted `Bytes` value from `(ptr, len)`.
@@ -185,10 +170,7 @@ pub unsafe extern "C" fn zed_rt_bytes_new(ctx: *mut RtContext, ptr: *const u8, l
     else {
         return Word::atom(builtin_atom::TYPE_MISMATCH);
     };
-    match c.heap.alloc_bytes(data) {
-        Ok(w) => w,
-        Err(ref err) => error_atom(err),
-    }
+    word_or_err(c.heap.alloc_bytes(data))
 }
 
 /// Returns the byte length of a `Bytes` value, or `-1` on error.
@@ -235,14 +217,8 @@ pub unsafe extern "C" fn zed_rt_bytes_slice(
     start: usize,
     end: usize,
 ) -> Word {
-    // SAFETY: Forwarded to `ctx_mut` with caller's exclusive context precondition.
-    let Some(c) = (unsafe { ctx_mut(ctx) }) else {
-        return Word::atom(builtin_atom::TYPE_MISMATCH);
-    };
-    match c.heap.bytes_slice_inner(word, start, end) {
-        Ok(w) => w,
-        Err(ref err) => error_atom(err),
-    }
+    // SAFETY: Forwarded to `with_mut_word` with caller's exclusive context precondition.
+    unsafe { with_mut_word(ctx, |c| c.heap.bytes_slice_inner(word, start, end)) }
 }
 
 /// Concatenates two `Bytes` values into a new `Bytes` slice.
@@ -252,13 +228,105 @@ pub unsafe extern "C" fn zed_rt_bytes_slice(
 #[expect(unsafe_code, reason = "C-ABI Bytes concatenation")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zed_rt_bytes_concat(ctx: *mut RtContext, a: Word, b: Word) -> Word {
-    // SAFETY: Forwarded to `ctx_mut` with caller's exclusive context precondition.
-    let Some(c) = (unsafe { ctx_mut(ctx) }) else {
+    // SAFETY: Forwarded to `with_mut_word` with caller's exclusive context precondition.
+    unsafe { with_mut_word(ctx, |c| c.heap.bytes_concat_inner(a, b)) }
+}
+
+/// Allocates empty `Bytes` with pre-reserved capacity `cap` (`0 B` heap when `cap <= 14`).
+///
+/// # Safety
+/// `ctx` must be null or exclusively borrowed.
+#[expect(unsafe_code, reason = "C-ABI Bytes capacity pre-allocation")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zed_rt_bytes_with_cap(ctx: *mut RtContext, cap: usize) -> Word {
+    // SAFETY: Forwarded to `with_mut_word` with caller's exclusive context precondition.
+    unsafe { with_mut_word(ctx, |c| c.heap.bytes_with_cap(cap)) }
+}
+
+/// Appends one byte to owned `bytes`, reusing unique capacity in place (`0 B` alloc).
+///
+/// # Safety
+/// `ctx` must be null or exclusively borrowed.
+#[expect(unsafe_code, reason = "C-ABI Bytes byte push")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zed_rt_bytes_push_byte(
+    ctx: *mut RtContext,
+    bytes: Word,
+    byte: u8,
+) -> Word {
+    // SAFETY: Forwarded to `with_mut_word` with caller's exclusive context precondition.
+    unsafe { with_mut_word(ctx, |c| c.heap.bytes_push_byte_inner(bytes, byte)) }
+}
+
+/// Appends a little-endian `u32` to owned `bytes`, reusing unique capacity in place.
+///
+/// # Safety
+/// `ctx` must be null or exclusively borrowed.
+#[expect(unsafe_code, reason = "C-ABI Bytes LE u32 push")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zed_rt_bytes_push_u32_le(
+    ctx: *mut RtContext,
+    bytes: Word,
+    val: u32,
+) -> Word {
+    // SAFETY: Forwarded to `with_mut_word` with caller's exclusive context precondition.
+    unsafe { with_mut_word(ctx, |c| c.heap.bytes_push_u32_le_inner(bytes, val)) }
+}
+
+/// Appends a little-endian `u64` to owned `bytes`, reusing unique capacity in place.
+///
+/// # Safety
+/// `ctx` must be null or exclusively borrowed.
+#[expect(unsafe_code, reason = "C-ABI Bytes LE u64 push")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zed_rt_bytes_push_u64_le(
+    ctx: *mut RtContext,
+    bytes: Word,
+    val: u64,
+) -> Word {
+    // SAFETY: Forwarded to `with_mut_word` with caller's exclusive context precondition.
+    unsafe { with_mut_word(ctx, |c| c.heap.bytes_push_u64_le_inner(bytes, val)) }
+}
+
+/// Reads a little-endian `u32` at `offset` as `Word::int` or error atom.
+///
+/// # Safety
+/// `ctx` must be null or a valid live [`RtContext`] pointer.
+#[expect(unsafe_code, reason = "C-ABI Bytes LE u32 read")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zed_rt_bytes_get_u32_le(
+    ctx: *const RtContext,
+    word: Word,
+    offset: usize,
+) -> Word {
+    // SAFETY: Forwarded to `ctx_ref` with caller's validity precondition.
+    let Some(c) = (unsafe { ctx_ref(ctx) }) else {
         return Word::atom(builtin_atom::TYPE_MISMATCH);
     };
-    match c.heap.bytes_concat_inner(a, b) {
-        Ok(w) => w,
-        Err(ref err) => error_atom(err),
+    word_or_err(
+        c.heap
+            .bytes_get_u32_le_inner(word, offset)
+            .map(|v| Word::int(i64::from(v))),
+    )
+}
+
+/// Reads a little-endian `u64` at `offset` as `Word::int`/`BigInt` or error atom.
+///
+/// # Safety
+/// `ctx` must be null or exclusively borrowed.
+#[expect(unsafe_code, reason = "C-ABI Bytes LE u64 read")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zed_rt_bytes_get_u64_le(
+    ctx: *mut RtContext,
+    word: Word,
+    offset: usize,
+) -> Word {
+    // SAFETY: Forwarded to `with_mut_word` with caller's exclusive context precondition.
+    unsafe {
+        with_mut_word(ctx, |c| {
+            let v = c.heap.bytes_get_u64_le_inner(word, offset)?;
+            i64::try_from(v).map_or_else(|_| c.heap.alloc_bigint(1, &[v]), |i| Ok(Word::int(i)))
+        })
     }
 }
 
@@ -289,13 +357,11 @@ pub unsafe extern "C" fn zed_rt_range_new(
     step: i64,
     inclusive: u8,
 ) -> Word {
-    // SAFETY: Forwarded to `ctx_mut` with caller's exclusive context precondition.
-    let Some(c) = (unsafe { ctx_mut(ctx) }) else {
-        return Word::atom(builtin_atom::TYPE_MISMATCH);
-    };
-    match c.heap.alloc_range(start, end, step, inclusive != 0) {
-        Ok(w) => w,
-        Err(ref err) => error_atom(err),
+    // SAFETY: Forwarded to `with_mut_word` with caller's exclusive context precondition.
+    unsafe {
+        with_mut_word(ctx, |c| {
+            c.heap.alloc_range(start, end, step, inclusive != 0)
+        })
     }
 }
 
@@ -306,14 +372,8 @@ pub unsafe extern "C" fn zed_rt_range_new(
 #[expect(unsafe_code, reason = "C-ABI open Range constructor")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zed_rt_range_open(ctx: *mut RtContext, start: i64, step: i64) -> Word {
-    // SAFETY: Forwarded to `ctx_mut` with caller's exclusive context precondition.
-    let Some(c) = (unsafe { ctx_mut(ctx) }) else {
-        return Word::atom(builtin_atom::TYPE_MISMATCH);
-    };
-    match c.heap.alloc_range_open(start, step) {
-        Ok(w) => w,
-        Err(ref err) => error_atom(err),
-    }
+    // SAFETY: Forwarded to `with_mut_word` with caller's exclusive context precondition.
+    unsafe { with_mut_word(ctx, |c| c.heap.alloc_range_open(start, step)) }
 }
 
 /// Returns the finite length of a `Range` as non-negative `i64`, or `-1` if open/overflow/error.
@@ -349,24 +409,15 @@ pub unsafe extern "C" fn zed_rt_range_len(ctx: *const RtContext, word: Word) -> 
 )]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zed_rt_range_len_word(ctx: *mut RtContext, word: Word) -> Word {
-    // SAFETY: Forwarded to `ctx_mut` with caller's exclusive context precondition.
-    let Some(c) = (unsafe { ctx_mut(ctx) }) else {
-        return Word::atom(builtin_atom::TYPE_MISMATCH);
-    };
-    match c.heap.range_len_inner(word) {
-        Ok(Some(n)) => match i64::try_from(n) {
-            Ok(i) => Word::int(i),
-            Err(_) => {
-                let lo = n as u64;
-                let hi = (n >> 64) as u64;
-                match c.heap.alloc_bigint(1, &[lo, hi]) {
-                    Ok(w) => w,
-                    Err(ref err) => error_atom(err),
-                }
-            }
-        },
-        Ok(None) => Word::atom(builtin_atom::OUT_OF_BOUNDS),
-        Err(ref err) => error_atom(err),
+    // SAFETY: Forwarded to `with_mut_word` with caller's exclusive context precondition.
+    unsafe {
+        with_mut_word(ctx, |c| match c.heap.range_len_inner(word)? {
+            Some(n) => i64::try_from(n).map_or_else(
+                |_| c.heap.alloc_bigint(1, &[n as u64, (n >> 64) as u64]),
+                |i| Ok(Word::int(i)),
+            ),
+            None => Ok(Word::atom(builtin_atom::OUT_OF_BOUNDS)),
+        })
     }
 }
 
@@ -381,10 +432,7 @@ pub unsafe extern "C" fn zed_rt_range_get(ctx: *const RtContext, word: Word, idx
     let Some(c) = (unsafe { ctx_ref(ctx) }) else {
         return Word::atom(builtin_atom::TYPE_MISMATCH);
     };
-    match c.heap.range_get_inner(word, idx) {
-        Ok(v) => Word::int(v),
-        Err(ref err) => error_atom(err),
-    }
+    word_or_err(c.heap.range_get_inner(word, idx).map(Word::int))
 }
 
 /// Tests membership of `value` in a `Range` (`1` = true, `0` = false, `-1` = error).
@@ -420,15 +468,9 @@ pub unsafe extern "C" fn zed_rt_range_slice(
     sub_end: u64,
     has_end: u8,
 ) -> Word {
-    // SAFETY: Forwarded to `ctx_mut` with caller's exclusive context precondition.
-    let Some(c) = (unsafe { ctx_mut(ctx) }) else {
-        return Word::atom(builtin_atom::TYPE_MISMATCH);
-    };
     let end_opt = (has_end != 0).then_some(sub_end);
-    match c.heap.range_slice_inner(word, sub_start, end_opt) {
-        Ok(w) => w,
-        Err(ref err) => error_atom(err),
-    }
+    // SAFETY: Forwarded to `with_mut_word` with caller's exclusive context precondition.
+    unsafe { with_mut_word(ctx, |c| c.heap.range_slice_inner(word, sub_start, end_opt)) }
 }
 
 /// Compares two live [`Word`] values under Zed's canonical total order

@@ -93,7 +93,7 @@ impl EvalSession<'_, '_> {
             );
         }
         let outer = self.materialize_family_id(fid)?;
-        let st = FoldNestedState {
+        let st = Box::new(FoldNestedState {
             stack: vec![FoldNestedFrame {
                 entries: self.ordered_map_entries(outer).into_iter(),
                 depth: 1,
@@ -107,7 +107,7 @@ impl EvalSession<'_, '_> {
             identity,
             target_depth: depth,
             policy,
-        };
+        });
         self.drive_fold_nested_trampoline(st, frames)
     }
 
@@ -225,7 +225,7 @@ impl EvalSession<'_, '_> {
 
     pub(crate) fn step_fold_flat(
         &mut self,
-        mut st: FoldFlatState,
+        mut st: Box<FoldFlatState>,
         val: Value,
         frames: &mut Vec<Frame>,
     ) -> Result<FrameResult, EvalBreak> {
@@ -233,7 +233,7 @@ impl EvalSession<'_, '_> {
             FoldFlatMode::Seq { iter } => {
                 if let Some(next) = iter.next() {
                     let func = st.func.clone();
-                    frames.push(Frame::FoldFlat(Box::new(st)));
+                    frames.push(Frame::FoldFlat(st));
                     return self
                         .invoke_closure_frame(func, vec![val, next], frames)
                         .map_err(EvalBreak::Err);
@@ -246,7 +246,7 @@ impl EvalSession<'_, '_> {
 
     fn step_fold_tree(
         &mut self,
-        mut st: FoldFlatState,
+        mut st: Box<FoldFlatState>,
         mut cur: Value,
         frames: &mut Vec<Frame>,
     ) -> Result<FrameResult, EvalBreak> {
@@ -263,7 +263,7 @@ impl EvalSession<'_, '_> {
                 if let Some((_, left)) = blocks.pop_if(|(top_h, _)| *top_h == height) {
                     *phase = FoldTreePhase::Push(height.saturating_add(1));
                     let func = st.func.clone();
-                    frames.push(Frame::FoldFlat(Box::new(st)));
+                    frames.push(Frame::FoldFlat(st));
                     return self
                         .invoke_closure_frame(func, vec![left, cur], frames)
                         .map_err(EvalBreak::Err);
@@ -277,7 +277,7 @@ impl EvalSession<'_, '_> {
                 *phase = FoldTreePhase::Finish;
                 if let Some((_, left)) = blocks.pop() {
                     let func = st.func.clone();
-                    frames.push(Frame::FoldFlat(Box::new(st)));
+                    frames.push(Frame::FoldFlat(st));
                     return self
                         .invoke_closure_frame(func, vec![left, cur], frames)
                         .map_err(EvalBreak::Err);
@@ -287,7 +287,7 @@ impl EvalSession<'_, '_> {
             FoldTreePhase::Finish => {
                 if let Some((_, left)) = blocks.pop() {
                     let func = st.func.clone();
-                    frames.push(Frame::FoldFlat(Box::new(st)));
+                    frames.push(Frame::FoldFlat(st));
                     return self
                         .invoke_closure_frame(func, vec![left, cur], frames)
                         .map_err(EvalBreak::Err);
@@ -299,7 +299,7 @@ impl EvalSession<'_, '_> {
 
     pub(crate) fn step_fold_nested(
         &mut self,
-        mut st: FoldNestedState,
+        mut st: Box<FoldNestedState>,
         folded: Value,
         frames: &mut Vec<Frame>,
     ) -> Result<FrameResult, EvalBreak> {
@@ -317,7 +317,7 @@ impl EvalSession<'_, '_> {
 
     fn drive_fold_nested_trampoline(
         &mut self,
-        mut st: FoldNestedState,
+        mut st: Box<FoldNestedState>,
         frames: &mut Vec<Frame>,
     ) -> Result<FrameResult, EvalBreak> {
         loop {
@@ -372,7 +372,7 @@ impl EvalSession<'_, '_> {
 
     fn start_fold_nested_leaf(
         &mut self,
-        mut st: FoldNestedState,
+        mut st: Box<FoldNestedState>,
         k: Value,
         v: Value,
         current_depth: u32,
@@ -400,7 +400,7 @@ impl EvalSession<'_, '_> {
             st.identity.clone(),
             st.policy,
         );
-        frames.push(Frame::FoldNested(Box::new(st)));
+        frames.push(Frame::FoldNested(st));
         self.start_fold_flat_closure(
             fold_tid,
             child_id,

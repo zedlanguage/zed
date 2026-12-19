@@ -392,3 +392,106 @@ fn determinant(m: &[Vec<i64>]) -> Result<i128, AffineWavefrontError> {
     }
     Ok(sign * a[n - 1][n - 1])
 }
+
+pub(super) mod ring2_types {
+    use zed_ds::Id;
+    use zed_span::Span;
+    use zed_zir::{EdgeFact, FuncId, NodeId, NodeKind, RegionId, ValueId, ValueOrigin, ZirModule};
+
+    use crate::laws::index::ModuleIndex;
+
+    pub(in crate::rec_dp) enum Row0ZeroSpec {
+        OuterVal(ValueId),
+        EvalStepAtZero,
+    }
+
+    pub(in crate::rec_dp) struct SliceExpr {
+        pub(in crate::rec_dp) param: ValueId,
+        pub(in crate::rec_dp) nodes: Vec<NodeId>,
+        pub(in crate::rec_dp) result: ValueId,
+    }
+
+    pub(in crate::rec_dp) struct CellExpr {
+        pub(in crate::rec_dp) params: (ValueId, ValueId, ValueId, ValueId),
+        pub(in crate::rec_dp) nodes: Vec<NodeId>,
+        pub(in crate::rec_dp) gets: [Vec<(NodeId, ValueId)>; 3],
+        pub(in crate::rec_dp) result: ValueId,
+    }
+
+    pub(in crate::rec_dp) struct Ring2Plan {
+        pub(in crate::rec_dp) func: FuncId,
+        pub(in crate::rec_dp) reg_id: RegionId,
+        pub(in crate::rec_dp) entry_nid: NodeId,
+        pub(in crate::rec_dp) span: Span,
+        pub(in crate::rec_dp) bounds: (ValueId, ValueId),
+        pub(in crate::rec_dp) facts: (EdgeFact, EdgeFact, EdgeFact, EdgeFact),
+        pub(in crate::rec_dp) dummy_val: i64,
+        pub(in crate::rec_dp) r0_zero: Row0ZeroSpec,
+        pub(in crate::rec_dp) steps: (SliceExpr, SliceExpr),
+        pub(in crate::rec_dp) cell: CellExpr,
+        pub(in crate::rec_dp) post_gets: Vec<(RegionId, NodeId, ValueId, EdgeFact)>,
+        pub(in crate::rec_dp) dead_nids: Vec<NodeId>,
+    }
+
+    pub(in crate::rec_dp) struct Ring2Index {
+        pub(in crate::rec_dp) base: ModuleIndex,
+        pub(in crate::rec_dp) users: Vec<Vec<(RegionId, NodeId)>>,
+        pub(in crate::rec_dp) in_results: Vec<bool>,
+        pub(in crate::rec_dp) node_pos: Vec<u32>,
+    }
+
+    impl Ring2Index {
+        pub(in crate::rec_dp) fn build(src: &ZirModule) -> Self {
+            let base = ModuleIndex::build(src);
+            let mut users = vec![Vec::new(); src.values.len()];
+            let mut in_results = vec![false; src.values.len()];
+            let mut node_pos = vec![0u32; src.nodes.len()];
+            for (rid, reg) in src.regions.iter_enumerated() {
+                for (pos, &nid) in reg.nodes.iter().enumerate() {
+                    node_pos[nid.index()] = u32::try_from(pos).unwrap_or(u32::MAX);
+                    let ins = src.node_inputs(nid).unwrap_or(&[]);
+                    if matches!(src.nodes.get(nid).map(|n| n.kind), Some(NodeKind::Return)) {
+                        ins.iter().for_each(|&v| in_results[v.index()] = true);
+                    } else {
+                        ins.iter().for_each(|&v| users[v.index()].push((rid, nid)));
+                    }
+                }
+                reg.results
+                    .iter()
+                    .for_each(|&v| in_results[v.index()] = true);
+            }
+            Self {
+                base,
+                users,
+                in_results,
+                node_pos,
+            }
+        }
+
+        pub(in crate::rec_dp) fn dominates(
+            &self,
+            src: &ZirModule,
+            vid: ValueId,
+            reg: RegionId,
+            pos: u32,
+        ) -> bool {
+            let Some(vdef) = src.values.get(vid) else {
+                return false;
+            };
+            if vdef.region == reg {
+                return match vdef.origin {
+                    ValueOrigin::RegionParam { .. } => true,
+                    ValueOrigin::NodeOutput { node, .. } => self.node_pos[node.index()] < pos,
+                };
+            }
+            let mut cur = self.base.region_parent[reg.index()];
+            while let Some(anc) = cur {
+                if anc == vdef.region {
+                    return true;
+                }
+                cur = self.base.region_parent[anc.index()];
+            }
+            false
+        }
+    }
+}

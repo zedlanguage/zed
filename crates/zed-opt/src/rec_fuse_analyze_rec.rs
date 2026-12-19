@@ -16,6 +16,9 @@ pub(crate) fn detect_trmc_list(
     idx: &AnalyzeIdx,
     fid: FuncId,
 ) -> Option<OptTrmcFunc> {
+    if module.is_cryptosafe_func(fid) {
+        return None;
+    }
     let body = module.funcs.as_slice()[fid.index()].body;
     let reg = &module.regions.as_slice()[body.index()];
     let raw_eff = region_effect(module, &idx.func_impure, body, Some(fid), &[]);
@@ -219,6 +222,9 @@ pub(crate) fn detect_fold_consumer(
     idx: &AnalyzeIdx,
     fid: FuncId,
 ) -> Option<OptFoldFunc> {
+    if module.is_cryptosafe_func(fid) {
+        return None;
+    }
     let body = module.funcs.as_slice()[fid.index()].body;
     let reg = &module.regions.as_slice()[body.index()];
     let raw_eff = region_effect(module, &idx.func_impure, body, Some(fid), &[]);
@@ -458,7 +464,7 @@ pub(crate) fn detect_trmc_stage2(
 
 #[expect(
     clippy::type_complexity,
-    reason = "returns cons scrutinee, base/rec extra params, expected tail args, and capture flag"
+    reason = "returns scrutinee, extra params, tail args, capture flag"
 )]
 fn resolve_opt_stage2_gamma<'a>(
     module: &ZirModule,
@@ -471,16 +477,9 @@ fn resolve_opt_stage2_gamma<'a>(
     let g_fwds = &module.node_inputs(gamma_node).unwrap_or(&[])[1..];
     let xs_p = body_reg.params[0];
     if g_fwds.is_empty() {
+        let rest = &body_reg.params[1..];
         let ok = base_reg.params.is_empty() && rec_reg.params.is_empty();
-        return ok.then(|| {
-            (
-                xs_p,
-                body_reg.params[1..].to_vec(),
-                body_reg.params[1..].to_vec(),
-                &body_reg.params[1..],
-                true,
-            )
-        });
+        return ok.then(|| (xs_p, rest.to_vec(), rest.to_vec(), rest, true));
     }
     let ok = g_fwds == body_reg.params.as_slice()
         && use_counts[xs_p.index()] == 2
@@ -489,11 +488,12 @@ fn resolve_opt_stage2_gamma<'a>(
             .all(|&p| use_counts[p.index()] == 1)
         && use_counts[base_reg.params[0].index()] == 0;
     ok.then(|| {
+        let rec_rest = &rec_reg.params[1..];
         (
             rec_reg.params[0],
             base_reg.params[1..].to_vec(),
-            rec_reg.params[1..].to_vec(),
-            &rec_reg.params[1..],
+            rec_rest.to_vec(),
+            rec_rest,
             false,
         )
     })

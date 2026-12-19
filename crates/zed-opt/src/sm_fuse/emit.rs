@@ -17,7 +17,7 @@ use zed_zir::{
 
 use crate::inline_small_clone::{alloc_value_pub, resolve_subst};
 
-use super::emit_helpers::{clone_plain_node, emit_consumer_step_at_push};
+use super::emit_helpers::{clone_plain_node, emit_consumer_step_at_push, rewrite_producer_theta};
 pub(crate) use super::emit_zir::inline_direct_call_in_region;
 use super::emit_zir::{
     FusedBodyCtx, emit_const_bool, emit_fused_outer_loop, emit_gamma_node, finalize_fused_wiring,
@@ -41,6 +41,7 @@ pub(super) struct EmitCtx<'a> {
     pub(super) kept_c_slots: Vec<usize>,
     pub(super) c_facts: Vec<EdgeFact>,
     pub(super) has_early_exit: bool,
+    pub(super) early_exit_short_circuit: bool,
     pub(super) span: Span,
 }
 
@@ -153,6 +154,11 @@ pub(super) fn rewrite_producer_region(
                     module, src_nid, branches, &src_ins, &src_outs, dst_rid, val_map, coll_map, ctx,
                 );
             }
+            NodeKind::Theta { body } if src_ins.iter().any(|v| coll_map.contains_key(v)) => {
+                rewrite_producer_theta(
+                    module, src_nid, body, &src_ins, &src_outs, dst_rid, val_map, coll_map, ctx,
+                )?;
+            }
             _ => {
                 let _ = clone_plain_node(module, src_nid, dst_rid, val_map);
             }
@@ -179,15 +185,26 @@ fn rewrite_producer_gamma(
     let span = module.node_span(src_nid).unwrap_or(ctx.span);
     let brs = module.gamma_branches(branches).unwrap_or(&[]).to_vec();
     let pred = resolve_subst(val_map, src_ins.first().copied().unwrap_or(ValueId(0)));
-    let forwarded: Vec<ValueId> = src_ins[1..]
-        .iter()
-        .map(|&v| resolve_subst(val_map, v))
-        .collect();
+    let mut fwd_is_coll = Vec::with_capacity(src_ins.len().saturating_sub(1));
+    let mut forwarded = Vec::with_capacity(src_ins.len().saturating_sub(1));
+    for &v in &src_ins[1..] {
+        if let Some(st) = coll_map.get(&v) {
+            fwd_is_coll.push(true);
+            forwarded.extend_from_slice(&st.c_vals);
+            if let Some(av) = st.alive {
+                forwarded.push(av);
+            }
+        } else {
+            fwd_is_coll.push(false);
+            forwarded.push(resolve_subst(val_map, v));
+        }
+    }
 
     let mut new_brs = Vec::with_capacity(brs.len());
     let mut br_coll_flags: Option<Vec<bool>> = None;
     for &br in &brs {
-        let (new_br, flags) = rewrite_gamma_branch(module, br, val_map, coll_map, ctx);
+        let (new_br, flags) =
+            rewrite_gamma_branch(module, br, &fwd_is_coll, val_map, coll_map, ctx);
         if br_coll_flags.is_none() {
             br_coll_flags = Some(flags);
         }
@@ -234,6 +251,7 @@ fn rewrite_producer_gamma(
 fn rewrite_gamma_branch(
     module: &mut ZirModule,
     br: RegionId,
+    fwd_is_coll: &[bool],
     val_map: &FastHashMap<ValueId, ValueId>,
     coll_map: &FastHashMap<ValueId, CollState>,
     ctx: &EmitCtx<'_>,
@@ -251,14 +269,26 @@ fn rewrite_gamma_branch(
     let mut br_coll_map = coll_map.clone();
     let mut new_params = Vec::with_capacity(br_params.len());
     for (pi, &old_p) in br_params.iter().enumerate() {
-        let fact = module.edge_fact(old_p).cloned().unwrap_or_default();
-        let origin = ValueOrigin::RegionParam {
-            region: new_br,
-            index: pi as u32,
-        };
-        let np = alloc_value_pub(module, new_br, origin, None, fact);
-        br_val_map.insert(old_p, np);
-        new_params.push(np);
+        if fwd_is_coll.get(pi).copied().unwrap_or(false) {
+            let c_vals = ctx
+                .c_facts
+                .iter()
+                .map(|cf| push_region_param(module, new_br, &mut new_params, cf.clone()))
+                .collect();
+            let alive = ctx.has_early_exit.then(|| {
+                push_region_param(
+                    module,
+                    new_br,
+                    &mut new_params,
+                    EdgeFact::typed(ZirType::Bool),
+                )
+            });
+            br_coll_map.insert(old_p, CollState { c_vals, alive });
+        } else {
+            let fact = module.edge_fact(old_p).cloned().unwrap_or_default();
+            let np = push_region_param(module, new_br, &mut new_params, fact);
+            br_val_map.insert(old_p, np);
+        }
     }
     let _ = module
         .regions
@@ -281,6 +311,24 @@ fn rewrite_gamma_branch(
     }
     let _ = module.regions.get_mut(new_br).map(|r| r.results = new_res);
     (new_br, flags)
+}
+
+fn push_region_param(
+    module: &mut ZirModule,
+    region: RegionId,
+    params: &mut Vec<ValueId>,
+    fact: EdgeFact,
+) -> ValueId {
+    let index = params.len() as u32;
+    let v = alloc_value_pub(
+        module,
+        region,
+        ValueOrigin::RegionParam { region, index },
+        None,
+        fact,
+    );
+    params.push(v);
+    v
 }
 
 fn materialize_init_alive(
@@ -314,7 +362,7 @@ fn materialize_init_alive(
     Some((Some(v), init_alive_nodes))
 }
 
-fn alloc_fused_body_region(
+pub(super) fn alloc_fused_body_region(
     module: &mut ZirModule,
     fused_facts: &[EdgeFact],
 ) -> (RegionId, Vec<ValueId>) {

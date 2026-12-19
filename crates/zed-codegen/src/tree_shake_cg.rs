@@ -1,9 +1,7 @@
-//! Defensive pre-lowering interprocedural IR tree-shaking, handle-remapping,
-//! and module-preparation helpers for `zed-codegen` (`design/05-04 §1.6`).
+//! Pre-lowering IR tree-shaking, handle-remapping, and module-prep (`design/05-04 §1.6`).
 
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeSet;
 use zed_ds::Id;
 use zed_zir::{
     AliasClass, ApplyTarget, ContifyDecision, ContifyPlan, ContifyStats, FuncId, ModuleRcPlan,
@@ -72,10 +70,9 @@ fn walk_non_tail_applies(
             };
             match node.kind {
                 NodeKind::Apply { target } => {
-                    let d = if let ApplyTarget::Direct(c) = target {
-                        Some(c)
-                    } else {
-                        None
+                    let d = match target {
+                        ApplyTarget::Direct(c) => Some(c),
+                        ApplyTarget::Indirect => None,
                     };
                     if on_call(nid, d) {
                         return true;
@@ -232,12 +229,9 @@ impl PreparedModule<'_> {
     }
     pub(crate) const fn contify_stats(&self) -> ContifyStats {
         match self {
-            Self::Borrowed {
-                contify_stats: s, ..
+            Self::Borrowed { contify_stats, .. } | Self::Owned { contify_stats, .. } => {
+                *contify_stats
             }
-            | Self::Owned {
-                contify_stats: s, ..
-            } => *s,
         }
     }
     pub(crate) fn shake_remap(&self) -> Option<FuncRemap<'_>> {
@@ -250,9 +244,8 @@ impl PreparedModule<'_> {
         match self {
             Self::Borrowed { .. } => 0,
             Self::Owned {
-                per_func_contified: p,
-                ..
-            } => p.get(fid.0 as usize).copied().unwrap_or(0),
+                per_func_contified, ..
+            } => per_func_contified.get(fid.0 as usize).copied().unwrap_or(0),
         }
     }
 }
@@ -296,18 +289,12 @@ pub(crate) fn build_param_expectations(
     o: &ModuleOptPlan,
     body: RegionId,
 ) -> Vec<ParamExpectation> {
-    z.regions
-        .get(body)
-        .map_or(&[][..], |r| &r.params)
-        .iter()
+    let ps = z.regions.get(body).map_or(&[][..], |r| &r.params);
+    ps.iter()
         .map(|&p| {
             let repr = o.repr(p);
             let bounds = (repr == ValRepr::UnboxedI64)
-                .then(|| {
-                    z.edge_fact(p)
-                        .and_then(|f| f.domain.as_ref())
-                        .and_then(domain_i128_bounds)
-                })
+                .then(|| z.edge_fact(p)?.domain.as_ref().and_then(domain_i128_bounds))
                 .flatten();
             let require_heap = repr == ValRepr::BoxedWord
                 && crate::ssa_flat_else::is_guaranteed_heap_array(o, z, p);
@@ -328,15 +315,13 @@ pub(crate) fn remap_share_roots(r: &ShareRoots, rm: FuncRemap<'_>) -> ShareRoots
     let pf = r
         .parallel_funcs
         .iter()
-        .filter_map(|f| rm.get(f.index()).copied().flatten())
+        .filter_map(|f| rm.get(f.index()).copied()?)
         .collect();
     ShareRoots {
-        parallel_regions: BTreeSet::new(),
-        parallel_nodes: BTreeSet::new(),
         parallel_funcs: pf,
-        shared_values: BTreeSet::new(),
         exported_may_run_parallel: r.exported_may_run_parallel,
         ports_share_values: r.ports_share_values,
+        ..ShareRoots::new()
     }
 }
 #[must_use]
@@ -357,16 +342,15 @@ pub(crate) fn remap_backend_bundle_opt(
     bs: Option<&BackendKernelBundle>,
 ) -> Option<BackendKernelBundle> {
     let (rm, b) = (rm?, bs?);
-    if b.polymorphic_funcs.is_empty() {
-        return None;
-    }
-    let mut out = b.clone();
-    out.polymorphic_funcs = b
-        .polymorphic_funcs
-        .iter()
-        .filter_map(|f| rm.get(f.index()).copied().flatten())
-        .collect();
-    Some(out)
+    (!b.polymorphic_funcs.is_empty()).then(|| {
+        let mut out = b.clone();
+        let pf = &b.polymorphic_funcs;
+        out.polymorphic_funcs = pf
+            .iter()
+            .filter_map(|f| rm.get(f.index()).copied()?)
+            .collect();
+        out
+    })
 }
 
 pub(crate) struct PreparedCodegen<'a> {
@@ -433,14 +417,11 @@ pub(crate) fn defensive_shake_if_needed(
     z: &M,
 ) -> Result<Option<(M, Rc, TreeShakeStats)>, CodegenError> {
     let roots = z.entry.is_some() || z.funcs.iter_enumerated().any(|(_, f)| f.exported);
-    if !roots
-        || compute_reachable_funcs(z, &TreeShakeRoots::EntryAndExported)?
-            .iter()
-            .all(|&l| l)
-    {
+    let mode = &TreeShakeRoots::EntryAndExported;
+    if !roots || compute_reachable_funcs(z, mode)?.iter().all(|&l| l) {
         return Ok(None);
     }
-    let (mut shaken, stats) = tree_shake_module(z, &TreeShakeRoots::EntryAndExported)?;
+    let (mut shaken, stats) = tree_shake_module(z, mode)?;
     shaken
         .edge_facts
         .iter_mut()
@@ -457,20 +438,42 @@ pub(crate) fn run_prepare_module<'a>(
         .then(|| defensive_shake_if_needed(z))
         .transpose()?
         .flatten();
-    let (mut az, mut arc, shake_remap) = match sh {
-        Some((sz, src, st)) => (Some(sz), Some(src), Some(st.func_remap)),
-        None => (None, None, None),
-    };
+    let (mut az, mut arc, mut shake_remap) = sh.map_or((None, None, None), |(sz, src, st)| {
+        (Some(sz), Some(src), Some(st.func_remap))
+    });
     crate::leaf_inline::maybe_inline_leaf_calls(allow, z, &mut az, &mut arc)?;
+    if allow
+        && let Some((sz, src, st)) = az
+            .as_ref()
+            .map(defensive_shake_if_needed)
+            .transpose()?
+            .flatten()
+    {
+        let next = st.func_remap;
+        shake_remap = Some(shake_remap.map_or_else(
+            || next.clone(),
+            |prev| {
+                prev.into_iter()
+                    .map(|s| s.and_then(|f| next.get(f.index()).copied().flatten()))
+                    .collect()
+            },
+        ));
+        (az, arc) = (Some(sz), Some(src));
+    }
     let cur = az.as_ref().unwrap_or(z);
-    let plan = cur
+    let has_lam = cur
         .nodes
         .iter_enumerated()
-        .any(|(_, n)| matches!(n.kind, NodeKind::Lambda { .. }))
-        .then(|| analyze_contification(cur))
-        .transpose()?;
+        .any(|(_, n)| matches!(n.kind, NodeKind::Lambda { .. }));
+    let plan = has_lam.then(|| analyze_contification(cur)).transpose()?;
     let (owned, contify_stats, per_func_contified) =
-        if plan.as_ref().map_or(0, ContifyPlan::contifiable_count) == 0 {
+        if let Some(p) = plan.as_ref().filter(|p| p.contifiable_count() > 0) {
+            let pfc = count_contified_per_func(cur, p);
+            let mut owned = az.unwrap_or_else(|| z.clone());
+            let stats = contify_module_in_place(&mut owned)?;
+            let rc_plan = plan_apply_verify_rc(&mut owned)?;
+            (Box::new((owned, rc_plan)), stats, pfc)
+        } else {
             let stats = plan
                 .as_ref()
                 .map_or_else(ContifyStats::default, ContifyPlan::stats);
@@ -482,14 +485,6 @@ pub(crate) fn run_prepare_module<'a>(
                 });
             };
             (Box::new((sz, src)), stats, Vec::new())
-        } else {
-            let pfc = plan
-                .as_ref()
-                .map_or_else(Vec::new, |p| count_contified_per_func(cur, p));
-            let mut owned = az.unwrap_or_else(|| z.clone());
-            let stats = contify_module_in_place(&mut owned)?;
-            let new_rc = plan_apply_verify_rc(&mut owned)?;
-            (Box::new((owned, new_rc)), stats, pfc)
         };
     Ok(PreparedModule::Owned {
         owned,

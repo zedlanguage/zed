@@ -31,6 +31,7 @@ pub mod export_hash_queries;
 mod export_hash_refs;
 pub mod export_hash_symbol;
 mod export_hash_ty;
+pub mod ffi_scope_graph;
 pub mod grants;
 mod grants_caps;
 mod grants_dp;
@@ -78,6 +79,11 @@ pub use export_hash_queries::extract_unit_symbol_queries;
 pub use export_hash_symbol::{
     DefFingerprint, SymbolQueryEntry, SymbolQueryKey, UnitExportFingerprints, UnitSymbolQueries,
     compute_closed_export_summaries,
+};
+pub use ffi_scope_graph::{
+    FfiAbiEntry, FfiDefinitionTarget, FfiEdgeKind, FfiHeaderScope, FfiHeaderScopeId, FfiHoverCard,
+    FfiRenameDecision, FfiScopeEdge, FfiScopeGraph, FfiSymbolNode, FfiSymbolNodeId,
+    canonical_header_uri,
 };
 pub use grants::{
     DirectCapabilityUse, GrantPolicy, GrantViolation, UnitGrantInput, check_package_grants,

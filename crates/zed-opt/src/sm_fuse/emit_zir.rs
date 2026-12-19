@@ -426,6 +426,7 @@ pub(super) fn populate_fused_body(
         kept_c_slots: bctx.kept_c_slots.to_vec(),
         c_facts: bctx.c_facts.to_vec(),
         has_early_exit: bctx.has_early_exit,
+        early_exit_short_circuit: bctx.cand.early_exit_short_circuit,
         span: bctx.span,
     };
     rewrite_producer_region(

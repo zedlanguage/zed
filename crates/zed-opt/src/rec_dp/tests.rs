@@ -453,3 +453,48 @@ fn guard_ctx_parses_flipped_comparisons_bool_gammas_and_depth_caps() -> TestRes 
     assert_eq!(ctx.parse(&mut arena, deep), None);
     Ok(())
 }
+
+pub(super) fn push_r2_inner(
+    b: &mut ModuleBuilder,
+    ob: zed_zir::RegionId,
+    [prev, cur0, n, c1, bias]: [ValueId; 5],
+    var: u8,
+) -> Result<ValueId, Box<dyn Error>> {
+    use super::cov_a_tests::r2_pr;
+    use super::lower_tests::{b_f, i_f, int_c, sp};
+    let af = EdgeFact::typed(ZirType::Array(Box::new(ZirType::Int)));
+    let (ib, ip) = b.create_region(
+        RegionKind::ThetaBody,
+        &[ParamSpec::new(i_f()), ParamSpec::new(af.clone())],
+    )?;
+    let jm1 = if var == 1 {
+        let m1 = int_c(b, ib, -1)?;
+        r2_pr(b, ib, PrimOp::Add, &[ip[0], m1])?
+    } else {
+        r2_pr(b, ib, PrimOp::Sub, &[ip[0], c1])?
+    };
+    let up = r2_pr(b, ib, PrimOp::ArrayGet, &[prev, ip[0]])?;
+    let lf = r2_pr(b, ib, PrimOp::ArrayGet, &[ip[1], jm1])?;
+    let eq = b.emit_prim(ib, PrimOp::Eq, &[ip[0], c1], b_f(), sp())?.1;
+    let (gf, gfp) = b.create_region(RegionKind::GammaBranch, &[ParamSpec::new(i_f())])?;
+    let dg_idx = if var == 2 { c1 } else { jm1 };
+    let dg = r2_pr(b, gf, PrimOp::ArrayGet, &[prev, dg_idx])?;
+    let s1 = r2_pr(b, gf, PrimOp::Add, &[gfp[0], lf])?;
+    let s2 = r2_pr(b, gf, PrimOp::Add, &[s1, dg])?;
+    b.set_region_results(gf, &[s2])?;
+    let (gt, gtp) = b.create_region(RegionKind::GammaBranch, &[ParamSpec::new(i_f())])?;
+    let s3 = r2_pr(b, gt, PrimOp::Add, &[gtp[0], bias])?;
+    b.set_region_results(gt, &[s3])?;
+    let val = b.emit_gamma(ib, eq, &[up], &[gf, gt], &[i_f()], sp())?.1[0];
+    let iset = b
+        .emit_prim(ib, PrimOp::ArraySet, &[ip[1], ip[0], val], af, sp())?
+        .1;
+    let inx = r2_pr(b, ib, PrimOp::Add, &[ip[0], c1])?;
+    let ic = b.emit_prim(ib, PrimOp::Le, &[inx, n], b_f(), sp())?.1;
+    b.set_region_results(ib, &[ic, inx, if var == 9 { ip[1] } else { iset }])?;
+    if var == 13 {
+        let _ = r2_pr(b, ob, PrimOp::ArrayGet, &[prev, c1])?;
+    }
+    let ipred = b.emit_prim(ob, PrimOp::Ge, &[n, c1], b_f(), sp())?.1;
+    super::cov_c_tests::push_1d_gt(b, ob, [ipred, c1, cur0], ib)
+}

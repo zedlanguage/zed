@@ -1,10 +1,15 @@
 //! Native Cranelift SSA lowering and C-ABI symbol registration for
 //! `R3-04/par-fold` (`PrimOp::ParFold`).
+//!
+//! Includes a zero-allocation register-only inline fast path for small literal
+//! arrays of unboxed `Bool`/`Int` scalars (overflow-free associative ops) and
+//! sub-quantum / `@cryptosafe` routing directly to `zed_rt_fold_seq_serial`
+//! with zero heartbeat-scheduler overhead.
 
 #![forbid(unsafe_code)]
 
 use cranelift_codegen::ir::condcodes::IntCC;
-use cranelift_codegen::ir::{BlockArg, InstBuilder, Type, types};
+use cranelift_codegen::ir::{BlockArg, InstBuilder, Type, Value, types};
 use cranelift_jit::JITBuilder;
 use cranelift_module::{FuncId as ClifFuncId, Linkage, Module};
 use zed_rt::{
@@ -15,9 +20,12 @@ use zed_zir::par_fold_flags::{self, ParFoldFlags};
 use zed_zir::{ConstVal, NodeKind, PrimOp, ValueId, ValueOrigin};
 
 use crate::CodegenError;
-use crate::abi_map::{SsaVal, ValRepr, box_to_word, make_sig, unbox_from_word};
+use crate::abi_map::{SsaVal, ValRepr, box_to_word, convert_repr, make_sig, unbox_from_word};
 use crate::rt_par_fold;
 use crate::ssa_lower::FuncLowerCtx;
+
+const PAR_FOLD_SUB_QUANTUM_ELEMS: usize = 16_384;
+const PAR_FOLD_INLINE_MAX_ELEMS: usize = 8;
 
 const _: () = {
     assert!(par_fold_flags::op::ADD == par_fold_op::ADD);
@@ -182,9 +190,10 @@ pub(crate) fn declare_par_fold_rt_symbols<M: Module>(
     })
 }
 
-/// Lowers [`PrimOp::ParFold`] into direct C-ABI calls to `zed_rt_par_fold_seq_*`
-/// (with zero-overhead slow-path fallback to `zed_jit_par_fold_bigint_fallback`
-/// when `i64`/`i128` overflows or a `BigInt` element is encountered).
+/// Lowers [`PrimOp::ParFold`] into register-only inline reductions for small
+/// literal arrays of unboxed scalars, `zed_rt_fold_seq_serial` for serial,
+/// `@cryptosafe`, or statically sub-quantum collections, or direct C-ABI calls
+/// to `zed_rt_par_fold_seq_*` with `BigInt` overflow fallback.
 pub(crate) fn try_emit_par_fold<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
     op: PrimOp,
@@ -194,28 +203,34 @@ pub(crate) fn try_emit_par_fold<M: Module>(
     if op != PrimOp::ParFold {
         return None;
     }
-    let coll_ssa = inputs.first().map_or(SsaVal::Unit, |&v| fl.val(v));
-    let (ct, cp) = box_to_word(&mut fl.builder, coll_ssa);
-    let flags_raw = inputs
-        .get(1)
-        .and_then(|&v| const_flags_i64(fl, v))
-        .unwrap_or(0);
+    let coll_vid = inputs.first().copied();
+    let flags_raw = inputs.get(1).and_then(|&v| const_i64(fl, v)).unwrap_or(0);
     let flags = ParFoldFlags::decode(flags_raw).unwrap_or(ParFoldFlags {
         op: par_fold_flags::op::ADD,
         policy: par_fold_flags::policy::CANONICAL_TREE,
         carrier: par_fold_flags::carrier::AUTO,
         empty_returns_atom: true,
     });
-    let empty_atom = fl
-        .builder
-        .ins()
-        .iconst(types::I32, i64::from(fl.mctx.atoms.empty));
+    if let Some(vid) = coll_vid
+        && let Some(inline_val) = try_emit_inline_array_fold(fl, vid, flags, out_repr)
+    {
+        return Some(inline_val);
+    }
+    let coll_ssa = coll_vid.map_or(SsaVal::Unit, |v| fl.val(v));
+    let (ct, cp) = box_to_word(&mut fl.builder, coll_ssa);
+    let empty_atom = fl.builder.ins().iconst(I32, i64::from(fl.mctx.atoms.empty));
     let type_err = fl
         .builder
         .ins()
-        .iconst(types::I32, i64::from(fl.mctx.atoms.type_mismatch));
-    let flags_v = fl.builder.ins().iconst(types::I32, flags.encode());
-    if fl.mctx.par_bool.policy.is_serial() {
+        .iconst(I32, i64::from(fl.mctx.atoms.type_mismatch));
+    let flags_v = fl.builder.ins().iconst(I32, flags.encode());
+    let in_cs = fl
+        .mctx
+        .ext
+        .active_func_id
+        .is_some_and(|fid| fl.mctx.zir.is_cryptosafe_func(fid));
+    let sub_quantum = coll_vid.is_some_and(|v| is_sub_quantum_coll(fl, v));
+    if fl.mctx.par_bool.policy.is_serial() || in_cs || sub_quantum {
         let (st, sp) = emit_serial_fold(fl, ct, cp, flags, flags_v, empty_atom, type_err);
         return Some(unbox_from_word(&mut fl.builder, out_repr, st, sp));
     }
@@ -233,7 +248,7 @@ pub(crate) fn try_emit_par_fold<M: Module>(
             &[fl.ctx_val, ct, cp, flags_v, empty_atom, type_err],
         ),
         (par_fold_flags::carrier::F64, par_fold_flags::policy::CANONICAL_TREE) => {
-            let op_v = fl.builder.ins().iconst(types::I8, i64::from(flags.op));
+            let op_v = fl.builder.ins().iconst(I8, i64::from(flags.op));
             emit_f64_fold_call(
                 fl,
                 fl.mctx.rt.par_fold.seq_f64_canonical,
@@ -253,6 +268,103 @@ pub(crate) fn try_emit_par_fold<M: Module>(
     Some(unbox_from_word(&mut fl.builder, out_repr, rt_tag, rt_pay))
 }
 
+fn try_emit_inline_array_fold<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    coll_vid: ValueId,
+    flags: ParFoldFlags,
+    out_repr: ValRepr,
+) -> Option<SsaVal> {
+    use par_fold_flags::{carrier as ca, op as po, policy as pp};
+    if flags.policy != pp::CANONICAL_TREE {
+        return None;
+    }
+    let ValueOrigin::NodeOutput { node, .. } = fl.mctx.zir.values.get(coll_vid)?.origin else {
+        return None;
+    };
+    if fl.mctx.zir.nodes.get(node)?.kind != NodeKind::Prim(PrimOp::ArrayMake) {
+        return None;
+    }
+    let vids = fl.mctx.zir.node_inputs(node)?;
+    if vids.is_empty() || vids.len() > PAR_FOLD_INLINE_MAX_ELEMS {
+        return None;
+    }
+    let elems: Vec<SsaVal> = vids
+        .iter()
+        .map(|&v| fl.val_map.get(v).copied())
+        .collect::<Option<_>>()?;
+    let (c, op) = (flags.carrier, flags.op);
+    if matches!(c, ca::AUTO | ca::BOOL)
+        && matches!(op, po::AND | po::OR)
+        && elems.iter().all(|v| matches!(v, SsaVal::Bool(_)))
+    {
+        let SsaVal::Bool(mut acc) = elems[0] else {
+            return None;
+        };
+        for &v in &elems[1..] {
+            if let SsaVal::Bool(b) = v {
+                acc = if op == po::AND {
+                    fl.builder.ins().band(acc, b)
+                } else {
+                    fl.builder.ins().bor(acc, b)
+                };
+            }
+        }
+        return Some(convert_repr(&mut fl.builder, SsaVal::Bool(acc), out_repr));
+    }
+    if matches!(c, ca::AUTO | ca::INT)
+        && matches!(
+            op,
+            po::BIT_AND | po::BIT_OR | po::BIT_XOR | po::MIN | po::MAX
+        )
+        && elems.iter().all(|v| matches!(v, SsaVal::I64(_)))
+    {
+        let SsaVal::I64(mut acc) = elems[0] else {
+            return None;
+        };
+        for &v in &elems[1..] {
+            if let SsaVal::I64(x) = v {
+                acc = match op {
+                    po::BIT_AND => fl.builder.ins().band(acc, x),
+                    po::BIT_OR => fl.builder.ins().bor(acc, x),
+                    po::BIT_XOR => fl.builder.ins().bxor(acc, x),
+                    po::MIN => fl.builder.ins().smin(acc, x),
+                    _ => fl.builder.ins().smax(acc, x),
+                };
+            }
+        }
+        return Some(convert_repr(&mut fl.builder, SsaVal::I64(acc), out_repr));
+    }
+    None
+}
+
+fn is_sub_quantum_coll<M: Module>(fl: &FuncLowerCtx<'_, '_, M>, vid: ValueId) -> bool {
+    let Some(ValueOrigin::NodeOutput { node, .. }) = fl.mctx.zir.values.get(vid).map(|v| v.origin)
+    else {
+        return false;
+    };
+    let Some(n) = fl.mctx.zir.nodes.get(node) else {
+        return false;
+    };
+    match n.kind {
+        NodeKind::Prim(PrimOp::ArrayMake) => fl
+            .mctx
+            .zir
+            .node_inputs(node)
+            .is_some_and(|ins| ins.len() < PAR_FOLD_SUB_QUANTUM_ELEMS),
+        NodeKind::Prim(PrimOp::RangeMake { inclusive }) => {
+            let Some([lo_v, hi_v, ..]) = fl.mctx.zir.node_inputs(node) else {
+                return false;
+            };
+            let (Some(lo), Some(hi)) = (const_i64(fl, *lo_v), const_i64(fl, *hi_v)) else {
+                return false;
+            };
+            i128::from(hi) - i128::from(lo) + i128::from(inclusive)
+                < PAR_FOLD_SUB_QUANTUM_ELEMS as i128
+        }
+        _ => false,
+    }
+}
+
 /// Lowers `PrimOp::ParFold` for `SchedulerModel::SerialCooperative` targets into
 /// `zed_rt_fold_seq_serial` (plus the serial `BigInt` fallback for integer
 /// carriers): identical `(op, flags)` encoding and bit-identical results, with
@@ -260,8 +372,8 @@ pub(crate) fn try_emit_par_fold<M: Module>(
 fn emit_f64_fold_call<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
     sym: ClifFuncId,
-    args: &[cranelift_codegen::ir::Value],
-) -> (cranelift_codegen::ir::Value, cranelift_codegen::ir::Value) {
+    args: &[Value],
+) -> (Value, Value) {
     let callee = fl.mctx.clif.declare_func_in_func(sym, fl.builder.func);
     let call = fl.builder.ins().call(callee, args);
     let r = fl.builder.inst_results(call);
@@ -270,13 +382,13 @@ fn emit_f64_fold_call<M: Module>(
 
 fn emit_serial_fold<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
-    ct: cranelift_codegen::ir::Value,
-    cp: cranelift_codegen::ir::Value,
+    ct: Value,
+    cp: Value,
     flags: ParFoldFlags,
-    flags_v: cranelift_codegen::ir::Value,
-    empty_atom: cranelift_codegen::ir::Value,
-    type_err: cranelift_codegen::ir::Value,
-) -> (cranelift_codegen::ir::Value, cranelift_codegen::ir::Value) {
+    flags_v: Value,
+    empty_atom: Value,
+    type_err: Value,
+) -> (Value, Value) {
     let syms = (
         fl.mctx.rt.par_fold.seq_serial,
         fl.mctx.rt.par_fold.bigint_fallback_serial,
@@ -291,7 +403,7 @@ fn emit_serial_fold<M: Module>(
     } else {
         par_fold_flags::op::ADD
     };
-    let op_v = fl.builder.ins().iconst(types::I8, i64::from(op));
+    let op_v = fl.builder.ins().iconst(I8, i64::from(op));
     let callee = fl.mctx.clif.declare_func_in_func(syms.0, fl.builder.func);
     let call = fl.builder.ins().call(
         callee,
@@ -308,14 +420,14 @@ fn emit_serial_fold<M: Module>(
 fn emit_generic_seq_canonical_with_bigint_fallback<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
     (main_sym, fallback_sym): (ClifFuncId, ClifFuncId),
-    ct: cranelift_codegen::ir::Value,
-    cp: cranelift_codegen::ir::Value,
+    ct: Value,
+    cp: Value,
     flags: ParFoldFlags,
-    flags_v: cranelift_codegen::ir::Value,
-    empty_atom: cranelift_codegen::ir::Value,
-    type_err: cranelift_codegen::ir::Value,
-) -> (cranelift_codegen::ir::Value, cranelift_codegen::ir::Value) {
-    let op_v = fl.builder.ins().iconst(types::I8, i64::from(flags.op));
+    flags_v: Value,
+    empty_atom: Value,
+    type_err: Value,
+) -> (Value, Value) {
+    let op_v = fl.builder.ins().iconst(I8, i64::from(flags.op));
     let callee = fl.mctx.clif.declare_func_in_func(main_sym, fl.builder.func);
     let call = fl.builder.ins().call(
         callee,
@@ -329,7 +441,7 @@ fn emit_generic_seq_canonical_with_bigint_fallback<M: Module>(
     let empty_b = fl
         .builder
         .ins()
-        .iconst(types::I8, i64::from(flags.empty_returns_atom));
+        .iconst(I8, i64::from(flags.empty_returns_atom));
     let is_atom = fl
         .builder
         .ins()
@@ -341,8 +453,8 @@ fn emit_generic_seq_canonical_with_bigint_fallback<M: Module>(
     let need_big = fl.builder.ins().band(is_atom, is_ovf);
     let big_blk = fl.builder.create_block();
     let merge_blk = fl.builder.create_block();
-    fl.builder.append_block_param(merge_blk, types::I64);
-    fl.builder.append_block_param(merge_blk, types::I64);
+    fl.builder.append_block_param(merge_blk, I64);
+    fl.builder.append_block_param(merge_blk, I64);
     fl.builder.ins().brif(
         need_big,
         big_blk,
@@ -374,7 +486,7 @@ fn emit_generic_seq_canonical_with_bigint_fallback<M: Module>(
     (mp[0], mp[1])
 }
 
-fn const_flags_i64<M: Module>(fl: &FuncLowerCtx<'_, '_, M>, vid: ValueId) -> Option<i64> {
+fn const_i64<M: Module>(fl: &FuncLowerCtx<'_, '_, M>, vid: ValueId) -> Option<i64> {
     let ValueOrigin::NodeOutput { node, .. } = fl.mctx.zir.values.get(vid)?.origin else {
         return None;
     };

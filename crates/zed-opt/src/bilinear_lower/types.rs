@@ -299,7 +299,8 @@ pub enum BilinearLowerError {
     },
     /// Strict IEEE float forbids silent fast bilinear / Strassen rewrites by default.
     #[error(
-        "strict IEEE float carrier forbids silent bilinear rewrite `{scheme:?}`; explicit @approx + FPTaylor required"
+        "strict IEEE float carrier forbids silent bilinear rewrite `{scheme:?}`; \
+         explicit @approx + FPTaylor required"
     )]
     StrictFloatForbidden {
         /// Rejected bilinear scheme.

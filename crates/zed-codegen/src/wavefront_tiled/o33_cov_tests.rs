@@ -11,9 +11,16 @@ use zed_zir::{ConstVal, EdgeFact, ModuleBuilder, ParamSpec, PrimOp, RegionKind, 
 use super::{
     collect_passthrough_aliases, eval_const_int, is_var_minus_one_aliased,
     match_inner_j_loop_aliased, match_zero_based_gamma_split, resolve_alias, strip_sub_zero,
-    unwrap_inner_theta_aliased,
+    unwrap_inner_theta_aliased, wrap_row0_origin_override,
+};
+use crate::loop_gen_body::{
+    BodyBinOp, BodyInst, BodyUnOp, LoopBodyKind, LoopBodyProgram, compute_loop_body_digest,
 };
 use crate::wavefront_tiled::extract::{const_bool, const_int, prim_node};
+use crate::wavefront_tiled::unswitch::{
+    WavefrontTileRegion, classify_tile_region_in_grid, plan_wavefront_tile_regions_2d,
+};
+use zed_hash::Digest;
 
 #[test]
 fn o33_extract_norm_const_fold_alias_and_guards() {
@@ -281,4 +288,125 @@ fn o33_extract_norm_gamma_and_inner_theta_guards() {
     assert!(match_zero_based_gamma_split(&m_bad_eq, &mut aliases, g_outer[0], p_i, p_j).is_none());
     assert!(match_inner_j_loop_aliased(&m, t_bad[1], 0, &mut aliases).is_none());
     assert!(match_inner_j_loop_aliased(&m, t_bad[1], 1, &mut aliases).is_none());
+}
+
+#[test]
+fn o33_unswitch_regions_and_transposed_gamma_origin_override()
+-> Result<(), Box<dyn std::error::Error>> {
+    let regs = plan_wavefront_tile_regions_2d(64, 48, 1, 1, 1, 1);
+    assert_eq!(
+        classify_tile_region_in_grid(1, 32, 1, 32, &regs),
+        WavefrontTileRegion::Interior
+    );
+    assert_eq!(
+        classify_tile_region_in_grid(0, 32, 1, 32, &regs),
+        WavefrontTileRegion::Border
+    );
+    assert_eq!(
+        classify_tile_region_in_grid(1, 64, 1, 32, &regs),
+        WavefrontTileRegion::Border
+    );
+    assert_eq!(
+        classify_tile_region_in_grid(4, 4, 4, 8, &regs),
+        WavefrontTileRegion::Border
+    );
+
+    let sp = Span::synthetic();
+    let mut it = Interner::new();
+    let mut b = ModuleBuilder::new();
+    let (int_f, bool_f) = (
+        EdgeFact::typed(ZirType::Int),
+        EdgeFact::typed(ZirType::Bool),
+    );
+    let ps = ParamSpec::new(int_f.clone());
+    let (_, r, fps) = b.begin_function(it.intern("o33_j_outer"), &[ps.clone(), ps], false, sp)?;
+    let (p_i, p_j) = (fps[0], fps[1]);
+    let (_, c0) = b.emit_const(r, ConstVal::Int(Int::from(0i64)), int_f.clone(), sp)?;
+    let (_, c7) = b.emit_const(r, ConstVal::Int(Int::from(7i64)), int_f.clone(), sp)?;
+    let (_, eq_i) = b.emit_prim(r, PrimOp::Eq, &[p_i, c0], bool_f.clone(), sp)?;
+    let (_, eq_j) = b.emit_prim(r, PrimOp::Eq, &[p_j, c0], bool_f, sp)?;
+    let (gi_f, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+    let _ = b.set_region_results(gi_f, &[p_j]);
+    let (gi_t, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+    let _ = b.set_region_results(gi_t, &[c7]);
+    let (_, inner) = b.emit_gamma(
+        r,
+        eq_i,
+        &[],
+        &[gi_f, gi_t],
+        std::slice::from_ref(&int_f),
+        sp,
+    )?;
+    let (gj_f, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+    let _ = b.set_region_results(gj_f, &[inner[0]]);
+    let (gj_t, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+    let _ = b.set_region_results(gj_t, &[p_i]);
+    let (_, outer) = b.emit_gamma(
+        r,
+        eq_j,
+        &[],
+        &[gj_f, gj_t],
+        std::slice::from_ref(&int_f),
+        sp,
+    )?;
+    let _ = b.set_region_results(r, &[outer[0]]);
+    let m = b.finish();
+    let mut aliases = FastHashMap::default();
+    let split = match_zero_based_gamma_split(&m, &mut aliases, outer[0], p_i, p_j);
+    assert_eq!(split, Some((c7, p_i, p_j, true)));
+
+    let row0_insts = vec![BodyInst::Param(0)];
+    let row0 = LoopBodyProgram {
+        kind: LoopBodyKind::Wavefront2D,
+        param_count: 1,
+        digest: compute_loop_body_digest(
+            LoopBodyKind::Wavefront2D,
+            1,
+            &row0_insts,
+            0,
+            false,
+            Digest::ZERO,
+        ),
+        insts: row0_insts,
+        result_slot: 0,
+        has_guard_fail: false,
+        module_alpha_digest: Digest::ZERO,
+    };
+    let col0_insts = vec![
+        BodyInst::Param(0),
+        BodyInst::ConstInt(1),
+        BodyInst::Un(BodyUnOp::Neg, 1),
+        BodyInst::Bin(BodyBinOp::Add, 0, 2),
+        BodyInst::ConstBool(false),
+        BodyInst::GuardFail {
+            cond: 4,
+            fail_on_true: true,
+            atom_id: 1,
+        },
+        BodyInst::Select {
+            cond: 4,
+            then_val: 1,
+            else_val: 3,
+        },
+    ];
+    let col0 = LoopBodyProgram {
+        kind: LoopBodyKind::Wavefront2D,
+        param_count: 1,
+        digest: compute_loop_body_digest(
+            LoopBodyKind::Wavefront2D,
+            1,
+            &col0_insts,
+            6,
+            true,
+            Digest::ZERO,
+        ),
+        insts: col0_insts,
+        result_slot: 6,
+        has_guard_fail: true,
+        module_alpha_digest: Digest::ZERO,
+    };
+    let wrapped = wrap_row0_origin_override(row0, &col0);
+    assert!(wrapped.has_guard_fail);
+    assert!(wrapped.insts.len() > col0.insts.len());
+    Ok(())
 }

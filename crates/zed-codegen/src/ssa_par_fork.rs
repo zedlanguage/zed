@@ -14,7 +14,7 @@
 use std::sync::atomic::{AtomicI64, Ordering};
 
 use cranelift_module::Module;
-use zed_hash::FastHashMap;
+use zed_hash::{FastHashMap, FastHashSet};
 use zed_rt::dag_exec::{
     DagChunkOutcome, DagExecPlan, eval_par_fork_all, eval_par_fork_all_serial,
     eval_par_fork_cancel, eval_speculative_select, execute_dag_parallel, execute_dag_serial,
@@ -23,7 +23,7 @@ use zed_rt::{
     HeartbeatConfig, HeartbeatScheduler, ParBoolLaneResult, ParBoolOutcome, ParForkOutcome,
     RtParBoolOp, SpecBranchResult, SpecPolicyRuntime,
 };
-use zed_zir::{ForkMode, JoinMode, NodeId, NodeKind, ParForkPlan, ValueId, ZirModule};
+use zed_zir::{ForkMode, JoinMode, NodeId, NodeKind, ParForkPlan, RegionId, ValueId, ZirModule};
 
 use crate::CodegenError;
 use crate::abi_map::SsaVal;
@@ -88,6 +88,31 @@ fn find_par_fork_plan(zir: &ZirModule, nid: NodeId) -> Option<&ParForkPlan> {
     zir.par_fork_plans.iter().find(|p| p.node == nid)
 }
 
+/// Collects every [`RegionId`] reachable inside a `@cryptosafe` function body.
+pub(crate) fn collect_cryptosafe_regions(zir: &ZirModule) -> FastHashSet<RegionId> {
+    let mut cs_regions = FastHashSet::default();
+    for &fid in &zir.cryptosafe_funcs {
+        if let Some(fdef) = zir.funcs.get(fid) {
+            let mut stack = vec![fdef.body];
+            let mut tmp = Vec::new();
+            while let Some(rid) = stack.pop() {
+                if cs_regions.insert(rid)
+                    && let Some(reg) = zir.regions.get(rid)
+                {
+                    for &nid in &reg.nodes {
+                        if let Some(n) = zir.nodes.get(nid) {
+                            tmp.clear();
+                            crate::ssa_lower_frame::push_child_regions(zir, n.kind, &mut tmp);
+                            stack.extend(tmp.iter().copied());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    cs_regions
+}
+
 fn check_cryptosafe_par_fork(
     nid: NodeId,
     join_mode: JoinMode,
@@ -128,26 +153,7 @@ pub fn audit_module_par_forks(
     for p in &zir.par_fork_plans {
         plan_by_node.insert(p.node, p);
     }
-    let mut cs_regions = zed_hash::FastHashSet::default();
-    for &fid in &zir.cryptosafe_funcs {
-        if let Some(fdef) = zir.funcs.get(fid) {
-            let mut stack = vec![fdef.body];
-            let mut tmp = Vec::new();
-            while let Some(rid) = stack.pop() {
-                if cs_regions.insert(rid)
-                    && let Some(reg) = zir.regions.get(rid)
-                {
-                    for &nid in &reg.nodes {
-                        if let Some(n) = zir.nodes.get(nid) {
-                            tmp.clear();
-                            crate::ssa_lower_frame::push_child_regions(zir, n.kind, &mut tmp);
-                            stack.extend(tmp.iter().copied());
-                        }
-                    }
-                }
-            }
-        }
-    }
+    let cs_regions = collect_cryptosafe_regions(zir);
 
     let mut summary = ParForkAuditSummary::default();
     for (nid, node) in zir.nodes.iter_enumerated() {

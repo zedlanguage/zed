@@ -337,7 +337,7 @@ pub(crate) fn compute_archive_key(
     lib_rs: &str,
 ) -> Result<String, CodegenError> {
     let mut hasher = Hasher::new(Domain::Module);
-    hasher.write_str("zed-aot-rt-v5");
+    hasher.write_str("zed-aot-rt-v7");
     hasher.write_bytes(rustc_ver);
     hasher.write_str(cargo_toml);
     hasher.write_str(lib_rs);

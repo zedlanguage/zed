@@ -9,20 +9,11 @@ with `else #atom -> fallback` or exhaustively with `match`.
 ```zed
 type LookupResult = int | #notFound | #invalid(Utf8String);
 
-find_code(k: int) -> LookupResult =
-    if k < 0 {
-        #invalid("negative")
-    } else if k == 0 {
-        #notFound
-    } else {
-        k * 10
-    };
+find_code(k: int) -> LookupResult {
+  if k < 0 { #invalid("negative") } else if k == 0 { #notFound } else { k * 10 }
+}
 
-main() -> int = match find_code(4) {
-    #notFound -> 0,
-    #invalid(_) -> -1,
-    v -> v,
-};
+main() -> int = match find_code(4) { #notFound -> 0, #invalid(_) -> -1, v -> v };
 ```
 
 ## Structs, Functional Updates (`with`), and `inst*.method()`
@@ -37,10 +28,7 @@ keyword) that returns either the updated struct `S` (`c*.bump(d);` desugars to
 compile these updates to zero-allocation in-place mutation.
 
 ```zed
-struct Point {
-  x: int,
-  y: int,
-}
+struct Point { x: int, y: int }
 
 shift_x(p: Point, dx: int) -> Point = p with { x = p.x + dx };
 
@@ -48,7 +36,7 @@ Point.bump(dx: int) -> Point = this with { x = this.x + dx };
 
 Point.take_x(dx: int) -> (Point, int) = (this with { x = this.x + dx }, this.x);
 
-main() -> int = {
+main() -> int {
   p0 = Point(x: 3, y: 4);
   p1 = shift_x(p0, 7);
   r = loop i {
@@ -65,7 +53,7 @@ main() -> int = {
     p'
   };
   p2.x + p2.y + r.prev'
-};
+}
 ```
 
 ## Domain Narrowing
@@ -74,12 +62,7 @@ Branches (`if`, `match`, and `else`) automatically narrow integer intervals and
 union types so division and indexing become statically total without casts.
 
 ```zed
-reciprocal_scaled(n: int) -> int =
-    if n != 0 {
-        100 div n
-    } else {
-        0
-    };
+reciprocal_scaled(n: int) -> int = if n != 0 { 100 div n } else { 0 };
 
 main() -> int = reciprocal_scaled(5) + reciprocal_scaled(0);
 ```

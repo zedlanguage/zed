@@ -4,6 +4,8 @@
 
 #![forbid(unsafe_code)]
 
+use zed_rt::{UnswitchedRegions2D, tile_middle_unswitch_boundaries_2d};
+
 use crate::loop_gen_body::{
     BodyBinOp, BodyInst, BodyUnOp, LoopBodyProgram, compute_loop_body_digest,
 };
@@ -23,6 +25,46 @@ pub enum WavefrontTileRegion {
 #[must_use]
 pub const fn classify_tile_region(r0: usize, c0: usize) -> WavefrontTileRegion {
     if r0 > 0 && c0 > 0 {
+        WavefrontTileRegion::Interior
+    } else {
+        WavefrontTileRegion::Border
+    }
+}
+
+/// Computes 2D row/column boundary-unswitched interior regions via
+/// `zed_rt::tile_middle_unswitch_boundaries_2d` for production 2D stencil and DP lowering.
+#[inline]
+#[must_use]
+pub fn plan_wavefront_tile_regions_2d(
+    rows: usize,
+    cols: usize,
+    top_halo: usize,
+    bottom_halo: usize,
+    left_halo: usize,
+    right_halo: usize,
+) -> UnswitchedRegions2D {
+    tile_middle_unswitch_boundaries_2d(rows, cols, top_halo, bottom_halo, left_halo, right_halo)
+}
+
+/// Classifies a 2D tile `[r0, r1) x [c0, c1)` against `tile_middle_unswitch_boundaries_2d`
+/// regions, returning [`WavefrontTileRegion::Interior`] iff the entire tile lies strictly
+/// inside both row and column unswitched middle intervals.
+#[inline]
+#[must_use]
+pub fn classify_tile_region_in_grid(
+    r0: usize,
+    r1: usize,
+    c0: usize,
+    c1: usize,
+    regions: &UnswitchedRegions2D,
+) -> WavefrontTileRegion {
+    if r0 < r1
+        && c0 < c1
+        && r0 >= regions.rows.middle.start
+        && r1 <= regions.rows.middle.end
+        && c0 >= regions.cols.middle.start
+        && c1 <= regions.cols.middle.end
+    {
         WavefrontTileRegion::Interior
     } else {
         WavefrontTileRegion::Border

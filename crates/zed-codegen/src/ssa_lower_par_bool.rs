@@ -10,6 +10,9 @@
 //!   executes all lanes concurrently via `zed_rt_par_bool_run` (`CancelGroup` +
 //!   `HeartbeatScheduler`), and checks cooperative cancellation at thunk entry,
 //!   `Theta` back-edges, and `zed_rt_stack_enter` frames (`live_objects() == 0`).
+//!   Sub-`tau_fork` nodes (pure unboxed-`Bool`, static absorbing prefixes, or
+//!   single-active-lane expressions) lower strictly inline in registers with
+//!   zero thunks and zero heap allocation.
 
 #![forbid(unsafe_code)]
 
@@ -38,6 +41,7 @@ use crate::closure_gen::pack_words_to_slot;
 use crate::proof_opts::ModuleOptPlan;
 use crate::ssa_lower::{FuncLowerCtx, LowerModuleCtx, lower_region};
 use crate::ssa_lower_frame::drop_frame_scope_slots;
+use crate::ssa_par_fork::collect_cryptosafe_regions;
 use crate::strategy::ParLowering;
 
 #[derive(Clone, Debug)]
@@ -70,9 +74,8 @@ pub(crate) struct ParBoolLowerState {
 
 /// Discovers every parallel (`full_scan == false`) `NodeKind::ParBool` in `zir`
 /// that still needs concurrent lanes and declares local Cranelift branch thunks
-/// `zed_par_bool_{nid}_{i}`. Pure short-circuit nodes whose output was proven
-/// an unboxed `Bool` by the taint analysis are lowered inline instead and get
-/// no thunks.
+/// `zed_par_bool_{nid}_{i}`. Pure unboxed-`Bool`, `@cryptosafe`, static-absorbing,
+/// and single-active-lane nodes lower inline in registers and get no thunks.
 pub(crate) fn declare_par_bool_thunks<M: Module>(
     zir: &ZirModule,
     opt: &ModuleOptPlan,
@@ -89,20 +92,22 @@ pub(crate) fn declare_par_bool_thunks<M: Module>(
         ..ParBoolLowerState::default()
     };
     let serial = policy.is_serial();
+    let cs_regions = collect_cryptosafe_regions(zir);
     for (nid, node) in zir.nodes.iter_enumerated().filter(|_| !serial) {
         let NodeKind::ParBool {
+            op,
             full_scan: false,
             branches,
-            ..
         } = node.kind
         else {
             continue;
         };
-        if is_inline_par_bool(zir, opt, nid) {
+        let br_ids = zir.par_bool_branches(branches).unwrap_or(&[]);
+        let in_cs = cs_regions.contains(&node.region);
+        if is_inline_par_bool(zir, opt, nid, op, br_ids, in_cs) {
             continue;
         }
         state.has_par_bool = true;
-        let br_ids = zir.par_bool_branches(branches).unwrap_or(&[]);
         let fwd_ins = zir.node_inputs(nid).unwrap_or(&[]);
         let mut env_values: Vec<ValueId> = fwd_ins.to_vec();
         let mut slot_of: FastHashMap<ValueId, usize> = FastHashMap::default();
@@ -145,13 +150,28 @@ pub(crate) fn declare_par_bool_thunks<M: Module>(
     Ok(state)
 }
 
-/// Returns `true` when the `ParBool` at `nid` has an unboxed `Bool` output: the
-/// taint analysis only leaves temporal `ParBool` outputs unboxed for pure,
-/// call-free, loop-free, atom-free branches, which short-circuit inline.
-fn is_inline_par_bool(zir: &ZirModule, opt: &ModuleOptPlan, nid: NodeId) -> bool {
-    zir.node_outputs(nid)
+/// Returns `true` when the `ParBool` at `nid` lowers strictly inline without
+/// outlining parallel thunks: `@cryptosafe` scopes, `<= 1` branch, taint-proven
+/// unboxed-`Bool` output, static absorbing leading prefix (`false &&& _`,
+/// `true ||| _`), or at most one non-identity branch.
+fn is_inline_par_bool(
+    zir: &ZirModule,
+    opt: &ModuleOptPlan,
+    nid: NodeId,
+    op: ParBoolOp,
+    br_ids: &[RegionId],
+    in_cs: bool,
+) -> bool {
+    if in_cs || br_ids.len() <= 1 {
+        return true;
+    }
+    let unboxed = zir
+        .node_outputs(nid)
         .and_then(|o| o.first())
-        .is_some_and(|&v| opt.repr(v) == ValRepr::UnboxedBool)
+        .is_some_and(|&v| opt.repr(v) == ValRepr::UnboxedBool);
+    unboxed
+        || inline::static_absorbing_prefix_value(zir, op, br_ids).is_some()
+        || inline::has_single_non_identity_branch(zir, op, br_ids)
 }
 
 /// Defines every declared Cranelift `ParBool` branch thunk in `mctx`.
@@ -325,9 +345,10 @@ fn finish_thunk_body<M: Module>(
     Ok(())
 }
 
-/// Lowers `NodeKind::ParBool` inline branch-free (`full_scan == true`), inline
-/// short-circuiting (`active_fuel.is_some()` or a pure unboxed-`Bool` output),
-/// or via `zed_rt_par_bool_run` over outlined `CancelGroup` thunks.
+/// Lowers `NodeKind::ParBool` inline branch-free (`full_scan == true` or
+/// `@cryptosafe`), inline short-circuiting (`active_fuel.is_some()`, pure
+/// unboxed-`Bool`, or sub-`tau_fork`), or via `zed_rt_par_bool_run` over
+/// outlined `CancelGroup` thunks.
 pub(crate) fn emit_par_bool<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
     nid: NodeId,
@@ -340,7 +361,12 @@ pub(crate) fn emit_par_bool<M: Module>(
     let out_repr = outputs
         .first()
         .map_or(ValRepr::BoxedWord, |&v| fl.mctx.opt.repr(v));
-    if full_scan {
+    let in_cs = fl
+        .mctx
+        .ext
+        .active_func_id
+        .is_some_and(|fid| fl.mctx.zir.is_cryptosafe_func(fid));
+    if full_scan || in_cs {
         return inline::emit_par_bool_full_scan(fl, op, branches, inputs, out_repr);
     }
     let declared = fl.mctx.par_bool.by_node.get(&nid).copied();
@@ -427,4 +453,48 @@ pub(crate) fn mask_theta_cond_for_cancel<M: Module>(
         }
         other => other,
     }
+}
+
+#[cfg(test)]
+#[test]
+fn par_bool_parallel_thunk_outer_capture_and_cancel_gates() {
+    use crate::{JitConfig, JitModule};
+    use std::slice::from_ref as sr;
+    use zed_intern::SymId as S;
+    use zed_rt::{OwnedWord, RtContext, Word};
+    use zed_zir::RegionKind::{ParBoolBranch as Pb, ThetaBody as Tb};
+    use zed_zir::{ConstVal::Bool, EdgeFact as Ef, ModuleBuilder as Mb, ParamSpec as Ps, ZirType};
+    let sp = zed_span::Span::synthetic();
+    let (bf, unk) = (Ef::typed(ZirType::Bool), Ef::unknown());
+    let (u, v) = (Ps::new(unk.clone()), Ps::new(bf.clone()));
+    let th = |b: &mut Mb, r, x, c, f: &Ef| {
+        let (t, tp) = b.create_region(Tb, &[Ps::new(f.clone())]).expect("t");
+        b.set_region_results(t, &[c, tp[0]]).expect("r");
+        let o = b.emit_theta(r, t, &[x], sr(f), sp).expect("e").1[0];
+        b.set_region_results(r, &[o]).expect("r");
+    };
+    let mut b = Mb::new();
+    let ps2 = [u.clone(), v.clone()];
+    let (_, r, p) = b.begin_function(S(301), &ps2, true, sp).expect("f");
+    let (_, oc) = b.emit_const(r, Bool(false), bf.clone(), sp).expect("oc");
+    let (_, fu) = b.emit_const(r, Bool(false), unk.clone(), sp).expect("fu");
+    let (p0, _) = b.create_region(Pb, sr(&u)).expect("p0");
+    th(&mut b, p0, p[1], oc, &bf);
+    let (p1, p1p) = b.create_region(Pb, &[u]).expect("p1");
+    th(&mut b, p1, p1p[0], fu, &unk);
+    let pr = b.emit_par_bool(r, ParBoolOp::And, false, &[p[0]], &[p0, p1], unk, sp);
+    b.set_region_results(r, &[pr.expect("pb").1]).expect("r");
+    let (_, rs, ps) = b.begin_function(S(302), &[v], true, sp).expect("s");
+    let (_, fc) = b.emit_const(rs, Bool(false), bf.clone(), sp).expect("fc");
+    th(&mut b, rs, ps[0], fc, &bf);
+    let m = b.finish();
+    let rc = zed_zir::plan_module_rc(&m).expect("rc");
+    let j = JitModule::compile(&m, &rc, JitConfig::default()).expect("j");
+    let (mut ctx, t, exp) = (RtContext::new(64), OwnedWord::bool(true), Word::bool(true));
+    let w1 = j
+        .call_by_name_owned(S(301), &mut ctx, &[&t, &t])
+        .expect("1");
+    let w2 = j.call_by_name_owned(S(302), &mut ctx, &[&t]).expect("2");
+    assert_eq!((w1.as_raw_word(), w2.as_raw_word()), (exp, exp));
+    assert_eq!(ctx.heap.live_objects(), 0);
 }

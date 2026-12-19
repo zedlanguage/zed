@@ -81,6 +81,9 @@ pub(crate) fn collect_caller_batch(
     fid: FuncId,
     max_batch: usize,
 ) -> Vec<FusionCandidate> {
+    if module.is_cryptosafe_func(fid) {
+        return Vec::new();
+    }
     let rid = module.funcs.as_slice()[fid.index()].body;
     let order = topo_nodes(&idx.region_orders, rid);
     if max_batch == 0 || order.len() < 2 {

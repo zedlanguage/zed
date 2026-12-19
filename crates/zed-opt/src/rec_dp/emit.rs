@@ -1,25 +1,23 @@
 //! Shared ZIR emission helpers for recursive-to-DP lowering (`Wave O22A`):
 //! a latching builder cursor, integer/boolean primitive shorthands, forwarding
 //! `Gamma` selects, and the self-call-intercepting function-body cloner.
-
 #![forbid(unsafe_code)]
-
+use super::RecDpError;
+use super::affine_wf::ring2_types::SliceExpr;
+use super::analyze::RecDpPlan;
+use super::lower_nd::SlabReads;
+use crate::contify_scc_clone::{
+    clone_node_normal, direct_child_regions, region_param_specs, sanitize_fact,
+};
 use std::ops::Range;
-
 use zed_ds::DenseMap;
+use zed_hash::FastHashMap;
 use zed_num::Int;
 use zed_span::Span;
 use zed_zir::{
     ApplyTarget, ConstVal, DomainSummary, EdgeFact, ElseArm, IdSpan, IntInterval, ModuleBuilder,
     NodeId, NodeKind, ParamSpec, PrimOp, RegionId, RegionKind, ValueId, ZirError, ZirModule,
     ZirType,
-};
-
-use super::RecDpError;
-use super::analyze::RecDpPlan;
-use super::lower_nd::SlabReads;
-use crate::contify_scc_clone::{
-    bind_slice, direct_child_regions, region_param_specs, sanitize_fact,
 };
 
 /// Unrefined arbitrary-precision integer fact (`Mixed` representation).
@@ -249,8 +247,6 @@ pub(crate) fn param_map(plan: &RecDpPlan, fparams: &[ValueId], q: &[ValueId]) ->
     map
 }
 
-/// Clones `plan.body` into `dst` with parameters rebound to `params`,
-/// intercepting every direct self-call through `calls`; returns the result.
 pub(crate) fn clone_body(
     src: &ZirModule,
     em: &mut Em<'_>,
@@ -264,8 +260,8 @@ pub(crate) fn clone_body(
         plan,
         calls,
         params,
-        vmap: DenseMap::with_capacity(src.values.len()),
-        rmap: DenseMap::with_capacity(16),
+        vmap: FastHashMap::default(),
+        rmap: FastHashMap::default(),
     };
     cl.run(em, dst).unwrap_or(ValueId(0))
 }
@@ -275,8 +271,8 @@ struct Cloner<'s, 'c> {
     plan: &'s RecDpPlan,
     calls: &'s CallImpl<'c>,
     params: &'s [ValueId],
-    vmap: DenseMap<ValueId, ValueId>,
-    rmap: DenseMap<RegionId, RegionId>,
+    vmap: FastHashMap<ValueId, ValueId>,
+    rmap: FastHashMap<RegionId, RegionId>,
 }
 
 impl Cloner<'_, '_> {
@@ -284,7 +280,13 @@ impl Cloner<'_, '_> {
         let src = self.src;
         let body = self.plan.body;
         let body_reg = em.req(src.regions.get(body))?;
-        bind_slice(&mut self.vmap, &body_reg.params, self.params);
+        self.vmap.extend(
+            body_reg
+                .params
+                .iter()
+                .copied()
+                .zip(self.params.iter().copied()),
+        );
         self.rmap.insert(body, dst);
         let mut stack: Vec<(RegionId, RegionId, usize)> = vec![(body, dst, 0)];
         while let Some((src_r, dst_r, cursor)) = stack.last_mut() {
@@ -295,12 +297,12 @@ impl Cloner<'_, '_> {
                 let node = em.req(src.nodes.get(nid))?;
                 let child = direct_child_regions(src, node.kind)
                     .into_iter()
-                    .find(|&c| self.rmap.get(c).is_none());
+                    .find(|&c| !self.rmap.contains_key(&c));
                 if let Some(child) = child {
                     let c_reg = em.req(src.regions.get(child))?;
                     let specs = region_param_specs(src, &c_reg.params);
                     let (child_dst, ps) = em.region_specs(c_reg.kind, &specs);
-                    bind_slice(&mut self.vmap, &c_reg.params, &ps);
+                    self.vmap.extend(c_reg.params.iter().copied().zip(ps));
                     self.rmap.insert(child, child_dst);
                     stack.push((child, child_dst, 0));
                     continue;
@@ -320,7 +322,7 @@ impl Cloner<'_, '_> {
     }
 
     fn map(&self, v: ValueId) -> ValueId {
-        self.vmap.get(v).copied().unwrap_or(v)
+        self.vmap.get(&v).copied().unwrap_or(v)
     }
 
     fn emit_node(
@@ -374,7 +376,7 @@ impl Cloner<'_, '_> {
                     .gamma_branches(branches)
                     .unwrap_or(&[])
                     .iter()
-                    .map(|&r| self.rmap.get(r).copied().unwrap_or(r))
+                    .map(|&r| self.rmap.get(&r).copied().unwrap_or(r))
                     .collect();
                 em.gamma(dst, pred, fwd, &brs, &facts, sp)
             }
@@ -388,7 +390,7 @@ impl Cloner<'_, '_> {
                 return None;
             }
         };
-        bind_slice(&mut self.vmap, outs, &new_outs);
+        self.vmap.extend(outs.iter().copied().zip(new_outs));
         Some(())
     }
 
@@ -399,7 +401,7 @@ impl Cloner<'_, '_> {
         (body, arms, default_arm): (RegionId, IdSpan, Option<RegionId>),
         (ins, facts, sp): (&[ValueId], &[EdgeFact], Span),
     ) -> Vec<ValueId> {
-        let nb = self.rmap.get(body).copied().unwrap_or(body);
+        let nb = self.rmap.get(&body).copied().unwrap_or(body);
         let new_arms: Vec<ElseArm> = self
             .src
             .else_arms(arms)
@@ -407,10 +409,10 @@ impl Cloner<'_, '_> {
             .iter()
             .map(|a| ElseArm {
                 atom: a.atom,
-                handler: self.rmap.get(a.handler).copied().unwrap_or(a.handler),
+                handler: self.rmap.get(&a.handler).copied().unwrap_or(a.handler),
             })
             .collect();
-        let new_def = default_arm.map(|d| self.rmap.get(d).copied().unwrap_or(d));
+        let new_def = default_arm.map(|d| self.rmap.get(&d).copied().unwrap_or(d));
         let res =
             em.b.emit_else_handle(dst, nb, &new_arms, new_def, ins, facts, sp);
         em.latch(res, (NodeId(0), Vec::new())).1
@@ -451,19 +453,46 @@ impl Cloner<'_, '_> {
     }
 }
 
-/// In-domain dummy value for provably dead or unreachable table reads: the
-/// integer nearest `0` inside the declared result interval.
 pub(crate) fn dummy_value(plan: &RecDpPlan) -> i64 {
     let iv = plan
         .result_fact
         .domain
         .as_ref()
         .and_then(|d| d.interval.as_ref());
-    let lo = iv.and_then(|i| i.lo.as_ref()).and_then(Int::to_i64);
-    let hi = iv.and_then(|i| i.hi.as_ref()).and_then(Int::to_i64);
+    let (lo, hi) = (
+        iv.and_then(|i| i.lo.as_ref()).and_then(Int::to_i64),
+        iv.and_then(|i| i.hi.as_ref()).and_then(Int::to_i64),
+    );
     match (lo, hi) {
         (Some(l), _) if l > 0 => l,
         (_, Some(h)) if h < 0 => h,
         _ => 0,
     }
+}
+
+pub(crate) fn widen_step_fact(base: &EdgeFact) -> EdgeFact {
+    let iv = base.domain.as_ref().and_then(|d| d.interval.as_ref());
+    let bounds = iv.and_then(|i| i.lo.as_ref()?.to_i64().zip(i.hi.as_ref()?.to_i64()));
+    let Some((lo, hi)) = bounds.filter(|&(l, h)| l > i64::MIN + 4 && h < i64::MAX - 4 && l <= h)
+    else {
+        return int_fact();
+    };
+    let iv = IntInterval::closed(Int::from(lo.min(0)), Int::from(hi + 1));
+    int_fact().with_domain(DomainSummary::from_interval(iv))
+}
+
+pub(crate) fn eval_slice_expr(
+    src: &ZirModule,
+    em: &mut Em<'_>,
+    dst: RegionId,
+    s: &SliceExpr,
+    arg: ValueId,
+) -> ValueId {
+    let mut vmap: DenseMap<ValueId, ValueId> = DenseMap::with_capacity(src.values.len());
+    vmap.insert(s.param, arg);
+    for &nid in &s.nodes {
+        let res = clone_node_normal(src, em.b, dst, nid, &mut vmap);
+        em.latch(res, ());
+    }
+    vmap.get(s.result).copied().unwrap_or(s.result)
 }

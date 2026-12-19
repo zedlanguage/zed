@@ -1,12 +1,19 @@
 //! Executable semantics of [`BatchLiftPlan`] and [`ScanCheckpointPlan`]:
-//! per-example vs batch-lifted contractions, and full-tape vs Revolve
-//! checkpointed reverse sweeps over a linear state-space (`scan`) recurrence.
+//! per-example vs L1-tiled batch-lifted contractions, zero-allocation tiled
+//! batched matrix multiplication, and full-tape vs Revolve checkpointed
+//! reverse sweeps over a linear state-space (`scan`) recurrence.
 
 #![forbid(unsafe_code)]
 
 use zed_zir::ml_kernel::{BatchLiftPlan, LiftDecision};
 
 use crate::ad_opt::{RevolveAction, RevolvePlan};
+
+/// L1-cache-resident batch tile width (`64 * 8 B = 512 B` accumulator footprint).
+pub const BATCH_TILE_LANES: usize = 64;
+
+/// L1-cache output tile edge for [`batched_matmul_tiled_into`] (`32 * 32 * 8 B = 8 KiB`).
+const MATMUL_TILE_MN: usize = 32;
 
 /// Per-example reference over a batch-minor `[d, batch]` input:
 /// `y[b] = sum_j f(x[j * batch + b]) * w[j]` (strided per-example traversal).
@@ -26,9 +33,10 @@ pub fn batched_contract_reference(
         .collect()
 }
 
-/// Zero-allocation batch-lifted execution writing into caller-provided `acc` (`[batch]`).
-/// With [`LiftDecision::LiftInward`] the batch loop runs innermost over contiguous lanes
-/// (`x[j * batch .. (j + 1) * batch]`), each lane keeping its exact per-example `j` order.
+/// Zero-allocation L1-tiled batch-lifted execution writing into caller-provided `acc` (`[batch]`).
+/// With [`LiftDecision::LiftInward`] the batch loop runs innermost over contiguous L1 tiles
+/// (`BATCH_TILE_LANES` wide) of `x[j * batch .. (j + 1) * batch]`, each lane keeping its exact
+/// left-to-right per-example `j` accumulation order (bit-identical IEEE-754).
 pub(crate) fn batched_contract_lifted_into(
     plan: &BatchLiftPlan,
     x: &[f64],
@@ -48,23 +56,27 @@ pub(crate) fn batched_contract_lifted_into(
         return;
     }
     out.fill(0.0);
-    for (j, &wj) in w.iter().enumerate() {
-        let base = j.saturating_mul(batch);
-        if let Some(lanes) = x.get(base..base.saturating_add(batch)) {
-            for (a, &xv) in out.iter_mut().zip(lanes) {
-                *a += f(xv) * wj;
-            }
-        } else {
-            for (b, a) in out.iter_mut().enumerate() {
-                *a += f(x.get(base.saturating_add(b)).copied().unwrap_or(0.0)) * wj;
+    for (tile_idx, out_tile) in out.chunks_mut(BATCH_TILE_LANES).enumerate() {
+        let b0 = tile_idx.saturating_mul(BATCH_TILE_LANES);
+        let tile_len = out_tile.len();
+        for (j, &wj) in w.iter().enumerate() {
+            let base = j.saturating_mul(batch).saturating_add(b0);
+            if let Some(lanes) = x.get(base..base.saturating_add(tile_len)) {
+                for (a, &xv) in out_tile.iter_mut().zip(lanes) {
+                    *a += f(xv) * wj;
+                }
+            } else {
+                for (off, a) in out_tile.iter_mut().enumerate() {
+                    *a += f(x.get(base.saturating_add(off)).copied().unwrap_or(0.0)) * wj;
+                }
             }
         }
     }
 }
 
 /// Batch-lifted execution: with [`LiftDecision::LiftInward`] the batch loop
-/// runs innermost over contiguous lanes (`x[j * batch .. (j + 1) * batch]`),
-/// each lane keeping its per-example `j` order (bit-identical).
+/// runs innermost over contiguous L1-tiled lanes (`x[j * batch .. (j + 1) * batch]`),
+/// each lane keeping its exact per-example `j` order (bit-identical).
 #[must_use]
 pub fn batched_contract_lifted(
     plan: &BatchLiftPlan,
@@ -76,6 +88,66 @@ pub fn batched_contract_lifted(
     let mut acc = vec![0.0; batch];
     batched_contract_lifted_into(plan, x, w, batch, f, &mut acc);
     acc
+}
+
+/// Zero-allocation L1-tiled 3D batched matrix multiplication writing into caller-provided `out`.
+///
+/// Computes `out[bi, i, j] = sum_{p=0..k} a[bi, i, p] * b[bi, p, j]` for row-major buffers
+/// `a: [batch, m, k]`, `b: [batch, k, n]`, and `out: [batch, m, n]`. Tiles `(m, n)` into
+/// `32 x 32` L1-resident blocks while advancing `p` strictly in ascending `0..k` order inside
+/// each tile so every output element is bit-identical to the naive `bi -> i -> j -> p` sum.
+pub fn batched_matmul_tiled_into(
+    a: &[f64],
+    b: &[f64],
+    out: &mut [f64],
+    batch: usize,
+    m: usize,
+    k: usize,
+    n: usize,
+) {
+    let (mk, kn, mn) = (
+        m.saturating_mul(k),
+        k.saturating_mul(n),
+        m.saturating_mul(n),
+    );
+    let total = batch.saturating_mul(mn).min(out.len());
+    out[..total].fill(0.0);
+    if batch == 0 || m == 0 || k == 0 || n == 0 || total == 0 {
+        return;
+    }
+    for bi in 0..batch {
+        let (a_base, b_base, c_base) = (bi * mk, bi * kn, bi * mn);
+        if c_base >= total {
+            break;
+        }
+        for i0 in (0..m).step_by(MATMUL_TILE_MN) {
+            let i_end = (i0 + MATMUL_TILE_MN).min(m);
+            for j0 in (0..n).step_by(MATMUL_TILE_MN) {
+                let j_end = (j0 + MATMUL_TILE_MN).min(n);
+                for p in 0..k {
+                    let b_row = b_base + p * n;
+                    let b_slice = b.get(b_row + j0..b_row + j_end);
+                    for i in i0..i_end {
+                        let a_val = a.get(a_base + i * k + p).copied().unwrap_or(0.0);
+                        let c_row = c_base + i * n;
+                        let Some(c_tile) = out.get_mut(c_row + j0..c_row + j_end) else {
+                            continue;
+                        };
+                        if let Some(b_tile) = b_slice {
+                            for (c_slot, &bv) in c_tile.iter_mut().zip(b_tile) {
+                                *c_slot += a_val * bv;
+                            }
+                        } else {
+                            for (off, c_slot) in c_tile.iter_mut().enumerate() {
+                                let bv = b.get(b_row + j0 + off).copied().unwrap_or(0.0);
+                                *c_slot += a_val * bv;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Linear state-space recurrence `h_{t+1} = a * h_t + b * x_t` with objective

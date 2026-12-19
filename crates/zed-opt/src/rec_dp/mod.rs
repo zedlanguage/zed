@@ -1,22 +1,5 @@
-//! Naive recursion -> bottom-up affine-wavefront DP lowering (`Wave O22A`).
-//!
-//! Rewrites pure top-level functions whose `>= 2` direct self-calls shift
-//! `d >= 1` integer recursion indices by constant affine offsets (invariant
-//! parameters forwarded unchanged) into loops, fail-closed:
-//!
-//! - **Mode 1** (`d == 1`, linear constant-coefficient, `L <= 4`): exact
-//!   `O(L^3 log n)` companion-matrix squaring (`lower_matrix`).
-//! - **Mode 2** (`d == 1`, general, `L <= 8`): `O(n)`-time `L`-register rolling
-//!   `Theta` (`lower_1d`).
-//! - **Mode 3** (`d >= 2`): lexicographic nested `Theta` over the reachable box
-//!   with an outer-axis slab ring and a certified `d`-dimensional
-//!   `ThetaWavefrontSpec` (`lower_nd`).
-//!
-//! The dependence cone is certified by [`affine_wf`] (primitive separating
-//! normal + unimodular non-negative shear). Base-case anchors are proven by an
-//! exact decision procedure over guard atoms (`guard`); inputs outside the
-//! anchored domain take either a provable base path or the original recursion
-//! (exact semantics for every input, including negative coordinates).
+//! Naive recursion -> bottom-up affine-wavefront DP lowering (`Wave O22A`)
+//! and declarative 2D `Ring2` `O(min(m, n))` ring-buffer reuse.
 
 #![forbid(unsafe_code)]
 
@@ -47,10 +30,11 @@ mod tests;
 
 use thiserror::Error;
 use zed_ds::Id;
+use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::Interner;
 use zed_zir::{
-    EdgeFact, FuncId, ModuleBuilder, PrimOp, RegionId, RegionKind, ValueId, ZirError, ZirModule,
-    validate_module,
+    FuncId, ModuleBuilder, NodeId, NodeKind, PrimOp, Purity, RegionId, RegionKind, ValueId,
+    ZirError, ZirModule, validate_module,
 };
 
 pub use affine_wf::{
@@ -58,10 +42,15 @@ pub use affine_wf::{
     verify_affine_wavefront_shape,
 };
 
+use self::affine_wf::ring2_types::Ring2Plan;
 use self::analyze::{DpMode, ElseKind, RecDpPlan, Reject, analyze_func};
 use self::emit::{CallImpl, Em, clone_body, dummy_value};
+use self::lower_1d::analyze_ring2_plans;
+use self::lower_matrix::lower_ring2_plan;
 use crate::OptError;
-use crate::contify_scc_clone::{get_region, region_param_specs, sanitize_fact};
+use crate::contify_scc_clone::{
+    direct_child_regions, get_region, region_param_specs, sanitize_fact,
+};
 use crate::laws::compact::compact_module;
 use crate::laws::index::RewriteBatch;
 
@@ -72,7 +61,7 @@ pub struct RecDpConfig {
     pub enable_matrix: bool,
     /// Lower general `d == 1` recurrences through rolling registers.
     pub enable_rolling: bool,
-    /// Lower `d >= 2` recurrences through the slab-ring wavefront nest.
+    /// Lower `d >= 2` recurrences and declarative 2D `Ring2` families through `O(min(m, n))` rings.
     pub enable_wavefront: bool,
 }
 
@@ -91,15 +80,15 @@ impl Default for RecDpConfig {
 pub struct RecDpStats {
     /// Functions analyzed.
     pub funcs_considered: usize,
-    /// Functions rewritten into loops.
+    /// Functions or declarative 2D `Ring2` families rewritten.
     pub funcs_lowered: usize,
     /// Mode 1 matrix-squaring rewrites.
     pub matrix_lowered: usize,
     /// Mode 2 rolling-register rewrites.
     pub rolling_lowered: usize,
-    /// Mode 3 `d >= 2` wavefront rewrites.
+    /// Mode 3 `d >= 2` wavefront and declarative 2D `Ring2` rewrites.
     pub wavefront_lowered: usize,
-    /// Certified `ThetaLoopPlan`s attached (wavefront plans carry a `ThetaWavefrontSpec`).
+    /// Certified `ThetaLoopPlan`s attached.
     pub plans_attached: usize,
     /// Rewrites keeping an exact original-recursion fallback for out-of-domain inputs.
     pub fallback_guards: usize,
@@ -146,32 +135,44 @@ pub enum RecDpError {
     Malformed,
 }
 
-/// Rewrites every eligible naive recursive function in `module` into a
-/// bottom-up DP loop, validating the result; leaves `module` unchanged on error.
-///
-/// # Errors
-/// Returns [`RecDpError`] when lowering, compaction, or validation fails.
+/// Rewrites every eligible naive recursive function and corner-only declarative 2D
+/// `Ring2` DP family in `module` into `O(min(m, n))`-storage loops, validating the
+/// result; leaves `module` unchanged on error.
 pub fn rec_dp_module(
     module: &mut ZirModule,
     interner: &Interner,
     cfg: &RecDpConfig,
 ) -> Result<RecDpStats, RecDpError> {
     let mut stats = RecDpStats::default();
-    let special = special_func_mask(module);
+    let mut special = special_func_mask(module);
     let mut plans = Vec::new();
     for (fid, _) in module.funcs.iter_enumerated() {
         stats.funcs_considered += 1;
         match analyze_func(module, fid, &special) {
-            Ok(plan) if mode_enabled(cfg, &plan.mode) => plans.push(plan),
+            Ok(plan) if mode_enabled(cfg, &plan.mode) => {
+                special[fid.index()] = true;
+                plans.push(plan);
+            }
             Ok(_) => stats.rejected_config += 1,
             Err(r) => stats.record(r),
         }
     }
-    if plans.is_empty() {
+    let ring2 = if cfg.enable_wavefront {
+        analyze_ring2_plans(module, &special)
+    } else {
+        Vec::new()
+    };
+    if plans.is_empty() && ring2.is_empty() {
         return Ok(stats);
     }
     let src = module.clone();
-    match lower_all(&src, std::mem::take(module), &plans, interner, &mut stats) {
+    match lower_all(
+        &src,
+        std::mem::take(module),
+        (&plans, &ring2),
+        interner,
+        &mut stats,
+    ) {
         Ok(out) => {
             *module = out;
             Ok(stats)
@@ -194,7 +195,7 @@ const fn mode_enabled(cfg: &RecDpConfig, mode: &DpMode) -> bool {
 fn lower_all(
     src: &ZirModule,
     base: ZirModule,
-    plans: &[RecDpPlan],
+    (plans, ring2): (&[RecDpPlan], &[Ring2Plan]),
     interner: &Interner,
     stats: &mut RecDpStats,
 ) -> Result<ZirModule, RecDpError> {
@@ -203,17 +204,41 @@ fn lower_all(
     for plan in plans {
         bodies.push((plan.func, lower_plan(src, &mut b, plan, interner, stats)?));
     }
+    let mut patches = Vec::with_capacity(ring2.len());
+    for rplan in ring2 {
+        patches.push(lower_ring2_plan(src, &mut b, rplan, interner)?);
+    }
     let mut out = b.finish();
     for (fid, body) in bodies {
         out.funcs.get_mut(fid).ok_or(RecDpError::Malformed)?.body = body;
     }
+    for patch in &patches {
+        for &(rid, orig_len) in &patch.touched_regions {
+            if let Some(reg) = out.regions.get_mut(rid) {
+                reg.nodes.truncate(orig_len);
+            }
+        }
+    }
     let mut batch = RewriteBatch::new(&out, 0);
+    for patch in patches {
+        for (rid, anchor, new_nid) in patch.insertions {
+            batch.insert_before(rid, anchor, new_nid);
+        }
+        for dead in patch.dead_nids {
+            batch.dead_nodes[dead.index()] = true;
+        }
+        for (old_v, new_v) in patch.substs {
+            batch.subst[old_v.index()] = Some(new_v);
+        }
+        stats.funcs_lowered += 1;
+        stats.wavefront_lowered += 1;
+        stats.plans_attached += usize::from(patch.plan_attached);
+    }
     let compacted = compact_module(&mut out, &mut batch)?;
     validate_module(&compacted)?;
     Ok(compacted)
 }
 
-/// Emits the replacement body `Gamma(in_domain(p), [else_path, dp_path])`.
 pub(super) fn lower_plan(
     src: &ZirModule,
     b: &mut ModuleBuilder,
@@ -259,8 +284,14 @@ pub(super) fn lower_plan(
         }
     };
     em.set_results(dp_r, &[dp_v]);
-    let out_fact: EdgeFact = sanitize_fact(Some(&plan.result_fact));
-    let outs = em.gamma(body, ok, &[], &[else_r, dp_r], &[out_fact], span);
+    let outs = em.gamma(
+        body,
+        ok,
+        &[],
+        &[else_r, dp_r],
+        &[sanitize_fact(Some(&plan.result_fact))],
+        span,
+    );
     em.set_results(body, &outs);
     let body = em.finish(body)?;
     stats.plans_attached += usize::from(attached);
@@ -268,7 +299,6 @@ pub(super) fn lower_plan(
     Ok(body)
 }
 
-/// `p` lies on the anchored side of every axis (matrix mode: `p_0 >= n0`).
 pub(super) fn emit_in_domain(
     em: &mut Em<'_>,
     r: RegionId,
@@ -289,34 +319,25 @@ pub(super) fn emit_in_domain(
     }
     let mut acc: Option<ValueId> = None;
     for (axis, dp) in plan.dims.iter().enumerate() {
-        let Some(a) = dp.anchor else {
-            continue;
-        };
+        let Some(a) = dp.anchor else { continue };
         let av = em.int(r, a);
         let op = if dp.sigma > 0 { PrimOp::Ge } else { PrimOp::Le };
         let test = em.cmp(r, op, p[axis], av);
-        acc = Some(match acc {
-            Some(x) => em.and(r, x, test),
-            None => test,
-        });
+        acc = Some(acc.map_or(test, |x| em.and(r, x, test)));
     }
-    match acc {
-        Some(v) => v,
-        None => em.bool_const(r, true),
-    }
+    acc.unwrap_or_else(|| em.bool_const(r, true))
 }
 
-/// Marks functions whose bodies must never be rewritten (tags and boundaries).
 pub(crate) fn special_func_mask(module: &ZirModule) -> Vec<bool> {
-    let n = module.funcs.len();
-    let mut special = vec![false; n];
+    let mut special = vec![false; module.funcs.len()];
     let mut mark = |fid: FuncId| {
         if let Some(slot) = special.get_mut(fid.index()) {
             *slot = true;
         }
     };
-    module.cryptosafe_funcs.iter().for_each(|&f| mark(f));
-    module.memoized_funcs.iter().for_each(|&f| mark(f));
+    for &f in module.cryptosafe_funcs.iter().chain(&module.memoized_funcs) {
+        mark(f);
+    }
     module.intrinsics.iter().for_each(|t| mark(t.func));
     module.c_exports.iter().for_each(|e| mark(e.func));
     module.foreign_imports.iter().for_each(|i| mark(i.func));
@@ -327,4 +348,147 @@ pub(crate) fn special_func_mask(module: &ZirModule) -> Vec<bool> {
         mark(tv.variant_func);
     }
     special
+}
+
+pub(super) fn resolve_alias(aliases: &FastHashMap<ValueId, ValueId>, mut v: ValueId) -> ValueId {
+    for _ in 0..8 {
+        match aliases.get(&v) {
+            Some(&nxt) if nxt != v => v = nxt,
+            _ => break,
+        }
+    }
+    v
+}
+
+pub(super) fn collect_tree_regs_and_aliases(
+    src: &ZirModule,
+    root: RegionId,
+    only_gamma: bool,
+    regs: &mut FastHashSet<RegionId>,
+    aliases: &mut FastHashMap<ValueId, ValueId>,
+) {
+    let mut stack = vec![root];
+    while let Some(rid) = stack.pop() {
+        let Some(reg) = regs.insert(rid).then(|| src.regions.get(rid)).flatten() else {
+            continue;
+        };
+        for &nid in &reg.nodes {
+            let Some(kind) = src.nodes.get(nid).map(|n| n.kind) else {
+                continue;
+            };
+            let ins = src.node_inputs(nid).unwrap_or(&[]);
+            if let NodeKind::Gamma { branches } = kind {
+                for &br in src.gamma_branches(branches).unwrap_or(&[]) {
+                    if let Some(breg) = src.regions.get(br) {
+                        for (&fi, &bp) in ins.iter().skip(1).zip(&breg.params) {
+                            aliases.insert(bp, resolve_alias(aliases, fi));
+                        }
+                        stack.push(br);
+                    }
+                }
+            } else if !only_gamma {
+                stack.extend(direct_child_regions(src, kind));
+            }
+        }
+    }
+}
+
+fn is_pure_cloneable_tree(
+    src: &ZirModule,
+    nid: NodeId,
+    ext_vals: &mut Vec<ValueId>,
+    local_regs: &FastHashSet<RegionId>,
+) -> bool {
+    let Some(node) = src.nodes.get(nid) else {
+        return false;
+    };
+    if src
+        .node_outputs(nid)
+        .unwrap_or(&[])
+        .iter()
+        .any(|&v| src.edge_fact(v).is_none_or(|f| f.purity != Purity::Pure))
+    {
+        return false;
+    }
+    for &inp in src.node_inputs(nid).unwrap_or(&[]) {
+        if src
+            .values
+            .get(inp)
+            .is_none_or(|d| !local_regs.contains(&d.region))
+        {
+            ext_vals.push(inp);
+        }
+    }
+    match node.kind {
+        NodeKind::Const(_) | NodeKind::Prim(_) | NodeKind::Apply { .. } => true,
+        NodeKind::Gamma { .. } | NodeKind::ElseHandle { .. } => {
+            direct_child_regions(src, node.kind).into_iter().all(|cr| {
+                src.regions.get(cr).is_some_and(|reg| {
+                    reg.nodes
+                        .iter()
+                        .all(|&cn| is_pure_cloneable_tree(src, cn, ext_vals, local_regs))
+                })
+            })
+        }
+        _ => false,
+    }
+}
+
+pub(super) fn slice_region_for_value(
+    src: &ZirModule,
+    rid: RegionId,
+    roots: &[ValueId],
+    stop_vals: &FastHashSet<ValueId>,
+    forbid_vals: &[ValueId],
+    ext_vals: &mut Vec<ValueId>,
+) -> Option<Vec<NodeId>> {
+    let reg = src.regions.get(rid)?;
+    let mut needed: FastHashSet<ValueId> = roots
+        .iter()
+        .copied()
+        .filter(|v| !stop_vals.contains(v))
+        .collect();
+    let mut selected = Vec::new();
+    for &nid in reg.nodes.iter().rev() {
+        if !src
+            .node_outputs(nid)
+            .unwrap_or(&[])
+            .iter()
+            .any(|v| needed.contains(v))
+        {
+            continue;
+        }
+        let (mut tree_regs, mut dummy_al) = (FastHashSet::default(), FastHashMap::default());
+        tree_regs.insert(rid);
+        for cr in direct_child_regions(src, src.nodes.get(nid)?.kind) {
+            collect_tree_regs_and_aliases(src, cr, false, &mut tree_regs, &mut dummy_al);
+        }
+        let mut node_ext = Vec::new();
+        if !is_pure_cloneable_tree(src, nid, &mut node_ext, &tree_regs) {
+            return None;
+        }
+        for inp in src
+            .node_inputs(nid)
+            .unwrap_or(&[])
+            .iter()
+            .copied()
+            .chain(node_ext)
+        {
+            if forbid_vals.contains(&inp) {
+                return None;
+            }
+            if !stop_vals.contains(&inp) {
+                if src.values.get(inp).is_some_and(|d| d.region == rid) {
+                    needed.insert(inp);
+                } else {
+                    ext_vals.push(inp);
+                }
+            }
+        }
+        selected.push(nid);
+    }
+    (!forbid_vals.iter().any(|v| needed.contains(v))).then(|| {
+        selected.reverse();
+        selected
+    })
 }

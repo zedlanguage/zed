@@ -172,7 +172,7 @@ main() -> int {
   a = step_add(10, step:);  // canonical punning (`step: step` -> `step:`)
   b = 5.step_add(step: 3);  // UFCS (`step_add(5, step: 3)`)
   add10 = make_adder(10);  // curried closure `(int) -> int`
-  c = apply_twice(1, add10);
+  c = add10(add10(1));
   d = apply_twice(2, x -> x * 3);  // inline lambda
   a + b + c + d + fact(5)
 }

@@ -5,8 +5,8 @@
 //! `zed-hash`, `zed-intern`, `zed-zir`) and NEVER on `zed-opt`, `zed-stage`,
 //! or `zed-codegen`. Independently re-derives the authoritative static
 //! ownership and placement plan from `(module, rc_plan)` and fails closed if
-//! any claimed `Unique`, `KnownShared`, `StackLocal`, or Perceus runtime-check
-//! elision exceeds what is independently provable.
+//! any claimed `Unique`, `KnownShared`, `StackLocal`, `RegionArena`, or Perceus
+//! runtime-check elision exceeds what is independently provable.
 
 #![forbid(unsafe_code)]
 
@@ -21,7 +21,9 @@ use zed_zir::{
 
 use crate::Grade;
 use crate::fuse_check::find_multi_use_unique_values_with_rc;
-use crate::memory_plan_arena_check::verify_region_arena_placements;
+use crate::memory_plan_arena_check::{
+    verify_region_arena_placements, verify_stack_local_placements,
+};
 
 /// Domain-separation version tag for [`MemoryPlanCert`] BLAKE3 commitments.
 pub const MEMORY_PLAN_CERT_HASH_TAG: &str = "zed.verify.memory_plan_cert.v1";
@@ -181,8 +183,9 @@ pub fn build_memory_plan_cert(
 /// 1. `module` validates structurally and `rc_plan` passes [`verify_rc_balance`],
 /// 2. `cert` matches `alpha_hash_module(module)` and `plan.digest()`,
 /// 3. `find_multi_use_unique_values_with_rc(module, Some(rc_plan))` reports zero conflicts, and
-/// 4. Every cardinality, placement, and node/region elision claim in `plan` is equal to
-///    or strictly more conservative than the independently re-derived authoritative plan.
+/// 4. Every cardinality, placement, and node/region elision claim in `plan` passes independent
+///    structural escape/containment checks and is equal to or strictly more conservative than
+///    the independently re-derived authoritative plan.
 ///
 /// # Errors
 /// Returns [`MemoryPlanCertError`] fail-closed on any commitment or soundness mismatch.
@@ -229,6 +232,7 @@ pub fn verify_memory_plan_cert(
                 reason: v.reason,
             }
         })?;
+    let _ = verify_stack_local_placements(module, rc_plan, plan)?;
     let arena_rep = verify_region_arena_placements(module, rc_plan, plan)?;
     let mut report = verify_value_claims(module, plan, &truth, arena_rep.verified_arena_values)?;
     verify_node_elisions(module, plan, &truth, &mut report)?;

@@ -13,7 +13,7 @@ use super::extract_body::BodyLowerCtx;
 use super::extract_body::norm::unwrap_inner_theta_aliased;
 use super::extract_body::norm::{
     collect_passthrough_aliases, match_inner_j_loop_aliased, match_zero_based_gamma_split,
-    resolve_alias,
+    resolve_alias, wrap_row0_origin_override,
 };
 use crate::loop_gen_body::{BodyInst, LoopBodyKind, LoopBodyProgram, compute_loop_body_digest};
 use crate::proof_opts::ModuleOptPlan;
@@ -274,7 +274,7 @@ fn try_extract_one(
     let cur_after = oreg.results[2];
     let (inner_nid, _ibody, cur_pre, hi1_v, p_j, inner_cur, rhs_val) =
         match_inner_j_loop_aliased(zir, cur_after, start_idx, &mut aliases)?;
-    let (row0_val, col0_val, cell_val) = if start_idx == 1 {
+    let (row0_val, col0_val, cell_val, j_outer) = if start_idx == 1 {
         let (_, PrimOp::ArraySet, c0_ins) = prim_node(zir, cur_pre)? else {
             return None;
         };
@@ -284,13 +284,14 @@ fn try_extract_one(
         {
             return None;
         }
-        (None, c0_ins[2], rhs_val)
+        (None, c0_ins[2], rhs_val, false)
     } else {
         if needs_last_col || cur_pre != p_cur {
             return None;
         }
-        let (r0, c0, cell) = match_zero_based_gamma_split(zir, &mut aliases, rhs_val, p_i, p_j)?;
-        (Some(r0), c0, cell)
+        let (r0, c0, cell, jo) =
+            match_zero_based_gamma_split(zir, &mut aliases, rhs_val, p_i, p_j)?;
+        (Some(r0), c0, cell, jo)
     };
     if needs_last_col {
         let (_, PrimOp::ArrayPush, push_ins) = prim_node(zir, oreg.results[4])? else {
@@ -317,7 +318,7 @@ fn try_extract_one(
         (outer_nid, inner_nid, obody),
         (hi0_v, hi1_v, needs_last_col),
         (p_i, p_j, p_prev, inner_cur),
-        (row0_val, col0_val, cell_val),
+        (row0_val, col0_val, cell_val, j_outer),
     )
 }
 
@@ -333,12 +334,10 @@ fn build_family_programs(
     ids: (NodeId, NodeId, RegionId),
     dims: (ValueId, ValueId, bool),
     vars: (ValueId, ValueId, ValueId, ValueId),
-    exprs: (Option<ValueId>, ValueId, ValueId),
+    exprs: (Option<ValueId>, ValueId, ValueId, bool),
 ) -> Option<ExtractedWavefront2DFamily> {
-    let (outer_nid, inner_nid, obody) = ids;
-    let (hi0_v, hi1_v, needs_last_col) = dims;
-    let (p_i, p_j, p_prev, inner_cur) = vars;
-    let (row0_val, col0_val, rhs_val) = exprs;
+    let ((outer_nid, inner_nid, obody), (hi0_v, hi1_v, needs_last_col)) = (ids, dims);
+    let ((p_i, p_j, p_prev, inner_cur), (row0_val, col0_val, rhs_val, j_outer)) = (vars, exprs);
     let obody_regs = collect_nested_regions(zir, obody);
     let mut extra_vals = Vec::new();
     let empty_env = FastHashMap::default();
@@ -422,6 +421,10 @@ fn build_family_programs(
         return None;
     }
     let col0_body = finish_body_prog(1 + extra_vals.len() as u32, c0_insts, c0_res, alpha)?;
+    let row0_body = match (row0_body, j_outer) {
+        (Some(rb), true) => Some(wrap_row0_origin_override(rb, &col0_body)),
+        (other, _) => other,
+    };
     let cell_body = finish_body_prog(7 + extra_vals.len() as u32, cell_insts, cell_res, alpha)?;
     Some(ExtractedWavefront2DFamily {
         outer_theta: outer_nid,

@@ -2,7 +2,7 @@
 //! isomorphic scalar-op and contiguous memory-op pack planner (`R7-02b/simd-vec`).
 //!
 //! Packs straight-line isomorphic pure scalar operations (`f64`/`f32`/`i64`/`i32`)
-//! and contiguous unit-stride `f64`/`i64` array loads/stores into `2`/`4`/`8`-lane
+//! and contiguous unit-stride `f64`/`f32`/`i64` array loads/stores into `2`/`4`/`8`-lane
 //! SIMD packs with zero intra-pack data dependencies, strictly `O(V + E)`
 //! complexity, and deterministic canonical tie-breaking.
 
@@ -17,7 +17,9 @@ use zed_zir::{
 };
 
 use super::types::{SLP_PLAN_DOMAIN, SimdElemKind, SimdTargetSpec, VecError};
-use mem::{classify_mem_slp, emit_contiguous_mem_packs, inputs_match_elem_type};
+use mem::{
+    classify_mem_slp, emit_contiguous_mem_packs, inputs_match_elem_type, producer_affinity_key,
+};
 
 /// Isomorphic scalar primitive operation eligible for SLP lane packing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -54,6 +56,10 @@ pub enum SlpPackOp {
     StoreF64,
     /// Contiguous unit-stride `i64` array store.
     StoreI64,
+    /// Contiguous unit-stride `f32` array load.
+    LoadF32,
+    /// Contiguous unit-stride `f32` array store.
+    StoreF32,
 }
 
 impl SlpPackOp {
@@ -65,7 +71,9 @@ impl SlpPackOp {
             Self::AddF64 | Self::SubF64 | Self::MulF64 | Self::LoadF64 | Self::StoreF64 => {
                 SimdElemKind::F64
             }
-            Self::AddF32 | Self::SubF32 | Self::MulF32 => SimdElemKind::F32,
+            Self::AddF32 | Self::SubF32 | Self::MulF32 | Self::LoadF32 | Self::StoreF32 => {
+                SimdElemKind::F32
+            }
             Self::AddI64
             | Self::SubI64
             | Self::MulI64
@@ -98,6 +106,8 @@ impl SlpPackOp {
             Self::LoadI64 => 14,
             Self::StoreF64 => 15,
             Self::StoreI64 => 16,
+            Self::LoadF32 => 17,
+            Self::StoreF32 => 18,
         }
     }
 }
@@ -113,7 +123,7 @@ pub struct SlpPack {
     pub op: SlpPackOp,
     /// Exact SIMD lane width (`2`, `4`, or `8`).
     pub lanes: u8,
-    /// Packed RVSDG nodes in canonical ascending [`NodeId`] order.
+    /// Packed RVSDG nodes in canonical lane order.
     pub nodes: Vec<NodeId>,
     /// Output SSA values corresponding 1-to-1 with `nodes`.
     pub outputs: Vec<ValueId>,
@@ -126,7 +136,7 @@ pub struct SlpPackPlan {
     pub target: SimdTargetSpec,
     /// Whether `@cryptosafe` float restrictions were enforced.
     pub is_cryptosafe: bool,
-    /// Emitted SIMD packs in deterministic `(region, topo_depth, op, NodeId)` order.
+    /// Emitted SIMD packs in deterministic `(region, topo_depth, op, lane-affinity)` order.
     pub packs: Vec<SlpPack>,
     /// Total scalar nodes packed into SIMD vector ops.
     pub packed_nodes: usize,
@@ -269,7 +279,9 @@ type ArithBuckets = FastHashMap<(u32, SlpPackOp), Vec<(NodeId, ValueId)>>;
 type MemKey = (u32, SlpPackOp, ValueId, Option<ValueId>);
 type MemBuckets = FastHashMap<MemKey, Vec<(i64, NodeId, ValueId)>>;
 
+#[expect(clippy::too_many_arguments, reason = "internal bucket flush helper")]
 fn flush_region_buckets(
+    module: &ZirModule,
     rid: RegionId,
     target: SimdTargetSpec,
     mut bucket_keys: Vec<(u32, SlpPackOp)>,
@@ -281,7 +293,7 @@ fn flush_region_buckets(
     bucket_keys.sort_unstable();
     for key in bucket_keys {
         if let Some(items) = buckets.get_mut(&key) {
-            items.sort_unstable_by_key(|&(nid, _)| nid);
+            items.sort_unstable_by_key(|&(nid, _)| producer_affinity_key(module, nid));
             emit_packs_for_bucket(
                 rid,
                 key.0,
@@ -307,6 +319,20 @@ fn flush_region_buckets(
     }
 }
 
+fn push_bucket<K: Eq + std::hash::Hash + Copy, V>(
+    map: &mut FastHashMap<K, Vec<V>>,
+    keys: &mut Vec<K>,
+    key: K,
+    val: V,
+) {
+    map.entry(key)
+        .or_insert_with(|| {
+            keys.push(key);
+            Vec::new()
+        })
+        .push(val);
+}
+
 fn pack_single_region(
     module: &ZirModule,
     rid: RegionId,
@@ -323,7 +349,6 @@ fn pack_single_region(
     let mut bucket_keys: Vec<(u32, SlpPackOp)> = Vec::new();
     let mut mem_buckets: MemBuckets = FastHashMap::default();
     let mut mem_keys: Vec<MemKey> = Vec::new();
-
     for (idx, &nid) in reg.nodes.iter().enumerate() {
         let Some(NodeKind::Prim(prim)) = module.nodes.get(nid).map(|n| n.kind) else {
             continue;
@@ -347,14 +372,12 @@ fn pack_single_region(
             ) {
                 acc.skipped_nodes += 1;
             } else {
-                let key = (depths[idx], op);
-                buckets
-                    .entry(key)
-                    .or_insert_with(|| {
-                        bucket_keys.push(key);
-                        Vec::new()
-                    })
-                    .push((nid, out_vid));
+                push_bucket(
+                    &mut buckets,
+                    &mut bucket_keys,
+                    (depths[idx], op),
+                    (nid, out_vid),
+                );
             }
         } else if let Some((md, op, arr, base, off)) =
             classify_mem_slp(module, rid, nid, prim, depths[idx], fact)
@@ -369,18 +392,17 @@ fn pack_single_region(
             ) {
                 acc.skipped_nodes += 1;
             } else {
-                let key = (md, op, arr, base);
-                mem_buckets
-                    .entry(key)
-                    .or_insert_with(|| {
-                        mem_keys.push(key);
-                        Vec::new()
-                    })
-                    .push((off, nid, out_vid));
+                push_bucket(
+                    &mut mem_buckets,
+                    &mut mem_keys,
+                    (md, op, arr, base),
+                    (off, nid, out_vid),
+                );
             }
         }
     }
     flush_region_buckets(
+        module,
         rid,
         target,
         bucket_keys,
@@ -435,3 +457,8 @@ pub fn plan_module_slp_packs(
         plan_digest: *h.finish().as_bytes(),
     })
 }
+
+#[cfg(test)]
+mod f32_struct_tests;
+#[cfg(test)]
+mod loop_plan_cov_tests;

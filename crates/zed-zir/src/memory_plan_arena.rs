@@ -7,11 +7,10 @@ use zed_ds::{DenseMap, Id};
 use zed_hash::{Digest, Domain, Hasher};
 
 use crate::ir::{NodeId, NodeKind, PrimOp, RegionId, RegionKind, ValueId, ValueOrigin, ZirModule};
+use crate::memory_plan::classify::{is_fresh_unique_node_output, prim_links_slot0_only};
 use crate::memory_plan::{StaticMemoryPlan, StaticPlacement};
 use crate::memory_plan_arena_tree::{Dsu, RegionTree};
-use crate::memory_plan_ops::{
-    escapes_container_elements, is_fresh_alloc_prim, is_linear_cow_mutator,
-};
+use crate::memory_plan_ops::{escapes_container_elements, is_linear_cow_mutator};
 use crate::rc_borrow::value_needs_rc;
 use crate::rc_model::{ModuleRcPlan, RcOp};
 
@@ -72,10 +71,15 @@ pub const fn prim_links_heap_values(op: PrimOp) -> bool {
                 | PrimOp::MapValues
                 | PrimOp::MapImage
                 | PrimOp::ArraySlice
+                | PrimOp::BytesSlice
+                | PrimOp::SeqSlice
+                | PrimOp::StrSlice
+                | PrimOp::ArrayPop
                 | PrimOp::TupleGet(_)
                 | PrimOp::ArrayGet
                 | PrimOp::RecordGet(_)
                 | PrimOp::MapGet
+                | PrimOp::AtomPayload
         )
 }
 
@@ -88,37 +92,13 @@ pub fn is_arena_fresh_alloc(module: &ZirModule, vid: ValueId) -> bool {
     let ValueOrigin::NodeOutput { node, index: 0 } = vdef.origin else {
         return false;
     };
-    module.nodes.get(node).is_some_and(|n| {
-        matches!(
-            n.kind,
-            NodeKind::Prim(op) if is_fresh_alloc_prim(op) || is_linear_cow_mutator(op)
-        ) || matches!(n.kind, NodeKind::Lambda { .. })
-    })
-}
-
-fn classify_initial_values(
-    module: &ZirModule,
-    tree: &RegionTree,
-) -> (Vec<bool>, Vec<bool>, Vec<bool>) {
-    let nv = module.values.len();
-    let (mut is_rc, mut is_fresh, mut escapes) =
-        (vec![false; nv], vec![false; nv], vec![false; nv]);
-    for (vid, vdef) in module.values.iter_enumerated() {
-        let idx = vid.index();
-        if !value_needs_rc(module, vid) {
-            continue;
-        }
-        is_rc[idx] = true;
-        let ridx = vdef.region.index();
-        if ridx >= tree.in_crypto.len() || tree.in_crypto[ridx] || tree.in_par[ridx] {
-            escapes[idx] = true;
-        } else if is_arena_fresh_alloc(module, vid) {
-            is_fresh[idx] = true;
-        } else {
-            escapes[idx] = is_non_fresh_escaping_origin(module, vdef.origin);
-        }
-    }
-    (is_rc, is_fresh, escapes)
+    let Some(n) = module.nodes.get(node) else {
+        return false;
+    };
+    let ins = module.node_inputs(node).unwrap_or(&[]);
+    let outs = module.node_outputs(node).unwrap_or(&[]);
+    is_fresh_unique_node_output(module, n.kind, ins, outs)
+        || matches!(n.kind, NodeKind::Prim(op) if is_linear_cow_mutator(op))
 }
 
 fn is_non_fresh_escaping_origin(module: &ZirModule, origin: ValueOrigin) -> bool {
@@ -142,185 +122,255 @@ fn is_non_fresh_escaping_origin(module: &ZirModule, origin: ValueOrigin) -> bool
     }
 }
 
-fn union_slice_pairs(dsu: &mut Dsu, is_rc: &[bool], a: &[ValueId], b: &[ValueId]) {
-    for (&va, &vb) in a.iter().zip(b.iter()) {
-        if is_rc[va.index()] && is_rc[vb.index()] {
-            dsu.union(va.index(), vb.index());
-        }
-    }
+struct ArenaGraph {
+    is_rc: Vec<bool>,
+    is_fresh: Vec<bool>,
+    escapes: Vec<bool>,
+    dsu: Dsu,
 }
 
-fn link_node_edges(
-    module: &ZirModule,
-    tree: &RegionTree,
-    rid: RegionId,
-    nid: NodeId,
-    is_rc: &[bool],
-    dsu: &mut Dsu,
-    escapes: &mut [bool],
-) {
-    let Some(node) = module.nodes.get(nid) else {
-        return;
-    };
-    let ins = module.node_inputs(nid).unwrap_or(&[]);
-    let outs = module.node_outputs(nid).unwrap_or(&[]);
-    let ridx = rid.index();
-    let blocked = ridx >= tree.in_crypto.len() || tree.in_crypto[ridx] || tree.in_par[ridx];
-    for &iv in ins {
-        if !is_rc[iv.index()] {
-            continue;
+impl ArenaGraph {
+    fn new(module: &ZirModule, tree: &RegionTree) -> Self {
+        let nv = module.values.len();
+        let (mut is_rc, mut is_fresh, mut escapes) =
+            (vec![false; nv], vec![false; nv], vec![false; nv]);
+        for (vid, vdef) in module.values.iter_enumerated() {
+            let idx = vid.index();
+            if !value_needs_rc(module, vid) {
+                continue;
+            }
+            is_rc[idx] = true;
+            let ridx = vdef.region.index();
+            if ridx >= tree.in_crypto.len() || tree.in_crypto[ridx] || tree.in_par[ridx] {
+                escapes[idx] = true;
+            } else if is_arena_fresh_alloc(module, vid) {
+                is_fresh[idx] = true;
+            } else {
+                escapes[idx] = is_non_fresh_escaping_origin(module, vdef.origin);
+            }
         }
-        if blocked {
-            escapes[iv.index()] = true;
+        Self {
+            is_rc,
+            is_fresh,
+            escapes,
+            dsu: Dsu::new(nv),
         }
     }
-    link_kind_edges(module, node.kind, ins, outs, is_rc, dsu, escapes);
-}
 
-fn link_kind_edges(
-    module: &ZirModule,
-    kind: NodeKind,
-    ins: &[ValueId],
-    outs: &[ValueId],
-    is_rc: &[bool],
-    dsu: &mut Dsu,
-    escapes: &mut [bool],
-) {
-    match kind {
-        NodeKind::Apply { .. }
-        | NodeKind::PortCall { .. }
-        | NodeKind::Return
-        | NodeKind::ParBool { .. }
-        | NodeKind::ParFork { .. }
-        | NodeKind::DagSchedule { .. } => {
-            for &iv in ins {
-                if is_rc[iv.index()] {
-                    escapes[iv.index()] = true;
-                }
-            }
+    fn union_if_rc(&mut self, a: ValueId, b: ValueId) {
+        if self.is_rc[a.index()] && self.is_rc[b.index()] {
+            self.dsu.union(a.index(), b.index());
         }
-        NodeKind::Prim(op) if prim_links_heap_values(op) => {
-            for &ov in outs {
-                if is_rc[ov.index()] {
-                    for &iv in ins {
-                        if is_rc[iv.index()] {
-                            dsu.union(iv.index(), ov.index());
-                        }
-                    }
-                }
-            }
-        }
-        NodeKind::Lambda { body, .. } => {
-            if let Some(&lam_out) = outs.first()
-                && is_rc[lam_out.index()]
-            {
-                for &iv in ins {
-                    if is_rc[iv.index()] {
-                        dsu.union(iv.index(), lam_out.index());
-                    }
-                }
-                if let Some(reg) = module.regions.get(body) {
-                    for &rv in &reg.results {
-                        if is_rc[rv.index()] {
-                            dsu.union(rv.index(), lam_out.index());
-                        }
-                    }
-                }
-            }
-        }
-        NodeKind::Gamma { branches } => {
-            let fwd = if ins.len() > 1 { &ins[1..] } else { &[] };
-            for &br in module.gamma_branches(branches).unwrap_or(&[]) {
-                if let Some(reg) = module.regions.get(br) {
-                    union_slice_pairs(dsu, is_rc, fwd, &reg.params);
-                    union_slice_pairs(dsu, is_rc, &reg.results, outs);
-                }
-            }
-        }
-        NodeKind::Theta { body } => {
-            if let Some(reg) = module.regions.get(body) {
-                let tail = if reg.results.len() > 1 {
-                    &reg.results[1..]
-                } else {
-                    &[]
-                };
-                union_slice_pairs(dsu, is_rc, ins, &reg.params);
-                union_slice_pairs(dsu, is_rc, tail, &reg.params);
-                union_slice_pairs(dsu, is_rc, tail, outs);
-            }
-        }
-        NodeKind::ElseHandle {
-            body,
-            arms,
-            default_arm,
-        } => {
-            if let Some(reg) = module.regions.get(body) {
-                union_slice_pairs(dsu, is_rc, ins, &reg.params);
-                union_slice_pairs(dsu, is_rc, &reg.results, outs);
-            }
-            for arm in module.else_arms(arms).unwrap_or(&[]) {
-                if let Some(hreg) = module.regions.get(arm.handler) {
-                    union_slice_pairs(dsu, is_rc, &hreg.results, outs);
-                }
-            }
-            if let Some(dr) = default_arm
-                && let Some(dreg) = module.regions.get(dr)
-            {
-                union_slice_pairs(dsu, is_rc, &dreg.results, outs);
-            }
-        }
-        NodeKind::LoadParam { .. } | NodeKind::Const(_) | NodeKind::Prim(_) => {}
     }
-}
 
-fn validate_component_containment(
-    module: &ZirModule,
-    tree: &RegionTree,
-    is_rc: &[bool],
-    dsu: &mut Dsu,
-    comp_members: &[Vec<ValueId>],
-    comp_min_reg: &[Option<RegionId>],
-    comp_escaped: &mut [bool],
-) {
-    for (root, members) in comp_members.iter().enumerate() {
-        if members.is_empty() || comp_escaped[root] {
-            continue;
+    fn union_pairs(&mut self, a: &[ValueId], b: &[ValueId]) {
+        for (&va, &vb) in a.iter().zip(b.iter()) {
+            self.union_if_rc(va, vb);
         }
-        let Some(enclosing) = comp_min_reg[root] else {
-            continue;
+    }
+
+    fn link_rc_ops(&mut self, module: &ZirModule, ops: &[RcOp]) {
+        for &op in ops {
+            match op {
+                RcOp::TryReuse { from, target_node } => {
+                    if let Some(&ov) = module.node_outputs(target_node).and_then(|o| o.first()) {
+                        self.union_if_rc(from, ov);
+                    }
+                }
+                RcOp::DismantleTake { agg, dst, .. } => self.union_if_rc(agg, dst),
+                RcOp::Restitute { value, .. }
+                    if value.index() < self.escapes.len() && self.is_rc[value.index()] =>
+                {
+                    self.escapes[value.index()] = true;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn link_node(&mut self, module: &ZirModule, tree: &RegionTree, rid: RegionId, nid: NodeId) {
+        let Some(node) = module.nodes.get(nid) else {
+            return;
         };
-        for &vid in members {
-            let Some(vdef) = module.values.get(vid) else {
+        let ins = module.node_inputs(nid).unwrap_or(&[]);
+        let outs = module.node_outputs(nid).unwrap_or(&[]);
+        let ridx = rid.index();
+        let blocked = ridx >= tree.in_crypto.len() || tree.in_crypto[ridx] || tree.in_par[ridx];
+        if blocked {
+            for &iv in ins {
+                if self.is_rc[iv.index()] {
+                    self.escapes[iv.index()] = true;
+                }
+            }
+        }
+        self.link_kind(module, rid, node.kind, ins, outs);
+    }
+
+    fn link_kind(
+        &mut self,
+        module: &ZirModule,
+        rid: RegionId,
+        kind: NodeKind,
+        ins: &[ValueId],
+        outs: &[ValueId],
+    ) {
+        match kind {
+            NodeKind::Apply { .. }
+            | NodeKind::PortCall { .. }
+            | NodeKind::Return
+            | NodeKind::ParBool { .. }
+            | NodeKind::ParFork { .. }
+            | NodeKind::DagSchedule { .. } => {
+                for &iv in ins {
+                    if self.is_rc[iv.index()] {
+                        self.escapes[iv.index()] = true;
+                    }
+                }
+            }
+            NodeKind::Prim(PrimOp::WriteHoleSlot) => {
+                for &cell in [ins.first()].into_iter().flatten() {
+                    for &iv in &ins[1..] {
+                        self.union_if_rc(cell, iv);
+                    }
+                }
+            }
+            NodeKind::Prim(op) if prim_links_heap_values(op) => {
+                let srcs = if prim_links_slot0_only(op) {
+                    &ins[..ins.len().min(1)]
+                } else {
+                    ins
+                };
+                for &ov in outs {
+                    for &iv in srcs {
+                        self.union_if_rc(iv, ov);
+                    }
+                }
+            }
+            NodeKind::LoadParam { index } => {
+                if let Some(pv) = module
+                    .regions
+                    .get(rid)
+                    .and_then(|r| r.params.get(index as usize))
+                    .copied()
+                {
+                    for &ov in outs {
+                        self.union_if_rc(pv, ov);
+                    }
+                }
+            }
+            NodeKind::Const(_) | NodeKind::Prim(_) => {}
+            _ => self.link_structured(module, kind, ins, outs),
+        }
+    }
+
+    fn link_structured(
+        &mut self,
+        module: &ZirModule,
+        kind: NodeKind,
+        ins: &[ValueId],
+        outs: &[ValueId],
+    ) {
+        match kind {
+            NodeKind::Lambda { body, .. } => {
+                if let Some(&lo) = outs.first() {
+                    for &iv in ins {
+                        self.union_if_rc(iv, lo);
+                    }
+                    for reg in [module.regions.get(body)].into_iter().flatten() {
+                        for &rv in &reg.results {
+                            self.union_if_rc(rv, lo);
+                        }
+                    }
+                }
+            }
+            NodeKind::Gamma { branches } => {
+                let fwd = if ins.len() > 1 { &ins[1..] } else { &[] };
+                for &br in module.gamma_branches(branches).unwrap_or(&[]) {
+                    for reg in [module.regions.get(br)].into_iter().flatten() {
+                        self.union_pairs(fwd, &reg.params);
+                        self.union_pairs(&reg.results, outs);
+                    }
+                }
+            }
+            NodeKind::Theta { body } => {
+                for reg in [module.regions.get(body)].into_iter().flatten() {
+                    let tail = if reg.results.len() > 1 {
+                        &reg.results[1..]
+                    } else {
+                        &[]
+                    };
+                    self.union_pairs(ins, &reg.params);
+                    self.union_pairs(tail, &reg.params);
+                    self.union_pairs(tail, outs);
+                }
+            }
+            NodeKind::ElseHandle {
+                body,
+                arms,
+                default_arm,
+            } => {
+                for reg in [module.regions.get(body)].into_iter().flatten() {
+                    self.union_pairs(ins, &reg.params);
+                    self.union_pairs(&reg.results, outs);
+                }
+                for arm in module.else_arms(arms).unwrap_or(&[]) {
+                    for hreg in [module.regions.get(arm.handler)].into_iter().flatten() {
+                        self.union_pairs(&hreg.results, outs);
+                    }
+                }
+                if let Some(dr) = default_arm
+                    && let Some(dreg) = module.regions.get(dr)
+                {
+                    self.union_pairs(&dreg.results, outs);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn validate_containment(
+        &mut self,
+        module: &ZirModule,
+        tree: &RegionTree,
+        comp_members: &[Vec<ValueId>],
+        comp_min_reg: &[Option<RegionId>],
+        comp_escaped: &mut [bool],
+    ) {
+        for (root, members) in comp_members.iter().enumerate() {
+            let Some(enc) = comp_min_reg[root] else {
                 continue;
             };
-            let def_reg = vdef.region;
-            let crosses_theta = tree.nearest_theta[def_reg.index()]
-                .is_some_and(|t| tree.depth[t.index()] > tree.depth[enclosing.index()]);
-            if !tree.is_ancestor(enclosing, def_reg) || crosses_theta {
-                comp_escaped[root] = true;
-                break;
+            if members.is_empty() || comp_escaped[root] {
+                continue;
             }
-        }
-    }
-    for (rid, reg) in module.regions.iter_enumerated() {
-        for &rv in &reg.results {
-            if is_rc[rv.index()] {
-                let root = dsu.find(rv.index());
-                if let Some(enclosing) = comp_min_reg[root]
-                    && tree.is_ancestor(rid, enclosing)
-                {
+            for &vid in members {
+                let Some(vdef) = module.values.get(vid) else {
+                    continue;
+                };
+                let crosses_theta = tree.nearest_theta[vdef.region.index()]
+                    .is_some_and(|t| tree.depth[t.index()] > tree.depth[enc.index()]);
+                if !tree.is_ancestor(enc, vdef.region) || crosses_theta {
                     comp_escaped[root] = true;
+                    break;
                 }
             }
         }
-        for &nid in &reg.nodes {
-            for &iv in module.node_inputs(nid).unwrap_or(&[]) {
-                if is_rc[iv.index()] {
-                    let root = dsu.find(iv.index());
-                    if let Some(enclosing) = comp_min_reg[root]
-                        && !tree.is_ancestor(enclosing, rid)
-                    {
+        for (rid, reg) in module.regions.iter_enumerated() {
+            for &rv in &reg.results {
+                if self.is_rc[rv.index()] {
+                    let root = self.dsu.find(rv.index());
+                    if comp_min_reg[root].is_some_and(|enc| tree.is_ancestor(rid, enc)) {
                         comp_escaped[root] = true;
+                    }
+                }
+            }
+            for &nid in &reg.nodes {
+                for &iv in module.node_inputs(nid).unwrap_or(&[]) {
+                    if self.is_rc[iv.index()] {
+                        let root = self.dsu.find(iv.index());
+                        if comp_min_reg[root].is_some_and(|enc| !tree.is_ancestor(enc, rid)) {
+                            comp_escaped[root] = true;
+                        }
                     }
                 }
             }
@@ -337,18 +387,17 @@ fn build_region_arena_plan(
 ) -> RegionArenaPlan {
     let mut plan = RegionArenaPlan::default();
     for (root, members) in comp_members.into_iter().enumerate() {
-        if members.is_empty() || comp_escaped[root] {
-            continue;
-        }
         let Some(enclosing_region) = comp_min_reg[root] else {
             continue;
         };
+        if members.is_empty() || comp_escaped[root] {
+            continue;
+        }
         let mut promoted = Vec::new();
         for vid in members {
             if is_fresh[vid.index()] && mem_plan.placement(vid) == StaticPlacement::Heap {
-                mem_plan
-                    .value_placement
-                    .insert(vid, StaticPlacement::RegionArena { enclosing_region });
+                let pl = StaticPlacement::RegionArena { enclosing_region };
+                mem_plan.value_placement.insert(vid, pl);
                 promoted.push(vid);
             }
         }
@@ -379,29 +428,25 @@ pub fn plan_region_arenas(
 ) -> RegionArenaPlan {
     let nv = module.values.len();
     let tree = RegionTree::build(module);
-    let (is_rc, is_fresh, mut escapes) = classify_initial_values(module, &tree);
-    let mut dsu = Dsu::new(nv);
+    let mut g = ArenaGraph::new(module, &tree);
 
     for (rid, reg) in module.regions.iter_enumerated() {
         if reg.kind == RegionKind::Function {
             for &rv in &reg.results {
-                if is_rc[rv.index()] {
-                    escapes[rv.index()] = true;
+                if g.is_rc[rv.index()] {
+                    g.escapes[rv.index()] = true;
                 }
             }
         }
+        if let Some(rplan) = rc_plan.region(rid) {
+            g.link_rc_ops(module, &rplan.entry_ops);
+            g.link_rc_ops(module, &rplan.exit_ops);
+        }
         for &nid in &reg.nodes {
-            link_node_edges(module, &tree, rid, nid, &is_rc, &mut dsu, &mut escapes);
+            g.link_node(module, &tree, rid, nid);
             if let Some(nops) = rc_plan.node(nid) {
-                for &op in &nops.pre {
-                    if let RcOp::TryReuse { from, target_node } = op
-                        && let Some(&ov) = module.node_outputs(target_node).and_then(|o| o.first())
-                        && is_rc[from.index()]
-                        && is_rc[ov.index()]
-                    {
-                        dsu.union(from.index(), ov.index());
-                    }
-                }
+                g.link_rc_ops(module, &nops.pre);
+                g.link_rc_ops(module, &nops.post);
             }
         }
     }
@@ -410,12 +455,12 @@ pub fn plan_region_arenas(
     let mut comp_min_reg: Vec<Option<RegionId>> = vec![None; nv];
     let mut comp_members: Vec<Vec<ValueId>> = vec![Vec::new(); nv];
     for idx in 0..nv {
-        if !is_rc[idx] {
+        if !g.is_rc[idx] {
             continue;
         }
         let vid = ValueId(idx as u32);
-        let root = dsu.find(idx);
-        comp_escaped[root] |= escapes[idx];
+        let root = g.dsu.find(idx);
+        comp_escaped[root] |= g.escapes[idx];
         let Some(vdef) = module.values.get(vid) else {
             continue;
         };
@@ -426,11 +471,9 @@ pub fn plan_region_arenas(
         comp_members[root].push(vid);
     }
 
-    validate_component_containment(
+    g.validate_containment(
         module,
         &tree,
-        &is_rc,
-        &mut dsu,
         &comp_members,
         &comp_min_reg,
         &mut comp_escaped,
@@ -439,7 +482,7 @@ pub fn plan_region_arenas(
         comp_members,
         &comp_min_reg,
         &comp_escaped,
-        &is_fresh,
+        &g.is_fresh,
         mem_plan,
     )
 }

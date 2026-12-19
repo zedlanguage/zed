@@ -29,5 +29,5 @@ main() -> int = 10 div 0;
 Attach an explicit `else #divByZero -> fallback` handler so the function stays total:
 
 ```zed
-main() -> int = (10 div 0) else #divByZero -> 0;
+main() -> int = 10 div 0 else #divByZero -> 0;
 ```

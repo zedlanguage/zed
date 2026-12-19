@@ -50,7 +50,8 @@ pub use emit::{
 pub use extract::{ExtractedWavefront2DFamily, SeqInputBinding, extract_wavefront_2d_families};
 pub use unswitch::{
     SeqElemKind, Wavefront2DUnswitchPlan, WavefrontTileInputSpec, WavefrontTileRegion,
-    classify_tile_region, unswitch_wavefront_2d_interior_body,
+    classify_tile_region, classify_tile_region_in_grid, plan_wavefront_tile_regions_2d,
+    unswitch_wavefront_2d_interior_body,
 };
 
 /// Sequence element representation consumed by compiled 2D tiled wavefront kernels.

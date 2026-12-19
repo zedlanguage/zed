@@ -7,6 +7,8 @@
 use zed_hash::FastHashMap;
 use zed_zir::{NodeId, NodeKind, PrimOp, RegionId, ValueId, ValueOrigin, ZirModule};
 
+use crate::loop_gen_body::{BodyBinOp, BodyInst, LoopBodyProgram, compute_loop_body_digest};
+
 use super::super::extract::{const_int, is_var_minus_one, is_var_plus_one, prim_node};
 
 /// Resolves a ZIR `ValueId` through LICM pass-through `Theta` parameter aliases.
@@ -294,18 +296,92 @@ fn split_eq_zero_gamma(
     Some((rt.results[0], rf.results[0]))
 }
 
-/// Splits a zero-origin 2D DP `Gamma(i == 0) { true: row0, false: Gamma(j == 0) { true: col0, false: cell } }`
-/// into `(row0_expr, col0_expr, cell_expr)`.
+/// Splits a zero-origin 2D DP nested `Gamma` in either `(i == 0) -> (j == 0)` or
+/// transposed `(j == 0) -> (i == 0)` order into `(row0_expr, col0_expr, cell_expr, j_outer)`.
 pub(in crate::wavefront_tiled) fn match_zero_based_gamma_split(
     zir: &ZirModule,
     aliases: &mut FastHashMap<ValueId, ValueId>,
     rhs_val: ValueId,
     p_i: ValueId,
     p_j: ValueId,
-) -> Option<(ValueId, ValueId, ValueId)> {
-    let (row0_expr, non_row0) = split_eq_zero_gamma(zir, aliases, rhs_val, p_i)?;
-    let (col0_expr, cell_expr) = split_eq_zero_gamma(zir, aliases, non_row0, p_j)?;
-    Some((row0_expr, col0_expr, cell_expr))
+) -> Option<(ValueId, ValueId, ValueId, bool)> {
+    if let Some((row0_expr, non_row0)) = split_eq_zero_gamma(zir, aliases, rhs_val, p_i)
+        && let Some((col0_expr, cell_expr)) = split_eq_zero_gamma(zir, aliases, non_row0, p_j)
+    {
+        return Some((row0_expr, col0_expr, cell_expr, false));
+    }
+    let (col0_expr, non_col0) = split_eq_zero_gamma(zir, aliases, rhs_val, p_j)?;
+    let (row0_expr, cell_expr) = split_eq_zero_gamma(zir, aliases, non_col0, p_i)?;
+    Some((row0_expr, col0_expr, cell_expr, true))
+}
+
+/// When a zero-origin 2D DP checks `j == 0` before `i == 0`, ensures `row0(0)` evaluates
+/// `col0(0, extras...)` while `row0(j > 0)` evaluates `row0(j, extras...)`.
+pub(in crate::wavefront_tiled) fn wrap_row0_origin_override(
+    row0: LoopBodyProgram,
+    col0: &LoopBodyProgram,
+) -> LoopBodyProgram {
+    let mut insts = row0.insts;
+    let base = insts.len() as u32;
+    let zero_slot = base;
+    insts.push(BodyInst::ConstInt(0));
+    let off = base + 1;
+    for &inst in &col0.insts {
+        let mapped = match inst {
+            BodyInst::Param(0) => BodyInst::ConstInt(0),
+            BodyInst::Un(op, a) => BodyInst::Un(op, a + off),
+            BodyInst::Bin(op, a, b) => BodyInst::Bin(op, a + off, b + off),
+            BodyInst::Select {
+                cond,
+                then_val,
+                else_val,
+            } => BodyInst::Select {
+                cond: cond + off,
+                then_val: then_val + off,
+                else_val: else_val + off,
+            },
+            BodyInst::GuardFail {
+                cond,
+                fail_on_true,
+                atom_id,
+            } => BodyInst::GuardFail {
+                cond: cond + off,
+                fail_on_true,
+                atom_id,
+            },
+            other => other,
+        };
+        insts.push(mapped);
+    }
+    let col0_at_0 = col0.result_slot + off;
+    let j_slot = insts.len() as u32;
+    insts.push(BodyInst::Param(0));
+    let is_zero = insts.len() as u32;
+    insts.push(BodyInst::Bin(BodyBinOp::Eq, j_slot, zero_slot));
+    let res_slot = insts.len() as u32;
+    insts.push(BodyInst::Select {
+        cond: is_zero,
+        then_val: col0_at_0,
+        else_val: row0.result_slot,
+    });
+    let has_guard_fail = row0.has_guard_fail || col0.has_guard_fail;
+    let digest = compute_loop_body_digest(
+        row0.kind,
+        row0.param_count,
+        &insts,
+        res_slot,
+        has_guard_fail,
+        row0.module_alpha_digest,
+    );
+    LoopBodyProgram {
+        kind: row0.kind,
+        param_count: row0.param_count,
+        insts,
+        result_slot: res_slot,
+        has_guard_fail,
+        module_alpha_digest: row0.module_alpha_digest,
+        digest,
+    }
 }
 
 #[cfg(test)]

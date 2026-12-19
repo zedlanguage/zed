@@ -368,3 +368,47 @@ fn try_record_gamma_restitute_fwd(
     }
     register_restituted_call(plan, guard.source_node, slot, &[guard.tag], Vec::new());
 }
+
+#[cfg(test)]
+mod tests {
+    use zed_intern::Interner;
+    use zed_span::Span;
+
+    use super::*;
+    use crate::builder::{ModuleBuilder, ParamSpec};
+    use crate::ir::PrimOp;
+    use crate::rc_liveness::analyze_liveness;
+    use crate::{EdgeFact, ZirType};
+
+    fn ok<T, E: std::fmt::Debug>(r: Result<T, E>) -> T {
+        r.expect("valid test ZIR")
+    }
+
+    #[test]
+    fn region_use_index_covers_load_param_dup_uses_and_empty_children() {
+        let mut interner = Interner::new();
+        let sp = Span::synthetic();
+        let int_f = EdgeFact::typed(ZirType::Int);
+        let mut b = ModuleBuilder::new();
+        let (_, rid, ps) = ok(b.begin_function(
+            interner.intern("f"),
+            &[ParamSpec::new(int_f.clone()), ParamSpec::new(int_f.clone())],
+            true,
+            sp,
+        ));
+        let (n0, v0) = ok(b.emit_prim(rid, PrimOp::Add, &[ps[0], ps[0]], int_f.clone(), sp));
+        let (n1, v1) = ok(b.emit_load_param(rid, 0, int_f.clone(), sp));
+        let (n2, v2) = ok(b.emit_prim(rid, PrimOp::Add, &[v0, v1], int_f, sp));
+        ok(b.set_region_results(rid, &[v2]));
+        let module = b.finish();
+        let liveness = ok(analyze_liveness(&module));
+        let order = [n0, n1, n2];
+        let mut idx = RegionUseIndex::build(&module, &order);
+        assert!(
+            idx.pos_of(n1) == Some(1)
+                && idx.used_strictly_between(rid, &liveness, ps[0], 0, 2)
+                && !idx.used_strictly_between(rid, &liveness, ps[1], 0, 2)
+                && !has_pos_between(&[0, 2], 0, 2)
+        );
+    }
+}
