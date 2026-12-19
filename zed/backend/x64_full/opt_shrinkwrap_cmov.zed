@@ -1,0 +1,213 @@
+//! Unified §10.5 pure-Zed x86-64 lowering passes (`PortCaps = []`):
+//! 1. Early-return shrink-wrapping before prologue for closed base-case prefixes,
+//! 2. General 1- and 2-target (`x == y` and `x != y`) pure trap-free CFG if-conversion to `CMOV`,
+//! 3. Runtime power-of-2 fast path for dynamic unsigned remainder
+//!    `(d & (d - 1)) == 0 ? a & (d - 1) : a %u d`,
+//! 4. Straight-line exact-width 16-slot store-to-load forwarding (`stlf.zed`), and
+//! 5. Deterministic `O(1)` and `O(n)` lowering/encoding benchmark kernels.
+
+import bytes_util.{append_ints, fill_ints, gi, si};
+import encode.{encode_inst};
+import if_convert.{
+  X64IfConvSite,
+  x64_count_val_uses,
+  x64_detect_if_conv_at,
+  x64_empty_if_conv_site,
+  x64_lower_if_conv_site,
+};
+import inst.{OP, REG, inst_mem, inst_ri, inst_rr, mk_inst};
+import ir.{IR, IrFunc, RegAllocPlan};
+import lower_ops.{LOWER_OPT_FLAG, lower_dyn_urem_pow2_op, lower_int_op, lower_signed_bounds_guard_8_op};
+import par_copy.{emit1, load_gpr, store_gpr};
+import shrink_wrap.{
+  X64EarlyReturnPlan,
+  x64_count_block_preds,
+  x64_detect_early_return_prefix,
+  x64_emit_early_return_prefix,
+  x64_empty_early_return_plan,
+};
+import stlf.{STLF_K, x64_stlf_analyze_ir};
+import superopt_peephole_core.{X64SuperoptAna, try_lower_x64_superopt_core};
+import x64_enc_consts.{WIDTH};
+
+/// Sentinel and benchmark constants for the unified §10.5 shrink-wrap / `CMOV` / STLF pass.
+SW_CMOV_K = { #none -> -1, #o1_rounds -> 8, #bench_mask -> 7, #cmov_cc_mod -> 16 };
+
+/// Precomputed `O(B + N)` §10.5 lowering plan consumed by `zed/backend/x64_full/lower.zed`.
+struct X64ShrinkCmovPlan {
+  early_has: bool,
+  early_plan: X64EarlyReturnPlan,
+  skip_inst: [int],
+  stl_fwd: [int],
+  skip_blk: [int],
+  if_conv_idx: [int],
+  if_sites: [X64IfConvSite],
+}
+
+/// Computes the unified `O(B + N)` §10.5 lowering plan for [fn] (shrink-wrap, `CMOV`, 16-slot STLF).
+x64_sw_cmov_analyze(fn: IrFunc, vblk: [int], enable_opt: bool) -> X64ShrinkCmovPlan {
+  nb = fn.num_blocks;
+  if !enable_opt {
+    X64ShrinkCmovPlan(
+      early_has: false,
+      early_plan: x64_empty_early_return_plan(),
+      skip_inst: fill_ints(fn.ops.len, 0),
+      stl_fwd: fill_ints(fn.ops.len, STLF_K[#no_fwd]),
+      skip_blk: fill_ints(nb, 0),
+      if_conv_idx: fill_ints(nb, SW_CMOV_K[#none]),
+      if_sites: [],
+    )
+  } else {
+    preds = x64_count_block_preds(fn);
+    uses = x64_count_val_uses(fn);
+    (eh, ep, si0, sk0) = match x64_detect_early_return_prefix(fn) {
+      #noShrinkWrap -> (false, x64_empty_early_return_plan(), fill_ints(fn.ops.len, 0), fill_ints(nb, 0)),
+      p -> (true, p, si(fill_ints(fn.ops.len, 0), p.cmp_vreg, 1), si(fill_ints(nb, 0), p.base_blk, 1)),
+    };
+    scan = loop b {
+      initial .sk = sk0;
+      initial .ski = si0;
+      initial .ic = fill_ints(nb, SW_CMOV_K[#none]);
+      initial .sites: [X64IfConvSite] = [];
+      while b < nb;
+      if !(b == 0 && eh) {
+        (hit, site) = x64_detect_if_conv_at(fn, preds, uses, vblk, sk, b);
+        if hit {
+          sk1 = si(sk, site.skip_tb, 1);
+          sk' = if site.skip_eb >= 0 then si(sk1, site.skip_eb, 1) else sk1;
+          ski' = if site.elide_cmp then si(ski, site.cmp_v, 1) else ski;
+          ic' = si(ic, b, sites.len);
+          sites' = sites.push(site);
+        };
+      };
+    };
+    X64ShrinkCmovPlan(
+      early_has: eh,
+      early_plan: ep,
+      skip_inst: scan.ski,
+      stl_fwd: x64_stlf_analyze_ir(fn, vblk),
+      skip_blk: scan.sk,
+      if_conv_idx: scan.ic,
+      if_sites: scan.sites,
+    )
+  }
+}
+
+/// Emits the pre-prologue early-return prefix when [plan.early_has] is `true`.
+x64_sw_cmov_emit_early_prefix(plan: X64ShrinkCmovPlan) -> [int] = if plan.early_has {
+  x64_emit_early_return_prefix(plan.early_plan)
+} else { [] };
+
+/// Returns the next non-skipped block ID strictly after [cur_blk], or `-1` if none.
+x64_sw_cmov_next_blk(skip_blk: [int], cur_blk: int) -> int = loop k {
+  initial .found = SW_CMOV_K[#none];
+  initial idx = cur_blk + 1;
+  while idx < skip_blk.len && found < 0;
+  if gi(skip_blk, idx, 0) == 0 {
+    found' = idx;
+  };
+  idx' = idx + 1;
+}.found;
+
+/// Emits a folded if-conversion at [cur_blk]'s terminator and returns `(buf, need_jmp, jmp_off, join_blk)`.
+x64_sw_cmov_emit_if_term(buf: [int], fn: IrFunc, ra: RegAllocPlan, plan: X64ShrinkCmovPlan, cur_blk: int) -> (
+  [int],
+  bool,
+  int,
+  int,
+)
+  | #notConvertible {
+  sidx = gi(plan.if_conv_idx, cur_blk, SW_CMOV_K[#none]);
+  if sidx < 0 || sidx >= plan.if_sites.len { #notConvertible } else {
+    site = plan.if_sites[sidx] else #outOfBounds -> x64_empty_if_conv_site();
+    join = site.join_blk;
+    match x64_lower_if_conv_site(buf, fn, ra, site) {
+      #notConvertible -> #notConvertible,
+      b1 -> if join == x64_sw_cmov_next_blk(plan.skip_blk, cur_blk) { (b1, false, 0, join) } else {
+        b2 = emit1(b1, mk_inst(OP[#jmp_rel32], 0, 0, 0, 0, 0, 0, 0));
+        (b2, true, b2.len - WIDTH[#imm32_bytes], join)
+      },
+    }
+  }
+}
+
+/// Lowers `IR_LOAD_I64`, applying 16-slot exact-width straight-line STLF or optional bounds guard.
+x64_sw_cmov_lower_load_i64(
+  buf: [int],
+  fn: IrFunc,
+  ra: RegAllocPlan,
+  plan: X64ShrinkCmovPlan,
+  i: int,
+  u0: int,
+  u1: int,
+  u2: int,
+  im: int,
+) -> [int] {
+  fv = gi(plan.stl_fwd, i, STLF_K[#no_fwd]);
+  if fv >= 0 { store_gpr(load_gpr(buf, ra, fv, REG[#rax]), ra, i, REG[#rax]) } else {
+    b0 = if !fn.cryptosafe && u2 == LOWER_OPT_FLAG[#bounds_guard_8] {
+      lower_signed_bounds_guard_8_op(buf, ra, u0, u1)
+    } else { buf };
+    b1 = emit1(load_gpr(b0, ra, u0, REG[#r10]), inst_mem(OP[#load_mem], REG[#rax], REG[#r10], im));
+    store_gpr(b1, ra, i, REG[#rax])
+  }
+}
+
+/// Guarded dynamic unsigned remainder power-of-2 fast path (`#cryptosafeForbidden` under `@cryptosafe`).
+x64_sw_cmov_emit_urem_pow2(buf: [int], ra: RegAllocPlan, i: int, u0: int, u1: int, cryptosafe: bool) -> [int]
+  | #cryptosafeForbidden = if cryptosafe then #cryptosafeForbidden else lower_dyn_urem_pow2_op(
+  buf,
+  ra,
+  i,
+  u0,
+  u1,
+);
+
+/// Dispatches integer ALU ops through §10.5 dynamic pow2 `urem`, Z3-proved `superopt`, or `lower_int_op`.
+x64_sw_cmov_lower_int_op(
+  buf: [int],
+  fn: IrFunc,
+  ra: RegAllocPlan,
+  ana: X64SuperoptAna,
+  enable_opt: bool,
+  i: int,
+  op: int,
+  u0: int,
+  u1: int,
+  u2: int,
+) -> [int] {
+  if enable_opt && !fn.cryptosafe && op == IR[#mod] && gi(fn.imm, i, 0) == LOWER_OPT_FLAG[#urem_dyn_pow2] {
+    lower_dyn_urem_pow2_op(buf, ra, i, u0, u1)
+  } else if !enable_opt { lower_int_op(buf, ra, i, op, u0, u1, u2) } else {
+    match try_lower_x64_superopt_core([], fn, ra, ana, i, op, u0, u1, u2) {
+      #noMatch -> lower_int_op(buf, ra, i, op, u0, u1, u2),
+      opt_buf -> append_ints(buf, opt_buf),
+    }
+  }
+}
+
+/// `O(1)` hardware-PMU kernel (`ExpectZero`): encodes constant-work `CMOVcc` instructions.
+x64_sw_cmov_bench_o1(seed: int) -> int = loop k {
+  initial .acc = 0;
+  while k < SW_CMOV_K[#o1_rounds];
+  cc = bitAnd(seed + k, SW_CMOV_K[#bench_mask]);
+  inst = mk_inst(OP[#cmovcc], REG[#rax], REG[#rdx], 0, 0, cc, 0, 0);
+  hit = match encode_inst(inst) { #invalidInst -> 0, bs -> bs.len };
+  acc' = acc + hit;
+}.acc;
+
+/// `O(n)` hardware-PMU kernel: encodes `n` §10.5 `CMOV`/`cmp`/`and`/`load` instructions.
+x64_sw_cmov_bench_linear(n: int) -> int = loop i {
+  initial .acc = 0;
+  while i < n;
+  cc = bitAnd(i, SW_CMOV_K[#cmov_cc_mod] - 1);
+  inst = if bitAnd(i, 3) == 0 { mk_inst(OP[#cmovcc], REG[#rax], REG[#rdx], 0, 0, cc, 0, 0) } else if bitAnd(
+    i,
+    3,
+  )
+    == 1 { inst_ri(OP[#cmp_ri], REG[#rdi], bitAnd(i, 127)) } else if bitAnd(i, 3) == 2 {
+    inst_rr(OP[#and_rr], REG[#rax], REG[#r11])
+  } else { inst_mem(OP[#load_mem], REG[#rax], REG[#r10], bitAnd(i, 7) * 8) };
+  hit = match encode_inst(inst) { #invalidInst -> 0, bs -> bs.len };
+  acc' = acc + hit;
+}.acc;

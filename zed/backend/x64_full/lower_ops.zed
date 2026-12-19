@@ -348,7 +348,7 @@ LOWER_OPT_FLAG = {
 /// Lowers dynamic unsigned remainder `a %u d` with a branch-predicted power-of-2 fast path.
 ///
 /// Guards `d == 0` with `TRAP_DIV_ZERO`, tests `(d & (d - 1)) == 0`, computes `a & (d - 1)` on the fast path,
-/// and falls back to `cqo; idiv` on the slow path. Never called for `@cryptosafe` functions.
+/// and falls back to `xor rdx, rdx; idiv` on the slow path. Never called for `@cryptosafe` functions.
 lower_dyn_urem_pow2_op(buf: [int], ra: RegAllocPlan, i: int, u0: int, u1: int) -> [int] {
   b0 = load_gpr(load_gpr(buf, ra, u0, REG[#rax]), ra, u1, REG[#rcx]);
   b1 = emit1(b0, inst_rr(OP[#test_rr], REG[#rcx], REG[#rcx]));
@@ -369,7 +369,10 @@ lower_dyn_urem_pow2_op(buf: [int], ra: RegAllocPlan, i: int, u0: int, u1: int) -
   b8 = emit1(b7, mk_inst(OP[#jmp_rel32], 0, 0, 0, 0, 0, 0, 0));
   j_done_off = b8.len - WIDTH[#imm32_bytes];
   b9 = patch_i32(b8, j_slow_off, b8.len - (j_slow_off + WIDTH[#imm32_bytes]));
-  b10 = emit1(emit1(b9, inst_zero(OP[#cqo])), mk_inst(OP[#idiv_r], 0, REG[#rcx], 0, 0, 0, 0, 0));
+  b10 = emit1(
+    emit1(b9, inst_rr(OP[#xor_rr], REG[#rdx], REG[#rdx])),
+    mk_inst(OP[#idiv_r], 0, REG[#rcx], 0, 0, 0, 0, 0),
+  );
   b11 = emit1(b10, inst_rr(OP[#mov_rr], REG[#rax], REG[#rdx]));
   b12 = patch_i32(b11, j_done_off, b11.len - (j_done_off + WIDTH[#imm32_bytes]));
   store_gpr(b12, ra, i, REG[#rax])
