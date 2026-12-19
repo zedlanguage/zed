@@ -1,0 +1,85 @@
+//! Pure-Zed port of `@foreign` & `@export("c")` FFI C-ABI layout checks, `@erased` zero-byte ghost field
+//! invariance, `@align(16)`/`@wireLayout`, and SysV AMD64 struct size/align verification.
+//!
+//! - Ports: crates/zed-check/tests/r7_ffi.rs
+//! - Ports: crates/zed-check/tests/r7_ffi_regressions.rs
+//! - Ports: crates/zed-check/tests/r7_ffi_wire.rs
+
+/// Opaque `@foreign` handle type.
+@foreign
+struct RingHandle {}
+
+/// C-ABI `@foreign` packet struct: `u8 (off 0) + 7 pad + u64 (off 8) + 4*u32 (off 16..32)` -> `(32, 8)`.
+@foreign
+struct PacketPlain { tag: u8 = 0, val: u64 = 0, d0: u32 = 0, d1: u32 = 0, d2: u32 = 0, d3: u32 = 0 }
+
+/// Same C-ABI struct with an `@erased(ghost)` field: must keep identical `(32, 8)` layout digest.
+@foreign
+@erased(ghost)
+struct PacketErased {
+  tag: u8 = 0,
+  local ghost: int = 0,
+  val: u64 = 0,
+  d0: u32 = 0,
+  d1: u32 = 0,
+  d2: u32 = 0,
+  d3: u32 = 0,
+}
+
+/// Explicitly over-aligned `@wireLayout` C-ABI struct -> `(16, 16)`.
+@foreign
+@align(16)
+@wireLayout
+@layout
+struct WiredHeader { flag: bool = false, kind: i16 = 0, weight: f32 = 0.0, len: usize = 0 }
+
+/// Forward-referenced nested C-ABI struct -> `(16, 8)`.
+@foreign
+struct OuterRecord { inner: InnerRecord = InnerRecord(v: 0), tail: u8 = 0 }
+
+/// Inner C-ABI struct referenced by `OuterRecord`.
+@foreign
+struct InnerRecord { v: u64 = 0 }
+
+/// Verified `@export("c")` widening scalar adder.
+@export("c")
+ffi_add_i32(a: i32, b: i32) -> i64 = a + b test { (3, 4) -> 7, (-10, 25) -> 15 }
+
+/// Verified `@export("c")` bounded bit-packer.
+@export("c")
+ffi_pack_u16_pair(hi: u16, lo: u16) -> u32 = hi * 65536 + lo test { (0, 42) -> 42, (1, 2) -> 65538 }
+
+/// Pure-Zed power-of-two `align_up` matching `zed_check::ffi::align_up_checked`.
+align_up(offset: int, align: int) -> int {
+  rem = offset mod align else #divByZero -> 0;
+  if rem == 0 then offset else offset + (align - rem)
+} test { (0, 8) -> 0, (1, 8) -> 8, (13, 8) -> 16, (16, 16) -> 16 }
+
+/// Computes `(size, align)` of a C struct given parallel arrays of field `(sizes, aligns)` and `min_align`.
+c_struct_size_align(sizes: [int], aligns: [int], min_align: int) -> (int, int) {
+  st = loop i {
+    initial .off, .max_a = (0, min_align);
+    while i < sizes.len;
+    sz = sizes[i] else #outOfBounds -> 0;
+    al = aligns[i] else #outOfBounds -> 1;
+    a_off = align_up(off, al);
+    off' = a_off + sz;
+    max_a' = if al > max_a then al else max_a;
+  };
+  (align_up(st.off, st.max_a), st.max_a)
+} test {
+  ([1, 8, 16], [1, 8, 4], 1) -> (32, 8),
+  ([1, 2, 4, 8], [1, 2, 4, 8], 16) -> (16, 16),
+  ([8, 1], [8, 1], 1) -> (16, 8),
+  ([1, 4], [1, 4], 1) -> (8, 4),
+}
+
+/// Deterministic checksum entrypoint for 4-way differential parity.
+main() -> int {
+  (s1, a1) = c_struct_size_align([1, 8, 16], [1, 8, 4], 1);
+  (s2, a2) = c_struct_size_align([1, 2, 4, 8], [1, 2, 4, 8], 16);
+  (s3, a3) = c_struct_size_align([8, 1], [8, 1], 1);
+  c1 = ffi_add_i32(19, 23);
+  c2 = ffi_pack_u16_pair(2, 5);
+  s1 + a1 + s2 + a2 + s3 + a3 + c1 + c2 mod 1000
+}

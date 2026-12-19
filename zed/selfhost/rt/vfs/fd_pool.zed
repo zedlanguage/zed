@@ -1,0 +1,374 @@
+//! Mirrors: crates/zed-rt/src/vfs/fd_pool.rs
+
+import rt.vfs.budget.{
+  TempDirCap,
+  VfsResourceTracker,
+  vfs_temp_dir_cap_next_spill_path,
+  vfs_tracker_record_fd_close,
+  vfs_tracker_record_spill_dropped,
+  vfs_tracker_record_spill_file_ready,
+  vfs_tracker_rollback_fd_reservation,
+  vfs_tracker_rollback_spill_bytes,
+  vfs_tracker_try_reserve_fd,
+  vfs_tracker_try_reserve_spill_bytes,
+};
+import rt.vfs.error.{VfsError, vfs_bytes_append, vfs_bytes_copy_range};
+import rt.vfs.path.{vfs_path_is_confined_under};
+
+/// Mask for 32-bit unsigned arithmetic (`0xFFFFFFFF`).
+local VFS_FD_U32_MASK = 4294967295;
+
+/// Encodes a 64-bit integer [v] as 8 little-endian bytes (`0..=255`).
+///
+/// ## Params
+/// - [v]: Integer value.
+///
+/// ## Returns
+/// 8-byte little-endian array.
+vfs_u64_to_le_bytes(v: int) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < 8;
+  out' = out.push(bitAnd(shr(v, i * 8), 255));
+}.out;
+
+/// Deterministic domain-separated 32-byte content identity hash over [domain] and [payload].
+///
+/// ## Params
+/// - [domain]: Domain separation tag bytes (e.g. `"zed.vfs.fd.v1"`).
+/// - [payload]: Input byte sequence.
+///
+/// ## Returns
+/// Deterministic 32-byte digest (`[int]` of length 32).
+vfs_content_hash32(domain: [int], payload: [int]) -> [int] {
+  st0 = loop i {
+    initial .h0 = 2166136261;
+    initial .h1 = 3735928559;
+    initial .h2 = 2246822519;
+    initial .h3 = 3266489917;
+    while i < domain.len;
+    b = bitAnd(domain[i] else #outOfBounds -> 0, 255);
+    h0' = bitAnd(bitXor(h0, b) * 16777619, VFS_FD_U32_MASK);
+    h1' = bitAnd(bitXor(h1, b + 31) * 2246822519, VFS_FD_U32_MASK);
+    h2' = bitAnd(bitXor(h2, b + 67) * 3266489917, VFS_FD_U32_MASK);
+    h3' = bitAnd(bitXor(h3, b + 131) * 668265263, VFS_FD_U32_MASK);
+  };
+  st1 = loop i {
+    initial .h0 = bitXor(st0.h0, bitAnd(payload.len, VFS_FD_U32_MASK));
+    initial .h1 = bitXor(st0.h1, bitAnd(shr(payload.len, 16), VFS_FD_U32_MASK));
+    initial .h2 = st0.h2;
+    initial .h3 = st0.h3;
+    while i < payload.len;
+    b = bitAnd(payload[i] else #outOfBounds -> 0, 255);
+    h0' = bitAnd(bitXor(h0, b) * 16777619, VFS_FD_U32_MASK);
+    h1' = bitAnd(bitXor(h1, bitXor(b, bitAnd(i, 255))) * 2246822519, VFS_FD_U32_MASK);
+    h2' = bitAnd(bitXor(h2, b + 17) * 3266489917, VFS_FD_U32_MASK);
+    h3' = bitAnd(bitXor(h3, bitXor(b, bitAnd(h0, 255))) * 668265263, VFS_FD_U32_MASK);
+  };
+  lanes = [
+    st1.h0,
+    st1.h1,
+    st1.h2,
+    st1.h3,
+    bitAnd(bitXor(st1.h0, shr(st1.h1, 7)) * 16777619, VFS_FD_U32_MASK),
+    bitAnd(bitXor(st1.h1, shr(st1.h2, 11)) * 2246822519, VFS_FD_U32_MASK),
+    bitAnd(bitXor(st1.h2, shr(st1.h3, 13)) * 3266489917, VFS_FD_U32_MASK),
+    bitAnd(bitXor(st1.h3, shr(st1.h0, 17)) * 668265263, VFS_FD_U32_MASK),
+  ];
+  loop i {
+    initial .out: [int] = [];
+    while i < 8;
+    w = lanes[i] else #outOfBounds -> 0;
+    out' = out
+      .push(bitAnd(w, 255))
+      .push(bitAnd(shr(w, 8), 255))
+      .push(bitAnd(shr(w, 16), 255))
+      .push(bitAnd(shr(w, 24), 255));
+  }.out
+}
+
+/// Perceus reference-counted host OS file handle (`TrackedFd`).
+///
+/// Opens under `max_open_fds` budget and deterministically closes via an idempotent
+/// [vfs_tracked_fd_close_once] latch.
+///
+/// ## Fields
+/// - [closed]: Whether the handle has been closed.
+/// - [path]: Canonical host path bytes.
+/// - [data]: Backing immutable file bytes.
+/// - [len]: Total byte length of the underlying file.
+/// - [content_id]: Deterministic 32-byte backing identity digest.
+struct TrackedFd { closed: bool, path: [int], data: [int], len: int, content_id: [int] }
+
+/// Computes the deterministic content identity for a [TrackedFd] (`zed.vfs.fd.v1`).
+local vfs_fd_compute_id(path: [int], len: int, dev: int, ino: int, mtime: int) -> [int] {
+  domain = [122, 101, 100, 46, 118, 102, 115, 46, 102, 100, 46, 118, 49];
+  p1 = vfs_bytes_append(path, vfs_u64_to_le_bytes(len));
+  p2 = vfs_bytes_append(p1, vfs_u64_to_le_bytes(dev));
+  p3 = vfs_bytes_append(p2, vfs_u64_to_le_bytes(ino));
+  p4 = vfs_bytes_append(p3, vfs_u64_to_le_bytes(mtime));
+  vfs_content_hash32(domain, p4)
+}
+
+/// Opens a virtual host file read-only under [max_open_fds] budget (`TrackedFd::open`).
+///
+/// ## Params
+/// - [path]: File path bytes.
+/// - [data]: File byte payload.
+/// - [dev]: Device identifier.
+/// - [ino]: Inode identifier.
+/// - [mtime]: Modification timestamp.
+/// - [tracker]: Owned [VfsResourceTracker].
+/// - [max_open_fds]: Maximum simultaneously open FDs allowed.
+///
+/// ## Returns
+/// Pair `(TrackedFd, updated_tracker)` or `#budgetExceeded`.
+vfs_tracked_fd_open(
+  path: [int],
+  data: [int],
+  dev: int,
+  ino: int,
+  mtime: int,
+  tracker: VfsResourceTracker,
+  max_open_fds: int,
+) -> (TrackedFd, VfsResourceTracker) | VfsError = match vfs_tracker_try_reserve_fd(tracker, max_open_fds) {
+  #budgetExceeded -> #budgetExceeded,
+  #ioError -> #ioError,
+  #unsafePath -> #unsafePath,
+  #outOfBounds -> #outOfBounds,
+  #entryNotFound -> #entryNotFound,
+  #notAFile -> #notAFile,
+  #notAContainer -> #notAContainer,
+  #corruptContainer -> #corruptContainer,
+  #corruptChecksum -> #corruptChecksum,
+  #unsupportedMethod -> #unsupportedMethod,
+  #missingTempDirCap -> #missingTempDirCap,
+  #decompressFailed -> #decompressFailed,
+  t1 -> {
+    fd_len = data.len;
+    cid = vfs_fd_compute_id(path, fd_len, dev, ino, mtime);
+    (TrackedFd(closed: false, path:, data:, len: fd_len, content_id: cid), t1)
+  },
+};
+
+/// Opens a confined regular host file strictly beneath [root_canon] (`TrackedFd::open_confined`).
+///
+/// Fails closed and rolls back FD reservation when [is_regular_file] is false or [resolved_path] escapes
+/// [root_canon].
+///
+/// ## Params
+/// - [root_canon]: Canonical mounted root directory bytes.
+/// - [resolved_path]: Kernel-resolved canonical file path bytes.
+/// - [is_regular_file]: Whether the opened target is a regular file.
+/// - [data]: File byte payload.
+/// - [dev]: Device identifier.
+/// - [ino]: Inode identifier.
+/// - [mtime]: Modification timestamp.
+/// - [tracker]: Owned [VfsResourceTracker].
+/// - [max_open_fds]: Maximum simultaneously open FDs allowed.
+///
+/// ## Returns
+/// Pair `(TrackedFd, updated_tracker)` or `#unsafePath` / `#budgetExceeded`.
+vfs_tracked_fd_open_confined(
+  root_canon: [int],
+  resolved_path: [int],
+  is_regular_file: bool,
+  data: [int],
+  dev: int,
+  ino: int,
+  mtime: int,
+  tracker: VfsResourceTracker,
+  max_open_fds: int,
+) -> (TrackedFd, VfsResourceTracker) | VfsError = match vfs_tracker_try_reserve_fd(tracker, max_open_fds) {
+  #budgetExceeded -> #budgetExceeded,
+  #ioError -> #ioError,
+  #unsafePath -> #unsafePath,
+  #outOfBounds -> #outOfBounds,
+  #entryNotFound -> #entryNotFound,
+  #notAFile -> #notAFile,
+  #notAContainer -> #notAContainer,
+  #corruptContainer -> #corruptContainer,
+  #corruptChecksum -> #corruptChecksum,
+  #unsupportedMethod -> #unsupportedMethod,
+  #missingTempDirCap -> #missingTempDirCap,
+  #decompressFailed -> #decompressFailed,
+  t1 -> if !is_regular_file || !vfs_path_is_confined_under(root_canon, resolved_path) {
+    _t_rb = vfs_tracker_rollback_fd_reservation(t1);
+    #unsafePath
+  } else {
+    fd_len = data.len;
+    cid = vfs_fd_compute_id(resolved_path, fd_len, dev, ino, mtime);
+    (TrackedFd(closed: false, path: resolved_path, data:, len: fd_len, content_id: cid), t1)
+  },
+};
+
+/// Idempotently closes [fd] at most once (`TrackedFd::close_once`).
+///
+/// Returns `(updated_fd, did_close, updated_tracker)`. `did_close` is `true` only on the single
+/// open-to-closed transition and `false` on all subsequent calls.
+///
+/// ## Params
+/// - [fd]: Owned [TrackedFd].
+/// - [tracker]: Owned [VfsResourceTracker].
+///
+/// ## Returns
+/// Triple `(updated_fd, did_close, updated_tracker)`.
+vfs_tracked_fd_close_once(fd: TrackedFd, tracker: VfsResourceTracker) -> (
+  TrackedFd,
+  bool,
+  VfsResourceTracker,
+) {
+  if fd.closed { (fd, false, tracker) } else {
+    (fd with { closed = true }, true, vfs_tracker_record_fd_close(tracker))
+  }
+}
+
+/// Default non-closing error handler leaving [fd] open for sibling slices (`TrackedFd::on_error`).
+///
+/// ## Params
+/// - [fd]: Active [TrackedFd].
+/// - [_err]: Observed [VfsError].
+///
+/// ## Returns
+/// Unmodified [TrackedFd].
+vfs_tracked_fd_on_error(fd: TrackedFd, _err: VfsError) -> TrackedFd = fd;
+
+/// Stateless random-access read at [pos] of up to [count] bytes from [fd].
+///
+/// ## Params
+/// - [fd]: Active [TrackedFd].
+/// - [pos]: Byte offset.
+/// - [count]: Maximum bytes to read.
+///
+/// ## Returns
+/// Read byte slice or `#ioError` if [fd] is closed.
+vfs_tracked_fd_read_at(fd: TrackedFd, pos: int, count: int) -> [int] | VfsError {
+  if fd.closed { #ioError } else if count <= 0 || pos < 0 || pos >= fd.len { [] } else {
+    avail = fd.len - pos;
+    take = if count < avail then count else avail;
+    vfs_bytes_copy_range(fd.data, pos, take)
+  }
+}
+
+/// Perceus reference-counted temporary spill file created strictly inside [TempDirCap].
+///
+/// Deterministically closes and unlinks via an idempotent [vfs_tracked_spill_close_once] latch.
+///
+/// ## Fields
+/// - [closed]: Whether the spill file has been closed and unlinked.
+/// - [path]: Allocated spill file path inside `TempDirCap`.
+/// - [data]: Spilled byte payload.
+/// - [len]: Total spilled byte length.
+/// - [content_id]: Deterministic 32-byte digest of spilled content.
+struct TrackedSpillFd { closed: bool, path: [int], data: [int], len: int, content_id: [int] }
+
+/// Creates a spill file inside [cap] from streamed [payload], enforcing [max_open_fds] and [max_spill_bytes]
+/// (`TrackedSpillFd::create_streaming`).
+///
+/// ## Params
+/// - [cap]: Owned [TempDirCap].
+/// - [payload]: Decompressed payload bytes to spill.
+/// - [tracker]: Owned [VfsResourceTracker].
+/// - [max_open_fds]: Maximum simultaneously open FDs allowed.
+/// - [max_spill_bytes]: Maximum aggregate live spill bytes allowed.
+///
+/// ## Returns
+/// Triple `(TrackedSpillFd, updated_cap, updated_tracker)` or `#budgetExceeded`.
+vfs_tracked_spill_create(
+  cap: TempDirCap,
+  payload: [int],
+  tracker: VfsResourceTracker,
+  max_open_fds: int,
+  max_spill_bytes: int,
+) -> (TrackedSpillFd, TempDirCap, VfsResourceTracker) | VfsError = match vfs_tracker_try_reserve_fd(
+  tracker,
+  max_open_fds,
+) {
+  #budgetExceeded -> #budgetExceeded,
+  #ioError -> #ioError,
+  #unsafePath -> #unsafePath,
+  #outOfBounds -> #outOfBounds,
+  #entryNotFound -> #entryNotFound,
+  #notAFile -> #notAFile,
+  #notAContainer -> #notAContainer,
+  #corruptContainer -> #corruptContainer,
+  #corruptChecksum -> #corruptChecksum,
+  #unsupportedMethod -> #unsupportedMethod,
+  #missingTempDirCap -> #missingTempDirCap,
+  #decompressFailed -> #decompressFailed,
+  t1 -> match vfs_tracker_try_reserve_spill_bytes(t1, payload.len, max_spill_bytes) {
+    #budgetExceeded -> {
+      _t_rb = vfs_tracker_rollback_fd_reservation(t1);
+      #budgetExceeded
+    },
+    #ioError -> #ioError,
+    #unsafePath -> #unsafePath,
+    #outOfBounds -> #outOfBounds,
+    #entryNotFound -> #entryNotFound,
+    #notAFile -> #notAFile,
+    #notAContainer -> #notAContainer,
+    #corruptContainer -> #corruptContainer,
+    #corruptChecksum -> #corruptChecksum,
+    #unsupportedMethod -> #unsupportedMethod,
+    #missingTempDirCap -> #missingTempDirCap,
+    #decompressFailed -> #decompressFailed,
+    t2 -> {
+      (cap1, spill_path) = vfs_temp_dir_cap_next_spill_path(cap);
+      domain = [122, 101, 100, 46, 118, 102, 115, 46, 115, 112, 105, 108, 108, 46, 118, 49];
+      cid = vfs_content_hash32(domain, payload);
+      t3 = vfs_tracker_record_spill_file_ready(t2);
+      spill = TrackedSpillFd(
+        closed: false,
+        path: spill_path,
+        data: payload,
+        len: payload.len,
+        content_id: cid,
+      );
+      (spill, cap1, t3)
+    },
+  },
+};
+
+/// Idempotently closes and unlinks [spill] at most once (`TrackedSpillFd::close_once`).
+///
+/// ## Params
+/// - [spill]: Owned [TrackedSpillFd].
+/// - [tracker]: Owned [VfsResourceTracker].
+///
+/// ## Returns
+/// Triple `(updated_spill, did_close, updated_tracker)`.
+vfs_tracked_spill_close_once(spill: TrackedSpillFd, tracker: VfsResourceTracker) -> (
+  TrackedSpillFd,
+  bool,
+  VfsResourceTracker,
+) {
+  if spill.closed { (spill, false, tracker) } else {
+    t1 = vfs_tracker_record_spill_dropped(tracker, spill.len);
+    (spill with { closed = true }, true, t1)
+  }
+}
+
+/// Default non-closing error handler leaving [spill] open (`TrackedSpillFd::on_error`).
+vfs_tracked_spill_on_error(spill: TrackedSpillFd, _err: VfsError) -> TrackedSpillFd = spill;
+
+/// Stateless random-access read at [pos] of up to [count] bytes from [spill].
+///
+/// ## Params
+/// - [spill]: Active [TrackedSpillFd].
+/// - [pos]: Byte offset.
+/// - [count]: Maximum bytes to read.
+///
+/// ## Returns
+/// Read byte slice or `#ioError` if [spill] is closed.
+vfs_tracked_spill_read_at(spill: TrackedSpillFd, pos: int, count: int) -> [int] | VfsError {
+  if spill.closed { #ioError } else if count <= 0 || pos < 0 || pos >= spill.len { [] } else {
+    avail = spill.len - pos;
+    take = if count < avail then count else avail;
+    vfs_bytes_copy_range(spill.data, pos, take)
+  }
+}
+
+/// Rolls back an aborted spill reservation cleanly (unrolling both spill bytes and FD count).
+vfs_tracked_spill_abort_rollback(tracker: VfsResourceTracker, written_bytes: int) -> VfsResourceTracker {
+  t1 = vfs_tracker_rollback_spill_bytes(tracker, written_bytes);
+  vfs_tracker_record_fd_close(t1)
+}

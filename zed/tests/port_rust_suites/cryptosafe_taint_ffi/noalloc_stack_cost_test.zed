@@ -1,0 +1,74 @@
+//! Pure-Zed port of `@noalloc` and `@stack(bytes: ...)` static memory contract verification.
+//!
+//! - Ports: crates/zed-check/tests/r6_cost_check.rs
+//! - Ports: crates/zed-check/tests/r6_cost_check_soundness.rs
+
+/// O(1) `@noalloc` + `@stack(bytes: 64)` modular mixing helper.
+@noalloc
+@stack(bytes: 64)
+mix_u32_noalloc(x: int) -> int {
+  a = (x * 7 + 17) mod 65536;
+  a + 1
+} test { 0 -> 18, 1 -> 25, 10 -> 88 }
+
+/// O(1) `@noalloc` + unit-qualified `@stack(bytes: 1 with units("KiB"))` clamp.
+@noalloc
+@stack(bytes: 1 with units("KiB"))
+clamp_kib_stack(x: int, lo: int, hi: int) -> int {
+  t = if x < lo then lo else x;
+  if t > hi then hi else t
+} test { (-5, 0, 10) -> 0, (4, 0, 10) -> 4, (99, 0, 10) -> 10 }
+
+/// O(1) `@noalloc` + `@stack(bytes: 1 with units("kB"))` linear-step transform.
+@noalloc
+@stack(bytes: 1 with units("kB"))
+affine_kb_stack(x: int, m: int, b: int) -> int = x * m + b test { (3, 4, 5) -> 17, (0, 9, 2) -> 2 }
+
+/// O(n) `@noalloc` + `@stack(bytes: 256)` scalar sum loop with zero heap allocations.
+@noalloc
+@stack(bytes: 256)
+sum_triangular_noalloc(n: int) -> int = loop i {
+  initial .acc = 0;
+  while i < n;
+  acc' = acc + i + 1;
+}.acc test { 0 -> 0, 1 -> 1, 5 -> 15, 10 -> 55 }
+
+/// O(n) `@noalloc` + `@stack(bytes: 256)` rolling modular hash over `[0..n)`.
+@noalloc
+@stack(bytes: 256)
+rolling_hash_noalloc(n: int, seed: int) -> int = loop i {
+  initial .h = seed;
+  while i < n;
+  h' = (h * 31 + i + 7) mod 1000003;
+}.h test { (0, 11) -> 11, (1, 11) -> 348, (4, 11) -> 375215 }
+
+/// O(n) `@noalloc` + `@stack(bytes: 256)` array-read dot sum (reads without allocating).
+@noalloc
+@stack(bytes: 256)
+weighted_sum_noalloc(xs: [int]) -> int = loop i {
+  initial .acc = 0;
+  while i < xs.len;
+  v = xs[i] else #outOfBounds -> 0;
+  acc' = acc + v * (i + 1);
+}.acc test { [] -> 0, [2, 3, 4] -> 20, [5, -1, 2] -> 9 }
+
+/// O(1) `@noalloc` + `@stack(bytes: 128)` composition of verified `@noalloc` callees.
+@noalloc
+@stack(bytes: 128)
+composed_noalloc_step(x: int) -> int {
+  m = mix_u32_noalloc(x);
+  c = clamp_kib_stack(m, 0, 500);
+  affine_kb_stack(c, 2, 3)
+} test { 0 -> 39, 1 -> 53, 10 -> 179 }
+
+/// Deterministic checksum entrypoint for 4-way differential parity.
+main() -> int {
+  a = mix_u32_noalloc(10);
+  b = clamp_kib_stack(42, 0, 30);
+  c = affine_kb_stack(3, 4, 5);
+  d = sum_triangular_noalloc(10);
+  e = rolling_hash_noalloc(4, 11);
+  f = weighted_sum_noalloc([2, 3, 4, 5]);
+  g = composed_noalloc_step(10);
+  a + b + c + d + e mod 1000 + f + g
+}

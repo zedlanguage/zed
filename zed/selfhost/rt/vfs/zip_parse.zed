@@ -1,0 +1,433 @@
+//! Mirrors: crates/zed-rt/src/vfs/zip_parse.rs
+
+import rt.vfs.error.{
+  CompressionCodec,
+  VfsEntryKind,
+  VfsEntryMeta,
+  VfsError,
+  vfs_bytes_copy_range,
+  vfs_entry_meta_empty,
+  vfs_is_valid_utf8,
+};
+import rt.vfs.path.{vfs_normalize_path};
+import rt.vfs.slice.{VfsSlice, vfs_slice_read_exact_at};
+
+/// Local File Header signature (`0x04034B50`).
+vfs_zip_sig_lfh() -> int = 67324752;
+
+/// Central Directory Header signature (`0x02014B50`).
+vfs_zip_sig_cdh() -> int = 33639248;
+
+/// End of Central Directory signature (`0x06054B50`).
+vfs_zip_sig_eocd() -> int = 101010256;
+
+/// ZIP64 EOCD Locator signature (`0x07064B50`).
+vfs_zip_sig_zip64_loc() -> int = 117853008;
+
+/// ZIP64 EOCD Record signature (`0x06064B50`).
+vfs_zip_sig_zip64_eocd() -> int = 101075792;
+
+/// Maximum backward scan window for EOCD (`65557` bytes).
+vfs_zip_max_eocd_scan() -> int = 65557;
+
+/// Maximum Central Directory size cap (`64 MiB`).
+vfs_zip_max_cd_bytes() -> int = 67108864;
+
+/// General-purpose bit flag encryption mask (`0x0041`: bit 0 traditional | bit 6 strong).
+local VFS_ZIP_GP_ENCRYPTED_MASK = 65;
+
+/// Unsigned 32-bit sentinel (`0xFFFFFFFF`).
+local VFS_ZIP_U32_MAX = 4294967295;
+
+/// Parsed Central Directory record for a single ZIP entry (`ZipRecord`).
+///
+/// ## Fields
+/// - [meta]: Container-agnostic [VfsEntryMeta].
+/// - [method]: ZIP compression method code (`0` stored, `8` deflate, `12` bzip2, ...).
+/// - [crc32]: Declared IEEE 802.3 CRC-32 checksum.
+/// - [lfh_offset]: Byte offset of the Local File Header.
+/// - [max_data_end]: Strict upper bound (`next_lfh_offset` or `cd_offset`).
+/// - [encrypted]: `true` when encryption bit flags are set.
+struct VfsZipRecord {
+  meta: VfsEntryMeta,
+  method: int,
+  crc32: int,
+  lfh_offset: int,
+  max_data_end: int,
+  encrypted: bool,
+}
+
+/// Sentinel empty [VfsZipRecord].
+vfs_zip_record_empty() -> VfsZipRecord = VfsZipRecord(
+  meta: vfs_entry_meta_empty(),
+  method: 0,
+  crc32: 0,
+  lfh_offset: 0,
+  max_data_end: 0,
+  encrypted: false,
+);
+
+/// Parsed End of Central Directory metadata (`EocdInfo`).
+///
+/// ## Fields
+/// - [cd_offset]: Byte offset of the Central Directory.
+/// - [cd_size]: Byte length of the Central Directory.
+/// - [entry_count]: Declared entry count.
+struct VfsEocdInfo { cd_offset: int, cd_size: int, entry_count: int }
+
+/// Reads an unsigned little-endian 16-bit integer from [buf] at [off].
+vfs_zip_read_u16(buf: [int], off: int) -> int {
+  b0 = bitAnd(buf[off] else #outOfBounds -> 0, 255);
+  b1 = bitAnd(buf[off + 1] else #outOfBounds -> 0, 255);
+  bitOr(b0, shl(b1, 8))
+}
+
+/// Reads an unsigned little-endian 32-bit integer from [buf] at [off].
+vfs_zip_read_u32(buf: [int], off: int) -> int {
+  b0 = bitAnd(buf[off] else #outOfBounds -> 0, 255);
+  b1 = bitAnd(buf[off + 1] else #outOfBounds -> 0, 255);
+  b2 = bitAnd(buf[off + 2] else #outOfBounds -> 0, 255);
+  b3 = bitAnd(buf[off + 3] else #outOfBounds -> 0, 255);
+  bitOr(b0, bitOr(shl(b1, 8), bitOr(shl(b2, 16), shl(b3, 24))))
+}
+
+/// Reads a little-endian 64-bit integer from [buf] at [off].
+vfs_zip_read_u64(buf: [int], off: int) -> int {
+  lo = vfs_zip_read_u32(buf, off);
+  hi = vfs_zip_read_u32(buf, off + 4);
+  bitOr(lo, shl(hi, 32))
+}
+
+/// Reads ZIP64 EOCD Locator and 56-byte ZIP64 EOCD record preceding [eocd_abs].
+local vfs_zip_read_zip64_eocd(slice: VfsSlice, eocd_abs: int) -> VfsEocdInfo | VfsError {
+  if eocd_abs < 20 { #corruptContainer } else {
+    match vfs_slice_read_exact_at(slice, eocd_abs - 20, 20) {
+      #outOfBounds -> #corruptContainer,
+      #ioError -> #ioError,
+      loc -> if vfs_zip_read_u32(loc, 0) != vfs_zip_sig_zip64_loc() { #corruptContainer } else {
+        z64_off = vfs_zip_read_u64(loc, 8);
+        match vfs_slice_read_exact_at(slice, z64_off, 56) {
+          #outOfBounds -> #corruptContainer,
+          #ioError -> #ioError,
+          hdr -> if vfs_zip_read_u32(hdr, 0) != vfs_zip_sig_zip64_eocd() { #corruptContainer } else {
+            VfsEocdInfo(
+              entry_count: vfs_zip_read_u64(hdr, 32),
+              cd_size: vfs_zip_read_u64(hdr, 40),
+              cd_offset: vfs_zip_read_u64(hdr, 48),
+            )
+          },
+        }
+      },
+    }
+  }
+}
+
+/// Locates and parses the EOCD (and optional ZIP64 EOCD) record in [slice] (`find_eocd`).
+///
+/// ## Params
+/// - [slice]: Candidate ZIP archive [VfsSlice].
+///
+/// ## Returns
+/// Parsed [VfsEocdInfo] or `#corruptContainer`.
+vfs_zip_find_eocd(slice: VfsSlice) -> VfsEocdInfo | VfsError {
+  if slice.len < 22 { #corruptContainer } else {
+    scan_len = if slice.len < vfs_zip_max_eocd_scan() then slice.len else vfs_zip_max_eocd_scan();
+    scan_start = slice.len - scan_len;
+    match vfs_slice_read_exact_at(slice, scan_start, scan_len) {
+      #outOfBounds -> #corruptContainer,
+      #ioError -> #ioError,
+      tail -> {
+        found_pos = loop {
+          initial pos = tail.len - 22;
+          initial .hit = -1;
+          initial .done = false;
+          while !done && hit < 0;
+          if vfs_zip_read_u32(tail, pos) == vfs_zip_sig_eocd() {
+            clen = vfs_zip_read_u16(tail, pos + 20);
+            if pos + 22 + clen == tail.len {
+              hit' = pos;
+            };
+          };
+          if pos == 0 {
+            done' = true;
+          } else {
+            pos' = pos - 1;
+          };
+        }.hit;
+        if found_pos < 0 { #corruptContainer } else {
+          eocd_abs = scan_start + found_pos;
+          ec = vfs_zip_read_u16(tail, found_pos + 10);
+          cs = vfs_zip_read_u32(tail, found_pos + 12);
+          co = vfs_zip_read_u32(tail, found_pos + 16);
+          if ec == 65535 || cs == VFS_ZIP_U32_MAX || co == VFS_ZIP_U32_MAX {
+            vfs_zip_read_zip64_eocd(slice, eocd_abs)
+          } else { VfsEocdInfo(cd_offset: co, cd_size: cs, entry_count: ec) }
+        }
+      },
+    }
+  }
+}
+
+/// Resolves ZIP64 `0xFFFFFFFF` sentinels from Central Directory extra field tag `0x0001`.
+///
+/// Allows exact `0xFFFFFFFF` values when explicitly present in the ZIP64 extra field.
+///
+/// ## Params
+/// - [extra]: Extra field byte slice.
+/// - [uncomp_in]: Declared 32-bit uncompressed size.
+/// - [comp_in]: Declared 32-bit compressed size.
+/// - [lfh_in]: Declared 32-bit LFH offset.
+///
+/// ## Returns
+/// Resolved triple `(uncomp, comp, lfh_off)` or `#corruptContainer`.
+vfs_zip_apply_zip64_extra(extra: [int], uncomp_in: int, comp_in: int, lfh_in: int) -> (int, int, int)
+  | VfsError {
+  st = loop {
+    initial pos = 0;
+    initial .uncomp = uncomp_in;
+    initial .comp = comp_in;
+    initial .lfh_off = lfh_in;
+    initial .need_u = uncomp_in == VFS_ZIP_U32_MAX;
+    initial .need_c = comp_in == VFS_ZIP_U32_MAX;
+    initial .need_o = lfh_in == VFS_ZIP_U32_MAX;
+    initial .done = false;
+    initial .bad = false;
+    while pos + 4 <= extra.len && !done && !bad;
+    tag = vfs_zip_read_u16(extra, pos);
+    flen = vfs_zip_read_u16(extra, pos + 2);
+    data_start = pos + 4;
+    if data_start + flen > extra.len {
+      bad' = true;
+    } else if tag == 1 {
+      end_i = data_start + flen;
+      cur0 = data_start;
+      (u1, nu1, cur1) = if need_u && cur0 + 8 <= end_i {
+        (vfs_zip_read_u64(extra, cur0), false, cur0 + 8)
+      } else { (uncomp, need_u, cur0) };
+      (c1, nc1, cur2) = if need_c && cur1 + 8 <= end_i {
+        (vfs_zip_read_u64(extra, cur1), false, cur1 + 8)
+      } else { (comp, need_c, cur1) };
+      (o1, no1) = if need_o && cur2 + 8 <= end_i { (vfs_zip_read_u64(extra, cur2), false) } else {
+        (lfh_off, need_o)
+      };
+      uncomp' = u1;
+      need_u' = nu1;
+      comp' = c1;
+      need_c' = nc1;
+      lfh_off' = o1;
+      need_o' = no1;
+      done' = true;
+    } else {
+      pos' = data_start + flen;
+    };
+  };
+  if st.bad || st.need_u || st.need_c || st.need_o { #corruptContainer } else {
+    (st.uncomp, st.comp, st.lfh_off)
+  }
+}
+
+/// Builds a [VfsZipRecord] from parsed Central Directory header fields.
+local vfs_zip_build_record(
+  path: [int],
+  is_dir: bool,
+  method: int,
+  crc32: int,
+  uncomp: int,
+  comp: int,
+  lfh_offset: int,
+  encrypted: bool,
+) -> VfsZipRecord {
+  compression: CompressionCodec = if method == 0 { #stored } else if method == 8 { #deflate } else {
+    #named(method)
+  };
+  kind: VfsEntryKind = if is_dir then #directory else #file;
+  VfsZipRecord(
+    meta: VfsEntryMeta(
+      path:,
+      kind:,
+      uncompressed_size: if is_dir then 0 else uncomp,
+      compressed_size: if is_dir then 0 else comp,
+      compression:,
+      has_crc32: true,
+      crc32:,
+      is_zero_copy_eligible: !is_dir && method == 0 && !encrypted,
+    ),
+    method:,
+    crc32:,
+    lfh_offset:,
+    max_data_end: 0,
+    encrypted:,
+  )
+}
+
+/// Parses all Central Directory records from [cd] (`parse_central_directory`).
+///
+/// Validates signatures, UTF-8 entry names, ZIP64 extras, path normalization, `max_entries`, and exact
+/// `parsed_entries == expected_count`.
+///
+/// ## Params
+/// - [cd]: Central Directory byte array.
+/// - [expected_count]: Declared EOCD entry count.
+/// - [max_entries]: Maximum entries permitted.
+///
+/// ## Returns
+/// Parsed [VfsZipRecord] array or [VfsError].
+vfs_zip_parse_central_directory(cd: [int], expected_count: int, max_entries: int) -> [VfsZipRecord]
+  | VfsError {
+  st = loop {
+    initial pos = 0;
+    initial .parsed = 0;
+    initial .records: [VfsZipRecord] = [];
+    initial .has_err = false;
+    initial .err: VfsError = #corruptContainer;
+    while pos < cd.len && !has_err;
+    if pos + 46 > cd.len || vfs_zip_read_u32(cd, pos) != vfs_zip_sig_cdh() {
+      has_err' = true;
+    } else {
+      parsed' = parsed + 1;
+      gp_flags = vfs_zip_read_u16(cd, pos + 8);
+      encrypted = bitAnd(gp_flags, VFS_ZIP_GP_ENCRYPTED_MASK) != 0;
+      method = vfs_zip_read_u16(cd, pos + 10);
+      crc32 = vfs_zip_read_u32(cd, pos + 16);
+      comp0 = vfs_zip_read_u32(cd, pos + 20);
+      uncomp0 = vfs_zip_read_u32(cd, pos + 24);
+      name_len = vfs_zip_read_u16(cd, pos + 28);
+      extra_len = vfs_zip_read_u16(cd, pos + 30);
+      comment_len = vfs_zip_read_u16(cd, pos + 32);
+      lfh0 = vfs_zip_read_u32(cd, pos + 42);
+      name_start = pos + 46;
+      extra_start = name_start + name_len;
+      next_pos = extra_start + extra_len + comment_len;
+      if next_pos > cd.len {
+        has_err' = true;
+      } else {
+        raw_name = vfs_bytes_copy_range(cd, name_start, name_len);
+        if !vfs_is_valid_utf8(raw_name) {
+          has_err' = true;
+        } else {
+          extra = vfs_bytes_copy_range(cd, extra_start, extra_len);
+          match vfs_zip_apply_zip64_extra(extra, uncomp0, comp0, lfh0) {
+            (uncomp, comp, lfh_off) -> {
+              is_dir = raw_name.len > 0 && (raw_name[raw_name.len - 1] else #outOfBounds -> 0) == 47;
+              match vfs_normalize_path(raw_name) {
+                (norm is [int]) -> {
+                  if norm.len > 0 {
+                    if records.len >= max_entries {
+                      has_err' = true;
+                      err' = #budgetExceeded;
+                    } else {
+                      records' = records.push(
+                        vfs_zip_build_record(norm, is_dir, method, crc32, uncomp, comp, lfh_off, encrypted),
+                      );
+                    };
+                  };
+                  pos' = next_pos;
+                },
+                _ -> {
+                  has_err' = true;
+                  err' = #unsafePath;
+                },
+              };
+            },
+            _ -> {
+              has_err' = true;
+            },
+          };
+        };
+      };
+    };
+  };
+  if st.has_err { st.err } else if st.parsed != expected_count { #corruptContainer } else { st.records }
+}
+
+/// Span tuple `(start, end, idx)` for `O(n log n)` overlap detection.
+local struct VfsZipSpan { start: int, end_pos: int, idx: int }
+
+local vfs_zip_span_cmp(a: VfsZipSpan, b: VfsZipSpan) -> int = if a.start != b.start {
+  if a.start < b.start then -1 else 1
+} else if a.end_pos != b.end_pos { if a.end_pos < b.end_pos then -1 else 1 } else if a.idx < b.idx {
+  -1
+} else if a.idx > b.idx { 1 } else { 0 };
+
+local vfs_zip_merge_spans(spans: [VfsZipSpan], lo: int, mid: int, hi: int) -> [VfsZipSpan] = loop {
+  initial l = lo;
+  initial r = mid;
+  initial .out: [VfsZipSpan] = [];
+  while l < mid || r < hi;
+  if l < mid && r < hi {
+    sl = spans[l] else #outOfBounds -> VfsZipSpan(start: 0, end_pos: 0, idx: 0);
+    sr = spans[r] else #outOfBounds -> VfsZipSpan(start: 0, end_pos: 0, idx: 0);
+    if vfs_zip_span_cmp(sl, sr) <= 0 {
+      out' = out.push(sl);
+      l' = l + 1;
+    } else {
+      out' = out.push(sr);
+      r' = r + 1;
+    };
+  } else if l < mid {
+    out' = out.push(spans[l] else #outOfBounds -> VfsZipSpan(start: 0, end_pos: 0, idx: 0));
+    l' = l + 1;
+  } else {
+    out' = out.push(spans[r] else #outOfBounds -> VfsZipSpan(start: 0, end_pos: 0, idx: 0));
+    r' = r + 1;
+  };
+}.out;
+
+local vfs_zip_sort_spans(spans: [VfsZipSpan]) -> [VfsZipSpan] {
+  n = spans.len;
+  if n <= 1 { spans } else {
+    loop {
+      initial .cur = spans;
+      initial width = 1;
+      while width < n;
+      next = loop {
+        initial lo = 0;
+        initial .acc: [VfsZipSpan] = [];
+        while lo < n;
+        mid_raw = lo + width;
+        mid = if mid_raw < n then mid_raw else n;
+        hi_raw = lo + width * 2;
+        hi = if hi_raw < n then hi_raw else n;
+        merged = vfs_zip_merge_spans(cur, lo, mid, hi);
+        acc' = loop k {
+          initial .a = acc;
+          while k < merged.len;
+          a' = a.push(merged[k] else #outOfBounds -> VfsZipSpan(start: 0, end_pos: 0, idx: 0));
+        }.a;
+        lo' = hi;
+      }.acc;
+      cur' = next;
+      width' = width * 2;
+    }.cur
+  }
+}
+
+/// Rejects overlapping local-file-header spans or spans extending past [cd_offset] in `O(n log n)`,
+/// populating `max_data_end` on each [VfsZipRecord] (`reject_overlapping_spans`).
+vfs_zip_reject_overlapping_spans(records: [VfsZipRecord], cd_offset: int) -> [VfsZipRecord] | VfsError {
+  raw_spans = loop i {
+    initial .s: [VfsZipSpan] = [];
+    while i < records.len;
+    r = records[i] else #outOfBounds -> vfs_zip_record_empty();
+    s' = s.push(VfsZipSpan(start: r.lfh_offset, end_pos: r.lfh_offset + 30 + r.meta.compressed_size, idx: i));
+  }.s;
+  spans = vfs_zip_sort_spans(raw_spans);
+  st = loop k {
+    initial .recs = records;
+    initial .prev_end = 0;
+    initial .bad = false;
+    while k < spans.len && !bad;
+    sp = spans[k] else #outOfBounds -> VfsZipSpan(start: 0, end_pos: 0, idx: 0);
+    if sp.start < prev_end {
+      bad' = true;
+    } else {
+      prev_end' = sp.end_pos;
+      next_start = if k + 1 < spans.len {
+        (spans[k + 1] else #outOfBounds -> VfsZipSpan(start: cd_offset, end_pos: cd_offset, idx: 0)).start
+      } else { cd_offset };
+      old_rec = recs[sp.idx] else #outOfBounds -> vfs_zip_record_empty();
+      recs' = recs.set(sp.idx, old_rec with { max_data_end = next_start }) else #outOfBounds -> recs;
+    };
+  };
+  if st.bad || st.prev_end > cd_offset { #corruptContainer } else { st.recs }
+}

@@ -1,0 +1,455 @@
+//! Mirrors: crates/zed-rt/src/vfs/deflate.rs
+
+import rt.vfs.error.{VfsError};
+import rt.vfs.slice.{VfsSlice, vfs_slice_byte_at};
+
+/// Maximum Huffman code bit length in RFC 1951 (`15`).
+local VFS_HUFF_MAX_BITS = 15;
+
+/// Unsigned 32-bit mask (`0xFFFFFFFF`).
+local VFS_CRC_U32_MASK = 4294967295;
+
+/// IEEE 802.3 CRC-32 nibble lookup table (polynomial `0xEDB88320`).
+local vfs_crc32_nibble(idx: int) -> int = match idx {
+  0 -> 0,
+  1 -> 498536548,
+  2 -> 997073096,
+  3 -> 651767980,
+  4 -> 1994146192,
+  5 -> 1802195444,
+  6 -> 1303535960,
+  7 -> 1342533948,
+  8 -> 3988292384,
+  9 -> 4027552580,
+  10 -> 3604390888,
+  11 -> 3412177804,
+  12 -> 2607071920,
+  13 -> 2262029012,
+  14 -> 2685067896,
+  _ -> 3183342108,
+};
+
+/// Streaming IEEE 802.3 CRC-32 calculator (`Crc32Hasher`).
+///
+/// ## Fields
+/// - [state]: Running inverted CRC-32 state (`0xFFFFFFFF` initially).
+struct VfsCrc32Hasher { state: int }
+
+/// Initializes a fresh [VfsCrc32Hasher].
+vfs_crc32_new() -> VfsCrc32Hasher = VfsCrc32Hasher(state: VFS_CRC_U32_MASK);
+
+/// Feeds [bytes] into the running CRC-32 digest.
+///
+/// ## Params
+/// - [hasher]: Active [VfsCrc32Hasher].
+/// - [bytes]: Byte array (`0..=255`).
+///
+/// ## Returns
+/// Updated [VfsCrc32Hasher].
+vfs_crc32_update(hasher: VfsCrc32Hasher, bytes: [int]) -> VfsCrc32Hasher {
+  final_c = loop i {
+    initial .c = hasher.state;
+    while i < bytes.len;
+    b = bitAnd(bytes[i] else #outOfBounds -> 0, 255);
+    c1 = bitXor(c, b);
+    c2 = bitXor(shr(c1, 4), vfs_crc32_nibble(bitAnd(c1, 15)));
+    c' = bitAnd(bitXor(shr(c2, 4), vfs_crc32_nibble(bitAnd(c2, 15))), VFS_CRC_U32_MASK);
+  }.c;
+  VfsCrc32Hasher(state: final_c)
+}
+
+/// Finalizes and returns the IEEE 802.3 CRC-32 checksum.
+vfs_crc32_finalize(hasher: VfsCrc32Hasher) -> int = bitAnd(
+  bitXor(hasher.state, VFS_CRC_U32_MASK),
+  VFS_CRC_U32_MASK,
+);
+
+/// Computes the IEEE 802.3 CRC-32 checksum of [bytes] (`crc32_ieee`).
+///
+/// ## Params
+/// - [bytes]: Input byte array.
+///
+/// ## Returns
+/// Unsigned 32-bit IEEE 802.3 CRC-32 checksum.
+vfs_crc32_ieee(bytes: [int]) -> int = vfs_crc32_finalize(vfs_crc32_update(vfs_crc32_new(), bytes));
+
+/// Streaming LSB-first DEFLATE bit reader over a [VfsSlice].
+///
+/// ## Fields
+/// - [slice]: Source compressed [VfsSlice].
+/// - [pos]: Current byte position within [slice].
+/// - [bit_buf]: Buffered LSB-first bits.
+/// - [bit_count]: Number of valid bits currently in [bit_buf].
+struct VfsBitReader { slice: VfsSlice, pos: int, bit_buf: int, bit_count: int }
+
+/// Creates a fresh [VfsBitReader] at offset `0` of [slice].
+vfs_bit_reader_new(slice: VfsSlice) -> VfsBitReader = VfsBitReader(slice:, pos: 0, bit_buf: 0, bit_count: 0);
+
+/// Reads [n] LSB-first bits (`0 <= n <= 16`) from [br].
+///
+/// ## Params
+/// - [br]: Owned [VfsBitReader].
+/// - [n]: Bit count to read.
+///
+/// ## Returns
+/// Pair `(value, updated_reader)` or `#decompressFailed` on unexpected EOF.
+vfs_br_read_bits(br: VfsBitReader, n: int) -> (int, VfsBitReader) | VfsError {
+  if n < 0 { #decompressFailed } else {
+    st = loop {
+      initial .cur_pos = br.pos;
+      initial .cur_buf = br.bit_buf;
+      initial .cur_cnt = br.bit_count;
+      initial .eof = false;
+      while cur_cnt < n && !eof;
+      match vfs_slice_byte_at(br.slice, cur_pos) {
+        (b is int) -> {
+          shift = if cur_cnt < 0 then 0 else cur_cnt;
+          cur_buf' = bitOr(cur_buf, shl(bitAnd(b, 255), shift));
+          cur_cnt' = cur_cnt + 8;
+          cur_pos' = cur_pos + 1;
+        },
+        _ -> {
+          eof' = true;
+        },
+      };
+    };
+    if st.eof { #decompressFailed } else {
+      mask = if n == 0 then 0 else shl(1, n) - 1;
+      val = bitAnd(st.cur_buf, mask);
+      next_br = VfsBitReader(
+        slice: br.slice,
+        pos: st.cur_pos,
+        bit_buf: shr(st.cur_buf, n),
+        bit_count: st.cur_cnt - n,
+      );
+      (val, next_br)
+    }
+  }
+}
+
+/// Drops residual sub-byte bits from [br] to align to the next byte boundary.
+vfs_br_align_to_byte(br: VfsBitReader) -> VfsBitReader {
+  drop_bits = bitAnd(br.bit_count, 7);
+  br with { bit_buf = shr(br.bit_buf, drop_bits), bit_count = br.bit_count - drop_bits }
+}
+
+/// Reads an aligned little-endian 16-bit unsigned integer from [br].
+vfs_br_read_aligned_u16(br: VfsBitReader) -> (int, VfsBitReader) | VfsError = match vfs_br_read_bits(br, 8) {
+  (lo, br1) -> match vfs_br_read_bits(br1, 8) {
+    (hi, br2) -> (bitOr(lo, shl(hi, 8)), br2),
+    _ -> #decompressFailed,
+  },
+  _ -> #decompressFailed,
+};
+
+/// Canonical RFC 1951 Huffman decoding table (`HuffTable`).
+///
+/// ## Fields
+/// - [counts]: Code counts per bit length (`0..=15`).
+/// - [symbols]: Sorted symbol array ordered by `(bit_length, symbol)`.
+/// - [max_len]: Maximum non-zero code length in this table.
+struct VfsHuffTable { counts: [int], symbols: [int], max_len: int }
+
+/// Builds a canonical [VfsHuffTable] from symbol code lengths (`HuffTable::from_lengths`).
+///
+/// Rejects oversubscribed Huffman trees with `#decompressFailed`.
+///
+/// ## Params
+/// - [lengths]: Array of bit lengths (`0..=15`) per symbol.
+///
+/// ## Returns
+/// Valid [VfsHuffTable] or `#decompressFailed`.
+vfs_huff_from_lengths(lengths: [int]) -> VfsHuffTable | VfsError {
+  zeros16 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+  st_cnt = loop i {
+    initial .counts = zeros16;
+    initial .max_len = 0;
+    initial .bad = false;
+    while i < lengths.len && !bad;
+    l = lengths[i] else #outOfBounds -> 0;
+    if l < 0 || l > VFS_HUFF_MAX_BITS {
+      bad' = true;
+    } else if l > 0 {
+      prev = counts[l] else #outOfBounds -> 0;
+      counts' = counts.set(l, prev + 1) else #outOfBounds -> counts;
+      if l > max_len {
+        max_len' = l;
+      };
+    };
+  };
+  if st_cnt.bad { #decompressFailed } else if st_cnt.max_len == 0 {
+    VfsHuffTable(counts: st_cnt.counts, symbols: [], max_len: 0)
+  } else {
+    over = loop b {
+      initial .left = 1;
+      initial .failed = false;
+      while b < VFS_HUFF_MAX_BITS && !failed;
+      c = st_cnt.counts[b + 1] else #outOfBounds -> 0;
+      next_left = shl(left, 1) - c;
+      if next_left < 0 {
+        failed' = true;
+      };
+      left' = next_left;
+    }.failed;
+    if over { #decompressFailed } else {
+      st_off = loop b {
+        initial .offsets = zeros16;
+        initial .total = 0;
+        while b < VFS_HUFF_MAX_BITS;
+        bits = b + 1;
+        offsets' = offsets.set(bits, total) else #outOfBounds -> offsets;
+        total' = total + (st_cnt.counts[bits] else #outOfBounds -> 0);
+      };
+      init_syms = loop k {
+        initial .s: [int] = [];
+        while k < st_off.total;
+        s' = s.push(0);
+      }.s;
+      st_sym = loop sym {
+        initial .syms = init_syms;
+        initial .offs = st_off.offsets;
+        while sym < lengths.len;
+        l = lengths[sym] else #outOfBounds -> 0;
+        if l > 0 {
+          idx = offs[l] else #outOfBounds -> 0;
+          syms' = syms.set(idx, sym) else #outOfBounds -> syms;
+          offs' = offs.set(l, idx + 1) else #outOfBounds -> offs;
+        };
+      };
+      VfsHuffTable(counts: st_cnt.counts, symbols: st_sym.syms, max_len: st_cnt.max_len)
+    }
+  }
+}
+
+/// Decodes a single Huffman symbol from [br] using [table] (`HuffTable::decode`).
+///
+/// ## Params
+/// - [table]: Canonical [VfsHuffTable].
+/// - [br]: Owned [VfsBitReader].
+///
+/// ## Returns
+/// Pair `(symbol, updated_reader)` or `#decompressFailed`.
+vfs_huff_decode(table: VfsHuffTable, br: VfsBitReader) -> (int, VfsBitReader) | VfsError {
+  st = loop {
+    initial bits = 1;
+    initial .code = 0;
+    initial .first = 0;
+    initial .index = 0;
+    initial .cur_br = br;
+    initial .found = false;
+    initial .failed = false;
+    initial .sym = 0;
+    while bits <= table.max_len && !found && !failed;
+    match vfs_br_read_bits(cur_br, 1) {
+      (bit, next_br) -> {
+        cur_br' = next_br;
+        next_code = bitOr(code, bit);
+        count = table.counts[bits] else #outOfBounds -> 0;
+        if next_code - count < first {
+          sym_idx = index + (next_code - first);
+          if sym_idx >= 0 && sym_idx < table.symbols.len {
+            sym' = table.symbols[sym_idx] else #outOfBounds -> 0;
+            found' = true;
+          } else {
+            failed' = true;
+          };
+        } else {
+          index' = index + count;
+          first' = shl(first + count, 1);
+          code' = shl(next_code, 1);
+          bits' = bits + 1;
+        };
+      },
+      _ -> {
+        failed' = true;
+      },
+    };
+  };
+  if st.found { (st.sym, st.cur_br) } else { #decompressFailed }
+}
+
+/// Builds the RFC 1951 fixed literal/length and distance Huffman tables (`fixed_tables`).
+vfs_deflate_fixed_tables() -> (VfsHuffTable, VfsHuffTable) | VfsError {
+  lit = loop i {
+    initial .arr: [int] = [];
+    while i < 288;
+    v = if i <= 143 then 8 else if i <= 255 then 9 else if i <= 279 then 7 else 8;
+    arr' = arr.push(v);
+  }.arr;
+  dist = loop i {
+    initial .arr: [int] = [];
+    while i < 32;
+    arr' = arr.push(5);
+  }.arr;
+  match vfs_huff_from_lengths(lit) {
+    #decompressFailed -> #decompressFailed,
+    (lt is VfsHuffTable) -> match vfs_huff_from_lengths(dist) {
+      (dt is VfsHuffTable) -> (lt, dt),
+      _ -> #decompressFailed,
+    },
+    _ -> #decompressFailed,
+  }
+}
+
+/// Code-length alphabet permutation order (`CL_ORDER`).
+local vfs_cl_order(idx: int) -> int = match idx {
+  0 -> 16,
+  1 -> 17,
+  2 -> 18,
+  3 -> 0,
+  4 -> 8,
+  5 -> 7,
+  6 -> 9,
+  7 -> 6,
+  8 -> 10,
+  9 -> 5,
+  10 -> 11,
+  11 -> 4,
+  12 -> 12,
+  13 -> 3,
+  14 -> 13,
+  15 -> 2,
+  16 -> 14,
+  17 -> 1,
+  _ -> 15,
+};
+
+/// Appends [count] copies of [val] onto [xs] in place (`RC=1`).
+local vfs_push_repeat(xs: [int], count: int, val: int) -> [int] = loop i {
+  initial .out = xs;
+  while i < count;
+  out' = out.push(val);
+}.out;
+
+/// Decodes dynamic Huffman code lengths for `hlit + hdist` symbols.
+local vfs_decode_dyn_lengths(cl_table: VfsHuffTable, br: VfsBitReader, total: int) -> ([int], VfsBitReader)
+  | VfsError {
+  st = loop {
+    initial .lens: [int] = [];
+    initial .cur_br = br;
+    initial .bad = false;
+    while lens.len < total && !bad;
+    match vfs_huff_decode(cl_table, cur_br) {
+      (sym, br1) -> if sym <= 15 {
+        lens' = lens.push(sym);
+        cur_br' = br1;
+      } else if sym == 16 {
+        if lens.len == 0 {
+          bad' = true;
+        } else {
+          prev = lens[lens.len - 1] else #outOfBounds -> 0;
+          match vfs_br_read_bits(br1, 2) {
+            (extra, br2) -> {
+              rep = extra + 3;
+              if lens.len + rep > total {
+                bad' = true;
+              } else {
+                lens' = vfs_push_repeat(lens, rep, prev);
+                cur_br' = br2;
+              };
+            },
+            _ -> {
+              bad' = true;
+            },
+          };
+        };
+      } else if sym == 17 {
+        match vfs_br_read_bits(br1, 3) {
+          (extra, br2) -> {
+            rep = extra + 3;
+            if lens.len + rep > total {
+              bad' = true;
+            } else {
+              lens' = vfs_push_repeat(lens, rep, 0);
+              cur_br' = br2;
+            };
+          },
+          _ -> {
+            bad' = true;
+          },
+        };
+      } else {
+        match vfs_br_read_bits(br1, 7) {
+          (extra, br2) -> {
+            rep = extra + 11;
+            if lens.len + rep > total {
+              bad' = true;
+            } else {
+              lens' = vfs_push_repeat(lens, rep, 0);
+              cur_br' = br2;
+            };
+          },
+          _ -> {
+            bad' = true;
+          },
+        };
+      },
+      _ -> {
+        bad' = true;
+      },
+    };
+  };
+  if st.bad { #decompressFailed } else { (st.lens, st.cur_br) }
+}
+
+/// Reads RFC 1951 dynamic Huffman literal/length and distance tables from [br] (`read_dynamic_tables`).
+vfs_deflate_read_dynamic_tables(br: VfsBitReader) -> (VfsHuffTable, VfsHuffTable, VfsBitReader)
+  | VfsError = match vfs_br_read_bits(br, 5) {
+  (r_hlit, br1) -> match vfs_br_read_bits(br1, 5) {
+    (r_hdist, br2) -> match vfs_br_read_bits(br2, 4) {
+      (r_hclen, br3) -> {
+        hlit = r_hlit + 257;
+        hdist = r_hdist + 1;
+        hclen = r_hclen + 4;
+        if hlit > 286 || hdist > 30 { #decompressFailed } else {
+          zeros19 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+          cl_st = loop i {
+            initial .cl = zeros19;
+            initial .cbr = br3;
+            initial .bad = false;
+            while i < hclen && !bad;
+            match vfs_br_read_bits(cbr, 3) {
+              (v, nbr) -> {
+                cl' = cl.set(vfs_cl_order(i), v) else #outOfBounds -> cl;
+                cbr' = nbr;
+              },
+              _ -> {
+                bad' = true;
+              },
+            };
+          };
+          if cl_st.bad { #decompressFailed } else {
+            match vfs_huff_from_lengths(cl_st.cl) {
+              (cl_table is VfsHuffTable) -> match vfs_decode_dyn_lengths(cl_table, cl_st.cbr, hlit + hdist) {
+                (lengths, br4) -> if (lengths[256] else #outOfBounds -> 0) == 0 { #decompressFailed } else {
+                  lit_lens = loop i {
+                    initial .a: [int] = [];
+                    while i < hlit;
+                    a' = a.push(lengths[i] else #outOfBounds -> 0);
+                  }.a;
+                  dist_lens = loop i {
+                    initial .a: [int] = [];
+                    while i < hdist;
+                    a' = a.push(lengths[hlit + i] else #outOfBounds -> 0);
+                  }.a;
+                  match vfs_huff_from_lengths(lit_lens) {
+                    (lt is VfsHuffTable) -> match vfs_huff_from_lengths(dist_lens) {
+                      (dt is VfsHuffTable) -> (lt, dt, br4),
+                      _ -> #decompressFailed,
+                    },
+                    _ -> #decompressFailed,
+                  }
+                },
+                _ -> #decompressFailed,
+              },
+              _ -> #decompressFailed,
+            }
+          }
+        }
+      },
+      _ -> #decompressFailed,
+    },
+    _ -> #decompressFailed,
+  },
+  _ -> #decompressFailed,
+};

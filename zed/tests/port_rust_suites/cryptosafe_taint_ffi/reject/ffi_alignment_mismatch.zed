@@ -1,0 +1,10 @@
+//! expect-reject: E_FFI_ALIGNMENT_MISMATCH
+//!
+//! Non-power-of-two `@packed(3)` on a `@foreign` struct is rejected as an alignment mismatch.
+//!
+//! - Ports: crates/zed-check/tests/r7_ffi.rs
+
+/// Declares an invalid non-power-of-two `@packed(3)` alignment on a `@foreign` struct.
+@foreign
+@packed(3)
+struct BadPackedStruct { x: u32 = 0 }

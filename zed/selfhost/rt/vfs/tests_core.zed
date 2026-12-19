@@ -1,0 +1,236 @@
+//! Mirrors: crates/zed-rt/src/vfs/cov_tests.rs
+
+import rt.vfs.budget.{
+  InflationBudgetConfig,
+  NestedInflationAllowance,
+  TempDirCap,
+  VfsCachePolicy,
+  VfsResourceTracker,
+  vfs_allowance_check_declared_ratio,
+  vfs_allowance_enter_nested,
+  vfs_allowance_new,
+  vfs_allowance_reserve_inflated_bytes,
+  vfs_cache_policy_decide,
+  vfs_cache_policy_default,
+  vfs_inflation_budget_default,
+  vfs_temp_dir_cap_new,
+  vfs_tracker_new,
+  vfs_tracker_snapshot,
+  vfs_tracker_try_reserve_fd,
+};
+import rt.vfs.cache.{
+  VfsSliceCache,
+  vfs_cache_clear,
+  vfs_cache_evict_spill_for,
+  vfs_cache_get,
+  vfs_cache_insert,
+  vfs_cache_key_new,
+  vfs_cache_new,
+  vfs_cache_stats,
+};
+import rt.vfs.error.{
+  vfs_bytes_cmp,
+  vfs_bytes_ends_with,
+  vfs_bytes_eq,
+  vfs_bytes_starts_with,
+  vfs_bytes_to_ascii_lower,
+  vfs_codec_is_stored,
+  vfs_entry_is_file,
+  vfs_is_valid_utf8,
+};
+import rt.vfs.fd_pool.{
+  TrackedFd,
+  TrackedSpillFd,
+  vfs_tracked_fd_close_once,
+  vfs_tracked_fd_on_error,
+  vfs_tracked_fd_open,
+  vfs_tracked_fd_open_confined,
+  vfs_tracked_fd_read_at,
+  vfs_tracked_spill_close_once,
+  vfs_tracked_spill_create,
+  vfs_tracked_spill_read_at,
+};
+import rt.vfs.path.{
+  vfs_normalize_entry_path,
+  vfs_normalize_path,
+  vfs_resolve_host_path_confined,
+  vfs_split_chain,
+};
+import rt.vfs.slice.{
+  VfsSlice,
+  vfs_slice_close_backing_once,
+  vfs_slice_from_bytes,
+  vfs_slice_from_file,
+  vfs_slice_from_spill,
+  vfs_slice_identity,
+  vfs_slice_is_empty,
+  vfs_slice_read_all,
+  vfs_slice_read_at,
+  vfs_slice_read_exact_at,
+  vfs_slice_subslice,
+};
+
+/// Exercises `error.zed` and `path.zed` normalization, chain splitting, and confinement.
+vfs_test_path_and_error() -> int {
+  ok0 = if vfs_codec_is_stored(#stored) && !vfs_codec_is_stored(#deflate) && vfs_entry_is_file(#file) {
+    1
+  } else { 0 };
+  ok1 = if vfs_bytes_cmp([97, 98], [97, 99]) < 0
+    && vfs_bytes_eq(vfs_bytes_to_ascii_lower([65, 90]), [97, 122])
+    && vfs_bytes_starts_with([1, 2, 3], [1, 2])
+    && vfs_bytes_ends_with([1, 2, 3], [2, 3])
+    && vfs_is_valid_utf8([104, 105])
+    && !vfs_is_valid_utf8([255, 254]) { 1 } else { 0 };
+  // "a\\./b//c" -> "a/b/c"
+  ok2 = match vfs_normalize_path([97, 92, 46, 47, 98, 47, 47, 99]) {
+    (n is [int]) -> if vfs_bytes_eq(n, [97, 47, 98, 47, 99]) then 1 else 0,
+    _ -> 0,
+  };
+  // Reject NUL, leading slash, drive prefix "C:a", traversal "a/../b", empty entry "."
+  ok3 = match vfs_normalize_path([97, 0, 98]) { #unsafePath -> 1, _ -> 0 };
+  ok4 = match vfs_normalize_path([47, 97]) { #unsafePath -> 1, _ -> 0 };
+  ok5 = match vfs_normalize_path([67, 58, 97]) { #unsafePath -> 1, _ -> 0 };
+  ok6 = match vfs_normalize_path([97, 47, 46, 46, 47, 98]) { #unsafePath -> 1, _ -> 0 };
+  ok7 = match vfs_normalize_entry_path([46]) { #unsafePath -> 1, _ -> 0 };
+  // Chain split "a.zip!/b.tar!/c"
+  ok8 = match vfs_split_chain([97, 33, 47, 98, 33, 47, 99]) {
+    (segs is [[int]]) -> if segs.len == 3 then 1 else 0,
+    _ -> 0,
+  };
+  ok9 = match vfs_split_chain([97, 33, 47]) { #unsafePath -> 1, _ -> 0 };
+  // Confined host path check
+  root = [47, 114];
+  inside = [47, 114, 47, 102];
+  outside = [47, 101, 116, 99];
+  links = Map().set([47, 114, 47, 101, 115, 99], outside);
+  ex = Map().set(inside, true).set(outside, true);
+  ok10 = match vfs_resolve_host_path_confined(root, [102], links, ex) {
+    (p is [int]) -> if vfs_bytes_eq(p, inside) then 1 else 0,
+    _ -> 0,
+  };
+  ok11 = match vfs_resolve_host_path_confined(root, [101, 115, 99], links, ex) { #unsafePath -> 1, _ -> 0 };
+  ok12 = match vfs_resolve_host_path_confined(root, [109, 105, 115, 115], links, ex) {
+    #entryNotFound -> 1,
+    _ -> 0,
+  };
+  ok0 + ok1 + ok2 + ok3 + ok4 + ok5 + ok6 + ok7 + ok8 + ok9 + ok10 + ok11 + ok12
+}
+
+/// Exercises `budget.zed` inflation ratio, nesting depth, and materialization policy decisions.
+vfs_test_budget_and_policy() -> int {
+  cfg = InflationBudgetConfig(
+    max_total_inflated_bytes: 10000,
+    max_compression_ratio: 10,
+    max_nesting_depth: 2,
+    max_open_fds: 2,
+    max_entries_per_container: 100,
+  );
+  a0 = vfs_allowance_new(cfg);
+  // Small <= 4096 bypasses ratio check
+  ok0 = match vfs_allowance_check_declared_ratio(a0, 4096, 1) { true -> 1, _ -> 0 };
+  // Above 4096 with > 10x ratio fails closed
+  ok1 = match vfs_allowance_check_declared_ratio(a0, 4097, 100) { #budgetExceeded -> 1, _ -> 0 };
+  // Nesting depth cap
+  ok2 = match vfs_allowance_enter_nested(a0) {
+    (a1 is NestedInflationAllowance) -> match vfs_allowance_enter_nested(a1) {
+      (a2 is NestedInflationAllowance) -> match vfs_allowance_enter_nested(a2) {
+        #budgetExceeded -> 1,
+        _ -> 0,
+      },
+      _ -> 0,
+    },
+    _ -> 0,
+  };
+  // Total inflated byte cap
+  ok3 = match vfs_allowance_reserve_inflated_bytes(a0, 6000, 0, 1000) {
+    (a1 is NestedInflationAllowance) -> match vfs_allowance_reserve_inflated_bytes(a1, 5000, 0, 1000) {
+      #budgetExceeded -> 1,
+      _ -> 0,
+    },
+    _ -> 0,
+  };
+  // Materialization plan matrix
+  pol0 = vfs_cache_policy_default() with { mem_cache_threshold = 1024, max_spill_bytes = 4096 };
+  ok4 = match vfs_cache_policy_decide(pol0, true, 99999, #singleSequential) { #zeroCopySlice -> 1, _ -> 0 };
+  ok5 = match vfs_cache_policy_decide(pol0, false, 99999, #singleSequential) { #streamDirect -> 1, _ -> 0 };
+  ok6 = match vfs_cache_policy_decide(pol0, false, 512, #repeatedReads(2)) {
+    #transientMemCache -> 1,
+    _ -> 0,
+  };
+  ok7 = match vfs_cache_policy_decide(pol0, false, 2048, #randomAccess) { #missingTempDirCap -> 1, _ -> 0 };
+  cap = match vfs_temp_dir_cap_new([47, 116, 109, 112]) {
+    (c is TempDirCap) -> c,
+    _ -> TempDirCap(dir: [47, 116], seq: 0),
+  };
+  pol1 = pol0 with { has_temp_dir_cap = true, temp_dir_cap = cap };
+  ok8 = match vfs_cache_policy_decide(pol1, false, 2048, #nestedContainer) { #spillTempFile -> 1, _ -> 0 };
+  ok9 = match vfs_cache_policy_decide(pol1, false, 8192, #randomAccess) { #budgetExceeded -> 1, _ -> 0 };
+  def_ok = if vfs_inflation_budget_default().max_nesting_depth == 16 then 1 else 0;
+  ok0 + ok1 + ok2 + ok3 + ok4 + ok5 + ok6 + ok7 + ok8 + ok9 + def_ok
+}
+
+/// Exercises `fd_pool.zed`, `slice.zed`, and `cache.zed` Perceus lifecycle and `O(log K)` LRU eviction.
+vfs_test_fd_slice_and_cache() -> int {
+  t0 = vfs_tracker_new();
+  (fd0, t1) = match vfs_tracked_fd_open([47, 97], [10, 20, 30, 40, 50], 1, 1, 0, t0, 2) {
+    (f, tr) -> (f, tr),
+    _ -> (TrackedFd(closed: true, path: [], data: [], len: 0, content_id: []), t0),
+  };
+  // Default on_error does not close fd
+  fd_err = vfs_tracked_fd_on_error(fd0, #ioError);
+  ok0 = if !fd_err.closed && vfs_tracker_snapshot(t1).open_fds == 1 then 1 else 0;
+  // Confined escape rejected & rolled back
+  ok1 = match vfs_tracked_fd_open_confined([47, 114], [47, 101], true, [1], 1, 2, 0, t1, 2) {
+    #unsafePath -> 1,
+    _ -> 0,
+  };
+  // Slice subslice + read_at + read_exact_at + OOB
+  sl = vfs_slice_from_file(fd_err);
+  sub = match vfs_slice_subslice(sl, 1, 3) { (s is VfsSlice) -> s, _ -> vfs_slice_from_bytes([]) };
+  ok2 = match vfs_slice_read_all(sub, 10) {
+    (bs is [int]) -> if vfs_bytes_eq(bs, [20, 30, 40]) then 1 else 0,
+    _ -> 0,
+  };
+  ok3 = match vfs_slice_subslice(sub, 2, 5) { #outOfBounds -> 1, _ -> 0 };
+  ok4 = match vfs_slice_read_all(sub, 2) { #budgetExceeded -> 1, _ -> 0 };
+  // Idempotent close_once
+  (fd1, c1, t2) = vfs_tracked_fd_close_once(fd_err, t1);
+  (_fd2, c2, t3) = vfs_tracked_fd_close_once(fd1, t2);
+  ok5 = if c1 && !c2 && vfs_tracker_snapshot(t3).open_fds == 0 then 1 else 0;
+  ok6 = match vfs_tracked_fd_read_at(fd1, 0, 1) { #ioError -> 1, _ -> 0 };
+  // LRU cache mem tier eviction + hit touch
+  parent = vfs_slice_from_bytes([1, 2, 3, 4]);
+  c0 = vfs_cache_new(6, 10);
+  k1 = vfs_cache_key_new(parent, [97]);
+  k2 = vfs_cache_key_new(parent, [98]);
+  k3 = vfs_cache_key_new(parent, [99]);
+  (c_1, t4) = vfs_cache_insert(c0, k1, vfs_slice_from_bytes([1, 2, 3]), t3);
+  (c_2, t5) = vfs_cache_insert(c_1, k2, vfs_slice_from_bytes([4, 5, 6]), t4);
+  // Touch k1 so k2 becomes oldest
+  (c_3, hit1, _s1, t6) = vfs_cache_get(c_2, k1, t5);
+  (c_4, t7) = vfs_cache_insert(c_3, k3, vfs_slice_from_bytes([7, 8, 9]), t6);
+  (c_5, hit2, _s2, t8) = vfs_cache_get(c_4, k2, t7);
+  st_c = vfs_cache_stats(c_5);
+  ok7 = if hit1 && !hit2 && st_c.mem_entries == 2 && st_c.mem_bytes == 6 then 1 else 0;
+  // Spill creation + evict_spill_for + clear
+  cap0 = TempDirCap(dir: [47, 116], seq: 0);
+  (sp0, _cap1, t9) = match vfs_tracked_spill_create(cap0, [11, 22, 33, 44], t8, 2, 10) {
+    (s, cp, tr) -> (s, cp, tr),
+    _ -> (TrackedSpillFd(closed: true, path: [], data: [], len: 0, content_id: []), cap0, t8),
+  };
+  ok8 = match vfs_tracked_spill_read_at(sp0, 1, 2) {
+    (bs is [int]) -> if vfs_bytes_eq(bs, [22, 33]) then 1 else 0,
+    _ -> 0,
+  };
+  sp_sl = vfs_slice_from_spill(sp0);
+  (c_6, t10) = vfs_cache_insert(c_5, vfs_cache_key_new(parent, [115]), sp_sl, t9);
+  (c_7, t11) = vfs_cache_evict_spill_for(c_6, 8, 10, 2, t10);
+  (_c_8, t12) = vfs_cache_clear(c_7, t11);
+  snap_end = vfs_tracker_snapshot(t12);
+  ok9 = if snap_end.open_fds == 0
+    && snap_end.live_spill_files == 0
+    && snap_end.live_spill_bytes == 0
+    && !vfs_slice_is_empty(parent)
+    && vfs_slice_identity(parent).len == 32 { 1 } else { 0 };
+  ok0 + ok1 + ok2 + ok3 + ok4 + ok5 + ok6 + ok7 + ok8 + ok9
+}

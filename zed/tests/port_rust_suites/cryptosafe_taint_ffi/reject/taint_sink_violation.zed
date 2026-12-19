@@ -1,0 +1,14 @@
+//! expect-reject: E_TAINT_SINK_VIOLATION
+//!
+//! Untrusted `#untrusted` data flowing through `Map` remap into a SQL sink is rejected.
+//!
+//! - Ports: crates/zed-check/tests/taint_remap_ctrl_and_cryptosafe_soundness.rs
+
+/// Default taint sink (`sqlQuery`).
+sqlQuery(q: Utf8String) -> Utf8String = q;
+
+/// Flows an `#untrusted` map value through `Expr::Remap` into `sqlQuery`.
+bad_tainted_sql(m: Map(int, Utf8String) with taint(#untrusted)) -> Utf8String {
+  r = m as k -> v into k -> v;
+  sqlQuery(r[0] else #notFound -> "SELECT 1")
+}

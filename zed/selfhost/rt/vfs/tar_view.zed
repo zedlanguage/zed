@@ -1,0 +1,484 @@
+//! Mirrors: crates/zed-rt/src/vfs/tar_view.rs
+
+import rt.vfs.budget.{VfsResourceTracker, vfs_tracker_record_zero_copy_slice};
+import rt.vfs.error.{
+  VfsEntryKind,
+  VfsEntryMeta,
+  VfsError,
+  vfs_bytes_append,
+  vfs_bytes_copy_range,
+  vfs_bytes_eq,
+  vfs_entry_is_file,
+  vfs_entry_meta_empty,
+};
+import rt.vfs.path.{vfs_normalize_entry_path, vfs_normalize_path};
+import rt.vfs.slice.{VfsSlice, vfs_slice_read_all, vfs_slice_read_exact_at, vfs_slice_subslice};
+import rt.vfs.sort.{VfsPathOrderItem, vfs_sort_path_order};
+
+/// POSIX tar block size (`512` bytes).
+local VFS_TAR_BLOCK = 512;
+
+/// Maximum extended header payload (`1 MiB`).
+local VFS_TAR_MAX_EXT = 1048576;
+
+/// Single indexed tar archive record pairing metadata with zero-copy data offset.
+struct VfsTarRecord { meta: VfsEntryMeta, data_offset: int }
+
+/// Read-only zero-copy `.tar` archive container view (`TarView`).
+///
+/// ## Fields
+/// - [backing]: Parent archive [VfsSlice].
+/// - [entries]: Sorted canonical [VfsEntryMeta] list.
+/// - [records]: Sorted [VfsTarRecord] list parallel to [entries].
+/// - [by_path]: `O(log N)` map from normalized path to record index.
+struct VfsTarView {
+  backing: VfsSlice,
+  entries: [VfsEntryMeta],
+  records: [VfsTarRecord],
+  by_path: Map([int], int),
+}
+
+/// Pending GNU `'L'` / PAX `'x'` overrides for the next tar entry.
+local struct VfsTarPending {
+  has_long_name: bool,
+  long_name: [int],
+  has_pax_path: bool,
+  pax_path: [int],
+  has_pax_size: bool,
+  pax_size: int,
+}
+
+local vfs_tar_pending_empty() -> VfsTarPending = VfsTarPending(
+  has_long_name: false,
+  long_name: [],
+  has_pax_path: false,
+  pax_path: [],
+  has_pax_size: false,
+  pax_size: 0,
+);
+
+/// Returns `true` iff every byte in [hdr] is `0`.
+local vfs_tar_is_zero_block(hdr: [int]) -> bool = loop i {
+  initial .z = true;
+  while i < hdr.len && z;
+  if (hdr[i] else #outOfBounds -> 0) != 0 {
+    z' = false;
+  };
+}.z;
+
+/// Trims a NUL-terminated byte slice up to the first `0` byte.
+local vfs_tar_trim_cstr(bs: [int]) -> [int] {
+  end_i = loop i {
+    initial .pos = bs.len;
+    while i < bs.len && pos == bs.len;
+    if (bs[i] else #outOfBounds -> 0) == 0 {
+      pos' = i;
+    };
+  }.pos;
+  vfs_bytes_copy_range(bs, 0, end_i)
+}
+
+/// Parses an ASCII octal field (stripping leading/trailing spaces and NULs).
+vfs_tar_parse_octal(field: [int]) -> int | VfsError {
+  raw = vfs_tar_trim_cstr(field);
+  s0 = loop i {
+    initial .lo = 0;
+    while i < raw.len && lo == i;
+    b = raw[i] else #outOfBounds -> 0;
+    if b == 32 || b == 0 {
+      lo' = i + 1;
+    };
+  }.lo;
+  s1 = loop {
+    initial .hi = raw.len;
+    while hi > s0
+      && ((raw[hi - 1] else #outOfBounds -> 0) == 32 || (raw[hi - 1] else #outOfBounds -> 0) == 0);
+    hi' = hi - 1;
+  }.hi;
+  if s0 >= s1 { 0 } else {
+    st = loop {
+      initial idx = s0;
+      initial .acc = 0;
+      initial .bad = false;
+      while idx < s1 && !bad;
+      b = raw[idx] else #outOfBounds -> 0;
+      if b < 48 || b > 55 {
+        bad' = true;
+      } else {
+        acc' = acc * 8 + (b - 48);
+        idx' = idx + 1;
+      };
+    };
+    if st.bad { #corruptContainer } else { st.acc }
+  }
+}
+
+/// Parses a tar size field supporting both POSIX octal and GNU base-256 (`0x80`) binary encoding.
+vfs_tar_parse_size(field: [int]) -> int | VfsError {
+  if field.len > 0 && bitAnd(field[0] else #outOfBounds -> 0, 128) != 0 {
+    f0 = field[0] else #outOfBounds -> 0;
+    f1 = field[1] else #outOfBounds -> 1;
+    f2 = field[2] else #outOfBounds -> 1;
+    f3 = field[3] else #outOfBounds -> 1;
+    if f0 != 128 || field.len < 12 || f1 != 0 || f2 != 0 || f3 != 0 { #corruptContainer } else {
+      loop i {
+        initial .val = 0;
+        while i < 8;
+        val' = bitOr(shl(val, 8), bitAnd(field[4 + i] else #outOfBounds -> 0, 255));
+      }.val
+    }
+  } else { vfs_tar_parse_octal(field) }
+}
+
+/// Verifies the unsigned 512-byte POSIX tar header checksum (`verify_tar_checksum`).
+vfs_tar_verify_checksum(hdr: [int]) -> bool | VfsError {
+  if hdr.len < VFS_TAR_BLOCK { #corruptContainer } else {
+    match vfs_tar_parse_octal(vfs_bytes_copy_range(hdr, 148, 8)) {
+      #corruptContainer -> #corruptContainer,
+      expected -> {
+        actual = loop i {
+          initial .sum = 0;
+          while i < VFS_TAR_BLOCK;
+          v = if i >= 148 && i < 156 then 32 else bitAnd(hdr[i] else #outOfBounds -> 0, 255);
+          sum' = sum + v;
+        }.sum;
+        if actual != expected { #corruptChecksum } else { true }
+      },
+    }
+  }
+}
+
+/// Extracts `prefix + "/" + name` (or `name`) from a 512-byte ustar header.
+local vfs_tar_extract_ustar_name(hdr: [int]) -> [int] {
+  name = vfs_tar_trim_cstr(vfs_bytes_copy_range(hdr, 0, 100));
+  prefix = vfs_tar_trim_cstr(vfs_bytes_copy_range(hdr, 345, 155));
+  if prefix.len == 0 { name } else { vfs_bytes_append(prefix.push(47), name) }
+}
+
+/// Rounds [size] up to the next 512-byte tar block boundary.
+vfs_tar_align_up_512(size: int) -> int {
+  rem = size - size / VFS_TAR_BLOCK * VFS_TAR_BLOCK;
+  if rem == 0 then size else size + (VFS_TAR_BLOCK - rem)
+}
+
+/// Parses an unsigned decimal integer from byte slice [bs].
+local vfs_tar_parse_dec(bs: [int]) -> int | VfsError {
+  if bs.len == 0 { #corruptContainer } else {
+    st = loop i {
+      initial .acc = 0;
+      initial .bad = false;
+      while i < bs.len && !bad;
+      b = bs[i] else #outOfBounds -> 0;
+      if b < 48 || b > 57 {
+        bad' = true;
+      } else {
+        acc' = acc * 10 + (b - 48);
+      };
+    };
+    if st.bad { #corruptContainer } else { st.acc }
+  }
+}
+
+/// Reads a GNU `'L'` long name payload up to 1 MiB.
+local vfs_tar_read_gnu_long_name(slice: VfsSlice, offset: int, size: int) -> [int] | VfsError {
+  if size > VFS_TAR_MAX_EXT { #corruptContainer } else {
+    match vfs_slice_subslice(slice, offset, size) {
+      (sub is VfsSlice) -> match vfs_slice_read_all(sub, VFS_TAR_MAX_EXT) {
+        #budgetExceeded -> #corruptContainer,
+        #outOfBounds -> #corruptContainer,
+        #ioError -> #ioError,
+        raw -> vfs_tar_trim_cstr(raw),
+      },
+      _ -> #corruptContainer,
+    }
+  }
+}
+
+/// Parses a PAX extended header (`path=` and `size=`) up to 1 MiB (`read_pax_header`).
+vfs_tar_parse_pax_bytes(raw: [int]) -> (bool, [int], bool, int) | VfsError {
+  k_path = [112, 97, 116, 104];
+  k_size = [115, 105, 122, 101];
+  st = loop {
+    initial pos = 0;
+    initial .has_p = false;
+    initial .p: [int] = [];
+    initial .has_s = false;
+    initial .s = 0;
+    initial .bad = false;
+    while pos < raw.len && !bad;
+    sp = loop {
+      initial .j = pos;
+      while j < raw.len && (raw[j] else #outOfBounds -> 0) != 32;
+      j' = j + 1;
+    }.j;
+    if sp >= raw.len {
+      bad' = true;
+    } else {
+      match vfs_tar_parse_dec(vfs_bytes_copy_range(raw, pos, sp - pos)) {
+        (rec_len is int) -> {
+          hdr_pref = sp - pos + 1;
+          if rec_len <= hdr_pref || pos + rec_len > raw.len {
+            bad' = true;
+          } else if (raw[pos + rec_len - 1] else #outOfBounds -> 0) != 10 {
+            bad' = true;
+          } else {
+            body_start = pos + hdr_pref;
+            body_end = pos + rec_len - 1;
+            eq = loop {
+              initial .k = body_start;
+              while k < body_end && (raw[k] else #outOfBounds -> 0) != 61;
+              k' = k + 1;
+            }.k;
+            if eq >= body_end {
+              bad' = true;
+            } else {
+              key = vfs_bytes_copy_range(raw, body_start, eq - body_start);
+              val = vfs_bytes_copy_range(raw, eq + 1, body_end - (eq + 1));
+              if vfs_bytes_eq(key, k_path) {
+                has_p' = true;
+                p' = val;
+              } else if vfs_bytes_eq(key, k_size) {
+                match vfs_tar_parse_dec(val) {
+                  (sz is int) -> {
+                    has_s' = true;
+                    s' = sz;
+                  },
+                  _ -> {
+                    bad' = true;
+                  },
+                };
+              };
+              pos' = pos + rec_len;
+            };
+          };
+        },
+        _ -> {
+          bad' = true;
+        },
+      };
+    };
+  };
+  if st.bad { #corruptContainer } else { (st.has_p, st.p, st.has_s, st.s) }
+}
+
+/// Sniffs whether [slice] starts with a valid POSIX ustar header (`TarDriver::sniff`).
+///
+/// ## Params
+/// - [slice]: Candidate container [VfsSlice].
+///
+/// ## Returns
+/// `true` iff [slice] has valid `ustar` magic and passing header checksum.
+vfs_tar_sniff(slice: VfsSlice) -> bool {
+  if slice.len < VFS_TAR_BLOCK { false } else {
+    match vfs_slice_read_exact_at(slice, 0, VFS_TAR_BLOCK) {
+      (hdr is [int]) -> if vfs_tar_is_zero_block(hdr) { false } else {
+        magic = vfs_bytes_copy_range(hdr, 257, 5);
+        ustar = [117, 115, 116, 97, 114];
+        if !vfs_bytes_eq(magic, ustar) { false } else {
+          match vfs_tar_verify_checksum(hdr) { true -> true, _ -> false }
+        }
+      },
+      _ -> false,
+    }
+  }
+}
+
+/// Decodes one tar header entry and updates pending overrides or appends to [records].
+local vfs_tar_process_entry(
+  slice: VfsSlice,
+  hdr: [int],
+  typeflag: int,
+  data_offset: int,
+  size: int,
+  max_entries: int,
+  pending: VfsTarPending,
+  records: [VfsTarRecord],
+) -> (VfsTarPending, [VfsTarRecord]) | VfsError {
+  if typeflag == 76 {
+    match vfs_tar_read_gnu_long_name(slice, data_offset, size) {
+      (lname is [int]) -> (pending with { has_long_name = true, long_name = lname }, records),
+      #ioError -> #ioError,
+      _ -> #corruptContainer,
+    }
+  } else if typeflag == 120 || typeflag == 103 {
+    if size > VFS_TAR_MAX_EXT { #corruptContainer } else {
+      match vfs_slice_subslice(slice, data_offset, size) {
+        (sub is VfsSlice) -> match vfs_slice_read_all(sub, VFS_TAR_MAX_EXT) {
+          (raw is [int]) -> match vfs_tar_parse_pax_bytes(raw) {
+            (hp, pp, hs, ps) -> if typeflag == 103 { (pending, records) } else {
+              p1 = if hp then pending with { has_pax_path = true, pax_path = pp } else pending;
+              p2 = if hs then p1 with { has_pax_size = true, pax_size = ps } else p1;
+              (p2, records)
+            },
+            _ -> #corruptContainer,
+          },
+          #ioError -> #ioError,
+          _ -> #corruptContainer,
+        },
+        _ -> #corruptContainer,
+      }
+    }
+  } else if typeflag == 48 || typeflag == 0 || typeflag == 53 {
+    raw_name = if pending.has_pax_path { pending.pax_path } else if pending.has_long_name {
+      pending.long_name
+    } else { vfs_tar_extract_ustar_name(hdr) };
+    next_pend = pending with { has_pax_path = false, pax_path = [], has_long_name = false, long_name = [] };
+    match vfs_normalize_path(raw_name) {
+      (norm is [int]) -> if norm.len == 0 { (next_pend, records) } else if records.len >= max_entries {
+        #budgetExceeded
+      } else {
+        is_dir = typeflag == 53
+          || raw_name.len > 0 && (raw_name[raw_name.len - 1] else #outOfBounds -> 0) == 47;
+        rec = VfsTarRecord(
+          meta: VfsEntryMeta(
+            path: norm,
+            kind: if is_dir then #directory else #file,
+            uncompressed_size: if is_dir then 0 else size,
+            compressed_size: if is_dir then 0 else size,
+            compression: #stored,
+            has_crc32: false,
+            crc32: 0,
+            is_zero_copy_eligible: !is_dir,
+          ),
+          data_offset:,
+        );
+        (next_pend, records.push(rec))
+      },
+      _ -> #unsafePath,
+    }
+  } else { (vfs_tar_pending_empty(), records) }
+}
+
+/// Sorts parsed tar records in `O(n log n)` and rejects duplicate entry paths.
+local vfs_tar_build_view(slice: VfsSlice, raw_recs: [VfsTarRecord]) -> VfsTarView | VfsError {
+  order = loop i {
+    initial .items: [VfsPathOrderItem] = [];
+    while i < raw_recs.len;
+    r = raw_recs[i] else #outOfBounds -> VfsTarRecord(meta: vfs_entry_meta_empty(), data_offset: 0);
+    items' = items.push(VfsPathOrderItem(key: r.meta.path, idx: i));
+  }.items;
+  sorted_order = vfs_sort_path_order(order);
+  built = loop i {
+    initial .recs: [VfsTarRecord] = [];
+    initial .entries: [VfsEntryMeta] = [];
+    initial .by_path: Map([int], int) = Map();
+    initial .dup = false;
+    while i < sorted_order.len && !dup;
+    it = sorted_order[i] else #outOfBounds -> VfsPathOrderItem(key: [], idx: 0);
+    r = raw_recs[it.idx] else #outOfBounds -> VfsTarRecord(meta: vfs_entry_meta_empty(), data_offset: 0);
+    match by_path.get(r.meta.path) {
+      #notFound -> {
+        by_path' = by_path.set(r.meta.path, i);
+        recs' = recs.push(r);
+        entries' = entries.push(r.meta);
+      },
+      _ -> {
+        dup' = true;
+      },
+    };
+  };
+  if built.dup { #corruptContainer } else {
+    VfsTarView(backing: slice, entries: built.entries, records: built.recs, by_path: built.by_path)
+  }
+}
+
+/// Parses tar headers directly via `slice` without copying payloads (`TarView::open`).
+vfs_tar_view_open(slice: VfsSlice, max_entries: int) -> VfsTarView | VfsError {
+  st = loop {
+    initial .pos = 0;
+    initial .records: [VfsTarRecord] = [];
+    initial .pending = vfs_tar_pending_empty();
+    initial .saw_zero = false;
+    initial .has_err = false;
+    initial .err: VfsError = #corruptContainer;
+    while pos + VFS_TAR_BLOCK <= slice.len && !saw_zero && !has_err;
+    match vfs_slice_read_exact_at(slice, pos, VFS_TAR_BLOCK) {
+      (hdr is [int]) -> if vfs_tar_is_zero_block(hdr) {
+        saw_zero' = true;
+      } else {
+        match vfs_tar_verify_checksum(hdr) {
+          true -> {
+            tf = hdr[156] else #outOfBounds -> 0;
+            match vfs_tar_parse_size(vfs_bytes_copy_range(hdr, 124, 12)) {
+              (raw_size is int) -> {
+                use_pax = tf != 76 && tf != 120 && tf != 103 && pending.has_pax_size;
+                sz = if use_pax then pending.pax_size else raw_size;
+                p_after = if use_pax then pending with { has_pax_size = false, pax_size = 0 } else pending;
+                data_off = pos + VFS_TAR_BLOCK;
+                if sz < 0 || sz > slice.len - data_off {
+                  has_err' = true;
+                } else {
+                  match vfs_tar_process_entry(slice, hdr, tf, data_off, sz, max_entries, p_after, records) {
+                    (np, nrecs) -> {
+                      pending' = np;
+                      records' = nrecs;
+                      pos' = data_off + vfs_tar_align_up_512(sz);
+                    },
+                    #unsafePath -> {
+                      has_err' = true;
+                      err' = #unsafePath;
+                    },
+                    #budgetExceeded -> {
+                      has_err' = true;
+                      err' = #budgetExceeded;
+                    },
+                    _ -> {
+                      has_err' = true;
+                    },
+                  };
+                };
+              },
+              _ -> {
+                has_err' = true;
+              },
+            };
+          },
+          #corruptChecksum -> {
+            has_err' = true;
+            err' = #corruptChecksum;
+          },
+          _ -> {
+            has_err' = true;
+          },
+        };
+      },
+      #ioError -> {
+        has_err' = true;
+        err' = #ioError;
+      },
+      _ -> {
+        has_err' = true;
+      },
+    };
+  };
+  if st.has_err { st.err } else {
+    tail_bad = if !st.saw_zero && st.pos < slice.len {
+      match vfs_slice_read_exact_at(slice, st.pos, slice.len - st.pos) {
+        (tail is [int]) -> !vfs_tar_is_zero_block(tail),
+        _ -> true,
+      }
+    } else { false };
+    if tail_bad { #corruptContainer } else { vfs_tar_build_view(slice, st.records) }
+  }
+}
+
+/// Opens a regular file entry inside [view] as an `O(1)` zero-copy [VfsSlice] (`TarView::open_entry`).
+vfs_tar_view_open_entry(view: VfsTarView, path: [int], tracker: VfsResourceTracker) -> (
+  VfsSlice,
+  VfsResourceTracker,
+)
+  | VfsError = match vfs_normalize_entry_path(path) {
+  #unsafePath -> #unsafePath,
+  norm -> match view.by_path.get(norm) {
+    #notFound -> #entryNotFound,
+    idx -> {
+      rec = view.records[idx] else #outOfBounds -> VfsTarRecord(meta: vfs_entry_meta_empty(), data_offset: 0);
+      if !vfs_entry_is_file(rec.meta.kind) { #notAFile } else {
+        match vfs_slice_subslice(view.backing, rec.data_offset, rec.meta.uncompressed_size) {
+          (sl is VfsSlice) -> (sl, vfs_tracker_record_zero_copy_slice(tracker)),
+          _ -> #outOfBounds,
+        }
+      }
+    },
+  },
+};

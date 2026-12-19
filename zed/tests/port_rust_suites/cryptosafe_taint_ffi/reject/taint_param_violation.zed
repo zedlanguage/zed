@@ -1,0 +1,11 @@
+//! expect-reject: E_TAINT_PARAM_VIOLATION
+//!
+//! Passing `#untrusted` data into a parameter requiring `with taint(#clean)` is rejected.
+//!
+//! - Ports: crates/zed-check/tests/taint_remap_ctrl_and_cryptosafe_soundness.rs
+
+/// Clean-only consumer requiring `with taint(#clean)`.
+require_clean(s: Utf8String with taint(#clean)) -> Utf8String = s;
+
+/// Passes an `#untrusted` string directly to `require_clean`.
+bad_tainted_param(u: Utf8String with taint(#untrusted)) -> Utf8String = require_clean(u);

@@ -1,0 +1,485 @@
+//! Mirrors: crates/zed-rt/src/vfs/container.rs
+
+import rt.vfs.archive_bridge.{
+  VfsMemArchiveView,
+  vfs_mem_archive_open_entry,
+  vfs_sniff_bzip2,
+  vfs_sniff_gzip,
+  vfs_sniff_rar,
+  vfs_sniff_xz,
+};
+import rt.vfs.budget.{
+  InflationBudgetConfig,
+  NestedInflationAllowance,
+  VfsCachePolicy,
+  VfsResourceTracker,
+  vfs_allowance_enter_nested,
+  vfs_allowance_new,
+  vfs_tracker_new,
+};
+import rt.vfs.cache.{VfsSliceCache, vfs_cache_new};
+import rt.vfs.dir_view.{VfsDirView, VfsHostDirFs, vfs_dir_view_open, vfs_dir_view_open_entry};
+import rt.vfs.error.{
+  AccessHint,
+  VfsEntryMeta,
+  VfsError,
+  vfs_bytes_append,
+  vfs_bytes_ends_with,
+  vfs_bytes_to_ascii_lower,
+  vfs_entry_is_file,
+  vfs_entry_meta_empty,
+};
+import rt.vfs.path.{vfs_normalize_entry_path, vfs_split_chain};
+import rt.vfs.slice.{VfsSlice};
+import rt.vfs.sort.{VfsPathOrderItem, vfs_bsearch_entries, vfs_sort_path_order};
+import rt.vfs.tar_view.{VfsTarView, vfs_tar_sniff, vfs_tar_view_open, vfs_tar_view_open_entry};
+import rt.vfs.zip_view.{
+  VfsZipOpenResult,
+  VfsZipView,
+  vfs_zip_sniff,
+  vfs_zip_view_open,
+  vfs_zip_view_open_entry,
+};
+
+/// Built-in container driver discriminant (`VfsDriverRegistry`).
+///
+/// ## Variants
+/// - [#drvZip]: `.zip` / `.jar` / `.whl` archive driver.
+/// - [#drvTar]: POSIX ustar / GNU / PAX `.tar` archive driver.
+/// - [#drvTarGz]: Gzip-compressed `.tar.gz` driver.
+/// - [#drvTarBz2]: Bzip2-compressed `.tar.bz2` driver.
+/// - [#drvTarXz]: XZ-compressed `.tar.xz` driver.
+/// - [#drvRar]: RAR v4/v5 archive driver.
+/// - [#drvNone]: No built-in driver recognized the slice header.
+type VfsDriverKind = #drvZip | #drvTar | #drvTarGz | #drvTarBz2 | #drvTarXz | #drvRar | #drvNone;
+
+/// Sniffs [slice] across the built-in driver precedence order (`VfsDriverRegistry::sniff_driver`).
+///
+/// ## Params
+/// - [slice]: Candidate container [VfsSlice].
+///
+/// ## Returns
+/// First matching [VfsDriverKind] or `#drvNone`.
+vfs_registry_sniff_driver(slice: VfsSlice) -> VfsDriverKind = if vfs_zip_sniff(slice) {
+  #drvZip
+} else if vfs_tar_sniff(slice) { #drvTar } else if vfs_sniff_gzip(slice) {
+  #drvTarGz
+} else if vfs_sniff_bzip2(slice) { #drvTarBz2 } else if vfs_sniff_xz(slice) {
+  #drvTarXz
+} else if vfs_sniff_rar(slice) { #drvRar } else { #drvNone };
+
+/// Explicitly owned VFS mount context (`VfsMountContext`).
+///
+/// ## Fields
+/// - [tracker]: Perceus FD, spill, cache, and zero-copy telemetry tracker.
+/// - [allowance]: Shared cumulative anti-zip-bomb & nesting-depth budget.
+/// - [policy]: Cost-driven materialization policy.
+/// - [cache]: Bounded `O(log K)` LRU transient decompression cache.
+struct VfsMountContext {
+  tracker: VfsResourceTracker,
+  allowance: NestedInflationAllowance,
+  policy: VfsCachePolicy,
+  cache: VfsSliceCache,
+}
+
+/// Builds a fresh [VfsMountContext] with the given [policy] and [budget] (`VfsMountContext::new`).
+vfs_mount_ctx_new(policy: VfsCachePolicy, budget: InflationBudgetConfig) -> VfsMountContext = VfsMountContext(
+  tracker: vfs_tracker_new(),
+  allowance: vfs_allowance_new(budget),
+  policy:,
+  cache: vfs_cache_new(policy.max_mem_cache_bytes, policy.max_spill_bytes),
+);
+
+/// Returns a derived [VfsMountContext] stepped one nesting level deeper (`enter_nested`).
+vfs_mount_ctx_enter_nested(ctx: VfsMountContext) -> VfsMountContext
+  | VfsError = match vfs_allowance_enter_nested(ctx.allowance) {
+  (next_allow is NestedInflationAllowance) -> ctx with { allowance = next_allow },
+  _ -> #budgetExceeded,
+};
+
+/// Container-agnostic read-only mounted VFS container (`VfsMount`).
+type VfsMountInner = #zipMount(VfsZipView)
+  | #tarMount(VfsTarView)
+  | #dirMount(VfsDirView)
+  | #memMount(VfsMemArchiveView);
+
+/// Entry yielded by [vfs_mount_walk_recursive] across nested archive boundaries (`VfsWalkEntry`).
+///
+/// ## Fields
+/// - [virtual_path]: Virtual path chain using `!/` for container boundaries.
+/// - [depth]: Container nesting depth (`0` for root mount entries).
+/// - [meta]: Underlying [VfsEntryMeta].
+struct VfsWalkEntry { virtual_path: [int], depth: int, meta: VfsEntryMeta }
+
+/// Mounts any immutable [VfsSlice] using the first matching built-in driver (`VfsMount::open_slice`).
+vfs_mount_open_slice(slice: VfsSlice, ctx: VfsMountContext) -> VfsMountInner | VfsError {
+  max_e = ctx.allowance.config.max_entries_per_container;
+  match vfs_registry_sniff_driver(slice) {
+    #drvZip -> match vfs_zip_view_open(slice, max_e) {
+      (zv is VfsZipView) -> #zipMount(zv),
+      #budgetExceeded -> #budgetExceeded,
+      #unsafePath -> #unsafePath,
+      #corruptChecksum -> #corruptChecksum,
+      _ -> #corruptContainer,
+    },
+    #drvTar -> match vfs_tar_view_open(slice, max_e) {
+      (tv is VfsTarView) -> #tarMount(tv),
+      #budgetExceeded -> #budgetExceeded,
+      #unsafePath -> #unsafePath,
+      #corruptChecksum -> #corruptChecksum,
+      _ -> #corruptContainer,
+    },
+    #drvNone -> #notAContainer,
+    _ -> #unsupportedMethod,
+  }
+}
+
+/// Mounts a host directory view from [fs] at [root_canon] (`VfsMount::open_path` dir branch).
+vfs_mount_open_dir(fs: VfsHostDirFs, root_canon: [int], ctx: VfsMountContext) -> VfsMountInner
+  | VfsError = match vfs_dir_view_open(fs, root_canon, ctx.allowance.config.max_entries_per_container) {
+  (dv is VfsDirView) -> #dirMount(dv),
+  #notAContainer -> #notAContainer,
+  #unsafePath -> #unsafePath,
+  #budgetExceeded -> #budgetExceeded,
+  #entryNotFound -> #entryNotFound,
+  _ -> #ioError,
+};
+
+/// Returns all entries of [mount] in canonical sorted path order (`VfsMount::entries`).
+vfs_mount_entries(mount: VfsMountInner) -> [VfsEntryMeta] = match mount {
+  #zipMount(zv) -> zv.entries,
+  #tarMount(tv) -> tv.entries,
+  #dirMount(dv) -> dv.entries,
+  #memMount(mv) -> mv.entries,
+};
+
+/// Looks up metadata for normalized [path] in `O(log N)` binary search (`VfsMount::get_entry`).
+vfs_mount_get_entry(mount: VfsMountInner, path: [int]) -> VfsEntryMeta
+  | #none = match vfs_normalize_entry_path(path) {
+  (norm is [int]) -> {
+    es = vfs_mount_entries(mount);
+    idx = vfs_bsearch_entries(es, norm);
+    if idx < 0 { #none } else { es[idx] else #outOfBounds -> vfs_entry_meta_empty() }
+  },
+  _ -> #none,
+};
+
+/// Opens an entry inside [mount] using [hint], returning `(VfsSlice, updated_ctx)` (`open_entry`).
+vfs_mount_open_entry(
+  mount: VfsMountInner,
+  path: [int],
+  hint: AccessHint,
+  fs: VfsHostDirFs,
+  ctx: VfsMountContext,
+) -> (VfsSlice, VfsMountContext) | VfsError = match mount {
+  #zipMount(zv) -> match vfs_zip_view_open_entry(
+    zv,
+    path,
+    hint,
+    ctx.tracker,
+    ctx.allowance,
+    ctx.policy,
+    ctx.cache,
+  ) {
+    (res is VfsZipOpenResult) -> (
+      res.slice,
+      VfsMountContext(tracker: res.tracker, allowance: res.allowance, policy: res.policy, cache: res.cache),
+    ),
+    #unsafePath -> #unsafePath,
+    #entryNotFound -> #entryNotFound,
+    #notAFile -> #notAFile,
+    #unsupportedMethod -> #unsupportedMethod,
+    #corruptChecksum -> #corruptChecksum,
+    #budgetExceeded -> #budgetExceeded,
+    #missingTempDirCap -> #missingTempDirCap,
+    #decompressFailed -> #decompressFailed,
+    #outOfBounds -> #outOfBounds,
+    #ioError -> #ioError,
+    _ -> #corruptContainer,
+  },
+  #tarMount(tv) -> match vfs_tar_view_open_entry(tv, path, ctx.tracker) {
+    (sl, t1) -> (sl, ctx with { tracker = t1 }),
+    #unsafePath -> #unsafePath,
+    #entryNotFound -> #entryNotFound,
+    #notAFile -> #notAFile,
+    _ -> #outOfBounds,
+  },
+  #dirMount(dv) -> match vfs_dir_view_open_entry(
+    dv,
+    fs,
+    path,
+    ctx.tracker,
+    ctx.allowance.config.max_open_fds,
+  ) {
+    (sl, t1) -> (sl, ctx with { tracker = t1 }),
+    #unsafePath -> #unsafePath,
+    #entryNotFound -> #entryNotFound,
+    #notAFile -> #notAFile,
+    #budgetExceeded -> #budgetExceeded,
+    _ -> #ioError,
+  },
+  #memMount(mv) -> match vfs_mem_archive_open_entry(mv, path) {
+    (sl is VfsSlice) -> (sl, ctx),
+    #unsafePath -> #unsafePath,
+    #entryNotFound -> #entryNotFound,
+    #notAFile -> #notAFile,
+    _ -> #corruptContainer,
+  },
+};
+
+/// Mounts an entry inside [mount] as a nested container (`open_nested_mount`).
+vfs_mount_open_nested(mount: VfsMountInner, entry_path: [int], fs: VfsHostDirFs, ctx: VfsMountContext) -> (
+  VfsMountInner,
+  VfsMountContext,
+)
+  | VfsError = match vfs_mount_ctx_enter_nested(ctx) {
+  (child_ctx is VfsMountContext) -> match vfs_mount_open_entry(
+    mount,
+    entry_path,
+    #nestedContainer,
+    fs,
+    child_ctx,
+  ) {
+    (child_slice, ctx1) -> match vfs_mount_open_slice(child_slice, ctx1) {
+      #notAContainer -> #notAContainer,
+      #corruptContainer -> #corruptContainer,
+      #corruptChecksum -> #corruptChecksum,
+      #unsafePath -> #unsafePath,
+      #budgetExceeded -> #budgetExceeded,
+      #unsupportedMethod -> #unsupportedMethod,
+      #ioError -> #ioError,
+      #outOfBounds -> #outOfBounds,
+      #entryNotFound -> #entryNotFound,
+      #notAFile -> #notAFile,
+      #missingTempDirCap -> #missingTempDirCap,
+      #decompressFailed -> #decompressFailed,
+      child_mount -> (child_mount, ctx1),
+    },
+    #unsafePath -> #unsafePath,
+    #entryNotFound -> #entryNotFound,
+    #notAFile -> #notAFile,
+    #budgetExceeded -> #budgetExceeded,
+    #corruptChecksum -> #corruptChecksum,
+    #missingTempDirCap -> #missingTempDirCap,
+    #unsupportedMethod -> #unsupportedMethod,
+    #decompressFailed -> #decompressFailed,
+    _ -> #corruptContainer,
+  },
+  _ -> #budgetExceeded,
+};
+
+/// Resolves a nested `!/` path chain iteratively from [mount] (`VfsMount::resolve_chain`).
+vfs_mount_resolve_chain(
+  mount: VfsMountInner,
+  chain: [int],
+  leaf_hint: AccessHint,
+  fs: VfsHostDirFs,
+  ctx: VfsMountContext,
+) -> (VfsSlice, VfsMountContext) | VfsError = match vfs_split_chain(chain) {
+  (segs is [[int]]) -> if segs.len == 1 {
+    vfs_mount_open_entry(mount, segs[0] else #outOfBounds -> [], leaf_hint, fs, ctx)
+  } else {
+    st = loop i {
+      initial .cur_m = mount;
+      initial .cur_ctx = ctx;
+      initial .has_err = false;
+      initial .err: VfsError = #corruptContainer;
+      while i < segs.len - 1 && !has_err;
+      seg = segs[i] else #outOfBounds -> [];
+      match vfs_mount_open_nested(cur_m, seg, fs, cur_ctx) {
+        (nm, nc) -> {
+          cur_m' = nm;
+          cur_ctx' = nc;
+        },
+        #unsafePath -> {
+          has_err' = true;
+          err' = #unsafePath;
+        },
+        #entryNotFound -> {
+          has_err' = true;
+          err' = #entryNotFound;
+        },
+        #notAFile -> {
+          has_err' = true;
+          err' = #notAFile;
+        },
+        #notAContainer -> {
+          has_err' = true;
+          err' = #notAContainer;
+        },
+        #budgetExceeded -> {
+          has_err' = true;
+          err' = #budgetExceeded;
+        },
+        #corruptChecksum -> {
+          has_err' = true;
+          err' = #corruptChecksum;
+        },
+        #missingTempDirCap -> {
+          has_err' = true;
+          err' = #missingTempDirCap;
+        },
+        #unsupportedMethod -> {
+          has_err' = true;
+          err' = #unsupportedMethod;
+        },
+        #decompressFailed -> {
+          has_err' = true;
+          err' = #decompressFailed;
+        },
+        _ -> {
+          has_err' = true;
+        },
+      };
+    };
+    if st.has_err { st.err } else {
+      last_seg = segs[segs.len - 1] else #outOfBounds -> [];
+      vfs_mount_open_entry(st.cur_m, last_seg, leaf_hint, fs, st.cur_ctx)
+    }
+  },
+  _ -> #unsafePath,
+};
+
+/// Returns `true` when [meta] should be probed as a potential nested container (`should_probe_nested`).
+vfs_should_probe_nested(meta: VfsEntryMeta) -> bool {
+  if meta.is_zero_copy_eligible { true } else {
+    lo = vfs_bytes_to_ascii_lower(meta.path);
+    vfs_bytes_ends_with(lo, [46, 122, 105, 112])
+      || vfs_bytes_ends_with(lo, [46, 106, 97, 114])
+      || vfs_bytes_ends_with(lo, [46, 119, 104, 108])
+      || vfs_bytes_ends_with(lo, [46, 116, 97, 114])
+      || vfs_bytes_ends_with(lo, [46, 116, 97, 114, 46, 103, 122])
+      || vfs_bytes_ends_with(lo, [46, 116, 103, 122])
+      || vfs_bytes_ends_with(lo, [46, 116, 97, 114, 46, 98, 122, 50])
+      || vfs_bytes_ends_with(lo, [46, 116, 98, 122, 50])
+      || vfs_bytes_ends_with(lo, [46, 116, 97, 114, 46, 120, 122])
+      || vfs_bytes_ends_with(lo, [46, 116, 120, 122])
+      || vfs_bytes_ends_with(lo, [46, 114, 97, 114])
+  }
+}
+
+/// Iterative walk stack frame `(mount, prefix, depth)`.
+local struct VfsWalkFrame { mount: VfsMountInner, prefix: [int], depth: int }
+
+/// Probes a candidate file entry as a nested archive during recursive walk.
+local vfs_walk_probe_child(
+  frame: VfsWalkFrame,
+  meta: VfsEntryMeta,
+  vpath: [int],
+  fs: VfsHostDirFs,
+  ctx: VfsMountContext,
+  stk: [VfsWalkFrame],
+) -> ([VfsWalkFrame], VfsMountContext) | VfsError = match vfs_mount_open_entry(
+  frame.mount,
+  meta.path,
+  #nestedContainer,
+  fs,
+  ctx,
+) {
+  (probe_slice, c1) -> {
+    drv = vfs_registry_sniff_driver(probe_slice);
+    is_supported = match drv { #drvZip -> true, #drvTar -> true, _ -> false };
+    if !is_supported { (stk, c1) } else {
+      match vfs_mount_open_slice(probe_slice, c1) {
+        #budgetExceeded -> #budgetExceeded,
+        #unsafePath -> #unsafePath,
+        #corruptChecksum -> #corruptChecksum,
+        (cm is VfsMountInner) -> (
+          stk.push(VfsWalkFrame(mount: cm, prefix: vpath, depth: frame.depth + 1)),
+          c1,
+        ),
+        _ -> (stk, c1),
+      }
+    }
+  },
+  #budgetExceeded -> #budgetExceeded,
+  #unsafePath -> #unsafePath,
+  #corruptChecksum -> #corruptChecksum,
+  _ -> (stk, ctx),
+};
+
+/// Sorts walk results in `O(n log n)` by canonical `virtual_path`.
+local vfs_walk_sort_results(results: [VfsWalkEntry]) -> [VfsWalkEntry] {
+  order = loop i {
+    initial .ord: [VfsPathOrderItem] = [];
+    while i < results.len;
+    we = results[i]
+      else #outOfBounds -> VfsWalkEntry(virtual_path: [], depth: 0, meta: vfs_entry_meta_empty());
+    ord' = ord.push(VfsPathOrderItem(key: we.virtual_path, idx: i));
+  }.ord;
+  sorted = vfs_sort_path_order(order);
+  loop i {
+    initial .out: [VfsWalkEntry] = [];
+    while i < sorted.len;
+    oi = sorted[i] else #outOfBounds -> VfsPathOrderItem(key: [], idx: 0);
+    we = results[oi.idx]
+      else #outOfBounds -> VfsWalkEntry(virtual_path: [], depth: 0, meta: vfs_entry_meta_empty());
+    out' = out.push(we);
+  }.out
+}
+
+/// Performs a strictly iterative recursive walk across nested containers up to [max_depth], returning all
+/// discovered [VfsWalkEntry] items sorted by `virtual_path` (`walk_recursive`).
+vfs_mount_walk_recursive(mount: VfsMountInner, max_depth: int, fs: VfsHostDirFs, ctx: VfsMountContext) -> (
+  [VfsWalkEntry],
+  VfsMountContext,
+)
+  | VfsError {
+  walk_cap = ctx.allowance.config.max_entries_per_container;
+  rem = ctx.allowance.config.max_nesting_depth - ctx.allowance.depth;
+  rem_clamped = if rem > 0 then rem else 0;
+  eff_max = if max_depth < rem_clamped then max_depth else rem_clamped;
+  st = loop {
+    initial .results: [VfsWalkEntry] = [];
+    initial .stack: [VfsWalkFrame] = [VfsWalkFrame(mount:, prefix: [], depth: 0)];
+    initial .cur_ctx = ctx;
+    initial .has_err = false;
+    initial .err: VfsError = #corruptContainer;
+    while stack.len > 0 && !has_err;
+    (rest, frame) = match stack.pop() {
+      #empty -> ([], VfsWalkFrame(mount:, prefix: [], depth: 0)),
+      (r, f) -> (r, f),
+    };
+    es = vfs_mount_entries(frame.mount);
+    inner = loop i {
+      initial .res_acc = results;
+      initial .stk_acc = rest;
+      initial .c_acc = cur_ctx;
+      initial .i_err = false;
+      initial .i_code: VfsError = #corruptContainer;
+      while i < es.len && !i_err;
+      meta = es[i] else #outOfBounds -> vfs_entry_meta_empty();
+      if res_acc.len >= walk_cap {
+        i_err' = true;
+        i_code' = #budgetExceeded;
+      } else {
+        pref: [int] = frame.prefix;
+        vpath = if pref.len == 0 { meta.path } else { vfs_bytes_append(pref.push(33).push(47), meta.path) };
+        res_acc' = res_acc.push(VfsWalkEntry(virtual_path: vpath, depth: frame.depth, meta:));
+        if vfs_entry_is_file(meta.kind) && frame.depth < eff_max && vfs_should_probe_nested(meta) {
+          (ns, nc, pe, pc) = match vfs_walk_probe_child(frame, meta, vpath, fs, c_acc, stk_acc) {
+            (ns0, nc0) -> (ns0, nc0, false, i_code),
+            #budgetExceeded -> (stk_acc, c_acc, true, #budgetExceeded),
+            #unsafePath -> (stk_acc, c_acc, true, #unsafePath),
+            #corruptChecksum -> (stk_acc, c_acc, true, #corruptChecksum),
+            _ -> (stk_acc, c_acc, false, i_code),
+          };
+          stk_acc' = ns;
+          c_acc' = nc;
+          if pe {
+            i_err' = true;
+            i_code' = pc;
+          };
+        };
+      };
+    };
+    results' = inner.res_acc;
+    stack' = inner.stk_acc;
+    cur_ctx' = inner.c_acc;
+    if inner.i_err {
+      has_err' = true;
+      err' = inner.i_code;
+    };
+  };
+  if st.has_err { st.err } else { (vfs_walk_sort_results(st.results), st.cur_ctx) }
+}

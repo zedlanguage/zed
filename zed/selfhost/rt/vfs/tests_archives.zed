@@ -1,0 +1,295 @@
+//! Mirrors: crates/zed-rt/src/vfs/cov_tests.rs
+
+import rt.vfs.archive_bridge.{
+  VfsDecodedArchiveItem,
+  VfsMemArchiveView,
+  vfs_archive_limits_for,
+  vfs_map_archive_err,
+  vfs_mem_archive_build,
+  vfs_mem_archive_open_entry,
+  vfs_sniff_bzip2,
+  vfs_sniff_gzip,
+  vfs_sniff_rar,
+  vfs_sniff_xz,
+};
+import rt.vfs.budget.{
+  InflationBudgetConfig,
+  vfs_allowance_new,
+  vfs_cache_policy_default,
+  vfs_inflation_budget_default,
+  vfs_tracker_new,
+};
+import rt.vfs.container.{
+  VfsMountInner,
+  vfs_mount_ctx_new,
+  vfs_mount_get_entry,
+  vfs_mount_open_dir,
+  vfs_mount_open_entry,
+  vfs_mount_open_slice,
+  vfs_mount_resolve_chain,
+  vfs_mount_walk_recursive,
+  vfs_registry_sniff_driver,
+  vfs_should_probe_nested,
+};
+import rt.vfs.deflate.{vfs_inflate_deflate_streaming};
+import rt.vfs.deflate_huff.{vfs_crc32_ieee};
+import rt.vfs.dir_view.{
+  VfsDirView,
+  vfs_dir_view_open,
+  vfs_dir_view_open_entry,
+  vfs_host_fs_add_dir,
+  vfs_host_fs_add_file,
+  vfs_host_fs_add_symlink,
+  vfs_host_fs_new,
+};
+import rt.vfs.error.{VfsEntryMeta, vfs_bytes_append, vfs_bytes_eq};
+import rt.vfs.slice.{VfsSlice, vfs_slice_from_bytes, vfs_slice_read_all};
+import rt.vfs.tar_view.{
+  VfsTarView,
+  vfs_tar_parse_pax_bytes,
+  vfs_tar_parse_size,
+  vfs_tar_sniff,
+  vfs_tar_view_open,
+};
+import rt.vfs.zip_parse.{vfs_zip_apply_zip64_extra};
+
+/// Builds a valid 512-byte POSIX ustar tar header for [name] with payload length [size].
+local vfs_test_make_tar_header(name: [int], size: int, typeflag: int) -> [int] {
+  h0 = loop i {
+    initial .b: [int] = [];
+    while i < 512;
+    b' = b.push(0);
+  }.b;
+  h1 = loop i {
+    initial .b = h0;
+    while i < name.len && i < 100;
+    b' = b.set(i, name[i] else #outOfBounds -> 0) else #outOfBounds -> b;
+  }.b;
+  // Write 11 octal digits at 124..135
+  h2 = loop i {
+    initial .b = h1;
+    initial cur = size;
+    while i < 11;
+    b' = b.set(134 - i, 48 + (cur - cur / 8 * 8)) else #outOfBounds -> b;
+    cur' = cur / 8;
+  }.b;
+  // Typeflag at 156 and "ustar\0" at 257..263
+  h3 = h2.set(156, typeflag) else #outOfBounds -> h2;
+  ustar = [117, 115, 116, 97, 114, 0, 48, 48];
+  h4 = loop i {
+    initial .b = h3;
+    while i < ustar.len;
+    b' = b.set(257 + i, ustar[i] else #outOfBounds -> 0) else #outOfBounds -> b;
+  }.b;
+  // Compute checksum with 148..156 as spaces
+  cksum = loop i {
+    initial .sum = 0;
+    while i < 512;
+    v = if i >= 148 && i < 156 then 32 else h4[i] else #outOfBounds -> 0;
+    sum' = sum + v;
+  }.sum;
+  h5 = loop i {
+    initial .b = h4;
+    initial cur = cksum;
+    while i < 6;
+    b' = b.set(153 - i, 48 + (cur - cur / 8 * 8)) else #outOfBounds -> b;
+    cur' = cur / 8;
+  }.b;
+  h6 = h5.set(154, 0) else #outOfBounds -> h5;
+  h6.set(155, 32) else #outOfBounds -> h6
+}
+
+/// Builds a minimal single-file `.tar` archive containing `hello.txt` -> `"hello"`.
+local vfs_test_make_tar_archive(name: [int], payload: [int]) -> [int] {
+  hdr = vfs_test_make_tar_header(name, payload.len, 48);
+  rem = payload.len - payload.len / 512 * 512;
+  pad_len = if rem == 0 then 0 else 512 - rem;
+  pad = loop i {
+    initial .p: [int] = [];
+    while i < pad_len + 1024;
+    p' = p.push(0);
+  }.p;
+  vfs_bytes_append(vfs_bytes_append(hdr, payload), pad)
+}
+
+/// Exercises CRC-32, stored/fixed DEFLATE inflation, and zip-bomb budget rejection.
+vfs_test_deflate_and_crc() -> int {
+  // IEEE 802.3 CRC-32("123456789") == 0xCBF43926 (3421780262)
+  c = vfs_crc32_ieee([49, 50, 51, 52, 53, 54, 55, 56, 57]);
+  ok0 = if c == 3421780262 then 1 else 0;
+  // Stored DEFLATE block: bfinal=1, btype=00 -> 0x01, len=5 (0x05,0x00), nlen=0xFFFA (0xFA,0xFF), "hello"
+  stored_raw = [1, 5, 0, 250, 255, 104, 101, 108, 108, 111];
+  allow = vfs_allowance_new(vfs_inflation_budget_default());
+  ok1 = match vfs_inflate_deflate_streaming(vfs_slice_from_bytes(stored_raw), allow) {
+    (out, a1) -> if vfs_bytes_eq(out, [104, 101, 108, 108, 111]) && a1.total_inflated_bytes == 5 { 1 } else {
+      0
+    },
+    _ -> 0,
+  };
+  // Reserved block type 3 -> #decompressFailed
+  ok2 = match vfs_inflate_deflate_streaming(vfs_slice_from_bytes([7]), allow) {
+    #decompressFailed -> 1,
+    _ -> 0,
+  };
+  // Stored block LEN/NLEN mismatch -> #decompressFailed
+  ok3 = match vfs_inflate_deflate_streaming(vfs_slice_from_bytes([1, 5, 0, 0, 0]), allow) {
+    #decompressFailed -> 1,
+    _ -> 0,
+  };
+  // Fixed Huffman empty block: bfinal=1 (1), btype=01 (01 -> bits 011 = 3), EOB 256 (7 zero bits) -> [3, 0]
+  ok4 = match vfs_inflate_deflate_streaming(vfs_slice_from_bytes([3, 0]), allow) {
+    (out, _) -> if out.len == 0 then 1 else 0,
+    _ -> 0,
+  };
+  // Budget exceeded on stored block
+  tiny = vfs_allowance_new(
+    InflationBudgetConfig(
+      max_total_inflated_bytes: 3,
+      max_compression_ratio: 100,
+      max_nesting_depth: 4,
+      max_open_fds: 16,
+      max_entries_per_container: 100,
+    ),
+  );
+  ok5 = match vfs_inflate_deflate_streaming(vfs_slice_from_bytes(stored_raw), tiny) {
+    #budgetExceeded -> 1,
+    _ -> 0,
+  };
+  ok0 + ok1 + ok2 + ok3 + ok4 + ok5
+}
+
+/// Exercises `dir_view.zed`, `tar_view.zed`, `zip_parse.zed`, `archive_bridge.zed`, and `container.zed`.
+vfs_test_views_and_container() -> int {
+  // 1. DirView traversal, confinement, and symlink escape rejection
+  root = [47, 114];
+  fs0 = vfs_host_fs_add_dir(vfs_host_fs_new(), [], [], root);
+  fs1 = vfs_host_fs_add_file(
+    fs0,
+    root,
+    [97, 46, 116, 120, 116],
+    [47, 114, 47, 97, 46, 116, 120, 116],
+    [65, 66],
+  );
+  ctx0 = vfs_mount_ctx_new(vfs_cache_policy_default(), vfs_inflation_budget_default());
+  ok0 = match vfs_mount_open_dir(fs1, root, ctx0) {
+    (m is VfsMountInner) -> match vfs_mount_open_entry(
+      m,
+      [97, 46, 116, 120, 116],
+      #singleSequential,
+      fs1,
+      ctx0,
+    ) {
+      (sl, _c1) -> match vfs_slice_read_all(sl, 16) {
+        (bs is [int]) -> if vfs_bytes_eq(bs, [65, 66]) then 1 else 0,
+        _ -> 0,
+      },
+      _ -> 0,
+    },
+    _ -> 0,
+  };
+  // Symlink escape inside dir fails closed on open
+  fs_esc = vfs_host_fs_add_symlink(fs1, root, [101], [47, 114, 47, 101], [47, 101, 116, 99]);
+  ok1 = match vfs_dir_view_open(fs_esc, root, 16) { #unsafePath -> 1, #entryNotFound -> 1, _ -> 0 };
+  // 2. TarView + nested tar-in-tar resolve_chain & walk_recursive
+  inner_tar = vfs_test_make_tar_archive([104, 105, 46, 116, 120, 116], [79, 75]);
+  outer_tar = vfs_test_make_tar_archive([105, 110, 46, 116, 97, 114], inner_tar);
+  outer_sl = vfs_slice_from_bytes(outer_tar);
+  ok2 = if vfs_tar_sniff(outer_sl)
+    && match vfs_registry_sniff_driver(outer_sl) { #drvTar -> true, _ -> false } { 1 } else { 0 };
+  ok3 = match vfs_mount_open_slice(outer_sl, ctx0) {
+    (m is VfsMountInner) -> match vfs_mount_resolve_chain(
+      m,
+      [105, 110, 46, 116, 97, 114, 33, 47, 104, 105, 46, 116, 120, 116],
+      #singleSequential,
+      fs1,
+      ctx0,
+    ) {
+      (leaf, _c1) -> match vfs_slice_read_all(leaf, 16) {
+        (bs is [int]) -> if vfs_bytes_eq(bs, [79, 75]) then 1 else 0,
+        _ -> 0,
+      },
+      _ -> 0,
+    },
+    _ -> 0,
+  };
+  ok4 = match vfs_mount_open_slice(outer_sl, ctx0) {
+    (m is VfsMountInner) -> match vfs_mount_walk_recursive(m, 4, fs1, ctx0) {
+      (entries, _c1) -> if entries.len == 2 then 1 else 0,
+      _ -> 0,
+    },
+    _ -> 0,
+  };
+  // 3. PAX parser + GNU base-256 binary tar size "11 path=a\n" (len 10) -> "10 path=a\n"
+  pax_raw = [49, 48, 32, 112, 97, 116, 104, 61, 97, 10];
+  ok5 = match vfs_tar_parse_pax_bytes(pax_raw) {
+    (hp, pp, _hs, _ps) -> if hp && vfs_bytes_eq(pp, [97]) then 1 else 0,
+    _ -> 0,
+  };
+  ok6 = match vfs_tar_parse_size([128, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0]) {
+    (n is int) -> if n == 256 then 1 else 0,
+    _ -> 0,
+  };
+  // 4. ZIP64 extra resolving exact 0xFFFFFFFF
+  extra = [
+    1,
+    0,
+    24,
+    0,
+    255,
+    255,
+    255,
+    255,
+    0,
+    0,
+    0,
+    0,
+    255,
+    255,
+    255,
+    255,
+    0,
+    0,
+    0,
+    0,
+    255,
+    255,
+    255,
+    255,
+    0,
+    0,
+    0,
+    0,
+  ];
+  ok7 = match vfs_zip_apply_zip64_extra(extra, 4294967295, 4294967295, 4294967295) {
+    (u, c, o) -> if u == 4294967295 && c == 4294967295 && o == 4294967295 then 1 else 0,
+    _ -> 0,
+  };
+  // 5. archive_bridge sniffers, map_archive_err, MemArchiveView
+  ok8 = if vfs_sniff_gzip(vfs_slice_from_bytes([31, 139, 8]))
+    && vfs_sniff_bzip2(vfs_slice_from_bytes([66, 90, 104, 57]))
+    && vfs_sniff_xz(vfs_slice_from_bytes([253, 55, 122, 88, 90, 0]))
+    && vfs_sniff_rar(vfs_slice_from_bytes([82, 97, 114, 33, 26, 7, 1, 0]))
+    && match vfs_map_archive_err(#archEncryptedArchive) { #unsupportedMethod -> true, _ -> false }
+    && vfs_archive_limits_for(ctx0.allowance).max_compression_ratio == 100
+    && vfs_should_probe_nested(
+      VfsEntryMeta(
+        path: [97, 46, 90, 73, 80],
+        kind: #file,
+        uncompressed_size: 10,
+        compressed_size: 5,
+        compression: #deflate,
+        has_crc32: false,
+        crc32: 0,
+        is_zero_copy_eligible: false,
+      ),
+    ) { 1 } else { 0 };
+  items = [VfsDecodedArchiveItem(path: [102], is_dir: false, data: [42])];
+  ok9 = match vfs_mem_archive_build(1, items, 10, ctx0.allowance, vfs_tracker_new()) {
+    (mv, _a, _t) -> match vfs_mem_archive_open_entry(mv, [102]) {
+      (sl is VfsSlice) -> if sl.len == 1 then 1 else 0,
+      _ -> 0,
+    },
+    _ -> 0,
+  };
+  ok0 + ok1 + ok2 + ok3 + ok4 + ok5 + ok6 + ok7 + ok8 + ok9
+}

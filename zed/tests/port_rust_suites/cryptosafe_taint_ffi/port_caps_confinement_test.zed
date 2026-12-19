@@ -1,0 +1,121 @@
+//! Pure-Zed port of `PortCaps` capability-confinement lattice, monotonic attenuation (`narrow`),
+//! deny-by-default isolation, and capability-checked dispatch.
+//!
+//! - Ports: crates/zed-check/tests/r6_taint_order.rs
+//! - Ports: crates/zed-driver/tests/audit_selfhost_rt_port_mock_cap_pmu.rs
+//! - Ports: crates/zed-driver/tests/audit_driver_regressions.rs
+
+local CAP_NONE = 0;
+
+local CAP_STDIN = 1;
+
+local CAP_STDOUT = 2;
+
+local CAP_STDERR = 4;
+
+local CAP_CLOCK = 8;
+
+local CAP_LOG = 16;
+
+local CAP_FS_READ = 32;
+
+local CAP_FS_WRITE = 64;
+
+local CAP_NET = 128;
+
+local CAP_PROC = 256;
+
+local CAP_PMU = 512;
+
+/// Pure capability-confinement descriptor mirroring `zed_rt::PortCaps` bitflags and scope bounds.
+struct CapSet { mask: int, max_read_bytes: int, allow_loopback_only: bool }
+
+/// Deny-all default capability set (`PortCaps::deny_all()`).
+caps_deny_all() -> CapSet = CapSet(mask: CAP_NONE, max_read_bytes: 0, allow_loopback_only: true);
+
+/// Standard stdio-only capability set (`PortCaps::stdio()`).
+caps_stdio() -> CapSet = CapSet(
+  mask: CAP_STDIN + CAP_STDOUT + CAP_STDERR,
+  max_read_bytes: 0,
+  allow_loopback_only: true,
+);
+
+/// Checks whether [caps] grants every bit in [required].
+caps_allows(caps: CapSet, required: int) -> bool = bitAnd(caps.mask, required) == required test {
+  (CapSet(mask: 7, max_read_bytes: 0, allow_loopback_only: true), 2) -> true,
+  (CapSet(mask: 7, max_read_bytes: 0, allow_loopback_only: true), 8) -> false,
+  (CapSet(mask: 0, max_read_bytes: 0, allow_loopback_only: true), 1) -> false,
+}
+
+/// Monotonic capability attenuation: child capability set can NEVER exceed [parent].
+caps_narrow(parent: CapSet, requested: CapSet) -> CapSet {
+  eff_mask = bitAnd(parent.mask, requested.mask);
+  eff_bytes = if requested.max_read_bytes
+    < parent.max_read_bytes then requested.max_read_bytes else parent.max_read_bytes;
+  eff_lo = parent.allow_loopback_only || requested.allow_loopback_only;
+  CapSet(mask: eff_mask, max_read_bytes: eff_bytes, allow_loopback_only: eff_lo)
+}
+
+/// Verifies monotonic attenuation invariant: `narrow(p, r) <= p` and `narrow(p, r) <= r`.
+verify_monotonic_narrow(parent_mask: int, req_mask: int) -> bool {
+  p = CapSet(mask: parent_mask, max_read_bytes: 1024, allow_loopback_only: true);
+  r = CapSet(mask: req_mask, max_read_bytes: 4096, allow_loopback_only: false);
+  n = caps_narrow(p, r);
+  sub_p = bitAnd(n.mask, p.mask) == n.mask;
+  sub_r = bitAnd(n.mask, r.mask) == n.mask;
+  sub_p && sub_r && n.max_read_bytes <= p.max_read_bytes && n.allow_loopback_only
+} test { (7, 255) -> true, (0, 1023) -> true, (56, 24) -> true, (512, 1) -> true }
+
+/// Capability-checked file read dispatch returning `#capabilityDenied` when unconfined.
+checked_fs_read(caps: CapSet, nbytes: int) -> int | #capabilityDenied = if !caps_allows(caps, CAP_FS_READ)
+  || nbytes > caps.max_read_bytes { #capabilityDenied } else { nbytes } test {
+  (CapSet(mask: 0, max_read_bytes: 0, allow_loopback_only: true), 16) -> #capabilityDenied,
+  (CapSet(mask: 32, max_read_bytes: 64, allow_loopback_only: true), 32) -> 32,
+  (CapSet(mask: 32, max_read_bytes: 64, allow_loopback_only: true), 65) -> #capabilityDenied,
+}
+
+/// Capability-checked network connect dispatch confining non-loopback hosts when `allow_loopback_only`.
+checked_net_connect(caps: CapSet, is_loopback: bool) -> int | #capabilityDenied = if !caps_allows(
+  caps,
+  CAP_NET,
+) { #capabilityDenied } else if caps.allow_loopback_only && !is_loopback { #capabilityDenied } else {
+  1
+} test {
+  (CapSet(mask: 128, max_read_bytes: 0, allow_loopback_only: true), true) -> 1,
+  (CapSet(mask: 128, max_read_bytes: 0, allow_loopback_only: true), false) -> #capabilityDenied,
+  (CapSet(mask: 7, max_read_bytes: 0, allow_loopback_only: false), true) -> #capabilityDenied,
+}
+
+/// Capability-checked PMU read verifying `CAP_PMU` is distinct from `CAP_CLOCK` and `CAP_LOG`.
+checked_pmu_read(caps: CapSet) -> int | #capabilityDenied = if caps_allows(caps, CAP_PMU) { 100 } else {
+  #capabilityDenied
+} test {
+  CapSet(mask: 24, max_read_bytes: 0, allow_loopback_only: true) -> #capabilityDenied,
+  CapSet(mask: 512, max_read_bytes: 0, allow_loopback_only: true) -> 100,
+}
+
+/// Deterministic checksum entrypoint for 4-way differential parity.
+main() -> int {
+  deny = caps_deny_all();
+  stdio = caps_stdio();
+  parent = CapSet(
+    mask: CAP_STDOUT + CAP_CLOCK + CAP_LOG + CAP_FS_READ + CAP_NET,
+    max_read_bytes: 256,
+    allow_loopback_only: true,
+  );
+  child_req = CapSet(
+    mask: CAP_FS_READ + CAP_FS_WRITE + CAP_NET + CAP_PROC + CAP_PMU,
+    max_read_bytes: 1024,
+    allow_loopback_only: false,
+  );
+  child = caps_narrow(parent, child_req);
+  r_deny = checked_fs_read(deny, 1) else #capabilityDenied -> 1;
+  r_stdio = checked_net_connect(stdio, true) else #capabilityDenied -> 2;
+  r_ok = checked_fs_read(child, 128) else #capabilityDenied -> 0;
+  r_over = checked_fs_read(child, 300) else #capabilityDenied -> 3;
+  r_net_lo = checked_net_connect(child, true) else #capabilityDenied -> 0;
+  r_net_ext = checked_net_connect(child, false) else #capabilityDenied -> 4;
+  r_pmu = checked_pmu_read(child) else #capabilityDenied -> 5;
+  m_ok = if verify_monotonic_narrow(parent.mask, child_req.mask) then 10 else 0;
+  r_deny + r_stdio + r_ok + r_over + r_net_lo + r_net_ext + r_pmu + m_ok
+}

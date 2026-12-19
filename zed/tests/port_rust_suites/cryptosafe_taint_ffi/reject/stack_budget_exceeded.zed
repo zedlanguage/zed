@@ -1,0 +1,13 @@
+//! expect-reject: E_COST_MEMORY_CONTRACT
+//!
+//! A `@stack(bytes: 4)` function whose frame exceeds 4 bytes violates its static stack budget.
+//!
+//! - Ports: crates/zed-check/tests/r6_cost_check.rs
+
+/// Exceeds a 4-byte `@stack(bytes: 4)` budget with multiple locals.
+@stack(bytes: 4)
+bad_tiny_stack(x: int) -> int {
+  a = x + 1;
+  b = a + 2;
+  b
+}

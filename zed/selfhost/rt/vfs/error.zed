@@ -1,0 +1,282 @@
+//! Mirrors: crates/zed-rt/src/vfs/error.rs
+
+/// Fail-closed error taxonomy returned by all VFS mount, slice, decompression, and safety operations.
+///
+/// ## Variants
+/// - [#ioError]: Host filesystem or virtual I/O failure.
+/// - [#unsafePath]: Path traversal (`..`), absolute path, NUL byte, drive prefix, or symlink escape.
+/// - [#outOfBounds]: Sub-slice or random-access read fell outside `[0, slice_len]`.
+/// - [#entryNotFound]: Requested virtual path does not exist inside the mounted container.
+/// - [#notAFile]: Operation required a regular file entry but encountered a directory.
+/// - [#notAContainer]: No registered container driver recognized the slice header.
+/// - [#corruptContainer]: Malformed or truncated archive header or directory record.
+/// - [#corruptChecksum]: CRC-32 or header checksum mismatch on an archive entry.
+/// - [#unsupportedMethod]: Compression method or container feature has no registered handler.
+/// - [#budgetExceeded]: Inflation bytes, ratio, nesting depth, entry count, or open FD cap exceeded.
+/// - [#missingTempDirCap]: Large reused compressed entry required disk spill without `TempDirCap`.
+/// - [#decompressFailed]: Stream decompression failed due to corrupt bitstream or codec error.
+type VfsError = #ioError
+  | #unsafePath
+  | #outOfBounds
+  | #entryNotFound
+  | #notAFile
+  | #notAContainer
+  | #corruptContainer
+  | #corruptChecksum
+  | #unsupportedMethod
+  | #budgetExceeded
+  | #missingTempDirCap
+  | #decompressFailed;
+
+/// Kind of a virtual filesystem entry inside a mounted container.
+///
+/// ## Variants
+/// - [#file]: Regular readable byte payload.
+/// - [#directory]: Directory namespace node.
+type VfsEntryKind = #file | #directory;
+
+/// Compression encoding declared for a container entry.
+///
+/// ## Variants
+/// - [#stored]: Uncompressed stored bytes (eligible for `O(1)` zero-copy sub-slicing).
+/// - [#deflate]: RFC 1951 raw DEFLATE (ZIP method 8).
+/// - [#named]: Named pluggable codec identified by numeric method code or codec tag.
+type CompressionCodec = #stored | #deflate | #named(int);
+
+/// Caller-supplied access pattern hint guiding caching, streaming, and temp-file spill.
+///
+/// ## Variants
+/// - [#singleSequential]: Read once sequentially in bounded streaming memory.
+/// - [#repeatedReads]: Expected to be read multiple times (`expected_reads >= 2` activates cache).
+/// - [#randomAccess]: Requires repeated stateless random-access `read_at` calls.
+/// - [#nestedContainer]: Entry will be mounted as a nested container requiring random seeks.
+type AccessHint = #singleSequential | #repeatedReads(int) | #randomAccess | #nestedContainer;
+
+/// Container-agnostic metadata record for a single virtual entry.
+///
+/// ## Fields
+/// - [path]: Canonical relative `/`-separated UTF-8 path bytes inside the mount.
+/// - [kind]: File or directory kind.
+/// - [uncompressed_size]: Logical uncompressed byte length.
+/// - [compressed_size]: Stored byte length in the parent container.
+/// - [compression]: Compression encoding.
+/// - [has_crc32]: Whether a declared CRC-32 checksum is present.
+/// - [crc32]: Declared IEEE 802.3 CRC-32 checksum (`0` when `!has_crc32`).
+/// - [is_zero_copy_eligible]: Whether opening this entry produces an `O(1)` zero-copy slice.
+struct VfsEntryMeta {
+  path: [int],
+  kind: VfsEntryKind,
+  uncompressed_size: int,
+  compressed_size: int,
+  compression: CompressionCodec,
+  has_crc32: bool,
+  crc32: int,
+  is_zero_copy_eligible: bool,
+}
+
+/// Returns `true` when [codec] is `#stored`.
+///
+/// ## Params
+/// - [codec]: Compression encoding.
+///
+/// ## Returns
+/// `true` iff [codec] is uncompressed `#stored`.
+vfs_codec_is_stored(codec: CompressionCodec) -> bool = match codec {
+  #stored -> true,
+  #deflate -> false,
+  #named(_) -> false,
+};
+
+/// Returns `true` when [kind] is `#file`.
+///
+/// ## Params
+/// - [kind]: Entry kind.
+///
+/// ## Returns
+/// `true` iff [kind] is a regular file.
+vfs_entry_is_file(kind: VfsEntryKind) -> bool = match kind { #file -> true, #directory -> false };
+
+/// Constructs an empty sentinel [VfsEntryMeta] for bounds-safe array defaults.
+///
+/// ## Returns
+/// Zeroed [VfsEntryMeta].
+vfs_entry_meta_empty() -> VfsEntryMeta = VfsEntryMeta(
+  path: [],
+  kind: #file,
+  uncompressed_size: 0,
+  compressed_size: 0,
+  compression: #stored,
+  has_crc32: false,
+  crc32: 0,
+  is_zero_copy_eligible: false,
+);
+
+/// Lexicographically compares two byte arrays [a] and [b] (`-1`, `0`, or `1`).
+///
+/// ## Params
+/// - [a]: First byte slice.
+/// - [b]: Second byte slice.
+///
+/// ## Returns
+/// `-1` if `a < b`, `0` if `a == b`, `1` if `a > b`.
+vfs_bytes_cmp(a: [int], b: [int]) -> int {
+  min_len = if a.len < b.len then a.len else b.len;
+  st = loop i {
+    initial .ord = 0;
+    while i < min_len && ord == 0;
+    ba = a[i] else #outOfBounds -> 0;
+    bb = b[i] else #outOfBounds -> 0;
+    if ba < bb {
+      ord' = -1;
+    } else if ba > bb {
+      ord' = 1;
+    };
+  };
+  if st.ord != 0 { st.ord } else if a.len < b.len { -1 } else if a.len > b.len { 1 } else { 0 }
+}
+
+/// Returns `true` iff byte slices [a] and [b] are identical.
+///
+/// ## Params
+/// - [a]: First byte slice.
+/// - [b]: Second byte slice.
+///
+/// ## Returns
+/// `true` when lengths and all bytes match.
+vfs_bytes_eq(a: [int], b: [int]) -> bool = a.len == b.len && vfs_bytes_cmp(a, b) == 0;
+
+/// Returns `true` iff [haystack] starts with [prefix].
+///
+/// ## Params
+/// - [haystack]: Candidate byte slice.
+/// - [prefix]: Required prefix bytes.
+///
+/// ## Returns
+/// `true` when [haystack] begins with [prefix].
+vfs_bytes_starts_with(haystack: [int], prefix: [int]) -> bool = if prefix.len > haystack.len { false } else {
+  loop i {
+    initial .ok = true;
+    while i < prefix.len && ok;
+    if (haystack[i] else #outOfBounds -> -1) != (prefix[i] else #outOfBounds -> -2) {
+      ok' = false;
+    };
+  }.ok
+};
+
+/// Returns `true` iff [haystack] ends with [suffix].
+///
+/// ## Params
+/// - [haystack]: Candidate byte slice.
+/// - [suffix]: Required suffix bytes.
+///
+/// ## Returns
+/// `true` when [haystack] terminates with [suffix].
+vfs_bytes_ends_with(haystack: [int], suffix: [int]) -> bool = if suffix.len > haystack.len { false } else {
+  base = haystack.len - suffix.len;
+  loop i {
+    initial .ok = true;
+    while i < suffix.len && ok;
+    if (haystack[base + i] else #outOfBounds -> -1) != (suffix[i] else #outOfBounds -> -2) {
+      ok' = false;
+    };
+  }.ok
+};
+
+/// Converts ASCII uppercase letters (`A-Z`) in [raw] to lowercase (`a-z`).
+///
+/// ## Params
+/// - [raw]: Input byte slice.
+///
+/// ## Returns
+/// Lowercased byte slice.
+vfs_bytes_to_ascii_lower(raw: [int]) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < raw.len;
+  b = raw[i] else #outOfBounds -> 0;
+  lb = if b >= 65 && b <= 90 then b + 32 else b;
+  out' = out.push(lb);
+}.out;
+
+/// Appends all bytes of [src] onto [dst] in place (`RC=1`).
+///
+/// ## Params
+/// - [dst]: Owned destination byte array.
+/// - [src]: Source byte array to append.
+///
+/// ## Returns
+/// Concatenated byte array.
+vfs_bytes_append(dst: [int], src: [int]) -> [int] = loop i {
+  initial .out = dst;
+  while i < src.len;
+  out' = out.push(src[i] else #outOfBounds -> 0);
+}.out;
+
+/// Copies a sub-range `[start, start + count)` from [src].
+///
+/// ## Params
+/// - [src]: Source byte array.
+/// - [start]: Start index.
+/// - [count]: Number of bytes to copy.
+///
+/// ## Returns
+/// Extracted sub-array.
+vfs_bytes_copy_range(src: [int], start: int, count: int) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < count;
+  out' = out.push(src[start + i] else #outOfBounds -> 0);
+}.out;
+
+/// Checks whether [raw] is valid UTF-8 (RFC 3629) in `O(n)` time.
+///
+/// ## Params
+/// - [raw]: Byte slice to validate.
+///
+/// ## Returns
+/// `true` iff [raw] is well-formed UTF-8.
+vfs_is_valid_utf8(raw: [int]) -> bool {
+  st = loop {
+    initial idx = 0;
+    initial .ok = true;
+    while idx < raw.len && ok;
+    b0 = raw[idx] else #outOfBounds -> 0;
+    if b0 >= 0 && b0 < 128 {
+      idx' = idx + 1;
+    } else if b0 >= 194 && b0 <= 223 && idx + 1 < raw.len {
+      b1 = raw[idx + 1] else #outOfBounds -> 0;
+      if bitAnd(b1, 192) != 128 {
+        ok' = false;
+      } else {
+        idx' = idx + 2;
+      };
+    } else if b0 >= 224 && b0 <= 239 && idx + 2 < raw.len {
+      b1 = raw[idx + 1] else #outOfBounds -> 0;
+      b2 = raw[idx + 2] else #outOfBounds -> 0;
+      cp = bitOr(shl(bitAnd(b0, 15), 12), bitOr(shl(bitAnd(b1, 63), 6), bitAnd(b2, 63)));
+      if bitAnd(b1, 192) != 128 || bitAnd(b2, 192) != 128 || cp < 2048 || cp >= 55296 && cp <= 57343 {
+        ok' = false;
+      } else {
+        idx' = idx + 3;
+      };
+    } else if b0 >= 240 && b0 <= 244 && idx + 3 < raw.len {
+      b1 = raw[idx + 1] else #outOfBounds -> 0;
+      b2 = raw[idx + 2] else #outOfBounds -> 0;
+      b3 = raw[idx + 3] else #outOfBounds -> 0;
+      cp = bitOr(
+        shl(bitAnd(b0, 7), 18),
+        bitOr(shl(bitAnd(b1, 63), 12), bitOr(shl(bitAnd(b2, 63), 6), bitAnd(b3, 63))),
+      );
+      if bitAnd(b1, 192) != 128
+        || bitAnd(b2, 192) != 128
+        || bitAnd(b3, 192) != 128
+        || cp < 65536
+        || cp > 1114111 {
+        ok' = false;
+      } else {
+        idx' = idx + 4;
+      };
+    } else {
+      ok' = false;
+    };
+  };
+  st.ok
+}

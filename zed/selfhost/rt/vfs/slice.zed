@@ -1,0 +1,215 @@
+//! Mirrors: crates/zed-rt/src/vfs/slice.rs
+
+import rt.vfs.budget.{VfsResourceTracker, vfs_tracker_record_fd_close, vfs_tracker_record_spill_dropped};
+import rt.vfs.error.{VfsError, vfs_bytes_append, vfs_bytes_copy_range};
+import rt.vfs.fd_pool.{TrackedFd, TrackedSpillFd, vfs_content_hash32, vfs_u64_to_le_bytes};
+
+/// Discriminant identifying the backing storage of a [VfsSlice].
+///
+/// ## Variants
+/// - [#bytesBacking]: Immutable in-memory byte slice.
+/// - [#fileBacking]: Perceus-tracked host OS file handle.
+/// - [#spillFileBacking]: Perceus-tracked temporary spill file handle.
+type SliceBackingKind = #bytesBacking | #fileBacking | #spillFileBacking;
+
+/// Immutable, parallel-safe, zero-copy random-access byte window over any VFS backing.
+///
+/// ## Fields
+/// - [kind]: Backing storage category.
+/// - [data]: Shared immutable byte payload.
+/// - [content_id]: Deterministic 32-byte backing identity digest.
+/// - [offset]: Byte offset inside [data].
+/// - [len]: Logical byte length of this slice window.
+/// - [closed]: Whether an underlying file/spill handle has been closed.
+/// - [has_spill_path]: Whether [spill_path] is populated.
+/// - [spill_path]: Spill file path bytes when backed by a spill file.
+struct VfsSlice {
+  kind: SliceBackingKind,
+  data: [int],
+  content_id: [int],
+  offset: int,
+  len: int,
+  closed: bool,
+  has_spill_path: bool,
+  spill_path: [int],
+}
+
+/// Wraps owned bytes in an immutable in-memory [VfsSlice] (`VfsSlice::from_bytes`).
+///
+/// ## Params
+/// - [bytes]: Byte array (`0..=255`).
+///
+/// ## Returns
+/// Full-range in-memory [VfsSlice].
+vfs_slice_from_bytes(bytes: [int]) -> VfsSlice {
+  domain = [122, 101, 100, 46, 118, 102, 115, 46, 98, 121, 116, 101, 115, 46, 118, 49];
+  cid = vfs_content_hash32(domain, bytes);
+  VfsSlice(
+    kind: #bytesBacking,
+    data: bytes,
+    content_id: cid,
+    offset: 0,
+    len: bytes.len,
+    closed: false,
+    has_spill_path: false,
+    spill_path: [],
+  )
+}
+
+/// Wraps a Perceus-tracked host OS file handle as a full-file [VfsSlice] (`VfsSlice::from_file`).
+///
+/// ## Params
+/// - [fd]: Tracked host file handle.
+///
+/// ## Returns
+/// Full-file [VfsSlice].
+vfs_slice_from_file(fd: TrackedFd) -> VfsSlice = VfsSlice(
+  kind: #fileBacking,
+  data: fd.data,
+  content_id: fd.content_id,
+  offset: 0,
+  len: fd.len,
+  closed: fd.closed,
+  has_spill_path: false,
+  spill_path: [],
+);
+
+/// Wraps a Perceus-tracked temporary spill file handle as a [VfsSlice] (`VfsSlice::from_spill`).
+///
+/// ## Params
+/// - [fd]: Tracked temporary spill file handle.
+///
+/// ## Returns
+/// Full-spill [VfsSlice].
+vfs_slice_from_spill(fd: TrackedSpillFd) -> VfsSlice = VfsSlice(
+  kind: #spillFileBacking,
+  data: fd.data,
+  content_id: fd.content_id,
+  offset: 0,
+  len: fd.len,
+  closed: fd.closed,
+  has_spill_path: true,
+  spill_path: fd.path,
+);
+
+/// Returns an empty sentinel [VfsSlice] for bounds-safe defaults.
+vfs_slice_empty() -> VfsSlice = vfs_slice_from_bytes([]);
+
+/// Returns `true` when `slice.len == 0`.
+vfs_slice_is_empty(slice: VfsSlice) -> bool = slice.len == 0;
+
+/// Returns a deterministic 32-byte identity digest for `(backing, offset, len)` (`slice_identity`).
+///
+/// ## Params
+/// - [slice]: Target [VfsSlice].
+///
+/// ## Returns
+/// Deterministic 32-byte identity digest.
+vfs_slice_identity(slice: VfsSlice) -> [int] {
+  domain = [122, 101, 100, 46, 118, 102, 115, 46, 115, 108, 105, 99, 101, 46, 118, 49];
+  p1 = vfs_bytes_append(slice.content_id, vfs_u64_to_le_bytes(slice.offset));
+  p2 = vfs_bytes_append(p1, vfs_u64_to_le_bytes(slice.len));
+  vfs_content_hash32(domain, p2)
+}
+
+/// Idempotently closes an underlying file or spill backing handle at most once (`close_backing_once`).
+///
+/// Returns `(updated_slice, did_close, updated_tracker)`. In-memory slices return `did_close = false`.
+///
+/// ## Params
+/// - [slice]: Owned [VfsSlice].
+/// - [tracker]: Owned [VfsResourceTracker].
+///
+/// ## Returns
+/// Triple `(updated_slice, did_close, updated_tracker)`.
+vfs_slice_close_backing_once(slice: VfsSlice, tracker: VfsResourceTracker) -> (
+  VfsSlice,
+  bool,
+  VfsResourceTracker,
+) = match slice.kind {
+  #bytesBacking -> (slice, false, tracker),
+  #fileBacking -> if slice.closed { (slice, false, tracker) } else {
+    (slice with { closed = true }, true, vfs_tracker_record_fd_close(tracker))
+  },
+  #spillFileBacking -> if slice.closed { (slice, false, tracker) } else {
+    (slice with { closed = true }, true, vfs_tracker_record_spill_dropped(tracker, slice.data.len))
+  },
+};
+
+/// Creates an `O(1)` zero-copy bounds-checked child window directly over the same backing (`subslice`).
+///
+/// ## Params
+/// - [slice]: Parent [VfsSlice].
+/// - [rel_offset]: Relative byte offset within [slice].
+/// - [sub_len]: Child window byte length.
+///
+/// ## Returns
+/// Child [VfsSlice] sharing the parent backing, or `#outOfBounds`.
+vfs_slice_subslice(slice: VfsSlice, rel_offset: int, sub_len: int) -> VfsSlice | VfsError {
+  if rel_offset < 0 || sub_len < 0 || rel_offset > slice.len || sub_len > slice.len - rel_offset {
+    #outOfBounds
+  } else { slice with { offset = slice.offset + rel_offset, len = sub_len } }
+}
+
+/// Stateless random-access read at [rel_pos] of up to [count] bytes (`read_at`).
+///
+/// Returns `[]` at or beyond EOF, or `#ioError` if the backing handle was closed.
+///
+/// ## Params
+/// - [slice]: Source [VfsSlice].
+/// - [rel_pos]: Relative byte offset.
+/// - [count]: Maximum bytes to read.
+///
+/// ## Returns
+/// Read byte slice or `#ioError`.
+vfs_slice_read_at(slice: VfsSlice, rel_pos: int, count: int) -> [int] | VfsError {
+  if slice.closed { #ioError } else if count <= 0 || rel_pos < 0 || rel_pos >= slice.len { [] } else {
+    avail = slice.len - rel_pos;
+    want = if count < avail then count else avail;
+    vfs_bytes_copy_range(slice.data, slice.offset + rel_pos, want)
+  }
+}
+
+/// Reads a single byte at [rel_pos] from [slice] in `O(1)` time without allocating an array.
+///
+/// ## Params
+/// - [slice]: Source [VfsSlice].
+/// - [rel_pos]: Relative byte offset.
+///
+/// ## Returns
+/// Byte value (`0..=255`), `#outOfBounds`, or `#ioError`.
+vfs_slice_byte_at(slice: VfsSlice, rel_pos: int) -> int | VfsError {
+  if slice.closed { #ioError } else if rel_pos < 0 || rel_pos >= slice.len { #outOfBounds } else {
+    slice.data[slice.offset + rel_pos] else #outOfBounds -> 0
+  }
+}
+
+/// Reads exactly [count] bytes starting at [rel_pos], failing closed with `#outOfBounds` if short.
+///
+/// ## Params
+/// - [slice]: Source [VfsSlice].
+/// - [rel_pos]: Relative byte offset.
+/// - [count]: Exact byte count required.
+///
+/// ## Returns
+/// Exact byte slice, `#outOfBounds`, or `#ioError`.
+vfs_slice_read_exact_at(slice: VfsSlice, rel_pos: int, count: int) -> [int] | VfsError {
+  if slice.closed { #ioError } else if rel_pos < 0
+    || count < 0
+    || rel_pos > slice.len
+    || count > slice.len - rel_pos { #outOfBounds } else {
+    vfs_bytes_copy_range(slice.data, slice.offset + rel_pos, count)
+  }
+}
+
+/// Materializes the entire [slice] into a byte array while enforcing [max_bytes] (`read_all`).
+///
+/// ## Params
+/// - [slice]: Source [VfsSlice].
+/// - [max_bytes]: Maximum byte cap permitted.
+///
+/// ## Returns
+/// Materialized byte array, `#budgetExceeded`, or `#ioError`.
+vfs_slice_read_all(slice: VfsSlice, max_bytes: int) -> [int] | VfsError {
+  if slice.len > max_bytes { #budgetExceeded } else { vfs_slice_read_exact_at(slice, 0, slice.len) }
+}

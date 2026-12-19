@@ -1,0 +1,9 @@
+//! expect-reject: E_COST_MEMORY_CONTRACT
+//!
+//! A `@noalloc` function that allocates a heap array violates its zero-allocation contract.
+//!
+//! - Ports: crates/zed-check/tests/r6_cost_check.rs
+
+/// Allocates a 3-element array inside a `@noalloc` function.
+@noalloc
+bad_noalloc_vec(x: int) -> [int] = [x, x + 1, x + 2];

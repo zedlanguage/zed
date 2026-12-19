@@ -1,0 +1,440 @@
+//! Mirrors: crates/zed-rt/src/vfs/cache.rs
+
+import rt.vfs.budget.{
+  VfsResourceTracker,
+  vfs_tracker_record_cache_eviction,
+  vfs_tracker_record_cache_hit,
+  vfs_tracker_record_cache_miss,
+  vfs_tracker_snapshot,
+};
+import rt.vfs.error.{vfs_bytes_append};
+import rt.vfs.slice.{VfsSlice, vfs_slice_close_backing_once, vfs_slice_empty, vfs_slice_identity};
+
+/// Deterministic cache key uniquely identifying a container entry.
+///
+/// ## Fields
+/// - [parent_id]: 32-byte identity digest of the parent container slice.
+/// - [entry_path]: Canonical normalized entry path bytes inside that parent container.
+struct VfsCacheKey { parent_id: [int], entry_path: [int] }
+
+/// Constructs a [VfsCacheKey] for [entry_path] inside container slice [parent].
+///
+/// ## Params
+/// - [parent]: Parent container [VfsSlice].
+/// - [entry_path]: Normalized entry path bytes.
+///
+/// ## Returns
+/// Deterministic [VfsCacheKey].
+vfs_cache_key_new(parent: VfsSlice, entry_path: [int]) -> VfsCacheKey = VfsCacheKey(
+  parent_id: vfs_slice_identity(parent),
+  entry_path:,
+);
+
+/// Encodes [key] into a canonical byte-array map key (`parent_id || 0x00 || entry_path`).
+vfs_cache_key_encode(key: VfsCacheKey) -> [int] = vfs_bytes_append(key.parent_id.push(0), key.entry_path);
+
+/// Snapshot of bounded LRU cache occupancy (`VfsCacheStats`).
+///
+/// ## Fields
+/// - [mem_entries]: Number of cached in-memory slices.
+/// - [mem_bytes]: Aggregate bytes retained in the in-memory LRU cache.
+/// - [spill_entries]: Number of cached spill-file handles.
+/// - [spill_bytes]: Aggregate bytes referenced by cached spill-file handles.
+struct VfsCacheStats { mem_entries: int, mem_bytes: int, spill_entries: int, spill_bytes: int }
+
+/// Single cached slice paired with its last-used monotonic LRU tick.
+local struct VfsCachedEntry { slice: VfsSlice, last_used: int }
+
+/// Min-heap node `(tick, encoded_key)` enabling `O(log K)` oldest-entry eviction.
+local struct VfsLruNode { tick: int, key: [int] }
+
+/// Bounded `O(log K)` LRU cache tier backed by a persistent ordered `Map` + binary min-heap.
+local struct VfsCacheTier {
+  cap_bytes: int,
+  used_bytes: int,
+  entry_count: int,
+  entries: Map([int], VfsCachedEntry),
+  heap: [VfsLruNode],
+}
+
+/// Creates an empty [VfsCacheTier] bounded by [cap_bytes].
+local vfs_tier_new(cap_bytes: int) -> VfsCacheTier = VfsCacheTier(
+  cap_bytes: if cap_bytes < 0 then 0 else cap_bytes,
+  used_bytes: 0,
+  entry_count: 0,
+  entries: Map(),
+  heap: [],
+);
+
+/// Returns an empty sentinel [VfsLruNode].
+local vfs_lru_node_empty() -> VfsLruNode = VfsLruNode(tick: 0, key: []);
+
+/// Swaps two elements at [i] and [j] in binary min-heap [h] in place (`RC=1`).
+local vfs_heap_swap(h: [VfsLruNode], i: int, j: int) -> [VfsLruNode] {
+  ni: VfsLruNode = h[i] else #outOfBounds -> vfs_lru_node_empty();
+  nj: VfsLruNode = h[j] else #outOfBounds -> vfs_lru_node_empty();
+  h1: [VfsLruNode] = h.set(i, nj) else #outOfBounds -> h;
+  h1.set(j, ni) else #outOfBounds -> h1
+}
+
+/// Pushes [node] into binary min-heap [h] in `O(log K)` time (`RC=1`).
+local vfs_heap_push(h: [VfsLruNode], node: VfsLruNode) -> [VfsLruNode] {
+  h0 = h.push(node);
+  loop {
+    initial .cur = h0;
+    initial idx = h0.len - 1;
+    initial .done = false;
+    while idx > 0 && !done;
+    parent = (idx - 1) / 2;
+    cn = cur[idx] else #outOfBounds -> VfsLruNode(tick: 0, key: []);
+    pn = cur[parent] else #outOfBounds -> VfsLruNode(tick: 0, key: []);
+    if cn.tick < pn.tick {
+      cur' = vfs_heap_swap(cur, idx, parent);
+      idx' = parent;
+    } else {
+      done' = true;
+    };
+  }.cur
+}
+
+/// Pops the minimum-tick [VfsLruNode] from non-empty binary min-heap [h] in `O(log K)` time.
+local vfs_heap_pop_min(h: [VfsLruNode]) -> (VfsLruNode, [VfsLruNode]) {
+  top = h[0] else #outOfBounds -> VfsLruNode(tick: 0, key: []);
+  if h.len <= 1 { (top, []) } else {
+    last: VfsLruNode = h[h.len - 1] else #outOfBounds -> vfs_lru_node_empty();
+    h1: [VfsLruNode] = h.set(0, last) else #outOfBounds -> h;
+    h2: [VfsLruNode] = match h1.pop() { #empty -> [], (trimmed, _) -> trimmed };
+    sifted = loop {
+      initial .cur = h2;
+      initial idx = 0;
+      initial .done = false;
+      while !done;
+      l = idx * 2 + 1;
+      r = l + 1;
+      best = idx;
+      best_tick = (cur[best] else #outOfBounds -> VfsLruNode(tick: 0, key: [])).tick;
+      l_best = if l < cur.len && (cur[l] else #outOfBounds -> VfsLruNode(tick: 0, key: [])).tick < best_tick {
+        l
+      } else { best };
+      lb_tick = (cur[l_best] else #outOfBounds -> VfsLruNode(tick: 0, key: [])).tick;
+      r_best = if r < cur.len && (cur[r] else #outOfBounds -> VfsLruNode(tick: 0, key: [])).tick < lb_tick {
+        r
+      } else { l_best };
+      if r_best != idx {
+        cur' = vfs_heap_swap(cur, idx, r_best);
+        idx' = r_best;
+      } else {
+        done' = true;
+      };
+    }.cur;
+    (top, sifted)
+  }
+}
+
+/// Looks up [enc_key] in [tier] in `O(log K)` and refreshes its LRU tick.
+local vfs_tier_get_and_touch(tier: VfsCacheTier, enc_key: [int], tick: int) -> (
+  VfsCacheTier,
+  bool,
+  VfsSlice,
+) = match tier {
+  VfsCacheTier(cap_bytes:, used_bytes:, entry_count:, entries:, heap:) -> match entries.get(enc_key) {
+    #notFound -> (
+      VfsCacheTier(cap_bytes:, used_bytes:, entry_count:, entries:, heap:),
+      false,
+      vfs_slice_empty(),
+    ),
+    entry -> {
+      sl = entry.slice;
+      entries1 = entries.set(enc_key, VfsCachedEntry(slice: sl, last_used: tick));
+      heap1 = vfs_heap_push(heap, VfsLruNode(tick:, key: enc_key));
+      (VfsCacheTier(cap_bytes:, used_bytes:, entry_count:, entries: entries1, heap: heap1), true, sl)
+    },
+  },
+};
+
+/// Pops the oldest live entry from [tier] in amortized `O(log K)`, skipping stale heap nodes.
+local vfs_tier_pop_oldest(tier: VfsCacheTier, tracker: VfsResourceTracker) -> (
+  VfsCacheTier,
+  bool,
+  VfsSlice,
+  VfsResourceTracker,
+) = match tier {
+  VfsCacheTier(cap_bytes:, used_bytes:, entry_count:, entries:, heap:) -> {
+    st = loop {
+      initial .cur_entries = entries;
+      initial .cur_heap = heap;
+      initial .cur_used = used_bytes;
+      initial .cur_count = entry_count;
+      initial .found = false;
+      initial .victim = vfs_slice_empty();
+      while cur_heap.len > 0 && !found;
+      (node, next_heap) = vfs_heap_pop_min(cur_heap);
+      cur_heap' = next_heap;
+      _step = match cur_entries.get(node.key) {
+        #notFound -> 0,
+        entry -> {
+          if entry.last_used == node.tick {
+            cur_entries' = cur_entries.remove(node.key);
+            rem = cur_used - entry.slice.len;
+            cur_used' = if rem > 0 then rem else 0;
+            cur_count' = if cur_count > 0 then cur_count - 1 else 0;
+            victim' = entry.slice;
+            found' = true;
+          };
+          1
+        },
+      };
+    };
+    t1 = if st.found then vfs_tracker_record_cache_eviction(tracker) else tracker;
+    next_tier = VfsCacheTier(
+      cap_bytes:,
+      used_bytes: st.cur_used,
+      entry_count: st.cur_count,
+      entries: st.cur_entries,
+      heap: st.cur_heap,
+    );
+    (next_tier, st.found, st.victim, t1)
+  },
+};
+
+/// Inserts `(enc_key, slice)` into [tier] in `O(log K)`, evicting oldest entries until within cap.
+local vfs_tier_insert(
+  tier: VfsCacheTier,
+  enc_key: [int],
+  slice: VfsSlice,
+  tick: int,
+  tracker: VfsResourceTracker,
+) -> (VfsCacheTier, VfsResourceTracker, [VfsSlice]) {
+  sl_len = slice.len;
+  if sl_len > tier.cap_bytes { (tier, tracker, []) } else {
+    (t0, evicted0) = match tier {
+      VfsCacheTier(cap_bytes:, used_bytes:, entry_count:, entries:, heap:) -> match entries.get(enc_key) {
+        #notFound -> (VfsCacheTier(cap_bytes:, used_bytes:, entry_count:, entries:, heap:), []),
+        prev -> {
+          rem = used_bytes - prev.slice.len;
+          (
+            VfsCacheTier(
+              cap_bytes:,
+              used_bytes: if rem > 0 then rem else 0,
+              entry_count: if entry_count > 0 then entry_count - 1 else 0,
+              entries: entries.remove(enc_key),
+              heap:,
+            ),
+            [prev.slice],
+          )
+        },
+      },
+    };
+    ev = loop {
+      initial .cur_tier = t0;
+      initial .cur_tr = tracker;
+      initial .ev_list: [VfsSlice] = evicted0;
+      initial .done = false;
+      while !done && cur_tier.used_bytes + sl_len > cur_tier.cap_bytes;
+      (nt, popped, vsl, ntr) = vfs_tier_pop_oldest(cur_tier, cur_tr);
+      cur_tier' = nt;
+      cur_tr' = ntr;
+      if popped {
+        ev_list' = ev_list.push(vsl);
+      } else {
+        done' = true;
+      };
+    };
+    final_tier = match ev.cur_tier {
+      VfsCacheTier(cap_bytes:, used_bytes:, entry_count:, entries:, heap:) -> VfsCacheTier(
+        cap_bytes:,
+        used_bytes: used_bytes + sl_len,
+        entry_count: entry_count + 1,
+        entries: entries.set(enc_key, VfsCachedEntry(slice:, last_used: tick)),
+        heap: vfs_heap_push(heap, VfsLruNode(tick:, key: enc_key)),
+      ),
+    };
+    (final_tier, ev.cur_tr, ev.ev_list)
+  }
+}
+
+/// Bounded `O(log K)` dual-tier LRU cache storing transient decompressed [VfsSlice]s (`VfsSliceCache`).
+///
+/// ## Fields
+/// - [clock]: Monotonic LRU access tick.
+/// - [mem]: In-memory byte slice LRU tier.
+/// - [spill]: Temporary spill-file LRU tier.
+struct VfsSliceCache { clock: int, mem: VfsCacheTier, spill: VfsCacheTier }
+
+/// Creates a new [VfsSliceCache] bounded by [max_mem_bytes] and [max_spill_bytes].
+vfs_cache_new(max_mem_bytes: int, max_spill_bytes: int) -> VfsSliceCache = VfsSliceCache(
+  clock: 0,
+  mem: vfs_tier_new(max_mem_bytes),
+  spill: vfs_tier_new(max_spill_bytes),
+);
+
+/// Returns a [VfsCacheStats] occupancy snapshot.
+vfs_cache_stats(cache: VfsSliceCache) -> VfsCacheStats = VfsCacheStats(
+  mem_entries: cache.mem.entry_count,
+  mem_bytes: cache.mem.used_bytes,
+  spill_entries: cache.spill.entry_count,
+  spill_bytes: cache.spill.used_bytes,
+);
+
+/// Looks up [key] in either the in-memory or spill tier in `O(log K)`, updating its LRU tick.
+///
+/// ## Params
+/// - [cache]: Owned [VfsSliceCache].
+/// - [key]: Target [VfsCacheKey].
+/// - [tracker]: Owned [VfsResourceTracker].
+///
+/// ## Returns
+/// Tuple `(updated_cache, hit, slice, updated_tracker)`.
+vfs_cache_get(cache: VfsSliceCache, key: VfsCacheKey, tracker: VfsResourceTracker) -> (
+  VfsSliceCache,
+  bool,
+  VfsSlice,
+  VfsResourceTracker,
+) = match cache {
+  VfsSliceCache(clock:, mem:, spill:) -> {
+    tick = clock + 1;
+    enc = vfs_cache_key_encode(key);
+    (mem1, hit_mem, sl_mem) = vfs_tier_get_and_touch(mem, enc, tick);
+    if hit_mem {
+      (VfsSliceCache(clock: tick, mem: mem1, spill:), true, sl_mem, vfs_tracker_record_cache_hit(tracker))
+    } else {
+      (spill1, hit_sp, sl_sp) = vfs_tier_get_and_touch(spill, enc, tick);
+      if hit_sp {
+        (
+          VfsSliceCache(clock: tick, mem: mem1, spill: spill1),
+          true,
+          sl_sp,
+          vfs_tracker_record_cache_hit(tracker),
+        )
+      } else {
+        (
+          VfsSliceCache(clock: tick, mem: mem1, spill: spill1),
+          false,
+          vfs_slice_empty(),
+          vfs_tracker_record_cache_miss(tracker),
+        )
+      }
+    }
+  },
+};
+
+/// Inserts a materialized [VfsSlice] into the matching bounded `O(log K)` LRU tier (`insert`).
+///
+/// Evicted spill slices deterministically close and unlink their backing handles via [tracker].
+///
+/// ## Params
+/// - [cache]: Owned [VfsSliceCache].
+/// - [key]: Target [VfsCacheKey].
+/// - [slice]: Materialized [VfsSlice].
+/// - [tracker]: Owned [VfsResourceTracker].
+///
+/// ## Returns
+/// Pair `(updated_cache, updated_tracker)`.
+vfs_cache_insert(cache: VfsSliceCache, key: VfsCacheKey, slice: VfsSlice, tracker: VfsResourceTracker) -> (
+  VfsSliceCache,
+  VfsResourceTracker,
+) = match cache {
+  VfsSliceCache(clock:, mem:, spill:) -> {
+    tick = clock + 1;
+    enc = vfs_cache_key_encode(key);
+    match slice.kind {
+      #bytesBacking -> {
+        (mem1, t1, _ev) = vfs_tier_insert(mem, enc, slice, tick, tracker);
+        (VfsSliceCache(clock: tick, mem: mem1, spill:), t1)
+      },
+      #spillFileBacking -> {
+        (spill1, t1, ev) = vfs_tier_insert(spill, enc, slice, tick, tracker);
+        t2 = loop i {
+          initial .tr = t1;
+          while i < ev.len;
+          vsl = ev[i] else #outOfBounds -> vfs_slice_empty();
+          (_s, _c, ntr) = vfs_slice_close_backing_once(vsl, tr);
+          tr' = ntr;
+        }.tr;
+        (VfsSliceCache(clock: tick, mem:, spill: spill1), t2)
+      },
+      #fileBacking -> (VfsSliceCache(clock: tick, mem:, spill:), tracker),
+    }
+  },
+};
+
+/// Evicts oldest cached spill entries until `live_spill_bytes + incoming_bytes <= max_spill_bytes` and
+/// `open_fds < max_open_fds`, or until no cached spill entries remain (`evict_spill_for`).
+///
+/// ## Params
+/// - [cache]: Owned [VfsSliceCache].
+/// - [incoming_bytes]: Upcoming spill byte length.
+/// - [max_spill_bytes]: Aggregate live spill byte limit.
+/// - [max_open_fds]: Maximum simultaneously open FD limit.
+/// - [tracker]: Owned [VfsResourceTracker].
+///
+/// ## Returns
+/// Pair `(updated_cache, updated_tracker)`.
+vfs_cache_evict_spill_for(
+  cache: VfsSliceCache,
+  incoming_bytes: int,
+  max_spill_bytes: int,
+  max_open_fds: int,
+  tracker: VfsResourceTracker,
+) -> (VfsSliceCache, VfsResourceTracker) = match cache {
+  VfsSliceCache(clock:, mem:, spill:) -> {
+    st = loop {
+      initial .cur_spill = spill;
+      initial .cur_tr = tracker;
+      initial .done = false;
+      while !done;
+      snap = vfs_tracker_snapshot(cur_tr);
+      bytes_ok = snap.live_spill_bytes + incoming_bytes <= max_spill_bytes;
+      fds_ok = snap.open_fds < max_open_fds;
+      if bytes_ok && fds_ok {
+        done' = true;
+      } else {
+        (sp1, popped, victim, tr1) = vfs_tier_pop_oldest(cur_spill, cur_tr);
+        cur_spill' = sp1;
+        if popped {
+          (_s, _c, tr2) = vfs_slice_close_backing_once(victim, tr1);
+          cur_tr' = tr2;
+        } else {
+          cur_tr' = tr1;
+          done' = true;
+        };
+      };
+    };
+    (VfsSliceCache(clock:, mem:, spill: st.cur_spill), st.cur_tr)
+  },
+};
+
+/// Drops all cached slice references immediately, releasing RAM and unlinking cached spill files.
+///
+/// ## Params
+/// - [cache]: Owned [VfsSliceCache].
+/// - [tracker]: Owned [VfsResourceTracker].
+///
+/// ## Returns
+/// Pair `(cleared_cache, updated_tracker)`.
+vfs_cache_clear(cache: VfsSliceCache, tracker: VfsResourceTracker) -> (
+  VfsSliceCache,
+  VfsResourceTracker,
+) = match cache {
+  VfsSliceCache(clock:, mem:, spill:) -> {
+    st = loop {
+      initial .cur_spill = spill;
+      initial .cur_tr = tracker;
+      initial .done = false;
+      while !done;
+      (sp1, popped, victim, tr1) = vfs_tier_pop_oldest(cur_spill, cur_tr);
+      cur_spill' = sp1;
+      if popped {
+        (_s, _c, tr2) = vfs_slice_close_backing_once(victim, tr1);
+        cur_tr' = tr2;
+      } else {
+        cur_tr' = tr1;
+        done' = true;
+      };
+    };
+    (
+      VfsSliceCache(clock:, mem: vfs_tier_new(mem.cap_bytes), spill: vfs_tier_new(st.cur_spill.cap_bytes)),
+      st.cur_tr,
+    )
+  },
+};

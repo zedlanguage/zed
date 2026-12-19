@@ -1,0 +1,82 @@
+//! Pure-Zed port of taint propagation, record/map/remap taint tracking, clean-boundary helpers, and
+//! sanitization flows.
+//!
+//! - Ports: crates/zed-check/tests/p04_taint_soundness.rs
+//! - Ports: crates/zed-check/tests/taint_remap_ctrl_and_cryptosafe_soundness.rs
+//! - Ports: crates/zed-check/tests/r6_taint_order.rs
+
+/// Structured request payload carrying both clean metadata and untrusted input.
+struct RequestRecord { id: int, payload: Utf8String }
+
+/// Clean monoid remap over a clean `Map(int, int)` keeps output clean.
+remap_monoid_clean(m: Map(int, int)) -> Map(int, int) = m as k -> v into k mod 2 -> v >< (+);
+
+/// Evaluates `remap_monoid_clean` and sums both parity buckets.
+sum_parity_buckets(n: int) -> int {
+  m = loop i {
+    initial .acc: Map(int, int) = Map();
+    while i < n;
+    acc' = acc.set(i, i + 1);
+  }.acc;
+  r = remap_monoid_clean(m);
+  e = r[0] else #notFound -> 0;
+  o = r[1] else #notFound -> 0;
+  e + o
+} test { 0 -> 0, 1 -> 1, 5 -> 15, 8 -> 36 }
+
+/// Propagates `#untrusted` taint through arithmetic and returns a tainted integer safely.
+propagate_untrusted_arith(x: int with taint(#untrusted), bias: int) -> int = x * 3 + bias test {
+  (0, 7) -> 7,
+  (4, 5) -> 17,
+  (-2, 10) -> 4,
+}
+
+/// Propagates `#untrusted` taint across record fields while leaving clean siblings usable.
+extract_clean_id(req: RequestRecord) -> int = req.id test {
+  RequestRecord(id: 42, payload: "ok") -> 42,
+  RequestRecord(id: 0, payload: "empty") -> 0,
+}
+
+/// Clean-only query builder accepting only `#clean` integer keys.
+clean_query_key(k: int with taint(#clean)) -> int = k * 10 + 1 test { 0 -> 1, 3 -> 31, 9 -> 91 }
+
+/// Explicit `@sanitizer` validating an untrusted integer into a bounded clean range `[0, 100]`.
+@sanitizer
+clamp_untrusted_id(raw: int with taint(#untrusted)) -> int {
+  lo = if raw < 0 then 0 else raw;
+  if lo > 100 then 100 else lo
+} test { -5 -> 0, 0 -> 0, 42 -> 42, 250 -> 100 }
+
+/// End-to-end flow: untrusted input -> `@sanitizer` -> clean-only consumer.
+sanitized_pipeline(raw: int with taint(#untrusted)) -> int {
+  safe_k = clamp_untrusted_id(raw);
+  clean_query_key(safe_k)
+} test { -9 -> 1, 4 -> 41, 120 -> 1001 }
+
+/// Implicit control-flow taint inside a loop accumulator (returns tainted sum, never hits clean sink).
+implicit_loop_taint(cond_val: int with taint(#untrusted), steps: int) -> int = loop i {
+  initial .acc = 0;
+  while i < steps;
+  step = if cond_val > 0 then i + 1 else 1;
+  acc' = acc + step;
+}.acc test { (1, 4) -> 10, (0, 4) -> 4, (5, 0) -> 0 }
+
+/// Higher-order clean fold over an integer array verifying clean closure propagation.
+clean_fold_scaled(xs: [int], scale: int with taint(#clean)) -> int = loop i {
+  initial .acc = 0;
+  while i < xs.len;
+  v = xs[i] else #outOfBounds -> 0;
+  acc' = acc + v * scale;
+}.acc test { ([], 3) -> 0, ([1, 2, 3], 2) -> 12, ([4, 5], 10) -> 90 }
+
+/// Deterministic checksum entrypoint for 4-way differential parity.
+main() -> int {
+  a = sum_parity_buckets(8);
+  b = propagate_untrusted_arith(4, 5);
+  c = extract_clean_id(RequestRecord(id: 42, payload: "ok"));
+  d = sanitized_pipeline(12);
+  e = sanitized_pipeline(-5);
+  f = implicit_loop_taint(1, 5);
+  g = clean_fold_scaled([1, 2, 3, 4], 3);
+  a + b + c + d + e + f + g
+}

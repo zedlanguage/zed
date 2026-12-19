@@ -1,0 +1,448 @@
+//! Mirrors: crates/zed-rt/src/vfs/dir_view.rs
+
+import rt.vfs.budget.{VfsResourceTracker, vfs_tracker_record_zero_copy_slice};
+import rt.vfs.error.{
+  VfsEntryKind,
+  VfsEntryMeta,
+  VfsError,
+  vfs_bytes_append,
+  vfs_entry_is_file,
+  vfs_entry_meta_empty,
+};
+import rt.vfs.fd_pool.{TrackedFd, vfs_tracked_fd_open_confined};
+import rt.vfs.path.{
+  vfs_normalize_entry_path,
+  vfs_path_is_confined_under,
+  vfs_path_join_canon,
+  vfs_resolve_host_path_confined,
+};
+import rt.vfs.slice.{VfsSlice, vfs_slice_from_file};
+import rt.vfs.sort.{VfsPathOrderItem, vfs_sort_entries, vfs_sort_path_order};
+
+/// Virtual host filesystem node used for deterministic pure-Zed [DirView] traversal and confinement.
+///
+/// ## Fields
+/// - [is_dir]: `true` for directories.
+/// - [is_file]: `true` for regular files.
+/// - [is_symlink]: `true` when the directory entry is a symbolic link.
+/// - [symlink_target]: Canonical target path when `is_symlink`.
+/// - [data]: Regular file byte payload.
+/// - [dev]: Synthetic device identifier.
+/// - [ino]: Synthetic inode identifier.
+/// - [mtime]: Synthetic modification timestamp.
+struct VfsHostNode {
+  is_dir: bool,
+  is_file: bool,
+  is_symlink: bool,
+  symlink_target: [int],
+  data: [int],
+  dev: int,
+  ino: int,
+  mtime: int,
+}
+
+/// Deterministic in-memory host directory filesystem model for [DirView].
+///
+/// ## Fields
+/// - [nodes]: Map from canonical path bytes to [VfsHostNode].
+/// - [children]: Map from canonical directory path bytes to child entry names.
+/// - [symlinks]: Map from canonical link path bytes to resolved target path bytes.
+/// - [existing]: Map of existing canonical paths (`true` when present).
+struct VfsHostDirFs {
+  nodes: Map([int], VfsHostNode),
+  children: Map([int], [[int]]),
+  symlinks: Map([int], [int]),
+  existing: Map([int], bool),
+}
+
+/// Creates an empty [VfsHostDirFs].
+vfs_host_fs_new() -> VfsHostDirFs = VfsHostDirFs(
+  nodes: Map(),
+  children: Map(),
+  symlinks: Map(),
+  existing: Map(),
+);
+
+/// Sentinel empty [VfsHostNode].
+local vfs_host_node_empty() -> VfsHostNode = VfsHostNode(
+  is_dir: false,
+  is_file: false,
+  is_symlink: false,
+  symlink_target: [],
+  data: [],
+  dev: 0,
+  ino: 0,
+  mtime: 0,
+);
+
+/// Registers a directory at [canon_path] inside [fs] (optionally attaching [name] under [parent]).
+vfs_host_fs_add_dir(
+  fs: VfsHostDirFs,
+  parent: [int],
+  name: [int],
+  canon_path: [int],
+) -> VfsHostDirFs = match fs {
+  VfsHostDirFs(nodes:, children:, symlinks:, existing:) -> {
+    node = VfsHostNode(
+      is_dir: true,
+      is_file: false,
+      is_symlink: false,
+      symlink_target: [],
+      data: [],
+      dev: 1,
+      ino: nodes.len + 1,
+      mtime: 0,
+    );
+    prev_kids: [[int]] = children.get(parent) else #notFound -> [];
+    next_children = if parent.len > 0 && name.len > 0 { children.set(parent, prev_kids.push(name)) } else {
+      children
+    };
+    VfsHostDirFs(
+      nodes: nodes.set(canon_path, node),
+      children: next_children,
+      symlinks:,
+      existing: existing.set(canon_path, true),
+    )
+  },
+};
+
+/// Registers a regular file at [canon_path] under [parent]/[name] inside [fs].
+vfs_host_fs_add_file(
+  fs: VfsHostDirFs,
+  parent: [int],
+  name: [int],
+  canon_path: [int],
+  data: [int],
+) -> VfsHostDirFs = match fs {
+  VfsHostDirFs(nodes:, children:, symlinks:, existing:) -> {
+    node = VfsHostNode(
+      is_dir: false,
+      is_file: true,
+      is_symlink: false,
+      symlink_target: [],
+      data:,
+      dev: 1,
+      ino: nodes.len + 1,
+      mtime: 0,
+    );
+    prev_kids: [[int]] = children.get(parent) else #notFound -> [];
+    next_children = if parent.len > 0 && name.len > 0 { children.set(parent, prev_kids.push(name)) } else {
+      children
+    };
+    VfsHostDirFs(
+      nodes: nodes.set(canon_path, node),
+      children: next_children,
+      symlinks:,
+      existing: existing.set(canon_path, true),
+    )
+  },
+};
+
+/// Registers a symbolic link at [link_path] pointing to [target_path] under [parent]/[name].
+vfs_host_fs_add_symlink(
+  fs: VfsHostDirFs,
+  parent: [int],
+  name: [int],
+  link_path: [int],
+  target_path: [int],
+) -> VfsHostDirFs = match fs {
+  VfsHostDirFs(nodes:, children:, symlinks:, existing:) -> {
+    node = VfsHostNode(
+      is_dir: false,
+      is_file: false,
+      is_symlink: true,
+      symlink_target: target_path,
+      data: [],
+      dev: 1,
+      ino: nodes.len + 1,
+      mtime: 0,
+    );
+    prev_kids: [[int]] = children.get(parent) else #notFound -> [];
+    next_children = if parent.len > 0 && name.len > 0 { children.set(parent, prev_kids.push(name)) } else {
+      children
+    };
+    VfsHostDirFs(
+      nodes: nodes.set(link_path, node),
+      children: next_children,
+      symlinks: symlinks.set(link_path, target_path),
+      existing:,
+    )
+  },
+};
+
+/// Read-only mounted view of a host directory tree (`DirView`).
+///
+/// ## Fields
+/// - [root_canon]: Canonical mounted root directory bytes.
+/// - [entries]: Sorted canonical [VfsEntryMeta] entries.
+/// - [by_path]: `O(log N)` lookup map from normalized path to index in [entries].
+struct VfsDirView { root_canon: [int], entries: [VfsEntryMeta], by_path: Map([int], int) }
+
+/// Iterative directory stack frame `(dir_canon, rel_prefix)`.
+local struct VfsDirFrame { dir_canon: [int], rel_prefix: [int] }
+
+/// Sorts child entry names in `O(n log n)` for deterministic directory traversal order.
+local vfs_dir_sort_names(names: [[int]]) -> [[int]] {
+  items = loop i {
+    initial .arr: [VfsPathOrderItem] = [];
+    while i < names.len;
+    arr' = arr.push(VfsPathOrderItem(key: names[i] else #outOfBounds -> [], idx: i));
+  }.arr;
+  sorted = vfs_sort_path_order(items);
+  loop i {
+    initial .out: [[int]] = [];
+    while i < sorted.len;
+    it = sorted[i] else #outOfBounds -> VfsPathOrderItem(key: [], idx: 0);
+    out' = out.push(it.key);
+  }.out
+}
+
+/// Processes one resolved child entry inside [frame], enforcing confinement, cycles, and cap.
+local vfs_dir_add_child(
+  fs: VfsHostDirFs,
+  frame: VfsDirFrame,
+  rel: [int],
+  link_node: VfsHostNode,
+  canon: [int],
+  max_entries: int,
+  entries: [VfsEntryMeta],
+  stack: [VfsDirFrame],
+) -> ([VfsEntryMeta], [VfsDirFrame]) | VfsError {
+  target = fs.nodes.get(canon) else #notFound -> vfs_host_node_empty();
+  if target.is_dir {
+    if link_node.is_symlink && vfs_path_is_confined_under(canon, frame.dir_canon) {
+      #unsafePath
+    } else if entries.len >= max_entries { #budgetExceeded } else {
+      e = VfsEntryMeta(
+        path: rel,
+        kind: #directory,
+        uncompressed_size: 0,
+        compressed_size: 0,
+        compression: #stored,
+        has_crc32: false,
+        crc32: 0,
+        is_zero_copy_eligible: false,
+      );
+      next_stk = if !link_node.is_symlink {
+        stack.push(VfsDirFrame(dir_canon: canon, rel_prefix: rel))
+      } else { stack };
+      (entries.push(e), next_stk)
+    }
+  } else if target.is_file {
+    if entries.len >= max_entries { #budgetExceeded } else {
+      sz = target.data.len;
+      e = VfsEntryMeta(
+        path: rel,
+        kind: #file,
+        uncompressed_size: sz,
+        compressed_size: sz,
+        compression: #stored,
+        has_crc32: false,
+        crc32: 0,
+        is_zero_copy_eligible: true,
+      );
+      (entries.push(e), stack)
+    }
+  } else { (entries, stack) }
+}
+
+/// Processes a single directory's children iteratively, enforcing symlink confinement and `max_entries`.
+local vfs_dir_scan_children(
+  fs: VfsHostDirFs,
+  root_canon: [int],
+  frame: VfsDirFrame,
+  max_entries: int,
+  entries_in: [VfsEntryMeta],
+  stack_in: [VfsDirFrame],
+) -> ([VfsEntryMeta], [VfsDirFrame]) | VfsError {
+  raw_kids = fs.children.get(frame.dir_canon) else #notFound -> [];
+  kids = vfs_dir_sort_names(raw_kids);
+  st = loop i {
+    initial .entries = entries_in;
+    initial .stack = stack_in;
+    initial .has_err = false;
+    initial .err: VfsError = #ioError;
+    while i < kids.len && !has_err;
+    name = kids[i] else #outOfBounds -> [];
+    rel = if frame.rel_prefix.len == 0 { name } else { vfs_bytes_append(frame.rel_prefix.push(47), name) };
+    link_path = vfs_path_join_canon(frame.dir_canon, name);
+    link_node = fs.nodes.get(link_path) else #notFound -> vfs_host_node_empty();
+    match vfs_resolve_host_path_confined(root_canon, rel, fs.symlinks, fs.existing) {
+      #unsafePath -> {
+        has_err' = true;
+        err' = #unsafePath;
+      },
+      #entryNotFound -> {
+        has_err' = true;
+        err' = #entryNotFound;
+      },
+      (canon is [int]) -> match vfs_dir_add_child(
+        fs,
+        frame,
+        rel,
+        link_node,
+        canon,
+        max_entries,
+        entries,
+        stack,
+      ) {
+        (ne, ns) -> {
+          entries' = ne;
+          stack' = ns;
+        },
+        #unsafePath -> {
+          has_err' = true;
+          err' = #unsafePath;
+        },
+        #budgetExceeded -> {
+          has_err' = true;
+          err' = #budgetExceeded;
+        },
+        _ -> {
+          has_err' = true;
+        },
+      },
+      _ -> {
+        has_err' = true;
+      },
+    };
+  };
+  if st.has_err { st.err } else { (st.entries, st.stack) }
+}
+
+/// Mounts an existing host directory iteratively in sorted canonical order (`DirView::open`).
+///
+/// Rejects non-directory roots (`#notAContainer`), symlink escapes & cycles (`#unsafePath`), and entry counts
+/// exceeding [max_entries] (`#budgetExceeded`).
+///
+/// ## Params
+/// - [fs]: Virtual host directory filesystem.
+/// - [root_canon]: Canonicalized root directory path bytes.
+/// - [max_entries]: Maximum entries allowed in the mounted directory.
+///
+/// ## Returns
+/// Mounted [VfsDirView] or [VfsError].
+vfs_dir_view_open(fs: VfsHostDirFs, root_canon: [int], max_entries: int) -> VfsDirView | VfsError {
+  root_node = fs.nodes.get(root_canon) else #notFound -> vfs_host_node_empty();
+  if !root_node.is_dir { #notAContainer } else {
+    st = loop {
+      initial .entries: [VfsEntryMeta] = [];
+      initial .stack: [VfsDirFrame] = [VfsDirFrame(dir_canon: root_canon, rel_prefix: [])];
+      initial .has_err = false;
+      initial .err: VfsError = #ioError;
+      while stack.len > 0 && !has_err;
+      (rest, frame) = match stack.pop() {
+        #empty -> ([], VfsDirFrame(dir_canon: [], rel_prefix: [])),
+        (r, f) -> (r, f),
+      };
+      match vfs_dir_scan_children(fs, root_canon, frame, max_entries, entries, rest) {
+        (next_entries, next_stack) -> {
+          entries' = next_entries;
+          stack' = next_stack;
+        },
+        #unsafePath -> {
+          has_err' = true;
+          err' = #unsafePath;
+        },
+        #budgetExceeded -> {
+          has_err' = true;
+          err' = #budgetExceeded;
+        },
+        #entryNotFound -> {
+          has_err' = true;
+          err' = #entryNotFound;
+        },
+        _ -> {
+          has_err' = true;
+          err' = #ioError;
+        },
+      };
+    };
+    if st.has_err { st.err } else {
+      sorted = vfs_sort_entries(st.entries);
+      by_path = loop i {
+        initial .m: Map([int], int) = Map();
+        while i < sorted.len;
+        e = sorted[i] else #outOfBounds -> vfs_entry_meta_empty();
+        m' = m.set(e.path, i);
+      }.m;
+      VfsDirView(root_canon:, entries: sorted, by_path:)
+    }
+  }
+}
+
+/// Opens a regular file entry from [view] via confined [TrackedFd] (`DirView::open_entry`).
+///
+/// ## Params
+/// - [view]: Mounted [VfsDirView].
+/// - [fs]: Backing [VfsHostDirFs].
+/// - [path]: Relative entry path bytes.
+/// - [tracker]: Owned [VfsResourceTracker].
+/// - [max_open_fds]: Maximum simultaneously open FDs.
+///
+/// ## Returns
+/// Pair `(VfsSlice, updated_tracker)` or [VfsError].
+vfs_dir_view_open_entry(
+  view: VfsDirView,
+  fs: VfsHostDirFs,
+  path: [int],
+  tracker: VfsResourceTracker,
+  max_open_fds: int,
+) -> (VfsSlice, VfsResourceTracker) | VfsError = match vfs_normalize_entry_path(path) {
+  #unsafePath -> #unsafePath,
+  #ioError -> #unsafePath,
+  #outOfBounds -> #unsafePath,
+  #entryNotFound -> #unsafePath,
+  #notAFile -> #unsafePath,
+  #notAContainer -> #unsafePath,
+  #corruptContainer -> #unsafePath,
+  #corruptChecksum -> #unsafePath,
+  #unsupportedMethod -> #unsafePath,
+  #budgetExceeded -> #unsafePath,
+  #missingTempDirCap -> #unsafePath,
+  #decompressFailed -> #unsafePath,
+  norm -> match view.by_path.get(norm) {
+    #notFound -> match vfs_resolve_host_path_confined(view.root_canon, path, fs.symlinks, fs.existing) {
+      #unsafePath -> #unsafePath,
+      _ -> #entryNotFound,
+    },
+    idx -> {
+      e = view.entries[idx] else #outOfBounds -> vfs_entry_meta_empty();
+      if !vfs_entry_is_file(e.kind) { #notAFile } else {
+        match vfs_resolve_host_path_confined(view.root_canon, norm, fs.symlinks, fs.existing) {
+          #unsafePath -> #unsafePath,
+          #entryNotFound -> #entryNotFound,
+          #ioError -> #ioError,
+          #outOfBounds -> #ioError,
+          #notAFile -> #notAFile,
+          #notAContainer -> #ioError,
+          #corruptContainer -> #ioError,
+          #corruptChecksum -> #ioError,
+          #unsupportedMethod -> #ioError,
+          #budgetExceeded -> #budgetExceeded,
+          #missingTempDirCap -> #ioError,
+          #decompressFailed -> #ioError,
+          canon -> {
+            node = fs.nodes.get(canon) else #notFound -> vfs_host_node_empty();
+            match vfs_tracked_fd_open_confined(
+              view.root_canon,
+              canon,
+              node.is_file,
+              node.data,
+              node.dev,
+              node.ino,
+              node.mtime,
+              tracker,
+              max_open_fds,
+            ) {
+              (fd, t1) -> (vfs_slice_from_file(fd), vfs_tracker_record_zero_copy_slice(t1)),
+              #budgetExceeded -> #budgetExceeded,
+              #unsafePath -> #unsafePath,
+              _ -> #ioError,
+            }
+          },
+        }
+      }
+    },
+  },
+};

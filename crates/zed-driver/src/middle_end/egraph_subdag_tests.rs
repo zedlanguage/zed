@@ -211,7 +211,8 @@ fn guard_rec_dp_ddg_reemit_display_err_and_cryptosafe_fast_path() {
         .map(|r| r.residual_module.clone())
     {
         let mut rep3 = super::super::MiddleEndReport::default();
-        let _ = super::super::guard::run_wave_o8_and_loop_nest_passes(&mut m3, &mut rep3);
+        let _ = super::super::guard::run_wave_o8_pre_fusion_passes(&mut m3, &mut rep3);
+        let _ = super::super::guard::run_loop_nest_passes(&mut m3, &mut rep3);
     }
     let mut bad_mod = opt.clone();
     bad_mod.entry = Some(zed_zir::FuncId(999));

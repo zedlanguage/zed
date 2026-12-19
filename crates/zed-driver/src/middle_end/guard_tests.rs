@@ -152,3 +152,55 @@ fn guard_all_funcs_cryptosafe_and_ad_opt_cryptosafe_skip() {
     assert!(reemit_ddg_and_rc(&mut bad_in, &mut bad_rc, &unit.interner, false).is_err());
     assert!(reemit_ddg_and_rc(&mut bad_in, &mut bad_rc, &unit.interner, true).is_err());
 }
+
+#[test]
+fn guard_fuel_gates_loop_nest_and_propagates_errors() {
+    let src = "@fuel(3)\nfuel_loop3(n: int) -> int | #fuelExhausted = loop t { while t < n; initial .s = 0; s' = s + t + 1; }.s;\nmain() -> int = fuel_loop3(5) else #fuelExhausted -> 70;\n";
+    let unit = crate::compile_source("guard_fuel_gate", src, crate::CompileConfig::default())
+        .expect("compile");
+    assert!(!unit.has_errors());
+    let mut m_allow_false = unit.elaborated().expect("elab").module.clone();
+    let mut rc = unit.elaborated().expect("elab").rc_plan.clone();
+    let mut rep = MiddleEndReport::default();
+    let nodes_before = m_allow_false.nodes.len();
+    run_wave_o8_fusion_and_loop_nests(
+        &mut m_allow_false,
+        &mut rc,
+        &unit.interner,
+        false,
+        false,
+        false,
+        &mut rep,
+    )
+    .expect("allow=false ok");
+    assert_eq!(rep.nested_reductions_hoisted, 0);
+    assert!(m_allow_false.nodes.len() <= nodes_before + 32);
+
+    // Hit L267 (reemit_ddg_and_replan_rc error inside run_wave_o8_fusion_and_loop_nests)
+    let mut bad = m_allow_false.clone();
+    if let Some(f) = bad.funcs.get_mut(zed_zir::FuncId(0)) {
+        f.body = zed_zir::RegionId(u32::MAX);
+    }
+    assert!(
+        run_wave_o8_fusion_and_loop_nests(
+            &mut bad,
+            &mut rc,
+            &unit.interner,
+            false,
+            false,
+            true,
+            &mut rep,
+        )
+        .is_err()
+    );
+
+    // Hit L141 (run_stream_fuse_pass error propagation inside run_reactive_and_stream_passes)
+    let mut bad_stream = zed_zir::ZirModule::new();
+    bad_stream.stream_plans.push(zed_zir::StreamPlan {
+        stages: Vec::new(),
+        outputs: vec![zed_zir::StreamStageId(0)],
+    });
+    assert!(
+        run_reactive_and_stream_passes(&mut bad_stream, &mut rc, &unit.interner, &mut rep).is_err()
+    );
+}

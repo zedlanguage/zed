@@ -1,0 +1,9 @@
+//! expect-reject: E_CRYPTOSAFE_UNBOUNDED_INT
+//!
+//! Unbounded big-int arithmetic inside `@cryptosafe` has data-dependent limb timing and is rejected.
+//!
+//! - Ports: crates/zed-check/tests/cryptosafe_width.rs
+
+/// Uses unbounded `int` on a `#secret` value inside `@cryptosafe`.
+@cryptosafe
+bad_unbounded_int(a: int with taint(#secret), b: int with taint(#secret)) -> int = a + b;

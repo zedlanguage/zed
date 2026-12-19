@@ -268,7 +268,9 @@ pub(super) fn run_wave_o8_fusion_and_loop_nests(
         needs_rc = false;
     }
     let _ = super::ump8_carrier_codec_pass::run_pass(opt, rc, interner, allow, report)?;
-    needs_rc |= run_loop_nest_passes(opt, report)?;
+    if allow {
+        needs_rc |= run_loop_nest_passes(opt, report)?;
+    }
     report.ml = crate::ml_pass::run_ml_pushdown_planners(opt);
     if needs_rc {
         reemit_ddg_and_replan_rc(opt, rc, interner, had_ddg || !opt.ddg_ranks.is_empty())?;
@@ -276,15 +278,6 @@ pub(super) fn run_wave_o8_fusion_and_loop_nests(
     Ok(())
 }
 
-#[cfg(test)]
-pub(super) fn run_wave_o8_and_loop_nest_passes(
-    opt: &mut ZirModule,
-    report: &mut MiddleEndReport,
-) -> Result<bool, DriverError> {
-    let a = run_wave_o8_pre_fusion_passes(opt, report)?;
-    let b = run_loop_nest_passes(opt, report)?;
-    Ok(a | b)
-}
 fn reemit_ddg_and_rc(
     opt: &mut ZirModule,
     rc: &mut zed_zir::ModuleRcPlan,

@@ -1,0 +1,9 @@
+//! expect-reject: E_FFI_UNREPRESENTABLE_TYPE
+//!
+//! Unbounded `int` is not C-ABI representable on `@export("c")` functions.
+//!
+//! - Ports: crates/zed-check/tests/r7_ffi.rs
+
+/// Uses unbounded `int` on an `@export("c")` signature.
+@export("c")
+bad_ffi_unbounded(x: int) -> i32 = i32(x);

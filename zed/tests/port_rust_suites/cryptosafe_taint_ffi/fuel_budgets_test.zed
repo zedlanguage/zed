@@ -1,0 +1,73 @@
+//! Pure-Zed port of `@fuel(n)` deterministic budget enforcement across self-recursion, growing recursion,
+//! mutual-recursion SCCs, `loop` back-edges, and `else #fuelExhausted` recovery.
+//!
+//! - Ports: crates/zed-driver/tests/r4_surface_fuel_parity.rs
+//! - Ports: crates/zed-kernel/tests/eval_fuel_r2.rs
+//! - Ports: crates/zed-codegen/tests/fuel_r2_regressions.rs
+
+/// Exact boundary self-recursion: `@total @fuel(5)` allows 5 recursive calls, exhausts at 6.
+@total
+@fuel(5)
+fuel_down5(n: int) -> int | #fuelExhausted = if n <= 0 { 42 } else { fuel_down5(n - 1) } test {
+  0 -> 42,
+  1 -> 42,
+  5 -> 42,
+}
+
+/// Unbounded growing recursion terminates deterministically with `#fuelExhausted` at runtime.
+@total
+@fuel(2)
+fuel_grow2(n: int) -> int | #fuelExhausted = if n >= 64 { 7 } else { fuel_grow2(n * 2) } test {
+  64 -> 7,
+  32 -> 7,
+  16 -> 7,
+}
+
+/// Mutual recursion SCC `ping <-> pong` sharing ONE `@fuel(5)` budget across both peers.
+@fuel(5)
+fuel_ping(n: int) -> int | #fuelExhausted = if n <= 0 { 10 } else { fuel_pong(n - 1) } test {
+  0 -> 10,
+  4 -> 10,
+  5 -> 20,
+}
+
+/// Peer of `fuel_ping` in the same `@fuel(5)` mutual-recursion SCC.
+@fuel(5)
+fuel_pong(n: int) -> int | #fuelExhausted = if n <= 0 { 20 } else { fuel_ping(n - 1) } test {
+  0 -> 20,
+  4 -> 20,
+  5 -> 10,
+}
+
+/// Surface `loop` under `@fuel(3)`: 4 iterations = 3 back-edges (ok), 5 iterations exhausts.
+@fuel(3)
+fuel_loop3(n: int) -> int | #fuelExhausted = loop t {
+  while t < n;
+  initial .s = 0;
+  s' = s + t + 1;
+}.s test { 0 -> 0, 1 -> 1, 4 -> 10 }
+
+/// Explicit bounded Collatz under `@fuel(64)` verifying explicit + runtime budget composition.
+@fuel(64)
+fueled_collatz(n: int, budget: int) -> int | #fuelExhausted = if n <= 1 { 0 } else if budget <= 0 {
+  #fuelExhausted
+} else {
+  next = if n mod 2 == 0 then n div 2 else n * 3 + 1;
+  match fueled_collatz(next, budget - 1) { #fuelExhausted -> #fuelExhausted, s -> s + 1 }
+} test { (1, 10) -> 0, (6, 64) -> 8, (27, 4) -> #fuelExhausted }
+
+/// Caller recovery via `else #fuelExhausted -> fallback`.
+recover_down(n: int) -> int = fuel_down5(n) else #fuelExhausted -> -1 test { 0 -> 42, 3 -> 42, 5 -> 42 }
+
+/// Deterministic checksum entrypoint verifying all `@fuel(n)` exhaustion boundaries across 4 tiers.
+main() -> int {
+  a = recover_down(5);
+  b = recover_down(6);
+  c = fuel_grow2(1) else #fuelExhausted -> 100;
+  d = fuel_ping(5) else #fuelExhausted -> 0;
+  e = fuel_ping(6) else #fuelExhausted -> 50;
+  f = fuel_loop3(4) else #fuelExhausted -> 0;
+  g = fuel_loop3(5) else #fuelExhausted -> 70;
+  h = fueled_collatz(6, 64) else #fuelExhausted -> 0;
+  a + b + c + d + e + f + g + h
+}

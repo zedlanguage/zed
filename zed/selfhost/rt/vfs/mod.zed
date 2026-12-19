@@ -1,0 +1,119 @@
+//! Mirrors: crates/zed-rt/src/vfs.rs
+
+import rt.vfs.archive_bridge.{
+  VfsArchiveErrKind,
+  VfsArchiveLimits,
+  VfsDecodedArchiveItem,
+  VfsMemArchiveView,
+  vfs_archive_limits_for,
+  vfs_map_archive_err,
+  vfs_mem_archive_build,
+  vfs_mem_archive_open_entry,
+  vfs_open_compressed_tar_stream,
+  vfs_sniff_bzip2,
+  vfs_sniff_gzip,
+  vfs_sniff_rar,
+  vfs_sniff_xz,
+};
+import rt.vfs.budget.{
+  InflationBudgetConfig,
+  MaterializationPlan,
+  NestedInflationAllowance,
+  TempDirCap,
+  VfsCachePolicy,
+  VfsResourceStats,
+  VfsResourceTracker,
+  vfs_allowance_check_declared_ratio,
+  vfs_allowance_enter_nested,
+  vfs_allowance_new,
+  vfs_allowance_reserve_inflated_bytes,
+  vfs_cache_policy_decide,
+  vfs_cache_policy_default,
+  vfs_inflation_budget_default,
+  vfs_temp_dir_cap_new,
+  vfs_tracker_new,
+  vfs_tracker_snapshot,
+};
+import rt.vfs.cache.{
+  VfsCacheKey,
+  VfsCacheStats,
+  VfsSliceCache,
+  vfs_cache_clear,
+  vfs_cache_evict_spill_for,
+  vfs_cache_get,
+  vfs_cache_insert,
+  vfs_cache_key_new,
+  vfs_cache_new,
+  vfs_cache_stats,
+};
+import rt.vfs.container.{
+  VfsDriverKind,
+  VfsMountContext,
+  VfsMountInner,
+  VfsWalkEntry,
+  vfs_mount_ctx_enter_nested,
+  vfs_mount_ctx_new,
+  vfs_mount_entries,
+  vfs_mount_get_entry,
+  vfs_mount_open_dir,
+  vfs_mount_open_entry,
+  vfs_mount_open_nested,
+  vfs_mount_open_slice,
+  vfs_mount_resolve_chain,
+  vfs_mount_walk_recursive,
+  vfs_registry_sniff_driver,
+  vfs_should_probe_nested,
+};
+import rt.vfs.deflate.{vfs_inflate_deflate_streaming};
+import rt.vfs.deflate_huff.{VfsCrc32Hasher, vfs_crc32_ieee};
+import rt.vfs.dir_view.{VfsDirView, VfsHostDirFs, vfs_dir_view_open, vfs_dir_view_open_entry};
+import rt.vfs.error.{AccessHint, CompressionCodec, VfsEntryKind, VfsEntryMeta, VfsError};
+import rt.vfs.fd_pool.{
+  TrackedFd,
+  TrackedSpillFd,
+  vfs_tracked_fd_close_once,
+  vfs_tracked_fd_open,
+  vfs_tracked_fd_open_confined,
+  vfs_tracked_spill_close_once,
+  vfs_tracked_spill_create,
+};
+import rt.vfs.path.{
+  vfs_normalize_entry_path,
+  vfs_normalize_path,
+  vfs_resolve_host_path_confined,
+  vfs_split_chain,
+};
+import rt.vfs.slice.{
+  SliceBackingKind,
+  VfsSlice,
+  vfs_slice_from_bytes,
+  vfs_slice_from_file,
+  vfs_slice_from_spill,
+  vfs_slice_identity,
+  vfs_slice_read_all,
+  vfs_slice_read_at,
+  vfs_slice_read_exact_at,
+  vfs_slice_subslice,
+};
+import rt.vfs.tar_view.{VfsTarView, vfs_tar_sniff, vfs_tar_view_open, vfs_tar_view_open_entry};
+import rt.vfs.zip_parse.{
+  VfsEocdInfo,
+  VfsZipRecord,
+  vfs_zip_apply_zip64_extra,
+  vfs_zip_find_eocd,
+  vfs_zip_parse_central_directory,
+  vfs_zip_reject_overlapping_spans,
+};
+import rt.vfs.zip_view.{
+  VfsZipOpenResult,
+  VfsZipView,
+  vfs_zip_sniff,
+  vfs_zip_view_open,
+  vfs_zip_view_open_entry,
+};
+
+/// Returns the number of pure-Zed VFS runtime mirror modules in `zed/selfhost/rt/vfs/`.
+///
+/// ## Returns
+/// `13` (matching all 13 production Rust modules in `crates/zed-rt/src/vfs/*.rs`).
+vfs_selfhost_module_count() -> int = 13;

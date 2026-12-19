@@ -1,0 +1,13 @@
+//! expect-reject: E_FUEL_SCC_MISMATCH
+//!
+//! Mutually recursive SCC peers must declare identical `@fuel(n)` budgets.
+//!
+//! - Ports: crates/zed-driver/tests/r4_r3_w1_fuel_regressions.rs
+
+/// First peer of a mutual-recursion SCC with `@fuel(5)`.
+@fuel(5)
+bad_ping(n: int) -> int | #fuelExhausted = if n <= 0 { 1 } else { bad_pong(n - 1) };
+
+/// Second peer of the same SCC declaring mismatched `@fuel(3)`.
+@fuel(3)
+bad_pong(n: int) -> int | #fuelExhausted = if n <= 0 { 2 } else { bad_ping(n - 1) };

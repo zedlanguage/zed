@@ -1,0 +1,105 @@
+//! Pure-Zed `1x -> 8x` hardware-PMU scaling kernels for `@cryptosafe`, `PortCaps`, `@fuel`,
+//! `@noalloc`/`@stack`, and FFI layout packing.
+//!
+//! - `bench_o1_noalloc_crypto_select`: O(1), `BytesExpectation::ExpectZero`, `<= 1.5x`.
+//! - `bench_linear_zero_cryptosafe_scan`: O(n), `BytesExpectation::ExpectZero`, `<= 9.0x`.
+//! - `bench_linear_zero_fuel_loop`: O(n), `BytesExpectation::ExpectZero`, `<= 9.0x`.
+//! - `bench_linear_zero_portcaps_narrow`: O(n), `BytesExpectation::ExpectZero`, `<= 9.0x`.
+//! - `bench_linear_alloc_ffi_layout_pack`: O(n), `BytesExpectation::MustAllocate`, `<= 9.0x`.
+
+/// O(1) `@noalloc @stack(bytes: 128)` constant-time mix kernel (independent of [n]).
+@noalloc
+@stack(bytes: 128)
+bench_o1_noalloc_crypto_select(n: int) -> int {
+  bit = n mod 2;
+  hi = (n * 7 + 13) mod 256;
+  lo = (n * 11 + 29) mod 256;
+  sel = if bit == 1 then hi else lo;
+  (sel + 90) mod 256
+} test { 0 -> 119, 1 -> 110, 1024 -> 119 }
+
+/// O(1) `@cryptosafe @noalloc @stack(bytes: 256)` branchless secret-select helper.
+@cryptosafe
+@noalloc
+@stack(bytes: 256)
+ct_scan_step(
+  bit: int[0..=1] with taint(#secret),
+  a: int[0..=255] with taint(#secret),
+  b: int[0..=255] with taint(#secret),
+) -> int[0..=255] = if bit == 1 then a else b;
+
+/// O(n) zero-alloc constant-time accumulation loop over [n] rounds.
+@noalloc
+@stack(bytes: 256)
+bench_linear_zero_cryptosafe_scan(n: int) -> int = loop i {
+  initial .acc = 0;
+  while i < n;
+  bit = i mod 2;
+  hi = (i * 3 + 5) mod 256;
+  lo = (i * 5 + 11) mod 256;
+  v = if bit == 1 then hi else lo;
+  acc' = (acc + v) mod 1048576;
+}.acc test { 0 -> 0, 4 -> 54, 8 -> 172 }
+
+/// O(n) `@fuel(65536) @noalloc @stack(bytes: 256)` deterministic fueled loop.
+@fuel(65536)
+@noalloc
+@stack(bytes: 256)
+fueled_accum(n: int) -> int | #fuelExhausted = loop i {
+  initial .acc = 0;
+  while i < n;
+  acc' = (acc + i * 3 + 1) mod 1048576;
+}.acc;
+
+/// Wrapper invoking `fueled_accum` with `else #fuelExhausted -> -1`.
+@noalloc
+@stack(bytes: 256)
+bench_linear_zero_fuel_loop(n: int) -> int = fueled_accum(n) else #fuelExhausted -> -1 test {
+  0 -> 0,
+  4 -> 22,
+  8 -> 92,
+}
+
+/// O(n) zero-alloc `PortCaps` monotonic narrowing & permission-check loop.
+@noalloc
+@stack(bytes: 256)
+bench_linear_zero_portcaps_narrow(n: int) -> int = loop i {
+  initial .acc = 0;
+  while i < n;
+  parent = (i * 17 + 31) mod 1024;
+  req = (i * 29 + 7) mod 1024;
+  eff = if req < parent then req else parent;
+  ok = if eff <= parent then 1 else 0;
+  acc' = acc + ok + eff mod 8;
+}.acc test { 0 -> 0, 4 -> 18, 8 -> 40 }
+
+/// O(n) allocating FFI layout table packing (`MustAllocate` scaling kernel).
+bench_linear_alloc_ffi_layout_pack(n: int) -> int {
+  seed: [int] = [];
+  offs = loop i {
+    initial .xs, .off = (seed, 0);
+    while i < n;
+    al = if i mod 2 == 0 then 8 else 4;
+    rem = off mod al;
+    a_off = if rem == 0 then off else off + (al - rem);
+    xs' = xs.push(a_off);
+    off' = a_off + al;
+  }.xs;
+  loop i {
+    initial .acc = 0;
+    while i < offs.len;
+    v = offs[i] else #outOfBounds -> 0;
+    acc' = (acc + v) mod 1048576;
+  }.acc
+} test { 0 -> 0, 4 -> 48, 8 -> 224 }
+
+/// Deterministic smoke entrypoint for 4-way differential parity.
+main() -> int {
+  a = bench_o1_noalloc_crypto_select(7);
+  b = bench_linear_zero_cryptosafe_scan(16);
+  c = bench_linear_zero_fuel_loop(16);
+  d = bench_linear_zero_portcaps_narrow(16);
+  e = bench_linear_alloc_ffi_layout_pack(16);
+  f = ct_scan_step(1, 200, 11);
+  a + b + c + d + e + f
+}
