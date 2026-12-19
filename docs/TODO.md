@@ -2,7 +2,7 @@
 
 This document is the single consolidated roadmap and backlog for [`ZedPL/zedc`](https://github.com/ZedPL/zedc) and its companion repositories ([`ZedPL/libzed`](https://github.com/ZedPL/libzed) and [`ZedPL/zed-benchmarks`](https://github.com/ZedPL/zed-benchmarks)). It unifies the active path to full self-hosting, Rust retirement, and the `v0.0.1` 7-target release with long-term compiler, runtime, verification, web-server, and ecosystem initiatives.
 
-> **Execution Phase Order:** (1) Close all remaining `zed/selfhost/**` and `zed/backend/**` stubs and freeze Rust compiler edits; (2) execute the **line-by-line semantic Rust ↔ Zed equivalence audit** across `crates/` vs `zed/selfhost/` + `zed/backend/` **last** (only after Rust is frozen, so no later Rust edits invalidate the audit), alongside bit-identical `stage0 == stage1`, hermetic `stage1 -> stage2 == stage3` fixpoint, and Wheeler DDC verification; (3) archive `rust-bootstrap-v0.1` and retire the Rust compiler; (4) execute the full post-retirement optimization blitz in self-hosted Zed so Zed beats C/C++/Rust across every benchmark.
+> **Execution Phase Order:** (1) Close all remaining `zed/selfhost/**` and `zed/backend/**` stubs and freeze Rust compiler edits; (2) execute the **line-by-line semantic Rust ↔ Zed equivalence audit** across `crates/` vs `zed/selfhost/` + `zed/backend/` **last** (only after Rust is frozen, so no later Rust edits invalidate the audit), alongside bit-identical `stage0 == stage1`, hermetic `stage1 -> stage2 == stage3` fixpoint, and Wheeler DDC verification; (3) archive `rust-bootstrap-v0.1` and retire the Rust compiler; (4) execute §9.2 Core Minimization and the §9.5 full/deep optimization blitz in self-hosted Zed so `zedc` beats C/C++/Rust across every benchmark (both `< C`-tiny and `> C`-performant), followed by the **3-way from-scratch compiler self-build showdown** (`cargo` -> `zedc-Rust` vs. `zedc-Rust` -> `zedc-Zed` vs. `zedc-Zed` -> `zedc-Zed`: LOC compiled, `1C/2C/4C/8C/16C` compile time, and `1C` max RSS); (5) execute §9.6 full post-optimization re-fuzzing across the self-hosted Zed compiler, adding a permanent targeted regression test for every bug discovered by fuzzing or any other means.
 
 ---
 
@@ -214,13 +214,34 @@ Full normative engineering specification: [`design/05-compilation-and-runtime/04
   - Cover every subsystem: collections/maps/BiMaps/sets/strings/ropes/UTF-8, ADTs & deep pattern matching, closures & zero-RAM cross-function producer-consumer fusion pipelines, DBSP reactive/incremental queries & $d$-D wavefront DP, `struct ... grammar` binary & text parsers/serializers, exact `int`/`BigInt`/`rat` + 15 GPU/CPU float formats + sub-byte ints, Hurwitz algebras (`complex`/`quat`/`oct`) + tensors/linalg/ML + built-in AD (`grad`/`jvp`/`vjp`/`hvp`), graph algorithms, SMT/concolic solver kernels, `@cryptosafe` crypto primitives, `EventLoop`/channels/HTTP/WebSocket/gRPC servers, `1..16`-core parallel work-stealing, `wasm32-wasip1`, and compile-time `S0` partial evaluation.
 - [ ] **Full-swarm general-purpose compiled-code speed push (including full live pure-Zed cross-function fusion):** Optimize pure-Zed `zedc` across middle-end RVSDG/ZIR optimization — ensuring full live IR-rewriting cross-function producer-consumer collection fusion (`cross_fn_fuse`: vertical chains, horizontal fan-out, range generators, zipped producers, plus extending to map/nested/general producers), Weld loop fusion, `rec_fuse`, `stream_fuse`, Perceus `RC == 1` in-place reuse & unboxing, `S0` PE specialization, loop/SLP vectorization, register allocation, inlining, and native `x64_full` / `arm64_full` / `wasm_full` lowering (strictly general-purpose compiler optimizations, zero benchmark-specific hacks) to beat the idiomatic C baselines decisively across the entire expanded suite.
 - [ ] **Full-swarm tiny-binary push across all 6 native targets + WASI:** Push interprocedural `S0` runtime tree-shaking, dead-code/dead-data elimination, Tier-0/Tier-1 static-syscall & minimal-runtime emission, symbol/`.rodata`/table deduplication, compact unwind/EH metadata, and linker compaction to make standalone compiled binaries as tiny as possible across small utilities, parsers, servers, and large programs.
+- [ ] **3-Way From-Scratch Compiler Self-Build Showdown (`cargo` → `zedc-Rust` vs. `zedc-Rust` → `zedc-Zed` vs. `zedc-Zed` → `zedc-Zed`, immediately once §9.5 achieves `< C`-tiny & `> C`-performant code):**
+  - Run three strictly cold, from-scratch (empty build/cache dir, zero incremental reuse) full compiler builds on the same quiet hardware:
+    1. **`cargo` building `zedc-Rust` from scratch** from the snapshotted archived `rust-bootstrap-v0.1` tag (`--release`).
+    2. **That built `zedc-Rust` compiling `zedc-Zed` from scratch** (Stage 1).
+    3. **That built `zedc-Zed` compiling itself (`zedc-Zed` → `zedc-Zed`) from scratch** (Stage 2, plus verifying bit-identical fixpoint).
+  - Measure and publish an apples-to-apples report comparing all three builds on:
+    1. **Lines of code compiled** (total LOC, SLOC, and file count across the full compiled compiler graph).
+    2. **Wall-clock compile time across `1C / 2C / 4C / 8C / 16C`** (pinned core counts, `CARGO_BUILD_JOBS=N` / `ZED_THREADS=N`, plus parallel scaling efficiency & retired instructions).
+    3. **Peak Max RSS at `1C`** during compilation (`Maximum resident set size` / `ru_maxrss`).
 - [ ] **Mandatory Equivalence & $\le O(n \log n)$ Scaling Gate on EVERY Change:** Every optimization and binary-size change MUST include:
   1. **Correctness & completeness unit tests + before/after equivalence verification:** Prove bit-for-bit identical results and identical test pass outcomes before vs. after across all execution tiers (`--interp == --opt off == --opt release == stripped AOT ELF` + selfhost `stage2 == stage3`).
   2. **Strict $\le O(n \log n)$ hardware-PMU scaling proofs (`ZED_BENCH_REQUIRE_PMU=1`):** Verify both the compiler pass and generated runtime code scale at **at most $O(n \log n)$** (`1x -> 8x` PMU instructions & heap bytes `<= 9.0x` preferred / `< 10.5x` hard cap for $`O(n)`$ / $`O(n \log n)`$, `<= 1.5x` for $`O(1)`$, `<= 2.0x` for $`O(\log n)`$) with fail-closed negative controls proving every check can fail, plus recorded before/after wall/instruction speedups and stripped ELF byte reductions.
 
 ---
 
-## 10. Post-`v0.0.1` Compiler, Runtime, Verification & Deferred-Target Backlog *(After §9.5 Sprint)*
+## 9.6 Post-Optimization Full Re-Fuzzing & Mandatory Regression-Test Gate *(Immediately After §9.5 Sprint — Strictly Before §§10–14)*
+
+*(Starts immediately once the §9.5 full/deep optimization sprint converges with `zedc` beating C across every benchmark — strictly after the full Rust↔Zed equality sweep, Rust retirement, §9.2 Core Minimization, and §9.5 optimization blitz.)*
+
+- [ ] **Full Post-Optimization Fuzzing Sweep on Pure-Zed Self-Hosted `zedc`:**
+  - Re-run the entire SMT concolic (`libzed.fuzz_smt`), structure-aware, grammar-mutation, UMP/Perceus aliasing, fusion, codegen, and 4-way differential fuzzing battery (`--interp == --opt off == --opt release == stripped AOT ELF < 1 MB`, `ZED_RT_ASSERT_UNIQUE=1`, `live_objects() == 0`, `unique_poison_trips() == 0`, plus self-hosted `stage2 == stage3` fixpoint) directly against the fully optimized pure-Zed self-hosted `zedc` compiler.
+  - Extend the fuzzing generators to explicitly target every new optimization, lowering, vectorization, arena/stack placement, register-allocation, and fusion path introduced during §9.2 and §9.5 so zero soundness, memory-safety, numerical, or miscompilation regressions survive.
+- [ ] **Standing Mandatory Regression-Test Policy (All Phases, Fuzzing & Non-Fuzzing Defects):**
+  - Every bug, miscompilation, panic, leak, certificate rejection, or edge-case failure discovered — whether via fuzzing, differential parity, cross-review, PMU benchmarking, or manual inspection — MUST land paired with a minimized, permanent, targeted regression test (executed in the standard test suite under `ZED_RT_ASSERT_UNIQUE=1`, plus a fail-closed negative control or verifier guard where applicable) proving the failure mode can never regress in the future.
+
+---
+
+## 10. Post-`v0.0.1` Compiler, Runtime, Verification & Deferred-Target Backlog *(After §9.5–§9.6 Sprints)*
 
 ### 10.0 Two-Axis `S0` Compiler Specialization (`HostSpec × TargetProfile`), Modular Entry Points & Compact Release Matrix *(Immediately After §9.5)*
 - [x] **Authoritative §10.0 Architecture Specification (`#100`):** Landed [`docs/TWO_AXIS_COMPILER_SPECIALIZATION.md`](TWO_AXIS_COMPILER_SPECIALIZATION.md) alongside [`design/05-04 Part 2 §7.7`](../design/05-compilation-and-runtime/04-codegen-and-targets-part2.md#77-two-axis-s0-compiler-specialization-hostspec--targetprofile-modular-entry-points--compact-release-matrix).

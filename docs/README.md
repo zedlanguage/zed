@@ -6,7 +6,7 @@ Long-form conceptual guides and walkthroughs live in the canonical **[`ZedPL/zed
 
 **Current Ground-Truth Status on `main`:**
 - **Coverage, Formal Soundness & Adversarial Fuzzing:** **`22/22` Rust crates closed** (`>= 95.00%` unrounded R/F/L coverage), **`1,327` zero-trust Lean 4 theorems** (`1,327` `#guard_msgs in #print axioms` guards, `1,358` definitions, `lean --trust=0 -DwarningAsError=true`, `v4.36.0`, through Wave 13), and **Wave 7 76-program 4-way differential SMT fuzzer** (`fuzz_wave7_sroa_smallstr_fastmod_*`).
-- **Agent & Editor Tooling (`#110`):** LSP-backed MCP `2024-11-05` server (`zedc mcp`) exposing **19 tools** (7 core compiler/skill tools + **12 `lsp_*` semantic tools**), `resources/*` (`zed://prompt/authoring`, `zed://skills/index`, `zed://skills/<topic>`), and `prompts/*` (`zed-authoring`, `zed-skill`) serving [`design/ZED_AUTHORING_PROMPT.md`](../design/ZED_AUTHORING_PROMPT.md) and embedded compiler skills.
+- **Agent & Editor Tooling (`#110`):** LSP-backed MCP `2024-11-05` server (`zedc mcp`) exposing **19 tools** (7 core compiler/skill tools + **12 `lsp_*` semantic tools**), `resources/*` (`zed://prompt/authoring`, `zed://docs/cli-reference`, `zed://grammar/full`, `zed://skills/index`, `zed://skills/<topic>`), and `prompts/*` (`zed-authoring`, `zed-engineering`, `zed-cli`, `zed-grammar`, `zed-skill`) serving [`design/ZED_AUTHORING_PROMPT.md`](../design/ZED_AUTHORING_PROMPT.md), [`docs/CLI_REFERENCE.md`](CLI_REFERENCE.md), the full normative PEG grammar, and embedded compiler skills.
 - **Performance & Correctness Waves (`#111`–`#144`):** `118.59x` multi-level nested-record `Theta` SROA + loop-depth hot inlining, `42.53x` serial `ParBool` fast path + 64B cache-padded `HeartbeatDeque` + zero-copy tiled wavefront, `12.33x` inline 112-bit register `SmallStr`/`SmallBytes` slicing, `BiMap .inv` UFCS resolution & constant-folding, `O(N)` `ArrayPush` `flatMap` + direct-array `SeqOrderedValues` elision, `FlatMap`/`PMap`/`PVec`/`PAM` unique-owner fast paths, and `O(1)` undo-trail `ScopeStack` + `O(log F)` foreign lookup + CSR `scope_edges` + zero-alloc export hashing.
 
 ---
@@ -32,6 +32,7 @@ Long-form conceptual guides and walkthroughs live in the canonical **[`ZedPL/zed
 
 | Document | Purpose |
 | --- | --- |
+| [`CLI_REFERENCE.md`](CLI_REFERENCE.md) | Complete reference for every `zedc` global switch, subcommand, flag, shorthand, and environment variable (also served by `zedc mcp` at `zed://docs/cli-reference`). |
 | [`BOOTSTRAPPING.md`](BOOTSTRAPPING.md) | Step-by-step `v0.0.1` self-rebuild, hermetic `stage2 == stage3` fixpoint, Wheeler DDC, and 7-target cross-compilation commands. |
 | [`RELEASE_NOTES_v0.0.1.md`](RELEASE_NOTES_v0.0.1.md) | `v0.0.1` multi-platform release summary, artifact matrix, and checksum verification instructions. |
 | [`TODO.md`](TODO.md) | Active pre-`v0.0.1` and post-retirement engineering backlog (`§9.1 -> §9.2 -> §9.5 -> §10.0`). |

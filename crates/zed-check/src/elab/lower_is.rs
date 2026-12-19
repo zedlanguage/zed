@@ -330,6 +330,7 @@ impl SpecBuilder<'_> {
                 };
                 out.push(Self::push_carrier(nodes, c));
             }
+            TypeNode::BiMap { .. } => out.push(Self::push_carrier(nodes, TypeTestCarrier::Map)),
             TypeNode::Fn { .. } => out.push(Self::push_carrier(nodes, TypeTestCarrier::Fn)),
             other => return Self::enter_set_comb_type(other, work),
         }

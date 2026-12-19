@@ -109,6 +109,14 @@ pub fn lower_const_maps_validated(
                 &mut report,
             );
         }
+        if report.dead_maps_eliminated > 0 && !module.remaps.is_empty() {
+            module.remaps.retain(|info| {
+                module
+                    .nodes
+                    .get(info.node)
+                    .is_some_and(|n| n.kind == NodeKind::Prim(info.op.expected_prim()))
+            });
+        }
     }
     report
 }

@@ -203,11 +203,14 @@ fn enter_compound_type_node(
             work.push(TyStep::Enter(*elem));
         }
         TypeNode::Morphism {
-            permission, val, ..
-        } => {
+            permission: key,
+            val,
+            ..
+        }
+        | TypeNode::BiMap { key, val, .. } => {
             work.push(TyStep::Finish(id, TyFrame::Map));
             work.push(TyStep::Enter(*val));
-            work.push(TyStep::Enter(*permission));
+            work.push(TyStep::Enter(*key));
         }
         TypeNode::Tuple(items) => {
             work.push(TyStep::Finish(id, TyFrame::Tuple(items.len())));

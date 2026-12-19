@@ -333,7 +333,11 @@ pub(crate) fn extract_cpw_shape(arena: &mut TypeArena, pure_r: TypeId) -> Option
     if matches!(arena.get(pure_r), Some(TypeNode::Bytes)) {
         Some(bytes_shape(arena))
     } else {
-        extract_order_coll_shape(arena, pure_r)
+        let mut shape = extract_order_coll_shape(arena, pure_r)?;
+        if matches!(arena.get(pure_r), Some(TypeNode::Range { .. })) {
+            shape.is_array = true;
+        }
+        Some(shape)
     }
 }
 

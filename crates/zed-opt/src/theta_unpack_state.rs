@@ -17,7 +17,7 @@
 #![forbid(unsafe_code)]
 
 use zed_ds::Id;
-use zed_hash::{FastHashMap, FastHashSet};
+use zed_hash::FastHashSet;
 use zed_intern::SymId;
 use zed_zir::{
     ConstVal, EdgeFact, NodeId, NodeKind, PrimOp, RegionId, ValueId, ValueOrigin, ZirError,
@@ -26,6 +26,12 @@ use zed_zir::{
 
 use crate::theta_unpack_rewrite::unpack_single_theta;
 use crate::wave_o8_util::{compute_region_preorder_and_crypto, push_child_regions};
+
+#[path = "theta_unpack_with.rs"]
+mod with_chain;
+#[cfg(test)]
+#[path = "theta_unpack_with_tests.rs"]
+mod with_chain_tests;
 
 /// Maximum aggregate arity unpacked per `Theta` carried state slot.
 pub const MAX_UNPACK_ARITY: usize = 32;
@@ -187,127 +193,6 @@ fn extract_record_make_fields(
     Some((keys, vals))
 }
 
-struct RecordWithChain {
-    base: ValueId,
-    makes: Vec<(NodeId, ValueId)>,
-    updates: FastHashMap<SymId, ValueId>,
-    last_nid: Option<NodeId>,
-}
-
-fn walk_record_with_chain(
-    module: &ZirModule,
-    body_rid: RegionId,
-    start: ValueId,
-) -> Option<RecordWithChain> {
-    let mut chain_makes = Vec::new();
-    let mut updates: FastHashMap<SymId, ValueId> = FastHashMap::default();
-    let mut cur = start;
-    let mut last_with_nid = None;
-    for _ in 0..=(MAX_UNPACK_ARITY * 2) {
-        let def = module.values.get(cur)?;
-        if def.region != body_rid {
-            break;
-        }
-        let ValueOrigin::NodeOutput { node: nid, .. } = def.origin else {
-            break;
-        };
-        let Some(NodeKind::Prim(PrimOp::RecordWith(sym))) = module.nodes.get(nid).map(|n| n.kind)
-        else {
-            break;
-        };
-        let ins = module.node_inputs(nid).unwrap_or(&[]);
-        if ins.len() != 2 {
-            return None;
-        }
-        updates.entry(sym).or_insert(ins[1]);
-        chain_makes.push((nid, cur));
-        last_with_nid = Some(nid);
-        cur = ins[0];
-    }
-    (!chain_makes.is_empty()).then_some(RecordWithChain {
-        base: cur,
-        makes: chain_makes,
-        updates,
-        last_nid: last_with_nid,
-    })
-}
-
-fn classify_record_with_chain(
-    module: &ZirModule,
-    body_rid: RegionId,
-    param_val: ValueId,
-    init_val: ValueId,
-    next_val: ValueId,
-) -> Option<ClassifiedMake> {
-    let RecordWithChain {
-        base: cur,
-        makes: mut chain_makes,
-        updates,
-        last_nid: last_with_nid,
-    } = walk_record_with_chain(module, body_rid, next_val)?;
-    if cur == param_val {
-        let ZirType::Record(fields) = &module.edge_fact(init_val)?.ty else {
-            return None;
-        };
-        if fields.is_empty() || fields.len() > MAX_UNPACK_ARITY {
-            return None;
-        }
-        let (mut keys, mut seen) = (Vec::with_capacity(fields.len()), FastHashSet::default());
-        for (k, _) in fields {
-            if !seen.insert(*k) {
-                return None;
-            }
-            keys.push(*k);
-        }
-        if !updates.keys().all(|k| seen.contains(k)) {
-            return None;
-        }
-        let next_fields = keys
-            .iter()
-            .enumerate()
-            .map(|(idx, k)| match updates.get(k) {
-                Some(&v) => NextFieldSource::Value(v),
-                None => NextFieldSource::SelfParam(idx),
-            })
-            .collect();
-        return Some((
-            chain_makes,
-            AggregateShape::Record { keys },
-            next_fields,
-            last_with_nid,
-        ));
-    }
-    let def = module.values.get(cur)?;
-    if def.region != body_rid {
-        return None;
-    }
-    let ValueOrigin::NodeOutput { node: base_nid, .. } = def.origin else {
-        return None;
-    };
-    if !matches!(
-        module.nodes.get(base_nid).map(|n| n.kind),
-        Some(NodeKind::Prim(PrimOp::RecordMake))
-    ) {
-        return None;
-    }
-    let (keys, vals) = extract_record_make_fields(module, module.node_inputs(base_nid)?)?;
-    if !updates.keys().all(|k| keys.contains(k)) {
-        return None;
-    }
-    let next_fields = keys
-        .iter()
-        .zip(vals)
-        .map(|(k, base_v)| NextFieldSource::Value(updates.get(k).copied().unwrap_or(base_v)))
-        .collect();
-    chain_makes.push((base_nid, cur));
-    Some((
-        chain_makes,
-        AggregateShape::Record { keys },
-        next_fields,
-        None,
-    ))
-}
-
 fn classify_make_node(
     module: &ZirModule,
     body_rid: RegionId,
@@ -345,7 +230,7 @@ fn classify_make_node(
             ))
         }
         NodeKind::Prim(PrimOp::RecordWith(_)) => {
-            classify_record_with_chain(module, body_rid, param_val, init_val, next_val)
+            with_chain::classify_record_with_chain(module, body_rid, param_val, init_val, next_val)
         }
         _ => None,
     }
@@ -451,6 +336,11 @@ pub(crate) fn detect_theta_plans(
             else {
                 continue;
             };
+            if allowed_with_root.is_some()
+                && !with_chain::record_with_chain_is_exclusive(module, body_rid, &make_nids, slot)
+            {
+                continue;
+            }
             let Some(field_facts) = field_facts_for_init(module, init_val, &shape) else {
                 continue;
             };

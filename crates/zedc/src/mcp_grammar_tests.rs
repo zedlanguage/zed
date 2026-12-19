@@ -8,8 +8,9 @@ use std::io::Cursor;
 use serde_json::Value;
 
 use crate::mcp_resources_prompts::{
-    AUTHORING_PROMPT, GRAMMAR_LEXICAL, GRAMMAR_NOTATION, GRAMMAR_SYNTAX, URI_GRAMMAR_FULL,
-    URI_GRAMMAR_LEXICAL, URI_GRAMMAR_NOTATION, URI_GRAMMAR_SYNTAX, render_full_grammar,
+    AUTHORING_PROMPT, CLI_REFERENCE, GRAMMAR_LEXICAL, GRAMMAR_NOTATION, GRAMMAR_SYNTAX,
+    URI_CLI_REFERENCE, URI_GRAMMAR_FULL, URI_GRAMMAR_LEXICAL, URI_GRAMMAR_NOTATION,
+    URI_GRAMMAR_SYNTAX, render_full_grammar,
 };
 use crate::protocol_commands::serve_mcp_io;
 
@@ -121,4 +122,109 @@ fn mcp_exposes_full_normative_peg_grammar_and_prompt_links() {
     ] {
         assert!(eng.contains(needle), "missing engineering rule `{needle}`");
     }
+}
+
+#[test]
+fn mcp_exposes_cli_switches_reference_and_prompt_links() {
+    assert!(AUTHORING_PROMPT.contains("docs/CLI_REFERENCE.md"));
+    assert!(AUTHORING_PROMPT.contains(URI_CLI_REFERENCE));
+    assert!(AUTHORING_PROMPT.contains("zed-cli"));
+
+    for cmd in [
+        "`zedc run`",
+        "`zedc build`",
+        "`zedc check`",
+        "`zedc fmt`",
+        "`zedc pin`",
+        "`zedc test`",
+        "`zedc bench`",
+        "`zedc trace`",
+        "`zedc replay`",
+        "`zedc cover`",
+        "`zedc live-debug`",
+        "`zedc mem`",
+        "`zedc size`",
+        "`zedc inspect`",
+        "`zedc targets`",
+        "`zedc ports`",
+        "`zedc proof`",
+        "`zedc abi`",
+        "`zedc check-exe`",
+        "`zedc info`",
+        "`zedc dev`",
+        "`zedc view`",
+        "`zedc query`",
+        "`zedc edit`",
+        "`zedc rewrite`",
+        "`zedc diff`",
+        "`zedc merge-driver`",
+        "`zedc explain`",
+        "`zedc spec`",
+        "`zedc context`",
+        "`zedc skill`",
+        "`zedc skills`",
+        "`zedc doc`",
+        "`zedc mcp`",
+        "`zedc lsp`",
+        "`zedc kernel`",
+        "`zedc repl`",
+    ] {
+        assert!(CLI_REFERENCE.contains(cmd), "CLI_REFERENCE missing {cmd}");
+    }
+
+    let reqs = vec![
+        r#"{"jsonrpc":"2.0","id":1,"method":"resources/list"}"#.to_owned(),
+        format!(
+            r#"{{"jsonrpc":"2.0","id":2,"method":"resources/read","params":{{"uri":"{URI_CLI_REFERENCE}"}}}}"#
+        ),
+        r#"{"jsonrpc":"2.0","id":3,"method":"prompts/list"}"#.to_owned(),
+        r#"{"jsonrpc":"2.0","id":4,"method":"prompts/get","params":{"name":"zed-cli"}}"#.to_owned(),
+        r#"{"jsonrpc":"2.0","id":5,"method":"prompts/get","params":{"name":"zed-cli","arguments":{"section":"Global"}}}"#.to_owned(),
+        r#"{"jsonrpc":"2.0","id":6,"method":"prompts/get","params":{"name":"zed-cli","arguments":{"section":"NoSuchSection"}}}"#.to_owned(),
+        r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"skill_prompt","arguments":{"full":false}}}"#.to_owned(),
+    ];
+    let resps = run_mcp(&reqs);
+    assert_eq!(resps.len(), reqs.len());
+
+    let uris: Vec<&str> = resps[0]["result"]["resources"]
+        .as_array()
+        .expect("resources")
+        .iter()
+        .filter_map(|r| r["uri"].as_str())
+        .collect();
+    assert!(uris.contains(&URI_CLI_REFERENCE));
+    assert_eq!(
+        resps[1]["result"]["contents"][0]["text"].as_str().unwrap(),
+        CLI_REFERENCE
+    );
+    let prompts: Vec<&str> = resps[2]["result"]["prompts"]
+        .as_array()
+        .expect("prompts")
+        .iter()
+        .filter_map(|p| p["name"].as_str())
+        .collect();
+    assert!(prompts.contains(&"zed-cli"));
+    assert_eq!(
+        resps[3]["result"]["messages"][0]["content"]["text"]
+            .as_str()
+            .unwrap(),
+        CLI_REFERENCE
+    );
+    assert!(
+        resps[4]["result"]["messages"][0]["content"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("--cpu-tiers")
+            || resps[4]["result"]["messages"][0]["content"]["text"]
+                .as_str()
+                .unwrap()
+                .contains("--pgo-generate")
+    );
+    assert_eq!(resps[5]["error"]["code"].as_i64(), Some(-32602));
+    assert!(
+        resps[6]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains(URI_CLI_REFERENCE)
+    );
 }

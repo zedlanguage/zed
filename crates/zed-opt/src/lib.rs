@@ -47,6 +47,8 @@ mod const_map_lower_emit;
 mod const_map_lower_tests;
 #[cfg(test)]
 mod const_map_lower_tests_b;
+#[cfg(test)]
+mod const_map_lower_tests_c;
 /// Mutual tail-call SCC contification (`Wave O2-A`).
 pub mod contify_scc;
 mod contify_scc_analyze;

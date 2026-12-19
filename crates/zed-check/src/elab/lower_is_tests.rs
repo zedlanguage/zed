@@ -89,6 +89,11 @@ fn build_type_test_spec_covers_all_domains_and_edge_cases() {
         val: arena.bool_ty,
         finite: false,
     });
+    let bimap_ty = arena.intern(TypeNode::BiMap {
+        key: arena.int_ty,
+        val: arena.bool_ty,
+        total: true,
+    });
     let fn_ty = arena.func([arena.int_ty], arena.bool_ty);
     for ok_ty in [
         payload_atom,
@@ -101,6 +106,7 @@ fn build_type_test_spec_covers_all_domains_and_edge_cases() {
         any_range,
         set_ty,
         map_ty,
+        bimap_ty,
         inf_morph,
         fn_ty,
     ] {

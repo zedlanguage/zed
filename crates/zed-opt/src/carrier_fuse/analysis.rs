@@ -45,7 +45,24 @@ impl UseDefIndex {
             }
         }
         idx.visit_region(module, root_region);
+        idx.mark_metadata_refs(module);
         idx
+    }
+
+    fn mark_metadata_refs(&mut self, module: &ZirModule) {
+        let mut deps = Vec::new();
+        zed_zir::collect_metadata_value_deps(module, &mut deps);
+        for rank in &module.ddg_ranks {
+            deps.extend(rank.source);
+        }
+        for pf in &module.par_fork_plans {
+            deps.extend(pf.guard);
+        }
+        for val in deps {
+            if let Some(flag) = self.region_result.get_mut(val.to_u32() as usize) {
+                *flag = true;
+            }
+        }
     }
 
     fn visit_region(&mut self, module: &ZirModule, rid: RegionId) {

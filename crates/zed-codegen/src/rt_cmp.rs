@@ -55,6 +55,10 @@ pub unsafe fn word_surface_eq(ctx: &RtContext, lhs: Word, rhs: Word) -> bool {
             continue;
         }
         // SAFETY: Caller guarantees `lhs`, `rhs`, and nested heap words live in `ctx.heap`.
+        if a == b && unsafe { is_rope(ctx, a) } {
+            continue;
+        }
+        // SAFETY: Caller guarantees `lhs`, `rhs`, and nested heap words live in `ctx.heap`.
         let shared = unsafe { is_shared_heap(ctx, a) || is_shared_heap(ctx, b) };
         if shared && !seen.insert(a, b, mode) {
             continue;
@@ -87,6 +91,9 @@ unsafe fn word_compound_eq_step(
             return x == y;
         }
         if is_rope(ctx, a) && is_rope(ctx, b) {
+            if ctx.heap.rope_byte_len(a).ok() != ctx.heap.rope_byte_len(b).ok() {
+                return false;
+            }
             return ctx.heap.rope_to_string(a).ok() == ctx.heap.rope_to_string(b).ok();
         }
         if let (Ok(xs), Ok(ys)) = (ctx.heap.tuple_items(a), ctx.heap.tuple_items(b)) {

@@ -84,13 +84,22 @@ fn type_node_cap_collapses_all_compound_frames_to_unknown() {
         ZirType::Unknown
     );
     // Cover normal (non-overflow) lowering of every leaf and compound frame kind.
+    let small_bm = arena.intern(TypeNode::BiMap {
+        key: int_ty,
+        val: fresh_bool,
+        total: true,
+    });
+    let small_atom = arena.intern(TypeNode::Atom(f0));
+    let bm_or_atom = arena.union([small_bm, small_atom]);
+    assert!(cache.lower_fact(&arena, small_bm).needs_rc());
+    assert!(cache.lower_fact(&arena, bm_or_atom).needs_rc());
     let small_tys = [
         arena.intern(TypeNode::Unit),
         arena.intern(TypeNode::Rat),
         arena.intern(TypeNode::Utf8String),
         arena.intern(TypeNode::Bytes),
         arena.intern(TypeNode::AnyAtom),
-        arena.intern(TypeNode::Atom(f0)),
+        small_atom,
         arena.intern(TypeNode::Float(zed_types::FloatDomain::top(
             zed_types::FloatKind::F64,
         ))),
@@ -112,6 +121,8 @@ fn type_node_cap_collapses_all_compound_frames_to_unknown() {
             val: fresh_bool,
             finite: true,
         }),
+        small_bm,
+        bm_or_atom,
         arena.intern(TypeNode::Record(RecordType {
             fields: vec![RecordField {
                 name: f0,

@@ -319,13 +319,13 @@ fn zedc_mcp_patch_apply_rpc_verifies_closed_repairs_over_compile_dag() -> Result
             .as_array()
             .context("tools")?
             .iter()
-            .any(|t| t == "patch_apply")
+            .any(|t| t["name"] == "patch_apply" || t == "patch_apply")
     );
-    assert_eq!(resp_lines[1]["result"]["tool"], "patch_apply");
+    assert_eq!(resp_lines[1]["result"]["isError"], false);
     let inner_out: Value = serde_json::from_str(
-        resp_lines[1]["result"]["output"]
+        resp_lines[1]["result"]["content"][0]["text"]
             .as_str()
-            .context("patch_apply output")?,
+            .context("patch_apply content text")?,
     )?;
     assert_eq!(inner_out["schema"], "zedc.mcp.patch_apply.v1");
     assert_eq!(inner_out["applied"], true);

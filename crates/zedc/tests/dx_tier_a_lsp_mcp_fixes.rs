@@ -216,7 +216,7 @@ fn mcp_stdio_2024_11_05_conformance_and_explain_code_param() -> TestRes {
     let tools = lines[1]["result"]["tools"]
         .as_array()
         .ok_or("tools array")?;
-    assert_eq!(tools.len(), 6);
+    assert_eq!(tools.len(), 19);
     for t in tools {
         assert!(t["name"].is_string());
         assert!(t["description"].is_string());

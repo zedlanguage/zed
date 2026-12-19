@@ -138,9 +138,9 @@ fn mcp_resources_prompts_and_skill_prompt_tool() {
     let resps = run_mcp(&reqs, None);
     assert_eq!(resps.len(), reqs.len());
 
-    // resources/list has authoring + 4 grammar resources + index + every EMBEDDED_SKILLS topic
+    // resources/list has authoring + CLI reference + 4 grammar resources + index + every EMBEDDED_SKILLS topic
     let resources = resps[0]["result"]["resources"].as_array().unwrap();
-    assert_eq!(resources.len(), 6 + EMBEDDED_SKILLS.len());
+    assert_eq!(resources.len(), 7 + EMBEDDED_SKILLS.len());
 
     // resources/read authoring prompt matches verbatim AUTHORING_PROMPT
     let prompt_txt = resps[1]["result"]["contents"].as_array().unwrap()[0]["text"]
@@ -158,7 +158,7 @@ fn mcp_resources_prompts_and_skill_prompt_tool() {
 
     // prompts/list + prompts/get
     let prompts = resps[6]["result"]["prompts"].as_array().unwrap();
-    assert_eq!(prompts.len(), 4);
+    assert_eq!(prompts.len(), 5);
     let p_txt = |idx: usize| {
         resps[idx]["result"]["messages"][0]["content"]["text"]
             .as_str()

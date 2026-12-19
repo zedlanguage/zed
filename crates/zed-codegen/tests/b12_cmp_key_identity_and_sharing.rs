@@ -318,3 +318,73 @@ fn shared_tuple_dag_depth_64_stays_linear_and_preserves_ieee_nan() -> TestRes {
     }
     Ok(())
 }
+
+#[test]
+fn rope_surface_eq_and_order_cover_same_ptr_unequal_len_and_distinct_contents() -> TestRes {
+    // SAFETY: All heap words are allocated in `ctx.heap` and released before exit.
+    unsafe {
+        let mut ctx = RtContext::new(64);
+        let s32 = "a".repeat(32);
+        let s24 = "a".repeat(24);
+        let s32b = format!("{}b", "a".repeat(31));
+        let r1 = ctx.heap.alloc_rope_str(&s32)?;
+        let r2 = ctx.heap.alloc_rope_str(&s32)?;
+        let r_diff_len = ctx.heap.alloc_rope_str(&s24)?;
+        let r_diff_eq_len = ctx.heap.alloc_rope_str(&s32b)?;
+        assert!(word_surface_eq(&ctx, r1, r1));
+        assert!(word_surface_eq(&ctx, r1, r2));
+        assert!(!word_surface_eq(&ctx, r1, r_diff_len));
+        assert!(!word_surface_eq(&ctx, r1, r_diff_eq_len));
+        assert_eq!(
+            word_ieee_order(&ctx, r1, r_diff_eq_len),
+            Some(Some(Ordering::Less))
+        );
+
+        let bi1 = ctx.heap.alloc_bigint(1, &[0, 0, 1])?;
+        let bi2 = ctx.heap.alloc_bigint(1, &[0, 0, 2])?;
+        assert!(!word_surface_eq(&ctx, bi1, bi2));
+        assert_eq!(word_ieee_order(&ctx, bi1, bi2), Some(Some(Ordering::Less)));
+
+        let iv1 = ctx.heap.alloc_interval_set(&[(1, 3), (5, 7)])?;
+        let iv2 = ctx.heap.alloc_interval_set(&[(1, 3), (5, 7)])?;
+        assert!(word_surface_eq(&ctx, iv1, iv2));
+        assert!(zed_codegen::rt_cmp::format_word_canonical(&ctx, iv1).contains("1..=3"));
+
+        let fl1 = ctx.heap.alloc_flat_i64(&[1, 2], 4)?;
+        let fl2 = ctx.heap.alloc_flat_i64(&[1, 2], 4)?;
+        let pam1 = ctx.heap.alloc_pam_seq_empty()?;
+        let pam2 = ctx.heap.alloc_pam_seq_empty()?;
+        assert!(word_surface_eq(&ctx, fl1, fl2));
+        assert!(word_surface_eq(&ctx, pam1, pam2));
+
+        let tup = ctx.heap.alloc_tuple(&[Word::int(1), Word::int(2)])?;
+        let inner = ctx.heap.alloc_atom_payload(u32::MAX - 3, tup)?;
+        let multi = ctx.heap.alloc_atom_payload(42, inner)?;
+        assert_eq!(
+            zed_codegen::rt_cmp::format_word_canonical(&ctx, multi),
+            "atom:42(int:1,int:2)"
+        );
+
+        for w in [
+            r1,
+            r2,
+            r_diff_len,
+            r_diff_eq_len,
+            bi1,
+            bi2,
+            iv1,
+            iv2,
+            fl1,
+            fl2,
+            pam1,
+            pam2,
+            multi,
+            inner,
+            tup,
+        ] {
+            ctx.heap.dec_rc(w)?;
+        }
+        assert_eq!(ctx.heap.live_objects(), 0);
+    }
+    Ok(())
+}

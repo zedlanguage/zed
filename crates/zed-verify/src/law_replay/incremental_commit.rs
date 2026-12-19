@@ -39,7 +39,15 @@ impl IncrementalReplayState {
             .subst_order
             .iter()
             .any(|(old_v, _)| self.keypath_deps.contains(old_v));
-        if !self.has_any_unique_conflict && !rewrites_keypath {
+        let drops_keypath = !self.module.keypaths.is_empty()
+            && batch.dead_order.iter().any(|&nid| {
+                self.module
+                    .node_outputs(nid)
+                    .unwrap_or(&[])
+                    .iter()
+                    .any(|&ov| self.idx.keypath_of(&self.module, ov).is_some())
+            });
+        if !self.has_any_unique_conflict && !rewrites_keypath && !drops_keypath {
             if let Some(touched_rids) = self.eligible_tier1(&batch) {
                 return self.commit_tier1(batch, &touched_rids, step_idx, interner);
             }

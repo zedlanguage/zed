@@ -34,6 +34,7 @@ pub(super) struct DemandWalker<'a> {
     patch_callees: &'a [Vec<FuncId>],
     extra_callees: &'a [Vec<FuncId>],
     reach: &'a mut Reachability,
+    listed_nodes: Vec<bool>,
     demanded_values: Vec<bool>,
     func_queue: Vec<FuncId>,
     region_stack: Vec<RegionId>,
@@ -53,6 +54,7 @@ impl<'a> DemandWalker<'a> {
             patch_callees,
             extra_callees,
             reach,
+            listed_nodes: vec![false; module.nodes.len()],
             demanded_values: vec![false; module.values.len()],
             func_queue,
             region_stack: Vec::new(),
@@ -132,6 +134,7 @@ impl<'a> DemandWalker<'a> {
                     node: nid,
                     count: n_count,
                 })?;
+            self.listed_nodes[nid.index()] = true;
             if !is_deferrable_pure_node(node.kind) {
                 self.activate_node(nid)?;
             }
@@ -155,7 +158,10 @@ impl<'a> DemandWalker<'a> {
                     node: def_nid,
                     count: self.module.nodes.len(),
                 })?;
-            if !self.reach.nodes[def_nid.index()] && is_deferrable_pure_node(def_node.kind) {
+            if !self.reach.nodes[def_nid.index()]
+                && self.listed_nodes[def_nid.index()]
+                && is_deferrable_pure_node(def_node.kind)
+            {
                 let Some(&reg_live) = self.reach.regions.get(def_node.region.index()) else {
                     return Err(ZirError::RegionOutOfBounds {
                         region: def_node.region,

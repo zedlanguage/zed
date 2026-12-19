@@ -345,8 +345,18 @@ pub(crate) fn check_take_drop_method(
         output_trivial,
         format!("`.{name}(n)` preserves source order relation"),
     );
+    let range_finite = match env.arena.get(ctx.pure_r) {
+        Some(TypeNode::Range { finite, .. }) => Some(*finite),
+        _ => None,
+    };
     let out_ty = if ctx.is_bytes {
         env.arena.bytes_ty
+    } else if let Some(finite) = range_finite {
+        if name == "drop" && !finite {
+            ctx.pure_r
+        } else {
+            env.arena.finite_range(ctx.shape.val)
+        }
     } else {
         env.arena.array(ctx.shape.val)
     };

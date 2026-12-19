@@ -77,7 +77,7 @@ pub(crate) fn replay_vertical(
             prod_map,
             hn.region,
             hn.op.src(),
-            1,
+            1 + keypath_source_uses(before, hn.out_val, hn.op.src()),
             &mut claimed,
             step_idx,
         )?;
