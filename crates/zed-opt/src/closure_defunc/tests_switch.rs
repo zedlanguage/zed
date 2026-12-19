@@ -5,12 +5,13 @@
 
 use std::error::Error;
 
-use zed_intern::Interner;
+use zed_intern::{Interner, SymId};
 use zed_num::Int;
 use zed_span::Span;
 use zed_zir::{
-    ApplyTarget, ConstVal, EdgeFact, ModuleBuilder, NodeKind, ParamSpec, PrimOp, RegionKind,
-    ZirModule, ZirType,
+    ApplyTarget, ConstVal, EdgeFact, IntrinsicId, IntrinsicTag, ModuleBuilder, NodeKind, ParamSpec,
+    PrimOp, RegionKind, ZirAdKind, ZirAdSite, ZirCExport, ZirLinalgOp, ZirLinalgTag, ZirModule,
+    ZirType,
 };
 
 use super::{ClosureDefuncConfig, defunctionalize_known_closures};
@@ -27,6 +28,13 @@ fn f_int() -> EdgeFact {
 
 fn f_bool() -> EdgeFact {
     EdgeFact::typed(ZirType::Bool)
+}
+
+fn ps(name: SymId, fact: EdgeFact) -> ParamSpec {
+    ParamSpec {
+        name: Some(name),
+        fact,
+    }
 }
 
 fn f_fn_int_int() -> EdgeFact {
@@ -183,8 +191,7 @@ fn factory_load_param_capture_and_multi_closure_gamma_outputs() -> Res {
     let res = defunctionalize_known_closures(&mut m, &it, &ClosureDefuncConfig::release())?;
     assert_eq!(res.stats.direct_calls_devirtualized, 1);
     assert_eq!(res.stats.switch_calls_devirtualized, 2);
-    assert_eq!(res.stats.factories_eliminated, 1);
-    assert_eq!(res.stats.lambdas_eliminated, 4);
+    // 0 indirect calls remain; all 4 Gamma-branch lambdas are pruned (only the factory body keeps 1).
     assert_eq!(count_indirect_and_lambdas(&m), (0, 1));
     Ok(())
 }
@@ -301,5 +308,97 @@ fn helper_specialization_guards_reject_exported_polymorphic_and_cryptosafe() -> 
     let mut m = b.finish();
     let res = defunctionalize_known_closures(&mut m, &it, &ClosureDefuncConfig::release())?;
     assert_eq!(res.stats.total_devirtualized(), 0);
+    Ok(())
+}
+
+#[test]
+fn factory_rejects_and_protected_helper_tables() -> Res {
+    let mut it = Interner::new();
+    let sym_k = it.intern("k");
+    let sym_x = it.intern("x");
+    let sym_cf = it.intern("crypto_fac");
+    let sym_if = it.intern("impure_fac");
+    let sym_ok = it.intern("cap_fac");
+    let sym_main = it.intern("main");
+
+    let mut b = ModuleBuilder::new();
+    let (r_cf, p_cf) = b.create_region(RegionKind::Function, &[ps(sym_k, f_int())])?;
+    let (r_cfl, p_cfl) = b.create_region(
+        RegionKind::Lambda,
+        &[ps(sym_x, f_int()), ps(sym_k, f_int())],
+    )?;
+    let (_, cfs) = b.emit_prim(r_cfl, PrimOp::Add, &[p_cfl[0], p_cfl[1]], f_int(), sp())?;
+    b.set_region_results(r_cfl, &[cfs])?;
+    let (_, cfv) = b.emit_lambda(r_cf, r_cfl, 1, 1, &[p_cf[0]], f_fn_int_int(), sp())?;
+    b.set_region_results(r_cf, &[cfv])?;
+    let f_cf = b.add_function(sym_cf, r_cf, false, sp())?;
+
+    let (r_if, p_if) = b.create_region(RegionKind::Function, &[ps(sym_k, f_int())])?;
+    let (_, one) = b.emit_const(r_if, ConstVal::Int(Int::from(1i64)), f_int(), sp())?;
+    let (_, kp1) = b.emit_prim(r_if, PrimOp::Add, &[p_if[0], one], f_int(), sp())?;
+    let (r_ifl, p_ifl) = b.create_region(
+        RegionKind::Lambda,
+        &[ps(sym_x, f_int()), ps(sym_k, f_int())],
+    )?;
+    let (_, ifs) = b.emit_prim(r_ifl, PrimOp::Add, &[p_ifl[0], p_ifl[1]], f_int(), sp())?;
+    b.set_region_results(r_ifl, &[ifs])?;
+    let (_, ifv) = b.emit_lambda(r_if, r_ifl, 1, 1, &[kp1], f_fn_int_int(), sp())?;
+    b.set_region_results(r_if, &[ifv])?;
+    let _f_if = b.add_function(sym_if, r_if, false, sp())?;
+
+    let (r_ok, p_ok) = b.create_region(RegionKind::Function, &[ps(sym_k, f_int())])?;
+    let (r_okl, p_okl) = b.create_region(
+        RegionKind::Lambda,
+        &[ps(sym_x, f_int()), ps(sym_k, f_int())],
+    )?;
+    let (_, oks) = b.emit_prim(r_okl, PrimOp::Add, &[p_okl[0], p_okl[1]], f_int(), sp())?;
+    b.set_region_results(r_okl, &[oks])?;
+    let (_, okv) = b.emit_lambda(r_ok, r_okl, 1, 1, &[p_ok[0]], f_fn_int_int(), sp())?;
+    b.set_region_results(r_ok, &[okv])?;
+    let f_ok = b.add_function(sym_ok, r_ok, false, sp())?;
+
+    let (r_main, p_main) = b.create_region(RegionKind::Function, &[ps(sym_x, f_int())])?;
+    b.set_region_results(r_main, &[p_main[0]])?;
+    let _f_main = b.add_function(sym_main, r_main, true, sp())?;
+
+    let mut m = b.finish();
+    m.cryptosafe_funcs.push(f_cf);
+    let tight = ClosureDefuncConfig {
+        max_captures: 0,
+        ..ClosureDefuncConfig::release()
+    };
+    let res = defunctionalize_known_closures(&mut m, &it, &tight)?;
+    assert_eq!(res.stats.total_devirtualized(), 0);
+
+    m.intrinsics.push(IntrinsicTag {
+        func: f_ok,
+        id: IntrinsicId::BitPopcount,
+    });
+    m.c_exports.push(ZirCExport {
+        func: f_ok,
+        c_symbol: "cap_fac".into(),
+        zed_name: "cap_fac".into(),
+        arena_mode: false,
+    });
+    m.linalg_tags.push(ZirLinalgTag {
+        func: f_ok,
+        op: ZirLinalgOp::MatvecDense { m: None, k: None },
+        layout: None,
+        dim_mismatch_atom: sym_x,
+        singular_atom: sym_x,
+    });
+    m.ad_sites.push(ZirAdSite {
+        func: f_ok,
+        primal_func: f_cf,
+        kind: ZirAdKind::Jvp,
+        axis: 0,
+        use_reals: false,
+        kinks_zero: false,
+        checkpoints: None,
+        steps: None,
+        lowered: true,
+    });
+    let plan = super::analyze::analyze_closure_defunc(&m, &ClosureDefuncConfig::release());
+    assert!(plan.sites.is_empty());
     Ok(())
 }

@@ -83,36 +83,15 @@ fn try_specialize_helper(
     let Some(body_reg) = module.regions.get(body_rid) else {
         return;
     };
-    let param_count = body_reg.params.len();
     let mut seeded_known: BTreeMap<zed_zir::ValueId, ClosureVal> = BTreeMap::new();
     let mut cap_facts = Vec::new();
     let mut per_site_caps: Vec<Vec<CapRef>> = vec![Vec::new(); site_list.len()];
 
-    for (p_idx, &param_vid) in body_reg.params.iter().enumerate().take(param_count) {
-        let Some(first_target) = site_list
-            .first()
-            .and_then(|(_, args)| args.get(p_idx))
-            .and_then(|opt| match opt {
-                Some(ClosureVal::Single(t)) => Some(t),
-                _ => None,
-            })
+    for (p_idx, &param_vid) in body_reg.params.iter().enumerate() {
+        let Some(first_target) = match_mono_closure_param(site_list, p_idx, cfg.max_captures)
         else {
             continue;
         };
-        if first_target.captures.len() > cfg.max_captures {
-            continue;
-        }
-        let all_match = site_list.iter().all(|(_, args)| {
-            matches!(
-                args.get(p_idx),
-                Some(Some(ClosureVal::Single(t)))
-                    if t.lambda_nid == first_target.lambda_nid
-                        && t.captures.len() == first_target.captures.len()
-            )
-        });
-        if !all_match {
-            continue;
-        }
         let base = cap_facts.len();
         for c_idx in 0..first_target.captures.len() {
             cap_facts.push(lambda_capture_fact(module, first_target.lambda_nid, c_idx));
@@ -157,6 +136,32 @@ fn try_specialize_helper(
         existing_sites,
         plan,
     );
+}
+
+fn match_mono_closure_param(
+    site_list: &[(NodeId, Vec<Option<ClosureVal>>)],
+    p_idx: usize,
+    max_captures: usize,
+) -> Option<&ClosureTarget> {
+    let first_target = site_list
+        .first()
+        .and_then(|(_, args)| args.get(p_idx))
+        .and_then(|opt| match opt {
+            Some(ClosureVal::Single(t)) => Some(t),
+            _ => None,
+        })?;
+    if first_target.captures.len() > max_captures {
+        return None;
+    }
+    let all_match = site_list.iter().all(|(_, args)| {
+        matches!(
+            args.get(p_idx),
+            Some(Some(ClosureVal::Single(t)))
+                if t.lambda_nid == first_target.lambda_nid
+                    && t.captures.len() == first_target.captures.len()
+        )
+    });
+    all_match.then_some(first_target)
 }
 
 struct HelperCand {
@@ -242,11 +247,21 @@ fn collect_protected_helpers(module: &ZirModule) -> BTreeSet<FuncId> {
     let mut out = BTreeSet::new();
     out.extend(module.cryptosafe_funcs.iter().copied());
     out.extend(module.memoized_funcs.iter().copied());
-    out.extend(module.intrinsics.iter().map(|t| t.func));
-    out.extend(module.c_exports.iter().map(|e| e.func));
-    out.extend(module.foreign_imports.iter().map(|i| i.func));
-    out.extend(module.linalg_tags.iter().map(|t| t.func));
-    out.extend(module.ad_sites.iter().map(|a| a.func));
+    for t in &module.intrinsics {
+        out.insert(t.func);
+    }
+    for e in &module.c_exports {
+        out.insert(e.func);
+    }
+    for i in &module.foreign_imports {
+        out.insert(i.func);
+    }
+    for t in &module.linalg_tags {
+        out.insert(t.func);
+    }
+    for a in &module.ad_sites {
+        out.insert(a.func);
+    }
     out
 }
 

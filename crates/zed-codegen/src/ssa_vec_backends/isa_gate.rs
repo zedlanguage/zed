@@ -145,8 +145,51 @@ pub fn validate_isa_tier_for_mask(
     }
 }
 
+/// `O(1)` zero-allocation `const` predicate returning `true` iff 128/256-bit
+/// EVEX opmask predication (`AVX512F + AVX512VL`) is supported independently of
+/// 512-bit ZMM (`X86_V4_PLUS`) auto-vectorization.
+#[inline]
+#[must_use]
+pub const fn evex_vl_predication_supported(available_mask: u64) -> bool {
+    let req = cpu_feat::AVX512F | cpu_feat::AVX512VL;
+    (available_mask & req) == req
+}
+
+/// `O(1)` zero-allocation `const` predicate returning `true` iff 512-bit ZMM
+/// SIMD (`X86_V4_PLUS`: Ice Lake / Zen 4+, never bare Skylake-X) is supported.
+#[inline]
+#[must_use]
+pub const fn zmm512_supported(available_mask: u64) -> bool {
+    (available_mask & cpu_feat::X86_V4_PLUS) == cpu_feat::X86_V4_PLUS
+}
+
+/// `O(1)` zero-allocation fail-closed guard verifying EVEX lane width (`128`,
+/// `256`, or `512` bits) against `available_mask`.
+///
+/// Decouples 128/256-bit `AVX512VL` EVEX predication from 512-bit ZMM (`v4+`
+/// only) so Skylake-X / `AVX512VL` targets accept 128/256-bit EVEX without
+/// unlocking 512-bit downclocking.
+pub fn validate_evex_lane_gate(lane_bits: u16, available_mask: u64) -> Result<(), CodegenError> {
+    match lane_bits {
+        128 | 256 if evex_vl_predication_supported(available_mask) => Ok(()),
+        128 | 256 => Err(CodegenError::Target(format!(
+            "{lane_bits}-bit EVEX predication requires AVX512F+AVX512VL capability bits"
+        ))),
+        512 if zmm512_supported(available_mask) => Ok(()),
+        512 => Err(CodegenError::Target(
+            "512-bit ZMM EVEX lowering requires full x86-64-v4+ capability bits".to_owned(),
+        )),
+        _ => Err(CodegenError::Target(format!(
+            "unsupported EVEX lane width `{lane_bits}` (expected 128, 256, or 512)"
+        ))),
+    }
+}
+
 /// `O(1)` zero-allocation ISA guard verifying that `plan` is legal under `tier`
-/// and `available_mask` (`EvlPredicated` and `X86_64Avx512` require `V4Plus`).
+/// and `available_mask`.
+///
+/// 512-bit `X86_64Avx512` kernels strictly require `V4Plus` (`X86_V4_PLUS`),
+/// while 128/256-bit `EvlPredicated` tails require `AVX512F + AVX512VL`.
 pub fn validate_simd_isa_gate(
     plan: &SimdKernelPlan,
     tier: X86IsaTier,
@@ -155,11 +198,20 @@ pub fn validate_simd_isa_gate(
     validate_isa_tier_for_mask(tier, available_mask)?;
     plan.validate()
         .map_err(crate::ssa_vec_backends::map_simd_err)?;
-    if plan.op.tail_mode() == Some(SimdTailMode::EvlPredicated) && tier < X86IsaTier::V4Plus {
-        return Err(CodegenError::Target(format!(
-            "EvlPredicated SIMD tail requires x86-64-v4+, active tier is `{}`",
-            tier.slug()
-        )));
+    if plan.op.tail_mode() == Some(SimdTailMode::EvlPredicated) {
+        let is_512 = plan.target == TargetKind::X86_64Avx512;
+        if is_512 && tier < X86IsaTier::V4Plus {
+            return Err(CodegenError::Target(format!(
+                "EvlPredicated 512-bit SIMD tail requires x86-64-v4+, active tier is `{}`",
+                tier.slug()
+            )));
+        }
+        if !is_512 && !evex_vl_predication_supported(available_mask) {
+            return Err(CodegenError::Target(format!(
+                "EvlPredicated SIMD tail requires AVX512F+AVX512VL, active tier is `{}`",
+                tier.slug()
+            )));
+        }
     }
     if plan.target == TargetKind::X86_64Avx512 && tier < X86IsaTier::V4Plus {
         return Err(CodegenError::Target(format!(
@@ -298,6 +350,46 @@ mod isa_gate_cov_tests {
         assert!(format!("{err_512}").contains("AVX-512"));
         assert!(
             validate_simd_isa_gate(&avx512_plan, X86IsaTier::V4Plus, cpu_feat::X86_V4_PLUS).is_ok()
+        );
+    }
+
+    #[test]
+    fn evex_vl_decoupled_from_zmm512_and_non_512_evl_gate() {
+        let skx = cpu_feat::X86_V3_PLUS
+            | cpu_feat::AVX512F
+            | cpu_feat::AVX512BW
+            | cpu_feat::AVX512CD
+            | cpu_feat::AVX512DQ
+            | cpu_feat::AVX512VL;
+        assert!(evex_vl_predication_supported(skx));
+        assert!(!zmm512_supported(skx));
+        assert!(!evex_vl_predication_supported(cpu_feat::X86_V3_PLUS));
+        assert!(evex_vl_predication_supported(cpu_feat::X86_V4_PLUS));
+        assert!(zmm512_supported(cpu_feat::X86_V4_PLUS));
+
+        assert!(validate_evex_lane_gate(128, skx).is_ok());
+        assert!(validate_evex_lane_gate(256, skx).is_ok());
+        assert!(validate_evex_lane_gate(512, skx).is_err());
+        assert!(validate_evex_lane_gate(512, cpu_feat::X86_V4_PLUS).is_ok());
+        assert!(validate_evex_lane_gate(128, cpu_feat::X86_V3_PLUS).is_err());
+        assert!(validate_evex_lane_gate(64, cpu_feat::X86_V4_PLUS).is_err());
+
+        // Non-512-bit EvlPredicated plan (AArch64 SVE2) checks AVX512VL when passed to x86 gate.
+        let non_512_evl = SimdKernelPlan::new(
+            "zed_evl_vl_cov",
+            TargetKind::Arm64Sve,
+            SimdKernelOp::Axpy {
+                elem: SimdElem::F32,
+                tail: SimdTailMode::EvlPredicated,
+            },
+            false,
+            true,
+        )
+        .expect("valid sve2 evl plan");
+        assert!(validate_simd_isa_gate(&non_512_evl, X86IsaTier::V3Plus, skx).is_ok());
+        assert!(
+            validate_simd_isa_gate(&non_512_evl, X86IsaTier::V3Plus, cpu_feat::X86_V3_PLUS)
+                .is_err()
         );
     }
 }

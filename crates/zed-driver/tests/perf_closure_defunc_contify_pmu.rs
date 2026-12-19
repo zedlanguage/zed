@@ -4,7 +4,9 @@
 //! `contify_scc` (2-node / 3-node mutually tail-recursive state machines).
 //!
 //! Run with:
-//! `ZED_RT_ASSERT_UNIQUE=1 ZED_BENCH_REQUIRE_PMU=1 taskset -c 0 cargo test --profile bench-test -p zed-driver --test perf_closure_defunc_contify_pmu -- --test-threads=1 --nocapture`
+//! Run with `ZED_RT_ASSERT_UNIQUE=1 ZED_BENCH_REQUIRE_PMU=1 taskset -c 0`
+//! `cargo test --profile bench-test -p zed-driver`
+//! `--test perf_closure_defunc_contify_pmu -- --test-threads=1 --nocapture`.
 
 #![forbid(unsafe_code)]
 
@@ -217,8 +219,11 @@ fn perf_closure_defunc_contify_hardware_pmu_scaling() -> TestRes {
             },
         )?;
         eprintln!(
-            "[perf_closure_defunc_contify_pmu] {label}: work_s={} work_l={} ratio={:.2}x bytes_s={} bytes_l={}",
-            rep.work_small, rep.work_large, rep.work_ratio, rep.bytes_small, rep.bytes_large,
+            concat!(
+                "[perf_closure_defunc_contify_pmu] {}: ",
+                "work_s={} work_l={} ratio={:.2}x bytes_s={} bytes_l={}",
+            ),
+            label, rep.work_small, rep.work_large, rep.work_ratio, rep.bytes_small, rep.bytes_large,
         );
         rep.assert_work(WorkExpectation::Linear { min_ratio: 3.0 })?;
         assert!(rep.work_ratio <= PREFERRED_RATIO, "{label}: {rep:?}");

@@ -8,8 +8,9 @@
 mod isa_gate;
 
 pub use isa_gate::{
-    X86IsaTier, active_x86_isa_tier, build_gated_x86_isa, isa_tier_supported, quant_isa_gate_ok,
-    validate_isa_tier_for_mask, validate_quant_isa_gate, validate_simd_isa_gate,
+    X86IsaTier, active_x86_isa_tier, build_gated_x86_isa, evex_vl_predication_supported,
+    isa_tier_supported, quant_isa_gate_ok, validate_evex_lane_gate, validate_isa_tier_for_mask,
+    validate_quant_isa_gate, validate_simd_isa_gate, zmm512_supported,
 };
 pub(crate) use isa_gate::{isa_for_module_with_backends, resolve_module_isa_tier};
 

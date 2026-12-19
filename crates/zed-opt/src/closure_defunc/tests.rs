@@ -183,9 +183,8 @@ fn monomorphic_private_helper_fold_with_int_f64_captures_eliminates_lambda() -> 
             },
         ],
     )?;
-    let (_, kf) = b.emit_prim(r_lam, PrimOp::CastToF64, &[p_lam[1]], f_f64(), sp())?;
     let (_, scaled) = b.emit_prim(r_lam, PrimOp::Add, &[p_lam[0], p_lam[2]], f_f64(), sp())?;
-    let (_, res_lam) = b.emit_prim(r_lam, PrimOp::Add, &[scaled, kf], f_f64(), sp())?;
+    let (_, res_lam) = b.emit_prim(r_lam, PrimOp::Add, &[scaled, p_lam[2]], f_f64(), sp())?;
     b.set_region_results(r_lam, &[res_lam])?;
     let (_, lam_val) = b.emit_lambda(
         r_main,

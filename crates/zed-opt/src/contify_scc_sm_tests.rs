@@ -48,7 +48,9 @@ fn contify_3node_state_machine_keeps_leaf_base_case_gamma_compact() -> Res {
 
     // 3-node mutually tail-recursive state machine:
     // s0(n, acc): if n <= 0 { if acc > 10 { acc } else { acc + 1 } } else { s1(n - 1, acc + 3) }
-    // s1(n, acc): if n <= 0 { acc } else { if (n & 1) == 0 { s2(n - 1, acc + 5) } else { s0(n - 1, acc + 7) } }
+    // s1(n, acc): if n <= 0 { acc } else if (n & 1) == 0 {
+    //     s2(n - 1, acc + 5)
+    // } else { s0(n - 1, acc + 7) }
     // s2(n, acc): if n <= 0 { acc + 2 } else { s0(n - 1, acc + 11) }
     let (fs0, rs0, ps0) = b.begin_function(it.intern("s0"), &ps, true, sp())?;
     let (fs1, rs1, ps1) = b.begin_function(it.intern("s1"), &ps, false, sp())?;

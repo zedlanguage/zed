@@ -3,8 +3,12 @@
 
 #![forbid(unsafe_code)]
 
+#[path = "proof_taint_record.rs"]
+mod record_taint;
 #[path = "proof_taint_refine.rs"]
 mod refine;
+
+use record_taint::{self as rt, SeedCtx};
 
 use refine::{
     AtomBits, UNTRACKED_BIT, compute_func_needs_stack_guard, compute_native_intrinsic_calls,
@@ -29,7 +33,7 @@ pub(crate) struct TaintAnalysis {
 }
 
 #[derive(Clone, Copy)]
-enum RegionParent {
+pub(super) enum RegionParent {
     Func(FuncId),
     GammaBranch(NodeId),
     ThetaBody(NodeId),
@@ -37,37 +41,12 @@ enum RegionParent {
     ElseHandler(NodeId),
 }
 
-struct ConsumerGraph {
-    direct_calls: Vec<Vec<NodeId>>,
-    input_uses: Vec<Vec<(NodeId, u32)>>,
-    region_parent: Vec<Option<RegionParent>>,
-    value_res_sites: Vec<Vec<(RegionId, usize)>>,
-    param_loads: Vec<Vec<ValueId>>,
-}
-
-struct SeedCtx<'a> {
-    region_calls: &'a [bool],
-    func_guarded: &'a [bool],
-    par_bool_inline: &'a [bool],
-    native_intrinsic_calls: &'a [bool],
-}
-
-impl SeedCtx<'_> {
-    fn is_guarded(&self, f: FuncId) -> bool {
-        self.func_guarded.get(f.index()).copied().unwrap_or(true)
-    }
-    fn is_native_intrinsic(&self, n: NodeId) -> bool {
-        self.native_intrinsic_calls
-            .get(n.index())
-            .copied()
-            .unwrap_or(false)
-    }
-    fn is_inline_par_bool(&self, n: NodeId) -> bool {
-        self.par_bool_inline
-            .get(n.index())
-            .copied()
-            .unwrap_or(false)
-    }
+pub(super) struct ConsumerGraph {
+    pub(super) direct_calls: Vec<Vec<NodeId>>,
+    pub(super) input_uses: Vec<Vec<(NodeId, u32)>>,
+    pub(super) region_parent: Vec<Option<RegionParent>>,
+    pub(super) value_res_sites: Vec<Vec<(RegionId, usize)>>,
+    pub(super) param_loads: Vec<Vec<ValueId>>,
 }
 
 fn set_parent(p: &mut [Option<RegionParent>], rid: RegionId, parent: RegionParent) {
@@ -213,6 +192,20 @@ fn seed_tainted_values(
     seed_tainted_nodes(m, seeds, ab, masks, work);
 }
 
+fn node_seeds_untracked(kind: NodeKind, nid: NodeId, seeds: &SeedCtx<'_>) -> bool {
+    match kind {
+        NodeKind::Apply { target } => match target {
+            ApplyTarget::Indirect => true,
+            ApplyTarget::Direct(f) => seeds.is_guarded(f) && !seeds.is_native_intrinsic(nid),
+        },
+        NodeKind::ParFork { .. } => true,
+        NodeKind::ParBool {
+            full_scan: false, ..
+        } => !seeds.is_inline_par_bool(nid),
+        _ => false,
+    }
+}
+
 fn seed_tainted_nodes(
     m: &ZirModule,
     seeds: &SeedCtx<'_>,
@@ -229,33 +222,26 @@ fn seed_tainted_nodes(
                 }
             }
             NodeKind::Prim(PrimOp::AtomWrap(sym)) => mark_slice(outs, ab.intern(sym), masks, work),
+            NodeKind::Prim(PrimOp::RecordMake) => {
+                seed_prim_output_taint(m, outs, ab, masks, work);
+                rt::seed_record_make_safety(m, nid, outs, masks, work);
+            }
             NodeKind::Prim(_) => seed_prim_output_taint(m, outs, ab, masks, work),
             NodeKind::Lambda {
                 body, param_count, ..
             } => {
                 seed_lambda_taint(m, seeds.region_calls, (body, param_count), masks, work);
             }
-            NodeKind::ParBool {
-                full_scan: false, ..
-            } if !seeds.is_inline_par_bool(nid) => {
-                mark_slice(outs, UNTRACKED_BIT, masks, work);
-            }
-            NodeKind::Apply {
-                target: ApplyTarget::Indirect,
-            }
-            | NodeKind::ParFork { .. } => {
-                mark_slice(outs, UNTRACKED_BIT, masks, work);
+            NodeKind::Apply { .. } | NodeKind::ParFork { .. } | NodeKind::ParBool { .. } => {
+                if node_seeds_untracked(node.kind, nid, seeds) {
+                    mark_slice(outs, UNTRACKED_BIT, masks, work);
+                }
             }
             NodeKind::DagSchedule { chunks, .. } => {
                 mark_slice(outs, UNTRACKED_BIT, masks, work);
                 crate::par_fork::for_each_tainted_dag_result(m, chunks, |v| {
                     mark(v, UNTRACKED_BIT, masks, work);
                 });
-            }
-            NodeKind::Apply {
-                target: ApplyTarget::Direct(f),
-            } if seeds.is_guarded(f) && !seeds.is_native_intrinsic(nid) => {
-                mark_slice(outs, UNTRACKED_BIT, masks, work);
             }
             NodeKind::ElseHandle {
                 body,
@@ -350,26 +336,20 @@ fn propagate_node_consumer(
     m: &ZirModule,
     seeds: &SeedCtx<'_>,
     (nid, input_slot, bits): (NodeId, u32, u64),
-    masks: &mut [u64],
-    work: &mut Vec<ValueId>,
+    (masks, ftable, work): (&mut [u64], &mut rt::FieldTaintTable, &mut Vec<ValueId>),
 ) {
     let Some(node) = m.nodes.get(nid) else { return };
     let (slot, outputs) = (input_slot as usize, m.node_outputs(nid).unwrap_or(&[]));
     match node.kind {
-        NodeKind::Prim(PrimOp::RecordMake) if slot % 2 == 1 => {
-            mark_slice(outputs, bits, masks, work)
-        }
-        NodeKind::Prim(op)
-            if !matches!(
-                op,
-                PrimOp::RecordMake
-                    | PrimOp::Eq
-                    | PrimOp::Ne
-                    | PrimOp::AtomIs(_)
-                    | PrimOp::IsAnyAtom
-            ) =>
-        {
-            mark_slice(outputs, bits, masks, work);
+        NodeKind::Prim(op) => {
+            if !rt::propagate_value_to_record_prim(m, nid, op, slot, bits, (masks, ftable, work))
+                && !matches!(
+                    op,
+                    PrimOp::Eq | PrimOp::Ne | PrimOp::AtomIs(_) | PrimOp::IsAnyAtom
+                )
+            {
+                mark_slice(outputs, bits, masks, work);
+            }
         }
         NodeKind::Gamma { branches } => {
             if slot == 0 {
@@ -447,30 +427,35 @@ pub(crate) fn analyze_taint_and_calls(
         native_intrinsic_calls: &native,
     };
     let nv = m.values.len();
-    let (mut ab, mut masks, mut guarded_rets, mut work) = (
-        AtomBits::default(),
-        vec![0u64; nv],
-        vec![false; nv],
-        Vec::new(),
-    );
+    let (mut ab, mut masks) = (AtomBits::default(), vec![0u64; nv]);
+    let (mut ftable, mut guarded_rets, mut work) =
+        (rt::FieldTaintTable::new(nv), vec![false; nv], Vec::new());
     seed_tainted_values(m, &seeds, &mut ab, &mut masks, &mut guarded_rets, &mut work);
     while let Some(v) = work.pop() {
         let (vi, bits) = (v.index(), masks[v.index()]);
-        mark_slice(&graph.param_loads[vi], bits, &mut masks, &mut work);
-        for &(rid, slot) in &graph.value_res_sites[vi] {
-            propagate_region_result(
-                m,
-                &graph,
-                &seeds,
-                &ab,
-                (rid, slot, bits),
-                &mut masks,
-                &mut work,
-            );
+        if bits != 0 {
+            mark_slice(&graph.param_loads[vi], bits, &mut masks, &mut work);
+            for &(rid, slot) in &graph.value_res_sites[vi] {
+                propagate_region_result(
+                    m,
+                    &graph,
+                    &seeds,
+                    &ab,
+                    (rid, slot, bits),
+                    &mut masks,
+                    &mut work,
+                );
+            }
+            for &(nid, slot) in &graph.input_uses[vi] {
+                propagate_node_consumer(
+                    m,
+                    &seeds,
+                    (nid, slot, bits),
+                    (&mut masks, &mut ftable, &mut work),
+                );
+            }
         }
-        for &(nid, slot) in &graph.input_uses[vi] {
-            propagate_node_consumer(m, &seeds, (nid, slot, bits), &mut masks, &mut work);
-        }
+        rt::propagate_field_taint_value(m, &graph, &seeds, v, (&mut masks, &mut ftable, &mut work));
     }
     let forced_boxed = masks
         .into_iter()

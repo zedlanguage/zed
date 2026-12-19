@@ -246,12 +246,36 @@ x64_full_evex_invalid_ll_and_non_evex_rejected() -> bool {
     TIER_TEST_K[#merge],
     TIER_TEST_K[#gfni_imm],
   );
+  bad_zero_nomask = inst_evex(
+    OP[#vpermb],
+    REG[#rsp],
+    REG[#rbp],
+    REG[#rsi],
+    EVEX[#ll_128],
+    0,
+    TIER_TEST_K[#zero],
+    0,
+  );
+  bad_vpdp_scale = inst_evex(
+    OP[#vpdpbusd_zmm],
+    REG[#rbp],
+    REG[#rsi],
+    REG[#r12],
+    EVEX[#ll_256],
+    TIER_TEST_K[#k3],
+    TIER_TEST_K[#merge],
+    0,
+  );
   non_evex = inst_rr(OP[#pshufb], REG[#rcx], REG[#rdx]);
   isa_evex_req_features(EVEX[#ll_reserved], false) == -1
     && isa_evex_req_features(EVEX[#ll_reserved], true) == -1
     && isa_evex_inst_req_features(bad_ll) == -1
+    && isa_evex_inst_req_features(bad_zero_nomask) == -1
+    && isa_evex_inst_req_features(bad_vpdp_scale) == -1
     && isa_evex_inst_req_features(non_evex) == -1
     && !isa_allows_evex_inst(TIER_V4_PLUS_MASK, bad_ll)
+    && !isa_allows_evex_inst(TIER_V4_PLUS_MASK, bad_zero_nomask)
+    && !isa_allows_evex_inst(TIER_V4_PLUS_MASK, bad_vpdp_scale)
     && !isa_allows_evex_inst(TIER_V4_PLUS_MASK, non_evex)
 } test { x64_full_evex_invalid_ll_and_non_evex_rejected() -> true }
 

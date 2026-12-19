@@ -44,20 +44,26 @@ fn seed_ctx_and_adj_bounds_guards() {
             && !ctx.is_inline_par_bool(NodeId(1))
             && !ctx.is_inline_par_bool(NodeId(99))
     );
-
     let mut parents = vec![None; 1];
     set_parent(&mut parents, RegionId(0), RegionParent::Func(FuncId(0)));
     set_parent(&mut parents, RegionId(99), RegionParent::Func(FuncId(0)));
     assert!(parents[0].is_some());
-
     let mut adj: Vec<Vec<u32>> = vec![Vec::new(); 1];
     push_adj(&mut adj, 0, 7);
     push_adj(&mut adj, 99, 8);
     assert_eq!(adj[0], vec![7]);
-
     let m = ZirModule::new();
-    let (mut masks, mut work) = (Vec::new(), Vec::new());
-    propagate_node_consumer(&m, &ctx, (NodeId(999), 0, 1), &mut masks, &mut work);
+    let (mut masks, mut ftable, mut work) = (
+        Vec::new(),
+        record_taint::FieldTaintTable::new(0),
+        Vec::new(),
+    );
+    propagate_node_consumer(
+        &m,
+        &ctx,
+        (NodeId(999), 0, 1),
+        (&mut masks, &mut ftable, &mut work),
+    );
 }
 
 #[test]
@@ -78,7 +84,6 @@ fn unguarded_leaf_and_native_intrinsic_call_propagation() -> TestRes {
     )?;
     let (_, u_c) = b.emit_const(r_leaf, ConstVal::Atom(SymId(1)), union_f, sp())?;
     b.set_region_results(r_leaf, &[lp[0], u_c, lp[1]])?;
-
     let (f_bswap, r_bswap, bp) = b.begin_function(
         intr.intern("bswap"),
         std::slice::from_ref(&ParamSpec::new(int_f.clone())),
@@ -86,7 +91,6 @@ fn unguarded_leaf_and_native_intrinsic_call_propagation() -> TestRes {
         sp(),
     )?;
     b.set_region_results(r_bswap, &[bp[0]])?;
-
     let (_, r_main, mp) = b.begin_function(
         intr.intern("main_t"),
         &[ParamSpec::new(unk_f.clone()), ParamSpec::new(int_f.clone())],
@@ -170,7 +174,6 @@ fn par_bool_and_par_fork_taint_edges() -> TestRes {
         unk_f.clone(),
         sp(),
     )?;
-
     let (pf_r1, pfp1) = b.create_region(RegionKind::ParForkBranch, std::slice::from_ref(&p_unk))?;
     b.set_region_results(pf_r1, &[pfp1[0]])?;
     let (pf_r2, pfp2) = b.create_region(RegionKind::ParForkBranch, std::slice::from_ref(&p_unk))?;
@@ -274,7 +277,6 @@ fn else_handle_slot0_escape_slot1_and_default_arm_propagation() -> TestRes {
     let (f_atom, r_atom, _) = b.begin_function(intr.intern("emit_a1"), &[], false, sp())?;
     let (_, ca) = b.emit_const(r_atom, ConstVal::Atom(a1), body_u.clone(), sp())?;
     b.set_region_results(r_atom, &[ca])?;
-
     let (_, root, ps) = b.begin_function(
         intr.intern("else_fn"),
         &[ParamSpec::new(unk_f.clone()), ParamSpec::new(int_f.clone())],
@@ -308,7 +310,6 @@ fn else_handle_slot0_escape_slot1_and_default_arm_propagation() -> TestRes {
         &[int_f.clone(), int_f.clone()],
         sp(),
     )?;
-
     let (eb2, ebp2) = b.create_region(RegionKind::ElseBody, &[ParamSpec::new(unk_f.clone())])?;
     b.set_region_results(eb2, &[ebp2[0]])?;
     let (def_r, defp) = b.create_region(
@@ -371,7 +372,6 @@ fn gamma_and_theta_taint_propagation() -> TestRes {
         std::slice::from_ref(&st_f),
         sp(),
     )?;
-
     let (tb, _) = b.create_region(RegionKind::ThetaBody, &[ParamSpec::new(int_f.clone())])?;
     b.set_region_results(tb, &[ps[0], add_t])?;
     let (_, th_o) = b.emit_theta(root, tb, &[ps[0]], std::slice::from_ref(&int_f), sp())?;
@@ -414,7 +414,6 @@ fn lambda_port_and_prim_taint_propagation() -> TestRes {
     let (_, eq_v) = b.emit_prim(root, PrimOp::Eq, &[lp0, ps[1]], bool_f.clone(), sp())?;
     let (_, ne_v) = b.emit_prim(root, PrimOp::Ne, &[lp0, ps[1]], bool_f.clone(), sp())?;
     let _ = b.emit_prim(root, PrimOp::AtomIs(SymId(3)), &[lp0], bool_f, sp())?;
-
     let (lb, lbp) = b.create_region(
         RegionKind::Lambda,
         &[ParamSpec::new(unk_f.clone()), ParamSpec::new(unk_f.clone())],
@@ -428,7 +427,6 @@ fn lambda_port_and_prim_taint_propagation() -> TestRes {
     let (_, ind_o) = b.emit_apply(root, ApplyTarget::Indirect, &[lam_v, ps[0]], &[unk_f], sp())?;
     let (orphan, _) = b.create_region(RegionKind::GammaBranch, &[])?;
     b.set_region_results(orphan, &[ps[0]])?;
-
     b.set_region_results(root, &[eq_v])?;
     let m = b.finish();
     let ta = analyze_taint_and_calls(&m, &ModuleRcPlan::default(), &region_preorder(&m));
@@ -439,3 +437,56 @@ fn lambda_port_and_prim_taint_propagation() -> TestRes {
 
 #[path = "proof_taint_cov_tests.rs"]
 mod cov_tests;
+
+#[test]
+fn jit_guarded_prefix_int_ops_cov() {
+    use zed_zir::{DomainSummary as Ds, IntInterval as Ii};
+    let (mut b, mut it, sp) = (ModuleBuilder::new(), Interner::new(), Span::synthetic());
+    let fi = EdgeFact::typed(ZirType::Int).with_domain(Ds::from_interval(Ii::closed(
+        i64::MIN.into(),
+        i64::MAX.into(),
+    )));
+    let fa = EdgeFact::typed(ZirType::Array(Box::new(ZirType::Int)));
+    let ps = [ParamSpec::new(fa), ParamSpec::new(fi.clone())];
+    let (_, rf, p) = b.begin_function(it.intern("g"), &ps, true, sp).unwrap();
+    let (rb, bp) = b.create_region(RegionKind::ElseBody, &ps).unwrap();
+    let (_, c2) = b
+        .emit_const(rb, ConstVal::Int(2.into()), fi.clone(), sp)
+        .unwrap();
+    let mut x = bp[1];
+    for (op, r) in [
+        (PrimOp::Add, c2),
+        (PrimOp::Shr, c2),
+        (PrimOp::Shr, bp[1]),
+        (PrimOp::Shl, c2),
+        (PrimOp::Shl, bp[1]),
+        (PrimOp::BitAnd, c2),
+        (PrimOp::BitOr, c2),
+        (PrimOp::BitXor, c2),
+    ] {
+        x = b.emit_prim(rb, op, &[x, r], fi.clone(), sp).unwrap().1;
+    }
+    let (_, g) = b
+        .emit_prim(rb, PrimOp::ArrayGet, &[bp[0], x], fi.clone(), sp)
+        .unwrap();
+    b.set_region_results(rb, &[g]).unwrap();
+    let hps = [ParamSpec::new(fi.clone()), ps[0].clone(), ps[1].clone()];
+    let (rh, hp) = b.create_region(RegionKind::ElseHandler, &hps).unwrap();
+    b.set_region_results(rh, &[hp[2]]).unwrap();
+    let arms = [ElseArm {
+        atom: it.intern("outOfBounds"),
+        handler: rh,
+    }];
+    let (_, e) = b
+        .emit_else_handle(rf, rb, &arms, None, &p, &[fi], sp)
+        .unwrap();
+    b.set_region_results(rf, &[p[0], e[0]]).unwrap();
+    let m = b.finish();
+    let rc = zed_zir::plan_module_rc(&m).unwrap();
+    let cfg = crate::JitConfig {
+        opt_level: crate::OptLevel::Speed,
+        enable_proof_opts: true,
+        atoms: crate::AtomTable::from_interner(&mut it),
+    };
+    assert!(crate::JitModule::compile(&m, &rc, cfg).is_ok());
+}

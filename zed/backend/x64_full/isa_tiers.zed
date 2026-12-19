@@ -6,7 +6,7 @@
 //! verbatim without translation. Pure module (`PortCaps = []`).
 
 import bytes_util.{EXT_OP};
-import inst.{OP, X64Inst, evex_inst_ll};
+import inst.{OP, X64Inst, evex_inst_ll, evex_inst_ok};
 
 /// x86-64 CPUID feature bitmasks (baseline through AVX-512/GFNI/VAES/VPCLMULQDQ).
 FEAT = {
@@ -278,10 +278,12 @@ isa_evex_req_features(ll: int, masked: bool) -> int {
 /// ## Returns
 /// Required capability bitmask, or `-1` for non-EVEX opcodes / reserved lane widths.
 isa_evex_inst_req_features(i: X64Inst) -> int {
-  ext = if i.op == OP[#vgf2p8affineqb] then FEAT[#gfni] else if i.op
-    == OP[#vpermb] then FEAT[#avx512vbmi] else if i.op == OP[#vpdpbusd_zmm] then FEAT[#avx512vnni] else -1;
-  base = isa_evex_req_features(evex_inst_ll(i), i.cc != 0);
-  if ext < 0 || base < 0 then -1 else bitOr(ext, base)
+  if !evex_inst_ok(i) { -1 } else {
+    ext = if i.op == OP[#vgf2p8affineqb] then FEAT[#gfni] else if i.op
+      == OP[#vpermb] then FEAT[#avx512vbmi] else if i.op == OP[#vpdpbusd_zmm] then FEAT[#avx512vnni] else -1;
+    base = isa_evex_req_features(evex_inst_ll(i), i.cc != 0);
+    if ext < 0 || base < 0 then -1 else bitOr(ext, base)
+  }
 }
 
 /// Returns `true` iff [host_mask] may execute EVEX instruction [i] at its encoded lane width and predication.

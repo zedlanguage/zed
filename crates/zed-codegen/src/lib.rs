@@ -11,6 +11,7 @@ pub mod coll_ops;
 pub mod dwarf5;
 mod dwarf5_read;
 pub mod ffi_call;
+pub mod ffi_ctor_audit;
 pub mod ffi_export;
 pub mod gpu;
 pub mod intrinsics;
@@ -133,7 +134,7 @@ mod rt_ump_fast_shims;
 mod rt_unit_tests;
 pub mod scalar_ret;
 pub(crate) mod scalar_ret_lower;
-/// Native Cranelift SIMD, EVL/masked-tail, 3-region stencil, `FastDiv`, and bounds lowering (`R7-02b/simd-vec`).
+/// Native Cranelift SIMD, EVL/masked-tail, 3-region stencil, `FastDiv`, and bounds (`R7-02b/simd-vec`).
 pub mod simd;
 mod ssa_bytes_fast;
 mod ssa_coll;
@@ -433,9 +434,9 @@ pub fn eval_i64_jit(graph: &ZirGraph, opt: OptLevel) -> Result<i64, CodegenError
         let mut overflowed: u8 = 0;
         #[expect(
             unsafe_code,
-            reason = "Cranelift JIT returns a finalized function pointer with ABI `extern \"C\" fn(*mut u8) -> i64`"
+            reason = "Cranelift JIT returns finalized `extern \"C\" fn(*mut u8) -> i64` pointer"
         )]
-        // SAFETY: `zed_root` has finalized ABI `(*mut u8) -> i64`; `module` and `overflowed` outlive the call.
+        // SAFETY: `zed_root` ABI is `(*mut u8) -> i64`; `module` and `overflowed` outlive the call.
         let result = unsafe {
             let entry: extern "C" fn(*mut u8) -> i64 = std::mem::transmute(code_ptr);
             entry(&raw mut overflowed)

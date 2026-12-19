@@ -275,6 +275,30 @@ fn build_gamma_extra_for_output(
     }
 
     // Multiple distinct lambdas (2..=max_switch_tags): emit integer tag + per-variant captures.
+    let (tag_extra_idx, variants) =
+        build_gamma_switch_variants(module, gamma_nid, per_branch, distinct, branch_tags, entry);
+    known.insert(
+        out_vid,
+        ClosureVal::Switch {
+            tag: CapRef::GammaExtra {
+                gamma_nid,
+                extra_idx: tag_extra_idx,
+            },
+            param_count,
+            result_count,
+            variants,
+        },
+    );
+}
+
+fn build_gamma_switch_variants(
+    module: &ZirModule,
+    gamma_nid: NodeId,
+    per_branch: &[ClosureTarget],
+    distinct: &[(NodeId, SymId, usize)],
+    branch_tags: &[i64],
+    entry: &mut GammaExtraPlan,
+) -> (usize, Vec<SwitchVariant>) {
     let tag_extra_idx = entry.extra_facts.len();
     entry
         .extra_facts
@@ -297,11 +321,7 @@ fn build_gamma_extra_for_output(
                 extra_idx,
             });
             for (b_idx, t) in per_branch.iter().enumerate() {
-                let val = if branch_tags[b_idx] as usize == v_idx {
-                    Some(t.captures[c_idx])
-                } else {
-                    None
-                };
+                let val = (branch_tags[b_idx] as usize == v_idx).then_some(t.captures[c_idx]);
                 entry.branch_values[b_idx].push(val);
             }
         }
@@ -311,19 +331,7 @@ fn build_gamma_extra_for_output(
             captures,
         });
     }
-
-    known.insert(
-        out_vid,
-        ClosureVal::Switch {
-            tag: CapRef::GammaExtra {
-                gamma_nid,
-                extra_idx: tag_extra_idx,
-            },
-            param_count,
-            result_count,
-            variants,
-        },
-    );
+    (tag_extra_idx, variants)
 }
 
 pub(crate) fn lambda_capture_fact(

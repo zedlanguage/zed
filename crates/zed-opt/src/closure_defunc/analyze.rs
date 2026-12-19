@@ -194,89 +194,116 @@ pub(crate) fn analyze_region(
     };
     let nodes = reg.nodes.clone();
     for nid in nodes {
-        let Some(node) = module.nodes.get(nid) else {
-            continue;
-        };
-        match node.kind {
-            NodeKind::Lambda {
-                body,
-                param_count,
-                result_count,
-            } => {
-                analyze_lambda_node(
-                    module,
-                    cfg,
-                    in_crypto,
-                    owner_name,
-                    rid,
-                    nid,
-                    body,
-                    param_count,
-                    result_count,
-                    known,
-                    plan,
-                    calls,
-                );
-            }
-            NodeKind::Apply {
-                target: ApplyTarget::Direct(fid),
-            } => {
-                record_direct_call(module, nid, fid, known, calls);
-                record_factory_call(module, nid, fid, known, plan);
-            }
-            NodeKind::Apply {
-                target: ApplyTarget::Indirect,
-            } => {
-                record_indirect_apply(module, rid, nid, known, plan);
-            }
-            NodeKind::Gamma { branches } => {
-                analyze_gamma_node(
-                    module, cfg, in_crypto, owner_name, rid, nid, branches, known, plan, calls,
-                );
-            }
-            NodeKind::Theta { body } => {
-                analyze_theta_node(
-                    module, cfg, in_crypto, owner_name, rid, nid, body, known, plan, calls,
-                );
-            }
-            NodeKind::ElseHandle {
-                body,
-                arms,
-                default_arm,
-            } => {
-                analyze_else_node(
-                    module,
-                    cfg,
-                    in_crypto,
-                    owner_name,
-                    rid,
-                    nid,
-                    body,
-                    arms,
-                    default_arm,
-                    known,
-                    plan,
-                    calls,
-                );
-            }
-            _ => {
-                let mut children = Vec::new();
-                push_child_regions(module, node.kind, &mut children);
-                for child_rid in children {
-                    let mut child_known = known.clone();
-                    analyze_region(
-                        module,
-                        cfg,
-                        in_crypto,
-                        owner_name,
-                        child_rid,
-                        &mut child_known,
-                        plan,
-                        calls,
-                    );
-                }
-            }
+        analyze_region_node(
+            module, cfg, in_crypto, owner_name, rid, nid, known, plan, calls,
+        );
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "node dispatcher threads region analyzer state"
+)]
+fn analyze_region_node(
+    module: &ZirModule,
+    cfg: &ClosureDefuncConfig,
+    in_crypto: &[bool],
+    owner_name: SymId,
+    rid: RegionId,
+    nid: NodeId,
+    known: &mut BTreeMap<ValueId, ClosureVal>,
+    plan: &mut DefuncPlan,
+    calls: &mut DirectCallLog,
+) {
+    let Some(node) = module.nodes.get(nid) else {
+        return;
+    };
+    match node.kind {
+        NodeKind::Lambda {
+            body,
+            param_count,
+            result_count,
+        } => analyze_lambda_node(
+            module,
+            cfg,
+            in_crypto,
+            owner_name,
+            rid,
+            nid,
+            body,
+            param_count,
+            result_count,
+            known,
+            plan,
+            calls,
+        ),
+        NodeKind::Apply {
+            target: ApplyTarget::Direct(fid),
+        } => {
+            record_direct_call(module, nid, fid, known, calls);
+            record_factory_call(module, nid, fid, known, plan);
         }
+        NodeKind::Apply {
+            target: ApplyTarget::Indirect,
+        } => record_indirect_apply(module, nid, known, plan),
+        NodeKind::Gamma { branches } => analyze_gamma_node(
+            module, cfg, in_crypto, owner_name, rid, nid, branches, known, plan, calls,
+        ),
+        NodeKind::Theta { body } => analyze_theta_node(
+            module, cfg, in_crypto, owner_name, rid, nid, body, known, plan, calls,
+        ),
+        NodeKind::ElseHandle {
+            body,
+            arms,
+            default_arm,
+        } => analyze_else_node(
+            module,
+            cfg,
+            in_crypto,
+            owner_name,
+            rid,
+            nid,
+            body,
+            arms,
+            default_arm,
+            known,
+            plan,
+            calls,
+        ),
+        _ => analyze_other_children(
+            module, cfg, in_crypto, owner_name, node.kind, known, plan, calls,
+        ),
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "walks generic child regions with analyzer state"
+)]
+fn analyze_other_children(
+    module: &ZirModule,
+    cfg: &ClosureDefuncConfig,
+    in_crypto: &[bool],
+    owner_name: SymId,
+    kind: NodeKind,
+    known: &BTreeMap<ValueId, ClosureVal>,
+    plan: &mut DefuncPlan,
+    calls: &mut DirectCallLog,
+) {
+    let mut children = Vec::new();
+    push_child_regions(module, kind, &mut children);
+    for child_rid in children {
+        let mut child_known = known.clone();
+        analyze_region(
+            module,
+            cfg,
+            in_crypto,
+            owner_name,
+            child_rid,
+            &mut child_known,
+            plan,
+            calls,
+        );
     }
 }
 
@@ -397,7 +424,6 @@ fn record_factory_call(
 
 fn record_indirect_apply(
     module: &ZirModule,
-    _rid: RegionId,
     nid: NodeId,
     known: &BTreeMap<ValueId, ClosureVal>,
     plan: &mut DefuncPlan,
